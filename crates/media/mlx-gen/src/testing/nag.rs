@@ -1,4 +1,5 @@
 //! Shared proof inputs and artifacts used by the Metal model validation cases.
+use crate::gen_core::generator::{ExecutionFact, ExecutionIdentity};
 use crate::gen_core::{GenerationMemory, Generator, NagConfig, TransformerComponent};
 use crate::{
     AdapterKind, AdapterSpec, GenerationOutput, GenerationRequest, LoadShape, LoadSpec,
@@ -23,6 +24,25 @@ pub fn from_controls(
         NagConfig::from_authored(prompt, read(phi, 4.0), read(tau, 2.5), read(alpha, 0.25))
             .expect("valid NAG controls"),
     )
+}
+
+/// Assert that `execution` holds the controls [`crate::nag::attend`] records exactly when `request`
+/// asks for active NAG. A report's NAG receipt comes from the request, so only these show that guided
+/// attention ran.
+pub fn assert_nag_attention_recorded(request: &GenerationRequest, execution: &ExecutionIdentity) {
+    let identity = execution
+        .resolved()
+        .expect("capture a resolved native execution");
+    let active = request.features.nag.as_ref().filter(|nag| nag.is_active());
+    let names = NagConfig::default();
+    for (key, value) in crate::nag::applied_controls(active.unwrap_or(&names)) {
+        let expected = active.map(|_| ExecutionFact::f32_bits(value).expect("finite control"));
+        assert_eq!(
+            identity.provider_choices.get(key),
+            expected.as_ref(),
+            "{key}"
+        );
+    }
 }
 
 /// A small deterministic rank-one attention adapter exercises replay in the streamed block.
@@ -112,20 +132,9 @@ pub fn steering_with_negative(generator: &dyn Generator, out: &Path, negative_pr
             .resolved()
             .expect("capture a resolved native execution");
         let report = completed.generation;
-        for key in [
-            "nag.attention.phi",
-            "nag.attention.tau",
-            "nag.attention.alpha",
-        ] {
-            assert_eq!(
-                identity.provider_choices.contains_key(key),
-                req.features.nag.is_some()
-            );
-        }
+        assert_nag_attention_recorded(&req, &completed.execution);
         if generator.descriptor().id == "z_image_turbo" && req.features.nag.is_some() {
-            let crate::gen_core::generator::ExecutionFact::Resolved { value } =
-                &identity.quality_policy
-            else {
+            let ExecutionFact::Resolved { value } = &identity.quality_policy else {
                 panic!("missing Z-Image quality policy");
             };
             assert_eq!(

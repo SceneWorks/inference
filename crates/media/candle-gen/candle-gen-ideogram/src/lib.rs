@@ -161,6 +161,13 @@ impl Generator for Ideogram4Generator {
         &self.descriptor
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        nag_workspace_bytes(&self.descriptor, req)
+    }
+
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
         Some(&self.memory_contract)
     }
@@ -303,6 +310,17 @@ impl Generator for Ideogram4Generator {
         });
         let mut report = gen_core::GenerationReport::from_output(out?);
         report.step_cache = step_cache;
+        // NAG receipt (SW-7519) from the route's declared capability.
+        if let Some(nag) = self.descriptor.capabilities.resolve_nag(req)? {
+            let steps = if self.descriptor.id == MODEL_ID_DEV {
+                req.steps
+                    .unwrap_or(gen_core_family::ideogram_4_6::DEFAULT_STEPS)
+                    as usize
+            } else {
+                pipeline::executed_steps(req, self.turbo)?
+            };
+            report.nag = (steps > 0).then(|| nag.execution_report(steps as u32));
+        }
         Ok(report)
     }
 
@@ -315,6 +333,27 @@ impl Generator for Ideogram4Generator {
             self.generate_inner(req, on_progress)
         })
         .0
+    }
+}
+
+/// Active-NAG workspace for one of this crate's routes (SW-7522). Ideogram 4.6 dev renders at the
+/// canvas and packed reference rows its own planner resolves, which a 0×0 or reference-bearing
+/// request does not state; quality and turbo render the request's own canvas and keep the default.
+fn nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    if descriptor.id == MODEL_ID_DEV {
+        gen_core_family::ideogram_4_6::ideogram_4_6_nag_workspace_bytes(
+            &descriptor.capabilities,
+            req,
+        )
+    } else {
+        gen_core::nag_request_workspace_bytes(
+            &descriptor.capabilities,
+            req,
+            gen_core::NagRequestShape::of(req),
+        )
     }
 }
 
@@ -474,9 +513,18 @@ impl Ideogram4Generator {
         } else {
             None
         };
+        // NAG (SW-7519): the negative caption is framed like the prompt, references included.
+        let negative = match req
+            .negative_conditioning_prompt(false)
+            .filter(|_| req.active_nag().is_some())
+        {
+            Some(negative) => Some(self.tokenize_dev_prompt(plan, negative)?),
+            None => None,
+        };
         let tokens = pipeline::dev::PromptTokens {
             prompt: ids,
             empty: empty.as_deref(),
+            negative: negative.as_deref(),
         };
         let memory = req.memory.unwrap_or_default();
         if memory.stage_residency {
@@ -596,9 +644,12 @@ pub(crate) fn route_quality() -> gen_core::RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: gen_core::ModelBinding::family_driver(gen_core::FamilyDriverSpec::new(
-                pipeline::euler_driver_support("candle_ideogram_quality"),
-            )),
+            denoiser: gen_core::ModelBinding::family_driver(
+                gen_core::FamilyDriverSpec::new(pipeline::euler_driver_support(
+                    "candle_ideogram_quality",
+                ))
+                .with_nag(config::nag_capability(config::DEFAULT_GUIDANCE)),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux2_ae"),
                 output_latent_space: Some(&candle_gen::gen_core::FLUX2_PACKED_LATENT_SPACE),
@@ -697,8 +748,10 @@ pub(crate) fn route_turbo() -> gen_core::RouteRecord {
     let mut route = route_quality();
     route.route_id = MODEL_ID_TURBO;
     route.structure.sampling.supports_guidance = false;
+    // CFG-free: its guidance is already off, so NAG needs no guidance setting.
     route.structure.denoiser = gen_core::ModelBinding::family_driver(
-        gen_core::FamilyDriverSpec::new(pipeline::euler_driver_support("candle_ideogram_turbo")),
+        gen_core::FamilyDriverSpec::new(pipeline::euler_driver_support("candle_ideogram_turbo"))
+            .with_nag(config::nag_capability(config::NAG_CFG_OFF_GUIDANCE)),
     );
     route.defaults.steps = Some(config::DEFAULT_TURBO_STEPS);
     route.defaults.guidance = None;
@@ -725,8 +778,10 @@ pub(crate) fn route_dev() -> gen_core::RouteRecord {
     ];
     route.structure.sampling.supports_guidance = false;
     route.structure.supported_family_extensions = vec![gen_core::FamilyExtensionKind::Ideogram46];
+    // Dev guidance defaults to 1.0, which is CFG off.
     route.structure.denoiser = gen_core::ModelBinding::family_driver(
-        gen_core::FamilyDriverSpec::new(pipeline::euler_driver_support(pipeline::dev::DRIVER_ID)),
+        gen_core::FamilyDriverSpec::new(pipeline::euler_driver_support(pipeline::dev::DRIVER_ID))
+            .with_nag(config::nag_capability(config::NAG_CFG_OFF_GUIDANCE)),
     );
     route.structure.latent_codec.codec_id = Some("ideogram_4_6_autoencoder");
     // The upstream channel order and statistics are specific to this route.
@@ -1195,6 +1250,121 @@ mod tests {
         assert!(!descriptor_turbo()
             .capabilities
             .supports_family_extension(gen_core::FamilyExtensionKind::Ideogram46));
+    }
+
+    /// NAG (SW-7519) is declared on every text route; validation derives from that declaration.
+    #[test]
+    fn nag_capability_requires_cfg_off_and_drives_validation() {
+        let nag_request = |guidance| GenerationRequest {
+            prompt: "a lighthouse at dusk".into(),
+            guidance,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blur".into(),
+                    phi: 4.0,
+                    tau: 2.5,
+                    alpha: 0.25,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (descriptor, default_guidance) in [
+            (descriptor(), config::DEFAULT_GUIDANCE),
+            (descriptor_turbo(), 1.0),
+            (descriptor_dev(), 1.0),
+        ] {
+            let nag = descriptor
+                .capabilities
+                .nag
+                .expect("Ideogram advertises NAG");
+            assert_eq!(nag.default_guidance, default_guidance, "{}", descriptor.id);
+            assert_eq!(nag.cfg_off_guidance, config::NAG_CFG_OFF_GUIDANCE);
+            assert_eq!(nag.guidance, gen_core::NagGuidance::Cfg);
+            let workspace = nag.workspace.expect("NAG workspace");
+            assert!(workspace.is_valid());
+            assert_eq!(workspace, config::NAG_WORKSPACE);
+        }
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+        let registry = crate::provider_registry().unwrap();
+        let quality = registry.load(MODEL_ID, &spec).unwrap();
+        // Quality's asymmetric CFG defaults to 7.0: NAG needs it explicitly off.
+        assert!(quality.validate(&nag_request(Some(1.0))).is_ok());
+        assert!(quality.validate(&nag_request(None)).is_err());
+        assert!(quality.validate(&nag_request(Some(7.0))).is_err());
+        let turbo = registry.load(MODEL_ID_TURBO, &spec).unwrap();
+        assert!(turbo.validate(&nag_request(None)).is_ok());
+        assert!(descriptor_dev()
+            .capabilities
+            .validate_request(MODEL_ID_DEV, &nag_request(None))
+            .is_ok());
+    }
+
+    /// SW-7522: only the dev route prices NAG at its planner's geometry; quality and turbo render
+    /// the request's own canvas and keep the trait default.
+    #[test]
+    fn nag_workspace_prices_dev_geometry_and_keeps_the_default_elsewhere() {
+        let nag_request = |width, height, guidance| {
+            let mut req = GenerationRequest {
+                prompt: "a lighthouse at dusk".into(),
+                width,
+                height,
+                guidance,
+                conditioning: vec![Conditioning::Reference {
+                    image: Image {
+                        width: 1000,
+                        height: 700,
+                        pixels: vec![9; 1000 * 700 * 3],
+                    },
+                    strength: None,
+                }],
+                ..Default::default()
+            };
+            req.features.nag = Some(gen_core::NagConfig {
+                negative_prompt: "blur".into(),
+                ..Default::default()
+            });
+            req
+        };
+        let default = |descriptor: &ModelDescriptor, req: &GenerationRequest| {
+            gen_core::nag_request_workspace_bytes(
+                &descriptor.capabilities,
+                req,
+                gen_core::NagRequestShape::of(req),
+            )
+            .unwrap()
+        };
+
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+        let registry = crate::provider_registry().unwrap();
+        for (id, guidance) in [(MODEL_ID, Some(1.0)), (MODEL_ID_TURBO, None)] {
+            let generator = registry.load(id, &spec).unwrap();
+            let req = nag_request(1024, 768, guidance);
+            let price = generator.request_nag_workspace_bytes(&req).unwrap();
+            assert!(price.is_some(), "{id} prices active NAG");
+            assert_eq!(price, default(generator.descriptor(), &req), "{id}");
+        }
+
+        let dev = descriptor_dev();
+        let auto = nag_request(0, 0, None);
+        let price = nag_workspace_bytes(&dev, &auto).unwrap();
+        assert_eq!(
+            price,
+            gen_core_family::ideogram_4_6::ideogram_4_6_nag_workspace_bytes(
+                &dev.capabilities,
+                &auto
+            )
+            .unwrap()
+        );
+        // 0×0 renders at the reference's 992×672 snap, the same as stating it explicitly.
+        assert_eq!(
+            price,
+            nag_workspace_bytes(&dev, &nag_request(992, 672, None)).unwrap()
+        );
+        assert!(price.unwrap() > default(&dev, &auto).unwrap());
+        let mut inactive = auto;
+        inactive.features.nag = None;
+        assert_eq!(nag_workspace_bytes(&dev, &inactive).unwrap(), None);
     }
 
     #[test]

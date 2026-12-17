@@ -752,6 +752,10 @@ mod tests {
                 "flux" | "chroma" | "z-image" | "pulid" => Some(&FLUX1_LATENT_SPACE),
                 "sd3" => Some(&SD3_LATENT_SPACE),
                 "sdxl" | "kolors" | "instantid" => Some(&SDXL_LATENT_SPACE),
+                // Ideogram 4.6 Dev normalizes with its own per-channel shift/scale and upstream
+                // channel order, not the FLUX.2 BatchNorm statistics, so (like its Candle twin)
+                // the route advertises no shared space and fails closed against decoder swaps.
+                "ideogram" if descriptor.id == "ideogram_4_6_dev" => None,
                 "flux2" | "ideogram" => Some(&FLUX2_PACKED_LATENT_SPACE),
                 // FLUX 3's packed 16× latent (its own autoencoder with BatchNorm-stat tokens)
                 // has no shared decoder consumer, so nothing is advertised (sc-26234).
@@ -1029,12 +1033,15 @@ mod tests {
         // 50 -> 51), `mochi_1` joins the 12-surface group (+12, 51 -> 52), and `svd_xt` leaves
         // `resident_only` to publish dense bf16 x 2 policies x 2 load shapes (+4) — 686 total
         // with SW-7439's `flux3_klein`/`flux3_klein_base`/`supra2_img`/`moss_image_{base,sft}` upgrades.
+        // `ideogram_4_6_dev` (2e4347cc71) first registered a BF16-only universe (+4); 606c24ed24
+        // admitted its exact Q4/Q8 affine packs and moved it to the standard MLX universe, so it
+        // joins the 12-apiece group — 52 -> 53, 690 -> 698.
         // SW-7542 retires three 12-surface routes (`bernini`, `bernini_renderer`,
-        // `krea_realtime_14b`: 52 -> 49) and `svd_xt`'s +4; SW-7278 adds `kandinsky_imagesr_2`
-        // (+4 Bf16Only surfaces).
+        // `krea_realtime_14b`: 53 -> 50) and `svd_xt`'s +4; SW-7278 adds `kandinsky_imagesr_2`
+        // (+4 Bf16Only surfaces) — 662 total.
         assert_eq!(
             surfaces.len(),
-            49 * 12 + 12 + 4 + 12 + 12 + 2 + 4 + 8 + 4 + 4 + 4
+            50 * 12 + 12 + 4 + 12 + 12 + 2 + 4 + 8 + 4 + 4
         );
         // The MLX catalog's composed memory routes are Iris depth (a provider-specific API),
         // Iris restoration (a transform), and Kandinsky ImageSR 2.0 (a transform): real routes
@@ -1738,6 +1745,7 @@ mod tests {
                 "anima_aesthetic",
                 "anima_turbo",
                 "flux3_klein_base",
+                "ideogram_4_6_dev",
                 "iris_3b",
                 "iris_3b_depth",
                 "iris_3b_restore",
@@ -1794,9 +1802,15 @@ mod tests {
         // sc-24213 adds `supra2_img` (its own complete row): 80 / 70.
         // SW-7090 adds `minimax_h3_image` (a generator with its own complete row): 81 / 71.
         // SW-6982 adds `instantid` (a generator with its own component row): 82 / 72.
+        // 2e4347cc71 adds the `ideogram_4_6_dev` generator with its own complete component row
+        // (the ea1160ec3c trainer reuses that id), so both counts gain one: 71 -> 72 distinct ids,
+        // 67 -> 68 component rows.
         // SW-7278 adds `kandinsky_imagesr_2` (a transform with its own complete row): 73 / 69.
-        assert_eq!(distinct.len(), 73);
-        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 69);
+        // SW-7542 retires `bernini`, `bernini_renderer`, `krea_realtime_14b` and `svd_xt` (four
+        // generator ids, four component rows): 69 / 65 — the same counts `licenses::tests` pins
+        // (registered 69, mapped 65).
+        assert_eq!(distinct.len(), 69);
+        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 65);
     }
 
     /// Every shipped generator that advertises [`ConditioningKind::Control`] must also say **which**

@@ -110,9 +110,10 @@ pub mod preview;
 // IdentityNet ControlNet, and the euler-ancestral sampler. Driven by the `candle-gen-instantid` glue.
 pub mod denoise;
 pub use denoise::{
-    decode_image, decode_image_with_tiling, denoise_curated, denoise_ip_control,
-    denoise_ip_multi_control, preprocess_control_image, seeded_prior, seeded_sigma_prior,
-    text_time_ids, ControlContext, Denoiser, SdxlAncestralDriver, SdxlAncestralForward,
+    decode_image, decode_image_with_tiling, denoise_curated, denoise_curated_nag,
+    denoise_ip_control, denoise_ip_multi_control, denoise_ip_multi_control_nag,
+    preprocess_control_image, seeded_prior, seeded_sigma_prior, text_time_ids, ControlContext,
+    Denoiser, SdxlAncestralDriver, SdxlAncestralForward,
 };
 pub use pipeline::{SdxlLightningDriver, SdxlLightningForward};
 
@@ -149,8 +150,8 @@ pub use vae_decoder::SdxlVaeDecoder;
 // `sdxl_unet_config` + `UNet2DConditionModelConfig`/`BlockConfig` are re-exported too so the Kolors
 // IP-Adapter provider (sc-5488) can build the same vendored stack from the SDXL-family Kolors UNet.
 pub use unet::{
-    sdxl_unet_config, BlockConfig, UNet2DConditionModel, UNet2DConditionModelConfig,
-    VaeMomentsEncoder,
+    cross_nag_layout, sdxl_unet_config, BlockConfig, NagText, UNet2DConditionModel,
+    UNet2DConditionModelConfig, VaeMomentsEncoder,
 };
 
 // SDXL IP-Adapter-Plus reference-image provider (sc-5488, epic 5480) — the [`ip_adapter`] +
@@ -184,6 +185,14 @@ pub use detail_provider::{SdxlDetail, SdxlDetailPaths, SdxlDetailRequest};
 /// `#[ignore]`d integration test (the analog of the IP-Adapter Phase-5 harness).
 #[cfg(test)]
 mod edit_validate;
+
+// Route-level NAG proofs for the composed edit, detail and ControlNet routes (gated, registered).
+#[cfg(test)]
+mod nag_route_proofs;
+
+// Weight-free NAG workspace pricing at the long-prompt window count (SW-7522).
+#[cfg(test)]
+mod nag_price_tests;
 
 // Vendored, training-adapted SDXL UNet + VAE-encode stack (sc-5165) — used by the native LoRA/LoKr
 // trainer below. Inference continues to use the stock candle-transformers UNet via `pipeline`; the
@@ -550,7 +559,14 @@ impl SdxlGenerator {
             self.ldm.clone(),
             self.quant,
         )?;
-        let negative = req.negative_prompt.as_deref().unwrap_or("");
+        // NAG encodes its own negative prompt in the uncond row and binds it to the cross-attention;
+        // the denoise then runs CFG off over the cond row.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+        let negative = req.negative_conditioning_prompt(true).unwrap_or_default();
+        let bind_nag = |text: pipeline::TextConditioning| match nag {
+            Some(config) => text.with_nag(config),
+            None => Ok(text),
+        };
         verify_artifacts(&self.artifact_seal)?;
         let tokenizers = self.tokenizers()?;
         let images = with_request_attention_budget(req, || -> candle_gen::Result<_> {
@@ -574,7 +590,7 @@ impl SdxlGenerator {
                         } else {
                             encode_text()?
                         };
-                        state.0 = Some(encoded);
+                        state.0 = Some(bind_nag(encoded)?);
                         Ok(())
                     },
                     |_| {
@@ -659,6 +675,7 @@ impl SdxlGenerator {
                             pipe.text_embeddings_resident(&tokenizers, &text, &req.prompt, negative)
                         })?
                     };
+                    let embeddings = bind_nag(embeddings)?;
                     if let Some(ref run) = run {
                         run.begin_rendering()
                             .map_err(candle_gen::CandleError::from)?;
@@ -1045,7 +1062,9 @@ impl Generator for SdxlGenerator {
             );
         }
         let output = self.run_generate(req, None, None, on_progress)?;
-        Ok(gen_core::GenerationReport::from_output(output))
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = nag_execution_report(&self.descriptor, req, None)?;
+        Ok(report)
     }
 
     fn generate_planned_with_memory_execution(
@@ -1077,6 +1096,7 @@ impl Generator for SdxlGenerator {
         let output = self.run_generate(req.as_ref(), Some(plan), Some(run), on_progress)?;
         let mut report = gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f16", 4, "base_unet")?;
+        report.nag = nag_execution_report(&self.descriptor, req.as_ref(), Some(plan))?;
         Ok(report)
     }
 
@@ -1154,6 +1174,25 @@ impl Generator for SdxlGenerator {
         validate_sdxl_request(&self.descriptor, Some(&self.file_pin_spec), req, false)
     }
 
+    /// The long-prompt chunker reads `77 x windows` caption rows on both NAG captions; price the
+    /// exact request-wide window count from the generator's cached tokenizers (no weights).
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_family::sdxl_nag::clip_windowed_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+            &req.prompt,
+            |prompt, negative| {
+                Some(
+                    self.tokenizers()
+                        .and_then(|toks| Ok(toks.common_window_count(prompt, negative)? as u64)),
+                )
+            },
+        )
+    }
+
     fn generate(
         &self,
         req: &GenerationRequest,
@@ -1163,6 +1202,53 @@ impl Generator for SdxlGenerator {
             .output
             .ok_or_else(|| gen_core::Error::Msg("sdxl: generator returned no output".into()))
     }
+}
+
+/// The NAG receipt of a finished render: the resolved controls and the denoise steps they guided.
+fn nag_execution_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    plan: Option<&gen_core::RenderPlan>,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    let Some(config) = descriptor.capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    let steps = match plan {
+        Some(plan) => plan.executed_steps(),
+        None => {
+            let steps = req.steps.map_or(
+                if req.sampler.as_deref() == Some(pipeline::LIGHTNING_SAMPLER) {
+                    pipeline::LIGHTNING_DEFAULT_STEPS
+                } else {
+                    pipeline::DEFAULT_STEPS
+                },
+                |steps| steps as usize,
+            );
+            // The unplanned img2img denoise runs only the strength-selected tail of the resolved
+            // schedule (`pipeline`'s `init_clean` start step), so the receipt counts that tail alone.
+            if req.source_image.is_some() && steps > 0 {
+                let sched = pipeline::sdxl_alpha_schedule().map_err(gen_core::Error::from)?;
+                let ms = gen_core::sampling::DiscreteModelSampling::sdxl(&sched);
+                let native = gen_core::sampling::schedule_sigmas(
+                    gen_core::sampling::Scheduler::Normal,
+                    &ms,
+                    steps,
+                );
+                let scheduled =
+                    candle_gen::resolve_schedule(req.scheduler.as_deref(), &ms, steps, &native)
+                        .len()
+                        .saturating_sub(1);
+                let start = gen_core::resolve_img2img_init_time_step(
+                    scheduled,
+                    Some(req.strength.unwrap_or(DEFAULT_EDIT_STRENGTH)),
+                )?;
+                scheduled.saturating_sub(start)
+            } else {
+                steps
+            }
+        }
+    };
+    Ok((steps > 0).then(|| config.execution_report(steps as u32)))
 }
 
 fn verify_artifacts(seal: &Option<SdxlArtifactSeal>) -> candle_gen::Result<()> {
@@ -1260,6 +1346,68 @@ pub(crate) fn enter_attention_memory(
     AttentionMemoryGuard(previous, previous_cfg)
 }
 
+/// Extra activation geometry of NAG on the SDXL UNet's text cross-attention: the widest
+/// cross-attention level (1280 channels, 5120-wide GEGLU), one 77-token dual-CLIP window (2048
+/// wide) per caption and one token per 16 pixels at the finest attention level. Mirrors
+/// `mlx-gen-sdxl`.
+pub const SDXL_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 1280,
+    intermediate_size: 5120,
+    text_embedding_width: 2048,
+    max_text_tokens: 77,
+    max_edit_text_tokens: 77,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
+/// NAG on the SDXL UNet: classifier-free guidance (default 7.0) must be off (1.0); the guided
+/// rows are each text cross-attention's latent queries.
+pub fn sdxl_nag_capability() -> gen_core::NagCapability {
+    sdxl_route_nag_capability(7.0)
+}
+
+/// The one NAG capability of every SDXL-family route that runs the shared UNet text
+/// cross-attention, over the one [`SDXL_NAG_WORKSPACE`]. Routes differ only in the classifier-free
+/// guidance they default to, which NAG requires the request to turn off (1.0).
+pub fn sdxl_route_nag_capability(default_guidance: f32) -> gen_core::NagCapability {
+    gen_core::NagCapability::new(default_guidance, 1.0).with_workspace(SDXL_NAG_WORKSPACE)
+}
+
+/// The CFG default the SDXL UNet's few-step `lightning` sampler selects: it is trained and run
+/// CFG-free, so an omitted `guidance` means `1.0` (the plain pipeline's `use_guide` and the
+/// ControlNet provider's effective guidance both run it CFG off). `None` for every other sampler,
+/// which keeps the route default.
+pub(crate) fn lightning_default_guidance(req: &GenerationRequest) -> Option<f32> {
+    (req.sampler.as_deref() == Some(pipeline::LIGHTNING_SAMPLER)).then_some(1.0)
+}
+
+/// `lightning_default_guidance` as the NAG selected default of the routes whose provider runs the
+/// `lightning` sampler CFG-free (the plain route and its ControlNet twin), so NAG on Lightning needs
+/// no `guidance` (SW-F405).
+pub const SDXL_NAG_SELECTED_DEFAULT: gen_core::nag::NagSelectedDefault =
+    gen_core::nag::NagSelectedDefault::new(lightning_default_guidance);
+
+/// Declare [`SDXL_NAG_SELECTED_DEFAULT`] on a route bound by [`bind_sdxl_route_nag`] whose provider
+/// runs the `lightning` sampler CFG-free.
+pub(crate) fn bind_sdxl_lightning_nag_default(route: &mut gen_core::RouteRecord) {
+    if let gen_core::ModelBinding::FamilyModel(spec) = &mut route.structure.denoiser {
+        spec.nag_selected_default = Some(SDXL_NAG_SELECTED_DEFAULT);
+    }
+}
+
+/// Bind [`sdxl_route_nag_capability`] to a route's UNet at the route's own default guidance. The
+/// guided rows are the latent queries of each text cross-attention; ControlNet residuals and the
+/// IP-Adapter image term stay outside the guidance.
+pub(crate) fn bind_sdxl_route_nag(route: &mut gen_core::RouteRecord) {
+    let default_guidance = route
+        .defaults
+        .guidance
+        .expect("every SDXL route declares its default guidance");
+    if let gen_core::ModelBinding::FamilyModel(spec) = &mut route.structure.denoiser {
+        spec.nag = Some(sdxl_route_nag_capability(default_guidance));
+    }
+}
+
 /// Primary typed route declaration for Candle SDXL (`REG-1`, `AP5`).
 pub(crate) fn route_sdxl() -> gen_core::RouteRecord {
     gen_core::RouteRecord {
@@ -1297,7 +1445,10 @@ pub(crate) fn route_sdxl() -> gen_core::RouteRecord {
                 ..Default::default()
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new("sdxl_unet").with_low_res_start(),
+                gen_core::FamilyModelSpec::new("sdxl_unet")
+                    .with_low_res_start()
+                    .with_nag(sdxl_nag_capability())
+                    .with_nag_selected_default(SDXL_NAG_SELECTED_DEFAULT),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("sdxl_vae"),
@@ -1775,6 +1926,44 @@ mod endpoint_lifecycle_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The unplanned NAG receipt counts the denoise steps that actually run: the whole schedule
+    /// for text-to-image, only the strength-selected tail for img2img.
+    #[test]
+    fn unplanned_nag_receipt_counts_only_the_img2img_tail() {
+        let desc = super::descriptor();
+        let txt2img = gen_core::GenerationRequest {
+            prompt: "a lighthouse".into(),
+            guidance: Some(1.0),
+            steps: Some(30),
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let receipt = |req: &gen_core::GenerationRequest| {
+            super::nag_execution_report(&desc, req, None)
+                .unwrap()
+                .map(|report| report.active_steps)
+        };
+        assert_eq!(receipt(&txt2img), Some(30));
+        let img2img = gen_core::GenerationRequest {
+            source_image: Some(gen_core::Image {
+                width: 64,
+                height: 64,
+                pixels: vec![128; 64 * 64 * 3],
+            }),
+            strength: Some(0.5),
+            ..txt2img.clone()
+        };
+        let start = gen_core::resolve_img2img_init_time_step(30, Some(0.5)).unwrap();
+        assert_eq!(receipt(&img2img), Some(30 - start as u32));
+        assert!(start > 0);
+    }
+
     /// An in-bound `attention_chunk_size` is honored verbatim; one above the kernel-safe bound
     /// is clamped to [`candle_gen::ATTN_SCORES_BUDGET`] (sc-24114); an unset or disabled knob is
     /// the default. The request-scoped guard sees the same value and restores on drop.

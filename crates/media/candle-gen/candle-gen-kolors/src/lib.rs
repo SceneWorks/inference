@@ -109,6 +109,30 @@ pub struct KolorsGenerator {
 }
 
 impl KolorsGenerator {
+    /// The NAG receipt of one render: the resolved settings over the executed denoise steps.
+    fn nag_execution_report(
+        &self,
+        req: &GenerationRequest,
+        plan: Option<&gen_core::RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+        let Some(config) = self.descriptor.capabilities.resolve_nag(req)? else {
+            return Ok(None);
+        };
+        let steps = match plan {
+            Some(plan) => plan.executed_steps(),
+            None => {
+                let steps = req.steps.unwrap_or(config::DEFAULT_STEPS) as usize;
+                // The unplanned img2img denoise (native leading Euler and curated alike) runs the
+                // `floor(steps · strength)` schedule tail, so the receipt counts that tail alone.
+                match pipeline::resolve_reference(req).map_err(gen_core::Error::from)? {
+                    Some((_, strength)) => ((steps as f32 * strength) as usize).min(steps),
+                    None => steps,
+                }
+            }
+        };
+        Ok((steps > 0).then(|| config.execution_report(steps as u32)))
+    }
+
     fn components(&self, pipe: &Pipeline, force_vendored: bool) -> gen_core::Result<Components> {
         let want = if force_vendored {
             pipeline::UnetBuild::Vendored
@@ -203,7 +227,10 @@ impl KolorsGenerator {
                         on_progress,
                     )?)
                 } else {
-                    let components = self.components(&pipe, resolved_memory.chunk_attention)?;
+                    let components = self.components(
+                        &pipe,
+                        resolved_memory.chunk_attention || pipeline::nag_unet_build(req),
+                    )?;
                     Ok(pipe.render(
                         req,
                         &components,
@@ -451,7 +478,9 @@ impl Generator for KolorsGenerator {
             );
         }
         let output = self.run_generate(req, None, None, None, on_progress)?;
-        Ok(gen_core::GenerationReport::from_output(output))
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = self.nag_execution_report(req, None)?;
+        Ok(report)
     }
 
     fn generate_planned_with_memory_execution(
@@ -468,6 +497,7 @@ impl Generator for KolorsGenerator {
         let output = self.run_generate(req, Some(plan), execution, observer, on_progress)?;
         let mut report = gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_unet")?;
+        report.nag = self.nag_execution_report(req, Some(plan))?;
         Ok(report)
     }
 
@@ -678,6 +708,25 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     }))
 }
 
+/// Extra activation geometry of NAG on the Kolors UNet's text cross-attention: the SDXL UNet's
+/// widest cross-attention level (1280 channels, 5120-wide GEGLU), the 256-token, 4096-wide ChatGLM3
+/// context, and one token per 16 pixels at the finest attention level. Mirrors
+/// `mlx-gen-kolors`.
+pub const KOLORS_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 1280,
+    intermediate_size: 5120,
+    text_embedding_width: 4096,
+    max_text_tokens: 256,
+    max_edit_text_tokens: 256,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
+/// NAG on the Kolors UNet: classifier-free guidance (default 5.0) must be off (1.0).
+pub fn kolors_nag_capability() -> gen_core::NagCapability {
+    gen_core::NagCapability::new(config::DEFAULT_GUIDANCE, 1.0).with_workspace(KOLORS_NAG_WORKSPACE)
+}
+
 /// Primary typed route declaration for Candle Kolors (`SW-6979`, `REG-1`).
 pub(crate) fn route_base() -> gen_core::RouteRecord {
     gen_core::RouteRecord {
@@ -722,7 +771,9 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
                 supports_h3_image_sampler: false,
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new("kolors_sdxl_unet").with_low_res_start(),
+                gen_core::FamilyModelSpec::new("kolors_sdxl_unet")
+                    .with_low_res_start()
+                    .with_nag(kolors_nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("sdxl_vae"),
@@ -830,8 +881,10 @@ pub(crate) fn route_ip_composed() -> gen_core::RouteRecord {
         gen_core::Pass0ConditioningRequirement::RequiresReference;
     route.structure.conditioning.modules = vec!["kolors_ip_adapter"];
     route.structure.weight_plan.requires_ip_adapter_overlay = true;
-    route.structure.denoiser =
-        gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("kolors_sdxl_unet"));
+    // The composed IP-Adapter route runs the same NAG-capable UNet text cross-attention.
+    route.structure.denoiser = gen_core::ModelBinding::family_model(
+        gen_core::FamilyModelSpec::new("kolors_sdxl_unet").with_nag(kolors_nag_capability()),
+    );
     route.structure.memory_contract = Some(memory_strategy::memory_contract_spec(
         memory_strategy::IP_PROVIDER_ID,
     ));
@@ -854,8 +907,10 @@ pub(crate) fn route_control_composed() -> gen_core::RouteRecord {
         gen_core::Pass0ConditioningRequirement::RequiresControl;
     route.structure.conditioning.modules = vec!["kolors_controlnet_pose"];
     route.structure.weight_plan.requires_control_overlay = true;
-    route.structure.denoiser =
-        gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new("kolors_sdxl_unet"));
+    // The composed pose route runs the same NAG-capable UNet text cross-attention.
+    route.structure.denoiser = gen_core::ModelBinding::family_model(
+        gen_core::FamilyModelSpec::new("kolors_sdxl_unet").with_nag(kolors_nag_capability()),
+    );
     route.structure.memory_contract = Some(memory_strategy::memory_contract_spec(
         memory_strategy::CONTROL_PROVIDER_ID,
     ));
@@ -1537,5 +1592,73 @@ mod tests {
             .expect("native Kolors img2img must compile a RenderPlan");
         assert_eq!(img_plan.sampler(), config::DEFAULT_SAMPLER);
         assert_eq!(img_plan.executed_steps(), 4);
+    }
+
+    /// Kolors guides its UNet text cross-attention with NAG (CFG off) on every route: the base route
+    /// (whose UNet is then the vendored build) and the IP-Adapter and pose ControlNet routes, registered
+    /// and composed, which keep their image and control branches unguided (MLX serves the same modes
+    /// with NAG through its single Kolors route). All declare the one capability over the one workspace.
+    #[test]
+    fn kolors_declares_nag_on_every_route() {
+        use candle_gen::gen_core::{FeatureParams, NagConfig, PagConfig};
+        let guided = |guidance: Option<f32>| GenerationRequest {
+            prompt: "a lantern".into(),
+            guidance,
+            features: FeatureParams {
+                nag: Some(NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let base = descriptor();
+        assert_eq!(base.capabilities.nag, Some(kolors_nag_capability()));
+        let request = guided(Some(1.0));
+        assert!(pipeline::nag_unet_build(&request));
+        let mut off = guided(Some(1.0));
+        off.features.nag.as_mut().unwrap().phi = 0.0;
+        assert!(!pipeline::nag_unet_build(&off));
+        assert!(!pipeline::nag_unet_build(&GenerationRequest::default()));
+        for descriptor in [
+            base,
+            route_ip_composed().compute_descriptor(),
+            route_control_composed().compute_descriptor(),
+            route_wrappers::ip_adapter_descriptor(),
+            route_wrappers::control_descriptor(),
+        ] {
+            let id = descriptor.id;
+            let capabilities = &descriptor.capabilities;
+            assert_eq!(capabilities.nag, Some(kolors_nag_capability()), "{id}");
+            assert_eq!(
+                capabilities.nag.unwrap().workspace,
+                Some(KOLORS_NAG_WORKSPACE),
+                "{id}"
+            );
+            let resolved = capabilities.resolve_nag(&request).unwrap();
+            assert_eq!(resolved.unwrap().negative_prompt, "blurry", "{id}");
+            // CFG (the 5.0 default or explicit) and PAG are refused alongside NAG.
+            assert!(capabilities.resolve_nag(&guided(None)).is_err(), "{id}");
+            assert!(
+                capabilities.resolve_nag(&guided(Some(5.0))).is_err(),
+                "{id}"
+            );
+            let mut pag = guided(Some(1.0));
+            pag.features.pag = Some(PagConfig {
+                scale: 1.5,
+                ..Default::default()
+            });
+            assert!(capabilities.resolve_nag(&pag).is_err(), "{id}");
+            for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+                let mut inactive = guided(Some(1.0));
+                let nag = inactive.features.nag.as_mut().unwrap();
+                (nag.phi, nag.alpha) = (phi, alpha);
+                assert!(
+                    capabilities.resolve_nag(&inactive).unwrap().is_none(),
+                    "{id}"
+                );
+            }
+        }
     }
 }

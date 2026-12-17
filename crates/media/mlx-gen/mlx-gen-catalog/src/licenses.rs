@@ -915,9 +915,10 @@ mod tests {
         // row (77 / 67). sc-26323: both MOSS providers join the union (79 / 69). sc-24213:
         // `supra2_img` registers with its own complete row (80 / 70). SW-7090: `minimax_h3_image`
         // registers with its own complete row (81 / 71). SW-6982: `instantid` joins as a registered
-        // MLX generator (82 / 72). SW-7278: the `kandinsky_imagesr_2` transform registers with its
-        // own complete row (73 / 69). SW-7542: `bernini`, `bernini_renderer`, `krea_realtime_14b`
-        // and `svd_xt` retire (69 / 65).
+        // MLX generator (82 / 72). 2e4347cc71: `ideogram_4_6_dev` registers with its own complete
+        // row (72 / 68). SW-7278: the `kandinsky_imagesr_2` transform registers with its own
+        // complete row (73 / 69). SW-7542: `bernini`, `bernini_renderer`, `krea_realtime_14b` and
+        // `svd_xt` retire (69 / 65).
         assert_eq!(registered.len(), 69, "registered ids: {registered:?}");
         assert_eq!(mapped.len(), 65);
         assert_eq!(pinned.len(), IDS_WITHOUT_A_RESOLVABLE_COMPONENT.len());
@@ -991,8 +992,9 @@ mod tests {
              (qwen_image_2_1 joined the complete set in sc-24108, iris_3b in sc-25679, \
              iris_3b_restore in sc-25683, iris_3b_depth in sc-25687, qwen_image_2_1_turbo in \
              sc-25900, flux3_klein in sc-26234, flux3_klein_base in sc-26239; MOSS Base/SFT in sc-26323; \
-             supra2_img in sc-24213, minimax_h3_image in SW-7090, kandinsky_imagesr_2 in SW-7278; \
-             bernini, bernini_renderer, krea_realtime_14b and svd_xt retired in SW-7542)"
+             supra2_img in sc-24213, minimax_h3_image in SW-7090, ideogram_4_6_dev in 2e4347cc71, \
+             kandinsky_imagesr_2 in SW-7278; bernini, bernini_renderer, krea_realtime_14b and \
+             svd_xt retired in SW-7542)"
         );
 
         for (id, missing) in INCOMPLETE_MAPPED_IDS {
@@ -1030,14 +1032,15 @@ mod tests {
         // export). sc-26240 adds the `flux3_klein_base` trainer, which reuses the sc-26239
         // generator row. The epic's MOSS trainers (`moss_image_base`, `moss_image_sft`) reuse
         // their generator rows, so they add two registrations without adding two rows. SW-7097's
-        // `minimax_h3_image` trainer reuses the minimax_h3_image generator row.
+        // `minimax_h3_image` trainer reuses the minimax_h3_image generator row. The
+        // `ideogram_4_6_dev` trainer (ea1160ec3c) reuses the ideogram_4_6_dev generator row.
         let unique: BTreeSet<_> = trainers.iter().collect();
         assert_eq!(
             unique.len(),
             trainers.len(),
             "duplicate native trainer registrations"
         );
-        assert_eq!(trainers.len(), 22);
+        assert_eq!(trainers.len(), 23);
         for id in ["moss_image_base", "moss_image_sft"] {
             assert!(
                 trainers.iter().any(|trainer| trainer == id),

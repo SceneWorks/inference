@@ -150,12 +150,29 @@ fn generator_fixture_headers_match_the_in_memory_config_and_refuse_missing_heade
 }
 
 pub(crate) fn dit() -> Result<MiniMaxH3Dit> {
+    fixture_dit(false)
+}
+
+/// [`dit`] with every block's feed-forward output projection at zero, so a block's residual is
+/// affine in its attention output — what a two-branch NAG oracle needs (SW-7522).
+pub(crate) fn dit_without_feed_forward_output() -> Result<MiniMaxH3Dit> {
+    fixture_dit(true)
+}
+
+fn fixture_dit(silent_feed_forward: bool) -> Result<MiniMaxH3Dit> {
     let mut w = Weights::from_file(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/dit_block.safetensors"
     ))?;
     for prefix in ["src.", "in.", "out.", "layout."] {
         w.remove_prefix(prefix);
+    }
+    if silent_feed_forward {
+        for layer in 0..config().num_layers {
+            let key = format!("transformer_blocks.{layer}.ff.net.2.weight");
+            let zero = mlx_rs::ops::zeros_like(w.require(&key)?)?;
+            w.insert(key, zero);
+        }
     }
     // Widen only attention fixture weights to the production D128 kernel shape. The committed
     // fixture's nonzero channels remain, with zero projection padding and unit norm gains.
@@ -202,6 +219,16 @@ pub(crate) fn context() -> Array {
             .map(|i| (i % 13) as f32 / 13.0 - 0.5)
             .collect::<Vec<_>>(),
         &[1, 6, 40],
+    )
+}
+/// The fixture encoder's context for a NAG request's negative prompt (SW-7522): three text rows,
+/// unlike any of [`context`]'s.
+pub(crate) fn negative_context() -> Array {
+    Array::from_slice(
+        &(0..3 * 40)
+            .map(|i| 0.4 - (i % 7) as f32 / 9.0)
+            .collect::<Vec<_>>(),
+        &[1, 3, 40],
     )
 }
 pub(crate) fn decode_video(

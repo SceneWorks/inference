@@ -11,9 +11,11 @@
 //! `alias_free::transposed_conv1d`: see that function for why every transposed convolution
 //! in the audio decoder runs as zero-insert + forward `conv1d` on both backends.
 
-use candle_gen::attention::{AttentionBudget, AttentionPlan};
+use candle_gen::attention::{attend_nag, AttentionBudget, AttentionPlan, AttnInputs, AttnPolicy};
 use candle_gen::candle_core::{DType, Tensor, D};
+use candle_gen::candle_layers::attention::{AttentionOp, AttnPerturbation};
 use candle_gen::candle_nn::ops::sigmoid;
+use candle_gen::gen_core::nag::AttnNag;
 use candle_gen::gen_core::CancelFlag;
 use candle_gen::Result;
 
@@ -182,9 +184,20 @@ pub(crate) fn prepare_dit_dense_accounting(
     v: &Tensor,
     cancel: Option<&CancelFlag>,
 ) -> Result<DitAttentionAccounting> {
+    prepare_dit_accounting(q, k, v, (q.dim(2)?, k.dim(2)?), cancel)
+}
+
+/// [`prepare_dit_dense_accounting`] of a call that reads `(sq, sk)` query and key rows of these
+/// operands.
+fn prepare_dit_accounting(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    (sq, sk): (usize, usize),
+    cancel: Option<&CancelFlag>,
+) -> Result<DitAttentionAccounting> {
     let plan = attention_plan(cancel);
-    let (b, h, sq, _) = q.dims4()?;
-    let sk = k.dim(2)?;
+    let (b, h, _, _) = q.dims4()?;
     let (query_rows, score_elements) = materializing_chunk_shape(b, h, sq, sk, plan.budget)?;
     let force_materialized = force_materialized_attention();
     let kernel = if force_materialized {
@@ -250,6 +263,36 @@ pub fn sdpa_planned(
     Ok(out)
 }
 
+/// [`sdpa_planned`] at its default scale over packed prompt branches: two attention calls, each
+/// priced before any work and recorded at its own size.
+pub(crate) fn sdpa_planned_nag(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    nag: AttnNag<'_>,
+    cancel: Option<&CancelFlag>,
+) -> Result<Tensor> {
+    if differentiable_attention() {
+        return Err(candle_gen::CandleError::Unsupported(
+            "minimax-h3: NAG cannot be combined with training".into(),
+        ));
+    }
+    let [positive, negative] = nag.layout.branch_shapes();
+    let accounting = [
+        prepare_dit_accounting(q, k, v, positive, cancel)?,
+        prepare_dit_accounting(q, k, v, negative, cancel)?,
+    ];
+    let out = attend_nag(
+        "minimax_h3",
+        AttnInputs::new(q, k, v).with_nag(nag),
+        dit_attention_policy(q, cancel),
+    )?;
+    for branch in accounting {
+        branch.record()?;
+    }
+    Ok(out)
+}
+
 /// The materialized, query-chunked attention fallback over `[B, H, S, D]` (any strides).
 ///
 /// **f32** operands take the shared `sdpa_planned_bhsd` verbatim. **bf16/f16** operands keep the
@@ -298,8 +341,10 @@ fn sdpa_materialized(
     )
 }
 
-/// Perturbed-Attention Guidance (PAG) over `[B, H, Sq, D]` (`SW-7175`), routing through
-/// [`AttentionOp::attend_bhsd_pag`] while preserving SW-7091 half-dtype `f32`-score fallback,
+/// Perturbed-Attention Guidance (PAG) over `[B, H, Sq, D]` (`SW-7175`): the shared op's
+/// pre-sliced [`AttnPerturbation::PagPrefix`] owns the row partition on every route
+/// ([`AttentionOp::attend_bhsd_pag`] on the fused / f32 route, [`AttentionOp::attend_with_kernel`]
+/// with MiniMax-H3's own kernel otherwise), preserving SW-7091 half-dtype `f32`-score fallback,
 /// `force_materialized_attention()`, `differentiable_attention()`, and `AttentionExecutionReport`.
 pub(crate) fn sdpa_planned_pag(
     q_prefix: &Tensor,
@@ -313,10 +358,18 @@ pub(crate) fn sdpa_planned_pag(
     let (b, h, sq, _) = q_prefix.dims4()?;
     let sk = k.dim(2)?;
     let (query_rows, score_elements) = materializing_chunk_shape(b, h, sq, sk, plan.budget)?;
+    // The prefix rows attend through `kernel`; the rows after it take their values.
+    let pag = |kernel: &mut dyn FnMut(AttnInputs<'_>) -> Result<Tensor>| -> Result<Tensor> {
+        AttentionOp::attend_with_kernel(
+            AttnInputs::new(q_prefix, k, v),
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_perturbation(AttnPerturbation::PagPrefix { prefix_len }),
+            kernel,
+        )
+    };
     if differentiable_attention() {
-        let out_prefix = differentiable_sdpa(q_prefix, k, v, scale, plan)?;
-        let v_suffix = v.narrow(2, prefix_len, sk - prefix_len)?;
-        return Ok(Tensor::cat(&[&out_prefix, &v_suffix], 2)?);
+        return pag(&mut |rows| differentiable_sdpa(rows.q, rows.k, rows.v, scale, plan));
     }
     let force_materialized = force_materialized_attention();
     let kernel = if force_materialized {
@@ -327,12 +380,10 @@ pub(crate) fn sdpa_planned_pag(
     let materialized = matches!(kernel, candle_gen::AttentionKernel::Budgeted(_));
     let out = if let candle_gen::AttentionKernel::Budgeted(refusal) = kernel {
         if q_prefix.dtype() != DType::F32 || force_materialized {
-            let out_prefix = sdpa_materialized(q_prefix, k, v, scale, plan, refusal)?;
-            let v_suffix = v.narrow(2, prefix_len, sk - prefix_len)?;
-            Tensor::cat(&[&out_prefix, &v_suffix], 2)?
+            pag(&mut |rows| sdpa_materialized(rows.q, rows.k, rows.v, scale, plan, refusal))?
         } else {
             candle_gen::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
-            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_pag(
+            AttentionOp::attend_bhsd_pag(
                 q_prefix,
                 k,
                 v,
@@ -345,7 +396,7 @@ pub(crate) fn sdpa_planned_pag(
         }
     } else {
         candle_gen::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
-        candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_pag(
+        AttentionOp::attend_bhsd_pag(
             q_prefix,
             k,
             v,
@@ -629,6 +680,153 @@ mod tests {
     use super::*;
     use candle_gen::candle_core::Device;
 
+    /// The PAG composition this crate carried until SW-F405 (the attended prefix through
+    /// MiniMax-H3's differentiable or materialized kernel, concatenated with the value rows after
+    /// it), kept verbatim as the oracle of the shared pre-sliced `PagPrefix` row partition.
+    fn retired_sdpa_planned_pag(
+        q_prefix: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        scale: f64,
+        prefix_len: usize,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Tensor> {
+        let plan = attention_plan(cancel);
+        let (b, h, sq, _) = q_prefix.dims4()?;
+        let sk = k.dim(2)?;
+        let (query_rows, score_elements) = materializing_chunk_shape(b, h, sq, sk, plan.budget)?;
+        if differentiable_attention() {
+            let out_prefix = differentiable_sdpa(q_prefix, k, v, scale, plan)?;
+            let v_suffix = v.narrow(2, prefix_len, sk - prefix_len)?;
+            return Ok(Tensor::cat(&[&out_prefix, &v_suffix], 2)?);
+        }
+        let force_materialized = force_materialized_attention();
+        let kernel = if force_materialized {
+            candle_gen::AttentionKernel::Budgeted(candle_gen::FlashRefusal::Materialized)
+        } else {
+            candle_gen::fused_attention::route_attention_kernel(q_prefix, k, v, None)
+        };
+        let materialized = matches!(kernel, candle_gen::AttentionKernel::Budgeted(_));
+        let out = if let candle_gen::AttentionKernel::Budgeted(refusal) = kernel {
+            if q_prefix.dtype() != DType::F32 || force_materialized {
+                let out_prefix = sdpa_materialized(q_prefix, k, v, scale, plan, refusal)?;
+                let v_suffix = v.narrow(2, prefix_len, sk - prefix_len)?;
+                Tensor::cat(&[&out_prefix, &v_suffix], 2)?
+            } else {
+                candle_gen::execution::policy(
+                    "attention_budget",
+                    format!("{:?}", plan.budget).into(),
+                );
+                candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_pag(
+                    q_prefix,
+                    k,
+                    v,
+                    scale,
+                    prefix_len,
+                    None,
+                    candle_gen::candle_nn::ops::softmax_last_dim,
+                    plan,
+                )?
+            }
+        } else {
+            candle_gen::execution::policy("attention_budget", format!("{:?}", plan.budget).into());
+            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_pag(
+                q_prefix,
+                k,
+                v,
+                scale,
+                prefix_len,
+                None,
+                candle_gen::candle_nn::ops::softmax_last_dim,
+                plan,
+            )?
+        };
+        record_attention_execution(
+            materialized,
+            if materialized { query_rows } else { sq as u64 },
+            if materialized { score_elements } else { 0 },
+        )?;
+        Ok(out)
+    }
+
+    /// The shared row partition is bit-identical to the retired composition on every route
+    /// (differentiable, composable training, forced materialized, the half-dtype `f32`-score
+    /// fallback, and the unchanged `attend_bhsd_pag` route), unbounded and query-chunked, with
+    /// the same attention execution report.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_prefix_is_bit_identical_to_the_retired_private_composition() {
+        let dev = Device::Cpu;
+        let (b, h, seq, prefix, d) = (1usize, 2usize, 9usize, 5usize, 16usize);
+        let scale = 1.0 / (d as f64).sqrt();
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.to_dtype(DType::F32)
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+        type Route = fn(
+            &dyn Fn() -> (Tensor, AttentionExecutionReport),
+        ) -> (Tensor, AttentionExecutionReport);
+        let routes: [(&str, Route); 4] = [
+            ("default", |f| f()),
+            ("differentiable", |f| with_differentiable_attention(f)),
+            ("composable", |f| {
+                with_differentiable_attention(|| with_composable_training_attention(f))
+            }),
+            ("materialized", |f| {
+                with_force_materialized_attention(true, f)
+            }),
+        ];
+        for dtype in [DType::F32, DType::F16] {
+            let random = |s: usize| {
+                Tensor::randn(0f32, 1f32, (b, h, s, d), &dev)
+                    .unwrap()
+                    .to_dtype(dtype)
+                    .unwrap()
+            };
+            let (q, k, v) = (random(prefix), random(seq), random(seq));
+            for budget in [None, Some(AttentionBudget::from_score_elements(40, false))] {
+                for (route, run) in routes {
+                    let call = |retired: bool| {
+                        let body = || {
+                            reset_attention_execution_report();
+                            let out = if retired {
+                                retired_sdpa_planned_pag(&q, &k, &v, scale, prefix, None)
+                            } else {
+                                __model_proof_output!(sdpa_planned_pag(
+                                    &q, &k, &v, scale, prefix, None
+                                ))
+                            };
+                            (out.unwrap(), attention_execution_report())
+                        };
+                        match budget {
+                            Some(budget) => with_attention_budget(budget, || run(&body)),
+                            None => run(&body),
+                        }
+                    };
+                    let (retired, retired_report) = call(true);
+                    let (shared, shared_report) = call(false);
+                    let case = format!("{dtype:?} {budget:?} {route}");
+                    assert_eq!(retired.dims(), shared.dims(), "{case}");
+                    assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                    assert_eq!(bits(&retired), bits(&shared), "{case}");
+                    assert_eq!(retired_report, shared_report, "{case}");
+                }
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED nn::tests::shared_pag_prefix_is_bit_identical_to_the_retired_private_composition"
+        );
+    }
+
     #[test]
     fn materializing_receipt_uses_actual_chunk_extent_and_refuses_unbounded_rows() {
         let budget = AttentionBudget::from_score_elements(50, false);
@@ -716,6 +914,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(flat(&got), flat(&want));
+    }
+
+    #[test]
+    fn nag_attention_is_recorded_once_per_branch_and_refuses_training_and_unbounded_rows() {
+        use candle_gen::gen_core::nag::{NagLayout, NagSpan};
+        let dev = Device::Cpu;
+        let layout = NagLayout::joint([
+            NagSpan::positive(3),
+            NagSpan::shared(4),
+            NagSpan::target(2),
+            NagSpan::negative(2),
+        ])
+        .unwrap();
+        let config = candle_gen::gen_core::NagConfig {
+            negative_prompt: "blur".into(),
+            ..Default::default()
+        };
+        let nag = AttnNag {
+            layout: &layout,
+            config: &config,
+        };
+        let wave = |step: f32| {
+            let values: Vec<f32> = (0..2 * 11 * 4).map(|i| (i as f32 * step).sin()).collect();
+            Tensor::from_vec(values, (1, 2, 11, 4), &dev).unwrap()
+        };
+        let (q, k, v) = (wave(0.37), wave(0.59), wave(0.83));
+        let run = |elements: u64| {
+            reset_attention_execution_report();
+            let budget = AttentionBudget::from_score_elements(elements, false);
+            let out = with_attention_budget(budget, || sdpa_planned_nag(&q, &k, &v, nag, None));
+            (out, attention_execution_report())
+        };
+        // Two heads: the positive branch reads 9 keys in 18-element query rows, the negative one 8
+        // keys in 16-element rows.
+        let (out, report) = run(37);
+        assert_eq!(
+            report,
+            AttentionExecutionReport {
+                materialized_calls: 2,
+                maximum_query_rows: 2,
+                maximum_materialized_score_elements: 36,
+                ..Default::default()
+            }
+        );
+        let rows = |x: &Tensor, rows: usize| x.narrow(2, 0, rows).unwrap();
+        let positive = sdpa_planned(&rows(&q, 9), &rows(&k, 9), &rows(&v, 9), 0.5, None).unwrap();
+        assert_eq!(flat(&rows(&out.unwrap(), 7)), flat(&rows(&positive, 7)));
+
+        // The budget holds a row of each branch, never of both prompts together.
+        let (out, report) = run(18);
+        out.unwrap();
+        assert_eq!(report.maximum_materialized_score_elements, 18);
+        let (out, report) = run(17);
+        assert!(out.is_err());
+        assert_eq!(report, AttentionExecutionReport::default());
+
+        with_differentiable_attention(|| {
+            assert!(matches!(
+                run(37).0,
+                Err(candle_gen::CandleError::Unsupported(_))
+            ));
+        });
     }
 
     /// SW-7091: half-dtype attention keeps its scores and softmax in f32. The CPU backend has no

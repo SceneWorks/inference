@@ -79,6 +79,7 @@ pub use heads::{
     TimestepEmbedder,
 };
 pub use layers::{DitAttention, DitFeedForward, LinearNoBias, RmsNorm};
+pub(crate) use model::NegativeText;
 pub use model::{
     BlockModulation, ImageDit, ImageDitTrace, ImageForward, JointDit, MiniMaxH3Dit, PackedForward,
     PreparedImageDit, PreparedJointDit, PUBLISHED_DIT_TENSORS, PUBLISHED_IMAGE_DIT_TENSORS,

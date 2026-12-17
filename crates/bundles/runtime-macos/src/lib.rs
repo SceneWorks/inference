@@ -976,7 +976,9 @@ mod tests {
             }
         }
         assert_eq!(media_eligible, 33, "macos-mlx eligible media route count");
-        // `media_ineligible` moved 35 -> 36 when `ideogram_4_6_dev` joined; `kandinsky_imagesr_2`
+        // 2e4347cc71 registered the MLX `ideogram_4_6_dev` route after these counts were fixed.
+        // Like `ideogram_4` and `ideogram_4_turbo` it registers no pre-load RenderPlan, so the
+        // chain refuses it with `missing_render_plan`: 35 -> 36 ineligible. `kandinsky_imagesr_2`
         // (SW-7278) is a `Transform` exported under `export.transforms.image`.
         assert_eq!(
             media_ineligible, 36,

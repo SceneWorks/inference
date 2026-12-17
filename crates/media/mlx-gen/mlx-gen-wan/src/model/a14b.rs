@@ -359,6 +359,7 @@ impl Wan14b {
         block_window: Option<usize>,
         cancel: &CancelFlag,
         on_progress: &mut dyn FnMut(Progress),
+        nag: Option<crate::pipeline::WanNagRequest<'_>>,
     ) -> Result<Array> {
         // sc-2957 compiled elementwise glue, active for the whole (both-expert) denoise — see
         // `denoise_moe`. Scoped + restored on drop by the RAII guard.
@@ -394,10 +395,14 @@ impl Wan14b {
                               phase: usize,
                               st: &mut SwapState| {
             cancel.check_or(|| Error::Canceled)?;
+            // Under NAG (SW-7522) there is no CFG uncond: this expert binds the NAG negative itself.
             let e = Expert {
                 transformer: dit,
                 ctx_cond: dit.embed_text(context)?,
-                ctx_uncond: Some(dit.embed_text(context_null)?),
+                ctx_uncond: match nag {
+                    Some(_) => None,
+                    None => Some(dit.embed_text(context_null)?),
+                },
                 guidance,
             };
             cancel.check_or(|| Error::Canceled)?;
@@ -423,6 +428,7 @@ impl Wan14b {
                 cancel,
                 &mut st.driver_state,
                 &mut on_step,
+                nag,
             )
         };
 
@@ -823,6 +829,7 @@ mod a14b_cancel_tests {
                 None,
                 &cancel,
                 &mut on_progress,
+                None,
             )
             .unwrap_err();
         assert!(

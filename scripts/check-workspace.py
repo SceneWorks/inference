@@ -627,10 +627,24 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "`&[1, 2, 4, 8, 15, 30]`, behind `#[cfg(any(feature = \"cuda\", test))]` and with no doc "
         "comment of its own. A caller picks from whichever backend it is running on."
     ),
+    ("scail2", "SEGMENT_TAIL"): (
+        "each backend's own source windowing, not a checkpoint geometry (SW-F405). Both name a "
+        "variant of the one shared `gen_core_family::scail2::SegmentTail`: candle renders a "
+        "shortened causal tail window (`AlignedRemainder`), mlx emits full windows only and drops "
+        "an incomplete trailing window (`FullWindows`). Each const is the single source its own "
+        "price, plan layout and rendered windows read, and the shared enum's tests pin both."
+    ),
     ("sd3", "ATTENTION_CHUNK_SIZE"): (
         "same 64 Mi score-element budget (`67_108_864`) spelled as a literal on candle and via "
         "`mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32` on mlx; `_const_numbers` "
         "resolves same-crate names only (SW-7439)."
+    ),
+    ("sdxl", "SDXL_NAG_SELECTED_DEFAULT"): (
+        "each backend's own sampler surface, not geometry (SW-F405): the selected default is a "
+        "function of the samplers a backend serves. candle serves one CFG-free distilled sampler, "
+        "`lightning` (`lightning_default_guidance`); mlx also serves `lcm` and `hyper`, and reads "
+        "the default from the same `sampling::sampler_route` its resolver uses "
+        "(`nag_selected_default`). Both default those samplers to CFG off (1.0)."
     ),
     ("sdxl", "SIZE_MULTIPLE"): (
         "8 vs 32, both documented on purpose: candle validates the VAE /8 stride only; mlx "

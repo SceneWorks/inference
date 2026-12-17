@@ -1262,7 +1262,7 @@ fn complete_catalog_has_stable_conforming_surface() {
     // `flux3_klein_base` trainer reuses that generator's id and row and adds no id; sc-24214
     // adds `supra2_img`, a generator with its own complete row: 70 / 60 with the MOSS pair;
     // `krea_2_turbo_control` and SW-7091's `minimax_h3_image` each add a generator id with its own
-    // row: 72 / 62).
+    // row: 72 / 62; SW-F407 retires Bernini, Krea Realtime and SVD: 81 / 77 component rows).
     //
     // Registration is never conditioned on the mapping: 55 < 65 because ten ids load nothing
     // the shared checkpoint table covers, and they ship exactly as before. That gap is a hole in
@@ -1276,8 +1276,8 @@ fn complete_catalog_has_stable_conforming_surface() {
         .chain(&text_embedders)
         .chain(&transforms)
         .collect();
-    assert_eq!(distinct.len(), 84);
-    assert_eq!(super::provider_components().len(), 80);
+    assert_eq!(distinct.len(), 81);
+    assert_eq!(super::provider_components().len(), 77);
 }
 
 /// The manifest emitter runs on **this** catalog's three slices, and its output is

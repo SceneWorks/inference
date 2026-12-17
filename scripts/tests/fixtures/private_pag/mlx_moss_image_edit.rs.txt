@@ -1,0 +1,46 @@
+// Verbatim retired private PAG split (SW-F405): crates/media/mlx-gen/mlx-gen-moss-image/src/transformer.rs::edit_body_attention at eb29a7004d^.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn edit_body_attention(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    reference: &EditKeyValue,
+    text: i32,
+    perturb_video: bool,
+    nag: Option<AttnNag<'_>>,
+    g: &Geometry,
+    cancel: &CancelFlag,
+) -> Result<Array> {
+    let video_len = v.shape()[2] - text;
+    if text < 0 || video_len < 0 {
+        return Err(Error::Msg(
+            "MOSS edit body text/video length mismatch".into(),
+        ));
+    }
+    let insert = |body: &Array, ref_part: &Array| -> Result<Array> {
+        Ok(concatenate_axis(
+            &[
+                &slice_axis(body, 2, 0, text)?,
+                ref_part,
+                &slice_axis(body, 2, text, body.shape()[2] - text)?,
+            ],
+            2,
+        )?)
+    };
+    let k_all = insert(k, &reference.0)?;
+    let v_all = insert(v, &reference.1)?;
+    if let Some(nag) = nag {
+        let scale = 1.0 / (g.dim as f32 / g.heads as f32).sqrt();
+        return Ok(nag_heads_attention(q, &k_all, &v_all, scale, nag)?.as_dtype(v.dtype())?);
+    }
+    if !perturb_video {
+        return edit_attention(q, &k_all, &v_all, g, cancel);
+    }
+    let v_video = slice_axis(v, 2, text, video_len)?;
+    if text == 0 {
+        return Ok(v_video);
+    }
+    let q_text = slice_axis(q, 2, 0, text)?;
+    let attn_text = edit_attention(&q_text, &k_all, &v_all, g, cancel)?;
+    Ok(concatenate_axis(&[&attn_text, &v_video], 2)?)
+}

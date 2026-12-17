@@ -16,13 +16,15 @@ use candle_gen::block_stack::{
 };
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::candle_nn::ops::sigmoid;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use candle_gen::gen_core::NagConfig;
 use candle_gen::{CandleError as Error, Result};
 use gen_core_iris as iris;
 use gen_core_iris::ModelConfig;
 
 use crate::nn::{
-    add, attention, cat, chunk_last, key_padding_mask, modulate, mul, split_at, BackboneQuant,
-    Checkpoint, Linear, Loader, RmsNorm, Rope,
+    add, attention, attention_nag, cat, chunk_last, key_padding_mask, modulate, mul, split_at,
+    BackboneQuant, Checkpoint, Linear, Loader, RmsNorm, Rope,
 };
 
 /// `SwiGLU`: `w2(silu(w1 x) · w3 x)`, bias-free.
@@ -349,6 +351,101 @@ pub struct TextBatch<'a> {
     pub states: &'a Tensor,
     /// `B` rows of `T` 0/1 flags.
     pub mask: &'a [Vec<i32>],
+}
+
+/// The negative caption of a NAG forward (SW-7519): one row per prompt of the batch, encoded with
+/// the prompt's template.
+pub struct NagText<'a> {
+    pub text: TextBatch<'a>,
+    pub config: &'a NagConfig,
+}
+
+/// NAG over the trunk's joint rows `[caption, image, negative caption]` (SW-7519): the image is the
+/// guided target and each caption is visible only to its own branch.
+#[derive(Clone)]
+pub struct TrunkNag {
+    layout: NagLayout,
+    config: NagConfig,
+    /// Rows of the positive caption; the text stream carries `[caption, negative caption]`.
+    text_rows: usize,
+}
+
+impl TrunkNag {
+    fn new(
+        text_rows: usize,
+        image_rows: usize,
+        negative_rows: usize,
+        config: NagConfig,
+    ) -> Result<Self> {
+        Ok(Self {
+            layout: nag_layout(text_rows, image_rows, negative_rows)?,
+            config,
+            text_rows,
+        })
+    }
+
+    fn attn(&self) -> AttnNag<'_> {
+        AttnNag {
+            layout: &self.layout,
+            config: &self.config,
+        }
+    }
+}
+
+/// The NAG layout of the trunk's joint rows `[caption, image, negative caption]`: negative text last,
+/// so each branch is one contiguous run.
+pub(crate) fn nag_layout(
+    text_rows: usize,
+    image_rows: usize,
+    negative_rows: usize,
+) -> candle_gen::gen_core::Result<NagLayout> {
+    NagLayout::joint([
+        NagSpan::positive(text_rows),
+        NagSpan::target(image_rows),
+        NagSpan::negative(negative_rows),
+    ])
+}
+
+/// RoPE of a text stream; under NAG it carries `[caption, negative caption]`, each from the origin.
+fn rope_text(rope: &Rope, y: &Tensor, nag: Option<&TrunkNag>) -> Result<Tensor> {
+    match nag {
+        None => rope.apply(y),
+        Some(nag) => {
+            let (positive, negative) = split_at(y, 1, nag.text_rows)?;
+            cat(&[&rope.apply(&positive)?, &rope.apply(&negative)?], 1)
+        }
+    }
+}
+
+/// Joint rows of a text and an image stream: `[text, image]`, or under NAG
+/// `[caption, image, negative caption]`.
+fn join_rows(text: &Tensor, image: &Tensor, nag: Option<&TrunkNag>) -> Result<Tensor> {
+    match nag {
+        None => cat(&[text, image], 1),
+        Some(nag) => {
+            let (positive, negative) = split_at(text, 1, nag.text_rows)?;
+            cat(&[&positive, image, &negative], 1)
+        }
+    }
+}
+
+/// The inverse of [`join_rows`] for `text_rows` text rows: `(text, image)`.
+fn split_rows(
+    joint: &Tensor,
+    text_rows: usize,
+    nag: Option<&TrunkNag>,
+) -> Result<(Tensor, Tensor)> {
+    match nag {
+        None => split_at(joint, 1, text_rows),
+        Some(nag) => {
+            let image_rows = joint.dim(1)? - text_rows;
+            let positive = joint.narrow(1, 0, nag.text_rows)?;
+            let image = joint.narrow(1, nag.text_rows, image_rows)?;
+            let negative =
+                joint.narrow(1, nag.text_rows + image_rows, text_rows - nag.text_rows)?;
+            Ok((cat(&[&positive, &negative], 1)?, image))
+        }
+    }
 }
 
 impl IrisDiT {
@@ -965,6 +1062,19 @@ impl IrisDiT {
         self.forward_hooked(x, t, text, &mut NoHooks)
     }
 
+    /// [`Self::forward`] under NAG (SW-7519): the negative caption joins the trunk's text stream and
+    /// every trunk attention runs the shared NAG op, guiding only the image rows. `None` is exactly
+    /// [`Self::forward`].
+    pub fn forward_nag(
+        &self,
+        x: &Tensor,
+        t: &Tensor,
+        text: &TextBatch,
+        nag: Option<NagText<'_>>,
+    ) -> Result<Tensor> {
+        self.forward_inner(x, t, text, &mut NoHooks, nag)
+    }
+
     /// [`Self::forward`] with `hooks` around every trunk and pixel block — the training forward's
     /// seam for activation-checkpointing regions and the REPA feature capture (sc-25689). With
     /// [`NoHooks`] it is exactly the inference forward.
@@ -974,6 +1084,17 @@ impl IrisDiT {
         t: &Tensor,
         text: &TextBatch,
         hooks: &mut dyn ForwardHooks,
+    ) -> Result<Tensor> {
+        self.forward_inner(x, t, text, hooks, None)
+    }
+
+    fn forward_inner(
+        &self,
+        x: &Tensor,
+        t: &Tensor,
+        text: &TextBatch,
+        hooks: &mut dyn ForwardHooks,
+        nag: Option<NagText<'_>>,
     ) -> Result<Tensor> {
         let cfg = &self.cfg;
         let (b, c, h, w) = x.dims4()?;
@@ -1016,6 +1137,23 @@ impl IrisDiT {
             .reshape((1, (), cfg.hidden_size))?
             .narrow(1, 0, n_txt)?;
         let mut y = add(&y, &pos)?;
+        // NAG (SW-7519): the negative caption follows the caption in the text stream.
+        let trunk_nag = match nag {
+            None => None,
+            Some(nag) => {
+                let negative = self.text_adapter(&nag.text)?;
+                if negative.dims() != y.dims() {
+                    return Err(Error::Msg(format!(
+                        "iris: NAG negative caption {:?} does not match the caption {:?}",
+                        negative.dims(),
+                        y.dims()
+                    )));
+                }
+                let negative = add(&negative, &pos)?;
+                y = cat(&[&y, &negative], 1)?;
+                Some(TrunkNag::new(n_txt, n_patches, n_txt, nag.config.clone())?)
+            }
+        };
 
         let head_dim = cfg.hidden_size / cfg.num_heads;
         let square = cfg.rope_aspect == "square";
@@ -1050,6 +1188,7 @@ impl IrisDiT {
             rope_txt,
             heads: cfg.num_heads,
             kv_heads: cfg.num_kv_heads.unwrap_or(cfg.num_heads),
+            nag: trunk_nag,
         };
         match &self.blocks {
             IrisBlocks::Resident { .. } => {
@@ -1213,6 +1352,7 @@ impl IrisDiT {
         rope_txt: &Rope,
         heads: usize,
         kv_heads: usize,
+        nag: Option<&TrunkNag>,
     ) -> Result<(Tensor, Tensor)> {
         let mx = blk.mod_img.chunks(core_img)?;
         let my = blk.mod_txt.chunks(core_txt)?;
@@ -1222,14 +1362,17 @@ impl IrisDiT {
         let (qy, ky, vy) = blk.qkv_y.project(&hy, heads, kv_heads)?;
         let qx = rope_img.apply(&blk.q_norm_x.forward(&qx)?)?;
         let kx = rope_img.apply(&blk.k_norm_x.forward(&kx)?)?;
-        let qy = rope_txt.apply(&blk.q_norm_y.forward(&qy)?)?;
-        let ky = rope_txt.apply(&blk.k_norm_y.forward(&ky)?)?;
-        let q = cat(&[&qy, &qx], 1)?;
-        let k = cat(&[&ky, &kx], 1)?;
-        let v = cat(&[&vy, &vx], 1)?;
-        let out = attention(&q, &k, &v, self.compute, None)?;
+        let qy = rope_text(rope_txt, &blk.q_norm_y.forward(&qy)?, nag)?;
+        let ky = rope_text(rope_txt, &blk.k_norm_y.forward(&ky)?, nag)?;
+        let q = join_rows(&qy, &qx, nag)?;
+        let k = join_rows(&ky, &kx, nag)?;
+        let v = join_rows(&vy, &vx, nag)?;
+        let out = match nag {
+            None => attention(&q, &k, &v, self.compute, None)?,
+            Some(nag) => attention_nag(&q, &k, &v, self.compute, nag.attn())?,
+        };
         let n_txt = y.dim(1)?;
-        let (out_y, out_x) = split_at(&out, 1, n_txt)?;
+        let (out_y, out_x) = split_rows(&out, n_txt, nag)?;
 
         let out_x = mul(&out_x, &sigmoid(&blk.gate_x.forward(&hx)?)?)?;
         let attn_x = blk.proj_x.forward(&out_x)?;
@@ -1270,23 +1413,27 @@ impl IrisDiT {
         rope_txt: &Rope,
         heads: usize,
         kv_heads: usize,
+        nag: Option<&TrunkNag>,
     ) -> Result<(Tensor, Tensor)> {
         let m = blk.modulation.chunks(core)?;
         let n_txt = y.dim(1)?;
-        let tokens = cat(&[y, x], 1)?;
+        let tokens = join_rows(y, x, nag)?;
         let h = blk.norm1.rms_modulate(&tokens, &m[0], &m[1])?;
         let (q, k, v) = blk.qkv.project(&h, heads, kv_heads)?;
         let q = blk.q_norm.forward(&q)?;
         let k = blk.k_norm.forward(&k)?;
-        let (qy, qx) = split_at(&q, 1, n_txt)?;
-        let (ky, kx) = split_at(&k, 1, n_txt)?;
-        let q = cat(&[&rope_txt.apply(&qy)?, &rope_img.apply(&qx)?], 1)?;
-        let k = cat(&[&rope_txt.apply(&ky)?, &rope_img.apply(&kx)?], 1)?;
-        let mut attn = attention(&q, &k, &v, self.compute, None)?;
+        let (qy, qx) = split_rows(&q, n_txt, nag)?;
+        let (ky, kx) = split_rows(&k, n_txt, nag)?;
+        let q = join_rows(&rope_text(rope_txt, &qy, nag)?, &rope_img.apply(&qx)?, nag)?;
+        let k = join_rows(&rope_text(rope_txt, &ky, nag)?, &rope_img.apply(&kx)?, nag)?;
+        let mut attn = match nag {
+            None => attention(&q, &k, &v, self.compute, None)?,
+            Some(nag) => attention_nag(&q, &k, &v, self.compute, nag.attn())?,
+        };
         let (mut h, mut tokens) = (h, tokens);
         if !blk.text_out {
-            attn = split_at(&attn, 1, n_txt)?.1;
-            h = split_at(&h, 1, n_txt)?.1;
+            attn = split_rows(&attn, n_txt, nag)?.1;
+            h = split_rows(&h, n_txt, nag)?.1;
             tokens = x.clone();
         }
         let attn = mul(&attn, &sigmoid(&blk.attn_gate.forward(&h)?)?)?;
@@ -1299,7 +1446,7 @@ impl IrisDiT {
         if !blk.text_out {
             return Ok((tokens, y.clone()));
         }
-        let (y, x) = split_at(&tokens, 1, n_txt)?;
+        let (y, x) = split_rows(&tokens, n_txt, nag)?;
         Ok((x, y))
     }
 
@@ -1348,6 +1495,8 @@ pub struct TrunkCtx {
     rope_txt: Rope,
     heads: usize,
     kv_heads: usize,
+    /// NAG over the joint rows (SW-7519); `None` on every training forward.
+    nag: Option<TrunkNag>,
 }
 
 /// What a PiT block reads besides its own weights in one forward.
@@ -1450,6 +1599,7 @@ impl IrisDiT {
                     &ctx.rope_txt,
                     ctx.heads,
                     ctx.kv_heads,
+                    ctx.nag.as_ref(),
                 )
             }
             Block::Single(blk) => self.single(
@@ -1461,6 +1611,7 @@ impl IrisDiT {
                 &ctx.rope_txt,
                 ctx.heads,
                 ctx.kv_heads,
+                ctx.nag.as_ref(),
             ),
         }
     }
@@ -1561,6 +1712,7 @@ impl IrisDiT {
                     &ctx.rope_txt,
                     ctx.heads,
                     ctx.kv_heads,
+                    ctx.nag.as_ref(),
                 )
             }
             Block::Single(b) => self.single(
@@ -1572,6 +1724,7 @@ impl IrisDiT {
                 &ctx.rope_txt,
                 ctx.heads,
                 ctx.kv_heads,
+                ctx.nag.as_ref(),
             ),
         }
     }
@@ -1671,5 +1824,284 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED dit::tests::resident_vs_optimized_streamed_backbone_and_chunked_attention_parity");
+    }
+
+    // ── NAG (SW-7519) ─────────────────────────────────────────────────────────────────────
+
+    fn nag_config() -> NagConfig {
+        NagConfig {
+            negative_prompt: "blur".into(),
+            phi: 4.0,
+            tau: 2.5,
+            alpha: 0.25,
+        }
+    }
+
+    fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    #[test]
+    fn nag_layout_keeps_each_caption_in_its_own_branch() {
+        use candle_gen::gen_core::nag::NagBranch;
+        let layout = nag_layout(3, 4, 3).unwrap();
+        assert_eq!(layout.target_rows(), 4);
+        assert_eq!(layout.query_ranges(NagBranch::Positive), vec![0..7]);
+        assert_eq!(layout.key_ranges(NagBranch::Positive), vec![0..7]);
+        assert_eq!(layout.query_ranges(NagBranch::Negative), vec![3..10]);
+        assert_eq!(layout.key_ranges(NagBranch::Negative), vec![3..10]);
+        assert!(nag_layout(3, 4, 0).is_err());
+    }
+
+    #[test]
+    fn joint_rows_put_the_negative_caption_last_and_split_back() {
+        let dev = Device::Cpu;
+        let text = Tensor::arange(0f32, 5., &dev)
+            .unwrap()
+            .reshape((1, 5, 1))
+            .unwrap();
+        let image = Tensor::arange(10f32, 13., &dev)
+            .unwrap()
+            .reshape((1, 3, 1))
+            .unwrap();
+        let nag = TrunkNag::new(3, 3, 2, nag_config()).unwrap();
+        let joint = join_rows(&text, &image, Some(&nag)).unwrap();
+        assert_eq!(
+            joint.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            [0., 1., 2., 10., 11., 12., 3., 4.]
+        );
+        let (t, i) = split_rows(&joint, 5, Some(&nag)).unwrap();
+        assert_eq!(max_diff(&t, &text), 0.0);
+        assert_eq!(max_diff(&i, &image), 0.0);
+        // Without NAG the rows are the native `[text, image]`.
+        let plain = join_rows(&text, &image, None).unwrap();
+        assert_eq!(
+            plain.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
+            [0., 1., 2., 3., 4., 10., 11., 12.]
+        );
+    }
+
+    #[test]
+    fn negative_caption_rope_restarts_at_the_origin() {
+        let dev = Device::Cpu;
+        let rope = Rope::line_1d(8, 3, 10_000.0, &dev).unwrap();
+        let caption = Tensor::randn(0f32, 1., (1, 3, 2, 8), &dev).unwrap();
+        let negative = Tensor::randn(0f32, 1., (1, 3, 2, 8), &dev).unwrap();
+        let nag = TrunkNag::new(3, 4, 3, nag_config()).unwrap();
+        let both = cat(&[&caption, &negative], 1).unwrap();
+        let roped = rope_text(&rope, &both, Some(&nag)).unwrap();
+        let (p, n) = split_at(&roped, 1, 3).unwrap();
+        assert_eq!(max_diff(&p, &rope.apply(&caption).unwrap()), 0.0);
+        assert_eq!(max_diff(&n, &rope.apply(&negative).unwrap()), 0.0);
+    }
+
+    /// The trunk's grouped-query attention under NAG with the caption as its own negative is the
+    /// ordinary attention over `[caption, image]`: the shared op sees the expanded heads and the
+    /// default scale of [`attention`].
+    #[test]
+    fn nag_attention_with_equal_captions_is_ordinary_attention() {
+        let dev = Device::Cpu;
+        let (text, image, heads, kv, d) = (3, 5, 4, 2, 8);
+        let draw = |rows, h| Tensor::randn(0f32, 1., (1, rows, h, d), &dev).unwrap();
+        let (qt, kt, vt) = (draw(text, heads), draw(text, kv), draw(text, kv));
+        let (qi, ki, vi) = (draw(image, heads), draw(image, kv), draw(image, kv));
+        let ordinary = attention(
+            &cat(&[&qt, &qi], 1).unwrap(),
+            &cat(&[&kt, &ki], 1).unwrap(),
+            &cat(&[&vt, &vi], 1).unwrap(),
+            DType::F32,
+            None,
+        )
+        .unwrap();
+        let nag = TrunkNag::new(text, image, text, nag_config()).unwrap();
+        let joint = |t: &Tensor, i: &Tensor| cat(&[t, i, t], 1).unwrap();
+        let guided = attention_nag(
+            &joint(&qt, &qi),
+            &joint(&kt, &ki),
+            &joint(&vt, &vi),
+            DType::F32,
+            nag.attn(),
+        )
+        .unwrap();
+        assert_eq!(guided.dims(), [1, 2 * text + image, heads * d]);
+        let d = max_diff(&guided.narrow(1, 0, text + image).unwrap(), &ordinary);
+        assert!(d < 1e-5, "{d}");
+        let d = max_diff(
+            &guided.narrow(1, text + image, text).unwrap(),
+            &ordinary.narrow(1, 0, text).unwrap(),
+        );
+        assert!(d < 1e-5, "{d}");
+    }
+
+    /// Compares each NAG trunk block with the ordinary block of each caption alone: caption rows
+    /// match their own prompt, the image rows are guided.
+    struct BlockRows {
+        checked: usize,
+        guided: bool,
+    }
+
+    impl ForwardHooks for BlockRows {
+        fn trunk_block(
+            &mut self,
+            dit: &IrisDiT,
+            i: usize,
+            ctx: &TrunkCtx,
+            s: &Tensor,
+            y: &Tensor,
+            core_img: &Tensor,
+            core_txt: Option<&Tensor>,
+        ) -> Result<(Tensor, Tensor)> {
+            let out = dit.run_trunk_block(i, ctx, s, y, core_img, core_txt)?;
+            let nag = ctx.nag.as_ref().expect("a NAG forward");
+            let plain = TrunkCtx {
+                nag: None,
+                ..ctx.clone()
+            };
+            let (y_pos, y_neg) = split_at(y, 1, nag.text_rows)?;
+            let (s_pos, out_pos) = dit.run_trunk_block(i, &plain, s, &y_pos, core_img, core_txt)?;
+            let (_, out_neg) = dit.run_trunk_block(i, &plain, s, &y_neg, core_img, core_txt)?;
+            let (got_pos, got_neg) = split_at(&out.1, 1, nag.text_rows)?;
+            let (dp, dn) = (max_diff(&got_pos, &out_pos), max_diff(&got_neg, &out_neg));
+            assert!(dp < 1e-4 && dn < 1e-4, "block {i} caption rows: {dp} {dn}");
+            self.guided |= max_diff(&out.0, &s_pos) > 1e-4;
+            self.checked += 1;
+            Ok(out)
+        }
+    }
+
+    /// The learned proof (SW-7519) on the tiny Iris fixture (dual and single blocks, grouped-query
+    /// heads): NAG off is the ordinary forward bit for bit; the caption as its own negative reproduces
+    /// it; a real negative caption moves the image while every block's caption rows equal their own
+    /// prompt's ordinary block, with the final block keeping or dropping its text; and the bounded
+    /// and block-streamed forwards agree with the resident one.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_image_rows_of_the_tiny_iris_dit() {
+        let dev = Device::Cpu;
+        let backbone_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../mlx-gen/mlx-gen-iris/tests/fixtures/tiny-snapshot/iris");
+        let cfg = gen_core_iris::IrisConfig::from_dir(&backbone_dir).unwrap();
+        let weights_path = backbone_dir.join(gen_core_iris::BACKBONE_WEIGHTS_FILE);
+        let ckpt = Checkpoint::open(&weights_path, &dev).unwrap();
+        let dit = IrisDiT::from_checkpoint(&ckpt, &cfg.model, DType::F32, &dev).unwrap();
+        let config = nag_config();
+
+        let side = cfg.model.patch_size * 2;
+        let x = Tensor::randn(0f32, 0.5f32, (1, cfg.model.in_channels, side, side), &dev).unwrap();
+        let t = Tensor::full(0.5f32, 1, &dev).unwrap();
+        let text_len = cfg.model.text_len;
+        let layers = cfg.text_encoder.hidden_layers.len();
+        let draw = || {
+            Tensor::randn(
+                0f32,
+                0.5f32,
+                (1, text_len, layers, cfg.model.text_dim),
+                &dev,
+            )
+            .unwrap()
+        };
+        let (caption, negative) = (draw(), draw());
+        let mut mask = vec![1i32; text_len];
+        mask[text_len - 2..].fill(0);
+        let mask = vec![mask];
+        let text = |states| TextBatch {
+            states,
+            mask: &mask,
+        };
+        let nag = |states| {
+            Some(NagText {
+                text: text(states),
+                config: &config,
+            })
+        };
+
+        let ordinary = dit.forward(&x, &t, &text(&caption)).unwrap();
+        assert_eq!(
+            max_diff(
+                &dit.forward_nag(&x, &t, &text(&caption), None).unwrap(),
+                &ordinary
+            ),
+            0.0,
+            "NAG off is the ordinary forward"
+        );
+        let same = dit
+            .forward_nag(&x, &t, &text(&caption), nag(&caption))
+            .unwrap();
+        let d = max_diff(&same, &ordinary);
+        assert!(d < 1e-4, "identical captions: {d}");
+        let guided = dit
+            .forward_nag(&x, &t, &text(&caption), nag(&negative))
+            .unwrap();
+        assert!(
+            max_diff(&guided, &ordinary) > 1e-4,
+            "NAG must move the image"
+        );
+
+        let mut rows = BlockRows {
+            checked: 0,
+            guided: false,
+        };
+        dit.forward_inner(&x, &t, &text(&caption), &mut rows, nag(&negative))
+            .unwrap();
+        assert_eq!(rows.checked, cfg.model.depth);
+        assert!(rows.guided, "the image rows are guided");
+
+        // A final block that drops its text output.
+        let mut dropped = cfg.model.clone();
+        dropped.final_block_text = "drop".into();
+        let dit_drop = IrisDiT::from_checkpoint(&ckpt, &dropped, DType::F32, &dev).unwrap();
+        let mut rows = BlockRows {
+            checked: 0,
+            guided: false,
+        };
+        dit_drop
+            .forward_inner(&x, &t, &text(&caption), &mut rows, nag(&negative))
+            .unwrap();
+        assert_eq!(rows.checked, cfg.model.depth);
+        let d = max_diff(
+            &dit_drop
+                .forward_nag(&x, &t, &text(&caption), nag(&caption))
+                .unwrap(),
+            &dit_drop.forward(&x, &t, &text(&caption)).unwrap(),
+        );
+        assert!(d < 1e-4, "identical captions, dropped final text: {d}");
+
+        let cancel = candle_gen::gen_core::CancelFlag::default();
+        let bounded = crate::nn::with_attention_budget(Some(16), &cancel, || {
+            dit.forward_nag(&x, &t, &text(&caption), nag(&negative))
+        })
+        .unwrap();
+        let d = max_diff(&bounded, &guided);
+        assert!(d < 1e-5, "bounded NAG: {d}");
+        let streamed = IrisDiT::from_checkpoint_streamed(
+            &weights_path,
+            "",
+            &cfg.model,
+            DType::F32,
+            &dev,
+            cfg.model.in_channels,
+            None,
+            1,
+        )
+        .unwrap();
+        let d = max_diff(
+            &streamed
+                .forward_nag(&x, &t, &text(&caption), nag(&negative))
+                .unwrap(),
+            &guided,
+        );
+        assert!(d < 1e-5, "streamed NAG: {d}");
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED dit::tests::nag_guides_only_image_rows_of_the_tiny_iris_dit"
+        );
     }
 }

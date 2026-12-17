@@ -1362,11 +1362,22 @@ mod tests {
                     "data_offsets": [256, 256 + 77 * 8],
                 }),
             );
+            // The CLIP-L plan's second required logical key: without it the compile fails closed
+            // with `MissingRequiredKey` before the I64 admission this test pins is observable.
+            header.insert(
+                "text_model.final_layer_norm.weight".into(),
+                serde_json::json!({
+                    "dtype": "F16",
+                    "shape": [8],
+                    "data_offsets": [256 + 77 * 8, 256 + 77 * 8 + 16],
+                }),
+            );
+            let data_len = 256 + 77 * 8 + 16;
             let hb = serde_json::to_vec(&header).unwrap();
-            let mut out = Vec::with_capacity(8 + hb.len() + 256 + 77 * 8);
+            let mut out = Vec::with_capacity(8 + hb.len() + data_len);
             out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
             out.extend_from_slice(&hb);
-            out.resize(out.len() + 256 + 77 * 8, 0);
+            out.resize(out.len() + data_len, 0);
             std::fs::write(&clip_path, out).unwrap();
         }
 

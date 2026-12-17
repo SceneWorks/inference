@@ -63,10 +63,11 @@ use candle_gen::gen_core::CancelFlag;
 use candle_gen::quant::{AdaptLinear, LokrFactors};
 use candle_gen::{CandleError, Result, Weights};
 
+use crate::dit::block::BlockGuidance;
 use crate::dit::config::MiniMaxH3DitConfig;
 use crate::dit::rope::{MmRope, MmRopeTables};
 use crate::layout::split_gate_value;
-use crate::nn::{rms_weighted, sdpa_planned, silu_f32_rounded};
+use crate::nn::{rms_weighted, sdpa_planned, sdpa_planned_nag, silu_f32_rounded};
 
 #[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
 #[cfg(test)]
@@ -630,24 +631,25 @@ impl DitAttention {
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
         cancel: Option<&CancelFlag>,
     ) -> Result<Tensor> {
-        self.forward_pag(x, rope, veda, cancel, None)
+        self.forward_guided(x, rope, veda, cancel, BlockGuidance::Ordinary(None))
     }
 
-    /// [`Self::forward_veda`] with optional Perturbed-Attention Guidance (PAG, SW-7175).
+    /// [`Self::forward_veda`] with optional attention guidance.
     ///
-    /// When `pag_prefix_len` is `Some(prefix_len)`:
+    /// [`BlockGuidance::Nag`] attends once per prompt branch of the packed rows. With Perturbed-Attention
+    /// Guidance (PAG, SW-7175), `BlockGuidance::Ordinary(Some(prefix_len))`:
     /// - Leading conditioning rows `0..prefix_len` (Qwen3-VL text/vision tokens and any `1..=16`
     ///   `<Picture N>` reference latent rows) attend normally against the full `[K_prefix, K_gen]`
     ///   and `[V_prefix, V_gen]` sequence via `sdpa_planned` (FlashAttention-2 or budgeted SDPA).
     /// - Trailing target-image rows `prefix_len..seq` bypass spatial self-attention (identity
     ///   self-attention perturbation) and receive `V_generated` directly before `to_out`.
-    pub(crate) fn forward_pag(
+    pub(crate) fn forward_guided(
         &self,
         x: &Tensor,
         rope: Option<(&MmRope, &MmRopeTables)>,
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
         cancel: Option<&CancelFlag>,
-        pag_prefix_len: Option<usize>,
+        guidance: BlockGuidance<'_>,
     ) -> Result<Tensor> {
         let s = x.dims();
         if s.len() != 3 {
@@ -658,7 +660,7 @@ impl DitAttention {
         let (b, seq) = (s[0], s[1]);
         let (h, d) = (self.heads, self.head_dim);
 
-        if let Some(prefix_len) = pag_prefix_len {
+        if let BlockGuidance::Ordinary(Some(prefix_len)) = guidance {
             let pag_plan =
                 candle_gen::candle_layers::attention::validate_pag_prefix(seq, prefix_len)
                     .map_err(|_| {
@@ -822,11 +824,17 @@ impl DitAttention {
         let kh = k.transpose(1, 2)?;
         let vh = v.transpose(1, 2)?;
         let scale = 1.0 / (d as f64).sqrt();
-        let out = match veda {
-            Some((runtime, layer, step)) => {
+        let out = match (guidance, veda) {
+            (BlockGuidance::Nag(_), Some(_)) => {
+                return Err(CandleError::Unsupported(
+                    "minimax-h3: NAG cannot be combined with Veda sparse attention".into(),
+                ))
+            }
+            (BlockGuidance::Nag(nag), None) => sdpa_planned_nag(&qh, &kh, &vh, nag, cancel)?,
+            (BlockGuidance::Ordinary(_), Some((runtime, layer, step))) => {
                 runtime.attention_with_cancel(layer, step, &qh, &kh, &vh, scale, cancel)?
             }
-            None => sdpa_planned(&qh, &kh, &vh, scale, cancel)?,
+            (BlockGuidance::Ordinary(_), None) => sdpa_planned(&qh, &kh, &vh, scale, cancel)?,
         };
 
         let out = out

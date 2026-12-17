@@ -477,6 +477,11 @@ REAL_WEIGHT_MODULES = {
     # and run only by model-inference-proofs.yml.
     ("mlx", "h3_image::dit"),
     ("candle", "dit::pag_tests"),
+    ("candle", "dit::nag_tests"),
+    # Synthetic joint-DiT video NAG proofs (SW-7522), registered in model-inference-proofs.json
+    # and run only by model-inference-proofs.yml.
+    ("mlx", "dit::video_nag_tests"),
+    ("candle", "dit::video_nag_tests"),
     # Synthetic-DiT proof that a kept DiT serves every adapter stack and mode, registered in
     # model-inference-proofs.json and run only by model-inference-proofs.yml.
     ("candle", "dit::warm_tests"),

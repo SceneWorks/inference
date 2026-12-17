@@ -8,7 +8,8 @@
 //! * text encoder: the UMT5 file at its stored width (conditioning phase);
 //! * DiT: the generate-time fit gate's resident bytes ([`crate::pipeline::preflight_denoise_memory_guard`]
 //!   inputs: one expert under `Sequential`, both under `Resident`, plus additive adapters) and its
-//!   `72 B · batch · tokens · dim` activation working set;
+//!   `72 B · batch · tokens · dim` activation working set, plus an active NAG request's declared
+//!   workspace at the rendered geometry (SW-7522);
 //! * load: a load-time quantization (VACE-Fun's forced Q4) builds each expert dense before packing
 //!   it, so its dense bytes are live beside the packs at load;
 //! * VAE encode: the provider's conservative encode working set
@@ -113,10 +114,13 @@ pub fn product_admission_estimate(
         }
     };
     let overflow = || Error::Msg(format!("{route}: admission estimate overflows"));
+    // The forward's activations plus an active NAG request's declared workspace (SW-7522), live
+    // together in every guided denoise step.
     let denoise_activation_bytes =
         crate::pipeline::denoise_activation_bytes(facts.tokens, facts.dim, facts.cfg_batched)
             .and_then(|bytes| bytes.checked_mul(activation_percent))
             .map(|bytes| bytes.div_ceil(100))
+            .and_then(|bytes| bytes.checked_add(facts.nag_workspace_bytes))
             .ok_or_else(overflow)?;
     let text_encoder = root.join("t5_encoder.safetensors");
     let text_encoder_bytes = safetensors_path_bytes(&text_encoder)
@@ -325,6 +329,59 @@ mod tests {
             phases[4].1,
             priced.vae_bytes + priced.dit_resident_bytes + priced.decode_working_set_bytes
         );
+    }
+
+    /// SW-7522: an active NAG request's denoise phase carries the route's declared NAG workspace at
+    /// the rendered geometry on top of the forward's activations; phi 0 or alpha 0 is the NAG-off
+    /// estimate exactly.
+    #[test]
+    fn active_nag_prices_the_declared_workspace_into_the_denoise_phase() {
+        let dir = tempfile::tempdir().unwrap();
+        for (route, root, dual) in [
+            (MODEL_ID_T2V_14B, dir.path().join("t2v/q4"), true),
+            (MODEL_ID, dir.path().join("ti2v/q4"), false),
+        ] {
+            snapshot(&root, if dual { "t2v" } else { "ti2v" }, dual);
+            // CFG off (guidance 1.0): NAG's precondition.
+            let plain = request(512, 512, 17, 1.0);
+            let with = |phi: f32, alpha: f32| GenerationRequest {
+                features: mlx_gen::gen_core::FeatureParams {
+                    nag: Some(mlx_gen::gen_core::NagConfig {
+                        negative_prompt: "blurry".into(),
+                        phi,
+                        alpha,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..plain.clone()
+            };
+            let off = estimate(route, &root, OffloadPolicy::Sequential, &plain);
+            let on = estimate(route, &root, OffloadPolicy::Sequential, &with(4.0, 0.25));
+            let spec = crate::product_load::product_load_spec(
+                route,
+                &root,
+                OffloadPolicy::Sequential,
+                false,
+                None,
+            )
+            .unwrap();
+            let facts = crate::model::dense_denoise_facts(route, &spec, &with(4.0, 0.25)).unwrap();
+            assert!(facts.nag_workspace_bytes > 0, "{route}");
+            assert_eq!(
+                on.denoise_activation_bytes,
+                off.denoise_activation_bytes + facts.nag_workspace_bytes,
+                "{route}"
+            );
+            assert!(on.peak_bytes() >= off.peak_bytes(), "{route}");
+            for bypass in [with(0.0, 0.25), with(4.0, 0.0)] {
+                assert_eq!(
+                    estimate(route, &root, OffloadPolicy::Sequential, &bypass),
+                    off,
+                    "{route}"
+                );
+            }
+        }
     }
 
     /// With the admission budget, the decode is the product planner's decision for the budget left

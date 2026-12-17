@@ -1,0 +1,344 @@
+//! Normalized Attention Guidance (NAG) on the Wan video DiTs, shared by the MLX and Candle providers
+//! of Wan 2.2 TI2V-5B, the Wan 2.2 A14B T2V/I2V pair, Wan-VACE, Wan 2.2 VACE-Fun A14B and SCAIL-2
+//! (SW-7522).
+//!
+//! Every Wan block reads the prompt only through its text cross-attention, so NAG is the
+//! cross-attention form ([`gen_core::nag::NagLayout::cross`] generalised by [`cross_layout`]): the
+//! keys and values are the positive prompt's followed by the negative prompt's, and the queries are
+//! the video tokens. Only generated video tokens are guided. Tokens that carry conditioning keep the
+//! ordinary positive-prompt result ([`NagSpan::shared`] queries):
+//!
+//! | Route | Unguided query rows |
+//! |---|---|
+//! | TI2V-5B with a reference image or keyframes | the latent frames the clean conditioning is pinned to (first frame, last frame, any keyframe) |
+//! | A14B I2V | none: the image enters by channel concatenation, every token is generated |
+//! | VACE, VACE-Fun | the leading reference-image latent frames; the VACE control blocks run unguided |
+//! | SCAIL-2 | the reference-character, extra-character and driving-pose tokens, and the clean history frames of a continuation window |
+//!
+//! Image cross-attention (SCAIL-2's CLIP `k_img`/`v_img`) is a separate unguided call added after the
+//! guided text term, as the [`gen_core::nag`] table prescribes. The A14B experts each project the
+//! negative prompt through their own text embedder, so the expert that runs a step always reads its
+//! own negative keys.
+//!
+//! NAG replaces classifier-free guidance: every route declares CFG off at `guidance == 1.0`.
+
+use gen_core::nag::{NagLayout, NagSpan};
+use gen_core::{NagCapability, NagVideoRows, NagWorkspace, Result};
+
+/// UMT5-XXL caption rows per prompt; Wan pads every caption to this length.
+pub const WAN_TEXT_TOKENS: u32 = 512;
+/// UMT5-XXL hidden width.
+const UMT5_WIDTH: u32 = 4096;
+
+/// Workspace of one Wan DiT. `text_embedding_width` prices what one negative caption row holds for
+/// the whole render: its projected context row plus its key and value in every block, because the
+/// negative K/V is prepared once and retained across steps.
+const fn workspace(dim: u32, ffn: u32, blocks: u32, pixels_per_token: u32) -> NagWorkspace {
+    NagWorkspace {
+        hidden_size: dim,
+        intermediate_size: ffn,
+        text_embedding_width: UMT5_WIDTH + dim + 2 * blocks * dim,
+        max_text_tokens: WAN_TEXT_TOKENS,
+        max_edit_text_tokens: WAN_TEXT_TOKENS,
+        // MLX keeps f32 activations; Candle is bf16 on a GPU and f32 on the CPU.
+        activation_element_bytes: 4,
+        image_patch_edge: pixels_per_token,
+    }
+}
+
+/// Wan 2.2 TI2V-5B: 30 blocks of width 3072, z48 VAE (16 px) with a 2x2 patch.
+pub const WAN_TI2V_5B_NAG_WORKSPACE: NagWorkspace = workspace(3072, 14336, 30, 32);
+/// One Wan 14B DiT (A14B expert, VACE base stack, SCAIL-2): 40 blocks of width 5120, z16 VAE (8 px)
+/// with a 2x2 patch. The A14B experts never hold their negative K/V at the same time.
+pub const WAN_14B_NAG_WORKSPACE: NagWorkspace = workspace(5120, 13824, 40, 16);
+
+/// The temporal row law of every Wan DiT: both Wan VAEs (z16 and the TI2V z48) encode the first
+/// frame alone and then four frames per latent frame, and the DiT patch is one latent frame deep.
+pub const WAN_VIDEO_ROWS: NagVideoRows = NagVideoRows::new(4, 1);
+
+/// NAG on a Wan route whose request `guidance` is classifier-free guidance, off at `1.0`.
+/// `default_guidance` is the route default the provider resolves when the request sets none. Every
+/// forward carries the whole clip, so the workspace counts all of its token frames.
+pub const fn wan_nag_capability(default_guidance: f32, workspace: NagWorkspace) -> NagCapability {
+    NagCapability::new(default_guidance, 1.0)
+        .with_workspace(workspace)
+        .with_video_rows(WAN_VIDEO_ROWS)
+}
+
+/// Route default classifier-free guidance of Wan 2.2 TI2V-5B.
+pub const WAN_TI2V_5B_DEFAULT_GUIDANCE: f32 = 5.0;
+/// Route default classifier-free guidance of Wan 2.2 T2V-A14B (the high-noise expert's).
+pub const WAN_A14B_T2V_DEFAULT_GUIDANCE: f32 = 4.0;
+/// Route default classifier-free guidance of Wan 2.2 I2V-A14B (the high-noise expert's).
+pub const WAN_A14B_I2V_DEFAULT_GUIDANCE: f32 = 3.5;
+/// Route default classifier-free guidance of Wan-VACE 14B.
+pub const WAN_VACE_DEFAULT_GUIDANCE: f32 = 5.0;
+/// Route default classifier-free guidance of Wan 2.2 VACE-Fun A14B: it is VACE-trained on the
+/// T2V-A14B base and inherits that route's high-noise default.
+pub const WAN_VACE_FUN_DEFAULT_GUIDANCE: f32 = WAN_A14B_T2V_DEFAULT_GUIDANCE;
+/// Route default classifier-free guidance of SCAIL-2.
+pub const SCAIL2_DEFAULT_GUIDANCE: f32 = 5.0;
+
+/// NAG on Wan 2.2 TI2V-5B, declared by its route on both backends.
+pub const fn wan_ti2v_5b_nag_capability() -> NagCapability {
+    wan_nag_capability(WAN_TI2V_5B_DEFAULT_GUIDANCE, WAN_TI2V_5B_NAG_WORKSPACE)
+}
+
+/// NAG on Wan 2.2 T2V-A14B, declared by its route on both backends. Each expert projects the
+/// negative prompt itself and holds its own negative K/V only while it runs.
+pub const fn wan_a14b_t2v_nag_capability() -> NagCapability {
+    wan_nag_capability(WAN_A14B_T2V_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+}
+
+/// NAG on Wan 2.2 I2V-A14B, declared by its route on both backends.
+pub const fn wan_a14b_i2v_nag_capability() -> NagCapability {
+    wan_nag_capability(WAN_A14B_I2V_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+}
+
+/// NAG on Wan-VACE 14B, declared by its route on both backends: the base stack is a 14B Wan DiT.
+pub const fn wan_vace_nag_capability() -> NagCapability {
+    wan_nag_capability(WAN_VACE_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+}
+
+/// NAG on Wan 2.2 VACE-Fun A14B, declared by its route on both backends. The experts never hold
+/// their negative K/V at the same time.
+pub const fn wan_vace_fun_nag_capability() -> NagCapability {
+    wan_nag_capability(WAN_VACE_FUN_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+}
+
+/// NAG on SCAIL-2, declared by its route on both backends.
+pub const fn scail2_nag_capability() -> NagCapability {
+    wan_nag_capability(SCAIL2_DEFAULT_GUIDANCE, WAN_14B_NAG_WORKSPACE)
+}
+
+/// Query spans of a Wan video token stream: `frames` latent token frames of `frame_rows` tokens
+/// each, in `(t, h, w)` order. Frames `unguided` selects carry conditioning and stay unguided;
+/// the rest are guided. Adjacent frames of one role form one span.
+pub fn video_query_spans(
+    frames: usize,
+    frame_rows: usize,
+    unguided: impl Fn(usize) -> bool,
+) -> Vec<NagSpan> {
+    let mut spans: Vec<NagSpan> = Vec::new();
+    for frame in 0..frames {
+        let span = if unguided(frame) {
+            NagSpan::shared(frame_rows)
+        } else {
+            NagSpan::target(frame_rows)
+        };
+        match spans.last_mut() {
+            Some(last) if last.role == span.role => last.rows += frame_rows,
+            _ => spans.push(span),
+        }
+    }
+    spans
+}
+
+/// The text cross-attention layout: `queries` over the packed keys `[positive text, negative text]`.
+/// Refuses a stream without a guided row.
+pub fn cross_layout(queries: &[NagSpan], positive: usize, negative: usize) -> Result<NagLayout> {
+    NagLayout::new(
+        queries.to_vec(),
+        [NagSpan::positive(positive), NagSpan::negative(negative)],
+    )
+}
+
+/// SCAIL-2 packs `[extra references | reference | video | pose]` on the token axis; only the video
+/// tokens are generated. The first `history_frames` video token frames of a continuation window are
+/// clean history and stay unguided too.
+pub fn scail2_query_spans(
+    reference_rows: usize,
+    video_frames: usize,
+    frame_rows: usize,
+    history_frames: usize,
+    pose_rows: usize,
+) -> Vec<NagSpan> {
+    let mut spans = vec![NagSpan::shared(reference_rows)];
+    spans.extend(video_query_spans(video_frames, frame_rows, |frame| {
+        frame < history_frames
+    }));
+    spans.push(NagSpan::shared(pose_rows));
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gen_core::nag::{NagBranch, NagOutput};
+    use gen_core::{resolve_nag, NagConfig};
+
+    #[test]
+    fn workspaces_are_valid_and_price_the_retained_negative_kv() {
+        for (workspace, dim, blocks) in [
+            (WAN_TI2V_5B_NAG_WORKSPACE, 3072u64, 30u64),
+            (WAN_14B_NAG_WORKSPACE, 5120, 40),
+        ] {
+            assert!(workspace.is_valid());
+            let one_row = workspace.incremental_workspace_bytes(64, 64, 1, 0, 1, 0)
+                - workspace.incremental_workspace_bytes(64, 64, 1, 0, 0, 0);
+            assert!(
+                one_row >= 2 * blocks * dim * 4,
+                "negative K/V of every block"
+            );
+        }
+        assert_eq!(WAN_TI2V_5B_NAG_WORKSPACE.image_patch_edge, 32);
+        assert_eq!(WAN_14B_NAG_WORKSPACE.image_patch_edge, 16);
+    }
+
+    #[test]
+    fn capability_requires_cfg_off_and_refuses_pag() {
+        let cap = wan_nag_capability(5.0, WAN_TI2V_5B_NAG_WORKSPACE);
+        let config = NagConfig {
+            negative_prompt: "static, blurry".into(),
+            ..Default::default()
+        };
+        let resolve = |guidance, phases: &[Option<f32>], pag| {
+            resolve_nag(Some(&cap), Some(&config), guidance, phases, pag)
+        };
+        assert!(resolve(None, &[], false).is_err(), "route default runs CFG");
+        assert!(resolve(Some(5.0), &[], false).is_err());
+        assert!(resolve(Some(1.0), &[], false).unwrap().is_some());
+        assert!(resolve(Some(1.0), &[Some(1.0), Some(3.0)], false).is_err());
+        assert!(resolve(Some(1.0), &[], true).is_err());
+        let off = NagConfig {
+            alpha: 0.0,
+            ..config.clone()
+        };
+        assert!(resolve_nag(Some(&cap), Some(&off), None, &[], false)
+            .unwrap()
+            .is_none());
+        assert!(resolve_nag(None, Some(&config), Some(1.0), &[], false).is_err());
+    }
+
+    #[test]
+    fn video_spans_leave_conditioning_frames_unguided() {
+        // Five token frames of six rows, first and last pinned (first/last-frame generation).
+        let spans = video_query_spans(5, 6, |frame| frame == 0 || frame == 4);
+        assert_eq!(
+            spans,
+            vec![NagSpan::shared(6), NagSpan::target(18), NagSpan::shared(6)]
+        );
+        let layout = cross_layout(&spans, 512, 512).unwrap();
+        assert_eq!((layout.query_rows(), layout.key_rows()), (30, 1024));
+        assert_eq!(layout.target_rows(), 18);
+        assert_eq!(layout.query_ranges(NagBranch::Positive), vec![0..30]);
+        assert_eq!(layout.query_ranges(NagBranch::Negative), vec![6..24]);
+        assert_eq!(layout.key_ranges(NagBranch::Positive), vec![0..512]);
+        assert_eq!(layout.key_ranges(NagBranch::Negative), vec![512..1024]);
+        assert_eq!(
+            layout.outputs(),
+            vec![
+                (NagOutput::Positive, 0..6),
+                (NagOutput::Guided, 6..24),
+                (NagOutput::Positive, 24..30),
+            ]
+        );
+        // Text-to-video: every row guided, the plain cross layout.
+        let t2v = video_query_spans(3, 4, |_| false);
+        assert_eq!(
+            cross_layout(&t2v, 7, 5).unwrap(),
+            NagLayout::cross(12, 7, 5).unwrap()
+        );
+        // Nothing generated: no layout.
+        assert!(cross_layout(&video_query_spans(2, 4, |_| true), 7, 5).is_err());
+    }
+
+    /// SW-7522: every Wan route declares one capability that both backends share: its own default,
+    /// CFG off at 1.0, its DiT's workspace and a row law that counts every token frame of the clip.
+    #[test]
+    fn route_capabilities_price_every_guided_token_frame() {
+        for (capability, default, workspace) in [
+            (wan_ti2v_5b_nag_capability(), 5.0, WAN_TI2V_5B_NAG_WORKSPACE),
+            (wan_a14b_t2v_nag_capability(), 4.0, WAN_14B_NAG_WORKSPACE),
+            (wan_a14b_i2v_nag_capability(), 3.5, WAN_14B_NAG_WORKSPACE),
+            (wan_vace_nag_capability(), 5.0, WAN_14B_NAG_WORKSPACE),
+            (wan_vace_fun_nag_capability(), 4.0, WAN_14B_NAG_WORKSPACE),
+            (scail2_nag_capability(), 5.0, WAN_14B_NAG_WORKSPACE),
+        ] {
+            assert_eq!(capability.default_guidance, default);
+            assert_eq!(capability.cfg_off_guidance, 1.0);
+            assert_eq!(capability.workspace, Some(workspace));
+            assert!(capability.video.is_some_and(|video| video.is_valid()));
+        }
+        // An 832x480, 81-frame A14B render guides 21 token frames of 52 x 30 rows each.
+        let a14b = wan_a14b_t2v_nag_capability();
+        let clip = a14b
+            .incremental_workspace_bytes(832, 480, Some(81), 1, 512, 512, 0)
+            .unwrap();
+        assert_eq!(
+            clip,
+            WAN_14B_NAG_WORKSPACE.incremental_target_workspace_bytes(21 * 52 * 30, 1, 512, 512, 0)
+        );
+        let one_frame = WAN_14B_NAG_WORKSPACE.incremental_workspace_bytes(832, 480, 1, 512, 512, 0);
+        assert!(clip - one_frame >= 20 * 52 * 30 * 6 * 5120 * 4);
+    }
+
+    #[test]
+    fn scail2_guides_only_generated_video_tokens() {
+        // Reference rows, one clean history frame, two generated frames, pose rows.
+        let spans = scail2_query_spans(8, 3, 4, 1, 6);
+        assert_eq!(
+            spans,
+            vec![
+                NagSpan::shared(8),
+                NagSpan::shared(4),
+                NagSpan::target(8),
+                NagSpan::shared(6)
+            ]
+        );
+        assert!(spans
+            .iter()
+            .all(|span| span.role != gen_core::nag::NagRole::Positive
+                && span.role != gen_core::nag::NagRole::Negative));
+        let layout = cross_layout(&spans, 512, 512).unwrap();
+        assert_eq!(layout.query_rows(), 8 + 12 + 6);
+        assert_eq!(layout.target_rows(), 8);
+        assert_eq!(layout.query_ranges(NagBranch::Negative), vec![12..20]);
+    }
+
+    /// The SCAIL-2 query-window contract both backends share (SW-7522). MLX runs its text
+    /// cross-attention in query row blocks and sends each block to the shared op as
+    /// `query_window(start, len)`; Candle sends the whole packed sequence as one call, which is the
+    /// window covering every row. A window without a generated video row (reference, clean
+    /// history or pose rows only) has no negative-branch query, so both shared ops return the
+    /// positive result for it, never a layout error.
+    #[test]
+    fn scail2_query_windows_without_generated_rows_are_positive_only() {
+        let spans = scail2_query_spans(8, 3, 4, 1, 6);
+        let layout = cross_layout(&spans, 5, 3).unwrap();
+        assert_eq!(layout.query_window(0, 26).unwrap(), layout);
+        for block in [1, 3, 5, 7, 26] {
+            let mut start = 0;
+            while start < 26 {
+                let len = block.min(26 - start);
+                let window = layout.query_window(start, len).unwrap();
+                assert_eq!(window.query_rows(), len);
+                assert_eq!(window.key_rows(), 8, "every window sees both captions");
+                let guided = (start..start + len)
+                    .filter(|row| (12..20).contains(row))
+                    .count();
+                assert_eq!(window.target_rows(), guided, "block {block} at {start}");
+                assert_eq!(
+                    window.query_ranges(NagBranch::Negative).is_empty(),
+                    guided == 0,
+                    "block {block} at {start}"
+                );
+                start += len;
+            }
+        }
+        // Reference + clean history only: positive-only, though the stream itself has a target.
+        let history = layout.query_window(0, 12).unwrap();
+        assert_eq!(history.target_rows(), 0);
+        assert!(history.query_ranges(NagBranch::Negative).is_empty());
+        assert_eq!(
+            history
+                .query_ranges(NagBranch::Positive)
+                .iter()
+                .map(|rows| rows.len())
+                .sum::<usize>(),
+            12
+        );
+        // A whole stream without a generated row is still refused, on both backends alike.
+        assert!(cross_layout(&scail2_query_spans(8, 3, 4, 3, 6), 5, 3).is_err());
+    }
+}

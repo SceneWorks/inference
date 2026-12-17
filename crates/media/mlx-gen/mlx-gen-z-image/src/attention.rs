@@ -15,76 +15,47 @@ use mlx_rs::{
 };
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{sdpa_budgeted_bhsd, slice_axis, AttentionOp, AttentionPlan, AttnMask};
+use mlx_gen::attention::{
+    sdpa_budgeted_bhsd, slice_axis, AttentionOp, AttentionPlan, AttnInputs, AttnMask,
+    AttnPerturbation, AttnPolicy, AttnScale,
+};
+use mlx_gen::gen_core::attention::PagSpan;
+use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
-/// Unified sequence [real image, learned image padding, positive caption, negative caption].
+/// The NAG declaration of a unified-stack pass, plus the image padding its two branches rotate
+/// differently.
 #[derive(Clone, Copy)]
-pub(crate) struct NagLayout<'a> {
-    pub real: i32,
-    pub image: i32,
-    pub positive_end: i32,
-    pub negative_pad_freqs: Option<&'a Array>,
-    pub config: &'a mlx_gen::gen_core::NagConfig,
+pub(crate) struct NagInputs<'a> {
+    pub(crate) nag: AttnNag<'a>,
+    pub(crate) distinct_pad: Option<DistinctPad<'a>>,
 }
-impl NagLayout<'_> {
-    fn negative_kv(&self, a: &Array, pad: Option<&Array>) -> Result<Array> {
-        let image = match pad {
-            Some(pad) => concatenate_axis(&[&slice_axis(a, 2, 0, self.real)?, pad], 2)?,
-            None => slice_axis(a, 2, 0, self.image)?,
-        };
+
+/// Image-pad rows whose keys the negative branch needs at a second rotation. [`AttnNag`]'s layout
+/// counts the repeated rows; [`Self::insert`] puts them in place.
+#[derive(Clone, Copy)]
+pub(crate) struct DistinctPad<'a> {
+    /// RoPE table of the pad rows in the negative branch.
+    pub(crate) freqs: &'a Array,
+    /// First pad row of the unified sequence.
+    pub(crate) start: i32,
+    pub(crate) rows: i32,
+    /// Row of the unified sequence the repeated keys and values go in front of.
+    pub(crate) insert_at: i32,
+}
+
+impl DistinctPad<'_> {
+    /// `[B, H, S, D]` keys or values with `pad` inserted on the row axis.
+    fn insert(&self, a: &Array, pad: &Array) -> Result<Array> {
         Ok(concatenate_axis(
             &[
-                &image,
-                &slice_axis(a, 2, self.positive_end, a.shape()[2] - self.positive_end)?,
+                &slice_axis(a, 2, 0, self.insert_at)?,
+                pad,
+                &slice_axis(a, 2, self.insert_at, a.shape()[2] - self.insert_at)?,
             ],
             2,
         )?)
-    }
-
-    fn attend(
-        &self,
-        q: &Array,
-        k: &Array,
-        v: &Array,
-        neg_pad_key: Option<&Array>,
-        scale: f32,
-        plan: AttentionPlan<'_>,
-    ) -> Result<Array> {
-        if neg_pad_key.is_some() {
-            mlx_gen::image_execution::policy("nag.distinct_image_pad_rope", true.into());
-        }
-        let pk = slice_axis(k, 2, 0, self.positive_end)?;
-        let pv = slice_axis(v, 2, 0, self.positive_end)?;
-        let nk = self.negative_kv(k, neg_pad_key)?;
-        let nv = self.negative_kv(v, None)?;
-        let target = mlx_gen::nag::guided_target(
-            &slice_axis(q, 2, 0, self.real)?,
-            (&pk, &pv),
-            (&nk, &nv),
-            scale,
-            plan,
-            self.config,
-        )?;
-        // Image padding participates in both key domains but its state follows positive attention.
-        let pos = sdpa_budgeted_bhsd(
-            &slice_axis(q, 2, self.real, self.positive_end - self.real)?,
-            &pk,
-            &pv,
-            scale,
-            None,
-            plan,
-        )?;
-        let neg = sdpa_budgeted_bhsd(
-            &slice_axis(q, 2, self.positive_end, q.shape()[2] - self.positive_end)?,
-            &nk,
-            &nv,
-            scale,
-            None,
-            plan,
-        )?;
-        Ok(concatenate_axis(&[&target, &pos, &neg], 2)?)
     }
 }
 
@@ -164,29 +135,30 @@ impl<'a> PagStepContext<'a> {
 /// Apply Z-Image PAG attention perturbation on `[B, H, seq_len, D]` BHSD arrays when
 /// `pag_x_len` is `Some(x_len)`: image prefix `0..x_len` receives `V_x` directly, while caption
 /// tail `x_len..seq_len` runs `sdpa(&q_cap, k, v)` against the full `[K_x, K_cap]` and
-/// `[V_x, V_cap]`.
+/// `[V_x, V_cap]`. The image rows are the shared op's leading [`PagSpan`]; `sdpa` is Z-Image's own
+/// attention dispatch for the attended rows.
 pub(crate) fn apply_attention_with_pag<F>(
     q: &Array,
     k: &Array,
     v: &Array,
     pag_x_len: Option<i32>,
-    sdpa: F,
+    mut sdpa: F,
 ) -> Result<Array>
 where
-    F: FnOnce(&Array, &Array, &Array) -> Result<Array>,
+    F: FnMut(&Array, &Array, &Array) -> Result<Array>,
 {
     let Some(x_len) = pag_x_len else {
         return sdpa(q, k, v);
     };
-    let total_len = q.shape()[2];
-    let split = PagAttentionSplit::from_total(x_len, total_len)?;
-    let v_x = slice_axis(v, 2, 0, split.x_len)?;
-    if split.cap_len == 0 {
-        return Ok(v_x);
-    }
-    let q_cap = slice_axis(q, 2, split.x_len, split.cap_len)?;
-    let o_cap = sdpa(&q_cap, k, v)?;
-    Ok(concatenate_axis(&[&v_x, &o_cap], 2)?)
+    let split = PagAttentionSplit::from_total(x_len, q.shape()[2])?;
+    let image_rows = usize::try_from(split.x_len)
+        .map_err(|_| Error::Msg(format!("z-image PAG split invalid: x_len={x_len}")))?;
+    AttentionOp::attend_with_kernel(
+        AttnInputs::new(q, k, v),
+        AttnPolicy::dense()
+            .with_perturbation(AttnPerturbation::PagSpan(PagSpan::leading(image_rows))),
+        |rows| sdpa(rows.q, rows.k, rows.v),
+    )
 }
 
 #[derive(Clone)]
@@ -325,7 +297,7 @@ impl ZImageAttention {
         freqs_cis: &Array,
         plan: AttentionPlan<'_>,
         pag_x_len: Option<i32>,
-        nag: Option<NagLayout<'_>>,
+        nag: Option<NagInputs<'_>>,
     ) -> Result<Array> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
@@ -353,15 +325,13 @@ impl ZImageAttention {
 
         // Real image Q/K are rotated once. Only learned image-pad keys need a different
         // rotation when unequal caption lengths translate the branches by different offsets.
-        let negative_pad_key = nag
-            .and_then(|layout| layout.negative_pad_freqs.map(|f| (layout, f)))
-            .map(|(layout, freqs)| -> Result<Array> {
-                Ok(self
-                    .apply_rope(
-                        &slice_axis(&k, 1, layout.real, layout.image - layout.real)?,
-                        freqs,
-                    )?
-                    .transpose_axes(&[0, 2, 1, 3])?)
+        let distinct_pad = nag
+            .and_then(|nag| nag.distinct_pad)
+            .map(|pad| -> Result<_> {
+                let key = self
+                    .apply_rope(&slice_axis(&k, 1, pad.start, pad.rows)?, pad.freqs)?
+                    .transpose_axes(&[0, 2, 1, 3])?;
+                Ok((pad, key))
             })
             .transpose()?;
         q = self.apply_rope(&q, freqs_cis)?;
@@ -378,7 +348,20 @@ impl ZImageAttention {
         // checkpoint segment is not valid under an autograd trace. The `ckpt_sdpa` arm therefore keeps
         // the single unchunked call and is byte-identical to the pre-SC-15615 training path.
         let o = if let Some(nag) = nag {
-            nag.attend(&q, &k, &v, negative_pad_key.as_ref(), self.scale, plan)?
+            let (k, v) = match &distinct_pad {
+                Some((pad, key)) => {
+                    mlx_gen::image_execution::policy("nag.distinct_image_pad_rope", true.into());
+                    let value = slice_axis(&v, 2, pad.start, pad.rows)?;
+                    (pad.insert(&k, key)?, pad.insert(&v, &value)?)
+                }
+                None => (k, v),
+            };
+            mlx_gen::nag::attend(
+                AttnInputs::new(&q, &k, &v).with_nag(nag.nag),
+                AttnPolicy::dense()
+                    .with_plan(plan)
+                    .with_scale(AttnScale::Explicit(self.scale)),
+            )?
         } else if self.ckpt_sdpa && pag_x_len.is_none() {
             // sc-4886: checkpoint just the SDPA. q/k/v are the threaded inputs (grads to the
             // QKV projections — and their LoRA — flow through them); only the f32 scale is
@@ -456,6 +439,112 @@ impl AdaptableHost for ZImageAttention {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_pad_rows_go_in_front_of_the_negative_caption() {
+        // [real 0 1, pad 2, positive 3 4, negative 5]
+        let rows = Array::from_slice(&[0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0], &[1, 1, 6, 1]);
+        let freqs = Array::from_f32(0.0);
+        let pad = DistinctPad {
+            freqs: &freqs,
+            start: 2,
+            rows: 1,
+            insert_at: 5,
+        };
+        let packed = pad
+            .insert(&rows, &Array::from_slice(&[9.0f32], &[1, 1, 1, 1]))
+            .unwrap();
+        assert_eq!(packed.shape(), [1, 1, 7, 1]);
+        let packed = packed.reshape(&[-1]).unwrap();
+        mlx_rs::transforms::eval([&packed]).unwrap();
+        assert_eq!(
+            packed.as_slice::<f32>(),
+            [0.0, 1.0, 2.0, 3.0, 4.0, 9.0, 5.0]
+        );
+    }
+
+    /// The private Z-Image PAG split this crate carried until SW-F405 (the caption tail through
+    /// `sdpa`, concatenated after `V_x`), kept verbatim as the oracle of the shared leading span.
+    fn retired_apply_attention_with_pag<F>(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        pag_x_len: Option<i32>,
+        sdpa: F,
+    ) -> Result<Array>
+    where
+        F: FnOnce(&Array, &Array, &Array) -> Result<Array>,
+    {
+        let Some(x_len) = pag_x_len else {
+            return sdpa(q, k, v);
+        };
+        let total_len = q.shape()[2];
+        let split = PagAttentionSplit::from_total(x_len, total_len)?;
+        let v_x = slice_axis(v, 2, 0, split.x_len)?;
+        if split.cap_len == 0 {
+            return Ok(v_x);
+        }
+        let q_cap = slice_axis(q, 2, split.x_len, split.cap_len)?;
+        let o_cap = sdpa(&q_cap, k, v)?;
+        Ok(concatenate_axis(&[&v_x, &o_cap], 2)?)
+    }
+
+    /// The shared leading [`PagSpan`] is bit-identical to the retired private split: a partial
+    /// image prefix, every row perturbed, F32 and BF16, unbounded and query-chunked; invalid
+    /// splits refuse alike, and no PAG is plain attention. MLX twin of the Candle proof.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_private_split() {
+        let (b, h, total, hd) = (2i32, 2i32, 7i32, 16i32);
+        let values = |phase: f32| -> Vec<f32> {
+            (0..b * h * total * hd)
+                .map(|i| (i as f32 * 0.37 + phase).sin())
+                .collect()
+        };
+        for dtype in [Dtype::Float32, Dtype::Bfloat16] {
+            let array = |phase: f32| {
+                Array::from_slice(&values(phase), &[b, h, total, hd])
+                    .as_dtype(dtype)
+                    .unwrap()
+            };
+            let (q, k, v) = (array(0.1), array(0.7), array(1.3));
+            for plan in [
+                AttentionPlan::UNBOUNDED,
+                AttentionPlan::budgeted(mlx_gen::attention::AttentionBudget::from_score_elements(
+                    16, false,
+                )),
+            ] {
+                let sdpa = |qs: &Array, ks: &Array, vs: &Array| {
+                    sdpa_budgeted_bhsd(qs, ks, vs, (hd as f32).powf(-0.5), None, plan)
+                };
+                for x_len in [None, Some(3), Some(total)] {
+                    let retired =
+                        retired_apply_attention_with_pag(&q, &k, &v, x_len, sdpa).unwrap();
+                    let shared = apply_attention_with_pag(&q, &k, &v, x_len, sdpa).unwrap();
+                    let case = format!("{dtype:?} {x_len:?}");
+                    assert_eq!(retired.shape(), shared.shape(), "{case}");
+                    assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                    assert!(
+                        mlx_rs::ops::array_eq(&retired, &shared, false)
+                            .unwrap()
+                            .item::<bool>(),
+                        "{case}"
+                    );
+                }
+                for bad in [0, total + 1] {
+                    assert!(retired_apply_attention_with_pag(&q, &k, &v, Some(bad), sdpa).is_err());
+                    assert!(apply_attention_with_pag(&q, &k, &v, Some(bad), sdpa).is_err());
+                }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        crate::test_metal_guard::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED attention::tests::shared_pag_span_is_bit_identical_to_the_retired_private_split"
+        );
+    }
 
     #[test]
     fn pag_split_and_attention_prefix_perturbation_preserves_caption_tail() {

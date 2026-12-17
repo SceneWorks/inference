@@ -89,6 +89,66 @@ pub fn edit_request(request: &GenerationRequest) -> Result<GenerationRequest> {
     request.scheduler_shift = edited.scheduler_shift;
     Ok(request)
 }
+
+/// Packed reference rows one MOSS edit forward attends beside the target, on either backend: every
+/// slot at its no-crop resize from [`MossImageEditInputs::validate`], one row per 16-pixel square
+/// (8x VAE downsample, then the 2x2 latent pack). With or without the K/V cache, the guided
+/// attention reads all of them as one shared span.
+pub fn edit_reference_rows(inputs: MossImageEditInputs<'_>) -> Result<u64> {
+    inputs
+        .validate()?
+        .into_iter()
+        .try_fold(0u64, |rows, [width, height]| {
+            (u64::from(width) / 16)
+                .checked_mul(u64::from(height) / 16)
+                .and_then(|n| rows.checked_add(n))
+                .ok_or_else(|| Error::Unsupported("MOSS edit reference rows overflow".into()))
+        })
+}
+
+/// Extra live bytes an active NAG request adds above a MOSS route's NAG-off peak, on either
+/// backend. `Ok(None)` without active NAG (absent, `phi` 0 or `alpha` 0), before any other work.
+///
+/// A text-to-image request prices the shared default unchanged. An edit carries its references in
+/// `extensions.moss_image.edit`, not in `conditioning`, so the shared default would price no
+/// reference rows while the guided attention reads them all as a shared span: the edit prices
+/// [`edit_reference_rows`] instead. It is priced on the request the provider renders
+/// ([`edit_request`]), whose captions (the positive prompt or supplied embeddings, and the NAG
+/// negative) are text only and truncated to its resolved `max_sequence_length`.
+pub fn request_nag_workspace_bytes(
+    variant: gen_core::moss_image::MossImageVariant,
+    capabilities: &gen_core::Capabilities,
+    req: &GenerationRequest,
+) -> Result<Option<u64>> {
+    if req.active_nag().is_none() {
+        return Ok(None);
+    }
+    let Some(edit) = req
+        .extensions
+        .moss_image
+        .as_ref()
+        .and_then(|ext| ext.edit.as_ref())
+    else {
+        return gen_core::nag_request_workspace_bytes(
+            capabilities,
+            req,
+            gen_core::NagRequestShape::of(req),
+        );
+    };
+    let reference_rows = edit_reference_rows(edit.as_inputs())?;
+    let normalized = edit_request(req)?;
+    let caption_rows = u64::from(
+        gen_core::moss_image::MossImageResolved::resolve(variant, &normalized)?.max_sequence_length,
+    );
+    gen_core::nag_request_workspace_bytes(
+        capabilities,
+        &normalized,
+        gen_core::NagRequestShape::of(&normalized)
+            .with_reference_tokens(reference_rows)
+            .with_positive_tokens(caption_rows)
+            .with_negative_tokens(caption_rows),
+    )
+}
 pub fn edit_adapter_shapes() -> BTreeMap<String, Vec<usize>> {
     let mut shapes = BTreeMap::new();
     for layer in 0..42 {
@@ -250,6 +310,185 @@ mod tests {
             edit_adapter_shapes()["layers.41.proj.ffn_down.lora_A"],
             [64, 8192]
         );
+    }
+}
+
+#[cfg(test)]
+mod nag_workspace_tests {
+    use super::*;
+    use crate::moss_image::{
+        moss_image_nag_capability, MossImageVariant, MOSS_IMAGE_NAG_WORKSPACE,
+    };
+    use gen_core::{Capabilities, MossImageExtension, NagConfig, NagRequestShape};
+
+    fn capabilities() -> Capabilities {
+        Capabilities {
+            nag: Some(moss_image_nag_capability()),
+            ..Capabilities::default()
+        }
+    }
+
+    fn active() -> NagConfig {
+        NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        }
+    }
+
+    fn image(side: u32) -> Image {
+        Image {
+            width: side,
+            height: side,
+            pixels: vec![0; (side * side * 3) as usize],
+        }
+    }
+
+    /// A 1024² NAG request (CFG off) with `references` edited at `reference_max_edge`.
+    fn edit(
+        references: Vec<Image>,
+        reference_max_edge: u32,
+        nag: Option<NagConfig>,
+    ) -> GenerationRequest {
+        let mut req = GenerationRequest {
+            prompt: "make it night".into(),
+            width: 1024,
+            height: 1024,
+            count: 1,
+            guidance: Some(1.0),
+            ..Default::default()
+        };
+        req.features.nag = nag;
+        req.extensions.moss_image = Some(MossImageExtension::from_edit(
+            gen_core::moss_image_edit::MossImageEditRequest {
+                references,
+                reference_max_edge,
+                ..Default::default()
+            },
+        ));
+        req
+    }
+
+    fn price(req: &GenerationRequest) -> Option<u64> {
+        request_nag_workspace_bytes(MossImageVariant::Sft, &capabilities(), req).unwrap()
+    }
+
+    #[test]
+    fn four_references_at_edge_2048_price_65536_shared_reference_rows() {
+        let req = edit(vec![image(2048); 4], 2048, Some(active()));
+        let ext = req.extensions.moss_image.as_ref().unwrap();
+        let rows = edit_reference_rows(ext.edit.as_ref().unwrap().as_inputs()).unwrap();
+        assert_eq!(rows, 65_536);
+        let bytes = price(&req).unwrap();
+        assert_eq!(
+            bytes,
+            MOSS_IMAGE_NAG_WORKSPACE.incremental_workspace_bytes(1024, 1024, 1, 4096, 4096, 65_536)
+        );
+        // The shared default reads no reference from `conditioning` and under-prices the edit.
+        let default =
+            gen_core::nag_request_workspace_bytes(&capabilities(), &req, NagRequestShape::of(&req))
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            default,
+            MOSS_IMAGE_NAG_WORKSPACE.incremental_workspace_bytes(1024, 1024, 1, 4096, 4096, 0)
+        );
+        assert!(bytes > default);
+        // `count` multiplies the price.
+        let mut batch = req.clone();
+        batch.count = 2;
+        assert_eq!(price(&batch), Some(2 * bytes));
+    }
+
+    #[test]
+    fn the_default_edge_512_resizes_each_reference_before_pricing() {
+        let req = edit(vec![image(2048); 4], 512, Some(active()));
+        let ext = req.extensions.moss_image.as_ref().unwrap();
+        assert_eq!(ext.edit.as_ref().unwrap().reference_max_edge, 512);
+        // 4 x (512/16)^2.
+        assert_eq!(
+            edit_reference_rows(ext.edit.as_ref().unwrap().as_inputs()).unwrap(),
+            4_096
+        );
+        assert_eq!(
+            price(&req),
+            Some(
+                MOSS_IMAGE_NAG_WORKSPACE
+                    .incremental_workspace_bytes(1024, 1024, 1, 4096, 4096, 4_096)
+            )
+        );
+        // A reference smaller than the edge is never upscaled.
+        let small = edit(vec![image(256)], 512, Some(active()));
+        assert_eq!(
+            price(&small),
+            Some(
+                MOSS_IMAGE_NAG_WORKSPACE
+                    .incremental_workspace_bytes(1024, 1024, 1, 4096, 4096, 256)
+            )
+        );
+    }
+
+    #[test]
+    fn captions_are_priced_at_the_resolved_sequence_cap() {
+        let mut req = edit(vec![image(512)], 512, Some(active()));
+        req.extensions.moss_image.as_mut().unwrap().options =
+            Some(crate::moss_image::MossImageOptions {
+                max_sequence_length: 256,
+                ..Default::default()
+            });
+        assert_eq!(
+            price(&req),
+            Some(
+                MOSS_IMAGE_NAG_WORKSPACE.incremental_workspace_bytes(1024, 1024, 1, 256, 256, 1024)
+            )
+        );
+    }
+
+    #[test]
+    fn inactive_nag_prices_nothing_before_any_other_work() {
+        for nag in [
+            None,
+            Some(NagConfig {
+                phi: 0.0,
+                ..active()
+            }),
+            Some(NagConfig {
+                alpha: 0.0,
+                ..active()
+            }),
+        ] {
+            // An edit with no reference slot would be refused if anything were validated.
+            assert_eq!(price(&edit(vec![], 512, nag.clone())), None);
+            assert_eq!(price(&edit(vec![image(2048); 4], 2048, nag)), None);
+        }
+        // CFG on is refused like the render refuses it (the edit default is guidance 4).
+        let mut cfg_on = edit(vec![image(512)], 512, Some(active()));
+        cfg_on.guidance = None;
+        assert!(
+            request_nag_workspace_bytes(MossImageVariant::Sft, &capabilities(), &cfg_on).is_err()
+        );
+    }
+
+    #[test]
+    fn a_text_to_image_request_keeps_the_shared_default() {
+        let mut req = GenerationRequest {
+            prompt: "a fox".into(),
+            width: 1024,
+            height: 768,
+            count: 1,
+            guidance: Some(1.0),
+            ..Default::default()
+        };
+        req.features.nag = Some(active());
+        let default =
+            gen_core::nag_request_workspace_bytes(&capabilities(), &req, NagRequestShape::of(&req))
+                .unwrap();
+        assert!(default.is_some());
+        for variant in [MossImageVariant::Base, MossImageVariant::Sft] {
+            assert_eq!(
+                request_nag_workspace_bytes(variant, &capabilities(), &req).unwrap(),
+                default
+            );
+        }
     }
 }
 

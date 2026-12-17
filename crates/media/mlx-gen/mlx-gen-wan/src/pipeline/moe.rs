@@ -71,13 +71,15 @@ pub fn denoise_expert_slice(
     cancel: &CancelFlag,
     driver_state: &mut mlx_gen::driver::DriverRunState,
     on_step: &mut dyn FnMut(usize),
+    nag: Option<WanNagRequest<'_>>,
 ) -> Result<()> {
     if range.is_empty() {
         return Ok(());
     }
     // Never carry cached block-0 / tail residuals across an MoE high→low expert swap.
     mlx_gen::step_cache::reset_cache();
-    let cache = build_cache(e.transformer, &e.ctx_cond, e.ctx_uncond.as_ref(), grid)?;
+    // NAG (SW-7522) binds this expert's own projection of the negative prompt for its own range.
+    let cache = build_cache_nag(e.transformer, &e.ctx_cond, e.ctx_uncond.as_ref(), grid, nag)?;
     let driver = WanNativeDriver::new(
         "wan_native_moe",
         kind,
@@ -163,6 +165,40 @@ pub fn denoise_moe(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
 ) -> Result<Array> {
+    denoise_moe_nag(
+        low,
+        high,
+        boundary_timestep,
+        kind,
+        num_train_timesteps,
+        steps,
+        shift,
+        init_noise,
+        y,
+        cancel,
+        on_step,
+        None,
+    )
+}
+
+/// [`denoise_moe`] with the request's NAG (SW-7522): each expert binds its own projection of the
+/// negative prompt for the steps it runs, so guidance stays on across the high→low switch. `nag:
+/// None` is exactly [`denoise_moe`].
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_moe_nag(
+    low: &Expert,
+    high: &Expert,
+    boundary_timestep: f32,
+    kind: SolverKind,
+    num_train_timesteps: usize,
+    steps: usize,
+    shift: f32,
+    init_noise: &Array,
+    y: Option<&Array>,
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    nag: Option<WanNagRequest<'_>>,
+) -> Result<Array> {
     let sigmas = compute_sigmas(steps, shift, num_train_timesteps);
     let timesteps = crate::scheduler::integer_timesteps(&sigmas, num_train_timesteps);
     mlx_gen::video_execution::sampling(
@@ -198,6 +234,7 @@ pub fn denoise_moe(
         cancel,
         &mut driver_state,
         on_step,
+        nag,
     )?;
     denoise_expert_slice(
         kind,
@@ -213,6 +250,7 @@ pub fn denoise_moe(
         cancel,
         &mut driver_state,
         on_step,
+        nag,
     )?;
     Ok(latents)
 }
@@ -257,6 +295,7 @@ pub fn denoise_moe_curated(
         y,
         cancel,
         on_progress,
+        None,
     )
 }
 
@@ -271,20 +310,23 @@ pub(crate) fn denoise_moe_curated_prepared(
     y: Option<&Array>,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
+    nag: Option<WanNagRequest<'_>>,
 ) -> Result<Array> {
     let _compile_glue = crate::transformer::CompileGlueGuard::enable();
     let grid = low.transformer.patch_grid(init_noise);
-    let low_cache = build_cache(
+    let low_cache = build_cache_nag(
         low.transformer,
         &low.ctx_cond,
         low.ctx_uncond.as_ref(),
         grid,
+        nag,
     )?;
-    let high_cache = build_cache(
+    let high_cache = build_cache_nag(
         high.transformer,
         &high.ctx_cond,
         high.ctx_uncond.as_ref(),
         grid,
+        nag,
     )?;
     mlx_gen::video_execution::curated_sampling(
         "wan_curated",
@@ -380,6 +422,7 @@ pub(crate) fn denoise_moe_curated_swapped(
     y: Option<&Array>,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
+    nag: Option<WanNagRequest<'_>>,
     mut load: impl FnMut(bool) -> Result<(WanTransformer, Array, Option<Array>, f32)>,
 ) -> Result<Array> {
     let _compile_glue = crate::transformer::CompileGlueGuard::enable();
@@ -394,7 +437,7 @@ pub(crate) fn denoise_moe_curated_swapped(
                 return Err(Error::Canceled);
             }
             let grid = transformer.patch_grid(init_noise);
-            let cache = build_cache(&transformer, &cond, uncond.as_ref(), grid)?;
+            let cache = build_cache_nag(&transformer, &cond, uncond.as_ref(), grid, nag)?;
             Ok((transformer, cache, guidance))
         };
         let release = |outgoing| {

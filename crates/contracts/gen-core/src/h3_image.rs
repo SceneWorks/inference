@@ -70,6 +70,24 @@ pub fn minimax_h3_image_pag_capability() -> crate::PagCapability {
     }
 }
 
+/// Shared Normalized Attention Guidance (NAG) capability of `minimax_h3_image` on MLX and Candle.
+///
+/// The model is guidance-distilled and runs no classifier-free guidance: [`FIXED_GUIDANCE`] is both
+/// its default and its off value.
+pub const fn minimax_h3_image_nag_capability() -> crate::NagCapability {
+    crate::NagCapability::new(FIXED_GUIDANCE, FIXED_GUIDANCE).with_workspace(crate::NagWorkspace {
+        // 56 heads x 128: the attention is wider than the 5376-wide stream.
+        hidden_size: 7168,
+        intermediate_size: 14_336,
+        text_embedding_width: 5120,
+        max_text_tokens: MAX_PROMPT_TOKENS as u32,
+        // Per square reference: 32 x 32 merged vision rows, plus its label and markers.
+        max_edit_text_tokens: MAX_PROMPT_TOKENS as u32 + MAX_REFERENCES as u32 * (1024 + 16),
+        activation_element_bytes: 4,
+        image_patch_edge: SIZE_STRIDE,
+    })
+}
+
 /// The 6-step schedule from `pdd_config.json` (7 boundaries, `1.0` down to `0.0`). The scheduler
 /// uses velocity euler updates and does NOT shift these sigmas.
 pub const SIGMAS: [f32; 7] = [
@@ -2279,6 +2297,19 @@ mod tests {
         // 100 px -> 6 latent cells -> 6; 90 px -> 5 -> 4.
         assert_eq!(reference_latent_grid(90, 100, (2, 2)), (6, 4));
         assert_eq!(REFERENCE_NOISE_AUG, 0.999);
+    }
+
+    #[test]
+    fn minimax_h3_image_nag_capability_is_valid_and_has_no_embedded_guidance() {
+        let cap = minimax_h3_image_nag_capability();
+        let workspace = cap.workspace.unwrap();
+        assert!(workspace.is_valid());
+        assert_eq!(workspace.max_text_tokens, 4096);
+        assert_eq!(workspace.max_edit_text_tokens, 20_736);
+        assert!(cap.guidance.is_cfg());
+        // Omitted or 1 is off; anything else is guidance.
+        assert!(cap.cfg_is_off(None, None) && cap.cfg_is_off(Some(FIXED_GUIDANCE), None));
+        assert!(!cap.cfg_is_off(Some(4.0), None) && !cap.cfg_is_off(Some(0.0), None));
     }
 
     #[test]

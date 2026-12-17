@@ -462,6 +462,7 @@ struct ProductionAncestralForward<'a, O> {
     cfg_on: bool,
     controls: &'a [ControlContext<'a>],
     controlnet_encoder: &'a Tensor,
+    nag: Option<&'a crate::NagText>,
     on_before_unet: O,
 }
 
@@ -492,7 +493,7 @@ impl<O: Fn()> SdxlAncestralForward for ProductionAncestralForward<'_, O> {
 
         (self.on_before_unet)();
         let eps = match &combined {
-            Some(r) => self.unet.forward_instantid(
+            Some(r) => self.unet.forward_instantid_nag(
                 &x_unet,
                 t,
                 self.conditioning,
@@ -500,8 +501,9 @@ impl<O: Fn()> SdxlAncestralForward for ProductionAncestralForward<'_, O> {
                 self.time_ids,
                 Some(r.down.as_slice()),
                 Some(&r.mid),
+                self.nag,
             )?,
-            None => self.unet.forward_instantid(
+            None => self.unet.forward_instantid_nag(
                 &x_unet,
                 t,
                 self.conditioning,
@@ -509,6 +511,7 @@ impl<O: Fn()> SdxlAncestralForward for ProductionAncestralForward<'_, O> {
                 self.time_ids,
                 None,
                 None,
+                self.nag,
             )?,
         };
 
@@ -540,6 +543,7 @@ pub(crate) fn denoise_ancestral_core(
     controls: &[ControlContext],
     controlnet_encoder: &Tensor,
     cfg_policy_key: &'static str,
+    nag: Option<&crate::NagText>,
     on_before_unet: impl Fn(),
     mut post_step: impl FnMut(usize, Tensor) -> gen_core::Result<Tensor>,
 ) -> Result<Tensor> {
@@ -560,6 +564,7 @@ pub(crate) fn denoise_ancestral_core(
     }
     let cfg_on = cfg > 1.0;
     candle_gen::execution::policy(cfg_policy_key, format!("{cfg_on:?}").into());
+    refuse_nag_with_cfg(nag, cfg_on)?;
     let preview_counter = candle_gen::preview::PreviewCounter::with_steps(steps.len());
 
     candle_gen::execution::schedule_f64(
@@ -581,6 +586,7 @@ pub(crate) fn denoise_ancestral_core(
         cfg_on,
         controls,
         controlnet_encoder,
+        nag,
         on_before_unet,
     };
     let driver = SdxlAncestralDriver::with_borrowed_rng(
@@ -649,6 +655,45 @@ pub fn denoise_ip_multi_control(
     controls: &[ControlContext],
     controlnet_encoder: &Tensor,
 ) -> Result<Tensor> {
+    denoise_ip_multi_control_nag(
+        d,
+        latents,
+        conditioning,
+        pooled,
+        time_ids,
+        cfg,
+        steps,
+        rng,
+        cancel,
+        on_progress,
+        preview,
+        controls,
+        controlnet_encoder,
+        None,
+    )
+}
+
+/// [`denoise_ip_multi_control`] with the NAG negative text bound on the UNet's text
+/// cross-attention ([`crate::NagText`]). NAG runs with CFG off (`cfg <= 1.0`): `conditioning`,
+/// `pooled`, `time_ids` and each control are the single positive row. The IP tokens and the
+/// ControlNets stay unguided.
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_ip_multi_control_nag(
+    d: &Denoiser,
+    latents: Tensor,
+    conditioning: &Tensor,
+    pooled: &Tensor,
+    time_ids: &Tensor,
+    cfg: f64,
+    steps: &[(f64, f64)],
+    rng: &mut StdRng,
+    cancel: &CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+    preview: &gen_core::PreviewSink,
+    controls: &[ControlContext],
+    controlnet_encoder: &Tensor,
+    nag: Option<&crate::NagText>,
+) -> Result<Tensor> {
     denoise_ancestral_core(
         d,
         latents,
@@ -664,9 +709,20 @@ pub fn denoise_ip_multi_control(
         controls,
         controlnet_encoder,
         "sdxl/denoise/cfg_on",
+        nag,
         || {},
         |_step, x| Ok(x),
     )
+}
+
+/// NAG replaces classifier-free guidance; the uncond row it would need is not built.
+fn refuse_nag_with_cfg(nag: Option<&crate::NagText>, cfg_on: bool) -> Result<()> {
+    if nag.is_some() && cfg_on {
+        return Err(CandleError::Unsupported(
+            "sdxl: NAG requires CFG off (guidance 1.0)".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Run the InstantID denoise with CFG and a **single** ControlNet branch (the IdentityNet on the kps
@@ -751,12 +807,56 @@ pub fn denoise_curated(
     controls: &[ControlContext],
     controlnet_encoder: &Tensor,
 ) -> Result<Tensor> {
+    denoise_curated_nag(
+        unet,
+        sampler_name,
+        ms,
+        sigmas,
+        latents,
+        conditioning,
+        pooled,
+        time_ids,
+        cfg,
+        dtype,
+        seed,
+        cancel,
+        on_progress,
+        preview,
+        controls,
+        controlnet_encoder,
+        None,
+    )
+}
+
+/// [`denoise_curated`] with the NAG negative text bound on the UNet's text cross-attention
+/// ([`crate::NagText`]); see [`denoise_ip_multi_control_nag`].
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_curated_nag(
+    unet: &UNet2DConditionModel,
+    sampler_name: Option<&str>,
+    ms: &DiscreteModelSampling,
+    sigmas: &[f32],
+    latents: Tensor,
+    conditioning: &Tensor,
+    pooled: &Tensor,
+    time_ids: &Tensor,
+    cfg: f64,
+    dtype: DType,
+    seed: u64,
+    cancel: &CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+    preview: Option<&candle_gen::preview::PreviewHook<'_>>,
+    controls: &[ControlContext],
+    controlnet_encoder: &Tensor,
+    nag: Option<&crate::NagText>,
+) -> Result<Tensor> {
     let cfg = candle_gen::execution::f64_policy("sdxl/consumed_cfg", cfg);
     for control in controls {
         candle_gen::execution::f64_policy("sdxl/control_scale", control.scale);
     }
     let cfg_on = cfg > 1.0;
     candle_gen::execution::policy("sdxl/denoise/cfg_on", format!("{cfg_on:?}").into());
+    refuse_nag_with_cfg(nag, cfg_on)?;
     let out = candle_gen::run_curated_sampler(
         sampler_name,
         ms,
@@ -811,7 +911,7 @@ pub fn denoise_curated(
                 // The micro-conditioning forward + the decoupled IP branch (from the set context) + the
                 // (summed) control residuals.
                 let eps = match &combined {
-                    Some(r) => unet.forward_instantid(
+                    Some(r) => unet.forward_instantid_nag(
                         &x_unet,
                         t,
                         &conditioning,
@@ -819,8 +919,9 @@ pub fn denoise_curated(
                         &time_ids,
                         Some(r.down.as_slice()),
                         Some(&r.mid),
+                        nag,
                     )?,
-                    None => unet.forward_instantid(
+                    None => unet.forward_instantid_nag(
                         &x_unet,
                         t,
                         &conditioning,
@@ -828,6 +929,7 @@ pub fn denoise_curated(
                         &time_ids,
                         None,
                         None,
+                        nag,
                     )?,
                 };
 

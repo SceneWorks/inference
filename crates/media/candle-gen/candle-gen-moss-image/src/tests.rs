@@ -17,18 +17,26 @@ fn prompt_encoding_is_required_only_for_missing_active_embeddings() {
                 ..Default::default()
             };
             assert_eq!(
-                needs_prompt_encoding(inputs, MossImageAcceleration::Off, 1.0),
+                needs_prompt_encoding(inputs, MossImageAcceleration::Off, 1.0, false),
                 positive.is_none()
             );
+            // A NAG negative is always encoded from its text.
+            assert!(needs_prompt_encoding(
+                inputs,
+                MossImageAcceleration::Off,
+                1.0,
+                true
+            ));
             assert_eq!(
-                needs_prompt_encoding(inputs, MossImageAcceleration::Off, 2.0),
+                needs_prompt_encoding(inputs, MossImageAcceleration::Off, 2.0, false),
                 positive.is_none() || negative.is_none()
             );
             assert_eq!(
                 needs_prompt_encoding(
                     inputs,
                     MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
-                    2.0
+                    2.0,
+                    false
                 ),
                 positive.is_none()
             );
@@ -2319,4 +2327,271 @@ fn resident_vs_optimized_streamed_dit_and_chunked_attention_parity() {
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED tests::resident_vs_optimized_streamed_dit_and_chunked_attention_parity");
+}
+
+#[test]
+fn routes_advertise_nag_with_cfg_off_and_refuse_it_with_cfg_or_pag() {
+    use candle_gen::gen_core::{self, GenerationRequest, NagConfig, PagConfig};
+    let request = |guidance: Option<f32>, phi: f32| GenerationRequest {
+        prompt: "a fox".into(),
+        guidance,
+        features: gen_core::FeatureParams {
+            nag: Some(NagConfig {
+                negative_prompt: "blurry".into(),
+                phi,
+                tau: 2.5,
+                alpha: 0.25,
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let nag = gen_core_moss_image::moss_image::moss_image_nag_capability();
+    assert!(gen_core_moss_image::moss_image::MOSS_IMAGE_NAG_WORKSPACE.is_valid());
+    for desc in [crate::descriptor_base(), crate::descriptor_sft()] {
+        let caps = &desc.capabilities;
+        assert_eq!(caps.nag.as_ref(), Some(&nag), "{}", desc.id);
+        assert!(caps
+            .resolve_nag(&request(Some(1.0), 4.0))
+            .unwrap()
+            .is_some());
+        assert!(caps
+            .resolve_nag(&request(Some(1.0), 0.0))
+            .unwrap()
+            .is_none());
+        // The published default CFG scale (3) is on: NAG needs it switched off.
+        assert!(matches!(
+            caps.resolve_nag(&request(None, 4.0)),
+            Err(gen_core::Error::Msg(_))
+        ));
+        let mut with_pag = request(Some(1.0), 4.0);
+        with_pag.features.pag = Some(PagConfig {
+            scale: 2.0,
+            ..Default::default()
+        });
+        assert!(caps.resolve_nag(&with_pag).is_err());
+    }
+}
+
+#[test]
+fn nag_layouts_guide_only_video_rows_and_share_edit_references() {
+    use candle_gen::gen_core::nag::{NagLayout, NagOutput, NagSpan};
+    let (video, positive, references, negative) = (6, 3, 4, 5);
+    let t2i = NagLayout::joint([
+        NagSpan::target(video),
+        NagSpan::positive(positive),
+        NagSpan::negative(negative),
+    ])
+    .unwrap();
+    assert_eq!(t2i.target_rows(), video);
+    let guided: Vec<_> = t2i
+        .outputs()
+        .into_iter()
+        .filter(|(o, _)| *o == NagOutput::Guided)
+        .map(|(_, r)| r)
+        .collect();
+    assert_eq!(guided, vec![0..video]);
+    let edit = NagLayout::new(
+        [
+            NagSpan::positive(positive),
+            NagSpan::target(video),
+            NagSpan::negative(negative),
+        ],
+        [
+            NagSpan::positive(positive),
+            NagSpan::shared(references),
+            NagSpan::target(video),
+            NagSpan::negative(negative),
+        ],
+    )
+    .unwrap();
+    // Both branches see the reference keys and the video keys; only the video queries are guided.
+    let [(pq, pk), (nq, nk)] = edit.branch_shapes();
+    assert_eq!((pq, pk), (positive + video, positive + references + video));
+    assert_eq!((nq, nk), (video + negative, references + video + negative));
+    let guided: Vec<_> = edit
+        .outputs()
+        .into_iter()
+        .filter(|(o, _)| *o == NagOutput::Guided)
+        .map(|(_, r)| r)
+        .collect();
+    assert_eq!(guided, vec![positive..positive + video]);
+}
+
+#[test]
+fn turbo_nag_defaults_to_the_turbo_cfg_off_and_still_refuses_explicit_cfg() {
+    use candle_gen::gen_core::{self, GenerationRequest, NagConfig};
+    use gen_core_moss_image::moss_image::{MossImageOptions, MOSS_IMAGE_NAG_SELECTED_DEFAULT};
+    let request = |acceleration, guidance: Option<f32>| GenerationRequest {
+        prompt: "a fox".into(),
+        guidance,
+        features: gen_core::FeatureParams {
+            nag: Some(NagConfig {
+                negative_prompt: "blurry".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        extensions: gen_core::FamilyExtensions {
+            moss_image: Some(gen_core::MossImageExtension::from_options(
+                MossImageOptions {
+                    acceleration,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for desc in [crate::descriptor_base(), crate::descriptor_sft()] {
+        assert_eq!(
+            desc.capabilities.nag_selected_default,
+            Some(MOSS_IMAGE_NAG_SELECTED_DEFAULT),
+            "{}",
+            desc.id
+        );
+    }
+    let sft = crate::descriptor_sft();
+    let caps = &sft.capabilities;
+    for turbo in [
+        MossImageAcceleration::Turbo4Fp32,
+        MossImageAcceleration::Turbo4Bf16,
+        MossImageAcceleration::Turbo8Bf16,
+        MossImageAcceleration::Turbo8Fp32,
+    ] {
+        // The turbo flow's own default is CFG off, so NAG needs no `guidance`.
+        let omitted = request(turbo, None);
+        assert_eq!(
+            MossImageResolved::resolve(MossImageVariant::Sft, &omitted)
+                .unwrap()
+                .guidance,
+            1.0
+        );
+        assert!(caps.resolve_nag(&omitted).unwrap().is_some(), "{turbo:?}");
+        caps.validate_request(sft.id, &omitted).unwrap();
+        assert!(caps
+            .resolve_nag(&request(turbo, Some(1.0)))
+            .unwrap()
+            .is_some());
+        // An explicit CFG scale is still refused.
+        assert!(
+            matches!(
+                caps.resolve_nag(&request(turbo, Some(3.0))),
+                Err(gen_core::Error::Msg(_))
+            ),
+            "{turbo:?}"
+        );
+    }
+    // Ordinary sampling defaults to the published scale 3 and DMD to no guidance: both refuse.
+    for other in [
+        MossImageAcceleration::Off,
+        MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+    ] {
+        assert!(matches!(
+            caps.resolve_nag(&request(other, None)),
+            Err(gen_core::Error::Msg(_))
+        ));
+    }
+}
+
+/// The generator prices an active NAG edit at its typed references (which ride in
+/// `extensions.moss_image.edit`, never `conditioning`), on a weight-free generator.
+#[test]
+fn generator_prices_nag_edit_references_from_the_typed_edit_inputs() {
+    let generator = synthetic_generator();
+    let workspace = gen_core_moss_image::moss_image::MOSS_IMAGE_NAG_WORKSPACE;
+    let active = || gen_core::NagConfig {
+        negative_prompt: "blurry".into(),
+        ..Default::default()
+    };
+    let side = 2048u32;
+    let reference = Image {
+        width: side,
+        height: side,
+        pixels: vec![0; (side * side * 3) as usize],
+    };
+    let edit = |edge: u32, nag: Option<gen_core::NagConfig>| {
+        let mut req = GenerationRequest {
+            prompt: "make it night".into(),
+            width: 1024,
+            height: 1024,
+            count: 1,
+            guidance: Some(1.0),
+            ..Default::default()
+        };
+        req.features.nag = nag;
+        req.extensions.moss_image = Some(gen_core::MossImageExtension::from_edit(
+            gen_core::moss_image_edit::MossImageEditRequest {
+                references: vec![reference.clone(); 4],
+                reference_max_edge: edge,
+                ..Default::default()
+            },
+        ));
+        req
+    };
+    // Four 2048² references at edge 2048: 4 x 128 x 128 shared reference rows.
+    let wide = edit(2048, Some(active()));
+    assert_eq!(
+        generator.request_nag_workspace_bytes(&wide).unwrap(),
+        Some(workspace.incremental_workspace_bytes(1024, 1024, 1, 4096, 4096, 65_536))
+    );
+    // The default edge 512 resizes each to 512²: 4 x 32 x 32 rows.
+    let default_edge = edit(512, Some(active()));
+    assert_eq!(
+        default_edge
+            .extensions
+            .moss_image
+            .as_ref()
+            .and_then(|ext| ext.edit.as_ref())
+            .map(|edit| edit.reference_max_edge),
+        Some(gen_core::moss_image_edit::MossImageEditRequest::default().reference_max_edge)
+    );
+    assert_eq!(
+        generator
+            .request_nag_workspace_bytes(&default_edge)
+            .unwrap(),
+        Some(workspace.incremental_workspace_bytes(1024, 1024, 1, 4096, 4096, 4_096))
+    );
+    // Inactive NAG prices nothing.
+    for nag in [
+        None,
+        Some(gen_core::NagConfig {
+            phi: 0.0,
+            ..active()
+        }),
+        Some(gen_core::NagConfig {
+            alpha: 0.0,
+            ..active()
+        }),
+    ] {
+        assert_eq!(
+            generator
+                .request_nag_workspace_bytes(&edit(2048, nag))
+                .unwrap(),
+            None
+        );
+    }
+    // A text-to-image request keeps the shared default.
+    let mut t2i = GenerationRequest {
+        prompt: "a fox".into(),
+        width: 1024,
+        height: 1024,
+        count: 1,
+        guidance: Some(1.0),
+        ..Default::default()
+    };
+    t2i.features.nag = Some(active());
+    assert_eq!(
+        generator.request_nag_workspace_bytes(&t2i).unwrap(),
+        gen_core::nag_request_workspace_bytes(
+            &generator.descriptor().capabilities,
+            &t2i,
+            gen_core::NagRequestShape::of(&t2i),
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        generator.request_nag_workspace_bytes(&t2i).unwrap(),
+        Some(workspace.incremental_workspace_bytes(1024, 1024, 1, 4096, 4096, 0))
+    );
 }

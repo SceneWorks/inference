@@ -3,8 +3,11 @@
 //! RMSNorm, and interleaved 3D MRoPE. Port of `Ideogram4Attention` / `Ideogram4MLP` /
 //! `Ideogram4TransformerBlock`.
 
+use candle_gen::attention::{attend_nag, AttnInputs, AttnMask, AttnPolicy};
 use candle_gen::candle_core::{Result, Tensor, D};
 use candle_gen::candle_nn::ops::softmax_last_dim;
+use candle_gen::gen_core::attention_budget::AttentionPlan;
+use candle_gen::gen_core::nag::AttnNag;
 
 use super::rmsnorm;
 use candle_gen::modulate::{adaln_scale_only, AdaLn};
@@ -79,6 +82,21 @@ impl Ideogram4Attention {
         mask: Option<&Tensor>,
         attention_budget: usize,
     ) -> Result<Tensor> {
+        self.forward_guided(x, cos, sin, mask, attention_budget, None)
+    }
+
+    /// [`forward`](Self::forward) over packed prompt branches (SW-7519): with `nag` the shared op
+    /// attends each branch over its own rows. The segment `mask` spans the packed rows, so the op
+    /// applies it to both branches.
+    pub(crate) fn forward_guided(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        mask: Option<&Tensor>,
+        attention_budget: usize,
+        nag: Option<AttnNag<'_>>,
+    ) -> Result<Tensor> {
         let tables = candle_gen::qkv::RopeTables::new(cos, sin);
         let spec = candle_gen::qkv::AttnPrepSpec::new(self.num_heads, self.head_dim)
             .with_qk_norm(
@@ -116,15 +134,34 @@ impl Ideogram4Attention {
         // i32-overflow guard (sc-9116): the image-token scores `[B,H,L,L]` reach `~24·16384² ≈ 6.4e9 >
         // i32::MAX` at a 2048² render, so chunk over the query rows (byte-identical for common sizes).
         let mask = mask.map(|m| m.to_dtype(heads.q.dtype())).transpose()?;
-        let o = candle_gen::sdpa_budgeted_bhsd(
-            &heads.q,
-            &heads.k,
-            &heads.v,
-            scale,
-            mask.as_ref(),
-            softmax_last_dim,
-            attention_budget,
-        )?; // [B,H,L,hd]
+        let o = match nag {
+            // NAG (SW-7519): the shared op attends each prompt branch over its own rows.
+            Some(nag) => {
+                let inputs = AttnInputs::new(&heads.q, &heads.k, &heads.v).with_nag(nag);
+                let inputs = match mask.as_ref() {
+                    Some(mask) => inputs.with_mask(AttnMask::Additive(mask)),
+                    None => inputs,
+                };
+                attend_nag(
+                    "ideogram",
+                    inputs,
+                    // The default `head_dim^-0.5` score scale is Ideogram's `scale`.
+                    AttnPolicy::dense().with_plan(AttentionPlan::budgeted(
+                        candle_gen::attention::attention_budget_from_usize(attention_budget),
+                    )),
+                )
+                .map_err(into_candle_core)?
+            }
+            None => candle_gen::sdpa_budgeted_bhsd(
+                &heads.q,
+                &heads.k,
+                &heads.v,
+                scale,
+                mask.as_ref(),
+                softmax_last_dim,
+                attention_budget,
+            )?,
+        }; // [B,H,L,hd]
         let o = candle_gen::qkv::merge_heads(&o)?;
         self.o.forward(&o)
     }
@@ -243,15 +280,31 @@ impl Ideogram4Block {
         adaln_input: &Tensor,
         attention_budget: usize,
     ) -> Result<Tensor> {
+        self.forward_guided(x, cos, sin, mask, adaln_input, attention_budget, None)
+    }
+
+    /// [`forward`](Self::forward) over packed prompt branches (SW-7519). Modulation and the MLP
+    /// are per row, so only the attention needs the declaration.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_guided(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        mask: Option<&Tensor>,
+        adaln_input: &Tensor,
+        attention_budget: usize,
+        nag: Option<AttnNag<'_>>,
+    ) -> Result<Tensor> {
         let mod_ = self.adaln_modulation.forward(adaln_input)?; // [B,1,4*emb]
         let chunks = mod_.chunk(4, D::Minus1)?;
         let gate_msa = chunks[1].contiguous()?.tanh()?;
         let gate_mlp = chunks[3].contiguous()?.tanh()?;
 
         let normed = rms_scale(x, &self.attention_norm1, self.eps, &chunks[0])?;
-        let attn_out = self
-            .attention
-            .forward(&normed, cos, sin, mask, attention_budget)?;
+        let attn_out =
+            self.attention
+                .forward_guided(&normed, cos, sin, mask, attention_budget, nag)?;
         let x =
             (x + rmsnorm(&attn_out, &self.attention_norm2, self.eps)?.broadcast_mul(&gate_msa)?)?;
 
@@ -277,6 +330,14 @@ impl Ideogram4Block {
             &mut self.adaln_modulation,
         )?;
         Ok(())
+    }
+}
+
+/// The shared op's error as the block's `candle_core` error.
+fn into_candle_core(error: candle_gen::CandleError) -> candle_gen::candle_core::Error {
+    match error {
+        candle_gen::CandleError::Candle(error) => error,
+        other => candle_gen::candle_core::Error::Msg(other.to_string()),
     }
 }
 

@@ -79,7 +79,7 @@ pub fn run_vision(vision: &VisionTower, sources: &[&Image]) -> Result<GroundedVi
             "krea grounded: at least one source image is required".into(),
         ));
     }
-    let processor = Qwen35ImageProcessor::default().with_resample(ResampleFilter::CatmullRom);
+    let processor = edit_image_processor();
     let mut embeds = Vec::with_capacity(sources.len());
     let mut deepstack = Vec::with_capacity(sources.len());
     let mut grids = Vec::with_capacity(sources.len());
@@ -105,6 +105,23 @@ pub fn run_vision(vision: &VisionTower, sources: &[&Image]) -> Result<GroundedVi
         grids,
         counts,
     })
+}
+
+/// The image processor every edit source is preprocessed with.
+fn edit_image_processor() -> Qwen35ImageProcessor {
+    Qwen35ImageProcessor::default().with_resample(ResampleFilter::CatmullRom)
+}
+
+/// Merged vision tokens (`<|image_pad|>` placeholders) the grounded edit emits for a `width` x
+/// `height` source, without its pixels: the patch grid of [`run_vision`]'s smart-resize, merged by
+/// the tower's `spatial_merge_size` (the row count of the tower's `pooler_output`).
+pub fn reference_vision_tokens(width: usize, height: usize) -> Result<usize> {
+    let processor = edit_image_processor();
+    let (resized_h, resized_w) = processor
+        .smart_resize(height, width)
+        .map_err(|e| Error::Msg(format!("krea grounded: {e}")))?;
+    let cell = processor.patch_size * krea_vision_config().spatial_merge_size as usize;
+    Ok((resized_h / cell) * (resized_w / cell))
 }
 
 /// Build the DiT-consumable grounded `context` `[1, s - prefix_tokens, num_select, hidden]` for one
@@ -317,5 +334,28 @@ mod vision_contract_tests {
         let contract = crate::model::VISION_ENCODER_CONTRACT;
         assert_eq!(config.rope_theta, contract.rope_theta.get() as f32);
         assert_eq!(config.norm_eps, contract.normalization_eps.get() as f32);
+    }
+
+    #[test]
+    fn reference_vision_tokens_follow_the_preprocess_grid() {
+        use super::{edit_image_processor, krea_vision_config, reference_vision_tokens};
+        assert_eq!(reference_vision_tokens(2048, 2048).unwrap(), 4096);
+        assert_eq!(reference_vision_tokens(1024, 1024).unwrap(), 1024);
+        assert_eq!(reference_vision_tokens(512, 512).unwrap(), 256);
+        let merge = krea_vision_config().spatial_merge_size;
+        // Off-grid, upscaled and wide sources: the count is the merged grid the preprocess returns.
+        for (width, height) in [(1000, 700), (96, 64), (3000, 200)] {
+            let pixels = vec![0u8; width * height * 3];
+            let (_, grids) = edit_image_processor()
+                .image_patches(&pixels, width, height)
+                .unwrap();
+            let [t, h, w] = grids[0];
+            assert_eq!(
+                reference_vision_tokens(width, height).unwrap(),
+                (t * (h / merge) * (w / merge)) as usize,
+                "{width}x{height}"
+            );
+        }
+        assert!(reference_vision_tokens(0, 64).is_err());
     }
 }

@@ -62,5 +62,8 @@ pub use descriptor::*;
 mod capabilities;
 pub use capabilities::*;
 
+mod nag_workspace;
+pub use nag_workspace::{nag_request_workspace_bytes, NagRequestShape};
+
 #[cfg(test)]
 mod tests;

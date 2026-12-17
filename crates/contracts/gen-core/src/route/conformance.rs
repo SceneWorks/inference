@@ -477,6 +477,9 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
             ));
         }
     }
+    if let Some(variants) = record.bindings.checkpoint_variants {
+        errs.extend(checkpoint_variant_errors(record, &variants, &ctx));
+    }
     if let Some(codec_id) = s.latent_codec.codec_id {
         if s.latent_codec.tiling_law.is_none() {
             errs.push(format!(
@@ -596,6 +599,62 @@ pub fn route_record_conformance_errors(record: &RouteRecord) -> Vec<String> {
         }
     }
 
+    errs
+}
+
+/// Tier 0 checks of a route's declared [`super::types::RouteCheckpointVariants`]: a valid axis, at
+/// least two uniquely named variants, a declared default, and every variant descriptor a conformant
+/// descriptor of this same route (identity, family, backend, modality).
+fn checkpoint_variant_errors(
+    record: &RouteRecord,
+    variants: &super::types::RouteCheckpointVariants,
+    ctx: &str,
+) -> Vec<String> {
+    let mut errs = Vec::new();
+    if !is_registry_ident(variants.axis) {
+        errs.push(format!(
+            "{ctx}: checkpoint variant axis {:?} is not a valid registry identifier",
+            variants.axis
+        ));
+    }
+    if variants.variants.len() < 2 {
+        errs.push(format!(
+            "{ctx}: checkpoint variant axis '{}' must declare at least two variants",
+            variants.axis
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for variant in variants.variants {
+        let vctx = format!("{ctx}: checkpoint variant '{}'", variant.id);
+        if !is_registry_ident(variant.id) {
+            errs.push(format!("{vctx} is not a valid registry identifier"));
+        }
+        if !seen.insert(variant.id) {
+            errs.push(format!("{vctx} is declared twice"));
+        }
+        let descriptor = (variant.descriptor)();
+        if descriptor.id != record.route_id
+            || descriptor.family != record.family
+            || descriptor.backend != record.backend
+            || descriptor.modality != record.modality
+        {
+            errs.push(format!(
+                "{vctx} descriptor ({}, {}, {}, {:?}) is not a descriptor of this route",
+                descriptor.id, descriptor.family, descriptor.backend, descriptor.modality
+            ));
+        }
+        errs.extend(
+            model_descriptor_errors(&descriptor)
+                .into_iter()
+                .map(|err| format!("{vctx}: {err}")),
+        );
+    }
+    if !seen.contains(variants.default) {
+        errs.push(format!(
+            "{ctx}: checkpoint variant default '{}' is not a declared variant",
+            variants.default
+        ));
+    }
     errs
 }
 

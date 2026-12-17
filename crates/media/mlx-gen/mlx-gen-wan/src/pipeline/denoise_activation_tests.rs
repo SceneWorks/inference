@@ -10,7 +10,7 @@ fn integer_activation_matches_the_fit_gate() {
         (32_560, 3_072, true),
     ] {
         let bytes = denoise_activation_bytes(tokens, dim, cfg).unwrap();
-        let gib = estimated_denoise_peak_gib(0, tokens, dim, cfg);
+        let gib = estimated_denoise_peak_gib(0, tokens, dim, cfg, 0);
         assert!(
             (bytes as f64 / GIB - gib).abs() < 1e-9,
             "{tokens} {dim} {cfg}"

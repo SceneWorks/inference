@@ -11,12 +11,16 @@ use mlx_gen::{Error, Result};
 use mlx_rs::{Array, Dtype};
 
 use crate::nn::{
-    expect_shape, layernorm_modulation, packed_attention, packed_attention_pag, rmsnorm_rope,
-    Linear, Loader,
+    expect_shape, layernorm_modulation, packed_attention, packed_attention_nag,
+    packed_attention_pag, rmsnorm_rope, Linear, Loader,
 };
 
 /// One sample of a packed forward: text/image/reference tokens, positional ids, and timesteps.
 pub type SampleTokens<'a> = gen_model_flux3::SampleTokens<'a, Array>;
+/// The negative captions of active NAG for one [`Flux3Dit::forward_guided`] call.
+pub type Flux3Nag<'a> = gen_model_flux3::Flux3Nag<'a, Array>;
+/// One caption's raw tokens and ids.
+pub type TextTokens<'a> = gen_model_flux3::TextTokens<'a, Array>;
 
 /// MLX backend-owned streamed block residency state backed by [`mlx_gen::block_stack::MlxBlockStack`].
 pub(crate) struct StreamedFlux3Blocks {
@@ -130,13 +134,23 @@ impl Flux3Backend for MlxFlux3Backend {
         bounds: &[(usize, usize)],
         compute: gen_backend::DType,
         pag_image_placements: Option<&[(usize, usize)]>,
+        nag: Option<(
+            &[mlx_gen::gen_core::nag::NagLayout],
+            &mlx_gen::gen_core::NagConfig,
+        )>,
     ) -> Result<Array> {
         let compute = to_mlx_dtype(compute);
-        with_i32_spans(bounds, |b_i32| match pag_image_placements {
-            Some(placements) => with_i32_spans(placements, |p_i32| {
+        with_i32_spans(bounds, |b_i32| match (pag_image_placements, nag) {
+            (Some(_), Some(_)) => Err(Error::Unsupported(
+                "flux3: NAG cannot be combined with active PAG".into(),
+            )),
+            (Some(placements), None) => with_i32_spans(placements, |p_i32| {
                 packed_attention_pag(q, k, v, b_i32, p_i32, compute)
             }),
-            None => packed_attention(q, k, v, b_i32, compute),
+            (None, Some((layouts, config))) => {
+                packed_attention_nag(q, k, v, b_i32, layouts, config, compute)
+            }
+            (None, None) => packed_attention(q, k, v, b_i32, compute),
         })
     }
 
@@ -725,6 +739,17 @@ impl Flux3Dit {
         pag_layers: Option<&[u32]>,
     ) -> Result<Array> {
         self.0.forward_pag(samples, pag_layers)
+    }
+
+    /// As [`Self::forward_pag`] with optional Normalized Attention Guidance (one negative caption
+    /// per sample; only the image rows are guided).
+    pub fn forward_guided(
+        &self,
+        samples: &[SampleTokens<'_>],
+        pag_layers: Option<&[u32]>,
+        nag: Option<Flux3Nag<'_>>,
+    ) -> Result<Array> {
+        self.0.forward_guided(samples, pag_layers, nag)
     }
 }
 

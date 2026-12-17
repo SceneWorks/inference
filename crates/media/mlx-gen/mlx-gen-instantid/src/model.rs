@@ -257,6 +257,10 @@ pub struct InstantIdRequest {
     /// the engine contract every registry provider honors — see F-096). `Clone` shares the flag,
     /// so the caller keeps a handle to cancel an in-flight generation.
     pub cancel: CancelFlag,
+    /// Normalized Attention Guidance on the U-Net's text cross-attention (`None` = off). Resolved by
+    /// the route from the request; NAG replaces classifier-free guidance, so `guidance` must be 1.0.
+    /// The face IP tokens and the ControlNets stay unguided. Mirrors `candle-gen-instantid`.
+    pub nag: Option<mlx_gen::gen_core::NagConfig>,
 }
 
 impl Default for InstantIdRequest {
@@ -276,6 +280,7 @@ impl Default for InstantIdRequest {
             seed: 0,
             use_pid: false,
             cancel: CancelFlag::default(),
+            nag: None,
         }
     }
 }
@@ -406,6 +411,19 @@ impl InstantIdReload {
 }
 
 impl InstantId {
+    /// The request-wide CLIP window count the resident tokenizer splits `prompt` and `negative`
+    /// into, for the NAG price (SW-7522); `None` while the tokenizer is released between staged
+    /// phases.
+    pub(crate) fn common_window_count(
+        &self,
+        prompt: &str,
+        negative: &str,
+    ) -> Option<Result<usize>> {
+        self.tokenizer
+            .as_ref()
+            .map(|tokenizer| tokenizer.window_count(prompt, Some(negative)))
+    }
+
     fn transition_memory_phase(&self, next: Option<MemoryPhase>) -> Result<()> {
         transition_shared_phase_observer(&self.active_phase_observer, next)
     }
@@ -1354,19 +1372,15 @@ impl InstantId {
         // count, both CFG rows aligned), not truncated — the same path `mlx_gen_sdxl::Sdxl::generate`
         // and the candle `SdxlConditioner` take. A request whose rows both fit is a single window,
         // which is the pre-sc-20528 encoding unchanged.
-        let tokens = Self::require(&self.tokenizer, "tokenizer")?
-            .tokenize_windows(&req.prompt, if cfg_on { Some(&req.negative) } else { None })?;
-        let (conditioning, pooled) = encode_conditioning_windows(
-            Self::require(&self.te1, "CLIP-L")?,
-            Self::require(&self.te2, "CLIP-bigG")?,
-            &tokens,
-        )?;
+        let (conditioning, pooled, nag_negative) = self.encode_text(req, cfg_on)?;
         let time_ids = text_time_ids(pooled.shape()[0]);
 
         // Face tokens via the Resampler (CFG positive-first; uncond = Resampler(zeros)).
         let face_tokens = self.face_tokens(embedding, cfg_on)?; // [B, 16, 2048]
 
-        self.finish_conditioning_phase(&[&conditioning, &pooled, &time_ids, &face_tokens])?;
+        let mut encoded = vec![&conditioning, &pooled, &time_ids, &face_tokens];
+        encoded.extend(nag_negative.as_ref());
+        self.finish_conditioning_phase(&encoded)?;
 
         // kps control image (sc-3111) → IdentityNet ControlContext.
         let kps_image = kps::draw_kps(req.width, req.height, kps)?;
@@ -1389,6 +1403,7 @@ impl InstantId {
                 &time_ids,
                 &face_tokens,
                 req.ip_adapter_scale,
+                nag_negative.as_ref(),
                 on_progress,
             )?
         };
@@ -1407,6 +1422,47 @@ impl InstantId {
         )?;
         self.release_decode_components()?;
         Ok(image)
+    }
+
+    /// Encode the prompt for one render: the `[prompt, negative]` CFG batch, the single prompt row
+    /// with CFG off, or — with NAG — the prompt row plus the NAG negative prompt's row, returned
+    /// separately as the U-Net text cross-attention's negative text. Pooled text stays positive.
+    /// NAG replaces CFG and is refused with it.
+    fn encode_text(
+        &self,
+        req: &InstantIdRequest,
+        cfg_on: bool,
+    ) -> Result<(Array, Array, Option<Array>)> {
+        if req.nag.is_some() && cfg_on {
+            return Err(Error::Unsupported(
+                "instantid: NAG requires classifier-free guidance off (guidance 1.0)".into(),
+            ));
+        }
+        // sc-20528: a prompt past CLIP's 77-token context is split into windows (one request-wide
+        // count, both rows aligned), not truncated.
+        let second_row = match &req.nag {
+            Some(config) => Some(config.negative_prompt.as_str()),
+            None if cfg_on => Some(req.negative.as_str()),
+            None => None,
+        };
+        let tokens = Self::require(&self.tokenizer, "tokenizer")?
+            .tokenize_windows(&req.prompt, second_row)?;
+        let (conditioning, pooled) = encode_conditioning_windows(
+            Self::require(&self.te1, "CLIP-L")?,
+            Self::require(&self.te2, "CLIP-bigG")?,
+            &tokens,
+        )?;
+        if req.nag.is_none() {
+            return Ok((conditioning, pooled, None));
+        }
+        let row = |a: &Array, k: i32| -> Result<Array> {
+            Ok(a.take_axis(Array::from_slice(&[k], &[1]), 0)?)
+        };
+        Ok((
+            row(&conditioning, 0)?,
+            row(&pooled, 0)?,
+            Some(row(&conditioning, 1)?),
+        ))
     }
 
     /// Run the InstantID dual-conditioning denoise — the bespoke ancestral default (byte-exact N1) or,
@@ -1429,6 +1485,7 @@ impl InstantId {
         time_ids: &Array,
         face_tokens: &Array,
         ip_scale: f32,
+        nag_negative: Option<&Array>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
         mlx_gen::image_execution::policy_debug(
@@ -1459,13 +1516,21 @@ impl InstantId {
         // B3 / PIPE-14: InstantID seeds MLX's process-global RNG and draws initial + ancestral
         // step noise lazily. Serialize the whole trajectory (seed → draws → materialization) on
         // the shared MLX global-RNG gate so concurrent requests cannot interleave seeds/draws.
-        let forward_plan = mlx_gen_sdxl::plan::SdxlForwardPlan::UNBOUNDED.with_window(
-            self.active_stream_window
-                .map(|size| mlx_gen_sdxl::plan::SdxlBlockWindow {
+        let forward_plan = mlx_gen_sdxl::plan::SdxlForwardPlan::UNBOUNDED
+            .with_window(self.active_stream_window.map(|size| {
+                mlx_gen_sdxl::plan::SdxlBlockWindow {
                     size,
                     cancel: &req.cancel,
-                }),
-        );
+                }
+            }))
+            // NAG binds to the U-Net's text cross-attention only; the IdentityNet/OpenPose branches
+            // build their own plan without it and the face IP tokens stay a separate, unguided term.
+            .with_nag(
+                req.nag
+                    .as_ref()
+                    .zip(nag_negative)
+                    .map(|(config, negative)| mlx_gen_sdxl::plan::SdxlNag { negative, config }),
+            );
         mlx_gen::with_global_rng_trajectory(|| -> Result<Array> {
             let latents = if sampler_curated || scheduler_curated {
                 // Curated unified-sampler path (epic 7114, sc-7297): k-diffusion VE-σ sampling over the SDXL
@@ -1708,17 +1773,13 @@ impl InstantId {
         // count, both CFG rows aligned), not truncated — the same path `mlx_gen_sdxl::Sdxl::generate`
         // and the candle `SdxlConditioner` take. A request whose rows both fit is a single window,
         // which is the pre-sc-20528 encoding unchanged.
-        let tokens = Self::require(&self.tokenizer, "tokenizer")?
-            .tokenize_windows(&req.prompt, if cfg_on { Some(&req.negative) } else { None })?;
-        let (conditioning, pooled) = encode_conditioning_windows(
-            Self::require(&self.te1, "CLIP-L")?,
-            Self::require(&self.te2, "CLIP-bigG")?,
-            &tokens,
-        )?;
+        let (conditioning, pooled, nag_negative) = self.encode_text(req, cfg_on)?;
         let time_ids = text_time_ids(pooled.shape()[0]);
         let face_tokens = self.face_tokens(embedding, cfg_on)?;
 
-        self.finish_conditioning_phase(&[&conditioning, &pooled, &time_ids, &face_tokens])?;
+        let mut encoded = vec![&conditioning, &pooled, &time_ids, &face_tokens];
+        encoded.extend(nag_negative.as_ref());
+        self.finish_conditioning_phase(&encoded)?;
 
         let openpose = self.openpose.as_ref().ok_or_else(|| {
             Error::Msg("instantid: pose mode needs the OpenPose ControlNet (with_openpose)".into())
@@ -1770,6 +1831,7 @@ impl InstantId {
                 &time_ids,
                 &face_tokens,
                 ip_scale,
+                nag_negative.as_ref(),
                 on_progress,
             )?
         };

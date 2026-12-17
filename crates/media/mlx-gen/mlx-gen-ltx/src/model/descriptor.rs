@@ -4,10 +4,10 @@ use mlx_gen::gen_core::{
     AdapterInstallPolicy, AdapterSurface, ConditioningSurface, FamilyDriverSpec,
     LatentCodecDeclaration, ModelBinding, OutputSurface, Pass0ConditioningRequirement,
     PreviewSupport, ProductLimits, ResidencyPhaseKind, ResidencyPhaseNode, ResidencySurface,
-    RouteBindings, RouteDefaults, RouteRecord, RouteStructure, SamplingSurface,
-    SeedAndBatchSemantics, SeedScheme, SizeFloor, TextEncoderDeclaration, TextEncoderSurface,
-    UpsamplerSurface, VideoSurface, WeightPlanDeclaration, WeightSourceKind,
-    LTX_VIDEO_LATENT_SPACE,
+    RouteBindings, RouteCheckpointVariant, RouteCheckpointVariants, RouteDefaults, RouteRecord,
+    RouteStructure, SamplingSurface, SeedAndBatchSemantics, SeedScheme, SizeFloor,
+    TextEncoderDeclaration, TextEncoderSurface, UpsamplerSurface, VideoSurface,
+    WeightPlanDeclaration, WeightSourceKind, LTX_VIDEO_LATENT_SPACE,
 };
 
 use super::*;
@@ -49,9 +49,11 @@ pub fn route() -> RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: ModelBinding::family_driver(FamilyDriverSpec::new(
-                crate::drivers::ltx_driver_support("ltx_2_3"),
-            )),
+            // The distilled transformer reads no CFG, so NAG (SW-7522) is always admissible.
+            denoiser: ModelBinding::family_driver(
+                FamilyDriverSpec::new(crate::drivers::ltx_driver_support("ltx_2_3"))
+                    .with_nag(gen_core_ltx::nag::ltx_distilled_nag_capability()),
+            ),
             latent_codec: LatentCodecDeclaration {
                 codec_id: Some("ltx_video_vae"),
                 output_latent_space: Some(&LTX_VIDEO_LATENT_SPACE),
@@ -149,6 +151,14 @@ pub fn route() -> RouteRecord {
 }
 
 /// Primary typed route declaration for LTX-2.5 AudioVideo (`REG-1`, `AP5`).
+///
+/// The route-level surface is the UNION over the route's checkpoint variants
+/// (`LTX_25_CHECKPOINT_VARIANTS`): it admits the negative prompt and the 30-step menu the `dev`
+/// checkpoint serves beside the distilled 8-step menu, and the loader narrows it to the loaded
+/// variant (`descriptor_25_for_variant`). NAG at the route level is the default (`distilled`)
+/// variant's. The Candle route instead declares the default variant's surface at the route level;
+/// a consumer that needs exactly what the default variant serves reads the exported
+/// `checkpoint_variants.variants[default]`, which is the same on both backends.
 pub fn route_25() -> RouteRecord {
     let mut out = route();
     out.route_id = MODEL_25_ID;
@@ -158,9 +168,10 @@ pub fn route_25() -> RouteRecord {
     )];
     out.structure.text_encoders.supports_prompt_enhancement = true;
     out.structure.conditioning.supports_negative_prompt = true;
-    out.structure.denoiser = ModelBinding::family_driver(FamilyDriverSpec::new(
-        crate::drivers::ltx_driver_support("ltx_2_5"),
-    ));
+    out.structure.denoiser = ModelBinding::family_driver(
+        FamilyDriverSpec::new(crate::drivers::ltx_driver_support("ltx_2_5"))
+            .with_nag(gen_core_ltx::nag::ltx_distilled_nag_capability()),
+    );
     out.structure.latent_codec.supports_diffusion_decoder = true;
     out.structure.latent_codec.tiling_law = Some(&mlx_gen::codecs::LTX_DIFF_VAE_TILING_LAW);
     out.structure.upsamplers.components = vec!["ltx_spatial_upsampler", "ltx_temporal_upsampler"];
@@ -189,8 +200,37 @@ pub fn route_25() -> RouteRecord {
             .with_memory_runtime_facts(crate::memory_strategy_2_5::runtime_facts)
             .with_memory_execution_registration(
                 crate::memory_strategy_2_5::LTX_2_5_MEMORY_EXECUTION,
-            );
+            )
+            .with_checkpoint_variants(LTX_25_CHECKPOINT_VARIANTS);
     out
+}
+
+/// Both split-transformer checkpoints the LTX-2.5 route loads (SW-7523). The loader binds the
+/// variant from the transformer's `variant` identity and returns
+/// `descriptor_25_for_variant(variant)`, so the export carries each one's capability surface: a
+/// consumer refuses NAG on `dev` (whose fixed CFG + STG guider declares no NAG capability) before
+/// enqueue, from data rather than a model id. The Candle route declares the same axis and values.
+const LTX_25_CHECKPOINT_VARIANTS: RouteCheckpointVariants = RouteCheckpointVariants {
+    axis: gen_core_ltx::LTX_TRANSFORMER_VARIANT_AXIS,
+    default: TransformerVariant::Distilled.id(),
+    variants: &[
+        RouteCheckpointVariant {
+            id: TransformerVariant::Distilled.id(),
+            descriptor: descriptor_25_distilled,
+        },
+        RouteCheckpointVariant {
+            id: TransformerVariant::Dev.id(),
+            descriptor: descriptor_25_dev,
+        },
+    ],
+};
+
+fn descriptor_25_distilled() -> ModelDescriptor {
+    descriptor_25_for_variant(TransformerVariant::Distilled)
+}
+
+fn descriptor_25_dev() -> ModelDescriptor {
+    descriptor_25_for_variant(TransformerVariant::Dev)
 }
 
 /// Stable identity + advertised capabilities for the LTX-2.3 AudioVideo model, computed from
@@ -214,6 +254,8 @@ pub(super) fn descriptor_25_for_variant(variant: TransformerVariant) -> ModelDes
         }
         TransformerVariant::Dev => {
             out.capabilities.supports_negative_prompt = true;
+            // The fixed CFG + STG + modality guider cannot host NAG: no capability, typed refusal.
+            out.capabilities.nag = None;
             out.capabilities.supported_steps = StepSupport::Exact(vec![30]);
             // The non-distilled checkpoint has one native 30-step guided Euler pipeline.  The
             // curated menu swaps integrators over the baked distilled waypoints and is therefore

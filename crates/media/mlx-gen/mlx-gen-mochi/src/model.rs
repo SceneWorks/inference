@@ -15,7 +15,6 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mlx_rs::ops::concatenate_axis;
 use mlx_rs::{random, Dtype};
 
 use gen_core_family::mochi::{MochiVideo, LATENT_CHANNELS, MOCHI_SHIFT};
@@ -57,7 +56,7 @@ pub const MODEL_ID: &str = "mochi_1";
 pub use gen_core_family::mochi::SIZE_MULTIPLE;
 
 /// Diffusers `MochiPipeline` default `guidance_scale`.
-const DEFAULT_GUIDANCE: f32 = 4.5;
+const DEFAULT_GUIDANCE: f32 = gen_core_family::mochi::DEFAULT_GUIDANCE;
 /// Mochi renders ~30 fps.
 const DEFAULT_FPS: u32 = 30;
 
@@ -96,9 +95,11 @@ pub(crate) fn route_mochi() -> gen_core::RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
-                "mochi_asymm_dit",
-            )),
+            // NAG over the joint caption attention (SW-7522), declared once for both backends.
+            denoiser: gen_core::ModelBinding::family_model(
+                gen_core::FamilyModelSpec::new("mochi_asymm_dit")
+                    .with_nag(gen_core_family::mochi::mochi_nag_capability()),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("mochi_asymm_vae"),
                 output_latent_space: Some(&mlx_gen::gen_core::MOCHI_VIDEO_LATENT_SPACE),
@@ -440,6 +441,8 @@ impl Mochi {
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<GenerationOutput> {
         self.validate(req)?;
+        // The shared policy: an active NAG with CFG off, refused typed otherwise, before any weight.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
         // Honor a cancel before the (unbounded) text-encode stage.
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
@@ -470,30 +473,25 @@ impl Mochi {
             *self.resident.borrow_mut() = None;
             mlx_rs::memory::clear_cache();
 
-            // Phase 1: T5-XXL only -> encode [neg, pos] -> materialize -> drop T5 -> clear_cache.
-            let (enc, enc_mask) = {
+            // Phase 1: T5-XXL only -> encode [neg, pos] (or the positive and the NAG negative
+            // caption) -> materialize -> drop T5 -> clear_cache.
+            let conditioning = {
                 let tokenizer = load_tokenizer()?;
                 let t5 = load_t5_encoder(&self.te_root)?;
-                let (enc, enc_mask) = mlx_gen::gen_core::with_prompt_encoding(
+                let conditioning = mlx_gen::gen_core::with_prompt_encoding(
                     on_progress,
                     || -> std::result::Result<_, mlx_gen::Error> {
-                        let pos = encode_prompt(&tokenizer, &t5, &req.prompt)?;
-                        let neg_prompt = req.negative_prompt.as_deref().unwrap_or("");
-                        let neg = encode_prompt(&tokenizer, &t5, neg_prompt)?;
-                        let enc = concatenate_axis(&[&neg.prompt_embeds, &pos.prompt_embeds], 0)?;
-                        let enc_mask = concatenate_axis(
-                            &[&neg.prompt_attention_mask, &pos.prompt_attention_mask],
-                            0,
-                        )?;
-                        Ok((enc, enc_mask))
+                        crate::pipeline::conditioning_from(req, nag, |prompt| {
+                            encode_prompt(&tokenizer, &t5, prompt)
+                        })
                     },
                 )?;
-                mlx_gen::exec_policy::materialize_all([&enc, &enc_mask])?;
+                mlx_gen::exec_policy::materialize_all(conditioning.arrays())?;
                 drop(t5);
                 drop(tokenizer);
                 mlx_rs::memory::clear_cache();
                 STAGED_TEXT_ENCODER_DROPS.fetch_add(1, Ordering::Relaxed);
-                (enc, enc_mask)
+                conditioning
             };
 
             // Phase 2: AsymmDiT only -> denoise -> materialize -> drop DiT -> clear_cache.
@@ -529,10 +527,10 @@ impl Mochi {
                 let latents = crate::pipeline::denoise_schedule(
                     &transformer,
                     &init,
-                    &enc,
-                    &enc_mask,
+                    &conditioning.enc,
+                    &conditioning.enc_mask,
                     &phase.sigmas,
-                    guidance,
+                    conditioning.step_guidance(guidance, nag)?,
                     MOCHI_SHIFT,
                     &req.cancel,
                     on_progress,
@@ -542,7 +540,7 @@ impl Mochi {
                 mlx_rs::memory::clear_cache();
                 latents
             };
-            drop((enc, enc_mask, init));
+            drop((conditioning, init));
             active.finish()?;
 
             // Phase 3: AsymmVAE only -> decode -> materialize -> drop VAE -> clear_cache.
@@ -578,17 +576,14 @@ impl Mochi {
         let guard = self.resident.borrow();
         let res = guard.as_ref().expect("resident Mochi populated");
 
-        // T5-XXL masked encode (`_get_t5_prompt_embeds`), positive + the CFG-unconditional branch.
-        let (pos, neg, enc, enc_mask) = mlx_gen::gen_core::with_prompt_encoding(
+        // T5-XXL masked encode (`_get_t5_prompt_embeds`): positive + the CFG-unconditional branch,
+        // or positive + the NAG negative caption.
+        let conditioning = mlx_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, mlx_gen::Error> {
-                let pos = encode_prompt(&res.tokenizer, &res.t5, &req.prompt)?;
-                let neg_prompt = req.negative_prompt.as_deref().unwrap_or("");
-                let neg = encode_prompt(&res.tokenizer, &res.t5, neg_prompt)?;
-                let enc = concatenate_axis(&[&neg.prompt_embeds, &pos.prompt_embeds], 0)?;
-                let enc_mask =
-                    concatenate_axis(&[&neg.prompt_attention_mask, &pos.prompt_attention_mask], 0)?;
-                Ok((pos, neg, enc, enc_mask))
+                crate::pipeline::conditioning_from(req, nag, |prompt| {
+                    encode_prompt(&res.tokenizer, &res.t5, prompt)
+                })
             },
         )?;
         let key = random::key(seed)?;
@@ -616,16 +611,16 @@ impl Mochi {
         let latents = crate::pipeline::denoise_schedule(
             &res.transformer,
             &init,
-            &enc,
-            &enc_mask,
+            &conditioning.enc,
+            &conditioning.enc_mask,
             &phase.sigmas,
-            guidance,
+            conditioning.step_guidance(guidance, nag)?,
             MOCHI_SHIFT,
             &req.cancel,
             on_progress,
         )?;
 
-        drop((pos, neg, enc, enc_mask, init));
+        drop((conditioning, init));
         active.finish()?;
         on_progress(Progress::Decoding);
         let frames_arr = crate::pipeline::decode_to_frames_with_tiling(
@@ -669,6 +664,8 @@ impl mlx_gen::Generator for Mochi {
         });
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(out?);
         report.step_cache = step_cache;
+        report.nag =
+            gen_core_family::mochi::nag_execution_report(&self.descriptor.capabilities, req)?;
         Ok(report)
     }
 
@@ -709,12 +706,25 @@ impl mlx_gen::Generator for Mochi {
             });
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(out?);
             report.step_cache = step_cache;
+            report.nag =
+                gen_core_family::mochi::nag_execution_report(&self.descriptor.capabilities, req)?;
             Ok(report)
         })
     }
 
     fn descriptor(&self) -> &mlx_gen::ModelDescriptor {
         &self.descriptor
+    }
+    /// The active NAG workspace at the clip this provider renders: an omitted `frames` is the
+    /// default clip, never refused or priced as one frame. The caller adds it to the peak it admits.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        gen_core_family::mochi::mochi_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+        )
     }
     fn validate(&self, req: &mlx_gen::GenerationRequest) -> mlx_gen::gen_core::Result<()> {
         validate_request(&self.descriptor.capabilities, req)?;
@@ -866,6 +876,57 @@ mod tests {
             ..base_req()
         };
         validate_request(&caps, &req).expect("guidance/negative are advertised");
+    }
+
+    /// Codex review: an active NAG request without `frames` renders the default 19-frame clip, so
+    /// the provider prices it there on its real capabilities instead of the shared video guard
+    /// refusing it; a refused clip length returns the provider's refusal; inactive NAG is free.
+    #[test]
+    fn nag_workspace_prices_the_default_clip_and_the_provider_refusal() {
+        let caps = descriptor().capabilities;
+        let nag = |frames, phi, alpha| GenerationRequest {
+            frames,
+            guidance: Some(1.0),
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry, distorted".into(),
+                    phi,
+                    alpha,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..base_req()
+        };
+        let price = |req: &GenerationRequest| {
+            gen_core_family::mochi::mochi_request_nag_workspace_bytes(&caps, req)
+        };
+        let omitted = price(&nag(None, 4.0, 0.25)).unwrap();
+        assert!(omitted.is_some());
+        assert_eq!(omitted, price(&nag(Some(19), 4.0, 0.25)).unwrap());
+        // The generator's override prices through the route's own resolver (no weights read).
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent/mochi".into()));
+        let unloaded = Mochi {
+            load_binding: RenderLoadBinding::from_video_spec(&spec),
+            load_spec: spec.clone(),
+            root: "/nonexistent/mochi".into(),
+            te_root: "/nonexistent/mochi".into(),
+            vae_root: "/nonexistent/mochi".into(),
+            dit_cfg: MochiDitConfig::default(),
+            compute_dtype: Dtype::Bfloat16,
+            descriptor: descriptor(),
+            vae_config: MochiVaeConfig::default(),
+            memory_strategy: None,
+            resident: RefCell::new(None),
+        };
+        assert_eq!(
+            Generator::request_nag_workspace_bytes(&unloaded, &nag(None, 4.0, 0.25)).unwrap(),
+            omitted
+        );
+        assert!(price(&nag(Some(25), 4.0, 0.25)).unwrap() > omitted);
+        assert!(price(&nag(Some(20), 4.0, 0.25)).is_err(), "not 1 + 6k");
+        assert_eq!(price(&nag(None, 0.0, 0.25)).unwrap(), None);
+        assert_eq!(price(&base_req()).unwrap(), None);
     }
 
     #[test]

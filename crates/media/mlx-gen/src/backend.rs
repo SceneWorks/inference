@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use gen_backend::{
-    ActivationKind, AutodiffBackend, ConvLayout, DType, LayerBackend, NormDtype, OpMode,
-    ParameterSet, PatchOrder, RopeDtype, RopeStyle, RotationAxes, TensorBackend,
+    ActivationKind, AttentionPlan, AttnNag, AutodiffBackend, ConvLayout, DType, LayerBackend,
+    NormDtype, OpMode, ParameterSet, PatchOrder, RopeDtype, RopeStyle, RotationAxes, TensorBackend,
 };
 use gen_core::exec_policy::ExecPolicy;
 use mlx_rs::error::Exception;
@@ -16,7 +16,7 @@ use mlx_rs::transforms::keyed_value_and_grad;
 use mlx_rs::{Array, Dtype as MlxDtype};
 
 use crate::adapters::AdaptableLinear;
-use crate::attention::{AttentionOp, AttnMask, AttnPolicy};
+use crate::attention::{AttentionOp, AttnInputs, AttnMask, AttnPolicy, AttnScale};
 use crate::exec_policy::MlxExecPolicy;
 use crate::patchify::{patchify_2d, unpatchify_2d};
 use crate::qkv::{merge_heads, split_heads, transpose_heads};
@@ -414,6 +414,26 @@ impl LayerBackend for MlxLayerBackend {
         )
     }
 
+    fn sdpa_bhsd_nag(
+        &self,
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: Option<f64>,
+        additive_mask: Option<&Array>,
+        nag: AttnNag<'_>,
+        plan: AttentionPlan<'_>,
+    ) -> Result<Array> {
+        crate::nag::attend(
+            AttnInputs::new(q, k, v)
+                .with_mask(additive_mask.map_or(AttnMask::None, AttnMask::Additive))
+                .with_nag(nag),
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_scale(scale.map_or(AttnScale::Default, |s| AttnScale::Explicit(s as f32))),
+        )
+    }
+
     fn patchify_2d(&self, x: &Array, patch_size: usize, order: PatchOrder) -> Result<Array> {
         patchify_2d(x, patch_size, order)
     }
@@ -550,6 +570,60 @@ mod tests {
             let zeroed = b.repeat(&x, &[0]).unwrap();
             assert_eq!(zeroed.shape(), &[0]);
         });
+    }
+
+    #[test]
+    fn layer_backend_nag_matches_shared_op() {
+        let ramp = |shape: [i32; 4], step: f32| {
+            let values: Vec<f32> = (0..shape.iter().product::<i32>())
+                .map(|i| (i as f32 * step).sin())
+                .collect();
+            Array::from_slice(&values, &shape)
+        };
+        let bits = |a: &Array| -> Vec<u32> {
+            let flat = a.reshape(&[-1]).unwrap();
+            flat.as_slice::<f32>().iter().map(|x| x.to_bits()).collect()
+        };
+        let layout = gen_core::nag::NagLayout::cached_prefix(3, 7, 2).unwrap();
+        let config = gen_core::NagConfig {
+            negative_prompt: "blur".into(),
+            ..Default::default()
+        };
+        let nag = AttnNag {
+            layout: &layout,
+            config: &config,
+        };
+        let q = ramp([1, 2, 7, 64], 0.37);
+        let k = ramp([1, 2, 12, 64], 0.53);
+        let v = ramp([1, 2, 12, 64], 0.71);
+        let mask = ramp([1, 1, 7, 12], 1.3);
+        let cancel = crate::CancelFlag::new();
+        let plan = AttentionPlan::UNBOUNDED.with_cancel(&cancel);
+        let backend = |scale: Option<f64>, mask: Option<&Array>| {
+            MlxLayerBackend.sdpa_bhsd_nag(&q, &k, &v, scale, mask, nag, plan)
+        };
+
+        let shared = |scale: AttnScale, mask: AttnMask<'_>| {
+            crate::nag::attend(
+                AttnInputs::new(&q, &k, &v).with_mask(mask).with_nag(nag),
+                AttnPolicy::dense().with_scale(scale),
+            )
+            .unwrap()
+        };
+        let masked = shared(AttnScale::Default, AttnMask::Additive(&mask));
+        let unmasked = shared(AttnScale::Explicit(0.25), AttnMask::None);
+        assert_eq!(
+            bits(&backend(None, Some(&mask)).unwrap()),
+            bits(&masked),
+            "default scale with a packed mask"
+        );
+        assert_eq!(bits(&backend(Some(0.25), None).unwrap()), bits(&unmasked));
+        assert_ne!(bits(&masked), bits(&unmasked));
+
+        cancel.cancel();
+        assert!(matches!(backend(None, None), Err(Error::Canceled)));
+        let undeclared = crate::nag::attend(AttnInputs::new(&q, &k, &v), AttnPolicy::dense());
+        assert!(matches!(undeclared, Err(Error::Unsupported(_))));
     }
 
     #[test]

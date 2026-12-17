@@ -19,7 +19,7 @@ use candle_gen::testkit::tensor_max_abs_diff_host;
 use candle_gen_flux2::config::Flux2Config;
 use candle_gen_flux2::pipeline::{prepare_grid_ids, prepare_text_ids};
 use candle_gen_flux2::{
-    Flux2ControlBranch, Flux2ControlTransformer, Flux2Transformer, CONTROL_IN_DIM,
+    Flux2ControlBranch, Flux2ControlTransformer, Flux2Nag, Flux2Transformer, CONTROL_IN_DIM,
 };
 
 const TS: f32 = 500.0;
@@ -337,5 +337,108 @@ fn scale_nonzero_injects_and_stays_finite() {
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED control_parity::scale_nonzero_injects_and_stays_finite"
+    );
+}
+
+/// NAG through the whole FLUX.2 DiT (SW-7518), on the edit layout `[target, references]` and the
+/// control route: a negative caption equal to the prompt reproduces the unguided forward, a distinct
+/// one moves it, and NAG with active PAG is refused.
+#[test]
+#[ignore = "model inference; explicit model workflow only"]
+fn nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides() {
+    use candle_gen::gen_core::attention_budget::{AttentionBudget, AttentionPlan};
+    use candle_gen::gen_core::{CancelFlag, NagConfig};
+
+    let f = Fixture::build();
+    let dev = Device::Cpu;
+    let cfg = tiny();
+    let plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(u64::MAX, false));
+    let cancel = CancelFlag::default();
+    let config = NagConfig {
+        negative_prompt: "blurry".into(),
+        ..Default::default()
+    };
+    // The edit image stream: the 2x2 target, then a 1x2 reference grid at t = 10.
+    let target_rows = f.hidden.dims()[1];
+    let reference = randn(0.0, 1.0, &[1, 2, cfg.in_channels], &dev);
+    let hidden = Tensor::cat(&[&f.hidden, &reference], 1).unwrap();
+    let mut img_ids = f.img_ids.clone();
+    img_ids.extend([[10, 0, 0, 0], [10, 0, 1, 0]]);
+    let negative = randn(0.0, 1.0, &[1, 2, cfg.joint_attention_dim], &dev);
+    let negative_ids = prepare_text_ids(2);
+    let base = |negative: Option<(&Tensor, &[[i64; 4]])>, pag: Option<(&[u32], usize)>| {
+        f.base.forward_with_memory_pag(
+            &hidden,
+            &f.encoder,
+            &img_ids,
+            &f.txt_ids,
+            TS,
+            None,
+            plan,
+            usize::MAX,
+            &cancel,
+            pag,
+            negative.map(|(negative, negative_ids)| Flux2Nag {
+                negative,
+                negative_ids,
+                target_rows,
+                config: &config,
+            }),
+        )
+    };
+    let unguided = base(None, None).unwrap();
+    let identical = base(Some((&f.encoder, &f.txt_ids)), None).unwrap();
+    let drift = tensor_max_abs_diff_host(&unguided, &identical);
+    assert!(drift < 1e-4, "identical negative caption drifted {drift}");
+    let guided = base(Some((&negative, &negative_ids)), None).unwrap();
+    assert_eq!(guided.dims(), unguided.dims());
+    let moved = tensor_max_abs_diff_host(&unguided, &guided);
+    assert!(
+        moved > 100.0 * drift.max(f32::EPSILON),
+        "a distinct negative caption must guide: moved {moved}, identical drift {drift}"
+    );
+    assert!(base(Some((&negative, &negative_ids)), Some((&[0], target_rows))).is_err());
+
+    // The control route: the branch reads the positive caption, NAG guides the base DiT.
+    let control = |negative: Option<(&Tensor, &[[i64; 4]])>| {
+        f.control
+            .forward_with_memory_pag(
+                &f.hidden,
+                &f.encoder,
+                &f.img_ids,
+                &f.txt_ids,
+                TS,
+                None,
+                &f.control_context,
+                0.8,
+                plan,
+                usize::MAX,
+                &cancel,
+                None,
+                negative.map(|(negative, negative_ids)| Flux2Nag {
+                    negative,
+                    negative_ids,
+                    target_rows,
+                    config: &config,
+                }),
+            )
+            .unwrap()
+    };
+    let control_unguided = control(None);
+    let control_drift =
+        tensor_max_abs_diff_host(&control_unguided, &control(Some((&f.encoder, &f.txt_ids))));
+    assert!(
+        control_drift < 1e-4,
+        "control identical caption drifted {control_drift}"
+    );
+    let control_moved = tensor_max_abs_diff_host(
+        &control_unguided,
+        &control(Some((&negative, &negative_ids))),
+    );
+    assert!(control_moved > 100.0 * control_drift.max(f32::EPSILON));
+
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED control_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides"
     );
 }

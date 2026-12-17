@@ -503,6 +503,8 @@ pub(crate) struct EditSampling<'a> {
     pub references: &'a [Tensor],
     pub use_cache: bool,
     pub images_per_prompt: usize,
+    /// Active NAG; CFG and PAG are off with it.
+    pub nag: Option<&'a candle_gen::gen_core::NagConfig>,
 }
 impl EditSampling<'_> {
     pub(crate) fn run(
@@ -551,7 +553,25 @@ impl EditSampling<'_> {
                         cancel,
                     )
                 };
-                let prediction = predict(&self.positive[row], &[])?;
+                let prediction = match self.nag {
+                    Some(config) => self.transformer.forward_edit_nag(
+                        &current,
+                        sigma,
+                        crate::transformer::EditConditioning {
+                            context: &self.positive[row],
+                            references: self.references,
+                            cache: cache.as_ref(),
+                        },
+                        crate::transformer::NagText {
+                            negative: self.negative.get(row).ok_or_else(|| {
+                                Error::Msg("MOSS NAG negative conditioning is missing".into())
+                            })?,
+                            config,
+                        },
+                        cancel,
+                    )?,
+                    None => predict(&self.positive[row], &[])?,
+                };
                 let negative = if self.resolved.guidance != 1. {
                     Some(predict(&self.negative[row], &[])?)
                 } else {

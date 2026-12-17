@@ -90,6 +90,18 @@ pub(crate) fn context(device: &Device) -> Result<Tensor> {
     )?)
 }
 
+/// The fixture conditioner's context for a NAG request's negative prompt (SW-7522): three text
+/// rows, unlike any of [`context`]'s.
+pub(crate) fn negative_context(device: &Device) -> Result<Tensor> {
+    Ok(Tensor::from_vec(
+        (0..3 * 40)
+            .map(|i| 0.4 - (i % 7) as f32 / 9.0)
+            .collect::<Vec<_>>(),
+        (1, 3, 40),
+        device,
+    )?)
+}
+
 /// Frames whose pixels are a digest of the denoised latents, so two renders compare by content.
 pub(crate) fn decode_video(
     frames: usize,

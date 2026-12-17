@@ -368,10 +368,62 @@ struct Components {
     tok: Arc<gen_core_tokenizer::TextTokenizer>,
 }
 
+#[derive(Clone)]
 struct Ti2vConditioning {
     clean: Tensor,
     mask: Tensor,
     mask_tokens: Tensor,
+    /// Latent frames that carry clean conditioning (reference image, keyframes); NAG leaves their
+    /// tokens unguided (SW-7522).
+    pinned: Vec<usize>,
+}
+
+/// NAG on the TI2V-5B route (SW-7522), declared by the route and read back by every request check.
+pub fn ti2v_nag_capability() -> gen_core::NagCapability {
+    gen_core_family::wan_nag::wan_ti2v_5b_nag_capability()
+}
+
+/// The NAG query rows of a token grid `(frames, h, w)` whose `pinned` latent frames carry clean
+/// conditioning: those frames stay unguided, every other video token is guided (SW-7522).
+pub(crate) fn video_nag_queries(
+    grid: (usize, usize, usize),
+    temporal_patch: usize,
+    pinned: &[usize],
+) -> Vec<candle_gen::gen_core::nag::NagSpan> {
+    gen_core_family::wan_nag::video_query_spans(grid.0, grid.1 * grid.2, |frame| {
+        pinned
+            .iter()
+            .any(|&latent| latent / temporal_patch.max(1) == frame)
+    })
+}
+
+/// The NAG receipt of a finished Wan render: the resolved controls and the executed steps.
+pub(crate) fn nag_execution_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    steps: u32,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    Ok(descriptor
+        .capabilities
+        .resolve_nag(req)?
+        .filter(|_| steps > 0)
+        .map(|config| config.execution_report(steps)))
+}
+
+/// Embed the NAG negative prompt for `dit` (SW-7522): the raw UMT5 context through this DiT's own
+/// text projection, so an A14B expert always reads its own negative keys.
+pub(crate) fn embed_nag(
+    dit: &WanTransformer,
+    raw: Option<&Tensor>,
+    config: Option<&gen_core::NagConfig>,
+) -> CResult<Option<(Tensor, gen_core::NagConfig)>> {
+    match (raw, config) {
+        (Some(raw), Some(config)) => Ok(Some((dit.embed_text(raw)?, config.clone()))),
+        (None, None) => Ok(None),
+        _ => Err(CandleError::Msg(
+            "wan NAG: the negative prompt was not encoded".into(),
+        )),
+    }
 }
 
 struct Pipeline {
@@ -754,12 +806,18 @@ impl Pipeline {
             &self.device,
         )?;
         let init = pipeline::ti2v_blend(&clean, &mask, noise)?;
+        let pinned = pins
+            .iter()
+            .filter(|&&(_, strength)| strength > 0.0)
+            .map(|&(frame, _)| frame)
+            .collect();
         Ok((
             init,
             Some(Ti2vConditioning {
                 clean,
                 mask,
                 mask_tokens,
+                pinned,
             }),
         ))
     }
@@ -782,6 +840,7 @@ impl Pipeline {
         dit: &WanTransformer,
         ctx_pos: &Tensor,
         ctx_neg: Option<&Tensor>,
+        nag: Option<&(Tensor, gen_core::NagConfig)>,
         guidance: f64,
         cos: &Tensor,
         sin: &Tensor,
@@ -838,6 +897,24 @@ impl Pipeline {
                     "applied",
                 );
             }
+            // NAG (SW-7522): the text cross-attention guides the generated video tokens; pinned
+            // TI2V conditioning frames keep the positive result.
+            let pos_kv = match nag {
+                Some((negative, config)) => {
+                    let (_, _, frames, h, w) = latents0.dims5()?;
+                    let (pt, ph, pw) = self.dit_cfg.patch;
+                    let pinned = ti2v.map_or(&[][..], |conditioning| &conditioning.pinned);
+                    let queries = video_nag_queries((frames / pt, h / ph, w / pw), pt, pinned);
+                    let binding = transformer::WanCrossNag::new(
+                        ctx_pos.dim(1)?,
+                        negative.clone(),
+                        &queries,
+                        config.clone(),
+                    )?;
+                    dit.bind_cross_nag(pos_kv, &binding)?
+                }
+                None => pos_kv,
+            };
             let latents = if let Some(phase) = phase {
                 if ti2v.is_some() {
                     return Err(CandleError::Unsupported(
@@ -963,6 +1040,7 @@ impl Pipeline {
     fn render(
         &self,
         req: &GenerationRequest,
+        nag: Option<&gen_core::NagConfig>,
         components: impl FnOnce() -> gen_core::Result<Components>,
         observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
@@ -977,21 +1055,26 @@ impl Pipeline {
         crate::sc20686_observer::observe("process-start", 0, 0, 0);
         let latents = {
             // Text encode (pos + optional neg for CFG), then project to the DiT context once.
-            let (_pos_embeds, ctx_pos, ctx_neg) = candle_gen::gen_core::with_prompt_encoding(
-                on_progress,
-                || -> std::result::Result<_, candle_gen::CandleError> {
-                    let pos_embeds = self.encode(&comps, &req.prompt)?;
-                    crate::sc20686_observer::observe("weights-loaded", 0, 0, 0);
-                    let ctx_pos = comps.dit.embed_text(&pos_embeds)?;
-                    let ctx_neg = if knobs.guidance > 1.0 {
-                        let neg = req.negative_prompt.as_deref().unwrap_or(NEGATIVE_FALLBACK);
-                        Some(comps.dit.embed_text(&self.encode(&comps, neg)?)?)
-                    } else {
-                        None
-                    };
-                    Ok((pos_embeds, ctx_pos, ctx_neg))
-                },
-            )?;
+            let (_pos_embeds, ctx_pos, ctx_neg, ctx_nag) =
+                candle_gen::gen_core::with_prompt_encoding(
+                    on_progress,
+                    || -> std::result::Result<_, candle_gen::CandleError> {
+                        let pos_embeds = self.encode(&comps, &req.prompt)?;
+                        crate::sc20686_observer::observe("weights-loaded", 0, 0, 0);
+                        let ctx_pos = comps.dit.embed_text(&pos_embeds)?;
+                        let ctx_neg = if knobs.guidance > 1.0 {
+                            let neg = req.negative_prompt.as_deref().unwrap_or(NEGATIVE_FALLBACK);
+                            Some(comps.dit.embed_text(&self.encode(&comps, neg)?)?)
+                        } else {
+                            None
+                        };
+                        let raw_nag = nag
+                            .map(|config| self.encode(&comps, &config.negative_prompt))
+                            .transpose()?;
+                        let ctx_nag = embed_nag(&comps.dit, raw_nag.as_ref(), nag)?;
+                        Ok((pos_embeds, ctx_pos, ctx_neg, ctx_nag))
+                    },
+                )?;
             let (t_lat, h_lat, w_lat, cos, sin) = self.geometry(req, knobs.frames)?;
             let noise =
                 pipeline::create_noise(knobs.seed, Z_DIM, t_lat, h_lat, w_lat, &self.device)?;
@@ -1003,6 +1086,7 @@ impl Pipeline {
                 &comps.dit,
                 &ctx_pos,
                 ctx_neg.as_ref(),
+                ctx_nag.as_ref(),
                 knobs.guidance,
                 &cos,
                 &sin,
@@ -1059,6 +1143,7 @@ impl Pipeline {
     fn render_sequential(
         &self,
         req: &GenerationRequest,
+        nag: Option<&gen_core::NagConfig>,
         observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
@@ -1104,6 +1189,7 @@ impl Pipeline {
         let mut state = SeqState {
             pos: None,
             neg: None,
+            nag: None,
             latents: None,
             active: None,
             on_progress: &mut *on_progress,
@@ -1127,6 +1213,9 @@ impl Pipeline {
                     } else {
                         None
                     };
+                    st.nag = nag
+                        .map(|config| self.encode_raw(&tok, te, &config.negative_prompt))
+                        .transpose()?;
                     Ok::<_, CandleError>(())
                 })?;
                 Ok(())
@@ -1155,6 +1244,7 @@ impl Pipeline {
                     Some(neg) => Some(dit.embed_text(&neg)?),
                     None => None,
                 };
+                let ctx_nag = embed_nag(dit, st.nag.take().as_ref(), nag)?;
                 let (cos, sin, latents0, ti2v) = match native_inputs {
                     Some(inputs) => inputs,
                     None => prepare_inputs()?,
@@ -1163,6 +1253,7 @@ impl Pipeline {
                     dit,
                     &ctx_pos,
                     ctx_neg.as_ref(),
+                    ctx_nag.as_ref(),
                     knobs.guidance,
                     &cos,
                     &sin,
@@ -1224,7 +1315,7 @@ impl RenderKnobs {
                 .steps
                 .map(|s| s as usize)
                 .unwrap_or(DEFAULT_STEPS as usize),
-            frames: req.frames.unwrap_or(DEFAULT_FRAMES),
+            frames: resolved_frames(req),
             fps: req.fps.unwrap_or(DEFAULT_FPS),
             guidance: req.guidance.unwrap_or(DEFAULT_GUIDANCE) as f64,
             seed,
@@ -1246,6 +1337,8 @@ struct SeqState<'a, 'o> {
     pos: Option<Tensor>,
     /// Raw UMT5 negative context (CFG only, else `None`), same lifetime as [`Self::pos`].
     neg: Option<Tensor>,
+    /// Raw UMT5 context of the NAG negative prompt (NAG only), same lifetime as [`Self::pos`].
+    nag: Option<Tensor>,
     /// Working latents: seeded before staging, denoised in stage 2 (survives the TE drop), decoded in
     /// stage 3 (survives the DiT drop).
     latents: Option<Tensor>,
@@ -1337,8 +1430,9 @@ impl WanGenerator {
         if let Some(prepared) = &self.i2v_memory {
             i2v_memory_strategy::validate_active_request(prepared, req)?;
         }
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
         run_serialized_request(&self.lifecycle, || {
-            let frames = req.frames.unwrap_or(DEFAULT_FRAMES);
+            let frames = resolved_frames(req);
             let (latent_frames, latent_height, latent_width) =
                 pipeline::latent_dims(frames, req.width, req.height);
             let _campaign = crate::sc20686_observer::activate_requested(
@@ -1374,10 +1468,11 @@ impl WanGenerator {
                             &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
                         )
                     })?;
-                    pipe.render_sequential(req, observer, on_progress)?
+                    pipe.render_sequential(req, nag, observer, on_progress)?
                 }
                 OffloadPolicy::Resident => pipe.render(
                     req,
+                    nag,
                     || self.components(&pipe, needs_ti2v_encoder(req)),
                     observer,
                     on_progress,
@@ -1419,6 +1514,37 @@ impl WanGenerator {
     }
 }
 
+/// Denoise steps a TI2V-5B request executes.
+fn ti2v_steps(req: &GenerationRequest) -> u32 {
+    req.steps.unwrap_or(DEFAULT_STEPS)
+}
+
+/// The clip length a TI2V-5B request renders: its `frames`, or the route default when unset. The
+/// render, the keyframe bounds check and the NAG workspace price all read this one value.
+fn resolved_frames(req: &GenerationRequest) -> u32 {
+    req.frames.unwrap_or(DEFAULT_FRAMES)
+}
+
+/// Extra live bytes an active NAG request adds to a TI2V-5B render (SW-7522), priced at the
+/// geometry the render runs: the validated canvas (exact, on the [`SIZE_MULTIPLE`] lattice) and the
+/// clip [`resolved_frames`] gives, so an omitted `frames` is priced at the route default rather than
+/// refused. `Ok(None)` without active NAG; a request the route refuses returns the route's error
+/// instead of a price for a geometry that never runs.
+fn ti2v_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    if descriptor.capabilities.resolve_nag(req)?.is_none() {
+        return Ok(None);
+    }
+    validate_dense_request(descriptor, req)?;
+    gen_core::nag_request_workspace_bytes(
+        &descriptor.capabilities,
+        req,
+        gen_core::NagRequestShape::of(req).with_frames(resolved_frames(req)),
+    )
+}
+
 fn needs_ti2v_encoder(req: &GenerationRequest) -> bool {
     req.conditioning.iter().any(|conditioning| {
         matches!(
@@ -1449,6 +1575,7 @@ fn validate_dense_request(
     req: &GenerationRequest,
 ) -> gen_core::Result<()> {
     descriptor.capabilities.validate_request(MODEL_ID, req)?;
+    descriptor.capabilities.resolve_nag(req)?;
     if req.prompt.trim().is_empty() {
         return Err(gen_core::Error::Msg("wan: prompt must not be empty".into()));
     }
@@ -1526,7 +1653,7 @@ fn validate_dense_request(
         ));
     }
     if !req.keyframes().is_empty() {
-        let frames = req.frames.unwrap_or(DEFAULT_FRAMES) as usize;
+        let frames = resolved_frames(req) as usize;
         let t_lat = (frames - 1) / config::VAE_STRIDE_TEMPORAL as usize + 1;
         for keyframe in req.keyframes() {
             let index = if keyframe.frame_idx < 0 {
@@ -1589,6 +1716,13 @@ impl Generator for WanGenerator {
         validate_dense_request(&self.descriptor, req)
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        ti2v_nag_workspace_bytes(&self.descriptor, req)
+    }
+
     fn generate_with_report(
         &self,
         req: &GenerationRequest,
@@ -1599,6 +1733,7 @@ impl Generator for WanGenerator {
         });
         let mut report = gen_core::GenerationReport::from_output(out?);
         report.step_cache = step_cache;
+        report.nag = nag_execution_report(&self.descriptor, req, ti2v_steps(req))?;
         Ok(report)
     }
 
@@ -1627,6 +1762,7 @@ impl Generator for WanGenerator {
             });
             let mut report = gen_core::GenerationReport::from_output(out?);
             report.step_cache = step_cache;
+            report.nag = nag_execution_report(&self.descriptor, req, ti2v_steps(req))?;
             Ok(report)
         })
     }
@@ -1728,9 +1864,10 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
                 supports_guidance: true,
                 ..Default::default()
             },
-            denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
-                "wan2_2_ti2v_5b_dit",
-            )),
+            denoiser: gen_core::ModelBinding::family_model(
+                gen_core::FamilyModelSpec::new("wan2_2_ti2v_5b_dit")
+                    .with_nag(ti2v_nag_capability()),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z48_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::WAN_Z48_LATENT_SPACE),
@@ -2261,6 +2398,348 @@ mod tests {
     use candle_gen::gen_core::ConditioningKind;
     use std::collections::HashMap;
 
+    fn nag_request(guidance: Option<f32>) -> GenerationRequest {
+        GenerationRequest {
+            prompt: "a cat walking across a sunny garden".into(),
+            guidance,
+            steps: Some(2),
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry, distorted".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The request with its NAG made inactive three ways: absent, `phi` 0 and `alpha` 0.
+    pub(crate) fn inactive_nag_requests(req: &GenerationRequest) -> [GenerationRequest; 3] {
+        let mut absent = req.clone();
+        absent.features.nag = None;
+        let mut phi = req.clone();
+        phi.features
+            .nag
+            .as_mut()
+            .expect("an active NAG request")
+            .phi = 0.0;
+        let mut alpha = req.clone();
+        alpha
+            .features
+            .nag
+            .as_mut()
+            .expect("an active NAG request")
+            .alpha = 0.0;
+        [absent, phi, alpha]
+    }
+
+    /// SW-7522 (Codex finding 1): an active NAG request on TI2V-5B is priced at the geometry the
+    /// render runs. An omitted `frames` prices the route's default clip exactly like the explicit
+    /// default (the shared default law would refuse it), a request `duration` changes nothing (Wan
+    /// never derives frames from it), inactive NAG costs nothing, and an off-grid canvas the route
+    /// refuses is never priced. Pure arithmetic: no weights load.
+    #[test]
+    fn ti2v_nag_workspace_prices_the_rendered_clip() {
+        let descriptor = descriptor();
+        let request = |frames: Option<u32>| GenerationRequest {
+            width: 832,
+            height: 480,
+            count: 1,
+            frames,
+            ..nag_request(Some(1.0))
+        };
+        let price = |req: &GenerationRequest| ti2v_nag_workspace_bytes(&descriptor, req);
+
+        let omitted = price(&request(None)).expect("an omitted clip is priced");
+        assert!(omitted.is_some_and(|bytes| bytes > 0));
+        assert_eq!(omitted, price(&request(Some(DEFAULT_FRAMES))).unwrap());
+        let generator = crate::provider_registry()
+            .unwrap()
+            .load(
+                MODEL_ID,
+                &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
+            )
+            .unwrap();
+        assert_eq!(
+            generator
+                .request_nag_workspace_bytes(&request(None))
+                .unwrap(),
+            omitted,
+            "the generator's override prices through the route's own resolver"
+        );
+        assert!(
+            gen_core::nag_request_workspace_bytes(
+                &descriptor.capabilities,
+                &request(None),
+                gen_core::NagRequestShape::of(&request(None)),
+            )
+            .is_err(),
+            "the shared default law refuses the omitted clip the override resolves"
+        );
+        assert!(
+            price(&request(Some(5))).unwrap() < omitted,
+            "the clip length drives the price"
+        );
+
+        let mut timed = request(None);
+        timed.duration = Some(1.0);
+        assert_eq!(price(&timed).unwrap(), omitted);
+
+        for off in inactive_nag_requests(&request(None)) {
+            assert_eq!(price(&off).unwrap(), None);
+        }
+
+        let mut off_grid = request(None);
+        (off_grid.width, off_grid.height) = (838, 486);
+        assert!(
+            !matches!(price(&off_grid), Ok(Some(_))),
+            "a canvas the route refuses is never priced"
+        );
+    }
+
+    /// SW-7522: every Candle Wan route declares NAG on its denoiser through the shared route
+    /// declaration (the same one the MLX provider of the route declares), with CFG off at guidance
+    /// 1.0, the route's own default guidance, and a workspace that counts every token frame.
+    /// The request check reads that declaration: CFG on (explicitly or by the route default) and
+    /// PAG refuse with a typed error, and phi 0, alpha 0 or no NAG resolve to no guidance at all.
+    #[test]
+    fn wan_routes_declare_nag_and_refuse_cfg_and_pag() {
+        use gen_core_family::wan_nag;
+        for (route, capability) in [
+            (route_ti2v(), wan_nag::wan_ti2v_5b_nag_capability()),
+            (
+                wan14b::route_t2v_14b(),
+                wan_nag::wan_a14b_t2v_nag_capability(),
+            ),
+            (
+                wan14b::route_i2v_14b(),
+                wan_nag::wan_a14b_i2v_nag_capability(),
+            ),
+            (model_vace::route(), wan_nag::wan_vace_nag_capability()),
+            (
+                model_vace_fun::route(),
+                wan_nag::wan_vace_fun_nag_capability(),
+            ),
+        ] {
+            let route_default = route.defaults.guidance;
+            let descriptor = route.compute_descriptor();
+            let id = descriptor.id;
+            let capabilities = &descriptor.capabilities;
+            assert_eq!(capabilities.nag, Some(capability), "{id}");
+            assert_eq!(
+                Some(capability.default_guidance),
+                route_default,
+                "{id}: the declared default is the route default"
+            );
+            assert!(
+                capabilities.nag.unwrap().workspace.is_some(),
+                "{id} prices the NAG workspace"
+            );
+            assert_eq!(
+                capability.video,
+                Some(wan_nag::WAN_VIDEO_ROWS),
+                "{id} counts every token frame"
+            );
+            let on = nag_request(Some(1.0));
+            assert!(capabilities.resolve_nag(&on).unwrap().is_some(), "{id}");
+            assert!(
+                capabilities.resolve_nag(&nag_request(Some(4.0))).is_err(),
+                "{id}"
+            );
+            assert!(
+                capabilities.resolve_nag(&nag_request(None)).is_err(),
+                "{id}: the route default is CFG"
+            );
+            let mut pag = nag_request(Some(1.0));
+            pag.features.pag = Some(gen_core::PagConfig {
+                scale: 1.5,
+                ..Default::default()
+            });
+            assert!(capabilities.resolve_nag(&pag).is_err(), "{id}");
+            for off in [
+                |config: &mut gen_core::NagConfig| config.phi = 0.0,
+                |config: &mut gen_core::NagConfig| config.alpha = 0.0,
+            ] {
+                let mut request = nag_request(Some(1.0));
+                off(request.features.nag.as_mut().unwrap());
+                assert!(
+                    capabilities.resolve_nag(&request).unwrap().is_none(),
+                    "{id}"
+                );
+            }
+            let plain = GenerationRequest {
+                features: gen_core::FeatureParams::default(),
+                ..nag_request(Some(4.0))
+            };
+            assert!(capabilities.resolve_nag(&plain).unwrap().is_none(), "{id}");
+            assert_eq!(
+                nag_execution_report(&descriptor, &on, 2)
+                    .unwrap()
+                    .map(|report| report.active_steps),
+                Some(2),
+                "{id} reports the executed NAG steps"
+            );
+            assert!(nag_execution_report(&descriptor, &plain, 2)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    /// SW-7522: the TI2V-5B query rows leave the pinned conditioning frames (a reference image or
+    /// keyframes) unguided and guide every generated frame.
+    #[test]
+    fn ti2v_nag_queries_leave_pinned_frames_unguided() {
+        use candle_gen::gen_core::nag::NagSpan;
+        assert_eq!(
+            video_nag_queries((3, 2, 2), 1, &[]),
+            vec![NagSpan::target(12)]
+        );
+        assert_eq!(
+            video_nag_queries((3, 2, 2), 1, &[0]),
+            vec![NagSpan::shared(4), NagSpan::target(8)]
+        );
+        assert_eq!(
+            video_nag_queries((3, 2, 2), 1, &[0, 2]),
+            vec![NagSpan::shared(4), NagSpan::target(4), NagSpan::shared(4)]
+        );
+    }
+
+    /// SW-7522 TI2V-5B provider denoise with NAG, weight-free: the request resolves NAG through the
+    /// route capability, guided denoising moves the generated frame while the pinned first frame
+    /// stays the clean conditioning bit for bit, the production denoise leaves the pinned frame's
+    /// rows unguided (guiding them too moves the generated frame), and a request with phi 0 or
+    /// alpha 0 denoises bit-identically to one without NAG.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical() {
+        let dev = Device::Cpu;
+        let mut pipe = tiny_pipeline(Path::new("."), vec![]);
+        let cfg = crate::transformer::tests::tiny_cfg();
+        pipe.dit_cfg = cfg;
+        let dit = WanTransformer::new(
+            &cfg,
+            VarBuilder::from_tensors(
+                crate::transformer::tests::tiny_dit_tensors(&cfg, &dev),
+                DType::F32,
+                &dev,
+            ),
+        )
+        .unwrap();
+        let descriptor = descriptor();
+        let request = nag_request(Some(1.0));
+        let config = descriptor.capabilities.resolve_nag(&request).unwrap();
+        let ctx_pos = dit
+            .embed_text(&Tensor::randn(0f32, 1f32, (1, 3, cfg.text_dim), &dev).unwrap())
+            .unwrap();
+        let raw_negative = Tensor::randn(0f32, 1f32, (1, 5, cfg.text_dim), &dev).unwrap();
+        let nag = embed_nag(&dit, Some(&raw_negative), config).unwrap();
+        assert!(nag.is_some());
+
+        // Two latent frames of 2x2 tokens; the first carries a reference image at full strength.
+        let (t_lat, h_lat, w_lat) = (2, 4, 4);
+        let (mask, mask_tokens) =
+            pipeline::build_ti2v_mask(&[(0, 1.0)], 16, t_lat, h_lat, w_lat, cfg.patch, &dev)
+                .unwrap();
+        let clean = Tensor::randn(0f32, 1f32, (1, 16, t_lat, h_lat, w_lat), &dev).unwrap();
+        let noise = Tensor::randn(0f32, 1f32, (1, 16, t_lat, h_lat, w_lat), &dev).unwrap();
+        let latents0 = pipeline::ti2v_blend(&clean, &mask, &noise).unwrap();
+        let conditioning = Ti2vConditioning {
+            clean: clean.clone(),
+            mask,
+            mask_tokens,
+            pinned: vec![0],
+        };
+        let (cos, sin) = WanRope::new(&cfg).cos_sin(2, 2, 2, &dev).unwrap();
+        let knobs = RenderKnobs {
+            steps: 2,
+            frames: 5,
+            fps: 16,
+            guidance: 1.0,
+            seed: 7,
+            sampler: Sampler::parse(Some("euler")),
+            shift: 5.0,
+        };
+        let run_with = |nag: Option<&(Tensor, gen_core::NagConfig)>,
+                        req: &GenerationRequest,
+                        conditioning: &Ti2vConditioning| {
+            pipe.denoise(
+                &dit,
+                &ctx_pos,
+                None,
+                nag,
+                1.0,
+                &cos,
+                &sin,
+                latents0.clone(),
+                Some(conditioning),
+                &knobs,
+                req,
+                None,
+                &mut |_| {},
+            )
+            .unwrap()
+        };
+        let run = |nag: Option<&(Tensor, gen_core::NagConfig)>, req: &GenerationRequest| {
+            run_with(nag, req, &conditioning)
+        };
+        let plain_request = GenerationRequest {
+            features: gen_core::FeatureParams::default(),
+            ..request.clone()
+        };
+        let plain = run(None, &plain_request);
+        let proved = |latents: Tensor| -> std::result::Result<Tensor, CandleError> { Ok(latents) };
+        let guided = __model_proof_output!(proved(run(nag.as_ref(), &request))).unwrap();
+        let frame = |t: &Tensor, index: usize| t.narrow(2, index, 1).unwrap();
+        let diff = candle_gen::testkit::tensor_max_abs_diff;
+        assert_eq!(
+            diff(&frame(&guided, 0), &frame(&clean, 0)),
+            0.0,
+            "the pinned conditioning frame stays clean"
+        );
+        assert!(
+            diff(&frame(&guided, 1), &frame(&plain, 1)) > 1e-4,
+            "NAG guides the generated frame"
+        );
+        // The post-step blend resets the pinned frame whatever the DiT predicts there, so its
+        // latent proves nothing about the span. The span shows on the generated frame instead:
+        // through the second block's self-attention, the pinned rows' cross-attention output
+        // reaches frame 1. The same denoise with every row a target (the pinned span dropped)
+        // must therefore move frame 1 away from the production run.
+        let all_target = Ti2vConditioning {
+            pinned: Vec::new(),
+            ..conditioning.clone()
+        };
+        let all_target_run = run_with(nag.as_ref(), &request, &all_target);
+        assert!(
+            diff(&frame(&all_target_run, 1), &frame(&guided, 1)) > 1e-5,
+            "the production denoise leaves the pinned frame's rows unguided"
+        );
+        assert_eq!(
+            diff(&frame(&all_target_run, 0), &frame(&clean, 0)),
+            0.0,
+            "the blend still pins frame 0 when it is guided"
+        );
+        for off in [
+            |config: &mut gen_core::NagConfig| config.phi = 0.0,
+            |config: &mut gen_core::NagConfig| config.alpha = 0.0,
+        ] {
+            let mut off_request = request.clone();
+            off(off_request.features.nag.as_mut().unwrap());
+            let resolved = descriptor.capabilities.resolve_nag(&off_request).unwrap();
+            assert!(resolved.is_none());
+            let off_nag = embed_nag(&dit, None, resolved).unwrap();
+            assert_eq!(
+                diff(&run(off_nag.as_ref(), &off_request), &plain),
+                0.0,
+                "NAG off is bit-identical"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED tests::ti2v_nag_denoise_guides_generated_frames_and_off_is_bit_identical");
+    }
+
     #[test]
     fn video_plan_candle_5b_streams_native_codec_and_preserves_native_aliases() {
         let spec = LoadSpec::new(WeightsSource::Dir("/no-weights".into()));
@@ -2429,6 +2908,7 @@ mod tests {
         let pipe = tiny_pipeline(Path::new("."), vec![]);
         let result = pipe.render(
             &req,
+            None,
             || panic!("rejected scope must prevent component load or projection"),
             Some(&mut observer),
             &mut |_| panic!("rejected before preparation progress"),

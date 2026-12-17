@@ -481,6 +481,87 @@ impl CrossAttn {
     ) -> Result<Tensor> {
         let (b, n, _) = x.dims3()?;
         let m = kv.dim(1)?;
+        let (q, k, v, inner, scale) = self.project(x, kv)?;
+        let bias = kv_mask.map(|mask| caption_bias(mask, b, m)).transpose()?;
+        let budget = score_budget.unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
+        let ctx = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
+            &q,
+            &k,
+            &v,
+            scale,
+            bias.as_ref(),
+            softmax_last_dim,
+            budget,
+        )?;
+
+        let ctx = ctx.permute((0, 2, 1, 3))?.reshape((b, n, inner))?;
+        self.to_out.forward(&ctx)
+    }
+
+    /// [`forward`](Self::forward) with the NAG negative caption bound. The latent queries attend the
+    /// positive caption rows followed by the negative caption rows, each with its own padding mask,
+    /// through the shared NAG attention. Without NAG this is exactly [`forward`](Self::forward).
+    fn forward_nag(
+        &self,
+        x: &Tensor,
+        kv: &Tensor,
+        kv_mask: Option<&Tensor>,
+        nag: Option<&ProjectedNag<'_>>,
+        score_budget: Option<usize>,
+    ) -> Result<Tensor> {
+        use candle_gen::attention::{
+            attend_nag, attention_budget_from_usize, AttnInputs, AttnMask, AttnPolicy,
+        };
+        let Some(nag) = nag else {
+            return self.forward(x, kv, kv_mask, score_budget);
+        };
+        let (b, n, _) = x.dims3()?;
+        let (m, negative_rows) = (kv.dim(1)?, nag.caption.dim(1)?);
+        let text = Tensor::cat(&[kv, &nag.caption], 1)?;
+        let (q, k, v, inner, scale) = self.project(x, &text)?;
+        let mask = match (kv_mask, nag.mask.as_ref()) {
+            (None, None) => None,
+            (positive, negative) => {
+                let rows = |mask: Option<&Tensor>, len: usize| -> Result<Tensor> {
+                    match mask {
+                        Some(mask) => mask.to_dtype(DType::F32),
+                        None => Tensor::ones((b, len), DType::F32, x.device()),
+                    }
+                };
+                Some(Tensor::cat(
+                    &[&rows(positive, m)?, &rows(negative, negative_rows)?],
+                    1,
+                )?)
+            }
+        };
+        let bias = mask
+            .map(|mask| caption_bias(&mask, b, m + negative_rows))
+            .transpose()?;
+        let layout = candle_gen::gen_core::nag::NagLayout::cross(n, m, negative_rows)
+            .map_err(|err| candle_gen::candle_core::Error::Msg(err.to_string()))?;
+        let budget = score_budget.unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
+        let mut policy = AttnPolicy::dense().with_budget(attention_budget_from_usize(budget));
+        policy.scale = candle_gen::gen_core::attention::AttnScale::Explicit(scale as f32);
+        let mut inputs = AttnInputs::new(&q, &k, &v).with_nag(candle_gen::gen_core::nag::AttnNag {
+            layout: &layout,
+            config: nag.config,
+        });
+        if let Some(bias) = bias.as_ref() {
+            inputs = inputs.with_mask(AttnMask::Additive(bias));
+        }
+        let ctx = attend_nag("sana", inputs, policy).map_err(|err| match err {
+            candle_gen::CandleError::Candle(err) => err,
+            other => candle_gen::candle_core::Error::Msg(other.to_string()),
+        })?;
+        let ctx = ctx.permute((0, 2, 1, 3))?.reshape((b, n, inner))?;
+        self.to_out.forward(&ctx)
+    }
+
+    /// The query from `x` and the keys/values from the caption rows `kv`, as `[B, heads, len, hd]`,
+    /// with the inner width and the softmax scale.
+    fn project(&self, x: &Tensor, kv: &Tensor) -> Result<(Tensor, Tensor, Tensor, usize, f64)> {
+        let (b, n, _) = x.dims3()?;
+        let m = kv.dim(1)?;
 
         let q = self.to_q.forward(x)?;
         let q = match &self.norm_q {
@@ -506,34 +587,71 @@ impl CrossAttn {
         let q = split(&q, n)?; // [B,H,N,hd]
         let k = split(&k, m)?; // [B,H,M,hd]
         let v = split(&v, m)?; // [B,H,M,hd]
+        Ok((q, k, v, inner, scale))
+    }
+}
 
-        let bias = kv_mask
-            .map(|mask| -> Result<Tensor> {
-                let (mask_b, mask_m) = mask.dims2()?;
-                if (mask_b, mask_m) != (b, m) {
-                    return Err(candle_gen::candle_core::Error::Msg(format!(
-                        "SANA caption mask shape [{mask_b}, {mask_m}] != caption shape [{b}, {m}]"
-                    )));
-                }
-                // [B,M] -> [B,1,1,M], with real-token bias 0 and padding bias -1e9.
-                mask.to_dtype(DType::F32)?
-                    .reshape((b, 1, 1, m))?
-                    .affine(1e9, -1e9)
-            })
-            .transpose()?;
-        let budget = score_budget.unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
-        let ctx = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted(
-            &q,
-            &k,
-            &v,
-            scale,
-            bias.as_ref(),
-            softmax_last_dim,
-            budget,
-        )?;
+/// `[B, M]` caption mask (`1.0` real / `0.0` padding) → additive `[B, 1, 1, M]` score bias, with
+/// real-token bias 0 and padding bias -1e9.
+fn caption_bias(mask: &Tensor, b: usize, m: usize) -> Result<Tensor> {
+    let (mask_b, mask_m) = mask.dims2()?;
+    if (mask_b, mask_m) != (b, m) {
+        return Err(candle_gen::candle_core::Error::Msg(format!(
+            "SANA caption mask shape [{mask_b}, {mask_m}] != caption shape [{b}, {m}]"
+        )));
+    }
+    mask.to_dtype(DType::F32)?
+        .reshape((b, 1, 1, m))?
+        .affine(1e9, -1e9)
+}
 
-        let ctx = ctx.permute((0, 2, 1, 3))?.reshape((b, n, inner))?;
-        self.to_out.forward(&ctx)
+/// The NAG negative caption of a SANA render: the raw caption embedding
+/// (`[1 | B, M, caption_channels]`), its padding mask (`[1 | B, M]`), and the resolved controls. The
+/// trunk projects and normalizes it exactly like the positive caption.
+pub struct SanaNagCaption {
+    caption: Tensor,
+    mask: Option<Tensor>,
+    config: candle_gen::gen_core::NagConfig,
+}
+
+impl SanaNagCaption {
+    pub fn new(
+        caption: Tensor,
+        mask: Option<Tensor>,
+        config: candle_gen::gen_core::NagConfig,
+    ) -> Self {
+        Self {
+            caption,
+            mask,
+            config,
+        }
+    }
+
+    /// The resolved guidance controls.
+    pub fn config(&self) -> &candle_gen::gen_core::NagConfig {
+        &self.config
+    }
+}
+
+/// A [`SanaNagCaption`] projected to the cross-attention width, one row per sample.
+struct ProjectedNag<'a> {
+    caption: Tensor,
+    mask: Option<Tensor>,
+    config: &'a candle_gen::gen_core::NagConfig,
+}
+
+/// `rows` of a per-request tensor for a `batch`: a single row is shared by every sample.
+fn batch_rows(rows: &Tensor, batch: usize) -> Result<Tensor> {
+    match rows.dim(0)? {
+        n if n == batch => Ok(rows.clone()),
+        1 => {
+            let mut shape = rows.dims().to_vec();
+            shape[0] = batch;
+            rows.broadcast_as(shape)?.contiguous()
+        }
+        n => Err(candle_gen::candle_core::Error::Msg(format!(
+            "SANA NAG: {n} negative caption rows for a batch of {batch}"
+        ))),
     }
 }
 
@@ -616,6 +734,7 @@ impl SanaBlock {
         h: usize,
         w: usize,
         attention_budget: Option<usize>,
+        nag: Option<&ProjectedNag<'_>>,
     ) -> Result<Tensor> {
         let (b, n, dim) = hidden.dims3()?;
 
@@ -632,9 +751,9 @@ impl SanaBlock {
         let hidden = (hidden + gate_msa.broadcast_mul(&attn_out)?)?;
 
         // 3. Cross-attention (no pre-norm in SANA — attn2 reads `hidden` directly).
-        let cross = self
-            .attn2
-            .forward(&hidden, caption, caption_mask, attention_budget)?;
+        let cross =
+            self.attn2
+                .forward_nag(&hidden, caption, caption_mask, nag, attention_budget)?;
         let hidden = (cross + hidden)?;
 
         // 4. Mix-FFN. norm2 → modulate → un-flatten to NCHW [B,dim,H,W] → GLUMBConv → flatten → gate.
@@ -925,7 +1044,15 @@ impl SanaTransformer {
         caption: &Tensor,
         timestep: &Tensor,
     ) -> Result<Tensor> {
-        self.forward_with_guidance_mask_memory(latent_nchw, caption, timestep, None, None, None)
+        self.forward_with_guidance_mask_memory(
+            latent_nchw,
+            caption,
+            timestep,
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// [`Self::forward`] with an optional **embedded guidance scalar** (SANA-Sprint).
@@ -941,7 +1068,15 @@ impl SanaTransformer {
         timestep: &Tensor,
         guidance: Option<&Tensor>,
     ) -> Result<Tensor> {
-        self.forward_with_guidance_mask_memory(latent_nchw, caption, timestep, guidance, None, None)
+        self.forward_with_guidance_mask_memory(
+            latent_nchw,
+            caption,
+            timestep,
+            guidance,
+            None,
+            None,
+            None,
+        )
     }
 
     /// Backward-compatible mask-free memory-aware entrypoint. SANA production routes call
@@ -962,10 +1097,13 @@ impl SanaTransformer {
             guidance,
             None,
             attention_budget,
+            None,
         )
     }
 
-    /// [`Self::forward_with_guidance_memory`] with the diffusers SANA caption padding mask.
+    /// [`Self::forward_with_guidance_memory`] with the diffusers SANA caption padding mask and, when
+    /// `nag` is set, the NAG negative caption every block's cross-attention is guided against.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_with_guidance_mask_memory(
         &self,
         latent_nchw: &Tensor,
@@ -974,6 +1112,7 @@ impl SanaTransformer {
         guidance: Option<&Tensor>,
         caption_mask: Option<&Tensor>,
         attention_budget: Option<usize>,
+        nag: Option<&SanaNagCaption>,
     ) -> Result<Tensor> {
         let cfg = &self.cfg;
         let dim = cfg.inner_dim() as usize;
@@ -1006,10 +1145,17 @@ impl SanaTransformer {
         };
         let temb = self.time_linear.forward(&silu(&emb)?)?; // [B,6·dim]
 
-        // 3. Caption projection + RMSNorm.
-        let cap = self.caption_proj_1.forward(caption)?;
-        let cap = self.caption_proj_2.forward(&cap.gelu()?)?; // GELU(approximate="tanh")
-        let caption = rms_norm_last(&cap, &self.caption_norm, cfg.caption_norm_eps as f64)?;
+        // 3. Caption projection + RMSNorm (and the same for a NAG negative caption).
+        let caption = self.project_caption(caption)?;
+        let nag = nag
+            .map(|nag| -> Result<ProjectedNag<'_>> {
+                Ok(ProjectedNag {
+                    caption: batch_rows(&self.project_caption(&nag.caption)?, b)?,
+                    mask: nag.mask.as_ref().map(|m| batch_rows(m, b)).transpose()?,
+                    config: &nag.config,
+                })
+            })
+            .transpose()?;
 
         // 4. Transformer blocks.
         if let Some(source) = &self.window_source {
@@ -1053,6 +1199,7 @@ impl SanaTransformer {
                         ph,
                         pw,
                         attention_budget,
+                        nag.as_ref(),
                     )?;
                 }
                 candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
@@ -1073,6 +1220,7 @@ impl SanaTransformer {
                     ph,
                     pw,
                     attention_budget,
+                    nag.as_ref(),
                 )?;
             }
         }
@@ -1094,6 +1242,13 @@ impl SanaTransformer {
 
     pub fn config(&self) -> &SanaTransformerConfig {
         &self.cfg
+    }
+
+    /// `caption_projection` (Linear → GELU-tanh → Linear) then the caption RMSNorm.
+    fn project_caption(&self, caption: &Tensor) -> Result<Tensor> {
+        let cap = self.caption_proj_1.forward(caption)?;
+        let cap = self.caption_proj_2.forward(&cap.gelu()?)?; // GELU(approximate="tanh")
+        rms_norm_last(&cap, &self.caption_norm, self.cfg.caption_norm_eps as f64)
     }
 }
 
@@ -1408,6 +1563,7 @@ mod tests {
                     None,
                     Some(&mask),
                     budget,
+                    None,
                 )
                 .unwrap()
                 .flatten_all()
@@ -1453,6 +1609,7 @@ mod tests {
                 &timestep,
                 None,
                 Some(&wrong),
+                None,
                 None,
             )
             .unwrap_err()
@@ -1835,6 +1992,162 @@ mod tests {
         println!(
             "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::gpu_trunk_forward_sana1600m"
         );
+    }
+
+    /// `alpha = 1` and a `tau` that never clips make NAG linear in the two branches' attention:
+    /// `(1 + phi) * positive - phi * negative`.
+    fn linear_nag() -> candle_gen::gen_core::NagConfig {
+        candle_gen::gen_core::NagConfig {
+            negative_prompt: "blur".into(),
+            phi: 0.5,
+            tau: 20.0,
+            alpha: 1.0,
+        }
+    }
+
+    fn flat(x: &Tensor) -> Vec<f32> {
+        x.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+    }
+
+    fn max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+        flat(a)
+            .iter()
+            .zip(flat(b))
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max)
+    }
+
+    /// NAG guides only the caption cross-attention, against a separately masked negative caption:
+    /// a two-branch oracle per cross-attention, padding of either caption never matters, a negative
+    /// equal to the positive is the unguided trunk, and NAG off is the ordinary call.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn caption_nag_guides_only_cross_attention_with_both_masks() {
+        let dev = Device::Cpu;
+        let cfg = small_cfg();
+        let model =
+            SanaTransformer::from_weights(&synthetic_trunk_weights(&cfg, &dev), cfg.clone())
+                .unwrap();
+        let channels = cfg.caption_channels as usize;
+        let inner = cfg.inner_dim() as usize;
+
+        // One cross-attention against the two-branch oracle, with each branch's own mask.
+        let attn = &model.blocks[0].attn2;
+        let x = det(&[1, 16, inner], 11, &dev);
+        let kv = det(&[1, 3, inner], 12, &dev);
+        let kv_mask = Tensor::from_vec(vec![1.0f32, 1.0, 0.0], (1, 3), &dev).unwrap();
+        let negative = det(&[1, 4, inner], 13, &dev);
+        let negative_mask = Tensor::from_vec(vec![1.0f32, 0.0, 1.0, 1.0], (1, 4), &dev).unwrap();
+        let config = linear_nag();
+        let projected = ProjectedNag {
+            caption: negative.clone(),
+            mask: Some(negative_mask.clone()),
+            config: &config,
+        };
+        let positive_only =
+            __model_proof_output!(attn.forward(&x, &kv, Some(&kv_mask), None)).unwrap();
+        let negative_only = attn
+            .forward(&x, &negative, Some(&negative_mask), None)
+            .unwrap();
+        let guided = __model_proof_output!(attn.forward_nag(
+            &x,
+            &kv,
+            Some(&kv_mask),
+            Some(&projected),
+            None
+        ))
+        .unwrap();
+        let oracle = ((&positive_only * 1.5).unwrap() - (&negative_only * 0.5).unwrap()).unwrap();
+        assert!(max_abs_diff(&guided, &oracle) < 1e-4, "two-branch oracle");
+        assert!(max_abs_diff(&guided, &positive_only) > 1e-3, "NAG moves it");
+        let chunked = attn
+            .forward_nag(&x, &kv, Some(&kv_mask), Some(&projected), Some(24))
+            .unwrap();
+        assert!(max_abs_diff(&guided, &chunked) < 1e-5, "query chunking");
+        let off = attn
+            .forward_nag(&x, &kv, Some(&kv_mask), None, None)
+            .unwrap();
+        assert_eq!(flat(&off), flat(&positive_only));
+
+        // The whole trunk.
+        let latent = det(&[1, cfg.in_channels as usize, 4, 4], 101, &dev);
+        let caption = det(&[1, 3, channels], 202, &dev);
+        let mask = Tensor::from_vec(vec![1.0f32, 1.0, 0.0], (1, 3), &dev).unwrap();
+        let timestep = Tensor::from_vec(vec![0.7f32], (1,), &dev).unwrap();
+        let run = |nag: Option<&SanaNagCaption>| {
+            model
+                .forward_with_guidance_mask_memory(
+                    &latent,
+                    &caption,
+                    &timestep,
+                    None,
+                    Some(&mask),
+                    None,
+                    nag,
+                )
+                .unwrap()
+        };
+        let unguided = run(None);
+        let negative_caption = det(&[1, 4, channels], 303, &dev);
+        let nag = SanaNagCaption::new(
+            negative_caption.clone(),
+            Some(negative_mask.clone()),
+            linear_nag(),
+        );
+        let on = __model_proof_output!(model.forward_with_guidance_mask_memory(
+            &latent,
+            &caption,
+            &timestep,
+            None,
+            Some(&mask),
+            None,
+            Some(&nag),
+        ))
+        .unwrap();
+        assert!(max_abs_diff(&on, &unguided) > 1e-4, "NAG moves the trunk");
+
+        // A padded negative row never reaches attention.
+        let mut moved = flat(&negative_caption);
+        for value in &mut moved[channels..2 * channels] {
+            *value += 25.0;
+        }
+        let moved = Tensor::from_vec(moved, (1, 4, channels), &dev).unwrap();
+        let padded = SanaNagCaption::new(moved, Some(negative_mask.clone()), linear_nag());
+        assert!(
+            max_abs_diff(&run(Some(&padded)), &on) < 1e-5,
+            "negative padding"
+        );
+
+        // A negative caption equal to the positive one leaves every block's output unguided.
+        let same = SanaNagCaption::new(caption.clone(), Some(mask.clone()), linear_nag());
+        assert!(
+            max_abs_diff(&run(Some(&same)), &unguided) < 1e-4,
+            "neutral negative"
+        );
+
+        // One negative caption serves every sample of a batch.
+        let batch = Tensor::cat(&[&latent, &latent.affine(0.5, 0.1).unwrap()], 0).unwrap();
+        let captions = Tensor::cat(&[&caption, &caption], 0).unwrap();
+        let masks = Tensor::cat(&[&mask, &mask], 0).unwrap();
+        let timesteps = Tensor::from_vec(vec![0.7f32, 0.7], (2,), &dev).unwrap();
+        let batched = model
+            .forward_with_guidance_mask_memory(
+                &batch,
+                &captions,
+                &timesteps,
+                None,
+                Some(&masks),
+                None,
+                Some(&nag),
+            )
+            .unwrap();
+        assert!(
+            max_abs_diff(&batched.narrow(0, 0, 1).unwrap(), &on) < 1e-5,
+            "batched sample"
+        );
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::caption_nag_guides_only_cross_attention_with_both_masks");
     }
 }
 

@@ -57,7 +57,8 @@ pub(crate) fn route_pulid_flux() -> RouteRecord {
             },
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("flux1_mmdit_pulid")
-                    .with_pag(Variant::Dev.pag_capability()),
+                    .with_pag(Variant::Dev.pag_capability())
+                    .with_nag(candle_gen_flux::nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux1_ae"),
@@ -238,6 +239,7 @@ fn pulid_req_and_ref(
         use_pid: req.use_pid(),
         preview: req.preview.clone(),
         pag: req.features.pag.clone(),
+        nag: req.features.nag.clone(),
         cancel: req.cancel.clone(),
     };
     Ok((pulid_req, reference))
@@ -326,10 +328,20 @@ impl Generator for PulidFluxGenerator {
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.generate_with_execution_report(request, on_progress)?
-            .generation
+        self.generate_with_report(request, on_progress)?
             .output
             .ok_or_else(|| gen_core::Error::Msg("pulid_flux: generation produced no output".into()))
+    }
+
+    /// The report the execution path built, PAG and NAG receipts included. The trait default would
+    /// rebuild a bare report from `generate`'s output and drop them.
+    fn generate_with_report(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        self.generate_with_execution_report(request, on_progress)
+            .map(|completed| completed.generation)
     }
 }
 

@@ -23,6 +23,25 @@ pub const CHROMA1_HD_ID: &str = "chroma1_hd";
 pub const CHROMA1_BASE_ID: &str = "chroma1_base";
 pub const CHROMA1_FLASH_ID: &str = "chroma1_flash";
 
+/// Normalized Attention Guidance (SW-7519) on a Chroma route: `true_cfg` is the CFG scale (`1.0`
+/// off), and NAG requires it off. The workspace bounds the second caption the text stream carries.
+/// Kept equal to `candle_gen_chroma::config::nag_capability`.
+pub fn nag_capability(variant: ChromaVariant) -> mlx_gen::gen_core::NagCapability {
+    mlx_gen::gen_core::NagCapability::new(variant.default_true_cfg(), 1.0)
+        .with_workspace(NAG_WORKSPACE)
+}
+
+/// 24 heads x 128, a 4x MLP, T5-XXL rows of 4096, at most 512 caption tokens, f32 activations.
+pub const NAG_WORKSPACE: mlx_gen::gen_core::NagWorkspace = mlx_gen::gen_core::NagWorkspace {
+    hidden_size: 3072,
+    intermediate_size: 12_288,
+    text_embedding_width: 4096,
+    max_text_tokens: MAX_SEQUENCE_LENGTH as u32,
+    max_edit_text_tokens: MAX_SEQUENCE_LENGTH as u32,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
 pub const DEFAULT_WIDTH: u32 = 1024;
 pub const DEFAULT_HEIGHT: u32 = 1024;
 
@@ -137,7 +156,9 @@ impl ChromaVariant {
                     supports_h3_image_sampler: false,
                 },
                 denoiser: ModelBinding::family_model(
-                    FamilyModelSpec::new("chroma_mmdit").with_low_res_start(),
+                    FamilyModelSpec::new("chroma_mmdit")
+                        .with_low_res_start()
+                        .with_nag(nag_capability(self)),
                 ),
                 latent_codec: LatentCodecDeclaration {
                     codec_id: Some("flux1_ae"),

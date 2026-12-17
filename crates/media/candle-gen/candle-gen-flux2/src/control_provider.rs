@@ -84,6 +84,9 @@ pub struct Flux2ControlRequest {
     pub preview: PreviewSink,
     /// Optional Perturbed-Attention Guidance configuration for control-conditioned FLUX.2-dev.
     pub pag: Option<candle_gen::gen_core::PagConfig>,
+    /// Optional Normalized Attention Guidance (dev's embedded guidance is not CFG); refuses active
+    /// PAG. The control branch reads the positive caption only.
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
     /// Cooperative cancellation, checked before each denoise step (the engine contract).
     pub cancel: CancelFlag,
 }
@@ -104,6 +107,7 @@ impl Default for Flux2ControlRequest {
             use_pid: false,
             preview: PreviewSink::default(),
             pag: None,
+            nag: None,
             cancel: CancelFlag::default(),
         }
     }
@@ -150,7 +154,8 @@ pub(crate) fn route_control() -> candle_gen::gen_core::RouteRecord {
     route.structure.weight_plan.plan = Some(crate::weight_plan::flux2_control_weight_plan());
     route.structure.denoiser = candle_gen::gen_core::ModelBinding::family_model(
         candle_gen::gen_core::FamilyModelSpec::new("flux2_mmdit")
-            .with_pag(Flux2Variant::Dev.pag_capability()),
+            .with_pag(Flux2Variant::Dev.pag_capability())
+            .with_nag(Flux2Variant::Dev.nag_capability()),
     );
     route.bindings =
         candle_gen::gen_core::RouteBindings::generator(control_report_descriptor, load_control)
@@ -248,10 +253,11 @@ impl candle_gen::gen_core::Generator for Flux2ControlGenerator {
                 );
             }
         }
-        let (out, step_cache) = candle_gen::step_cache::with_step_cache(request.step_cache, || {
-            self.generate_with_optional_run(request, None, on_progress)
-        });
-        let mut report = candle_gen::gen_core::GenerationReport::from_output(out?);
+        let (report, step_cache) =
+            candle_gen::step_cache::with_step_cache(request.step_cache, || {
+                self.generate_with_optional_run(request, None, on_progress)
+            });
+        let mut report = report?;
         report.step_cache = step_cache;
         Ok(report)
     }
@@ -277,7 +283,7 @@ impl Flux2ControlGenerator {
         request: &candle_gen::gen_core::GenerationRequest,
         run: Option<&candle_gen::gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationOutput> {
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
         <Self as candle_gen::gen_core::Generator>::validate(self, request)?;
         let (control_image, scale) = match request.conditioning.as_slice() {
             [candle_gen::gen_core::Conditioning::Control { image, scale, .. }] => (image, *scale),
@@ -302,6 +308,9 @@ impl Flux2ControlGenerator {
             run.begin_rendering()?;
         }
         let mut images = Vec::with_capacity(request.count as usize);
+        // The PAG/NAG receipts the model-level report carries; every image of the request shares
+        // them (only the seed differs). A planned run counts the plan's denoise steps.
+        let mut guidance_reports = None;
         for idx in 0..request.count {
             if let Some(run) = run {
                 run.reset_image_denoise_phases();
@@ -320,8 +329,19 @@ impl Flux2ControlGenerator {
                 use_pid: request.use_pid(),
                 preview: request.preview.clone(),
                 pag: request.features.pag.clone(),
+                nag: request.features.nag.clone(),
                 cancel: request.cancel.clone(),
             };
+            if guidance_reports.is_none() {
+                let reports = match run {
+                    Some(run) => control_reports_for_steps(
+                        &control_req,
+                        run.plan().denoise_sigmas().len().saturating_sub(1) as u32,
+                    ),
+                    None => resolve_control_reports(&control_req),
+                };
+                guidance_reports = Some(reports.map_err(candle_gen::gen_core::Error::from)?);
+            }
             images.push(
                 self.model
                     .generate_with_run(&control_req, control_image, run, on_progress)
@@ -334,7 +354,14 @@ impl Flux2ControlGenerator {
         if let Some(run) = run {
             run.finish_rendering();
         }
-        Ok(candle_gen::gen_core::GenerationOutput::Images(images))
+        let mut report = candle_gen::gen_core::GenerationReport::from_output(
+            candle_gen::gen_core::GenerationOutput::Images(images),
+        );
+        if let Some((pag, nag)) = guidance_reports {
+            report.pag = pag;
+            report.nag = nag;
+        }
+        Ok(report)
     }
 
     fn generate_planned_inner(
@@ -352,7 +379,6 @@ impl Flux2ControlGenerator {
         ))?;
         let run = candle_gen::gen_core::RenderRun::with_phase_observer(plan, &req.cancel, observer);
         self.generate_with_optional_run(req, Some(&run), on_progress)
-            .map(candle_gen::gen_core::GenerationReport::from_output)
     }
 }
 
@@ -674,15 +700,15 @@ impl Flux2Control {
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         let mut report_progress =
             |event| candle_gen::execution::outside_attempt(|| on_progress(event));
-        crate::complete_bespoke_image_with_pag(
+        crate::complete_bespoke_image_with_guidance(
             &control_report_descriptor(),
             &req.cancel,
             "flux2/control_provider/generate",
             "candle-gen-flux2/src/control_provider.rs: loaded control overlay and decoder choices have no complete execution receipt",
             || {
-                let pag = resolve_control_pag_report(req)?;
+                let (pag, nag) = resolve_control_reports(req)?;
                 let image = self.generate(req, control_image, &mut report_progress)?;
-                Ok((image, pag))
+                Ok((image, pag, nag))
             },
         )
     }
@@ -693,12 +719,13 @@ impl Flux2Control {
         control_image: &Image,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<candle_gen::gen_core::GenerationReport> {
-        let pag = resolve_control_pag_report(req)?;
+        let (pag, nag) = resolve_control_reports(req)?;
         let image = self.generate(req, control_image, on_progress)?;
         let mut report = candle_gen::gen_core::GenerationReport::from_output(
             candle_gen::gen_core::GenerationOutput::Images(vec![image]),
         );
         report.pag = pag;
+        report.nag = nag;
         Ok(report)
     }
 
@@ -750,20 +777,20 @@ impl Flux2Control {
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
         let mut report_progress =
             |event| candle_gen::execution::outside_attempt(|| on_progress(event));
-        crate::complete_bespoke_image_with_pag(
+        crate::complete_bespoke_image_with_guidance(
             &control_report_descriptor(),
             &req.cancel,
             "flux2/control_provider/generate_with_memory_context",
             "candle-gen-flux2/src/control_provider.rs: loaded control overlay and decoder choices have no complete execution receipt",
             || {
-                let pag = resolve_control_pag_report(req)?;
+                let (pag, nag) = resolve_control_reports(req)?;
                 let image = self.generate_with_memory_context(
                     context,
                     req,
                     control_image,
                     &mut report_progress,
                 )?;
-                Ok((image, pag))
+                Ok((image, pag, nag))
             },
         )
     }
@@ -822,17 +849,30 @@ impl Flux2Control {
         let cfg = &self.pipe.cfg;
 
         // Prompt embeds (text-only Mistral) + the packed 260-ch control context are seed-independent:
-        // encode once.
-        let prompt_embeds = if let Some(te) = self.te.as_ref() {
-            self.pipe.encode(te, &self.tokenizer, &req.prompt)?
+        // encode once. Active NAG encodes its negative caption with the prompt.
+        let nag = resolve_control_nag(req)?;
+        let encode = |te: &Flux2PromptEncoder| -> Result<(Tensor, Option<Tensor>)> {
+            let prompt = self.pipe.encode(te, &self.tokenizer, &req.prompt)?;
+            let negative = nag
+                .as_ref()
+                .map(|nag| self.pipe.encode(te, &self.tokenizer, &nag.negative_prompt))
+                .transpose()?;
+            Ok((prompt, negative))
+        };
+        let (prompt_embeds, negative_embeds) = if let Some(te) = self.te.as_ref() {
+            encode(te)?
         } else {
             candle_gen::check_cancel(&req.cancel)?;
             let te = self.pipe.load_te_seq()?;
-            let result = self.pipe.encode(&te, &self.tokenizer, &req.prompt);
+            let result = encode(&te);
             let result = candle_gen::synchronize_result(&self.pipe.device, result);
             drop(te);
             result?
         };
+        let negative_ids = negative_embeds
+            .as_ref()
+            .map(|negative| negative.dim(1).map(pipeline::prepare_text_ids))
+            .transpose()?;
         let control_context = if let Some(vae) = self.vae.as_ref() {
             self.encode_control_context(vae, control_image, req.width, req.height)?
         } else {
@@ -965,6 +1005,19 @@ impl Flux2Control {
                 let step_pag = pag
                     .as_ref()
                     .map_or(0.0, |p| p.step_scale(step_idx, total_steps));
+                let target_rows = latents.dim(1)?;
+                let step_nag = negative_embeds
+                    .as_ref()
+                    .zip(negative_ids.as_deref())
+                    .zip(nag.as_ref())
+                    .map(
+                        |((negative, negative_ids), config)| crate::transformer::Flux2Nag {
+                            negative,
+                            negative_ids,
+                            target_rows,
+                            config,
+                        },
+                    );
                 let pos = transformer
                     .forward_with_memory_pag(
                         latents,
@@ -979,6 +1032,7 @@ impl Flux2Control {
                         transformer_window,
                         &req.cancel,
                         None,
+                        step_nag,
                     )
                     .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
                 if step_pag > 0.0 {
@@ -999,6 +1053,7 @@ impl Flux2Control {
                             transformer_window,
                             &req.cancel,
                             Some(pag_layers),
+                            None,
                         )
                         .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
                     Ok((&pos + ((&pos - &pert)? * step_pag as f64)?)?)
@@ -1269,12 +1324,46 @@ fn resolve_control_pag(
         .map_err(CandleError::from)
 }
 
+/// The active NAG of a control request, refused with active PAG.
+fn resolve_control_nag(
+    req: &Flux2ControlRequest,
+) -> Result<Option<candle_gen::gen_core::NagConfig>> {
+    let desc = control_report_descriptor();
+    let mut nag_req = candle_gen::gen_core::GenerationRequest {
+        guidance: Some(req.guidance),
+        ..Default::default()
+    };
+    nag_req.features.pag = req.pag.clone();
+    nag_req.features.nag = req.nag.clone();
+    Ok(desc
+        .capabilities
+        .resolve_nag(&nag_req)
+        .map_err(CandleError::from)?
+        .cloned())
+}
+
+#[cfg(test)]
 fn resolve_control_pag_report(
     req: &Flux2ControlRequest,
 ) -> Result<Option<candle_gen::gen_core::PagExecutionReport>> {
+    Ok(resolve_control_reports(req)?.0)
+}
+
+fn resolve_control_reports(req: &Flux2ControlRequest) -> Result<crate::GuidanceReports> {
     let total_steps = u32::try_from(req.steps)
         .map_err(|_| CandleError::Msg("flux2 control: step count overflow".into()))?;
-    Ok(resolve_control_pag(req)?.map(|p| p.execution_report(total_steps)))
+    control_reports_for_steps(req, total_steps)
+}
+
+/// PAG and NAG receipts of a control request that denoised `total_steps` steps.
+fn control_reports_for_steps(
+    req: &Flux2ControlRequest,
+    total_steps: u32,
+) -> Result<crate::GuidanceReports> {
+    Ok((
+        resolve_control_pag(req)?.map(|p| p.execution_report(total_steps)),
+        resolve_control_nag(req)?.map(|nag| nag.execution_report(total_steps)),
+    ))
 }
 
 /// Validate the seed-independent request knobs before any tensor work. The empty-prompt guard
@@ -1287,6 +1376,7 @@ fn validate_request(req: &Flux2ControlRequest) -> Result<()> {
         return Err(CandleError::Msg("flux2 control: prompt is required".into()));
     }
     resolve_control_pag(req)?;
+    resolve_control_nag(req)?;
     if !req.width.is_multiple_of(SIZE_MULTIPLE) || !req.height.is_multiple_of(SIZE_MULTIPLE) {
         return Err(CandleError::Msg(format!(
             "flux2 control: width/height must be multiples of {SIZE_MULTIPLE} (got {}x{})",

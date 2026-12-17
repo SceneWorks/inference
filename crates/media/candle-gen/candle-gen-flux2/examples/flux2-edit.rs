@@ -333,6 +333,7 @@ fn run_dev(args: &[String], c: &Common, quant: Option<Quant>) -> Result<()> {
         // an inert sink is byte-identical to a render with no preview at all.
         preview: PreviewSink::default(),
         pag: None,
+        nag: None,
         cancel: CancelFlag::new(),
     };
 
@@ -538,6 +539,7 @@ fn run_klein(args: &[String], c: &Common) -> Result<()> {
         // an inert sink is byte-identical to a render with no preview at all.
         preview: PreviewSink::default(),
         pag: None,
+        nag: None,
         cancel: CancelFlag::new(),
     };
     let mut prog = step_progress("edit");

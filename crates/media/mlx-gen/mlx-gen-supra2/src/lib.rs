@@ -19,7 +19,7 @@ pub mod weight_plan;
 #[cfg(test)]
 pub(crate) mod model_inference_device;
 
-pub use dit::SupraDit;
+pub use dit::{Supra2Nag, SupraDit};
 pub use model::{descriptor, load, Supra2Image, Supra2Output, Supra2Sources, TextConditioning};
 pub use sampling::{Supra2EulerDriver, Supra2VelocityForward};
 

@@ -564,9 +564,14 @@ pub(crate) fn route_video() -> gen_core::RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: gen_core::ModelBinding::family_driver(gen_core::FamilyDriverSpec::new(
-                crate::drivers::h3_driver_support("candle_minimax_h3_video"),
-            )),
+            // SW-7522: Normalized Attention Guidance over the generated video rows, the one H3
+            // layout path ([`gen_core_h3::h3_image_nag::video_negative_rows`]).
+            denoiser: gen_core::ModelBinding::family_driver(
+                gen_core::FamilyDriverSpec::new(crate::drivers::h3_driver_support(
+                    "candle_minimax_h3_video",
+                ))
+                .with_nag(gen_core_h3::h3_image_nag::minimax_h3_video_nag_capability()),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("minimax_h3_video_vae"),
                 output_latent_space: None,
@@ -803,33 +808,13 @@ fn terminal_device_sample(_device: &Device) -> serde_json::Value {
     serde_json::json!({"method": "unavailable_without_cuda", "poolAvailable": false})
 }
 
-/// **The text-only conditioner pass**: map the Qwen3-VL-32B layer-50 tap from `te_dir`, run it
-/// over `(ids, mask)`, release it and synchronize — the phase H3 `t2va` and MiniMax-H3-Image
-/// `text2image` (SW-7091) both run, over the byte-identical `text_encoder/`.
-///
-/// The prefix trim is what keeps this to the 50 layers the tap runs: `lm_prefixes` names
-/// `embed_tokens` and layers `0..50`, so the header-only mmap never materializes layers 50-63,
-/// the final norm or `lm_head`.
+/// One conditioner pass over an already-loaded encoder: the prompt (and an edit's grounded vision
+/// rows) through the layer-50 tap. Shared by the staged [`with_conditioner`] and a resident
+/// generator's warm encoder.
 ///
 /// With `grounded`, the pass is the vision-grounded one MiniMax-H3-Image `edit` (SW-7092) runs:
 /// the tower's merged embeds spliced over the `<|image_pad|>` runs and its deepstack features
 /// injected (`forward_with_images`). The tower itself was run, and released, before this.
-pub(crate) fn run_conditioner(
-    te_dir: &Path,
-    ids: &candle_gen::candle_core::Tensor,
-    mask: &candle_gen::candle_core::Tensor,
-    grounded: Option<&crate::text_encoder::GroundedVision>,
-    device: &Device,
-    on_progress: &mut dyn FnMut(Progress),
-) -> Result<candle_gen::candle_core::Tensor> {
-    with_conditioner(te_dir, device, |te| {
-        conditioner_forward(te, ids, mask, grounded, on_progress)
-    })
-}
-
-/// One conditioner pass over an already-loaded encoder: the prompt (and an edit's grounded vision
-/// rows) through the layer-50 tap. Shared by the staged [`run_conditioner`] and a resident
-/// generator's warm encoder.
 pub(crate) fn conditioner_forward(
     te: &MiniMaxH3TextEncoder,
     ids: &candle_gen::candle_core::Tensor,
@@ -837,14 +822,31 @@ pub(crate) fn conditioner_forward(
     grounded: Option<&crate::text_encoder::GroundedVision>,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<candle_gen::candle_core::Tensor> {
-    candle_gen::gen_core::with_prompt_encoding(on_progress, || match grounded {
-        None => te.forward(ids, mask),
-        Some(g) => te.forward_with_images(ids, mask, &g.embeds, &g.deepstack, &g.grids),
+    candle_gen::gen_core::with_prompt_encoding(on_progress, || {
+        let context = match grounded {
+            None => __model_proof_output!(te.forward(ids, mask)),
+            Some(g) => __model_proof_output!(te.forward_with_images(
+                ids,
+                mask,
+                &g.embeds,
+                &g.deepstack,
+                &g.grids
+            )),
+        }?;
+        // The prompt encoding's progress events bound the encoder's work, not its launch.
+        candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
+            &candle_gen::exec_policy::CandleExecPolicy::new(context.device().clone()),
+        )?;
+        Ok(context)
     })
 }
 
 /// Load the layer-50 conditioner onto `device` — or, inside a streamed request (rung 4), onto the
 /// host with its one-layer device window prepared. The one conditioner load site.
+///
+/// The prefix trim is what keeps this to the 50 layers the tap runs: `lm_prefixes` names
+/// `embed_tokens` and layers `0..50`, so the header-only mmap never materializes layers 50-63,
+/// the final norm or `lm_head`.
 pub(crate) fn load_conditioner(te_dir: &Path, device: &Device) -> Result<MiniMaxH3TextEncoder> {
     let cfg = MiniMaxH3TeConfig::from_component_dir(te_dir)?;
     let shards = candle_gen::loader::sorted_safetensors(te_dir, "minimax-h3 te")?;
@@ -1215,22 +1217,38 @@ impl MiniMaxH3 {
     /// The prefix trim is what keeps this to the 50 layers the tap runs: `lm_prefixes` names
     /// `embed_tokens` and layers `0..50`, so the header-only mmap never materializes layers 50-63,
     /// the final norm or `lm_head`.
+    ///
+    /// A NAG request's negative prompt runs through the same conditioner right after it
+    /// ([`NegativePrompt`]); its context is the second value.
     fn encode_prompt(
         &self,
         prompt: &str,
+        negative: Option<NegativePrompt<'_>>,
         warm: &mut VideoWarm,
         keep: bool,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<candle_gen::candle_core::Tensor> {
+    ) -> Result<(
+        candle_gen::candle_core::Tensor,
+        Option<candle_gen::candle_core::Tensor>,
+    )> {
         #[cfg(test)]
         if self.fixture {
-            return crate::render_fixture::context(&self.device);
+            return Ok((
+                crate::render_fixture::context(&self.device)?,
+                negative
+                    .map(|_| crate::render_fixture::negative_context(&self.device))
+                    .transpose()?,
+            ));
         }
         let phase = PhaseLog::start("text_encoder");
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
         let (ids, mask) = tok.encode_prompt(prompt, &self.device)?;
+        let negative = negative
+            .map(|n| n.tokenize(&tok, &self.device))
+            .transpose()?;
         let context = self.with_warm_conditioner(warm, keep, |te| {
-            conditioner_forward(te, &ids, &mask, None, on_progress)
+            let context = conditioner_forward(te, &ids, &mask, None, on_progress)?;
+            Ok((context, encode_negative(te, negative, on_progress)?))
         })?;
         phase.done();
         Ok(context)
@@ -1289,17 +1307,27 @@ impl MiniMaxH3 {
     /// [`crate::conditioning`]; the reference runs **both**, and neither substitutes for the other —
     /// the tower supplies semantic context to the prompt stream, the VAE supplies the pixel-space
     /// anchor the video rows are conditioned on.
+    #[allow(clippy::type_complexity)]
     fn encode_prompt_grounded(
         &self,
         prompt: &str,
+        negative: Option<NegativePrompt<'_>>,
         keyframes: &[&Image],
         warm: &mut VideoWarm,
         keep: bool,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(candle_gen::candle_core::Tensor, Vec<u32>)> {
+    ) -> Result<(
+        candle_gen::candle_core::Tensor,
+        Vec<u32>,
+        Option<candle_gen::candle_core::Tensor>,
+    )> {
         #[cfg(test)]
         if self.fixture {
-            return crate::render_fixture::grounded_context(&self.device);
+            let (context, tags) = crate::render_fixture::grounded_context(&self.device)?;
+            let negative = negative
+                .map(|_| crate::render_fixture::negative_context(&self.device))
+                .transpose()?;
+            return Ok((context, tags, negative));
         }
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
 
@@ -1311,11 +1339,14 @@ impl MiniMaxH3 {
 
         let phase = PhaseLog::start("text_encoder");
         let (ids, mask, tags) = tok.encode_fl2va(prompt, &grounded.counts, &self.device)?;
-        let context = self.with_warm_conditioner(warm, keep, |te| {
+        let negative = negative
+            .map(|n| n.tokenize(&tok, &self.device))
+            .transpose()?;
+        let (context, negative) = self.with_warm_conditioner(warm, keep, |te| {
             let context = conditioner_forward(te, &ids, &mask, Some(&grounded), on_progress);
             // Before the staged scope's device release, as the inline pass dropped it.
             drop(grounded);
-            context
+            Ok((context?, encode_negative(te, negative, on_progress)?))
         })?;
         phase.done();
 
@@ -1328,7 +1359,7 @@ impl MiniMaxH3 {
                 tags.len()
             )));
         }
-        Ok((context, tags))
+        Ok((context, tags, negative))
     }
 
     /// [`Self::render`], clearing the warm set after a render that failed once it reached the
@@ -1493,6 +1524,8 @@ impl MiniMaxH3 {
             ..Default::default()
         };
         Generator::validate(self, req)?;
+        // SW-7522: the request's active NAG, `None` when it is off (phi or alpha 0).
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
@@ -1563,14 +1596,17 @@ impl MiniMaxH3 {
             crate::keyframe::fit_keyframes(&images, geometry.width, geometry.height)?
         };
 
-        let (context, text_tags) = if anchors.is_empty() {
-            let context = self.encode_prompt(&req.prompt, &mut warm, keep, on_progress)?;
+        let negative = NegativePrompt::of(resolved_nag, &req.cancel);
+        let (context, text_tags, negative) = if anchors.is_empty() {
+            let (context, negative) =
+                self.encode_prompt(&req.prompt, negative, &mut warm, keep, on_progress)?;
             let tags = vec![crate::denoise::TEXT_TAG; context.dims()[1]];
-            (context, tags)
+            (context, tags, negative)
         } else {
             let refs: Vec<&Image> = fitted.iter().collect();
-            self.encode_prompt_grounded(&req.prompt, &refs, &mut warm, keep, on_progress)?
+            self.encode_prompt_grounded(&req.prompt, negative, &refs, &mut warm, keep, on_progress)?
         };
+        let negative = negative_text(&context, &text_tags, negative)?;
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
@@ -1652,6 +1688,10 @@ impl MiniMaxH3 {
         // Per-layer (and, on the budgeted fallback, per-attention-chunk) cancellation: a forward
         // over a long packed sequence is minutes, far too coarse for a step-boundary check alone.
         model.set_cancel(&req.cancel);
+        // SW-7522: a NAG request's negative caption rows, after the generated video.
+        if let Some((negative, nag)) = negative.as_ref().zip(resolved_nag) {
+            model.bind_negative(negative, nag)?;
+        }
         if let Some(request) = req
             .extensions
             .h3
@@ -1665,7 +1705,7 @@ impl MiniMaxH3 {
                 self.veda_report.clone(),
             );
         }
-        drop(context);
+        drop((context, negative));
 
         let total = schedule.num_evals() as u32;
         let mut on_step = |completed: usize| {
@@ -1862,6 +1902,8 @@ impl MiniMaxH3 {
             )));
         }
 
+        // SW-7522: the request's active NAG, `None` when it is off (phi or alpha 0).
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
         let patch = self.task_dit_config(task)?.patch_size;
         let no_refmods: &[gen_core_h3::h3_reference::RefModReference] = &[];
         let refmods = references.map_or(no_refmods, |r| r.refmods());
@@ -1974,20 +2016,28 @@ impl MiniMaxH3 {
         // RefMods and guide clips are latent-only and never reach it. With native references the
         // keyframes are latent-only too (upstream `MiniMaxH3AddGuide` after
         // `MiniMaxH3ReferenceToVideo`); without them the keyframes ground the prompt as in fl2va.
-        let (context, text_tags) = match resolution.presentation {
-            H3Presentation::References => {
-                self.encode_prompt_ref2va(&req.prompt, &normalized, warm, keep, on_progress)?
-            }
+        let negative = NegativePrompt::of(resolved_nag, &req.cancel);
+        let (context, text_tags, negative) = match resolution.presentation {
+            H3Presentation::References => self.encode_prompt_ref2va(
+                &req.prompt,
+                negative,
+                &normalized,
+                warm,
+                keep,
+                on_progress,
+            )?,
             H3Presentation::GroundedKeyframes => {
                 let refs: Vec<&Image> = fitted_keyframes.iter().collect();
-                self.encode_prompt_grounded(&req.prompt, &refs, warm, keep, on_progress)?
+                self.encode_prompt_grounded(&req.prompt, negative, &refs, warm, keep, on_progress)?
             }
             H3Presentation::Text => {
-                let context = self.encode_prompt(&req.prompt, warm, keep, on_progress)?;
+                let (context, negative) =
+                    self.encode_prompt(&req.prompt, negative, warm, keep, on_progress)?;
                 let tags = vec![crate::denoise::TEXT_TAG; context.dims()[1]];
-                (context, tags)
+                (context, tags, negative)
             }
         };
+        let negative = negative_text(&context, &text_tags, negative)?;
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
@@ -2288,6 +2338,10 @@ impl MiniMaxH3 {
         // Per-layer (and, on the budgeted fallback, per-attention-chunk) cancellation: a forward
         // over a long packed sequence is minutes, far too coarse for a step-boundary check alone.
         model.set_cancel(&req.cancel);
+        // SW-7522: a NAG request's negative caption rows, after the generated video.
+        if let Some((negative, nag)) = negative.as_ref().zip(resolved_nag) {
+            model.bind_negative(negative, nag)?;
+        }
         if let Some(request) = req
             .extensions
             .h3
@@ -2301,7 +2355,7 @@ impl MiniMaxH3 {
                 self.veda_report.clone(),
             );
         }
-        drop(context);
+        drop((context, negative));
 
         let total = schedule.num_evals() as u32;
         let mut on_step = |completed: usize| {
@@ -2467,14 +2521,20 @@ impl MiniMaxH3 {
     /// RefMods, `Ref2VaReferences::with_refmods`), there is nothing for the tower: the presentation
     /// is the `<Audio j>` labels then the prompt, all text rows, encoded by the text-only pass —
     /// what upstream's `MiniMaxH3ReferenceToVideo` hands its tokenizer for a lone `ref_audio`.
+    #[allow(clippy::type_complexity)]
     fn encode_prompt_ref2va(
         &self,
         prompt: &str,
+        negative: Option<NegativePrompt<'_>>,
         references: &[Ref2VaReference],
         warm: &mut VideoWarm,
         keep: bool,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<(candle_gen::candle_core::Tensor, Vec<u32>)> {
+    ) -> Result<(
+        candle_gen::candle_core::Tensor,
+        Vec<u32>,
+        Option<candle_gen::candle_core::Tensor>,
+    )> {
         use crate::reference::{
             sample_video_condition_frames, ReferencePresentation, VIDEO_SAMPLE_FPS,
             VISION_TEMPORAL_PATCH,
@@ -2482,21 +2542,29 @@ impl MiniMaxH3 {
         let audio_only = crate::reference::references_are_audio_only(references);
         #[cfg(test)]
         if self.fixture {
+            let negative = negative
+                .map(|_| crate::render_fixture::negative_context(&self.device))
+                .transpose()?;
             if audio_only {
                 let context = crate::render_fixture::context(&self.device)?;
                 let tags = vec![crate::denoise::TEXT_TAG; context.dims()[1]];
-                return Ok((context, tags));
+                return Ok((context, tags, negative));
             }
-            return crate::render_fixture::grounded_context(&self.device);
+            let (context, tags) = crate::render_fixture::grounded_context(&self.device)?;
+            return Ok((context, tags, negative));
         }
 
         let tok = MiniMaxH3Tokenizer::from_snapshot(&self.root)?;
+        let negative = negative
+            .map(|n| n.tokenize(&tok, &self.device))
+            .transpose()?;
         if audio_only {
             let presentation = vec![ReferencePresentation::Audio; references.len()];
             let (ids, mask, tags) = tok.encode_ref2va(prompt, &presentation, &self.device)?;
             let phase = PhaseLog::start("text_encoder");
-            let context = self.with_warm_conditioner(warm, keep, |te| {
-                conditioner_forward(te, &ids, &mask, None, on_progress)
+            let (context, negative) = self.with_warm_conditioner(warm, keep, |te| {
+                let context = conditioner_forward(te, &ids, &mask, None, on_progress)?;
+                Ok((context, encode_negative(te, negative, on_progress)?))
             })?;
             phase.done();
             if context.dims()[1] != tags.len() {
@@ -2506,7 +2574,7 @@ impl MiniMaxH3 {
                     tags.len()
                 )));
             }
-            return Ok((context, tags));
+            return Ok((context, tags, negative));
         }
 
         // The tower's sources, in **sequence order** — the order the pad runs appear in, which is
@@ -2591,7 +2659,7 @@ impl MiniMaxH3 {
 
         let phase = PhaseLog::start("text_encoder");
         let (ids, mask, tags) = tok.encode_ref2va(prompt, &presentation, &self.device)?;
-        let context = self.with_warm_conditioner(warm, keep, |te| {
+        let (context, negative) = self.with_warm_conditioner(warm, keep, |te| {
             let context = candle_gen::gen_core::with_prompt_encoding(on_progress, || {
                 te.forward_with_references(
                     &ids,
@@ -2603,7 +2671,7 @@ impl MiniMaxH3 {
             });
             // Before the staged scope's device release, as the inline pass dropped it.
             drop(grounded);
-            context
+            Ok((context?, encode_negative(te, negative, on_progress)?))
         })?;
         phase.done();
         if context.dims()[1] != tags.len() {
@@ -2613,7 +2681,7 @@ impl MiniMaxH3 {
                 tags.len()
             )));
         }
-        Ok((context, tags))
+        Ok((context, tags, negative))
     }
 }
 
@@ -2865,6 +2933,80 @@ fn reference_short_edge_for(req: &GenerationRequest) -> Result<i32> {
     Ok(candle_gen::gen_core::effective_reference_image_short_edge(req) as i32)
 }
 
+/// The negative prompt of an active NAG request (SW-7522), encoded by the same conditioner pass as
+/// the positive caption so a staged render maps the 66 GB conditioner once. It is encoded alone, as
+/// a text caption: the positive caption's vision rows, if any, are shared by both branches
+/// ([`gen_core_h3::h3_image_nag::NegativeEdit::ReuseVision`]).
+#[derive(Clone, Copy)]
+struct NegativePrompt<'a> {
+    prompt: &'a str,
+    cancel: &'a gen_core::CancelFlag,
+}
+
+impl<'a> NegativePrompt<'a> {
+    fn of(nag: Option<&'a gen_core::NagConfig>, cancel: &'a gen_core::CancelFlag) -> Option<Self> {
+        nag.map(|nag| Self {
+            prompt: &nag.negative_prompt,
+            cancel,
+        })
+    }
+
+    fn tokenize(
+        self,
+        tok: &MiniMaxH3Tokenizer,
+        device: &candle_gen::candle_core::Device,
+    ) -> Result<NegativeIds<'a>> {
+        let (ids, mask) = tok.encode_prompt(self.prompt, device)?;
+        Ok(NegativeIds {
+            ids,
+            mask,
+            cancel: self.cancel,
+        })
+    }
+}
+
+/// A [`NegativePrompt`]'s token ids.
+struct NegativeIds<'a> {
+    ids: candle_gen::candle_core::Tensor,
+    mask: candle_gen::candle_core::Tensor,
+    cancel: &'a gen_core::CancelFlag,
+}
+
+/// The negative caption's context, after the positive one in the same conditioner scope.
+fn encode_negative(
+    te: &MiniMaxH3TextEncoder,
+    negative: Option<NegativeIds<'_>>,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Option<candle_gen::candle_core::Tensor>> {
+    let Some(negative) = negative else {
+        return Ok(None);
+    };
+    if negative.cancel.is_cancelled() {
+        return Err(CandleError::Canceled);
+    }
+    conditioner_forward(te, &negative.ids, &negative.mask, None, on_progress).map(Some)
+}
+
+/// The DiT's negative caption: the positive caption's vision prefix (shared, `0` rows for a text
+/// presentation), then the negative prompt's own text rows.
+fn negative_text(
+    positive: &candle_gen::candle_core::Tensor,
+    positive_tags: &[u32],
+    negative: Option<candle_gen::candle_core::Tensor>,
+) -> Result<Option<crate::dit::NegativeText>> {
+    negative
+        .map(|own| {
+            let own_tags = vec![crate::denoise::TEXT_TAG; own.dim(1)?];
+            crate::dit::NegativeText::after_shared(
+                (positive, positive_tags),
+                gen_core_h3::h3_image_nag::vision_prefix_rows(positive_tags),
+                own,
+                &own_tags,
+            )
+        })
+        .transpose()
+}
+
 fn capture_h3_execution<G: Generator + ?Sized>(
     generator: &G,
     req: &GenerationRequest,
@@ -2906,6 +3048,12 @@ impl Generator for MiniMaxH3 {
         self.descriptor
             .capabilities
             .validate_request(MODEL_ID, req)?;
+        // SW-7522: NAG runs the dense shared attention; Veda's sparse kernels have no NAG branch.
+        gen_core_h3::h3_image_nag::refuse_video_nag_with_veda(
+            MODEL_ID,
+            req,
+            self.descriptor.capabilities.resolve_nag(req)?.is_some(),
+        )?;
         if req.prompt.trim().is_empty() {
             return Err(candle_gen::gen_core::Error::Msg(format!(
                 "{MODEL_ID}: prompt must not be empty"
@@ -3014,6 +3162,24 @@ impl Generator for MiniMaxH3 {
         )
     }
 
+    /// SW-7522: the NAG bytes the caller adds, and no more. With native allocation facts the H3 row
+    /// bound every native pricer reads already packs the negative caption and the NAG workspace
+    /// rows, so this is `Some(0)`; without them the whole clip law is reported. See
+    /// [`gen_core_h3::h3_image_nag::video_request_nag_workspace_bytes`].
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> candle_gen::gen_core::Result<Option<u64>> {
+        gen_core_h3::h3_image_nag::video_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+            self.contract
+                .phase_facts
+                .as_ref()
+                .is_some_and(|facts| facts.native_quant.is_some()),
+        )
+    }
+
     fn memory_strategy_contract(&self) -> Option<&MemoryProviderContract> {
         Some(&self.contract)
     }
@@ -3067,6 +3233,12 @@ impl Generator for MiniMaxH3 {
         report.family_report = Some(candle_gen::gen_core::FamilyExecutionReport::Veda(Box::new(
             self.veda_report.borrow().clone(),
         )));
+        // SW-7522: every evaluation of the one-forward-per-step schedule ran guided.
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(req.steps.unwrap_or(DEFAULT_STEPS)));
         Ok(report)
     }
 
@@ -4020,6 +4192,132 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::refmods_compose_with_first_last_keyframes_through_the_provider");
+    }
+
+    /// SW-7522 AC2 through the **real provider render**: on the text-to-video arm, first/last
+    /// keyframes beside a RefMod (vision-grounded caption, anchor rows) and native references
+    /// (vision-grounded caption, reference clip with its soundtrack, standalone audio), NAG off
+    /// (phi or alpha 0) renders bit-identically to a request without NAG and reports nothing; an
+    /// active NAG binds the negative caption, changes the render and reports every step guided.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route() {
+        use candle_gen::gen_core::{Conditioning, NagConfig, NagExecutionReport};
+        use sw6060::*;
+        let (_root, generator) = fixture_generator();
+        // Beside a RefMod, so the keyframes take the composed arm, whose condition VAE the fixture
+        // provides; the plain fl2va arm shares its negative caption and DiT binding with t2va.
+        let keyframes = vec![
+            Conditioning::Keyframe {
+                image: picture(256, 256, 1),
+                frame_idx: 0,
+                strength: 1.0,
+            },
+            Conditioning::Keyframe {
+                image: picture(256, 256, 10),
+                frame_idx: -1,
+                strength: 1.0,
+            },
+            refmod(2, 0.0),
+        ];
+        let references = vec![
+            Conditioning::Reference {
+                image: picture(128, 96, 3),
+                strength: None,
+            },
+            Conditioning::ReferenceVideo {
+                frames: (0..24).map(|i| picture(96, 64, i)).collect(),
+                fps: 24.0,
+                audio: Some(soundtrack(1.0, 0.3)),
+            },
+            Conditioning::ReferenceAudio {
+                audio: soundtrack(0.5, 1.1),
+                strength: None,
+            },
+        ];
+        let with_nag = |req: &GenerationRequest, phi: f32, alpha: f32| {
+            let mut req = req.clone();
+            req.features.nag = Some(NagConfig {
+                negative_prompt: "blurry, distorted".into(),
+                phi,
+                tau: 2.5,
+                alpha,
+            });
+            req
+        };
+        let report = |req: &GenerationRequest| {
+            let report = generator.generate_with_report(req, &mut |_| {}).unwrap();
+            let Some(GenerationOutput::Video {
+                frames,
+                audio: Some(audio),
+                ..
+            }) = report.output
+            else {
+                panic!("a video render with audio")
+            };
+            let pixels: Vec<Vec<u8>> = frames.into_iter().map(|f| f.pixels).collect();
+            (pixels, audio.samples, report.nag)
+        };
+        for (route, conditioning) in [
+            ("t2va", vec![]),
+            ("fl2va", keyframes),
+            ("ref2va", references),
+        ] {
+            let plain = request(conditioning);
+            let (task, _, resolution) = generator.resolve_task_with_resolution(&plain).unwrap();
+            assert_eq!(
+                resolution.is_composed(),
+                route != "t2va",
+                "{route}: {task:?}"
+            );
+            assert_eq!(
+                resolution.presentation,
+                match route {
+                    "t2va" => gen_core_h3::h3_task::H3Presentation::Text,
+                    "fl2va" => gen_core_h3::h3_task::H3Presentation::GroundedKeyframes,
+                    _ => gen_core_h3::h3_task::H3Presentation::References,
+                },
+                "{route}"
+            );
+            let (frames, audio, nag) = report(&plain);
+            assert_eq!(nag, None, "{route}");
+            let off: &[(f32, f32)] = if route == "t2va" {
+                &[(0.0, 0.25), (4.0, 0.0)]
+            } else {
+                &[(0.0, 0.25)]
+            };
+            for &(phi, alpha) in off {
+                let (off_frames, off_audio, off_nag) = report(&with_nag(&plain, phi, alpha));
+                assert_eq!(off_nag, None, "{route}: NAG off reports nothing");
+                assert!(
+                    off_frames == frames,
+                    "{route}: NAG off is bit-identical video"
+                );
+                assert!(
+                    off_audio == audio,
+                    "{route}: NAG off is bit-identical audio"
+                );
+            }
+            let (guided, _, guided_nag) = report(&with_nag(&plain, 4.0, 0.25));
+            assert_eq!(
+                guided_nag,
+                Some(NagExecutionReport {
+                    phi: 4.0,
+                    tau: 2.5,
+                    alpha: 0.25,
+                    active_steps: 3,
+                }),
+                "{route}"
+            );
+            assert_eq!(guided.len(), frames.len(), "{route}");
+            assert!(
+                guided != frames,
+                "{route}: the negative prompt reaches the render"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route");
     }
 
     /// SW-6062: an audio reference whose only visual partner is a RefMod — refused before,
@@ -5343,6 +5641,181 @@ mod tests {
             image: ref_image(64, 64),
             strength: Some(1.0),
         }
+    }
+
+    /// SW-7522: the loaded generator's NAG price is the shared H3 law, keyed on whether its contract
+    /// carries the native allocation facts whose row bound already packs the NAG rows. NAG off
+    /// prices nothing; without native facts a negative longer than the 4096-row cap prices its rows
+    /// over the whole clip, never below the one-frame shared default. Metadata only.
+    #[test]
+    fn video_nag_price_follows_the_native_row_bound() {
+        use candle_gen::gen_core::{NagConfig, NagRequestShape};
+        let tmp = tempfile::tempdir().unwrap();
+        let generator = load(&LoadSpec::new(WeightsSource::Dir(
+            staged_root_with_reference(&tmp),
+        )))
+        .unwrap();
+        let native = generator
+            .memory_strategy_contract()
+            .and_then(|contract| contract.phase_facts.as_ref())
+            .is_some_and(|facts| facts.native_quant.is_some());
+        let mut req = GenerationRequest {
+            prompt: "a cellist on a rooftop".into(),
+            width: 1344,
+            height: 768,
+            frames: Some(124),
+            ..Default::default()
+        };
+        assert_eq!(generator.request_nag_workspace_bytes(&req).unwrap(), None);
+        req.features.nag = Some(NagConfig {
+            negative_prompt: "a".repeat(5000),
+            ..Default::default()
+        });
+        let capabilities = &generator.descriptor().capabilities;
+        let price = generator.request_nag_workspace_bytes(&req).unwrap();
+        assert_eq!(
+            price,
+            gen_core_h3::h3_image_nag::video_request_nag_workspace_bytes(
+                capabilities,
+                &req,
+                native
+            )
+            .unwrap()
+        );
+        if native {
+            assert_eq!(price, Some(0));
+        } else {
+            let default = candle_gen::gen_core::nag_request_workspace_bytes(
+                capabilities,
+                &req,
+                NagRequestShape::of(&req),
+            )
+            .unwrap()
+            .unwrap();
+            assert!(price.unwrap() > default);
+        }
+    }
+
+    /// SW-7522: the audio+video route declares the one H3 NAG capability (the shared DiT's
+    /// workspace), so an active NAG validates on the text, keyframe and reference routes, resolves
+    /// with every step guided, and NAG off (phi or alpha 0) resolves to nothing. CFG, a CFG negative
+    /// prompt, PAG, a blank NAG prompt and NAG beside Veda sparse attention are refused, the last
+    /// typed. Metadata only: no weight is read.
+    #[test]
+    fn video_nag_capability_resolves_reports_and_refuses_cfg_pag_and_veda() {
+        use candle_gen::gen_core::{
+            Conditioning, NagConfig, NagExecutionReport, PagConfig, VedaRequest,
+        };
+        let d = descriptor();
+        let capability = gen_core_h3::h3_image_nag::minimax_h3_video_nag_capability();
+        assert_eq!(d.capabilities.nag, Some(capability));
+        let dit = crate::dit::MiniMaxH3DitConfig::default();
+        let workspace = capability.workspace.unwrap();
+        assert_eq!(
+            [
+                workspace.hidden_size,
+                workspace.intermediate_size,
+                workspace.text_embedding_width,
+                workspace.image_patch_edge,
+            ],
+            [
+                dit.num_attention_heads * dit.attention_head_dim,
+                dit.ffn_dim,
+                dit.text_dim,
+                // One DiT row per 32 x 32 pixels of a frame: the VAE's 16x stride by the 2x2 patch.
+                SPATIAL_STRIDE as usize,
+            ]
+            .map(|n| n as u32)
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let generator = load(&LoadSpec::new(WeightsSource::Dir(
+            staged_root_with_reference(&tmp),
+        )))
+        .unwrap();
+        let guided = |conditioning: Vec<Conditioning>| {
+            let mut req = GenerationRequest {
+                prompt: "a cellist on a rooftop".into(),
+                width: 1344,
+                height: 768,
+                conditioning,
+                ..Default::default()
+            };
+            req.features.nag = Some(NagConfig {
+                negative_prompt: "blurry, distorted".into(),
+                ..Default::default()
+            });
+            req
+        };
+        let keyframe = Conditioning::Keyframe {
+            image: ref_image(256, 256),
+            frame_idx: 0,
+            strength: 1.0,
+        };
+        let routes = [vec![], vec![keyframe], vec![ref_conditioning()]];
+        for conditioning in &routes {
+            let req = guided(conditioning.clone());
+            generator.validate(&req).unwrap();
+            let nag = d.capabilities.resolve_nag(&req).unwrap().unwrap();
+            assert_eq!(
+                nag.execution_report(DEFAULT_STEPS),
+                NagExecutionReport {
+                    phi: 4.0,
+                    tau: 2.5,
+                    alpha: 0.25,
+                    active_steps: DEFAULT_STEPS,
+                }
+            );
+        }
+        for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+            let mut off = guided(vec![]);
+            let nag = off.features.nag.as_mut().unwrap();
+            (nag.phi, nag.alpha) = (phi, alpha);
+            generator.validate(&off).unwrap();
+            assert!(d.capabilities.resolve_nag(&off).unwrap().is_none());
+        }
+
+        type Change = fn(&mut GenerationRequest);
+        let refused: [(&str, Change); 4] = [
+            ("CFG", |r| r.guidance = Some(4.0)),
+            ("a CFG negative prompt", |r| {
+                r.negative_prompt = Some("low quality".into())
+            }),
+            ("PAG", |r| {
+                r.features.pag = Some(PagConfig {
+                    scale: 1.2,
+                    ..Default::default()
+                })
+            }),
+            ("a blank NAG prompt", |r| {
+                r.features.nag.as_mut().unwrap().negative_prompt = " ".into()
+            }),
+        ];
+        for (what, change) in refused {
+            let mut req = guided(vec![]);
+            change(&mut req);
+            assert!(generator.validate(&req).is_err(), "{what}");
+        }
+        let veda = |mut req: GenerationRequest| {
+            req.extensions.h3_mut().veda = Some(VedaRequest {
+                enabled: true,
+                ..Default::default()
+            });
+            req
+        };
+        for conditioning in &routes {
+            assert!(matches!(
+                generator.validate(&veda(guided(conditioning.clone()))),
+                Err(gen_core::Error::Unsupported(message)) if message.contains("Veda")
+            ));
+        }
+        // Veda alone, and Veda beside NAG off, still validate.
+        let mut off = veda(guided(vec![]));
+        off.features.nag.as_mut().unwrap().phi = 0.0;
+        generator.validate(&off).unwrap();
+        let mut plain = off;
+        plain.features.nag = None;
+        generator.validate(&plain).unwrap();
     }
 
     /// **All three reference modalities BIND, individually and combined** — the descriptor

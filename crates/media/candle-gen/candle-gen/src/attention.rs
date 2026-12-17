@@ -180,6 +180,31 @@ pub fn sdpa_planned_bhsd_key_prefix(
     AttentionOp::attend_bhsd_key_prefix(q, k, v, scale, mask, valid_keys, softmax, plan)
 }
 
+/// Attention over packed prompt branches with the NAG declaration `inputs` carries (see
+/// [`gen_core::nag`]), returning `[B, H, Sq, D]` in packed query order. `family` names the route in
+/// the execution receipt.
+pub fn attend_nag(
+    family: &str,
+    inputs: AttnInputs<'_>,
+    policy: AttnPolicy<'_>,
+) -> crate::Result<Tensor> {
+    let Some(nag) = inputs.nag else {
+        return Err(crate::CandleError::Unsupported(
+            "attend_nag needs inputs with a NAG declaration".into(),
+        ));
+    };
+    crate::execution::policy(
+        "attention_budget",
+        format!("{:?}", policy.plan.budget).into(),
+    );
+    let guided = AttentionOp::attend(inputs, policy)?;
+    crate::execution::policy(
+        &format!("{family}/nag/shared_image_target_rows"),
+        nag.layout.target_rows().into(),
+    );
+    Ok(guided)
+}
+
 /// i32-overflow-safe SDPA over the 3-D shape `q,k,v: [N, Sq, D]`, returning `[N, Sq, D]`.
 #[track_caller]
 pub fn sdpa_budgeted_flat(

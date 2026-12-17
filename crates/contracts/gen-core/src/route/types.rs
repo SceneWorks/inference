@@ -52,6 +52,9 @@ pub struct FamilyModelSpec {
     /// Shared-image negative attention branch available on this route.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nag: Option<crate::NagCapability>,
+    /// Per-request default guidance of a sampler or variant that differs from `nag`'s route default.
+    #[serde(skip)]
+    pub nag_selected_default: Option<crate::nag::NagSelectedDefault>,
 }
 
 impl FamilyModelSpec {
@@ -66,6 +69,7 @@ impl FamilyModelSpec {
             supports_expert_switching: false,
             pag: None,
             nag: None,
+            nag_selected_default: None,
         }
     }
 
@@ -95,6 +99,16 @@ impl FamilyModelSpec {
         self
     }
 
+    /// Declare the provider's per-request default guidance for a sampler or variant whose default
+    /// differs from the NAG capability's route default (see [`crate::nag::NagSelectedDefault`]).
+    pub const fn with_nag_selected_default(
+        mut self,
+        selected_default: crate::nag::NagSelectedDefault,
+    ) -> Self {
+        self.nag_selected_default = Some(selected_default);
+        self
+    }
+
     /// Attach a [`PagCapability`] declaration for this denoiser's attention blocks.
     pub fn with_pag(mut self, pag: PagCapability) -> Self {
         self.pag = Some(pag);
@@ -117,6 +131,9 @@ pub struct FamilyDriverSpec {
     /// Shared-image negative attention branch available on this route.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nag: Option<crate::NagCapability>,
+    /// Per-request default guidance of a sampler or variant that differs from `nag`'s route default.
+    #[serde(skip)]
+    pub nag_selected_default: Option<crate::nag::NagSelectedDefault>,
 }
 
 impl FamilyDriverSpec {
@@ -128,6 +145,7 @@ impl FamilyDriverSpec {
             supports_expert_switching: false,
             pag: None,
             nag: None,
+            nag_selected_default: None,
         }
     }
 
@@ -145,6 +163,16 @@ impl FamilyDriverSpec {
 
     pub const fn with_nag(mut self, capability: crate::NagCapability) -> Self {
         self.nag = Some(capability);
+        self
+    }
+
+    /// Declare the provider's per-request default guidance for a sampler or variant whose default
+    /// differs from the NAG capability's route default (see [`crate::nag::NagSelectedDefault`]).
+    pub const fn with_nag_selected_default(
+        mut self,
+        selected_default: crate::nag::NagSelectedDefault,
+    ) -> Self {
+        self.nag_selected_default = Some(selected_default);
         self
     }
 
@@ -251,6 +279,14 @@ impl ModelBinding {
         match self {
             Self::FamilyModel(spec) => spec.nag.as_ref(),
             Self::FamilyDriver(spec) => spec.nag.as_ref(),
+            Self::NonDiffusion { .. } => None,
+        }
+    }
+
+    pub fn nag_selected_default(&self) -> Option<crate::nag::NagSelectedDefault> {
+        match self {
+            Self::FamilyModel(spec) => spec.nag_selected_default,
+            Self::FamilyDriver(spec) => spec.nag_selected_default,
             Self::NonDiffusion { .. } => None,
         }
     }
@@ -910,6 +946,42 @@ impl std::fmt::Debug for RouteFeatureBinding {
     }
 }
 
+/// One checkpoint variant a route may load: the same `route_id` served by different weights whose
+/// loaded provider advertises a different capability surface (for example a distilled and a
+/// non-distilled transformer of one architecture).
+#[derive(Clone, Copy)]
+pub struct RouteCheckpointVariant {
+    /// Stable variant value on the declared axis (e.g. `"distilled"`, `"dev"`), the same identity
+    /// the loader reads from the weights.
+    pub id: &'static str,
+    /// The descriptor a provider loaded with this variant returns from `Generator::descriptor`.
+    pub descriptor: fn() -> ModelDescriptor,
+}
+
+impl std::fmt::Debug for RouteCheckpointVariant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RouteCheckpointVariant")
+            .field("id", &self.id)
+            .field("descriptor", &"<fn>")
+            .finish()
+    }
+}
+
+/// The checkpoint variants of one route, declared so a consumer can read each variant's capability
+/// surface (and refuse what a variant cannot serve) before weights load. The route-level descriptor
+/// remains the registry's pre-load identity; this declares what each selectable checkpoint serves.
+/// That identity may be the default variant's surface or the union over the variants, so a consumer
+/// reads the `default` variant's descriptor, not the route level, for what an unselected load serves.
+#[derive(Clone, Copy, Debug)]
+pub struct RouteCheckpointVariants {
+    /// Stable snake_case axis name the variant is selected on (e.g. `"transformer_variant"`).
+    pub axis: &'static str,
+    /// Variant loaded when the consumer selects none. Must be one of `variants`.
+    pub default: &'static str,
+    /// Every selectable variant, in declaration order.
+    pub variants: &'static [RouteCheckpointVariant],
+}
+
 /// Memory contract builder function pointer.
 pub type MemoryContractFn = fn(&LoadSpec) -> Result<MemoryProviderContract>;
 /// Memory safety-check function pointer.
@@ -991,6 +1063,8 @@ pub struct RouteBindings {
     pub memory: RouteMemoryBindings,
     pub activation_memory: Option<ActivationMemoryAnchor>,
     pub reference_workspace: Option<fn(&LoadSpec, &MemoryReferenceResourceFacts) -> Result<u64>>,
+    /// Checkpoint variants this route's generator may load, each with its own capability surface.
+    pub checkpoint_variants: Option<RouteCheckpointVariants>,
 }
 
 impl std::fmt::Debug for RouteBindings {
@@ -1008,6 +1082,7 @@ impl std::fmt::Debug for RouteBindings {
                 "has_reference_workspace",
                 &self.reference_workspace.is_some(),
             )
+            .field("checkpoint_variants", &self.checkpoint_variants)
             .finish()
     }
 }
@@ -1206,6 +1281,13 @@ impl RouteBindings {
         reference_workspace_bytes: fn(&LoadSpec, &MemoryReferenceResourceFacts) -> Result<u64>,
     ) -> Self {
         self.reference_workspace = Some(reference_workspace_bytes);
+        self
+    }
+
+    /// Declare the checkpoint variants this route's generator may load (exported per variant so a
+    /// consumer can refuse a capability a selected variant lacks before weights load).
+    pub fn with_checkpoint_variants(mut self, variants: RouteCheckpointVariants) -> Self {
+        self.checkpoint_variants = Some(variants);
         self
     }
 }

@@ -138,3 +138,91 @@ mod explicit_registry_tests {
 
 #[cfg(test)]
 pub(crate) mod model_inference_device;
+
+/// SW-7522: Mochi declares one NAG capability for its joint caption attention, shared with Candle.
+/// The shared policy admits an active NAG only with CFG off (`guidance == 1.0`) and refuses it with
+/// CFG or PAG on; `phi` 0 or `alpha` 0 is the ordinary path; the receipt derives from the same
+/// capability.
+#[cfg(test)]
+mod nag_tests {
+    use mlx_gen::gen_core::{FeatureParams, GenerationRequest, NagConfig, PagConfig};
+
+    fn with_nag(guidance: Option<f32>, phi: f32, alpha: f32) -> GenerationRequest {
+        GenerationRequest {
+            prompt: "a calico kitten".into(),
+            width: 64,
+            height: 64,
+            frames: Some(7),
+            steps: Some(3),
+            guidance,
+            features: FeatureParams {
+                nag: Some(NagConfig {
+                    negative_prompt: "blurry, distorted, watermark".into(),
+                    phi,
+                    tau: 2.5,
+                    alpha,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn route_declares_the_shared_capability_and_the_policy_resolves_it() {
+        let registry = super::provider_registry().unwrap();
+        let mut routes = 0;
+        for route in registry.route_records() {
+            let id = route.route_id;
+            let capabilities = route.compute_descriptor().capabilities;
+            assert_eq!(
+                capabilities.nag,
+                Some(gen_core_family::mochi::mochi_nag_capability()),
+                "{id}"
+            );
+            let active = with_nag(Some(1.0), 4.0, 0.25);
+            assert!(capabilities.resolve_nag(&active).unwrap().is_some(), "{id}");
+            assert_eq!(
+                gen_core_family::mochi::nag_execution_report(&capabilities, &active)
+                    .unwrap()
+                    .map(|report| (report.phi, report.alpha, report.active_steps)),
+                Some((4.0, 0.25, 3)),
+                "{id}: the receipt reports every executed step"
+            );
+            // The route default (4.5) and any explicit CFG keep CFG on: refused.
+            for guidance in [None, Some(4.5)] {
+                assert!(
+                    capabilities
+                        .resolve_nag(&with_nag(guidance, 4.0, 0.25))
+                        .is_err(),
+                    "{id}/{guidance:?}"
+                );
+            }
+            let with_pag = GenerationRequest {
+                features: FeatureParams {
+                    pag: Some(
+                        serde_json::from_value::<PagConfig>(serde_json::json!({"scale": 2.0}))
+                            .unwrap(),
+                    ),
+                    ..active.features.clone()
+                },
+                ..active.clone()
+            };
+            assert!(capabilities.resolve_nag(&with_pag).is_err(), "{id}: PAG");
+            for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+                let bypass = with_nag(Some(4.5), phi, alpha);
+                assert!(
+                    matches!(capabilities.resolve_nag(&bypass), Ok(None)),
+                    "{id}: phi {phi} alpha {alpha} is the ordinary CFG path"
+                );
+                assert!(
+                    gen_core_family::mochi::nag_execution_report(&capabilities, &bypass)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            routes += 1;
+        }
+        assert!(routes > 0);
+    }
+}

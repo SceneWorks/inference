@@ -105,6 +105,14 @@ pub fn with_scail2_attn_scores_budget<T>(budget: Option<usize>, f: impl FnOnce()
     f()
 }
 
+/// The scores-element attention chunk budget of this thread ([`with_scail2_attn_scores_budget`]).
+pub(crate) fn attn_scores_budget() -> usize {
+    SCAIL2_ATTN_SCORES_BUDGET
+        .get()
+        .filter(|&b| b > 0)
+        .unwrap_or(candle_gen::ATTN_SCORES_BUDGET)
+}
+
 /// Scaled-dot-product attention. `q,k,v`: `[B, H, S*, d]`; softmax upcast to f32.
 ///
 /// i32-overflow guard (sc-9116): the packed video-DiT scores `[B, H, S, S]` (S = target+ref+pose+mask
@@ -114,10 +122,7 @@ pub fn with_scail2_attn_scores_budget<T>(budget: Option<usize>, f: impl FnOnce()
 /// exact f32-upcast `softmax_last_dim`.
 pub(crate) fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, scale: f64) -> Result<Tensor> {
     let dt = q.dtype();
-    let budget = SCAIL2_ATTN_SCORES_BUDGET
-        .get()
-        .filter(|&b| b > 0)
-        .unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
+    let budget = attn_scores_budget();
     candle_gen::sdpa_budgeted_bhsd(
         q,
         k,

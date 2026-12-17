@@ -104,12 +104,13 @@ fn complete_pulid_image(
     route: &'static str,
     run: impl FnOnce() -> Result<Image>,
 ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-    complete_pulid_image_with_pag(cancel, route, || Ok((run()?, None)))
+    complete_pulid_image_with_pag(cancel, route, None, || Ok((run()?, None)))
 }
 
 fn complete_pulid_image_with_pag(
     cancel: &CancelFlag,
     route: &'static str,
+    nag: Option<candle_gen::gen_core::NagExecutionReport>,
     run: impl FnOnce() -> Result<(Image, Option<candle_gen::gen_core::PagExecutionReport>)>,
 ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
     candle_gen::execution::capture_direct_report(&PulidFlux::execution_descriptor(), cancel, || {
@@ -122,6 +123,7 @@ fn complete_pulid_image_with_pag(
             candle_gen::gen_core::GenerationOutput::Images(vec![image]),
         );
         report.pag = pag;
+        report.nag = nag;
         Ok(report)
     })
 }
@@ -194,6 +196,7 @@ mod direct_completion_tests {
         let completed = complete_pulid_image_with_pag(
             &CancelFlag::default(),
             "pulid/pulid_flux/generate",
+            None,
             || Ok((image(2), Some(pag_report.clone()))),
         )
         .unwrap();
@@ -271,6 +274,8 @@ pub struct PulidFluxRequest {
     pub preview: PreviewSink,
     /// Optional Perturbed-Attention Guidance configuration for PuLID-FLUX.
     pub pag: Option<candle_gen::gen_core::PagConfig>,
+    /// Optional Normalized Attention Guidance against a negative caption.
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
     /// Cooperative cancellation, checked before each denoise step (the engine contract).
     pub cancel: CancelFlag,
 }
@@ -291,6 +296,7 @@ impl Default for PulidFluxRequest {
             use_pid: false,
             preview: PreviewSink::default(),
             pag: None,
+            nag: None,
             cancel: CancelFlag::default(),
         }
     }
@@ -424,6 +430,7 @@ fn typed_pulid_request(
         }],
         features: candle_gen::gen_core::FeatureParams {
             pag: req.pag.clone(),
+            nag: req.nag.clone(),
             pid: req.use_pid.then(candle_gen::gen_core::PidParams::enabled),
             ..Default::default()
         },
@@ -710,10 +717,10 @@ impl PulidFlux {
         observer: Option<&mut dyn candle_gen::gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        let pag = resolve_pulid_pag_report(req, plan)?;
+        let (pag, nag) = resolve_pulid_reports(req, plan)?;
         let mut report_progress =
             |event| candle_gen::execution::outside_attempt(|| on_progress(event));
-        complete_pulid_image_with_pag(&req.cancel, "pulid/pulid_flux/generate", || {
+        complete_pulid_image_with_pag(&req.cancel, "pulid/pulid_flux/generate", nag, || {
             let image = self.generate_planned_with_execution(
                 req,
                 reference,
@@ -779,12 +786,13 @@ impl PulidFlux {
         plan: &RenderPlan,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        let pag = resolve_pulid_pag_report(req, plan)?;
+        let (pag, nag) = resolve_pulid_reports(req, plan)?;
         let mut report_progress =
             |event| candle_gen::execution::outside_attempt(|| on_progress(event));
         complete_pulid_image_with_pag(
             &req.cancel,
             "pulid/pulid_flux/generate_with_memory_context",
+            nag,
             || {
                 let image = self.generate_with_memory_context_planned(
                     context,
@@ -891,12 +899,13 @@ impl PulidFlux {
         }
         reject_below_floor(req)?;
         let pag = resolve_pulid_pag(req).map_err(|e| CandleError::Msg(e.to_string()))?;
+        let nag = resolve_pulid_nag(req)?;
         self.backbone
             .validate_native_vae_request(req.use_pid, &req.cancel)?;
 
         // Identity, text and the PiD caption encode (minting the decoder runs Gemma) are all
         // conditioning; the queued kernels finish before the phase closes.
-        let (pulid_ca, t5_emb, clip_emb, pid_decoder) = run.encode(|| {
+        let (pulid_ca, t5_emb, clip_emb, negative_t5, pid_decoder) = run.encode(|| {
             let id_embedding = self.compute_id_embedding_with_cancel(reference, &req.cancel)?;
             let pulid_ca = identity_stage(&req.cancel, || {
                 PulidCa::from_weights(
@@ -913,11 +922,23 @@ impl PulidFlux {
                 &req.cancel,
                 on_progress,
             )?;
+            // Active NAG: the raw T5 rows of the negative caption; global conditioning stays positive.
+            let negative_t5 = nag
+                .map(|config| {
+                    self.backbone
+                        .encode_text_with_memory_and_progress(
+                            &config.negative_prompt,
+                            &req.cancel,
+                            on_progress,
+                        )
+                        .map(|(t5, _)| t5)
+                })
+                .transpose()?;
             let pid_decoder = self.pid_decoder_for(req)?;
             candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                 &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
             )?;
-            Ok::<_, CandleError>((pulid_ca, t5_emb, clip_emb, pid_decoder))
+            Ok::<_, CandleError>((pulid_ca, t5_emb, clip_emb, negative_t5, pid_decoder))
         })?;
         let heavy = self.backbone.load_heavy(&req.cancel)?;
 
@@ -952,6 +973,7 @@ impl PulidFlux {
                     &pulid_ca,
                     heavy.as_ref(),
                     pag.as_ref(),
+                    nag.zip(negative_t5.as_ref()),
                     seed,
                     &preview,
                     &req.cancel,
@@ -994,6 +1016,7 @@ impl PulidFlux {
         injector: &PulidCa,
         heavy: Option<&FluxRefHeavy>,
         pag: Option<&candle_gen::gen_core::PagResolved>,
+        nag: Option<(&candle_gen::gen_core::NagConfig, &Tensor)>,
         seed: u64,
         preview: &PreviewHook<'_>,
         cancel: &CancelFlag,
@@ -1009,6 +1032,12 @@ impl PulidFlux {
         let mut eval_idx = 0usize;
         let b_sz = state.img.dim(0)?;
         let guidance_t = Tensor::full(render_plan.guidance(), b_sz, &self.device)?;
+        let nag = nag
+            .map(|(config, negative)| {
+                self.backbone
+                    .bind_nag(heavy, &state.img_ids, &state.txt_ids, negative, config)
+            })
+            .transpose()?;
         candle_gen::run_flow_sampler_spans(
             Some(render_plan.sampler()),
             TimestepConvention::Sigma,
@@ -1046,6 +1075,7 @@ impl PulidFlux {
                     Some(injector as &dyn DitImageInjector),
                     cancel,
                     None,
+                    nag.as_ref(),
                 )?;
                 if step_pag > 0.0 {
                     let layers = pag.map_or(&[][..], |p| p.step_layers(step_idx, total_steps));
@@ -1061,6 +1091,7 @@ impl PulidFlux {
                         Some(injector as &dyn DitImageInjector),
                         cancel,
                         Some(layers),
+                        None,
                     )?;
                     candle_gen_flux::apply_pag_blend(&pos, &pert, step_pag)
                 } else {
@@ -1080,13 +1111,42 @@ fn resolve_pulid_pag(
     descriptor.capabilities.resolve_pag(descriptor.id, &pag_req)
 }
 
-fn resolve_pulid_pag_report(
+/// The guidance features of a PuLID request, as its typed request carries them.
+fn guidance_request(req: &PulidFluxRequest) -> GenerationRequest {
+    let mut typed = GenerationRequest {
+        guidance: Some(req.guidance),
+        ..Default::default()
+    };
+    typed.features.pag = req.pag.clone();
+    typed.features.nag = req.nag.clone();
+    typed
+}
+
+/// Active NAG of a PuLID request, refused with active PAG like on the base route.
+fn resolve_pulid_nag(
+    req: &PulidFluxRequest,
+) -> candle_gen::gen_core::Result<Option<&candle_gen::gen_core::NagConfig>> {
+    plan_descriptor()
+        .capabilities
+        .resolve_nag(&guidance_request(req))?;
+    Ok(req.nag.as_ref().filter(|nag| nag.is_active()))
+}
+
+fn resolve_pulid_reports(
     req: &PulidFluxRequest,
     plan: &RenderPlan,
-) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::PagExecutionReport>> {
+) -> candle_gen::gen_core::Result<(
+    Option<candle_gen::gen_core::PagExecutionReport>,
+    Option<candle_gen::gen_core::NagExecutionReport>,
+)> {
     let total_steps = u32::try_from(plan.denoise_sigmas().len().saturating_sub(1))
         .map_err(|_| candle_gen::gen_core::Error::Unsupported("step count overflow".into()))?;
-    Ok(resolve_pulid_pag(req)?.map(|pag| pag.execution_report(total_steps)))
+    let pag = resolve_pulid_pag(req)?.map(|pag| pag.execution_report(total_steps));
+    let nag = plan_descriptor()
+        .capabilities
+        .resolve_nag(&guidance_request(req))?
+        .map(|nag| nag.execution_report(total_steps));
+    Ok((pag, nag))
 }
 
 fn validate_request_geometry(
@@ -1121,9 +1181,9 @@ mod tests {
         let source = include_str!("pulid_flux.rs");
         let shipped = source.split("#[cfg(test)]\nmod tests").next().unwrap();
         let render = &shipped[shipped
-            .find("let (pulid_ca, t5_emb, clip_emb, pid_decoder) = run.encode(|| {")
+            .find("let (pulid_ca, t5_emb, clip_emb, negative_t5, pid_decoder) = run.encode(|| {")
             .unwrap()..];
-        let end = "Ok::<_, CandleError>((pulid_ca, t5_emb, clip_emb, pid_decoder))";
+        let end = "Ok::<_, CandleError>((pulid_ca, t5_emb, clip_emb, negative_t5, pid_decoder))";
         let closure = &render[..render.find(end).unwrap()];
         let identity = closure
             .find("self.compute_id_embedding_with_cancel(")

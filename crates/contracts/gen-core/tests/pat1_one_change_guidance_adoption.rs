@@ -126,6 +126,7 @@ fn guided_route(route_id: &str, modality: Modality) -> FeatureRouteStructure {
         supports_produced_reference_multipass: modality == Modality::Image,
         supports_expert_switching: false,
         supports_pag: modality == Modality::Image,
+        supports_nag: false,
         supports_guidance: true,
         default_executed_steps: Some(20),
         pixel_stride: (modality == Modality::Image).then_some(16),

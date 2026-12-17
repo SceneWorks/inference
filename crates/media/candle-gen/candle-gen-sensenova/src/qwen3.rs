@@ -20,10 +20,14 @@
 //! The non-cached `forward_und`, on-the-fly quantization, and the AdaptableLinear seam the mlx
 //! provider carries are dropped — this slice is dense f32, T2I only.
 
+use candle_gen::attention::{attend_nag, AttnInputs, AttnPolicy};
 use candle_gen::candle_core::{DType, Device, Result as CResult, Tensor};
 use candle_gen::candle_nn::{ops, VarBuilder};
 use candle_gen::gen_core::attention_budget::AttentionPlan;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagTextShift};
+use candle_gen::gen_core::NagConfig;
 use candle_gen::quant::QLinear;
+use candle_gen::CandleError;
 use candle_gen::Result;
 
 use crate::config::NeoChatConfig;
@@ -86,6 +90,11 @@ impl KvCache {
         };
         self.layers[i] = Some((merged.0.clone(), merged.1.clone()));
         Ok(merged)
+    }
+
+    /// Layer `i`'s cached `(keys, values)`, `[B, Hkv, S, D]`.
+    pub(crate) fn layer(&self, i: usize) -> Option<&(Tensor, Tensor)> {
+        self.layers.get(i).and_then(Option::as_ref)
     }
 
     /// Non-persisting use (`update_cache=False`): concat past + current for this forward only — the
@@ -346,6 +355,76 @@ pub struct RopeMask {
     sin_w: Tensor,
     mask: Tensor,
     n_tokens: usize,
+    /// Every row shares one temporal index — one bidirectional image block, so each row sees every
+    /// cached and every new column (the generation step's shape, which NAG requires).
+    single_block: bool,
+}
+
+/// The negative prefix of a NAG render: the negative prompt (with the same source images) prefilled
+/// on the understanding path into its own cache, with its temporal positions moved so the
+/// positive image block sees it at the offsets a separate negative run would
+/// ([`NagTextShift::keep_positive`]). Built once per render and read by every step and image.
+pub struct NegativePrefix {
+    cache: KvCache,
+    positive_temporal: usize,
+}
+
+impl NegativePrefix {
+    /// Prefix rows the image block reads.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// The image block's temporal index this prefix is laid out against.
+    pub fn positive_temporal(&self) -> usize {
+        self.positive_temporal
+    }
+
+    /// Bytes the retained keys and values hold.
+    pub fn live_bytes(&self) -> usize {
+        self.cache.live_bytes()
+    }
+}
+
+/// NAG on a generation-path forward: the negative prefix and the resolved parameters.
+#[derive(Clone, Copy)]
+pub struct NagGuide<'a> {
+    pub prefix: &'a NegativePrefix,
+    pub config: &'a NagConfig,
+}
+
+/// The NAG layout of the image block's call: `k = [positive prefix, image block, negative prefix]`.
+pub fn nag_cached_prefix_layout(
+    positive_prefix: usize,
+    target: usize,
+    negative_prefix: usize,
+) -> CResult<NagLayout> {
+    NagLayout::cached_prefix(positive_prefix, target, negative_prefix)
+        .map_err(|error| candle_gen::candle_core::Error::Msg(format!("sensenova NAG: {error}")))
+}
+
+/// Temporal positions of a negative prefix laid out against the positive image block: every row
+/// moves by `keep_positive(positive_temporal, negative_temporal)`, where each temporal is the image
+/// block index its own run would use (`max(t) + 1`). Height and width rows do not move — the image
+/// block's height and width do not depend on the prefix length.
+pub fn shifted_temporal(temporal: &[i32], positive_temporal: usize) -> CResult<Vec<i32>> {
+    let negative_temporal = temporal.iter().max().map_or(0, |max| *max as usize + 1);
+    let shift = NagTextShift::keep_positive(positive_temporal, negative_temporal);
+    temporal
+        .iter()
+        .map(|t| {
+            i32::try_from(i64::from(*t) + shift).map_err(|_| {
+                candle_gen::candle_core::Error::Msg(format!(
+                    "sensenova NAG: temporal position {t} shifted by {shift} overflows"
+                ))
+            })
+        })
+        .collect()
+}
+
+fn single_block(temporal: &[i32]) -> bool {
+    temporal.windows(2).all(|pair| pair[0] == pair[1])
 }
 
 impl Qwen3Backbone {
@@ -526,6 +605,40 @@ impl Qwen3Backbone {
             sin_w,
             mask,
             n_tokens: temporal.len(),
+            single_block: single_block(temporal),
+        })
+    }
+
+    /// Prefill a NAG negative prefix: `embeds` with its own `(temporal, height, width)` rows, the
+    /// temporal rows moved against the positive image block at `positive_temporal`
+    /// ([`shifted_temporal`]). The pass is the understanding-path prefill a separate negative run
+    /// makes; no image-block row ever reaches it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prefill_negative_prefix(
+        &self,
+        embeds: &Tensor,
+        temporal: &[i32],
+        height: &[i32],
+        width: &[i32],
+        positive_temporal: usize,
+        attention: AttentionPlan<'_>,
+    ) -> Result<NegativePrefix> {
+        let shifted = shifted_temporal(temporal, positive_temporal)?;
+        let mut cache = self.new_cache();
+        self.forward_cached_planned(
+            embeds,
+            &shifted,
+            height,
+            width,
+            Path::Und,
+            &mut cache,
+            true,
+            attention,
+            None,
+        )?;
+        Ok(NegativePrefix {
+            cache,
+            positive_temporal,
         })
     }
 
@@ -542,6 +655,47 @@ impl Qwen3Backbone {
         attention: AttentionPlan<'_>,
         transformer_window: Option<usize>,
     ) -> Result<Tensor> {
+        self.forward_prepared_guided(
+            embeds,
+            rm,
+            path,
+            cache,
+            append,
+            attention,
+            transformer_window,
+            None,
+        )
+    }
+
+    /// [`Self::forward_prepared_planned`] with NAG on the image block: every layer's attention reads
+    /// `nag`'s negative prefix through the shared op. Only a use-only generation-path forward of one
+    /// image block is guided; anything else is refused.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_prepared_guided(
+        &self,
+        embeds: &Tensor,
+        rm: &RopeMask,
+        path: Path,
+        cache: &mut KvCache,
+        append: bool,
+        attention: AttentionPlan<'_>,
+        transformer_window: Option<usize>,
+        nag: Option<NagGuide<'_>>,
+    ) -> Result<Tensor> {
+        if let Some(nag) = nag {
+            if path != Path::Gen || append || !rm.single_block {
+                return Err(CandleError::Unsupported(
+                    "sensenova NAG guides only a use-only generation-path image block".into(),
+                ));
+            }
+            if nag.prefix.cache.layers.len() != self.layers.len() {
+                return Err(CandleError::Msg(format!(
+                    "sensenova NAG: negative prefix has {} layers, backbone has {}",
+                    nag.prefix.cache.layers.len(),
+                    self.layers.len()
+                )));
+            }
+        }
         let mut hidden = embeds.clone();
         match path {
             Path::Und => {
@@ -557,6 +711,7 @@ impl Qwen3Backbone {
                         i,
                         append,
                         attention,
+                        None,
                     )?;
                 }
             }
@@ -583,6 +738,7 @@ impl Qwen3Backbone {
                                 *i,
                                 append,
                                 attention,
+                                nag,
                             )?;
                         }
                         candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
@@ -608,6 +764,7 @@ impl Qwen3Backbone {
                             i,
                             append,
                             attention,
+                            nag,
                         )?;
                     }
                 }
@@ -636,10 +793,11 @@ impl Qwen3Backbone {
         layer_idx: usize,
         append: bool,
         attention: AttentionPlan<'_>,
+        nag: Option<NagGuide<'_>>,
     ) -> Result<Tensor> {
         let normed = rms_norm(&hidden, input_ln, self.eps)?;
         let attn_out =
-            self.attention_cached(&normed, attn, rm, cache, layer_idx, append, attention)?;
+            self.attention_cached(&normed, attn, rm, cache, layer_idx, append, attention, nag)?;
         let hidden = (hidden + attn_out)?;
         let normed = rms_norm(&hidden, post_ln, self.eps)?;
         Ok((hidden + mlp.forward(&normed)?)?)
@@ -656,6 +814,7 @@ impl Qwen3Backbone {
         layer_idx: usize,
         append: bool,
         plan: AttentionPlan<'_>,
+        nag: Option<NagGuide<'_>>,
     ) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
         let hd = self.head_dim;
@@ -701,10 +860,35 @@ impl Qwen3Backbone {
             cache.extend(layer_idx, &k, &v)?
         };
         let groups = self.num_heads / self.num_kv_heads;
+        let scale = 1.0 / (hd as f64).sqrt();
+        if let Some(nag) = nag {
+            // The image block sees every cached and every block column (`single_block`), so the
+            // additive mask is all zeros and the shared op needs none.
+            let (negative_k, negative_v) = nag.prefix.cache.layer(layer_idx).ok_or_else(|| {
+                CandleError::Msg(format!(
+                    "sensenova NAG: negative prefix layer {layer_idx} is empty"
+                ))
+            })?;
+            let layout = nag_cached_prefix_layout(k_all.dim(2)? - s, s, negative_k.dim(2)?)?;
+            let k_all = repeat_kv(&Tensor::cat(&[&k_all, negative_k], 2)?, groups)?;
+            let v_all = repeat_kv(&Tensor::cat(&[&v_all, negative_v], 2)?, groups)?;
+            let out = attend_nag(
+                "sensenova_u1",
+                AttnInputs::new(&q, &k_all, &v_all).with_nag(AttnNag {
+                    layout: &layout,
+                    config: nag.config,
+                }),
+                AttnPolicy::dense().with_plan(plan),
+            )?;
+            let out = out
+                .transpose(1, 2)?
+                .contiguous()?
+                .reshape((b, s, self.num_heads * hd))?;
+            return Ok(a.o_proj.forward_upcast(&out)?);
+        }
         let k_all = repeat_kv(&k_all, groups)?;
         let v_all = repeat_kv(&v_all, groups)?;
 
-        let scale = 1.0 / (hd as f64).sqrt();
         // i32-overflow guard (sc-11154 / F-081): an image-bearing VQA/interleave prefill can reach
         // ~8.2k tokens, so the `[B, H, S, past+S]` scores tensor overflows `i32::MAX` (`H·S² > 2.15e9`)
         // — candle's CUDA kernels index scores with i32 and silently corrupt the tail, yielding wrong
@@ -898,5 +1082,381 @@ mod rope_route_tests {
         ROPE_PATH.set_enabled(Some(true));
         assert_eq!(bits(&on), bits(&off));
         assert_eq!(bits(&on), bits(&former(&x, &cos, &sin).unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod nag_tests {
+    use super::*;
+    use crate::text::image_indexes;
+    use candle_gen::candle_nn::VarBuilder;
+
+    /// Temporal rows of an edit prefix: 3 text rows, one 2x2 source-image block at temporal 3, then
+    /// 2 text rows.
+    fn edit_rows(text_after: usize) -> [Vec<i32>; 3] {
+        let mut rows = [vec![0, 1, 2], vec![0; 3], vec![0; 3]];
+        for (h, w) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            rows[0].push(3);
+            rows[1].push(h);
+            rows[2].push(w);
+        }
+        for t in 0..text_after as i32 {
+            rows[0].push(4 + t);
+            rows[1].push(0);
+            rows[2].push(0);
+        }
+        rows
+    }
+
+    /// The negative prefix moves only its temporal rows, so every offset to the positive image block
+    /// is the one a separate negative run has to its own block.
+    #[test]
+    fn shifted_temporal_keeps_separate_run_offsets_to_the_positive_block() {
+        let negative = edit_rows(2);
+        let negative_block = 6usize;
+        assert_eq!(negative[0].iter().max(), Some(&5));
+        for positive_block in [12usize, 6, 4] {
+            let shifted = shifted_temporal(&negative[0], positive_block).unwrap();
+            for (moved, own) in shifted.iter().zip(&negative[0]) {
+                assert_eq!(
+                    positive_block as i32 - moved,
+                    negative_block as i32 - own,
+                    "positive block {positive_block}"
+                );
+            }
+        }
+        assert_eq!(shifted_temporal(&negative[0], 6).unwrap(), negative[0]);
+        assert!(shifted_temporal(&[i32::MAX - 1], 0).is_ok());
+        assert!(shifted_temporal(&[0, i32::MAX - 1], usize::MAX >> 1).is_err());
+    }
+
+    #[test]
+    fn nag_layout_is_positive_prefix_image_block_then_negative_prefix() {
+        let layout = nag_cached_prefix_layout(11, 6, 9).unwrap();
+        assert_eq!(layout.query_rows(), 6);
+        assert_eq!(layout.key_rows(), 11 + 6 + 9);
+        assert_eq!(layout, NagLayout::cached_prefix(11, 6, 9).unwrap());
+    }
+
+    /// NAG needs every image-block row to see every column; only one temporal block does.
+    #[test]
+    fn only_one_bidirectional_block_is_guided() {
+        assert!(single_block(&image_indexes(2, 3, 9).0));
+        assert!(single_block(&[]));
+        assert!(!single_block(&[0, 1, 2]));
+        assert!(!single_block(&edit_rows(0)[0]));
+    }
+
+    /// The synthetic two-layer SenseNova backbone `mlx-gen-sensenova` commits.
+    fn fixture() -> (Qwen3Backbone, usize) {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../mlx-gen/mlx-gen-sensenova/tests/fixtures/runtime_golden.safetensors"
+        );
+        let tensors = candle_gen::candle_core::safetensors::load(path, &Device::Cpu).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let (_, header) = safetensors_candle::SafeTensors::read_metadata(&bytes).unwrap();
+        let meta = header.metadata().clone().unwrap();
+        let m = |k: &str| meta[k].clone();
+        let llm = serde_json::json!({
+            "model_type": "qwen3",
+            "hidden_size": m("hidden_size").parse::<u64>().unwrap(),
+            "intermediate_size": m("intermediate_size").parse::<u64>().unwrap(),
+            "num_hidden_layers": m("num_hidden_layers").parse::<u64>().unwrap(),
+            "num_attention_heads": m("num_attention_heads").parse::<u64>().unwrap(),
+            "num_key_value_heads": m("num_key_value_heads").parse::<u64>().unwrap(),
+            "head_dim": m("head_dim").parse::<u64>().unwrap(),
+            "rms_norm_eps": m("rms_norm_eps").parse::<f64>().unwrap(),
+            "rope_theta": m("rope_theta").parse::<f64>().unwrap(),
+            "rope_theta_hw": m("rope_theta_hw").parse::<f64>().unwrap(),
+            "vocab_size": m("vocab_size").parse::<u64>().unwrap(),
+            "attention_bias": false,
+        });
+        let v = serde_json::json!({ "model_type": "neo_chat", "tie_word_embeddings": false, "llm_config": llm, "vision_config": {} });
+        let cfg = crate::NeoChatConfig::from_config_json(&v).unwrap();
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, &Device::Cpu);
+        let model = Qwen3Backbone::from_weights(&vb, &cfg, "language_model").unwrap();
+        (model, cfg.llm.vocab_size)
+    }
+
+    fn max_abs(a: &Tensor, b: &Tensor) -> f32 {
+        (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    fn peak_rel(want: &Tensor, got: &Tensor) -> f32 {
+        let peak = want
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap();
+        max_abs(want, got) / peak.max(1e-12)
+    }
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.flatten_all()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect()
+    }
+
+    /// SW-7520 AC2 on the tiny backbone, for a text prefix and for an edit prefix carrying a source-
+    /// image block (the image block always attends it, on both branches):
+    ///
+    /// - the negative prefix is a separate negative run's prefix: unshifted, every layer's keys and
+    ///   values match that run's cache; shifted, its values still do (values carry no RoPE);
+    /// - the shift is the right one: a negative prefix with the positive prefix's content, laid out
+    ///   against the positive block, leaves the guided forward on the ordinary one, and the same
+    ///   prefix one temporal step off moves it;
+    /// - the retained prefix (built once, read by every step) agrees bit for bit with a prefix
+    ///   rebuilt for each step, the positive cache is left as it was, and NAG off is the ordinary
+    ///   forward bit for bit;
+    /// - an inactive config, a persisting or understanding-path forward and a multi-block query are
+    ///   refused.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_negative_prefix_is_the_separate_run_and_cached_agrees() {
+        let (model, vocab) = fixture();
+        let ids: Vec<i32> = (0..24).map(|i| ((i * 7 + 3) % vocab) as i32).collect();
+        let plan = AttentionPlan::UNBOUNDED;
+        let hidden = model.embed(&ids[..1]).unwrap().dim(2).unwrap();
+        let config = NagConfig {
+            negative_prompt: "n".into(),
+            phi: 3.0,
+            tau: 2.5,
+            alpha: 0.25,
+        };
+        let text = |len: usize| -> [Vec<i32>; 3] {
+            let (t, h, w) = crate::text::text_indexes(len);
+            [t, h, w]
+        };
+        let cases = [
+            ("t2i", text(16), text(11)),
+            ("edit", edit_rows(9), edit_rows(4)),
+        ];
+        let block = |seed: f32| -> Tensor {
+            let vals: Vec<f32> = (0..6 * hidden)
+                .map(|i| ((i as f32 * 0.37 + seed).sin()) * 0.5)
+                .collect();
+            Tensor::from_vec(vals, (1, 6, hidden), &Device::Cpu).unwrap()
+        };
+        let prefill = |token_ids: &[i32], rows: &[Vec<i32>; 3], shift: i32| -> KvCache {
+            let embeds = model.embed(token_ids).unwrap();
+            let t: Vec<i32> = rows[0].iter().map(|t| t + shift).collect();
+            let mut cache = model.new_cache();
+            model
+                .forward_cached_planned(
+                    &embeds,
+                    &t,
+                    &rows[1],
+                    &rows[2],
+                    Path::Und,
+                    &mut cache,
+                    true,
+                    plan,
+                    None,
+                )
+                .unwrap();
+            cache
+        };
+        let negative_prefix = |token_ids: &[i32], rows: &[Vec<i32>; 3], positive_block: usize| {
+            model
+                .prefill_negative_prefix(
+                    &model.embed(token_ids).unwrap(),
+                    &rows[0],
+                    &rows[1],
+                    &rows[2],
+                    positive_block,
+                    plan,
+                )
+                .unwrap()
+        };
+        let block_of = |rows: &[Vec<i32>; 3]| *rows[0].iter().max().unwrap() as usize + 1;
+
+        for (case, positive_rows, negative_rows) in cases {
+            let positive_ids = &ids[..positive_rows[0].len()];
+            let negative_ids: Vec<i32> = ids[..negative_rows[0].len()]
+                .iter()
+                .rev()
+                .copied()
+                .collect();
+            let positive_block = block_of(&positive_rows);
+            let negative_block = block_of(&negative_rows);
+            assert_ne!(
+                positive_block, negative_block,
+                "{case}: the fixture must shift"
+            );
+            let mut positive = prefill(positive_ids, &positive_rows, 0);
+            let (bt, bh, bw) = image_indexes(2, 3, positive_block);
+            let rm = model
+                .prepare_rope_mask(&bt, &bh, &bw, positive.len())
+                .unwrap();
+            let guided =
+                |positive: &mut KvCache, prefix: &NegativePrefix, x: &Tensor, rm: &RopeMask| {
+                    model
+                        .forward_prepared_guided(
+                            x,
+                            rm,
+                            Path::Gen,
+                            positive,
+                            false,
+                            plan,
+                            None,
+                            Some(NagGuide {
+                                prefix,
+                                config: &config,
+                            }),
+                        )
+                        .unwrap()
+                };
+
+            // The prefix-only pass is the separate negative run's prefix.
+            let separate = prefill(&negative_ids, &negative_rows, 0);
+            let unshifted = negative_prefix(&negative_ids, &negative_rows, negative_block);
+            let shifted = negative_prefix(&negative_ids, &negative_rows, positive_block);
+            assert_eq!(shifted.len(), negative_rows[0].len());
+            assert_eq!(shifted.positive_temporal(), positive_block);
+            for layer in 0..model.layers.len() {
+                let (sk, sv) = separate.layer(layer).unwrap();
+                let (uk, uv) = unshifted.cache.layer(layer).unwrap();
+                assert_eq!(bits(uk), bits(sk), "{case} layer {layer}: k");
+                assert_eq!(bits(uv), bits(sv), "{case} layer {layer}: v");
+                let rel = peak_rel(sv, &shifted.cache.layer(layer).unwrap().1);
+                assert!(rel < 1e-4, "{case} layer {layer}: shifted v {rel}");
+            }
+
+            // The shift is the right one: the positive content as the negative prefix leaves NAG
+            // on the ordinary forward; one temporal step off, it does not.
+            let x = block(0.25);
+            let ordinary = model
+                .forward_prepared_planned(&x, &rm, Path::Gen, &mut positive, false, plan, None)
+                .unwrap();
+            let delta = 3usize;
+            let mut moved = prefill(positive_ids, &positive_rows, delta as i32);
+            let (mt, mh, mw) = image_indexes(2, 3, positive_block + delta);
+            let moved_rm = model.prepare_rope_mask(&mt, &mh, &mw, moved.len()).unwrap();
+            let moved_ordinary = model
+                .forward_prepared_planned(&x, &moved_rm, Path::Gen, &mut moved, false, plan, None)
+                .unwrap();
+            // Moving the whole positive run is invisible to RoPE's relative offsets.
+            let rel = peak_rel(&ordinary, &moved_ordinary);
+            assert!(rel < 1e-4, "{case}: moved positive run {rel}");
+            let same = negative_prefix(positive_ids, &positive_rows, positive_block + delta);
+            let identity = guided(&mut moved, &same, &x, &moved_rm);
+            let rel = peak_rel(&moved_ordinary, &identity);
+            assert!(rel < 1e-4, "{case}: NAG over the positive content {rel}");
+            let off = negative_prefix(positive_ids, &positive_rows, positive_block + delta + 1);
+            let off_by_one = guided(&mut moved, &off, &x, &moved_rm);
+            assert!(
+                peak_rel(&moved_ordinary, &off_by_one) > 1e-3,
+                "{case}: a wrong shift must move the guided forward"
+            );
+
+            // A real negative guides; NAG off is the ordinary forward bit for bit; the retained
+            // prefix agrees with one rebuilt for every step, and the positive cache is unchanged.
+            let positive_len = positive.len();
+            for (step, seed) in [0.25f32, 1.5, 2.75].into_iter().enumerate() {
+                let x = block(seed);
+                let retained = guided(&mut positive, &shifted, &x, &rm);
+                let rebuilt = negative_prefix(&negative_ids, &negative_rows, positive_block);
+                assert_eq!(
+                    bits(&retained),
+                    bits(&guided(&mut positive, &rebuilt, &x, &rm)),
+                    "{case} step {step}: retained vs rebuilt"
+                );
+                let plain = model
+                    .forward_prepared_planned(&x, &rm, Path::Gen, &mut positive, false, plan, None)
+                    .unwrap();
+                let unguided = model
+                    .forward_prepared_guided(
+                        &x,
+                        &rm,
+                        Path::Gen,
+                        &mut positive,
+                        false,
+                        plan,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(bits(&plain), bits(&unguided), "{case} step {step}: NAG off");
+                assert!(
+                    max_abs(&plain, &retained) > 1e-4,
+                    "{case} step {step}: NAG must change the block"
+                );
+                assert_eq!(positive.len(), positive_len);
+            }
+
+            // Refusals.
+            let inactive = NagConfig {
+                phi: 0.0,
+                ..config.clone()
+            };
+            let nag = |config| {
+                Some(NagGuide {
+                    prefix: &shifted,
+                    config,
+                })
+            };
+            let x = block(0.25);
+            assert!(model
+                .forward_prepared_guided(
+                    &x,
+                    &rm,
+                    Path::Gen,
+                    &mut positive,
+                    false,
+                    plan,
+                    None,
+                    nag(&inactive)
+                )
+                .is_err());
+            for (path, append) in [(Path::Und, false), (Path::Gen, true)] {
+                assert!(matches!(
+                    model.forward_prepared_guided(
+                        &x,
+                        &rm,
+                        path,
+                        &mut positive,
+                        append,
+                        plan,
+                        None,
+                        nag(&config)
+                    ),
+                    Err(CandleError::Unsupported(_))
+                ));
+            }
+            let text_rm = model
+                .prepare_rope_mask(&[0, 1, 2, 3, 4, 5], &[0; 6], &[0; 6], positive.len())
+                .unwrap();
+            assert!(matches!(
+                model.forward_prepared_guided(
+                    &x,
+                    &text_rm,
+                    Path::Gen,
+                    &mut positive,
+                    false,
+                    plan,
+                    None,
+                    nag(&config)
+                ),
+                Err(CandleError::Unsupported(_))
+            ));
+            assert_eq!(positive.len(), positive_len);
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED qwen3::nag_tests::nag_negative_prefix_is_the_separate_run_and_cached_agrees");
     }
 }

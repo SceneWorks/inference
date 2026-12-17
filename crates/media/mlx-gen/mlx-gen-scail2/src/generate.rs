@@ -22,7 +22,8 @@
 use mlx_gen::gen_core::render::video::{run_video_steps, VideoDenoisePhase};
 use mlx_gen::gen_core::{MemoryGeometry, PhaseObserver};
 
-use gen_core_family::scail2::{resolve_segments, Scail2Segment, SegmentTail};
+use crate::pipeline::SEGMENT_TAIL;
+use gen_core_family::scail2::{resolve_segments, Scail2Segment};
 use std::path::Path;
 
 use mlx_gen::array::scalar;
@@ -153,6 +154,35 @@ pub struct Scail2Job<'a> {
     /// [`DitMemoryConfig::with_request`]. `None` (the direct-caller default) leaves
     /// `SCAIL2_MEM_DEFAULT` exactly as it was before this story.
     pub memory: Option<mlx_gen::gen_core::GenerationMemory>,
+    /// NAG on the DiT text cross-attention (SW-7522). Requires CFG off (`guidance == 1.0`).
+    pub nag: Option<&'a mlx_gen::gen_core::NagConfig>,
+}
+
+/// NAG carries its own negative prompt, so a job may not also run classifier-free guidance.
+fn reject_nag_with_cfg(job: &Scail2Job) -> Result<()> {
+    if job.nag.is_some() && job.guidance != 1.0 {
+        return Err(Error::Unsupported(format!(
+            "scail2: NAG requires classifier-free guidance off (guidance 1.0, got {})",
+            job.guidance
+        )));
+    }
+    Ok(())
+}
+
+/// The NAG operands of one denoise window: the encoded negative prompt and the window's clean
+/// history frames.
+fn window_nag<'a>(
+    job: &Scail2Job<'a>,
+    negative_context: Option<&'a Array>,
+    history_frames: usize,
+) -> Option<crate::model::Scail2Nag<'a>> {
+    job.nag
+        .zip(negative_context)
+        .map(|(config, negative_context)| crate::model::Scail2Nag {
+            negative_context,
+            config,
+            history_frames,
+        })
 }
 
 /// Align a **resolved driving-clip** dimension to [`DIM_ALIGN`] (down, with a min-one-tile floor —
@@ -364,6 +394,7 @@ pub(crate) fn generate_observed(
         }
     }
     let cfg_disabled = job.guidance <= 1.0;
+    reject_nag_with_cfg(job)?;
     let staged_residency = crate::memory_strategy::staged_from_memory(job.memory);
     let attn_budget = crate::memory_strategy::attention_budget_from_memory(job.memory)?;
     let block_window = crate::memory_strategy::transformer_window_from_memory(job.memory)?;
@@ -446,11 +477,11 @@ pub(crate) fn generate_observed(
     };
 
     // --- UMT5 text encode (loaded → used → freed) ---
-    let (context, context_null) = {
+    let (context, context_null, context_nag) = {
         let tok = load_tokenizer(root.join("tokenizer.json"), cfg.wan.text_len)?;
         let w = Weights::from_file(root.join("t5_encoder.safetensors"))?;
         let enc = Umt5Encoder::from_weights(&w, &cfg.wan)?;
-        let (c, cn) = mlx_gen::gen_core::with_prompt_encoding(
+        let (c, cn, cnag) = mlx_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, mlx_gen::Error> {
                 let c = enc.encode(&tok, job.prompt)?;
@@ -459,11 +490,19 @@ pub(crate) fn generate_observed(
                 } else {
                     enc.encode(&tok, job.negative_prompt)?
                 };
-                Ok((c, cn))
+                // SW-7522: the NAG negative prompt (NAG runs with CFG off).
+                let cnag = job
+                    .nag
+                    .map(|nag| enc.encode(&tok, &nag.negative_prompt))
+                    .transpose()?;
+                Ok((c, cn, cnag))
             },
         )?;
         MlxExecPolicy::new().materialize_all([&c, &cn])?;
-        (c, cn)
+        if let Some(cnag) = &cnag {
+            MlxExecPolicy::new().materialize(cnag)?;
+        }
+        (c, cn, cnag)
     };
 
     // --- CLIP reference-image features (loaded → used → freed) ---
@@ -665,6 +704,9 @@ pub(crate) fn generate_observed(
             }
             _ => (None, None),
         };
+        let history_frames = history_latent
+            .as_ref()
+            .map_or(0, |history| history.shape()[1].min(lat_t) as usize);
 
         // Seeded init noise (per-segment key; exact RNG values differ mlx-rs vs torch, as expected).
         let key = random::key(phase.seed)?;
@@ -701,6 +743,7 @@ pub(crate) fn generate_observed(
                     context: &context,
                     t,
                     replace_flag: job.replace_flag,
+                    nag: window_nag(job, context_nag.as_ref(), history_frames),
                 };
                 let pred_cond = dit_ref.forward(&inp)?;
                 let pred = if cfg_disabled {
@@ -874,7 +917,7 @@ fn denoise_segment(
     Ok(latent)
 }
 
-fn job_segments(job: &Scail2Job) -> mlx_gen::gen_core::Result<Vec<Scail2Segment>> {
+pub(crate) fn job_segments(job: &Scail2Job) -> mlx_gen::gen_core::Result<Vec<Scail2Segment>> {
     let frames = u32::try_from(job.driving_frames.len()).map_err(|_| {
         mlx_gen::gen_core::Error::Unsupported("scail2: too many driving frames".into())
     })?;
@@ -885,7 +928,7 @@ fn job_segments(job: &Scail2Job) -> mlx_gen::gen_core::Result<Vec<Scail2Segment>
             mlx_gen::gen_core::Error::Unsupported("scail2: too many character images".into())
         })?;
     resolve_segments(
-        SegmentTail::FullWindows,
+        SEGMENT_TAIL,
         MemoryGeometry {
             width: job.width,
             height: job.height,
@@ -908,7 +951,7 @@ mod tests {
         overlap: usize,
     ) -> mlx_gen::gen_core::Result<Vec<super::Scail2Segment>> {
         super::resolve_segments(
-            super::SegmentTail::FullWindows,
+            super::SEGMENT_TAIL,
             super::MemoryGeometry {
                 width: 32,
                 height: 32,
@@ -1028,6 +1071,7 @@ mod tests {
             segment_len: 13,
             segment_overlap: 5,
             memory: None,
+            nag: None,
         };
         let segments = job_segments(&job).unwrap();
         let windows: Vec<_> = segments
@@ -1150,6 +1194,7 @@ mod tests {
             segment_len: 81,
             segment_overlap: 5,
             memory: None,
+            nag: None,
         };
         let inaccessible = AdapterSpec::new(
             std::path::PathBuf::from("/sc16198-missing/adapter.safetensors"),

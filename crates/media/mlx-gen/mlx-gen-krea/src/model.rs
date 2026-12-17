@@ -1359,6 +1359,13 @@ impl Generator for Krea {
         Ok(())
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        krea_request_nag_workspace_bytes(&self.descriptor, req)
+    }
+
     fn generate(
         &self,
         req: &GenerationRequest,
@@ -1444,6 +1451,35 @@ impl Generator for Krea {
             },
         )
     }
+}
+
+/// What an active NAG request adds above the route's NAG-off peak. The edit routes ground both
+/// captions on every source's vision pads, so they price those captions and the packed references
+/// through [`gen_core_family::krea_edit`] with the edit encode's own vision-token law; the other
+/// routes read the shared default, which already bounds their text captions at the canvas.
+pub(crate) fn krea_request_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    if !matches!(descriptor.id, KREA_2_EDIT_ID | KREA_2_TURBO_EDIT_ID) {
+        return gen_core::nag_request_workspace_bytes(
+            &descriptor.capabilities,
+            req,
+            gen_core::NagRequestShape::of(req),
+        );
+    }
+    gen_core_family::krea_edit::edit_request_nag_workspace_bytes(
+        &descriptor.capabilities,
+        req,
+        |image| {
+            crate::text_encoder::reference_vision_tokens(
+                image.width as usize,
+                image.height as usize,
+            )
+            .map(|tokens| tokens as u64)
+            .map_err(|error| gen_core::Error::Msg(format!("{}: {error}", descriptor.id)))
+        },
+    )
 }
 
 impl Krea {

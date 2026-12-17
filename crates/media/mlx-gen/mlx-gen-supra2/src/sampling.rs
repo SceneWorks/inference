@@ -8,7 +8,7 @@ use mlx_gen::gen_core;
 use mlx_gen::{CancelFlag, Progress, Result};
 use mlx_rs::Array;
 
-use crate::dit::SupraDit;
+use crate::dit::{Supra2Nag, SupraDit};
 use mlx_gen::backend::MlxLayerBackend;
 
 /// A batch of text conditioning: context `[B, M, ctx_dim]` and its additive mask `[B, 1, 1, M]`.
@@ -62,6 +62,7 @@ struct DitVelocityForward<'a> {
     dit: &'a SupraDit,
     cond: ContextBatch<'a>,
     uncond: Option<ContextBatch<'a>>,
+    nag: Option<&'a Supra2Nag>,
 }
 
 impl gen_model_supra2::Supra2VelocityForward<Array> for DitVelocityForward<'_> {
@@ -77,9 +78,13 @@ impl gen_model_supra2::Supra2VelocityForward<Array> for DitVelocityForward<'_> {
         match self.uncond {
             None => {
                 let t_feat = self.dit.timestep_features(&vec![t; batch]);
-                let v = self
-                    .dit
-                    .forward(z, &t_feat, self.cond.context, self.cond.mask)?;
+                let v = self.dit.forward_nag(
+                    z,
+                    &t_feat,
+                    self.cond.context,
+                    self.cond.mask,
+                    self.nag,
+                )?;
                 Ok((v, None))
             }
             Some(uncond) => {
@@ -112,7 +117,12 @@ pub fn velocity(
     uncond: Option<ContextBatch<'_>>,
     guidance: f32,
 ) -> Result<Array> {
-    let fwd = DitVelocityForward { dit, cond, uncond };
+    let fwd = DitVelocityForward {
+        dit,
+        cond,
+        uncond,
+        nag: None,
+    };
     let (v_cond, v_uncond) = <DitVelocityForward<'_> as gen_model_supra2::Supra2VelocityForward<
         Array,
     >>::predict_velocity(&fwd, z, t, 0)?;
@@ -180,6 +190,30 @@ pub fn denoise(
     cancel: &CancelFlag,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<Array> {
+    denoise_nag(
+        dit, z0, steps, guidance, cond, uncond, None, cancel, progress,
+    )
+}
+
+/// [`denoise`] with the NAG negative text bound on the DiT text cross-attention. NAG replaces
+/// classifier-free guidance, so it refuses an unconditional branch.
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_nag(
+    dit: &SupraDit,
+    z0: Array,
+    steps: u32,
+    guidance: f32,
+    cond: ContextBatch<'_>,
+    uncond: Option<ContextBatch<'_>>,
+    nag: Option<&Supra2Nag>,
+    cancel: &CancelFlag,
+    progress: &mut dyn FnMut(Progress),
+) -> Result<Array> {
+    if nag.is_some() && uncond.is_some() {
+        return Err(mlx_gen::Error::Unsupported(
+            "supra2: NAG requires CFG off (guidance 1.0)".into(),
+        ));
+    }
     shared::denoise_with_forward(
         MlxLayerBackend,
         &(),
@@ -187,7 +221,12 @@ pub fn denoise(
         z0,
         steps,
         guidance,
-        DitVelocityForward { dit, cond, uncond },
+        DitVelocityForward {
+            dit,
+            cond,
+            uncond,
+            nag,
+        },
         cancel,
         progress,
     )

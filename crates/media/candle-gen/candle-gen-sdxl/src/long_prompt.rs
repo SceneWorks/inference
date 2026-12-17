@@ -362,7 +362,7 @@ mod tests {
 /// shaped like CLIP's (a `TemplateProcessing` post-processor that wraps every encoding), so the test
 /// needs no downloaded artifact.
 #[cfg(test)]
-mod tokenizer_tests {
+pub(crate) mod tokenizer_tests {
     use super::*;
     use std::io::Write;
 
@@ -373,6 +373,12 @@ mod tokenizer_tests {
     /// A CLIP-shaped WordLevel tokenizer: `word₀ … wordₙ` → ids 3.., wrapped in
     /// `<|startoftext|> … <|endoftext|>` by the post-processor exactly as CLIP's does.
     fn clip_shaped_tokenizer(dir: &std::path::Path) -> Tokenizer {
+        Tokenizer::from_file(write_clip_shaped_tokenizer(dir)).unwrap()
+    }
+
+    /// Write [`clip_shaped_tokenizer`]'s `tokenizer.json` into `dir` and return its path: words
+    /// `w0`..`w63` encode to one id each, every encoding wrapped in BOS/EOS, `!` the pad.
+    pub(crate) fn write_clip_shaped_tokenizer(dir: &std::path::Path) -> std::path::PathBuf {
         let mut vocab = serde_json::Map::new();
         vocab.insert("<|startoftext|>".into(), BOS_ID.into());
         vocab.insert("<|endoftext|>".into(), EOS_ID.into());
@@ -420,7 +426,7 @@ mod tokenizer_tests {
         let mut f = std::fs::File::create(&path).unwrap();
         f.write_all(spec.to_string().as_bytes()).unwrap();
         drop(f);
-        Tokenizer::from_file(&path).unwrap()
+        path
     }
 
     /// `ChunkPlan::new` resolves the config pad token and probes `[BOS, EOS]` off the empty encoding,

@@ -495,6 +495,7 @@ fn observed_peak_quantum_per_phase_is_the_priced_one() {
                         cond: cond.clone(),
                         cond_mask: mask.clone(),
                         uncond: (!sprint).then(|| (cond.clone(), mask.clone())),
+                        nag: None,
                     };
 
                     // Encode: the bounded reference encode + its scaled latent.

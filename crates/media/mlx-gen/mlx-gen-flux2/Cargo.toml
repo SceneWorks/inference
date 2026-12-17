@@ -11,6 +11,8 @@ autotests = false
 
 [dependencies]
 mlx-gen = { path = ".." }
+# Shared FLUX NAG capabilities and workspaces, declared once for both providers (SW-7518).
+sceneworks-gen-core-family = { workspace = true }
 # Optional PiD super-resolving decoder overlay (epic 7840, sc-7847). Depends only on mlx-gen core
 # (acyclic). Lens/Ideogram reuse this crate's `Flux2Vae` + the same `flux2` PiD latent space.
 mlx-gen-pid = { path = "../mlx-gen-pid" }
@@ -29,7 +31,7 @@ sha2 = { workspace = true }
 [features]
 default = []
 test-support = []
-model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-pid/model-inference-proof", "mlx-llm/model-inference-proof"]
+model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-pid/model-inference-proof", "mlx-llm/model-inference-proof", "sceneworks-gen-core-family/model-inference-proof"]
 
 [dev-dependencies]
 # Shared test comparison helpers (`mlx_gen::testing`, sc-27323).

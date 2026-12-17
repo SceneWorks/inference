@@ -83,6 +83,7 @@ fn sampled(model: &Transformer, variant: MossImageVariant, x: &Array, context: &
     };
     let resolved = MossImageResolved::resolve(variant, &request).unwrap();
     crate::pipeline::Sampling {
+        nag: None,
         transformer: model,
         resolved: &resolved,
         positive: std::slice::from_ref(context),

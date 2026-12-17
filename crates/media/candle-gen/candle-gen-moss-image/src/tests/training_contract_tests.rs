@@ -734,6 +734,47 @@ fn committed_mlx_cpu_adapters_generate_portably() {
         .join("../../../contracts/gen-core/tests/fixtures/moss_image/portable_adapters");
     import_mlx_exchange(&root);
 }
+/// A token names `std::path::absolute` of the path it pinned, which on Windows also resolves `..`.
+/// The request may name the same file relatively or through `..`; the stack must still match.
+/// Applies weights only (no forward), so this is an ordinary contract test.
+#[test]
+fn adapter_tokens_match_relative_and_dotted_request_paths() {
+    // Unit tests run in the package directory, so this relative path is the committed fixture.
+    let relative = std::path::Path::new(
+        "../../../contracts/gen-core/tests/fixtures/moss_image/portable_adapters/\
+         mlx-moss_image_base-lora.safetensors",
+    );
+    let dotted = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+    let f = unit_fixture("fixture.json");
+    let base = weights(&f["weights"], DType::F32);
+    for path in [relative.to_path_buf(), dotted] {
+        let mut host = Transformer::load(&base, geometry(&f), None).unwrap();
+        let reports = crate::adapters::apply(
+            &mut host,
+            MossImageVariant::Base,
+            &[adapter_spec(path.clone(), false, 1.)],
+            &[PinnedWeightsFile::pin(&path).unwrap()],
+        )
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        assert!(reports[0].applied > 0 && reports[0].skipped.is_empty());
+    }
+    // A token for a different file is still refused before anything is installed.
+    let other = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(relative)
+        .with_file_name("mlx-moss_image_sft-lora.safetensors");
+    let mut host = Transformer::load(&base, geometry(&f), None).unwrap();
+    let error = crate::adapters::apply(
+        &mut host,
+        MossImageVariant::Base,
+        &[adapter_spec(relative.to_path_buf(), false, 1.)],
+        &[PinnedWeightsFile::pin(other).unwrap()],
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("source-token set mismatch"),
+        "{error}"
+    );
+}
 fn cuda_uuid_text(bytes: [u8; 16]) -> String {
     use std::fmt::Write;
     let mut text = String::from("GPU-");

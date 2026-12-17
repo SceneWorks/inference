@@ -144,6 +144,17 @@ pub(crate) fn tokenize_dev(
 pub(crate) struct PromptTokens<'a> {
     pub(crate) prompt: &'a [i32],
     pub(crate) empty: Option<&'a [i32]>,
+    /// The framed NAG negative caption (SW-7519).
+    pub(crate) negative: Option<&'a [i32]>,
+}
+
+/// Encoded captions of one Dev request.
+pub(crate) struct DevText {
+    text: Tensor,
+    /// The empty caption of the CFG unconditional pass.
+    empty: Option<Tensor>,
+    /// The NAG negative caption, packed after the image rows.
+    negative: Option<Tensor>,
 }
 
 fn encode_text(
@@ -152,17 +163,21 @@ fn encode_text(
     device: &Device,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
-) -> CResult<(Tensor, Option<Tensor>)> {
+) -> CResult<DevText> {
     candle_gen::gen_core::with_prompt_encoding(on_progress, || {
         let text = encode_prompt_ids(te, tokens.prompt, device)?;
-        let empty = tokens
-            .empty
-            .map(|ids| {
+        let encode_extra = |ids: Option<&[i32]>| {
+            ids.map(|ids| {
                 candle_gen::check_cancel(cancel)?;
                 encode_prompt_ids(te, ids, device)
             })
-            .transpose()?;
-        Ok((text, empty))
+            .transpose()
+        };
+        Ok(DevText {
+            text,
+            empty: encode_extra(tokens.empty)?,
+            negative: encode_extra(tokens.negative)?,
+        })
     })
 }
 
@@ -324,39 +339,56 @@ pub(crate) fn encode_training_text(
     encode_prompt_ids(text, ids, device)
 }
 
-struct DevDenoiseConditioning<'a> {
-    text: &'a Tensor,
+struct DevDenoiseConditioning {
+    /// Every caption row: the caption, then a NAG negative caption.
+    text: Tensor,
     positions: Tensor,
     host: HostConditioningIdentity,
     prepared: PreparedConditioning,
     padding: Tensor,
+    /// Latent padding of the NAG negative caption rows after the image.
+    suffix: Tensor,
     prefix: usize,
 }
 
-impl<'a> DevDenoiseConditioning<'a> {
+impl DevDenoiseConditioning {
+    /// `[text, references, image]`, followed by the `negative` caption when NAG is active.
     fn prepare(
         transformer: &Ideogram4Transformer,
-        text: &'a Tensor,
+        text: &Tensor,
+        negative: Option<&Tensor>,
         references: Option<&Tensor>,
         reference_positions: &[[i32; 3]],
         grid: (usize, usize),
         latent: &Tensor,
     ) -> CResult<Self> {
         let (_, text_len, _) = text.dims3()?;
+        let negative_len = negative.map_or(Ok(0), |negative| negative.dim(1))?;
         let prefix = text_len + reference_positions.len();
-        let packing = Packing::with_references(text_len, reference_positions, grid.0, grid.1);
+        let packing = Packing::with_negative_text(
+            text_len,
+            reference_positions,
+            grid.0,
+            grid.1,
+            negative_len,
+        );
         let device = latent.device();
         let positions = Tensor::from_vec(
             packing.position_ids,
-            (1, prefix + grid.0 * grid.1, 3),
+            (1, prefix + grid.0 * grid.1 + negative_len, 3),
             device,
         )?;
         let host = HostConditioningIdentity::new(&packing.indicator, &packing.segment_ids);
         let padding = Tensor::zeros((1, prefix, latent.dim(2)?), latent.dtype(), device)?;
-        let input = Tensor::cat(&[&padding, latent], 1)?;
+        let suffix = Tensor::zeros((1, negative_len, latent.dim(2)?), latent.dtype(), device)?;
+        let input = Tensor::cat(&[&padding, latent, &suffix], 1)?;
+        let text = match negative {
+            Some(negative) => Tensor::cat(&[text, negative], 1)?,
+            None => text.clone(),
+        };
         let prepared = transformer.prepare_conditioning(
             &input,
-            text,
+            &text,
             references,
             &packing.indicator,
             &packing.segment_ids,
@@ -369,6 +401,7 @@ impl<'a> DevDenoiseConditioning<'a> {
             host,
             prepared,
             padding,
+            suffix,
             prefix,
         })
     }
@@ -376,7 +409,7 @@ impl<'a> DevDenoiseConditioning<'a> {
 
 fn denoise_dev(
     transformer: &Ideogram4Transformer,
-    text: (&Tensor, Option<&Tensor>),
+    text: &DevText,
     references: Option<&Tensor>,
     plan: &Plan<'_>,
     req: &GenerationRequest,
@@ -387,22 +420,46 @@ fn denoise_dev(
     let grid_h = (height / PATCH_AE) as usize;
     let grid_w = (width / PATCH_AE) as usize;
     let num_img = grid_h * grid_w;
-    let (text, empty) = text;
-    let device = text.device();
-    let reference_positions = reference_position_ids(&plan.references, text.dim(1)?);
+    let device = text.text.device();
+    let reference_positions = reference_position_ids(&plan.references, text.text.dim(1)?);
     let z = create_noise(seed, num_img, Ideogram4DitConfig::v4().in_channels, device)?;
+    // NAG (SW-7519): the negative caption joins the conditional sequence; CFG is off.
+    let nag = req.active_nag().zip(text.negative.as_ref());
     let positive = DevDenoiseConditioning::prepare(
         transformer,
-        text,
+        &text.text,
+        nag.map(|(_, negative)| negative),
         references,
         &reference_positions,
         (grid_h, grid_w),
         &z,
     )?;
-    let negative = empty
+    let nag_layout = nag
+        .map(|(_, negative)| {
+            crate::transformer::model::nag_layout(
+                text.text.dim(1)?,
+                reference_positions.len(),
+                num_img,
+                negative.dim(1)?,
+            )
+            .map_err(|error| CandleError::Msg(error.to_string()))
+        })
+        .transpose()?;
+    let negative = text
+        .empty
+        .as_ref()
+        .filter(|_| nag.is_none())
         .map(|text| {
             candle_gen::check_cancel(&req.cancel)?;
-            DevDenoiseConditioning::prepare(transformer, text, None, &[], (grid_h, grid_w), &z)
+            DevDenoiseConditioning::prepare(
+                transformer,
+                text,
+                None,
+                None,
+                &[],
+                (grid_h, grid_w),
+                &z,
+            )
         })
         .transpose()?;
 
@@ -427,19 +484,25 @@ fn denoise_dev(
         guidance,
         ProductionIdeogramForward {
             cond: transformer,
-            llm_features: positive.text,
+            llm_features: &positive.text,
             position_ids: &positive.positions,
             prepared_host: positive.host,
             prepared: &positive.prepared,
             neg: negative.as_ref().map(|negative| IdeogramNegativeForward {
                 transformer,
                 prepared: &negative.prepared,
-                text: negative.text,
+                text: &negative.text,
                 positions: &negative.positions,
                 host: negative.host,
                 padding: Some(&negative.padding),
             }),
             text_z_padding: &positive.padding,
+            nag: nag.zip(nag_layout.as_ref()).map(|((config, _), layout)| {
+                super::IdeogramNagForward {
+                    attn: AttnNag { layout, config },
+                    padding: &positive.suffix,
+                }
+            }),
             num_text: positive.prefix,
             num_img,
             attention_budget,
@@ -540,7 +603,7 @@ pub(crate) fn render(
     on_progress: &mut dyn FnMut(Progress),
 ) -> CResult<Vec<Image>> {
     candle_gen::check_cancel(&req.cancel)?;
-    let (text, empty) = encode_text(&components.text, tokens, device, &req.cancel, on_progress)?;
+    let text = encode_text(&components.text, tokens, device, &req.cancel, on_progress)?;
     let references = if plan.references.is_empty() {
         None
     } else {
@@ -551,7 +614,7 @@ pub(crate) fn render(
         candle_gen::check_cancel(&req.cancel)?;
         let latent = denoise_dev(
             &components.transformer,
-            (&text, empty.as_ref()),
+            &text,
             references.as_ref(),
             plan,
             req,
@@ -577,7 +640,7 @@ pub(crate) fn render_staged(
         device.clone(),
         "Ideogram 4.6 Dev text encoder",
     );
-    let (text, empty) = encode_text(&text_phase, tokens, device, &req.cancel, on_progress)?;
+    let text = encode_text(&text_phase, tokens, device, &req.cancel, on_progress)?;
     text_phase.release()?;
     candle_gen::check_cancel(&req.cancel)?;
     let references = if plan.references.is_empty() {
@@ -606,7 +669,7 @@ pub(crate) fn render_staged(
         candle_gen::execution::draw("image_initial_noise", seed, index as usize);
         latents.push(denoise_dev(
             &dit,
-            (&text, empty.as_ref()),
+            &text,
             references.as_ref(),
             plan,
             req,
@@ -615,7 +678,7 @@ pub(crate) fn render_staged(
         )?);
     }
     dit.release()?;
-    drop((text, empty, references));
+    drop((text, references));
     candle_gen::check_cancel(&req.cancel)?;
     let decode_phase = SynchronizedPhase::new(
         load_vae(weights, device, false, true)?,

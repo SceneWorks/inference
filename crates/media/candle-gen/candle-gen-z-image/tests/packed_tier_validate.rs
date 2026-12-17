@@ -848,6 +848,7 @@ fn packed_base_control_q4_honors_control_cfg_warm_repeat_and_cleanup() {
         // Inert: this row validates the packed q4 tier, not the preview stream (epic 16948,
         // sc-16957). The preview stream has its own harness, `tests/preview_real_weights.rs`.
         preview: candle_gen::gen_core::PreviewSink::default(),
+        pag: None,
     };
     let render = |request: &ZImageControlRequest, control_image: &Image| {
         model

@@ -550,14 +550,19 @@ impl Pipeline {
         phase: &TextPhase,
         req: &GenerationRequest,
     ) -> CResult<(Tensor, Option<Tensor>, f32)> {
-        let guidance = resolved_guidance(req.guidance);
+        // NAG resolves only with CFG off; `true_cfg` alone may have said so.
+        let guidance = resolved_guidance(match req.active_nag() {
+            Some(_) => Some(1.0),
+            None => req.guidance,
+        });
         let encode = |te: &QwenTextEncoder, tok: &TextTokenizer| -> CResult<_> {
             let pos = self.encode(te, tok, &req.prompt)?;
-            let neg = if guidance > 1.0 {
-                let negative = Self::resolve_negative(req.negative_prompt.as_deref());
-                Some(self.encode(te, tok, negative)?)
-            } else {
-                None
+            // The NAG negative when NAG is active, else the CFG negative when CFG is on.
+            let neg = match req.negative_conditioning_prompt(guidance > 1.0) {
+                Some(negative) => {
+                    Some(self.encode(te, tok, Self::resolve_negative(Some(negative)))?)
+                }
+                None => None,
             };
             Ok((pos, neg, guidance))
         };
@@ -721,6 +726,24 @@ impl Pipeline {
                     }
                     None => (lat_h, lat_w, false),
                 };
+                if let Some(config) = req.active_nag() {
+                    let negative = neg_embeds.ok_or_else(|| {
+                        candle_gen::CandleError::Msg(
+                            "qwen_image: NAG negative conditioning is missing".into(),
+                        )
+                    })?;
+                    return transformer.forward_with_memory_nag(
+                        latents,
+                        pos_embeds,
+                        transformer::NagText { negative, config },
+                        sigma,
+                        step_lat_h,
+                        step_lat_w,
+                        attention_plan,
+                        transformer_window,
+                        &req.cancel,
+                    );
+                }
                 let pos = transformer.forward_with_memory(
                     latents,
                     pos_embeds,
@@ -1197,6 +1220,7 @@ impl QwenImageGenerator {
         };
         let resolved_pag = self.descriptor.capabilities.resolve_pag(MODEL_ID, req)?;
         crate::record_pag_policy("qwen_image/pag", resolved_pag.as_ref());
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
         let _lifecycle = candle_gen::lock_recover(&self.lifecycle);
         *candle_gen::lock_recover(&self.stream_cancel) = req.cancel.clone();
         let stage_residency = req
@@ -1278,6 +1302,7 @@ impl QwenImageGenerator {
             pag: resolved_pag
                 .as_ref()
                 .map(|p| p.execution_report(actual_steps)),
+            nag: resolved_nag.map(|n| n.execution_report(actual_steps)),
             low_res_start: plan.low_res_start_execution_report("bf16", 2, "base_dit")?,
             ..gen_core::GenerationReport::from_output(GenerationOutput::Images(images))
         })
@@ -1507,7 +1532,9 @@ pub(crate) fn route_edit() -> gen_core::RouteRecord {
     route.structure.conditioning.module_specs =
         vec![crate::transformer::QwenTransformer::edit_ref_concat_module_spec()];
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("qwen_image_mmdit").with_pag(pag_capability()),
+        gen_core::FamilyModelSpec::new("qwen_image_mmdit")
+            .with_pag(pag_capability())
+            .with_nag(nag_capability(DEFAULT_GUIDANCE)),
     );
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut bindings =
@@ -1759,6 +1786,25 @@ pub fn pag_capability() -> gen_core::PagCapability {
     }
 }
 
+/// Extra activation geometry of one NAG denoise: the 3072-wide MMDiT (24 × 128 heads, 4× GELU
+/// MLP) over 3584-wide Qwen2.5-VL caption rows. A text caption keeps at most 1024 rows after the
+/// template drop; an edit caption adds the reference's vision tokens.
+pub const QWEN_IMAGE_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 3072,
+    intermediate_size: 12288,
+    text_embedding_width: 3584,
+    max_text_tokens: 1024,
+    max_edit_text_tokens: 2048,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
+/// NAG on the text-to-image and edit routes: the request's guidance is true CFG and must be off
+/// (`1.0`); `default_guidance` is the route's default CFG scale.
+pub fn nag_capability(default_guidance: f32) -> gen_core::NagCapability {
+    gen_core::NagCapability::new(default_guidance, 1.0).with_workspace(QWEN_IMAGE_NAG_WORKSPACE)
+}
+
 /// Primary typed route declaration for Candle Qwen-Image (`REG-1`, `AP5`).
 pub(crate) fn route_base() -> gen_core::RouteRecord {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
@@ -1810,7 +1856,8 @@ pub(crate) fn route_base() -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("qwen_image_mmdit")
                     .with_low_res_start()
-                    .with_pag(pag_capability()),
+                    .with_pag(pag_capability())
+                    .with_nag(nag_capability(DEFAULT_GUIDANCE)),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_vae"),
@@ -3024,6 +3071,85 @@ mod execution_policy_tests {
         assert_eq!(report(None), report(Some(DEFAULT_GUIDANCE)));
         assert_ne!(report(None), report(Some(1.0)));
         assert_ne!(report(None), report(Some(DEFAULT_GUIDANCE + 1.0)));
+    }
+
+    #[test]
+    fn routes_advertise_nag_with_cfg_off_and_refuse_it_elsewhere() {
+        let nag = |phi: f32| candle_gen::gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            phi,
+            tau: 2.5,
+            alpha: 0.25,
+        };
+        let request = |guidance: Option<f32>, true_cfg: Option<f32>, phi: f32| GenerationRequest {
+            prompt: "a fox".into(),
+            guidance,
+            true_cfg,
+            features: candle_gen::gen_core::FeatureParams {
+                nag: Some(nag(phi)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for (desc, default_guidance) in [
+            (descriptor(), DEFAULT_GUIDANCE),
+            (edit_descriptor(), DEFAULT_GUIDANCE),
+            (edit_2509_descriptor(), DEFAULT_GUIDANCE),
+            (edit_2511_descriptor(), DEFAULT_GUIDANCE),
+            (edit_2511_lightning_descriptor(), 1.0),
+        ] {
+            let caps = &desc.capabilities;
+            assert_eq!(
+                caps.nag,
+                Some(nag_capability(default_guidance)),
+                "{}",
+                desc.id
+            );
+            assert!(QWEN_IMAGE_NAG_WORKSPACE.is_valid());
+            // CFG off by request (`guidance` or `true_cfg`), or by the route's own default.
+            assert!(caps
+                .resolve_nag(&request(Some(1.0), None, 4.0))
+                .unwrap()
+                .is_some());
+            assert!(caps
+                .resolve_nag(&request(None, Some(1.0), 4.0))
+                .unwrap()
+                .is_some());
+            assert_eq!(
+                caps.resolve_nag(&request(None, None, 4.0))
+                    .is_ok_and(|nag| nag.is_some()),
+                default_guidance == 1.0,
+                "{}",
+                desc.id
+            );
+            assert!(matches!(
+                caps.resolve_nag(&request(Some(4.0), None, 4.0)),
+                Err(candle_gen::gen_core::Error::Msg(_))
+            ));
+            // Zero phi or alpha is the exact ordinary path.
+            assert!(caps
+                .resolve_nag(&request(Some(4.0), None, 0.0))
+                .unwrap()
+                .is_none());
+            let mut with_pag = request(Some(1.0), None, 4.0);
+            with_pag.features.pag = Some(candle_gen::gen_core::PagConfig {
+                scale: 1.5,
+                ..Default::default()
+            });
+            assert!(
+                caps.resolve_nag(&with_pag).is_err(),
+                "{}: NAG with PAG",
+                desc.id
+            );
+        }
+        let control = control_descriptor();
+        assert!(control.capabilities.nag.is_none());
+        assert!(matches!(
+            control
+                .capabilities
+                .resolve_nag(&request(Some(1.0), None, 4.0)),
+            Err(candle_gen::gen_core::Error::Unsupported(_))
+        ));
     }
 
     #[test]

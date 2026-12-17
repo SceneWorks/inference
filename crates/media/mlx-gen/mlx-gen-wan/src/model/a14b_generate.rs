@@ -92,6 +92,11 @@ impl Generator for Wan14b {
         let output = output_res?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.step_cache = step_cache;
+        report.nag = crate::nag::nag_execution_report(
+            &self.descriptor,
+            req,
+            req.steps.map_or(self.config.sample_steps, |s| s as usize),
+        )?;
         report.adapter_apply_reports = self
             .adapter_reports
             .lock()
@@ -130,6 +135,11 @@ impl Generator for Wan14b {
             let output = output_res?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
             report.step_cache = step_cache;
+            report.nag = crate::nag::nag_execution_report(
+                &self.descriptor,
+                req,
+                req.steps.map_or(self.config.sample_steps, |s| s as usize),
+            )?;
             report.adapter_apply_reports = self
                 .adapter_reports
                 .lock()
@@ -145,6 +155,18 @@ impl Generator for Wan14b {
 
     fn validate(&self, request: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
         self.validate_impl(request).map_err(Into::into)
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        request: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        dense_nag_workspace_bytes(
+            &self.descriptor,
+            &self.config,
+            A14bProviderVae::VAE_TILING,
+            request,
+        )
     }
 
     fn generate(
@@ -216,6 +238,8 @@ impl Wan14b {
         // sampler (`unipc`/`euler`/`dpmpp2m`), scheduler, and conditioning (none for T2V, `Reference`
         // for I2V).
         descriptor.capabilities.validate_request(id, req)?;
+        // NAG (SW-7522): CFG off on both experts, PAG refused — from the route capability.
+        descriptor.capabilities.resolve_nag(req)?;
         if let Some(frames) = req.frames {
             // num_frames must be 1 + 4·k (one VAE temporal chunk + 4× per chunk).
             if frames % 4 != 1 {
@@ -347,10 +371,24 @@ impl Wan14b {
             "wan_moe",
             serde_json::json!({"sequential":sequential,"low_guidance_bits":low_gs.to_bits(),"high_guidance_bits":high_gs.to_bits()}),
         );
-        let neg_prompt = req
-            .negative_prompt
-            .clone()
-            .unwrap_or_else(|| cfg.sample_neg_prompt.clone());
+        // NAG (SW-7522) carries its own negative prompt with CFG off on both experts: the negative
+        // encode slot then holds the NAG negative, which each expert projects itself, never a CFG
+        // uncond.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?.cloned();
+        let neg_prompt = match &nag {
+            Some(config) => config.negative_prompt.clone(),
+            None => req
+                .negative_prompt
+                .clone()
+                .unwrap_or_else(|| cfg.sample_neg_prompt.clone()),
+        };
+        let nag_request = |negative| {
+            nag.as_ref().map(|config| crate::pipeline::WanNagRequest {
+                negative,
+                config,
+                shared_frames: &[],
+            })
+        };
 
         // Init-noise latent geometry: [z_dim, t_lat, h_lat, w_lat] for the (possibly trim-extended)
         // generation length.
@@ -394,6 +432,13 @@ impl Wan14b {
             seq_len(lat, cfg.patch_size),
             cfg.dim,
             true,
+            crate::nag::denoise_nag_workspace_bytes(
+                &self.descriptor,
+                req,
+                width,
+                height,
+                frames + trim_out,
+            )?,
         )?;
 
         // --- Stage 1: UMT5 text encode (loaded → used → freed) ---
@@ -501,6 +546,7 @@ impl Wan14b {
                 y.as_ref(),
                 &req.cancel,
                 on_progress,
+                nag_request(&context_null),
                 |high| {
                     if req.cancel.is_cancelled() {
                         return Err(Error::Canceled);
@@ -520,7 +566,10 @@ impl Wan14b {
                         return Err(Error::Canceled);
                     }
                     let cond = dit.embed_text(&context)?;
-                    let uncond = Some(dit.embed_text(&context_null)?);
+                    let uncond = match nag {
+                        Some(_) => None,
+                        None => Some(dit.embed_text(&context_null)?),
+                    };
                     if high {
                         high_report.set(report);
                     } else {
@@ -554,6 +603,7 @@ impl Wan14b {
                 block_window,
                 &req.cancel,
                 on_progress,
+                nag_request(&context_null),
             )?
         } else {
             let (mut low_dit, mut high_dit) =
@@ -562,16 +612,23 @@ impl Wan14b {
             high_dit.set_attention_budget(attn_budget);
 
             // Each expert has its own text_embedding weights, so contexts are embedded per expert.
+            // Under NAG there is no CFG uncond; each expert binds the NAG negative itself.
+            let uncond = |dit: &WanTransformer| -> Result<Option<Array>> {
+                match nag {
+                    Some(_) => Ok(None),
+                    None => Ok(Some(dit.embed_text(&context_null)?)),
+                }
+            };
             let low = Expert {
                 transformer: &low_dit,
                 ctx_cond: low_dit.embed_text(&context)?,
-                ctx_uncond: Some(low_dit.embed_text(&context_null)?),
+                ctx_uncond: uncond(&low_dit)?,
                 guidance: low_gs,
             };
             let high = Expert {
                 transformer: &high_dit,
                 ctx_cond: high_dit.embed_text(&context)?,
-                ctx_uncond: Some(high_dit.embed_text(&context_null)?),
+                ctx_uncond: uncond(&high_dit)?,
                 guidance: high_gs,
             };
             let boundary_timestep = cfg.boundary * cfg.num_train_timesteps as f32;
@@ -591,6 +648,7 @@ impl Wan14b {
                     y.as_ref(),
                     &req.cancel,
                     on_progress,
+                    nag_request(&context_null),
                 )?
             } else {
                 let mut on_step = |i: usize| {
@@ -599,7 +657,7 @@ impl Wan14b {
                         total,
                     })
                 };
-                denoise_moe(
+                denoise_moe_nag(
                     &low,
                     &high,
                     boundary_timestep,
@@ -611,6 +669,7 @@ impl Wan14b {
                     y.as_ref(),
                     &req.cancel,
                     &mut on_step,
+                    nag_request(&context_null),
                 )?
             }
         };

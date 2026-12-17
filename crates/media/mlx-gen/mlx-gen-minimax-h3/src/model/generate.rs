@@ -18,6 +18,9 @@ impl MiniMaxH3 {
             ..Default::default()
         };
         self.validate(req)?;
+        // SW-7522: the request's active NAG, `None` when it is off (phi or alpha 0).
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
+        let negative_prompt = resolved_nag.map(|nag| nag.negative_prompt.as_str());
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -112,17 +115,31 @@ impl MiniMaxH3 {
         // attribution is the whole reason this story exists: for three measurements the
         // conditioning stage's peak was read as the DiT's.
         on_progress(Progress::Loading(mlx_gen::gen_core::LoadPhase::TextEncoder));
-        let (context, text_tags) = if anchors.is_empty() {
-            let context = self.encode_prompt(&req.prompt, window, &req.cancel, on_progress)?;
+        let (context, text_tags, negative) = if anchors.is_empty() {
+            let (context, negative) = self.encode_prompt(
+                &req.prompt,
+                negative_prompt,
+                window,
+                &req.cancel,
+                on_progress,
+            )?;
             let tags = vec![crate::denoise::TEXT_TAG; context.shape()[1] as usize];
-            (context, tags)
+            (context, tags, negative)
         } else {
             let refs: Vec<&mlx_gen::media::Image> = fitted.iter().collect();
             in_fl2va_phase(
                 FL2VA_GROUNDED_QWEN3_VL_PHASE,
-                self.encode_prompt_grounded(&req.prompt, &refs, window, &req.cancel, on_progress),
+                self.encode_prompt_grounded(
+                    &req.prompt,
+                    negative_prompt,
+                    &refs,
+                    window,
+                    &req.cancel,
+                    on_progress,
+                ),
             )?
         };
+        let negative = prompt::negative_text(&context, &text_tags, negative)?;
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -210,6 +227,10 @@ impl MiniMaxH3 {
                 req.cancel.clone(),
             )?,
         };
+        // SW-7522: a NAG request's negative caption rows, after the generated video.
+        if let Some((negative, nag)) = negative.as_ref().zip(resolved_nag) {
+            model.bind_negative(negative, nag)?;
+        }
         if let Some(request) = req
             .extensions
             .h3
@@ -246,7 +267,7 @@ impl MiniMaxH3 {
                 self.veda_report.clone(),
             );
         }
-        release(context);
+        release((context, negative));
 
         let total = schedule.num_evals() as u32;
         let mut on_step = |completed: usize| {

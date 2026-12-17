@@ -34,9 +34,10 @@ pub(crate) fn route_ti2v() -> gen_core::RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
-                "wan_dit_5b",
-            )),
+            denoiser: gen_core::ModelBinding::family_model(
+                gen_core::FamilyModelSpec::new("wan_dit_5b")
+                    .with_nag(crate::nag::ti2v_nag_capability()),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan22_z48_vae"),
                 output_latent_space: Some(&mlx_gen::gen_core::WAN_Z48_LATENT_SPACE),
@@ -141,7 +142,9 @@ pub(crate) fn route_t2v_14b() -> gen_core::RouteRecord {
     route.route_id = MODEL_ID_T2V_14B;
     route.structure.conditioning.kinds = Vec::new();
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("wan_dit_14b_moe").with_expert_switching(),
+        gen_core::FamilyModelSpec::new("wan_dit_14b_moe")
+            .with_expert_switching()
+            .with_nag(crate::nag::a14b_t2v_nag_capability()),
     );
     route.structure.latent_codec = gen_core::LatentCodecDeclaration {
         codec_id: Some("wan_z16_vae"),
@@ -225,8 +228,13 @@ pub(crate) fn route_i2v_14b() -> gen_core::RouteRecord {
     route.structure.weight_plan.plan = Some(crate::weight_plan::wan_14b_moe_weight_plan(
         "wan2_2_i2v_14b_mlx",
     ));
-    route.defaults.guidance = Some(3.5);
+    route.defaults.guidance = Some(gen_core_family::wan_nag::WAN_A14B_I2V_DEFAULT_GUIDANCE);
     route.defaults.shift = Some(5.0);
+    route.structure.denoiser = gen_core::ModelBinding::family_model(
+        gen_core::FamilyModelSpec::new("wan_dit_14b_moe")
+            .with_expert_switching()
+            .with_nag(crate::nag::a14b_i2v_nag_capability()),
+    );
     route.bindings = gen_core::RouteBindings::generator(descriptor_i2v_14b, |spec| {
         load_i2v_14b(spec).map_err(Into::into)
     })

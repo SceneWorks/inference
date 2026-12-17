@@ -185,6 +185,7 @@ fn request_shape(item: &TrainingItemShape) -> ImageRequestShape {
         references: item.references.clone(),
         refmods: Vec::new(),
         step_curve: false,
+        nag_prompt_tokens: None,
     }
 }
 

@@ -152,6 +152,7 @@ impl Pipeline {
     fn render(
         &self,
         req: &GenerationRequest,
+        nag: Option<&gen_core::NagConfig>,
         comps: &Components,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
@@ -216,7 +217,7 @@ impl Pipeline {
         let num_ref = references.len();
 
         // Stage 1: UMT5 text encode + project to the DiT context.
-        let (ctx_pos, ctx_neg) = candle_gen::gen_core::with_prompt_encoding(
+        let (ctx_pos, ctx_neg, ctx_nag) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 let pos = self.encode(comps, &req.prompt)?;
@@ -227,7 +228,13 @@ impl Pipeline {
                     let neg = req.negative_prompt.as_deref().unwrap_or(NEGATIVE_FALLBACK);
                     Some(comps.dit.embed_text(&self.encode(comps, neg)?)?)
                 };
-                Ok((ctx_pos, ctx_neg))
+                let ctx_nag = nag
+                    .map(|config| -> CResult<Tensor> {
+                        let raw = self.encode(comps, &config.negative_prompt)?;
+                        Ok(comps.dit.embed_text(&raw)?)
+                    })
+                    .transpose()?;
+                Ok((ctx_pos, ctx_neg, ctx_nag))
             },
         )?;
         // Stage 2: z16 VAE-encode the control + mask → the 96-ch control latent.
@@ -278,6 +285,7 @@ impl Pipeline {
                 guidance,
                 &ctx_pos,
                 ctx_neg.as_ref(),
+                vace_nag(ctx_nag.as_ref(), nag, num_ref),
                 &init_noise,
                 &cos,
                 &sin,
@@ -316,6 +324,7 @@ impl Pipeline {
     fn render_staged(
         &self,
         req: &GenerationRequest,
+        nag: Option<&gen_core::NagConfig>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32)> {
         crate::sc20686_observer::observe("process-start", 0, 0, 0);
@@ -359,7 +368,7 @@ impl Pipeline {
 
         // Stage 1: UMT5 raw text encode, then drop TE.
         req.cancel.check_or(|| CandleError::Canceled)?;
-        let (pos_raw, neg_raw) = candle_gen::gen_core::with_prompt_encoding(
+        let (pos_raw, neg_raw, nag_raw) = candle_gen::gen_core::with_prompt_encoding(
             on_progress,
             || -> std::result::Result<_, candle_gen::CandleError> {
                 let tok =
@@ -389,7 +398,20 @@ impl Pipeline {
                         "wan-vace",
                     )?)
                 };
-                Ok((pos, neg))
+                let nag_raw = nag
+                    .map(|config| {
+                        crate::text_encode::umt5_encode_padded(
+                            &tok,
+                            &self.te_cfg,
+                            &te,
+                            &config.negative_prompt,
+                            &self.device,
+                            ENC_DTYPE,
+                            "wan-vace",
+                        )
+                    })
+                    .transpose()?;
+                Ok((pos, neg, nag_raw))
             },
         )?;
         sync()?;
@@ -434,6 +456,10 @@ impl Pipeline {
                 .as_ref()
                 .map(|neg| dit.embed_text(neg))
                 .transpose()?;
+            let ctx_nag = nag_raw
+                .as_ref()
+                .map(|negative| dit.embed_text(negative))
+                .transpose()?;
             let total = steps as u32;
             let mut on_step = |i: usize| {
                 on_progress(Progress::Step {
@@ -452,6 +478,7 @@ impl Pipeline {
                     guidance,
                     &ctx_pos,
                     ctx_neg.as_ref(),
+                    vace_nag(ctx_nag.as_ref(), nag, num_ref),
                     &init_noise,
                     &cos,
                     &sin,
@@ -510,10 +537,8 @@ impl WanVaceGenerator {
         if let Some(prepared) = &self.i2v_memory {
             crate::i2v_memory_strategy::validate_active_request(prepared, req)?;
         }
-        let frames = req
-            .control_clip()
-            .map(|clip| clip.frames.len() as u32)
-            .ok_or_else(|| gen_core::Error::Msg("missing control clip".into()))?;
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
+        let frames = control_clip_frames(req)?;
         let (latent_frames, latent_height, latent_width) =
             crate::wan14b::latent_dims(frames, req.width, req.height);
         let reference_count = u32::try_from(
@@ -551,10 +576,10 @@ impl WanVaceGenerator {
                     drop(cached.take());
                 }
             }
-            pipe.render_staged(req, on_progress)
+            pipe.render_staged(req, nag, on_progress)
         } else {
             let components = self.components(&pipe)?;
-            pipe.render(req, &components, on_progress)
+            pipe.render(req, nag, &components, on_progress)
         };
         let (frames, fps) = match render_result {
             Ok(result) => result,
@@ -572,126 +597,172 @@ impl WanVaceGenerator {
     }
 }
 
+/// The clip length a VACE request renders: the ControlClip's frame count, never `req.frames`
+/// (validation refuses a disagreeing `frames`). Both VACE routes' generate paths and NAG workspace
+/// prices read this one value.
+pub(crate) fn control_clip_frames(req: &GenerationRequest) -> gen_core::Result<u32> {
+    req.control_clip()
+        .map(|clip| clip.frames.len() as u32)
+        .ok_or_else(|| gen_core::Error::Msg("missing control clip".into()))
+}
+
+/// Extra live bytes an active NAG request adds to a VACE route's render (SW-7522), priced at the
+/// geometry the render runs: the validated canvas (exact, on the 14B lattice) and the clip length
+/// [`control_clip_frames`] gives, so a request that omits `frames` (the clip drives the length) is
+/// priced at its clip rather than refused. Reference images keep the shared reference law: one
+/// latent frame at the canvas each, packed ahead of the guided clip. `validate` is the route's own
+/// request contract; a request it refuses returns that error. `Ok(None)` without active NAG.
+pub(crate) fn vace_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    validate: fn(&ModelDescriptor, &GenerationRequest) -> gen_core::Result<()>,
+) -> gen_core::Result<Option<u64>> {
+    if descriptor.capabilities.resolve_nag(req)?.is_none() {
+        return Ok(None);
+    }
+    validate(descriptor, req)?;
+    gen_core::nag_request_workspace_bytes(
+        &descriptor.capabilities,
+        req,
+        gen_core::NagRequestShape::of(req).with_frames(control_clip_frames(req)?),
+    )
+}
+
+/// The Wan-VACE request contract, shared by [`Generator::validate`] and the NAG workspace price.
+fn validate_vace_request(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<()> {
+    descriptor
+        .capabilities
+        .validate_request(MODEL_ID_VACE, req)?;
+    descriptor.capabilities.resolve_nag(req)?;
+    if req.prompt.trim().is_empty() {
+        return Err(gen_core::Error::Msg(
+            "wan-vace: prompt must not be empty".into(),
+        ));
+    }
+    if req.steps == Some(0) {
+        return Err(gen_core::Error::Msg("wan-vace: steps must be >= 1".into()));
+    }
+    if !req.width.is_multiple_of(SIZE_MULTIPLE_14B) || !req.height.is_multiple_of(SIZE_MULTIPLE_14B)
+    {
+        return Err(gen_core::Error::Msg(format!(
+            "wan-vace: width/height must be multiples of {SIZE_MULTIPLE_14B} (got {}x{})",
+            req.width, req.height
+        )));
+    }
+    // The 14B VACE DiT (14B params + a 96-ch control stream) fails opaquely (OOM) far over the
+    // envelope. Reject past the shared A14B cap with an actionable message, mirroring the A14B
+    // MoE lane (`wan14b.rs`, sc-9028 / F-044); the incident class F-090 (sc-11215) left open here.
+    let area = req.width as usize * req.height as usize;
+    if area > MAX_AREA_14B {
+        return Err(gen_core::Error::Msg(format!(
+            "wan-vace: width×height ({}×{} = {area} px) exceeds the max area {MAX_AREA_14B} px \
+             (1280×720); reduce the resolution",
+            req.width, req.height
+        )));
+    }
+    let clip = req.control_clip().ok_or_else(|| {
+        gen_core::Error::Msg(
+            "wan-vace: needs a ControlClip (the masked control video — the worker builds it per \
+             mode: replace_person / extend / bridge)"
+                .into(),
+        )
+    })?;
+    // sc-20261 — `masking_strength` and `start_frame` were silently dropped on this route while
+    // the dual-expert sibling (`model_vace_fun.rs`) already honored the first and refused the
+    // second. These are that sibling's checks verbatim, so a request gets the same answer from
+    // both candle VACE routes. `masking_strength` reaches the render through
+    // [`weighted_control_scale`], and the range is load-bearing there: it multiplies the
+    // per-vace-layer conditioning scale, so a negative or >1 value would invert or over-drive
+    // every hint injection rather than weight it.
+    if !clip.masking_strength.is_finite() || !(0.0..=1.0).contains(&clip.masking_strength) {
+        return Err(gen_core::Error::Msg(format!(
+            "wan-vace: masking_strength must be finite and in [0,1] (got {})",
+            clip.masking_strength
+        )));
+    }
+    if clip.start_frame != 0 {
+        return Err(gen_core::Error::Unsupported(
+            "wan-vace currently applies ControlClip only at start_frame=0".into(),
+        ));
+    }
+    // `mode` is already realized in the worker-rasterized control mask; all replacement modes
+    // therefore use the same VACE mask path here (the sibling's rule, unchanged).
+    if clip.frames.len() != clip.mask.len() {
+        return Err(gen_core::Error::Msg(format!(
+            "wan-vace: control frames ({}) and mask frames ({}) length mismatch",
+            clip.frames.len(),
+            clip.mask.len()
+        )));
+    }
+    // Control clip frame count must be 1 + 4·k (one z16 VAE temporal chunk + groups of 4).
+    if clip.frames.len() % VAE_T != 1 {
+        return Err(gen_core::Error::Msg(format!(
+            "wan-vace: control clip frame count must be 1 + 4·k (got {})",
+            clip.frames.len()
+        )));
+    }
+    if clip.frames.len() > crate::MAX_WAN_FRAMES {
+        return Err(gen_core::Error::Msg(format!(
+            "wan-vace: control clip frame count {} exceeds the maximum {}",
+            clip.frames.len(),
+            crate::MAX_WAN_FRAMES
+        )));
+    }
+    let reference_count = req
+        .conditioning
+        .iter()
+        .filter(|conditioning| matches!(conditioning, Conditioning::Reference { .. }))
+        .count();
+    let combined = crate::combined_conditioning_latents(clip.frames.len(), reference_count)
+        .ok_or_else(|| {
+            gen_core::Error::Msg(
+                "wan-vace: control/reference temporal conditioning size overflowed".into(),
+            )
+        })?;
+    if combined > crate::MAX_WAN_CONDITIONING_LATENTS {
+        let control_latents = 1 + (clip.frames.len() - 1) / VAE_T;
+        return Err(gen_core::Error::Msg(format!(
+            "wan-vace: control clip uses {control_latents} latent frames and {reference_count} \
+             reference images, totaling {combined}; the maximum combined temporal conditioning \
+             budget is {}",
+            crate::MAX_WAN_CONDITIONING_LATENTS
+        )));
+    }
+    // The VACE output frame count is driven solely by the ControlClip (`render` derives the
+    // temporal length from `clip.frames`, never `req.frames`). A request carrying a `frames`
+    // that disagrees with the clip would silently render the clip's length instead — the F-043
+    // silently-ignored-input class (sc-9027). Reject the disagreement with an actionable error.
+    if let Some(f) = req.frames {
+        if f as usize != clip.frames.len() {
+            return Err(gen_core::Error::Msg(format!(
+                "wan-vace: req.frames ({f}) disagrees with the ControlClip frame count ({}); \
+                 the VACE output length is driven by the control clip — omit `frames` or set it \
+                 to {}",
+                clip.frames.len(),
+                clip.frames.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Generator for WanVaceGenerator {
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
-        self.descriptor
-            .capabilities
-            .validate_request(MODEL_ID_VACE, req)?;
-        if req.prompt.trim().is_empty() {
-            return Err(gen_core::Error::Msg(
-                "wan-vace: prompt must not be empty".into(),
-            ));
-        }
-        if req.steps == Some(0) {
-            return Err(gen_core::Error::Msg("wan-vace: steps must be >= 1".into()));
-        }
-        if !req.width.is_multiple_of(SIZE_MULTIPLE_14B)
-            || !req.height.is_multiple_of(SIZE_MULTIPLE_14B)
-        {
-            return Err(gen_core::Error::Msg(format!(
-                "wan-vace: width/height must be multiples of {SIZE_MULTIPLE_14B} (got {}x{})",
-                req.width, req.height
-            )));
-        }
-        // The 14B VACE DiT (14B params + a 96-ch control stream) fails opaquely (OOM) far over the
-        // envelope. Reject past the shared A14B cap with an actionable message, mirroring the A14B
-        // MoE lane (`wan14b.rs`, sc-9028 / F-044); the incident class F-090 (sc-11215) left open here.
-        let area = req.width as usize * req.height as usize;
-        if area > MAX_AREA_14B {
-            return Err(gen_core::Error::Msg(format!(
-                "wan-vace: width×height ({}×{} = {area} px) exceeds the max area {MAX_AREA_14B} px \
-                 (1280×720); reduce the resolution",
-                req.width, req.height
-            )));
-        }
-        let clip = req.control_clip().ok_or_else(|| {
-            gen_core::Error::Msg(
-                "wan-vace: needs a ControlClip (the masked control video — the worker builds it per \
-                 mode: replace_person / extend / bridge)"
-                    .into(),
-            )
-        })?;
-        // sc-20261 — `masking_strength` and `start_frame` were silently dropped on this route while
-        // the dual-expert sibling (`model_vace_fun.rs`) already honored the first and refused the
-        // second. These are that sibling's checks verbatim, so a request gets the same answer from
-        // both candle VACE routes. `masking_strength` reaches the render through
-        // [`weighted_control_scale`], and the range is load-bearing there: it multiplies the
-        // per-vace-layer conditioning scale, so a negative or >1 value would invert or over-drive
-        // every hint injection rather than weight it.
-        if !clip.masking_strength.is_finite() || !(0.0..=1.0).contains(&clip.masking_strength) {
-            return Err(gen_core::Error::Msg(format!(
-                "wan-vace: masking_strength must be finite and in [0,1] (got {})",
-                clip.masking_strength
-            )));
-        }
-        if clip.start_frame != 0 {
-            return Err(gen_core::Error::Unsupported(
-                "wan-vace currently applies ControlClip only at start_frame=0".into(),
-            ));
-        }
-        // `mode` is already realized in the worker-rasterized control mask; all replacement modes
-        // therefore use the same VACE mask path here (the sibling's rule, unchanged).
-        if clip.frames.len() != clip.mask.len() {
-            return Err(gen_core::Error::Msg(format!(
-                "wan-vace: control frames ({}) and mask frames ({}) length mismatch",
-                clip.frames.len(),
-                clip.mask.len()
-            )));
-        }
-        // Control clip frame count must be 1 + 4·k (one z16 VAE temporal chunk + groups of 4).
-        if clip.frames.len() % VAE_T != 1 {
-            return Err(gen_core::Error::Msg(format!(
-                "wan-vace: control clip frame count must be 1 + 4·k (got {})",
-                clip.frames.len()
-            )));
-        }
-        if clip.frames.len() > crate::MAX_WAN_FRAMES {
-            return Err(gen_core::Error::Msg(format!(
-                "wan-vace: control clip frame count {} exceeds the maximum {}",
-                clip.frames.len(),
-                crate::MAX_WAN_FRAMES
-            )));
-        }
-        let reference_count = req
-            .conditioning
-            .iter()
-            .filter(|conditioning| matches!(conditioning, Conditioning::Reference { .. }))
-            .count();
-        let combined = crate::combined_conditioning_latents(clip.frames.len(), reference_count)
-            .ok_or_else(|| {
-                gen_core::Error::Msg(
-                    "wan-vace: control/reference temporal conditioning size overflowed".into(),
-                )
-            })?;
-        if combined > crate::MAX_WAN_CONDITIONING_LATENTS {
-            let control_latents = 1 + (clip.frames.len() - 1) / VAE_T;
-            return Err(gen_core::Error::Msg(format!(
-                "wan-vace: control clip uses {control_latents} latent frames and {reference_count} \
-                 reference images, totaling {combined}; the maximum combined temporal conditioning \
-                 budget is {}",
-                crate::MAX_WAN_CONDITIONING_LATENTS
-            )));
-        }
-        // The VACE output frame count is driven solely by the ControlClip (`render` derives the
-        // temporal length from `clip.frames`, never `req.frames`). A request carrying a `frames`
-        // that disagrees with the clip would silently render the clip's length instead — the F-043
-        // silently-ignored-input class (sc-9027). Reject the disagreement with an actionable error.
-        if let Some(f) = req.frames {
-            if f as usize != clip.frames.len() {
-                return Err(gen_core::Error::Msg(format!(
-                    "wan-vace: req.frames ({f}) disagrees with the ControlClip frame count ({}); \
-                     the VACE output length is driven by the control clip — omit `frames` or set it \
-                     to {}",
-                    clip.frames.len(),
-                    clip.frames.len()
-                )));
-            }
-        }
-        Ok(())
+        validate_vace_request(&self.descriptor, req)
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        vace_nag_workspace_bytes(&self.descriptor, req, validate_vace_request)
     }
 
     fn generate_with_report(
@@ -704,6 +775,11 @@ impl Generator for WanVaceGenerator {
         });
         let mut report = gen_core::GenerationReport::from_output(out?);
         report.step_cache = step_cache;
+        report.nag = crate::nag_execution_report(
+            &self.descriptor,
+            req,
+            req.steps.unwrap_or(DEFAULT_STEPS_VACE),
+        )?;
         Ok(report)
     }
 
@@ -759,6 +835,21 @@ impl Generator for WanVaceGenerator {
     }
 }
 
+/// The NAG binding of a VACE render (SW-7522), from the projected negative prompt.
+pub(crate) fn vace_nag<'a>(
+    negative: Option<&'a Tensor>,
+    config: Option<&'a gen_core::NagConfig>,
+    reference_frames: usize,
+) -> Option<crate::vace::VaceNag<'a>> {
+    negative
+        .zip(config)
+        .map(|(negative, config)| crate::vace::VaceNag {
+            negative,
+            config,
+            reference_frames,
+        })
+}
+
 /// Primary typed route declaration for Candle Wan-VACE (`REG-1`, `AP5`).
 pub(crate) fn route() -> gen_core::RouteRecord {
     gen_core::RouteRecord {
@@ -785,9 +876,10 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 supports_guidance: true,
                 ..Default::default()
             },
-            denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
-                "wan_vace_14b_dit",
-            )),
+            denoiser: gen_core::ModelBinding::family_model(
+                gen_core::FamilyModelSpec::new("wan_vace_14b_dit")
+                    .with_nag(gen_core_family::wan_nag::wan_vace_nag_capability()),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_video_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::WAN_Z16_VIDEO_LATENT_SPACE),
@@ -899,6 +991,21 @@ mod tests {
     use crate::vace::weighted_control_scale;
     use candle_gen::gen_core::ReplacementMode;
 
+    /// SW-7522: the VACE NAG binding carries the render's reference-frame count to the denoise
+    /// (the span the denoise leaves unguided), and is absent without a projected negative or an
+    /// active config.
+    #[test]
+    fn vace_nag_binding_carries_the_reference_frame_count() {
+        let negative = Tensor::zeros((1, 2, 4), DType::F32, &Device::Cpu).unwrap();
+        let config = gen_core::NagConfig::default();
+        for reference_frames in [0, 1, 3] {
+            let nag = vace_nag(Some(&negative), Some(&config), reference_frames).unwrap();
+            assert_eq!(nag.reference_frames, reference_frames);
+        }
+        assert!(vace_nag(None, Some(&config), 1).is_none());
+        assert!(vace_nag(Some(&negative), None, 1).is_none());
+    }
+
     #[test]
     fn descriptor_does_not_claim_staged_residency() {
         let caps = descriptor().capabilities;
@@ -964,6 +1071,82 @@ mod tests {
                 strength: None,
             }));
         req
+    }
+
+    /// SW-7522 (Codex finding 1): an active NAG request on Wan-VACE is priced at the clip the
+    /// ControlClip drives. Omitting `frames` prices exactly what `frames` = clip length prices (the
+    /// shared default law refuses the omitted clip), the reference image stays on the shared
+    /// reference law, a request `duration` changes nothing, inactive NAG costs nothing, and a request
+    /// the route refuses (no clip, an off-grid canvas) is never priced. Pure arithmetic.
+    #[test]
+    fn vace_nag_workspace_prices_the_control_clip() {
+        let descriptor = descriptor();
+        let request = |frames: Option<u32>| {
+            let mut req = control_req_with_counts(9, 1);
+            req.count = 1;
+            req.frames = frames;
+            req.guidance = Some(1.0);
+            req.features.nag = Some(gen_core::NagConfig {
+                negative_prompt: "blurry, distorted".into(),
+                ..Default::default()
+            });
+            req
+        };
+        let price = |req: &GenerationRequest| {
+            vace_nag_workspace_bytes(&descriptor, req, validate_vace_request)
+        };
+
+        let omitted = price(&request(None)).expect("an omitted clip is priced");
+        assert!(omitted.is_some_and(|bytes| bytes > 0));
+        let explicit = request(Some(9));
+        assert_eq!(omitted, price(&explicit).unwrap());
+        assert_eq!(
+            omitted,
+            gen_core::nag_request_workspace_bytes(
+                &descriptor.capabilities,
+                &explicit,
+                gen_core::NagRequestShape::of(&explicit),
+            )
+            .unwrap(),
+            "the clip length and the shared reference law, nothing else"
+        );
+        let generator = crate::provider_registry()
+            .unwrap()
+            .load(
+                MODEL_ID_VACE,
+                &LoadSpec::new(WeightsSource::Dir("/nonexistent".into())),
+            )
+            .unwrap();
+        assert_eq!(
+            generator
+                .request_nag_workspace_bytes(&request(None))
+                .unwrap(),
+            omitted,
+            "the generator's override prices through the route's own resolver"
+        );
+        assert!(gen_core::nag_request_workspace_bytes(
+            &descriptor.capabilities,
+            &request(None),
+            gen_core::NagRequestShape::of(&request(None)),
+        )
+        .is_err());
+
+        let mut timed = request(None);
+        timed.duration = Some(1.0);
+        assert_eq!(price(&timed).unwrap(), omitted);
+
+        for off in crate::tests::inactive_nag_requests(&request(None)) {
+            assert_eq!(price(&off).unwrap(), None);
+        }
+
+        let mut no_clip = request(None);
+        no_clip
+            .conditioning
+            .retain(|c| !matches!(c, Conditioning::ControlClip { .. }));
+        assert!(!matches!(price(&no_clip), Ok(Some(_))));
+        let mut off_grid = request(None);
+        (off_grid.width, off_grid.height) = (70, 70);
+        assert!(!matches!(price(&off_grid), Ok(Some(_))));
     }
 
     #[test]

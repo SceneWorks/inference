@@ -70,7 +70,7 @@ use crate::config::DcAeConfig;
 use crate::dc_ae::{DcAeDecoder, DcAeEncoder};
 use crate::scm::ScmScheduler;
 use crate::text_encoder::SanaTextEncoder;
-use crate::transformer::SanaTransformer;
+use crate::transformer::{SanaNagCaption, SanaTransformer};
 
 /// DC-AE f32c32 latent channel count (the SANA trunk's `out_channels`).
 pub const LATENT_CHANNELS: i32 = 32;
@@ -173,7 +173,35 @@ pub fn denoise_cfg_with_preview(
         on_progress,
         preview,
         crate::transformer::SanaForwardPlan::RESIDENT,
+        None,
     )
+}
+
+/// NAG replaces classifier-free guidance: a request reaching the denoise with both is refused.
+fn nag_with_cfg() -> Error {
+    Error::Unsupported(
+        "SANA: NAG and classifier-free guidance cannot run together; set guidance to 1.0".into(),
+    )
+}
+
+/// Encode the NAG negative prompt with its caption pad mask. `None` without NAG.
+pub(crate) fn encode_nag_caption(
+    text_encoder: &SanaTextEncoder,
+    nag: Option<&mlx_gen::gen_core::NagConfig>,
+    cfg_on: bool,
+) -> Result<Option<SanaNagCaption>> {
+    let Some(config) = nag else {
+        return Ok(None);
+    };
+    if cfg_on {
+        return Err(nag_with_cfg());
+    }
+    let (caption, mask) = text_encoder.encode_with_mask(&config.negative_prompt)?;
+    Ok(Some(SanaNagCaption::new(
+        caption,
+        Some(mask),
+        config.clone(),
+    )))
 }
 
 /// [`denoise_cfg_with_preview`] under an explicit memory plan (SC-15523 rungs 3 and 4).
@@ -194,7 +222,11 @@ pub(crate) fn denoise_cfg_with_memory(
     on_progress: &mut dyn FnMut(Progress),
     preview: &PreviewSink,
     plan: crate::transformer::SanaForwardPlan,
+    nag: Option<&SanaNagCaption>,
 ) -> Result<Array> {
+    if nag.is_some() && uncond.is_some() && guidance_scale > 1.0 {
+        return Err(nag_with_cfg());
+    }
     let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let mut forwards = 0u64;
     let predict = |x: &Array, timestep: f32| -> Result<Array> {
@@ -223,7 +255,7 @@ pub(crate) fn denoise_cfg_with_memory(
         // The unified flow sampler hands `timestep = σ`; the SANA trunk embeds `σ·1000`.
         let t = Array::from_slice(&[timestep * NUM_TRAIN_TIMESTEPS], &[1]);
         let pred_cond =
-            transformer.forward_with_memory(x, cond, &t, None, cond_mask, plan, cancel)?;
+            transformer.forward_with_memory(x, cond, &t, None, cond_mask, plan, cancel, nag)?;
         match uncond {
             Some(uc) if guidance_scale > 1.0 => {
                 forwards += 1;
@@ -245,8 +277,16 @@ pub(crate) fn denoise_cfg_with_memory(
                         ),
                     ],
                 );
-                let pred_uncond =
-                    transformer.forward_with_memory(x, uc, &t, None, uncond_mask, plan, cancel)?;
+                let pred_uncond = transformer.forward_with_memory(
+                    x,
+                    uc,
+                    &t,
+                    None,
+                    uncond_mask,
+                    plan,
+                    cancel,
+                    None,
+                )?;
                 // pred = uncond + scale·(cond − uncond).
                 let delta = subtract(&pred_cond, &pred_uncond)?;
                 Ok(add(
@@ -297,6 +337,10 @@ pub(crate) fn denoise_cfg_planned_with_memory(
     let cond_mask = Some(&conditioning.cond_mask);
     let uncond = conditioning.uncond.as_ref().map(|(u, _)| u);
     let uncond_mask = conditioning.uncond.as_ref().map(|(_, um)| um);
+    let nag = conditioning.nag.as_ref();
+    if nag.is_some() && uncond.is_some() && guidance_scale > 1.0 {
+        return Err(nag_with_cfg());
+    }
     let mut forwards = 0u64;
     let predict = |x: &Array, timestep: f32| -> Result<Array> {
         forwards += 1;
@@ -323,7 +367,7 @@ pub(crate) fn denoise_cfg_planned_with_memory(
         );
         let t = Array::from_slice(&[timestep * NUM_TRAIN_TIMESTEPS], &[1]);
         let pred_cond =
-            transformer.forward_with_memory(x, cond, &t, None, cond_mask, plan, cancel)?;
+            transformer.forward_with_memory(x, cond, &t, None, cond_mask, plan, cancel, nag)?;
         match uncond {
             Some(uc) if guidance_scale > 1.0 => {
                 forwards += 1;
@@ -345,8 +389,16 @@ pub(crate) fn denoise_cfg_planned_with_memory(
                         ),
                     ],
                 );
-                let pred_uncond =
-                    transformer.forward_with_memory(x, uc, &t, None, uncond_mask, plan, cancel)?;
+                let pred_uncond = transformer.forward_with_memory(
+                    x,
+                    uc,
+                    &t,
+                    None,
+                    uncond_mask,
+                    plan,
+                    cancel,
+                    None,
+                )?;
                 let delta = subtract(&pred_cond, &pred_uncond)?;
                 Ok(add(
                     &pred_uncond,
@@ -857,6 +909,7 @@ pub fn denoise_sprint_from_with_preview(
         on_progress,
         preview,
         crate::transformer::SanaForwardPlan::RESIDENT,
+        None,
     )
 }
 
@@ -1156,6 +1209,7 @@ pub(crate) fn denoise_sprint_from_with_memory(
     on_progress: &mut dyn FnMut(Progress),
     preview: &PreviewSink,
     plan: crate::transformer::SanaForwardPlan,
+    nag: Option<&SanaNagCaption>,
 ) -> Result<Array> {
     let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let sd = scheduler.sigma_data;
@@ -1180,6 +1234,7 @@ pub(crate) fn denoise_sprint_from_with_memory(
             cond_mask,
             plan,
             cancel,
+            nag,
         )
     };
     let driver = SanaScmDriver::with_diagnostics(scheduler.clone(), start, true, predict);
@@ -1347,6 +1402,9 @@ pub struct SanaConditioning {
     /// `(uncond, uncond_mask)` — Some only for base SANA with CFG active (`guidance > 1.0`); `None`
     /// for Sprint (CFG-free) and for a CFG-off base request.
     pub uncond: Option<(Array, Array)>,
+    /// The NAG negative caption — Some only for a request with NAG active (classifier-free
+    /// guidance off), read by the caption cross-attention alone.
+    pub nag: Option<SanaNagCaption>,
 }
 
 /// Real selected-output boundary for the joined program. Ordinary callers retain
@@ -1355,22 +1413,36 @@ pub(crate) fn materialize_conditioning_if_retired(conditioning: &SanaConditionin
     if !crate::quantum::retired_lifecycle()? {
         return Ok(());
     }
+    let nag_arrays = conditioning
+        .nag
+        .as_ref()
+        .map_or_else(Vec::new, SanaNagCaption::arrays);
     let captions = conditioning.cond.size() as u64
         + conditioning
             .uncond
             .as_ref()
-            .map_or(0, |(u, _)| u.size() as u64);
+            .map_or(0, |(u, _)| u.size() as u64)
+        + nag_arrays.first().map_or(0, |c| c.size() as u64);
     let masks = conditioning.cond_mask.size() as u64
         + conditioning
             .uncond
             .as_ref()
-            .map_or(0, |(_, m)| m.size() as u64);
+            .map_or(0, |(_, m)| m.size() as u64)
+        + nag_arrays
+            .iter()
+            .skip(1)
+            .map(|m| m.size() as u64)
+            .sum::<u64>();
     mlx_gen::ios_quantum::diagnostic_metadata(
         "sana",
         "native-selected",
         &[
             ("schema", 1),
-            ("branches", 1 + u64::from(conditioning.uncond.is_some())),
+            (
+                "branches",
+                1 + u64::from(conditioning.uncond.is_some())
+                    + u64::from(conditioning.nag.is_some()),
+            ),
             ("caption_elements", captions),
             ("mask_elements", masks),
         ],
@@ -1379,16 +1451,12 @@ pub(crate) fn materialize_conditioning_if_retired(conditioning: &SanaConditionin
         crate::quantum::labels::TEXT_SELECTED,
         crate::quantum::selected_caption_bytes(captions, masks),
     )?;
-    match &conditioning.uncond {
-        Some((u, m)) => mlx_gen::ios_quantum::finish(
-            crate::quantum::labels::TEXT_SELECTED,
-            &[&conditioning.cond, &conditioning.cond_mask, u, m],
-        ),
-        None => mlx_gen::ios_quantum::finish(
-            crate::quantum::labels::TEXT_SELECTED,
-            &[&conditioning.cond, &conditioning.cond_mask],
-        ),
+    let mut arrays = vec![&conditioning.cond, &conditioning.cond_mask];
+    if let Some((u, m)) = &conditioning.uncond {
+        arrays.extend([u, m]);
     }
+    arrays.extend(nag_arrays);
+    mlx_gen::ios_quantum::finish(crate::quantum::labels::TEXT_SELECTED, &arrays)
 }
 
 /// Close queued load/encode captures while the UNIQUE staged reference encoder
@@ -1433,17 +1501,41 @@ pub fn encode_conditioning(
     negative_prompt: Option<&str>,
     guidance: f32,
 ) -> Result<SanaConditioning> {
+    encode_conditioning_with_nag(
+        text_encoder,
+        sprint,
+        prompt,
+        negative_prompt,
+        guidance,
+        None,
+    )
+}
+
+/// [`encode_conditioning`] plus the NAG negative caption ([`encode_nag_caption`]), encoded BEFORE
+/// the single selected-output boundary so every caption of the request — positive, CFG uncond and
+/// NAG negative — is materialized by one text quantum.
+pub(crate) fn encode_conditioning_with_nag(
+    text_encoder: &SanaTextEncoder,
+    sprint: bool,
+    prompt: &str,
+    negative_prompt: Option<&str>,
+    guidance: f32,
+    nag: Option<&mlx_gen::gen_core::NagConfig>,
+) -> Result<SanaConditioning> {
+    let cfg_on = !sprint && guidance > 1.0;
     let (cond, cond_mask) = text_encoder.encode_with_mask(prompt)?;
-    let uncond = if !sprint && guidance > 1.0 {
+    let uncond = if cfg_on {
         let (u, um) = text_encoder.encode_with_mask(negative_prompt.unwrap_or(""))?;
         Some((u, um))
     } else {
         None
     };
+    let nag = encode_nag_caption(text_encoder, nag, cfg_on)?;
     let conditioning = SanaConditioning {
         cond,
         cond_mask,
         uncond,
+        nag,
     };
     materialize_conditioning_if_retired(&conditioning)?;
     Ok(conditioning)
@@ -2020,6 +2112,7 @@ impl SanaHeavy {
             on_progress,
             preview,
             plan,
+            cond.nag.as_ref(),
         )?;
         Ok(latents)
     }
@@ -2090,6 +2183,7 @@ impl SanaHeavy {
             on_progress,
             preview,
             plan,
+            cond.nag.as_ref(),
         )?;
         Ok(latents)
     }
@@ -2325,7 +2419,7 @@ mod tests {
     }
 
     fn check_registered_mask_routes(source: &str) -> Result<()> {
-        let encode = braced_item(source, "pub fn encode_conditioning(");
+        let encode = braced_item(source, "pub(crate) fn encode_conditioning_with_nag(");
         if encode
             .matches("text_encoder.encode_with_mask(prompt)?")
             .count()
@@ -2343,7 +2437,7 @@ mod tests {
 
         let base = braced_item(source, "    fn denoise_cfg(\n        &self,");
         let base_args = call_arguments(base, "denoise_cfg_with_memory(");
-        if base_args.len() != 15
+        if base_args.len() != 16
             || base_args[6] != "&cond.cond"
             || base_args[7] != "Some(&cond.cond_mask)"
             || base_args[8] != "uncond"
@@ -2357,7 +2451,7 @@ mod tests {
 
         let sprint = braced_item(source, "    fn denoise_sprint(\n        &self,");
         let sprint_args = call_arguments(sprint, "denoise_sprint_from_with_memory(");
-        if sprint_args.len() != 13
+        if sprint_args.len() != 14
             || sprint_args[5] != "&cond.cond"
             || sprint_args[6] != "Some(&cond.cond_mask)"
         {
@@ -2369,10 +2463,11 @@ mod tests {
         let base_impl = braced_item(source, "pub(crate) fn denoise_cfg_with_memory(");
         let cond_call = call_arguments_nth(base_impl, "transformer.forward_with_memory(", 0);
         let uncond_call = call_arguments_nth(base_impl, "transformer.forward_with_memory(", 1);
-        if cond_call.len() != 7
+        if cond_call.len() != 8
             || cond_call[1] != "cond"
             || cond_call[4] != "cond_mask"
-            || uncond_call.len() != 7
+            || cond_call[7] != "nag"
+            || uncond_call.len() != 8
             || uncond_call[1] != "uc"
             || uncond_call[4] != "uncond_mask"
         {
@@ -2384,7 +2479,7 @@ mod tests {
 
         let sprint_impl = braced_item(source, "pub(crate) fn denoise_sprint_from_with_memory(");
         let sprint_call = call_arguments(sprint_impl, "transformer.forward_with_memory(");
-        if sprint_call.len() != 7
+        if sprint_call.len() != 8
             || sprint_call[1] != "cond"
             || sprint_call[3] != "Some(&guidance)"
             || sprint_call[4] != "cond_mask"
@@ -2399,9 +2494,9 @@ mod tests {
     fn check_transformer_mask_propagation(source: &str) -> Result<()> {
         let forward = compact(braced_item(source, "pub(crate) fn forward_with_memory("));
         if !forward.contains(
-            "block.forward(&hidden,&caption,caption_mask,&temb,ph,pw,plan.attention,)?",
+            "block.forward_nag(&hidden,&caption,caption_mask,nag.as_ref(),&temb,ph,pw,plan.attention,)?",
         ) || !forward.contains(
-            "self.run_windowed_blocks(hidden,&caption,caption_mask,&temb,ph,pw,plan.attention,window,cancel,)?",
+            "self.run_windowed_blocks(hidden,&caption,caption_mask,nag.as_ref(),&temb,ph,pw,plan.attention,window,cancel,)?",
         ) {
             return Err(Error::Msg(
                 "resident and windowed transformer routes must preserve caption_mask".into(),
@@ -2409,7 +2504,7 @@ mod tests {
         }
 
         let windowed = compact(braced_item(source, "fn run_windowed_blocks("));
-        if !windowed.contains("block.forward(&cur,caption,caption_mask,temb,h,w,budget)?") {
+        if !windowed.contains("block.forward_nag(&cur,caption,caption_mask,nag,temb,h,w,budget)?") {
             return Err(Error::Msg(
                 "every materialized window block must receive caption_mask".into(),
             ));
@@ -2445,14 +2540,14 @@ mod tests {
             replace_in_item(
                 shipped,
                 "pub(crate) fn denoise_cfg_with_memory(",
-                "transformer.forward_with_memory(x, cond, &t, None, cond_mask, plan, cancel)?",
-                "transformer.forward_with_memory(x, cond, &t, None, None, plan, cancel)?",
+                "transformer.forward_with_memory(x, cond, &t, None, cond_mask, plan, cancel, nag)?",
+                "transformer.forward_with_memory(x, cond, &t, None, None, plan, cancel, nag)?",
             ),
             replace_in_item(
                 shipped,
                 "pub(crate) fn denoise_cfg_with_memory(",
-                "transformer.forward_with_memory(x, uc, &t, None, uncond_mask, plan, cancel)?",
-                "transformer.forward_with_memory(x, uc, &t, None, None, plan, cancel)?",
+                "                    uncond_mask,\n                    plan,",
+                "                    None,\n                    plan,",
             ),
             replace_in_item(
                 shipped,
@@ -2473,20 +2568,20 @@ mod tests {
             replace_in_item(
                 transformer,
                 "pub(crate) fn forward_with_memory(",
-                "                        caption_mask,\n                        &temb,",
-                "                        None,\n                        &temb,",
+                "                        caption_mask,\n                        nag.as_ref(),",
+                "                        None,\n                        nag.as_ref(),",
             ),
             replace_in_item(
                 transformer,
                 "pub(crate) fn forward_with_memory(",
-                "                caption_mask,\n                &temb,",
-                "                None,\n                &temb,",
+                "                caption_mask,\n                nag.as_ref(),",
+                "                None,\n                nag.as_ref(),",
             ),
             replace_in_item(
                 transformer,
                 "fn run_windowed_blocks(",
-                "block.forward(&cur, caption, caption_mask, temb, h, w, budget)?",
-                "block.forward(&cur, caption, None, temb, h, w, budget)?",
+                "block.forward_nag(&cur, caption, caption_mask, nag, temb, h, w, budget)?",
+                "block.forward_nag(&cur, caption, None, nag, temb, h, w, budget)?",
             ),
         ] {
             assert!(
@@ -3587,6 +3682,7 @@ mod quantum_tests {
                         Array::ones::<f32>(&[1, 300]).unwrap(),
                     )
                 }),
+                nag: None,
             };
             let req = SanaGenerateRequest {
                 height: h,

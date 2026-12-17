@@ -394,6 +394,11 @@ impl Generator for Sd3Large {
         let output = output_res?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_mmdit")?;
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(plan.executed_steps() as u32));
         report.step_cache = step_cache;
         Ok(report)
     }
@@ -544,18 +549,20 @@ impl Sd3Large {
                         &self.t5_tokenizer,
                         &req.prompt,
                     )?;
-                    let uncond = if cfg_on {
-                        let neg = req.negative_prompt.as_deref().unwrap_or("");
-                        Some(pipeline::encode_prompt(
-                            encoders,
-                            &self.clip_tokenizer,
-                            self.clip_pad,
-                            &self.t5_tokenizer,
-                            neg,
-                        )?)
-                    } else {
-                        None
-                    };
+                    // Active NAG (SW-7519) runs with CFG off; its negative rides the `uncond` slot
+                    // and is packed into the joint attention instead of a second forward.
+                    let uncond = req
+                        .negative_conditioning_prompt(cfg_on)
+                        .map(|neg| {
+                            pipeline::encode_prompt(
+                                encoders,
+                                &self.clip_tokenizer,
+                                self.clip_pad,
+                                &self.t5_tokenizer,
+                                neg,
+                            )
+                        })
+                        .transpose()?;
                     Ok((cond, uncond))
                 })
             },
@@ -607,6 +614,7 @@ impl Sd3Large {
                                 &cond,
                                 uncond.as_ref(),
                                 guidance,
+                                req.active_nag(),
                                 &req.cancel,
                                 on_progress,
                                 &req.preview,
@@ -624,6 +632,7 @@ impl Sd3Large {
                                 &cond,
                                 uncond.as_ref(),
                                 guidance,
+                                req.active_nag(),
                                 &req.cancel,
                                 on_progress,
                                 &req.preview,
@@ -1057,6 +1066,11 @@ mod tests {
     }
 
     fn production_reference_placement_is_valid(source: &str) -> bool {
+        // Only the source ahead of this test module is production: every anchor below also occurs
+        // as a literal in this module, so a renamed production item must fail, not match here.
+        let Some((source, _)) = source.split_once("\n#[cfg(test)]\nmod tests {\n") else {
+            return false;
+        };
         let Some((_, adapter_tail)) = source.split_once(
             "impl Sd3ReferencePreparer<Image, Array, Error> for MlxReferencePreparer<'_> {",
         ) else {
@@ -1066,7 +1080,9 @@ mod tests {
             return false;
         };
 
-        let Some((_, generate_tail)) = source.split_once("    fn generate_impl(") else {
+        // SW-7014 (1c82608544) renamed `generate_impl` to `generate_planned_with_observer`.
+        let Some((_, generate_tail)) = source.split_once("    fn generate_planned_with_observer(")
+        else {
             return false;
         };
         let Some((generate_body, _)) =
@@ -1076,7 +1092,8 @@ mod tests {
         };
 
         let encode = "pipeline::encode_reference(";
-        let eval = "mlx_rs::transforms::eval([&clean])";
+        // SW-6987 (3aae0ff1d5) moved the eager evaluation onto the shared exec policy.
+        let eval = "MlxExecPolicy::new().materialize(&clean)";
         let adapter_order_is_encode_then_eval = adapter_body
             .find(encode)
             .zip(adapter_body.find(eval))
@@ -1224,10 +1241,10 @@ mod tests {
                 "reference eval moved into the per-output closure",
                 move_prepare_operation_into_output(
                     source,
-                    "mlx_rs::transforms::eval([&clean])",
-                    "mlx_rs::transforms::eval_moved_for_mutation([&clean])",
+                    "MlxExecPolicy::new().materialize(&clean)",
+                    "MlxExecPolicy::new().materialize_moved_for_mutation(&clean)",
                     "                        let _mutation = \
-                         mlx_rs::transforms::eval([&clean]);\n",
+                         MlxExecPolicy::new().materialize(&clean);\n",
                 ),
             ),
             (
@@ -1375,6 +1392,56 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_request(&d, &req).is_ok());
+    }
+
+    /// SW-7519: every SD3.5 route advertises NAG from its variant's declared capability; CFG must be off.
+    #[test]
+    fn nag_capability_requires_cfg_off_and_drives_validation() {
+        use crate::config::Sd3Variant;
+        for variant in [
+            Sd3Variant::Large,
+            Sd3Variant::LargeTurbo,
+            Sd3Variant::Medium,
+        ] {
+            let d = variant.route_record().compute_descriptor();
+            let capability = d.capabilities.nag.expect("SD3.5 advertises NAG");
+            assert_eq!(capability, variant.nag_capability());
+            assert_eq!(capability.cfg_off_guidance, 1.0);
+            assert_eq!(capability.default_guidance, variant.default_guidance());
+            let workspace = capability.workspace.expect("NAG workspace");
+            assert!(workspace.is_valid());
+            assert_eq!(workspace.max_text_tokens, 333);
+            assert_eq!(
+                workspace.hidden_size,
+                if variant == Sd3Variant::Medium {
+                    1536
+                } else {
+                    2432
+                }
+            );
+            let request = |guidance: Option<f32>, phi: f32| GenerationRequest {
+                prompt: "a fox".into(),
+                guidance,
+                features: mlx_gen::gen_core::FeatureParams {
+                    nag: Some(mlx_gen::gen_core::NagConfig {
+                        negative_prompt: "blurry".into(),
+                        phi,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(validate_request(&d, &request(Some(1.0), 4.0)).is_ok());
+            assert!(validate_request(&d, &request(Some(4.0), 4.0)).is_err());
+            assert_eq!(
+                validate_request(&d, &request(None, 4.0)).is_ok(),
+                variant == Sd3Variant::LargeTurbo
+            );
+            let off = request(Some(4.0), 0.0);
+            assert!(validate_request(&d, &off).is_ok());
+            assert!(d.capabilities.resolve_nag(&off).unwrap().is_none());
+        }
     }
 
     #[test]

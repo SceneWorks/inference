@@ -121,7 +121,9 @@ use std::collections::BTreeMap;
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::Array;
 
-use mlx_gen::adapters::loader::{apply_lokr, is_lokr, is_lokr_keys, ApplyReport};
+use mlx_gen::adapters::loader::{
+    apply_lokr, apply_lokr_thirdparty, is_lokr, is_lokr_keys, ApplyReport,
+};
 use mlx_gen::adapters::{AdaptableHost, Adapter};
 use mlx_gen::array::scalar;
 use mlx_gen::gen_core::weightsmeta::{
@@ -1261,6 +1263,126 @@ fn apply_one_lora(
     }
     Ok(())
 }
+
+// ─── SW-7517: the LoKr key space ─────────────────────────────────────────────────────────────
+
+/// The bare diffusers module path one LoKr stem names on the MLX MiniMax-H3 hosts (SW-7517).
+///
+/// The shared LyCORIS install resolves a PEFT-stamped LoKr's stems **verbatim**
+/// (`LycorisKeyResolution::Dotted`) and a keys-only one through a kohya table the H3 hosts do not
+/// build, while [`MiniMaxH3Dit::adaptable_mut`](crate::MiniMaxH3Dit) and the H3-Image DiT accept
+/// only bare paths — so a `transformer.`-namespaced LoKr matched nothing here and installed on
+/// Candle. The mapping itself is
+/// [`mlx_lokr_module_path`](gen_core_h3::h3_adapter_memory::mlx_lokr_module_path), shared with the
+/// header-only adapter pricer so admission prices the module this install adapts; it mirrors
+/// Candle's `classify_lokr_key` + `lokr_candidates` as far as the MLX hosts' modules reach
+/// (namespace [`PREFIXES`] and native aliases through [`normalize_minimax_h3_key`], kohya
+/// `lora_unet_`, native block containers, and the pure renames `attn.out_proj → attn.to_out.0`
+/// and `mlp.fc2 → ff.net.2`).
+///
+/// The two native **fused** modules are refused as [`Error::Unsupported`], not mapped: Candle
+/// composes a Kronecker factor onto `attn.qkv_proj` as a per-target output slice and onto `mlp.fc1`
+/// with a gate/value half swap, and the MLX LyCORIS install has neither route — a dense
+/// materialization would be a different install, and dropping the target would be a silent partial
+/// adapter.
+fn minimax_h3_lokr_module_path(stem: &str) -> Result<String> {
+    gen_core_h3::h3_adapter_memory::mlx_lokr_module_path(stem, normalize_minimax_h3_key).map_err(
+        |leaf| {
+            Error::Unsupported(format!(
+                "minimax_h3 LoKr module `{stem}` names the fused native `{leaf}` projection; the \
+                 MLX LoKr install has no structured route for a fused Kronecker factor (no \
+                 per-target output slice, no gate/value half swap), so the file is refused rather \
+                 than installed partially or materialized densely"
+            ))
+        },
+    )
+}
+
+/// Rewrite every LoKr factor key (`*.lokr_w{1,2}[_a|_b]`, `*.lokr_t2`) and every per-module
+/// `*.alpha` of `w` onto the bare module path `minimax_h3_lokr_module_path` resolves (SW-7517),
+/// keeping the file's metadata (`networkType`, `rank`, `alpha`) — [`Weights::clone`] then
+/// `remove`/`insert`, never `Weights::from_map`, which would drop it and turn a stamped LoKr into a
+/// keys-only one. Every other key is left untouched.
+///
+/// Two spellings of one module (`transformer.X` beside `X`, `lora_unet_X` beside `X`) are refused:
+/// collapsed onto one path they would silently merge or overwrite factors, and left apart they
+/// would double-apply the delta — the shared install's sc-24158 refusal, raised here because this
+/// rewrite is where the spellings meet.
+pub fn canonicalize_minimax_h3_lokr_keys(w: &Weights) -> Result<Weights> {
+    use mlx_gen::gen_core::weightsmeta::{split_factor_key, LOKR_TP_SUFFIXES};
+    let mut claimed: BTreeMap<String, String> = BTreeMap::new();
+    let mut renames: Vec<(String, String)> = Vec::new();
+    let keys: Vec<String> = w.keys().map(str::to_owned).collect();
+    for key in &keys {
+        let stem = match split_factor_key(key, &LOKR_TP_SUFFIXES) {
+            Some((stem, _)) => stem,
+            None => match key.strip_suffix(".alpha") {
+                Some(stem) => stem,
+                None => continue,
+            },
+        };
+        let suffix = &key[stem.len()..];
+        let module = minimax_h3_lokr_module_path(stem)?;
+        match claimed.get(&module) {
+            Some(previous) if previous != stem => {
+                return Err(Error::Msg(format!(
+                    "minimax_h3 LoKr carries both `{previous}` and `{stem}`, which name the same \
+                     module `{module}`; refusing a double apply"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                claimed.insert(module.clone(), stem.to_owned());
+            }
+        }
+        let canonical = format!("{module}{suffix}");
+        if canonical != *key {
+            renames.push((key.clone(), canonical));
+        }
+    }
+    let mut out = w.clone();
+    let moved: Vec<(String, Array)> = renames
+        .into_iter()
+        .map(|(from, to)| {
+            let tensor = out
+                .remove(&from)
+                .ok_or_else(|| Error::MissingTensor(from.clone()))?;
+            Ok((to, tensor))
+        })
+        .collect::<Result<_>>()?;
+    for (to, tensor) in moved {
+        out.insert(to, tensor);
+    }
+    Ok(out)
+}
+
+/// Install one LoKr file onto `host` (SW-7517): canonicalize its module paths, then dispatch as the
+/// shared loader does (`apply_adapter_specs`, sc-9099) — a `networkType=lokr` stamp takes the PEFT
+/// [`apply_lokr`] (one global `rank`/`alpha` from metadata), and a keys-only third-party LyCORIS
+/// file takes [`apply_lokr_thirdparty`], which honours its per-module `.alpha` and tucker `lokr_t2`.
+/// Sending a keys-only file to the PEFT path would drop both and install a mis-scaled delta with no
+/// error.
+fn apply_one_lokr(
+    host: &mut impl MiniMaxH3AdapterHost,
+    w: &Weights,
+    spec: &AdapterSpec,
+) -> Result<ApplyReport> {
+    let with_path = |error: Error| match error {
+        Error::Msg(msg) => Error::Msg(format!("{msg} (file {})", spec.path.display())),
+        Error::Unsupported(msg) => {
+            Error::Unsupported(format!("{msg} (file {})", spec.path.display()))
+        }
+        other => other,
+    };
+    let canonical = canonicalize_minimax_h3_lokr_keys(w).map_err(with_path)?;
+    let report = if is_lokr(w) {
+        apply_lokr(host, &canonical, spec.scale)
+    } else {
+        apply_lokr_thirdparty(host, &canonical, spec.scale)
+    };
+    report.map_err(with_path)
+}
+
 /// Install every adapter in `specs` onto a MiniMax-H3 DiT, stacking in order.
 ///
 /// **Strict, like every other family's install:** an unmatched target path, or **any single file**
@@ -1290,7 +1412,10 @@ fn apply_one_lora(
 /// Routing is by the **file**, not by `spec.kind`. An exact H3 trainer claim is classified before
 /// the generic LoKr predicate so trainer keys cannot be ignored by adding one valid `lokr_*`
 /// factor; a mixed claim is rejected. A genuine standalone LoKr (`networkType=lokr`, or bare
-/// `lokr_*` keys) then goes to the shared LyCORIS seam, and everything else goes to the diffusers
+/// `lokr_*` keys) then goes to the shared LyCORIS seam through `apply_one_lokr` — module paths
+/// canonicalized onto the bare H3 names ([`canonicalize_minimax_h3_lokr_keys`]), a stamped file
+/// to the PEFT applier and a keys-only one to the third-party applier (SW-7517) — and everything
+/// else goes to the diffusers
 /// LoRA path above. This also keeps the turbo files off `wmeta::parse_rank_alpha` — they carry an
 /// `alpha` string and no `networkType`, so classifying them as LoKr would fold them 128× too strong.
 ///
@@ -1374,7 +1499,7 @@ pub fn apply_minimax_h3_adapters_with(
                 applied,
                 unmatched_paths,
                 ..
-            } = apply_lokr(host, &w, spec.scale)?;
+            } = apply_one_lokr(host, &w, spec)?;
             report.applied += applied;
             report.unmatched_paths.extend(unmatched_paths);
             if report.applied == before {
@@ -2847,5 +2972,250 @@ mod tests {
             .as_dtype(Dtype::Float32)
             .unwrap();
         assert_eq!(scaled.as_slice::<f32>(), [0.0625, 0.125, 0.25, 0.5]);
+    }
+
+    // ─── SW-7517: the LoKr key space and dispatch ─────────────────────────────────────────────
+
+    /// Block 0's `to_q` / `to_k` / `to_v` as dense `[4, 4]` resident linears — the bare paths
+    /// every MLX H3 host accepts and nothing else.
+    fn dense_lokr_host() -> TierHost {
+        TierHost(std::array::from_fn(|i| {
+            mlx_gen::adapters::AdaptableLinear::dense(seeded(&[4, 4], 700 + i as u32), None)
+        }))
+    }
+
+    /// Write a LoKr file and declare it as one.
+    fn save_lokr(
+        dir: &std::path::Path,
+        name: &str,
+        tensors: &[(&str, Array)],
+        meta: &[(&str, &str)],
+    ) -> AdapterSpec {
+        AdapterSpec::new(save(dir, name, tensors, meta).path, 1.0, AdapterKind::Lokr)
+    }
+
+    /// The `(min, max)` of the single dense LoKr delta installed on `leaf` of block 0, with its
+    /// residual scale.
+    fn installed_lokr(host: &mut TierHost, leaf: &str) -> (f32, f32, f32) {
+        let lin = host
+            .adaptable_mut(&["transformer_blocks", "0", "attn", leaf])
+            .unwrap();
+        let [Adapter::Lokr { delta, scale }] = lin.adapters() else {
+            panic!("{leaf}: expected exactly one dense LoKr residual");
+        };
+        let delta = to_f32(delta).unwrap();
+        (
+            delta.min(None).unwrap().item::<f32>(),
+            delta.max(None).unwrap().item::<f32>(),
+            *scale,
+        )
+    }
+
+    fn residuals(host: &mut TierHost) -> usize {
+        ["to_q", "to_k", "to_v"]
+            .iter()
+            .map(|leaf| {
+                host.adaptable_mut(&["transformer_blocks", "0", "attn", leaf])
+                    .unwrap()
+                    .adapters()
+                    .len()
+            })
+            .sum()
+    }
+
+    /// SW-7517: Candle's LoKr stem set, as far as the MLX hosts' modules reach — namespaces,
+    /// kohya `lora_unet_`, native block containers and the two pure native renames resolve to the
+    /// bare diffusers path; the two fused native modules are refused as unsupported, not mapped.
+    #[test]
+    fn lokr_stems_resolve_to_the_bare_module_or_refuse_a_fused_native_one() {
+        for (stem, want) in [
+            (
+                "transformer_blocks.0.attn.to_q",
+                "transformer_blocks.0.attn.to_q",
+            ),
+            (
+                "transformer.transformer_blocks.0.attn.to_q",
+                "transformer_blocks.0.attn.to_q",
+            ),
+            (
+                "diffusion_model.transformer_blocks.3.ff.net.2",
+                "transformer_blocks.3.ff.net.2",
+            ),
+            (
+                "model.diffusion_model.token_refiner.refiner_blocks.1.attn.to_v",
+                "token_refiner.refiner_blocks.1.attn.to_v",
+            ),
+            (
+                "lora_unet_transformer_blocks_0_attn_to_out_0",
+                "transformer_blocks.0.attn.to_out.0",
+            ),
+            (
+                "lora_unet_token_refiner_refiner_blocks_1_ff_net_0_proj",
+                "token_refiner.refiner_blocks.1.ff.net.0.proj",
+            ),
+            (
+                "blocks.2.attn.out_proj",
+                "transformer_blocks.2.attn.to_out.0",
+            ),
+            (
+                "diffusion_model.blocks.2.mlp.fc2",
+                "transformer_blocks.2.ff.net.2",
+            ),
+            (
+                "token_refiner.refiner_blocks.1.attn.out_proj",
+                "token_refiner.refiner_blocks.1.attn.to_out.0",
+            ),
+        ] {
+            assert_eq!(
+                minimax_h3_lokr_module_path(stem).unwrap(),
+                want,
+                "stem {stem}"
+            );
+        }
+        for stem in [
+            "blocks.0.attn.qkv_proj",
+            "diffusion_model.blocks.0.mlp.fc1",
+            "lora_unet_blocks_0_attn_qkv_proj",
+        ] {
+            let error = minimax_h3_lokr_module_path(stem).unwrap_err();
+            assert!(
+                matches!(error, Error::Unsupported(_)),
+                "{stem}: a fused native LoKr target is a typed capability refusal: {error}"
+            );
+            assert!(error.to_string().contains(stem), "{error}");
+        }
+    }
+
+    /// SW-7517: a PEFT-stamped LoKr under each namespace installs on the bare module through both
+    /// family entries, and its metadata survives the key rewrite — `rank=2, alpha=1` folds the
+    /// all-ones Kronecker product at exactly 0.5, where a rewrite that dropped the metadata would
+    /// route the file as keys-only and fold it at 1.0.
+    #[test]
+    fn a_namespaced_peft_lokr_installs_on_the_bare_module_with_its_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, prefix) in ["transformer.", "diffusion_model.", "model.diffusion_model."]
+            .into_iter()
+            .enumerate()
+        {
+            let w1 = format!("{prefix}transformer_blocks.0.attn.to_q.lokr_w1");
+            let w2 = format!("{prefix}transformer_blocks.0.attn.to_q.lokr_w2");
+            let spec = save_lokr(
+                dir.path(),
+                &format!("peft_lokr_{i}.safetensors"),
+                &[
+                    (w1.as_str(), Array::ones::<f32>(&[2, 2]).unwrap()),
+                    (w2.as_str(), Array::ones::<f32>(&[2, 2]).unwrap()),
+                ],
+                &[("networkType", "lokr"), ("rank", "2"), ("alpha", "1")],
+            );
+            for image in [false, true] {
+                let mut host = dense_lokr_host();
+                let report = if image {
+                    apply_minimax_h3_image_adapters(&mut host, std::slice::from_ref(&spec))
+                } else {
+                    apply_minimax_h3_adapters(&mut host, std::slice::from_ref(&spec))
+                }
+                .unwrap_or_else(|e| panic!("{prefix} (image {image}): {e}"));
+                assert_eq!(report.applied, 1, "{prefix} (image {image})");
+                assert!(report.unmatched_paths.is_empty(), "{prefix}");
+                assert_eq!(
+                    installed_lokr(&mut host, "to_q"),
+                    (0.5, 0.5, 1.0),
+                    "{prefix} (image {image}): alpha/rank from the kept metadata"
+                );
+                assert_eq!(residuals(&mut host), 1, "only to_q is adapted");
+            }
+        }
+    }
+
+    /// SW-7517: two spellings of one module in one LoKr file are refused naming both, and nothing
+    /// of the file reaches the host — collapsed they would merge factors, apart they would apply
+    /// the delta twice.
+    #[test]
+    fn a_lokr_naming_one_module_twice_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let ones = || Array::ones::<f32>(&[2, 2]).unwrap();
+        let spec = save_lokr(
+            dir.path(),
+            "duplicate_lokr.safetensors",
+            &[
+                ("transformer.transformer_blocks.0.attn.to_q.lokr_w1", ones()),
+                ("transformer.transformer_blocks.0.attn.to_q.lokr_w2", ones()),
+                ("transformer_blocks.0.attn.to_q.lokr_w1", ones()),
+                ("transformer_blocks.0.attn.to_q.lokr_w2", ones()),
+            ],
+            &[("networkType", "lokr"), ("rank", "2"), ("alpha", "2")],
+        );
+        for image in [false, true] {
+            let mut host = dense_lokr_host();
+            let error = if image {
+                apply_minimax_h3_image_adapters(&mut host, std::slice::from_ref(&spec))
+            } else {
+                apply_minimax_h3_adapters(&mut host, std::slice::from_ref(&spec))
+            }
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("name the same module"), "{error}");
+            assert!(
+                error.contains("`transformer.transformer_blocks.0.attn.to_q`")
+                    && error.contains("`transformer_blocks.0.attn.to_q`"),
+                "the refusal names both spellings: {error}"
+            );
+            assert_eq!(residuals(&mut host), 0, "nothing of the file was applied");
+        }
+    }
+
+    /// SW-7517: a keys-only third-party LoKr (no `networkType`) takes the third-party applier,
+    /// which honours each module's own `.alpha`. Both modules carry `kron(1₂ₓ₂, w2_a·w2_b) = 2` at
+    /// rank 2: `to_q` (kohya `lora_unet_` spelling, alpha 1) folds at `1/2 → 1.0`, `to_k`
+    /// (`diffusion_model.` spelling, alpha 2) at `2/2 → 2.0`. The PEFT applier would read
+    /// `rank = alpha = 1` from the absent metadata and fold both at 2.0.
+    #[test]
+    fn a_keys_only_third_party_lokr_honours_its_per_module_alpha() {
+        let dir = tempfile::tempdir().unwrap();
+        let ones = || Array::ones::<f32>(&[2, 2]).unwrap();
+        let spec = save_lokr(
+            dir.path(),
+            "thirdparty_lokr.safetensors",
+            &[
+                ("lora_unet_transformer_blocks_0_attn_to_q.lokr_w1", ones()),
+                ("lora_unet_transformer_blocks_0_attn_to_q.lokr_w2_a", ones()),
+                ("lora_unet_transformer_blocks_0_attn_to_q.lokr_w2_b", ones()),
+                (
+                    "lora_unet_transformer_blocks_0_attn_to_q.alpha",
+                    Array::from_slice(&[1.0f32], &[1]),
+                ),
+                (
+                    "diffusion_model.transformer_blocks.0.attn.to_k.lokr_w1",
+                    ones(),
+                ),
+                (
+                    "diffusion_model.transformer_blocks.0.attn.to_k.lokr_w2_a",
+                    ones(),
+                ),
+                (
+                    "diffusion_model.transformer_blocks.0.attn.to_k.lokr_w2_b",
+                    ones(),
+                ),
+                (
+                    "diffusion_model.transformer_blocks.0.attn.to_k.alpha",
+                    Array::from_slice(&[2.0f32], &[1]),
+                ),
+            ],
+            &[],
+        );
+        for image in [false, true] {
+            let mut host = dense_lokr_host();
+            let report = if image {
+                apply_minimax_h3_image_adapters(&mut host, std::slice::from_ref(&spec))
+            } else {
+                apply_minimax_h3_adapters(&mut host, std::slice::from_ref(&spec))
+            }
+            .unwrap_or_else(|e| panic!("image {image}: {e}"));
+            assert_eq!(report.applied, 2, "image {image}");
+            assert_eq!(installed_lokr(&mut host, "to_q"), (1.0, 1.0, 1.0));
+            assert_eq!(installed_lokr(&mut host, "to_k"), (2.0, 2.0, 1.0));
+            assert_eq!(residuals(&mut host), 2, "to_v is untouched");
+        }
     }
 }
