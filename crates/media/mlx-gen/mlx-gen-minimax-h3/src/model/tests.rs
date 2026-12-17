@@ -15,6 +15,7 @@ fn render_wires_selected_patch_and_actual_reference_channels_before_conditioning
         include_str!("prompt.rs"),
         include_str!("ref2va.rs"),
         include_str!("request.rs"),
+        include_str!("windows.rs"),
     ]
     .concat();
     assert!(
@@ -51,7 +52,7 @@ fn render_wires_selected_patch_and_actual_reference_channels_before_conditioning
     assert!(compact.contains("refmod_condition_rows_with_blur(refmods,patch,self.dtype,&KeyframeNoise::Seeded,noise_index+normalized.len(),blur,)"));
     assert_eq!(
         compact
-            .matches("crate::step_curve::StepCurveVelocity::new(&mutmodel,curved);")
+            .matches("crate::step_curve::StepCurveVelocity::new(&mutmodel,curve);")
             .count(),
         2
     );
@@ -62,7 +63,10 @@ fn render_wires_selected_patch_and_actual_reference_channels_before_conditioning
         2
     );
     assert!(compact.contains("reference_audio_channels.push(t.shape()[0]);"));
-    assert!(compact.contains("composed_layout(geometry,&text_tags,&anchor_geometries,&geometries,&reference_audio_channels,patch"));
+    assert!(compact.contains("crate::pipeline::composed_layout(geometry,text_tags,anchors,references,audio_channels,patch,)"));
+    assert!(compact.contains("layout:VideoLayout::Composed{text_tags,anchors:anchor_geometries,references:geometries,audio_channels:reference_audio_channels,}"));
+    assert_eq!(compact.matches("letcurve=prepared.curve(req)?;").count(), 2);
+    assert!(compact.contains("StepCurveVelocity::new(model,conditioning.curve.clone())"));
 }
 
 #[test]
