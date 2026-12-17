@@ -92,6 +92,7 @@ pub struct VideoWindowEvaluation {
     pub window: usize,
     pub step: usize,
     pub phase: VideoWindowEvaluationPhase,
+    pub scene_front_applied: bool,
 }
 
 /// Observed normalized velocity fusion for one window and native evaluation.
