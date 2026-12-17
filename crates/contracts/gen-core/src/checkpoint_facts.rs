@@ -1496,6 +1496,7 @@ mod tests {
                     blend_steps: 1,
                     reused_checkpoints: 0,
                     written_checkpoints: 1,
+                    auxiliary_evaluations: 0,
                     frames: job.total_frames as u64,
                     sample_frames: 1333,
                 };
