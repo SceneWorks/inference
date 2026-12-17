@@ -56,9 +56,31 @@ struct Markers {
     scene: bool,
     motion: (usize, usize),
     forbid_calls: bool,
+    forbid_source_access: bool,
+    workspace_bytes: u64,
 }
 
 impl LtxWindowBackend for Markers {
+    fn begin(&mut self, _workspace: &Path) -> Result<()> {
+        assert!(
+            !self.forbid_source_access,
+            "admission opened provider staging"
+        );
+        Ok(())
+    }
+
+    fn extra_workspace_bytes(&self) -> Result<u64> {
+        Ok(self.workspace_bytes)
+    }
+
+    fn verify_unchanged(&self) -> Result<()> {
+        assert!(
+            !self.forbid_source_access,
+            "admission reached source verification"
+        );
+        Ok(())
+    }
+
     fn predict(
         &mut self,
         window: &LtxWindow,
@@ -238,7 +260,9 @@ fn run(
     backend: &mut Markers,
     sink: &mut Capture,
 ) -> Result<VideoWindowRun> {
-    let plan = LtxWindowPlan::new(request, job)?;
+    let mut plan = LtxWindowPlan::new(request, job)?;
+    plan.check_workspace(job, backend.extra_workspace_bytes()?)?;
+    plan.bind_conditioning(request)?;
     run_windows(
         &plan,
         job,
@@ -471,4 +495,133 @@ fn admission_refuses_insufficient_storage_and_invalid_window_configuration() {
 
     job.overlap_frames = 8;
     assert!(LtxWindowPlan::new(&request, &job).is_err());
+}
+
+fn guide_request() -> GenerationRequest {
+    let mut req = request();
+    req.conditioning.push(Conditioning::VideoClip {
+        frames: vec![
+            Image {
+                width: 64,
+                height: 64,
+                pixels: vec![9; 64 * 64 * 3]
+            };
+            9
+        ],
+        frame_idx: 0,
+        strength: 0.75,
+    });
+    req
+}
+
+#[test]
+fn cheap_workspace_denial_precedes_source_verification_and_conditioning_binding() {
+    let folder = tempfile::tempdir().unwrap();
+    let req = guide_request();
+    let mut job = job(folder.path());
+    let plan = LtxWindowPlan::new(&req, &job).unwrap();
+    let shared_bytes = plan.memory_allowance().unwrap().checkpoint_bytes;
+    let extra = 4096;
+    job.checkpoint_byte_limit = Some(shared_bytes + extra - 1);
+    assert!(plan.check_workspace(&job, 0).is_ok());
+    assert!(plan
+        .check_workspace(&job, extra)
+        .unwrap_err()
+        .to_string()
+        .contains("storage reserve"));
+
+    let mut backend = Markers {
+        forbid_calls: true,
+        forbid_source_access: true,
+        workspace_bytes: extra,
+        ..Default::default()
+    };
+    let cancel = CancelFlag::default();
+    let mut sink = Capture::default();
+    let denied =
+        run_windows(&plan, &job, CHECKPOINT, &mut backend, &mut sink, &cancel).unwrap_err();
+    assert!(denied.to_string().contains("storage reserve"));
+    assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
+
+    job.checkpoint_byte_limit = Some(shared_bytes + extra);
+    plan.check_workspace(&job, extra).unwrap();
+    let unbound =
+        run_windows(&plan, &job, CHECKPOINT, &mut backend, &mut sink, &cancel).unwrap_err();
+    assert!(unbound
+        .to_string()
+        .contains("bind conditioning after workspace admission"));
+    assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn strict_checkpoint_rejects_changed_device_binding_or_guide_bytes() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut req = guide_request();
+    let mut job = job(folder.path());
+    job.pause_after_blend_step = Some(1);
+    let mut plan = LtxWindowPlan::new(&req, &job).unwrap();
+    plan.check_workspace(&job, 0).unwrap();
+    plan.bind_conditioning(&req).unwrap();
+    let token = CancelFlag::default();
+    let baseline = run_windows(
+        &plan,
+        &job,
+        CHECKPOINT,
+        &mut Markers::default(),
+        &mut Capture::default(),
+        &token,
+    )
+    .unwrap();
+    assert_eq!(baseline.blend_steps, 1);
+    job.require_resume_after_blend_step = Some(1);
+    let mut cached = Markers {
+        forbid_calls: true,
+        ..Default::default()
+    };
+    let same_device = run_windows(
+        &plan,
+        &job,
+        CHECKPOINT,
+        &mut cached,
+        &mut Capture::default(),
+        &token,
+    )
+    .unwrap();
+    assert!(same_device.reused_checkpoints > 0);
+    assert_eq!(same_device.written_checkpoints, 0);
+
+    let other_device_binding = [43; 32];
+    let wrong_device = run_windows(
+        &plan,
+        &job,
+        other_device_binding,
+        &mut cached,
+        &mut Capture::default(),
+        &token,
+    )
+    .unwrap_err();
+    assert!(wrong_device
+        .to_string()
+        .contains("checkpoint 1-early-0-0.bin"));
+    if let Conditioning::VideoClip { frames, .. } = &mut req.conditioning[0] {
+        frames[0].pixels[0] ^= 1;
+    } else {
+        unreachable!("guide fixture uses a video clip");
+    }
+    let mut changed = LtxWindowPlan::new(&req, &job).unwrap();
+    changed.check_workspace(&job, 0).unwrap();
+    changed.bind_conditioning(&req).unwrap();
+    let wrong_guide = run_windows(
+        &changed,
+        &job,
+        CHECKPOINT,
+        &mut cached,
+        &mut Capture::default(),
+        &token,
+    )
+    .unwrap_err();
+    assert!(wrong_guide
+        .to_string()
+        .contains("checkpoint 1-early-0-0.bin"));
+    assert_eq!(cached.calls, 0);
 }
