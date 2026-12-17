@@ -401,9 +401,13 @@ fn expect_admission_refusal(
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn ltx23_native_carry_real() {
-    assert!(
-        cfg!(all(feature = "cuda", feature = "model-inference-proof")),
-        "requires the explicit CUDA model proof"
+    let scope = std::env::var("MODEL_INFERENCE_CASE_FQN").ok();
+    assert_eq!(
+        scope
+            .as_deref()
+            .filter(|_| cfg!(all(feature = "cuda", feature = "model-inference-proof"))),
+        Some("ltx23_carry_real::ltx23_native_carry_real"),
+        "requires the registered CUDA model proof"
     );
     let out = fixture_path("MODEL_PROOF_OUTPUT_DIR");
     std::fs::create_dir_all(&out).unwrap();
