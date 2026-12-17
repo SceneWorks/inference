@@ -692,7 +692,7 @@ impl Runner<'_> {
             clean_motion_audio_latents: actual_motion.1,
         })?;
         if let Some(observation) = self.backend.conditioning_observation(window) {
-            self.sink.conditioning(window.index, &observation)?;
+            self.sink.conditioning(window.index, observation)?;
         }
         Ok(prediction)
     }
