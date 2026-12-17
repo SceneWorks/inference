@@ -10,6 +10,7 @@ import wave
 
 from scripts.ci import ltx_carry_evidence as evidence
 from scripts.ci import model_inference_proofs as proof
+from scripts.ci import model_proof_resources as resources
 from scripts.ci.z_image_tier2_fixture import png
 
 
@@ -84,13 +85,31 @@ class LtxCarryEvidenceTests(unittest.TestCase):
                     proof.bind_hub_snapshots(rows, {"hub_snapshots": {evidence.MODEL: "Other/v@0123456789012345678901234567890123456789"}})
                 policy = {"backend": proof.POLICY_BACKENDS[backend]}
                 value = {"selection": key, "policy": policy}
-                with self.assertRaisesRegex(ValueError, "nax-cv-validation|physical CUDA GPU 0"):
-                    proof.request(json.dumps(value), backend)
                 if backend == "mlx":
+                    with self.assertRaisesRegex(ValueError, "nax-cv-validation"):
+                        proof.request(json.dumps(value), backend)
                     value["runner"] = "nax-cv-validation"
-                else:
-                    policy["cudaDeviceUuid"] = evidence.WINDOWS_CUDA_UUID
                 self.assertEqual(proof.request(json.dumps(value), backend), value)
+
+    def test_cuda_carry_routes_allow_either_registered_card_and_automatic_selection(self):
+        backend = "candle-cuda"
+        selection = evidence.BINDINGS[backend]
+        rows = proof.select(self.rows, selection, backend)
+        self.assertEqual(resources.fixed_cards(rows), set())
+        self.assertEqual(proof.device_set(rows[0]), frozenset({"candle-cuda"}))
+        base = {"backend": proof.POLICY_BACKENDS[backend]}
+        for uuid in resources.REGISTERED_CUDA_CARDS:
+            with self.subTest(uuid=uuid):
+                policy = dict(base, cudaDeviceUuid=uuid)
+                value = {"selection": selection, "policy": policy}
+                self.assertEqual(proof.request(json.dumps(value), backend)["policy"], policy)
+                self.assertFalse(resources.card_free_policy(policy))
+        automatic = proof.request(json.dumps({"selection": selection, "policy": base}), backend)
+        self.assertTrue(resources.card_free_policy(automatic["policy"]))
+        self.assertNotIn("cudaDeviceUuid", automatic["policy"])
+        for invalid in ("GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "", None, []):
+            with self.subTest(uuid=invalid), self.assertRaisesRegex(ValueError, "registered CUDA UUID"):
+                proof.request(json.dumps({"selection": selection, "policy": dict(base, cudaDeviceUuid=invalid)}), backend)
 
     def test_native_receipts_require_both_stages_exact_clocks_and_matched_changed_prompt(self):
         receipt = fixture_receipt()

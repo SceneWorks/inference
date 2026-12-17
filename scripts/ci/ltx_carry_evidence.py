@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import struct
 
+from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, card_free_policy
 from scripts.ci.pinned_hub_source import snapshot_file_version, verify_pinned_file
 from scripts.ci.proof_png import decode_rgb_png
 
@@ -52,8 +53,16 @@ def check_route(value: dict, backend: str) -> None:
         return
     if backend == "mlx" and value.get("runner") != "nax-cv-validation":
         raise ValueError("LTX-2.3 carry requires the provisioned nax-cv-validation route")
-    if backend == "candle-cuda" and value["policy"].get("cudaDeviceUuid") != WINDOWS_CUDA_UUID:
-        raise ValueError("LTX-2.3 carry requires its registered physical CUDA GPU 0")
+    if backend == "candle-cuda":
+        check_cuda_route(value["policy"])
+
+
+def check_cuda_route(policy: dict) -> None:
+    if card_free_policy(policy):
+        return
+    uuid = policy.get("cudaDeviceUuid")
+    if not isinstance(uuid, str) or uuid not in REGISTERED_CUDA_CARDS:
+        raise ValueError("LTX-2.3 proof requires a registered CUDA UUID or automatic card selection")
 
 
 def digest(value: object) -> bool:
