@@ -1464,6 +1464,7 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                 result['comparison_original_deadline_monotonic'] = comparison_deadline_monotonic
             receipt['cases'].append(result)
             started = time.monotonic()
+            ltx_carry_case = identity(row) in ltx_carry_evidence.BINDINGS.values()
             try:
                 validate_contract(row, required=True)
                 forbidden = [name for name in row.get('forbidden_root_environment', []) if env.get(name)]
@@ -1474,8 +1475,8 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                     raise ValueError('missing declared model/fixture prerequisites: ' + ','.join(missing))
                 if row.get('hub_snapshots'):
                     result['hub_snapshots'] = staged_hub_snapshots(row, selection_snapshots, env)
-                if identity(row) in ltx_carry_evidence.BINDINGS.values():
-                    ltx_carry_evidence.verify_assets(result.get('hub_snapshots'), selection_snapshots, backend, preflight=True)
+                if ltx_carry_case:
+                    ltx_carry_evidence.verify_assets(result.get('hub_snapshots'), selection_snapshots, backend, check_disk=True)
                 if identity(row) in IRIS_QUANT_PROOFS:
                     path = env.get('MODEL_PROOF_ASSET_RECEIPT')
                     if not path:
@@ -1564,6 +1565,8 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                             supervision['claim_deadline_monotonic'] = physical['claim_deadline_monotonic']
                         if not discover and krea_paired.validate_binding(row):
                             result['krea_paired_supervisor_invocation_attempted'] = True
+                        if not discover and ltx_carry_case:
+                            ltx_carry_evidence.verify_assets(result['hub_snapshots'], selection_snapshots, backend, check_disk=True)
                         try:
                             guarded = run_guarded(argv, cwd=ROOT, env=env, policy=phase_policy,
                                                   stdout_path=stdout, stderr_path=stderr,
@@ -1593,6 +1596,9 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                         if approved_uuids and not discover:
                             result['cuda_devices'] = list(guarded.cuda_devices)
                         if not discover:
+                            if ltx_carry_case:
+                                ltx_carry_evidence.verify_assets(
+                                    result['hub_snapshots'], selection_snapshots, backend, check_disk=True)
                             body_text = stdout.read_text(encoding='utf-8', errors='replace') + '\n' + stderr.read_text(encoding='utf-8', errors='replace')
                             result.update(verify_execution(row, body_text))
                             result.update(assess_inputs(row, redact(body_text, env)))
@@ -1639,7 +1645,11 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                 if identity(row) in H3_PROTECTION_PROOFS.values():
                     result['h3_protection_comparisons'] = h3_protection_evidence.verify_artifacts(
                         case_artifact / 'generated', backend)
-                if identity(row) in ltx_carry_evidence.BINDINGS.values():
+                if ltx_carry_case:
+                    # Recheck bytes after releasing the scarce GPU and before marking the case accepted.
+                    ltx_carry_evidence.verify_assets(
+                        result['hub_snapshots'], selection_snapshots, backend, check_disk=True, rehash=True)
+                    result['ltx_carry_source_seal'] = 'unchanged-through-body-and-content-reverified'
                     ltx_carry_evidence.verify_readers(
                         result.get('hub_snapshots'), selection_snapshots, backend, result['actual_inputs'])
                     result['ltx_carry_comparisons'] = ltx_carry_evidence.verify_artifacts(
@@ -2043,6 +2053,8 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
             multi_cuda.validate_case_evidence(approved_rows[index], value, case)
         assessment = assess_inputs(approved_rows[index], body)
         if identity(approved_rows[index]) in ltx_carry_evidence.BINDINGS.values():
+            if case.get('ltx_carry_source_seal') != 'unchanged-through-body-and-content-reverified':
+                raise ValueError('LTX-2.3 carry evidence lacks the source seal after execution')
             ltx_carry_evidence.verify_readers(
                 case.get('hub_snapshots'), bind_hub_snapshots(approved_rows, value), backend, assessment['actual_inputs'])
             comparisons = ltx_carry_evidence.verify_artifacts(root / f'{index:05d}/generated', backend)

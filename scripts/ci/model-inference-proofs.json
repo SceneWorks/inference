@@ -70381,7 +70381,8 @@
       "ltx23_carry_receipt.json",
       "ltx23_carry_contact_sheet.png",
       "control.wav",
-      "protected.wav"
+      "protected.wav",
+      "ltx23_decoded_guide.png"
     ],
     "hub_snapshots": [
       {
@@ -218443,7 +218444,8 @@
       "ltx23_carry_receipt.json",
       "ltx23_carry_contact_sheet.png",
       "control.wav",
-      "protected.wav"
+      "protected.wav",
+      "ltx23_decoded_guide.png"
     ],
     "hub_snapshots": [
       {
