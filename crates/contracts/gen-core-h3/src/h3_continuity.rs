@@ -964,12 +964,12 @@ pub(crate) fn window_inputs_digest(req: &GenerationRequest) -> Result<[u8; 32]> 
     hash_config(
         &mut hash,
         format_args!(
-            "{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            "{:?}:{:?}:{:?}:{:?}:{:?}:{}:{}",
             h3.and_then(|h3| h3.checkpoint),
-            h3.and_then(|h3| h3.protection.as_ref())
-                .filter(|protection| !protection.is_identity()),
             req.features.nag,
             req.memory,
+            req.approximation,
+            req.step_cache,
             req.width,
             req.height,
         ),
@@ -977,17 +977,54 @@ pub(crate) fn window_inputs_digest(req: &GenerationRequest) -> Result<[u8; 32]> 
     hash_config(
         &mut hash,
         format_args!(
-            "{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            "{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
             req.true_cfg,
             req.guidance,
             req.guidance_method,
             req.guidance_eta,
+            req.guidance_momentum,
+            req.guidance_norm_threshold,
             req.cfg_interval,
-            req.negative_prompt,
-            req.seed,
             req.features.pag,
+            req.caption_overflow,
         ),
     );
+    if let Some(protection) = h3
+        .and_then(|h3| h3.protection.as_deref())
+        .filter(|p| !p.is_identity())
+    {
+        use crate::h3_protection::H3SceneFrame;
+
+        match &protection.scene {
+            H3SceneSource::Inherit => hash.update([1, 0]),
+            H3SceneSource::Reset => hash.update([1, 1]),
+            H3SceneSource::Replace(state) => {
+                hash.update([1, 2]);
+                hash.update(state.digest());
+            }
+        }
+        for anchor in [protection.front, protection.trailing] {
+            if let Some(anchor) = anchor {
+                hash.update([1, u8::from(anchor.frame == H3SceneFrame::Tail)]);
+                hash.update((anchor.start_step as u64).to_le_bytes());
+            } else {
+                hash.update([0]);
+            }
+        }
+        hash.update(protection.context_noise.to_le_bytes());
+        if let Some(attention) = protection.attention.as_ref().filter(|a| a.balance != 1.0) {
+            hash.update([1]);
+            hash.update(attention.balance.to_le_bytes());
+            hash.update((attention.blocks.len() as u64).to_le_bytes());
+            for &block in &attention.blocks {
+                hash.update((block as u64).to_le_bytes());
+            }
+        } else {
+            hash.update([0]);
+        }
+    } else {
+        hash.update([0]);
+    }
     Ok(hash.finalize().into())
 }
 

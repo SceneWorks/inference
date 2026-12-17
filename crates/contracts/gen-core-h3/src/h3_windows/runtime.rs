@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use gen_core::h3_protection::{H3SceneFrame, H3SceneSource};
 use gen_core::video_windows::{
     VideoWindowChunk, VideoWindowEvaluation, VideoWindowFusion, VideoWindowRequest, VideoWindowRun,
@@ -86,7 +88,7 @@ pub fn run_windows(
         serde_json::to_vec(&native).map_err(|error| invalid(&error.to_string()))?;
     let schedule = format!("{:?}", plan.schedule);
     let base = digest(&[
-        b"h3-window-trajectory-v1",
+        b"h3-window-trajectory-v2",
         &checkpoint_identity,
         &plan.input_digest,
         &geometry_bytes,
@@ -484,7 +486,7 @@ impl Runner<'_> {
         }
         let audio = decoded.audio;
         let channels = self.native.audio_channels;
-        let physical = window.native_audio_samples(AUDIO_RATE)?;
+        let physical = window.decoder_audio_samples(AUDIO_RATE)?;
         if audio.sample_rate != AUDIO_RATE
             || usize::from(audio.channels) != channels
             || audio.samples.len() != physical * channels
@@ -502,14 +504,20 @@ impl Runner<'_> {
             .map_err(|_| invalid("first retained video frame overflows"))?;
         let last = usize::try_from(retain.end - window.start_frame)
             .map_err(|_| invalid("last retained video frame overflows"))?;
-        let sample_start = sample_span(window.start_frame, retain.start, AUDIO_RATE)? as usize;
-        let sample_end = sample_span(window.start_frame, retain.end, AUDIO_RATE)? as usize;
+        let sample_start = sample_span(0, retain.start, AUDIO_RATE)?;
+        let sample_end = sample_span(0, retain.end, AUDIO_RATE)?;
+        let aligned = aligned_pcm(
+            &audio.samples,
+            channels,
+            window.decoder_audio_origin(AUDIO_RATE)?,
+            sample_start..sample_end,
+        )?;
         let chunk = VideoWindowChunk {
             window: window.index,
             frame_start: retain.start,
             frames: &decoded.frames[first..last],
-            sample_start: sample_span(0, retain.start, AUDIO_RATE)?,
-            audio: &audio.samples[sample_start * channels..sample_end * channels],
+            sample_start,
+            audio: &aligned,
             sample_rate: AUDIO_RATE,
             channels: audio.channels,
         };
@@ -704,6 +712,38 @@ fn euler(values: &mut [f32], velocity: &[f32], (sigma, ratio): (f32, f32)) -> Re
         }
     }
     Ok(())
+}
+
+pub(super) fn aligned_pcm(
+    samples: &[f32],
+    channels: usize,
+    origin: u64,
+    absolute: Range<u64>,
+) -> Result<Cow<'_, [f32]>> {
+    let values = |frames: u64| {
+        usize::try_from(frames)
+            .ok()
+            .and_then(|frames| frames.checked_mul(channels))
+            .ok_or_else(|| invalid("absolute PCM interval exceeds local limits"))
+    };
+    let desired = absolute
+        .end
+        .checked_sub(absolute.start)
+        .ok_or_else(|| invalid("absolute PCM interval is reversed"))?;
+    let start = values(absolute.start.saturating_sub(origin))?;
+    let end = values(absolute.end.saturating_sub(origin))?;
+    let present = samples
+        .get(start..end)
+        .ok_or_else(|| invalid("decoded PCM falls short of the absolute window end"))?;
+    let missing = values(desired)? - present.len();
+    if missing == 0 {
+        Ok(Cow::Borrowed(present))
+    } else {
+        let mut aligned = Vec::with_capacity(missing + present.len());
+        aligned.resize(missing, 0.0);
+        aligned.extend_from_slice(present);
+        Ok(Cow::Owned(aligned))
+    }
 }
 
 fn counts(window: &H3Window, geometry: H3CarryGeometry) -> Result<[usize; 2]> {
