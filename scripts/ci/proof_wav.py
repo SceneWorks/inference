@@ -6,7 +6,8 @@ import struct
 
 
 def verify_float_stereo_wav(path: Path, audio: dict, *, sample_rate: int,
-                            span_ends: tuple[int, ...] | None = None, min_rms: float = 0.0) -> list[dict]:
+                            span_ends: tuple[int, ...] | None = None, min_rms: float = 0.0,
+                            span_digests: tuple[str, ...] | None = None) -> list[dict]:
     frames = audio["samples_per_channel"]
     data_bytes = frames * 8
     # Accept the exact IEEE f32 stereo layout written by the shared native helper.
@@ -16,13 +17,16 @@ def verify_float_stereo_wav(path: Path, audio: dict, *, sample_rate: int,
     if (not ends or ends[-1] != frames
             or any(start >= end for start, end in zip((0, *ends[:-1]), ends, strict=True))):
         raise ValueError("WAV spans do not partition the exact sample timeline")
+    if span_digests is not None and len(span_digests) != len(ends):
+        raise ValueError("WAV span digests do not match the sample partition")
     peak, energy = 0.0, 0.0
     digest = hashlib.sha256()
     spans = []
     with path.open("rb") as wave:
         if wave.read(len(expected)) != expected:
             raise ValueError(f"{path.name} differs from the exact native sample receipt")
-        for start, end in zip((0, *ends[:-1]), ends, strict=True):
+        for index, (start, end) in enumerate(zip((0, *ends[:-1]), ends, strict=True)):
+            span_digest = hashlib.sha256() if span_digests is not None else None
             remaining = (end - start) * 8
             span_peak = left_energy = right_energy = 0.0
             while remaining:
@@ -32,6 +36,8 @@ def verify_float_stereo_wav(path: Path, audio: dict, *, sample_rate: int,
                     raise ValueError(f"{path.name} differs from the exact native sample receipt")
                 remaining -= length
                 digest.update(data)
+                if span_digest is not None:
+                    span_digest.update(data)
                 for left, right in struct.iter_unpack("<ff", data):
                     if not math.isfinite(left) or not math.isfinite(right):
                         raise ValueError(f"{path.name} contains nonfinite samples")
@@ -44,6 +50,8 @@ def verify_float_stereo_wav(path: Path, audio: dict, *, sample_rate: int,
             rms_per_channel = [math.sqrt(channel / (end - start)) for channel in (left_energy, right_energy)]
             if span_ends is not None and any(rms <= min_rms for rms in rms_per_channel):
                 raise ValueError(f"{path.name} has a silent channel in sample span {start}..{end}")
+            if span_digest is not None and span_digest.hexdigest() != span_digests[index]:
+                raise ValueError(f"{path.name} differs from the native PCM digest for sample span {start}..{end}")
             peak = max(peak, span_peak)
             spans.append({"sample_start": start, "sample_end": end, "peak_abs": span_peak,
                           "rms_per_channel": rms_per_channel})

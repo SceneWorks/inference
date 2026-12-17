@@ -28,7 +28,7 @@ from scripts.ci.model_proof_inputs import assess_inputs, receipt_claims, validat
 from scripts.ci import model_proof_multi_cuda as multi_cuda
 from scripts.ci import (
     h3_protection_evidence, h3_windows_evidence, krea_recovery, krea_paired, ltx_carry_evidence,
-    ltx_windows_evidence, training_comparison,
+    ltx_windows_evidence, training_comparison, video_long_chain_evidence,
 )
 from scripts.ci.native_darwin_sdk import select_sdk as select_native_darwin_sdk
 from scripts.ci.prepare_iris_quant_proof_assets import validate_receipt as validate_iris_asset_receipt
@@ -674,6 +674,7 @@ def select(rows: tuple[dict, ...], selection: str, backend: str, configuration: 
         and identity(row) not in H3_PROTECTION_PROOFS.values()
         and identity(row) not in H3_WINDOWS_PROOFS.values()
         and identity(row) not in ltx_carry_evidence.NATIVE_PROOFS
+        and video_long_chain_evidence.family_for(identity(row)) is None
         and 'SCENEWORKS_QWEN4_LORA_FIXTURE' not in row.get('required_environment', [])))
     if configuration is not None and not any('configurations' in row for row in candidates):
         raise ValueError('selected cases declare no named configurations')
@@ -738,11 +739,13 @@ def request(raw: str, backend: str) -> dict:
     elif {'sensenova_reference_policy', 'sensenova_publish', 'sensenova_source_sha'} & value.keys():
         raise ValueError('SenseNova reference and publication options require one exact SenseNova proof binding')
     if backend == 'mlx' and value['selection'] in (H3_CONTINUITY_PROOFS['mlx'], H3_PROTECTION_PROOFS['mlx'],
-                                                    H3_WINDOWS_PROOFS['mlx']):
+                                                    H3_WINDOWS_PROOFS['mlx'],
+                                                    video_long_chain_evidence.H3_BINDINGS['mlx']):
         if value.get('runner') != 'nax-cv-validation' or value.get('download_missing') is not True:
             raise ValueError('H3 continuity requires the provisioned nax-cv-validation route and download_missing=true')
     ltx_carry_evidence.check_route(value, backend)
     ltx_windows_evidence.check_route(value, backend)
+    video_long_chain_evidence.check_route(value, backend)
     multi_cuda.validate_request(value, backend)
     return value
 
@@ -1216,6 +1219,7 @@ def expected_configuration_environment(row: dict) -> dict:
         # The fixed parent recipe clears the stage. Only its exact derived
         # source-owned child row authorizes this one native stage setting.
         settings['MODEL_PROOF_COMPARISON_STAGE'] = row['training_comparison_stage']
+    settings.update(video_long_chain_evidence.configuration(identity(row), row['backend']))
     return {name: {'present': value is not None, 'value': value} for name, value in settings.items()}
 
 
@@ -1457,6 +1461,12 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
             if row.get('training_comparison_stage') and training_comparison.spec(row)['model'] == 'iris-restoration' and env.get('GITHUB_SHA') != expected:
                 raise ValueError('Iris frozen cache source/run provenance differs from actual expected producer')
             apply_configuration(row, env)
+            long_chain_family = video_long_chain_evidence.family_for(identity(row))
+            env.update(video_long_chain_evidence.configuration(identity(row), backend))
+            if long_chain_family:
+                chain_scratch = case_work / 'chain-scratch'
+                chain_scratch.mkdir()
+                env['LONG_CHAIN_SCRATCH_DIR'] = str(chain_scratch)
             if identity(row) in IRIS_QUANT_PROOFS and row['fqn'].endswith('real_quantized_renders_track_the_bf16_render_at_512'):
                 env['IRIS_OUT'] = str(generated)
             if backend == 'candle-cuda':
@@ -1477,7 +1487,7 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                 result['comparison_original_deadline_monotonic'] = comparison_deadline_monotonic
             receipt['cases'].append(result)
             started = time.monotonic()
-            ltx_case = identity(row) in ltx_carry_evidence.NATIVE_PROOFS
+            ltx_case = identity(row) in ltx_carry_evidence.NATIVE_PROOFS or long_chain_family == "ltx_2_3"
             ltx_windows_case = identity(row) in ltx_carry_evidence.WINDOW_BINDINGS.values()
             ltx_asset_options = {'with_clip_adapter': not ltx_windows_case}
             try:
@@ -1677,8 +1687,11 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                         **ltx_asset_options)
                     if ltx_windows_case:
                         result['ltx_windows_evidence'] = ltx_windows_evidence.verify_artifacts(case_artifact / 'generated', backend)
-                    else:
+                    elif long_chain_family is None:
                         result['ltx_carry_comparisons'] = ltx_carry_evidence.verify_artifacts(case_artifact / 'generated', backend)
+                if long_chain_family:
+                    result[video_long_chain_evidence.EVIDENCE_KEY] = video_long_chain_evidence.verify_artifacts(
+                        case_artifact / 'generated', backend, long_chain_family)
                 if krea_recovery.applies(row) and krea_recovery.validate_binding(row):
                     krea_recovery.verify_metrics(row, json.loads((generated / 'krea_bounded_acceleration/metrics.json').read_text(encoding='utf-8')), result, expected)
                 if krea_paired.validate_binding(row):
@@ -1976,12 +1989,10 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
     for index, case in enumerate(cases):
         if case.get('declared') != approved_rows[index] or case.get('binding') != approved_bindings[index]:
             raise ValueError('case evidence does not match the exact approved registered binding')
-        recipe = approved_rows[index].get('selected_configuration')
-        if recipe is not None:
-            recorded = case.get('configuration_environment', {})
-            for name, setting in expected_configuration_environment(approved_rows[index]).items():
-                if recorded.get(name) != setting:
-                    raise ValueError('effective source control differs from approved fixed configuration: ' + name)
+        recorded = case.get('configuration_environment', {})
+        for name, setting in expected_configuration_environment(approved_rows[index]).items():
+            if recorded.get(name) != setting:
+                raise ValueError('effective source control differs from approved fixed configuration: ' + name)
         if type(case.get('accepted')) is not bool:
             raise ValueError('case acceptance must be boolean')
         if case['accepted'] and (case.get('body_proof_accepted') is not True or case.get('resource_verification_pending') is not False
@@ -2081,7 +2092,8 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
         if approved_uuids:
             multi_cuda.validate_case_evidence(approved_rows[index], value, case)
         assessment = assess_inputs(approved_rows[index], body)
-        if identity(approved_rows[index]) in ltx_carry_evidence.NATIVE_PROOFS:
+        long_chain_family = video_long_chain_evidence.family_for(identity(approved_rows[index]))
+        if identity(approved_rows[index]) in ltx_carry_evidence.NATIVE_PROOFS or long_chain_family == "ltx_2_3":
             if case.get('ltx_carry_source_seal') != 'unchanged-through-body-and-content-reverified':
                 raise ValueError('LTX-2.3 evidence lacks the source seal after execution')
             windows_case = identity(approved_rows[index]) in ltx_carry_evidence.WINDOW_BINDINGS.values()
@@ -2091,8 +2103,13 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
             generated = root / f'{index:05d}/generated'
             key = 'ltx_windows_evidence' if windows_case else 'ltx_carry_comparisons'
             verifier = ltx_windows_evidence if windows_case else ltx_carry_evidence
-            if verifier.verify_artifacts(generated, backend) != case.get(key):
+            if long_chain_family is None and verifier.verify_artifacts(generated, backend) != case.get(key):
                 raise ValueError('LTX-2.3 evidence differs from its verified media receipt')
+        if long_chain_family:
+            evidence = video_long_chain_evidence.verify_artifacts(
+                root / f'{index:05d}/generated', backend, long_chain_family)
+            if evidence != case.get(video_long_chain_evidence.EVIDENCE_KEY):
+                raise ValueError('Native long-chain proof differs from its verified media receipt')
         if assessment['input_grade'] == 'no-input-executed':
             raise ValueError('external-absent: no input executed; cannot accept case evidence')
         if any(case.get(key) != value for key, value in assessment.items()):
@@ -2194,7 +2211,8 @@ def main() -> int:
             if mlx_training_bindings(rows, args.backend, value.get('runner')) is not None:
                 asset_setup = 'mlx-training'
             if value['selection'] in (H3_CONTINUITY_PROOFS.get(args.backend), H3_PROTECTION_PROOFS.get(args.backend),
-                                      H3_WINDOWS_PROOFS.get(args.backend)):
+                                      H3_WINDOWS_PROOFS.get(args.backend),
+                                      video_long_chain_evidence.H3_BINDINGS.get(args.backend)):
                 asset_setup = 'h3-continuity'
             hub_snapshots = bind_hub_snapshots(rows, value)
             if (value.get('download_missing') and asset_setup not in ('mlx-training', 'h3-continuity')

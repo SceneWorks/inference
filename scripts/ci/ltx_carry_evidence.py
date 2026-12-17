@@ -65,15 +65,15 @@ def digest(value: object) -> bool:
     return isinstance(value, str) and value != "0" * 64 and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def exact(value: object, fields: dict, label: str) -> None:
+def exact(value: object, fields: dict, label: str, *, model: str = "LTX-2.3") -> None:
     if not isinstance(value, dict):
-        raise ValueError(f"LTX-2.3 {label} is not a receipt object")
+        raise ValueError(f"{model} {label} is not a receipt object")
     for key, expected in fields.items():
         actual = value.get(key)
         if key not in value or actual != expected or (
             isinstance(expected, (int, bool)) and type(actual) is not type(expected)
         ):
-            raise ValueError(f"LTX-2.3 {label} has an invalid {key}")
+            raise ValueError(f"{model} {label} has an invalid {key}")
 
 
 def audio_boundary(frame: int) -> int:
@@ -154,7 +154,11 @@ def verify_receipt(receipt: dict, backend: str) -> dict:
         comparisons[label] = {key: right[key] - left[key] for key in METRICS}
     if by_id["control"]["prompt"] == by_id["control_repeat"]["prompt"]:
         raise ValueError("LTX-2.3 comparison lacks a changed repeat prompt")
-    clip = receipt.get("clip_conditioning")
+    verify_decoded_guide(receipt.get("clip_conditioning"))
+    return comparisons
+
+
+def verify_decoded_guide(clip: dict) -> None:
     exact(clip, {"without_adapter_rejected": True, "with_adapter_rendered": True, "ltx25_rejected": True,
                  "decoded_video_frames": 65, "appended_video_tokens": 48}, "clip conditioning")
     if "h3_rejected" in clip:
@@ -162,7 +166,6 @@ def verify_receipt(receipt: dict, backend: str) -> dict:
     count, strength = clip.get("ic_lora_applied_projections"), clip.get("ic_lora_applied_strength")
     if type(count) is not int or count <= 0 or type(strength) not in (int, float) or not 0 < strength < math.inf:
         raise ValueError("LTX-2.3 decoded clip requires observed effective IC-LoRA projections and strength")
-    return comparisons
 
 
 def wav_metrics(path: Path) -> dict:
