@@ -70348,6 +70348,86 @@
     "package": "candle-gen-ltx",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "ltx23_windows_real::ltx23_native_windows_real",
+    "source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_windows_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Stock pinned LTX-2.3 Distilled Q4 and dense Gemma. Three native 361-frame A/V windows with variable prompts, persistent clean scene context, and exact staged replay across both trained resolutions.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_windows_real.rs::ltx23_windows_real::ltx23_native_windows_real",
+    "required_environment": [
+      "LTX_CARRY_MODEL_DIR",
+      "LTX_CARRY_GEMMA_DIR"
+    ],
+    "output_contract": "Validate actual two-stage early clean A/V exchange, joint late prediction fusion, stable scene and equal decoded outputs after verified checkpoint replay across both joins. Stream 1027 video frames and 2054000 samples per channel and verify all pinned native readers and guarded devices.",
+    "output_artifacts": [
+      "ltx23_windows_receipt.json",
+      "ltx23_windows_contact_sheet.png",
+      "ltx23_windows_continuous.wav"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "LTX_CARRY_MODEL_DIR",
+        "pin": "SceneWorks/ltx-2.3-candle@b308ef3423d6320f325a2ef52333e7c2f7fc6591/q4"
+      },
+      {
+        "environment": "LTX_CARRY_GEMMA_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/gemma"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_windows_real.rs::ltx23_windows_real::ltx23_native_windows_real",
+      "requirements": [
+        {
+          "slot": "gemma-tokenizer",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "candle-gen-ltx::Pipeline::load_phase1_text_encoder/tier_tokenizer",
+            "candle-gen-ltx::Pipeline::load_components_tier/tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "gemma-shards",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 5,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream",
+    "required_cuda_physical_index": 0,
+    "required_cuda_device_uuid": "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
+  },
+  {
+    "package": "candle-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "ltx23_carry_real::ltx23_native_carry_real",
     "source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_carry_real.rs",
     "cargo_target_metadata": {
@@ -218510,6 +218590,82 @@
       ],
       "source_identity": "crates/media/mlx-gen/mlx-gen-krea-realtime/src/generate.rs::generate::tests::next_read_eviction_is_bit_identical_to_eager_max_window_retention@b46870b3824db8b90cabfb8fa23f58d065e48cb7d65a6584943ff80a1db98b73"
     }
+  },
+  {
+    "package": "mlx-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ltx23_windows_real::ltx23_native_windows_real",
+    "source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_windows_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Stock pinned LTX-2.3 Distilled Q4 and dense Gemma. Three native 361-frame A/V windows with variable prompts, persistent clean scene context, and exact staged replay across both trained resolutions.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_windows_real.rs::ltx23_windows_real::ltx23_native_windows_real",
+    "required_environment": [
+      "LTX_CARRY_MODEL_DIR",
+      "LTX_CARRY_GEMMA_DIR"
+    ],
+    "output_contract": "Validate actual two-stage early clean A/V exchange, joint late prediction fusion, stable scene and equal decoded outputs after verified checkpoint replay across both joins. Stream 1027 video frames and 2054000 samples per channel and verify all pinned native readers and guarded devices.",
+    "output_artifacts": [
+      "ltx23_windows_receipt.json",
+      "ltx23_windows_contact_sheet.png",
+      "ltx23_windows_continuous.wav"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "LTX_CARRY_MODEL_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/q4"
+      },
+      {
+        "environment": "LTX_CARRY_GEMMA_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/gemma"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_windows_real.rs::ltx23_windows_real::ltx23_native_windows_real",
+      "requirements": [
+        {
+          "slot": "gemma-tokenizer",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "gemma-shards",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 5,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
   },
   {
     "package": "mlx-gen-ltx",
