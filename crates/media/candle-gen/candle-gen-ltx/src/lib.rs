@@ -2589,6 +2589,16 @@ pub struct LtxGenerator {
     components: Mutex<Option<(LtxComponentsKey, Components)>>,
 }
 
+fn requested_continuity(
+    req: &GenerationRequest,
+) -> Option<&gen_core::ltx_continuity::LtxContinuity> {
+    req.extensions
+        .ltx
+        .as_ref()
+        .and_then(|ltx| ltx.continuity.as_ref())
+        .filter(|carry| !carry.is_empty())
+}
+
 type PendingCarry<T> = (T, Option<LtxCarryPublication>);
 
 fn publish_carry<T>(
@@ -2955,14 +2965,8 @@ impl Generator for LtxGenerator {
         _observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-        if req
-            .extensions
-            .ltx
-            .as_ref()
-            .and_then(|ltx| ltx.continuity.as_ref())
-            .is_some_and(|carry| !carry.is_empty())
-        {
-            if let Some(execution) = execution {
+        if let Some(execution) = execution {
+            if requested_continuity(req).is_some() {
                 execution.validate_admitted_request(req)?;
                 let plan = self.validate_request(req)?.expect("nonempty native carry");
                 let demand = self.carry_memory_demand(req, &plan, req.memory)?;
@@ -2973,6 +2977,10 @@ impl Generator for LtxGenerator {
                     ..demand
                 };
                 memory_strategy::carry::check_admitted(demand, execution.budget, 0)?;
+            } else if execution.mode.as_key() == memory_strategy::carry::MODE {
+                return Err(gen_core::Error::Unsupported(
+                    "ltx: prepared continuity execution lost its native request".into(),
+                ));
             }
         }
         self.generate_with_execution_report(req, on_progress)
@@ -3042,7 +3050,11 @@ impl Generator for LtxGenerator {
         context: &gen_core::MemoryRunContext,
         _plan: Option<&gen_core::RenderPlan>,
     ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
-        let plan = self.validate_request(request)?;
+        let plan = if requested_continuity(request).is_some() {
+            self.validate_request(request)?
+        } else {
+            None
+        };
         let mut adjusted;
         let (context, continuity) = if let Some(plan) = plan {
             let g = plan.geometry();
@@ -3069,11 +3081,7 @@ impl Generator for LtxGenerator {
                 context.budget,
                 context.predicted_peak_bytes,
             )?;
-            let continuity = request
-                .extensions
-                .ltx
-                .as_ref()
-                .and_then(|ltx| ltx.continuity.clone());
+            let continuity = requested_continuity(request).cloned();
             (&adjusted, continuity)
         } else {
             if context.mode.as_key() == memory_strategy::carry::MODE {
