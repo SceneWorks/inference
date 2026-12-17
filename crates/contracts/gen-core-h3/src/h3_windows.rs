@@ -108,7 +108,7 @@ impl H3Window {
     }
 
     /// Canonical position of one target video plane on the shared 40 Hz rotary clock.
-    /// Absolute five-plane groups carry 17 frames with the native [1,4,4,4,4] cadence.
+    /// Absolute five-plane groups carry 17 frames with the native `[1,4,4,4,4]` cadence.
     /// Accept the next virtual plane for a temporary trailing scene condition.
     pub fn video_latent_time(&self, local_plane: usize) -> Result<f64> {
         if local_plane > self.video_latents.len() {
