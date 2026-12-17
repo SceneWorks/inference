@@ -29,6 +29,9 @@ use crate::continuity::{audio_grid, read_rows, video_grid, AudioHold, CarryWeigh
 use crate::drivers::{LtxMlxAvDistilledDriver, MlxAudioLayout, MlxAvState, MlxVideoLayout};
 use crate::pipeline::{append_iclora_clips, resolve_mlx_schedule, DistilledAvConditioning};
 
+#[cfg(feature = "model-inference-proof")]
+mod proof;
+
 const STAGING_DIRECTORY: &str = ".mlx-ltx23-conditioning-v1";
 const STAGING_FILE_OVERHEAD: u64 = 256 * 1024;
 const GIB: u64 = 1 << 30;
@@ -44,8 +47,8 @@ impl Ltx {
         let weights = self.carry_weights.as_ref().ok_or_else(|| {
             GenError::Unsupported("continuous LTX windows require LTX-2.3 Distilled".into())
         })?;
-        let plan = LtxWindowPlan::new(req, job)?;
-        let mut guide_pin = None;
+        let mut plan = LtxWindowPlan::new(req, job)?;
+        let mut guide_window = None;
         let mut workspace_bytes = 0u64;
         let mut largest_clip_tokens = 0;
         let mut largest_visual_encode = 0;
@@ -55,8 +58,8 @@ impl Ltx {
             check_cancel(req)?;
             let native = plan.conditioning_for(req, window)?;
             self.validate_request_shape(&native)?;
-            if guide_pin.is_none() && !native.video_clips().is_empty() {
-                guide_pin = self.validate_for_generate(&native)?;
+            if guide_window.is_none() && !native.video_clips().is_empty() {
+                guide_window = Some(window.index);
             }
             let bounds = conditioning_sizes(&native, plan.geometry(window), &self.config)?;
             workspace_bytes = workspace_bytes
@@ -74,9 +77,26 @@ impl Ltx {
             largest_clip_tokens,
             largest_visual_encode,
         )?;
+        plan.check_workspace(job, workspace_bytes)?;
+        plan.bind_conditioning(req)?;
+        let device = mlx_rs::Stream::task_local_or_default()
+            .get_device()
+            .map_err(Error::from)?;
+        let device_identity = mlx_gen::memory::checkpoint_device_identity(&device)?;
+        let guide_pin = guide_window
+            .map(|index| -> GenResult<Option<PinnedWeightsFile>> {
+                let native = plan.conditioning_for(req, &plan.windows()[index])?;
+                self.validate_for_generate(&native)
+            })
+            .transpose()?
+            .flatten();
+        let first = &plan.windows()[0];
         let digest = weights.verified_digest(&req.cancel)?;
         let mut identity = Sha256::new();
-        identity.update(b"sceneworks-ltx23-native-windows-mlx-v1");
+        identity.update(b"sceneworks-ltx23-native-windows-mlx-v2");
+        identity.update(
+            serde_json::to_vec(&device_identity).map_err(|error| invalid(&error.to_string()))?,
+        );
         identity.update(digest);
         identity
             .update(format!("{:?}:{:?}:{decode_tiling:?}", self.stat_dt, req.memory).as_bytes());
@@ -91,6 +111,7 @@ impl Ltx {
             plan: &plan,
             weights,
             guide_pin,
+            device,
             decode_tiling,
             native_request: plan.conditioning_for(req, first)?,
             stage_through: job.pause_after_window.unwrap_or(plan.windows().len() - 1),
@@ -341,6 +362,7 @@ struct WindowBackend<'a> {
     plan: &'a LtxWindowPlan,
     weights: &'a CarryWeights,
     guide_pin: Option<PinnedWeightsFile>,
+    device: mlx_rs::Device,
     decode_tiling: Option<TilingConfig>,
     native_request: GenerationRequest,
     stage_through: usize,
@@ -692,6 +714,15 @@ impl LtxWindowBackend for WindowBackend<'_> {
     }
 
     fn verify_unchanged(&self) -> GenResult<()> {
+        if mlx_rs::Stream::task_local_or_default()
+            .get_device()
+            .map_err(Error::from)?
+            != self.device
+        {
+            return Err(invalid(
+                "the selected MLX device changed during native window execution",
+            ));
+        }
         self.weights.verified_digest(&self.request.cancel)?;
         if let Some(pin) = self.guide_pin.as_ref() {
             pin.ensure_unchanged()?;
@@ -800,6 +831,9 @@ impl LtxWindowBackend for WindowBackend<'_> {
                 "native step does not match its resolved distilled schedule",
             ));
         }
+        #[cfg(feature = "model-inference-proof")]
+        let audit = proof::enabled()
+            .then(|| proof::Prediction::new(window, step, latents, clean_motion, scene, plane));
         let driver = LtxMlxAvDistilledDriver::new(
             "mlx_ltx_continuous_av",
             table.clone(),
@@ -807,6 +841,10 @@ impl LtxWindowBackend for WindowBackend<'_> {
             audio_layout,
             |video: &Array, timestep: &Array, audio: Option<(&Array, &Array)>, _, _| {
                 let audio = audio.expect("LTX continuous denoise always has native audio");
+                #[cfg(feature = "model-inference-proof")]
+                if let Some(audit) = audit.as_ref() {
+                    audit.observe((video, timestep), audio, &conditioning)?;
+                }
                 let (video, audio) =
                     conditioning.predict(dit, (video, timestep), audio, Some(&scales))?;
                 Ok((video, Some(audio)))
@@ -832,10 +870,22 @@ impl LtxWindowBackend for WindowBackend<'_> {
         check_cancel(self.request)?;
         #[cfg(feature = "model-inference-proof")]
         crate::model_inference_device::record_model_inference_device();
-        if clean_motion.is_some() {
-            self.clean_motion = (step.held_video_latents, step.held_audio_latents);
+        self.clean_motion = (
+            video_cond
+                .as_ref()
+                .and(clean_motion)
+                .map_or(0, |_| step.held_video_latents),
+            audio_hold.as_ref().map_or(0, |hold| {
+                step.held_audio_latents.min(hold.latent.shape()[2] as usize)
+            }),
+        );
+        self.scene_applied = video_cond.is_some() && scene.is_some();
+        #[cfg(feature = "model-inference-proof")]
+        if let Some(audit) = audit.as_ref() {
+            let applied = audit.finish(&output)?;
+            self.clean_motion = applied.clean_motion;
+            self.scene_applied = applied.scene;
         }
-        self.scene_applied = scene.is_some();
         self.report_step(window, step);
         Ok(output)
     }
@@ -888,6 +938,11 @@ impl LtxWindowBackend for WindowBackend<'_> {
             plane,
             self.provider.stat_dt,
         )?;
+        #[cfg(feature = "model-inference-proof")]
+        if window.index == 0 && proof::enabled() {
+            let planes = plane.iter().product::<usize>();
+            proof::check_decoder_origin(&video, &latents.video[..planes])?;
+        }
         (self.on_progress)(Progress::Decoding);
         let decoded = crate::pipeline::decode_to_frames_selected(
             &self.provider.vae,

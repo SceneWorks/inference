@@ -51,6 +51,49 @@ pub fn recommended_working_set_bytes() -> Option<u64> {
     device_info_bytes(b"max_recommended_working_set_size\0")
 }
 
+/// Stable numeric and hardware identity for the selected MLX device. A saved native
+/// trajectory uses this key to reject a resume on a different backend, ordinal or GPU class.
+pub fn checkpoint_device_identity(device: &mlx_rs::Device) -> crate::Result<serde_json::Value> {
+    let kind = device.get_type()?;
+    let index = device.get_index()?;
+    let mut hardware = Vec::new();
+    if matches!(kind, mlx_rs::DeviceType::Gpu) {
+        // SAFETY: reconstruct the same selected device type and ordinal for MLX's device-info
+        // C API. Copy property strings while their owning info handle is still live and free
+        // both owned handles on every return path.
+        unsafe {
+            let native = mlx_sys::mlx_device_new_type(kind.into(), index);
+            let mut info = mlx_sys::mlx_device_info_new();
+            if mlx_sys::mlx_device_info_get(&mut info, native) == 0 {
+                for (name, key) in [("name", c"device_name"), ("architecture", c"architecture")] {
+                    let mut value = std::ptr::null();
+                    if mlx_sys::mlx_device_info_get_string(&mut value, info, key.as_ptr()) == 0
+                        && !value.is_null()
+                    {
+                        let value = std::ffi::CStr::from_ptr(value).to_string_lossy();
+                        if !value.is_empty() {
+                            hardware.push((name, value.into_owned()));
+                        }
+                    }
+                }
+            }
+            mlx_sys::mlx_device_info_free(info);
+            mlx_sys::mlx_device_free(native);
+        }
+        if hardware.is_empty() {
+            return Err(crate::Error::Unsupported(
+                "MLX cannot identify the selected GPU for native window checkpoints".into(),
+            ));
+        }
+    }
+    Ok(serde_json::json!({
+        "device_type": format!("{kind:?}"),
+        "device_index": index,
+        "hardware": hardware,
+        "host_architecture": std::env::consts::ARCH,
+    }))
+}
+
 fn device_info_bytes(key: &[u8]) -> Option<u64> {
     // SAFETY: `mlx_device_new`/`mlx_get_default_device`/`mlx_device_info_*` are plain C value-query
     // functions: they allocate opaque handles we free below, write through out-pointers, and read the
