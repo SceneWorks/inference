@@ -228,13 +228,11 @@ impl LtxCarryRows {
         audio_enabled: bool,
     ) -> Result<Self> {
         geometry.validate()?;
-        if !start.is_multiple_of(LTX_CARRY_TEMPORAL_SCALE as u64)
-            || tail_frames > geometry.frames
-            || head_frames.is_some_and(|head| head > geometry.frames)
-        {
-            return Err(invalid(
-                "capture exceeds the window or starts off the video lattice",
-            ));
+        if !start.is_multiple_of(LTX_CARRY_TEMPORAL_SCALE as u64) {
+            return Err(invalid("carry start must be a multiple of 8 video frames"));
+        }
+        if tail_frames > geometry.frames || head_frames.is_some_and(|head| head > geometry.frames) {
+            return Err(invalid("capture exceeds the window"));
         }
         let video = video_rows(geometry.frames)?;
         let video_tail = video - video_rows(tail_frames)?..video;

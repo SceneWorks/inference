@@ -876,6 +876,25 @@ fn invocation_digest(request: &GenerationRequest, options: &LtxContinuity) -> [u
         )
         .as_bytes(),
     );
+    if let Some(gen_core::StepCacheConfig {
+        strategy,
+        threshold,
+        first_steps_to_keep,
+        last_steps_to_keep,
+        max_consecutive_skips,
+    }) = request.step_cache
+    {
+        hash_bytes(&mut hash, b"step_cache");
+        hash_bytes(&mut hash, strategy.as_str().as_bytes());
+        hash.update(threshold.to_bits().to_le_bytes());
+        for count in [
+            first_steps_to_keep,
+            last_steps_to_keep,
+            max_consecutive_skips,
+        ] {
+            hash.update((count as u64).to_le_bytes());
+        }
+    }
     for entry in &request.conditioning {
         match entry {
             Conditioning::Reference { image, strength } => {
