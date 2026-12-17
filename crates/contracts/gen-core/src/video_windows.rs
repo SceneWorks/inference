@@ -43,6 +43,8 @@ pub struct VideoWindowRequest {
     pub pause_after_blend_step: Option<usize>,
     /// Require every checkpoint through this completed late sweep without native evaluations.
     pub require_resume_after_blend_step: Option<usize>,
+    /// Finish one physical window locally for a preview. Later synchronized fusion can
+    /// change its output, and the preview does not apply late scene-protection settings.
     pub preview_on_pause: bool,
 }
 
@@ -61,6 +63,9 @@ pub struct VideoWindowRun {
     pub blend_steps: usize,
     pub reused_checkpoints: usize,
     pub written_checkpoints: usize,
+    /// Native calls for clean local finishes, previews and first-plane correction.
+    #[serde(default)]
+    pub auxiliary_evaluations: usize,
     /// Planned terminal frame count; a paused render has not published this output.
     pub frames: u64,
     pub sample_frames: u64,
@@ -83,8 +88,10 @@ pub struct VideoWindowChunk<'a> {
 pub enum VideoWindowEvaluationPhase {
     Early,
     Scene,
+    Context,
     Blend,
     Preview,
+    FrontTarget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +100,8 @@ pub struct VideoWindowEvaluation {
     pub step: usize,
     pub phase: VideoWindowEvaluationPhase,
     pub scene_front_applied: bool,
+    pub clean_motion_video_planes: usize,
+    pub clean_motion_audio_latents: usize,
 }
 
 /// Actual native conditioning selected for a physical window evaluation.
@@ -103,6 +112,13 @@ pub struct VideoWindowConditioningObservation {
     pub count: usize,
 }
 
+/// Exact first video plane verified against the clean bootstrap immediately before decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoWindowCleanOrigin {
+    pub bootstrap_sha256: [u8; 32],
+    pub decode_input_sha256: [u8; 32],
+}
+
 /// Observed normalized velocity fusion for one window and native evaluation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoWindowFusion {
@@ -110,6 +126,8 @@ pub struct VideoWindowFusion {
     pub step: usize,
     pub video_overlap_rows: usize,
     pub audio_overlap_rows: usize,
+    /// Temporary front substitutions whose velocity this output window omitted.
+    pub excluded_front_video_planes: usize,
     pub max_weight_sum_error: f64,
 }
 
@@ -135,6 +153,10 @@ pub trait VideoWindowSink {
         _window: usize,
         _actual: VideoWindowConditioningObservation,
     ) -> Result<()> {
+        Ok(())
+    }
+
+    fn clean_origin(&mut self, _observed: VideoWindowCleanOrigin) -> Result<()> {
         Ok(())
     }
 
