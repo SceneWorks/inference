@@ -29,6 +29,8 @@ COMMON_OUTPUTS = (
 TAKE_COUNTS = {"mlx": 20, "candle-cuda": 4}
 RESET_INDICES = {"mlx": 10, "candle-cuda": 3}
 MIN_PEAK, MIN_RMS = 1e-3, 1e-4
+PROMPT_FIXTURE = (Path(__file__).resolve().parents[2]
+                  / "crates/contracts/gen-core-testkit/src/long_chain_prompts.json")
 
 
 class Fixture(NamedTuple):
@@ -77,16 +79,36 @@ def check_route(value: dict, backend: str) -> None:
         raise ValueError("LTX-2.3 long-chain proof requires its registered physical CUDA GPU 0")
 
 
-def verify_take(take: dict, previous: dict | None, index: int, fixture: Fixture, *,
+def frozen_prompts(backend: str, family: str) -> list[str]:
+    schedule = json.loads(PROMPT_FIXTURE.read_text(encoding="utf-8"))
+    beats = schedule["beats"]
+    subject = schedule["subject"][family]
+    reset = RESET_INDICES[backend]
+    return [schedule["parent"][family], *(
+        f"{subject} {schedule['reset_beat'] if index == reset else beats[(index - 1) % len(beats)]}"
+        for index in range(1, TAKE_COUNTS[backend])
+    )]
+
+
+def verify_take(take: dict, previous: dict | None, index: int, fixture: Fixture, prompt: str, *,
                 reset: bool, anchored: bool, h3: bool) -> None:
     if not isinstance(take, dict):
         raise ValueError(f"Long-chain take {index} is missing")
+    if take.get("prompt") != prompt:
+        raise ValueError(f"Long-chain take {index} does not match the frozen prompt schedule")
     frames = fixture.geometry["frames"]
     start = index * (frames - fixture.geometry["overlap_frames"])
     hold = None if previous is None else True
     cut = protection.sample_boundary(start + fixture.geometry["audio_hold_frames"], fixture.sample_rate) if index else None
+    if reset:
+        origin_index = index
+        origin_frame = fixture.geometry["overlap_frames"] - fixture.geometry["regenerate_frames"]
+    elif previous:
+        origin_index, origin_frame = previous["metric_origin_index"], previous["metric_origin_frame"]
+    else:
+        origin_index, origin_frame = 0, 0
     ltx.exact(take, {
-        "index": index, "start_frame": start, "seed": 7545 + index,
+        "index": index, "metric_origin_index": origin_index, "metric_origin_frame": origin_frame, "start_frame": start, "seed": 7545 + index,
         "video_hold_exact": hold, "audio_hold_exact": hold,
         "scene_reset_verified": reset, "join_cut_sample": cut,
         "parent_digest": previous["state_digest"] if previous else None,
@@ -95,14 +117,15 @@ def verify_take(take: dict, previous: dict | None, index: int, fixture: Fixture,
     if (type(take.get("ltx_scene_strength")) not in (int, float)
             or take["ltx_scene_strength"] != (0.25 if not h3 and anchored else 0)):
         raise ValueError(f"Long-chain take {index} lacks the required native LTX scene strength")
-    if (not isinstance(take.get("prompt"), str) or not take["prompt"].strip()
-            or any(not ltx.digest(take.get(key))
-                   for key in ("state_digest", "scene_digest", "unheld_video_digest"))
+    if (any(not ltx.digest(take.get(key))
+            for key in ("state_digest", "scene_digest", "unheld_video_digest", "metric_origin_digest"))
             or not protection.bounded_number(take.get("elapsed_seconds")) or take["elapsed_seconds"] <= 0):
         raise ValueError(f"Long-chain take {index} lacks native provenance")
     if previous and (take["state_digest"] == previous["state_digest"]
                      or (take["scene_digest"] != previous["scene_digest"]) is not reset):
         raise ValueError(f"Long-chain take {index} contradicts verified state or reset lineage")
+    if previous and (take["metric_origin_digest"] != previous["metric_origin_digest"]) is not reset:
+        raise ValueError(f"Long-chain take {index} did not use its own decoded scene metric origin")
     metrics = take.get("metrics")
     protection.verify_metrics(metrics, frames, start, joined=index != 0, sample_rate=fixture.sample_rate)
     if metrics["audio"]["peak_abs"] < MIN_PEAK or metrics["audio"]["rms"] < MIN_RMS:
@@ -145,22 +168,18 @@ def verify_receipt(receipt: dict, backend: str, family: str) -> dict:
     if (not isinstance(control, list) or not isinstance(protected, list) or len(control) != take_count
             or len(protected) != take_count or control[0] != protected[0]):
         raise ValueError("Native long-chain proof requires two complete arms from the same parent")
+    prompts = frozen_prompts(backend, family)
     deltas = []
-    for index, (left, right) in enumerate(zip(control, protected, strict=True)):
+    for index, (left, right, prompt) in enumerate(zip(control, protected, prompts, strict=True)):
         reset = index == reset_index
-        verify_take(left, control[index - 1] if index else None, index, fixture,
+        verify_take(left, control[index - 1] if index else None, index, fixture, prompt,
                     reset=reset, anchored=False, h3=h3)
-        verify_take(right, protected[index - 1] if index else None, index, fixture,
+        verify_take(right, protected[index - 1] if index else None, index, fixture, prompt,
                     reset=reset, anchored=index != 0 and not reset, h3=h3)
-        if left["prompt"] != right["prompt"]:
-            raise ValueError(f"Long-chain take {index} has unmatched prompts")
         if index and (left["state_digest"] == right["state_digest"]
                       or not reset and left["unheld_video_digest"] == right["unheld_video_digest"]):
             raise ValueError(f"Long-chain take {index} has indistinguishable native arms")
         deltas.append(protection.delta(left["metrics"], right["metrics"]))
-    if (len({take["prompt"] for take in control}) < 4
-            or sum(take["prompt"] == control[reset_index]["prompt"] for take in control) != 1):
-        raise ValueError("Long-chain proof needs distinct actions and a unique deliberate scene change")
 
     verify_decoded_baseline(receipt.get("decoded_guide"), control, backend, family)
     last = control[-1]
@@ -172,12 +191,11 @@ def verify_receipt(receipt: dict, backend: str, family: str) -> dict:
     }
     if h3 and backend == "mlx":
         ablation = receipt.get("full_ablation")
-        verify_take(ablation, control[0], 1, fixture, reset=False, anchored=True, h3=True)
+        verify_take(ablation, control[0], 1, fixture, prompts[1], reset=False, anchored=True, h3=True)
         protection.verify_settings(ablation.get("settings"), "protected")
         protection.verify_observed_protection(ablation, "protected")
-        if (ablation["prompt"] != control[1]["prompt"]
-                or any(ablation["unheld_video_digest"] == take["unheld_video_digest"]
-                       or ablation["state_digest"] == take["state_digest"] for take in (control[1], protected[1]))):
+        if any(ablation["unheld_video_digest"] == take["unheld_video_digest"]
+               or ablation["state_digest"] == take["state_digest"] for take in (control[1], protected[1])):
             raise ValueError("H3 full ablation needs matching inputs and a distinct native output")
         summary["full_ablation_delta"] = protection.delta(control[1]["metrics"], ablation["metrics"])
     elif receipt.get("full_ablation") is not None:
