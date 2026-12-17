@@ -9,6 +9,7 @@ import unittest
 from scripts.ci import h3_protection_evidence as h3
 from scripts.ci import ltx_carry_evidence as ltx
 from scripts.ci import model_inference_proofs as proof
+from scripts.ci import model_proof_resources as resources
 from scripts.ci import video_long_chain_evidence as evidence
 from scripts.ci.z_image_tier2_fixture import png
 
@@ -125,8 +126,6 @@ class LongChainEvidence(unittest.TestCase):
                     value.update(runner="nax-cv-validation")
                     if family == "h3":
                         value["download_missing"] = True
-                else:
-                    value["policy"]["cudaDeviceUuid"] = ltx.WINDOWS_CUDA_UUID
                 with self.assertRaisesRegex(ValueError, "output cap"):
                     proof.request(json.dumps(value), backend)
                 value["policy"]["stdoutCapBytes"] = 16 * 1024**2
@@ -134,6 +133,16 @@ class LongChainEvidence(unittest.TestCase):
                 if backend == "mlx":
                     value["runner"] = "nax"
                     with self.assertRaisesRegex(ValueError, "cv-validation"):
+                        proof.request(json.dumps(value), backend)
+                else:
+                    self.assertFalse(resources.fixed_cards((row,)))
+                    self.assertTrue(resources.card_free_policy(value["policy"]))
+                    for uuid in resources.REGISTERED_CUDA_CARDS:
+                        value["policy"]["cudaDeviceUuid"] = uuid
+                        self.assertEqual(proof.request(json.dumps(value), backend), value)
+                        self.assertFalse(resources.card_free_policy(value["policy"]))
+                    value["policy"]["cudaDeviceUuid"] = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    with self.assertRaisesRegex(ValueError, "registered CUDA UUID"):
                         proof.request(json.dumps(value), backend)
 
     def test_matched_complete_native_arms(self):

@@ -9,6 +9,7 @@ import unittest
 from scripts.ci import ltx_carry_evidence as carry
 from scripts.ci import ltx_windows_evidence as evidence
 from scripts.ci import model_inference_proofs as proof
+from scripts.ci import model_proof_resources as resources
 from scripts.ci.z_image_tier2_fixture import png
 
 SEAL = hashlib.sha256(b"checkpoint").hexdigest()
@@ -75,12 +76,20 @@ class LtxWindowsEvidenceTests(unittest.TestCase):
                 value = {"selection": selection, "policy": {"backend": proof.POLICY_BACKENDS[backend]}}
                 if backend == "mlx":
                     value["runner"] = "nax-cv-validation"
-                else:
-                    value["policy"]["cudaDeviceUuid"] = carry.WINDOWS_CUDA_UUID
                 with self.assertRaisesRegex(ValueError, "complete stereo WAV"):
                     proof.request(json.dumps(value), backend)
                 value["policy"]["stdoutCapBytes"] = 20 * 1024**2
                 self.assertEqual(proof.request(json.dumps(value), backend), value)
+                if backend == "candle-cuda":
+                    self.assertFalse(resources.fixed_cards(rows))
+                    self.assertTrue(resources.card_free_policy(value["policy"]))
+                    for uuid in resources.REGISTERED_CUDA_CARDS:
+                        value["policy"]["cudaDeviceUuid"] = uuid
+                        self.assertEqual(proof.request(json.dumps(value), backend), value)
+                        self.assertFalse(resources.card_free_policy(value["policy"]))
+                    value["policy"]["cudaDeviceUuid"] = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    with self.assertRaisesRegex(ValueError, "registered CUDA UUID"):
+                        proof.request(json.dumps(value), backend)
 
     def test_complete_native_schedule_and_restored_output(self):
         receipt = fixture()

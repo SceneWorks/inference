@@ -75,8 +75,8 @@ def check_route(value: dict, backend: str) -> None:
         raise ValueError("Long-chain proof needs a 16 MiB output cap for the bounded contact sheet")
     if backend == "mlx" and value.get("runner") != "nax-cv-validation":
         raise ValueError("Long-chain MLX proof requires the provisioned nax-cv-validation route")
-    if family == "ltx_2_3" and backend == "candle-cuda" and value["policy"].get("cudaDeviceUuid") != ltx.WINDOWS_CUDA_UUID:
-        raise ValueError("LTX-2.3 long-chain proof requires its registered physical CUDA GPU 0")
+    if backend == "candle-cuda":
+        ltx.check_cuda_route(value["policy"])
 
 
 def frozen_prompts(backend: str, family: str) -> list[str]:

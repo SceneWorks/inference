@@ -70420,9 +70420,7 @@
         }
       ]
     },
-    "device_binding": "runtime-stream",
-    "required_cuda_physical_index": 0,
-    "required_cuda_device_uuid": "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
+    "device_binding": "runtime-stream"
   },
   {
     "package": "candle-gen-ltx",
@@ -70507,9 +70505,7 @@
         }
       ]
     },
-    "device_binding": "runtime-stream",
-    "required_cuda_physical_index": 0,
-    "required_cuda_device_uuid": "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
+    "device_binding": "runtime-stream"
   },
   {
     "package": "candle-gen-ltx",
@@ -70597,9 +70593,7 @@
         }
       ]
     },
-    "device_binding": "runtime-stream",
-    "required_cuda_physical_index": 0,
-    "required_cuda_device_uuid": "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
+    "device_binding": "runtime-stream"
   },
   {
     "package": "candle-gen-ltx",
@@ -83608,7 +83602,6 @@
         }
       ]
     },
-    "required_cuda_physical_index": 0,
     "device_witness": "Successful learned tensor boundaries on the registered CUDA card. The pinned affine Q8 token table selects packed bytes on the host, then dequantizes and gathers the output rows on the CUDA index device."
   },
   {
