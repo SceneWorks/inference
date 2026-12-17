@@ -202,6 +202,8 @@ pub mod voice_embed;
 pub mod w4a8_int8;
 pub mod weight_plan;
 pub mod weightsmeta;
+pub mod window_checkpoint;
+pub mod window_fusion;
 pub mod work_limits;
 pub use work_limits::{
     checked_audio_output_bytes, checked_denoise_pass_schedule_steps, checked_evals_per_step,
