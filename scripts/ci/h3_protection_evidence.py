@@ -52,11 +52,11 @@ def bounded_number(value, upper: float | None = None) -> bool:
             and (upper is None or value <= upper))
 
 
-def sample_boundary(frame: int) -> int:
-    return (frame * 32_000 + 12) // 24
+def sample_boundary(frame: int, sample_rate: int = 32_000) -> int:
+    return (frame * sample_rate + 12) // 24
 
 
-def verify_metrics(metrics: dict, frames: int, start: int, *, joined: bool) -> None:
+def verify_metrics(metrics: dict, frames: int, start: int, *, joined: bool, sample_rate: int = 32_000) -> None:
     if not isinstance(metrics, dict) or metrics.get("frame_count") != frames:
         raise ValueError("H3 protection metrics do not cover all native video frames")
     for key in FEATURES:
@@ -71,8 +71,8 @@ def verify_metrics(metrics: dict, frames: int, start: int, *, joined: bool) -> N
             or metrics["mean_adjacent_luma_delta"] <= 0.0):
         raise ValueError("H3 protection take lacks observed frame-to-frame motion")
     audio = metrics.get("audio")
-    count = sample_boundary(start + frames) - sample_boundary(start)
-    if (not isinstance(audio, dict) or audio.get("sample_rate") != 32_000
+    count = sample_boundary(start + frames, sample_rate) - sample_boundary(start, sample_rate)
+    if (not isinstance(audio, dict) or audio.get("sample_rate") != sample_rate
             or audio.get("channels") != 2 or audio.get("samples_per_channel") != count
             or not bounded_number(audio.get("peak_abs")) or not bounded_number(audio.get("rms"))
             or not 0 < audio["rms"] <= audio["peak_abs"] + 1e-12):
