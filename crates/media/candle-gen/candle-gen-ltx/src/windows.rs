@@ -285,9 +285,7 @@ impl NativeWindows<'_> {
                 }
                 let (ids, mask) = self.pipe.tokenize(&tokenizer, &window.prompt)?;
                 let (video, audio) =
-                    gen_core::with_prompt_encoding(self.progress, || -> CResult<_> {
-                        Ok(te.encode_both(&ids, &mask)?)
-                    })?;
+                    gen_core::with_prompt_encoding(self.progress, || te.encode_both(&ids, &mask))?;
                 self.store_spill(
                     &self.spill_path("text", window.index),
                     &HashMap::from([("video".to_owned(), video), ("audio".to_owned(), audio)]),
