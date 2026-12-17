@@ -290,6 +290,25 @@ pub enum MemoryRunOutcome {
 // SW-7014 (`ENG-13`): PreparedMemoryExecution, RequestExecutionGuard, PhaseObserver
 // -------------------------------------------------------------------------------------------------
 
+type AdmittedRequestCheck = dyn Fn(&GenerationRequest) -> Result<()> + Send + Sync;
+
+#[derive(Clone)]
+struct AdmittedRequestValidator(std::sync::Arc<AdmittedRequestCheck>);
+
+impl std::fmt::Debug for AdmittedRequestValidator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AdmittedRequestValidator")
+    }
+}
+
+impl PartialEq for AdmittedRequestValidator {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for AdmittedRequestValidator {}
+
 /// Admitted, immutable per-request memory execution plan (`SW-7014` / `ENG-13`).
 ///
 /// Holds the resolved ladder [`MemorySelection`], geometry/route identity, validated R1
@@ -308,6 +327,7 @@ pub struct PreparedMemoryExecution {
     pub request_output_size: Option<(u32, u32)>,
     /// Ordered reference resources carried from the admitted context into execution.
     pub reference_resources: Option<MemoryReferenceResourceFacts>,
+    request_validator: Option<AdmittedRequestValidator>,
     /// Optional request-level reference count override verified by [`Self::validate_request`]
     /// while [`PreparedExecutionObserver`] continues validating exact hook geometry against
     /// [`Self::geometry`] (used when routes like Bernini accept clip references distinct from the
@@ -416,6 +436,7 @@ impl PreparedMemoryExecution {
             request_size: None,
             request_output_size: None,
             reference_resources: context.reference_resources.clone(),
+            request_validator: None,
             request_reference_count: None,
             load_shape: context.load_shape,
             mode: context.mode.clone(),
@@ -455,6 +476,16 @@ impl PreparedMemoryExecution {
 
     pub fn with_default_frames(mut self, default_frames: u32) -> Self {
         self.default_frames = default_frames.max(1);
+        self
+    }
+
+    /// Attach a pure provider check for request settings that affected admission. It runs both
+    /// when applying the handle and when validating its immutable execution at generation.
+    pub fn with_admitted_request_validator(
+        mut self,
+        validator: impl Fn(&GenerationRequest) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.request_validator = Some(AdmittedRequestValidator(std::sync::Arc::new(validator)));
         self
     }
 
@@ -608,6 +639,9 @@ impl PreparedMemoryExecution {
                 self.geometry.frames,
                 expected_references
             )));
+        }
+        if let Some(validator) = &self.request_validator {
+            (validator.0)(request)?;
         }
         Ok(())
     }

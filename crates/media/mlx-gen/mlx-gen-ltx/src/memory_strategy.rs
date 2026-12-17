@@ -21,6 +21,7 @@
 //! facts; production registry resolution never consults it.
 
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
+use mlx_gen::gen_core::ltx_continuity::{LtxCarryState, LtxContinuity, LtxSceneSource};
 use mlx_gen::gen_core::{
     self, AdapterKind, AdapterResidencyMode, ComponentLifetimes, LoadSpec, MemoryAssetFacts,
     MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind,
@@ -1724,12 +1725,69 @@ fn ltx_request_validator(
     }
 }
 
+pub(crate) fn requested_continuity(request: &GenerationRequest) -> Option<&LtxContinuity> {
+    request
+        .extensions
+        .ltx
+        .as_ref()
+        .and_then(|ltx| ltx.continuity.as_ref())
+        .filter(|carry| !carry.is_empty())
+}
+
+fn carry_states(carry: &LtxContinuity) -> [Option<&LtxCarryState>; 3] {
+    [
+        carry.input.as_ref().map(|input| &input.state),
+        carry.end.as_ref().map(|end| &end.state),
+        match &carry.scene.source {
+            LtxSceneSource::Replace(state) => Some(state),
+            _ => None,
+        },
+    ]
+}
+
+fn carry_admission_validator(
+    admitted: Option<&GenerationRequest>,
+) -> impl Fn(&GenerationRequest) -> gen_core::Result<()> + Send + Sync + 'static {
+    let clock = |req: &GenerationRequest| {
+        (
+            crate::model::Ltx::fps(req),
+            !matches!(req.video_mode.as_deref(), Some("no_audio" | "video_only")),
+        )
+    };
+    let continuity = admitted.and_then(requested_continuity).cloned();
+    let admitted_clock = admitted.map(clock);
+    move |request| {
+        match (&continuity, requested_continuity(request)) {
+            (None, None) => return Ok(()),
+            (Some(saved), Some(current))
+                if saved == current
+                    && admitted_clock == Some(clock(request))
+                    && carry_states(saved)
+                        .into_iter()
+                        .zip(carry_states(current))
+                        .all(|(saved, current)| match (saved, current) {
+                            (Some(saved), Some(current)) => saved.shares_storage(current),
+                            (None, None) => true,
+                            _ => false,
+                        }) =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+        Err(gen_core::Error::Unsupported(
+            "ltx_2_3: request changed its admitted continuity state or settings".into(),
+        ))
+    }
+}
+
 fn prepare_execution_with_cleanup(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
     expected_overlay: Option<&str>,
     transformer_blocks: usize,
     context: &MemoryRunContext,
+    request: Option<&GenerationRequest>,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
 ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     let lifetimes = ltx_component_lifetimes(crate::MODEL_ID)?;
@@ -1745,10 +1803,14 @@ fn prepare_execution_with_cleanup(
         contract,
         context,
         move |plan| {
-            Ok(plan
+            let mut plan = plan
                 .with_component_lifetimes(Some(lifetimes))
                 .with_transformer_blocks(transformer_blocks)?
-                .with_request_validator(validator))
+                .with_request_validator(validator);
+            plan.execution = plan
+                .execution
+                .with_admitted_request_validator(carry_admission_validator(request));
+            Ok(plan)
         },
     )
 }
@@ -1759,6 +1821,7 @@ pub(crate) fn prepare_execution(
     expected_overlay: Option<&str>,
     transformer_blocks: usize,
     context: &MemoryRunContext,
+    request: &GenerationRequest,
 ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     prepare_execution_with_cleanup(
         contract,
@@ -1766,6 +1829,7 @@ pub(crate) fn prepare_execution(
         expected_overlay,
         transformer_blocks,
         context,
+        Some(request),
         mlx_gen::request_scope::MlxScopeCleanup::Device,
     )
 }
@@ -1782,6 +1846,7 @@ pub(crate) fn registered_prepare_execution(
         route_overlay(spec).as_deref(),
         LtxConfig::video_only_defaults().num_layers as usize,
         context,
+        None,
         mlx_gen::request_scope::MlxScopeCleanup::None,
     )
 }
@@ -2166,6 +2231,102 @@ mod tests {
             .unwrap()
             .unwrap();
         (handle, fixture.request)
+    }
+
+    #[test]
+    fn prepared_execution_binds_ltx_continuity_before_apply_and_generation() {
+        use gen_core::ltx_continuity::{LtxCarryCapture, LtxCarrySink};
+
+        let spec = fixture_spec();
+        let contract = weights_free_memory_strategy_contract(&spec).unwrap();
+        let fixture = registered_valid_fixtures(&spec, &contract, MemoryStrategy::StagedResidency)
+            .unwrap()
+            .into_iter()
+            .find(|fixture| fixture.context.mode.as_key() == "text_to_video")
+            .unwrap();
+        let prepare = |request: &GenerationRequest| {
+            prepare_execution_with_cleanup(
+                &contract,
+                registered_tier(&spec, &contract).unwrap(),
+                route_overlay(&spec).as_deref(),
+                LtxConfig::video_only_defaults().num_layers as usize,
+                &fixture.context,
+                Some(request),
+                mlx_gen::request_scope::MlxScopeCleanup::None,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let assert_continuity_refusal = |error: gen_core::Error| {
+            assert!(
+                error
+                    .to_string()
+                    .contains("changed its admitted continuity"),
+                "{error}"
+            );
+        };
+
+        let mut request = fixture.request;
+        let mut ordinary = prepare(&request);
+        let mut capture = request.clone();
+        capture.extensions.ltx.get_or_insert_default().continuity = Some(LtxContinuity {
+            capture: Some(LtxCarryCapture {
+                tail_frames: 17,
+                head_frames: None,
+                sink: LtxCarrySink::new(|_| {}),
+            }),
+            ..Default::default()
+        });
+        assert_continuity_refusal(ordinary.apply_to_request(&mut capture).unwrap_err());
+        assert!(capture.memory.is_none());
+        ordinary.apply_to_request(&mut request).unwrap();
+        ordinary.validate_admitted_request(&request).unwrap();
+        capture.memory = request.memory;
+        assert_continuity_refusal(ordinary.validate_admitted_request(&capture).unwrap_err());
+        assert_continuity_refusal(
+            ordinary
+                .execution()
+                .clone()
+                .validate_admitted_request(&capture)
+                .unwrap_err(),
+        );
+
+        let mut carry = prepare(&capture);
+        carry.apply_to_request(&mut capture).unwrap();
+        carry.validate_admitted_request(&capture).unwrap();
+        let prepared = carry.execution().clone();
+        prepared
+            .validate_admitted_request(&capture.clone())
+            .unwrap();
+        let mut enlarged = capture.clone();
+        enlarged
+            .extensions
+            .ltx
+            .as_mut()
+            .unwrap()
+            .continuity
+            .as_mut()
+            .unwrap()
+            .capture
+            .as_mut()
+            .unwrap()
+            .tail_frames = 25;
+        assert_continuity_refusal(carry.apply_to_request(&mut enlarged).unwrap_err());
+        assert_continuity_refusal(carry.validate_admitted_request(&enlarged).unwrap_err());
+        for changed in [
+            enlarged,
+            request,
+            GenerationRequest {
+                fps: Some(24),
+                ..capture.clone()
+            },
+            GenerationRequest {
+                video_mode: Some("no_audio".into()),
+                ..capture
+            },
+        ] {
+            assert_continuity_refusal(prepared.validate_admitted_request(&changed).unwrap_err());
+        }
     }
 
     #[test]
