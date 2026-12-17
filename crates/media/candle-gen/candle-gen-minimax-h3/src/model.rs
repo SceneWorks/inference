@@ -1367,8 +1367,13 @@ impl MiniMaxH3 {
         let uses_continuity = uses_continuity(req);
         let mut continuity = None;
         let result = self
-            .render(req, &reached_device, &mut continuity, on_progress)
-            .and_then(|output| {
+            .render(req, &reached_device, &mut continuity, false, on_progress)
+            .and_then(|rendered| {
+                let windows::VideoRender::Complete(output) = rendered else {
+                    return Err(CandleError::Msg(format!(
+                        "{MODEL_ID}: video render did not finish"
+                    )));
+                };
                 let Some(continuity) = continuity else {
                     return Ok((output, None));
                 };
@@ -1548,8 +1553,9 @@ impl MiniMaxH3 {
         req: &GenerationRequest,
         reached_device: &std::cell::Cell<bool>,
         continuity: &mut Option<crate::continuity::RenderContinuity>,
+        prepare_window: bool,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<windows::VideoRender> {
         let _stream_request =
             crate::residency::RequestGuard::enter(req, self.load_shape, &self.device)?;
         *self.veda_report.borrow_mut() = candle_gen::gen_core::VedaExecutionReport {
@@ -1634,6 +1640,7 @@ impl MiniMaxH3 {
                 output_audio_samples,
                 continuity.as_mut(),
                 (&mut warm, keep),
+                prepare_window,
                 on_progress,
             );
         }
@@ -1708,6 +1715,24 @@ impl MiniMaxH3 {
             return Err(CandleError::Canceled);
         }
 
+        let make_layout = || {
+            if anchors.is_empty() {
+                t2va_layout(&geometry, context.dims()[1], patch, &self.device)
+            } else {
+                fl2va_layout(&geometry, &text_tags, &anchors, patch, &self.device)
+            }
+        };
+        if prepare_window {
+            let layout = make_layout()?;
+            return Ok(windows::VideoRender::conditioning(
+                layout,
+                context,
+                condition_rows,
+                None,
+                blurred_rows,
+            ));
+        }
+
         // --- 2. denoise -----------------------------------------------------------------------
         // The warm DiT when it serves this task and schedule; else, through the adapter seam, at
         // the partition THIS task selected — so `ref2va` (sc-17157) gets the staged LoRA folded
@@ -1728,11 +1753,7 @@ impl MiniMaxH3 {
             }
         };
         debug_assert_eq!(patch, prepared.dit().config().patch_size);
-        let mut layout = if anchors.is_empty() {
-            t2va_layout(&geometry, context.dims()[1], patch, &self.device)?
-        } else {
-            fl2va_layout(&geometry, &text_tags, &anchors, patch, &self.device)?
-        };
+        let mut layout = make_layout()?;
         PackedBreakdown::of(&layout, &text_tags).log(task);
         let (video_rows, audio_rows) = initial_latents(&geometry, patch, seed, &self.device)?;
         // The anchors LEAD the video row stream; the scheduler then writes only the tail.
@@ -1839,7 +1860,7 @@ impl MiniMaxH3 {
         #[cfg(test)]
         if self.fixture {
             let frames = geometry.joint.num_frames;
-            return Ok(GenerationOutput::Video {
+            return Ok(windows::VideoRender::Complete(GenerationOutput::Video {
                 frames: crate::render_fixture::decode_video(frames, &rendered.video)?,
                 fps: MINIMAX_H3_FPS as u32,
                 audio: Some(finish_audio(
@@ -1850,7 +1871,7 @@ impl MiniMaxH3 {
                     &geometry,
                     output_audio_samples,
                 )?),
-            });
+            }));
         }
         let phase = PhaseLog::start("video_vae_decode");
         let frames = {
@@ -1903,11 +1924,11 @@ impl MiniMaxH3 {
                 geometry.joint.num_frames
             )));
         }
-        Ok(GenerationOutput::Video {
+        Ok(windows::VideoRender::Complete(GenerationOutput::Video {
             frames,
             fps: MINIMAX_H3_FPS as u32,
             audio: Some(audio),
-        })
+        }))
     }
 
     /// The **composed render** (SW-6060) — every request that is not a plain `t2va` / `fl2va` one
@@ -1938,8 +1959,9 @@ impl MiniMaxH3 {
         output_audio_samples: usize,
         continuity: Option<&mut crate::continuity::RenderContinuity>,
         (warm, keep): (&mut VideoWarm, bool),
+        prepare_window: bool,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<windows::VideoRender> {
         use crate::conditioning::{
             encode_reference_condition, keyframe_condition_rows, reference_audio_rows,
             reference_clip_to_vae_pixels, KeyframeNoise,
@@ -2354,6 +2376,33 @@ impl MiniMaxH3 {
         };
         drop((condition_rows, condition_audio_rows));
 
+        let make_layout = || {
+            composed_layout(
+                geometry,
+                &text_tags,
+                &anchor_geometries,
+                &geometries,
+                &reference_audio_channels,
+                patch,
+                &self.device,
+            )
+        };
+        if prepare_window {
+            let layout = make_layout()?;
+            let blurred = if blurred_rows.is_empty() {
+                None
+            } else {
+                Some(Tensor::cat(&blurred_rows, 1)?.contiguous()?)
+            };
+            return Ok(windows::VideoRender::conditioning(
+                layout,
+                context,
+                condition_video,
+                condition_audio,
+                blurred,
+            ));
+        }
+
         // --- 3. denoise on the resolved checkpoint ----------------------------------------------
         // Through `load_task_dit`, NOT a bare `MiniMaxH3Dit::load`. sc-17157 and sc-18728 landed on
         // separate branches and met here: the reference render is the exact case the seam's doc
@@ -2372,15 +2421,7 @@ impl MiniMaxH3 {
             }
         };
         debug_assert_eq!(patch, prepared.dit().config().patch_size);
-        let mut layout = composed_layout(
-            geometry,
-            &text_tags,
-            &anchor_geometries,
-            &geometries,
-            &reference_audio_channels,
-            patch,
-            &self.device,
-        )?;
+        let mut layout = make_layout()?;
         PackedBreakdown::of(&layout, &text_tags).log(task);
         let (video_rows, audio_rows) = initial_latents(geometry, patch, seed, &self.device)?;
         let video_rows = prepend_condition_rows(&layout, condition_video.as_ref(), &video_rows)?;
@@ -2502,11 +2543,11 @@ impl MiniMaxH3 {
                 trim,
                 MINIMAX_H3_FPS,
             )?;
-            return Ok(GenerationOutput::Video {
+            return Ok(windows::VideoRender::Complete(GenerationOutput::Video {
                 frames,
                 fps: MINIMAX_H3_FPS as u32,
                 audio: Some(audio),
-            });
+            }));
         }
         let phase = PhaseLog::start("video_vae_decode");
         let frames = {
@@ -2562,11 +2603,11 @@ impl MiniMaxH3 {
         // SW-6060: drop the guided overlap the request asked to trim, picture and sound together.
         let (frames, audio) =
             gen_core_h3::h3_task::apply_output_trim(frames, audio, trim, MINIMAX_H3_FPS)?;
-        Ok(GenerationOutput::Video {
+        Ok(windows::VideoRender::Complete(GenerationOutput::Video {
             frames,
             fps: MINIMAX_H3_FPS as u32,
             audio: Some(audio),
-        })
+        }))
     }
 
     /// The `ref2va` presentation: the vision tower over every **visual** reference, spliced into
@@ -3285,6 +3326,16 @@ impl Generator for MiniMaxH3 {
         }
         candle_gen::request_scope::admit(self.memory_strategy_safety_check(&admitted))?;
         crate::memory_strategy::prepare_execution(&self.contract, self.device.clone(), &admitted)
+    }
+
+    fn generate_video_windows(
+        &self,
+        request: &GenerationRequest,
+        job: &gen_core::video_windows::VideoWindowRequest,
+        sink: &mut dyn gen_core::video_windows::VideoWindowSink,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::video_windows::VideoWindowRun> {
+        self.render_windows(request, job, sink, on_progress)
     }
 
     fn generate_with_report(
@@ -7028,6 +7079,11 @@ mod tests {
 
 #[cfg(test)]
 mod continuity_model_proof;
+
+mod windows;
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+mod windows_model_proof;
 
 #[cfg(all(test, feature = "model-inference-proof"))]
 mod protection_model_proof;

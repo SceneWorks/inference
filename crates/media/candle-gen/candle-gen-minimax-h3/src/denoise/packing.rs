@@ -58,7 +58,7 @@
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::{CandleError, Result};
 
-use crate::denoise::geometry::JointGeometry;
+use crate::denoise::geometry::{JointGeometry, FRAMES_PER_CHUNK};
 use crate::denoise::schedule::{KEYFRAME_NOISE_AUG, REFERENCE_AUDIO_TIMESTEP};
 use crate::dit::config::MODALITY_NUM;
 use crate::dit::positions::{
@@ -777,6 +777,124 @@ impl PackedLayout {
         Ok(())
     }
 
+    pub(crate) fn window_media_origin(&self) -> f64 {
+        self.position_rows[self.generated_video_rows()[0] as usize][0]
+    }
+
+    /// Transfer only this window's packed layout to the job-local conditioning cache.
+    pub(crate) fn store_window_layout(
+        &self,
+        tensors: &mut std::collections::HashMap<String, Tensor>,
+    ) -> Result<()> {
+        let device = &Device::Cpu;
+        let metadata = [
+            self.num_text_tokens,
+            self.audio_channels,
+            self.rows_per_frame,
+            self.num_condition_video_rows,
+            self.num_condition_audio_rows,
+        ]
+        .map(|value| value as u32);
+        let position_values: Vec<_> = self.position_rows.iter().flatten().copied().collect();
+        let spans: Vec<_> = self
+            .condition_spans
+            .iter()
+            .flat_map(|span| [span.start as u32, span.end as u32])
+            .collect();
+        tensors.insert(
+            "layout".into(),
+            Tensor::from_slice(&metadata, metadata.len(), device)?,
+        );
+        tensors.insert(
+            "positions".into(),
+            Tensor::from_vec(position_values, (self.seq_len, 3), device)?,
+        );
+        for (name, rows) in [
+            ("video_indices", self.video_indices.as_slice()),
+            ("audio_indices", self.audio_indices.as_slice()),
+            ("text_indices", self.text_indices.as_slice()),
+            ("text_tags", &self.token_tags[..self.num_text_tokens]),
+            ("condition_spans", spans.as_slice()),
+        ] {
+            tensors.insert(name.into(), Tensor::from_slice(rows, rows.len(), device)?);
+        }
+        Ok(())
+    }
+
+    /// Restore the native conditioning positions and rebase only generated rows on the shared
+    /// media clock. In particular, a shorter prompt on a later window cannot shift its overlap.
+    pub(crate) fn load_window_layout(
+        tensors: &mut std::collections::HashMap<String, Tensor>,
+        geometry: JointGeometry,
+        origin: f64,
+        video_start: usize,
+        audio_start: usize,
+        device: &Device,
+    ) -> Result<Self> {
+        let mut take = |name: &str| {
+            tensors.remove(name).ok_or_else(|| {
+                CandleError::Msg(format!("minimax-h3: missing window layout tensor {name}"))
+            })
+        };
+        let metadata = take("layout")?.to_vec1::<u32>()?;
+        let [num_text_tokens, audio_channels, rows_per_frame, video_prefix, audio_prefix] =
+            metadata.as_slice()
+        else {
+            return Err(CandleError::Msg(
+                "minimax-h3: invalid window layout metadata".into(),
+            ));
+        };
+        let video_indices = take("video_indices")?.to_vec1::<u32>()?;
+        let audio_indices = take("audio_indices")?.to_vec1::<u32>()?;
+        let text_indices = take("text_indices")?.to_vec1::<u32>()?;
+        let text_tags = take("text_tags")?.to_vec1::<u32>()?;
+        let condition_spans = take("condition_spans")?.to_vec1::<u32>()?;
+        let positions = take("positions")?.flatten_all()?.to_vec1::<f64>()?;
+        let mut rows: Vec<_> = positions
+            .chunks_exact(3)
+            .map(|row| [row[0], row[1], row[2]])
+            .collect();
+        let video_start_row = *video_prefix as usize;
+        let audio_start_row = *audio_prefix as usize;
+        let rows_per_frame = *rows_per_frame as usize;
+        let cycle = crate::dit::positions::ROPE_FRAMES_PER_LATENT;
+        // Derive phase by absolute integer latent ordinal, then convert to the rotary
+        // clock once. Adding rounded per-window offsets can move shared positions by an ULP.
+        for (index, &packed) in video_indices[video_start_row..].iter().enumerate() {
+            let frame = video_start + index / rows_per_frame;
+            let blocks = frame / cycle.len();
+            let within: f64 = cycle[..frame % cycle.len()].iter().sum();
+            let elapsed = (blocks * FRAMES_PER_CHUNK) as f64 + within;
+            rows[packed as usize][0] = origin + elapsed * crate::dit::positions::ROPE_FRAME_RESCALE;
+        }
+        for (index, &packed) in audio_indices[audio_start_row..].iter().enumerate() {
+            rows[packed as usize][0] =
+                origin + (audio_start + index % geometry.num_audio_latents) as f64;
+        }
+        let condition_spans = condition_spans
+            .chunks_exact(2)
+            .map(|range| range[0] as usize..range[1] as usize)
+            .collect();
+        let pos = to_tensor(&rows, device)?;
+        Self::assemble(
+            geometry,
+            *num_text_tokens as usize,
+            *audio_channels as usize,
+            rows_per_frame,
+            *video_prefix as usize,
+            *audio_prefix as usize,
+            rows.len(),
+            rows,
+            pos,
+            condition_spans,
+            &text_tags,
+            video_indices,
+            audio_indices,
+            text_indices,
+            device,
+        )
+    }
+
     /// Append a clean scene plane without changing the indices or positions of existing rows.
     pub(crate) fn with_trailing_scene(&self) -> Result<Self> {
         let first = self.generated_video_rows()[0] as usize;
@@ -948,6 +1066,67 @@ mod tests {
 
     fn flat(t: &Tensor) -> Vec<f32> {
         t.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+    }
+
+    #[test]
+    fn window_overlap_uses_identical_coordinates_with_different_prompts() {
+        let device = &dev();
+        let geometry = JointGeometry::new(TEST_FRAMES, 4, 6).unwrap();
+        let build = |text: usize| {
+            PackedLayout::build(
+                geometry,
+                [1, 2, 2],
+                &vec![TEXT_TAG; text],
+                2,
+                &[KeyframeAnchor::First],
+                device,
+            )
+            .unwrap()
+        };
+        let first = build(5);
+        let second = build(9);
+        let origin = first.window_media_origin();
+        let restore = |layout: &PackedLayout, video_start, audio_start| {
+            let mut tensors = std::collections::HashMap::new();
+            layout.store_window_layout(&mut tensors).unwrap();
+            PackedLayout::load_window_layout(
+                &mut tensors,
+                geometry,
+                origin,
+                video_start,
+                audio_start,
+                device,
+            )
+            .unwrap()
+        };
+        // The 85-frame advance is five native video chunks and a rounded audio boundary.
+        let left = restore(&first, 0, 0);
+        let right = restore(&second, 25, 142);
+        let left_start = 25 * left.rows_per_frame();
+        let video_overlap = &left.generated_video_rows()[left_start..];
+        for (&a, &b) in video_overlap.iter().zip(right.generated_video_rows()) {
+            assert_eq!(
+                left.position_rows()[a as usize],
+                right.position_rows()[b as usize]
+            );
+        }
+        let audio_frames = geometry.num_audio_latents;
+        for channel in 0..2 {
+            let left_rows =
+                &left.audio_indices()[channel * audio_frames + 142..(channel + 1) * audio_frames];
+            let right_rows = &right.audio_indices()[channel * audio_frames..];
+            for (&a, &b) in left_rows.iter().zip(right_rows) {
+                assert_eq!(
+                    left.position_rows()[a as usize],
+                    right.position_rows()[b as usize]
+                );
+            }
+        }
+        let first_generated = right.audio_indices()[0] as usize;
+        assert_eq!(
+            &right.position_rows()[..first_generated],
+            &second.position_rows()[..first_generated],
+        );
     }
 
     #[test]
