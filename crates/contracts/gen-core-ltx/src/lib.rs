@@ -35,3 +35,6 @@ pub use ltx_checkpoint::{
     GemmaSourceCheckpoint, GemmaVersionCheck, LtxBundle, LtxBundleBuilder, LtxCheckpointLayout,
     LtxCheckpointMetadata, LtxComponent, LtxConfigRoot, LtxResolvedComponent,
 };
+
+#[cfg(feature = "model-inference-proof")]
+pub mod ltx_windows_proof;
