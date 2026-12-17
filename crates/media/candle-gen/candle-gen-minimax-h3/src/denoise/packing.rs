@@ -1069,6 +1069,67 @@ mod tests {
     }
 
     #[test]
+    fn window_overlap_uses_identical_coordinates_with_different_prompts() {
+        let device = &dev();
+        let geometry = JointGeometry::new(TEST_FRAMES, 4, 6).unwrap();
+        let build = |text: usize| {
+            PackedLayout::build(
+                geometry,
+                [1, 2, 2],
+                &vec![TEXT_TAG; text],
+                2,
+                &[KeyframeAnchor::First],
+                device,
+            )
+            .unwrap()
+        };
+        let first = build(5);
+        let second = build(9);
+        let origin = first.window_media_origin();
+        let restore = |layout: &PackedLayout, video_start, audio_start| {
+            let mut tensors = std::collections::HashMap::new();
+            layout.store_window_layout(&mut tensors).unwrap();
+            PackedLayout::load_window_layout(
+                &mut tensors,
+                geometry,
+                origin,
+                video_start,
+                audio_start,
+                device,
+            )
+            .unwrap()
+        };
+        // The 85-frame advance is five native video chunks and a rounded audio boundary.
+        let left = restore(&first, 0, 0);
+        let right = restore(&second, 25, 142);
+        let left_start = 25 * left.rows_per_frame();
+        let video_overlap = &left.generated_video_rows()[left_start..];
+        for (&a, &b) in video_overlap.iter().zip(right.generated_video_rows()) {
+            assert_eq!(
+                left.position_rows()[a as usize],
+                right.position_rows()[b as usize]
+            );
+        }
+        let audio_frames = geometry.num_audio_latents;
+        for channel in 0..2 {
+            let left_rows =
+                &left.audio_indices()[channel * audio_frames + 142..(channel + 1) * audio_frames];
+            let right_rows = &right.audio_indices()[channel * audio_frames..];
+            for (&a, &b) in left_rows.iter().zip(right_rows) {
+                assert_eq!(
+                    left.position_rows()[a as usize],
+                    right.position_rows()[b as usize]
+                );
+            }
+        }
+        let first_generated = right.audio_indices()[0] as usize;
+        assert_eq!(
+            &right.position_rows()[..first_generated],
+            &second.position_rows()[..first_generated],
+        );
+    }
+
+    #[test]
     fn trailing_scene_preserves_original_targets_and_stays_global_for_veda() {
         use candle_gen::gen_core::veda::contract::TileShape;
 

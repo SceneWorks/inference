@@ -220,6 +220,7 @@ impl Blender<'_> {
 
     fn begin_prediction(&mut self) -> Result<()> {
         if self.conditions.is_none() {
+            self.seal.verify_unchanged()?;
             self.conditions = Some(self.condition()?);
         }
         if self.prepared.is_none() {
