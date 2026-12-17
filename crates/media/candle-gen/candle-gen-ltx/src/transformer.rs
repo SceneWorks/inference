@@ -3995,6 +3995,40 @@ impl AvDiT {
         perturbation: &AvPerturbation,
         scales: &ScaleContext<'_>,
     ) -> Result<(Tensor, Tensor)> {
+        self.forward_conditioned_prepared_timed(
+            video_latent,
+            audio_latent,
+            video_timesteps,
+            audio_sigma,
+            None,
+            video_context,
+            audio_context,
+            video_grid,
+            audio_grid,
+            video_keyframes_mask,
+            prepared,
+            perturbation,
+            scales,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_conditioned_prepared_timed(
+        &self,
+        video_latent: &Tensor,
+        audio_latent: &Tensor,
+        video_timesteps: &Tensor,
+        audio_sigma: f64,
+        audio_timesteps: Option<&Tensor>,
+        video_context: &Tensor,
+        audio_context: &Tensor,
+        video_grid: &Tensor,
+        audio_grid: &Tensor,
+        video_keyframes_mask: Option<&Tensor>,
+        prepared: &PreparedAvRope,
+        perturbation: &AvPerturbation,
+        scales: &ScaleContext<'_>,
+    ) -> Result<(Tensor, Tensor)> {
         prepared.request.validate(
             self.load_id,
             video_latent,
@@ -4016,7 +4050,17 @@ impl AvDiT {
         let v_ts = self
             .video
             .ts_embeds_tokens(video_timesteps, ts_mult, &self.device, scales)?;
-        let a_ts = audio.ts_embeds(audio_sigma, ts_mult, b, &self.device, scales)?;
+        let a_ts = match audio_timesteps {
+            Some(timesteps) => {
+                if timesteps.dims2()? != (b, audio_latent.dim(1)?) {
+                    candle_gen::candle_core::bail!(
+                        "ltx: audio timestep shape must match the audio tokens"
+                    );
+                }
+                audio.ts_embeds_tokens(timesteps, ts_mult, &self.device, scales)?
+            }
+            None => audio.ts_embeds(audio_sigma, ts_mult, b, &self.device, scales)?,
+        };
         self.forward_with_ts(
             video_latent,
             audio_latent,

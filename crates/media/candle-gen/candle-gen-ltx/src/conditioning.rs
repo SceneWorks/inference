@@ -306,6 +306,17 @@ pub fn append_keyframe_clip(
     strength: f32,
     fps: f32,
 ) -> Result<VideoTokenState> {
+    append_keyframe_clip_at(state, clip_latent, frame_offset, strength, fps, 0)
+}
+
+pub(crate) fn append_keyframe_clip_at(
+    state: &VideoTokenState,
+    clip_latent: &Tensor,
+    frame_offset: i32,
+    strength: f32,
+    fps: f32,
+    target_start_row: usize,
+) -> Result<VideoTokenState> {
     if !(0.0..=1.0).contains(&strength) || !strength.is_finite() {
         return Err(Error::Msg(format!(
             "ltx: clip strength must be finite and in [0,1] (got {strength})"
@@ -317,6 +328,14 @@ pub fn append_keyframe_clip(
     let mask = Tensor::full(1.0 - strength, (b, n, 1), state.latent.device())?
         .to_dtype(state.latent.dtype())?;
     let mut pos = keyframe_append_positions(cf, h, w, frame_offset, fps, state.latent.device())?;
+    if target_start_row != 0 {
+        // The reference's own causal first row remains a single frame; its offset is
+        // relative to the incoming clip's absolute frame origin.
+        let t = pos.narrow(1, 0, 1)?;
+        let spatial = pos.narrow(1, 1, 2)?;
+        let shift = (target_start_row * TEMPORAL_SCALE) as f64 / f64::from(fps);
+        pos = Tensor::cat(&[&(t + shift)?, &spatial], 1)?;
+    }
     if b > 1 {
         pos = pos.broadcast_as((b, 3, n, 2))?;
     }
