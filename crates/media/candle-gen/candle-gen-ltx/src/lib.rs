@@ -2931,7 +2931,7 @@ impl Generator for LtxGenerator {
         sink: &mut dyn gen_core::video_windows::VideoWindowSink,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::video_windows::VideoWindowRun> {
-        self.render_windows(req, job, sink, on_progress)
+        windows::with_window_execution(|| self.render_windows(req, job, sink, on_progress))
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
@@ -5281,6 +5281,19 @@ mod tests {
         assert_eq!(g.descriptor().family, "ltx");
         assert_eq!(g.descriptor().backend, "candle");
         assert_eq!(g.descriptor().modality, Modality::Video);
+    }
+
+    #[test]
+    fn ltx23_window_proof_matches_the_lazy_candle_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(root.path().to_path_buf()));
+        let generator = load(&spec).expect("lazy LTX-2.3 provider without weight files");
+        let descriptor = generator.descriptor();
+        assert_eq!(descriptor.id, "ltx_2_3_distilled");
+        assert_eq!(descriptor.backend, "candle");
+        assert!(generator.supports_video_windows());
+        #[cfg(feature = "model-inference-proof")]
+        gen_core_ltx::ltx_windows_proof::assert_windows_provider("candle-cuda", generator.as_ref());
     }
 
     #[test]

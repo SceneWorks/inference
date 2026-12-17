@@ -38,23 +38,25 @@ fn hex(bytes: [u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn wav_writer(path: &Path) -> Result<BufWriter<File>> {
+fn wav_writer(path: &Path, sample_frames: u32) -> Result<BufWriter<File>> {
+    let data_bytes = sample_frames * 8;
     let mut file = BufWriter::new(File::create(path)?);
     file.write_all(b"RIFF")?;
-    file.write_all(&(PCM * 8 + 50).to_le_bytes())?;
+    file.write_all(&(data_bytes + 50).to_le_bytes())?;
     file.write_all(b"WAVEfmt ")?;
-    file.write_all(&16u32.to_le_bytes())?;
+    file.write_all(&18u32.to_le_bytes())?;
     file.write_all(&3u16.to_le_bytes())?;
     file.write_all(&2u16.to_le_bytes())?;
     file.write_all(&RATE.to_le_bytes())?;
     file.write_all(&(RATE * 8).to_le_bytes())?;
     file.write_all(&8u16.to_le_bytes())?;
     file.write_all(&32u16.to_le_bytes())?;
+    file.write_all(&0u16.to_le_bytes())?;
     file.write_all(b"fact")?;
     file.write_all(&4u32.to_le_bytes())?;
-    file.write_all(&PCM.to_le_bytes())?;
+    file.write_all(&sample_frames.to_le_bytes())?;
     file.write_all(b"data")?;
-    file.write_all(&(PCM * 8).to_le_bytes())?;
+    file.write_all(&data_bytes.to_le_bytes())?;
     Ok(file)
 }
 
@@ -121,7 +123,7 @@ struct Capture {
 impl Capture {
     fn new(path: &Path, checkpoint_dirs: Option<(PathBuf, PathBuf)>) -> Self {
         Self {
-            wav: Some(wav_writer(path).unwrap()),
+            wav: Some(wav_writer(path, PCM).unwrap()),
             audio_hash: Sha256::new(),
             video_hash: Sha256::new(),
             peak: 0.0,
@@ -507,6 +509,21 @@ fn verify_paused(
     paused
 }
 
+/// Check the native provider selected by a guarded LTX-2.3 window proof.
+pub fn assert_windows_provider(backend: &str, generator: &dyn Generator) {
+    let (expected_id, expected_backend) = match backend {
+        "candle-cuda" => ("ltx_2_3_distilled", "candle"),
+        "mlx-metal" => ("ltx_2_3", "mlx"),
+        _ => panic!("unknown LTX-2.3 window proof backend {backend}"),
+    };
+    let descriptor = generator.descriptor();
+    assert_eq!(
+        (descriptor.id, descriptor.backend),
+        (expected_id, expected_backend)
+    );
+    assert!(generator.supports_video_windows());
+}
+
 /// Run the matched proof using the native registered case's provider and PNG writer.
 pub fn verify_windows(
     mut factory: impl FnMut() -> Box<dyn Generator>,
@@ -575,8 +592,7 @@ pub fn verify_windows(
         Some((job.workspace.clone(), resume.workspace.clone())),
     );
     let producer = factory();
-    assert_eq!(producer.descriptor().id, "ltx_2_3");
-    assert!(producer.supports_video_windows());
+    assert_windows_provider(backend, producer.as_ref());
     let (run, elapsed) = run_arm(
         producer.as_ref(),
         &request,
@@ -593,6 +609,7 @@ pub fn verify_windows(
     drop(producer);
 
     let consumer = factory();
+    assert_windows_provider(backend, consumer.as_ref());
     let paused = verify_paused(consumer.as_ref(), &request, &resume);
     let mut resumed = Capture::new(&work.path().join("resumed.wav"), None);
     let (run, resumed_elapsed) =
@@ -641,4 +658,39 @@ pub fn verify_windows(
     )
     .unwrap();
     work.close().unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_proof_wav_has_the_58_byte_float_stereo_header() {
+        let output = tempfile::tempdir().unwrap();
+        let path = output.path().join("test.wav");
+        let pcm: Vec<_> = [0.25f32, -0.5, 0.0, -0.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut writer = wav_writer(&path, 2).unwrap();
+        writer.write_all(&pcm).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let bytes = fs::read(path).unwrap();
+        let u16_at = |offset| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
+        let u32_at = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(u32_at(4) as usize, bytes.len() - 8);
+        assert_eq!(&bytes[8..16], b"WAVEfmt ");
+        assert_eq!(u32_at(16), 18);
+        assert_eq!((u16_at(20), u16_at(22)), (3, 2));
+        assert_eq!((u32_at(24), u32_at(28)), (48_000, 384_000));
+        assert_eq!((u16_at(32), u16_at(34), u16_at(36)), (8, 32, 0));
+        assert_eq!(&bytes[38..42], b"fact");
+        assert_eq!((u32_at(42), u32_at(46)), (4, 2));
+        assert_eq!(&bytes[50..54], b"data");
+        assert_eq!(u32_at(54) as usize, pcm.len());
+        assert_eq!(&bytes[58..], pcm);
+    }
 }
