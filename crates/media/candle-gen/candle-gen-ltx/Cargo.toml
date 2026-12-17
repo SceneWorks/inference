@@ -36,6 +36,7 @@ serde_json = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 safetensors = "0.7"
+tempfile = { workspace = true }
 # I2V conditioning-image CRF re-compression (sc-18759 `image_crf`) — JPEG encode/decode as the
 # lossy re-compression step (see `image_crf` module docs for the H.264-parity caveat).
 image = { workspace = true }
@@ -62,10 +63,6 @@ required-features = ["terminal-quant-measurement"]
 [dev-dependencies]
 # Tiny random-init Depth-Anything-V2 for the depth-anchoring step tests (sc-24830).
 candle-gen-depth = { path = "../candle-gen-depth" }
-# RAII fixture roots for the test helpers (sc-17791). A `TempDir` guard removes the tree on
-# `Drop` — including out of a panicking test, which is the only path the old
-# `env::temp_dir().join(..)` + trailing `remove_dir_all` shape ever leaked on.
-tempfile = { workspace = true }
 image = { workspace = true }
 sceneworks-gen-core-testkit = { workspace = true }
 # Shared test-support helpers (sc-9055 / F-069: candle_gen::testkit gpu_peak sampler).

@@ -86,6 +86,7 @@ pub mod upsampler;
 pub mod vae;
 pub mod vocoder;
 pub mod weight_plan;
+mod windows;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1964,7 +1965,6 @@ impl Pipeline {
         drop(stage1_carry);
         drop(video_grid);
         candle_gen::residency::check_cancel(&req.cancel)?;
-        let v_upsample_tr = pipeline::stage2_video_upsample_transition(384 * 1024 * 1024)?;
         let v_renoise_tr = pipeline::stage2_stream_renoise_transition(
             candle_gen::driver::StreamId::Video,
             "stage1_to_stage2_video_renoise",
@@ -1973,26 +1973,8 @@ impl Pipeline {
             candle_gen::driver::StreamId::Audio,
             "stage1_to_stage2_audio_renoise",
         )?;
-        let upsampled = orchestration.learned_upsample(|| {
-            let candle_gen::gen_core::BoundaryState::CleanEstimate { latent, .. } =
-                drivers::apply_candle_stream_transition(
-                    candle_gen::driver::StreamId::Video,
-                    &v_upsample_tr,
-                    candle_gen::gen_core::BoundaryState::CleanEstimate {
-                        latent: vlat,
-                        source: candle_gen::gen_core::EstimateSource::EndpointEvaluation,
-                    },
-                    |clean| {
-                        Ok(stats_vae.normalize_latents(
-                            &upsampler.forward(&stats_vae.denormalize_latents(&clean)?)?,
-                        )?)
-                    },
-                )?
-            else {
-                unreachable!();
-            };
-            Ok(latent)
-        })?;
+        let upsampled = orchestration
+            .learned_upsample(|| pipeline::upsample_stage2_video(vlat, stats_vae, upsampler))?;
         let stage2_video_noise = pipeline::create_noise(
             stage_seeds.video_stage2,
             geometry.t,
@@ -2938,6 +2920,20 @@ impl Generator for LtxGenerator {
         &self.descriptor
     }
 
+    fn supports_video_windows(&self) -> bool {
+        true
+    }
+
+    fn generate_video_windows(
+        &self,
+        req: &GenerationRequest,
+        job: &gen_core::video_windows::VideoWindowRequest,
+        sink: &mut dyn gen_core::video_windows::VideoWindowSink,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::video_windows::VideoWindowRun> {
+        self.render_windows(req, job, sink, on_progress)
+    }
+
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         self.validate_request(req).map(|_| ())
     }
@@ -3179,9 +3175,19 @@ impl LtxGenerator {
         cancel: &gen_core::CancelFlag,
         seed: Option<u64>,
     ) -> gen_core::Result<continuity::CarryRender> {
+        let weights = self.continuity_weight_seal(pipe, plan.audio_enabled(), cancel)?;
+        continuity::CarryRender::new(plan, weights, seed.unwrap_or_else(gen_core::default_seed))
+    }
+
+    fn continuity_weight_seal(
+        &self,
+        pipe: &Pipeline,
+        audio_enabled: bool,
+        cancel: &gen_core::CancelFlag,
+    ) -> gen_core::Result<Arc<gen_core_ltx::ltx_continuity::LtxCarryWeightSeal>> {
         let mut cached = candle_gen::lock_recover(&self.carry_weights);
         let tier = tier::TierPaths::detect(&pipe.root, pipe.gemma_override.as_deref());
-        if plan.audio_enabled() {
+        if audio_enabled {
             if let Some(tier) = &tier {
                 tier.audio_files()?;
             }
@@ -3227,7 +3233,7 @@ impl LtxGenerator {
             weights
         };
         candle_gen::residency::check_cancel(cancel)?;
-        continuity::CarryRender::new(plan, weights, seed.unwrap_or_else(gen_core::default_seed))
+        Ok(weights)
     }
 
     fn generate_report_pending(
