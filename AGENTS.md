@@ -1,15 +1,47 @@
 # Repository Guidelines
 
-## Host scratch and cleanup
+## Host scratch and build folders
 
-- Use the existing `DEV_HOST_ROOT` (`D:\dev-host` on this Windows host) for new
-  scratch work. Use task-owned directories under `t/` and existing dev-host build
-  slots/cache facilities. Do not create new drive-root temp or campaign folders.
-- On Windows, keep model downloads in `E:\huggingface`; generated proof/runtime files go in
-  task-owned work storage. Clean owned disposable files after evidence publication,
-  preserve active work, and report intentionally retained paths. Use the existing
-  dev-host cleanup tooling for legacy migration and abandoned work; never sweep
-  the shared model cache as task cleanup.
+<!-- dev-host -->
+- Each self-hosted host keeps disposable state under one root, `DEV_HOST_ROOT`:
+  `/Volumes/DevHost/dev-host` on each Mac (its own internal volume with a quota)
+  and `D:\dev-host` on the Windows CUDA host. Models stay on Tower at
+  `/Volumes/Models/huggingface/hub` (Windows: `E:\huggingface`).
+- Layout: this host's own state sits under `hosts/<host>/`: `build/` (sticky Cargo
+  build slots), `t/` (scratch and `TMPDIR`), `cache/` (Xcode DerivedData, cargo and
+  Playwright caches) and `locks/`. Shared at the root: `weights/` and `campaigns/`.
+  The daily `dev-host cleanup` deletes idle entries older than 7 days and trims
+  `build/` and `t/` to the budgets in `dev-host.conf`.
+- On a Mac, agent sessions get their build folder automatically. Claude Code runs the
+  `.claude/settings.json` SessionStart hook; Codex runs the `~/.zshenv` block below.
+  Both call `scripts/dev-host/session-env.sh`, which runs `dev-host check` and then
+  exports `CARGO_TARGET_DIR` (this worktree's build slot) and `TMPDIR` from
+  `dev-host env`. Don't build into `<worktree>/target/`. Anywhere else, run
+  `eval "$(dev-host env --project inference --worktree "$PWD")"` before cargo.
+- The Codex block in `~/.zshenv` (host setup, once per Mac; the same block serves the
+  SceneWorks checkouts):
+
+  ```sh
+  if [[ -n ${CODEX_THREAD_ID:-} && ( -z ${CARGO_TARGET_DIR:-} ||
+        ( $CARGO_TARGET_DIR == $DEV_HOST_ROOT/* && $TMPDIR != $DEV_HOST_ROOT/* ) ) ]]; then
+    _dh_top=$(git rev-parse --show-toplevel 2>/dev/null)
+    [[ -x $_dh_top/scripts/dev-host/session-env.sh ]] &&
+      eval "$(CARGO_TARGET_DIR= "$_dh_top"/scripts/dev-host/session-env.sh sh "$CODEX_THREAD_ID")"
+    unset _dh_top
+  fi
+  ```
+
+- Put scratch work in a task-owned directory under `t/`; don't create other
+  drive-root temp, cache or campaign folders. A script line that must keep a
+  machine path outside the root carries a `dev-host: allow-path <reason>` comment.
+- Generated proof/runtime files go in task-owned work storage. Clean owned
+  disposable files after evidence publication, preserve active work, and report
+  intentionally retained paths. Use the existing dev-host cleanup tooling for
+  legacy migration and abandoned work; never sweep the shared model cache as task
+  cleanup.
+- Never search from `/` or `$HOME` (`find /`, `find ~`): the walk reaches iCloud
+  Drive and downloads gigabytes. Name the folders to search.
+<!-- /dev-host -->
 
 ## Project Structure & Module Organization
 
