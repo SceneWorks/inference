@@ -18,30 +18,18 @@ pub fn run_windows(
     cancel: &CancelFlag,
 ) -> Result<VideoWindowRun> {
     check(cancel)?;
-    if plan.job_identity != job_identity(job) {
-        return Err(invalid(
-            "window execution settings differ from the validated plan",
-        ));
-    }
-    let late = 11 - plan.handoff.into_iter().sum::<usize>();
-    validate_pause(job, plan.windows.len(), late)?;
-    let reserve = plan.memory_allowance()?.checkpoint_bytes;
-    let extra = backend.extra_workspace_bytes()?;
-    if job
-        .checkpoint_byte_limit
-        .is_some_and(|limit| limit < reserve.saturating_add(extra))
-    {
-        return Err(invalid(
-            "checkpoint and provider staging exceed the storage reserve",
-        ));
-    }
+    let checkpoint_limit = plan.workspace_limit(job, backend.extra_workspace_bytes()?)?;
+    let keys = plan
+        .keys
+        .as_deref()
+        .ok_or_else(|| invalid("bind conditioning after workspace admission"))?;
     backend.verify_unchanged()?;
     let store = WindowCheckpointStore::open(
         &job.workspace,
         "ltx-checkpoints-v1",
         *b"LTXWIND\x01",
         |name| Slot::parse(name).map(|slot| slot.counts(plan)),
-        job.checkpoint_byte_limit.map(|limit| limit - extra),
+        checkpoint_limit,
         job.require_resume_after_blend_step.is_some(),
     )?;
     backend.begin(store.workspace())?;
@@ -73,6 +61,7 @@ pub fn run_windows(
         cancel,
         store,
         base,
+        keys,
         run,
         require_reuse: job.require_resume_after_blend_step.is_some(),
     }
@@ -162,6 +151,7 @@ struct Runner<'a> {
     cancel: &'a CancelFlag,
     store: WindowCheckpointStore,
     base: [u8; 32],
+    keys: &'a [[u8; 32]],
     run: VideoWindowRun,
     require_reuse: bool,
 }
@@ -864,7 +854,7 @@ impl Runner<'_> {
     fn window_key(&self, window: &LtxWindow, stage: LtxCarryStage) -> [u8; 32] {
         digest(&[
             &self.base,
-            &self.plan.keys[window.index],
+            &self.keys[window.index],
             &[stage_index(stage) as u8],
             &(self.plan.handoff(stage) as u64).to_le_bytes(),
         ])
