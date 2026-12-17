@@ -7,7 +7,7 @@
 //! video, identity, and understanding models, consumed in-process as a Rust library.
 //!
 //! Families: FLUX.1 / FLUX.2, Chroma, Qwen-Image (+ Edit), SDXL, Kolors, Z-Image,
-//! SenseNova-U1 (image); Wan2.2, LTX-2.3, SVD (video); PuLID-FLUX, InstantID (identity);
+//! SenseNova-U1 (image); Wan2.2, LTX-2.3 (video); PuLID-FLUX, InstantID (identity);
 //! JoyCaption, SAM2 (understanding). Adapters: LoRA, LoKr (with stacking), ControlNet,
 //! IP-Adapter. Plus native MLX LoRA/LoKr training and group-wise Q4/Q8 quantization.
 //!

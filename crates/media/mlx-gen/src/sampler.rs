@@ -415,7 +415,8 @@ impl LatentOps for MlxLatentOps {
 /// The guidance-axis op extension (epic 7434 P2, sc-7439) over `mlx_rs::Array` — the twin of the
 /// [`LatentOps`] impl above, backing the backend-neutral [`gen_core::guidance`] library (cfg /
 /// cfg_rescale / full APG) on the MLX backend. These are the exact `mlx_rs::ops` Lens `cfg_rescale`
-/// and Bernini APG already use, now behind the shared trait so the math lives once in gen-core.
+/// and Bernini APG used (both providers since retired), now behind the shared trait so the math
+/// lives once in gen-core.
 ///
 /// The reductions return the **keepdims** tensor (reduced shape, e.g. `[B,seq,1]`), not a physical
 /// full-shape broadcast: MLX broadcasts it natively in the library's downstream elementwise ops, so
@@ -605,11 +606,12 @@ pub struct SamplerRun<'a> {
 ///
 /// An engine supplies its [`gen_core::sampling::ModelSampling`] (`FlowModelSampling` for the
 /// rectified-flow cohort, `DiscreteModelSampling` for the ε/DDPM cohort — SDXL/Kolors,
-/// `EdmModelSampling` for the v-prediction outliers — SVD), its σ schedule, and its model forward (as
-/// `predict`). The `ModelSampling` recombines the raw model output into a denoised `x0` estimate and
-/// supplies the `c_in` input scaling, so the curated solver (Euler / Heun / DPM++ 2M·SDE / UniPC /
-/// ancestral / LCM / DDIM) never sees the prediction type — it integrates `x0` in k-diffusion sigma
-/// space regardless. This is what lets one solver library serve flow, EPS, and EDM engines alike.
+/// `EdmModelSampling` for the v-prediction outliers, e.g. the SVD preset), its σ schedule, and its
+/// model forward (as `predict`). The `ModelSampling` recombines the raw model output into a
+/// denoised `x0` estimate and supplies the `c_in` input scaling, so the curated solver (Euler /
+/// Heun / DPM++ 2M·SDE / UniPC / ancestral / LCM / DDIM) never sees the prediction type — it
+/// integrates `x0` in k-diffusion sigma space regardless. This is what lets one solver library
+/// serve flow, EPS, and EDM engines alike.
 ///
 /// - `run`: the shared [`SamplerRun`] inputs. `run.sampler_name` is the canonical curated solver
 ///   name; unknown / `None` / a non-solver alias falls back to plain Euler (N3 — never hard-fail a
@@ -4015,8 +4017,9 @@ mod tests {
 }
 
 /// Real-backend (MLX `Array`) parity for the gen-core guidance library over [`MlxLatentOps`]
-/// (sc-7439). Proves the trait impl reproduces the bespoke Lens/Bernini MLX combine and the
-/// `apg @ eta=1/nt=0/no-momentum == cfg` invariant on real `Array`, not just `CpuLatentOps`.
+/// (sc-7439). Proves the trait impl reproduces the bespoke (since-retired) Lens/Bernini MLX combine
+/// and the `apg @ eta=1/nt=0/no-momentum == cfg` invariant on real `Array`, not just
+/// `CpuLatentOps`.
 #[cfg(test)]
 mod guidance_ops_tests {
     use super::*;

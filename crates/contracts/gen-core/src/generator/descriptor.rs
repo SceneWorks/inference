@@ -270,11 +270,11 @@ pub enum StagedResidencyAvailability {
 /// shape the catalog has needed (sc-19559).
 ///
 /// Three shapes accreted before this type existed: a **minimum** (SceneWorks'
-/// `limits.hardMinSteps`, sc-19426), an **exact set** (`supported_steps: Vec<u32>`, sc-19502),
-/// and a **ceiling**, which nothing could express at all — SVD's `MAX_STEPS = 200` lived only
-/// inside `mlx-gen-svd`'s and `candle-gen-svd`'s `validate`, so a consumer could not learn the
-/// bound without dispatching a job. Rather than adding a fourth key, the shapes collapse here:
-/// a model is unconstrained, pinned to an exact menu, or bounded by an inclusive range.
+/// `limits.hardMinSteps`, sc-19426), an **exact set** (`supported_steps: Vec<u32>`, sc-19502), and
+/// a **ceiling**, which nothing could express at all — the since-retired SVD-XT providers'
+/// `MAX_STEPS = 200` lived only inside their MLX and Candle `validate`, so a consumer could not
+/// learn the bound without dispatching a job. Rather than adding a fourth key, the shapes collapse
+/// here: a model is unconstrained, pinned to an exact menu, or bounded by an inclusive range.
 ///
 /// **Rejected alternatives.** A separate `max_steps: Option<u32>` beside the existing `Vec<u32>`
 /// was cheaper but lets a descriptor declare `supported_steps: [8]` *and* `max_steps: 4` — a
@@ -306,8 +306,8 @@ pub enum StepSupport {
     /// a descriptor mistake.
     Exact(Vec<u32>),
     /// Any count in `min..=max`, inclusive on both ends. This is the shape a model with a real
-    /// engine bound has: SVD-XT's 200-step ceiling, ACE-Step's 200, MMAudio's 500, Kolors'
-    /// 1100 train timesteps.
+    /// engine bound has: ACE-Step's 200-step ceiling, MMAudio's 500, Kolors' 1100 train
+    /// timesteps.
     ///
     /// `min > max` is an unsatisfiable declaration and is rejected by
     /// [`model_descriptor_errors`](crate::registry::model_descriptor_errors).

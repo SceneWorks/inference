@@ -3,8 +3,8 @@
 //! Unifies:
 //! - HF `CLIPVisionModel` / `CLIPVisionModelWithProjection` (`vision_model.*`, NCHW Conv2d patch
 //!   embed, separate `q_proj`/`k_proj`/`v_proj`, `pre_layrnorm`, optional `post_layernorm` +
-//!   `visual_projection`), loadable from either [`Weights`] (SDXL, FLUX, CLIP, Kolors) or
-//!   [`VarBuilder`] (SVD).
+//!   `visual_projection`), loadable from either [`Weights`] (SDXL, FLUX, CLIP, Kolors) or a
+//!   [`VarBuilder`].
 //! - OpenCLIP `VisionTransformer` (`patch_embedding.weight` Conv-as-Linear, `cls_embedding`,
 //!   `pos_embedding`, `pre_norm`, `transformer.{i}` with fused `to_qkv`, `n_layers_used = Some(31)`
 //!   for SCAIL-2).
@@ -57,12 +57,13 @@ pub struct ClipVisionConfig {
     pub n_layers_used: Option<usize>,
     pub layout: ClipVisionLayout,
     pub head: ClipVisionHead,
-    /// Upcast Q/K/V to f32 for SDPA scores/softmax (SDXL/FLUX/CLIP/Kolors) vs native dtype (SVD).
+    /// Upcast Q/K/V to f32 for SDPA scores/softmax (SDXL/FLUX/CLIP/Kolors) vs native dtype
+    /// (SCAIL-2).
     pub attn_f32: bool,
 }
 
 impl ClipVisionConfig {
-    /// OpenCLIP ViT-H/14 (SDXL IP-Adapter-Plus, SVD body): 1280-wide, 32 layers, 16 heads, patch 14,
+    /// OpenCLIP ViT-H/14 (SDXL IP-Adapter-Plus): 1280-wide, 32 layers, 16 heads, patch 14,
     /// 224px → 257 tokens, exact GELU.
     pub fn vit_h_14() -> Self {
         Self {
@@ -393,8 +394,8 @@ impl ClipVisionTower {
         })
     }
 
-    /// Load an HF or OpenCLIP vision tower from a [`VarBuilder`] (SVD uses HF + `ClsProjected`;
-    /// SCAIL-2 uses OpenCLIP + `n_layers_used = Some(31)`).
+    /// Load an HF or OpenCLIP vision tower from a [`VarBuilder`] (SCAIL-2 uses OpenCLIP +
+    /// `n_layers_used = Some(31)`).
     pub fn from_var_builder(vb: VarBuilder, cfg: &ClipVisionConfig) -> Result<Self> {
         let n_layers = cfg.loaded_layers();
         match cfg.layout {

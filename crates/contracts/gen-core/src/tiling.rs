@@ -615,10 +615,11 @@ pub struct TilePlan {
 ///
 /// ## What it is calibrated from
 ///
-/// Measured on the real z16 Wan VAE (`temporal_scale = 4`) at 832×480 / 36 output frames, decoding the
-/// **same** Krea Realtime latents single-pass and tiled (`mlx-gen-krea-realtime`'s
-/// `decode_tiling_sweep_against_single_pass`). Mean |Δ| against the single-pass reference, in /255,
-/// with highlight-clipping mean/worst:
+/// Measured on the real z16 Wan VAE (`temporal_scale = 4`) at 832×480 / 36 output frames, decoding
+/// the **same** Krea Realtime latents single-pass and tiled (the since-retired
+/// `mlx-gen-krea-realtime`'s `decode_tiling_sweep_against_single_pass`; the provider was removed in
+/// SW-F407 and this table is kept as the calibration evidence). Mean |Δ| against the single-pass
+/// reference, in /255, with highlight-clipping mean/worst:
 ///
 /// | latent tile / overlap | mean abs err | clipping mean / worst |
 /// |---|---|---|
@@ -642,13 +643,14 @@ pub struct TilePlan {
 ///
 /// ⚠️ **For the Wan z16/z48 grids this floor is, today, a no-op.** Floor-on vs floor-off selects an
 /// identical tile in every cell of a 6-bucket × 4-frame-count × 5-budget sweep: the shipped z16
-/// candidate grid bottoms out at a latent-8 tile anyway, and the largest-volume search reaches for it
-/// first. **The change that actually fixed sc-15325 is that `mlx-gen-krea-realtime` and
-/// `mlx-gen-scail2` now call this selector at all** — both previously sized a temporal-only window
-/// from their own local px·frame budget and never saw these candidates. The floor is *prospective
-/// insurance*: it makes the starved window unreachable by a future budget tweak, a new candidate
-/// entry, or a cheaper cost model. Do not "simplify" the engine routing back to a locally-computed
-/// window on the belief that the floor is what protects the picture — it is not; the routing is.
+/// candidate grid bottoms out at a latent-8 tile anyway, and the largest-volume search reaches for
+/// it first. **The change that actually fixed sc-15325 is that `mlx-gen-scail2` (and the
+/// since-retired `mlx-gen-krea-realtime`) now call this selector at all** — both previously sized a
+/// temporal-only window from their own local px·frame budget and never saw these candidates. The
+/// floor is *prospective insurance*: it makes the starved window unreachable by a future budget
+/// tweak, a new candidate entry, or a cheaper cost model. Do not "simplify" the engine routing back
+/// to a locally-computed window on the belief that the floor is what protects the picture — it is
+/// not; the routing is.
 ///
 /// Where the floor is not a no-op is LTX, whose grid does carry latent-3 and latent-6 entries (below),
 /// and any future family whose grid does the same.
@@ -690,9 +692,10 @@ pub struct TilePlan {
 ///
 /// A latent-8 temporal tile costs 76 GiB full-frame at 832×480, which is why the earlier analysis
 /// treated it as a memory trade. It is not: the receptive-field problem is **temporal**, and the
-/// memory can be bought back **spatially** at almost no quality cost. Same VAE, same clip, same latent
-/// tile 8 / overlap 4, varying only the spatial tile — measured on **real generated Krea latents** by
-/// `mlx-gen-krea-realtime`'s `decode_tiling_sweep_against_single_pass` (832×480, 36 output frames):
+/// memory can be bought back **spatially** at almost no quality cost. Same VAE, same clip, same
+/// latent tile 8 / overlap 4, varying only the spatial tile — measured on **real generated Krea
+/// latents** by the since-retired `mlx-gen-krea-realtime`'s
+/// `decode_tiling_sweep_against_single_pass` (832×480, 36 output frames):
 ///
 /// | spatial tile | latent px per tile | mean abs err vs single-pass | per-**column** mean abs err | clipping mean / worst | MLX active peak |
 /// |---|---|---|---|---|---|
@@ -756,8 +759,8 @@ pub const MIN_TEMPORAL_TILE_LATENT_FRAMES: i32 = 8;
 /// shipping points. The half-tile policy cost **31.8–48.5 %** on z16 and **21.1–39.3 %** on z48 for
 /// only **0.30–0.60/255** and **0.10–0.15/255** less error respectively, with unchanged clipping and
 /// peak. That is material wall time for a marginal Wan gain, so the Wan product selectors now choose
-/// [`TemporalOverlapPolicy::Candidate`]. Krea Realtime and SCAIL-2 deliberately retain
-/// [`TemporalOverlapPolicy::HalfTile`]: their sc-15325 correction is quality-oriented, and they share
+/// [`TemporalOverlapPolicy::Candidate`]. SCAIL-2 deliberately retains
+/// [`TemporalOverlapPolicy::HalfTile`]: its sc-15325 correction is quality-oriented, and it shares
 /// the z16 VAE while entering through a separate selector. LTX also retains half-tile overlap under
 /// its separately measured cost/benefit argument above. The full A/B, hashes, and environment are in
 /// `docs/migration/SC_15445_WAN_OVERLAP_AB.md`.
@@ -792,7 +795,7 @@ pub enum TemporalOverlapPolicy {
     /// two-latent-frame floor. This is the Wan product policy after sc-15445.
     Candidate,
     /// Raise overlap to at least half the latent tile. This remains the quality-oriented policy for
-    /// Krea Realtime, SCAIL-2, and LTX.
+    /// SCAIL-2 and LTX.
     HalfTile,
 }
 

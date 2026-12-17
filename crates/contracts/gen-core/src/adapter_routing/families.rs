@@ -447,7 +447,7 @@ pub fn krea_alias_table() -> AdapterAliasTable {
         ])
 }
 
-/// Wan canonical diffusers alias table (Candle Wan, Wan-VACE, Bernini).
+/// Wan canonical diffusers alias table (Candle Wan, Wan-VACE).
 /// Translates native Wan (`self_attn`/`cross_attn`, `q/k/v/o`, `ffn.0/2`, VACE
 /// `before_proj`/`after_proj`, global embedders) to canonical diffusers naming.
 pub fn wan_diffusers_alias_table() -> AdapterAliasTable {
@@ -610,7 +610,7 @@ pub fn wan_diffusers_alias_table() -> AdapterAliasTable {
         ])
 }
 
-/// MLX Wan converted-native alias table (`mlx-gen-wan` `WanTransformer` & `mlx-gen-krea-realtime`).
+/// MLX Wan converted-native alias table (`mlx-gen-wan` `WanTransformer`).
 pub fn wan_mlx_native_alias_table() -> AdapterAliasTable {
     AdapterAliasTable::new("wan-mlx-native-v1")
         .with_strip_prefixes([
@@ -1077,13 +1077,6 @@ pub fn moss_image_alias_table() -> AdapterAliasTable {
 /// FLUX.3 canonical diffusers + Kohya alias table.
 pub fn flux3_alias_table() -> AdapterAliasTable {
     standard_dit_alias_table("flux3-canonical-v1", &["lora_transformer_", "lora_unet_"])
-}
-
-/// Bernini (Wan-based renderer) canonical diffusers alias table.
-pub fn bernini_alias_table() -> AdapterAliasTable {
-    let mut table = wan_diffusers_alias_table();
-    table.table_id = "bernini-canonical-v1".into();
-    table
 }
 
 /// Stable Audio 3 DiT + registered conditioner canonical alias table (`WGT-3`, `SW-7018`).

@@ -99,7 +99,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Scope an explicit attention score-element budget for Wan/Bernini self- and cross-attention.
+/// Scope an explicit attention score-element budget for Wan self- and cross-attention.
 pub fn with_attention_budget<T>(budget: Option<usize>, f: impl FnOnce() -> T) -> T {
     struct Guard(Option<usize>);
     impl Drop for Guard {
@@ -360,8 +360,8 @@ struct WanCrossNagRows {
 /// Normalized Attention Guidance on the Wan text cross-attention of one request (SW-7522): the
 /// negative prompt's projected context ([`WanTransformer::embed_text`] of the expert that runs) and
 /// the query rows. Only the [`NagSpan::target`] video rows are guided; [`NagSpan::shared`] rows
-/// (pinned conditioning frames, VACE reference frames, Bernini's packed source segments) keep the
-/// positive result. Self-attention, the FFN and the time modulation never read the negative prompt.
+/// (pinned conditioning frames, VACE reference frames, packed source segments) keep the positive
+/// result. Self-attention, the FFN and the time modulation never read the negative prompt.
 #[derive(Clone)]
 pub struct WanCrossNag {
     negative: Tensor,
@@ -369,9 +369,8 @@ pub struct WanCrossNag {
 }
 
 impl WanCrossNag {
-    /// Declare NAG for a positive context of `positive_rows` rows (the padded UMT5 caption, or the
-    /// padded prompt-embed stream of a Bernini planner): `negative` is the negative context projected
-    /// by the same expert ([`WanTransformer::embed_text`]) and `queries` the DiT token rows.
+    /// Declare NAG for a positive context of `positive_rows` rows (the padded UMT5 caption):
+    /// `negative` is the negative context projected by the same expert ([`WanTransformer::embed_text`]) and `queries` the DiT token rows.
     pub fn new(
         positive_rows: usize,
         negative: Tensor,
@@ -1235,7 +1234,7 @@ impl WanTransformer {
         )
     }
 
-    /// Build a block-streamed Wan/Bernini DiT backed by [`candle_gen::block_stack::CandleBlockStack`].
+    /// Build a block-streamed Wan DiT backed by [`candle_gen::block_stack::CandleBlockStack`].
     pub fn new_streamed(
         cfg: &TransformerConfig,
         files: Vec<std::path::PathBuf>,
@@ -1462,9 +1461,10 @@ impl WanTransformer {
     /// RoPE `cos`/`sin [L,64]` → predicted velocity `[B,out_c,F,Hl,Wl]`.
     ///
     /// Composed from the three seams below (patch-embed → block-stack/head → unpatchify), byte-identical
-    /// to the previous monolithic body. The seams are exposed additively for the Bernini renderer's
-    /// token-axis packed conditioning (sc-11004), which patch-embeds the target + each source separately
-    /// and runs one packed [`forward_packed`](Self::forward_packed) over the concatenated token axis.
+    /// to the previous monolithic body. The seams were exposed additively for the since-retired
+    /// Bernini renderer's token-axis packed conditioning (sc-11004, retired in SW-F407), which
+    /// patch-embeds the target + each source separately and runs one packed
+    /// [`forward_packed`](Self::forward_packed) over the concatenated token axis.
     pub fn forward(
         &self,
         latents: &Tensor,
@@ -1613,11 +1613,12 @@ impl WanTransformer {
         self.unpatchify_tokens(&out, grid)
     }
 
-    /// Patch-embed `latents [B, in_channels, F, Hl, Wl]` into the DiT token stream `[B, L, dim]` (bf16)
-    /// plus the patch grid `(ppf, pph, ppw)` — the embedding half of [`forward`](Self::forward), exposed
-    /// as a seam for the Bernini renderer (sc-11004), which patch-embeds the noisy target **and** each
-    /// conditioning source separately (each with its own source-id RoPE) and concatenates them on the
-    /// token axis before a single packed forward. `L = ppf·pph·ppw`.
+    /// Patch-embed `latents [B, in_channels, F, Hl, Wl]` into the DiT token stream `[B, L, dim]`
+    /// (bf16) plus the patch grid `(ppf, pph, ppw)` — the embedding half of
+    /// [`forward`](Self::forward), exposed as a seam so a caller can patch-embed a noisy target
+    /// **and** each conditioning source separately (each with its own source-id RoPE) and
+    /// concatenate them on the token axis before a single packed forward (introduced for the
+    /// since-retired Bernini renderer, sc-11004). `L = ppf·pph·ppw`.
     pub fn patch_embed_tokens(&self, latents: &Tensor) -> Result<(Tensor, (usize, usize, usize))> {
         let (b, _c, f, hl, wl) = latents.dims5()?;
         let (pt, ph, pw) = self.cfg.patch;
@@ -1639,15 +1640,15 @@ impl WanTransformer {
         Ok((hidden, (ppf, pph, ppw)))
     }
 
-    /// Run the block stack + output head over a **pre-embedded, pre-packed** token sequence
-    /// `tokens [B, L, dim]` (bf16) with caller-supplied RoPE `cos`/`sin [L, head_dim/2]` and the
-    /// projected cross-attention `context [B, S, dim]` — returning the per-token velocity
-    /// `[B, L, out_channels·∏patch]` (this DiT's dtype) **without** unpatchifying. This is
-    /// [`forward`](Self::forward)'s body minus the patch-embed in / unpatchify out, the seam the Bernini
-    /// renderer (sc-11004) uses: at batch 1 the packed `[sources…, target]` sequence is plain full
-    /// self-attention (the reference's varlen attention with a single `cu_seqlens` segment), so the
-    /// caller assembles the token + RoPE concat, calls this once, then slices the target tokens and
-    /// [`unpatchify_tokens`](Self::unpatchify_tokens) them.
+    /// Run the block stack + output head over a **pre-embedded, pre-packed** token sequence `tokens
+    /// [B, L, dim]` (bf16) with caller-supplied RoPE `cos`/`sin [L, head_dim/2]` and the projected
+    /// cross-attention `context [B, S, dim]` — returning the per-token velocity `[B, L,
+    /// out_channels·∏patch]` (this DiT's dtype) **without** unpatchifying. This is
+    /// [`forward`](Self::forward)'s body minus the patch-embed in / unpatchify out (introduced for
+    /// the since-retired Bernini renderer, sc-11004): at batch 1 a packed `[sources…, target]`
+    /// sequence is plain full self-attention (the reference's varlen attention with a single
+    /// `cu_seqlens` segment), so the caller assembles the token + RoPE concat, calls this once,
+    /// then slices the target tokens and [`unpatchify_tokens`](Self::unpatchify_tokens) them.
     pub fn forward_packed(
         &self,
         tokens: &Tensor,
@@ -1978,7 +1979,8 @@ impl WanTransformer {
 
     /// Unpatchify a per-token velocity `[B, L, out_channels·∏patch]` (with `L = ppf·pph·ppw`) back to a
     /// spatial latent `[B, out_channels, F, Hl, Wl]` (f32) — the tail of [`forward`](Self::forward),
-    /// exposed so the Bernini renderer can unpatchify the **target-sliced** packed output (sc-11004).
+    /// exposed so a packed-conditioning caller can unpatchify the **target-sliced** packed output
+    /// (sc-11004).
     pub fn unpatchify_tokens(&self, out: &Tensor, grid: (usize, usize, usize)) -> Result<Tensor> {
         candle_gen::patchify::unpatchify_3d(
             out,
@@ -2398,9 +2400,9 @@ pub(crate) mod tests {
         println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::nag_guides_only_target_video_rows_of_the_text_cross_attention");
     }
 
-    /// SW-7522 / SW-7521: NAG on the packed forward the Bernini routes run, `[source | target]` on
-    /// the token axis with the target last (a one-frame reference image and a one-frame target: the
-    /// Bernini Image i2i shape). At one text cross-attention the source rows keep the positive-only
+    /// SW-7522: NAG on the packed forward seam, `[source | target]` on the token axis with the
+    /// target last (a one-frame reference image and a one-frame target). At one text
+    /// cross-attention the source rows keep the positive-only
     /// result and the target rows follow the two-branch oracle `(1 + phi) * positive - phi *
     /// negative` (alpha 1, a tau that never clips). Through a one-block DiT, where no later
     /// self-attention mixes the rows again, the source rows of the whole packed forward equal the
@@ -2421,7 +2423,7 @@ pub(crate) mod tests {
         let positive = Tensor::randn(0f32, 1f32, (1, 3, cfg.dim), &dev).unwrap();
         let negative = Tensor::randn(0f32, 1f32, (1, 5, cfg.dim), &dev).unwrap();
         // One latent frame of 2x2 tokens each: four source rows, then four target rows.
-        let queries = gen_core_family::wan_nag::bernini_packed_query_spans(4, 4);
+        let queries = [NagSpan::shared(4), NagSpan::target(4)];
         let nag = WanCrossNag::new(3, negative.clone(), &queries, config.clone()).unwrap();
         let rows = |t: &Tensor, start: usize| t.narrow(1, start, 4).unwrap();
         let dense = |cfg: &TransformerConfig, tensors: HashMap<String, Tensor>| {

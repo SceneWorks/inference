@@ -131,7 +131,8 @@ pub const ANIMA_OFFICIAL_LORAS: ComponentLicense = ComponentLicense {
 
 /// `ByteDance/Bernini-Diffusers` — one combined index supplying six prefixes (two DiT experts, the
 /// planner backbone, the connector, the ViT decoder head and the MAR mask tokens). One repository,
-/// one declaration, so one row.
+/// one declaration, so one row. The Bernini providers were retired in SW-F407; the row is kept as
+/// historical checkpoint attribution, as the Boogu rows were in SW-F384.
 pub const BERNINI_DIFFUSERS: ComponentLicense = ComponentLicense {
     component: "bernini_diffusers",
     source_url: "https://huggingface.co/ByteDance/Bernini-Diffusers",
@@ -612,6 +613,26 @@ pub const IRIS_3B: ComponentLicense = ComponentLicense {
     retrieved: "2026-10-10",
 };
 
+/// `kandinskylab/Kandinsky-ImageSR-2.0` — the baked one-step DiT transformer and pipeline
+/// (SW-7278). The model card front matter at pinned revision
+/// `124c46dec91d01085e2f13cb791bb8ca04ff5722` declares `license: mit`, and the upstream code
+/// repository (`kandinskylab/kandinsky-image-sr` @ `908daa1a26cf942b1ecb06a0b02cab5776e39bb6`)
+/// ships the MIT License (`Copyright (c) 2026 kandinskylab`, `Copyright (c) 2026 gen-ai-team`).
+///
+/// The bundled `vae/` is redistributed from `black-forest-labs/FLUX.1-schnell` under Apache-2.0
+/// (confirmed by both the model card's License section and `vae/config.json`'s `_name_or_path`),
+/// so it resolves separately through [`FLUX1_SCHNELL`] per the redistributed-component rule.
+/// Provider catalogs map `kandinsky_imagesr_2` to `&["kandinsky_imagesr_2", "flux1_schnell"]`.
+pub const KANDINSKY_IMAGESR_2: ComponentLicense = ComponentLicense {
+    component: "kandinsky_imagesr_2",
+    source_url: "https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0",
+    gated: false,
+    declared: "mit",
+    family: "mit",
+    attribution: Some("Kandinsky ImageSR 2.0 \u{a9} 2026 kandinskylab — licensed under MIT"),
+    retrieved: "2026-12-16",
+};
+
 /// `Kwai-Kolors/Kolors-IP-Adapter-Plus`. Unlike its `Kolors-ControlNet-Pose` sibling, which declares
 /// nothing at all, this repository declares `apache-2.0` — so the absence next door is one
 /// repository's omission and not a Kwai-Kolors-wide policy. Its bundled CLIP-ViT-L/14-336 image
@@ -654,9 +675,10 @@ pub const KREA_2_TURBO: ComponentLicense = ComponentLicense {
     retrieved: "2026-08-02",
 };
 
-/// `krea/krea-realtime-video`, loaded through the `SceneWorks/krea-realtime-14b-mlx` re-host. Its
-/// "stock Wan" trio is **Wan 2.1**, not Wan 2.2 — see [`WAN2_1_T2V_14B_DIFFUSERS`], which corrects
-/// the census.
+/// `krea/krea-realtime-video`, which the (SW-F407-retired) Krea Realtime provider loaded through
+/// the `SceneWorks/krea-realtime-14b-mlx` re-host. Its "stock Wan" trio is **Wan 2.1**, not Wan 2.2
+/// — see [`WAN2_1_T2V_14B_DIFFUSERS`], which corrects the census. Kept as historical checkpoint
+/// attribution.
 pub const KREA_REALTIME_VIDEO: ComponentLicense = ComponentLicense {
     component: "krea_realtime_video",
     source_url: "https://huggingface.co/krea/krea-realtime-video",
@@ -1121,7 +1143,8 @@ pub const STABLE_DIFFUSION_XL_BASE_1_0: ComponentLicense = ComponentLicense {
 ///
 /// This row and [`STABLE_DIFFUSION_3_5_LARGE`] are the pair that forced `gated` off the family and
 /// onto the component (sc-16898): **one licence text, two distribution settings**. SVD-XT is
-/// ungated; SD3.5 Large is not.
+/// ungated; SD3.5 Large is not. The SVD-XT providers were retired in SW-F407; the row is kept as
+/// historical checkpoint attribution and as that pair's evidence.
 pub const STABLE_VIDEO_DIFFUSION_IMG2VID_XT: ComponentLicense = ComponentLicense {
     component: "stable_video_diffusion_img2vid_xt",
     source_url: "https://huggingface.co/stabilityai/stable-video-diffusion-img2vid-xt",
@@ -1150,12 +1173,13 @@ pub const T5_V1_1_XXL: ComponentLicense = ComponentLicense {
     retrieved: "2026-08-02",
 };
 
-/// `google/umt5-xxl` and its tokenizer — the text encoder five Wan routes, Bernini and
-/// krea-realtime share.
+/// `google/umt5-xxl` and its tokenizer — the text encoder the Wan routes share (and the retired
+/// Bernini and Krea Realtime providers shared, SW-F407).
 ///
 /// **Not SCAIL-2**, though an earlier revision of this line listed it. Every route above reads a
-/// *standalone stock-Wan* `text_encoder/`: Bernini's converter copies it "verbatim from a base
-/// Wan2.2-T2V-A14B diffusers snapshot" (`candle-gen-bernini/src/convert.rs`), and
+/// *standalone stock-Wan* `text_encoder/`: the retired Bernini converter copied it "verbatim from a
+/// base Wan2.2-T2V-A14B diffusers snapshot" (`candle-gen-bernini/src/convert.rs`, removed in
+/// SW-F407), and
 /// `Wan-AI/Wan2.1-VACE-14B-diffusers` ships the transformer alone, so VACE must be given one.
 /// SCAIL-2's converted snapshot ships its **own bundled** copy whose upstream no source names, which
 /// is why [`SCAIL_2`] omits it and `scail2_umt5` is a pinned hole. Sharing `candle-gen-wan`'s
@@ -1170,7 +1194,8 @@ pub const UMT5_XXL: ComponentLicense = ComponentLicense {
     retrieved: "2026-08-02",
 };
 
-/// `Wan-AI/Wan2.1-T2V-14B-Diffusers` — the "stock Wan" trio krea-realtime reads.
+/// `Wan-AI/Wan2.1-T2V-14B-Diffusers` — the "stock Wan" trio the retired (SW-F407) krea-realtime
+/// provider read, and the Wan 2.1 VAE donor the alternate-decoder rows still reach.
 ///
 /// **This corrects the census**, which grouped krea-realtime's trio under "stock Wan2.2":
 /// `release/real-weight-models.toml` states the re-host is "Wan-2.1-T2V-14B weight-for-weight" and
@@ -1227,8 +1252,8 @@ pub const WAN2_2_I2V_A14B: ComponentLicense = ComponentLicense {
 };
 
 /// `Wan-AI/Wan2.2-T2V-A14B` (and its `-Diffusers` sibling) — two expert checkpoints, and the
-/// standalone stock-Wan2.2 directory the Bernini converter deliberately reads in preference to
-/// Bernini's own bundled UMT5 copy.
+/// standalone stock-Wan2.2 directory the (SW-F407-retired) Bernini converter deliberately read in
+/// preference to Bernini's own bundled UMT5 copy.
 ///
 /// The repository states its own position on outputs: "The models in this repository are licensed
 /// under the Apache 2.0 License. We claim no rights over the your generated contents" (typo the
@@ -1456,6 +1481,7 @@ pub const MEDIA_COMPONENT_LICENSES: &[ComponentLicense] = &[
     INSTANTID,
     IP_ADAPTER,
     IRIS_3B,
+    KANDINSKY_IMAGESR_2,
     KOLORS_IP_ADAPTER_PLUS,
     KREA_2_RAW,
     KREA_2_TURBO,
@@ -1528,8 +1554,9 @@ mod tests {
     fn every_row_is_in_the_slice_and_resolves_by_key() {
         // The sync preserves the 77 shared rows plus all three FLUX3 and all three MOSS rows;
         // sc-24213 adds Supra2-IMG, Flan-T5-Base and sd-vae-ft-mse: 83 -> 86. SW-7099 adds
-        // MiniMax-H3-Image-PE: 87. SW-7090 adds MiniMax-H3-Image: 88.
-        assert_eq!(MEDIA_COMPONENT_LICENSES.len(), 89);
+        // MiniMax-H3-Image-PE: 87. SW-7090 adds MiniMax-H3-Image: 88. SW-7485 adds Ideogram 4.6
+        // Dev: 89. SW-7278 adds Kandinsky ImageSR 2.0: 90.
+        assert_eq!(MEDIA_COMPONENT_LICENSES.len(), 90);
         for row in MEDIA_COMPONENT_LICENSES {
             assert_eq!(
                 resolve_component(MEDIA_COMPONENT_LICENSES, row.component),
@@ -1784,12 +1811,13 @@ mod tests {
             ("qwen_image_qwen2_5_vl", "UNDETERMINED"),
             // These three are SCAIL-2's own **bundled** auxiliaries, and they stay holes. Reusing
             // `candle-gen-wan`'s `Umt5Encoder` / `WanVae16` modules is not evidence of provenance:
-            // Bernini's converter states it copies the stock Wan2.2 `text_encoder/` and `vae/`
-            // "verbatim from a base Wan2.2-T2V-A14B diffusers snapshot"
-            // (`candle-gen-bernini/src/convert.rs`) and `Wan-AI/Wan2.1-VACE-14B-diffusers` ships the
-            // transformer alone, so both of those are established reads of a named upstream. The
-            // converted `SceneWorks/scail2-mlx` snapshot ships its own copies and no source names
-            // where they came from — see [`SCAIL_2`]. sc-16667 re-checked this and left the keys.
+            // the retired Bernini converter stated it copied the stock Wan2.2 `text_encoder/` and
+            // `vae/` "verbatim from a base Wan2.2-T2V-A14B diffusers snapshot"
+            // (`candle-gen-bernini/src/convert.rs`, removed in SW-F407) and
+            // `Wan-AI/Wan2.1-VACE-14B-diffusers` ships the transformer alone, so both of those are
+            // established reads of a named upstream. The converted `SceneWorks/scail2-mlx` snapshot
+            // ships its own copies and no source names where they came from — see [`SCAIL_2`].
+            // sc-16667 re-checked this and left the keys.
             ("scail2_umt5", "UNDETERMINED"),
             ("scail2_open_clip_vit_h", "UNDETERMINED"),
             ("scail2_wan2_1_vae", "UNDETERMINED"),
@@ -1937,6 +1965,8 @@ mod tests {
         // docs/licensing/sw-7099-minimax-h3-image-pe-licence-evidence.md.
         // SW-7485 read the pinned Ideogram 4.6 license on 2026-12-09. See
         // docs/licensing/sw-7485-ideogram-4-6-licence-evidence.md.
+        // SW-7278 read the pinned Kandinsky ImageSR 2.0 model card and LICENSE on 2026-12-16. See
+        // docs/licensing/sw-7278-kandinsky-imagesr-2-licence-evidence.md.
         const EVIDENCE_PACK_DATES: &[&str] = &[
             "2026-08-02",
             "2026-08-12",
@@ -1949,6 +1979,7 @@ mod tests {
             "2026-10-20",
             "2026-11-10",
             "2026-12-09",
+            "2026-12-16",
         ];
         for row in MEDIA_COMPONENT_LICENSES {
             assert!(

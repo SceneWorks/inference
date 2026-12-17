@@ -4,7 +4,9 @@ import hashlib
 from pathlib import PurePosixPath
 
 WAN = "wan-curated-tier1"
-MOCHI_SVD = "mochi-svd-tier1"
+# Formerly "mochi-svd-tier1": SW-F407 retired SVD, so the cohort and its selector are Mochi-only.
+# Retained receipts keep the old selector in their recorded protocol strings.
+MOCHI = "mochi-tier1"
 SCAIL = "scail2-tier1"
 VIDEO_BASE = "c7911db0e6cdcc41762326e2f8aad7e60634c2a1"
 
@@ -24,12 +26,9 @@ CASES = {
                 Case("mlx-a14b-i2v-swapped-heun", "wan", "mlx-a14b-i2v"),
                 Case("mlx-ti2v5b-t2v-heun", "wan", "mlx-ti2v5b")),
         "candle-cuda": (Case("cuda-ti2v5b-t2v-heun", "wan", "cuda-ti2v5b"),)},
-    MOCHI_SVD: {
-        "mlx": (Case("mlx-mochi-masked-euler", "mochi", "mochi", 2),
-                Case("mlx-svd-native-euler", "svd", "mlx-svd"), Case("mlx-svd-heun", "svd", "mlx-svd")),
-        "candle-cuda": (Case("cuda-mochi-masked-euler", "mochi", "mochi", 2),
-                        Case("cuda-svd-euler-cfg", "svd", "cuda-svd"), Case("cuda-svd-euler-single", "svd", "cuda-svd"),
-                        Case("cuda-svd-heun-cfg", "svd", "cuda-svd"))},
+    MOCHI: {
+        "mlx": (Case("mlx-mochi-masked-euler", "mochi", "mochi", 2),),
+        "candle-cuda": (Case("cuda-mochi-masked-euler", "mochi", "mochi", 2),)},
     SCAIL: {
         "mlx": (Case("mlx-scail2-animation-unipc", "scail2", "scail2-bf16"),
                 Case("mlx-scail2-replacement-dpmpp", "scail2", "scail2-bf16")),
@@ -38,16 +37,15 @@ CASES = {
 }
 BY_NAME = {case.name: case for lanes in CASES.values() for cases in lanes.values() for case in cases}
 FQN = {"wan": "wan_pair_fixture::curated_tier1", "mochi": "video_pair_fixture::curated_tier1",
-       "svd": "video_pair_fixture::curated_tier1", "scail2": "generate::scail_pair_fixture::curated_tier1"}
-WEIGHT_FILE = {"mochi": "transformer/model.safetensors", "mlx-svd": "unet/diffusion_pytorch_model.fp16.safetensors",
-               "cuda-svd": "unet/diffusion_pytorch_model.safetensors", "scail2-bf16": "dit.safetensors"}
-DIRECTORY = {WAN: "wan_pair", MOCHI_SVD: "ms_pair", SCAIL: "scail_pair"}
+       "scail2": "generate::scail_pair_fixture::curated_tier1"}
+WEIGHT_FILE = {"mochi": "transformer/model.safetensors", "scail2-bf16": "dit.safetensors"}
+DIRECTORY = {WAN: "wan_pair", MOCHI: "ms_pair", SCAIL: "scail_pair"}
 
 
 def fixture(model):
     if model == "wan":
         from scripts.ci.wan_pair import fixture
-    elif model in ("mochi", "svd"):
+    elif model == "mochi":
         from scripts.ci.ms_pair import fixture
     elif model == "scail2":
         from scripts.ci.scail_pair import fixture

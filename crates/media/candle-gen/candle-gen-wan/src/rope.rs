@@ -87,9 +87,11 @@ pub use candle_gen::rope::apply_interleaved_rope as apply_rope;
 /// source-id phase, which reads `head_dim` directly rather than a `TransformerConfig`.
 const ROPE_THETA: f64 = 10000.0;
 
-/// Compose the Bernini **source-id** rotary phase (`use_src_id_rotary_emb`) onto a precomputed spatial
-/// RoPE `(cos, sin)` (each `[L, head_dim/2]` from [`WanRope::cos_sin`]) — the candle sibling of
-/// `mlx-gen-bernini`'s `rope::apply_source_id`.
+/// Compose a **source-id** rotary phase (`use_src_id_rotary_emb`) onto a precomputed spatial RoPE
+/// `(cos, sin)` (each `[L, head_dim/2]` from [`WanRope::cos_sin`]) for a token-axis packed
+/// conditioning segment. Introduced for the Bernini renderer (sc-11004, retired in SW-F407);
+/// retained because the packed-forward seam tests in [`crate::transformer`] use it to build a
+/// distinct source segment.
 ///
 /// Upstream (`transformer_wan.py:282-289`) computes a per-source phase
 /// `get_1d_rotary_pos_embed(head_dim, pos=source_id)` — a complex unit-modulus vector
@@ -132,27 +134,6 @@ pub fn apply_source_id(
         .broadcast_mul(&cos_id)?
         .add(&cos_sp.broadcast_mul(&sin_id)?)?;
     Ok((cos_out, sin_out))
-}
-
-/// Assign source-ids to `n` conditioning sources (the noisy target separately keeps id 0) — the candle
-/// sibling of `mlx-gen-bernini`'s `rope::assign_source_ids`. Mirrors upstream `_make_sids`
-/// (`wan_diffusion.py:369-374`): ids start at 1; when `interpolate` is on and `n > max_trained`, the ids
-/// are evenly spread into the trained range `[1, max_trained]` via `linspace(1, max_trained, n)`
-/// (fractional) instead of extrapolating past the largest id seen in training; otherwise they are the
-/// integers `1..=n`.
-pub fn assign_source_ids(n: usize, max_trained: f64, interpolate: bool) -> Vec<f64> {
-    if n == 0 {
-        return Vec::new();
-    }
-    if interpolate && n as f64 > max_trained {
-        if n == 1 {
-            return vec![1.0];
-        }
-        let step = (max_trained - 1.0) / (n as f64 - 1.0);
-        (0..n).map(|i| 1.0 + step * i as f64).collect()
-    } else {
-        (1..=n).map(|i| i as f64).collect()
-    }
 }
 
 #[cfg(test)]
@@ -224,26 +205,5 @@ mod tests {
         let want_cos = theta_sp_cos * pc - theta_sp_sin * ps;
         let got_cos = cos1.flatten_all().unwrap().to_vec1::<f32>().unwrap()[row * half + k];
         assert!((got_cos - want_cos).abs() < 1e-5, "{got_cos} vs {want_cos}");
-    }
-
-    /// `assign_source_ids`: integers in-range, `linspace(1, max_trained, n)` when interpolating past the
-    /// trained range, integers past the range when interpolation is off. Ported from mlx-gen-bernini.
-    #[test]
-    fn assign_source_ids_integer_and_interpolated() {
-        assert_eq!(assign_source_ids(3, 5.0, true), vec![1.0, 2.0, 3.0]);
-        assert_eq!(
-            assign_source_ids(5, 5.0, true),
-            vec![1.0, 2.0, 3.0, 4.0, 5.0]
-        );
-        let ids = assign_source_ids(9, 5.0, true);
-        assert_eq!(ids.len(), 9);
-        assert_eq!(ids[0], 1.0);
-        assert_eq!(*ids.last().unwrap(), 5.0);
-        assert!((ids[1] - 1.5).abs() < 1e-9);
-        assert_eq!(
-            assign_source_ids(7, 5.0, false),
-            (1..=7).map(|i| i as f64).collect::<Vec<_>>()
-        );
-        assert_eq!(assign_source_ids(0, 5.0, true), Vec::<f64>::new());
     }
 }

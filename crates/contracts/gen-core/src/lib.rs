@@ -360,8 +360,8 @@ pub use latent_codec::{
     H3_VIDEO_TILING_LAW, KL2D_16CH_TILING_LAW, KL2D_FLUX2_TILING_LAW, KL2D_FLUX3_TILING_LAW,
     KL2D_SDXL_TILING_LAW, LTX_AUDIO_VAE_TILING_LAW, LTX_DIFF_VAE_TILING_LAW, LTX_TILING_LAW,
     MOCHI_TILING_LAW, PID_OVERRIDE_TILING_LAW, QWEN_IMAGE_2_1_TILING_LAW, QWEN_IMAGE_TILING_LAW,
-    SCAIL2_TILING_LAW, SEEDVR2_TILING_LAW, SVD_TILING_LAW, WAN_VAE16_CAUSAL_TILING_LAW,
-    WAN_VAE16_TILING_LAW, WAN_VAE22_TILING_LAW,
+    SCAIL2_TILING_LAW, SEEDVR2_TILING_LAW, WAN_VAE16_CAUSAL_TILING_LAW, WAN_VAE16_TILING_LAW,
+    WAN_VAE22_TILING_LAW,
 };
 pub use license::components::MEDIA_COMPONENT_LICENSES;
 pub use license::families::LICENSE_FAMILIES;
@@ -557,8 +557,8 @@ pub use transcribe::{
     TranscriptOutput, TranscriptSegment, TranscriptWord,
 };
 pub use transform::{
-    CompletedTransform, InputBudget, InputSizing, TargetSize, Transform, TransformCapabilities,
-    TransformDescriptor, TransformRequest,
+    CompletedTransform, InputBudget, InputSizing, KandinskyImageSrOptions, TargetSize, Transform,
+    TransformCapabilities, TransformDescriptor, TransformRequest,
 };
 
 /// gen-core's package version, for the version-skew runtime guard (sc-4482).

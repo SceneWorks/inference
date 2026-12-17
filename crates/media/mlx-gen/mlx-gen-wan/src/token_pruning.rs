@@ -21,10 +21,11 @@
 //!
 //! # No new kernel, and no data-dependent shape
 //!
-//! The gather is `take_axis` with a host-built index vector — the idiom this crate already uses for its
-//! sequence slicing (`chunk::slice_axis0`) and its RoPE halves (`rope::rope_apply`). The restore is a
-//! `concatenate_axis` + `take_axis` round-trip, the same primitive-free scatter `mlx-gen-bernini`'s
-//! `mar::scatter_rows` uses. Nothing here needs a Metal kernel that does not already ship.
+//! The gather is `take_axis` with a host-built index vector — the idiom this crate already uses for
+//! its sequence slicing (`chunk::slice_axis0`) and its RoPE halves (`rope::rope_apply`). The
+//! restore is a `concatenate_axis` + `take_axis` round-trip, the same primitive-free scatter the
+//! (since-retired) Bernini planner's `mar::scatter_rows` used. Nothing here needs a Metal kernel
+//! that does not already ship.
 //!
 //! The keep-set is **positional**: it comes from
 //! [`TokenDropStride::keeps_token_at_phase`](mlx_gen::gen_core::TokenDropStride::keeps_token_at_phase),
@@ -44,11 +45,11 @@
 //! # Restored before the block returns, which is what keeps everything downstream valid
 //!
 //! Each block restores the full token count before returning. That is not incidental tidiness: the
-//! packed Bernini forward unpacks its target tokens by **position** (`total - l_t .. total`),
-//! `unpatchify` needs all `L` rows, `apply_head` broadcasts a modulation against the token axis, and
-//! [`crate::feature_cache`]'s retained residual is shape-guarded against the live stream. Restoring
-//! inside the block leaves every one of those assumptions untouched, so the two approximate mechanisms
-//! compose without either knowing about the other.
+//! packed-conditioning forward seam unpacks its target tokens by **position** (`total - l_t ..
+//! total`), `unpatchify` needs all `L` rows, `apply_head` broadcasts a modulation against the token
+//! axis, and [`crate::feature_cache`]'s retained residual is shape-guarded against the live stream.
+//! Restoring inside the block leaves every one of those assumptions untouched, so the two
+//! approximate mechanisms compose without either knowing about the other.
 //!
 //! # The keep-set rotates per block and per step, and it has to
 //!

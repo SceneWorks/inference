@@ -6,10 +6,6 @@
       "rope": "shared fused: rope::apply_rope ANIMA_ROPE split-half BSHD native (DiT, conditioner, text encoder); exact",
       "modulate": "shared fused: modulate::adaln_chain Layer native (Cosmos AdaLayerNormZero / AdaLayerNorm); exact"
     },
-    "candle-gen-bernini": {
-      "rope": "shared fused: rope::apply_rope split-half BSHD native (Qwen2.5-VL M-RoPE apply_mrope; vision tower vision_rope); exact",
-      "modulate": "shared fused: modulate::adaln_chain Layer f32 with f32 weight/bias (clip_diff ResBlock / FinalLayer, [N,1,W]); exact"
-    },
     "candle-gen-chroma": {
       "rope": "shared fused: rope::apply_interleaved_rope (RopeTable::apply, f32; CUDA within one product rounding of rope_i); exact on CPU",
       "modulate": "shared fused: modulate::adaln_chain Layer f32, modulated in f32; exact"
@@ -33,6 +29,10 @@
     "candle-gen-iris": {
       "rope": "shared fused: rope::apply_rope interleaved BSHD f32 (Rope::apply; apply_rope_reference in forced-composable regions); exact",
       "modulate": "shared fused: modulate::adaln Rms f32-copy weight f32 (RmsNorm::rms_modulate, torch promotion as direct scale); composable under autograd/forced-composable; pit modulates composable (no norm)"
+    },
+    "candle-gen-kandinsky-imagesr": {
+      "rope": "shared fused: rope::apply_rope interleaved BSHD f32 (3D interleaved RoPE over F32 QK RMSNorm output); exact",
+      "modulate": "shared fused: modulate::adaln_chain Layer f32, modulate_in F32, output compute_dtype (blocks and OutLayer); exact"
     },
     "candle-gen-kolors": {
       "rope": "shared fused: rope::apply_rope interleaved BSHD native, rotary_dim 64/128 on fused-QKV views (ChatGLM3); exact",

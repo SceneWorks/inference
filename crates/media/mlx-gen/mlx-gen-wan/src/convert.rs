@@ -680,16 +680,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The Bernini renderer inference knobs preserved beside the converted snapshot (consumed by the
-/// sc-4706 provider; the loadable `config.json` carries only the Wan2.2 architecture).
-const BERNINI_RENDERER_SIDECAR: &str = "bernini_renderer.json";
-
 /// Diffusers `WanTransformer3DModel` keys → mlx-gen **internal** `WanTransformer` keys (sc-4705).
 ///
 /// This is the inverse of [`crate::adapters`]'s internal→diffusers `normalize`, composed with the
 /// `patch_embedding` conv→Linear reshape that [`sanitize_wan_transformer`] already applies. It lets a
-/// diffusers-layout Wan2.2 transformer (here: a Bernini renderer DiT, shipped diffusers-named in the
-/// combined `bernini/` index) load through the validated dual-expert [`crate::pipeline`] /
+/// diffusers-layout Wan2.2 transformer load through the validated dual-expert [`crate::pipeline`] /
 /// [`crate::transformer::WanTransformer::from_weights`] path — the same path the native
 /// `convert_t2v_14b` output uses.
 ///
@@ -775,159 +770,6 @@ pub fn sanitize_wan_transformer_diffusers(
     Ok(out)
 }
 
-/// Pull one renderer expert out of the combined Bernini `bernini/` index: every tensor whose key
-/// starts with `prefix` (`diff_dec.transformer.` = high-noise / `diff_dec_low.transformer_2.` = low),
-/// the prefix stripped. Reads shard-by-shard and keeps only the matching (lazy, mmap-backed) arrays,
-/// so the ~168 GB of non-renderer weights (MLLM / T5 / VAE / connector / vit_decoder) packed in the
-/// same shards are never materialized.
-fn extract_bernini_expert(bernini_dir: &Path, prefix: &str) -> Result<HashMap<String, Array>> {
-    let mut shards: Vec<PathBuf> = std::fs::read_dir(bernini_dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("safetensors"))
-        .filter(|p| !mlx_gen::gen_core::weightsmeta::is_hidden_file(p))
-        .collect();
-    shards.sort();
-    if shards.is_empty() {
-        return Err(Error::Msg(format!(
-            "assemble_bernini_renderer_snapshot: no .safetensors shards under {}",
-            bernini_dir.display()
-        )));
-    }
-    let mut out = HashMap::new();
-    for shard in &shards {
-        let w = Weights::from_file(shard)?;
-        for k in w.keys() {
-            if let Some(rest) = k.strip_prefix(prefix) {
-                out.insert(rest.to_string(), w.require(k)?.clone());
-            }
-        }
-    }
-    if out.is_empty() {
-        return Err(Error::Msg(format!(
-            "assemble_bernini_renderer_snapshot: no keys with prefix '{prefix}' under {} \
-             (expected a ByteDance/Bernini-Diffusers `bernini/` index)",
-            bernini_dir.display()
-        )));
-    }
-    Ok(out)
-}
-
-/// The Bernini renderer knobs, read from the package `config.json` where present, else the upstream
-/// `BerniniRendererConfig` defaults. The provider (sc-4706) reads these for the source-id rotary,
-/// expert-switch boundary, and flow shift.
-fn bernini_renderer_knobs(pkg: &Path) -> serde_json::Value {
-    use serde_json::json;
-    let cfg: serde_json::Value = mlx_gen::gen_core::__model_input_reader!(
-std::fs::read(pkg.join("config.json")),
-"crates/media/mlx-gen/mlx-gen-wan/src/convert.rs::bernini_renderer_knobs::std::fs::read@35049",
-ArtifactInput,
-pkg.join("config.json"),
-|__model_input_path| std::fs::read(__model_input_path)
-)
-    .ok()
-    .and_then(|b| serde_json::from_slice(&b).ok())
-    .unwrap_or_else(|| json!({}));
-    let f = |k: &str, d: f64| cfg.get(k).and_then(serde_json::Value::as_f64).unwrap_or(d);
-    let b = |k: &str, d: bool| cfg.get(k).and_then(serde_json::Value::as_bool).unwrap_or(d);
-    let i = |k: &str, d: i64| cfg.get(k).and_then(serde_json::Value::as_i64).unwrap_or(d);
-    json!({
-        "switch_dit_boundary": f("switch_dit_boundary", 0.875),
-        "shift": f("shift", 3.0),
-        "use_src_id_rotary_emb": b("use_src_id_rotary_emb", true),
-        "interpolate_src_id": b("interpolate_src_id", true),
-        "max_trained_src_id": i("max_trained_src_id", 5),
-        "max_sequence_length": i("max_sequence_length", 512),
-        "flow_shift": f("flow_shift", 5.0),
-    })
-}
-
-/// Assemble a native MLX **Bernini renderer** snapshot from a `ByteDance/Bernini-Diffusers` package
-/// (sc-4705). The renderer is Wan2.2-T2V-A14B verbatim, finetuned; the only Bernini-specific weights
-/// are the two dual-expert DiTs, which the full package bundles into one combined `bernini/` index
-/// (38 F32 shards) under the `diff_dec.transformer.` (high-noise) and `diff_dec_low.transformer_2.`
-/// (low-noise) prefixes. The stock Wan2.2 UMT5 / z16 VAE / tokenizer — which the reference
-/// `BerniniRendererModel` itself loads from its `wan22_base` — are reused from a converted base-Wan
-/// snapshot (`base_wan_snapshot`, a [`convert_t2v_14b`] output) rather than re-derived.
-///
-/// Emits the dual-expert layout the existing `wan2_2_t2v_14b` provider loads:
-///   - `high_noise_model.safetensors` ← `diff_dec.transformer.*` → internal → bf16 (+ optional Q4/Q8)
-///   - `low_noise_model.safetensors`  ← `diff_dec_low.transformer_2.*` → internal → bf16 (+ Q4/Q8)
-///   - `t5_encoder.safetensors`, `vae.safetensors`, `tokenizer.json` ← `base_wan_snapshot` (link or copy)
-///   - `config.json` (the loadable `wan22_t2v_14b` preset) + `bernini_renderer.json` (Bernini knobs)
-///
-/// `link == true` symlinks the shared components (zero-copy; the engine resolves symlinks); `false`
-/// copies them (a portable, self-contained snapshot). The extracted DiTs are always written fresh
-/// (they are F32 in the package and re-saved bf16, halving them). Idempotent: existing targets are
-/// replaced.
-pub fn assemble_bernini_renderer_snapshot(
-    out_dir: impl AsRef<Path>,
-    bernini_diffusers_dir: impl AsRef<Path>,
-    base_wan_snapshot: impl AsRef<Path>,
-    quantize: Option<(i32, i32)>,
-    link: bool,
-) -> Result<PathBuf> {
-    let out_dir = out_dir.as_ref();
-    let pkg = bernini_diffusers_dir.as_ref();
-    let base = base_wan_snapshot.as_ref();
-
-    let bernini_dir = pkg.join("bernini");
-    if !bernini_dir.is_dir() {
-        return Err(Error::Msg(format!(
-            "assemble_bernini_renderer_snapshot: no `bernini/` dir under {} (point at a \
-             ByteDance/Bernini-Diffusers snapshot root)",
-            pkg.display()
-        )));
-    }
-    // The stock Wan2.2 components Bernini-R reuses (the reference loads T5/VAE from `wan22_base`).
-    const SHARED: [&str; 3] = [
-        "t5_encoder.safetensors",
-        "vae.safetensors",
-        "tokenizer.json",
-    ];
-    for name in SHARED {
-        if !base.join(name).is_file() {
-            return Err(Error::Msg(format!(
-                "assemble_bernini_renderer_snapshot: base snapshot {} is missing {name} (point at a \
-                 convert_t2v_14b output — Bernini-R reuses the stock Wan2.2 T5/VAE/tokenizer)",
-                base.display()
-            )));
-        }
-    }
-
-    std::fs::create_dir_all(out_dir)?;
-
-    // 1. The two renderer experts: diffusers → internal → bf16 (+ optional Q4/Q8). Done one at a
-    //    time so only one expert's tensors are materialized at the save eval.
-    for (prefix, out_name) in [
-        ("diff_dec.transformer.", "high_noise_model.safetensors"),
-        ("diff_dec_low.transformer_2.", "low_noise_model.safetensors"),
-    ] {
-        let raw = extract_bernini_expert(&bernini_dir, prefix)?;
-        let mut expert = sanitize_wan_transformer_diffusers(&raw)?;
-        drop(raw);
-        cast_map(&mut expert, Dtype::Bfloat16)?;
-        let expert = match quantize {
-            Some((bits, group)) => quantize_wan_transformer(expert, bits, group)?,
-            None => expert,
-        };
-        save_map(out_dir.join(out_name), &expert)?;
-    }
-
-    // 2. Loadable Wan2.2 config + preserved Bernini renderer knobs.
-    write_json(out_dir.join("config.json"), &wan22_t2v_14b_config(quantize))?;
-    write_json(
-        out_dir.join(BERNINI_RENDERER_SIDECAR),
-        &bernini_renderer_knobs(pkg),
-    )?;
-
-    // 3. Shared stock-Wan2.2 components (link or copy).
-    for name in SHARED {
-        place_component(&out_dir.join(name), &base.join(name), link)?;
-    }
-
-    Ok(out_dir.to_path_buf())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,7 +789,7 @@ mod tests {
     /// sc-4705: diffusers `WanTransformer3DModel` keys → internal `WanTransformer` keys is a faithful
     /// bijection (one representative tensor per pattern), and the patch-embed conv flattens to a Linear.
     #[test]
-    fn bernini_diffusers_key_map() {
+    fn wan_diffusers_key_map() {
         let lin = |o: i32, i: i32| Array::ones::<f32>(&[o, i]).unwrap();
         let vec = |n: i32| Array::ones::<f32>(&[n]).unwrap();
         let raw = m(&[

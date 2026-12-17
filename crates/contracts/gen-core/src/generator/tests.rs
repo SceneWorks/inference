@@ -1382,9 +1382,9 @@ fn supported_steps_is_a_set_not_a_range() {
     );
 }
 
-/// sc-19559 — the ceiling. SVD-XT's `MAX_STEPS = 200` used to live only inside the two SVD
-/// providers' `validate`; the shared floor now enforces the advertised range, and refuses on
-/// BOTH ends of it.
+/// sc-19559 — the ceiling. The (since-retired) SVD-XT providers' `MAX_STEPS = 200` used to live
+/// only inside their `validate`; the shared floor now enforces the advertised range, and refuses
+/// on BOTH ends of it.
 ///
 /// The `200` boundary pair is the load-bearing part: an off-by-one that made the range
 /// exclusive would refuse the model's own top count, and one that never fired would admit
@@ -1397,7 +1397,7 @@ fn an_advertised_step_range_refuses_both_ends_and_admits_the_interior() {
     };
     let at = |steps: Option<u32>| {
         bounded.validate_request(
-            "svd_xt",
+            "bounded_fixture",
             &GenerationRequest {
                 steps,
                 ..base_req()
@@ -1416,7 +1416,9 @@ fn an_advertised_step_range_refuses_both_ends_and_admits_the_interior() {
     for bad in [1, 201, 10_000] {
         let err = at(Some(bad)).unwrap_err().to_string();
         assert!(
-            err.contains("svd_xt") && err.contains(&bad.to_string()) && err.contains("2..=200"),
+            err.contains("bounded_fixture")
+                && err.contains(&bad.to_string())
+                && err.contains("2..=200"),
             "the refusal must name the model, the request and the legal range: {err}"
         );
     }

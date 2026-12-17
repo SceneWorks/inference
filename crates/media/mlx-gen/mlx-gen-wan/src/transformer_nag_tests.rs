@@ -209,9 +209,8 @@ fn nag_guides_only_target_video_rows_of_the_text_cross_attention() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::nag_tests::nag_guides_only_target_video_rows_of_the_text_cross_attention");
 }
 
-/// SW-7522 / SW-7521: NAG on the packed forward the Bernini routes run, `[source | target]` on the
-/// token axis with the target last (a one-frame reference and a one-frame target: the Bernini Image
-/// shape). At one text cross-attention the source rows keep the positive-only result and the target
+/// SW-7522: NAG on the packed forward seam, `[source | target]` on the token axis with the target
+/// last (a one-frame reference and a one-frame target). At one text cross-attention the source rows keep the positive-only result and the target
 /// rows follow the two-branch oracle. Through a one-block DiT the source rows of the whole packed
 /// forward equal the positive-only forward while the target rows move. An unbound packed forward is
 /// the plain `forward_packed` bit for bit, a negative equal to the positive reproduces it, and both
@@ -230,7 +229,8 @@ fn nag_guides_only_the_packed_target_rows_of_forward_packed() {
         .embed_text(&normal(&[5, cfg.text_dim as i32], 12))
         .unwrap();
     let positive_rows = positive.shape()[1] as usize;
-    let queries = gen_core_family::wan_nag::bernini_packed_query_spans(4, 4);
+    // Four source rows, then four target rows: `[shared(4), target(4)]`.
+    let queries = gen_core_family::wan_nag::video_query_spans(2, 4, |frame| frame == 0);
     let nag = WanCrossNag::new(&dit, &negative, positive_rows, &queries, config.clone()).unwrap();
     assert_eq!(nag.layout().query_ranges(NagBranch::Negative), vec![4..8]);
 

@@ -28,7 +28,7 @@ name: Real-weight validation
 #               PLUS the ~840 KB operator diffusers VAE reference
 #               (`MINIMAX_H3_VIDEO_VAE_REFERENCE`)  (sc-18932)
 #   rw-sa3      Stable Audio 3 / SAME + F3 Krea q4 base cache        pinned
-#   rw-krea     Krea Realtime 14B + Wan style/distill LoRAs          ~20 GiB
+#   rw-krea     (no pinned snapshots since the SW-F407 Krea Realtime retirement)
 #   rw-audio    Kokoro, MOSS SFX/TTSD/TTS-Realtime, ACE-Step, ...    ~42 GiB
 #   rw-llm      SmolLM2-135M + Qwen3-0.6B + JoyCaption               ~19 GiB
 #   rw-chroma   none pinned; fetched once into the runner HF cache    unmeasd.
@@ -118,7 +118,7 @@ on:
         default: ""
         # `audio` still runs every audio family. The `audio-*` entries are the per-family split
         # (sc-16981) — dispatch one provider family without taking the Metal runner for the rest.
-        options: ["", eng16-chained-denoise-mlx, eng16-chained-denoise-cuda, synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, chroma-auxiliary, chroma-memory-ladder, decode-quality-kolors, decode-quality-sdxl, decode-quality-chroma, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-realtime, krea-kv-cache, krea-alternate-decoder, krea-s18-sweep, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, dflash2-distill, candle-tp2-proof, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen4-tiers-candle, qwen4-tiers-mlx, gemma4-cuda, gemma4-mlx, gemma4-reference, gemma4-tiers-candle, gemma4-tiers-mlx, gemma4-verify-tiers-candle, gemma4-verify-tiers-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
+        options: ["", eng16-chained-denoise-mlx, eng16-chained-denoise-cuda, synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, chroma-auxiliary, chroma-memory-ladder, decode-quality-kolors, decode-quality-sdxl, decode-quality-chroma, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-alternate-decoder, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, dflash2-distill, candle-tp2-proof, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen4-tiers-candle, qwen4-tiers-mlx, gemma4-cuda, gemma4-mlx, gemma4-reference, gemma4-tiers-candle, gemma4-tiers-mlx, gemma4-verify-tiers-candle, gemma4-verify-tiers-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
       qwen38_bonsai_preflight_only:
         description: Qualify Qwen/Bonsai host capacity and CUDA operators without provisioning or loading models
         type: boolean
@@ -155,11 +155,11 @@ on:
         required: false
         default: all
         options: [all, chroma1_base, chroma1_hd, chroma1_flash]
-      # sc-15520 — the memory ladder in dispatchable pieces, for the same reason `krea_s18_rows`
-      # exists: `rw-chroma` shares nax-macos-2 with `rw-krea`, `rw-audio` and `rw-llm` one at a
-      # time, and the whole 16-test ladder at the 28-step production schedule is multi-hour per
-      # entry, so an indivisible run head-of-line-blocks the box for a night. `chroma_model`
-      # already splits by entry; this splits within one.
+      # sc-15520 — the memory ladder in dispatchable pieces: `rw-chroma` shares nax-macos-2 with
+      # `rw-krea`, `rw-audio` and `rw-llm` one at a time, and the whole 16-test ladder at the
+      # 28-step production schedule is multi-hour per entry, so an indivisible run
+      # head-of-line-blocks the box for a night. `chroma_model` already splits by entry; this splits
+      # within one.
       #
       # Space-separated test names, each validated against the ladder's own list before anything
       # runs — an unknown or renamed name is a HARD ERROR at dispatch rather than a filter that
@@ -178,57 +178,6 @@ on:
         type: string
         required: false
         default: "q4"
-      # sc-17655 — the S18 sweep in row-sized pieces. The whole seven-row sweep is ~4.3 h and
-      # `rw-krea` shares nax-macos-2 with `rw-audio`, `rw-llm` and `rw-chroma` one at a time, so an
-      # indivisible run head-of-line-blocks them for half a night (sc-16981). sc-17324 needed TWO
-      # powered dispatches to learn this: run 30948568453 lost the runner outright 2h42m in, and its
-      # replacement 30964561686 was cancelled by hand at 54m precisely because it was blocking the
-      # box. One row is 3-53 min. The defaults are the full sweep, so an
-      # operator who ignores these gets exactly the previous behaviour.
-      #
-      # A subset that is not the whole A/D/F dose ladder measures its cells and DELIBERATELY prints no
-      # verdict — re-aggregate the uploaded `s18-cells.tsv` files afterwards with
-      # `s18_verdict_from_accumulated_cells`, which applies the same rule to the assembled evidence.
-      krea_s18_rows:
-        description: "S18 sweep rows (krea-s18-sweep only): subset of ABCDFEZ, e.g. AD for one dispatch"
-        type: string
-        required: false
-        # NOT ABCDFEZ — F and E do not fit on this lane's runner at the pinned 832x480, and the
-        # preflight refuses them, so a default of all seven would be a default that always fails.
-        # sc-17324, from measurement:
-        #   * F (30-frame window, 46,800 tokens, ~49 GiB) killed nax-macos-2 twice. Run it at
-        #     KREA_SMOKE_W=640 KREA_SMOKE_H=384, where it needs ~34 GiB — the bucket the recorded
-        #     sc-15127 sweep already used for it.
-        #   * E (global window, 70,200 tokens, ~63-69 GiB) is UNMEASURABLE on this infrastructure.
-        #     It fit the 128 GiB dev Mac by 0.3 GiB and fills a boot volume with swap even at
-        #     640x384 (sc-15571). It is a reference row the verdict rule explicitly refuses to use
-        #     as attribution evidence, so nothing downstream depends on having it.
-        default: ABCDZ
-      krea_s18_seeds:
-        description: "S18 sweep seeds (krea-s18-sweep only): comma-separated; 2+ for a between-seed spread"
-        type: string
-        required: false
-        default: "7,11,23"
-      # WxH as one input because `workflow_dispatch` is capped at 10 and this dispatcher already
-      # carries 8. Needed because row F does not fit at the default 832x480 on this lane's runner
-      # (~49 GiB, two dead runners) but does at 640x384 (~34 GiB) — without this the fallback bucket
-      # is unreachable and row F is simply unrunnable, which is not the same thing as unmeasurable.
-      # The optional `@q<bits>` suffix selects the sc-17807 KV cache tier. It rides this input for
-      # the same reason WxH does: the dispatcher is already at the input cap, and a separate
-      # `krea_s18_kv_bits` would push it over. Omitted = the shipped bf16 cache, so an unchanged
-      # dispatch measures exactly what it measured before. A quantized dispatch is a SEPARATE arm —
-      # its cells carry the tier in a 16th S18CELL field and the re-aggregator refuses to pool them
-      # with the bf16 baseline.
-      #
-      # Group size is MLX's default 64 here and is not dispatchable: it would need a `/` in the
-      # value, which is not a legal character in the artifact name this input now feeds. The Rust
-      # knob (`KreaArConfig::kv_cache_quant`) still carries an arbitrary group size for a caller who
-      # wants one; only this shorthand is fixed.
-      krea_s18_geometry:
-        description: "S18 sweep geometry (krea-s18-sweep only), WxH[@q<bits>] — 640x384 for row F, e.g. 640x384@q8"
-        type: string
-        required: false
-        default: 832x480
       # sc-24446 — the decode-speedups campaign matrix (`decode-speedups-bench` only): one JSON
       # document of rows, each a snapshot (`qwen38` / `bonsai-mlx` name the repository-variable
       # snapshots; any other model is an absolute path) and its `SPECULATIVE_BENCH_*` knobs. The
@@ -2088,7 +2037,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-qwen-image-producers/run-the-pid-run-b-latent-dump.sh
       # The whole point of a producer lane. `tools/golden/pid/` is gitignored, so without this the
       # next checkout's clean deletes the output and the run has produced nothing anyone can read —
-      # the same "surrender your evidence" contract `mlx-krea-realtime-s18-sweep` is held to.
+      # the same "surrender your evidence" contract the (retired) Krea Realtime S18 sweep was held to.
       - name: Upload the Run-B latents
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -2097,162 +2046,16 @@ jobs:
           path: crates/media/mlx-gen/tools/golden/pid/runb_*.safetensors
           if-no-files-found: error
 
-  # sc-8446 (epic 8431) — the first real-weight video lane, with its own 20 GB tier fetch.
-  mlx-krea-realtime:
-    needs: validate-selection
-    defaults:
-      run:
-        shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 7200 -- /bin/bash -e {0}
-    name: MLX Krea Realtime video real weights
-    # `krea-realtime` selects the video lane independently. `krea-kv-cache` runs only the two count-pinned
-    # KV acceptance tests below, so an unrelated blanket e2e or LoRA failure cannot hide their
-    # verdict (sc-17894).
-    if: inputs.profile == 'all' || inputs.profile == 'media' || inputs.profile == 'krea-realtime' || inputs.profile == 'krea-kv-cache'
-    runs-on: [self-hosted, macOS, ARM64, rw-krea]
-    timeout-minutes: 120
-    env:
-      # The repo root of the pinned `SceneWorks/krea-realtime-14b-mlx` rehost. Each tier subdir is a
-      # complete snapshot, so the tests are pointed one level in (`/q4`).
-      KREA_REALTIME_SNAPSHOT: ${{ vars.KREA_REALTIME_SNAPSHOT }}
-      KREA_STYLE_LORA_SNAPSHOT: ${{ vars.KREA_STYLE_LORA_SNAPSHOT }}
-      KREA_DISTILL_LORA_SNAPSHOT: ${{ vars.KREA_DISTILL_LORA_SNAPSHOT }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-      # Repository variables hold ONE value for every runner in a label pool, but the two
-      # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
-      # against the home of whichever runner actually claimed this job; absolute values
-      # pass through untouched, so variables can be flipped one at a time.
-      - name: Resolve runner-local snapshot paths
-        run: >-
-          python3.12 scripts/release/resolve_snapshot_paths.py
-          KREA_REALTIME_SNAPSHOT KREA_STYLE_LORA_SNAPSHOT KREA_DISTILL_LORA_SNAPSHOT
-      - name: Toolchain versions
-        run: rustc --version && cargo --version
-      # An unset repo variable would otherwise reach `ensure_model_snapshot.py` as an empty path and
-      # fail as a confusing "revision mismatch" rather than "you did not configure this lane".
-      - name: Require the operator-provisioned snapshot paths
-        run: source scripts/ci/real-weights/mlx-krea-realtime/require-the-operator-provisioned-snapshot-paths.sh
-      # Report-only: what this box had free, and which of these snapshots it already holds,
-      # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
-      # and are invisible from the runners themselves, so a run log is the only record of
-      # which of the two Macs actually took a lane. Never fails the job; see the script.
-      - name: Report runner disk headroom
-        # The script exits 0 on every path, but the STEP can still fail for reasons it never
-        # sees -- a lost exec bit, a wrong working directory. A step that only produces a
-        # record must not be able to kill a multi-hour real-weight lane.
-        continue-on-error: true
-        run: >-
-          scripts/ci/report_runner_disk_headroom.sh
-          KREA_REALTIME_SNAPSHOT KREA_STYLE_LORA_SNAPSHOT KREA_DISTILL_LORA_SNAPSHOT
-      - name: Materialize and verify immutable snapshots
-        run: source scripts/ci/real-weights/mlx-krea-realtime/materialize-and-verify-immutable-snapshots.sh
-      # sc-17355 — start the GPU/memory evidence sampler. Placed AFTER the Hub transfer so the
-      # window covers the render steps and nothing else; a `kIOGPUCommandBufferCallbackError…`
-      # cascade names no cause, so the run that fails is the only chance to record one.
-      # See the script header for why the story's `subsystem == "com.apple.gpu"` predicate is
-      # not the one used (it matches zero events).
-      - name: Start GPU fault evidence
-        continue-on-error: true
-        run: scripts/ci/gpu_fault_evidence.sh start
-      # Coherence floor + per-chunk/whole-clip timing + the MLX memory ceiling, then the i2v
-      # single-frame anchor, the v2v strength=0 paths, and the sc-15325 decode-tiling characterization.
-      #
-      # 33 frames, not 81, and that is required rather than incidental: the sc-15325 sweep compares
-      # against a SINGLE-PASS decode, which is only valid below the z16 write cap of 56 output frames at
-      # 832x480 (the sweep asserts this itself and would fail at 81). `KREA_SMOKE_FRAMES` is set PER
-      # STEP so the one test that genuinely needs the production geometry -- the KV-cache residency,
-      # whose 6-latent-frame window must fill -- can run at 81 in its own step below.
-      #
-      # `long_clip_coherence_under_the_bounded_window` is EXCLUDED here and runs in the dispatch-only
-      # `mlx-krea-realtime-s18-sweep` job below (sc-17276). It is not a regression gate: it is the
-      # sc-15127/sc-15571 research sweep — seven KV-window rows, six of them a full 45-latent-frame
-      # clip — and it was 85.3 min of this step's 105 (81%) in run 30787887176, leaving ~20 min for
-      # the six tests that ARE the regression gates and never got a verdict behind it. It also
-      # cannot pass here: its verdict rule refuses to rank configs without a between-seed variance
-      # estimate, and `KREA_S18_SEEDS` defaults to one seed, so every run ends UNDERPOWERED. Seeding
-      # it does not fit either — n=2 is ~186 min against this job's 120-minute cap.
-      #
-      # Selection here is by `--ignored`, a BLANKET: every `#[ignore]` test in the file is conscripted
-      # into this step, which is how an hours-long sweep joined a regression lane unannounced. Skip
-      # both the real sweep and its two operator-only re-aggregation entry points explicitly. The
-      # run-count assertion pins the six that belong here, so the next such addition fails loudly
-      # instead of silently spending the budget. Adding an e2e test means bumping the count.
-      - name: Run Krea Realtime real-weight e2e (Q4 tier)
-        if: inputs.profile != 'krea-kv-cache'
-        env:
-          KREA_SMOKE_W: "832"
-          KREA_SMOKE_H: "480"
-          KREA_SMOKE_FRAMES: "33"
-        run: source scripts/ci/real-weights/mlx-krea-realtime/run-krea-realtime-real-weight-e2e-q4-tier.sh
-      # The KV-cache residency IS a production-geometry measurement (the 6-latent-frame window must be
-      # full), so it runs at the real 81-frame clip.
-      #
-      # Run-count-asserted for the same reason as the LoRA step below (sc-17250). Moving `--exact`
-      # after the `--` fixes a hard cargo rejection, but on its own it would REPLACE a loud failure
-      # with a silent one: with the flag accepted, a rename now yields "0 passed; 1 filtered out" and
-      # cargo exits 0, so the step would go green gating nothing. The name-selected form is only safe
-      # with the count assertion attached.
-      - name: Run Krea Realtime KV-cache residency (production geometry)
-        env:
-          KREA_SMOKE_W: "832"
-          KREA_SMOKE_H: "480"
-          KREA_SMOKE_FRAMES: "81"
-        run: source scripts/ci/real-weights/mlx-krea-realtime/run-krea-realtime-kv-cache-residency-production-geometry.sh
-      # A published Wan style LoRA must load through `LoadSpec::adapters` and measurably change the
-      # render, with the scale-0 arm as the attribution control; and the step-distill file is the only
-      # real-weight regression gate on the sc-8446 globals-surface decision.
-      #
-      # `--exact` + a run-count assertion: selecting by bare name means a rename yields
-      # "0 passed; N filtered out" and a GREEN step, silently deleting the only coverage these have.
-      # `--exact` belongs AFTER the `--`; it is a libtest flag, and cargo rejects it in its own
-      # argument position ("error: unexpected argument '--exact' found", exit 1). Both call sites in
-      # this job carried it before the `--` since sc-8446 (#287) and neither has ever run: in the one
-      # scheduled run that reached this job (30787887176, 2026-08-03) the FIRST e2e step above failed
-      # and both `--exact` steps were skipped behind it. That earlier failure is still open, so this
-      # fix is not exercised end-to-end yet (sc-17250).
-      - name: Run Krea Realtime real Wan LoRA gates
-        if: inputs.profile != 'krea-kv-cache'
-        env:
-          KREA_LORA_W: "832"
-          KREA_LORA_H: "480"
-          KREA_LORA_FRAMES: "13"
-        run: source scripts/ci/real-weights/mlx-krea-realtime/run-krea-realtime-real-wan-lora-gates.sh
-      # sc-17355 — `if: always()`, not `if: failure()`. A clean run's trajectory is what makes a
-      # failing one legible: the hypothesis under test is memory pressure, and "93 GiB peak" means
-      # nothing without the passing runs to compare it against. It is also the only way to notice
-      # that this record has quietly stopped being produced.
-      - name: Report GPU fault evidence
-        if: always()
-        continue-on-error: true
-        run: scripts/ci/gpu_fault_evidence.sh report
-      # THIS is the lane that failed (run 30869410054), so it is the lane whose raw record has to
-      # survive. The step above prints a summary; the full event list and the whole 1 Hz CSV are
-      # what a diagnosis actually needs, and `$RUNNER_TEMP` is wiped when the job ends.
-      #
-      # `if-no-files-found: warn`, NOT `error`: these files are produced by a `continue-on-error`
-      # step by design, so their absence is already a tolerated outcome — failing the upload on it
-      # would hand a record-keeping path the power to red a real-weight lane, which is the one
-      # thing this whole mechanism must not do.
-      - name: Upload GPU fault evidence
-        if: always()
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: krea-realtime-gpu-evidence-${{ github.run_id }}-${{ github.run_attempt }}
-          if-no-files-found: warn
-          path: |
-            ${{ runner.temp }}/gpu-fault-evidence/memory.csv
-            ${{ runner.temp }}/gpu-fault-evidence/gpu-events.txt
-
   # SC-18315 — correctness-only characterization of the experimental Wan z16 terminal decoder for
   # Krea 2. This is operator-dispatch only: it runs no weekly cadence, does not join `all`, and does
   # not collect memory, latency, GPU-counter, or calibration evidence. The large Krea q4 base is
-  # operator-provisioned on the box carrying `rw-sa3`, while the lane provisions the
-  # exact manifest-pinned license and standalone Wan z16 donor. The `rw-krea` set
-  # is the unrelated complete Krea Realtime video model and does not include the Krea 2 image
-  # snapshot. The executable itself asserts output coherence and native/Wan distinctness. A 512 px
-  # run covers the normal native-default seam and a 768 px run forces multiple 512/64 decode tiles;
-  # the uploaded images remain available for the acceptance criterion's artifact inspection.
+  # operator-provisioned on the box carrying `rw-sa3`, while the lane provisions the exact
+  # manifest-pinned license and standalone Wan z16 donor (the q8 VAE of the
+  # `SceneWorks/krea-realtime-14b-mlx` re-host, kept as a manifest entry after the SW-F407
+  # retirement of the Krea Realtime video provider). The executable itself asserts output coherence
+  # and native/Wan distinctness. A 512 px run covers the normal native-default seam and a 768 px run
+  # forces multiple 512/64 decode tiles; the uploaded images remain available for the acceptance
+  # criterion's artifact inspection.
   mlx-krea-alternate-decoder:
     needs: validate-selection
     defaults:
@@ -2295,181 +2098,6 @@ jobs:
           name: krea-alternate-decoder-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
           path: ${{ runner.temp }}/krea-alternate-decoder
-
-  # sc-17276 — the sc-15127/sc-15571 S18 coherence sweep, split out of the regression lane above.
-  #
-  # OPERATOR-DISPATCH ONLY, and deliberately not on the weekly schedule. Seven rows x three seeds is
-  # twenty-one 832x480 clips, eighteen of them 45 latent frames; at the n=1 wall clock measured in run
-  # 30787887176 (85.3 min for one seed of all seven rows) that is ~4.3 hours, and `rw-krea` shares nax-macos-2
-  # with `rw-audio`, `rw-llm` and `rw-chroma`, which run one at a time. Putting this on the schedule
-  # would head-of-line-block twelve jobs for half a night — the sc-16981 failure, again.
-  #
-  # THREE SEEDS IS THE POINT, not a tuning knob. The sweep's verdict rule refuses to rank configs
-  # without a between-seed variance estimate, so at the default single seed it can only ever return
-  # UNDERPOWERED. 7,11,23 are the seeds the recorded sc-15127 sweep used, so a run here is directly
-  # comparable to the evidence pinned in `generate_smoke.rs`.
-  #
-  # This is a MEASUREMENT, not a regression gate. Its verdict is a narrative — "drift is real, and
-  # here is the within-regime attribution" is a passing outcome, because the drift itself is
-  # sc-15571's open question, not this lane's. What it does gate is that the sweep still runs, still
-  # produces a resolvable verdict, and that no row freezes or blows highlights.
-  #
-  # STANDING CADENCE: dispatch-only, permanently. sc-17324 was asked to choose between this and "its
-  # own cron on a night the weekly does not run", and settled it on two measurements — do not re-open
-  # it without new ones.
-  #
-  #   1. A second `cron:` entry cannot be scoped to this job as the workflow is written. THIRTY-ONE
-  #      jobs here gate on a bare `github.event_name == 'schedule'`, so any cron added to `on:` fires
-  #      the entire real-weight suite, not the sweep. Scoping it would mean rewriting all thirty-one
-  #      to `github.event.schedule == '0 2 * * 1'` — and the failure mode of missing one is a lane
-  #      that silently stops running weekly, which is strictly worse than the gap being closed.
-  #   2. A calendar is the wrong trigger anyway. These numbers move when the AR loop, the KV
-  #      window/sink, the scheduler or the decode path moves — not when a week passes. Re-running an
-  #      unchanged tree at 4.3 h a go buys a re-measurement of the same 21 cells.
-  #
-  # Point 1 is about THIS file, and there is an obvious way around it: lift the job into its own
-  # workflow with its own `on: schedule`. That was considered and NOT taken, because point 2 does not
-  # go away with it — a separate file still buys a scheduled re-measurement of an unchanged tree, at
-  # 4.3 h of a box that runs four `rw-*` pools one at a time, and it splits one real-weight lane
-  # across two files and two policy-test fixtures for that. If a cron is ever actually wanted, the
-  # separate workflow is the right shape for it; the reason to want one is not "coverage is zero",
-  # it is a specific question a scheduled run would answer that a triggered one would not.
-  #
-  # What actually holds the sweep together between dispatches is CI, not the clock: the decision rule
-  # and the recorded evidence are covered by seven NON-ignored tests in `generate_smoke/` that need
-  # no weights and run in every `cargo test` — `the_s18_verdict_rule_distinguishes_its_outcomes`,
-  # `the_recorded_s18_sweep_is_what_the_docs_claim`, `the_withdrawn_s18_claims_do_not_survive_in_crate_prose`,
-  # `the_s18_bounded_dose_ladder_spans_thirteen_ten_and_five_rolls`,
-  # `an_s18_cell_retains_tail_motion_from_the_live_sweep`, and the two drift-metric shape gates. A
-  # rename or a rule change goes red there, in minutes, without a runner.
-  #
-  # So: DISPATCH THIS when the thing it measures changes — the AR rollout, `local_attn_size`/`sink_size`,
-  # the sigma schedule across chunks, the VAE decode path — or before closing sc-15571. Not on a date.
-  mlx-krea-realtime-s18-sweep:
-    needs: validate-selection
-    defaults:
-      run:
-        shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 28800 -- /bin/bash -e {0}
-    name: MLX Krea Realtime S18 coherence sweep (operator dispatch)
-    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'krea-s18-sweep'
-    runs-on: [self-hosted, macOS, ARM64, rw-krea]
-    # ~4.3 h of sweep plus the incremental `--release` build and the 19 GB snapshot verification.
-    # Sized with headroom rather than to the estimate: the cap is what stops a hung row holding the
-    # box until GitHub's 360-minute default kills it with no verdict (sc-16981).
-    timeout-minutes: 480
-    env:
-      KREA_REALTIME_SNAPSHOT: ${{ vars.KREA_REALTIME_SNAPSHOT }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-      - name: Resolve runner-local snapshot paths
-        run: python3.12 scripts/release/resolve_snapshot_paths.py KREA_REALTIME_SNAPSHOT
-      - name: Toolchain versions
-        run: rustc --version && cargo --version
-      - name: Require the operator-provisioned snapshot path
-        run: source scripts/ci/real-weights/mlx-krea-realtime-s18-sweep/require-the-operator-provisioned-snapshot-path.sh
-      # Report-only: what this box had free, and which of these snapshots it already holds,
-      # BEFORE anything transfers. A 4.3 h sweep that finds no room after hour three is the
-      # worst way to learn the box was full. Never fails the job; see the script.
-      - name: Report runner disk headroom
-        # The script exits 0 on every path, but the STEP can still fail for reasons it never
-        # sees -- a lost exec bit, a wrong working directory. A step that only produces a
-        # record must not be able to kill a multi-hour real-weight lane.
-        continue-on-error: true
-        run: >-
-          scripts/ci/report_runner_disk_headroom.sh
-          KREA_REALTIME_SNAPSHOT
-      - name: Materialize and verify the immutable snapshot
-        run: source scripts/ci/real-weights/mlx-krea-realtime-s18-sweep/materialize-and-verify-the-immutable-snapshot.sh
-      # sc-17355 — the same evidence sampler as the regression lane above. This job is the SAME
-      # crate and the SAME box driven for ~4.3 hours instead of ~28 minutes, so if the cascade is
-      # pressure-related this is where it is most likely to be seen; a four-hour run that dies
-      # naming no cause is the most expensive possible place to have no record.
-      #
-      # 30000s, not the 7200s default: the default matches the regression lane's
-      # `timeout-minutes: 120`, and using it here would stop recording ~2h into a run this job is
-      # allowed 480 minutes for — silently, and in the half of the run where accumulated pressure
-      # is most likely. The figure is over this job's own cap so the sampler cannot expire first.
-      # sc-17324 — REFUSE a row this box cannot hold, before spending any GPU time on it.
-      # Two runner deaths (30948568453, 31051413212) were both row F at 832x480: ~49 GiB of MLX
-      # active peak on a ~101 GiB host, which is not a flake but arithmetic. A dying runner takes
-      # the `always()` steps with it, so the cost of finding out the hard way is the whole run's
-      # evidence, not just the row. Deliberately NOT `continue-on-error` — refusing is the point.
-      - name: S18 memory preflight
-        env:
-          KREA_S18_GEOMETRY: ${{ inputs.krea_s18_geometry }}
-          KREA_S18_ROWS: ${{ inputs.krea_s18_rows }}
-        run: source scripts/ci/real-weights/mlx-krea-realtime-s18-sweep/s18-memory-preflight.sh
-      - name: Start GPU fault evidence
-        continue-on-error: true
-        run: scripts/ci/gpu_fault_evidence.sh start 30000
-      # `--exact` after the `--` (cargo rejects it in its own argument position, exit 1) plus the
-      # run-count assertion: name-selection alone turns a rename into "0 passed; N filtered out" and
-      # a green step, which on a four-hour job would be an expensive way to gate nothing (sc-17250).
-      #
-      # `KREA_S18_ROWS`/`KREA_S18_SEEDS` are set explicitly rather than left to the Rust-side defaults
-      # because the cell-count assertion below is their product and this job must own both factors —
-      # otherwise a change to the default row set silently turns the count into a false red (or, at a
-      # wider default, a false green). Since sc-17655 they come from dispatch inputs, so the count is
-      # DERIVED (`n_rows * n_seeds`) instead of the literal 21 that only held for the full sweep.
-      - name: Run the S18 coherence sweep
-        env:
-          KREA_S18_GEOMETRY: ${{ inputs.krea_s18_geometry }}
-          KREA_S18_ROWS: ${{ inputs.krea_s18_rows }}
-          KREA_S18_SEEDS: ${{ inputs.krea_s18_seeds }}
-        run: source scripts/ci/real-weights/mlx-krea-realtime-s18-sweep/run-the-s18-coherence-sweep.sh
-      # sc-17355 — before the upload below, so the sampler is stopped and its CSV is final when the
-      # artifact is collected.
-      - name: Report GPU fault evidence
-        if: always()
-        continue-on-error: true
-        run: scripts/ci/gpu_fault_evidence.sh report
-      # The sweep's product is its per-cell evidence, not the green check: every (row, seed) emits one
-      # `S18CELL` TSV line precisely so a run can be re-aggregated without the log. `always()` because
-      # a long run that ends in an unresolvable verdict still measured real cells, and throwing
-      # them away would mean paying for the sweep twice to read them.
-      #
-      # KNOWN LIMIT of that guarantee, measured — it covers a FAILING SWEEP, not a DYING RUNNER.
-      # `always()` schedules these steps when the sweep step fails; it cannot schedule them when the
-      # job itself stops existing. sc-17324's first powered dispatch (run 30948568453) lost
-      # `nax-macos-2` 2 h 42 m in — "The self-hosted runner lost communication with the server" — and
-      # because the runner died, these two steps never ran, no artifact was produced, and GitHub kept
-      # no partial log (the run's log zip is empty). Every cell measured up to that point was lost.
-      #
-      # NOT row E's memory, which is the obvious suspect and was checked: at the per-row wall clock
-      # measured in run 30787887176, three seeds each of A/B/C/D reach 146.8 min and row F ends at
-      # 200.2, so 162 min of job wall (~154 of sweep, after the build and snapshot verify) puts the
-      # death inside row F seed 7 — row E had not started and was ~46 min away. Row E's own peak at
-      # this bucket is 63.32 GiB, measured, and it COMPLETED; see the correction on
-      # `long_clip_coherence_under_the_bounded_window`.
-      # MITIGATION, not a fix — sc-17655 made the sweep divisible rather than making one long run
-      # survivable. Dispatch it in row-sized pieces (`krea_s18_rows`) and each piece uploads its own
-      # cells when it finishes, so a runner loss costs one row instead of everything; re-aggregate
-      # afterwards with `s18_verdict_from_accumulated_cells`. A single ABCDFEZ dispatch is still
-      # all-or-nothing against a dying runner, and that is a deliberate trade: the alternative is
-      # streaming uploads mid-step, which Actions does not do without a lot of machinery.
-      #
-      # The same limit applies to sc-17355's `Report GPU fault evidence` step above — it is `always()`
-      # too, so it reports a fault the sweep survived, not one that took the runner with it. That is
-      # the case worth knowing about here, so do not read its presence as coverage for this hole.
-      - name: Extract the S18 cell evidence
-        if: always()
-        run: source scripts/ci/real-weights/mlx-krea-realtime-s18-sweep/extract-the-s18-cell-evidence.sh
-      - name: Upload the S18 cell evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          # Rows and seeds in the NAME (sc-17655): every piece of a split sweep uploads from the
-          # same sha and the file inside is always `s18-cells.tsv`, so without this the pieces are
-          # indistinguishable — which is how the same piece ends up concatenated twice at
-          # re-aggregation. The ingest rejects that now, but an artifact you cannot identify is
-          # still evidence you cannot use.
-          name: krea-s18-sweep-${{ github.sha }}-${{ inputs.krea_s18_geometry }}-${{ inputs.krea_s18_rows }}-s${{ inputs.krea_s18_seeds }}
-          if-no-files-found: error
-          path: |
-            ${{ runner.temp }}/s18-cells.tsv
-            ${{ runner.temp }}/s18-sweep.log
-            ${{ runner.temp }}/gpu-fault-evidence/memory.csv
-            ${{ runner.temp }}/gpu-fault-evidence/gpu-events.txt
 
   # sc-18932 — the FIRST MiniMax-H3 lane in this repository, and what it fixes is narrower than
   # "missing coverage". `MINIMAX_H3_SNAPSHOT` is read by ~30 `#[ignore]`d tests across BOTH backends
@@ -2515,11 +2143,12 @@ jobs:
   # either runner.
   #
   # It matters because `rw-mage` is registered on BOTH Macs (below) and this lane has never run on
-  # either. The only host figure this repository carries for `nax-macos-2` is the ~101 GiB in
-  # `scripts/ci/s18_memory_preflight.py`, and that was inferred from `active+wired` sampling during
-  # an S18 sweep rather than read off the box — and it is a physical-RAM-shaped number, which is not
-  # the Metal working-set budget. `Record the macOS device inventory` below prints both, labelled
-  # separately, so this lane's first run retires the constant instead of leaving it as an errand.
+  # either. The only host figure this repository carried for `nax-macos-2` was the ~101 GiB in the
+  # since-retired (SW-F407) Krea Realtime `s18_memory_preflight.py`, and that was inferred from
+  # `active+wired` sampling during an S18 sweep rather than read off the box — and it is a
+  # physical-RAM-shaped number, which is not the Metal working-set budget. `Record the macOS device
+  # inventory` below prints both, labelled separately, so this lane's first run retires the constant
+  # instead of leaving it as an errand.
   #
   # `rw-mage` rather than a new label: a label no runner carries does not fail, it queues silently
   # until the run is cancelled (see this file's header), and `rw-mage` is registered on BOTH Macs.
@@ -2628,8 +2257,9 @@ jobs:
       # of any kind. The step above measures DISK; this one measures the other axis. `rw-mage` is on
       # both Macs, this lane's parity gate holds ~9.70 GiB at f32 (the all-F32 `vae/` component, no
       # doubling — see the header; ~20 GB was the pre-sc-19414 misreading), and the only host figure
-      # this repository carries for `nax-macos-2` is a ~101 GiB number inferred from sampling in
-      # `scripts/ci/s18_memory_preflight.py`. One run puts a real one in the log, for ~1 s.
+      # this repository carried for `nax-macos-2` was a ~101 GiB number inferred from sampling in
+      # the since-retired (SW-F407) Krea Realtime `s18_memory_preflight.py`. One run puts a real one
+      # in the log, for ~1 s.
       #
       # THE TWO NUMBERS ARE DIFFERENT QUANTITIES and neither is derivable from the other, so both
       # are printed and both are labelled. `hw.memsize` is physical RAM. Metal's

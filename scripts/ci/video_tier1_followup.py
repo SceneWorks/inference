@@ -12,17 +12,18 @@ NAME = "sw-6954-timing-memory-v1"
 MANIFEST = "scripts/ci/video_tier1_retained.json"
 TIMING_PAIRS = 12
 CALLS = 16
+# SW-F407 retired SVD: its unresolved domains (`cuda-svd-*`) stay in the retained manifest as
+# history but are no longer schedulable, and the Mochi cohort binds only its Mochi rows.
 TIMING = {
     "mlx-a14b-t2v-resident-heun", "mlx-a14b-i2v-resident-heun", "cuda-ti2v5b-t2v-heun",
-    "cuda-svd-euler-cfg", "cuda-scail2-replacement-dpmpp",
+    "cuda-scail2-replacement-dpmpp",
 }
 MEMORY = {
-    "cuda-ti2v5b-t2v-heun": (1,), "cuda-mochi-masked-euler": (1, 2, 5), "cuda-svd-euler-cfg": (1, 2, 4),
-    "cuda-svd-euler-single": (3, 5), "cuda-svd-heun-cfg": (1, 2, 4),
+    "cuda-ti2v5b-t2v-heun": (1,), "cuda-mochi-masked-euler": (1, 2, 5),
     "cuda-scail2-animation-unipc": (1, 2), "cuda-scail2-replacement-dpmpp": (2, 3, 4),
 }
 RUNS = {(cohorts.WAN, "mlx"): "44857360714", (cohorts.WAN, "candle-cuda"): "44861650920",
-        (cohorts.MOCHI_SVD, "candle-cuda"): "44861650824", (cohorts.SCAIL, "candle-cuda"): "44861650857"}
+        (cohorts.MOCHI, "candle-cuda"): "44861650824", (cohorts.SCAIL, "candle-cuda"): "44861650857"}
 CUDA_UUID = "GPU-e4b79931-7be6-f216-460a-f5405cfafffe"
 PROTOCOL = {
     "pairs": TIMING_PAIRS, "samples_per_timing_child": CALLS, "warmups": 1, "memory_samples_per_child": 1,

@@ -372,8 +372,8 @@ expected_files = [
 # sc-17284 — what `mlx-gen-qwen-image` ACTUALLY loads. The engine never reads `Qwen/Qwen-Image`
 # above: every real-weight test takes a tier directory of this SceneWorks MLX re-host, whose q4/q8
 # READMEs carry the upstream Qwen-Image-2512 card. Each tier subdir is a complete diffusers-layout
-# snapshot, so tests are pointed one level in (`/bf16`, `/q8`) — the same shape as
-# krea-realtime-14b-mlx.
+# snapshot, so tests are pointed one level in (`/bf16`, `/q8`) — the same shape as the
+# since-retired (SW-F407) krea-realtime-14b-mlx tier layout.
 #
 # BOTH tiers are required and neither is redundant. `bf16` is the only dense tier, so it is what the
 # on-the-fly `LoadSpec::with_quant` paths and the dense control/sampler forwards need; `q8` is a
@@ -2063,31 +2063,9 @@ expected_files = [
 ]
 
 [[models]]
-# Krea Realtime 14B (epic 8431, sc-8446 S13): the SceneWorks MLX rehost of `krea/krea-realtime-video`
-# (Wan-2.1-T2V-14B weight-for-weight, distilled Self-Forcing autoregressive). The repo ships three
-# self-contained tiers; the real-weight lane runs **q4/** only — `download_files` fetches ~20 GB of the
-# repo's ~88 GB, and Q4 is the tier the Mac product path actually serves for this dense-video engine.
-# Each tier dir is a complete snapshot (`dit` + the stock Wan `t5_encoder`/`vae`/`tokenizer`), so
-# `KREA_REALTIME_SNAPSHOT_DIR` points one level in, at `<snapshot>/q4`.
-key = "krea-realtime-14b-mlx"
-repository = "SceneWorks/krea-realtime-14b-mlx"
-revision = "e68e9a3d98187fdf6936838ffcf6df5aa48d6626"
-license = "Apache-2.0"
-size_class = "very-large"
-profiles = ["media-macos"]
-environment = ["KREA_REALTIME_SNAPSHOT"]
-download_files = ["q4/*"]
-expected_files = [
-    "q4/config.json",
-    "q4/dit.safetensors",
-    "q4/t5_encoder.safetensors",
-    "q4/tokenizer.json",
-    "q4/vae.safetensors",
-]
-
-[[models]]
 # SC-18315 uses only the stock Wan z16 VAE from Krea Realtime's q8 tier as Krea 2's experimental
-# alternate terminal decoder. Keep this as a standalone exact-file projection: the correctness lane
+# alternate terminal decoder. The Krea Realtime video provider and its full-snapshot entry were
+# retired in SW-F407; this donor projection stays because the Krea 2 lane still reads it. Keep this as a standalone exact-file projection: the correctness lane
 # must not materialize the unrelated complete repository or silently widen this donor dependency.
 key = "krea-realtime-14b-mlx-wan-z16-vae-q8"
 repository = "SceneWorks/krea-realtime-14b-mlx"
@@ -2101,8 +2079,8 @@ expected_files = ["q8/vae.safetensors"]
 
 # sc-18213 (epic 18093) — `SceneWorks/krea-2-turbo-mlx`, the Krea 2 Turbo IMAGE re-host
 # `mlx-gen-krea` actually loads (`KREA_TURBO_DIR` points one level in, at a tier dir). NOT related
-# to `krea-realtime-14b-mlx` above beyond the vendor name: that is a Wan-2.1 video model. The repo
-# ships three self-contained diffusers-layout tiers. The explicit SC-18315 correctness lane uses
+# to the `krea-realtime-14b-mlx` repository above beyond the vendor name: that is a Wan-2.1 video
+# model. The repo ships three self-contained diffusers-layout tiers. The explicit SC-18315 correctness lane uses
 # q4 only; the epic-18093 right-size calibration keeps bf16/q8 operator-only. Each tier is
 # provisioned independently (bf16 alone is ~33 GiB), so the binding is keyed per tier — the
 # flux2-klein-9b-mlx-q4 shape. All three keys share one
@@ -2184,37 +2162,6 @@ expected_files = [
 ]
 
 [[models]]
-# A published, canonical Wan-2.1-14B **style** LoRA (sc-8446 S13): 400 per-block attention + FFN stems,
-# no globals, no I2V image cross-attention — the class the Krea Realtime adapter surface must accept and
-# measurably render with. Small (~307 MB); only the LoRA file is fetched, not the sample videos.
-key = "wan-origami-style-lora"
-repository = "shauray/Origami_WanLora"
-revision = "698ea6952da38438a55112ab51fea0f5a53556bc"
-license = "Apache-2.0"
-size_class = "small"
-profiles = ["media-macos"]
-environment = ["KREA_STYLE_LORA_SNAPSHOT"]
-download_files = ["origami_000000500.safetensors"]
-expected_files = ["origami_000000500.safetensors"]
-
-[[models]]
-# A published Wan-2.1-T2V-14B **step-distill** LoRA (sc-8446 S13): the class that settled the
-# globals-surface decision. It carries low-rank factors for 6 of the 7 whole-model globals
-# (`patch_embedding` ships a `.diff_b` bias delta only), so a real install resolves 406 targets against
-# the 407-wide surface — on the pre-sc-8446 per-block-only surface `apply_adapters_strict` rejected the
-# whole file. This is the only real-weight regression gate on that decision. Only the one LoRA file is
-# fetched, not the ~200 other checkpoints in the repo.
-key = "wan-lightx2v-step-distill-lora"
-repository = "Kijai/WanVideo_comfy"
-revision = "8260d429d19fd7a72304cad059160b95d843913f"
-license = "Apache-2.0"
-size_class = "medium"
-profiles = ["media-macos"]
-environment = ["KREA_DISTILL_LORA_SNAPSHOT"]
-download_files = ["Lightx2v/lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank64_bf16.safetensors"]
-expected_files = ["Lightx2v/lightx2v_T2V_14B_cfg_step_distill_v2_lora_rank64_bf16.safetensors"]
-
-[[models]]
 # SANA-1.6B 1024px, the SceneWorks MLX re-host (epic 8485, memory ladder SC-15523). The pin exists so
 # the SC-15523 rung-3/rung-4 evidence records can name the exact bytes they were measured over:
 # `verify_model_snapshot.py --inventory-output` turns this entry plus the snapshot on disk into the
@@ -2263,45 +2210,6 @@ expected_files = [
     "q4/text_encoder/gemma-2-2b-it.safetensors",
     "q4/text_encoder/tokenizer.json",
 ]
-
-[[models]]
-# Bernini — the SceneWorks MLX re-host of ByteDance Bernini (Qwen2.5-VL-7B latent-semantic planner
-# driving a Wan2.2-T2V-A14B dual-expert renderer), memory ladder sc-15528 / sc-16354.
-#
-# The pin exists so this family's `MEMORY_EVIDENCE_V1` records can name the exact bytes they were
-# measured over: `verify_model_snapshot.py --inventory-output` turns this entry plus the snapshot on
-# disk into the `model_revision` + `model_inventory_sha256` pair every record carries. Without it
-# those two fields would be operator-typed strings nothing can check.
-#
-# `expected_files` names the q4 tier — the smallest of the three and the only one that leaves useful
-# headroom for a rung-4 sweep on a 128 GB Mac (q4 is ~35 GiB on disk against ~51 GiB for q8 and
-# ~82 GiB for bf16, and the card measures ~44 GB peak at q4). bf16/ and q8/ are siblings under the
-# same revision and are inventoried when present, so a later per-tier sweep changes the inventory sha
-# rather than silently reusing this one.
-key = "bernini-mlx"
-repository = "SceneWorks/bernini-mlx"
-revision = "533d688f16c8f33dc832890c1e16c11921a2019a"
-license = "Apache-2.0"
-size_class = "large"
-profiles = ["media-macos"]
-environment = ["BERNINI_LADDER_SNAPSHOT"]
-expected_files = [
-  "q4/config.json",
-  "q4/bernini_renderer.json",
-  "q4/high_noise_model.safetensors",
-  "q4/low_noise_model.safetensors",
-  "q4/qwen2_5_vl.safetensors",
-  "q4/t5_encoder.safetensors",
-  "q4/vae.safetensors",
-  "q4/tokenizer.json",
-]
-# NOT wired to a lane, and the reason is specific rather than the family-wide posture. The repository
-# is public and ungated, so it IS provisionable exactly the way `chroma-memory-ladder` provisions
-# Chroma (anonymous `snapshot_download` into `runner.temp`) — what is missing is the harness the lane
-# would invoke: sc-15528 lands the ladder mechanism and its weights-free gates, not
-# `tests/memory_ladder_real_weights.rs`. A lane dispatching a test file that does not exist is worse
-# than no lane, so this stays exempt until the harness lands with it. See the follow-up on sc-15528.
-unwired_reason = "sc-15528 landed the Bernini ladder mechanism; the real-weight harness and its lane are the tracked follow-up, and a lane with no test to run would be vacuously green"
 
 # ── MiniMax-H3 upstream components (sc-18932) ───────────────────────────────────────────────────
 # `MiniMaxAI/MiniMax-H3` is ONE ~196 GB repository holding the DiT (`transformer/` and

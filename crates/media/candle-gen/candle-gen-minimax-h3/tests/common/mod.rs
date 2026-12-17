@@ -305,7 +305,7 @@ struct Entry {
 /// `candle_core::safetensors` **drops `__metadata__`**, and the video fixture's provenance record
 /// (`provenance`, `reference`, `gated_ffn_layout`, …) is the sc-18740 Rule-3 gate — a fixture that
 /// cannot be shown to come from the converted-checkpoint path is one this suite must refuse. So the
-/// header is parsed here, exactly as `candle-gen-bernini`'s goldens are.
+/// header is parsed here, exactly as the since-retired `candle-gen-bernini` goldens were.
 pub struct Golden {
     data: Vec<u8>,
     data_start: usize,

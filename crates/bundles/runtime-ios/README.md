@@ -24,7 +24,7 @@ bundles differ in target triples, prerequisites, and media composition.
 Not an omission — a composition decision, enforced by this crate's surface test.
 
 `mlx-gen-catalog` composes every MLX provider crate, including the video families (`wan`, `ltx`,
-`mochi`, `svd`). That is the wrong shape for a device with a hard per-app memory cap, and none of
+`mochi`). That is the wrong shape for a device with a hard per-app memory cap, and none of
 it has been validated on iOS. The image lane instead composes
 [`mlx-gen-ios-catalog`](../../media/mlx-gen/mlx-gen-ios-catalog), a reviewable subset: today SANA,
 Anima Turbo and the complete SDXL family. Each memory ladder is the provider's own contract; the iOS defaults live in that

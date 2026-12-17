@@ -98,7 +98,6 @@ CONV3D_KIT_DELEGATE_FILES = frozenset(
         "crates/media/candle-gen/candle-gen-minimax-h3/src/vae_encoder.rs",
         "crates/media/candle-gen/candle-gen-mochi/src/conv3d.rs",
         "crates/media/candle-gen/candle-gen-seedvr2/src/conv3d.rs",
-        "crates/media/candle-gen/candle-gen-svd/src/conv3d.rs",
         "crates/media/mlx-gen/mlx-gen-ltx/src/vae.rs",
         "crates/media/mlx-gen/mlx-gen-minimax-h3/src/vae_encoder.rs",
         "crates/media/mlx-gen/mlx-gen-mochi/src/vae.rs",
@@ -118,7 +117,6 @@ SINGLETON_CODEC_FILES = frozenset(
         "crates/media/candle-gen/candle-gen-pid/src/decoder.rs",
         "crates/media/candle-gen/candle-gen-sana/src/dc_ae.rs",
         "crates/media/candle-gen/candle-gen-seedvr2/src/vae.rs",
-        "crates/media/candle-gen/candle-gen-svd/src/vae.rs",
         "crates/media/mlx-gen/mlx-gen-flux2/src/vae.rs",
         "crates/media/mlx-gen/mlx-gen-flux3/src/autoencoder.rs",
         "crates/media/mlx-gen/mlx-gen-ltx/src/vae.rs",
@@ -128,7 +126,6 @@ SINGLETON_CODEC_FILES = frozenset(
         "crates/media/mlx-gen/mlx-gen-pid/src/decoder.rs",
         "crates/media/mlx-gen/mlx-gen-sana/src/dc_ae.rs",
         "crates/media/mlx-gen/mlx-gen-seedvr2/src/vae.rs",
-        "crates/media/mlx-gen/mlx-gen-svd/src/vae.rs",
     }
 )
 
@@ -184,7 +181,6 @@ EXPECTED_CONV3D_FACADES: dict[str, frozenset[str]] = {
     "crates/media/candle-gen/candle-gen-ltx/src/conv3d.rs": frozenset(
         {"ZeroPaddedConv3d", "CausalConv3d"}
     ),
-    "crates/media/candle-gen/candle-gen-svd/src/conv3d.rs": frozenset({"TemporalConv3d"}),
     "crates/media/candle-gen/candle-gen-wan/src/conv3d.rs": frozenset(),
     **{
         rel: frozenset({"CausalConv3d"})
@@ -192,7 +188,6 @@ EXPECTED_CONV3D_FACADES: dict[str, frozenset[str]] = {
             ALLOWED_CONV3D_FILES
             - {
                 "crates/media/candle-gen/candle-gen-ltx/src/conv3d.rs",
-                "crates/media/candle-gen/candle-gen-svd/src/conv3d.rs",
                 "crates/media/candle-gen/candle-gen-wan/src/conv3d.rs",
             }
         )

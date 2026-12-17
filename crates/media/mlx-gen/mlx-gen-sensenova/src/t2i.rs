@@ -67,7 +67,7 @@ use mlx_llm::primitives::{KvCache as _, SplitMix64};
 ///
 /// The reporter also owns the two **phase boundaries** a consumer segments a run by — the
 /// SceneWorks memory-measurement adapter cuts its conditioning/denoise/decode windows on exactly
-/// these, the same events `mlx-gen-bernini` and `mlx-gen-mage` emit:
+/// these, the same events the other MLX two-stage generators emit:
 ///
 /// * [`Progress::Loading`]`(`[`LoadPhase::Renderer`]`)` opens the **denoise** phase. It is emitted
 ///   by the denoise loops ([`T2iModel::denoise`], [`T2iModel::it2i_denoise`]) after every prefill —

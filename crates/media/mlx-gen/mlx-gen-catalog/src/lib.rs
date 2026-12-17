@@ -20,7 +20,6 @@ pub use licenses::{
 /// `sam3` are intentionally bespoke utilities consumed through provider-specific APIs.
 pub mod providers {
     pub use mlx_gen_anima as anima;
-    pub use mlx_gen_bernini as bernini;
     pub use mlx_gen_chroma as chroma;
     pub use mlx_gen_clip as clip;
     pub use mlx_gen_depth as depth;
@@ -32,9 +31,9 @@ pub mod providers {
     pub use mlx_gen_instantid as instantid;
     pub use mlx_gen_iris as iris;
     pub use mlx_gen_joycaption as joycaption;
+    pub use mlx_gen_kandinsky_imagesr as kandinsky_imagesr;
     pub use mlx_gen_kolors as kolors;
     pub use mlx_gen_krea as krea;
-    pub use mlx_gen_krea_realtime as krea_realtime;
     pub use mlx_gen_ltx as ltx;
     pub use mlx_gen_minimax_h3 as minimax_h3;
     pub use mlx_gen_mochi as mochi;
@@ -52,7 +51,6 @@ pub mod providers {
     pub use mlx_gen_seedvr2 as seedvr2;
     pub use mlx_gen_sensenova as sensenova;
     pub use mlx_gen_supra2 as supra2;
-    pub use mlx_gen_svd as svd;
     pub use mlx_gen_wan as wan;
     pub use mlx_gen_z_image as z_image;
 }
@@ -88,7 +86,6 @@ pub fn benchmark_toggle_capabilities(provider_id: &str) -> Option<&'static [&'st
 pub fn register_providers(registry: ProviderRegistryBuilder) -> ProviderRegistryBuilder {
     let registry = mlx_gen::logical_weights::register_checkpoint_codecs(registry);
     let registry = mlx_gen_anima::register_providers(registry);
-    let registry = mlx_gen_bernini::register_providers(registry);
     let registry = mlx_gen_chroma::register_providers(registry);
     let registry = mlx_gen_clip::register_providers(registry);
     let registry = mlx_gen_flux::register_providers(registry);
@@ -98,9 +95,9 @@ pub fn register_providers(registry: ProviderRegistryBuilder) -> ProviderRegistry
     let registry = mlx_gen_instantid::register_providers(registry);
     let registry = mlx_gen_iris::register_providers(registry);
     let registry = mlx_gen_joycaption::register_providers(registry);
+    let registry = mlx_gen_kandinsky_imagesr::register_providers(registry);
     let registry = mlx_gen_kolors::register_providers(registry);
     let registry = mlx_gen_krea::register_providers(registry);
-    let registry = mlx_gen_krea_realtime::register_providers(registry);
     let registry = mlx_gen_ltx::register_providers(registry);
     let registry = mlx_gen_minimax_h3::register_providers(registry);
     let registry = mlx_gen_minimax_h3::h3_image::register_providers(registry);
@@ -116,7 +113,6 @@ pub fn register_providers(registry: ProviderRegistryBuilder) -> ProviderRegistry
     let registry = mlx_gen_seedvr2::register_providers(registry);
     let registry = mlx_gen_sensenova::register_providers(registry);
     let registry = mlx_gen_supra2::register_providers(registry);
-    let registry = mlx_gen_svd::register_providers(registry);
     let registry = mlx_gen_wan::register_providers(registry);
     mlx_gen_z_image::register_providers(registry)
 }
@@ -147,21 +143,13 @@ pub fn provider_registry() -> mlx_gen::gen_core::Result<ProviderRegistry> {
         .build()
 }
 
-/// Resolve a provider-owned, load-exact numeric tier for calibrated MLX video admission. Bernini
-/// validates its paired planner/renderer packed manifests and headers; Krea and Wan validate their
-/// immutable packed surfaces. Other routes return `None` rather than synthesizing a tier.
+/// Resolve a provider-owned, load-exact numeric tier for calibrated MLX video admission. LTX and
+/// Wan validate their immutable packed surfaces. Other routes return `None` rather than
+/// synthesizing a tier.
 pub fn resolved_video_memory_numeric_tier(
     provider_id: &str,
     spec: &media::LoadSpec,
 ) -> media::gen_core::Result<Option<media::gen_core::MemoryNumericTier>> {
-    if let Some(tier) = mlx_gen_bernini::resolved_video_memory_numeric_tier(provider_id, spec)? {
-        return Ok(Some(tier));
-    }
-    if provider_id == mlx_gen_krea_realtime::MODEL_ID {
-        return mlx_gen_krea_realtime::resolved_numeric_tier(spec)
-            .map(Some)
-            .map_err(|error| media::gen_core::Error::Msg(error.to_string()));
-    }
     if let Some(tier) = mlx_gen_ltx::resolved_video_memory_numeric_tier(provider_id, spec)? {
         return Ok(Some(tier));
     }
@@ -190,38 +178,25 @@ pub fn selected_video_decode_memory_profile(
 
 /// Resolve the load-bearing VAE geometry for a modelled MLX video generator.
 ///
-/// Each provider owns its id-to-decoder assignment. SVD is explicitly unmodelled: its MLX decode
-/// path consumes temporal chunks but no `VaeTiling` or spatial planner, so copying the Candle
-/// decoder's 256-channel geometry here would claim an enforcement seam that does not exist. See
-/// [`vae_tiling_unmodelled_reason`]. Mochi uses a different decode architecture and is outside the
-/// video-memory-ladder scope.
+/// Each provider owns its id-to-decoder assignment. Mochi uses a different decode architecture and
+/// is outside the video-memory-ladder scope.
 pub fn vae_tiling(provider_id: &str) -> Option<media::gen_core::tiling::VaeTiling> {
     mlx_gen_ltx::vae_tiling(provider_id)
         .or_else(|| mlx_gen_wan::vae_tiling(provider_id))
-        .or_else(|| mlx_gen_bernini::vae_tiling(provider_id))
         .or_else(|| mlx_gen_scail2::vae_tiling(provider_id))
-        .or_else(|| mlx_gen_krea_realtime::vae_tiling(provider_id))
-}
-
-/// Resolve a provider-owned reason that a registered MLX video route deliberately exposes no VAE
-/// write-bound authority. `None` means either modelled, outside this surface, or unknown; callers
-/// use [`vae_tiling`] for the actual modelled result.
-pub fn vae_tiling_unmodelled_reason(provider_id: &str) -> Option<&'static str> {
-    mlx_gen_svd::vae_tiling_unmodelled_reason(provider_id)
 }
 
 /// Resolve a provider-owned conservative single-pass VAE decode memory profile.
 ///
 /// This composes provider-owned calibrated VAE cost functions. For planner-backed routes it is the
-/// planner's full-output case; MLX Bernini retains its established auto/explicit tiling policy and
-/// reports the same Wan-z16 single-pass cost as a proven monotone upper bound instead. The result
-/// excludes DiT/text-encoder weights. LTX's calibrated fixed term mixes decoder/base/runtime costs,
-/// so it is retained in full and identifies zero substitutable decoder-resident bytes; Wan-family
-/// profiles contain activation/accumulator work and likewise identify zero resident bytes. Use
-/// [`media::VideoDecodeMemoryProfile::checked_composed_peak`] for checked composition and any declared
-/// substitution. With LTX's zero attribution the whole mixed floor is deliberately preserved, even
-/// though that may conservatively overlap a contract decoder charge. Unsupported ids, zero
-/// dimensions, and arithmetic overflow return `None`.
+/// planner's full-output case. The result excludes DiT/text-encoder weights. LTX's calibrated fixed
+/// term mixes decoder/base/runtime costs, so it is retained in full and identifies zero
+/// substitutable decoder-resident bytes; Wan-family profiles contain activation/accumulator work
+/// and likewise identify zero resident bytes. Use
+/// [`media::VideoDecodeMemoryProfile::checked_composed_peak`] for checked composition and any
+/// declared substitution. With LTX's zero attribution the whole mixed floor is deliberately
+/// preserved, even though that may conservatively overlap a contract decoder charge. Unsupported
+/// ids, zero dimensions, and arithmetic overflow return `None`.
 pub fn conservative_video_decode_memory_profile(
     provider_id: &str,
     width: u32,
@@ -238,23 +213,7 @@ pub fn conservative_video_decode_memory_profile(
             )
         })
         .or_else(|| {
-            mlx_gen_bernini::conservative_video_decode_memory_profile(
-                provider_id,
-                width,
-                height,
-                frames,
-            )
-        })
-        .or_else(|| {
             mlx_gen_scail2::conservative_video_decode_memory_profile(
-                provider_id,
-                width,
-                height,
-                frames,
-            )
-        })
-        .or_else(|| {
-            mlx_gen_krea_realtime::conservative_video_decode_memory_profile(
                 provider_id,
                 width,
                 height,
@@ -286,7 +245,7 @@ pub fn budgeted_video_decode_memory_profile(
 }
 
 /// The provider-owned conservative VAE **encode** working set for an MLX video provider (sc-20686,
-/// epic E8): the Wan-VAE families (Wan, Krea Realtime, Bernini, SCAIL-2). `None` when the request
+/// epic E8): the Wan-VAE families (Wan, SCAIL-2). `None` when the request
 /// encodes nothing or the provider's encoder has no calibrated cost (LTX).
 pub fn conservative_video_encode_memory_profile(
     provider_id: &str,
@@ -305,27 +264,7 @@ pub fn conservative_video_encode_memory_profile(
         reference_count,
     )
     .or_else(|| {
-        mlx_gen_bernini::conservative_video_encode_memory_profile(
-            provider_id,
-            mode,
-            width,
-            height,
-            frames,
-            reference_count,
-        )
-    })
-    .or_else(|| {
         mlx_gen_scail2::conservative_video_encode_memory_profile(
-            provider_id,
-            mode,
-            width,
-            height,
-            frames,
-            reference_count,
-        )
-    })
-    .or_else(|| {
-        mlx_gen_krea_realtime::conservative_video_encode_memory_profile(
             provider_id,
             mode,
             width,
@@ -616,7 +555,6 @@ mod tests {
                 None
             );
         }
-        assert!(super::resolved_video_memory_numeric_tier("bernini", &spec).is_err());
     }
 
     #[test]
@@ -658,23 +596,8 @@ mod tests {
                 322_633_728,
             ),
             (
-                mlx_gen_bernini::pipeline::MODEL_ID,
-                mlx_gen_bernini::VAE_TILING,
-                322_633_728,
-            ),
-            (
-                mlx_gen_bernini::bernini::MODEL_ID,
-                mlx_gen_bernini::VAE_TILING,
-                322_633_728,
-            ),
-            (
                 mlx_gen_scail2::pipeline::MODEL_ID,
                 mlx_gen_scail2::VAE_TILING,
-                322_633_728,
-            ),
-            (
-                mlx_gen_krea_realtime::MODEL_ID,
-                mlx_gen_krea_realtime::VAE_TILING,
                 322_633_728,
             ),
         ];
@@ -696,24 +619,9 @@ mod tests {
                 "{provider_id}"
             );
         }
-        assert_eq!(super::vae_tiling(mlx_gen_svd::MODEL_ID), None);
-        assert_eq!(
-            super::vae_tiling_unmodelled_reason(mlx_gen_svd::MODEL_ID),
-            Some(mlx_gen_svd::VAE_TILING_UNMODELLED_REASON),
-            "SVD's missing MLX geometry must be an explicit provider-owned result"
-        );
         assert_eq!(super::vae_tiling(mlx_gen_mochi::MODEL_ID), None);
-        assert_eq!(
-            super::vae_tiling_unmodelled_reason(mlx_gen_mochi::MODEL_ID),
-            None
-        );
         assert_eq!(super::vae_tiling("not_a_provider"), None);
-        assert_eq!(super::vae_tiling_unmodelled_reason("not_a_provider"), None);
-        for provider_id in [
-            mlx_gen_svd::MODEL_ID,
-            mlx_gen_mochi::MODEL_ID,
-            "not_a_provider",
-        ] {
+        for provider_id in [mlx_gen_mochi::MODEL_ID, "not_a_provider"] {
             assert_eq!(
                 super::conservative_video_decode_memory_profile(provider_id, 64, 64, 9),
                 None
@@ -763,10 +671,7 @@ mod tests {
             mlx_gen_wan::MODEL_ID_I2V_14B,
             mlx_gen_wan::MODEL_ID_VACE,
             mlx_gen_wan::MODEL_ID_VACE_FUN,
-            mlx_gen_bernini::pipeline::MODEL_ID,
-            mlx_gen_bernini::bernini::MODEL_ID,
             mlx_gen_scail2::pipeline::MODEL_ID,
-            mlx_gen_krea_realtime::MODEL_ID,
         ];
         for id in z16_ids {
             for (requested_frames, expected_bytes) in [
@@ -842,9 +747,8 @@ mod tests {
                 "anima" | "qwen-image" | "krea_2" => Some(&QWEN_KREA_Z16_LATENT_SPACE),
                 // Qwen-Image 2.1's 64-channel RGBA autoencoder is its own lineage (sc-24108).
                 "qwen-image-2-1" => Some(&QWEN_IMAGE_2_1_Z64_LATENT_SPACE),
-                "krea_realtime" => Some(&WAN_Z16_VIDEO_LATENT_SPACE),
                 "wan" if descriptor.id == "wan2_2_ti2v_5b" => Some(&WAN_Z48_LATENT_SPACE),
-                "bernini" | "scail2" | "wan" => Some(&WAN_Z16_VIDEO_LATENT_SPACE),
+                "scail2" | "wan" => Some(&WAN_Z16_VIDEO_LATENT_SPACE),
                 "flux" | "chroma" | "z-image" | "pulid" => Some(&FLUX1_LATENT_SPACE),
                 "sd3" => Some(&SD3_LATENT_SPACE),
                 "sdxl" | "kolors" | "instantid" => Some(&SDXL_LATENT_SPACE),
@@ -864,8 +768,8 @@ mod tests {
                 "sana" => Some(&SANA_LATENT_SPACE),
                 "seedvr2" => Some(&SEEDVR2_VIDEO_LATENT_SPACE),
                 // Supra2-IMG decodes with stabilityai/sd-vae-ft-mse: SD's 4-channel f8 latent at
-                // scale 0.18215, the same space SVD's VAE consumes (sc-24213).
-                "svd" | "supra2" => Some(&SVD_LATENT_SPACE),
+                // scale 0.18215, the SD-VAE space `SVD_LATENT_SPACE` names (sc-24213).
+                "supra2" => Some(&SVD_LATENT_SPACE),
                 // SenseNova's flow head emits RGB patches directly; there is no latent decoder seam.
                 "sensenova-u1" => None,
                 // Iris-3B generates RGB pixels directly (patch DiT + PiT pixel head, no VAE).
@@ -931,20 +835,12 @@ mod tests {
     }
 
     #[test]
-    fn temporal_svd_and_struct_only_instantid_stay_outside_preview_advertising() {
+    fn struct_only_instantid_stays_outside_preview_advertising() {
         let registry = super::provider_registry().unwrap();
         let descriptors: Vec<_> = registry
             .generators()
             .map(|registration| (registration.descriptor)())
             .collect();
-        let svd = descriptors
-            .iter()
-            .find(|descriptor| descriptor.id == "svd_xt")
-            .expect("SVD remains a registered temporal generator");
-        assert!(
-            !svd.capabilities.supports_preview,
-            "SVD temporal previews remain scoped to sc-16636"
-        );
         let instantid = descriptors
             .iter()
             .find(|descriptor| descriptor.id == "instantid")
@@ -1014,8 +910,6 @@ mod tests {
             "sensenova_u1_8b_fast",
             "flux2_klein_9b_edit",
             "flux1_dev_control",
-            "bernini_renderer",
-            "bernini",
         ] {
             assert_eq!(
                 registry.activation_memory_bytes_1024(id).unwrap(),
@@ -1061,7 +955,9 @@ mod tests {
         // `mlx-gen-ltx` `ltx_2_3` to the full 12-surface deferred matrix (+6 surfaces), and
         // promotes `mlx-gen-svd` from `resident_only: true` to S+D (`resident_only: false`,
         // +4 surfaces) — 61 -> 62 registrations, 3 -> 2 resident-only routes, 592 -> 614 surfaces.
-        assert_eq!(registry.memory_strategy_registrations().len(), 63);
+        // SW-7542 retires `bernini`, `bernini_renderer`, `krea_realtime_14b` and `svd_xt` (-4);
+        // SW-7278 adds `kandinsky_imagesr_2` (+1 composed memory registration) — 63 -> 60.
+        assert_eq!(registry.memory_strategy_registrations().len(), 60);
         let route_derived: Vec<_> = registry
             .memory_strategy_registrations()
             .filter(|registration| {
@@ -1086,7 +982,8 @@ mod tests {
             })
             .count();
         // SW-7440 (OPT-13) graduated `scail2_14b` and `krea_realtime_14b` from `resident_only`
-        // (3 -> 1), and SW-7441 (OPT-14) graduated `svd_xt` (1 -> 0).
+        // (3 -> 1), and SW-7441 (OPT-14) graduated `svd_xt` (1 -> 0); `krea_realtime_14b` and
+        // `svd_xt` were later retired (SW-7542).
         assert_eq!(resident_only_count, 0);
         let surfaces = registry.memory_contract_surfaces().unwrap();
         // 51 providers witness the complete 3-tier x 2-policy x 2-shape MLX surface (MiniMax-H3
@@ -1097,7 +994,7 @@ mod tests {
         // classifies a strategy as Missing. Two video providers publish narrower, truthful
         // inventories instead: LTX has no deferred/block-window loader, so it witnesses the eager
         // half; TI2V-5B admits only a BF16 Resident/Eager load, so it witnesses one selector per
-        // tier. SVD is instead covered by the separate resident-only witness assertion above.
+        // tier.
         // Spelling the sum out this way keeps a future provider's narrowing visible in the diff
         // rather than folded into a single total.
         //
@@ -1139,12 +1036,16 @@ mod tests {
         // `ideogram_4_6_dev` (2e4347cc71) first registered a BF16-only universe (+4); 606c24ed24
         // admitted its exact Q4/Q8 affine packs and moved it to the standard MLX universe, so it
         // joins the 12-apiece group — 52 -> 53, 690 -> 698.
+        // SW-7542 retires three 12-surface routes (`bernini`, `bernini_renderer`,
+        // `krea_realtime_14b`: 53 -> 50) and `svd_xt`'s +4; SW-7278 adds `kandinsky_imagesr_2`
+        // (+4 Bf16Only surfaces) — 662 total.
         assert_eq!(
             surfaces.len(),
-            53 * 12 + 12 + 4 + 4 + 12 + 12 + 2 + 4 + 8 + 4
+            50 * 12 + 12 + 4 + 12 + 12 + 2 + 4 + 8 + 4 + 4
         );
-        // The MLX catalog's only composed memory routes are Iris depth (a provider-specific API)
-        // and Iris restoration (a transform): real routes with no gen-core generator registration.
+        // The MLX catalog's composed memory routes are Iris depth (a provider-specific API),
+        // Iris restoration (a transform), and Kandinsky ImageSR 2.0 (a transform): real routes
+        // with no gen-core generator registration.
         let composed: std::collections::BTreeSet<_> = surfaces
             .iter()
             .filter(|surface| surface.composed)
@@ -1152,7 +1053,7 @@ mod tests {
             .collect();
         assert_eq!(
             composed.into_iter().collect::<Vec<_>>(),
-            ["iris_3b_depth", "iris_3b_restore"]
+            ["iris_3b_depth", "iris_3b_restore", "kandinsky_imagesr_2"]
         );
         let spec = mlx_gen::LoadSpec::new(mlx_gen::WeightsSource::Dir("/nonexistent".into()))
             .with_load_shape(mlx_gen::LoadShape::DeferredMaterialization);
@@ -1755,7 +1656,7 @@ mod tests {
             .transforms()
             .map(|r| (r.descriptor)().id.to_string())
             .collect();
-        assert_eq!(transforms, ["iris_3b_restore"]);
+        assert_eq!(transforms, ["iris_3b_restore", "kandinsky_imagesr_2"]);
         assert!(registry
             .transforms()
             .all(|r| (r.descriptor)().backend == "mlx"));
@@ -1775,8 +1676,6 @@ mod tests {
                 "anima_base",
                 "anima_aesthetic",
                 "anima_turbo",
-                "bernini_renderer",
-                "bernini",
                 "chroma1_hd",
                 "chroma1_base",
                 "chroma1_flash",
@@ -1802,7 +1701,6 @@ mod tests {
                 "krea_2_edit",
                 "krea_2_turbo_edit",
                 "krea_2_turbo_control",
-                "krea_realtime_14b",
                 "ltx_2_3",
                 "ltx_2_5",
                 "minimax_h3",
@@ -1829,7 +1727,6 @@ mod tests {
                 "sensenova_u1_8b",
                 "sensenova_u1_8b_fast",
                 "supra2_img",
-                "svd_xt",
                 "wan2_2_ti2v_5b",
                 "wan2_2_t2v_14b",
                 "wan2_2_i2v_14b",
@@ -1907,10 +1804,13 @@ mod tests {
         // SW-6982 adds `instantid` (a generator with its own component row): 82 / 72.
         // 2e4347cc71 adds the `ideogram_4_6_dev` generator with its own complete component row
         // (the ea1160ec3c trainer reuses that id), so both counts gain one: 71 -> 72 distinct ids,
-        // 67 -> 68 component rows — the same +1 `licenses::tests` already counts (registered 72,
-        // mapped 68).
-        assert_eq!(distinct.len(), 72);
-        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 68);
+        // 67 -> 68 component rows.
+        // SW-7278 adds `kandinsky_imagesr_2` (a transform with its own complete row): 73 / 69.
+        // SW-7542 retires `bernini`, `bernini_renderer`, `krea_realtime_14b` and `svd_xt` (four
+        // generator ids, four component rows): 69 / 65 — the same counts `licenses::tests` pins
+        // (registered 69, mapped 65).
+        assert_eq!(distinct.len(), 69);
+        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 65);
     }
 
     /// Every shipped generator that advertises [`ConditioningKind::Control`] must also say **which**

@@ -80,7 +80,6 @@ pub const fn flux2_klein_nag_capability() -> gen_core::NagCapability {
     gen_core::NagCapability::new(1.0, 1.0).with_workspace(FLUX2_KLEIN_9B_NAG_WORKSPACE)
 }
 
-pub mod bernini_plan;
 pub mod caption_bound;
 pub mod face_align;
 pub mod fx_program;
@@ -100,7 +99,6 @@ pub mod sdxl_ldm;
 pub mod sdxl_nag;
 pub mod seedvr2_video;
 pub mod sensenova_u1;
-pub mod svd;
 pub mod wan_nag;
 
 pub use sd3_encoder_artifacts::{

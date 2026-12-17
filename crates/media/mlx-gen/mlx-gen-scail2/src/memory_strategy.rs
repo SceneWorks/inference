@@ -1235,8 +1235,8 @@ pub(crate) fn validate_generation_request(request: &GenerationRequest) -> gen_co
             .iter()
             .chain(carrier.driving_masks)
             .any(|frame| (frame.width, frame.height) != (request.width, request.height))
-        // A declared `WxH` with an empty or short buffer is not a carrier. SVD and Wan both verify
-        // `w*h*3 == pixels.len()`; without it a carrier of empty buffers validated.
+        // A declared `WxH` with an empty or short buffer is not a carrier. Wan (and formerly SVD)
+        // verify `w*h*3 == pixels.len()`; without it a carrier of empty buffers validated.
         || [carrier.character, carrier.character_mask]
             .into_iter()
             .chain(carrier.driving_frames)
