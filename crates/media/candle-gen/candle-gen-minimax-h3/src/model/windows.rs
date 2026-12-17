@@ -149,7 +149,8 @@ struct Blender<'a> {
     schedule: TimestepSchedule,
     patch: [usize; 3],
     seal: &'a H3CarryWeightSeal,
-    workspace: &'a Path,
+    workspace: Option<PathBuf>,
+    workspace_bytes: u64,
     progress: &'a mut dyn FnMut(Progress),
     residency: Option<crate::residency::RequestGuard>,
     prepared: Option<PreparedJointDit>,
@@ -180,7 +181,7 @@ impl Blender<'_> {
     fn condition(&mut self) -> Result<ConditioningCache> {
         let root = tempfile::Builder::new()
             .prefix("candle-h3-condition-")
-            .tempdir_in(self.workspace)
+            .tempdir_in(self.workspace.as_ref().expect("locked window workspace"))
             .map_err(candle_gen::candle_core::Error::from)?;
         let mut cache = ConditioningCache {
             root,
@@ -450,6 +451,15 @@ impl Drop for Blender<'_> {
 }
 
 impl H3WindowBackend for Blender<'_> {
+    fn begin(&mut self, workspace: &Path) -> gen_core::Result<()> {
+        self.workspace = Some(workspace.to_owned());
+        Ok(())
+    }
+
+    fn extra_workspace_bytes(&self) -> gen_core::Result<u64> {
+        Ok(self.workspace_bytes)
+    }
+
     fn verify_unchanged(&self) -> gen_core::Result<()> {
         self.seal.verify_unchanged()
     }
@@ -505,6 +515,48 @@ impl H3WindowBackend for Blender<'_> {
     }
 }
 
+/// Reserve disk for each distinct conditioning recipe at the maximum native text capacity.
+fn conditioning_workspace_bytes(
+    provider: &MiniMaxH3,
+    request: &GenerationRequest,
+    geometry: &RequestGeometry,
+    shape: &H3CarryGeometry,
+    windows: &[H3Window],
+) -> gen_core::Result<u64> {
+    let native = crate::drivers::render_video_plan_for_request_geometry(
+        request,
+        geometry.width,
+        geometry.height,
+        geometry.joint.num_frames as u32,
+    )?;
+    let text = crate::text_encoder::encoder::MAX_TEXT_POSITIONS as u128;
+    let hidden = crate::text_encoder::MiniMaxH3TeConfig::from_component_dir(
+        &provider.tiers.text_encoder_dir,
+    )?
+    .hidden_size as u128;
+    let condition_video = native.condition_video_tokens as u128;
+    let condition_audio = native.condition_audio_rows as u128;
+    let packed_rows = text
+        + condition_video
+        + condition_audio
+        + geometry.joint.num_latent_frames as u128 * shape.video_rows_per_latent as u128
+        + geometry.joint.num_audio_latents as u128 * shape.audio_channels as u128;
+    // Positions are stored as F64, plus packed indices, token tags, and condition spans.
+    // The video prefix may also contain a distinct blurred step-curve version.
+    let bytes = 4096
+        + packed_rows * 40
+        + text * hidden * 4
+        + condition_video * shape.video_features as u128 * 8
+        + condition_audio * shape.audio_features as u128 * 4;
+    let unique: std::collections::HashSet<_> = windows
+        .iter()
+        .map(|window| (window.prompt.as_ref(), window.frames))
+        .collect();
+    u64::try_from(bytes * unique.len() as u128).map_err(|_| {
+        gen_core::Error::Msg(format!("{MODEL_ID}: conditioning cache estimate overflows"))
+    })
+}
+
 impl MiniMaxH3 {
     pub(super) fn render_windows(
         &self,
@@ -557,6 +609,16 @@ impl MiniMaxH3 {
         if last.frames != local.frames.unwrap_or_default() as usize {
             self.validate_video_request(&physical_request(req, last))?;
         }
+        let conditioning_count = job
+            .pause_after_window
+            .map_or(plan.windows().len(), |index| index + 1);
+        let workspace_bytes = conditioning_workspace_bytes(
+            self,
+            &local,
+            &geometry,
+            &shape,
+            &plan.windows()[..conditioning_count],
+        )?;
         let allowance = plan.memory_allowance(shape)?;
         if let Some(mut admitted) = crate::memory_strategy::active_context() {
             admitted.predicted_peak_bytes = gen_core::checked_byte_total(
@@ -570,6 +632,7 @@ impl MiniMaxH3 {
             host_bytes = allowance.host_bytes,
             device_bytes = allowance.device_bytes,
             checkpoint_bytes = allowance.checkpoint_bytes,
+            conditioning_cache_bytes = workspace_bytes,
             "minimax-h3: bounded continuous-window allowance"
         );
         let seal = self.continuity_weights_seal(task)?;
@@ -594,14 +657,13 @@ impl MiniMaxH3 {
             schedule: crate::denoise::adaln_schedule(plan.schedule())?,
             patch,
             seal: &seal,
-            workspace: &job.workspace,
+            workspace: None,
+            workspace_bytes,
             progress: on_progress,
             residency: None,
             prepared: None,
             conditions: None,
-            conditioning_count: job
-                .pause_after_window
-                .map_or(plan.windows().len(), |index| index + 1),
+            conditioning_count,
             completed_evaluations: 0,
             scene_front_applied: false,
         };
