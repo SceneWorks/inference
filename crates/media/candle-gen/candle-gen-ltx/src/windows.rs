@@ -762,7 +762,7 @@ impl LtxWindowBackend for NativeWindows<'_> {
                 .product::<usize>();
             check_bits(
                 &latents.video[..plane],
-                &video_to_host(&video.narrow(2, 0, 1)?)?,
+                &video_to_host(&video.narrow(2, 0, 1).map_err(CandleError::from)?)?,
                 "clean origin at native decoder input",
             )?;
         }
