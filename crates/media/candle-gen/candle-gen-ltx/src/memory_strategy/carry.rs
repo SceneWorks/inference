@@ -14,8 +14,6 @@ use crate::{config, memory_strategy_2_5::TransformerExecution, tier, Pipeline};
 
 pub(crate) const MODE: &str = "ltx23_continuity";
 
-const MIB: u64 = 1024 * 1024;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CarryDemand {
     pub(crate) device_peak: u64,
@@ -295,9 +293,11 @@ pub(crate) fn price(
         let clips = req.video_clips();
         let rows = clips
             .iter()
-            .map(|clip| {
-                max_guide_frames = max_guide_frames.max(clip.frames.len() as u64);
-                (clip.frames.len() - 1) / config::TEMPORAL_SCALE + 1
+            .map(|clip| clip.frames.len())
+            .chain(req.control_clip().map(|clip| clip.frames.len()))
+            .map(|frames| {
+                max_guide_frames = max_guide_frames.max(frames as u64);
+                (frames - 1) / config::TEMPORAL_SCALE + 1
             })
             .sum::<usize>();
         *clip_tokens = rows * (g.width as usize / 64) * (g.height as usize / 64);
@@ -332,8 +332,7 @@ pub(crate) fn price(
         tile_frames.min(g.frames as u32),
     )
     .ok_or_else(|| Error::Unsupported("ltx: invalid continuity decode working set".into()))?
-    .working_set_bytes()
-    .saturating_add(rgb.saturating_mul(4));
+    .working_set_bytes();
     // LTX's text encoder retains hidden states for feature aggregation. Image/clip
     // encoding is after those states have been dropped, with the staged TE released.
     let text_work = 2 * u64::from(config::TEXT_MAX_LENGTH as u32) * 3840 * 50 * 2;
@@ -354,7 +353,7 @@ pub(crate) fn price(
     let denoise = ordinary
         .primary_request_peak_bytes
         .saturating_add(carry_bytes.device_bytes)
-        .saturating_add(assets.video_decoder.min(16 * MIB));
+        .saturating_add(2 * config::LATENT_CHANNELS as u64 * 4);
     let device_peak = if staged {
         conditioning.max(denoise).max(decode)
     } else {

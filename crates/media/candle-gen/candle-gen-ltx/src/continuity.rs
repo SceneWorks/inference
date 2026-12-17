@@ -387,7 +387,7 @@ mod tests {
         let dev = &Device::Cpu;
         let base = Tensor::new(&[0f32, 11., 12., 13., 14., 15., 16., 17.], dev)?;
         let start = Tensor::new(&[-0f32, 1.5], dev)?;
-        let end = Tensor::new(&[2.5, 3.5], dev)?;
+        let end = Tensor::new(&[2.5f32, 3.5], dev)?;
         let pinned = replace_rows(&base, 0, [Ok((0..2, start)), Ok((6..8, end))].into_iter())?;
         let bits: Vec<u32> = pinned
             .to_vec1::<f32>()?

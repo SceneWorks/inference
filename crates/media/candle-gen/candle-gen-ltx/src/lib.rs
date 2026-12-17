@@ -2948,6 +2948,36 @@ impl Generator for LtxGenerator {
         publish_carry(req, self.generate_execution_pending(req, on_progress)?)
     }
 
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if req
+            .extensions
+            .ltx
+            .as_ref()
+            .and_then(|ltx| ltx.continuity.as_ref())
+            .is_some_and(|carry| !carry.is_empty())
+        {
+            if let Some(execution) = execution {
+                execution.validate_admitted_request(req)?;
+                let plan = self.validate_request(req)?.expect("nonempty native carry");
+                let demand = self.carry_memory_demand(req, &plan, req.memory)?;
+                // The prepared peak already contains the carry increment. Keep that
+                // floor when repricing the current request without adding it twice.
+                let demand = memory_strategy::carry::CarryDemand {
+                    device_peak: demand.device_peak.max(execution.predicted_peak_bytes),
+                    ..demand
+                };
+                memory_strategy::carry::check_admitted(demand, execution.budget, 0)?;
+            }
+        }
+        self.generate_with_execution_report(req, on_progress)
+    }
+
     fn generate_video_planned_with_execution(
         &self,
         req: &GenerationRequest,
