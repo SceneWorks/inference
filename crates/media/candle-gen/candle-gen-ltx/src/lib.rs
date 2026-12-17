@@ -3018,7 +3018,7 @@ impl LtxGenerator {
                     pipe.upsampler_file()?,
                 )
             };
-            let seal = gen_core_ltx::ltx_continuity::seal_weights(
+            let seal = gen_core_ltx::ltx_continuity::seal_weights_with_cancel(
                 &self.load_spec,
                 &[
                     ("checkpoint", &primary),
@@ -3026,6 +3026,7 @@ impl LtxGenerator {
                     ("tokenizer", &tokenizer),
                     ("spatial_upsampler", &upsampler),
                 ],
+                cancel,
             )?;
             let weights = Arc::new(seal);
             *cached = Some(Arc::clone(&weights));
