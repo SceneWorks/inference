@@ -7,6 +7,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use gen_core_ltx::{
+    ltx_continuity::{LtxCarryJoin, LtxCarryPlan},
+    LtxModelFamily, LtxVariant,
+};
 use image::{Rgb, RgbImage};
 use mlx_gen::gen_core::{
     generator::{ExecutionFact, ExecutionIdentity},
@@ -19,10 +23,6 @@ use mlx_gen::gen_core::{
 use mlx_gen::{
     Conditioning, GenerationOutput, GenerationRequest, Generator, Image, LoadSpec, Quant,
     WeightsSource,
-};
-use sceneworks_gen_core_ltx::{
-    ltx_continuity::{LtxCarryJoin, LtxCarryPlan},
-    LtxModelFamily, LtxVariant,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -56,6 +56,20 @@ fn env_path(name: &str) -> PathBuf {
     std::env::var_os(name)
         .unwrap_or_else(|| panic!("set {name}"))
         .into()
+}
+
+fn assert_metal() {
+    assert!(
+        matches!(
+            mlx_rs::Stream::task_local_or_default()
+                .get_device()
+                .unwrap()
+                .get_type()
+                .unwrap(),
+            mlx_rs::DeviceType::Gpu,
+        ),
+        "the real-weight MLX proof requires Metal"
+    );
 }
 
 fn request(prompt: &str, seed: u64) -> GenerationRequest {
@@ -148,6 +162,7 @@ fn take(
     let plan = LtxCarryPlan::build(&req, LtxModelFamily::Ltx23, LtxVariant::Distilled, GEOMETRY)
         .unwrap()
         .expect("carry admitted");
+    assert_metal();
     let completed = model
         .generate_with_execution_report(&req, &mut |_| {})
         .unwrap();
@@ -494,6 +509,7 @@ fn ltx23_native_carry_real() {
         .with_text_encoder(WeightsSource::Dir(env_path("LTX_CARRY_GEMMA_DIR")));
     spec.bind_source_inventory(SourceInventory::capture(&spec).unwrap())
         .unwrap();
+    assert_metal();
     let model = mlx_gen_ltx::load(&spec).unwrap();
     let parent = take(
         model.as_ref(),
@@ -602,6 +618,7 @@ fn ltx23_native_carry_real() {
     with_adapter
         .bind_source_inventory(SourceInventory::capture(&with_adapter).unwrap())
         .unwrap();
+    assert_metal();
     let adapter_model = mlx_gen_ltx::load(&with_adapter).unwrap();
     let mut mismatched = request(WALK_PROMPT, 7540);
     mismatched.extensions.ltx_mut().continuity = Some(LtxContinuity {

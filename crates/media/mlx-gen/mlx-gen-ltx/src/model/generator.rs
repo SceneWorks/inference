@@ -450,6 +450,42 @@ fn publish_carry(
 }
 
 impl Ltx {
+    pub(super) fn validate_request_shape(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<()> {
+        let (family, has_temporal_upsampler) = match &self.execution {
+            LtxExecution::Ltx23 => (gen_core_ltx::LtxModelFamily::Ltx23, false),
+            LtxExecution::Ltx25(_) => (gen_core_ltx::LtxModelFamily::Ltx25, true),
+        };
+        validate_request_with_route(
+            self.descriptor.id,
+            &self.descriptor.capabilities,
+            family,
+            self.transformer_variant(),
+            has_temporal_upsampler,
+            req,
+        )
+        .map_err(mlx_gen::gen_core::Error::from)?;
+        if let (Some(contract), Some(memory)) = (self.memory_strategy.as_ref(), req.memory.as_ref())
+        {
+            crate::memory_strategy_2_5::validate_request_memory(contract, memory)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_for_generate(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::PinnedWeightsFile>> {
+        self.validate_request_shape(req)?;
+        if self.descriptor.id == MODEL_ID {
+            gen_core_ltx::clip_adapter::seal_clip_adapter(req, &self.adapters)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn generate_execution_attempt(
         &self,
         req: &GenerationRequest,
@@ -517,27 +553,7 @@ impl Generator for Ltx {
     }
 
     fn validate(&self, req: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
-        let (family, has_temporal_upsampler) = match &self.execution {
-            LtxExecution::Ltx23 => (gen_core_ltx::LtxModelFamily::Ltx23, false),
-            LtxExecution::Ltx25(_) => (gen_core_ltx::LtxModelFamily::Ltx25, true),
-        };
-        validate_request_with_route(
-            self.descriptor.id,
-            &self.descriptor.capabilities,
-            family,
-            self.transformer_variant(),
-            has_temporal_upsampler,
-            req,
-        )
-        .map_err(mlx_gen::gen_core::Error::from)?;
-        if family == gen_core_ltx::LtxModelFamily::Ltx23 {
-            gen_core_ltx::clip_adapter::validate_clip_adapters(req, &self.adapters)?;
-        }
-        if let (Some(contract), Some(memory)) = (self.memory_strategy.as_ref(), req.memory.as_ref())
-        {
-            crate::memory_strategy_2_5::validate_request_memory(contract, memory)?;
-        }
-        Ok(())
+        self.validate_for_generate(req).map(drop)
     }
 
     fn generate(
@@ -605,12 +621,26 @@ impl Generator for Ltx {
             return crate::memory_strategy_2_5::prepare_execution(contract, tier, context);
         }
         let mut priced = context.clone();
-        if let Some(carry) =
-            super::generate::carry_plan(request).map_err(mlx_gen::gen_core::Error::from)?
+        if request
+            .extensions
+            .ltx
+            .as_ref()
+            .and_then(|ltx| ltx.continuity.as_ref())
+            .is_some_and(|carry| !carry.is_empty())
         {
-            priced.predicted_peak_bytes = priced
-                .predicted_peak_bytes
-                .saturating_add(carry.memory()?.unified_bytes());
+            let plan = crate::drivers::render_plan_for_request(
+                gen_core_ltx::LtxModelFamily::Ltx23,
+                self.transformer_variant(),
+                request,
+                request.frames.unwrap_or(1),
+                Self::fps(request),
+                false,
+            )?;
+            if let Some(carry) = plan.carry_memory {
+                priced.predicted_peak_bytes = priced
+                    .predicted_peak_bytes
+                    .saturating_add(carry.unified_bytes());
+            }
         }
         crate::memory_strategy::prepare_execution(
             contract,
