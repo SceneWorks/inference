@@ -65,24 +65,7 @@ impl MiniMaxH3 {
         let transformer_window = self.requested_transformer_window(&native_req)?;
         let cfg = self.task_dit_config(task)?;
         let packed = carry_geometry(&geometry, &cfg)?;
-        if native_req
-            .extensions
-            .h3
-            .as_ref()
-            .and_then(|h3| h3.protection.as_ref())
-            .and_then(|p| p.attention.as_ref())
-            .filter(|a| a.balance != 1.0)
-            .is_some_and(|a| {
-                a.blocks
-                    .iter()
-                    .any(|&block| block >= cfg.num_layers as usize)
-            })
-        {
-            return Err(GenError::Unsupported(format!(
-                "{MODEL_ID}: selective scene attention names a block outside the selected checkpoint's {} layers",
-                cfg.num_layers,
-            )));
-        }
+        validate_protection_blocks(&native_req, &cfg)?;
         if req.cancel.is_cancelled() {
             return Err(GenError::Canceled);
         }
@@ -164,6 +147,14 @@ struct WindowBackend<'a> {
     origin: Option<f64>,
     decoding: bool,
     on_progress: &'a mut dyn FnMut(Progress),
+}
+
+impl Drop for WindowBackend<'_> {
+    fn drop(&mut self) {
+        if self.active.is_some() || self.model.is_some() {
+            release((self.active.take(), self.model.take()));
+        }
+    }
 }
 
 impl WindowBackend<'_> {
@@ -266,8 +257,7 @@ impl WindowBackend<'_> {
         let mut layout = layout_spec.pack(&geometry, self.patch)?;
         layout.place_window_targets(
             self.origin.expect("window zero established the clock"),
-            window.video_latents.start,
-            window.audio_latents.start,
+            window,
         )?;
         let context = inputs
             .remove("context")

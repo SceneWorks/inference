@@ -118,6 +118,10 @@ impl VideoWindowSink for VerificationSink {
         panic!("verification or cancellation emitted terminal media")
     }
 
+    fn preview(&mut self, _: VideoWindowChunk<'_>) -> Result<()> {
+        panic!("verification or cancellation unexpectedly decoded a preview")
+    }
+
     fn evaluation(&mut self, _: VideoWindowEvaluation) -> Result<()> {
         panic!("verification or cancellation reran a model evaluation")
     }

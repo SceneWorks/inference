@@ -129,15 +129,6 @@ pub fn temporal_grid(num_latent_frames: i32, origin: f64) -> Result<Vec<f64>> {
     Ok(out)
 }
 
-/// Convert a global latent index to native video RoPE units. Evaluating the integer timeline
-/// first gives the same float coordinate to both owners of every shared latent.
-pub(crate) fn video_rotary_offset_for_latent(index: usize) -> f64 {
-    let cycle = ROPE_FRAMES_PER_LATENT.len();
-    let whole_cycles = (index / cycle) as f64 * f64::from(crate::denoise::FRAMES_PER_CHUNK);
-    let remainder = ROPE_FRAMES_PER_LATENT[..index % cycle].iter().sum::<f64>();
-    (whole_cycles + remainder) * ROPE_FRAME_RESCALE
-}
-
 /// Text rows: `t` is the row index, `h` and `w` are zero.
 ///
 /// The time axis is shared with the media rows, so the prompt occupies `[0, num_text_tokens)` of it
@@ -534,18 +525,6 @@ pub fn to_array(rows: &[[f64; 3]]) -> Result<Array> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn global_video_offsets_keep_the_native_nonuniform_cycle() {
-        let first_window_tail = [45, 46, 47, 48, 49, 50, 51];
-        let expected_frames = [153, 154, 158, 162, 166, 170, 171];
-        for (latent, frame) in first_window_tail.into_iter().zip(expected_frames) {
-            assert_eq!(
-                video_rotary_offset_for_latent(latent),
-                f64::from(frame) * ROPE_FRAME_RESCALE
-            );
-        }
-    }
 
     /// `endpoint=False` linspace, aspect-normalized. A square canvas spans `[0, 32)` exactly.
     #[test]
