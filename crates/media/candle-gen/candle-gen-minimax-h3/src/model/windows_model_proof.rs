@@ -378,6 +378,18 @@ fn h3_candle_windows_real() {
         preview_on_pause: false,
     };
     let plan = H3WindowPlan::new(&request, &job).unwrap();
+    for window in plan.windows() {
+        let physical = super::windows::physical_request(&request, &plan, window).unwrap();
+        assert!(
+            physical.conditioning.is_empty(),
+            "proof inputs must remain text only"
+        );
+        let (task, references, resolution) =
+            generator.resolve_task_with_resolution(&physical).unwrap();
+        assert_eq!(task, MiniMaxH3Task::T2va);
+        assert!(references.is_none() && !resolution.is_composed());
+        assert_eq!(resolution.checkpoint, H3Checkpoint::Base);
+    }
     let mut resume = job.clone();
     resume.workspace = work.path().join("resume");
     resume.require_resume_after_blend_step = Some(1);
@@ -387,11 +399,18 @@ fn h3_candle_windows_real() {
         &uninterrupted_audio,
         Some((job.workspace.clone(), resume.workspace.clone())),
     );
+    let mut uninterrupted_progress = Vec::new();
     let started = Instant::now();
     let completed = generator
-        .generate_video_windows(&request, &job, &mut uninterrupted, &mut |_| {})
+        .generate_video_windows(&request, &job, &mut uninterrupted, &mut |event| {
+            if let Progress::Step { current, total } = event {
+                assert_eq!(total, 12);
+                uninterrupted_progress.push(current);
+            }
+        })
         .unwrap();
     let uninterrupted_seconds = started.elapsed().as_secs_f64();
+    assert_eq!(uninterrupted_progress, (1..=12).collect::<Vec<_>>());
     assert_eq!(completed.status, VideoWindowStatus::Complete);
     assert_eq!(
         uninterrupted.early,
@@ -414,11 +433,18 @@ fn h3_candle_windows_real() {
     let consumer = MiniMaxH3::load(&spec).expect("independent reader with identical weights");
     verify_staged_recovery(&consumer, &request, &resume);
     let mut resumed = ProofSink::start(&work.path().join("resumed.wav"), None);
+    let mut resumed_progress = Vec::new();
     let started = Instant::now();
     let completed = consumer
-        .generate_video_windows(&request, &resume, &mut resumed, &mut |_| {})
+        .generate_video_windows(&request, &resume, &mut resumed, &mut |event| {
+            if let Progress::Step { current, total } = event {
+                assert_eq!(total, 12);
+                resumed_progress.push(current);
+            }
+        })
         .unwrap();
     let resumed_seconds = started.elapsed().as_secs_f64();
+    assert_eq!(resumed_progress, [10, 11, 12]);
     assert_eq!(completed.status, VideoWindowStatus::Complete);
     assert!(completed.reused_checkpoints > 0);
     assert!(resumed.early.is_empty());
@@ -474,6 +500,7 @@ fn h3_candle_windows_real() {
         "width": WIDTH, "height": HEIGHT, "fps": 24, "frames": FRAMES,
         "steps": STEPS, "early_steps": EARLY, "overlap_frames": OVERLAP,
         "windows": windows,
+        "conditioning": {"checkpoint":"base","task":"t2va","inputs":[]},
         "scene_protection": {"front_frame": "origin", "start_step": FRONT_STEP},
         "checkpoint": {
             "completed_late_steps": 1, "sha256": checkpoint_hash, "bytes": checkpoint_bytes,

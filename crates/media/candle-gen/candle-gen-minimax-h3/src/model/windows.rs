@@ -177,7 +177,7 @@ fn has_timeline_anchors(req: &GenerationRequest) -> bool {
     })
 }
 
-fn physical_request(
+pub(super) fn physical_request(
     req: &GenerationRequest,
     plan: &H3WindowPlan,
     window: &H3Window,
@@ -216,7 +216,6 @@ struct Blender<'a> {
     prepared: Option<PreparedJointDit>,
     conditions: Option<ConditioningCache>,
     conditioning_count: usize,
-    completed_evaluations: u32,
     scene_front_applied: bool,
 }
 
@@ -565,11 +564,17 @@ impl H3WindowBackend for Blender<'_> {
                 "window": window.index, "step": step.index, "phase": phase,
             }),
         );
-        if matches!(step.phase, H3WindowPhase::Early | H3WindowPhase::Blend) {
-            self.completed_evaluations += 1;
+        let count = self.plan.windows().len();
+        let handoff = self.plan.handoff_step();
+        let completed = match step.phase {
+            H3WindowPhase::Early => Some(window.index * handoff + step.index + 1),
+            H3WindowPhase::Blend => Some(count * step.index + window.index + 1),
+            H3WindowPhase::Scene | H3WindowPhase::Preview => None,
+        };
+        if let Some(completed) = completed {
             (self.progress)(Progress::Step {
-                current: self.completed_evaluations,
-                total: (self.plan.windows().len() * self.schedule.num_steps()) as u32,
+                current: completed as u32,
+                total: (count * self.schedule.num_steps()) as u32,
             });
         }
         Ok(prediction)
@@ -833,7 +838,6 @@ impl MiniMaxH3 {
             prepared: None,
             conditions: None,
             conditioning_count,
-            completed_evaluations: 0,
             scene_front_applied: false,
         };
         run_windows(
