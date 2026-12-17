@@ -19,6 +19,69 @@ use sha2::{Digest, Sha256};
 
 use crate::{LtxModelFamily, LtxVariant, LTX_NATIVE_DISTILLED_STEPS, LTX_STAGE2_STEPS};
 
+/// The native continuation options that affect request admission and execution.
+pub fn requested_continuity(request: &GenerationRequest) -> Option<&LtxContinuity> {
+    request
+        .extensions
+        .ltx
+        .as_ref()
+        .and_then(|ltx| ltx.continuity.as_ref())
+        .filter(|carry| !carry.is_empty())
+}
+
+fn carries_audio(request: &GenerationRequest) -> bool {
+    !matches!(
+        request.video_mode.as_deref(),
+        Some("no_audio" | "video_only")
+    )
+}
+
+fn carry_states(carry: &LtxContinuity) -> [Option<&LtxCarryState>; 3] {
+    [
+        carry.input.as_ref().map(|input| &input.state),
+        carry.end.as_ref().map(|end| &end.state),
+        match &carry.scene.source {
+            LtxSceneSource::Replace(state) => Some(state),
+            _ => None,
+        },
+    ]
+}
+
+/// Bind the admitted carry options, clock, and shared buffers to a prepared execution.
+pub fn admitted_request_validator(
+    provider_id: &'static str,
+    admitted: Option<&GenerationRequest>,
+    default_fps: u32,
+) -> impl Fn(&GenerationRequest) -> Result<()> + Send + Sync + 'static {
+    let clock = move |req: &GenerationRequest| (req.fps.unwrap_or(default_fps), carries_audio(req));
+    let continuity = admitted.and_then(requested_continuity).cloned();
+    let admitted_clock = admitted.map(clock);
+    move |request| {
+        match (&continuity, requested_continuity(request)) {
+            (None, None) => return Ok(()),
+            (Some(saved), Some(current))
+                if saved == current
+                    && admitted_clock == Some(clock(request))
+                    && carry_states(saved)
+                        .into_iter()
+                        .zip(carry_states(current))
+                        .all(|(saved, current)| match (saved, current) {
+                            // Equal bytes can still occupy two separately allocated host buffers.
+                            (Some(saved), Some(current)) => saved.shares_storage(current),
+                            (None, None) => true,
+                            _ => false,
+                        }) =>
+            {
+                return Ok(());
+            }
+            _ => {}
+        }
+        Err(Error::Unsupported(format!(
+            "{provider_id}: request changed its admitted continuity state or settings"
+        )))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LtxCarryHold {
     /// A range relative to the saved head or tail buffer.
@@ -167,13 +230,7 @@ impl LtxCarryPlan {
         geometry: LtxCarryGeometry,
         bind_invocation: bool,
     ) -> Result<Option<Self>> {
-        let Some(options) = request
-            .extensions
-            .ltx
-            .as_ref()
-            .and_then(|extension| extension.continuity.as_ref())
-            .filter(|options| !options.is_empty())
-        else {
+        let Some(options) = requested_continuity(request) else {
             return Ok(None);
         };
         if family != LtxModelFamily::Ltx23 || variant != LtxVariant::Distilled {
@@ -213,10 +270,7 @@ impl LtxCarryPlan {
                     .into(),
             ));
         }
-        let audio_enabled = !matches!(
-            request.video_mode.as_deref(),
-            Some("no_audio" | "video_only")
-        );
+        let audio_enabled = carries_audio(request);
         let mut plan = Self {
             geometry,
             audio_enabled,

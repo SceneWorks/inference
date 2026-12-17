@@ -648,13 +648,7 @@ impl Generator for Ltx {
             return crate::memory_strategy_2_5::prepare_execution(contract, tier, context);
         }
         let mut priced = context.clone();
-        if request
-            .extensions
-            .ltx
-            .as_ref()
-            .and_then(|ltx| ltx.continuity.as_ref())
-            .is_some_and(|carry| !carry.is_empty())
-        {
+        if gen_core_ltx::ltx_continuity::requested_continuity(request).is_some() {
             let plan = crate::drivers::render_plan_for_request(
                 gen_core_ltx::LtxModelFamily::Ltx23,
                 self.transformer_variant(),
@@ -675,6 +669,7 @@ impl Generator for Ltx {
             self.memory_overlay.as_deref(),
             self.config.num_layers as usize,
             &priced,
+            request,
         )
     }
 }

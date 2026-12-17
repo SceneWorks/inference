@@ -872,7 +872,7 @@ pub(crate) fn prepare_execution(
     loaded_tier: MemoryNumericTier,
     device: Device,
     context: &MemoryRunContext,
-    continuity: Option<gen_core::ltx_continuity::LtxContinuity>,
+    admitted_request: Option<&GenerationRequest>,
 ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     if let MemorySafetyDecision::Reject { reason } =
         safety_check_for_tier(contract, loaded_tier, context)
@@ -884,35 +884,32 @@ pub(crate) fn prepare_execution(
     );
     let admitted_mode = context.mode.as_key().to_owned();
     let admitted_overlay = context.overlay.clone();
+    let validate_carry = gen_core_ltx::ltx_continuity::admitted_request_validator(
+        MODEL_ID,
+        admitted_request,
+        DEFAULT_FPS,
+    );
     let mut plan = candle_gen::request_scope::CandleExecutionPlan::from_contract(
         MODEL_ID, device, contract, context,
     )?
     .with_component_lifetimes(Some(lifetimes))
     .with_default_frames(DEFAULT_FRAMES)
-    .with_transformer_blocks(48)?
-    .with_request_validator(move |request| {
-        let current = request
-            .extensions
-            .ltx
-            .as_ref()
-            .and_then(|ltx| ltx.continuity.as_ref())
-            .filter(|carry| !carry.is_empty());
-        if current != continuity.as_ref() {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{MODEL_ID}: request changed its admitted continuity state or settings"
-            )));
-        }
-        if admitted_mode == carry::MODE {
-            if current.is_none() {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{MODEL_ID}: continuity memory mode requires a native continuity request"
-                )));
+    .with_transformer_blocks(48)?;
+    plan.execution = plan
+        .execution
+        .with_admitted_request_validator(move |request| {
+            validate_carry(request)?;
+            if admitted_mode == carry::MODE {
+                if gen_core_ltx::ltx_continuity::requested_continuity(request).is_none() {
+                    return Err(gen_core::Error::Unsupported(format!(
+                        "{MODEL_ID}: continuity memory mode requires a native continuity request"
+                    )));
+                }
+                Ok(())
+            } else {
+                validate_admitted_request(&admitted_mode, admitted_overlay.as_deref(), request)
             }
-            Ok(())
-        } else {
-            validate_admitted_request(&admitted_mode, admitted_overlay.as_deref(), request)
-        }
-    });
+        });
     if contract.engages_selection(&context.selection, MemoryStrategy::BoundedAttention) {
         plan.execution = plan
             .execution
@@ -1278,6 +1275,111 @@ mod tests {
         handle.apply_to_request(&mut valid_req).unwrap();
         assert!(valid_req.memory.is_some());
         handle.finish(MemoryRunOutcome::Complete).unwrap();
+    }
+
+    #[test]
+    fn immutable_candle_ltx_admission_binds_added_resized_and_removed_capture() {
+        use gen_core::ltx_continuity::{LtxCarryCapture, LtxCarrySink, LtxContinuity};
+
+        let spec = fixture_spec();
+        let contract = weights_free_contract(&spec).unwrap();
+        let tier = numeric_tier(spec.quantize);
+        let mut context = gen_core::standard_memory_behavior_context(
+            &contract,
+            MemoryStrategy::BoundedDecode,
+            tier,
+            MemoryBehaviorRoute {
+                mode: MemoryMode::Other("image_to_video".into()),
+                reference_count: 1,
+                use_pid: false,
+                has_phases: false,
+                overlay: Some(reference_axis(768, 512)),
+            },
+        )
+        .unwrap();
+        context.geometry.width = 768;
+        context.geometry.height = 512;
+        context.geometry.frames = 153;
+        let prepare = |request: &GenerationRequest| {
+            prepare_execution(&contract, tier, Device::Cpu, &context, Some(request))
+                .unwrap()
+                .unwrap()
+        };
+        let assert_carry_refusal = |error: gen_core::Error| {
+            assert!(matches!(error, gen_core::Error::Unsupported(_)));
+            assert!(
+                error
+                    .to_string()
+                    .contains("changed its admitted continuity"),
+                "{error}"
+            );
+        };
+        let mut ordinary = GenerationRequest {
+            width: 768,
+            height: 512,
+            frames: Some(153),
+            fps: Some(25),
+            conditioning: vec![gen_core::Conditioning::Reference {
+                image: gen_core::Image {
+                    width: 768,
+                    height: 512,
+                    pixels: vec![0; 768 * 512 * 3],
+                },
+                strength: Some(1.0),
+            }],
+            ..Default::default()
+        };
+        let mut handle = prepare(&ordinary);
+        handle.apply_to_request(&mut ordinary).unwrap();
+        let immutable_ordinary = handle.execution().clone();
+        drop(handle);
+        immutable_ordinary
+            .validate_admitted_request(&ordinary)
+            .unwrap();
+
+        let mut with_capture = ordinary.clone();
+        with_capture.extensions.ltx_mut().continuity = Some(LtxContinuity {
+            capture: Some(LtxCarryCapture {
+                tail_frames: 17,
+                head_frames: None,
+                sink: LtxCarrySink::new(|_| panic!("admission cannot publish")),
+            }),
+            ..Default::default()
+        });
+        assert_carry_refusal(
+            immutable_ordinary
+                .validate_admitted_request(&with_capture)
+                .unwrap_err(),
+        );
+
+        let mut handle = prepare(&with_capture);
+        handle.apply_to_request(&mut with_capture).unwrap();
+        let immutable_carry = handle.execution().clone();
+        drop(handle);
+        immutable_carry
+            .validate_admitted_request(&with_capture.clone())
+            .unwrap();
+
+        let mut enlarged = with_capture.clone();
+        enlarged
+            .extensions
+            .ltx_mut()
+            .continuity
+            .as_mut()
+            .unwrap()
+            .capture
+            .as_mut()
+            .unwrap()
+            .tail_frames = 25;
+        let mut muted = with_capture.clone();
+        muted.video_mode = Some("no_audio".into());
+        for changed in [enlarged, ordinary, muted] {
+            assert_carry_refusal(
+                immutable_carry
+                    .validate_admitted_request(&changed)
+                    .unwrap_err(),
+            );
+        }
     }
 
     /// AC (epic SC-22657, E2): the LTX-2.3 contract publishes the architecture axes of the config
