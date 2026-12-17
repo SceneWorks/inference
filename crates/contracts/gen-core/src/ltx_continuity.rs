@@ -476,7 +476,8 @@ impl LtxCarryState {
         hasher.update(magic);
         hasher.update(size);
         hasher.update(header);
-        let mut read_stage = |[video_tail, video_head, audio_tail, audio_head, scene]| {
+        let mut read_stage = |[video_tail, video_head, audio_tail, audio_head, scene]: [usize;
+                                  5]| {
             let mut read = |len| read_values(&mut reader, &mut hasher, len);
             Ok::<_, Error>(LtxCarryStageBuffers {
                 video_tail: read(video_tail)?,
