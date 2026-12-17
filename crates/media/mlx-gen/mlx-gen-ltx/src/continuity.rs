@@ -248,7 +248,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gen_core_ltx::ltx_continuity::{seal_weights, LtxCarryWeightSeal};
+use gen_core_ltx::ltx_continuity::{seal_weights_with_cancel, LtxCarryWeightSeal};
 use mlx_gen::LoadSpec;
 
 /// Remember the file identities read at provider load, then acquire the complete weight
@@ -286,11 +286,16 @@ impl CarryWeights {
         }
     }
 
-    pub(crate) fn verified_digest(&self) -> Result<[u8; 32]> {
+    pub(crate) fn verified_digest(&self, cancel: &mlx_gen::CancelFlag) -> Result<[u8; 32]> {
         let mut seal = self.seal.borrow_mut();
         if seal.is_none() {
             self.verify_loaded()?;
-            *seal = Some(seal_weights(&self.spec, &[])?);
+            let primary = self.spec.weights.as_path();
+            *seal = Some(seal_weights_with_cancel(
+                &self.spec,
+                &[("mlx_ltx23", primary)],
+                cancel,
+            )?);
             self.verify_loaded()?;
         }
         let seal = seal.as_ref().expect("carry seal resolved");

@@ -7,9 +7,9 @@ use crate::{
     pipeline::{self, CarrySampling},
 };
 use gen_core_ltx::ltx_continuity::{LtxCarryPlan, LtxCarryPublication};
-use mlx_gen::gen_core::ltx_continuity::LtxCarryGeometry;
+use mlx_gen::gen_core::{ltx_continuity::LtxCarryGeometry, PinnedWeightsFile};
 
-pub(super) fn carry_plan(req: &GenerationRequest) -> Result<Option<LtxCarryPlan>> {
+fn carry_plan(req: &GenerationRequest) -> Result<Option<LtxCarryPlan>> {
     Ok(LtxCarryPlan::build(
         req,
         gen_core_ltx::LtxModelFamily::Ltx23,
@@ -140,6 +140,7 @@ impl Ltx {
         audio_s1: &Array,
         audio_s2: &Array,
         carry: Option<(&LtxCarryPlan, [u8; 32])>,
+        clip_adapter: Option<&PinnedWeightsFile>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(GenerationOutput, Option<LtxCarryPublication>)> {
         // F-051: honor a cancel before the (unbounded) per-keyframe/per-clip VAE conditioning encodes,
@@ -194,6 +195,7 @@ impl Ltx {
             &keyframes,
             &clips,
             carry,
+            clip_adapter,
             on_progress,
         )
     }
@@ -217,6 +219,7 @@ impl Ltx {
         video_keyframes: &[StageKeyframe],
         video_clips: &[StageClip],
         carry: Option<(&LtxCarryPlan, [u8; 32])>,
+        clip_adapter: Option<&PinnedWeightsFile>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<(GenerationOutput, Option<LtxCarryPublication>)> {
         let dfr_plan = self.dfr_plan(req)?;
@@ -298,9 +301,17 @@ impl Ltx {
         // distilled σ schedule — sampler-only, no scheduler). `validate` already rejected any name not in
         // the advertised menu; an unset sampler → the native distilled Euler (the byte-exact default).
         let seed = req.seed.unwrap_or_else(default_seed);
+        let carry_native_euler = carry.is_some_and(|(plan, _)| {
+            plan.video_hold().is_some()
+                || plan.end_video_hold().is_some()
+                || plan.scene_anchor().is_some()
+                || !video_clips.is_empty()
+                || !video_keyframes.is_empty()
+        });
         let curated = req
             .sampler
             .as_deref()
+            .filter(|s| !(carry_native_euler && *s == "euler"))
             .filter(|s| mlx_gen::Solver::from_name(s).is_some());
         // The image/keyframe (I2V) + in-context-clip paths condition with per-token `σ·mask` and a
         // post-step `apply_denoise_mask` blend, which have no single-eval curated-sampler hook — they
@@ -348,7 +359,13 @@ impl Ltx {
         // sc-10976: build the AvDiT now — AFTER the staged text phase freed the ~24 GB Gemma — so the
         // TE and the DiT never co-reside. Built past the curated-sampler validation above so a rejected
         // request doesn't pay the DiT load. Dropped + `clear_cache()`d below before the VAE decode.
+        if let Some(adapter) = clip_adapter {
+            adapter.ensure_unchanged()?;
+        }
         let transformer = self.build_transformer(req)?;
+        if let Some(adapter) = clip_adapter {
+            adapter.ensure_unchanged()?;
+        }
         let run_dfr = |plan: &DfrPlan, on_step: &mut dyn FnMut(usize)| {
             let execution = self.ltx25_execution()?;
             let dfr = generate_dfr_av_latents(
@@ -497,6 +514,9 @@ impl Ltx {
             )?)
         };
         finish_calibration_phase(req, mlx_gen::gen_core::MemoryPhase::Decode, || Ok(()))?;
+        if let Some(adapter) = clip_adapter {
+            adapter.ensure_unchanged()?;
+        }
         let publication = if let (Some((plan, digest)), Some(sampling)) = (carry, sampling) {
             if images.len() != plan.geometry().frames {
                 return Err(Error::Msg(
@@ -522,7 +542,7 @@ impl Ltx {
             self.carry_weights
                 .as_ref()
                 .expect("loaded LTX-2.3 carry weights")
-                .verified_digest()?;
+                .verified_digest(&req.cancel)?;
             if req.cancel.is_cancelled() {
                 return Err(Error::Canceled);
             }
@@ -575,7 +595,7 @@ impl Ltx {
         on_progress: &mut dyn FnMut(Progress),
         warnings: &mut Vec<GenerationWarning>,
     ) -> Result<(GenerationOutput, Option<LtxCarryPublication>)> {
-        self.validate(req)?;
+        let clip_adapter = self.validate_for_generate(req)?;
         // sc-10976 staged text phase: build the Gemma TE, run the optional prompt enhancer (sc-2845 —
         // rewrites `req.prompt` before encoding; default off, falls back to the original prompt on any
         // failure, so the `enhance_prompt = false` parity seams are untouched) + the video/audio encode
@@ -592,7 +612,7 @@ impl Ltx {
                 .carry_weights
                 .as_ref()
                 .ok_or_else(|| Error::Unsupported("native LTX continuity requires LTX-2.3".into()))?
-                .verified_digest()?;
+                .verified_digest(&req.cancel)?;
             plan.verify_weights(digest)?;
             weights = Some(digest);
         }
@@ -629,7 +649,7 @@ impl Ltx {
         // Auto-duration supplies `frames` only after the text phase.  Re-run the ordinary provider
         // floor on that concrete request so its maximum/stride and DFR geometry bounds apply to the
         // prediction before any noise allocation.
-        self.validate(&owned)?;
+        self.validate_request_shape(&owned)?;
         let req = &owned;
         // DFR may pad the latent canvas before its temporal rounds, while the public request's
         // frame count remains the trim contract.  Allocate the four ordinary provider noises for
@@ -692,6 +712,7 @@ impl Ltx {
             &audio_s1,
             &audio_s2,
             carry.as_ref().zip(weights),
+            clip_adapter.as_ref(),
             on_progress,
         )
     }
