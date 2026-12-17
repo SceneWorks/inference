@@ -227,11 +227,20 @@ impl LtxWindowPlan {
             .h3
             .as_ref()
             .is_some_and(|extension| !extension.is_empty())
-            || req
-                .extensions
-                .ltx
-                .as_ref()
-                .is_some_and(|extension| !extension.is_empty())
+            || req.extensions.ltx.as_ref().is_some_and(|extension| {
+                extension
+                    .num_generated_keyframes
+                    .is_some_and(|count| count > 0)
+                    || extension
+                        .temporal_upsample_rounds
+                        .is_some_and(|rounds| rounds > 0)
+                    || extension.auto_duration.is_some()
+                    || extension.use_uncensored_enhancer
+                    || extension
+                        .continuity
+                        .as_ref()
+                        .is_some_and(|carry| !carry.is_empty())
+            })
         {
             return Err(unsupported(
                 "continuous generation does not combine with single-clip family extensions",
@@ -330,13 +339,10 @@ impl LtxWindowPlan {
                 })
                 .map(|attachment| attachment.local_row as usize)
                 .collect::<BTreeSet<_>>();
-            scene_rows[window.index] = Some(
-                (held..window.video_latents.len())
-                    .find(|row| !occupied.contains(row))
-                    .ok_or_else(|| {
-                        invalid("no net-new row is available for the stable scene anchor")
-                    })?,
-            );
+            // An authored target keyframe takes precedence when it occupies
+            // every generated row of a very short window.
+            scene_rows[window.index] =
+                (held..window.video_latents.len()).find(|row| !occupied.contains(row));
         }
         let audio_enabled = !matches!(req.video_mode.as_deref(), Some("no_audio" | "video_only"));
         let input_identity = digest(&[
@@ -411,6 +417,10 @@ impl LtxWindowPlan {
             frames: window.frames,
             fps: self.fps,
         }
+    }
+
+    pub fn scene_anchor_row(&self, window: &LtxWindow) -> Option<usize> {
+        self.scene_rows[window.index]
     }
 
     pub fn audio_enabled(&self) -> bool {
