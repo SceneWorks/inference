@@ -20,7 +20,11 @@ WINDOW_BINDINGS = {
     "mlx": "mlx-gen-ltx/integration/ltx23_windows_real::ltx23_native_windows_real",
     "candle-cuda": "candle-gen-ltx/integration/ltx23_windows_real::ltx23_native_windows_real",
 }
-NATIVE_PROOFS = frozenset((*BINDINGS.values(), *WINDOW_BINDINGS.values()))
+LONG_CHAIN_BINDINGS = {
+    backend: f"{package}/integration/ltx23_carry_real::ltx23_native_long_chain_real"
+    for backend, package in (("mlx", "mlx-gen-ltx"), ("candle-cuda", "candle-gen-ltx"))
+}
+NATIVE_PROOFS = frozenset((*BINDINGS.values(), *WINDOW_BINDINGS.values(), *LONG_CHAIN_BINDINGS.values()))
 DEVICE = {"mlx": "mlx-metal", "candle-cuda": "candle-cuda"}
 MODEL = "LTX_CARRY_MODEL_DIR"
 GEMMA = "LTX_CARRY_GEMMA_DIR"

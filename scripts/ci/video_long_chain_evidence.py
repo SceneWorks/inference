@@ -18,10 +18,7 @@ H3_BINDINGS = {
         "model::protection_model_proof::h3_native_long_chain_real"
     ),
 }
-LTX_BINDINGS = {
-    backend: f"{package}/integration/ltx23_carry_real::ltx23_native_long_chain_real"
-    for backend, package in (("mlx", "mlx-gen-ltx"), ("candle-cuda", "candle-gen-ltx"))
-}
+LTX_BINDINGS = ltx.LONG_CHAIN_BINDINGS
 EVIDENCE_KEY = "video_long_chain_evidence"
 COMMON_OUTPUTS = (
     "long_chain_receipt.json", "contact_sheet.png", "control.wav", "protected.wav",
