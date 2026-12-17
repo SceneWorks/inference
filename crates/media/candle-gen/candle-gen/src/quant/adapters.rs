@@ -59,7 +59,7 @@ pub fn canonical_alias_table_for_family(family: &str) -> AdapterAliasTable {
         families::flux2_canonical_alias_table()
     } else if family.starts_with("flux3") {
         families::flux3_alias_table()
-    } else if family.starts_with("flux") || family.starts_with("chroma") {
+    } else if family.starts_with("flux") {
         families::flux1_canonical_alias_table()
     } else if family.starts_with("wan") {
         families::wan_diffusers_alias_table()

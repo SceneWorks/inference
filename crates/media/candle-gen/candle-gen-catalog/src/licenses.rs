@@ -124,21 +124,6 @@ pub const PROVIDER_COMPONENTS: &[ProviderComponents] = &[
         provider_id: "anima_turbo",
         components: &["anima"],
     },
-    // --- chroma -----------------------------------------------------------------------------
-    // Each repository's own `vae/` rides its row; the T5-XXL inside its `text_encoder/` is keyed
-    // at the upstream the crate names, per the redistributed-component rule.
-    ProviderComponents {
-        provider_id: "chroma1_base",
-        components: &["chroma1_base", "t5_v1_1_xxl"],
-    },
-    ProviderComponents {
-        provider_id: "chroma1_flash",
-        components: &["chroma1_flash", "t5_v1_1_xxl"],
-    },
-    ProviderComponents {
-        provider_id: "chroma1_hd",
-        components: &["chroma1_hd", "t5_v1_1_xxl"],
-    },
     // --- flux (FLUX.1) ----------------------------------------------------------------------
     // Candle registers two ids; ControlNet and IP-Adapter exist as bespoke, unregistered providers
     // (`control_provider.rs`, `ip_provider.rs`) and are therefore not on this surface. The
@@ -701,7 +686,7 @@ mod tests {
     /// failing.
     #[test]
     fn mapping_is_sorted_and_every_key_resolves() {
-        assert_eq!(PROVIDER_COMPONENTS.len(), 77);
+        assert_eq!(PROVIDER_COMPONENTS.len(), 74);
         let ids: Vec<&str> = PROVIDER_COMPONENTS.iter().map(|p| p.provider_id).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
@@ -733,8 +718,8 @@ mod tests {
         let registered = registered_ids();
         assert_eq!(
             registered.len(),
-            81,
-            "81 distinct Candle provider ids: 73 generators (including SW-6982 bespoke & Qwen Edit \
+            78,
+            "78 distinct Candle provider ids: 70 generators (including SW-6982 bespoke & Qwen Edit \
              registrations) + 20 trainers (16 also generator ids) + 1 captioner + 2 embedders + \
              2 transforms (iris_3b_restore, kandinsky_imagesr_2)"
         );
@@ -920,9 +905,6 @@ mod tests {
         assert_eq!(
             complete,
             vec![
-                "chroma1_base",
-                "chroma1_flash",
-                "chroma1_hd",
                 "flux3_klein",
                 "flux3_klein_base",
                 "ideogram_4_6_dev",
@@ -1070,11 +1052,6 @@ mod tests {
                 .expect("LTX row")
                 .gated
         );
-
-        // A plain Chroma render names neither — Apache rows and nothing else.
-        let chroma = terms("chroma1_hd");
-        assert!(!chroma.contains(&LicenseTerm::NonCommercialWeights));
-        assert!(!chroma.contains(&LicenseTerm::GatedAccess));
     }
 
     /// No registered Candle provider reaches an outputs restriction — the silence sc-16662's U3

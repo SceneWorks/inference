@@ -21,7 +21,7 @@ pub(crate) const MAX_LEN: usize = 512;
 
 /// The vendored Qwen3/Qwen2 BPE tokenizer (Qwen3 lineage; text BPE identical across Qwen2.5/3).
 const QWEN_TOKENIZER_JSON: &str = include_str!("../assets/qwen_tokenizer.json");
-/// The vendored T5 SentencePiece tokenizer (google-t5, vocab 32128; shared with mlx-gen-chroma).
+/// The vendored T5 SentencePiece tokenizer (google-t5, vocab 32128; shared with the retired Chroma crate).
 const T5_TOKENIZER_JSON: &str = include_str!("../assets/t5_tokenizer.json");
 
 /// Both tokenizers for the Anima prompt pipeline.

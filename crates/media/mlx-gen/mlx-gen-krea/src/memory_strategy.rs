@@ -465,7 +465,7 @@ pub(crate) fn calibration_fault_armed(
 /// Krea follows the FLUX/Chroma/Qwen convention: every call site raises the fault **after** the
 /// phase's work has run and its produced tensor has been evaluated — the conditioning fault after the
 /// text encode materializes the context and before any heavy component loads
-/// (`mlx-gen-chroma/src/model.rs`, the `eval` of the embeds inside the text-phase closure), the
+/// (the retired Chroma crate, the `eval` of the embeds inside the text-phase closure), the
 /// denoise fault after the sampler with an `eval` of the latent (chroma's `eval([&final_latents])`
 /// then its `Denoise` fault), the decode fault after the VAE with the decoded output materialized
 /// (`mlx-gen-flux/src/model.rs`, which force-evals its lazy decode before faulting).

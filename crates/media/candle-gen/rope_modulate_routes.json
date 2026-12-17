@@ -6,10 +6,6 @@
       "rope": "shared fused: rope::apply_rope ANIMA_ROPE split-half BSHD native (DiT, conditioner, text encoder); exact",
       "modulate": "shared fused: modulate::adaln_chain Layer native (Cosmos AdaLayerNormZero / AdaLayerNorm); exact"
     },
-    "candle-gen-chroma": {
-      "rope": "shared fused: rope::apply_interleaved_rope (RopeTable::apply, f32; CUDA within one product rounding of rope_i); exact on CPU",
-      "modulate": "shared fused: modulate::adaln_chain Layer f32, modulated in f32; exact"
-    },
     "candle-gen-flux": {
       "rope": "shared fused: rope::apply_rope_freqs_cis Matrix, interleaved BHSD native (DiT, control branch, PAG); exact",
       "modulate": "shared fused: modulate::adaln_chain Layer f32 cast back (candle_nn bias-less LayerNorm, ones weight) - blocks, output head, control branch; exact"

@@ -40,7 +40,7 @@ pub mod memory_strategy;
 
 // Per-step latent previews (epic 16948, sc-16956) — the 16-channel FLUX.1 fit reused verbatim from
 // epic 16624's `mlx-gen-flux`, plus the packed-token → native-latent recovery every route projects
-// through. `candle-gen-chroma` and `candle-gen-pulid` share this latent space and reach it here rather
+// through. `candle-gen-pulid` shares this latent space and reach it here rather
 // than restating the constants; see the module docs for the tensor-byte provenance.
 pub mod preview;
 

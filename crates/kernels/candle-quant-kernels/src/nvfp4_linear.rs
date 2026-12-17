@@ -166,7 +166,7 @@ impl ActPrecision {
     ///
     /// * `candle-gen-ltx` remaps `ff.net.2` → `ff.proj_out` (its `tier.rs`), i.e. the **FF output
     ///   projection** of all 48 blocks — the compute bulk W4A4 exists to capture;
-    /// * `candle-gen-flux` / `candle-gen-chroma` name `single_transformer_blocks.{i}.proj_out` — the
+    /// * `candle-gen-flux` names `single_transformer_blocks.{i}.proj_out` — the
     ///   fused attn+MLP output `[5·hidden → hidden]`, the largest GEMM in each of 38 single blocks.
     ///
     /// Firing on those would be the same doc-says-"final"/code-says-"any" mis-encoding this policy was

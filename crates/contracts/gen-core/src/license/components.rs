@@ -206,42 +206,6 @@ pub const CHATGLM3_6B: ComponentLicense = ComponentLicense {
     retrieved: "2026-08-02",
 };
 
-/// `lodestones/Chroma1-Base`.
-pub const CHROMA1_BASE: ComponentLicense = ComponentLicense {
-    component: "chroma1_base",
-    source_url: "https://huggingface.co/lodestones/Chroma1-Base",
-    gated: false,
-    declared: "apache-2.0",
-    family: "apache-2-0",
-    attribution: Some("Chroma1-Base © lodestones — licensed under Apache-2.0"),
-    retrieved: "2026-08-02",
-};
-
-/// `lodestones/Chroma1-Flash` — the few-step distilled variant.
-pub const CHROMA1_FLASH: ComponentLicense = ComponentLicense {
-    component: "chroma1_flash",
-    source_url: "https://huggingface.co/lodestones/Chroma1-Flash",
-    gated: false,
-    declared: "apache-2.0",
-    family: "apache-2-0",
-    attribution: Some("Chroma1-Flash © lodestones — licensed under Apache-2.0"),
-    retrieved: "2026-08-02",
-};
-
-/// `lodestones/Chroma1-HD`. The card states the model is "based on **FLUX.1-schnell**. It is fully
-/// **Apache 2.0 licensed**" — the Apache declaration covers the DiT and the `vae/` and
-/// `text_encoder/` the repository ships. The T5-XXL inside it is keyed separately as
-/// [`T5_V1_1_XXL`], per the redistributed-component rule.
-pub const CHROMA1_HD: ComponentLicense = ComponentLicense {
-    component: "chroma1_hd",
-    source_url: "https://huggingface.co/lodestones/Chroma1-HD",
-    gated: false,
-    declared: "apache-2.0",
-    family: "apache-2-0",
-    attribution: Some("Chroma1-HD © lodestones — licensed under Apache-2.0"),
-    retrieved: "2026-08-02",
-};
-
 /// `laion/CLIP-ViT-bigG-14-laion2B-39B-b160k` — the bigG tokenizer / text tower **SDXL and SD3.5**
 /// both condition on.
 ///
@@ -1155,12 +1119,12 @@ pub const STABLE_VIDEO_DIFFUSION_IMG2VID_XT: ComponentLicense = ComponentLicense
     retrieved: "2026-08-02",
 };
 
-/// `google/t5-v1_1-xxl` — the T5-XXL text encoder redistributed inside the FLUX.1, Chroma and SD3.5
-/// snapshots. One upstream, one row, three consumers; that is exactly the sharing the
+/// `google/t5-v1_1-xxl` — the T5-XXL text encoder redistributed inside the FLUX.1 and SD3.5
+/// snapshots. One upstream, one row, two consumers; that is exactly the sharing the
 /// component-keyed design exists to express.
 ///
 /// The architecture repository is what the code names in each case
-/// (`candle-gen-flux/src/packed_te.rs`, `candle-gen-chroma/src/loader.rs`); byte-provenance of any
+/// (`candle-gen-flux/src/packed_te.rs`); byte-provenance of any
 /// redistributed copy against this repository was not verified, and is not something this table can
 /// assert.
 pub const T5_V1_1_XXL: ComponentLicense = ComponentLicense {
@@ -1454,9 +1418,6 @@ pub const MEDIA_COMPONENT_LICENSES: &[ComponentLicense] = &[
     BOOGU_IMAGE_0_1_EDIT,
     BOOGU_IMAGE_0_1_TURBO,
     CHATGLM3_6B,
-    CHROMA1_BASE,
-    CHROMA1_FLASH,
-    CHROMA1_HD,
     CLIP_VIT_BIGG_14_LAION2B,
     CONTROLNET_OPENPOSE_SDXL_1_0,
     EVA_CLIP,
@@ -1555,8 +1516,8 @@ mod tests {
         // The sync preserves the 77 shared rows plus all three FLUX3 and all three MOSS rows;
         // sc-24213 adds Supra2-IMG, Flan-T5-Base and sd-vae-ft-mse: 83 -> 86. SW-7099 adds
         // MiniMax-H3-Image-PE: 87. SW-7090 adds MiniMax-H3-Image: 88. SW-7485 adds Ideogram 4.6
-        // Dev: 89. SW-7278 adds Kandinsky ImageSR 2.0: 90.
-        assert_eq!(MEDIA_COMPONENT_LICENSES.len(), 90);
+        // Dev: 89. SW-7278 adds Kandinsky ImageSR 2.0: 90. SW-7547 retires the three Chroma rows: 87.
+        assert_eq!(MEDIA_COMPONENT_LICENSES.len(), 87);
         for row in MEDIA_COMPONENT_LICENSES {
             assert_eq!(
                 resolve_component(MEDIA_COMPONENT_LICENSES, row.component),
