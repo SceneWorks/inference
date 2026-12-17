@@ -239,21 +239,20 @@ fn take(
     state.write_to(&mut state_file).unwrap();
     state_file.flush().unwrap();
 
-    let first_seconds = &audio_pos[0]["first_seconds"];
-    let start_seconds = first_seconds[0].as_f64().unwrap();
-    let audio_start_latent = if start_seconds == 0.0 {
-        0
-    } else {
-        ((start_seconds * 100.0 + 3.0) / 4.0).round() as u64
-    };
-    assert_eq!(
-        audio_start_latent,
-        audio_boundary(metadata.start_frame, GEOMETRY.fps).unwrap()
-    );
-    assert!(
-        (first_seconds[1].as_f64().unwrap() - f64::from(plan.audio_position_seconds(0)[1])).abs()
-            < 1e-6
-    );
+    // These are positions passed to audio RoPE, derived from the model's causal mel lattice.
+    let observed = std::array::from_fn::<_, 2, _>(|i| {
+        audio_pos[0]["first_rope_interval"][i].as_f64().unwrap()
+    });
+    let audio_start_latent = (((observed[1] * 100.0 + 3.0) / 4.0).round() as u64)
+        .checked_sub(1)
+        .expect("audio RoPE interval ends at a positive latent index");
+    let expected_start = audio_boundary(metadata.start_frame, GEOMETRY.fps).unwrap();
+    assert_eq!(audio_start_latent, expected_start);
+    let expected = [expected_start, expected_start + 1]
+        .map(|latent| (latent * 4).saturating_sub(3) as f64 / 100.0);
+    for (actual, want) in observed.into_iter().zip(expected) {
+        assert!((actual - want).abs() < 1e-6, "unexpected audio RoPE bound");
+    }
     let stages: Vec<_> = LtxCarryStage::ALL.into_iter().enumerate().map(|(i, stage)| {
         let video_plane = GEOMETRY.video_plane_values(stage).unwrap();
         let audio_plane = LtxCarryGeometry::AUDIO_ROW_VALUES;

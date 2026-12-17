@@ -51,7 +51,7 @@ pub(crate) fn audio_position_grid(plan: &LtxCarryPlan) -> Array {
         .collect();
     mlx_gen::video_execution::policy(
         "ltx_carry_audio_positions",
-        serde_json::json!({"first_seconds": &data[..2]}),
+        serde_json::json!({"first_rope_interval": &data[..2]}),
     );
     Array::from_slice(&data, &[1, 1, frames as i32, 2])
 }
