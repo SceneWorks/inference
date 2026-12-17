@@ -16,8 +16,10 @@
   `.claude/settings.json` SessionStart hook; Codex runs the `~/.zshenv` block below.
   Both call `scripts/dev-host/session-env.sh`, which runs `dev-host check` and then
   exports `CARGO_TARGET_DIR` (this worktree's build slot) and `TMPDIR` from
-  `dev-host env`. Don't build into `<worktree>/target/`. Anywhere else, run
-  `eval "$(dev-host env --project inference --worktree "$PWD")"` before cargo.
+  `dev-host env`. Don't build into `<worktree>/target/`. Anywhere else on a Mac, run
+  `eval "$(dev-host env --format sh --project inference --worktree "$PWD")"` before
+  cargo; in Windows PowerShell, `dev-host env --format powershell --project inference
+  --worktree $PWD | Out-String | Invoke-Expression`.
 - The Codex block in `~/.zshenv` (host setup, once per Mac; the same block serves the
   SceneWorks checkouts):
 
