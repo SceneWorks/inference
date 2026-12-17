@@ -1412,6 +1412,8 @@ mod tests {
             context.geometry.frames = 97;
             let generator = crate::LtxGenerator {
                 descriptor: crate::descriptor(),
+                load_spec: spec.clone(),
+                carry_weights: std::sync::Mutex::new(None),
                 root: snapshot.path().to_owned(),
                 device: Device::Cpu,
                 gemma_override: None,

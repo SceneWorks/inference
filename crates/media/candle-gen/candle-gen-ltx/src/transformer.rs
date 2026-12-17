@@ -4103,6 +4103,11 @@ impl AvDiT {
             None,
             &mut candle_gen::block_stack::NoopBlockHooks,
         )?;
+        #[cfg(feature = "model-inference-proof")]
+        {
+            __model_proof_device!(&v_vel);
+            __model_proof_device!(&a_vel);
+        }
         Ok((v_vel, a_vel))
     }
 

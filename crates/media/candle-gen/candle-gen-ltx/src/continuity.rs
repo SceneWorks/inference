@@ -377,3 +377,47 @@ impl CarryRender {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_and_end_restore_exact_rows_and_leave_the_seam_free() -> Result<()> {
+        let dev = &Device::Cpu;
+        let base = Tensor::new(&[0f32, 11., 12., 13., 14., 15., 16., 17.], dev)?;
+        let start = Tensor::new(&[-0f32, 1.5], dev)?;
+        let end = Tensor::new(&[2.5, 3.5], dev)?;
+        let pinned = replace_rows(&base, 0, [Ok((0..2, start)), Ok((6..8, end))].into_iter())?;
+        let bits: Vec<u32> = pinned
+            .to_vec1::<f32>()?
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(
+            bits,
+            [-0f32, 1.5, 12.0, 13.0, 14.0, 15.0, 2.5, 3.5].map(f32::to_bits)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn absolute_rotary_intervals_reuse_the_parent_boundary() -> Result<()> {
+        let dev = &Device::Cpu;
+        let parent = crate::rope::create_position_grid_at(9, 1, 1, 24.0, 0, dev)?;
+        let next = crate::rope::create_position_grid_at(9, 1, 1, 24.0, 5, dev)?;
+        let interval = |grid: &Tensor, first| {
+            grid.narrow(1, 0, 1)?
+                .narrow(2, first, 1)?
+                .flatten_all()?
+                .to_vec1::<f32>()
+        };
+        assert_eq!(interval(&parent, 5)?, vec![33.0 / 24.0, 41.0 / 24.0]);
+        assert_eq!(interval(&parent, 5)?, interval(&next, 0)?);
+
+        let parent = crate::rope::create_audio_position_grid_at(68, 0, dev)?;
+        let next = crate::rope::create_audio_position_grid_at(67, 42, dev)?;
+        assert_eq!(interval(&parent, 42)?, interval(&next, 0)?);
+        Ok(())
+    }
+}
