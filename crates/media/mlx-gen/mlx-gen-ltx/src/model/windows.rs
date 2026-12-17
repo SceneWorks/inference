@@ -93,7 +93,7 @@ impl Ltx {
         let first = &plan.windows()[0];
         let digest = weights.verified_digest(&req.cancel)?;
         let mut identity = Sha256::new();
-        identity.update(b"sceneworks-ltx23-native-windows-mlx-v2");
+        identity.update(b"sceneworks-ltx23-native-windows-mlx-v3");
         identity.update(
             serde_json::to_vec(&device_identity).map_err(|error| invalid(&error.to_string()))?,
         );
@@ -384,6 +384,15 @@ struct WindowBackend<'a> {
 impl Drop for WindowBackend<'_> {
     fn drop(&mut self) {
         self.release_model();
+    }
+}
+
+/// Construct before any codec arrays so cache eviction follows their drop on success or error.
+struct DecodeCache;
+
+impl Drop for DecodeCache {
+    fn drop(&mut self) {
+        mlx_rs::memory::clear_cache();
     }
 }
 
@@ -926,50 +935,68 @@ impl LtxWindowBackend for WindowBackend<'_> {
         latents: &LtxWindowLatents,
     ) -> GenResult<LtxWindowDecoded> {
         check_cancel(self.request)?;
+        #[cfg(feature = "model-inference-proof")]
+        proof::decode_memory(window, "start");
         self.release_model();
         let req = self.plan.conditioning_for(self.request, window)?;
         let plane = self
             .plan
             .geometry(window)
             .video_plane_shape(LtxCarryStage::Stage2);
-        let video = upload_video(
-            &latents.video,
-            window.video_latents.len(),
-            plane,
-            self.provider.stat_dt,
-        )?;
-        #[cfg(feature = "model-inference-proof")]
-        if window.index == 0 && proof::enabled() {
-            let planes = plane.iter().product::<usize>();
-            proof::check_decoder_origin(&video, &latents.video[..planes])?;
-        }
         (self.on_progress)(Progress::Decoding);
-        let decoded = crate::pipeline::decode_to_frames_selected(
-            &self.provider.vae,
-            &video,
-            &req.cancel,
-            self.decode_tiling,
-        )?;
-        let frames = mlx_gen::image::u8_frames_to_images(&decoded)?;
+        let frames = {
+            let _cache = DecodeCache;
+            let video = upload_video(
+                &latents.video,
+                window.video_latents.len(),
+                plane,
+                self.provider.stat_dt,
+            )?;
+            #[cfg(feature = "model-inference-proof")]
+            if window.index == 0 && proof::enabled() {
+                let planes = plane.iter().product::<usize>();
+                proof::check_decoder_origin(&video, &latents.video[..planes])?;
+            }
+            let decoded = crate::pipeline::decode_to_frames_selected(
+                &self.provider.vae,
+                &video,
+                &req.cancel,
+                self.decode_tiling,
+            )?;
+            let frames = mlx_gen::image::u8_frames_to_images(&decoded)?;
+            #[cfg(feature = "model-inference-proof")]
+            proof::decode_memory(window, "video-readback");
+            frames
+        };
+        check_cancel(&req)?;
+        #[cfg(feature = "model-inference-proof")]
+        proof::decode_memory(window, "video-released");
         let audio = if self.plan.audio_enabled() {
+            let _cache = DecodeCache;
             let audio = upload_audio(
                 &latents.audio,
                 window.audio_latents.len(),
                 self.provider.stat_dt,
             )?;
-            Some(decode_audio_track(
+            let track = crate::pipeline::decode_window_audio_track(
                 &self.provider.audio_decoder,
                 &self.provider.vocoder,
                 &audio,
                 self.provider.audio_sample_rate,
                 &req.cancel,
-            )?)
+            )?;
+            #[cfg(feature = "model-inference-proof")]
+            proof::decode_memory(window, "audio-readback");
+            Some(track)
         } else {
             None
         };
         check_cancel(&req)?;
         #[cfg(feature = "model-inference-proof")]
-        crate::model_inference_device::record_model_inference_device();
+        {
+            proof::decode_memory(window, "released");
+            crate::model_inference_device::record_model_inference_device();
+        }
         Ok(LtxWindowDecoded { frames, audio })
     }
 

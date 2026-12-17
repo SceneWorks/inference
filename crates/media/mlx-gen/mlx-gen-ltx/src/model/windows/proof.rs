@@ -15,6 +15,18 @@ pub(super) fn enabled() -> bool {
     )
 }
 
+pub(super) fn decode_memory(window: &LtxWindow, phase: &str) {
+    if enabled() {
+        println!(
+            "LTX23_WINDOW_DECODE_MEMORY window={} phase={phase} active_bytes={} cache_bytes={} peak_bytes={}",
+            window.index,
+            mlx_rs::memory::get_active_memory(),
+            mlx_rs::memory::get_cache_memory(),
+            mlx_rs::memory::get_peak_memory(),
+        );
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Applied {
     pub(super) clean_motion: (usize, usize),
