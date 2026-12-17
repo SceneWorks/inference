@@ -1437,10 +1437,8 @@ impl MiniMaxH3 {
         let keep = crate::warm::keeps_components_warm(req)
             && crate::residency::current().is_none()
             && self.warm_set_fits_now(req, task, evaluations, continuity_device_bytes, warm);
-        if !keep && !warm.is_empty() {
-            *warm = VideoWarm::default();
-            crate::dit::release_device_memory(&self.device)?;
-            tracing::info!("minimax-h3: released the warm components for a staged request");
+        if !keep {
+            self.evict_staged_warm(warm)?;
         }
         warm.continuity_weights = if keep { identity } else { None };
         if keep {
@@ -1468,6 +1466,15 @@ impl MiniMaxH3 {
             );
         }
         Ok(keep)
+    }
+
+    fn evict_staged_warm(&self, warm: &mut VideoWarm) -> Result<()> {
+        if !warm.is_empty() {
+            *warm = VideoWarm::default();
+            crate::dit::release_device_memory(&self.device)?;
+            tracing::info!("minimax-h3: released the warm components for a staged request");
+        }
+        Ok(())
     }
 
     /// Whether this request's warm set fits the device now, logging the figures the decision used.
@@ -3345,6 +3352,10 @@ impl Generator for MiniMaxH3 {
         crate::memory_strategy::prepare_execution(&self.contract, self.device.clone(), &admitted)
     }
 
+    fn supports_video_windows(&self) -> bool {
+        true
+    }
+
     fn generate_video_windows(
         &self,
         request: &GenerationRequest,
@@ -4037,7 +4048,7 @@ mod tests {
     /// It stages through [`staged_root`] rather than bare `create_dir_all`: sc-19573's
     /// [`require_component`] refuses a component directory carrying no `.safetensors` shard, so a
     /// directory-only root no longer loads at all.
-    fn validator() -> MiniMaxH3 {
+    pub(super) fn validator() -> MiniMaxH3 {
         let tmp = tempfile::tempdir().unwrap();
         let root = staged_root(&tmp);
         let model = MiniMaxH3::load(&LoadSpec::new(WeightsSource::Dir(root))).unwrap();
@@ -5380,7 +5391,7 @@ mod tests {
     /// Each directory carries a **shard**, because a component dir is only satisfied by one: an
     /// empty directory was accepted until sc-17157's review, which is the same mid-render failure
     /// the load-time check exists to eliminate.
-    fn staged_root(tmp: &tempfile::TempDir) -> PathBuf {
+    pub(super) fn staged_root(tmp: &tempfile::TempDir) -> PathBuf {
         let root = tmp.path().to_path_buf();
         for c in REQUIRED_COMPONENT_DIRS {
             stage_component(&root, c);

@@ -100,6 +100,16 @@ pub(super) fn reconcile_tier(
 /// is a **load-time** error with the missing path named; this loader never derives a cache location
 /// and never self-fetches (epic 13657).
 pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
+    load_in_scope(spec, true)
+}
+
+/// Load the Base checkpoint and its shared codecs and conditioner for a Base-only request scope.
+/// The sibling Reference partition is outside this load's source and memory contract.
+pub fn load_base(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
+    load_in_scope(spec, false)
+}
+
+fn load_in_scope(spec: &LoadSpec, reference_enabled: bool) -> Result<Box<dyn Generator>> {
     let root = match &spec.weights {
         WeightsSource::Dir(p) => p.clone(),
         WeightsSource::File(_) => {
@@ -160,34 +170,40 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         )));
     }
     reconcile_tier(&dit_dir, spec.quantize)?;
-    // `ref2va` is a first-class task of this engine, not an optional extra, so its checkpoint is
-    // probed at load like every other partition. A snapshot missing it fails here, naming the path
-    // — rather than 20 minutes into a render when the reference arm finally reaches for it.
-    //
-    // Probed as `dit_dir`'s SIBLING, not under the root: the reference DiT is tiered exactly like
-    // the base one (`crate::convert` pre-quantizes `transformer/` or `transformer_ref/` alike), so
-    // on a split install it sits at `{tier}/transformer_ref` and there is no `root/transformer_ref`
-    // to find. See [`MiniMaxH3::task_dit_dir`], which resolves the same way at denoise time.
-    let reference_dit = dit_dir.with_file_name(REFERENCE_DIT_PARTITION);
-    if let Some(explicit) = spec.components.get(REFERENCE_DIT_PARTITION) {
-        if explicit != &WeightsSource::Dir(reference_dit.clone()) {
-            return Err(Error::Unsupported(format!(
+    if reference_enabled {
+        // `ref2va` is a first-class task of this engine, not an optional extra, so its checkpoint is
+        // probed at load like every other partition. A snapshot missing it fails here, naming the path
+        // — rather than 20 minutes into a render when the reference arm finally reaches for it.
+        //
+        // Probed as `dit_dir`'s SIBLING, not under the root: the reference DiT is tiered exactly like
+        // the base one (`crate::convert` pre-quantizes `transformer/` or `transformer_ref/` alike), so
+        // on a split install it sits at `{tier}/transformer_ref` and there is no `root/transformer_ref`
+        // to find. See [`MiniMaxH3::task_dit_dir`], which resolves the same way at denoise time.
+        let reference_dit = dit_dir.with_file_name(REFERENCE_DIT_PARTITION);
+        if let Some(explicit) = spec.components.get(REFERENCE_DIT_PARTITION) {
+            if explicit != &WeightsSource::Dir(reference_dit.clone()) {
+                return Err(Error::Unsupported(format!(
                 "{MODEL_ID}: explicit '{REFERENCE_DIT_PARTITION}' source must name the selected sibling directory {}",
                 reference_dit.display()
             )));
+            }
         }
-    }
-    let reference_config = reference_dit.join("config.json");
-    if !reference_config.is_file() {
-        return Err(Error::Msg(format!(
-            "{MODEL_ID}: missing {} — `ref2va` reads its own DiT partition, which is tiered \
+        let reference_config = reference_dit.join("config.json");
+        if !reference_config.is_file() {
+            return Err(Error::Msg(format!(
+                "{MODEL_ID}: missing {} — `ref2va` reads its own DiT partition, which is tiered \
              alongside the base one; stage the tier's `{REFERENCE_DIT_PARTITION}` directory next \
              to its `{BASE_DIT_PARTITION}`, or point at a snapshot root that holds \
              `{REFERENCE_DIT_PARTITION}/`",
-            reference_config.display()
+                reference_config.display()
+            )));
+        }
+        reconcile_tier(&reference_dit, spec.quantize)?;
+    } else if spec.components.contains_key(REFERENCE_DIT_PARTITION) {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: a Base-only load does not accept a Reference DiT source",
         )));
     }
-    reconcile_tier(&reference_dit, spec.quantize)?;
     // The text encoder is the second tiered component (sc-19120), so it is probed at its resolved
     // location like the DiT and not under the root: a split install that stages a packed TE has no
     // `root/text_encoder` at all.
@@ -227,10 +243,26 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
     };
     // Resolve the same source-aware contract used by registry preflight and retain it on the
     // generator. This reads component metadata, source headers and configs, never tensor payloads.
-    let memory_strategy = crate::memory_strategy::contract_for(spec).map_err(Error::from)?;
+    let memory_strategy = if reference_enabled {
+        crate::memory_strategy::contract_for(spec)?
+    } else {
+        crate::memory_strategy::base_contract_for(spec)?
+    };
+    let mut descriptor = descriptor();
+    if !reference_enabled {
+        descriptor.capabilities.conditioning.retain(|kind| {
+            !matches!(
+                kind,
+                ConditioningKind::Reference
+                    | ConditioningKind::ReferenceVideo
+                    | ConditioningKind::ReferenceAudio
+            )
+        });
+    }
     let memory_tier = crate::memory_strategy::numeric_tier(spec);
     Ok(Box::new(MiniMaxH3 {
-        descriptor: descriptor(),
+        descriptor,
+        reference_enabled,
         #[cfg(test)]
         fixture: None,
         veda_component: match spec.components.get(crate::veda::contract::COMPONENT) {
@@ -292,12 +324,22 @@ impl MiniMaxH3 {
         }
     }
 
+    pub(super) fn validate_task_scope(&self, task: MiniMaxH3Task) -> Result<()> {
+        if !self.reference_enabled && task == MiniMaxH3Task::Ref2va {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: this Base-only load cannot serve the Reference checkpoint",
+            )));
+        }
+        Ok(())
+    }
+
     /// Read only the selected partition's JSON header, before any conditioner/VAE weights.
     /// The resolved tier/sibling directory is the same one the eventual DiT loader uses.
     pub(crate) fn task_dit_config(
         &self,
         task: MiniMaxH3Task,
     ) -> Result<crate::dit::MiniMaxH3DitConfig> {
+        self.validate_task_scope(task)?;
         let path = self.task_dit_dir(task).join("config.json");
         let text = std::fs::read_to_string(&path).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -337,6 +379,7 @@ impl MiniMaxH3 {
             }
             return Ok(dit);
         }
+        self.validate_task_scope(task)?;
         let mut dit = MiniMaxH3Dit::load_dir(self.task_dit_dir(task), self.dtype)?;
         if !self.adapters.is_empty() {
             crate::adapters::apply_minimax_h3_adapters(&mut dit, &self.adapters)?;
@@ -428,6 +471,7 @@ impl MiniMaxH3 {
     /// rebuilds. The overlay is evaluated here, once, so no window pulls a lazy adapter read into
     /// its per-block eval.
     pub(super) fn load_task_dit_deferred(&self, task: MiniMaxH3Task) -> Result<MiniMaxH3Dit> {
+        self.validate_task_scope(task)?;
         let mut dit = MiniMaxH3Dit::load_dir_deferred(self.task_dit_dir(task), self.dtype)?;
         if !self.adapters.is_empty() {
             crate::adapters::apply_minimax_h3_adapters(&mut dit, &self.adapters)?;

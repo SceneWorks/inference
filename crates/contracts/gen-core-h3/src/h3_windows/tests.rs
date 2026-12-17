@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use gen_core::video_windows::{
-    VideoWindowChunk, VideoWindowEvaluation, VideoWindowFusion, VideoWindowOverride,
-    VideoWindowRun, VideoWindowSink, VideoWindowStatus,
+    VideoWindowChunk, VideoWindowCleanOrigin, VideoWindowEvaluation, VideoWindowFusion,
+    VideoWindowOverride, VideoWindowRun, VideoWindowSink, VideoWindowStatus,
 };
 use gen_core::CancelFlag;
 
@@ -190,6 +190,10 @@ struct Backend {
     evaluations: Vec<(usize, usize, H3WindowPhase, H3WindowLatents)>,
     anchor_delay: Option<usize>,
     applied_front: Option<usize>,
+    actual_motion: (usize, usize),
+    motion: Vec<(usize, usize, H3WindowLatents)>,
+    decoded: Vec<H3WindowLatents>,
+    poison_front: bool,
 }
 
 impl H3WindowBackend for Backend {
@@ -203,9 +207,21 @@ impl H3WindowBackend for Backend {
         step: &H3WindowStep,
         latents: &H3WindowLatents,
         scene: Option<&H3WindowScene>,
+        clean_motion: Option<&H3WindowLatents>,
     ) -> Result<H3WindowLatents> {
-        let applied = scene.is_some() && self.anchor_delay.is_some_and(|delay| step.index >= delay);
+        let applied = step.phase != H3WindowPhase::FrontTarget
+            && scene.is_some()
+            && self.anchor_delay.is_some_and(|delay| step.index >= delay);
         self.applied_front = applied.then_some(step.index);
+        self.actual_motion = (0, 0);
+        if let Some(clean_motion) = clean_motion {
+            assert_eq!(step.phase, H3WindowPhase::Early);
+            assert_eq!(clean_motion.video.len(), step.held_video_latents);
+            assert_eq!(clean_motion.audio.len(), 2 * step.held_audio_latents);
+            self.actual_motion = (step.held_video_latents, step.held_audio_latents);
+            self.motion
+                .push((window.index, step.index, clean_motion.clone()));
+        }
         self.evaluations
             .push((window.index, step.index, step.phase, latents.clone()));
         let per_prompt = if window.prompt.contains("turns") {
@@ -219,10 +235,18 @@ impl H3WindowBackend for Backend {
                 .map(|v| v * scale + window.index as f32 * 0.3 + per_prompt)
                 .collect()
         };
+        let mut video: Vec<f32> = project(&latents.video, 0.23);
+        if self.poison_front && applied {
+            video[0] = f32::NAN;
+        }
         Ok(H3WindowLatents {
-            video: project(&latents.video, 0.23),
+            video,
             audio: project(&latents.audio, 0.09),
         })
+    }
+
+    fn applied_clean_motion(&self) -> (usize, usize) {
+        self.actual_motion
     }
 
     fn applied_scene_front(&self, step: usize) -> bool {
@@ -230,6 +254,7 @@ impl H3WindowBackend for Backend {
     }
 
     fn decode(&mut self, window: &H3Window, latents: &H3WindowLatents) -> Result<H3WindowDecoded> {
+        self.decoded.push(latents.clone());
         let color = (latents.video[0] * 24.0 + 96.0).round() as u8;
         let frames = vec![
             Image {
@@ -269,6 +294,7 @@ struct Evidence {
     complete: usize,
     previews: usize,
     fusions: Vec<VideoWindowFusion>,
+    clean_origins: Vec<VideoWindowCleanOrigin>,
     events: Vec<VideoWindowEvaluation>,
     cancel: Option<CancelFlag>,
 }
@@ -299,6 +325,11 @@ impl VideoWindowSink for Evidence {
         if let Some(cancel) = &self.cancel {
             cancel.cancel();
         }
+        Ok(())
+    }
+
+    fn clean_origin(&mut self, observed: VideoWindowCleanOrigin) -> Result<()> {
+        self.clean_origins.push(observed);
         Ok(())
     }
 
@@ -338,7 +369,7 @@ fn joined_late_sweep_shares_state_and_resumes_bitwise() {
     assert_eq!(complete.status, VideoWindowStatus::Complete);
     assert_eq!(
         (normal.frames, normal.samples, normal.events.len()),
-        (482, 642667, 12)
+        (482, 642667, 16)
     );
     assert_eq!(normal.fusions.len(), 6);
     assert!(normal
@@ -378,7 +409,7 @@ fn joined_late_sweep_shares_state_and_resumes_bitwise() {
             first.frames,
             first.complete
         ),
-        (VideoWindowStatus::Paused, 9, 0, 0)
+        (VideoWindowStatus::Paused, 13, 0, 0)
     );
 
     staged_job.pause_after_blend_step = None;
@@ -451,6 +482,31 @@ fn edit_and_corruption_fail_strict_recovery_then_recompute_dependencies() {
         .to_string()
         .contains("required recovery checkpoint"));
     assert!(corrupted.events.is_empty());
+}
+
+#[test]
+fn corrupt_clean_motion_is_refused_before_strict_native_replay() {
+    let workspace = tempfile::tempdir().unwrap();
+    let req = request();
+    let mut job = job(workspace.path());
+    job.pause_after_blend_step = Some(1);
+    execute(
+        &req,
+        &job,
+        &mut Backend::default(),
+        &mut Evidence::default(),
+    )
+    .unwrap();
+    let context = workspace.path().join("h3-checkpoints-v1/context-0.bin");
+    let mut bytes = std::fs::read(&context).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(context, bytes).unwrap();
+    job.pause_after_blend_step = None;
+    job.require_resume_after_blend_step = Some(1);
+    let mut evidence = Evidence::default();
+    let error = execute(&req, &job, &mut Backend::default(), &mut evidence).unwrap_err();
+    assert!(error.to_string().contains("Context(0)"));
+    assert!(evidence.events.is_empty());
 }
 
 #[test]
@@ -538,9 +594,11 @@ fn inherited_scene_bootstraps_once_and_reaches_all_blended_windows() {
     let mut first = Evidence::default();
     let mut backend = Backend {
         anchor_delay: Some(2),
+        poison_front: true,
         ..Default::default()
     };
-    execute(&req, &job, &mut backend, &mut first).unwrap();
+    let staged = execute(&req, &job, &mut backend, &mut first).unwrap();
+    assert_eq!(staged.auxiliary_evaluations, 4);
     let bootstrap = first
         .events
         .iter()
@@ -556,10 +614,93 @@ fn inherited_scene_bootstraps_once_and_reaches_all_blended_windows() {
         .collect::<Vec<_>>();
     assert_eq!(active, [(0, 2), (1, 2), (2, 2)]);
 
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .filter(|event| event.clean_motion_video_planes > 0)
+            .map(|event| (
+                event.window,
+                event.step,
+                event.clean_motion_video_planes,
+                event.clean_motion_audio_latents
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, 0, 12, 65),
+            (1, 1, 12, 65),
+            (2, 0, 12, 65),
+            (2, 1, 12, 65)
+        ]
+    );
+    assert_eq!(
+        first
+            .fusions
+            .iter()
+            .map(|observed| observed.excluded_front_video_planes)
+            .collect::<Vec<_>>(),
+        [1, 2, 1]
+    );
+    let plan = H3WindowPlan::new(&req, &job).unwrap();
+    let find = |window, index, phase| -> &H3WindowLatents {
+        &backend
+            .evaluations
+            .iter()
+            .find(|(w, i, p, _)| (*w, *i, *p) == (window, index, phase))
+            .unwrap()
+            .3
+    };
+    let scene = find(0, 3, H3WindowPhase::Scene);
+    let (video_sigma, video_ratio) = plan.schedule().video().euler_coefficients(3).unwrap();
+    let denoise_video = |value: f32| {
+        video_ratio * value + (1.0 - video_ratio) * (value + video_sigma * (value * 0.23))
+    };
+    let origin = denoise_video(scene.video[0]);
+    let clean_video = scene.video[45..57]
+        .iter()
+        .copied()
+        .map(denoise_video)
+        .collect::<Vec<_>>();
+    let (audio_sigma, audio_ratio) = plan.schedule().audio().euler_coefficients(3).unwrap();
+    let clean_audio = scene.audio[255..320]
+        .iter()
+        .chain(&scene.audio[575..640])
+        .map(|&value| {
+            audio_ratio * value + (1.0 - audio_ratio) * (value + audio_sigma * (value * 0.09))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(backend.motion[0].2.video, clean_video);
+    assert_eq!(backend.motion[0].2.audio, clean_audio);
+    assert_ne!(find(1, 0, H3WindowPhase::Early).video[..12], clean_video);
+    assert_eq!(
+        find(0, 2, H3WindowPhase::Blend).video[45..57],
+        find(1, 2, H3WindowPhase::Blend).video[..12]
+    );
+
     job.pause_after_blend_step = None;
     job.require_resume_after_blend_step = Some(1);
     let mut replay = Evidence::default();
-    execute(&req, &job, &mut backend, &mut replay).unwrap();
+    let resumed = execute(&req, &job, &mut backend, &mut replay).unwrap();
+    assert_eq!(resumed.auxiliary_evaluations, 0);
+    assert_eq!(backend.decoded[0].video[0].to_bits(), origin.to_bits());
+    let observed = replay.clean_origins[0];
+    assert_eq!(observed.bootstrap_sha256, observed.decode_input_sha256);
+    assert_eq!(
+        backend.decoded[0].video[45..57],
+        backend.decoded[1].video[..12]
+    );
+    assert_eq!(
+        backend.decoded[1].video[45..57],
+        backend.decoded[2].video[..12]
+    );
+    assert_eq!(
+        replay
+            .fusions
+            .iter()
+            .map(|observed| observed.excluded_front_video_planes)
+            .collect::<Vec<_>>(),
+        [1, 2, 1]
+    );
     assert_eq!(
         replay
             .events
@@ -711,7 +852,12 @@ fn checkpoint_layout_edits_prune_slots_and_keep_verified_prefix() {
     let original = std::fs::read(&reusable).unwrap();
     let note = store.join("user-note");
     std::fs::write(&note, b"keep").unwrap();
-    let obsolete = ["early-2-0.bin", "prediction-2-2.bin", "blended-2-3.bin"];
+    let obsolete = [
+        "early-2-0.bin",
+        "prediction-2-2.bin",
+        "blended-2-3.bin",
+        "context-1.bin",
+    ];
     assert!(obsolete.iter().all(|name| store.join(name).exists()));
 
     let cap = |job: &VideoWindowRequest| {
@@ -741,7 +887,7 @@ fn checkpoint_layout_edits_prune_slots_and_keep_verified_prefix() {
     assert!(earlier
         .events
         .iter()
-        .all(|event| event.phase != H3WindowPhase::Early));
+        .all(|event| event.phase != H3WindowPhase::Early || event.window != 0));
 }
 
 #[test]
@@ -784,7 +930,11 @@ fn no_preview_early_pause_finishes_before_inherited_scene_bootstrap() {
 
     job.pause_after_window = None;
     let mut resumed = Evidence::default();
-    let report = execute(&req, &job, &mut Backend::default(), &mut resumed).unwrap();
+    let mut backend = Backend {
+        anchor_delay: Some(2),
+        ..Default::default()
+    };
+    let report = execute(&req, &job, &mut backend, &mut resumed).unwrap();
     assert_eq!(report.status, VideoWindowStatus::Complete);
     assert_eq!(
         resumed
@@ -855,5 +1005,175 @@ fn scene_edits_require_an_effective_operation() {
             .unwrap_err()
             .to_string()
             .contains(message));
+    }
+}
+
+#[test]
+fn external_front_and_inherited_tail_keep_a_genuine_first_target() {
+    use gen_core::h3_continuity::{H3CarryBuffers, H3CarryMetadata, H3CarrySampling, H3CarryState};
+    use gen_core::h3_protection::{H3SceneAnchor, H3SceneFrame, H3SceneSource};
+
+    let neutral_workspace = tempfile::tempdir().unwrap();
+    let mut baseline_job = job(neutral_workspace.path());
+    baseline_job.total_frames = 192;
+    let mut neutral = Backend::default();
+    execute(
+        &request(),
+        &baseline_job,
+        &mut neutral,
+        &mut Evidence::default(),
+    )
+    .unwrap();
+    let plan = H3WindowPlan::new(&request(), &baseline_job).unwrap();
+    let metadata = H3CarryMetadata {
+        geometry: Mock.shape(&plan.windows()[0]),
+        checkpoint: plan.checkpoint(),
+        weights: [7; 32],
+        start_frame: 0,
+        tail_frames: 5,
+        head_frames: None,
+        parent: None,
+        end_anchor: None,
+        invocation: [0; 32],
+        sampling: H3CarrySampling {
+            seed: 0,
+            steps: 4,
+            guidance: 1.0,
+            shift: 1.0,
+        },
+        scene: None,
+    };
+    let counts = metadata.value_counts().unwrap();
+    let source = H3CarryState::new(
+        metadata,
+        H3CarryBuffers {
+            origin: Arc::new(vec![700.0; counts[0]]),
+            video_tail: vec![800.0; counts[1]],
+            audio_tail: Some(vec![1.0; counts[2]]),
+            video_head: None,
+            audio_head: None,
+            scene_tail: None,
+        },
+    )
+    .unwrap();
+    for (scene, frame, first_active, auxiliary_evaluations) in [
+        (H3SceneSource::Replace(source), H3SceneFrame::Origin, 1, 3),
+        (H3SceneSource::Inherit, H3SceneFrame::Tail, 2, 4),
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut job = job(workspace.path());
+        job.total_frames = baseline_job.total_frames;
+        let mut req = request();
+        req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            scene,
+            front: Some(H3SceneAnchor {
+                frame,
+                start_step: 1,
+            }),
+            ..Default::default()
+        }));
+        let mut backend = Backend {
+            anchor_delay: Some(1),
+            poison_front: true,
+            ..Default::default()
+        };
+        let mut evidence = Evidence::default();
+        let report = execute(&req, &job, &mut backend, &mut evidence).unwrap();
+        assert_eq!(report.auxiliary_evaluations, auxiliary_evaluations);
+        assert_eq!(
+            backend.decoded[0].video[0].to_bits(),
+            neutral.decoded[0].video[0].to_bits()
+        );
+        assert!(evidence.clean_origins.is_empty());
+        assert_eq!(
+            evidence
+                .events
+                .iter()
+                .filter(|event| event.scene_front_applied)
+                .map(|event| event.step)
+                .collect::<Vec<_>>(),
+            (first_active..4).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            evidence
+                .events
+                .iter()
+                .filter(|event| event.phase == H3WindowPhase::FrontTarget)
+                .map(|event| event.step)
+                .collect::<Vec<_>>(),
+            (first_active..4).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn temporary_front_excludes_only_one_video_owner_and_preserves_all_audio_owners() {
+    use gen_core::h3_protection::{H3SceneAnchor, H3SceneFrame};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut job = job(workspace.path());
+    job.total_frames = 158;
+    job.window_frames = 124;
+    job.overlap_frames = 107;
+    let mut req = request();
+    req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+        front: Some(H3SceneAnchor {
+            frame: H3SceneFrame::Origin,
+            start_step: 2,
+        }),
+        ..Default::default()
+    }));
+    let plan = H3WindowPlan::new(&req, &job).unwrap();
+    let mut backend = Backend {
+        anchor_delay: Some(2),
+        poison_front: true,
+        ..Default::default()
+    };
+    execute(&req, &job, &mut backend, &mut Evidence::default()).unwrap();
+    let eval = |window, step| -> &H3WindowLatents {
+        &backend
+            .evaluations
+            .iter()
+            .find(|(w, s, p, _)| (*w, *s, *p) == (window, step, H3WindowPhase::Blend))
+            .unwrap()
+            .3
+    };
+    for audio in [false, true] {
+        let span = |window: usize| {
+            let physical = &plan.windows()[window];
+            if audio {
+                physical.audio_latents.clone()
+            } else {
+                physical.video_latents.clone()
+            }
+        };
+        let row = span(2).start;
+        let sample = |window, step| {
+            let inputs = eval(window, step);
+            let values = if audio { &inputs.audio } else { &inputs.video };
+            values[row - span(window).start]
+        };
+        let owners = if audio { 3 } else { 2 };
+        let at_handoff = sample(0, 2);
+        let weight = |owner| plan.weight(owner, row, audio);
+        let total = (0..owners).map(weight).sum::<f64>();
+        let scale = if audio { 0.09 } else { 0.23 };
+        let expected_velocity = (0..owners)
+            .map(|owner| weight(owner) * f64::from(at_handoff * scale + owner as f32 * 0.3))
+            .sum::<f64>()
+            / total;
+        let schedule = if audio {
+            plan.schedule().audio()
+        } else {
+            plan.schedule().video()
+        };
+        let (sigma, ratio) = schedule.euler_coefficients(2).unwrap();
+        let expected =
+            ratio * at_handoff + (1.0 - ratio) * (at_handoff + sigma * expected_velocity as f32);
+        assert!((sample(0, 3) - expected).abs() < 1e-6);
+        for owner in 1..3 {
+            assert_eq!(sample(owner, 2).to_bits(), at_handoff.to_bits());
+            assert_eq!(sample(owner, 3).to_bits(), sample(0, 3).to_bits());
+        }
     }
 }

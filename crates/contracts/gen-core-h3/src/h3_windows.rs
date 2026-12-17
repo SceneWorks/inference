@@ -9,7 +9,7 @@ use gen_core::h3_continuity::{
     audio_latents_for_frames, clock_boundary, h3_clip_grid, video_latents_for_span,
     H3CarryGeometry, H3_CONTINUITY_AUDIO_HZ, H3_CONTINUITY_FPS,
 };
-use gen_core::h3_protection::H3Protection;
+use gen_core::h3_protection::{H3Protection, H3SceneFrame, H3SceneSource};
 use gen_core::video_windows::{VideoWindowBlend, VideoWindowRequest};
 use gen_core::{AudioTrack, Conditioning, Error, GenerationRequest, H3Checkpoint, Image, Result};
 use sha2::{Digest, Sha256};
@@ -107,7 +107,7 @@ impl H3Window {
     }
 
     /// Canonical position of one target video plane on the shared 40 Hz rotary clock.
-    /// Absolute five-plane groups carry 17 frames with the native [1,4,4,4,4] cadence.
+    /// Absolute five-plane groups carry 17 frames with the native `[1,4,4,4,4]` cadence.
     /// Accept the next virtual plane for a temporary trailing scene condition.
     pub fn video_latent_time(&self, local_plane: usize) -> Result<f64> {
         if local_plane > self.video_latents.len() {
@@ -177,13 +177,16 @@ pub trait H3WindowBackend {
     fn geometry(&self, window: &H3Window) -> Result<H3CarryGeometry>;
 
     /// Evaluate native data-ward velocity from the supplied noisy target, excluding any
-    /// temporary or other conditioning from returned rows. Execute only this evaluation.
+    /// temporary or other conditioning from returned rows. The optional clean motion is an
+    /// early model-view prefix in native video and channel-major audio order. It does not
+    /// replace the noisy solver state. Execute only this evaluation.
     fn predict(
         &mut self,
         window: &H3Window,
         step: &H3WindowStep,
         latents: &H3WindowLatents,
         scene: Option<&H3WindowScene>,
+        clean_motion: Option<&H3WindowLatents>,
     ) -> Result<H3WindowLatents>;
 
     fn decode(&mut self, window: &H3Window, latents: &H3WindowLatents) -> Result<H3WindowDecoded>;
@@ -198,6 +201,12 @@ pub trait H3WindowBackend {
     /// Actual model-view observation for the last successful call at this evaluation.
     fn applied_scene_front(&self, _step: usize) -> bool {
         false
+    }
+
+    /// Actual incoming clean motion installed in the last model view, in video planes
+    /// and audio latents per channel, before any configured context taper.
+    fn applied_clean_motion(&self) -> (usize, usize) {
+        (0, 0)
     }
 
     /// Recheck any source seals immediately before final publication.
@@ -220,6 +229,8 @@ pub struct H3WindowAllowance {
     pub checkpoint_bytes: u64,
     /// Raw size of the streamed RGB and PCM; the sink can plan its own compressed staging.
     pub output_bytes: u64,
+    /// Worst-case additional native calls on an uncached run, including one opt-in preview.
+    pub auxiliary_evaluations: usize,
 }
 
 impl H3WindowAllowance {
@@ -266,6 +277,7 @@ pub struct H3WindowPlan {
     attachments: Vec<FrameAttachment>,
     attachment_keys: Vec<[u8; 32]>,
     conditioning_count: usize,
+    preview_on_pause: bool,
     canvas: (u32, u32),
 }
 
@@ -483,6 +495,7 @@ impl H3WindowPlan {
             attachments,
             attachment_keys,
             conditioning_count: req.conditioning.len(),
+            preview_on_pause: job.preview_on_pause,
             canvas,
         };
         plan.validate_pause(job)?;
@@ -601,9 +614,18 @@ impl H3WindowPlan {
         let Some(options) = self.protection.as_ref() else {
             return Ok(None);
         };
-        if step.phase == H3WindowPhase::Scene {
+        if matches!(
+            step.phase,
+            H3WindowPhase::Scene | H3WindowPhase::Context | H3WindowPhase::Preview
+        ) {
             return Ok(None);
         }
+        let repair = (step.phase == H3WindowPhase::FrontTarget).then(|| {
+            let mut options = options.clone();
+            options.front = None;
+            options
+        });
+        let options = repair.as_ref().unwrap_or(options);
         H3ProtectionPlan::for_window(
             req,
             options,
@@ -612,6 +634,39 @@ impl H3WindowPlan {
             step.phase,
             scene,
         )
+    }
+
+    pub(super) fn front_active(&self, step: usize) -> bool {
+        self.protection
+            .as_ref()
+            .and_then(|options| options.front)
+            .is_some_and(|front| step >= front.start_step)
+    }
+
+    pub(super) fn pins_first_scene_origin(&self) -> bool {
+        self.protection.as_ref().is_some_and(|options| {
+            options.scene == H3SceneSource::Inherit
+                && options
+                    .front
+                    .is_some_and(|front| front.frame == H3SceneFrame::Origin)
+        })
+    }
+
+    pub(super) fn motion_counts(
+        &self,
+        successor: &H3Window,
+        geometry: H3CarryGeometry,
+    ) -> Result<[usize; 2]> {
+        let (video, audio) = self.incoming_overlap(successor);
+        let [video_width, audio_width] = units(geometry)?;
+        Ok([
+            video
+                .checked_mul(video_width)
+                .ok_or_else(|| invalid("clean video motion size overflows"))?,
+            audio
+                .checked_mul(audio_width)
+                .ok_or_else(|| invalid("clean audio motion size overflows"))?,
+        ])
     }
 
     pub fn initial_latents(
@@ -681,6 +736,35 @@ impl H3WindowPlan {
         let slots = self.windows.len() as u128
             * (1 + self.handoff_step + 2 * (self.schedule.num_evals() - self.handoff_step)) as u128;
         let bytes = |bytes| u64::try_from(bytes).map_err(|_| invalid("window allowance overflows"));
+        let mut largest_context = 0u128;
+        let mut context_slots = 0u128;
+        for window in self.windows.iter().skip(1) {
+            let [video, audio] = self.motion_counts(window, geometry)?;
+            let context = (video as u128 + audio as u128) * 4;
+            largest_context = largest_context.max(context);
+            context_slots += context + store::HEADER_LIMIT as u128;
+        }
+        let inherited_scene = self.protection.as_ref().is_some_and(|options| {
+            options.scene == H3SceneSource::Inherit
+                && (options.front.is_some() || options.trailing.is_some())
+        });
+        let finish_evaluations = self.schedule.num_evals() - self.handoff_step;
+        let clean_finishes = self
+            .windows
+            .len()
+            .saturating_sub(1)
+            .max(usize::from(inherited_scene));
+        let repair_evaluations = self
+            .protection
+            .as_ref()
+            .filter(|_| !self.pins_first_scene_origin())
+            .and_then(|options| options.front)
+            .map_or(0, |front| {
+                self.schedule.num_evals().saturating_sub(front.start_step)
+            });
+        let auxiliary_evaluations = (clean_finishes + usize::from(self.preview_on_pause))
+            * finish_evaluations
+            + repair_evaluations;
         let planned = self.windows.len() as u128;
         let index_bytes = planned
             * (std::mem::size_of::<H3Window>()
@@ -730,10 +814,21 @@ impl H3WindowPlan {
                 * geometry.audio_channels as u128
                 * 4;
         Ok(H3WindowAllowance {
-            host_bytes: bytes(5 * state + 2 * pcm + rgb + index_bytes)?,
-            device_bytes: bytes(2 * state + protection)?,
-            checkpoint_bytes: bytes((slots + 2) * (state + store::HEADER_LIMIT as u128))?,
+            host_bytes: bytes(5 * state + 2 * pcm + rgb + index_bytes + 2 * largest_context)?,
+            device_bytes: bytes(
+                2 * state
+                    + protection
+                    + if largest_context != 0 {
+                        state + largest_context
+                    } else {
+                        0
+                    },
+            )?,
+            checkpoint_bytes: bytes(
+                (slots + 2) * (state + store::HEADER_LIMIT as u128) + context_slots,
+            )?,
             output_bytes: bytes(output)?,
+            auxiliary_evaluations,
         })
     }
 

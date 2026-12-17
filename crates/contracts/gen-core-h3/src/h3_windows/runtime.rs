@@ -2,10 +2,11 @@ use std::borrow::Cow;
 
 use gen_core::h3_protection::{H3SceneFrame, H3SceneSource};
 use gen_core::video_windows::{
-    VideoWindowChunk, VideoWindowEvaluation, VideoWindowFusion, VideoWindowRequest, VideoWindowRun,
-    VideoWindowSink, VideoWindowStatus,
+    VideoWindowChunk, VideoWindowCleanOrigin, VideoWindowEvaluation, VideoWindowFusion,
+    VideoWindowRequest, VideoWindowRun, VideoWindowSink, VideoWindowStatus,
 };
 use gen_core::{CancelFlag, Error, Result};
+use sha2::{Digest, Sha256};
 
 use super::store::{Checkpoint, Slot, Store, StoreLayout};
 use super::{
@@ -89,10 +90,17 @@ pub fn run_windows(
         .zip(&geometry)
         .map(|(window, &shape)| counts(window, shape))
         .collect::<Result<Vec<_>>>()?;
+    let context_counts = plan
+        .windows
+        .iter()
+        .skip(1)
+        .map(|successor| plan.motion_counts(successor, native))
+        .collect::<Result<Vec<_>>>()?;
     let layout = StoreLayout {
         counts: &widths,
         handoff: plan.handoff_step,
         evaluations: plan.schedule.num_evals(),
+        context_counts: &context_counts,
         scene_values: if needs_bootstrap_scene(plan) && initial_scene.is_none() {
             Some(units(native)?[0] * 2)
         } else {
@@ -111,7 +119,7 @@ pub fn run_windows(
         serde_json::to_vec(&native).map_err(|error| invalid(&error.to_string()))?;
     let schedule = format!("{:?}", plan.schedule);
     let base = digest(&[
-        b"h3-window-trajectory-v2",
+        b"h3-window-trajectory-v3",
         &checkpoint_identity,
         &plan.input_digest,
         &geometry_bytes,
@@ -124,6 +132,7 @@ pub fn run_windows(
         blend_steps: 0,
         reused_checkpoints: 0,
         written_checkpoints: 0,
+        auxiliary_evaluations: 0,
         frames: plan.total_frames,
         sample_frames: sample_span(0, plan.total_frames, AUDIO_RATE)?,
     };
@@ -163,8 +172,9 @@ impl Runner<'_> {
     fn execute(mut self) -> Result<VideoWindowRun> {
         let mut handoffs = Vec::with_capacity(self.plan.windows.len());
         let mut previous = Vec::new();
+        let mut previous_motion = None;
         for window in &self.plan.windows {
-            let early = self.early_window(window, &previous)?;
+            let early = self.early_window(window, &previous, previous_motion)?;
             let handoff = *early
                 .last()
                 .expect("early trajectory includes initial state");
@@ -177,12 +187,8 @@ impl Runner<'_> {
             if pause && !self.job.preview_on_pause {
                 return Ok(self.run);
             }
-            if window.index == 0 && needs_bootstrap_scene(self.plan) && self.scene.is_none() {
-                self.bootstrap_scene(window, handoff)?;
-            }
+            previous_motion = self.prepare_clean_context(window, handoff, pause)?;
             if pause {
-                let preview = self.finish_local(window, handoff, H3WindowPhase::Preview)?;
-                self.emit(window, &preview, true)?;
                 return Ok(self.run);
             }
         }
@@ -218,6 +224,7 @@ impl Runner<'_> {
         &mut self,
         window: &H3Window,
         previous: &[Checkpoint],
+        motion: Option<Checkpoint>,
     ) -> Result<Vec<Checkpoint>> {
         let native = self.geometry[window.index];
         let counts = counts(window, native)?;
@@ -237,6 +244,8 @@ impl Runner<'_> {
             }
         };
         chain.push(initial);
+        let motion_key = motion.as_ref().map_or(none, Checkpoint::binding);
+        let mut clean_motion = None;
         for index in 0..self.plan.handoff_step {
             check_cancel(self.cancel)?;
             let source = chain[index];
@@ -254,13 +263,17 @@ impl Runner<'_> {
                 &source.binding(),
                 &previous_key,
                 &scene_key,
+                &motion_key,
             ]);
             let next = match self.reuse(slot, key, counts)? {
                 Some(next) => next,
                 None => {
                     let mut latents = self.store.load(source)?;
                     let step = self.plan.step(window, index, H3WindowPhase::Early);
-                    let predicted = self.predict(window, &step, &latents)?;
+                    if clean_motion.is_none() {
+                        clean_motion = motion.map(|slot| self.store.load(slot)).transpose()?;
+                    }
+                    let predicted = self.predict(window, &step, &latents, clean_motion.as_ref())?;
                     self.advance(index, &mut latents, &predicted)?;
                     self.restore_previous(window, previous_next, &mut latents)?;
                     self.write(slot, key, counts, &latents)?
@@ -301,32 +314,111 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn bootstrap_scene(&mut self, window: &H3Window, handoff: Checkpoint) -> Result<()> {
-        let width = units(self.native)?[0];
-        let counts = [width * 2, 0];
-        let key = digest(&[b"clean-scene-v1", &self.base, &handoff.binding()]);
-        let checkpoint = match self.reuse(Slot::Scene, key, counts)? {
-            Some(recovered) => recovered,
-            None => {
-                let clean = self.finish_local(window, handoff, H3WindowPhase::Scene)?;
-                let tail = &clean.video[clean.video.len() - width..];
+    fn prepare_clean_context(
+        &mut self,
+        window: &H3Window,
+        handoff: Checkpoint,
+        preview: bool,
+    ) -> Result<Option<Checkpoint>> {
+        let bootstrap =
+            window.index == 0 && needs_bootstrap_scene(self.plan) && self.scene.is_none();
+        let [video_width, _] = units(self.native)?;
+        let scene_slot = Slot::Scene;
+        let scene_counts = [video_width * 2, 0];
+        let scene_key = digest(&[b"clean-scene-v2", &self.base, &handoff.binding()]);
+        let scene = if bootstrap {
+            self.reuse(scene_slot, scene_key, scene_counts)?
+        } else {
+            None
+        };
+        let successor = self.plan.windows.get(window.index + 1);
+        let context_slot = Slot::Context(window.index);
+        let context = successor
+            .map(|successor| -> Result<_> {
+                let counts = self.plan.motion_counts(successor, self.native)?;
+                let key = digest(&[
+                    b"clean-motion-v1",
+                    &handoff.binding(),
+                    &successor.video_latents.start.to_le_bytes(),
+                    &successor.audio_latents.start.to_le_bytes(),
+                ]);
+                Ok((key, counts, self.reuse(context_slot, key, counts)?))
+            })
+            .transpose()?;
+        let clean = if preview
+            || (bootstrap && scene.is_none())
+            || context.is_some_and(|(_, _, slot)| slot.is_none())
+        {
+            let phase = if preview {
+                H3WindowPhase::Preview
+            } else if bootstrap {
+                H3WindowPhase::Scene
+            } else {
+                H3WindowPhase::Context
+            };
+            Some(self.finish_local(window, handoff, phase)?)
+        } else {
+            None
+        };
+        if bootstrap {
+            let checkpoint = if let Some(checkpoint) = scene {
+                checkpoint
+            } else {
+                let clean = clean.as_ref().expect("clean scene was prepared");
+                let tail = &clean.video[clean.video.len() - video_width..];
                 let rows = H3WindowLatents {
-                    video: [clean.video[..width].as_ref(), tail].concat(),
+                    video: [&clean.video[..video_width], tail].concat(),
                     audio: Vec::new(),
                 };
-                self.write(Slot::Scene, key, counts, &rows)?
-            }
+                self.write(scene_slot, scene_key, scene_counts, &rows)?
+            };
+            let mut state = self.store.load(checkpoint)?;
+            let tail = state.video.split_off(video_width);
+            self.scene = Some((
+                H3WindowScene {
+                    origin: state.video,
+                    tail,
+                },
+                checkpoint.binding(),
+            ));
+        }
+        let motion = if let Some((key, counts, cached)) = context {
+            Some(if let Some(checkpoint) = cached {
+                checkpoint
+            } else {
+                let next = successor.expect("clean context has a successor");
+                let clean = clean.as_ref().expect("clean motion was prepared");
+                let video_span = intersection(&window.video_latents, &next.video_latents);
+                let audio_span = intersection(&window.audio_latents, &next.audio_latents);
+                let mut rows = H3WindowLatents {
+                    video: vec![0.0; counts[0]],
+                    audio: vec![0.0; counts[1]],
+                };
+                copy_overlap(
+                    &window.video_latents,
+                    &video_span,
+                    1,
+                    video_width,
+                    &clean.video,
+                    &mut rows.video,
+                );
+                copy_overlap(
+                    &window.audio_latents,
+                    &audio_span,
+                    self.native.audio_channels,
+                    self.native.audio_features,
+                    &clean.audio,
+                    &mut rows.audio,
+                );
+                self.write(context_slot, key, counts, &rows)?
+            })
+        } else {
+            None
         };
-        let mut state = self.store.load(checkpoint)?;
-        let tail = state.video.split_off(width);
-        self.scene = Some((
-            H3WindowScene {
-                origin: state.video,
-                tail,
-            },
-            checkpoint.binding(),
-        ));
-        Ok(())
+        if preview {
+            self.emit(window, clean.as_ref().expect("preview was prepared"), true)?;
+        }
+        Ok(motion)
     }
 
     fn finish_local(
@@ -339,7 +431,7 @@ impl Runner<'_> {
         for index in self.plan.handoff_step..self.plan.schedule.num_evals() {
             check_cancel(self.cancel)?;
             let step = self.plan.step(window, index, phase);
-            let predicted = self.predict(window, &step, &latents)?;
+            let predicted = self.predict(window, &step, &latents, None)?;
             self.advance(index, &mut latents, &predicted)?;
         }
         Ok(latents)
@@ -366,7 +458,7 @@ impl Runner<'_> {
                 None => {
                     let latents = self.store.load(*state)?;
                     let step = self.plan.step(window, index, H3WindowPhase::Blend);
-                    let velocity = self.predict(window, &step, &latents)?;
+                    let velocity = self.predict(window, &step, &latents, None)?;
                     self.write(slot, key, state.counts, &velocity)?
                 }
             };
@@ -409,6 +501,9 @@ impl Runner<'_> {
                     let (velocity, observed) =
                         self.fused_velocity(window, index, predictions, relevant)?;
                     self.advance(index, &mut latents, &velocity)?;
+                    if let Some(origin) = self.clean_first_origin(window, index) {
+                        latents.video[..origin.len()].copy_from_slice(origin);
+                    }
                     let saved = self.write(slot, key, state.counts, &latents)?;
                     self.sink.fusion(observed)?;
                     saved
@@ -433,19 +528,36 @@ impl Runner<'_> {
             self.native.audio_features,
             self.native.audio_channels,
         )?;
+        let video_weight = |owner: usize, row: usize| {
+            if self.front_excluded(owner, row, index) {
+                0.0
+            } else {
+                self.plan.weight(owner, row, false)
+            }
+        };
+        let mut excluded = 0;
         for neighbor in relevant {
             check_cancel(self.cancel)?;
             let window = &self.plan.windows[neighbor];
             let values = self.store.load(predictions[neighbor])?;
+            let first = window.video_latents.start;
+            excluded += usize::from(
+                target.video_latents.contains(&first)
+                    && self.front_excluded(neighbor, first, index),
+            );
             video.add(&window.video_latents, &values.video, |row| {
-                self.plan.weight(neighbor, row, false)
+                video_weight(neighbor, row)
             });
             audio.add(&window.audio_latents, &values.audio, |row| {
                 self.plan.weight(neighbor, row, true)
             });
         }
-        let (video, video_overlap_rows, video_error) = video.normalized(self.plan, false)?;
-        let (audio, audio_overlap_rows, audio_error) = audio.normalized(self.plan, true)?;
+        let (video, video_overlap_rows, video_error) =
+            video.normalized(self.plan, false, video_weight)?;
+        let (audio, audio_overlap_rows, audio_error) =
+            audio.normalized(self.plan, true, |owner, row| {
+                self.plan.weight(owner, row, true)
+            })?;
         Ok((
             H3WindowLatents { video, audio },
             VideoWindowFusion {
@@ -453,9 +565,28 @@ impl Runner<'_> {
                 step: index,
                 video_overlap_rows,
                 audio_overlap_rows,
+                excluded_front_video_planes: excluded,
                 max_weight_sum_error: video_error.max(audio_error),
             },
         ))
+    }
+
+    fn front_excluded(&self, owner: usize, row: usize, step: usize) -> bool {
+        owner != 0
+            && row == self.plan.windows[owner].video_latents.start
+            && self.scene.is_some()
+            && self.plan.front_active(step)
+    }
+
+    fn clean_first_origin(&self, window: &H3Window, step: usize) -> Option<&[f32]> {
+        if window.index == 0 && self.plan.pins_first_scene_origin() && self.plan.front_active(step)
+        {
+            self.scene
+                .as_ref()
+                .map(|(scene, _)| scene.origin.as_slice())
+        } else {
+            None
+        }
     }
 
     fn predict(
@@ -463,14 +594,71 @@ impl Runner<'_> {
         window: &H3Window,
         step: &super::H3WindowStep,
         latents: &H3WindowLatents,
+        clean_motion: Option<&H3WindowLatents>,
     ) -> Result<H3WindowLatents> {
-        let scene = if step.phase == H3WindowPhase::Scene {
-            None
-        } else {
+        let trajectory = matches!(step.phase, H3WindowPhase::Early | H3WindowPhase::Blend);
+        let front = trajectory && self.scene.is_some() && self.plan.front_active(step.index);
+        let mut velocity = self.native_predict(window, step, latents, clean_motion, front)?;
+        if front {
+            let width = units(self.native)?[0];
+            let first = velocity
+                .video
+                .get_mut(..width)
+                .ok_or_else(|| invalid("native front velocity has incompatible video rows"))?;
+            if window.index == 0 && self.clean_first_origin(window, step.index).is_none() {
+                // The clean substitute still conditions every other row. A second evaluation
+                // obtains the genuine first row for a temporary Tail or external front source.
+                let repair = self
+                    .plan
+                    .step(window, step.index, H3WindowPhase::FrontTarget);
+                let genuine = self.native_predict(window, &repair, latents, None, false)?;
+                first.copy_from_slice(genuine.video.get(..width).ok_or_else(|| {
+                    invalid("native front correction has incompatible video rows")
+                })?);
+            } else {
+                // Either the immutable source is pinned, or a genuine overlapping owner
+                // supplies this row. Never persist an untrustworthy clean-class velocity.
+                first.fill(0.0);
+            }
+        }
+        Ok(velocity)
+    }
+
+    fn native_predict(
+        &mut self,
+        window: &H3Window,
+        step: &super::H3WindowStep,
+        latents: &H3WindowLatents,
+        clean_motion: Option<&H3WindowLatents>,
+        front: bool,
+    ) -> Result<H3WindowLatents> {
+        let scene = if matches!(
+            step.phase,
+            H3WindowPhase::Early | H3WindowPhase::Blend | H3WindowPhase::FrontTarget
+        ) {
             self.scene.as_ref().map(|(scene, _)| scene)
+        } else {
+            None
         };
-        let velocity = self.backend.predict(window, step, latents, scene)?;
+        let velocity = self
+            .backend
+            .predict(window, step, latents, scene, clean_motion)?;
         self.backend.verify_unchanged()?;
+        let applied_front = self.backend.applied_scene_front(step.index);
+        let applied_motion = self.backend.applied_clean_motion();
+        let expected_motion = if clean_motion.is_some() {
+            (step.held_video_latents, step.held_audio_latents)
+        } else {
+            (0, 0)
+        };
+        if applied_front != front || applied_motion != expected_motion {
+            return Err(invalid(
+                "native model view did not apply the planned scene or clean AV motion",
+            ));
+        }
+        if !matches!(step.phase, H3WindowPhase::Early | H3WindowPhase::Blend) {
+            self.run.auxiliary_evaluations += 1;
+        }
         if let Some(actual) = self.backend.conditioning_observation() {
             self.sink.conditioning(window.index, actual)?;
         }
@@ -478,7 +666,9 @@ impl Runner<'_> {
             window: window.index,
             step: step.index,
             phase: step.phase,
-            scene_front_applied: self.backend.applied_scene_front(step.index),
+            scene_front_applied: applied_front,
+            clean_motion_video_planes: applied_motion.0,
+            clean_motion_audio_latents: applied_motion.1,
         })?;
         check_cancel(self.cancel)?;
         Ok(velocity)
@@ -498,8 +688,39 @@ impl Runner<'_> {
 
     fn emit(&mut self, window: &H3Window, state: &H3WindowLatents, preview: bool) -> Result<()> {
         check_cancel(self.cancel)?;
+        let last_step = self.plan.schedule.num_evals() - 1;
+        let first = if preview {
+            None
+        } else {
+            self.clean_first_origin(window, last_step)
+                .map(|origin| {
+                    let actual = &state.video[..origin.len()];
+                    let hash = |plane: &[f32]| {
+                        let mut hash = Sha256::new();
+                        for value in plane {
+                            hash.update(value.to_le_bytes());
+                        }
+                        <[u8; 32]>::from(hash.finalize())
+                    };
+                    let bootstrap_sha256 = hash(origin);
+                    let decode_input_sha256 = hash(actual);
+                    if bootstrap_sha256 != decode_input_sha256 {
+                        return Err(invalid(
+                            "first decoded video plane differs from the inherited clean origin",
+                        ));
+                    }
+                    Ok(VideoWindowCleanOrigin {
+                        bootstrap_sha256,
+                        decode_input_sha256,
+                    })
+                })
+                .transpose()?
+        };
         let decoded = self.backend.decode(window, state)?;
         check_cancel(self.cancel)?;
+        if let Some(observed) = first {
+            self.sink.clean_origin(observed)?;
+        }
         if decoded.frames.len() != window.frames
             || decoded.frames.iter().any(|frame| {
                 frame.width != self.native.width
@@ -658,6 +879,9 @@ impl Accumulator {
             let local = global - self.span.start;
             let source = global - source_span.start;
             let mass = weight(global);
+            if mass == 0.0 {
+                continue;
+            }
             self.masses[local] += mass;
             self.owners[local] += 1;
             for channel in 0..self.channels {
@@ -671,7 +895,12 @@ impl Accumulator {
         }
     }
 
-    fn normalized(self, plan: &H3WindowPlan, audio: bool) -> Result<(Vec<f32>, usize, f64)> {
+    fn normalized(
+        self,
+        plan: &H3WindowPlan,
+        audio: bool,
+        weight: impl Fn(usize, usize) -> f64,
+    ) -> Result<(Vec<f32>, usize, f64)> {
         if self.channels == 0 {
             return Ok((Vec::new(), 0, 0.0));
         }
@@ -686,7 +915,7 @@ impl Accumulator {
                 let row = self.span.start + local;
                 let sum = plan
                     .owners(row..row + 1, audio)
-                    .map(|owner| plan.weight(owner, row, audio) / mass)
+                    .map(|owner| weight(owner, row) / mass)
                     .sum::<f64>();
                 max_error = max_error.max((1.0 - sum).abs());
             }

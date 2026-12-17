@@ -202,6 +202,7 @@ pub struct MiniMaxH3 {
     pub(crate) veda_component: Option<PathBuf>,
     veda_report: crate::veda::ReportSink,
     descriptor: ModelDescriptor,
+    reference_enabled: bool,
     root: PathBuf,
     /// The directory holding the DiT's `config.json` and shards — `root.join("transformer")` in the
     /// **flat** upstream layout, or the staged [`DIT_COMPONENT`] directory in the **split** layout
@@ -390,6 +391,10 @@ impl Generator for MiniMaxH3 {
         finish_generation((completed, publication), uses_continuity(req), &req.cancel)
     }
 
+    fn supports_video_windows(&self) -> bool {
+        true
+    }
+
     fn generate_video_windows(
         &self,
         req: &GenerationRequest,
@@ -406,9 +411,14 @@ impl Generator for MiniMaxH3 {
 
     fn validate(&self, req: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
         validate_request(&self.descriptor.capabilities, req)?;
-        if uses_continuity(req) {
-            let geometry = request_geometry(req)?;
+        let carrying = uses_continuity(req);
+        if !self.reference_enabled || carrying {
             let (task, resolution) = MiniMaxH3Task::resolve_request(req)?;
+            self.validate_task_scope(task)?;
+            if !carrying {
+                return Ok(());
+            }
+            let geometry = request_geometry(req)?;
             let cfg = self.task_dit_config(task)?;
             self.prepare_continuity(req, &geometry, &cfg, task, resolution.checkpoint)?;
         }

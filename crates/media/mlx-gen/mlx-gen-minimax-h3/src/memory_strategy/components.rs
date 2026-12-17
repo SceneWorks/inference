@@ -191,7 +191,10 @@ pub(super) fn source_prune_sizing(
 }
 
 impl ComponentBytes {
-    pub(super) fn resolve(spec: &LoadSpec) -> mlx_gen::gen_core::Result<Self> {
+    pub(super) fn resolve(
+        spec: &LoadSpec,
+        reference_enabled: bool,
+    ) -> mlx_gen::gen_core::Result<Self> {
         let root = match &spec.weights {
             WeightsSource::Dir(root) => root.clone(),
             WeightsSource::File(path) => path.parent().unwrap_or(path).to_path_buf(),
@@ -211,7 +214,7 @@ impl ComponentBytes {
         let mut max_adaln = 0;
         let mut resolved = false;
         // Each render loads ONE task. Correct source-pruned operands before taking the maximum.
-        for directory in [&dit, &reference] {
+        for directory in std::iter::once(&dit).chain(reference_enabled.then_some(&reference)) {
             let sizing = source_prune_sizing(directory)?;
             let allocation = dit_allocation(directory, spec.precision, sizing.is_some())?;
             let bytes = if let Some(sizing) = sizing {

@@ -15,8 +15,10 @@ use gen_core_h3::h3_windows::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::continuity::{replace_rows, RowReplacement};
 use crate::denoise::{JointStep, JointVelocity, PackedLayout};
 use crate::dit::adaln::TimestepSchedule;
+use crate::drivers::CandleH3AvState;
 use crate::pipeline::{prepend_condition_audio_rows, unpatchify_video_rows};
 
 use super::*;
@@ -216,6 +218,7 @@ pub(super) fn physical_request(
     window: &H3Window,
 ) -> gen_core::Result<GenerationRequest> {
     let mut local = req.clone();
+    (local.width, local.height) = plan.canvas();
     local.frames = Some(window.frames as u32);
     local.duration = None;
     local.prompt = window.prompt.to_string();
@@ -230,6 +233,104 @@ pub(super) fn physical_request(
     h3.protection = None;
     h3.checkpoint = Some(plan.checkpoint());
     Ok(local)
+}
+
+/// Overlay the predecessor's clean tail for this model call only. The shared scheduler keeps
+/// its own noisy state and still owns the positions, overlap restoration and Euler update.
+fn clean_motion_view(
+    layout: &mut PackedLayout,
+    base: CandleH3AvState,
+    compact: &H3WindowLatents,
+    step: &H3WindowStep,
+) -> Result<CandleH3AvState> {
+    let video_rows = step.held_video_latents * layout.rows_per_frame();
+    let video_prefix = layout.num_condition_video_rows();
+    let audio_prefix = layout.num_condition_audio_rows();
+    let audio_times = step.held_audio_latents;
+    let audio_stride = layout.geometry().num_audio_latents;
+    let audio_channels = layout.audio_channels();
+    let mut video_holds = Vec::new();
+    if video_rows != 0 {
+        video_holds.push(RowReplacement {
+            target: video_prefix..video_prefix + video_rows,
+            values: Tensor::from_slice(
+                &compact.video,
+                (1, video_rows, base.video.dim(2)?),
+                base.video.device(),
+            )?,
+        });
+    }
+    let mut audio_holds = Vec::new();
+    if audio_times != 0 {
+        let uploaded = Tensor::from_slice(
+            &compact.audio,
+            (1, audio_times * audio_channels, base.audio.dim(2)?),
+            base.audio.device(),
+        )?;
+        for channel in 0..audio_channels {
+            let start = audio_prefix + channel * audio_stride;
+            audio_holds.push(RowReplacement {
+                target: start..start + audio_times,
+                values: uploaded.narrow(1, channel * audio_times, audio_times)?,
+            });
+        }
+    }
+    layout.mark_clean_holds(
+        video_holds.iter().map(|hold| hold.target.clone()),
+        audio_holds.iter().map(|hold| hold.target.clone()),
+    )?;
+    let view = CandleH3AvState::new(
+        replace_rows(&base.video, &video_holds, None)?,
+        replace_rows(&base.audio, &audio_holds, None)?,
+    );
+
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    {
+        verify_clean_motion_rows(
+            &view.video,
+            &video_holds,
+            &compact.video,
+            layout.video_indices(),
+            layout,
+            crate::denoise::VIDEO_TAG,
+        )?;
+        verify_clean_motion_rows(
+            &view.audio,
+            &audio_holds,
+            &compact.audio,
+            layout.audio_indices(),
+            layout,
+            crate::denoise::AUDIO_TAG,
+        )?;
+    }
+    Ok(view)
+}
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+fn verify_clean_motion_rows(
+    rows: &Tensor,
+    holds: &[RowReplacement],
+    compact: &[f32],
+    positions: &[u32],
+    layout: &PackedLayout,
+    tag: u32,
+) -> Result<()> {
+    let mut expected = compact.iter().map(|value| value.to_bits());
+    for hold in holds {
+        let actual = rows
+            .narrow(1, hold.target.start, hold.target.len())?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert!(actual
+            .iter()
+            .all(|value| Some(value.to_bits()) == expected.next()));
+        assert!(positions[hold.target.clone()].iter().all(|&packed| {
+            layout.row_classes()[packed as usize] == crate::denoise::RowClass::ConditionAudio as u32
+                && layout.token_tags()[packed as usize] == tag
+        }));
+    }
+    assert!(expected.next().is_none());
+    Ok(())
 }
 
 struct Blender<'a> {
@@ -250,6 +351,7 @@ struct Blender<'a> {
     conditions: Option<ConditioningCache>,
     conditioning_count: usize,
     scene_front_applied: bool,
+    clean_motion_applied: (usize, usize),
     conditioning_observation: Option<VideoWindowConditioningObservation>,
 }
 
@@ -345,6 +447,7 @@ impl Blender<'_> {
     fn begin_prediction(&mut self) -> Result<()> {
         if self.conditions.is_none() {
             self.seal.verify_unchanged()?;
+            self.begin_staged_native()?;
             self.conditions = Some(self.condition()?);
         }
         if self.prepared.is_none() {
@@ -366,6 +469,7 @@ impl Blender<'_> {
         step: &H3WindowStep,
         latents: &H3WindowLatents,
         scene: Option<&H3WindowScene>,
+        clean_motion: Option<&H3WindowLatents>,
     ) -> Result<H3WindowLatents> {
         self.begin_prediction()?;
         let cache = self.conditions.as_ref().expect("prepared conditioning");
@@ -379,7 +483,7 @@ impl Blender<'_> {
             device,
         )?;
         let WindowConditioning {
-            layout,
+            mut layout,
             context,
             video,
             audio,
@@ -398,8 +502,18 @@ impl Blender<'_> {
             (1, audio_rows, self.shape.audio_features),
             device,
         )?;
-        let video_input = prepend_condition_rows(&layout, video.as_ref(), &video_latents)?;
-        let audio_input = prepend_condition_audio_rows(&layout, audio.as_ref(), &audio_latents)?;
+        let base = CandleH3AvState::new(
+            prepend_condition_rows(&layout, video.as_ref(), &video_latents)?,
+            prepend_condition_audio_rows(&layout, audio.as_ref(), &audio_latents)?,
+        );
+        drop((video_latents, audio_latents));
+        let CandleH3AvState {
+            video: video_input,
+            audio: audio_input,
+        } = match clean_motion {
+            Some(compact) => clean_motion_view(&mut layout, base, compact, step)?,
+            None => base,
+        };
         let mut model = JointDit::from_prepared(
             self.prepared.take().expect("prepared window DiT"),
             layout.clone(),
@@ -458,6 +572,9 @@ impl Blender<'_> {
         })?;
         drop(curved);
         self.scene_front_applied = model.window_front_applied(step.index);
+        self.clean_motion_applied = clean_motion.map_or((0, 0), |_| {
+            (step.held_video_latents, step.held_audio_latents)
+        });
         self.conditioning_observation = cache.observations.get(&slot).cloned();
         let video = video.narrow(1, layout.num_condition_video_rows(), video_rows)?;
         let audio = audio.narrow(1, layout.num_condition_audio_rows(), audio_rows)?;
@@ -483,6 +600,16 @@ impl Blender<'_> {
         Ok(())
     }
 
+    fn begin_staged_native(&self) -> Result<()> {
+        if self.request.cancel.is_cancelled() {
+            return Err(CandleError::Canceled);
+        }
+        // Admission credits components left by ordinary resident rendering. Checkpoint-only
+        // replay may decode without conditioning or prediction, so reclaim them at this boundary.
+        self.provider
+            .evict_staged_warm(&mut candle_gen::lock_recover(&self.provider.warm))
+    }
+
     fn decode_window(
         &mut self,
         window: &H3Window,
@@ -491,10 +618,11 @@ impl Blender<'_> {
         // Keep the staged decode peak independent of whether denoising was resumed.
         self.release_prediction()?;
         self.seal.verify_unchanged()?;
+        self.begin_staged_native()?;
+        (self.progress)(Progress::Decoding);
         if self.request.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
-        (self.progress)(Progress::Decoding);
         let geometry = self.geometry_for(window)?;
         let g = geometry.joint;
         let device = &self.provider.device;
@@ -594,6 +722,10 @@ impl H3WindowBackend for Blender<'_> {
         self.scene_front_applied
     }
 
+    fn applied_clean_motion(&self) -> (usize, usize) {
+        self.clean_motion_applied
+    }
+
     fn carry_weights_identity(&self) -> Option<[u8; 32]> {
         Some(self.seal.digest())
     }
@@ -608,13 +740,16 @@ impl H3WindowBackend for Blender<'_> {
         step: &H3WindowStep,
         latents: &H3WindowLatents,
         scene: Option<&H3WindowScene>,
+        clean_motion: Option<&H3WindowLatents>,
     ) -> gen_core::Result<H3WindowLatents> {
-        let prediction = self.predict_tensor(window, step, latents, scene)?;
+        let prediction = self.predict_tensor(window, step, latents, scene, clean_motion)?;
         let phase = match step.phase {
             H3WindowPhase::Early => "early",
             H3WindowPhase::Blend => "blend",
             H3WindowPhase::Scene => "scene",
             H3WindowPhase::Preview => "preview",
+            H3WindowPhase::Context => "context",
+            H3WindowPhase::FrontTarget => "front_target",
         };
         candle_gen::execution::policy(
             "h3_window_evaluation",
@@ -627,7 +762,10 @@ impl H3WindowBackend for Blender<'_> {
         let completed = match step.phase {
             H3WindowPhase::Early => Some(window.index * handoff + step.index + 1),
             H3WindowPhase::Blend => Some(count * step.index + window.index + 1),
-            H3WindowPhase::Scene | H3WindowPhase::Preview => None,
+            H3WindowPhase::Scene
+            | H3WindowPhase::Preview
+            | H3WindowPhase::Context
+            | H3WindowPhase::FrontTarget => None,
         };
         if let Some(completed) = completed {
             (self.progress)(Progress::Step {
@@ -897,6 +1035,7 @@ impl MiniMaxH3 {
             conditions: None,
             conditioning_count,
             scene_front_applied: false,
+            clean_motion_applied: (0, 0),
             conditioning_observation: None,
         };
         run_windows(
@@ -913,6 +1052,188 @@ impl MiniMaxH3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candle_h3_advertises_continuous_windows_without_weights() {
+        let provider = super::super::tests::validator();
+        let generator: &dyn Generator = &provider;
+        assert!(generator.supports_video_windows());
+    }
+
+    #[test]
+    fn physical_windows_use_the_planned_canvas_for_geometry_and_admission() {
+        let provider = super::super::tests::validator();
+        let workspace = tempfile::tempdir().unwrap();
+        let job = VideoWindowRequest {
+            total_frames: 482,
+            window_frames: 192,
+            overlap_frames: 39,
+            handoff_step: 2,
+            blend: gen_core::video_windows::VideoWindowBlend::Linear,
+            blend_strength: 1.0,
+            seed: 17,
+            windows: Vec::new(),
+            workspace: workspace.path().to_path_buf(),
+            checkpoint_byte_limit: None,
+            pause_after_window: None,
+            pause_after_blend_step: None,
+            require_resume_after_blend_step: None,
+            preview_on_pause: false,
+        };
+        let keyframe = gen_core::Conditioning::Keyframe {
+            image: Image {
+                width: 36,
+                height: 64,
+                pixels: vec![0; 36 * 64 * Image::CHANNELS],
+            },
+            frame_idx: 0,
+            strength: 1.0,
+        };
+
+        for (requested, canvas, conditioning) in [
+            ((0, 0), (768, 1344), vec![keyframe.clone()]),
+            ((384, 224), (384, 224), vec![keyframe]),
+            ((0, 0), (1344, 768), Vec::new()),
+        ] {
+            let has_keyframe = !conditioning.is_empty();
+            let req = GenerationRequest {
+                prompt: "a person standing by a window".into(),
+                width: requested.0,
+                height: requested.1,
+                steps: Some(4),
+                conditioning,
+                ..Default::default()
+            };
+            let plan = H3WindowPlan::new(&req, &job).unwrap();
+            assert_eq!(plan.canvas(), canvas);
+            assert_eq!(plan.windows().len(), 3);
+            for window in plan.windows() {
+                let local = physical_request(&req, &plan, window).unwrap();
+                let expected_keyframes = usize::from(has_keyframe && window.index == 0);
+                assert_eq!(local.keyframes().len(), expected_keyframes);
+                provider.validate_video_request_mode(&local, true).unwrap();
+                let geometry = provider.request_geometry(&local).unwrap();
+                assert_eq!((geometry.width, geometry.height), canvas);
+                assert_eq!(geometry.joint.num_frames, window.frames);
+
+                // Host admission sizes its media directly from this request. The device estimate
+                // uses its packed target and conditioning grids.
+                let admission = gen_core_h3::veda::workspace::Request::from(&local);
+                assert_eq!((admission.width, admission.height), canvas);
+                assert_eq!(admission.frames as usize, window.frames);
+                let (target, references) =
+                    gen_core_h3::veda::workspace::h3_visual_grids(admission).unwrap();
+                assert_eq!(
+                    target,
+                    [
+                        geometry.joint.num_latent_frames as u64,
+                        u64::from(canvas.1 / 32),
+                        u64::from(canvas.0 / 32),
+                    ]
+                );
+                assert_eq!(references.len(), expected_keyframes);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_window_decode_evicts_credited_warm_weights_before_loading_codecs() {
+        let source = tempfile::tempdir().unwrap();
+        let root = super::super::tests::staged_root(&source);
+        let mut provider = MiniMaxH3::load(&LoadSpec::new(WeightsSource::Dir(root))).unwrap();
+        provider.device = Device::Cpu;
+        let task = MiniMaxH3Task::T2va;
+        let seal = provider.continuity_weights_seal(task).unwrap();
+        {
+            let mut warm = candle_gen::lock_recover(&provider.warm);
+            warm.video_vae = Some(Held {
+                item: MiniMaxH3VideoVae::retained_slot_fixture().unwrap(),
+                bytes: 1024,
+            });
+        }
+        assert_eq!(provider.retained_weight_bytes(), Some(1024));
+
+        let request = GenerationRequest {
+            prompt: "cached window".into(),
+            width: 384,
+            height: 224,
+            frames: Some(124),
+            steps: Some(2),
+            ..Default::default()
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let job = VideoWindowRequest {
+            total_frames: 124,
+            window_frames: 124,
+            overlap_frames: 39,
+            handoff_step: 1,
+            blend: gen_core::video_windows::VideoWindowBlend::Linear,
+            blend_strength: 1.0,
+            seed: 17,
+            windows: Vec::new(),
+            workspace: workspace.path().to_path_buf(),
+            checkpoint_byte_limit: None,
+            pause_after_window: None,
+            pause_after_blend_step: None,
+            require_resume_after_blend_step: None,
+            preview_on_pause: false,
+        };
+        let plan = H3WindowPlan::new(&request, &job).unwrap();
+        let geometry = provider.request_geometry(&request).unwrap();
+        let shape = H3CarryGeometry {
+            width: geometry.width,
+            height: geometry.height,
+            frames: geometry.joint.num_frames,
+            video_rows_per_latent: geometry.joint.latent_height * geometry.joint.latent_width / 4,
+            video_features: crate::config::LATENT_CHANNELS * 4,
+            audio_channels: AUDIO_OUTPUT_CHANNELS as usize,
+            audio_features: crate::audio_config::AUDIO_LATENT_CHANNELS,
+        };
+        let mut progress_seen = false;
+        let mut progress = |event| {
+            assert!(matches!(event, Progress::Decoding));
+            assert_eq!(provider.retained_weight_bytes(), None);
+            progress_seen = true;
+            // This observes the actual decode lifecycle without loading either codec.
+            request.cancel.cancel();
+        };
+        let mut backend = Blender {
+            provider: &provider,
+            request: &request,
+            plan: &plan,
+            task,
+            geometry,
+            shape,
+            schedule: crate::denoise::adaln_schedule(plan.schedule()).unwrap(),
+            patch: [1, 2, 2],
+            seal: &seal,
+            workspace: None,
+            workspace_bytes: 0,
+            progress: &mut progress,
+            residency: None,
+            prepared: None,
+            conditions: None,
+            conditioning_count: 0,
+            scene_front_applied: false,
+            clean_motion_applied: (0, 0),
+            conditioning_observation: None,
+        };
+        // The fully cached path calls decode directly after workspace setup, with no prediction
+        // or conditioning preparation to reclaim a previous ordinary render's warm components.
+        backend.begin(&job.workspace).unwrap();
+        assert_eq!(provider.retained_weight_bytes(), Some(1024));
+        let cached = H3WindowLatents {
+            video: Vec::new(),
+            audio: Vec::new(),
+        };
+        assert!(matches!(
+            backend.decode(&plan.windows()[0], &cached),
+            Err(gen_core::Error::Canceled)
+        ));
+        drop(backend);
+        assert!(progress_seen);
+        assert_eq!(provider.retained_weight_bytes(), None);
+    }
 
     #[test]
     fn continuous_windows_refuse_insufficient_device_and_host_budgets() {
