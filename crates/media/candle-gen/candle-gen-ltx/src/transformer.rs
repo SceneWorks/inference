@@ -3251,6 +3251,7 @@ pub struct AvDiT {
     video: AvStream,
     audio: Option<AvStream>,
     pub(crate) blocks: AvBlocks,
+    pub(crate) ic_lora_effect: Option<crate::adapters::IcLoraEffect>,
     /// Rung 4's synchronized window schedule. Unused by a resident stack. The selected value is
     /// per-request and must be the one `forward` executes, or calibration evidence would describe a
     /// run that never happened.
@@ -3405,6 +3406,7 @@ impl AvDiT {
             cancel: CancelFlag::default(),
             cfg: cfg.clone(),
             device,
+            ic_lora_effect: None,
             load_id: next_avdit_load_id(),
             training_rope: None,
         })
@@ -3453,6 +3455,7 @@ impl AvDiT {
                 ..AvConfig::ltx_2_3()
             },
             device,
+            ic_lora_effect: None,
             load_id: next_avdit_load_id(),
             training_rope: None,
         })
@@ -3509,6 +3512,7 @@ impl AvDiT {
             cancel: CancelFlag::default(),
             cfg: cfg.clone(),
             device,
+            ic_lora_effect: None,
             load_id: next_avdit_load_id(),
             training_rope: None,
         })

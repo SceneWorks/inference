@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use gen_core::{AdapterKind, AdapterSpec, Error, GenerationRequest, PinnedWeightsFile, Result};
+use gen_core::{
+    AdapterKind, AdapterSpec, Error, GenerationRequest, LoadSpec, PinnedWeightsFile, Result,
+};
 
 // Content identities of the LTX-2.3 IC-LoRAs in SceneWorks' pinned built-in
 // catalog. These files predate the explicit native header role declaration.
@@ -65,6 +67,21 @@ fn declared_factors(file: &gen_core::weightsmeta::SafetensorsFileLayout) -> bool
     })
 }
 
+fn require_lora_factors(file: &gen_core::weightsmeta::SafetensorsFileLayout) -> Result<()> {
+    let mut keys = file
+        .tensors
+        .iter()
+        .map(|tensor| tensor.header.name.as_str());
+    let mixed = gen_core::weightsmeta::keys_contain_lokr(keys.clone())
+        || gen_core::weightsmeta::keys_contain_loha(keys.by_ref());
+    if mixed || !declared_factors(file) {
+        return Err(Error::Unsupported(
+            "LTX-2.3 IC-LoRA must contain actual LoRA pairs without LoKr or LoHa factors".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn compatible_declaration(
     path: &std::path::Path,
     file: &gen_core::weightsmeta::SafetensorsFileLayout,
@@ -85,6 +102,23 @@ pub fn seal_clip_adapter(
     request: &GenerationRequest,
     adapters: &[AdapterSpec],
 ) -> Result<Option<PinnedWeightsFile>> {
+    seal_clip_adapter_impl(request, adapters, None)
+}
+
+/// As [`seal_clip_adapter`], with the trusted caller's optional installed-asset roles.
+pub fn seal_clip_adapter_with_spec(
+    request: &GenerationRequest,
+    adapters: &[AdapterSpec],
+    spec: &LoadSpec,
+) -> Result<Option<PinnedWeightsFile>> {
+    seal_clip_adapter_impl(request, adapters, Some(spec))
+}
+
+fn seal_clip_adapter_impl(
+    request: &GenerationRequest,
+    adapters: &[AdapterSpec],
+    spec: Option<&LoadSpec>,
+) -> Result<Option<PinnedWeightsFile>> {
     if request.video_clips().is_empty() && request.control_clip().is_none() {
         return Ok(None);
     }
@@ -97,6 +131,16 @@ pub fn seal_clip_adapter(
             }
         };
         check_cancel()?;
+        if let Some(pin) = spec
+            .map(|spec| spec.ltx23_ic_lora_pin(&adapter.path))
+            .transpose()?
+            .flatten()
+        {
+            let header = gen_core::safetensors_file_tensor_locations(pin.loader_path())?;
+            require_lora_factors(&header)?;
+            pin.ensure_unchanged()?;
+            return Ok(Some(pin.clone()));
+        }
         let file = gen_core::safetensors_file_tensor_locations(&adapter.path)?;
         let catalog = CATALOG.iter().find(|(size, _)| *size == file.file_len);
         let declared = compatible_declaration(&adapter.path, &file)?;
@@ -107,6 +151,8 @@ pub fn seal_clip_adapter(
         if catalog
             .is_some_and(|(_, expected)| pin.content_sha256_hex().as_deref() == Some(*expected))
         {
+            require_lora_factors(&file)?;
+            pin.ensure_unchanged()?;
             return Ok(Some(pin));
         }
         // The first header was a cheap filter before hashing. Confirm role and
@@ -117,6 +163,7 @@ pub fn seal_clip_adapter(
             let declared = compatible_declaration(pin.loader_path(), &bound_header)?;
             pin.ensure_unchanged()?;
             if declared {
+                require_lora_factors(&bound_header)?;
                 return Ok(Some(pin));
             }
         }
@@ -196,5 +243,16 @@ mod tests {
             seal_clip_adapter(&request, &adapters),
             Err(Error::Unsupported(_))
         ));
+        let mut spec = LoadSpec::new(gen_core::WeightsSource::Dir(directory.path().into()))
+            .with_adapters(adapters.to_vec());
+        spec.set_ltx23_ic_lora(PinnedWeightsFile::pin(&path).unwrap())
+            .unwrap();
+        spec.prepare_file_sources().unwrap();
+        let community = seal_clip_adapter_with_spec(&request, &adapters, &spec)
+            .unwrap()
+            .expect("authenticated community weights need no IC-LoRA header");
+        assert_eq!(community.loader_path(), std::path::absolute(&path).unwrap());
+        fixture("replaced");
+        assert!(seal_clip_adapter_with_spec(&request, &adapters, &spec).is_err());
     }
 }

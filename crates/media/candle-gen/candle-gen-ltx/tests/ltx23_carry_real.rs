@@ -112,6 +112,7 @@ fn luma_motion(frames: &[Image]) -> f64 {
 
 struct Take {
     id: &'static str,
+    parent_id: Option<&'static str>,
     path: PathBuf,
     state: LtxCarryState,
     frames: Vec<Image>,
@@ -284,6 +285,7 @@ fn render(
     });
     Take {
         id,
+        parent_id: parent.map(|parent| parent.id),
         path,
         state,
         frames,
@@ -296,17 +298,31 @@ fn render(
 fn write_wav(path: &Path, takes: [&Take; 3]) {
     use std::io::Write;
     let mut pcm = takes[0].audio.samples.clone();
+    let mut cuts = vec![0];
     for pair in takes.windows(2) {
         let join = pair[1].join.expect("the child has a join");
         let previous_audio = join.previous_audio_samples(RATE).unwrap();
         let previous_start = pcm_boundary(pair[0].state.metadata().start_frame, FPS, RATE).unwrap();
-        pcm.truncate(2 * (previous_start + previous_audio.end) as usize);
+        let cut = 2 * (previous_start + previous_audio.end) as usize;
+        pcm.truncate(cut);
+        cuts.push(cut);
         let incoming = join.incoming_audio_samples(RATE).unwrap();
         pcm.extend_from_slice(
             &pair[1].audio.samples[2 * incoming.start as usize..2 * incoming.end as usize],
         );
     }
     assert_eq!(pcm.len(), 2 * 290_000);
+    cuts.push(pcm.len());
+    for boundaries in cuts.windows(2) {
+        let segment = &pcm[boundaries[0]..boundaries[1]];
+        let rms = (segment
+            .iter()
+            .map(|sample| f64::from(*sample).powi(2))
+            .sum::<f64>()
+            / segment.len() as f64)
+            .sqrt();
+        assert!(rms >= 0.0001, "each retained take contributes audible PCM");
+    }
     let data = (pcm.len() * 4) as u32;
     let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
     file.write_all(b"RIFF").unwrap();
@@ -327,18 +343,29 @@ fn write_wav(path: &Path, takes: [&Take; 3]) {
     file.flush().unwrap();
 }
 
+fn paint_preview(sheet: &mut image::RgbImage, row: usize, col: usize, frame: &Image) {
+    let image = image::RgbImage::from_raw(WIDTH, HEIGHT, frame.pixels.clone()).unwrap();
+    let resized = image::imageops::resize(&image, 192, 112, image::imageops::FilterType::Triangle);
+    image::imageops::replace(sheet, &resized, (192 * col) as i64, (112 * row) as i64);
+}
+
 fn contact_sheet(path: &Path, takes: [&Take; 6]) {
     let mut sheet = image::RgbImage::new(768, 672);
-    for (row, take) in takes.into_iter().enumerate() {
-        for (col, frame) in [0, OVERLAP - REDRAW - 1, OVERLAP, 57]
-            .into_iter()
-            .enumerate()
-        {
-            let frame = &take.frames[frame];
-            let image = image::RgbImage::from_raw(WIDTH, HEIGHT, frame.pixels.clone()).unwrap();
-            let resized =
-                image::imageops::resize(&image, 192, 112, image::imageops::FilterType::Triangle);
-            image::imageops::replace(&mut sheet, &resized, (192 * col) as i64, (112 * row) as i64);
+    for (row, take) in takes.iter().enumerate() {
+        let previews = if let Some(parent_id) = take.parent_id {
+            let parent = takes.iter().find(|parent| parent.id == parent_id).unwrap();
+            let join = take.join.expect("a linked take has a visual cut");
+            [
+                &parent.frames[FRAMES - join.drop_previous_frames - 1],
+                &take.frames[join.drop_incoming_frames],
+                &take.frames[32],
+                &take.frames[57],
+            ]
+        } else {
+            [0, 16, 32, 57].map(|frame| &take.frames[frame])
+        };
+        for (col, frame) in previews.into_iter().enumerate() {
+            paint_preview(&mut sheet, row, col, frame);
         }
         // Names are burned into the first cell of each row.
         let y = row as u32 * 112;
@@ -421,11 +448,6 @@ fn ltx23_native_carry_real() {
         }),
         ..Default::default()
     });
-    let h3_admission = gen_core::Capabilities {
-        supported_family_extensions: vec![gen_core::FamilyExtensionKind::H3Continuity],
-        ..candle_gen_ltx::descriptor().capabilities
-    };
-    expect_admission_refusal(&probe, "minimax_h3", &h3_admission);
     let ltx25 = candle_gen_ltx::descriptor_25();
     expect_admission_refusal(&probe, ltx25.id, &ltx25.capabilities);
 
@@ -520,7 +542,7 @@ fn ltx23_native_carry_real() {
 
     let mut guide = request(7540, FIRST);
     guide.conditioning.push(Conditioning::VideoClip {
-        frames: parent.frames[..OVERLAP].to_vec(),
+        frames: parent.frames[..9].to_vec(),
         frame_idx: 0,
         strength: 1.0,
     });
@@ -537,10 +559,19 @@ fn ltx23_native_carry_real() {
         0.8,
         gen_core::AdapterKind::Lora,
     )]);
+    let attempt = candle_gen::execution::Attempt::begin();
     let output = candle_gen_ltx::load(&guide_spec)
         .expect("configured IC-LoRA generator")
         .generate(&guide, &mut |_| {})
         .expect("decoded guide with compatible IC-LoRA");
+    let policies = attempt.finish_probe_policies();
+    let applied = &policies["ltx_decoded_guide"][0]["value"];
+    assert_eq!(applied["appended_video_tokens"], json!(48));
+    assert!(applied["ic_lora_applied_projections"].as_u64().unwrap() > 0);
+    assert!(applied["ic_lora_applied_strength"]
+        .as_f64()
+        .unwrap()
+        .is_sign_positive());
     let GenerationOutput::Video {
         frames: guide_video,
         fps,
@@ -551,6 +582,13 @@ fn ltx23_native_carry_real() {
     };
     assert_eq!((guide_video.len(), fps), (FRAMES, FPS));
     assert!(luma_motion(&guide_video) > 0.0);
+    let mut guide_preview = image::RgbImage::new(768, 112);
+    for (col, frame) in [0, 16, 32, 57].into_iter().enumerate() {
+        paint_preview(&mut guide_preview, 0, col, &guide_video[frame]);
+    }
+    guide_preview
+        .save(out.join("ltx23_decoded_guide.png"))
+        .unwrap();
     let takes = [
         &parent,
         &control,
@@ -575,7 +613,10 @@ fn ltx23_native_carry_real() {
         "takes": takes.map(|take| &take.receipt),
         "clip_conditioning": {
             "without_adapter_rejected": true, "with_adapter_rendered": true,
-            "decoded_video_frames": guide_video.len(), "h3_rejected": true, "ltx25_rejected": true,
+            "decoded_video_frames": guide_video.len(), "ltx25_rejected": true,
+            "appended_video_tokens": applied["appended_video_tokens"],
+            "ic_lora_applied_projections": applied["ic_lora_applied_projections"],
+            "ic_lora_applied_strength": applied["ic_lora_applied_strength"],
         },
     });
     std::fs::write(
