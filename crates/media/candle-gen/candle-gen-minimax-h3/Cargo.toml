@@ -43,8 +43,6 @@ serde_json = { workspace = true }
 # sequence breakdown, each staged phase's wall time, and every denoise step's start/finish.
 # Same `tracing` the sdxl / candle-llm crates log through.
 tracing = "0.1"
-# Each continuous job offloads prepared conditioning into a private temporary workspace.
-tempfile = { workspace = true }
 sha2 = { workspace = true }
 
 [features]
@@ -60,6 +58,8 @@ cuda = ["candle-gen/cuda", "candle-llm/cuda"]
 flash-attn = ["cuda", "candle-gen/flash-attn"]
 
 [dev-dependencies]
+# RAII fixture and proof workspaces.
+tempfile = { workspace = true }
 # The turbo-LoRA fixtures (sc-18728) must carry a top-level `__metadata__["alpha"]`, which is the
 # thing under test — candle's own `safetensors::save` writes no metadata at all, so the fixture
 # writer serializes through the `safetensors` crate directly.

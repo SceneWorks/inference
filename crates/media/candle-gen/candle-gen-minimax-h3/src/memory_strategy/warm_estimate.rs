@@ -92,6 +92,26 @@ pub fn video_warm_estimate(
     evaluations: usize,
     continuity_device_bytes: u64,
 ) -> candle_gen::gen_core::Result<VideoWarmEstimate> {
+    video_estimate(
+        contract,
+        te_dir,
+        dit_hidden,
+        req,
+        evaluations,
+        continuity_device_bytes,
+        None,
+    )
+}
+
+pub(crate) fn video_estimate(
+    contract: &MemoryProviderContract,
+    te_dir: &Path,
+    dit_hidden: u64,
+    req: &GenerationRequest,
+    evaluations: usize,
+    continuity_device_bytes: u64,
+    window: Option<u32>,
+) -> candle_gen::gen_core::Result<VideoWarmEstimate> {
     let native = contract
         .phase_facts
         .as_ref()
@@ -136,6 +156,7 @@ pub fn video_warm_estimate(
         encodes,
         vision_runtime,
         vision_bytes,
+        window,
     )?;
     let f32_bytes = 4;
     let te_work = add_all([
@@ -195,6 +216,7 @@ pub fn video_warm_estimate(
         native,
         rows,
         super::veda_workspace_bound_for_contract(request, contract)?.as_ref(),
+        window,
     )?;
     // The packed rows' carried hidden state and velocity, f32, over the whole sequence.
     let sampler = mul(mul(rows.packed, dit_hidden)?, f32_bytes * 2)?;
@@ -240,13 +262,14 @@ fn dit_phase_peak(
     native: &NativeAllocationFacts,
     rows: NativeRows,
     veda: Option<&candle_gen::gen_core::veda::workspace::WorkspaceBound>,
+    window: Option<u32>,
 ) -> candle_gen::gen_core::Result<u64> {
     let mut peak = native
-        .precompute_peak_bytes_windowed(rows, None)?
-        .max(native.denoise_peak_bytes_windowed(rows, None)?)
-        .max(native.resident_peak_bytes_windowed(rows, None)?);
+        .precompute_peak_bytes_windowed(rows, window)?
+        .max(native.denoise_peak_bytes_windowed(rows, window)?)
+        .max(native.resident_peak_bytes_windowed(rows, window)?);
     if let Some(bound) = veda {
-        peak = peak.max(native.denoise_peak_bytes_with_veda(rows, None, bound)?);
+        peak = peak.max(native.denoise_peak_bytes_with_veda(rows, window, bound)?);
     }
     Ok(peak)
 }
@@ -312,12 +335,18 @@ fn warm_weights(
     encodes: bool,
     vision_runtime: u64,
     vision: u64,
+    window: Option<u32>,
 ) -> candle_gen::gen_core::Result<VideoWarmWeights> {
+    if window.is_some() && native.conditioning_stream.is_none() {
+        return Err(CoreError::Unsupported(format!(
+            "{MODEL_ID}: missing streamed conditioner allocation facts"
+        )));
+    }
     let conditioner = native
         .conditioning_stream
         .as_ref()
         .map_or(contract.asset_facts.conditioning_bytes, |stream| {
-            stream.peak_bytes(None).saturating_sub(vision_runtime)
+            stream.peak_bytes(window).saturating_sub(vision_runtime)
         });
     let dit = native
         .tasks
@@ -433,7 +462,7 @@ mod tests {
         let floor = native.resident_peak_bytes_windowed(rows, None).unwrap();
         let precompute = native.precompute_peak_bytes_windowed(rows, None).unwrap();
         let denoise = native.denoise_peak_bytes_windowed(rows, None).unwrap();
-        let peak = dit_phase_peak(native, rows, None).unwrap();
+        let peak = dit_phase_peak(native, rows, None, None).unwrap();
         assert_eq!(peak, floor.max(precompute).max(denoise));
         assert!(
             peak > floor,

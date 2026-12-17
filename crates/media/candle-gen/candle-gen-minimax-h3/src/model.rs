@@ -1568,7 +1568,7 @@ impl MiniMaxH3 {
                 .is_some_and(|v| v.enabled),
             ..Default::default()
         };
-        *continuity = self.validate_video_request(req)?;
+        *continuity = self.validate_video_request_mode(req, prepare_window)?;
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
@@ -1629,7 +1629,7 @@ impl MiniMaxH3 {
             continuity.as_ref(),
             &mut warm,
         )?;
-        if resolution.is_composed() {
+        if resolution.is_composed() || (prepare_window && !keyframes.is_empty()) {
             return self.generate_composed(
                 req,
                 &resolution,
@@ -1996,37 +1996,40 @@ impl MiniMaxH3 {
         let num_frames = geometry.joint.num_frames;
 
         // --- 0a. anchors: first/last keyframes, then guide clips, fitted to the target canvas -----
-        let keyframes = req.keyframes();
-        let slots = if keyframes.is_empty() {
-            None
+        let mut keyframes = req.keyframes();
+        let (keyframe_images, keyframe_frames): (Vec<_>, Vec<_>) = if prepare_window {
+            keyframes.sort_by_key(|keyframe| keyframe.frame_idx);
+            keyframes
+                .iter()
+                .map(|keyframe| (keyframe.image, keyframe.frame_idx as usize))
+                .unzip()
         } else {
-            Some(keyframe_slots(&keyframes, num_frames)?)
-        };
-        let fitted_keyframes = match &slots {
-            None => Vec::new(),
-            Some(slots) => {
-                let images: Vec<&Image> =
-                    slots.order().iter().map(|&i| keyframes[i].image).collect();
-                // Beside native references every keyframe is a cover-cropped guide (upstream
-                // AddGuide); otherwise the fl2va fit.
-                gen_core_h3::h3_task::fit_anchor_keyframes(
-                    &images,
-                    geometry.width,
-                    geometry.height,
-                    resolution.presentation,
-                )?
-            }
-        };
-        let keyframe_frames: Vec<usize> = slots.as_ref().map_or_else(Vec::new, |slots| {
-            slots
+            let slots = keyframe_slots(&keyframes, num_frames)?;
+            let frames = slots
                 .anchors()
                 .into_iter()
-                .map(|a| match a {
-                    crate::dit::positions::KeyframeAnchor::First => 0,
-                    crate::dit::positions::KeyframeAnchor::Last => num_frames - 1,
+                .map(|anchor| match anchor {
+                    KeyframeAnchor::First => 0,
+                    KeyframeAnchor::Last => num_frames - 1,
                 })
-                .collect()
-        });
+                .collect();
+            (
+                slots
+                    .order()
+                    .iter()
+                    .map(|&index| keyframes[index].image)
+                    .collect(),
+                frames,
+            )
+        };
+        // Beside native references every keyframe is a cover-cropped guide (upstream
+        // AddGuide); otherwise use the grounded fl2va fit.
+        let fitted_keyframes = gen_core_h3::h3_task::fit_anchor_keyframes(
+            &keyframe_images,
+            geometry.width,
+            geometry.height,
+            resolution.presentation,
+        )?;
         let guide_clips = gen_core_h3::h3_task::request_guides(&req.conditioning);
         let guide_plans = gen_core_h3::h3_task::plan_guides(&guide_clips, num_frames)?;
         let trim = gen_core_h3::h3_task::output_trim(&guide_plans, num_frames)?;
@@ -3039,6 +3042,15 @@ fn uses_continuity(req: &GenerationRequest) -> bool {
     })
 }
 
+fn validate_scene_attention_layers(blocks: &[usize], layers: usize) -> gen_core::Result<()> {
+    if blocks.iter().any(|&block| block >= layers) {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: a scene attention block exceeds the selected checkpoint's {layers} layers"
+        )));
+    }
+    Ok(())
+}
+
 fn commit_continuity(
     req: &GenerationRequest,
     publication: Option<gen_core_h3::h3_continuity::H3CarryPublication>,
@@ -3064,6 +3076,14 @@ impl MiniMaxH3 {
     fn validate_video_request(
         &self,
         req: &GenerationRequest,
+    ) -> gen_core::Result<Option<crate::continuity::RenderContinuity>> {
+        self.validate_video_request_mode(req, false)
+    }
+
+    fn validate_video_request_mode(
+        &self,
+        req: &GenerationRequest,
+        window: bool,
     ) -> gen_core::Result<Option<crate::continuity::RenderContinuity>> {
         if let Some(veda) = req.extensions.h3.as_ref().and_then(|h3| h3.veda.as_ref()) {
             veda.validate(50, req.steps.unwrap_or(DEFAULT_STEPS) as usize)
@@ -3160,7 +3180,12 @@ impl MiniMaxH3 {
             geometry.joint.num_frames,
         )?;
         gen_core_h3::h3_task::output_trim(&guides, geometry.joint.num_frames)?;
-        let render_plan = crate::drivers::render_video_plan_for_request_geometry(
+        let build_plan = if window {
+            crate::drivers::render_window_plan_for_request_geometry
+        } else {
+            crate::drivers::render_video_plan_for_request_geometry
+        };
+        let render_plan = build_plan(
             req,
             geometry.width,
             geometry.height,
@@ -3212,16 +3237,7 @@ impl MiniMaxH3 {
             return Ok(None);
         };
         if let Some(protection) = plan.protection() {
-            if protection
-                .attention_blocks()
-                .iter()
-                .any(|&block| block >= cfg.num_layers)
-            {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{MODEL_ID}: a scene attention block exceeds the selected checkpoint's {} layers",
-                    cfg.num_layers
-                )));
-            }
+            validate_scene_attention_layers(protection.attention_blocks(), cfg.num_layers)?;
         }
         let weights = seal.ok_or_else(|| {
             gen_core::Error::Msg(format!(
