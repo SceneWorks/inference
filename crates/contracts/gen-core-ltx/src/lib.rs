@@ -7,6 +7,7 @@
 //! the duration head. The auto-duration range a request carries stays in
 //! `gen_core::duration_head` and is re-exported from [`duration_head`].
 
+pub mod clip_adapter;
 pub mod duration_head;
 pub mod gemma_assets;
 pub mod ltx_checkpoint;
