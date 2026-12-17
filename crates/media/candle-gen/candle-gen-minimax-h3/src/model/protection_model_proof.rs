@@ -810,7 +810,7 @@ impl gen_core_testkit::long_chain::Take for RenderedTake {
     }
 }
 
-#[cfg(feature = "model-inference-proof")]
+#[cfg(all(test, feature = "model-inference-proof"))]
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn h3_native_long_chain_real() {
