@@ -411,4 +411,40 @@ mod tests {
         assert_eq!(demand.check(20, budget(94), 0).unwrap(), 94);
         assert!(demand.check(20, budget(93), 0).is_err());
     }
+
+    #[test]
+    fn packed_soundtrack_codecs_are_priced_only_for_audible_carry() {
+        let root = tempfile::tempdir().unwrap();
+        let tier = root.path().join("q4");
+        let gemma = root.path().join("gemma");
+        std::fs::create_dir(&tier).unwrap();
+        std::fs::create_dir(&gemma).unwrap();
+        std::fs::write(gemma.join("model.safetensors"), [0; 16]).unwrap();
+        std::fs::write(tier.join("quantize_config.json"), b"{}").unwrap();
+        for (name, bytes) in [
+            ("transformer.safetensors", 128),
+            ("connector.safetensors", 32),
+            ("vae_encoder.safetensors", 16),
+            ("vae_decoder.safetensors", 24),
+            ("audio_vae.safetensors", 32),
+            ("vocoder.safetensors", 64),
+            ("upsampler.safetensors", 16),
+        ] {
+            std::fs::File::create(tier.join(name))
+                .unwrap()
+                .set_len(bytes)
+                .unwrap();
+        }
+        let pipe = Pipeline::load(&tier, &Device::Cpu, Some(gemma), None);
+        let muted = phase_assets(&pipe, false, false, TransformerExecution::default()).unwrap();
+        let audible = phase_assets(&pipe, true, true, TransformerExecution::default()).unwrap();
+        assert_eq!(muted.audio_codecs, 0);
+        assert_eq!(audible.audio_codecs, 2 * (32 + 64));
+        assert_eq!(
+            (audible.text, audible.denoiser, audible.video_decoder),
+            (48, 128, 48)
+        );
+        assert_eq!(audible.video_encoder, 32);
+        assert_eq!(muted.video_encoder, 0);
+    }
 }

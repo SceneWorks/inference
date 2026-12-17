@@ -568,10 +568,8 @@ fn ltx23_native_carry_real() {
     let applied = &policies["ltx_decoded_guide"][0]["value"];
     assert_eq!(applied["appended_video_tokens"], json!(48));
     assert!(applied["ic_lora_applied_projections"].as_u64().unwrap() > 0);
-    assert!(applied["ic_lora_applied_strength"]
-        .as_f64()
-        .unwrap()
-        .is_sign_positive());
+    let strength = applied["ic_lora_applied_strength"].as_f64().unwrap();
+    assert!(strength.is_finite() && strength > 0.0);
     let GenerationOutput::Video {
         frames: guide_video,
         fps,
