@@ -117,12 +117,16 @@ impl ReferenceFrame {
 
 const PROMPT_FIXTURE: &str = include_str!("long_chain_prompts.json");
 
-pub fn private_scratch(out: &Path) -> tempfile::TempDir {
-    let configured =
-        std::env::var_os("LONG_CHAIN_SCRATCH_DIR").expect("stage private carry scratch");
-    let scratch = std::fs::canonicalize(configured).expect("private carry scratch directory");
+pub fn private_scratch(out: &Path, configured: &Path) -> tempfile::TempDir {
     let output = std::fs::canonicalize(out).expect("proof output directory");
-    assert!(!scratch.starts_with(&output) && !output.starts_with(&scratch));
+    assert_eq!(output.file_name(), Some(std::ffi::OsStr::new("generated")));
+    let case = output.parent().expect("isolated proof work directory");
+    let scratch = std::fs::canonicalize(configured).expect("private carry scratch directory");
+    assert_eq!(
+        scratch,
+        case.join("chain-scratch"),
+        "carry scratch must belong to the isolated proof case"
+    );
     tempfile::tempdir_in(scratch).expect("create bounded private carry storage")
 }
 
