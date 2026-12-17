@@ -11,9 +11,9 @@ use gen_core_h3::h3_protection_proof::{write_window_contact_sheet, WindowAudioWr
 use gen_core_h3::h3_windows::H3WindowPlan;
 use mlx_gen::gen_core::h3_protection::{H3Protection, H3SceneAnchor, H3SceneFrame};
 use mlx_gen::gen_core::video_windows::{
-    VideoWindowBlend, VideoWindowChunk, VideoWindowConditioningObservation, VideoWindowEvaluation,
-    VideoWindowEvaluationPhase, VideoWindowFusion, VideoWindowOverride, VideoWindowRequest,
-    VideoWindowRun, VideoWindowSink, VideoWindowStatus,
+    VideoWindowBlend, VideoWindowChunk, VideoWindowCleanOrigin, VideoWindowConditioningObservation,
+    VideoWindowEvaluation, VideoWindowEvaluationPhase, VideoWindowFusion, VideoWindowOverride,
+    VideoWindowRequest, VideoWindowRun, VideoWindowSink, VideoWindowStatus,
 };
 use mlx_gen::gen_core::{
     Error, GenerationMemory, GenerationRequest, H3Checkpoint, Result, TransformerComponent,
@@ -22,7 +22,7 @@ use mlx_gen::media::Image;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::continuity_real::{base_proof_spec, required_path, HEIGHT, STEPS, WIDTH};
+use super::continuity_real::{base_proof_spec, hex, required_path, HEIGHT, STEPS, WIDTH};
 
 const TIMELINE: usize = 482;
 const WINDOW: usize = 192;
@@ -46,8 +46,12 @@ struct Events {
     early: Vec<[usize; 2]>,
     late: Vec<[usize; 2]>,
     scene: Vec<[usize; 2]>,
+    context: Vec<[usize; 2]>,
+    front_target: Vec<[usize; 2]>,
+    clean_av_context: Vec<[usize; 4]>,
     scene_front: Vec<[usize; 2]>,
     fusions: Vec<[usize; 2]>,
+    excluded_front_planes: Vec<[usize; 3]>,
     max_weight_error: f64,
 }
 
@@ -58,10 +62,22 @@ impl Events {
             assert_eq!(evaluation.phase, VideoWindowEvaluationPhase::Blend);
             self.scene_front.push(pair);
         }
+        if evaluation.clean_motion_video_planes > 0 || evaluation.clean_motion_audio_latents > 0 {
+            assert_eq!(evaluation.phase, VideoWindowEvaluationPhase::Early);
+            assert!(evaluation.window > 0);
+            self.clean_av_context.push([
+                evaluation.window,
+                evaluation.step,
+                evaluation.clean_motion_video_planes,
+                evaluation.clean_motion_audio_latents,
+            ]);
+        }
         match evaluation.phase {
             VideoWindowEvaluationPhase::Early => self.early.push(pair),
             VideoWindowEvaluationPhase::Blend => self.late.push(pair),
             VideoWindowEvaluationPhase::Scene => self.scene.push(pair),
+            VideoWindowEvaluationPhase::Context => self.context.push(pair),
+            VideoWindowEvaluationPhase::FrontTarget => self.front_target.push(pair),
             VideoWindowEvaluationPhase::Preview => panic!("unexpected preview evaluation"),
         }
     }
@@ -74,6 +90,11 @@ impl Events {
         if observed.window > 0 {
             self.fusions.push([observed.window, observed.step]);
         }
+        self.excluded_front_planes.push([
+            observed.window,
+            observed.step,
+            observed.excluded_front_video_planes,
+        ]);
         self.max_weight_error = self.max_weight_error.max(observed.max_weight_sum_error);
     }
 
@@ -91,14 +112,38 @@ impl Events {
             .copied()
             .filter(|[window, _]| *window > 0)
             .collect();
+        let excluded: Vec<_> = late
+            .iter()
+            .map(|&[window, step]| [window, step, [1, 2, 1][window]])
+            .collect();
+        let clean_av: Vec<_> = if resumed {
+            Vec::new()
+        } else {
+            (1..3)
+                .flat_map(|window| (0..HANDOFF).map(move |step| [window, step, 12, 65]))
+                .collect()
+        };
         self.early.sort_unstable();
         self.late.sort_unstable();
         self.fusions.sort_unstable();
         self.scene_front.sort_unstable();
+        self.excluded_front_planes.sort_unstable();
+        self.clean_av_context.sort_unstable();
         assert_eq!(self.early, if resumed { Vec::new() } else { early });
         assert_eq!(self.late, late);
         assert_eq!(self.scene_front, late);
         assert_eq!(self.fusions, fusion);
+        assert_eq!(self.excluded_front_planes, excluded);
+        assert_eq!(self.clean_av_context, clean_av);
+        assert_eq!(
+            self.context,
+            if resumed {
+                Vec::new()
+            } else {
+                vec![[1, 2], [1, 3]]
+            }
+        );
+        assert!(self.front_target.is_empty());
         assert_eq!(
             self.scene,
             if resumed {
@@ -152,6 +197,7 @@ struct MediaSink<'a> {
     events: Events,
     output: Option<Value>,
     native_peak: u64,
+    clean_origin: Option<VideoWindowCleanOrigin>,
     native_conditioning: [Option<VideoWindowConditioningObservation>; 3],
 }
 
@@ -169,6 +215,7 @@ impl<'a> MediaSink<'a> {
             events: Events::default(),
             output: None,
             native_peak: 0,
+            clean_origin: None,
             native_conditioning: Default::default(),
         }
     }
@@ -176,11 +223,23 @@ impl<'a> MediaSink<'a> {
     fn receipt(&mut self, started: Instant, resumed: bool) -> Value {
         assert!(self.native_conditioning.iter().all(Option::is_some));
         self.events.verify(resumed);
+        let origin = self
+            .clean_origin
+            .as_ref()
+            .expect("the decoder observed the clean scene origin");
         json!({
             "early_evaluations": self.events.early,
             "late_evaluations": self.events.late,
             "fusions": self.events.fusions,
             "scene_evaluations": self.events.scene,
+            "context_evaluations": self.events.context,
+            "front_target_evaluations": self.events.front_target,
+            "clean_av_context": self.events.clean_av_context,
+            "excluded_front_video_planes": self.events.excluded_front_planes,
+            "clean_origin": {
+                "bootstrap_sha256": hex(origin.bootstrap_sha256),
+                "decode_input_sha256": hex(origin.decode_input_sha256),
+            },
             "scene_front_applications": self.events.scene_front,
             "max_weight_sum_error": self.events.max_weight_error,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
@@ -248,6 +307,13 @@ impl VideoWindowSink for MediaSink<'_> {
 
     fn fusion(&mut self, observed: VideoWindowFusion) -> Result<()> {
         self.events.fusion(observed);
+        Ok(())
+    }
+
+    fn clean_origin(&mut self, observed: VideoWindowCleanOrigin) -> Result<()> {
+        assert_ne!(observed.bootstrap_sha256, [0; 32]);
+        assert_eq!(observed.bootstrap_sha256, observed.decode_input_sha256);
+        assert!(self.clean_origin.replace(observed).is_none());
         Ok(())
     }
 
@@ -561,6 +627,7 @@ fn h3_native_windows_real() {
     assert!(completed.reused_checkpoints > 0);
     let resumed_receipt = resumed.receipt(started, true);
     assert_eq!(baseline.output, resumed.output);
+    assert_eq!(baseline.clean_origin, resumed.clean_origin);
     assert_eq!(
         checkpoint.scene_digest,
         scene_digest(&replay_job.workspace.join("h3-checkpoints-v1")).unwrap(),
