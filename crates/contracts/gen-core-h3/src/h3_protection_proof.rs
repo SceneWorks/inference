@@ -3,6 +3,7 @@
 use gen_core::{AudioTrack, Error, Image, Result};
 use image::{imageops, RgbImage};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -178,14 +179,23 @@ pub fn summarize_take(
 
 /// Render four previews per take in receipt order, kept small enough for the proof artifact cap.
 pub fn write_contact_sheet(path: &Path, rows: &[Vec<Image>]) -> Result<()> {
+    write_preview_rows(path, rows, 10)
+}
+
+/// Write the bounded four-preview rows for the three-window continuous proof.
+pub fn write_window_contact_sheet(path: &Path, rows: &[Vec<Image>]) -> Result<()> {
+    write_preview_rows(path, rows, 3)
+}
+
+fn write_preview_rows(path: &Path, rows: &[Vec<Image>], expected: u32) -> Result<()> {
     const WIDTH: u32 = 192;
     const HEIGHT: u32 = 112;
-    if rows.len() != 10 || rows.iter().any(|row| row.len() != 4) {
+    if rows.len() != expected as usize || rows.iter().any(|row| row.len() != 4) {
         return Err(invalid(
-            "H3 protection proof needs ten rows of four previews",
+            "H3 proof contact sheet has the wrong preview count",
         ));
     }
-    let mut sheet = RgbImage::new(4 * WIDTH, 10 * HEIGHT);
+    let mut sheet = RgbImage::new(4 * WIDTH, expected * HEIGHT);
     for (y, row) in rows.iter().enumerate() {
         for (x, frame) in row.iter().enumerate() {
             let preview =
@@ -207,26 +217,38 @@ pub fn write_contact_sheet(path: &Path, rows: &[Vec<Image>]) -> Result<()> {
 pub fn write_float_wav(path: &Path, audio: &AudioTrack) -> Result<()> {
     let frames = u32::try_from(audio_shape(audio)?)
         .map_err(|_| invalid("H3 proof WAV has too many sample frames"))?;
-    let block_align = audio
-        .channels
+    let mut file = BufWriter::new(File::create(path)?);
+    write_wav_header(&mut file, frames, audio.sample_rate, audio.channels)?;
+    for sample in &audio.samples {
+        file.write_all(&sample.to_le_bytes())?;
+    }
+    file.flush()?;
+    Ok(())
+}
+
+fn write_wav_header(
+    file: &mut impl Write,
+    frames: u32,
+    sample_rate: u32,
+    channels: u16,
+) -> Result<()> {
+    let block_align = channels
         .checked_mul(4)
         .ok_or_else(|| invalid("H3 proof WAV block alignment overflows"))?;
-    let byte_rate = audio
-        .sample_rate
+    let byte_rate = sample_rate
         .checked_mul(u32::from(block_align))
         .ok_or_else(|| invalid("H3 proof WAV byte rate overflows"))?;
     let data_size = frames
         .checked_mul(u32::from(block_align))
         .filter(|&size| size <= u32::MAX - 50)
         .ok_or_else(|| invalid("H3 proof WAV size overflows"))?;
-    let mut file = BufWriter::new(File::create(path)?);
     file.write_all(b"RIFF")?;
     file.write_all(&(50 + data_size).to_le_bytes())?;
     file.write_all(b"WAVEfmt ")?;
     file.write_all(&18u32.to_le_bytes())?;
     file.write_all(&3u16.to_le_bytes())?;
-    file.write_all(&audio.channels.to_le_bytes())?;
-    file.write_all(&audio.sample_rate.to_le_bytes())?;
+    file.write_all(&channels.to_le_bytes())?;
+    file.write_all(&sample_rate.to_le_bytes())?;
     file.write_all(&byte_rate.to_le_bytes())?;
     file.write_all(&block_align.to_le_bytes())?;
     file.write_all(&32u16.to_le_bytes())?;
@@ -236,11 +258,75 @@ pub fn write_float_wav(path: &Path, audio: &AudioTrack) -> Result<()> {
     file.write_all(&frames.to_le_bytes())?;
     file.write_all(b"data")?;
     file.write_all(&data_size.to_le_bytes())?;
-    for sample in &audio.samples {
-        file.write_all(&sample.to_le_bytes())?;
-    }
-    file.flush()?;
     Ok(())
+}
+
+/// Hash, measure and write a native continuous soundtrack in bounded interleaved PCM chunks.
+pub struct WindowAudioWriter {
+    file: BufWriter<File>,
+    digest: Sha256,
+    frames: u32,
+    written: u32,
+    peak: f32,
+    squares: f64,
+}
+
+impl WindowAudioWriter {
+    pub fn new(path: &Path, frames: u32) -> Result<Self> {
+        if frames == 0 {
+            return Err(invalid(
+                "H3 continuous proof requires a positive PCM duration",
+            ));
+        }
+        let mut file = BufWriter::new(File::create(path)?);
+        write_wav_header(&mut file, frames, 32_000, 2)?;
+        Ok(Self {
+            file,
+            digest: Sha256::new(),
+            frames,
+            written: 0,
+            peak: 0.0,
+            squares: 0.0,
+        })
+    }
+
+    /// Accept complete interleaved stereo frames in timeline order.
+    pub fn write(&mut self, samples: &[f32]) -> Result<()> {
+        let incoming = u32::try_from(samples.len() / 2)
+            .map_err(|_| invalid("H3 continuous proof PCM chunk is too large"))?;
+        let end = self
+            .written
+            .checked_add(incoming)
+            .filter(|&end| end <= self.frames)
+            .ok_or_else(|| invalid("H3 continuous proof PCM exceeds its timeline"))?;
+        if !samples.len().is_multiple_of(2) || !samples.iter().all(|sample| sample.is_finite()) {
+            return Err(invalid(
+                "H3 continuous proof PCM must contain finite stereo frames",
+            ));
+        }
+        for sample in samples {
+            let bytes = sample.to_le_bytes();
+            self.file.write_all(&bytes)?;
+            self.digest.update(bytes);
+            self.peak = self.peak.max(sample.abs());
+            self.squares += f64::from(*sample).powi(2);
+        }
+        self.written = end;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<Value> {
+        if self.written != self.frames || self.peak == 0.0 {
+            return Err(invalid("H3 continuous proof PCM is incomplete or silent"));
+        }
+        self.file.flush()?;
+        Ok(json!({
+            "sample_rate": 32_000, "channels": 2, "samples_per_channel": self.frames,
+            "pcm_sha256": format!("{:x}", self.digest.finalize()),
+            "peak_abs": self.peak,
+            "rms": (self.squares / (2.0 * f64::from(self.frames))).sqrt(),
+        }))
+    }
 }
 
 #[cfg(test)]
