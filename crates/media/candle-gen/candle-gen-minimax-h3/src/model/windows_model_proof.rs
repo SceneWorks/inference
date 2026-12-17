@@ -8,9 +8,9 @@ use std::time::Instant;
 use gen_core::h3_continuity::clock_boundary;
 use gen_core::h3_protection::{H3Protection, H3SceneAnchor, H3SceneFrame};
 use gen_core::video_windows::{
-    VideoWindowBlend, VideoWindowChunk, VideoWindowEvaluation, VideoWindowEvaluationPhase,
-    VideoWindowFusion, VideoWindowOverride, VideoWindowRequest, VideoWindowRun, VideoWindowSink,
-    VideoWindowStatus,
+    VideoWindowBlend, VideoWindowChunk, VideoWindowConditioningObservation, VideoWindowEvaluation,
+    VideoWindowEvaluationPhase, VideoWindowFusion, VideoWindowOverride, VideoWindowRequest,
+    VideoWindowRun, VideoWindowSink, VideoWindowStatus,
 };
 use gen_core::{GenerationMemory, H3Checkpoint, LoadShape, TransformerComponent};
 use gen_core_h3::h3_protection_proof::{write_window_contact_sheet, WindowAudioWriter};
@@ -98,6 +98,7 @@ struct ProofSink {
     max_weight_error: f64,
     published: Option<Value>,
     window: usize,
+    conditioned: [bool; 3],
 }
 
 impl ProofSink {
@@ -119,6 +120,7 @@ impl ProofSink {
             max_weight_error: 0.0,
             published: None,
             window: 0,
+            conditioned: [false; 3],
         }
     }
 
@@ -194,6 +196,18 @@ impl VideoWindowSink for ProofSink {
         Ok(())
     }
 
+    fn conditioning(
+        &mut self,
+        window: usize,
+        actual: VideoWindowConditioningObservation,
+    ) -> gen_core::Result<()> {
+        assert_eq!(actual.checkpoint, "base");
+        assert_eq!(actual.task, "t2va");
+        assert_eq!(actual.count, 0);
+        self.conditioned[window] = true;
+        Ok(())
+    }
+
     fn fusion(&mut self, observed: VideoWindowFusion) -> gen_core::Result<()> {
         assert!(observed.max_weight_sum_error.is_finite());
         self.max_weight_error = self.max_weight_error.max(observed.max_weight_sum_error);
@@ -212,6 +226,7 @@ impl VideoWindowSink for ProofSink {
         assert_eq!(self.frames, run.frames);
         assert_eq!(self.sample_frames, run.sample_frames);
         assert_eq!(self.window, 3);
+        assert_eq!(self.conditioned, [true; 3]);
         let audio = self
             .audio
             .take()

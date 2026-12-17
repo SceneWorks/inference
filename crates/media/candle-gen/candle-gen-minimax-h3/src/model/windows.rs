@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use candle_gen::candle_core::{safetensors, Tensor};
 use gen_core::h3_continuity::H3CarryGeometry;
-use gen_core::video_windows::{VideoWindowRequest, VideoWindowRun, VideoWindowSink};
+use gen_core::video_windows::{
+    VideoWindowConditioningObservation, VideoWindowRequest, VideoWindowRun, VideoWindowSink,
+};
 use gen_core_h3::h3_continuity::H3CarryWeightSeal;
 use gen_core_h3::h3_windows::{
     run_windows, H3Window, H3WindowBackend, H3WindowDecoded, H3WindowLatents, H3WindowPhase,
@@ -108,6 +110,7 @@ struct ConditioningCache {
     root: tempfile::TempDir,
     media_origin: f64,
     slots: Vec<usize>,
+    observations: HashMap<usize, VideoWindowConditioningObservation>,
 }
 
 impl ConditioningCache {
@@ -247,6 +250,7 @@ struct Blender<'a> {
     conditions: Option<ConditioningCache>,
     conditioning_count: usize,
     scene_front_applied: bool,
+    conditioning_observation: Option<VideoWindowConditioningObservation>,
 }
 
 impl Blender<'_> {
@@ -283,6 +287,7 @@ impl Blender<'_> {
             root,
             media_origin: 0.0,
             slots: Vec::with_capacity(self.plan.windows().len()),
+            observations: HashMap::new(),
         };
         let mut equivalent = HashMap::new();
         for window in &self.plan.windows()[..self.conditioning_count] {
@@ -301,6 +306,12 @@ impl Blender<'_> {
                 continue;
             }
             let local = physical_request(self.request, self.plan, window)?;
+            let (task, resolution) = MiniMaxH3Task::resolve_request(&local)?;
+            let task_name = match task {
+                MiniMaxH3Task::T2va => "t2va",
+                MiniMaxH3Task::Fl2va => "fl2va",
+                MiniMaxH3Task::Ref2va => "ref2va",
+            };
             let rendered = self.provider.render(
                 &local,
                 &std::cell::Cell::new(false),
@@ -317,6 +328,14 @@ impl Blender<'_> {
                 cache.media_origin = prepared.layout.window_media_origin();
             }
             prepared.store(&path)?;
+            cache.observations.insert(
+                window.index,
+                VideoWindowConditioningObservation {
+                    checkpoint: resolution.checkpoint.as_str().to_owned(),
+                    task: task_name.to_owned(),
+                    count: local.conditioning.len(),
+                },
+            );
             equivalent.insert(inputs, window.index);
             cache.slots.push(window.index);
         }
@@ -351,8 +370,9 @@ impl Blender<'_> {
         self.begin_prediction()?;
         let cache = self.conditions.as_ref().expect("prepared conditioning");
         let device = &self.provider.device;
+        let slot = cache.slots[window.index];
         let cond = WindowConditioning::load(
-            &cache.path(cache.slots[window.index]),
+            &cache.path(slot),
             self.geometry_for(window)?.joint,
             window,
             cache.media_origin,
@@ -438,6 +458,7 @@ impl Blender<'_> {
         })?;
         drop(curved);
         self.scene_front_applied = model.window_front_applied(step.index);
+        self.conditioning_observation = cache.observations.get(&slot).cloned();
         let video = video.narrow(1, layout.num_condition_video_rows(), video_rows)?;
         let audio = audio.narrow(1, layout.num_condition_audio_rows(), audio_rows)?;
         self.prepared = model.into_prepared();
@@ -563,6 +584,10 @@ impl H3WindowBackend for Blender<'_> {
 
     fn verify_unchanged(&self) -> gen_core::Result<()> {
         self.seal.verify_unchanged()
+    }
+
+    fn conditioning_observation(&self) -> Option<VideoWindowConditioningObservation> {
+        self.conditioning_observation.clone()
     }
 
     fn applied_scene_front(&self, _step: usize) -> bool {
@@ -872,6 +897,7 @@ impl MiniMaxH3 {
             conditions: None,
             conditioning_count,
             scene_front_applied: false,
+            conditioning_observation: None,
         };
         run_windows(
             &plan,
