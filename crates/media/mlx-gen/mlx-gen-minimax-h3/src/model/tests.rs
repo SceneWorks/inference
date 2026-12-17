@@ -354,6 +354,16 @@ fn weightless_snapshot(root: &Path) {
     }
 }
 
+#[test]
+fn loaded_mlx_h3_advertises_continuous_video_windows() {
+    let root = tempfile::tempdir().expect("fixture root");
+    weightless_snapshot(root.path());
+    let spec = LoadSpec::new(WeightsSource::Dir(root.path().to_path_buf()));
+    let generator = load(&spec).expect("weights-free provider load");
+
+    assert!(generator.supports_video_windows());
+}
+
 /// **The loaded generator publishes the provider's memory-strategy contract** (sc-18650).
 ///
 /// This is the seam SceneWorks admission reads: `Generator::memory_strategy_contract` on the
