@@ -138,7 +138,12 @@ fn native_positions_and_independent_holds_use_the_absolute_clock() {
     assert_eq!(audio.target, 0..12);
     assert_eq!(plan.audio_start_latent(), 42);
     assert_eq!(plan.audio_frames(), 67);
-    assert_eq!(plan.audio_position_seconds(0), [1.65, 1.69]);
+    // The rotary grid uses sample coordinates on the generated timeline.
+    fn check_rope_interval(actual: [f32; 2], expected: [f32; 2]) {
+        assert_eq!(actual, expected);
+    }
+    check_rope_interval(plan.video_position_seconds(0), [33.0 / 24.0, 41.0 / 24.0]);
+    check_rope_interval(plan.audio_position_seconds(0), [1.65, 1.69]);
 
     let join = plan.join().unwrap();
     assert_eq!((join.video_join_frame, join.audio_join_frame), (57, 52));
