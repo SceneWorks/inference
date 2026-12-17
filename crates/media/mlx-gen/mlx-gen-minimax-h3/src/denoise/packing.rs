@@ -755,6 +755,33 @@ impl PackedLayout {
         &self.row_classes
     }
 
+    /// The packed clock's media origin after text and references.
+    pub(crate) fn media_origin(&self) -> f64 {
+        self.position_rows[self.generated_video_rows()[0] as usize][0]
+    }
+
+    /// Give every target row a stable timeline position even when window prompts differ in
+    /// token count. Text and explicit conditioning retain their existing positions.
+    pub(crate) fn place_window_targets(
+        &mut self,
+        media_origin: f64,
+        start_frame: u64,
+        start_audio_latent: usize,
+    ) -> Result<()> {
+        let base_shift = media_origin - self.media_origin();
+        let video_shift =
+            base_shift + start_frame as f64 * crate::dit::positions::ROPE_FRAME_RESCALE;
+        for row in &self.video_indices[self.num_condition_video_rows as usize..] {
+            self.position_rows[*row as usize][0] += video_shift;
+        }
+        let audio_shift = base_shift + start_audio_latent as f64;
+        for row in &self.audio_indices[self.num_condition_audio_rows as usize..] {
+            self.position_rows[*row as usize][0] += audio_shift;
+        }
+        self.position_ids = to_array(&self.position_rows)?;
+        Ok(())
+    }
+
     /// Append a model-only clean video plane after the target timeline, preserving every
     /// existing packed index and rotary coordinate. In the modality-local video block, the
     /// added plane is the last conditioning block immediately before the generated rows.

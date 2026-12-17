@@ -26,7 +26,6 @@ impl MiniMaxH3 {
         checkpoint: mlx_gen::gen_core::H3Checkpoint,
     ) -> Result<Option<(H3CarryPlan, H3CarryWeightSeal)>> {
         use gen_core_h3::h3_continuity::{prepare_with_weights, seal_weights_with_sources};
-        use mlx_gen::gen_core::h3_continuity::H3CarryGeometry;
 
         if !uses_continuity(req) {
             return Ok(None);
@@ -50,29 +49,7 @@ impl MiniMaxH3 {
                 cfg.num_layers,
             )));
         }
-        let [pt, ph, pw] = cfg.patch_size;
-        let g = &geometry.joint;
-        if pt != 1
-            || ph <= 0
-            || pw <= 0
-            || g.latent_height % ph != 0
-            || g.latent_width % pw != 0
-            || cfg.in_channels != crate::config::LATENT_CHANNELS as i32
-            || cfg.audio_in_channels != crate::audio_config::AUDIO_LATENT_CHANNELS as i32
-        {
-            return Err(Error::Unsupported(format!(
-                "{MODEL_ID}: the selected checkpoint cannot use continuity for this latent geometry"
-            )));
-        }
-        let geometry = H3CarryGeometry {
-            width: geometry.width,
-            height: geometry.height,
-            frames: g.num_frames as usize,
-            video_rows_per_latent: ((g.latent_height / ph) * (g.latent_width / pw)) as usize,
-            video_features: cfg.video_patch_dim() as usize,
-            audio_channels: AUDIO_OUTPUT_CHANNELS.into(),
-            audio_features: cfg.audio_in_channels as usize,
-        };
+        let geometry = carry_geometry(geometry, cfg)?;
         let mut seal = None;
         let plan = prepare_with_weights(req, &geometry, checkpoint, || {
             // A split installation's reference DiT is a sibling of the configured base
@@ -86,6 +63,36 @@ impl MiniMaxH3 {
         })?;
         Ok(plan.zip(seal))
     }
+}
+
+pub(super) fn carry_geometry(
+    geometry: &RequestGeometry,
+    cfg: &crate::dit::config::MiniMaxH3DitConfig,
+) -> Result<mlx_gen::gen_core::h3_continuity::H3CarryGeometry> {
+    use mlx_gen::gen_core::h3_continuity::H3CarryGeometry;
+    let [pt, ph, pw] = cfg.patch_size;
+    let g = &geometry.joint;
+    if pt != 1
+        || ph <= 0
+        || pw <= 0
+        || g.latent_height % ph != 0
+        || g.latent_width % pw != 0
+        || cfg.in_channels != crate::config::LATENT_CHANNELS as i32
+        || cfg.audio_in_channels != crate::audio_config::AUDIO_LATENT_CHANNELS as i32
+    {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: the selected checkpoint cannot use continuity for this latent geometry"
+        )));
+    }
+    Ok(H3CarryGeometry {
+        width: geometry.width,
+        height: geometry.height,
+        frames: g.num_frames as usize,
+        video_rows_per_latent: ((g.latent_height / ph) * (g.latent_width / pw)) as usize,
+        video_features: cfg.video_patch_dim() as usize,
+        audio_channels: AUDIO_OUTPUT_CHANNELS.into(),
+        audio_features: cfg.audio_in_channels as usize,
+    })
 }
 
 /// Reject a request this model cannot serve, before any weight is read.

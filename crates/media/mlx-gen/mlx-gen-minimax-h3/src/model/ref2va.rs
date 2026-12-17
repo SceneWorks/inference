@@ -5,6 +5,8 @@
 
 use super::*;
 
+use super::generate::{PreparedVideoConditioning, VideoLayout};
+
 /// One anchor's encoded conditioning, in packed order.
 struct EncodedAnchor {
     geometry: crate::dit::positions::AnchorLatentGeometry,
@@ -41,15 +43,172 @@ impl MiniMaxH3 {
         carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<PendingGeneration<GenerationOutput>> {
+        use crate::pipeline::prepend_condition_audio_rows;
+
+        let patch = self.task_dit_config(task)?.patch_size;
+        let prepared = self.prepare_composed_conditioning(
+            req,
+            resolution,
+            references,
+            geometry,
+            patch,
+            window,
+            on_progress,
+        )?;
+        let trim = prepared.trim;
+        let mut layout = prepared.layout.pack(geometry, patch)?;
+
+        // --- 3. denoise on the resolved checkpoint ----------------------------------------------
+        on_progress(Progress::Loading(mlx_gen::gen_core::LoadPhase::Renderer));
+        let dit = match window {
+            None => self.load_task_dit(task)?,
+            Some(_) => self.load_task_dit_deferred(task)?,
+        };
+        debug_assert_eq!(patch, dit.config().patch_size);
+        let (video_rows, audio_rows) = initial_latents(geometry, patch, seed)?;
+        let video_rows = prepend_condition_rows(&layout, prepared.video.as_ref(), &video_rows)?;
+        let audio_rows =
+            prepend_condition_audio_rows(&layout, prepared.audio.as_ref(), &audio_rows)?;
+        let holds =
+            crate::continuity::CarryRows::prepare(carry, &mut layout, &video_rows, &audio_rows)?;
+        let adaln = crate::denoise::adaln_schedule(schedule)?;
+        let mut model = match window {
+            None => JointDit::new(
+                dit,
+                layout.clone(),
+                &prepared.context,
+                adaln,
+                AdaLnResidency::PrecomputeAndEvict,
+            )?,
+            Some(w) => JointDit::new_windowed(
+                dit,
+                layout.clone(),
+                &prepared.context,
+                adaln,
+                AdaLnResidency::PrecomputeAndEvict,
+                w as usize,
+                req.cancel.clone(),
+            )?,
+        };
+        model.prepare_protection(carry, &video_rows, schedule, &req.cancel)?;
+        if let Some(request) = req
+            .extensions
+            .h3
+            .as_ref()
+            .and_then(|h3| h3.veda.as_ref())
+            .filter(|v| v.enabled)
+        {
+            model.prepare_veda(
+                request,
+                self.veda_component.as_deref(),
+                self.veda_report.clone(),
+            );
+        }
+        let curve = prepared.curve(req)?;
+        release(prepared);
+
+        let total = schedule.num_evals() as u32;
+        let mut on_step = |completed: usize| {
+            on_progress(Progress::Step {
+                current: completed as u32,
+                total,
+            });
+        };
+        let h3_terminal_telemetry = req
+            .extensions
+            .h3
+            .as_ref()
+            .is_some_and(|h3| h3.terminal_telemetry);
+        let mut terminal_probe = h3_terminal_telemetry.then(gen_core_telemetry::Collector::default);
+        let mut observe_step =
+            |index, elapsed| {
+                if let Some(probe) = terminal_probe.as_mut() {
+                    probe.record(index, elapsed, serde_json::json!({
+                    "method": "mlx_process_allocator_cumulative_highwater_no_reset",
+                    "allocatorActiveSampleBytes": mlx_rs::memory::get_active_memory() as u64,
+                    "allocatorCacheSampleBytes": mlx_rs::memory::get_cache_memory() as u64,
+                    "allocatorPeakBytesCumulative": mlx_rs::memory::get_peak_memory() as u64,
+                }));
+                }
+            };
+        // The step curve wraps the DiT for this render only (nothing is held on the provider).
+        let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curve);
+        let (rendered, capture) = render_latents_with_carry(
+            &mut curved,
+            &layout,
+            schedule,
+            &video_rows,
+            &audio_rows,
+            patch,
+            &req.cancel,
+            &mut on_step,
+            h3_terminal_telemetry
+                .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
+            carry,
+            holds.as_ref(),
+        )?;
+        if let Some(probe) = terminal_probe {
+            self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
+        }
+        drop(curved);
+        model.record_protection(carry);
+
+        release((model, video_rows, audio_rows, holds));
+
+        // --- 4. decode --------------------------------------------------------------------------
+        on_progress(Progress::Decoding);
+        if req.cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let captured = capture
+            .map(crate::continuity::PendingCapture::readback)
+            .transpose()?;
+        let frames = self.decode_video(req, &rendered.video)?;
+        let audio = self.decode_audio(&rendered.audio)?;
+        let audio = fit_audio_to_continuity(audio, geometry, carry)?;
+        if frames.len() != geometry.joint.num_frames as usize {
+            return Err(Error::Msg(format!(
+                "{MODEL_ID}: decoded {} frames for a {}-frame composed request",
+                frames.len(),
+                geometry.joint.num_frames
+            )));
+        }
+        // SW-6060: drop the guided overlap the request asked to trim, picture and sound together.
+        let (frames, audio) = gen_core_h3::h3_task::apply_output_trim(
+            frames,
+            audio,
+            trim,
+            crate::denoise::MINIMAX_H3_FPS,
+        )?;
+        let publication = crate::continuity::prepare_publication(carry, captured)?;
+        Ok((
+            GenerationOutput::Video {
+                frames,
+                fps: crate::denoise::MINIMAX_H3_FPS as u32,
+                audio: Some(audio),
+            },
+            publication,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_composed_conditioning(
+        &self,
+        req: &GenerationRequest,
+        resolution: &gen_core_h3::h3_task::H3TaskResolution,
+        references: Option<&Ref2VaReferences>,
+        geometry: &RequestGeometry,
+        patch: [i32; 3],
+        window: Option<u32>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<PreparedVideoConditioning> {
         use crate::conditioning::{
             encode_reference_condition, keyframe_condition_rows, reference_audio_rows,
             reference_clip_to_vae_pixels, KeyframeNoise,
         };
         use crate::dit::positions::{AnchorLatentGeometry, ReferenceLatentGeometry};
-        use crate::pipeline::{composed_layout, prepend_condition_audio_rows};
         use gen_core_h3::h3_task::H3Presentation;
 
-        let patch = self.task_dit_config(task)?.patch_size;
         let no_refmods: &[gen_core_h3::h3_reference::RefModReference] = &[];
         let refmods = references.map_or(no_refmods, |r| r.refmods());
         // SW-6056: every RefMod must patch cleanly at this checkpoint's patch, refused before any
@@ -443,153 +602,23 @@ impl MiniMaxH3 {
             .transpose()?;
         release((condition_rows, condition_audio_rows));
 
-        // --- 3. denoise on the resolved checkpoint ----------------------------------------------
-        on_progress(Progress::Loading(mlx_gen::gen_core::LoadPhase::Renderer));
-        let dit = match window {
-            None => self.load_task_dit(task)?,
-            Some(_) => self.load_task_dit_deferred(task)?,
-        };
-        debug_assert_eq!(patch, dit.config().patch_size);
-        let mut layout = composed_layout(
-            geometry,
-            &text_tags,
-            &anchor_geometries,
-            &geometries,
-            &reference_audio_channels,
-            patch,
-        )?;
-        let (video_rows, audio_rows) = initial_latents(geometry, patch, seed)?;
-        let video_rows = prepend_condition_rows(&layout, condition_video.as_ref(), &video_rows)?;
-        let audio_rows =
-            prepend_condition_audio_rows(&layout, condition_audio.as_ref(), &audio_rows)?;
-        let holds =
-            crate::continuity::CarryRows::prepare(carry, &mut layout, &video_rows, &audio_rows)?;
-        let adaln = crate::denoise::adaln_schedule(schedule)?;
-        let mut model = match window {
-            None => JointDit::new(
-                dit,
-                layout.clone(),
-                &context,
-                adaln,
-                AdaLnResidency::PrecomputeAndEvict,
-            )?,
-            Some(w) => JointDit::new_windowed(
-                dit,
-                layout.clone(),
-                &context,
-                adaln,
-                AdaLnResidency::PrecomputeAndEvict,
-                w as usize,
-                req.cancel.clone(),
-            )?,
-        };
-        model.prepare_protection(carry, &video_rows, schedule, &req.cancel)?;
-        if let Some(request) = req
-            .extensions
-            .h3
-            .as_ref()
-            .and_then(|h3| h3.veda.as_ref())
-            .filter(|v| v.enabled)
-        {
-            model.prepare_veda(
-                request,
-                self.veda_component.as_deref(),
-                self.veda_report.clone(),
-            );
-        }
-        release(context);
-
-        let total = schedule.num_evals() as u32;
-        let mut on_step = |completed: usize| {
-            on_progress(Progress::Step {
-                current: completed as u32,
-                total,
-            });
-        };
-        let h3_terminal_telemetry = req
-            .extensions
-            .h3
-            .as_ref()
-            .is_some_and(|h3| h3.terminal_telemetry);
-        let mut terminal_probe = h3_terminal_telemetry.then(gen_core_telemetry::Collector::default);
-        let mut observe_step =
-            |index, elapsed| {
-                if let Some(probe) = terminal_probe.as_mut() {
-                    probe.record(index, elapsed, serde_json::json!({
-                    "method": "mlx_process_allocator_cumulative_highwater_no_reset",
-                    "allocatorActiveSampleBytes": mlx_rs::memory::get_active_memory() as u64,
-                    "allocatorCacheSampleBytes": mlx_rs::memory::get_cache_memory() as u64,
-                    "allocatorPeakBytesCumulative": mlx_rs::memory::get_peak_memory() as u64,
-                }));
-                }
-            };
-        // The step curve wraps the DiT for this render only (nothing is held on the provider).
-        let curved = match (step_curve, condition_video.clone()) {
-            (Some(curve), Some(pristine)) => Some(crate::step_curve::StepCurveRows::new(
-                pristine,
-                mlx_rs::ops::concatenate_axis(&blurred_rows, 1)?,
-                curve,
-            )?),
-            _ => None,
-        };
-        let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
-        release(blurred_rows);
-        let (rendered, capture) = render_latents_with_carry(
-            &mut curved,
-            &layout,
-            schedule,
-            &video_rows,
-            &audio_rows,
-            patch,
-            &req.cancel,
-            &mut on_step,
-            h3_terminal_telemetry
-                .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
-            carry,
-            holds.as_ref(),
-        )?;
-        if let Some(probe) = terminal_probe {
-            self.veda_report.borrow_mut().terminal_telemetry = Some(probe.finish("mlx"));
-        }
-        drop(curved);
-        model.record_protection(carry);
-
-        release((model, video_rows, audio_rows, holds));
-
-        // --- 4. decode --------------------------------------------------------------------------
-        on_progress(Progress::Decoding);
-        if req.cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
-        let captured = capture
-            .map(crate::continuity::PendingCapture::readback)
-            .transpose()?;
-        let frames = self.decode_video(req, &rendered.video)?;
-        let audio = self.decode_audio(&rendered.audio)?;
-        let audio = fit_audio_to_continuity(audio, geometry, carry)?;
-        if frames.len() != geometry.joint.num_frames as usize {
-            return Err(Error::Msg(format!(
-                "{MODEL_ID}: decoded {} frames for a {}-frame composed request",
-                frames.len(),
-                geometry.joint.num_frames
-            )));
-        }
-        // SW-6060: drop the guided overlap the request asked to trim, picture and sound together.
-        let (frames, audio) = gen_core_h3::h3_task::apply_output_trim(
-            frames,
-            audio,
-            trim,
-            crate::denoise::MINIMAX_H3_FPS,
-        )?;
-        let publication = crate::continuity::prepare_publication(carry, captured)?;
-        Ok((
-            GenerationOutput::Video {
-                frames,
-                fps: crate::denoise::MINIMAX_H3_FPS as u32,
-                audio: Some(audio),
+        Ok(PreparedVideoConditioning {
+            layout: VideoLayout::Composed {
+                text_tags,
+                anchors: anchor_geometries,
+                references: geometries,
+                audio_channels: reference_audio_channels,
             },
-            publication,
-        ))
+            context,
+            video: condition_video,
+            audio: condition_audio,
+            blurred_video: if blur && !blurred_rows.is_empty() {
+                Some(mlx_rs::ops::concatenate_axis(&blurred_rows, 1)?)
+            } else {
+                None
+            },
+            trim,
+        })
     }
 
     /// The audio VAE **encoder**, built from the same three FL2VA source documents the decoder
