@@ -688,7 +688,7 @@ mod tests {
         }
     }
 
-    const PREVIEW_PROVIDER_IDS: [&str; 37] = [
+    const PREVIEW_PROVIDER_IDS: [&str; 34] = [
         "anima_base",
         "anima_aesthetic",
         "anima_turbo",
