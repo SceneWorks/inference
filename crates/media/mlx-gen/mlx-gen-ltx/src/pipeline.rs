@@ -993,7 +993,7 @@ fn denoise_av_with_carry(
     let conditioning = DistilledAvConditioning {
         video_ctx,
         audio_ctx,
-        video_pos: video_pos,
+        video_pos,
         audio_pos,
         generated_slots: None,
         rope_epoch,
