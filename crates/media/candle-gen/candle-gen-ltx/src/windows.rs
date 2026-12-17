@@ -52,6 +52,7 @@ struct NativeWindows<'a> {
     pipe: Pipeline,
     execution: TransformerExecution,
     seal: Arc<LtxCarryWeightSeal>,
+    device_binding: String,
     conditioning_count: usize,
     handoff_step: usize,
     spill_bytes: u64,
@@ -62,6 +63,53 @@ struct NativeWindows<'a> {
     clean_motion: (usize, usize),
     scene_applied: bool,
     conditioning: Option<VideoWindowConditioningObservation>,
+}
+
+fn device_binding(device: &Device) -> gen_core::Result<String> {
+    #[cfg(feature = "cuda")]
+    if device.is_cuda() {
+        use candle_gen::candle_core::cuda_backend::{
+            gemm_reduced_precision_bf16, gemm_reduced_precision_f16, gemm_reduced_precision_f32,
+        };
+
+        let cuda = device.as_cuda_device().map_err(CandleError::from)?;
+        let stream = cuda.cuda_stream();
+        let context = stream.context();
+        let uuid = context
+            .uuid()
+            .map_err(|error| gen_core::Error::Msg(error.to_string()))?;
+        let (major, minor) = context
+            .compute_capability()
+            .map_err(|error| gen_core::Error::Msg(error.to_string()))?;
+        return Ok(format!(
+            "cuda:{uuid:?}:sm_{major}{minor}:reduced_gemm={:?}",
+            [
+                gemm_reduced_precision_f32(),
+                gemm_reduced_precision_f16(),
+                gemm_reduced_precision_bf16(),
+            ],
+        ));
+    }
+    Ok(format!(
+        "{:?}:{}",
+        device.location(),
+        std::env::consts::ARCH
+    ))
+}
+
+fn checkpoint_identity(
+    weights: [u8; 32],
+    device: &str,
+    execution: TransformerExecution,
+    memory: Option<gen_core::GenerationMemory>,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"sceneworks-ltx23-candle-continuous-windows-v2");
+    hash.update(weights);
+    hash.update(format!(
+        "{device}|{DIT_DTYPE:?}|{VAE_DTYPE:?}|{execution:?}|{memory:?}"
+    ));
+    hash.finalize().into()
 }
 
 fn job_spill(workspace: &Path) -> gen_core::Result<tempfile::TempDir> {
@@ -194,38 +242,42 @@ fn check_bits(expected: &[f32], actual: &[f32], label: &str) -> CResult<()> {
     Ok(())
 }
 
-impl NativeWindows<'_> {
-    fn budgets(&self) -> gen_core::Result<CarryDemand> {
-        let allowance = self.plan.memory_allowance()?;
-        // Phase asset inventory is shared across physical windows. For the native workspace,
-        // price the largest physical grid with all authored media present simultaneously.
-        let window = self.plan.windows()[0..self.conditioning_count]
-            .iter()
-            .max_by_key(|window| (window.frames, window.audio_latents.len()))
-            .expect("nonempty window plan");
-        let mut local = self.plan.conditioning_for(self.request, window)?;
-        local.conditioning.clone_from(&self.request.conditioning);
-        carry::price_phases(
-            &self.pipe,
-            &local,
-            PhaseGeometry {
-                geometry: self.plan.geometry(window),
-                // Upper bound the raw causal decode by the whole audio latent duration.
-                audio_samples: self
-                    .plan
-                    .audio_enabled()
-                    .then_some(window.audio_latents.len() as u64 * (48_000 / 25)),
-                extra_host_bytes: allowance.host_bytes,
-                extra_device_bytes: allowance.device_bytes,
-                host_output_in_extra: true,
-            },
-            self.execution,
-            true,
-            self.pipe.selected_decode_cap(&local)?,
-            &self.provider.adapters,
-        )
-    }
+fn window_demand(
+    provider: &LtxGenerator,
+    pipe: &Pipeline,
+    request: &GenerationRequest,
+    plan: &LtxWindowPlan,
+    execution: TransformerExecution,
+) -> gen_core::Result<CarryDemand> {
+    let allowance = plan.memory_allowance()?;
+    // Phase asset inventory is shared across physical windows. For the native workspace,
+    // price the largest physical grid with all authored media present simultaneously.
+    let window = plan
+        .windows()
+        .iter()
+        .max_by_key(|window| (window.frames, window.audio_latents.len()))
+        .expect("nonempty window plan");
+    carry::price_phases(
+        pipe,
+        request,
+        PhaseGeometry {
+            geometry: plan.geometry(window),
+            // Upper bound the raw causal decode by the whole audio latent duration.
+            audio_samples: plan
+                .audio_enabled()
+                .then_some(window.audio_latents.len() as u64 * (48_000 / 25)),
+            extra_host_bytes: allowance.host_bytes,
+            extra_device_bytes: allowance.device_bytes,
+            host_output_in_extra: true,
+        },
+        execution,
+        true,
+        pipe.selected_decode_cap(request)?,
+        &provider.adapters,
+    )
+}
 
+impl NativeWindows<'_> {
     fn spill_path(&self, label: &str, window: usize) -> PathBuf {
         self.workspace
             .as_ref()
@@ -352,7 +404,7 @@ impl NativeWindows<'_> {
 
     fn ensure_denoiser(&mut self) -> CResult<()> {
         candle_gen::residency::check_cancel(&self.request.cancel)?;
-        self.seal.verify_unchanged()?;
+        self.verify_unchanged()?;
         if !self.conditioning_ready {
             self.prepare_conditioning()?;
         }
@@ -653,6 +705,11 @@ impl LtxWindowBackend for NativeWindows<'_> {
     }
 
     fn verify_unchanged(&self) -> gen_core::Result<()> {
+        if device_binding(&self.pipe.device)? != self.device_binding {
+            return Err(gen_core::Error::Unsupported(
+                "ltx: native device or CUDA GEMM precision changed during window execution".into(),
+            ));
+        }
         self.seal.verify_unchanged()
     }
 
@@ -751,7 +808,7 @@ impl LtxWindowBackend for NativeWindows<'_> {
         if self.denoiser.take().is_some() {
             self.pipe.sync_device()?;
         }
-        self.seal.verify_unchanged()?;
+        self.verify_unchanged()?;
         let g = self.plan.geometry(window);
         let video = video_on_device(
             &latents.video,
@@ -804,7 +861,7 @@ impl LtxGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<VideoWindowRun> {
         candle_gen::residency::check_cancel(&req.cancel)?;
-        let plan = LtxWindowPlan::new(req, job)?;
+        let mut plan = LtxWindowPlan::new(req, job)?;
         let conditioning_count = job
             .pause_after_window
             .map_or(plan.windows().len(), |index| index + 1);
@@ -819,11 +876,6 @@ impl LtxGenerator {
             req,
             self.memory_strategy.as_ref(),
             false,
-        )?;
-        pipe.decoded_ic_lora = gen_core_ltx::clip_adapter::seal_clip_adapter_with_spec(
-            req,
-            &self.adapters,
-            &self.load_spec,
         )?;
         let mut spill_bytes = 0u64;
         for window in &plan.windows()[..conditioning_count] {
@@ -852,16 +904,25 @@ impl LtxGenerator {
                 [spill_bytes, text, media, 8192],
             )?;
         }
+        plan.check_workspace(job, spill_bytes)?;
+        let demand = window_demand(self, &pipe, req, &plan, execution)?;
+        if let Err(error) = carry::check_live(demand, &self.device) {
+            if candle_gen::lock_recover(&self.components).take().is_none() {
+                return Err(error);
+            }
+            pipe.sync_device()?;
+            carry::check_live(demand, &self.device)?;
+        }
+        candle_gen::residency::check_cancel(&req.cancel)?;
+        let device_binding = device_binding(&self.device)?;
+        plan.bind_conditioning(req)?;
+        pipe.decoded_ic_lora = gen_core_ltx::clip_adapter::seal_clip_adapter_with_spec(
+            req,
+            &self.adapters,
+            &self.load_spec,
+        )?;
         let seal = self.continuity_weight_seal(&pipe, plan.audio_enabled(), &req.cancel)?;
-        let mut identity = Sha256::new();
-        identity.update(b"sceneworks-ltx23-candle-continuous-windows-v1");
-        identity.update(seal.digest());
-        identity.update(format!(
-            "{:?}|{:?}|{:?}",
-            self.device.location(),
-            execution,
-            req.memory
-        ));
+        let identity = checkpoint_identity(seal.digest(), &device_binding, execution, req.memory);
         let mut backend = NativeWindows {
             provider: self,
             request: req,
@@ -869,6 +930,7 @@ impl LtxGenerator {
             pipe,
             execution,
             seal,
+            device_binding,
             conditioning_count,
             handoff_step: job.handoff_step,
             spill_bytes,
@@ -880,28 +942,48 @@ impl LtxGenerator {
             scene_applied: false,
             conditioning: None,
         };
-        let demand = backend.budgets()?;
-        if let Err(error) = carry::check_live(demand, &self.device) {
-            if candle_gen::lock_recover(&self.components).take().is_none() {
-                return Err(error);
-            }
-            backend.pipe.sync_device()?;
-            carry::check_live(demand, &self.device)?;
-        }
-        run_windows(
-            &plan,
-            job,
-            identity.finalize().into(),
-            &mut backend,
-            sink,
-            &req.cancel,
-        )
+        run_windows(&plan, job, identity, &mut backend, sink, &req.cancel)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ltx_window_checkpoint_rejects_different_device_and_gemm_bindings() {
+        use gen_core::window_checkpoint::WindowCheckpointStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let slot = "native-slot.bin";
+        let counts = [2, 1];
+        let key =
+            |binding| checkpoint_identity([7; 32], binding, TransformerExecution::default(), None);
+        let binding = "cuda:uuid-1:sm_120:reduced_gemm=[false, false, false]";
+        let mut store = WindowCheckpointStore::open(
+            root.path(),
+            "ltx-device-binding-test",
+            *b"LTXBIND1",
+            |name| (name == slot).then_some(Some(counts)),
+            None,
+            false,
+        )
+        .unwrap();
+        store
+            .write(slot, key(binding), counts, [&[1.0, 2.0], &[3.0]])
+            .unwrap();
+        assert!(store.lookup(slot, key(binding), counts).unwrap().is_some());
+        for changed in [
+            "cuda:uuid-2:sm_120:reduced_gemm=[false, false, false]",
+            "cuda:uuid-1:sm_100:reduced_gemm=[false, false, false]",
+            "cuda:uuid-1:sm_120:reduced_gemm=[true, false, false]",
+        ] {
+            assert!(
+                store.lookup(slot, key(changed), counts).unwrap().is_none(),
+                "{changed}"
+            );
+        }
+    }
 
     #[test]
     fn ltx_windows_isolate_outer_step_cache_and_execution_receipt() {
