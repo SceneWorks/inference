@@ -1425,6 +1425,173 @@ mod tests {
     }
 
     #[test]
+    fn receipt_generator_forwards_video_windows_under_the_prepared_source_guard() {
+        use crate::video_windows::{
+            VideoWindowBlend, VideoWindowChunk, VideoWindowRequest, VideoWindowRun,
+            VideoWindowSink, VideoWindowStatus,
+        };
+        use crate::{GenerationOutput, GenerationRequest, Generator, Progress, Result};
+
+        struct Provider {
+            descriptor: crate::ModelDescriptor,
+            source: std::path::PathBuf,
+        }
+
+        impl Generator for Provider {
+            fn descriptor(&self) -> &crate::ModelDescriptor {
+                &self.descriptor
+            }
+
+            fn validate(&self, _: &GenerationRequest) -> Result<()> {
+                Ok(())
+            }
+
+            fn generate(
+                &self,
+                _: &GenerationRequest,
+                _: &mut dyn FnMut(Progress),
+            ) -> Result<GenerationOutput> {
+                panic!("the video window entry point must be forwarded")
+            }
+
+            fn supports_video_windows(&self) -> bool {
+                true
+            }
+
+            fn generate_video_windows(
+                &self,
+                req: &GenerationRequest,
+                job: &VideoWindowRequest,
+                sink: &mut dyn VideoWindowSink,
+                on_progress: &mut dyn FnMut(Progress),
+            ) -> Result<VideoWindowRun> {
+                assert_eq!(req.prompt, "timeline");
+                assert_eq!(job.total_frames, 1);
+                crate::CheckpointReceiptScope::register(std::slice::from_ref(&self.source), || {
+                    CheckpointWeightFacts::new(&mixed_plan(), nvfp4_capability(), honest_receipt())
+                });
+                on_progress(Progress::Decoding);
+                let frames = [crate::Image {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![1, 2, 3],
+                }];
+                sink.push(VideoWindowChunk {
+                    window: 0,
+                    frame_start: 0,
+                    frames: &frames,
+                    sample_start: 0,
+                    audio: &[0.0; 2 * 1333],
+                    sample_rate: 32_000,
+                    channels: 2,
+                })?;
+                let run = VideoWindowRun {
+                    status: VideoWindowStatus::Complete,
+                    window_count: 1,
+                    early_windows: 1,
+                    blend_steps: 1,
+                    reused_checkpoints: 0,
+                    written_checkpoints: 1,
+                    frames: job.total_frames as u64,
+                    sample_frames: 1333,
+                };
+                sink.complete(&run)?;
+                Ok(run)
+            }
+        }
+
+        #[derive(Default)]
+        struct Sink {
+            frames: usize,
+            completed: Option<VideoWindowRun>,
+        }
+
+        impl VideoWindowSink for Sink {
+            fn push(&mut self, chunk: VideoWindowChunk<'_>) -> Result<()> {
+                assert_eq!(chunk.frames[0].pixels, [1, 2, 3]);
+                assert_eq!(chunk.audio.len(), 2 * 1333);
+                self.frames += chunk.frames.len();
+                Ok(())
+            }
+
+            fn complete(&mut self, run: &VideoWindowRun) -> Result<()> {
+                self.completed = Some(run.clone());
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("model.safetensors");
+        std::fs::write(&path, b"prepared source").unwrap();
+        let mut spec = crate::LoadSpec::new(crate::WeightsSource::File(path.clone()));
+        spec.prepare_with_file_pins([crate::PinnedWeightsFile::pin(&path).unwrap()])
+            .unwrap();
+        let generator = crate::generator::ReceiptGenerator {
+            inner: Box::new(Provider {
+                descriptor: crate::ModelDescriptor {
+                    encoder_contract: None,
+                    denoiser_output_latent_space: None,
+                    control_kinds: None,
+                    required_components: &[],
+                    id: "window-provider",
+                    family: "test",
+                    backend: "test",
+                    modality: crate::Modality::Video,
+                    capabilities: Default::default(),
+                },
+                source: path.clone(),
+            }),
+            scope: crate::CheckpointReceiptScope::for_load(&spec).unwrap(),
+        };
+        let req = GenerationRequest {
+            prompt: "timeline".into(),
+            ..Default::default()
+        };
+        let job = VideoWindowRequest {
+            total_frames: 1,
+            window_frames: 124,
+            overlap_frames: 39,
+            handoff_step: 1,
+            blend: VideoWindowBlend::Linear,
+            blend_strength: 1.0,
+            seed: 7,
+            windows: Vec::new(),
+            workspace: temp.path().join("job"),
+            checkpoint_byte_limit: None,
+            pause_after_window: None,
+            pause_after_blend_step: None,
+            require_resume_after_blend_step: None,
+            preview_on_pause: false,
+        };
+        assert!(generator.supports_video_windows());
+        assert!(generator.checkpoint_weight_facts_by_source().is_empty());
+        let mut sink = Sink::default();
+        let mut progress = Vec::new();
+        let run = generator
+            .generate_video_windows(&req, &job, &mut sink, &mut |event| progress.push(event))
+            .unwrap();
+        assert_eq!(sink.frames, 1);
+        assert_eq!(sink.completed, Some(run));
+        assert_eq!(progress, [Progress::Decoding]);
+        let facts = generator.checkpoint_weight_facts_by_source();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(
+            facts[0].source_binding().unwrap().canonical_path(),
+            path.canonicalize().unwrap()
+        );
+
+        std::fs::write(path, b"changed source after the first render").unwrap();
+        let mut sink = Sink::default();
+        assert!(generator
+            .generate_video_windows(&req, &job, &mut sink, &mut |_| {
+                panic!("changed input must fail before the provider starts")
+            })
+            .is_err());
+        assert_eq!(sink.frames, 0);
+        assert!(sink.completed.is_none());
+    }
+
+    #[test]
     fn prepared_secondary_binding_never_replaces_primary_and_early_unprepared_pin_detects_retarget()
     {
         let temp = tempfile::tempdir().unwrap();
