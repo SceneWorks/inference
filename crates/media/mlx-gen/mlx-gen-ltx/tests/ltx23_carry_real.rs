@@ -928,5 +928,5 @@ fn ltx23_native_long_chain_real() {
         serde_json::to_vec_pretty(&receipt).unwrap(),
     )
     .unwrap();
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED {FQN}");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ltx23_carry_real::ltx23_native_long_chain_real");
 }

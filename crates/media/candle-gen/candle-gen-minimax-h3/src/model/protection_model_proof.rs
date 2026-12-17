@@ -953,5 +953,7 @@ fn h3_native_long_chain_real() {
         .expect("pinned proof inputs")
         .verify_unchanged()
         .expect("Q8 fixture changed during the long-chain proof");
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED {FQN}");
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED model::protection_model_proof::h3_native_long_chain_real"
+    );
 }
