@@ -165,6 +165,7 @@ pub struct LtxWindowPlan {
     windows: Vec<LtxWindow>,
     width: u32,
     height: u32,
+    frame_bytes: usize,
     audio_enabled: bool,
     fps: u32,
     total_frames: u64,
@@ -196,6 +197,10 @@ impl LtxWindowPlan {
             fps,
         }
         .validate()?;
+        let frame_bytes = (req.width as usize)
+            .checked_mul(req.height as usize)
+            .and_then(|pixels| pixels.checked_mul(3))
+            .ok_or_else(|| invalid("physical RGB frame exceeds platform limits"))?;
         req.ensure_finite_floats()?;
         if !(1..LTX_NATIVE_DISTILLED_STEPS as usize).contains(&job.handoff_step)
             || !(0.0..=1.0).contains(&job.blend_strength)
@@ -391,6 +396,7 @@ impl LtxWindowPlan {
             windows,
             width: req.width,
             height: req.height,
+            frame_bytes,
             audio_enabled,
             fps,
             total_frames: total,
@@ -481,7 +487,7 @@ impl LtxWindowPlan {
                 }
             }
         }
-        let rgb = u64::from(self.width) * u64::from(self.height) * 3;
+        let rgb = self.frame_bytes as u64;
         let largest = self
             .windows
             .iter()

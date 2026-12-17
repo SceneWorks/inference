@@ -785,8 +785,7 @@ impl Runner<'_> {
             || frames.iter().any(|frame| {
                 frame.width != self.plan.width
                     || frame.height != self.plan.height
-                    || frame.pixels.len()
-                        != self.plan.width as usize * self.plan.height as usize * 3
+                    || frame.pixels.len() != self.plan.frame_bytes
             })
         {
             return Err(invalid(
