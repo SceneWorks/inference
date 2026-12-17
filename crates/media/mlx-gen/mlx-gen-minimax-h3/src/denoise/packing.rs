@@ -124,6 +124,7 @@ pub struct PackedLayout {
     seq_len: i32,
     position_ids: Array,
     position_rows: Vec<[f64; 3]>,
+    timeline_trailing_time: Option<f64>,
     token_tags: Array,
     row_classes: Array,
     video_indices: Vec<i32>,
@@ -339,6 +340,7 @@ impl PackedLayout {
             seq_len,
             position_ids,
             position_rows,
+            timeline_trailing_time: None,
             condition_spans,
             token_tags: Array::from_slice(&tags, &[seq_len]),
             row_classes: Array::from_slice(&classes, &[seq_len]),
@@ -765,13 +767,11 @@ impl PackedLayout {
     pub(crate) fn place_window_targets(
         &mut self,
         media_origin: f64,
-        start_video_latent: usize,
-        start_audio_latent: usize,
+        window: &gen_core_h3::h3_windows::H3Window,
     ) -> Result<()> {
         let video = &self.video_indices[self.num_condition_video_rows as usize..];
         for (plane, rows) in video.chunks_exact(self.rows_per_frame as usize).enumerate() {
-            let time = media_origin
-                + crate::dit::positions::video_rotary_offset_for_latent(start_video_latent + plane);
+            let time = media_origin + window.video_latent_time(plane)?;
             for &row in rows {
                 self.position_rows[row as usize][0] = time;
             }
@@ -780,8 +780,10 @@ impl PackedLayout {
         for (index, &row) in audio.iter().enumerate() {
             let latent = index % self.geometry.num_audio_latents as usize;
             self.position_rows[row as usize][0] =
-                media_origin + (start_audio_latent + latent) as f64;
+                media_origin + window.audio_latent_time(latent)?;
         }
+        self.timeline_trailing_time =
+            Some(media_origin + window.video_latent_time(window.video_latents.len())?);
         self.position_ids = to_array(&self.position_rows)?;
         Ok(())
     }
@@ -794,7 +796,9 @@ impl PackedLayout {
         let stride = self.rows_per_frame as usize;
         let first = generated[0] as usize;
         let mut positions = self.position_rows.clone();
-        let time = positions[first][0] + self.geometry.video_rope_span();
+        let time = self
+            .timeline_trailing_time
+            .unwrap_or_else(|| positions[first][0] + self.geometry.video_rope_span());
         positions.extend(
             self.position_rows[first..first + stride]
                 .iter()

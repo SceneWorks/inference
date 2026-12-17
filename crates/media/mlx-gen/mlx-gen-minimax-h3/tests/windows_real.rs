@@ -44,6 +44,7 @@ struct Events {
     early: Vec<[usize; 2]>,
     late: Vec<[usize; 2]>,
     scene: Vec<[usize; 2]>,
+    scene_front: Vec<[usize; 2]>,
     fusions: Vec<[usize; 2]>,
     max_weight_error: f64,
 }
@@ -51,6 +52,10 @@ struct Events {
 impl Events {
     fn evaluation(&mut self, evaluation: VideoWindowEvaluation) {
         let pair = [evaluation.window, evaluation.step];
+        if evaluation.scene_front_applied {
+            assert_eq!(evaluation.phase, VideoWindowEvaluationPhase::Blend);
+            self.scene_front.push(pair);
+        }
         match evaluation.phase {
             VideoWindowEvaluationPhase::Early => self.early.push(pair),
             VideoWindowEvaluationPhase::Blend => self.late.push(pair),
@@ -87,8 +92,10 @@ impl Events {
         self.early.sort_unstable();
         self.late.sort_unstable();
         self.fusions.sort_unstable();
+        self.scene_front.sort_unstable();
         assert_eq!(self.early, if resumed { Vec::new() } else { early });
         assert_eq!(self.late, late);
+        assert_eq!(self.scene_front, late);
         assert_eq!(self.fusions, fusion);
         assert_eq!(
             self.scene,
@@ -109,6 +116,10 @@ struct VerificationSink {
 impl VideoWindowSink for VerificationSink {
     fn push(&mut self, _: VideoWindowChunk<'_>) -> Result<()> {
         panic!("verification or cancellation emitted terminal media")
+    }
+
+    fn preview(&mut self, _: VideoWindowChunk<'_>) -> Result<()> {
+        panic!("verification or cancellation unexpectedly decoded a preview")
     }
 
     fn evaluation(&mut self, _: VideoWindowEvaluation) -> Result<()> {
@@ -165,6 +176,7 @@ impl<'a> MediaSink<'a> {
             "late_evaluations": self.events.late,
             "fusions": self.events.fusions,
             "scene_evaluations": self.events.scene,
+            "scene_front_applications": self.events.scene_front,
             "max_weight_sum_error": self.events.max_weight_error,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
             "allocator_peak_bytes_cumulative": self.native_peak,

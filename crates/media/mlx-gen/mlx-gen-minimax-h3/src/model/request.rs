@@ -30,25 +30,7 @@ impl MiniMaxH3 {
         if !uses_continuity(req) {
             return Ok(None);
         }
-        if req
-            .extensions
-            .h3
-            .as_ref()
-            .and_then(|h3| h3.protection.as_ref())
-            .and_then(|protection| protection.attention.as_ref())
-            .filter(|attention| attention.balance != 1.0)
-            .is_some_and(|attention| {
-                attention
-                    .blocks
-                    .iter()
-                    .any(|&layer| layer >= cfg.num_layers as usize)
-            })
-        {
-            return Err(Error::Unsupported(format!(
-                "{MODEL_ID}: selective scene attention names a block outside the selected checkpoint's {} layers",
-                cfg.num_layers,
-            )));
-        }
+        validate_protection_blocks(req, cfg)?;
         let geometry = carry_geometry(geometry, cfg)?;
         let mut seal = None;
         let plan = prepare_with_weights(req, &geometry, checkpoint, || {
@@ -63,6 +45,32 @@ impl MiniMaxH3 {
         })?;
         Ok(plan.zip(seal))
     }
+}
+
+pub(super) fn validate_protection_blocks(
+    req: &GenerationRequest,
+    cfg: &crate::dit::config::MiniMaxH3DitConfig,
+) -> Result<()> {
+    if req
+        .extensions
+        .h3
+        .as_ref()
+        .and_then(|h3| h3.protection.as_ref())
+        .and_then(|protection| protection.attention.as_ref())
+        .filter(|attention| attention.balance != 1.0)
+        .is_some_and(|attention| {
+            attention
+                .blocks
+                .iter()
+                .any(|&layer| layer >= cfg.num_layers as usize)
+        })
+    {
+        return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: selective scene attention names a block outside the selected checkpoint's {} layers",
+                cfg.num_layers,
+            )));
+    }
+    Ok(())
 }
 
 pub(super) fn carry_geometry(

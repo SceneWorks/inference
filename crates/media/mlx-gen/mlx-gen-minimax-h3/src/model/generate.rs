@@ -4,6 +4,7 @@ use super::*;
 
 use crate::dit::positions::{AnchorLatentGeometry, KeyframeAnchor, ReferenceLatentGeometry};
 
+#[derive(Clone)]
 pub(super) enum VideoLayout {
     Plain {
         text_tags: Vec<i32>,
@@ -18,6 +19,12 @@ pub(super) enum VideoLayout {
 }
 
 impl VideoLayout {
+    pub(super) fn text_tags_mut(&mut self) -> &mut Vec<i32> {
+        match self {
+            Self::Plain { text_tags, .. } | Self::Composed { text_tags, .. } => text_tags,
+        }
+    }
+
     pub(super) fn pack(
         &self,
         geometry: &RequestGeometry,
