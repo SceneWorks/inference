@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use gen_core_h3::h3_continuity::{seal_weights_with_sources, H3CarryWeightSeal};
 use gen_core_h3::h3_memory::NativeAllocationFactsExt;
-use gen_core_h3::h3_task::H3TaskResolution;
 use gen_core_h3::h3_windows::{
     run_windows, H3Window, H3WindowBackend, H3WindowDecoded, H3WindowLatents, H3WindowPhase,
     H3WindowPlan, H3WindowScene, H3WindowStep,
@@ -37,41 +36,28 @@ impl MiniMaxH3 {
         let plan = H3WindowPlan::new(req, job)?;
         let first = &plan.windows()[0];
         let mut native_req = req.clone();
-        native_req.prompt = first.prompt.to_string();
-        native_req.frames = Some(first.frames as u32);
         native_req.duration = None;
-        // The ordinary clip gate validates model inputs without expecting a linked carry state.
-        // Here protection is validated by the continuous plan, which establishes its own scene.
+        apply_window_request(&plan, req, &mut native_req, first)?;
+        // The ordinary clip gate checks the model inputs without expecting a linked carry
+        // state. The continuous plan already validates its own scene and protection controls.
         let protection = native_req
             .extensions
             .h3
             .as_mut()
             .and_then(|h3| h3.protection.take());
-        validate_request(&self.descriptor.capabilities, &native_req)?;
-        let last = plan
-            .windows()
-            .last()
-            .expect("the plan has at least one window");
-        if last.frames != first.frames {
-            native_req.frames = Some(last.frames as u32);
-            validate_request(&self.descriptor.capabilities, &native_req)?;
-            native_req.frames = Some(first.frames as u32);
-        }
-        if let Some(protection) = protection {
-            native_req.extensions.h3_mut().protection = Some(protection);
-        }
         let geometry = request_geometry(&native_req)?;
-        let (task, resolution) = MiniMaxH3Task::resolve_request(&native_req)?;
+        let (task, _) = MiniMaxH3Task::resolve_request(&native_req)?;
 
         let transformer_window = self.requested_transformer_window(&native_req)?;
         let cfg = self.task_dit_config(task)?;
         let packed = carry_geometry(&geometry, &cfg)?;
-        validate_protection_blocks(&native_req, &cfg)?;
+        validate_protection_blocks(req, &cfg)?;
         if req.cancel.is_cancelled() {
             return Err(GenError::Canceled);
         }
         let native_peak = self.native_window_peak(
-            &native_req,
+            req,
+            &mut native_req,
             &plan,
             packed,
             cfg.text_dim as u64,
@@ -82,6 +68,9 @@ impl MiniMaxH3 {
             native_peak,
             plan.memory_allowance(packed)?.combined_bytes(),
         )?;
+        if let Some(protection) = protection {
+            native_req.extensions.h3_mut().protection = Some(protection);
+        }
         let selected = self.task_dit_dir(task);
         let seal = seal_weights_with_sources(&self.load_spec, &[("selected_dit", &selected)])?;
         let memory = native_req.memory.unwrap_or_default();
@@ -100,10 +89,10 @@ impl MiniMaxH3 {
         let mut backend = WindowBackend {
             provider: self,
             req: native_req,
+            source_req: req,
             plan: &plan,
             seal: &seal,
             task,
-            resolution,
             patch: cfg.patch_size,
             text_features: cfg.text_dim as u64,
             transformer_window,
@@ -131,7 +120,8 @@ impl MiniMaxH3 {
 
     fn native_window_peak(
         &self,
-        req: &GenerationRequest,
+        source: &GenerationRequest,
+        req: &mut GenerationRequest,
         plan: &H3WindowPlan,
         packed: H3CarryGeometry,
         text_width: u64,
@@ -156,15 +146,16 @@ impl MiniMaxH3 {
             .map_or(contract.asset_facts.conditioning_bytes, |facts| {
                 facts.peak_bytes(transformer_window)
             });
-        let base = Request::from(req);
+        let trailing_scene = Request::from(source).trailing_scene;
         let evaluations = plan.schedule().num_evals();
         plan.windows().iter().try_fold(0, |peak: u64, window| {
+            apply_window_request(plan, source, req, window)?;
+            validate_window_request(&self.descriptor.capabilities, req)?;
             let actual = Request {
                 width: packed.width,
                 height: packed.height,
-                frames: window.frames as u32,
-                prompt: &window.prompt,
-                ..base
+                trailing_scene,
+                ..Request::from(&*req)
             };
             // The window allowance already charges the protected model view and trailing plane.
             let shape = Request {
@@ -226,6 +217,21 @@ impl MiniMaxH3 {
             Ok(peak.max(window_peak))
         })
     }
+}
+
+fn apply_window_request(
+    plan: &H3WindowPlan,
+    source: &GenerationRequest,
+    req: &mut GenerationRequest,
+    window: &H3Window,
+) -> GenResult<()> {
+    req.prompt.clear();
+    req.prompt.push_str(&window.prompt);
+    req.frames = Some(window.frames as u32);
+    req.seed = Some(window.seed);
+    req.conditioning = plan.conditioning_for(source, window)?;
+    req.extensions.h3_mut().checkpoint = Some(plan.checkpoint());
+    Ok(())
 }
 
 fn admission_error(message: &str) -> GenError {
@@ -290,10 +296,10 @@ struct ActiveConditioning {
 struct WindowBackend<'a> {
     provider: &'a MiniMaxH3,
     req: GenerationRequest,
+    source_req: &'a GenerationRequest,
     plan: &'a H3WindowPlan,
     seal: &'a H3CarryWeightSeal,
     task: MiniMaxH3Task,
-    resolution: H3TaskResolution,
     patch: [i32; 3],
     text_features: u64,
     transformer_window: Option<u32>,
@@ -341,20 +347,19 @@ impl WindowBackend<'_> {
             )?;
             self.scratch = Some(dir);
         }
-        self.req.prompt.clear();
-        self.req.prompt.push_str(&window.prompt);
-        self.req.seed = Some(window.seed);
-        self.req.frames = Some(window.frames as u32);
+        apply_window_request(self.plan, self.source_req, &mut self.req, window)?;
         let geometry = self.native_geometry(window)?;
-        let mut prepared = if self.resolution.is_composed() {
+        let (_, resolution) = MiniMaxH3Task::resolve_request(&self.req)?;
+        let mut prepared = if resolution.is_composed() || resolution.shape.keyframes > 0 {
             let references = request_references(&self.req)?;
             self.provider.prepare_composed_conditioning(
                 &self.req,
-                &self.resolution,
+                &resolution,
                 references.as_ref(),
                 &geometry,
                 self.patch,
                 self.transformer_window,
+                true,
                 self.on_progress,
             )?
         } else {
@@ -403,11 +408,11 @@ impl WindowBackend<'_> {
             let first = self.plan.windows()[0].clone();
             self.prepare_conditioning(&first)?;
         }
-        self.prepare_conditioning(window)?;
-        self.req.frames = Some(window.frames as u32);
-        self.req.prompt.clear();
-        self.req.prompt.push_str(&window.prompt);
-        self.req.seed = Some(window.seed);
+        if self.staged.contains_key(&window.index) {
+            apply_window_request(self.plan, self.source_req, &mut self.req, window)?;
+        } else {
+            self.prepare_conditioning(window)?;
+        }
         let geometry = self.native_geometry(window)?;
         let mut inputs = Array::load_safetensors(self.scratch_file(window.index))?;
         let text_tags = inputs
@@ -650,10 +655,12 @@ impl H3WindowBackend for WindowBackend<'_> {
             .max(self.packed.audio_features as u64)
             + 1; // per-text-row tag alongside context
         self.plan.windows().iter().try_fold(0_u64, |total, window| {
+            let conditioning = self.plan.conditioning_for(self.source_req, window)?;
             let geometry = mlx_gen::gen_core::veda::workspace::Request {
                 width: self.packed.width,
                 height: self.packed.height,
                 frames: window.frames as u32,
+                conditioning: &conditioning,
                 prompt: &window.prompt,
                 trailing_scene: false, // built and discarded in the model view
                 ..request
