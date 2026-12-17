@@ -17,6 +17,9 @@ const MAX_VALUES: usize = 128 * 1024 * 1024;
 pub const LTX_CARRY_TEMPORAL_SCALE: usize = 8;
 pub const LTX_CARRY_SPATIAL_SCALE: usize = 32;
 pub const LTX_CARRY_AUDIO_HZ: u32 = 25;
+pub const LTX_CARRY_MAX_FRAMES: u32 = 1025;
+pub const LTX_CARRY_VIDEO_CHANNELS: u16 = 128;
+pub const LTX_CARRY_STEPS: [u32; 2] = [8, 3];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LtxContinuity {
@@ -131,7 +134,7 @@ impl LtxCarryGeometry {
             || self.height == 0
             || !self.width.is_multiple_of(GRID)
             || !self.height.is_multiple_of(GRID)
-            || self.frames > 1025
+            || self.frames > LTX_CARRY_MAX_FRAMES as usize
             || self.fps == 0
             || self.fps > 100_000
         {
@@ -148,7 +151,7 @@ impl LtxCarryGeometry {
             LtxCarryStage::Stage2 => LTX_CARRY_SPATIAL_SCALE,
         };
         [
-            128,
+            LTX_CARRY_VIDEO_CHANNELS as usize,
             self.height as usize / scale,
             self.width as usize / scale,
         ]
@@ -287,6 +290,28 @@ pub struct LtxCarrySampling {
     pub stage2_steps: u32,
     pub invocation: [u8; 32],
     pub scene_strength: f32,
+    pub solver: String,
+    pub overlap: Option<LtxCarryOverlapSettings>,
+    pub end: Option<LtxCarryEndSettings>,
+    pub scene_anchor_row: Option<usize>,
+    pub scene_reset: bool,
+    /// Exact state selected for this invocation, independently of the inherited origin.
+    pub scene_reference: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LtxCarryOverlapSettings {
+    pub frames: usize,
+    pub regenerate_frames: usize,
+    pub audio_hold_frames: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LtxCarryEndSettings {
+    pub frames: usize,
+    pub audio_hold_frames: usize,
 }
 
 impl LtxCarryMetadata {
@@ -302,10 +327,15 @@ impl LtxCarryMetadata {
 
     pub fn value_counts(&self) -> Result<[[usize; 5]; 2]> {
         let sampling = &self.sampling;
-        if sampling.stage1_steps == 0
-            || sampling.stage2_steps == 0
+        if [sampling.stage1_steps, sampling.stage2_steps] != LTX_CARRY_STEPS
             || !sampling.scene_strength.is_finite()
             || !(0.0..=1.0).contains(&sampling.scene_strength)
+            || sampling.solver.is_empty()
+            || sampling
+                .scene_anchor_row
+                .is_some_and(|row| row > self.geometry.frames / LTX_CARRY_TEMPORAL_SCALE)
+            || (sampling.scene_strength > 0.0) != sampling.scene_anchor_row.is_some()
+            || (sampling.scene_reset && sampling.scene_reference.is_some())
         {
             return Err(invalid("invalid effective sampling settings"));
         }
@@ -406,7 +436,13 @@ impl LtxCarryState {
             digest: [0; 32],
         };
         let mut hasher = Sha256::new();
-        state.write_body(|bytes| Ok(hasher.update(bytes)), true)?;
+        state.write_body(
+            |bytes| {
+                hasher.update(bytes);
+                Ok(())
+            },
+            true,
+        )?;
         state.digest = hasher.finalize().into();
         Ok(Self(Arc::new(state)))
     }
@@ -417,6 +453,12 @@ impl LtxCarryState {
 
     pub fn digest(&self) -> [u8; 32] {
         self.0.digest
+    }
+
+    /// Check actual allocation sharing. Two independent reloads can have the
+    /// same content digest while owning separate host buffers.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     pub fn stage(&self, stage: LtxCarryStage) -> &LtxCarryStageBuffers {
