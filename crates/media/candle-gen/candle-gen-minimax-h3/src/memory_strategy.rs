@@ -20,6 +20,7 @@ pub(crate) use streaming::proof_dit_inventory;
 #[cfg(all(test, feature = "cuda", feature = "model-inference-proof"))]
 pub(crate) use streaming::proof_text_encoder_inventory;
 pub use streaming::{host_peak_bytes, streaming_host_peak_bytes};
+pub(crate) use warm_estimate::video_estimate;
 pub use warm_estimate::{video_warm_estimate, VideoWarmEstimate, VideoWarmWeights};
 // Shared with the MiniMax-H3-Image contract (SW-7095): the same block stack, loaders and adapter
 // install, priced by the same header-only inventory.

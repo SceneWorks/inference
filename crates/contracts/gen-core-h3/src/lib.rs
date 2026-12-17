@@ -27,6 +27,7 @@ pub mod h3_reference;
 pub mod h3_refmod;
 pub mod h3_schedule;
 pub mod h3_task;
+pub mod h3_windows;
 pub mod pruned_adaln;
 pub mod veda;
 

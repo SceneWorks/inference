@@ -459,6 +459,18 @@ pub(crate) fn fit_audio_to_continuity(
     geometry: &RequestGeometry,
     carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
 ) -> Result<AudioTrack> {
+    let want = match carry {
+        Some(plan) => plan.output_audio_samples(track.sample_rate)?,
+        None => geometry.delivered_audio_samples(),
+    };
+    fit_audio_to_sample_count(track, geometry, want)
+}
+
+pub(crate) fn fit_audio_to_sample_count(
+    track: AudioTrack,
+    geometry: &RequestGeometry,
+    want: usize,
+) -> Result<AudioTrack> {
     let channels = usize::from(track.channels);
     if channels == 0 {
         return Err(Error::Msg(
@@ -473,10 +485,6 @@ pub(crate) fn fit_audio_to_continuity(
         )));
     }
     let have = track.samples.len() / channels;
-    let want = match carry {
-        Some(plan) => plan.output_audio_samples(track.sample_rate)?,
-        None => geometry.delivered_audio_samples(),
-    };
     let drift = (have as f64 - want as f64) / f64::from(track.sample_rate.max(1));
     if drift.abs() > MAX_AV_DRIFT_SECONDS + 1e-6 {
         return Err(Error::Msg(format!(
@@ -697,23 +705,7 @@ pub(crate) fn render_latents_with_carry<'a>(
         layout.num_condition_audio_rows(),
         audio.shape()[1],
     )?;
-    let out = RenderedLatents {
-        video: unpatchify_video_rows(
-            &generated_video,
-            LATENT_CHANNELS as i32,
-            g.num_latent_frames,
-            g.latent_height,
-            g.latent_width,
-            patch,
-        )?,
-        audio: unpack_audio_rows(
-            &generated_audio,
-            g.num_audio_latents,
-            i32::from(AUDIO_OUTPUT_CHANNELS),
-            crate::audio_config::AUDIO_LATENT_CHANNELS as i32,
-        )?,
-    };
-    mlx_gen::exec_policy::materialize_all([&out.video, &out.audio])?;
+    let out = unpack_generated_latents(&g, patch, &generated_video, &generated_audio)?;
     let capture = carry.and_then(|plan| plan.capture_layout()).map(|layout| {
         crate::continuity::PendingCapture {
             layout,
@@ -723,6 +715,33 @@ pub(crate) fn render_latents_with_carry<'a>(
         }
     });
     Ok((out, capture))
+}
+
+/// Reuse the ordinary native codec input layout for streamed window decoding.
+pub(crate) fn unpack_generated_latents(
+    g: &JointGeometry,
+    patch: [i32; 3],
+    video: &Array,
+    audio: &Array,
+) -> Result<RenderedLatents> {
+    let out = RenderedLatents {
+        video: unpatchify_video_rows(
+            video,
+            LATENT_CHANNELS as i32,
+            g.num_latent_frames,
+            g.latent_height,
+            g.latent_width,
+            patch,
+        )?,
+        audio: unpack_audio_rows(
+            audio,
+            g.num_audio_latents,
+            i32::from(AUDIO_OUTPUT_CHANNELS),
+            crate::audio_config::AUDIO_LATENT_CHANNELS as i32,
+        )?,
+    };
+    mlx_gen::exec_policy::materialize_all([&out.video, &out.audio])?;
+    Ok(out)
 }
 
 /// Build the packed layout for a plain `t2va` request — no keyframe anchors, no reference audio.

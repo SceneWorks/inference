@@ -196,6 +196,7 @@ pub mod train;
 pub mod transcribe;
 pub mod transform;
 pub mod vector;
+pub mod video_windows;
 pub mod vision_encoder_contract;
 pub mod voice_embed;
 pub mod w4a8_int8;

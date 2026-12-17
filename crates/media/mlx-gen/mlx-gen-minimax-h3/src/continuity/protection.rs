@@ -68,9 +68,33 @@ impl ProtectedVideo {
         else {
             return Ok(None);
         };
+        let stride = layout.rows_per_frame();
+        let prefix_noise = if plan.needs_context_noise() {
+            let prefix = carry.video_holds().first().ok_or_else(|| {
+                Error::Msg("minimax-h3 protection: missing context prefix".into())
+            })?;
+            Some(slice_axis(
+                video,
+                1,
+                layout.num_condition_video_rows(),
+                prefix.target.len() as i32 * stride,
+            )?)
+        } else {
+            None
+        };
+        Self::prepare_for_plan(plan, layout, rope, video.shape()[2], prefix_noise, schedule)
+    }
+
+    pub(crate) fn prepare_for_plan(
+        plan: &H3ProtectionPlan,
+        layout: &PackedLayout,
+        rope: &MmRope,
+        features: i32,
+        prefix_noise: Option<Array>,
+        schedule: &JointSchedule,
+    ) -> Result<Option<Self>> {
         let last = schedule.num_evals() - 1;
         let stride = layout.rows_per_frame();
-        let features = video.shape()[2];
         let upload = |rows: &[f32]| -> Result<Array> {
             if rows.len() != stride as usize * features as usize {
                 return Err(Error::Msg(
@@ -92,19 +116,6 @@ impl ProtectedVideo {
                 })
             })
             .transpose()?;
-        let prefix_noise = if plan.needs_context_noise() {
-            let prefix = carry.video_holds().first().ok_or_else(|| {
-                Error::Msg("minimax-h3 protection: missing context prefix".into())
-            })?;
-            Some(slice_axis(
-                video,
-                1,
-                layout.num_condition_video_rows(),
-                prefix.target.len() as i32 * stride,
-            )?)
-        } else {
-            None
-        };
         if front.is_none() && trailing.is_none() && prefix_noise.is_none() {
             return Ok(None);
         }
