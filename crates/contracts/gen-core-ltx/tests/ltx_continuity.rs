@@ -558,3 +558,94 @@ fn carry_requires_an_explicit_provider_capability() {
         .strength = f32::NAN;
     assert!(child.first_nonfinite_float().is_some());
 }
+
+#[test]
+fn state_constructor_and_reader_reject_off_lattice_start() {
+    use sha2::{Digest, Sha256};
+
+    let aligned = metadata(0, false);
+    let mut off_lattice = aligned.clone();
+    off_lattice.start_frame = 1;
+    let is_lattice_error = |error: gen_core::Error| {
+        error
+            .to_string()
+            .contains("carry start must be a multiple of 8 video frames")
+    };
+    assert!(is_lattice_error(off_lattice.rows().unwrap_err()));
+    assert!(is_lattice_error(off_lattice.value_counts().unwrap_err()));
+    assert!(is_lattice_error(
+        LtxCarryState::new(off_lattice.clone(), stage_buffers(&aligned)).unwrap_err()
+    ));
+
+    // Keep payload shape and checksum valid so the read tests the metadata gate.
+    let mut encoded = Vec::new();
+    state(aligned).write_to(&mut encoded).unwrap();
+    let header = serde_json::to_vec(&off_lattice).unwrap();
+    let header_len = u32::from_le_bytes(encoded[8..12].try_into().unwrap()) as usize;
+    assert_eq!(header.len(), header_len);
+    encoded[12..12 + header_len].copy_from_slice(&header);
+    let checksum_start = encoded.len() - 32;
+    let checksum = Sha256::digest(&encoded[..checksum_start]);
+    encoded[checksum_start..].copy_from_slice(&checksum);
+    assert!(is_lattice_error(
+        LtxCarryState::read_from(Cursor::new(encoded)).unwrap_err()
+    ));
+}
+
+#[test]
+fn captured_invocation_binds_all_typed_step_cache_controls() {
+    let base = gen_core::StepCacheConfig::first_block_cache(0.05);
+    let digests = [
+        None,
+        Some(base),
+        Some(gen_core::StepCacheConfig {
+            strategy: gen_core::StepCacheStrategy::TeaCache,
+            ..base
+        }),
+        Some(gen_core::StepCacheConfig {
+            threshold: 0.06,
+            ..base
+        }),
+        Some(gen_core::StepCacheConfig {
+            first_steps_to_keep: 2,
+            ..base
+        }),
+        Some(gen_core::StepCacheConfig {
+            last_steps_to_keep: 2,
+            ..base
+        }),
+        Some(gen_core::StepCacheConfig {
+            max_consecutive_skips: 3,
+            ..base
+        }),
+    ]
+    .map(|step_cache| {
+        let captured = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&captured);
+        let mut request = request(LtxContinuity {
+            capture: Some(LtxCarryCapture {
+                tail_frames: 25,
+                head_frames: Some(25),
+                sink: LtxCarrySink::new(move |state| {
+                    *sink.lock().unwrap() = Some(state.metadata().sampling.invocation);
+                }),
+            }),
+            ..Default::default()
+        });
+        request.step_cache = step_cache;
+        resolve(&request)
+            .unwrap()
+            .prepare_capture(WEIGHTS, 7536, stage_buffers(&metadata(0, true)))
+            .unwrap()
+            .commit();
+        let digest = *captured.lock().unwrap();
+        digest.expect("capture published its invocation digest")
+    });
+    assert_eq!(
+        digests
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        digests.len()
+    );
+}
