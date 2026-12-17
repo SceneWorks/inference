@@ -765,18 +765,22 @@ impl PackedLayout {
     pub(crate) fn place_window_targets(
         &mut self,
         media_origin: f64,
-        start_frame: u64,
+        start_video_latent: usize,
         start_audio_latent: usize,
     ) -> Result<()> {
-        let base_shift = media_origin - self.media_origin();
-        let video_shift =
-            base_shift + start_frame as f64 * crate::dit::positions::ROPE_FRAME_RESCALE;
-        for row in &self.video_indices[self.num_condition_video_rows as usize..] {
-            self.position_rows[*row as usize][0] += video_shift;
+        let video = &self.video_indices[self.num_condition_video_rows as usize..];
+        for (plane, rows) in video.chunks_exact(self.rows_per_frame as usize).enumerate() {
+            let time = media_origin
+                + crate::dit::positions::video_rotary_offset_for_latent(start_video_latent + plane);
+            for &row in rows {
+                self.position_rows[row as usize][0] = time;
+            }
         }
-        let audio_shift = base_shift + start_audio_latent as f64;
-        for row in &self.audio_indices[self.num_condition_audio_rows as usize..] {
-            self.position_rows[*row as usize][0] += audio_shift;
+        let audio = &self.audio_indices[self.num_condition_audio_rows as usize..];
+        for (index, &row) in audio.iter().enumerate() {
+            let latent = index % self.geometry.num_audio_latents as usize;
+            self.position_rows[row as usize][0] =
+                media_origin + (start_audio_latent + latent) as f64;
         }
         self.position_ids = to_array(&self.position_rows)?;
         Ok(())
