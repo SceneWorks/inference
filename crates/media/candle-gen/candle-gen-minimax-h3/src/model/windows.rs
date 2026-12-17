@@ -216,6 +216,7 @@ pub(super) fn physical_request(
     window: &H3Window,
 ) -> gen_core::Result<GenerationRequest> {
     let mut local = req.clone();
+    (local.width, local.height) = plan.canvas();
     local.frames = Some(window.frames as u32);
     local.duration = None;
     local.prompt = window.prompt.to_string();
@@ -931,6 +932,82 @@ mod tests {
         let provider = super::super::tests::validator();
         let generator: &dyn Generator = &provider;
         assert!(generator.supports_video_windows());
+    }
+
+    #[test]
+    fn physical_windows_use_the_planned_canvas_for_geometry_and_admission() {
+        let provider = super::super::tests::validator();
+        let workspace = tempfile::tempdir().unwrap();
+        let job = VideoWindowRequest {
+            total_frames: 482,
+            window_frames: 192,
+            overlap_frames: 39,
+            handoff_step: 2,
+            blend: gen_core::video_windows::VideoWindowBlend::Linear,
+            blend_strength: 1.0,
+            seed: 17,
+            windows: Vec::new(),
+            workspace: workspace.path().to_path_buf(),
+            checkpoint_byte_limit: None,
+            pause_after_window: None,
+            pause_after_blend_step: None,
+            require_resume_after_blend_step: None,
+            preview_on_pause: false,
+        };
+        let keyframe = gen_core::Conditioning::Keyframe {
+            image: Image {
+                width: 36,
+                height: 64,
+                pixels: vec![0; 36 * 64 * Image::CHANNELS],
+            },
+            frame_idx: 0,
+            strength: 1.0,
+        };
+
+        for (requested, canvas, conditioning) in [
+            ((0, 0), (768, 1344), vec![keyframe.clone()]),
+            ((384, 224), (384, 224), vec![keyframe]),
+            ((0, 0), (1344, 768), Vec::new()),
+        ] {
+            let has_keyframe = !conditioning.is_empty();
+            let req = GenerationRequest {
+                prompt: "a person standing by a window".into(),
+                width: requested.0,
+                height: requested.1,
+                steps: Some(4),
+                conditioning,
+                ..Default::default()
+            };
+            let plan = H3WindowPlan::new(&req, &job).unwrap();
+            assert_eq!(plan.canvas(), canvas);
+            assert_eq!(plan.windows().len(), 3);
+            for window in plan.windows() {
+                let local = physical_request(&req, &plan, window).unwrap();
+                let expected_keyframes = usize::from(has_keyframe && window.index == 0);
+                assert_eq!(local.keyframes().len(), expected_keyframes);
+                provider.validate_video_request_mode(&local, true).unwrap();
+                let geometry = provider.request_geometry(&local).unwrap();
+                assert_eq!((geometry.width, geometry.height), canvas);
+                assert_eq!(geometry.joint.num_frames, window.frames);
+
+                // Host admission sizes its media directly from this request. The device estimate
+                // uses its packed target and conditioning grids.
+                let admission = gen_core_h3::veda::workspace::Request::from(&local);
+                assert_eq!((admission.width, admission.height), canvas);
+                assert_eq!(admission.frames as usize, window.frames);
+                let (target, references) =
+                    gen_core_h3::veda::workspace::h3_visual_grids(admission).unwrap();
+                assert_eq!(
+                    target,
+                    [
+                        geometry.joint.num_latent_frames as u64,
+                        u64::from(canvas.1 / 32),
+                        u64::from(canvas.0 / 32),
+                    ]
+                );
+                assert_eq!(references.len(), expected_keyframes);
+            }
+        }
     }
 
     #[test]
