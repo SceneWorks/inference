@@ -81,14 +81,8 @@ impl WindowConditioning {
         device: &Device,
     ) -> Result<Self> {
         let mut tensors = safetensors::load(path, &Device::Cpu)?;
-        let layout = PackedLayout::load_window_layout(
-            &mut tensors,
-            geometry,
-            origin,
-            window.video_latents.start,
-            window.audio_latents.start,
-            device,
-        )?;
+        let layout =
+            PackedLayout::load_window_layout(&mut tensors, geometry, origin, window, device)?;
         let mut take = |name| {
             tensors
                 .remove(name)

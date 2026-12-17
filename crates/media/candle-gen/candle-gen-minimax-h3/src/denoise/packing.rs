@@ -57,8 +57,9 @@
 
 use candle_gen::candle_core::{DType, Device, Tensor};
 use candle_gen::{CandleError, Result};
+use gen_core_h3::h3_windows::H3Window;
 
-use crate::denoise::geometry::{JointGeometry, FRAMES_PER_CHUNK};
+use crate::denoise::geometry::JointGeometry;
 use crate::denoise::schedule::{KEYFRAME_NOISE_AUG, REFERENCE_AUDIO_TIMESTEP};
 use crate::dit::config::MODALITY_NUM;
 use crate::dit::positions::{
@@ -109,6 +110,7 @@ pub struct PackedLayout {
     condition_spans: Vec<std::ops::Range<usize>>,
     seq_len: usize,
     position_rows: Vec<[f64; 3]>,
+    window_trailing_time: Option<f64>,
     position_ids: Tensor,
     token_tags: Vec<u32>,
     row_classes: Vec<u32>,
@@ -329,6 +331,7 @@ impl PackedLayout {
             num_condition_audio_rows,
             seq_len,
             position_rows: rows,
+            window_trailing_time: None,
             position_ids,
             condition_spans,
             token_tags: tags,
@@ -827,8 +830,7 @@ impl PackedLayout {
         tensors: &mut std::collections::HashMap<String, Tensor>,
         geometry: JointGeometry,
         origin: f64,
-        video_start: usize,
-        audio_start: usize,
+        window: &H3Window,
         device: &Device,
     ) -> Result<Self> {
         let mut take = |name: &str| {
@@ -857,26 +859,21 @@ impl PackedLayout {
         let video_start_row = *video_prefix as usize;
         let audio_start_row = *audio_prefix as usize;
         let rows_per_frame = *rows_per_frame as usize;
-        let cycle = crate::dit::positions::ROPE_FRAMES_PER_LATENT;
-        // Derive phase by absolute integer latent ordinal, then convert to the rotary
-        // clock once. Adding rounded per-window offsets can move shared positions by an ULP.
+        // Recompute each target row on the canonical shared clocks. Adding rounded
+        // per-window offsets could move overlapping RoPE positions by an ULP.
         for (index, &packed) in video_indices[video_start_row..].iter().enumerate() {
-            let frame = video_start + index / rows_per_frame;
-            let blocks = frame / cycle.len();
-            let within: f64 = cycle[..frame % cycle.len()].iter().sum();
-            let elapsed = (blocks * FRAMES_PER_CHUNK) as f64 + within;
-            rows[packed as usize][0] = origin + elapsed * crate::dit::positions::ROPE_FRAME_RESCALE;
+            rows[packed as usize][0] = origin + window.video_latent_time(index / rows_per_frame)?;
         }
         for (index, &packed) in audio_indices[audio_start_row..].iter().enumerate() {
             rows[packed as usize][0] =
-                origin + (audio_start + index % geometry.num_audio_latents) as f64;
+                origin + window.audio_latent_time(index % geometry.num_audio_latents)?;
         }
         let condition_spans = condition_spans
             .chunks_exact(2)
             .map(|range| range[0] as usize..range[1] as usize)
             .collect();
         let pos = to_tensor(&rows, device)?;
-        Self::assemble(
+        let mut layout = Self::assemble(
             geometry,
             *num_text_tokens as usize,
             *audio_channels as usize,
@@ -892,17 +889,23 @@ impl PackedLayout {
             audio_indices,
             text_indices,
             device,
-        )
+        )?;
+        layout.window_trailing_time =
+            Some(origin + window.video_latent_time(geometry.num_latent_frames)?);
+        Ok(layout)
     }
 
     /// Append a clean scene plane without changing the indices or positions of existing rows.
     pub(crate) fn with_trailing_scene(&self) -> Result<Self> {
         let first = self.generated_video_rows()[0] as usize;
         let last_frame = self.seq_len - self.rows_per_frame;
-        let native_time = temporal_grid(
-            self.geometry.num_latent_frames + 1,
-            self.position_rows[first][0],
-        )?[self.geometry.num_latent_frames];
+        let native_time = match self.window_trailing_time {
+            Some(time) => time,
+            None => temporal_grid(
+                self.geometry.num_latent_frames + 1,
+                self.position_rows[first][0],
+            )?[self.geometry.num_latent_frames],
+        };
         let seq_len = self.seq_len + self.rows_per_frame;
         let mut positions = self.position_rows.clone();
         positions.extend(
@@ -1086,22 +1089,37 @@ mod tests {
         let first = build(5);
         let second = build(9);
         let origin = first.window_media_origin();
-        let restore = |layout: &PackedLayout, video_start, audio_start| {
+        let restore = |layout: &PackedLayout, window: &H3Window| {
             let mut tensors = std::collections::HashMap::new();
             layout.store_window_layout(&mut tensors).unwrap();
-            PackedLayout::load_window_layout(
-                &mut tensors,
-                geometry,
-                origin,
-                video_start,
-                audio_start,
-                device,
-            )
-            .unwrap()
+            PackedLayout::load_window_layout(&mut tensors, geometry, origin, window, device)
+                .unwrap()
+        };
+        let first_window = H3Window {
+            index: 0,
+            start_frame: 0,
+            frames: TEST_FRAMES,
+            prompt: "first".into(),
+            seed: 0,
+            video_latents: 0..37,
+            audio_latents: 0..207,
+            output_frames: 0..104,
         };
         // The 85-frame advance is five native video chunks and a rounded audio boundary.
-        let left = restore(&first, 0, 0);
-        let right = restore(&second, 25, 142);
+        let second_window = H3Window {
+            index: 1,
+            start_frame: 85,
+            video_latents: 25..62,
+            audio_latents: 142..349,
+            ..first_window.clone()
+        };
+        let left = restore(&first, &first_window);
+        let right = restore(&second, &second_window);
+        let trailing = right.with_trailing_scene().unwrap();
+        assert_eq!(
+            trailing.position_rows()[right.seq_len()][0],
+            origin + second_window.video_latent_time(37).unwrap(),
+        );
         let left_start = 25 * left.rows_per_frame();
         let video_overlap = &left.generated_video_rows()[left_start..];
         for (&a, &b) in video_overlap.iter().zip(right.generated_video_rows()) {
