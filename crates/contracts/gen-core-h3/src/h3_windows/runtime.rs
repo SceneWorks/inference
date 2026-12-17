@@ -7,7 +7,7 @@ use gen_core::video_windows::{
 };
 use gen_core::{CancelFlag, Error, Result};
 
-use super::store::{Checkpoint, Slot, Store};
+use super::store::{Checkpoint, Slot, Store, StoreLayout};
 use super::{
     digest, intersection, invalid, sample_span, units, H3CarryGeometry, H3Window, H3WindowBackend,
     H3WindowLatents, H3WindowPhase, H3WindowPlan, H3WindowScene, AUDIO_RATE,
@@ -62,9 +62,10 @@ pub fn run_windows(
         }
     }
     let allowance = plan.memory_allowance(native)?;
+    let extra_workspace = backend.extra_workspace_bytes()?;
     let checkpoint_bytes = allowance
         .checkpoint_bytes
-        .checked_add(backend.extra_workspace_bytes()?)
+        .checked_add(extra_workspace)
         .ok_or_else(|| invalid("combined checkpoint estimate overflows"))?;
     if job
         .checkpoint_byte_limit
@@ -82,7 +83,29 @@ pub fn run_windows(
             .carry_weights_identity()
             .unwrap_or(checkpoint_identity),
     )?;
-    let store = Store::open(&job.workspace)?;
+    let widths = plan
+        .windows
+        .iter()
+        .zip(&geometry)
+        .map(|(window, &shape)| counts(window, shape))
+        .collect::<Result<Vec<_>>>()?;
+    let layout = StoreLayout {
+        counts: &widths,
+        handoff: plan.handoff_step,
+        evaluations: plan.schedule.num_evals(),
+        scene_values: if needs_bootstrap_scene(plan) && initial_scene.is_none() {
+            Some(units(native)?[0] * 2)
+        } else {
+            None
+        },
+    };
+    let store = Store::open(
+        &job.workspace,
+        &layout,
+        job.checkpoint_byte_limit
+            .map(|limit| limit - extra_workspace),
+        job.require_resume_after_blend_step.is_some(),
+    )?;
     backend.begin(store.workspace())?;
     let geometry_bytes =
         serde_json::to_vec(&native).map_err(|error| invalid(&error.to_string()))?;
@@ -93,7 +116,6 @@ pub fn run_windows(
         &plan.input_digest,
         &geometry_bytes,
         schedule.as_bytes(),
-        &plan.handoff_step.to_le_bytes(),
     ]);
     let run = VideoWindowRun {
         status: VideoWindowStatus::Paused,
@@ -148,9 +170,6 @@ impl Runner<'_> {
                 .expect("early trajectory includes initial state");
             handoffs.push(handoff);
             previous = early;
-            if window.index == 0 && needs_bootstrap_scene(self.plan) && self.scene.is_none() {
-                self.bootstrap_scene(window, handoff)?;
-            }
             self.run.early_windows += 1;
             self.sink.checkpoint(&self.run)?;
             check_cancel(self.cancel)?;
@@ -160,6 +179,9 @@ impl Runner<'_> {
                     self.emit(window, &preview, true)?;
                 }
                 return Ok(self.run);
+            }
+            if window.index == 0 && needs_bootstrap_scene(self.plan) && self.scene.is_none() {
+                self.bootstrap_scene(window, handoff)?;
             }
         }
 
@@ -447,6 +469,9 @@ impl Runner<'_> {
         };
         let velocity = self.backend.predict(window, step, latents, scene)?;
         self.backend.verify_unchanged()?;
+        if let Some(actual) = self.backend.conditioning_observation() {
+            self.sink.conditioning(window.index, actual)?;
+        }
         self.sink.evaluation(VideoWindowEvaluation {
             window: window.index,
             step: step.index,
@@ -539,6 +564,8 @@ impl Runner<'_> {
             &window.frames.to_le_bytes(),
             &window.seed.to_le_bytes(),
             window.prompt.as_bytes(),
+            &self.plan.attachment_keys[window.index],
+            &self.plan.attachment_keys[0],
             self.plan.windows[0].prompt.as_bytes(),
         ])
     }

@@ -95,6 +95,14 @@ pub struct VideoWindowEvaluation {
     pub scene_front_applied: bool,
 }
 
+/// Actual native conditioning selected for a physical window evaluation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoWindowConditioningObservation {
+    pub checkpoint: String,
+    pub task: String,
+    pub count: usize,
+}
+
 /// Observed normalized velocity fusion for one window and native evaluation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoWindowFusion {
@@ -119,6 +127,14 @@ pub trait VideoWindowSink {
     }
 
     fn evaluation(&mut self, _observed: VideoWindowEvaluation) -> Result<()> {
+        Ok(())
+    }
+
+    fn conditioning(
+        &mut self,
+        _window: usize,
+        _actual: VideoWindowConditioningObservation,
+    ) -> Result<()> {
         Ok(())
     }
 
