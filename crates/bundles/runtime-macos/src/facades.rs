@@ -45,9 +45,6 @@ pub mod converters {
             convert, is_dit_quant_target, quantize_anima_dit,
         };
     }
-    pub mod chroma {
-        pub use mlx_gen_catalog::providers::chroma::convert;
-    }
     pub mod flux {
         pub use mlx_gen_catalog::providers::flux::convert;
     }
@@ -117,7 +114,6 @@ pub mod memory_helpers {
     /// the linked MLX provider crates, never restated as literals).
     pub mod image_strides {
         pub use mlx_gen_catalog::providers::anima::RES_MULTIPLE as ANIMA;
-        pub use mlx_gen_catalog::providers::chroma::SIZE_MULTIPLE as CHROMA;
         pub use mlx_gen_catalog::providers::flux::SIZE_MULTIPLE as FLUX;
         pub use mlx_gen_catalog::providers::flux2::SIZE_MULTIPLE as FLUX2;
         pub use mlx_gen_catalog::providers::ideogram::RES_MULTIPLE as IDEOGRAM;
@@ -135,9 +131,6 @@ pub mod memory_helpers {
 
     pub mod anima {
         pub use mlx_gen_catalog::providers::anima::memory_strategy;
-    }
-    pub mod chroma {
-        pub use mlx_gen_catalog::providers::chroma::memory_strategy;
     }
     pub mod flux {
         pub use mlx_gen_catalog::providers::flux::memory_strategy;
@@ -249,8 +242,8 @@ pub mod calibration {
         };
     }
     pub use crate::memory_helpers::{
-        anima, chroma, flux, flux3, ideogram, kolors, krea, ltx, minimax_h3, moss_image,
-        qwen_image_2_1, sana, scail2, sd3, sdxl, supra2, wan, z_image,
+        anima, flux, flux3, ideogram, kolors, krea, ltx, minimax_h3, moss_image, qwen_image_2_1,
+        sana, scail2, sd3, sdxl, supra2, wan, z_image,
     };
 }
 

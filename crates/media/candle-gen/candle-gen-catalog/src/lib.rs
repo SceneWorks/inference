@@ -15,7 +15,6 @@ pub mod licenses;
 /// `sam3` are intentionally bespoke utilities consumed through provider-specific APIs.
 pub mod providers {
     pub use candle_gen_anima as anima;
-    pub use candle_gen_chroma as chroma;
     pub use candle_gen_clip as clip;
     pub use candle_gen_depth as depth;
     pub use candle_gen_face as face;
@@ -157,10 +156,7 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
         ("anima_aesthetic", ALL),
         ("anima_turbo", ALL),
         // 120-wide heads: zero-padded to 128 for both kernels.
-        // Chroma, FLUX.2, FLUX.3, LTX and SCAIL2 attend at f32: run at bf16 by the dispatch.
-        ("chroma1_hd", ALL),
-        ("chroma1_base", ALL),
-        ("chroma1_flash", ALL),
+        // FLUX.2, FLUX.3, LTX and SCAIL2 attend at f32: run at bf16 by the dispatch.
         ("flux1_schnell", ALL),
         ("flux1_dev", ALL),
         // FLUX.1 ControlNet: the control blocks' joint attention is the DiT's `sdpa_planned_flat`.
@@ -356,7 +352,6 @@ fn register_providers_with_flux3_mode(
     // for the same reason the engine table is — so exactly one place composes the codec set.
     let registry = registry.register_checkpoint_codec(candle_gen::gen_core::GGUF_CONTAINER_CODEC);
     let registry = candle_gen_anima::register_providers(registry);
-    let registry = candle_gen_chroma::register_providers(registry);
     let registry = candle_gen_clip::register_providers(registry);
     let registry = candle_gen_flux::register_providers(registry);
     let registry = candle_gen_flux2::register_providers(registry);

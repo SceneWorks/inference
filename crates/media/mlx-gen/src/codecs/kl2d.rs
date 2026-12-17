@@ -3,7 +3,7 @@
 //! Covers all four shipped KL-2D autoencoding parameterizations behind [`LatentCodec`] and
 //! [`LatentDecoder`]:
 //! - **SD / SDXL (4-ch)**: `sdxl`, `kolors`, `instantid`, `supra2`
-//! - **16-ch Diffusers / BFL (FLUX.1 lineage)**: `z-image`, `flux`, `pulid`, `chroma`, `sd3`
+//! - **16-ch Diffusers / BFL (FLUX.1 lineage)**: `z-image`, `flux`, `pulid`, `sd3`
 //! - **FLUX.2 (32-ch + 2×2 patchify + BatchNorm stats)**: `flux2`, `ideogram`, `moss-image`
 //! - **FLUX.3 (`BflNative` + `quant_conv` + `nin_shortcut` + 2×2 patchify + BatchNorm stats)**: `flux3`
 //!
@@ -209,11 +209,6 @@ impl Kl2dConfig {
     /// 16-channel FLUX.1 / PuLID parameterization (`sf = 0.3611`, `shift = 0.1159`).
     pub fn flux1() -> Self {
         Self::kl2d_16ch("flux1", 0.3611, 0.1159)
-    }
-
-    /// 16-channel Chroma parameterization (`sf = 0.3611`, `shift = 0.1159`).
-    pub fn chroma() -> Self {
-        Self::kl2d_16ch("chroma", 0.3611, 0.1159)
     }
 
     /// 16-channel SD3 / SD3.5 parameterization (`sf = 1.5305`, `shift = 0.0609`).

@@ -1,7 +1,7 @@
 //! The FLUX.1-family per-step latent preview seam (epic 16948, sc-16956; the MLX original is epic
 //! 16624 / `mlx-gen-flux/src/preview.rs`).
 //!
-//! This module owns the **16-channel** FLUX.1 fit. `candle-gen-chroma` reuses it through [`hook`] /
+//! This module owns the **16-channel** FLUX.1 fit. The retired Chroma crate reused it through [`hook`] /
 //! [`project_packed_tokens`] rather than restating it, and `candle-gen-pulid` reaches it through the
 //! FLUX.1 backbone it composes — all three denoise the *same* latent space, proven in tensor bytes
 //! below. Schedule numbering, multi-eval dedup and the swallow-on-failure contract all live in
@@ -197,7 +197,7 @@ pub fn project_raw_latents(latents: &Tensor) -> Result<Image> {
 /// [`crate::decode_latents`] calls — so there is one implementation of that seam and not two. [`hook`]
 /// is the ergonomic form.
 ///
-/// This is the reuse seam `candle-gen-chroma` calls: Chroma packs and unpacks with the same two
+/// This is the reuse seam the retired Chroma crate calls: Chroma packs and unpacks with the same two
 /// functions over the same `AutoencoderKL` bytes (see the module docs), so it shares these coefficients
 /// and calling through here is what keeps a second copy of them from existing.
 ///
@@ -261,7 +261,7 @@ fn check_packed_layout(tokens: &Tensor, width: u32, height: u32) -> Result<()> {
 /// the call rather than of the hook — building the hook alongside the call keeps the two impossible to
 /// separate.)
 ///
-/// Public because `candle-gen-chroma`'s render lane drives the same sampler over the same latent space
+/// Public because the retired Chroma crate's render lane drives the same sampler over the same latent space
 /// with the same `AutoencoderKL` bytes, and `candle-gen-pulid` composes this crate's own FLUX.1
 /// backbone — both need this seam rather than one of their own.
 pub fn hook(sink: &PreviewSink, width: u32, height: u32) -> PreviewHook<'_> {

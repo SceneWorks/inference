@@ -104,21 +104,6 @@ pub const MLX_MEDIA_PROVIDER_COMPONENTS: &[ProviderComponents] = &[
         provider_id: "anima_turbo",
         components: &["anima", "anima_official_loras"],
     },
-    // --- chroma ------------------------------------------------------------------------------
-    // Chroma's Apache declaration covers the `vae/` and `text_encoder/` its own repository ships;
-    // the T5-XXL inside is keyed on its own upstream per the redistributed-component rule.
-    ProviderComponents {
-        provider_id: "chroma1_hd",
-        components: &["chroma1_hd", "t5_v1_1_xxl", "nvidia_pid_students"],
-    },
-    ProviderComponents {
-        provider_id: "chroma1_base",
-        components: &["chroma1_base", "t5_v1_1_xxl", "nvidia_pid_students"],
-    },
-    ProviderComponents {
-        provider_id: "chroma1_flash",
-        components: &["chroma1_flash", "t5_v1_1_xxl", "nvidia_pid_students"],
-    },
     // --- flux (FLUX.1) -----------------------------------------------------------------------
     // The Hyper-FLUX 8-step LoRA is dev-only and schnell never advertises it
     // (`mlx-gen-flux/src/config.rs:24`); the XLabs IP-adapter rides `LoadSpec::ip_adapter` on both.
@@ -918,9 +903,10 @@ mod tests {
         // MLX generator (82 / 72). 2e4347cc71: `ideogram_4_6_dev` registers with its own complete
         // row (72 / 68). SW-7278: the `kandinsky_imagesr_2` transform registers with its own
         // complete row (73 / 69). SW-7542: `bernini`, `bernini_renderer`, `krea_realtime_14b` and
-        // `svd_xt` retire (69 / 65).
-        assert_eq!(registered.len(), 69, "registered ids: {registered:?}");
-        assert_eq!(mapped.len(), 65);
+        // `svd_xt` retire (69 / 65). SW-7547: `chroma1_hd`, `chroma1_base` and `chroma1_flash`
+        // retire (66 / 62).
+        assert_eq!(registered.len(), 66, "registered ids: {registered:?}");
+        assert_eq!(mapped.len(), 62);
         assert_eq!(pinned.len(), IDS_WITHOUT_A_RESOLVABLE_COMPONENT.len());
         assert_eq!(pinned.len(), 4);
 

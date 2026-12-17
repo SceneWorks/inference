@@ -234,18 +234,6 @@ def bash_syntax_check(shell: str, script: str) -> subprocess.CompletedProcess:
         result.stdout.decode("utf-8"), result.stderr.decode("utf-8"))
 
 
-def chroma_packed_build_script() -> str:
-    workflow = real_weights_inline_text()
-    step = re.search(
-        r"(?ms)^      - name: Build and validate packed q4/q8 tiers\n"
-        r".*?^        run: \|\n(?P<script>.*?)^      - name:",
-        workflow,
-    )
-    if step is None:
-        raise AssertionError("missing workflow step: Build and validate packed q4/q8 tiers")
-    return textwrap.dedent(step.group("script"))
-
-
 def job_if_expression(workflow: str, job: str) -> str:
     match = re.search(
         rf"^  {re.escape(job)}:\n(?P<body>(?:^    .*\n|^\n)*)",
@@ -938,8 +926,9 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # 56 since SW-7383 added the dispatch-only `mlx-qwen4-tiers` job.
         # 57 since SW-7049 added the dispatch-only `eng16-chained-denoise-mlx` job.
         # 58 since SW-7414 added the dispatch-only `mlx-gemma4-tiers` job.
-        # 56 since SW-7542 retired the two Krea Realtime lanes (`mlx-krea-realtime`, `-s18-sweep`).
-        MACOS_HUB_LOCK: 56,
+        # 56 since SW-7542 retired the two Krea Realtime lanes (`mlx-krea-realtime`, `-s18-sweep`);
+        # 52 since SW-7547 retired the four Chroma lanes (auxiliary, publish, decode-quality, memory ladder).
+        MACOS_HUB_LOCK: 52,
         # 21 since SW-7089 added the dispatch-only `candle-minimax-h3-image` job;
         # 22 since SW-7099 added the dispatch-only `candle-minimax-h3-image-pe` job;
         # 20 since sc-24214 added the dispatch-only `candle-supra2` job;
@@ -1011,9 +1000,6 @@ def decode_quality_candidate_policy_errors(workflow: str) -> list[str]:
     rules = {
         "mlx-decode-quality-kolors": 64,
         "mlx-decode-quality-sdxl": 64,
-        # Chroma is a DiT with an explicitly validated /16 image-id grid; unlike the
-        # Kolors/SDXL U-Net it has no mirrored downsample skip joins, so 720 remains valid.
-        "mlx-decode-quality-chroma": 16,
     }
     errors: list[str] = []
     for job, geometry_multiple in rules.items():
@@ -1763,7 +1749,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         # 57 / 36 after SW-7049 added the dispatch-only ENG-16 chained-denoise proof pair.
         # 58 / 37 after SW-7414 added the dispatch-only Gemma 4 tier pair.
         # 56 / 37 after SW-7542 retired the two macOS Krea Realtime lanes.
-        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 56)
+        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 52)
         self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 37)
         self.assertEqual(workflow.count(LINUX_REFMOD_EXCHANGE_LOCK), 1)
         self.assertEqual(workflow.count(WINDOWS_SCAIL_HUB_LOCK), 1)
@@ -1786,7 +1772,6 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         for job in (
             "mlx-decode-quality-kolors",
             "mlx-decode-quality-sdxl",
-            "mlx-decode-quality-chroma",
         ):
             geometries[job] = set()
             rows, errors = decode_quality_candidate_rows(jobs[job])
@@ -1800,13 +1785,10 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertIn((768, 1280), geometries["mlx-decode-quality-kolors"])
         self.assertNotIn((1280, 720), geometries["mlx-decode-quality-kolors"])
         self.assertNotIn((720, 1280), geometries["mlx-decode-quality-kolors"])
-        self.assertIn((1280, 720), geometries["mlx-decode-quality-chroma"])
-        self.assertIn((720, 1280), geometries["mlx-decode-quality-chroma"])
 
         expected_cells = {
             "mlx-decode-quality-kolors": 7,
             "mlx-decode-quality-sdxl": 50,
-            "mlx-decode-quality-chroma": 12,
         }
         for job, cells in expected_cells.items():
             with self.subTest(job=job):
@@ -1837,13 +1819,12 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                 )
                 self.assertIn("--expected-policy-count 1", collector_step)
                 self.assertIn("--expected-fixture-count 5", collector_step)
-        self.assertEqual(sum(expected_cells.values()), 69)
+        self.assertEqual(sum(expected_cells.values()), 57)
 
         mutations = {
             "Kolors landscape geometry": ("1280x768:576:48", "1280x720:576:48"),
             "Kolors portrait geometry": ("768x1280:576:48", "720x1280:576:48"),
             "SDXL geometry": ("1216x832:704:160", "1216x816:704:160"),
-            "Chroma geometry": ("1280x720:576:192", "1280x722:576:192"),
             "zero geometry": ("768x768:576:48", "0x768:576:48"),
             "zero overlap": ("768x768:576:48", "768x768:576:0"),
             "overlap equals tile": ("768x768:576:48", "768x768:576:576"),
@@ -2217,16 +2198,6 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                 with self.assertRaises(AssertionError):
                     validate_binary_hashed_lock(mutated_lock, HUB_LOCK_PACKAGES)
 
-    def test_chroma_packed_build_script_is_valid_bash(self) -> None:
-        script = chroma_packed_build_script()
-        # An empty or truncated capture would make `bash -n` pass vacuously, so pin the extraction
-        # to the payload this gate exists to check. Runs even on a host with no bash at all.
-        self.assertIn("for bits in 4 8; do", script)
-        self.assertIn('export SC16462_BASELINE="$CHROMA_SNAPSHOT/q$bits"', script)
-
-        result = bash_syntax_check(self.require_posix_shell(), script)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_bash_syntax_check_preserves_lf_under_windows_stdin_translation(self) -> None:
         from unittest.mock import patch
         shell = self.require_posix_shell()
@@ -2251,15 +2222,6 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                 subprocess.run([shell, "-n"], input=script, text=True, encoding="utf-8",
                                capture_output=True, check=False)
 
-    def test_bash_syntax_check_rejects_a_malformed_build_script(self) -> None:
-        # The positive case alone cannot tell "the script parses" from "the checker never fails".
-        # Feed the real script with an unterminated loop appended, through the same shell and the
-        # same code path: genuine drift in the workflow script must still turn this gate red.
-        shell = self.require_posix_shell()
-        result = bash_syntax_check(shell, chroma_packed_build_script() + "\nfor bits in 4 8; do\n")
-        self.assertNotEqual(result.returncode, 0, "bash -n accepted an unterminated loop")
-        self.assertNotEqual(result.stderr.strip(), "", "bash -n rejected the script silently")
-
     def test_shell_resolution_never_selects_the_windows_wsl_stub(self) -> None:
         # The sc-17196 regression: bare `bash` resolved to the WSL launcher, which exits non-zero
         # before parsing anything. Asserted with ntpath so Linux CI covers it too.
@@ -2273,37 +2235,6 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                 in_windows_system_directory(candidate),
                 f"resolved a Windows system stub as a POSIX shell: {candidate}",
             )
-
-    def test_chroma_auxiliaries_cannot_be_dispatched_above_the_selected_tier(self) -> None:
-        """sc-16462: the auxiliary width must FOLLOW the tier, and nothing may override it.
-
-        The defect this guards is the one the story exists to remove: a "q4" tier whose text
-        encoder is secretly wider. The width is derived in Rust from the tier's own packed
-        transformer, so the workflow must expose no knob that could reintroduce a divergence,
-        and must verify the published artifact declares exactly its tier's width.
-        """
-        workflow = real_weights_inline_text()
-        # No dispatch input or env var may select an auxiliary width or T5 geometry.
-        for forbidden in (
-            "chroma_t5_group_size:",
-            "SC16462_AUX_BITS",
-            "SC16462_T5_GROUP_SIZE",
-            "SC8777_BITS",
-            "auxiliary_bits",
-        ):
-            self.assertNotIn(
-                forbidden,
-                workflow,
-                f"{forbidden} would let a dispatch put Chroma's auxiliaries above the selected tier",
-            )
-        # Both lanes must build through the derived-width seam, never a hand-rolled width.
-        self.assertEqual(workflow.count("packed_auxiliaries_match_load_time_quantization"), 2)
-        # The published artifact is verified to declare exactly its own tier's width.
-        self.assertIn('if quantization.get("bits") != expected_bits:', workflow)
-        self.assertIn('expected_bits = int(tier[1:])', workflow)
-        self.assertIn('if quantization.get("group_size") != 32:', workflow)
-        # A stale residual-era artifact must be rejected rather than silently published.
-        self.assertIn('if "residual_bits" in quantization:', workflow)
 
     def test_sa3_snapshot_paths_are_manifest_derived(self) -> None:
         workflow = real_weights_inline_text()

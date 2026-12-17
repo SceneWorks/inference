@@ -90,7 +90,6 @@ pub mod memory_helpers {
     /// the linked Candle provider crates, never restated as literals).
     pub mod image_strides {
         pub use candle_gen_catalog::providers::anima::RES_MULTIPLE as ANIMA;
-        pub use candle_gen_catalog::providers::chroma::SIZE_MULTIPLE as CHROMA;
         pub use candle_gen_catalog::providers::flux::SIZE_MULTIPLE as FLUX;
         pub use candle_gen_catalog::providers::flux2::SIZE_MULTIPLE as FLUX2;
         pub use candle_gen_catalog::providers::ideogram::SIZE_MULTIPLE as IDEOGRAM;

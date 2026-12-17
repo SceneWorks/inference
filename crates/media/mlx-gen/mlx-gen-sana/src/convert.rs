@@ -1,7 +1,7 @@
 //! Offline pre-quantization: read a dense or same-tier mixed SANA MLX snapshot (`transformer/ text_encoder/ vae/`) and
 //! write a packed Q4/Q8 turnkey that `crate::quant` (via [`crate::model::load`] /
 //! [`crate::model::load_sprint`]) loads with no dense bf16/f32 transient. Mirrors the other Group-B
-//! converters (`mlx_gen_chroma::convert` / `mlx_gen_sdxl::convert`) — the same
+//! converters (`mlx_gen_sdxl::convert`) — the same
 //! `mlx_gen::quant::quantize_map`, byte-equal to the load-time `.quantize` seam — differing in the
 //! SANA key layout and the **two** quantized components.
 //!

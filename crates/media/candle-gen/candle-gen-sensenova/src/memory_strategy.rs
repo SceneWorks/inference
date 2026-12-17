@@ -29,14 +29,9 @@ use candle_gen::gen_core::{
 
 pub const ATTENTION_CHUNK_SIZE: u32 = 16_777_216;
 pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
-const QUALITY_ROUTES: &[&str] = &[
-    "sensenova_u1_8b",
-    "sensenova_u1_8b_infographic_v2",
-    "sensenova_u1_8b_infographic_v3",
-];
+const QUALITY_ROUTES: &[&str] = &["sensenova_u1_8b", "sensenova_u1_8b_infographic_v3"];
 const FAST_ROUTES: &[&str] = &[
     "sensenova_u1_8b_fast",
-    "sensenova_u1_8b_infographic_v2_fast",
     "sensenova_u1_8b_infographic_v3_fast",
 ];
 /// The SceneWorks descriptor's advertised image-count surface. SenseNova renders each requested
@@ -60,20 +55,6 @@ const CANDLE_TWINS: &[(&str, SceneWorksSnapshot)] = &[
         SceneWorksSnapshot::new(
             "sensenova-u1-8b-fast-candle",
             "e0f59c035b7986ff2e940419d022b7223f49f6f6",
-        ),
-    ),
-    (
-        "sensenova_u1_8b_infographic_v2",
-        SceneWorksSnapshot::new(
-            "sensenova-u1-8b-infographic-v2-candle",
-            "738070842bad2d9cc7ee5a01d64bdb74902a7801",
-        ),
-    ),
-    (
-        "sensenova_u1_8b_infographic_v2_fast",
-        SceneWorksSnapshot::new(
-            "sensenova-u1-8b-infographic-v2-fast-candle",
-            "94ddf3faccc4e64a614405876c036a16081592eb",
         ),
     ),
     (
@@ -738,8 +719,6 @@ const SENSENOVA_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
 const SENSENOVA_ROUTE_ALIASES: &[(&str, &str)] = &[
     ("sensenova_u1_8b", "quality"),
     ("sensenova_u1_8b_fast", "fast"),
-    ("sensenova_u1_8b_infographic_v2", "infographic2"),
-    ("sensenova_u1_8b_infographic_v2_fast", "infographic2-fast"),
     ("sensenova_u1_8b_infographic_v3", "infographic3"),
     ("sensenova_u1_8b_infographic_v3_fast", "infographic3-fast"),
 ];
@@ -905,7 +884,7 @@ pub(crate) fn weights_free_contract(
     route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
-/// The route slug the calibration identity strings carry, for each of the **six** public catalog
+/// The route slug the calibration identity strings carry, for each of the **four** public catalog
 /// routes the two SenseNova providers serve (sc-22734, epic sc-22723 E1/E4). Identical to the MLX
 /// sibling's `route_label`, so the two lanes name the same cell the same way.
 /// Model revisions are part of the route slug, not the fingerprint's single `vN` formula token.
@@ -913,8 +892,6 @@ pub fn route_label(route: &str) -> Option<&'static str> {
     match route {
         "sensenova_u1_8b" => Some("quality"),
         "sensenova_u1_8b_fast" => Some("fast"),
-        "sensenova_u1_8b_infographic_v2" => Some("infographic2"),
-        "sensenova_u1_8b_infographic_v2_fast" => Some("infographic2-fast"),
         "sensenova_u1_8b_infographic_v3" => Some("infographic3"),
         "sensenova_u1_8b_infographic_v3_fast" => Some("infographic3-fast"),
         _ => None,
@@ -922,7 +899,7 @@ pub fn route_label(route: &str) -> Option<&'static str> {
 }
 
 /// The catalog route a spec loads: its explicit `resolved_route` when the worker set one, else the
-/// provider's own base route id (which is itself one of the six).
+/// provider's own base route id (which is itself one of the four).
 fn spec_route<'a>(provider_id: &'a str, spec: &'a LoadSpec) -> &'a str {
     spec.resolved_route.as_deref().unwrap_or(provider_id)
 }
@@ -934,7 +911,7 @@ pub fn calibration_tier_label(quant: Option<Quant>) -> Option<&'static str> {
 }
 
 /// Production calibration identity table of the Candle SenseNova cells, keyed on **(route, tier)** —
-/// sc-22734, epic sc-22723 E1/E4. Six public catalog routes x three shipped tiers = 18 cells.
+/// sc-22734, epic sc-22723 E1/E4. Four public catalog routes x three shipped tiers = 12 cells.
 ///
 /// Before sc-22734 `provider_contract` published `None` for every one of them, so no Candle
 /// SenseNova load could be anchored at all, and the single weights-free `CALIBRATION_FINGERPRINT`
@@ -1365,7 +1342,7 @@ mod tests {
     // production calibration identity, bound to the tier `validate_numeric_tier` proved.
     // ------------------------------------------------------------------------------------------
 
-    /// The six public catalog routes, paired with the provider that serves each.
+    /// The four public catalog routes, paired with the provider that serves each.
     fn every_route() -> Vec<(&'static str, &'static str)> {
         QUALITY_ROUTES
             .iter()
@@ -1408,7 +1385,7 @@ mod tests {
 
     /// **All eighteen shipped Candle cells publish a distinct production identity through the
     /// production seam, and the set is exactly the eighteen the SceneWorks anchor plan binds**
-    /// (sc-22734). Six public catalog routes x three tiers.
+    /// (sc-22734). Four public catalog routes x three tiers.
     ///
     /// Mutation that fails this: restoring `Ok(build_contract(provider_id, spec, facts, None))` in
     /// `provider_contract` — production publishes no identity at all and no Candle SenseNova load
@@ -2215,7 +2192,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_six_routes_accept_bf16_q4_q8_and_reject_cross_provider_aliases() {
+    fn exact_four_routes_accept_bf16_q4_q8_and_reject_cross_provider_aliases() {
         for (provider, routes) in [
             (crate::MODEL_ID, QUALITY_ROUTES),
             (crate::MODEL_ID_FAST, FAST_ROUTES),
@@ -2642,14 +2619,12 @@ mod tests {
     }
 
     /// sc-27307: every production calibration fingerprint, byte for byte, pinned before the table
-    /// conversion and after it — six routes by three tiers, plus the unshipped cells.
+    /// conversion and after it — four routes by three tiers, plus the unshipped cells.
     #[test]
     fn production_calibration_fingerprints_are_pinned() {
         let routes = [
             ("sensenova_u1_8b", "quality"),
             ("sensenova_u1_8b_fast", "fast"),
-            ("sensenova_u1_8b_infographic_v2", "infographic2"),
-            ("sensenova_u1_8b_infographic_v2_fast", "infographic2-fast"),
             ("sensenova_u1_8b_infographic_v3", "infographic3"),
             ("sensenova_u1_8b_infographic_v3_fast", "infographic3-fast"),
         ];

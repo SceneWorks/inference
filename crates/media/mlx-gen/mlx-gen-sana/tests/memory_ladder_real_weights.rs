@@ -493,7 +493,7 @@ fn budget_probe_order() -> Vec<u32> {
 ///
 /// **Corollary, and the reason the sibling probes are trustworthy:** a settle probe samples
 /// *consecutive* rows, so its stride is 1, and 1 is coprime to every period. A stride-1 probe is
-/// therefore immune at any repeat count — which is why `mlx-gen-sdxl`'s and `mlx-gen-chroma`'s
+/// therefore immune at any repeat count — which is why `mlx-gen-sdxl`'s
 /// 8-repeat 0.00% readings mean what they say. Design the probe stride-1; do not tune the count.
 ///
 /// **Caveat: the cycle is deterministic per FRESH PROCESS, not invariant to process history.**

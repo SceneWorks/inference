@@ -572,7 +572,6 @@ version = "0.0.0"
 dependencies = [
  "candle-gen",
  "candle-gen-anima",
- "candle-gen-chroma",
  "candle-gen-clip",
  "candle-gen-depth",
  "candle-gen-face",
@@ -607,24 +606,6 @@ dependencies = [
  "sceneworks-gen-core-testkit",
  "serde_json",
  "tempfile",
-]
-
-[[package]]
-name = "candle-gen-chroma"
-version = "0.0.0"
-dependencies = [
- "candle-gen",
- "candle-gen-flux",
- "candle-gen-pid",
- "candle-transformers",
- "image",
- "rand",
- "rand_distr",
- "sceneworks-gen-core-testkit",
- "serde_json",
- "sha2",
- "tempfile",
- "tokenizers 0.22.2",
 ]
 
 [[package]]
@@ -2575,7 +2556,6 @@ dependencies = [
  "image",
  "mlx-gen",
  "mlx-gen-anima",
- "mlx-gen-chroma",
  "mlx-gen-clip",
  "mlx-gen-depth",
  "mlx-gen-face",
@@ -2611,22 +2591,6 @@ dependencies = [
  "sceneworks-gen-core-flux3",
  "sceneworks-gen-core-testkit",
  "serde_json",
-]
-
-[[package]]
-name = "mlx-gen-chroma"
-version = "0.0.0"
-dependencies = [
- "image",
- "mlx-gen",
- "mlx-gen-flux",
- "mlx-gen-pid",
- "mlx-gen-z-image",
- "pmetal-mlx-rs",
- "sceneworks-gen-core-testkit",
- "serde_json",
- "sha2",
- "tempfile",
 ]
 
 [[package]]

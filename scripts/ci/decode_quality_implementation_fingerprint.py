@@ -47,10 +47,6 @@ SOURCE_ROOTS = (
     "crates/media/mlx-gen/mlx-gen-sdxl/Cargo.toml",
     "crates/media/mlx-gen/mlx-gen-sdxl/src",
     "crates/media/mlx-gen/mlx-gen-sdxl/tests/decode_quality_admission.rs",
-    "crates/media/mlx-gen/mlx-gen-chroma/Cargo.toml",
-    "crates/media/mlx-gen/mlx-gen-chroma/assets",
-    "crates/media/mlx-gen/mlx-gen-chroma/src",
-    "crates/media/mlx-gen/mlx-gen-chroma/tests/decode_quality_admission.rs",
     "scripts/ci/collect_decode_quality_admission.py",
     "scripts/ci/decode_quality_implementation_fingerprint.py",
 )

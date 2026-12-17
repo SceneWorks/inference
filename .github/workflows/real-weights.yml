@@ -118,7 +118,7 @@ on:
         default: ""
         # `audio` still runs every audio family. The `audio-*` entries are the per-family split
         # (sc-16981) — dispatch one provider family without taking the Metal runner for the rest.
-        options: ["", eng16-chained-denoise-mlx, eng16-chained-denoise-cuda, synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, chroma-auxiliary, chroma-memory-ladder, decode-quality-kolors, decode-quality-sdxl, decode-quality-chroma, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-alternate-decoder, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, dflash2-distill, candle-tp2-proof, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen4-tiers-candle, qwen4-tiers-mlx, gemma4-cuda, gemma4-mlx, gemma4-reference, gemma4-tiers-candle, gemma4-tiers-mlx, gemma4-verify-tiers-candle, gemma4-verify-tiers-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
+        options: ["", eng16-chained-denoise-mlx, eng16-chained-denoise-cuda, synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, decode-quality-kolors, decode-quality-sdxl, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-alternate-decoder, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, dflash2-distill, candle-tp2-proof, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen4-tiers-candle, qwen4-tiers-mlx, gemma4-cuda, gemma4-mlx, gemma4-reference, gemma4-tiers-candle, gemma4-tiers-mlx, gemma4-verify-tiers-candle, gemma4-verify-tiers-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
       qwen38_bonsai_preflight_only:
         description: Qualify Qwen/Bonsai host capacity and CUDA operators without provisioning or loading models
         type: boolean
@@ -139,45 +139,6 @@ on:
         type: boolean
         required: false
         default: false
-      publish_chroma_artifacts:
-        description: Publish validated Chroma q4/q8 artifacts (chroma-auxiliary profile only)
-        type: boolean
-        required: false
-        default: false
-      chroma_publish_confirmation:
-        description: Type sc-16462 to authorize Chroma artifact publication
-        type: string
-        required: false
-        default: ""
-      chroma_model:
-        description: Chroma model to validate; publication always requires all
-        type: choice
-        required: false
-        default: all
-        options: [all, chroma1_base, chroma1_hd, chroma1_flash]
-      # sc-15520 — the memory ladder in dispatchable pieces: `rw-chroma` shares nax-macos-2 with
-      # `rw-krea`, `rw-audio` and `rw-llm` one at a time, and the whole 16-test ladder at the
-      # 28-step production schedule is multi-hour per entry, so an indivisible run
-      # head-of-line-blocks the box for a night. `chroma_model` already splits by entry; this splits
-      # within one.
-      #
-      # Space-separated test names, each validated against the ladder's own list before anything
-      # runs — an unknown or renamed name is a HARD ERROR at dispatch rather than a filter that
-      # quietly matches nothing. Empty (the default) is the whole ladder.
-      chroma_ladder_tests:
-        description: "Ladder tests (chroma-memory-ladder only): space-separated subset, empty = all 16"
-        type: string
-        required: false
-        default: ""
-      # The ladder measures `q4` (`DEFAULT_TIER`) for every asserted row; the other two tiers are
-      # swept only by the per-cell coverage test, which reports absentees rather than demanding
-      # them. Downloading all three roughly quadruples the transfer for evidence nothing asserts,
-      # so widening this is opt-in.
-      chroma_ladder_tiers:
-        description: "Ladder tiers (chroma-memory-ladder only): space-separated subset of q4 q8 bf16"
-        type: string
-        required: false
-        default: "q4"
       # sc-24446 — the decode-speedups campaign matrix (`decode-speedups-bench` only): one JSON
       # document of rows, each a snapshot (`qwen38` / `bonsai-mlx` name the repository-variable
       # snapshots; any other model is an absolute path) and its `SPECULATIVE_BENCH_*` knobs. The
@@ -302,9 +263,6 @@ concurrency:
 #
 # Deliberately workflow-level, so the Windows CUDA real-weight jobs get the same treatment: the
 # mechanism is `clean: true` plus a persistent runner, which is exactly their situation too.
-# The two Chroma jobs keep their own `${{ runner.temp }}` target dirs — those are per-run by
-# design (sc-16462 builds a tier from source and must not see a previous run's artifacts).
-#
 # Cargo keys artifacts by profile and features, so the weekly `--release` lane and any debug
 # build coexist here rather than evicting each other. The cost is a persistent tens-of-GB
 # directory per box; `nax-macos` was at 247 GiB free when this landed. If a box ever runs short,
@@ -475,147 +433,7 @@ jobs:
           path: ${{ runner.temp }}/ios-prequant-receipt.json
           if-no-files-found: error
 
-  # SC-16462: build the complete packed Chroma tier from the exact currently-shipped bf16 source,
-  # then prove progressive T5/VAE packed-vs-load-time identity, component quality, T5 residency,
-  # and a coherent end-to-end render for base/HD/Flash at q4 and q8. Publication is a separate,
-  # explicit mode of the same green lane; it fails closed on the expected current Hub revision and
-  # runner-local HF auth.
-  mlx-chroma-auxiliary:
-    needs: validate-selection
-    defaults:
-      run:
-        shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 21600 -- /bin/bash -e {0}
-    name: Chroma packed auxiliaries (${{ matrix.model }})
-    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'chroma-auxiliary'
-    runs-on: [self-hosted, macOS, ARM64, rw-chroma]
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - model: chroma1_base
-            repository: SceneWorks/chroma1-base-mlx
-            source_revision: e7330dda29d00ffdeeb719b28e92ee74cff0884c
-          - model: chroma1_hd
-            repository: SceneWorks/chroma1-hd-mlx
-            source_revision: 9d99afe1ebca67032476756bc70d4a7152bc1bd5
-          - model: chroma1_flash
-            repository: SceneWorks/chroma1-flash-mlx
-            source_revision: 6a9cb6178709559461506bf247f708d0d1008d00
-    env:
-      CHROMA_MODEL: ${{ matrix.model }}
-      CHROMA_REPOSITORY: ${{ matrix.repository }}
-      CHROMA_SOURCE_REVISION: ${{ matrix.source_revision }}
-    steps:
-      - shell: bash
-        name: Validate publication authorization
-        if: inputs.publish_chroma_artifacts && (inputs.chroma_model == 'all' || inputs.chroma_model == matrix.model)
-        env:
-          CHROMA_PUBLISH_CONFIRMATION: ${{ inputs.chroma_publish_confirmation }}
-        run: |
-          if [[ "$CHROMA_PUBLISH_CONFIRMATION" != "sc-16462" ]]; then
-            echo "Publishing requires chroma_publish_confirmation=sc-16462" >&2
-            exit 1
-          fi
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-      - name: Toolchain versions
-        run: rustc --version && cargo --version
-      - name: Materialize the exact shipped bf16 source
-        if: inputs.chroma_model == 'all' || inputs.chroma_model == matrix.model
-        env:
-          PYTHONPATH: ${{ runner.temp }}/huggingface-hub
-        run: source scripts/ci/real-weights/mlx-chroma-auxiliary/materialize-the-exact-shipped-bf16-source.sh
-      - name: Build and validate packed q4/q8 tiers
-        if: inputs.chroma_model == 'all' || inputs.chroma_model == matrix.model
-        env:
-          SC16462_MODEL: ${{ matrix.model }}
-          SC16462_OUT: ${{ runner.temp }}/chroma-packed-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.model }}
-          CHROMA_PACKED_ROOT: ${{ runner.temp }}/chroma-packed-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.model }}
-          CHROMA_PAYLOAD_MANIFEST: ${{ runner.temp }}/chroma-sc16462-payload-sha256.json
-          CARGO_TARGET_DIR: ${{ runner.temp }}/target-chroma-sc16462
-        run: source scripts/ci/real-weights/mlx-chroma-auxiliary/build-and-validate-packed-q4-q8-tiers.sh
-
-      - name: Upload Chroma calibration evidence
-        if: always() && (inputs.chroma_model == 'all' || inputs.chroma_model == matrix.model)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: chroma-sc16462-${{ matrix.model }}
-          if-no-files-found: error
-          path: |
-            ${{ runner.temp }}/chroma-sc16462-identity.jsonl
-            ${{ runner.temp }}/chroma-sc16462-comparison.jsonl
-            ${{ runner.temp }}/chroma-sc16462-payload-sha256.json
-
-  # Publication cannot begin until every Base/HD/Flash validation leg above is green. Each repo
-  # receives q4+q8 in one parent-guarded commit. A retry explicitly verifies an already-published
-  # repo byte-for-byte and treats it as success, making a cross-repository partial run resumable.
-  mlx-chroma-publish:
-    defaults:
-      run:
-        shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 21600 -- /bin/bash -e {0}
-    name: Publish Chroma packed auxiliaries (${{ matrix.model }})
-    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'chroma-auxiliary' && inputs.publish_chroma_artifacts && inputs.chroma_model == 'all'
-    needs: mlx-chroma-auxiliary
-    runs-on: [self-hosted, macOS, ARM64, rw-chroma]
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - model: chroma1_base
-            repository: SceneWorks/chroma1-base-mlx
-            source_revision: e7330dda29d00ffdeeb719b28e92ee74cff0884c
-          - model: chroma1_hd
-            repository: SceneWorks/chroma1-hd-mlx
-            source_revision: 9d99afe1ebca67032476756bc70d4a7152bc1bd5
-          - model: chroma1_flash
-            repository: SceneWorks/chroma1-flash-mlx
-            source_revision: 6a9cb6178709559461506bf247f708d0d1008d00
-    env:
-      CHROMA_MODEL: ${{ matrix.model }}
-      CHROMA_REPOSITORY: ${{ matrix.repository }}
-      CHROMA_SOURCE_REVISION: ${{ matrix.source_revision }}
-    steps:
-      - shell: bash
-        name: Validate publication authorization
-        env:
-          CHROMA_PUBLISH_CONFIRMATION: ${{ inputs.chroma_publish_confirmation }}
-        run: |
-          if [[ "$CHROMA_PUBLISH_CONFIRMATION" != "sc-16462" ]]; then
-            echo "Publishing requires chroma_publish_confirmation=sc-16462" >&2
-            exit 1
-          fi
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-      - name: Download the validated payload manifest
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: chroma-sc16462-${{ matrix.model }}
-          path: ${{ runner.temp }}/chroma-sc16462-validated-${{ matrix.model }}
-      - name: Rebuild the validated payload from the immutable source
-        env:
-          CHROMA_BUILT: ${{ runner.temp }}/chroma-publish-built-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.model }}
-          CHROMA_PACKED: ${{ runner.temp }}/chroma-publish-packed-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.model }}
-          CHROMA_VALIDATED_MANIFEST: ${{ runner.temp }}/chroma-sc16462-validated-${{ matrix.model }}/chroma-sc16462-payload-sha256.json
-          CARGO_TARGET_DIR: ${{ runner.temp }}/target-chroma-sc16462-publish
-          PYTHONPATH: ${{ runner.temp }}/huggingface-hub
-        run: source scripts/ci/real-weights/mlx-chroma-publish/rebuild-the-validated-payload-from-the-immutable-source.sh
-      - name: Publish or verify the complete q4/q8 replacement
-        env:
-          CHROMA_PACKED: ${{ runner.temp }}/chroma-publish-packed-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.model }}
-          PYTHONPATH: ${{ runner.temp }}/huggingface-hub
-          CHROMA_REPORT: ${{ runner.temp }}/chroma-sc16462-artifact-${{ matrix.model }}.json
-        run: source scripts/ci/real-weights/mlx-chroma-publish/publish-or-verify-the-complete-q4-q8-replacement.sh
-      - name: Upload immutable artifact report
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: chroma-sc16462-artifact-${{ matrix.model }}
-          if-no-files-found: error
-          path: ${{ runner.temp }}/chroma-sc16462-artifact-${{ matrix.model }}.json
-
-  # SC-18325: correctness-only production-latent tiled-decode admission. These three profiles are
+  # SC-18325: correctness-only production-latent tiled-decode admission. These two profiles are
   # manual dispatch only. They do not invoke a memory ladder, read clocks/allocator/process state,
   # or create calibration/performance data; the collector rejects every field outside the semantic
   # latent/output SHA + max-RGB allowlist before sealing ABI-2 policy rows.
@@ -751,183 +569,6 @@ jobs:
           path: |
             ${{ runner.temp }}/decode-quality-v2-sdxl-${{ matrix.model.id }}-${{ matrix.candidate.geometry }}.log
             ${{ runner.temp }}/decode-quality-v2-sdxl-${{ matrix.model.id }}-${{ matrix.candidate.geometry }}-policies.json
-
-  mlx-decode-quality-chroma:
-    needs: validate-selection
-    defaults:
-      run:
-        shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 43200 -- /bin/bash -e {0}
-    name: Decode quality admission (${{ matrix.model.id }} ${{ matrix.candidate.geometry }})
-    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'decode-quality-chroma'
-    runs-on: [self-hosted, macOS, ARM64, rw-chroma]
-    timeout-minutes: 720
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        model:
-          - id: chroma1_base
-            repository: SceneWorks/chroma1-base-mlx
-            source_revision: e7330dda29d00ffdeeb719b28e92ee74cff0884c
-            steps: 40
-            guidance: 3.0
-          - id: chroma1_hd
-            repository: SceneWorks/chroma1-hd-mlx
-            source_revision: 9d99afe1ebca67032476756bc70d4a7152bc1bd5
-            steps: 40
-            guidance: 3.0
-          - id: chroma1_flash
-            repository: SceneWorks/chroma1-flash-mlx
-            source_revision: 6a9cb6178709559461506bf247f708d0d1008d00
-            steps: 12
-            guidance: 1.0
-        candidate:
-          - { geometry: "768x768", value: "768x768:640:192" }
-          - { geometry: "1024x1024", value: "1024x1024:832:256" }
-          - { geometry: "1280x720", value: "1280x720:576:192" }
-          - { geometry: "720x1280", value: "720x1280:576:192" }
-    env:
-      QUALITY_MODEL: ${{ matrix.model.id }}
-      QUALITY_REPOSITORY: ${{ matrix.model.repository }}
-      QUALITY_SOURCE_REVISION: ${{ matrix.model.source_revision }}
-      DECODE_QUALITY_TIER: q4
-      DECODE_QUALITY_STEPS: ${{ matrix.model.steps }}
-      DECODE_QUALITY_GUIDANCE: ${{ matrix.model.guidance }}
-      DECODE_QUALITY_CANDIDATES: ${{ matrix.candidate.value }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-      - name: Toolchain versions
-        if: inputs.chroma_model == 'all' || inputs.chroma_model == matrix.model.id
-        run: rustc --version && cargo --version && python3.12 --version
-      - name: Materialize exact Chroma q4 snapshot
-        if: inputs.chroma_model == 'all' || inputs.chroma_model == matrix.model.id
-        env:
-          PYTHONPATH: ${{ runner.temp }}/huggingface-hub
-        run: source scripts/ci/real-weights/mlx-decode-quality-chroma/materialize-exact-chroma-q4-snapshot.sh
-      - name: Run production-latent quality admission
-        if: inputs.chroma_model == 'all' || inputs.chroma_model == matrix.model.id
-        env:
-          CHROMA_QUALITY_ENTRY: ${{ env.QUALITY_MODEL }}
-          DECODE_QUALITY_SOURCE_REVISION: ${{ env.QUALITY_SOURCE_REVISION }}
-          QUALITY_GEOMETRY: ${{ matrix.candidate.geometry }}
-        run: source scripts/ci/real-weights/mlx-decode-quality-chroma/run-production-latent-quality-admission.sh
-      - name: Upload semantic quality receipts
-        if: always() && (inputs.chroma_model == 'all' || inputs.chroma_model == matrix.model.id)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: decode-quality-v2-chroma-${{ matrix.model.id }}-${{ matrix.candidate.geometry }}
-          if-no-files-found: error
-          path: |
-            ${{ runner.temp }}/decode-quality-v2-chroma-${{ matrix.model.id }}-${{ matrix.candidate.geometry }}.log
-            ${{ runner.temp }}/decode-quality-v2-chroma-${{ matrix.model.id }}-${{ matrix.candidate.geometry }}-policies.json
-
-  # SC-15520: the Chroma1 memory ladder on real weights.
-  #
-  # WHY THIS EXISTS. Every number the ladder publishes — the rung peaks, the rung-2 drift verdict,
-  # the rung-4 attribution — was measured by hand on a developer Mac and verifiable nowhere else:
-  # `CHROMA_LADDER_*` appeared in no workflow, so nothing in CI ever executed these 16 tests. That
-  # is not a coverage gap in the abstract. Four separate instrument defects reached `main` through
-  # it, and the fourth was a live mutation (`measure()` scaled every peak by `1 + steps/100`) that
-  # survived a push and a merge because no lane would have run the test it reddened. A measured
-  # claim that CI cannot re-take is a claim nobody can check.
-  #
-  # MANUAL DISPATCH IS THE POINT, not a limitation. This is hours of Metal time on a shared box;
-  # it should be runnable and discoverable on demand, not on every push.
-  #
-  # SPLITTING. Two axes, both already the house pattern. `chroma_model` picks the entry (the
-  # matrix leg, exactly as `chroma-auxiliary` does) and `chroma_ladder_tests` picks tests within
-  # one. The entry axis is the intended default split and the matrix runs `max-parallel: 1` —
-  # three legs of one entry each, never one leg of three.
-  #
-  # MEASURED, not estimated (chroma1_base q4 1024², 2026-08-06, this machine). All 16 tests for ONE
-  # entry are ~2.96 h, which fits the 360-minute timeout with roughly 2x margin:
-  #
-  #   identical_requests_reproduce_once_the_allocator_has_settled   44m 06s   <- 8 x 28-step renders
-  #   transformer_window_sweep_and_streamed_output_identity         24m 27s
-  #   the_window_component_scopes_are_measured_not_inherited        19m 51s
-  #   the_rung_two_drift_margin_is_resampled_across_seeds           26m 27s   <- 5 x 28-step renders
-  #   decode_tile_mechanism_sweep_on_the_production_latent          ~17m
-  #   the_full_ladder_renders_under_a_memory_cap                    13m 58s
-  #   the_rung_four_saving_is_inside_the_block_weight_set           10m 03s
-  #   staged_residency_bounds_the_request_peak_and_preserves_output  9m 21s
-  #   the_request_peak_is_step_independent                           5m 12s
-  #   attention_chunking_is_measured_at_the_dit_seam                ~4m
-  #   every_cached_entry_and_tier_publishes_its_own_evidence          2m 18s
-  #   the six refusal / domain / precondition / phase tests          < 20s each
-  #
-  # So one ENTRY fits one job, but `chroma_model: all` is ~9 h of wall clock on a box three other
-  # lanes queue behind. Dispatch one entry at a time unless a night is genuinely free, and reach
-  # for `chroma_ladder_tests` when only part of the ladder is in question — the top four rows are
-  # 80% of the cost.
-  #
-  # EVERY test is named and run with `--exact`, and each is required to report exactly one passing
-  # test. A filter that matches nothing makes libtest print "0 passed" and cargo exit 0, which is
-  # the silent green this lane exists to prevent — the same guard the qwen-image and krea lanes use.
-  mlx-chroma-memory-ladder:
-    needs: validate-selection
-    defaults:
-      run:
-        shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 21600 -- /bin/bash -e {0}
-    name: Chroma memory ladder (${{ matrix.model }})
-    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'chroma-memory-ladder'
-    runs-on: [self-hosted, macOS, ARM64, rw-chroma]
-    timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      # One entry at a time: `rw-chroma` is a single box shared with three other lanes, and two
-      # concurrent Metal workloads on one device is the documented SIGSEGV.
-      max-parallel: 1
-      matrix:
-        include:
-          - model: chroma1_base
-            repository: SceneWorks/chroma1-base-mlx
-            source_revision: e7330dda29d00ffdeeb719b28e92ee74cff0884c
-          - model: chroma1_hd
-            repository: SceneWorks/chroma1-hd-mlx
-            source_revision: 9d99afe1ebca67032476756bc70d4a7152bc1bd5
-          - model: chroma1_flash
-            repository: SceneWorks/chroma1-flash-mlx
-            source_revision: 6a9cb6178709559461506bf247f708d0d1008d00
-    env:
-      CHROMA_MODEL: ${{ matrix.model }}
-      CHROMA_REPOSITORY: ${{ matrix.repository }}
-      CHROMA_SOURCE_REVISION: ${{ matrix.source_revision }}
-      CHROMA_LADDER_TESTS: ${{ inputs.chroma_ladder_tests }}
-      CHROMA_LADDER_TIERS: ${{ inputs.chroma_ladder_tiers }}
-      # The harness resolves the entry under test through this; `representative()` panics on any
-      # value outside the three catalog entries, so a matrix typo fails rather than silently
-      # measuring base three times.
-      CHROMA_LADDER_ENTRY: ${{ matrix.model }}
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-      - name: Toolchain versions
-        run: rustc --version && cargo --version && python3.12 --version
-      # No `report_runner_disk_headroom.sh` step here, deliberately. That script reports on the
-      # `~/`-relative snapshot VARIABLES a lane resolves through `resolve_snapshot_paths.py`, and
-      # this lane resolves none: like `chroma-auxiliary`, it materializes through the runner's own
-      # Hugging Face cache rather than a resolved variable. Reporting headroom without a
-      # resolved path is what `test_every_resolving_lane_reports_what_it_costs` forbids.
-      #
-      # Validate the dispatch inputs BEFORE the download, so a typo costs seconds rather than a
-      # 14 GiB transfer and a runner-hour. Both lists are checked against the real names.
-      - name: Validate ladder dispatch inputs
-        if: inputs.chroma_model == 'all' || inputs.chroma_model == matrix.model
-        run: source scripts/ci/real-weights/mlx-chroma-memory-ladder/validate-ladder-dispatch-inputs.sh
-      - name: Materialize the pinned Chroma snapshot
-        if: inputs.chroma_model == 'all' || inputs.chroma_model == matrix.model
-        env:
-          PYTHONPATH: ${{ runner.temp }}/huggingface-hub
-        run: source scripts/ci/real-weights/mlx-chroma-memory-ladder/materialize-the-pinned-chroma-snapshot.sh
-      - name: Run the memory ladder
-        if: inputs.chroma_model == 'all' || inputs.chroma_model == matrix.model
-        run: source scripts/ci/real-weights/mlx-chroma-memory-ladder/run-the-memory-ladder.sh
-      - name: Upload ladder measurement logs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: chroma-memory-ladder-${{ matrix.model }}
-          if-no-files-found: warn
-          path: ${{ runner.temp }}/chroma-ladder-*.log
 
   mlx-sana-drift-ceiling:
     needs: validate-selection
@@ -4433,7 +4074,7 @@ jobs:
           IRIS_OUT: ${{ runner.temp }}/iris-depth-train-evidence
           # The test's temp root (its 12 GB export), applied to the test process only.
           IRIS_TMPDIR: ${{ runner.temp }}
-          # Own target dir (as `mlx-chroma-auxiliary`), so a stripped artifact never lingers.
+          # Own target dir, so a stripped artifact never lingers.
           CARGO_TARGET_DIR: ${{ runner.temp }}/target-iris-depth-train
           # Rust 1.96/LLVM 22 can mis-strip macOS proc-macro dylibs into E0463
           # (rust-lang/rust#157750) — what failed this job's builds; keep the release build

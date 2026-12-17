@@ -1164,7 +1164,7 @@ class CrossBackendGeometryTests(unittest.TestCase):
     def test_whitespace_inside_a_string_is_content_not_layout(self) -> None:
         """The pre-existing space strip compounded the two rules above: `"euler a"` is a sampler
         name and `"eulera"` is not one, and `DEFAULT_SAMPLER` is a real cross-backend comparison in
-        this tree (`chroma` carries an exemption for it)."""
+        this tree."""
         self.assertNotEqual(
             self.gate._normalize_const_value('"euler a"'),
             self.gate._normalize_const_value('"eulera"'),

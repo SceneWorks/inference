@@ -7,9 +7,6 @@
 //! SC16632_ROUTE=flux1_dev SC16632_SNAPSHOT=/path/to/flux1-dev/q4 ...
 //! SC16632_ROUTE=flux1_dev_control SC16632_SNAPSHOT=/path/to/flux1-dev/q4 \
 //!   SC16632_CONTROL=/path/to/control.safetensors ...
-//! SC16632_ROUTE=chroma1_hd SC16632_SNAPSHOT=/path/to/chroma-hd/q4 ...
-//! SC16632_ROUTE=chroma1_base SC16632_SNAPSHOT=/path/to/chroma-base/q4 ...
-//! SC16632_ROUTE=chroma1_flash SC16632_SNAPSHOT=/path/to/chroma-flash/q4 ...
 //! SC16632_ROUTE=pulid_flux SC16632_SNAPSHOT=/path/to/flux1-dev/q4 \
 //!   SC16632_ID_ENCODER=/path/to/pulid.safetensors SC16632_EVA=/path/to/eva.safetensors \
 //!   SC16632_FACE_DIR=/path/to/face-dir SC16632_REFERENCE=/path/to/face.png ...
@@ -19,8 +16,7 @@
 //! `323fd12d79f78ad444e882e8d8e871914584f2b9`, official FLUX.1-schnell to revision
 //! `741f7c3ce8b383c54771c7003378a50191e9efe9`, and the Shakker Union-Pro 2.0 control overlay to
 //! revision `5d700aaad96c5ddcdf8a38ef9b22a82aac2c38e5` (4,281,779,224 bytes, SHA-256
-//! `9d03f63f36206bab2f36aed5cfedc8693c2881397534e9d5f9ae9a0a41362517`). Chroma revisions and
-//! their exact official-FLUX.1 VAE lineage are recorded in `mlx_gen_flux::preview`.
+//! `9d03f63f36206bab2f36aed5cfedc8693c2881397534e9d5f9ae9a0a41362517`).
 //!
 //! PuLID used `guozinan/PuLID` revision `492b1451255dc9d9bc3c857259690b5f8b998d4a`, the converted
 //! EVA/face components at revisions `78ef91f977eae16d66fb191caf003154b7a0a0b8` and
@@ -94,11 +90,7 @@ fn request(route: &str, preview: PreviewSink) -> GenerationRequest {
         },
         negative_prompt: true_cfg.map(|_| "blurry, distorted".into()),
         guidance: matches!(route, "flux1_dev" | "flux1_dev_control" | "pulid_flux").then_some(1.0),
-        true_cfg: if route.starts_with("chroma1_") {
-            Some(1.0)
-        } else {
-            true_cfg
-        },
+        true_cfg,
         width: WIDTH,
         height: HEIGHT,
         steps: Some(STEPS),
@@ -170,9 +162,6 @@ fn registered_route_emits_exact_step_cadence_without_changing_output() {
             "flux1_schnell",
             "flux1_dev",
             "flux1_dev_control",
-            "chroma1_hd",
-            "chroma1_base",
-            "chroma1_flash",
             "pulid_flux",
         ]
         .contains(&route.as_str()),
