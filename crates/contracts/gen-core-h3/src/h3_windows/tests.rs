@@ -1105,3 +1105,75 @@ fn external_front_and_inherited_tail_keep_a_genuine_first_target() {
         );
     }
 }
+
+#[test]
+fn temporary_front_excludes_only_one_video_owner_and_preserves_all_audio_owners() {
+    use gen_core::h3_protection::{H3SceneAnchor, H3SceneFrame};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut job = job(workspace.path());
+    job.total_frames = 158;
+    job.window_frames = 124;
+    job.overlap_frames = 107;
+    let mut req = request();
+    req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+        front: Some(H3SceneAnchor {
+            frame: H3SceneFrame::Origin,
+            start_step: 2,
+        }),
+        ..Default::default()
+    }));
+    let plan = H3WindowPlan::new(&req, &job).unwrap();
+    let mut backend = Backend {
+        anchor_delay: Some(2),
+        poison_front: true,
+        ..Default::default()
+    };
+    execute(&req, &job, &mut backend, &mut Evidence::default()).unwrap();
+    let eval = |window, step| -> &H3WindowLatents {
+        &backend
+            .evaluations
+            .iter()
+            .find(|(w, s, p, _)| (*w, *s, *p) == (window, step, H3WindowPhase::Blend))
+            .unwrap()
+            .3
+    };
+    for audio in [false, true] {
+        let span = |window: usize| {
+            let physical = &plan.windows()[window];
+            if audio {
+                physical.audio_latents.clone()
+            } else {
+                physical.video_latents.clone()
+            }
+        };
+        let row = span(2).start;
+        let sample = |window, step| {
+            let inputs = eval(window, step);
+            let values = if audio { &inputs.audio } else { &inputs.video };
+            values[row - span(window).start]
+        };
+        let owners = if audio { 3 } else { 2 };
+        let at_handoff = sample(0, 2);
+        let weight = |owner| plan.weight(owner, row, audio);
+        let total = (0..owners).map(weight).sum::<f64>();
+        let scale = if audio { 0.09 } else { 0.23 };
+        let expected_velocity = (0..owners)
+            .map(|owner| weight(owner) * f64::from(at_handoff * scale + owner as f32 * 0.3))
+            .sum::<f64>()
+            / total;
+        let schedule = if audio {
+            plan.schedule().audio()
+        } else {
+            plan.schedule().video()
+        };
+        let (sigma, ratio) = schedule.euler_coefficients(2).unwrap();
+        let expected =
+            ratio * at_handoff + (1.0 - ratio) * (at_handoff + sigma * expected_velocity as f32);
+        assert!((sample(0, 3) - expected).abs() < 1e-6);
+        for owner in 1..3 {
+            assert_eq!(sample(owner, 2).to_bits(), at_handoff.to_bits());
+            assert_eq!(sample(owner, 3).to_bits(), sample(0, 3).to_bits());
+        }
+    }
+}
