@@ -1211,6 +1211,7 @@ impl JointDit {
     pub(crate) fn prepare_window_protection(
         &mut self,
         plan: Option<&gen_core_h3::h3_protection::H3ProtectionPlan>,
+        layout: &PackedLayout,
         video_features: i32,
         prefix_noise: Option<Array>,
         schedule: &crate::denoise::JointSchedule,
@@ -1219,7 +1220,7 @@ impl JointDit {
         self.protected_video = match plan {
             Some(plan) => ProtectedVideo::prepare_for_plan(
                 plan,
-                &self.layout,
+                layout,
                 &self.dit.rope,
                 video_features,
                 prefix_noise,
@@ -1430,9 +1431,9 @@ impl JointVelocity for JointDit {
         let protected = self
             .protected_video
             .as_ref()
-            .map(|video| video.model_call(step, &self.layout, &self.tables))
+            .map(|video| video.model_call(step, step.layout, &self.tables))
             .transpose()?;
-        let layout = protected.as_ref().map_or(&self.layout, |call| call.layout);
+        let layout = protected.as_ref().map_or(step.layout, |call| call.layout);
         if self.veda.is_none() {
             if let Some(report) = &self.veda_report {
                 let mut report = report.borrow_mut();
@@ -1558,7 +1559,7 @@ impl JointVelocity for JointDit {
             if call.context_noised {
                 applied.noised_steps.push(step.index);
             }
-            return Ok((call.strip_trailing(video, &self.layout)?, audio));
+            return Ok((call.strip_trailing(video, step.layout)?, audio));
         }
         Ok((video, audio))
     }

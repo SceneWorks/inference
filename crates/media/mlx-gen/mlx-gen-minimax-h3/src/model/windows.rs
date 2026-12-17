@@ -1,5 +1,6 @@
 //! Native MLX conditioning, prediction and decode for the shared H3 timeline sampler.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -112,6 +113,7 @@ impl MiniMaxH3 {
             active: None,
             origin: None,
             decoding: false,
+            last_clean_motion: (0, 0),
             on_progress,
         };
         run_windows(
@@ -324,6 +326,7 @@ struct WindowBackend<'a> {
     active: Option<ActiveConditioning>,
     origin: Option<f64>,
     decoding: bool,
+    last_clean_motion: (usize, usize),
     on_progress: &'a mut dyn FnMut(Progress),
 }
 
@@ -558,15 +561,28 @@ impl H3WindowBackend for WindowBackend<'_> {
         step: &H3WindowStep,
         latents: &H3WindowLatents,
         scene: Option<&H3WindowScene>,
+        clean_motion: Option<&H3WindowLatents>,
     ) -> GenResult<H3WindowLatents> {
         self.decoding = false;
+        self.last_clean_motion = (0, 0);
         self.bind(window)?;
         let targets = self.upload_targets(window, latents)?;
         let conditioning = self.active.as_ref().expect("the current window is bound");
-        let layout = &conditioning.layout;
-        let video = prepend_condition_rows(layout, conditioning.video.as_ref(), &targets.video)?;
+        let mut layout = Cow::Borrowed(&conditioning.layout);
+        let video = prepend_condition_rows(&layout, conditioning.video.as_ref(), &targets.video)?;
         let audio =
-            prepend_condition_audio_rows(layout, conditioning.audio.as_ref(), &targets.audio)?;
+            prepend_condition_audio_rows(&layout, conditioning.audio.as_ref(), &targets.audio)?;
+        let mut model_view = MlxH3AvState::new(video, audio);
+        if let Some(clean_motion) = clean_motion {
+            let holds = crate::continuity::CarryRows::prepare_window_prefix(
+                layout.to_mut(),
+                clean_motion,
+                step.held_video_latents,
+                step.held_audio_latents,
+                &model_view,
+            )?;
+            model_view = holds.apply(model_view)?;
+        }
 
         let packed = self.geometry(window)?;
         let protection = self
@@ -588,6 +604,7 @@ impl H3WindowBackend for WindowBackend<'_> {
         };
         model.prepare_window_protection(
             protection.as_ref(),
+            &layout,
             self.packed.video_features as i32,
             prefix_noise,
             &self.schedule,
@@ -615,11 +632,11 @@ impl H3WindowBackend for WindowBackend<'_> {
             crate::step_curve::StepCurveVelocity::new(model, conditioning.curve.clone());
         let (video, audio) = predict_joint_step(
             &mut predictor,
-            layout,
+            &layout,
             &self.schedule,
             &self.adaln,
             step.index,
-            &MlxH3AvState::new(video, audio),
+            &model_view,
         )?;
         let targets = |values: &Array, prefix| -> Result<Array> {
             Ok(
@@ -644,11 +661,17 @@ impl H3WindowBackend for WindowBackend<'_> {
                 )));
             }
         }
+        if clean_motion.is_some() {
+            self.last_clean_motion = (step.held_video_latents, step.held_audio_latents);
+        }
         let windows = self.plan.windows().len();
         let current = match step.phase {
             H3WindowPhase::Early => Some(window.index * self.plan.handoff_step() + step.index + 1),
             H3WindowPhase::Blend => Some(step.index * windows + window.index + 1),
-            H3WindowPhase::Scene | H3WindowPhase::Preview => None,
+            H3WindowPhase::Scene
+            | H3WindowPhase::Context
+            | H3WindowPhase::FrontTarget
+            | H3WindowPhase::Preview => None,
         };
         if let Some(current) = current {
             (self.on_progress)(Progress::Step {
@@ -730,6 +753,10 @@ impl H3WindowBackend for WindowBackend<'_> {
         self.active
             .as_ref()
             .map(|active| active.observation.clone())
+    }
+
+    fn applied_clean_motion(&self) -> (usize, usize) {
+        self.last_clean_motion
     }
 
     fn applied_scene_front(&self, step: usize) -> bool {
