@@ -749,7 +749,10 @@ fn h3_native_long_chain_real() {
     );
     let output = required_path("MODEL_PROOF_OUTPUT_DIR");
     std::fs::create_dir_all(&output).unwrap();
-    let scratch = gen_core_testkit::long_chain::private_scratch(&output);
+    let configured_scratch =
+        std::env::var_os("LONG_CHAIN_SCRATCH_DIR").expect("stage private carry scratch");
+    let scratch =
+        gen_core_testkit::long_chain::private_scratch(&output, Path::new(&configured_scratch));
     let fixture = Fixture {
         family: "h3",
         backend: "mlx-metal",
