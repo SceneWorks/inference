@@ -9,12 +9,14 @@ use std::sync::{Arc, Mutex};
 use gen_core_h3::h3_continuity::prepare;
 use gen_core_h3::h3_protection_proof::{summarize_take, write_contact_sheet, write_float_wav};
 use mlx_gen::gen_core::generator::{ExecutionFact, ExecutionIdentity};
-use mlx_gen::gen_core::h3_continuity::{H3CarryInput, H3CarryState, H3Continuity, H3EndAnchor};
+use mlx_gen::gen_core::h3_continuity::{
+    clock_boundary, H3CarryInput, H3CarryState, H3Continuity, H3EndAnchor,
+};
 use mlx_gen::gen_core::h3_protection::{
     H3Protection, H3ProtectionAttention, H3SceneAnchor, H3SceneFrame, H3SceneSource,
 };
 use mlx_gen::gen_core::{
-    GenerationOutput, GenerationRequest, Generator, H3Checkpoint, VedaRequest,
+    AudioTrack, GenerationOutput, GenerationRequest, Generator, H3Checkpoint, VedaRequest,
 };
 use mlx_gen::media::Image;
 use serde_json::{json, Value};
@@ -36,6 +38,7 @@ const RESET_PROMPT: &str =
 
 struct RenderedTake {
     state: H3CarryState,
+    audio: AudioTrack,
     scene_first: Option<Image>,
     last_retained: Image,
     preview: Vec<Image>,
@@ -59,9 +62,9 @@ fn protection(context_noise: f32, attention: bool) -> H3Protection {
 }
 
 struct Take<'a> {
-    name: &'static str,
+    name: &'a str,
     seed: u64,
-    prompt: &'static str,
+    prompt: &'a str,
     from: Option<&'a RenderedTake>,
     end: Option<&'a H3CarryState>,
     protection: Option<H3Protection>,
@@ -246,7 +249,8 @@ fn render(
     assert_eq!(state.metadata().start_frame, start);
     assert_eq!(state.metadata().sampling.seed, take.seed);
     assert_eq!(state.metadata().sampling.steps, STEPS as usize);
-    let expected_pcm = if start == 85 { 165_334 } else { 165_333 };
+    let expected_pcm = (clock_boundary(start + FRAMES as u64, 32_000).unwrap()
+        - clock_boundary(start, 32_000).unwrap()) as usize;
     assert_eq!(audio.samples.len(), expected_pcm * 2);
     let outgoing = (FRAMES as usize) - REGENERATE - 1;
     let incoming = if take.from.is_some() {
@@ -282,6 +286,7 @@ fn render(
     });
     RenderedTake {
         state,
+        audio,
         scene_first: take.from.is_none().then(|| frames[0].clone()),
         last_retained: frames[outgoing].clone(),
         preview,
@@ -700,4 +705,127 @@ fn assert_explicit_attention() {
             );
         }
     }
+}
+
+impl gen_core_testkit::long_chain::Take for RenderedTake {
+    fn record(&self) -> &Value {
+        &self.receipt
+    }
+
+    fn previews(&self, predecessor: Option<&Self>) -> [&Image; 4] {
+        [
+            predecessor.map_or(&self.preview[0], |take| &take.last_retained),
+            &self.preview[1],
+            &self.preview[2],
+            &self.preview[3],
+        ]
+    }
+
+    fn audio(&self) -> &AudioTrack {
+        &self.audio
+    }
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn h3_native_long_chain_real() {
+    use gen_core_testkit::long_chain::{hash_rows, run, Arm, Fixture};
+
+    const FQN: &str = "protection_real::h3_native_long_chain_real";
+    assert_eq!(
+        std::env::var("MODEL_INFERENCE_CASE_FQN").as_deref(),
+        Ok(FQN)
+    );
+    let output = required_path("MODEL_PROOF_OUTPUT_DIR");
+    std::fs::create_dir_all(&output).unwrap();
+    let scratch = tempfile::tempdir_in(output.parent().expect("proof workspace")).unwrap();
+    let fixture = Fixture {
+        family: "h3",
+        backend: "mlx-metal",
+        width: WIDTH,
+        height: HEIGHT,
+        frames: FRAMES as usize,
+        overlap: OVERLAP,
+        regenerate: REGENERATE,
+        audio_hold: AUDIO_HOLD,
+        sample_rate: 32_000,
+        steps: &[4],
+        seed: 7545,
+        parent_prompt: PARENT_PROMPT,
+        subject: "A person in a red coat keeps speaking calmly while moving.",
+        takes_env: "H3_LONG_CHAIN_TAKES",
+        full_ablation: true,
+    };
+    gen_core_testkit::long_chain::take_count(fixture);
+    let (spec, _) = proof_spec(&output);
+    let generator = mlx_gen_minimax_h3::load(&spec).expect("load authenticated Q8 MiniMax-H3");
+    assert!(matches!(
+        mlx_rs::Stream::task_local_or_default()
+            .get_device()
+            .unwrap()
+            .get_type()
+            .unwrap(),
+        mlx_rs::DeviceType::Gpu
+    ));
+    crate::model_inference_device::record_model_inference_device();
+    let (_, receipt) = run(
+        &output,
+        fixture,
+        |link, previous, parent: Option<&RenderedTake>| {
+            let protection = if link.reset {
+                Some(H3Protection {
+                    scene: H3SceneSource::Reset,
+                    ..Default::default()
+                })
+            } else {
+                match link.arm {
+                    Arm::Protected => Some(H3Protection {
+                        front: Some(H3SceneAnchor {
+                            frame: H3SceneFrame::Origin,
+                            start_step: 2,
+                        }),
+                        ..Default::default()
+                    }),
+                    Arm::FullAblation => Some(protection(0.15, true)),
+                    Arm::Parent | Arm::Control => None,
+                }
+            };
+            let mut completed = render(
+                generator.as_ref(),
+                Take {
+                    name: &link.id,
+                    seed: link.seed,
+                    prompt: link.prompt,
+                    from: previous,
+                    end: None,
+                    protection,
+                },
+                parent.map(|take| &take.preview[0]),
+                &output,
+            );
+            let mut saved = tempfile::NamedTempFile::new_in(scratch.path()).unwrap();
+            completed.state.write_to(saved.as_file_mut()).unwrap();
+            let reopened =
+                H3CarryState::read_from(std::io::BufReader::new(saved.reopen().unwrap())).unwrap();
+            assert_eq!(reopened.digest(), completed.state.digest());
+            completed.state = reopened;
+            completed.receipt["scene_digest"] = json!(hash_rows(completed.state.scene_origin()));
+            completed.receipt["unheld_video_digest"] =
+                json!(hash_rows(completed.state.video_tail()));
+            completed.receipt["video_hold_exact"] = json!(previous.map(|_| true));
+            completed.receipt["audio_hold_exact"] = json!(previous.map(|_| true));
+            completed.receipt["h3_front_steps"] = completed.receipt["observed_protection"]
+                ["front_steps"]
+                .as_array()
+                .map_or_else(|| json!([]), |steps| json!(steps));
+            completed.receipt["ltx_scene_strength"] = json!(0.0);
+            completed
+        },
+    );
+    std::fs::write(
+        output.join("long_chain_receipt.json"),
+        serde_json::to_vec_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED {FQN}");
 }
