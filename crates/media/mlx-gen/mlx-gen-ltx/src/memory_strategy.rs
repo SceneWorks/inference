@@ -412,6 +412,137 @@ fn production_asset_declaration(
     })
 }
 
+/// Resolve window admission for direct loads without a calibrated public strategy, using
+/// the same source roles as the loaded-provider contract.
+pub(crate) fn window_asset_facts(spec: &LoadSpec) -> Result<MemoryAssetFacts> {
+    let gemma = crate::model::resolve_gemma_dir(spec.text_encoder.as_ref())?;
+    Ok(production_asset_declaration(spec, &gemma)?.facts)
+}
+
+pub(crate) fn window_transformer_weight_bound(
+    file: &std::path::Path,
+    original_transformer_and_upsampler: u64,
+    window: Option<u32>,
+    activation_width: u64,
+) -> Result<u64> {
+    use mlx_gen::asset_facts::{indexed_block_key, streamed_weight_facts, ResidentTensorBytes};
+    let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(file)?;
+    let stored = checked_sum(
+        "stored continuous transformer payload",
+        headers.iter().map(|header| header.data_bytes),
+    )?;
+    let mut tensors = Vec::with_capacity(headers.len());
+    for header in headers {
+        let projected = if header.is_float() && activation_width > 2 {
+            header.materialized_bytes(activation_width)?
+        } else {
+            header.data_bytes
+        };
+        tensors.push(ResidentTensorBytes {
+            name: header.name,
+            resident_bytes: if projected > header.data_bytes {
+                // Widening materializes the destination while the mapped source is still live.
+                checked_sum("widened transformer tensor", [projected, header.data_bytes])?
+            } else {
+                header.data_bytes
+            },
+        });
+    }
+    let total = match window {
+        Some(width) => streamed_weight_facts(&tensors, |name| {
+            indexed_block_key(name, "transformer_blocks.")
+        })?
+        .ok_or_else(|| {
+            mlx_gen::Error::Unsupported("LTX-2.3 continuous block storage is unpriced".into())
+        })?
+        .peak_bytes(Some(width)),
+        None => checked_sum(
+            "resident continuous transformer",
+            tensors.iter().map(|tensor| tensor.resident_bytes),
+        )?,
+    };
+    checked_sum(
+        "continuous transformer + upsampler",
+        [
+            total,
+            original_transformer_and_upsampler.saturating_sub(stored),
+        ],
+    )
+}
+
+pub(crate) fn window_adapter_bound(spec: &LoadSpec, stored: u64) -> Result<u64> {
+    let dense_overlays = spec
+        .adapters
+        .iter()
+        .try_fold(0u64, |total, spec| -> Result<u64> {
+            let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(&spec.path)?;
+            let keys = || headers.iter().map(|header| header.name.as_str());
+            let extra = if gen_core::weightsmeta::keys_contain_lokr(keys()) {
+                let facts = gen_core::memory_strategy::upcast_adapter_file_residency(
+                    &spec.path,
+                    4,
+                    gen_core::memory_strategy::UpcastLoraCopy::PerForward,
+                )
+                .ok_or_else(|| {
+                    mlx_gen::Error::Unsupported(
+                        "LTX-2.3 continuous LoKr projection size is unavailable".into(),
+                    )
+                })?;
+                facts
+                    .lokr
+                    .into_iter()
+                    .fold(facts.lokr_read_scratch_bytes, |total, dims| {
+                        // The MLX LTX loader reconstructs a dense [out,in] BF16 delta; keep
+                        // simultaneous F32 Kronecker and materialization temporaries in the bound.
+                        total.saturating_add(
+                            dims.a
+                                .saturating_mul(dims.b)
+                                .saturating_mul(dims.c)
+                                .saturating_mul(dims.d)
+                                .saturating_mul(12),
+                        )
+                    })
+            } else if gen_core::weightsmeta::keys_contain_loha(keys()) {
+                let factors: std::collections::BTreeMap<_, _> = headers
+                    .iter()
+                    .map(|header| (header.name.as_str(), header))
+                    .collect();
+                let mut bytes = 0u64;
+                for header in &headers {
+                    let name = header.name.strip_suffix(".hada_w1_a");
+                    let Some(name) = name else {
+                        continue;
+                    };
+                    let peer = format!("{name}.hada_w1_b");
+                    let (Some(&out), Some(&input)) = (
+                        header.shape.first(),
+                        factors
+                            .get(peer.as_str())
+                            .and_then(|header| header.shape.get(1)),
+                    ) else {
+                        return Err(mlx_gen::Error::Unsupported(
+                            "LTX-2.3 continuous LoHa projection size is unavailable".into(),
+                        ));
+                    };
+                    // Both Hadamard legs and their product may coexist before the BF16 residual.
+                    bytes = bytes.saturating_add(
+                        (out as u64).saturating_mul(input as u64).saturating_mul(16),
+                    );
+                }
+                if bytes == 0 {
+                    return Err(mlx_gen::Error::Unsupported(
+                        "LTX-2.3 continuous LoHa has no priceable linear projections".into(),
+                    ));
+                }
+                bytes
+            } else {
+                0
+            };
+            Ok(total.saturating_add(extra))
+        })?;
+    checked_sum("continuous overlay residency", [stored, dense_overlays])
+}
+
 fn quant_from_split(split: &SplitModel) -> Result<Option<Quant>> {
     if !split.quantized {
         return Ok(None);
