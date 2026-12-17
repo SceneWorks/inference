@@ -21,9 +21,13 @@ STARTS = (0, 153, 306)
 VALID_FRAMES = (192, 192, 176)
 PHYSICAL_FRAMES = 192
 SHEET = (768, 336)
+OUTPUT_ENDS = (172, 325, 482)
+MIN_MOTION_FRACTION = 0.01
 CONDITIONING = {"checkpoint": "base", "task": "t2va", "inputs": []}
 SCENE_PROTECTION = {"front_frame": "origin", "start_step": 2}
 SCENE_BOOTSTRAP = frozenset(((0, 2), (0, 3)))
+CONTEXT_FINISH = frozenset(((1, 2), (1, 3)))
+CLEAN_AV_CONTEXT = frozenset((window, step, 12, 65) for window in (1, 2) for step in (0, 1))
 EARLY = frozenset((window, step) for window in range(3) for step in (0, 1))
 LATE = frozenset((window, step) for window in range(3) for step in (2, 3))
 FUSIONS = frozenset((window, step) for window in (1, 2) for step in (2, 3))
@@ -34,9 +38,9 @@ def is_digest(value) -> bool:
     return isinstance(value, str) and SHA256.fullmatch(value) is not None
 
 
-def verify_pairs(actual, expected: frozenset, label: str) -> None:
+def verify_rows(actual, expected: frozenset, label: str, width: int = 2) -> None:
     if (not isinstance(actual, list) or len(actual) != len(expected)
-            or any(not isinstance(pair, list) or len(pair) != 2
+            or any(not isinstance(pair, list) or len(pair) != width
                    or any(type(index) is not int for index in pair) for pair in actual)
             or {tuple(pair) for pair in actual} != expected):
         raise ValueError(f"H3 window proof {label} does not cover its exact native evaluations")
@@ -49,12 +53,23 @@ def verify_run(run, resumed: bool) -> dict:
         raise ValueError(f"H3 window proof lacks timings for the {label} run")
     late = frozenset(pair for pair in LATE if pair[1] == 3) if resumed else LATE
     fusions = frozenset(pair for pair in FUSIONS if pair[1] == 3) if resumed else FUSIONS
-    verify_pairs(run.get("early_evaluations"), frozenset() if resumed else EARLY, f"{label} early")
-    verify_pairs(run.get("late_evaluations"), late, f"{label} late")
-    verify_pairs(run.get("scene_evaluations"), frozenset() if resumed else SCENE_BOOTSTRAP,
+    verify_rows(run.get("early_evaluations"), frozenset() if resumed else EARLY, f"{label} early")
+    verify_rows(run.get("late_evaluations"), late, f"{label} late")
+    verify_rows(run.get("scene_evaluations"), frozenset() if resumed else SCENE_BOOTSTRAP,
                  f"{label} scene bootstrap")
-    verify_pairs(run.get("scene_front_applications"), late, f"{label} scene front anchor")
-    verify_pairs(run.get("fusions"), fusions, f"{label} fusion")
+    verify_rows(run.get("scene_front_applications"), late, f"{label} scene front anchor")
+    verify_rows(run.get("context_evaluations"), frozenset() if resumed else CONTEXT_FINISH,
+                f"{label} clean context finish")
+    verify_rows(run.get("clean_av_context"), frozenset() if resumed else CLEAN_AV_CONTEXT,
+                f"{label} applied clean AV context", width=4)
+    verify_rows(run.get("front_target_evaluations"), frozenset(), f"{label} substituted front target")
+    excluded = frozenset((window, step, (1, 2, 1)[window]) for window, step in late)
+    verify_rows(run.get("excluded_front_video_planes"), excluded, f"{label} excluded substituted velocity", width=3)
+    origin = run.get("clean_origin")
+    if (not isinstance(origin, dict) or set(origin) != {"bootstrap_sha256", "decode_input_sha256"}
+            or not is_digest(origin["bootstrap_sha256"]) or origin["bootstrap_sha256"] != origin["decode_input_sha256"]):
+        raise ValueError(f"H3 window proof {label} did not decode the exact clean bootstrap first plane")
+    verify_rows(run.get("fusions"), fusions, f"{label} fusion")
     if not bounded_number(run.get("max_weight_sum_error"), 1e-6):
         raise ValueError(f"H3 window proof {label} fusion weights are not normalized")
     output = run.get("output")
@@ -105,11 +120,16 @@ def verify_receipt(value: dict, backend: str) -> dict:
     resumed = verify_run(value.get("resumed"), resumed=True)
     if uninterrupted != resumed:
         raise ValueError("H3 resumed video or PCM differs from the uninterrupted stream")
+    if value["uninterrupted"]["clean_origin"] != value["resumed"]["clean_origin"]:
+        raise ValueError("H3 resumed clean bootstrap differs from the uninterrupted first plane")
     return {"frames": uninterrupted["frames"], "video_sha256": uninterrupted["video_sha256"],
             "audio": uninterrupted["audio"], "checkpoint": checkpoint,
             "conditioning": value["conditioning"], "scene_protection": value["scene_protection"],
             "scene_observations": {
-                name: {key: value[name][key] for key in ("scene_evaluations", "scene_front_applications")}
+                name: {key: value[name][key] for key in ("scene_evaluations", "scene_front_applications",
+                                                               "context_evaluations", "clean_av_context",
+                                                               "front_target_evaluations", "excluded_front_video_planes",
+                                                               "clean_origin")}
                 for name in ("uninterrupted", "resumed")
             },
             "elapsed_seconds": {name: value[name]["elapsed_seconds"] for name in ("uninterrupted", "resumed")}}
@@ -122,13 +142,23 @@ def verify_artifacts(directory: Path, backend: str) -> dict:
     pixels = decode_contact_sheet((directory / "windows_contact_sheet.png").read_bytes(), size=SHEET)
     width, _ = SHEET
     stride, panel_width, panel_height = width * 3, width * 3 // 4, 112
+    motion = []
     for row in range(3):
         panels = tuple(bytearray() for _ in range(4))
         for y in range(row * panel_height, (row + 1) * panel_height):
             for panel, target in enumerate(panels):
                 offset = y * stride + panel * panel_width
                 target.extend(pixels[offset:offset + panel_width])
-        if all(panel == panels[0] for panel in panels[1:]):
+        pairs = zip(panels[:-1], panels[1:], strict=True)
+        changed_fraction = max(
+            sum(max(abs(left[i + channel] - right[i + channel]) for channel in range(3)) >= 2
+                for i in range(0, len(left), 3)) / (len(left) // 3)
+            for left, right in pairs
+        )
+        if changed_fraction < MIN_MOTION_FRACTION:
             raise ValueError(f"H3 window proof window {row} lacks visible changes across its previews")
-    verify_wav(directory / "continuous.wav", result["audio"])
+        motion.append(changed_fraction)
+    result["preview_motion_fraction"] = motion
+    result["audio_spans"] = verify_wav(directory / "continuous.wav", result["audio"],
+                                      span_ends=tuple(sample_boundary(end) for end in OUTPUT_ENDS))
     return result
