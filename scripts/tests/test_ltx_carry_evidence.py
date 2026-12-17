@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import struct
 from tempfile import TemporaryDirectory
@@ -55,8 +56,9 @@ def fixture_receipt():
         "schema_version": 1, "family": "ltx_2_3", "backend": "mlx-metal", "width": 384, "height": 256,
         "frames": 65, "fps": 24, "overlap_frames": 25, "regenerate_frames": 8, "audio_hold_frames": 12,
         "takes": rows, "clip_conditioning": {
-            "without_adapter_rejected": True, "with_adapter_rendered": True, "decoded_video_frames": 9,
-            "h3_rejected": True, "ltx25_rejected": True,
+            "without_adapter_rejected": True, "with_adapter_rendered": True, "decoded_video_frames": 65,
+            "ltx25_rejected": True, "appended_video_tokens": 48,
+            "ic_lora_applied_projections": 20, "ic_lora_applied_strength": 0.8,
         },
     }
 
@@ -106,6 +108,21 @@ class LtxCarryEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unmatched prompts"):
             evidence.verify_receipt(receipt, "mlx")
 
+    def test_decoded_clip_requires_actual_tokens_and_applied_adapter(self):
+        for field, invalid in (
+            ("decoded_video_frames", 64), ("appended_video_tokens", 0),
+            ("ic_lora_applied_projections", 0), ("ic_lora_applied_strength", 0.0),
+        ):
+            for missing in (False, True):
+                receipt = fixture_receipt()
+                clip = receipt["clip_conditioning"]
+                if missing:
+                    del clip[field]
+                else:
+                    clip[field] = invalid
+                with self.subTest(field=field, missing=missing), self.assertRaises(ValueError):
+                    evidence.verify_receipt(receipt, "mlx")
+
     def test_verified_windows_paths_are_required_at_successful_readers(self):
         rows = proof.select(self.rows, evidence.BINDINGS["candle-cuda"], "candle-cuda")
         pins = proof.bind_hub_snapshots(rows, {})
@@ -124,7 +141,8 @@ class LtxCarryEvidenceTests(unittest.TestCase):
             ]
             snapshots[slot] = {**pin, "status": "hub_content_verified", "files": files,
                                "path": str(folder / names[0] if slot == evidence.ADAPTER else folder),
-                               "manifest_sha256": hashed(slot)}
+                               "manifest_sha256": hashed(slot),
+                               "file_versions": {entry["path"]: [[1, 2, 0o100644, 1, 0, 0]] * 2 for entry in files}}
             for name in names:
                 if not (name.endswith(".safetensors") or name == "tokenizer.json"):
                     continue
@@ -138,27 +156,77 @@ class LtxCarryEvidenceTests(unittest.TestCase):
         evidence.verify_readers(snapshots, pins, "candle-cuda", receipts)
         codec = next(receipt for receipt in receipts if
                      receipt["items"][0]["absolute_lexical_path"]["display"].endswith("/vocoder.safetensors"))
+        codec["items"][0]["provenance"] = {"sha256": hashed("wrong")}
+        with self.assertRaisesRegex(ValueError, "reader digest differs"):
+            evidence.verify_readers(snapshots, pins, "candle-cuda", receipts)
+        del codec["items"][0]["provenance"]
         codec["items"][0]["absolute_lexical_path"]["display"] = "E:/untrusted/vocoder.safetensors"
         with self.assertRaisesRegex(ValueError, "vocoder.safetensors"):
             evidence.verify_readers(snapshots, pins, "candle-cuda", receipts)
 
+    def test_preflight_rejects_same_size_file_replacement_with_preserved_mtime(self):
+        rows = proof.select(self.rows, evidence.BINDINGS["mlx"], "mlx")
+        pins = proof.bind_hub_snapshots(rows, {})
+        with TemporaryDirectory() as temp:
+            snapshots = {}
+            for slot, pin in pins.items():
+                root = Path(temp) / slot
+                root.mkdir()
+                names = sorted(evidence.REQUIRED_FILES[slot]) if slot != evidence.ADAPTER else [pin["subfolder"]]
+                files, versions = [], {}
+                for name in names:
+                    local = root / name
+                    local.write_bytes(b"x")
+                    label = name if slot == evidence.ADAPTER else f"{pin['subfolder']}/{name}"
+                    files.append({"bytes": 1, "kind": "lfs_sha256", "path": label,
+                                  "digest": evidence.ADAPTER_SHA256 if slot == evidence.ADAPTER else hashed("x")})
+                    versions[label] = evidence.snapshot_file_version(local)
+                snapshots[slot] = {**pin, "status": "hub_content_verified", "files": files,
+                                   "path": str(root / names[0] if slot == evidence.ADAPTER else root),
+                                   "manifest_sha256": hashed(slot), "file_versions": versions}
+            evidence.verify_assets(snapshots, pins, "mlx", check_disk=True)
+            vocoder = Path(snapshots[evidence.MODEL]["path"]) / "vocoder.safetensors"
+            old = vocoder.stat()
+            replacement = Path(temp) / "replacement"
+            replacement.write_bytes(b"y")
+            os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+            replacement.replace(vocoder)
+            with self.assertRaisesRegex(ValueError, "changed after staging: vocoder.safetensors"):
+                evidence.verify_assets(snapshots, pins, "mlx", check_disk=True)
+            with self.assertRaisesRegex(ValueError, "Hub pinned content mismatch"):
+                evidence.verify_pinned_file(vocoder, {"bytes": 1, "path": vocoder.name, "kind": "lfs_sha256",
+                                                      "digest": hashed("x")})
+
     def test_media_validation_rejects_a_valid_header_with_corrupt_pixels_or_truncated_audio(self):
         with TemporaryDirectory() as directory:
             directory = Path(directory)
-            receipt, sheet, control, protected = (directory / name for name in evidence.ARTIFACTS)
+            receipt, sheet, control, protected, guide = (directory / name for name in evidence.ARTIFACTS)
             receipt.write_text(json.dumps(fixture_receipt()))
             sheet.write_bytes(png(768, 672, bytes(range(256)) * (768 * 672 * 3 // 256)))
+            guide_pixels = bytes(range(256)) * (768 * 112 * 3 // 256)
+            guide.write_bytes(png(768, 112, guide_pixels))
             for path in (control, protected):
                 with wave.open(str(path), "wb") as stream:
                     stream.setparams((2, 2, 48000, 0, "NONE", ""))
                     stream.writeframes(struct.pack("<hh", 500, -500) * 290000)
             evidence.verify_artifacts(directory, "mlx")
+            guide.unlink()
+            with self.assertRaises(FileNotFoundError):
+                evidence.verify_artifacts(directory, "mlx")
+            guide.write_bytes(png(768, 112, bytes(768 * 112 * 3)))
+            with self.assertRaisesRegex(ValueError, "flat frame preview"):
+                evidence.verify_artifacts(directory, "mlx")
+            guide.write_bytes(png(768, 112, guide_pixels))
             raw = sheet.read_bytes()
             sheet.write_bytes(raw[:-20] + bytes(20))
             with self.assertRaisesRegex(ValueError, "PNG"):
                 evidence.verify_artifacts(directory, "mlx")
             sheet.write_bytes(raw)
             raw = protected.read_bytes()
+            cut = 44 + 184000 * 4
+            protected.write_bytes(raw[:cut] + bytes(len(raw) - cut))
+            with self.assertRaisesRegex(ValueError, "retained PCM interval 184000:290000 lacks measurable sound"):
+                evidence.verify_artifacts(directory, "mlx")
             protected.write_bytes(raw[:44] + struct.pack("<hh", 700, -700) + raw[48:])
             with self.assertRaisesRegex(ValueError, "preserve the same parent"):
                 evidence.verify_artifacts(directory, "mlx")
