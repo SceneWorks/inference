@@ -291,6 +291,18 @@ pub(crate) fn decode_to_frames_with_tiling(
         Some(config) => Some(*config),
         None => auto_tiling_budgeted_ltx(out_h, out_w, out_f)?,
     };
+    decode_to_frames_selected(vae, latents, cancel, selected)
+}
+
+pub(crate) fn decode_to_frames_selected(
+    vae: &LtxVideoVae,
+    latents: &Array,
+    cancel: &CancelFlag,
+    selected: Option<TilingConfig>,
+) -> Result<Array> {
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled);
+    }
     mlx_gen::video_execution::policy(
         "ltx_vae_decode",
         serde_json::json!({"tiling":format!("{selected:?}"),"latent_dtype":format!("{:?}",latents.dtype())}),
@@ -407,6 +419,30 @@ pub fn auto_tiling_budgeted_ltx(
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let budget_gib = get_memory_limit() as f64 / GIB;
     plan_ltx_tiling(height, width, out_frames, budget_gib * 0.85)
+}
+
+/// Select the same physical VAE tiling as a single render, under an explicit scoped
+/// allowance that leaves room for the live continuous solver state and decoded PCM.
+pub(crate) fn window_decode_tiling(
+    height: i32,
+    width: i32,
+    frames: i32,
+    spatial: Option<mlx_gen::tiling::SpatialTiling>,
+    budget: u64,
+) -> Result<Option<TilingConfig>> {
+    let safe_gib = budget as f64 / (1u64 << 30) as f64;
+    match spatial {
+        Some(spatial) => plan_ltx_tiling_for_selected_spatial(
+            height,
+            width,
+            frames,
+            safe_gib,
+            spatial.tile_px,
+            spatial.overlap_px,
+        )
+        .map(Some),
+        None => plan_ltx_tiling(height, width, frames, safe_gib),
+    }
 }
 
 /// Budget the exact spatial tile admitted by the shared memory contract while retaining LTX's

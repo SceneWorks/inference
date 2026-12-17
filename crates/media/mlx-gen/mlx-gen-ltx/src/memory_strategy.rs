@@ -1917,22 +1917,29 @@ pub(crate) fn registered_prepare_execution(
     )
 }
 
-pub(crate) fn decode_tiling(request: &GenerationRequest) -> Result<Option<TilingConfig>> {
+pub(crate) fn requested_decode_spatial(
+    request: &GenerationRequest,
+) -> Result<Option<mlx_gen::tiling::SpatialTiling>> {
     let edges = decode_tile_edges();
-    let Some(selected) = mlx_gen::request_scope::explicit_decode_tiling_with_law(
+    let selected = mlx_gen::request_scope::explicit_decode_tiling_with_law(
         "ltx_2_3",
         &gen_core::LTX_TILING_LAW,
         request.memory,
         &edges,
         &[DECODE_OVERLAP],
         |_, _| Ok(()),
-    )?
-    else {
+    )?;
+    Ok(selected.map(|config| {
+        config
+            .spatial
+            .expect("explicit decode selection includes spatial tiling")
+    }))
+}
+
+pub(crate) fn decode_tiling(request: &GenerationRequest) -> Result<Option<TilingConfig>> {
+    let Some(spatial) = requested_decode_spatial(request)? else {
         return Ok(None);
     };
-    let spatial = selected
-        .spatial
-        .expect("explicit_decode_tiling_with_law returns spatial tiling");
     crate::pipeline::selected_tiling_budgeted_ltx(
         request.height as i32,
         request.width as i32,

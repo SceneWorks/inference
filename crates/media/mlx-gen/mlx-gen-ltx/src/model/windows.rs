@@ -16,6 +16,7 @@ use mlx_gen::gen_core::video_windows::{
     VideoWindowRun, VideoWindowSink,
 };
 use mlx_gen::gen_core::{Error as GenError, PinnedWeightsFile, Result as GenResult};
+use mlx_gen::tiling::TilingConfig;
 use sha2::{Digest, Sha256};
 
 use super::conditioning::{EncodedClip, EncodedKeyframe};
@@ -63,12 +64,14 @@ impl Ltx {
             largest_clip_tokens = largest_clip_tokens.max(bounds.clip_tokens);
         }
         check_cancel(req)?;
-        self.admit_continuous(&plan, req, weights, packed, largest_clip_tokens)?;
+        let decode_tiling =
+            self.admit_continuous(&plan, req, weights, packed, largest_clip_tokens)?;
         let digest = weights.verified_digest(&req.cancel)?;
         let mut identity = Sha256::new();
         identity.update(b"sceneworks-ltx23-native-windows-mlx-v1");
         identity.update(digest);
-        identity.update(format!("{:?}:{:?}", self.stat_dt, req.memory).as_bytes());
+        identity
+            .update(format!("{:?}:{:?}:{decode_tiling:?}", self.stat_dt, req.memory).as_bytes());
         if let Some(pin) = guide_pin.as_ref() {
             pin.ensure_unchanged()?;
         }
@@ -80,6 +83,7 @@ impl Ltx {
             plan: &plan,
             weights,
             guide_pin,
+            decode_tiling,
             native_request: plan.conditioning_for(req, first)?,
             stage_through: job.pause_after_window.unwrap_or(plan.windows().len() - 1),
             workspace_bytes,
@@ -113,7 +117,7 @@ impl Ltx {
         weights: &CarryWeights,
         geometry: LtxCarryGeometry,
         largest_clip_tokens: u64,
-    ) -> GenResult<()> {
+    ) -> GenResult<Option<TilingConfig>> {
         let memory = req.memory.unwrap_or_default();
         let execution = match self.memory_strategy.as_ref() {
             Some(contract) => {
@@ -183,27 +187,19 @@ impl Ltx {
         let denoise = transformer
             .saturating_add(adapter_bytes)
             .saturating_add(workspace);
-        // The normal decoder selects bounded tiling when a full decode exceeds its live budget.
-        // Pricing the established full-window decode first is conservative for either tiling.
-        let frames = u32::try_from(geometry.frames)
-            .map_err(|_| invalid("physical frames exceed provider limit"))?;
-        let decode = crate::pipeline::conservative_video_decode_peak_bytes(
-            geometry.width,
-            geometry.height,
-            frames,
-        )
-        .ok_or_else(|| invalid("video decoder allowance overflows"))?;
-        let audio_decode = audio.saturating_mul(1920).saturating_mul(512);
+        let audio_decode = if plan.audio_enabled() {
+            audio.saturating_mul(1920).saturating_mul(512)
+        } else {
+            0
+        };
         let component_peak = assets
             .conditioning_bytes
             .saturating_add(2 * GIB)
-            .max(denoise)
-            .max(decode.saturating_add(audio_decode));
-        let allowance = plan.memory_allowance()?;
+            .max(denoise);
+        let allowance = plan.memory_allowance()?.combined_bytes();
         let budget = crate::continuity::live_unified_budget()?;
         let needed = component_peak
-            .checked_add(allowance.host_bytes)
-            .and_then(|bytes| bytes.checked_add(allowance.device_bytes))
+            .checked_add(allowance)
             .ok_or_else(|| invalid("unified memory allowance overflows"))?;
         if !budget.fits(needed) {
             return Err(GenError::Unsupported(format!(
@@ -211,7 +207,19 @@ impl Ltx {
                 budget.effective_bytes()
             )));
         }
-        Ok(())
+        let decode_budget = budget
+            .effective_bytes()
+            .saturating_sub(allowance.saturating_add(audio_decode));
+        let spatial = crate::memory_strategy::requested_decode_spatial(req)?;
+        let frames = i32::try_from(geometry.frames)
+            .map_err(|_| invalid("physical frames exceed provider limit"))?;
+        Ok(crate::pipeline::window_decode_tiling(
+            geometry.height as i32,
+            geometry.width as i32,
+            frames,
+            spatial,
+            decode_budget,
+        )?)
     }
 }
 
@@ -298,6 +306,7 @@ struct WindowBackend<'a> {
     plan: &'a LtxWindowPlan,
     weights: &'a CarryWeights,
     guide_pin: Option<PinnedWeightsFile>,
+    decode_tiling: Option<TilingConfig>,
     native_request: GenerationRequest,
     stage_through: usize,
     workspace_bytes: u64,
@@ -844,7 +853,12 @@ impl LtxWindowBackend for WindowBackend<'_> {
             self.provider.stat_dt,
         )?;
         (self.on_progress)(Progress::Decoding);
-        let decoded = self.provider.decode_video(&req, &video, window.seed)?;
+        let decoded = crate::pipeline::decode_to_frames_selected(
+            &self.provider.vae,
+            &video,
+            &req.cancel,
+            self.decode_tiling,
+        )?;
         let frames = mlx_gen::image::u8_frames_to_images(&decoded)?;
         let audio = if self.plan.audio_enabled() {
             let audio = upload_audio(
