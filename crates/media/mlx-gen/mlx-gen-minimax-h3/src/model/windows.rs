@@ -262,66 +262,6 @@ fn require_window_headroom(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn repeated_clock_windows_have_one_conditioning_load_per_recipe() {
-        let mut window = H3Window {
-            index: 0,
-            start_frame: 0,
-            frames: 192,
-            prompt: "one caption".into(),
-            seed: 7534,
-            video_latents: 0..57,
-            audio_latents: 0..320,
-            output_frames: 0..172,
-        };
-        let mut owners = BTreeMap::new();
-        let mut stage_calls = 0;
-        for index in 0..4 {
-            window.index = index;
-            window.seed += 1; // native conditioning uses fixed augmentation per input slot
-            if index == 2 {
-                window.prompt = "a changed caption".into();
-            }
-            if index == 3 {
-                window.frames = 175;
-            }
-            let (owner, new_stage) = remember_conditioning(&mut owners, &window, &[]);
-            assert_eq!(owner, if index == 1 { 0 } else { index });
-            stage_calls += usize::from(new_stage);
-        }
-        assert_eq!(stage_calls, 3);
-    }
-
-    #[test]
-    fn rejects_a_budget_that_only_fits_the_solver_allowance() {
-        let low = MemoryBudget {
-            total_bytes: 150,
-            committed_bytes: 20,
-            reclaimable_bytes: 0,
-            reserved_headroom_bytes: 11,
-        };
-        assert!(low.fits(20));
-        assert!(low.fits(100));
-        assert!(matches!(
-            require_window_headroom(low, 100, 20),
-            Err(GenError::Unsupported(message)) if message.contains("120") && message.contains("119")
-        ));
-        require_window_headroom(
-            MemoryBudget {
-                total_bytes: 151,
-                ..low
-            },
-            100,
-            20,
-        )
-        .expect("the combined peak prices the solver allowance once");
-    }
-}
-
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct ConditioningRecipe {
     frames: usize,
@@ -861,4 +801,64 @@ fn remove_stale_conditioning(root: &Path) -> GenResult<()> {
         fs::remove_dir(attempt.path())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_clock_windows_have_one_conditioning_load_per_recipe() {
+        let mut window = H3Window {
+            index: 0,
+            start_frame: 0,
+            frames: 192,
+            prompt: "one caption".into(),
+            seed: 7534,
+            video_latents: 0..57,
+            audio_latents: 0..320,
+            output_frames: 0..172,
+        };
+        let mut owners = BTreeMap::new();
+        let mut stage_calls = 0;
+        for index in 0..4 {
+            window.index = index;
+            window.seed += 1; // native conditioning uses fixed augmentation per input slot
+            if index == 2 {
+                window.prompt = "a changed caption".into();
+            }
+            if index == 3 {
+                window.frames = 175;
+            }
+            let (owner, new_stage) = remember_conditioning(&mut owners, &window, &[]);
+            assert_eq!(owner, if index == 1 { 0 } else { index });
+            stage_calls += usize::from(new_stage);
+        }
+        assert_eq!(stage_calls, 3);
+    }
+
+    #[test]
+    fn rejects_a_budget_that_only_fits_the_solver_allowance() {
+        let low = MemoryBudget {
+            total_bytes: 150,
+            committed_bytes: 20,
+            reclaimable_bytes: 0,
+            reserved_headroom_bytes: 11,
+        };
+        assert!(low.fits(20));
+        assert!(low.fits(100));
+        assert!(matches!(
+            require_window_headroom(low, 100, 20),
+            Err(GenError::Unsupported(message)) if message.contains("120") && message.contains("119")
+        ));
+        require_window_headroom(
+            MemoryBudget {
+                total_bytes: 151,
+                ..low
+            },
+            100,
+            20,
+        )
+        .expect("the combined peak prices the solver allowance once");
+    }
 }
