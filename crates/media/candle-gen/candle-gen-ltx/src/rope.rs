@@ -48,10 +48,8 @@ pub(crate) fn create_position_grid_at(
         let h = (rem / width) as i64;
         let w = (rem % width) as i64;
         for e in 0..2i64 {
-            let frame_pix = (t + e) * ts;
-            let mut frame_f = frame_pix as f32;
-            frame_f = (frame_f + 1.0 - ts as f32).max(0.0);
-            frame_f /= fps;
+            let frame_pix = ((t + e) * ts + 1 - ts).max(0);
+            let frame_f = frame_pix as f32 / fps;
             let height_f = ((h + e) * ss) as f32;
             let width_f = ((w + e) * ss) as f32;
             let pe = p * 2 + e as usize;
@@ -236,12 +234,12 @@ pub(crate) fn create_audio_position_grid_at(
     use crate::config::{
         AUDIO_HOP_LENGTH, AUDIO_LATENT_DOWNSAMPLE_FACTOR, AUDIO_LATENT_SAMPLE_RATE,
     };
-    let df = AUDIO_LATENT_DOWNSAMPLE_FACTOR as f32;
+    let df = AUDIO_LATENT_DOWNSAMPLE_FACTOR;
     let hop = AUDIO_HOP_LENGTH as f32;
     let sr = AUDIO_LATENT_SAMPLE_RATE as f32;
     let time = |latent: i64| -> f32 {
-        let mel = ((latent as f32) * df + 1.0 - df).max(0.0);
-        (mel * hop) / sr
+        let mel = (latent * df + 1 - df).max(0);
+        (mel as f32 * hop) / sr
     };
     let t = audio_frames;
     let mut data = vec![0f32; t * 2];
