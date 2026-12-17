@@ -111,6 +111,8 @@ pub struct PackedLayout {
     seq_len: usize,
     position_rows: Vec<[f64; 3]>,
     window_trailing_time: Option<f64>,
+    /// Local frame and packed start, video end, and audio end of each target-bound anchor.
+    timeline_anchors: Vec<[u32; 4]>,
     position_ids: Tensor,
     token_tags: Vec<u32>,
     row_classes: Vec<u32>,
@@ -332,6 +334,7 @@ impl PackedLayout {
             seq_len,
             position_rows: rows,
             window_trailing_time: None,
+            timeline_anchors: Vec::new(),
             position_ids,
             condition_spans,
             token_tags: tags,
@@ -538,6 +541,7 @@ impl PackedLayout {
         let mut cursor = num_text_tokens;
 
         // --- anchors first (upstream: `cond` / `cond_audio` right after the text) ----------------
+        let mut timeline_anchors = Vec::with_capacity(anchors.len());
         for (i, a) in anchors.iter().enumerate() {
             if a.num_latent_frames > 0 && a.frame_idx >= geometry.num_frames {
                 return Err(CandleError::Msg(format!(
@@ -557,11 +561,18 @@ impl PackedLayout {
             if cursor > video_start {
                 condition_spans.push(video_start..cursor);
             }
+            let video_end = cursor;
             for row in audio_rows {
                 audio_indices.push(cursor as u32);
                 rows.push(row);
                 cursor += 1;
             }
+            timeline_anchors.push([
+                a.frame_idx as u32,
+                video_start as u32,
+                video_end as u32,
+                cursor as u32,
+            ]);
         }
 
         // --- then the reference blocks, in packed order (audio first within a block) -------------
@@ -616,7 +627,7 @@ impl PackedLayout {
         video_indices.extend((video_start..seq_len).map(|i| i as u32));
         let text_indices: Vec<u32> = (0..num_text_tokens).map(|i| i as u32).collect();
 
-        Self::assemble(
+        let mut layout = Self::assemble(
             geometry,
             num_text_tokens,
             audio_channels,
@@ -632,7 +643,9 @@ impl PackedLayout {
             audio_indices,
             text_indices,
             device,
-        )
+        )?;
+        layout.timeline_anchors = timeline_anchors;
+        Ok(layout)
     }
 
     /// Packed conditioning segments [`Self::veda_layout`] leaves as dense globals, each with
@@ -812,20 +825,22 @@ impl PackedLayout {
             "positions".into(),
             Tensor::from_vec(position_values, (self.seq_len, 3), device)?,
         );
+        let anchors: Vec<_> = self.timeline_anchors.iter().flatten().copied().collect();
         for (name, rows) in [
             ("video_indices", self.video_indices.as_slice()),
             ("audio_indices", self.audio_indices.as_slice()),
             ("text_indices", self.text_indices.as_slice()),
             ("text_tags", &self.token_tags[..self.num_text_tokens]),
             ("condition_spans", spans.as_slice()),
+            ("timeline_anchors", anchors.as_slice()),
         ] {
             tensors.insert(name.into(), Tensor::from_slice(rows, rows.len(), device)?);
         }
         Ok(())
     }
 
-    /// Restore the native conditioning positions and rebase only generated rows on the shared
-    /// media clock. In particular, a shorter prompt on a later window cannot shift its overlap.
+    /// Rebase generated rows and timeline anchors on the shared media clock. Independent
+    /// text and reference clocks retain their native positions.
     pub(crate) fn load_window_layout(
         tensors: &mut std::collections::HashMap<String, Tensor>,
         geometry: JointGeometry,
@@ -851,6 +866,7 @@ impl PackedLayout {
         let text_indices = take("text_indices")?.to_vec1::<u32>()?;
         let text_tags = take("text_tags")?.to_vec1::<u32>()?;
         let condition_spans = take("condition_spans")?.to_vec1::<u32>()?;
+        let timeline_anchors = take("timeline_anchors")?.to_vec1::<u32>()?;
         let positions = take("positions")?.flatten_all()?.to_vec1::<f64>()?;
         let mut rows: Vec<_> = positions
             .chunks_exact(3)
@@ -859,6 +875,23 @@ impl PackedLayout {
         let video_start_row = *video_prefix as usize;
         let audio_start_row = *audio_prefix as usize;
         let rows_per_frame = *rows_per_frame as usize;
+        let local_origin = rows[video_indices[video_start_row] as usize][0];
+        for anchor in timeline_anchors.chunks_exact(4) {
+            let [frame, start, video_end, end] = [
+                anchor[0] as usize,
+                anchor[1] as usize,
+                anchor[2] as usize,
+                anchor[3] as usize,
+            ];
+            let local_time =
+                local_origin + frame as f64 * crate::dit::positions::ROPE_FRAME_RESCALE;
+            for row in &mut rows[start..video_end] {
+                row[0] = row[0] - local_time + origin + window.condition_video_time(frame)?;
+            }
+            for row in &mut rows[video_end..end] {
+                row[0] = row[0] - local_time + origin + window.condition_audio_time(frame)?;
+            }
+        }
         // Recompute each target row on the canonical shared clocks. Adding rounded
         // per-window offsets could move overlapping RoPE positions by an ULP.
         for (index, &packed) in video_indices[video_start_row..].iter().enumerate() {
@@ -1145,6 +1178,85 @@ mod tests {
             &right.position_rows()[..first_generated],
             &second.position_rows()[..first_generated],
         );
+    }
+
+    #[test]
+    fn cropped_window_rebases_guide_sound_and_last_keyframe_but_not_references() {
+        use crate::reference::ReferenceKind;
+        let device = &dev();
+        let geometry = JointGeometry::new(192, 4, 6).unwrap();
+        let anchors = [
+            AnchorLatentGeometry {
+                frame_idx: 175,
+                num_latent_frames: 1,
+                num_audio_latents: 0,
+                audio_channels: 0,
+            },
+            AnchorLatentGeometry {
+                frame_idx: 16,
+                num_latent_frames: 7,
+                num_audio_latents: 20,
+                audio_channels: 2,
+            },
+        ];
+        let refs = [ReferenceLatentGeometry {
+            kind: ReferenceKind::Image,
+            num_latent_frames: 1,
+            latent_height: 4,
+            latent_width: 6,
+            num_audio_latents: 0,
+        }];
+        let source = PackedLayout::build_composed(
+            geometry,
+            [1, 2, 2],
+            &[TEXT_TAG; 9],
+            2,
+            &anchors,
+            &refs,
+            &[0],
+            device,
+        )
+        .unwrap();
+        let window = H3Window {
+            index: 2,
+            start_frame: 306,
+            frames: 192,
+            prompt: "different prompt".into(),
+            seed: 0,
+            video_latents: 90..147,
+            audio_latents: 510..830,
+            output_frames: 325..482,
+        };
+        let origin = 5.0;
+        let mut tensors = std::collections::HashMap::new();
+        source.store_window_layout(&mut tensors).unwrap();
+        let output =
+            PackedLayout::load_window_layout(&mut tensors, geometry, origin, &window, device)
+                .unwrap();
+        let [_, keyframe, _, _] = source.timeline_anchors[0];
+        let [_, guide, audio, after] = source.timeline_anchors[1];
+        assert_eq!(
+            output.position_rows()[keyframe as usize][0],
+            origin + window.condition_video_time(175).unwrap(),
+        );
+        assert_ne!(
+            output.position_rows()[keyframe as usize][0],
+            origin + window.condition_video_time(191).unwrap(),
+        );
+        assert_eq!(
+            output.position_rows()[guide as usize][0],
+            origin + window.condition_video_time(16).unwrap()
+        );
+        assert_eq!(
+            output.position_rows()[audio as usize][0],
+            origin + window.condition_audio_time(16).unwrap()
+        );
+        let generated = output.audio_indices()[output.num_condition_audio_rows()] as usize;
+        assert_eq!(
+            &output.position_rows()[after as usize..generated],
+            &source.position_rows()[after as usize..generated]
+        );
+        assert_eq!(&output.position_rows()[..9], &source.position_rows()[..9]);
     }
 
     #[test]

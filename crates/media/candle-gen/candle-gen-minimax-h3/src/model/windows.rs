@@ -168,7 +168,20 @@ impl Drop for ConditioningCache {
     }
 }
 
-fn physical_request(req: &GenerationRequest, window: &H3Window) -> GenerationRequest {
+fn has_timeline_anchors(req: &GenerationRequest) -> bool {
+    req.conditioning.iter().any(|condition| {
+        matches!(
+            condition,
+            gen_core::Conditioning::Keyframe { .. } | gen_core::Conditioning::GuideClip { .. }
+        )
+    })
+}
+
+fn physical_request(
+    req: &GenerationRequest,
+    plan: &H3WindowPlan,
+    window: &H3Window,
+) -> gen_core::Result<GenerationRequest> {
     let mut local = req.clone();
     local.frames = Some(window.frames as u32);
     local.duration = None;
@@ -178,11 +191,12 @@ fn physical_request(req: &GenerationRequest, window: &H3Window) -> GenerationReq
         .memory
         .get_or_insert_with(Default::default)
         .stage_residency = true;
-    if let Some(h3) = local.extensions.h3.as_mut() {
-        h3.continuity = None;
-        h3.protection = None;
-    }
-    local
+    local.conditioning = plan.conditioning_for(req, window)?;
+    let h3 = local.extensions.h3_mut();
+    h3.continuity = None;
+    h3.protection = None;
+    h3.checkpoint = Some(plan.checkpoint());
+    Ok(local)
 }
 
 struct Blender<'a> {
@@ -247,11 +261,14 @@ impl Blender<'_> {
             // For a reused prompt the request's conditioning inputs and its physical geometry
             // are the same. Positions are always rebased from the native layout at read time.
             let inputs = (window.prompt.as_ref(), window.frames);
-            if let Some(prior) = equivalent.get(&inputs) {
+            if let Some(prior) = equivalent
+                .get(&inputs)
+                .filter(|_| !has_timeline_anchors(self.request))
+            {
                 cache.slots.push(*prior);
                 continue;
             }
-            let local = physical_request(self.request, window);
+            let local = physical_request(self.request, self.plan, window)?;
             let rendered = self.provider.render(
                 &local,
                 &std::cell::Cell::new(false),
@@ -573,9 +590,8 @@ fn conditioning_workspace_bytes(
     request: &GenerationRequest,
     geometry: &RequestGeometry,
     shape: &H3CarryGeometry,
-    windows: &[H3Window],
-) -> gen_core::Result<(u64, u64)> {
-    let native = crate::drivers::render_video_plan_for_request_geometry(
+) -> gen_core::Result<u64> {
+    let native = crate::drivers::render_window_plan_for_request_geometry(
         request,
         geometry.width,
         geometry.height,
@@ -600,16 +616,9 @@ fn conditioning_workspace_bytes(
         + text * hidden * 4
         + condition_video * shape.video_features as u128 * 8
         + condition_audio * shape.audio_features as u128 * 4;
-    let unique: std::collections::HashSet<_> = windows
-        .iter()
-        .map(|window| (window.prompt.as_ref(), window.frames))
-        .collect();
-    let overflow =
-        |_| gen_core::Error::Msg(format!("{MODEL_ID}: conditioning cache estimate overflows"));
-    Ok((
-        u64::try_from(bytes * unique.len() as u128).map_err(overflow)?,
-        u64::try_from(bytes).map_err(overflow)?,
-    ))
+    u64::try_from(bytes).map_err(|_| {
+        gen_core::Error::Msg(format!("{MODEL_ID}: conditioning cache estimate overflows"))
+    })
 }
 
 fn admit_window_memory(pool: &str, required: u64, capacity: Option<u64>) -> gen_core::Result<()> {
@@ -646,8 +655,8 @@ impl MiniMaxH3 {
             )));
         }
         let plan = H3WindowPlan::new(req, job)?;
-        let local = physical_request(req, &plan.windows()[0]);
-        self.validate_video_request(&local)?;
+        let local = physical_request(req, &plan, &plan.windows()[0])?;
+        self.validate_video_request_mode(&local, true)?;
         let (task, _, resolution) = self.resolve_task_with_resolution(&local)?;
         let geometry = self.request_geometry(&local)?;
         let cfg = self.task_dit_config(task)?;
@@ -684,44 +693,75 @@ impl MiniMaxH3 {
             audio_channels: AUDIO_OUTPUT_CHANNELS as usize,
             audio_features: crate::audio_config::AUDIO_LATENT_CHANNELS,
         };
-        let last = plan.windows().last().expect("window plan is nonempty");
-        if last.frames != local.frames.unwrap_or_default() as usize {
-            self.validate_video_request(&physical_request(req, last))?;
-        }
         let conditioning_count = job
             .pause_after_window
             .map_or(plan.windows().len(), |index| index + 1);
-        let (workspace_bytes, active_conditioning_bytes) = conditioning_workspace_bytes(
-            self,
-            &local,
-            &geometry,
-            &shape,
-            &plan.windows()[..conditioning_count],
-        )?;
+        let windows = &plan.windows()[..conditioning_count];
+        let anchors = has_timeline_anchors(req);
+        let unique: std::collections::HashSet<_> = windows
+            .iter()
+            .map(|window| (window.prompt.as_ref(), window.frames))
+            .collect();
+        let cache_slots = if anchors { windows.len() } else { unique.len() };
+        // With no timeline anchors, windows of the same physical length share reference geometry.
+        // The longest prompt bounds the row estimator's prompt sizing for that geometry.
+        let mut candidates = Vec::new();
+        if anchors {
+            candidates.extend(windows);
+        } else {
+            let mut largest = std::collections::BTreeMap::new();
+            for window in windows {
+                largest
+                    .entry(window.frames)
+                    .and_modify(|prior: &mut &H3Window| {
+                        if window.prompt.len() > prior.prompt.len() {
+                            *prior = window;
+                        }
+                    })
+                    .or_insert(window);
+            }
+            candidates.extend(largest.into_values());
+        }
         let allowance = plan.memory_allowance(shape)?;
         let stream = local
             .memory
             .filter(|memory| memory.stream_transformer_blocks)
             .map(|memory| memory.transformer_window_size.unwrap_or(1));
-        let device_base = crate::memory_strategy::video_estimate(
-            &self.contract,
-            &self.tiers.text_encoder_dir,
-            cfg.hidden_size as u64,
-            &local,
-            plan.schedule().num_evals(),
-            0,
-            stream,
-        )?
-        .staged_peak;
+        let (mut device_base, mut host_base, mut active_conditioning_bytes) = (0, 0, 0);
+        for window in candidates {
+            let request = physical_request(req, &plan, window)?;
+            self.validate_video_request_mode(&request, true)?;
+            let physical = self.request_geometry(&request)?;
+            device_base = device_base.max(
+                crate::memory_strategy::video_estimate(
+                    &self.contract,
+                    &self.tiers.text_encoder_dir,
+                    cfg.hidden_size as u64,
+                    &request,
+                    plan.schedule().num_evals(),
+                    0,
+                    stream,
+                )?
+                .staged_peak,
+            );
+            host_base = host_base.max(crate::memory_strategy::host_peak_bytes(
+                &self.continuity_source,
+                (&request).into(),
+                stream.is_some(),
+            )?);
+            active_conditioning_bytes = active_conditioning_bytes.max(
+                conditioning_workspace_bytes(self, &request, &physical, &shape)?,
+            );
+        }
+        let workspace_bytes = active_conditioning_bytes
+            .checked_mul(cache_slots as u64)
+            .ok_or_else(|| {
+                gen_core::Error::Msg(format!("{MODEL_ID}: conditioning cache estimate overflows"))
+            })?;
         let device_peak = gen_core::checked_byte_total(
             MODEL_ID,
             "continuous window device peak",
             [device_base, allowance.device_bytes],
-        )?;
-        let host_base = crate::memory_strategy::host_peak_bytes(
-            &self.continuity_source,
-            (&local).into(),
-            stream.is_some(),
         )?;
         let host_peak = gen_core::checked_byte_total(
             MODEL_ID,
