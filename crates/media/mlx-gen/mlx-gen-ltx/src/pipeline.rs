@@ -45,7 +45,7 @@ use crate::drivers::{
 
 use crate::audio_vae::AudioDecoder;
 use crate::conditioning::{
-    append_keyframe_clip, apply_conditioning, apply_keyframes, unpatchify_grid, I2vConditioning,
+    append_keyframe_clip_at, apply_conditioning, apply_keyframes, unpatchify_grid, I2vConditioning,
     Keyframe, VideoTokenState,
 };
 use crate::contiguous;
@@ -2072,19 +2072,8 @@ pub(crate) fn generate_av_latents_with_carry(
                 Some(state) => VideoTokenState::from_i2v(state, video_pos1)?,
                 None => VideoTokenState::base(&vlat1, video_pos1)?,
             };
-            let start = i32::try_from(plan.start_frame()).map_err(|_| {
-                Error::Msg("LTX-2.3 appended clip start exceeds native range".into())
-            })?;
-            let clips = clips
-                .iter()
-                .map(|clip| {
-                    let frame_idx = clip.frame_idx.checked_add(start).ok_or_else(|| {
-                        Error::Msg("LTX-2.3 appended clip position exceeds native range".into())
-                    })?;
-                    Ok(StageClip { frame_idx, ..*clip })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let tokens = append_iclora_clips(base, &clips, plan.geometry().fps as f32)?;
+            let tokens =
+                append_iclora_clips(base, clips, plan.geometry().fps as f32, plan.start_frame())?;
             let (output, audio) = denoise_av_tokens_with_carry(
                 dit,
                 &tokens,
@@ -2279,9 +2268,10 @@ fn append_iclora_clips(
     mut state: VideoTokenState,
     clips: &[StageClip<'_>],
     fps: f32,
+    start_frame: u64,
 ) -> Result<VideoTokenState> {
     for clip in clips {
-        state = append_keyframe_clip(
+        state = append_keyframe_clip_at(
             &state,
             clip.stage1,
             clip.frame_idx,
@@ -2289,6 +2279,7 @@ fn append_iclora_clips(
             TEMPORAL_SCALE,
             SPATIAL_SCALE,
             fps,
+            start_frame,
         )?;
     }
     Ok(state)
@@ -2352,6 +2343,7 @@ pub fn generate_av_latents_iclora(
         VideoTokenState::base(video_s1_noise, video_pos1)?,
         clips,
         fps,
+        0,
     )?;
     let stage_one_scales = ScaleContext::new().with_pass(0);
     let (vstate, a) = match variant {

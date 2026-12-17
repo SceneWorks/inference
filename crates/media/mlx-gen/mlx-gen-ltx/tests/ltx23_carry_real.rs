@@ -47,6 +47,7 @@ struct Take {
     state_path: PathBuf,
     audio: AudioTrack,
     preview: [Image; 4],
+    guide: Option<Vec<Image>>,
     join: Option<LtxCarryJoin>,
     receipt: Value,
 }
@@ -314,6 +315,7 @@ fn take(
         state_path,
         audio,
         preview,
+        guide: parent.is_none().then(|| frames[..9].to_vec()),
         join,
         receipt,
     }
@@ -579,26 +581,47 @@ fn ltx23_native_carry_real() {
 
     let mut clip = request(WALK_PROMPT, 7540);
     clip.conditioning.push(Conditioning::VideoClip {
-        frames: parent.preview.iter().cloned().cycle().take(9).collect(),
+        frames: parent
+            .guide
+            .clone()
+            .expect("contiguous decoded parent guide"),
         frame_idx: 0,
         strength: 0.7,
     });
     expect_refusal(model.validate(&clip).unwrap_err(), "IC-LoRA");
     drop(model);
-    spec.adapters.push(AdapterSpec::new(
-        env_path("LTX_CARRY_IC_LORA"),
-        1.0,
-        AdapterKind::Lora,
-    ));
     // A changed adapter stack owns a new source inventory.
     let mut with_adapter = LoadSpec::new(spec.weights.clone())
         .with_quant(Quant::Q4)
         .with_text_encoder(spec.text_encoder.clone().unwrap());
-    with_adapter.adapters = spec.adapters;
+    with_adapter.adapters.push(AdapterSpec::new(
+        env_path("LTX_CARRY_IC_LORA"),
+        1.0,
+        AdapterKind::Lora,
+    ));
     with_adapter
         .bind_source_inventory(SourceInventory::capture(&with_adapter).unwrap())
         .unwrap();
     let adapter_model = mlx_gen_ltx::load(&with_adapter).unwrap();
+    let mut mismatched = request(WALK_PROMPT, 7540);
+    mismatched.extensions.ltx_mut().continuity = Some(LtxContinuity {
+        input: Some(LtxCarryInput {
+            state: reload(&parent.state_path),
+            overlap_frames: OVERLAP,
+            regenerate_frames: REDRAW,
+            audio_hold_frames: AUDIO_HOLD,
+        }),
+        ..Default::default()
+    });
+    let error = adapter_model
+        .generate(&mismatched, &mut |_| {
+            panic!("mismatched carry reached generation")
+        })
+        .expect_err("native carry accepted a different adapter stack");
+    assert!(
+        matches!(error, Error::Msg(ref reason) if reason.contains("same weights, codecs and adapters"))
+    );
+
     let GenerationOutput::Video {
         frames,
         fps,
