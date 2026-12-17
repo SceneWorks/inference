@@ -674,7 +674,7 @@ def select(rows: tuple[dict, ...], selection: str, backend: str, configuration: 
         and identity(row) not in H3_PROTECTION_PROOFS.values()
         and identity(row) not in H3_WINDOWS_PROOFS.values()
         and identity(row) not in ltx_carry_evidence.NATIVE_PROOFS
-        and video_long_chain_evidence.family_for(identity(row)) is None
+        and identity(row) not in video_long_chain_evidence.H3_BINDINGS.values()
         and 'SCENEWORKS_QWEN4_LORA_FIXTURE' not in row.get('required_environment', [])))
     if configuration is not None and not any('configurations' in row for row in candidates):
         raise ValueError('selected cases declare no named configurations')
@@ -1508,7 +1508,7 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                 result['comparison_original_deadline_monotonic'] = comparison_deadline_monotonic
             receipt['cases'].append(result)
             started = time.monotonic()
-            ltx_case = identity(row) in ltx_carry_evidence.NATIVE_PROOFS or long_chain_family == "ltx_2_3"
+            ltx_case = identity(row) in ltx_carry_evidence.NATIVE_PROOFS
             ltx_windows_case = identity(row) in ltx_carry_evidence.WINDOW_BINDINGS.values()
             ltx_asset_options = {'with_clip_adapter': not ltx_windows_case}
             try:
@@ -2114,7 +2114,7 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
             multi_cuda.validate_case_evidence(approved_rows[index], value, case)
         assessment = assess_inputs(approved_rows[index], body)
         long_chain_family = video_long_chain_evidence.family_for(identity(approved_rows[index]))
-        if identity(approved_rows[index]) in ltx_carry_evidence.NATIVE_PROOFS or long_chain_family == "ltx_2_3":
+        if identity(approved_rows[index]) in ltx_carry_evidence.NATIVE_PROOFS:
             if case.get('ltx_carry_source_seal') != 'unchanged-through-body-and-content-reverified':
                 raise ValueError('LTX-2.3 evidence lacks the source seal after execution')
             windows_case = identity(approved_rows[index]) in ltx_carry_evidence.WINDOW_BINDINGS.values()
