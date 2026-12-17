@@ -228,18 +228,6 @@
         "reader-binding"
       ]
     },
-    "candle-gen-chroma::pipeline::Pipeline::transformer_group_size/configuration": {
-      "role": "configuration",
-      "grades": [
-        "reader-binding"
-      ]
-    },
-    "candle-gen-chroma::text::load_t5/configuration": {
-      "role": "configuration",
-      "grades": [
-        "reader-binding"
-      ]
-    },
     "candle-gen-flux::flux1_load::text_encoders/configuration": {
       "role": "configuration",
       "grades": [

@@ -335,7 +335,7 @@ class RealWorkspaceTests(unittest.TestCase):
         self.assertIn("mlx-gen-sdxl", self.ws.deps["mlx-gen-ios-catalog"])
         affected = self.affected("crates/media/mlx-gen/mlx-gen-sdxl/src/lib.rs")
         self.assertEqual({name for name in affected if name.startswith("mlx-gen-")}, {
-            "mlx-gen-sdxl", "mlx-gen-clip", "mlx-gen-flux", "mlx-gen-chroma", "mlx-gen-instantid",
+            "mlx-gen-sdxl", "mlx-gen-clip", "mlx-gen-flux", "mlx-gen-instantid",
             "mlx-gen-kolors", "mlx-gen-pulid", "mlx-gen-sd3", "mlx-gen-supra2",
             "mlx-gen-catalog", "mlx-gen-ios-catalog",
             # Independent tests that conservatively read their containing MLX source tree.
