@@ -1,0 +1,388 @@
+//! Portable scheduler tests. The backend manipulates scalar markers and never executes a model.
+
+use std::path::Path;
+
+use gen_core::ltx_continuity::LtxCarryStage;
+use gen_core::video_windows::{
+    VideoWindowBlend, VideoWindowChunk, VideoWindowCleanOrigin, VideoWindowEvaluation,
+    VideoWindowEvaluationPhase, VideoWindowFusion, VideoWindowOverride, VideoWindowRequest,
+    VideoWindowRun, VideoWindowSink, VideoWindowStatus,
+};
+use gen_core::{AudioTrack, CancelFlag, Conditioning, GenerationRequest, Image, Result};
+use gen_core_ltx::ltx_windows::{
+    run_windows, LtxWindow, LtxWindowBackend, LtxWindowDecoded, LtxWindowLatents, LtxWindowPlan,
+    LtxWindowScene, LtxWindowStep,
+};
+use sha2::{Digest, Sha256};
+
+const CHECKPOINT: [u8; 32] = [42; 32];
+
+fn request() -> GenerationRequest {
+    GenerationRequest {
+        prompt: "Continue moving.".into(),
+        width: 64,
+        height: 64,
+        fps: Some(24),
+        ..Default::default()
+    }
+}
+
+fn job(path: &Path) -> VideoWindowRequest {
+    VideoWindowRequest {
+        total_frames: 31,
+        window_frames: 17,
+        overlap_frames: 9,
+        handoff_step: 2,
+        blend: VideoWindowBlend::Cosine,
+        blend_strength: 1.0,
+        seed: 7537,
+        windows: vec![VideoWindowOverride {
+            window: 1,
+            prompt: Some("Turn toward the light.".into()),
+            seed: Some(71),
+        }],
+        workspace: path.to_owned(),
+        checkpoint_byte_limit: None,
+        pause_after_window: None,
+        pause_after_blend_step: None,
+        require_resume_after_blend_step: None,
+        preview_on_pause: false,
+    }
+}
+
+#[derive(Default)]
+struct Markers {
+    calls: usize,
+    scene: bool,
+    motion: (usize, usize),
+    forbid_calls: bool,
+}
+
+impl LtxWindowBackend for Markers {
+    fn predict(
+        &mut self,
+        window: &LtxWindow,
+        step: &LtxWindowStep,
+        latents: &LtxWindowLatents,
+        motion: Option<&LtxWindowLatents>,
+        scene: Option<&LtxWindowScene>,
+    ) -> Result<LtxWindowLatents> {
+        assert!(!self.forbid_calls, "verified resume reached the backend");
+        self.calls += 1;
+        let width = if step.stage == LtxCarryStage::Stage1 {
+            128
+        } else {
+            512
+        };
+        assert_eq!(latents.video.len(), window.video_latents.len() * width);
+        assert_eq!(latents.audio.len(), window.audio_latents.len() * 128);
+        self.scene = scene.is_some();
+        self.motion = motion.map_or((0, 0), |values| {
+            (values.video.len() / width, values.audio.len() / 128)
+        });
+        assert_eq!(
+            self.motion,
+            (step.held_video_latents, step.held_audio_latents)
+        );
+        let marker = window.index as f32 * 0.05 + step.sigma * 0.01;
+        let mut result = latents.clone();
+        for value in result.video.iter_mut().chain(&mut result.audio) {
+            *value = *value * 0.25 + marker;
+        }
+        if let Some(scene) = scene {
+            assert_eq!(scene.video.len(), width);
+            assert!(scene.target_row >= step.held_video_latents);
+            assert_eq!(scene.strength, 0.25);
+            let row = scene.target_row * width;
+            for (sample, &scene_value) in
+                result.video[row..row + width].iter_mut().zip(&scene.video)
+            {
+                *sample = *sample * (1.0 - scene.strength) + scene_value * scene.strength;
+            }
+        }
+        Ok(result)
+    }
+
+    fn upscale_video(&mut self, window: &LtxWindow, clean_video: &[f32]) -> Result<Vec<f32>> {
+        assert!(
+            !self.forbid_calls,
+            "verified resume replayed spatial upsampling"
+        );
+        assert_eq!(clean_video.len(), window.video_latents.len() * 128);
+        Ok(clean_video.iter().flat_map(|&marker| [marker; 4]).collect())
+    }
+
+    fn decode(
+        &mut self,
+        window: &LtxWindow,
+        latents: &LtxWindowLatents,
+    ) -> Result<LtxWindowDecoded> {
+        assert!(!self.forbid_calls, "paused attempt decoded committed media");
+        assert_eq!(latents.video.len(), window.video_latents.len() * 512);
+        let frames = (0..window.frames)
+            .map(|frame| {
+                let index = frame.div_ceil(8).min(window.video_latents.len() - 1);
+                let marker = (latents.video[index * 512] * 32.0 + 128.0) as u8;
+                Image {
+                    width: 64,
+                    height: 64,
+                    pixels: vec![marker; 64 * 64 * 3],
+                }
+            })
+            .collect();
+        let raw_samples = window.audio_latents.len() * 1920 - 1440;
+        let audio_samples = (0..raw_samples)
+            .flat_map(|sample| {
+                let row = (sample / 1920).min(window.audio_latents.len() - 1) * 128;
+                [latents.audio[row], latents.audio[row + 1]]
+            })
+            .collect();
+        Ok(LtxWindowDecoded {
+            frames,
+            audio: Some(AudioTrack {
+                samples: audio_samples,
+                sample_rate: 48_000,
+                channels: 2,
+                ..Default::default()
+            }),
+        })
+    }
+
+    fn applied_clean_motion(&self) -> (usize, usize) {
+        self.motion
+    }
+
+    fn applied_scene_front(&self, _step: &LtxWindowStep) -> bool {
+        self.scene
+    }
+}
+
+#[derive(Default)]
+struct Capture {
+    frames: usize,
+    samples: usize,
+    video: Sha256,
+    audio: Sha256,
+    evaluations: Vec<VideoWindowEvaluation>,
+    fusion: Vec<VideoWindowFusion>,
+    origin: Option<VideoWindowCleanOrigin>,
+    complete: bool,
+    previews: usize,
+}
+
+impl Capture {
+    fn digest(self) -> ([u8; 32], [u8; 32]) {
+        (self.video.finalize().into(), self.audio.finalize().into())
+    }
+}
+
+impl VideoWindowSink for Capture {
+    fn push(&mut self, chunk: VideoWindowChunk<'_>) -> Result<()> {
+        assert!(!self.complete);
+        assert_eq!(chunk.frame_start, self.frames as u64);
+        assert_eq!(chunk.sample_start, self.samples as u64);
+        assert_eq!((chunk.sample_rate, chunk.channels), (48_000, 2));
+        self.frames += chunk.frames.len();
+        self.samples += chunk.audio.len() / 2;
+        for frame in chunk.frames {
+            self.video.update(&frame.pixels);
+        }
+        for value in chunk.audio {
+            self.audio.update(value.to_bits().to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn preview(&mut self, chunk: VideoWindowChunk<'_>) -> Result<()> {
+        assert_eq!(chunk.frames.len(), 17);
+        self.previews += 1;
+        Ok(())
+    }
+
+    fn evaluation(&mut self, event: VideoWindowEvaluation) -> Result<()> {
+        self.evaluations.push(event);
+        Ok(())
+    }
+
+    fn fusion(&mut self, event: VideoWindowFusion) -> Result<()> {
+        assert!(event.video_overlap_rows > 0 && event.audio_overlap_rows > 0);
+        assert!(event.max_weight_sum_error < 1e-12);
+        self.fusion.push(event);
+        Ok(())
+    }
+
+    fn clean_origin(&mut self, origin: VideoWindowCleanOrigin) -> Result<()> {
+        assert_eq!(origin.bootstrap_sha256, origin.decode_input_sha256);
+        assert!(self.origin.replace(origin).is_none());
+        Ok(())
+    }
+
+    fn complete(&mut self, report: &VideoWindowRun) -> Result<()> {
+        assert_eq!(report.frames, self.frames as u64);
+        assert_eq!(report.sample_frames, self.samples as u64);
+        assert_eq!(report.status, VideoWindowStatus::Complete);
+        self.complete = true;
+        Ok(())
+    }
+}
+
+fn run(
+    request: &GenerationRequest,
+    job: &VideoWindowRequest,
+    backend: &mut Markers,
+    sink: &mut Capture,
+) -> Result<VideoWindowRun> {
+    let plan = LtxWindowPlan::new(request, job)?;
+    run_windows(
+        &plan,
+        job,
+        CHECKPOINT,
+        backend,
+        sink,
+        &CancelFlag::default(),
+    )
+}
+
+#[test]
+fn absolute_geometry_resolves_partial_final_and_authored_frame() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut request = request();
+    request.conditioning.push(Conditioning::Keyframe {
+        image: Image::default(),
+        frame_idx: -1,
+        strength: 0.3,
+    });
+    let plan = LtxWindowPlan::new(&request, &job(folder.path())).unwrap();
+    let windows = plan.windows();
+    assert_eq!(
+        windows
+            .iter()
+            .map(|w| w.output_frames.clone())
+            .collect::<Vec<_>>(),
+        [0..12, 12..20, 20..31]
+    );
+    assert_eq!(
+        windows
+            .iter()
+            .map(|w| w.video_latents.clone())
+            .collect::<Vec<_>>(),
+        [0..3, 1..4, 2..5]
+    );
+    assert_eq!(
+        windows
+            .iter()
+            .map(|w| w.audio_latents.clone())
+            .collect::<Vec<_>>(),
+        [0..18, 8..26, 17..34]
+    );
+    assert_eq!(windows[2].output_audio_samples().unwrap(), 40_000..62_000);
+    assert_eq!(windows[1].prompt.as_ref(), "Turn toward the light.");
+    assert_eq!(windows[1].seed, 71);
+    let middle = plan.conditioning_for(&request, &windows[1]).unwrap();
+    assert!(matches!(
+        &middle.conditioning[..],
+        [Conditioning::Keyframe { frame_idx: 2, .. }]
+    ));
+    let final_window = plan.conditioning_for(&request, &windows[2]).unwrap();
+    assert!(final_window.conditioning.is_empty());
+    assert!(plan.memory_allowance().unwrap().checkpoint_bytes > 0);
+}
+
+#[test]
+fn checkpoint_resume_matches_three_window_uninterrupted_output() {
+    let first = tempfile::tempdir().unwrap();
+    let resumed = tempfile::tempdir().unwrap();
+    let request = request();
+    let mut uninterrupted = Capture::default();
+    let mut native = Markers::default();
+    let report = run(
+        &request,
+        &job(first.path()),
+        &mut native,
+        &mut uninterrupted,
+    )
+    .unwrap();
+    assert_eq!((report.early_windows, report.blend_steps), (3, 7));
+    assert_eq!((report.frames, report.sample_frames), (31, 62_000));
+    assert_eq!((report.auxiliary_evaluations, native.calls), (14, 47));
+    assert_eq!(uninterrupted.evaluations.len(), 47);
+    assert_eq!(uninterrupted.fusion.len(), 21);
+    assert!(uninterrupted.origin.is_some());
+    assert_eq!(
+        uninterrupted
+            .evaluations
+            .iter()
+            .filter(|event| event.phase == VideoWindowEvaluationPhase::Scene)
+            .count(),
+        7
+    );
+    assert!(uninterrupted.complete);
+
+    let mut job = job(resumed.path());
+    job.pause_after_blend_step = Some(5);
+    let mut paused = Capture::default();
+    let result = run(&request, &job, &mut Markers::default(), &mut paused).unwrap();
+    assert_eq!(
+        (result.status, result.blend_steps),
+        (VideoWindowStatus::Paused, 5)
+    );
+    assert_eq!(paused.frames, 0);
+
+    job.require_resume_after_blend_step = Some(5);
+    let mut verifying = Markers {
+        forbid_calls: true,
+        ..Default::default()
+    };
+    let verified = run(&request, &job, &mut verifying, &mut Capture::default()).unwrap();
+    assert_eq!(verified.written_checkpoints, 0);
+    assert!(verified.reused_checkpoints > 0);
+    assert_eq!(verifying.calls, 0);
+
+    job.pause_after_blend_step = None;
+    let mut continuation = Capture::default();
+    let resumed_report = run(&request, &job, &mut Markers::default(), &mut continuation).unwrap();
+    assert_eq!(resumed_report.status, VideoWindowStatus::Complete);
+    assert_eq!(continuation.evaluations.len(), 14);
+    assert_eq!(continuation.fusion.len(), 6);
+    assert_eq!(uninterrupted.digest(), continuation.digest());
+
+    let latest = resumed.path().join("ltx-checkpoints-v1/1-blended-0-7.bin");
+    let mut contents = std::fs::read(&latest).unwrap();
+    *contents.last_mut().unwrap() ^= 1;
+    std::fs::write(latest, contents).unwrap();
+    job.pause_after_blend_step = Some(5);
+    let rejected = run(&request, &job, &mut verifying, &mut Capture::default()).unwrap_err();
+    assert!(rejected
+        .to_string()
+        .contains("verified resume requires compatible checkpoint"));
+}
+
+#[test]
+fn early_preview_publishes_only_preview_and_cancel_prevents_any_work() {
+    let folder = tempfile::tempdir().unwrap();
+    let request = request();
+    let mut job = job(folder.path());
+    job.pause_after_window = Some(0);
+    job.preview_on_pause = true;
+    let mut preview = Capture::default();
+    let report = run(&request, &job, &mut Markers::default(), &mut preview).unwrap();
+    assert_eq!(report.status, VideoWindowStatus::Paused);
+    assert_eq!((preview.previews, preview.frames), (1, 0));
+    assert!(!preview.complete);
+
+    let plan = LtxWindowPlan::new(&request, &job).unwrap();
+    let cancel = CancelFlag::default();
+    cancel.cancel();
+    let result = run_windows(
+        &plan,
+        &job,
+        CHECKPOINT,
+        &mut Markers {
+            forbid_calls: true,
+            ..Default::default()
+        },
+        &mut Capture::default(),
+        &cancel,
+    );
+    assert!(matches!(result, Err(gen_core::Error::Canceled)));
+}
