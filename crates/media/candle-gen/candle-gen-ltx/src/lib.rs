@@ -104,7 +104,7 @@ use gen_core::ltx_continuity::{LtxCarryGeometry, LtxCarryStage};
 #[cfg(test)]
 use gen_core_ltx::ltx_checkpoint::LtxBundleBuilder;
 use gen_core_ltx::ltx_checkpoint::{LtxBundle, LtxCheckpointLayout, LtxComponent};
-use gen_core_ltx::ltx_continuity::{LtxCarryPlan, LtxCarryPublication};
+use gen_core_ltx::ltx_continuity::{requested_continuity, LtxCarryPlan, LtxCarryPublication};
 
 use audio_vae::AudioDecoder;
 use config::{
@@ -2589,16 +2589,6 @@ pub struct LtxGenerator {
     components: Mutex<Option<(LtxComponentsKey, Components)>>,
 }
 
-fn requested_continuity(
-    req: &GenerationRequest,
-) -> Option<&gen_core::ltx_continuity::LtxContinuity> {
-    req.extensions
-        .ltx
-        .as_ref()
-        .and_then(|ltx| ltx.continuity.as_ref())
-        .filter(|carry| !carry.is_empty())
-}
-
 type PendingCarry<T> = (T, Option<LtxCarryPublication>);
 
 fn publish_carry<T>(
@@ -2966,8 +2956,8 @@ impl Generator for LtxGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
         if let Some(execution) = execution {
+            execution.validate_admitted_request(req)?;
             if requested_continuity(req).is_some() {
-                execution.validate_admitted_request(req)?;
                 let plan = self.validate_request(req)?.expect("nonempty native carry");
                 let demand = self.carry_memory_demand(req, &plan, req.memory)?;
                 // The prepared peak already contains the carry increment. Keep that
@@ -3056,7 +3046,7 @@ impl Generator for LtxGenerator {
             None
         };
         let mut adjusted;
-        let (context, continuity) = if let Some(plan) = plan {
+        let context = if let Some(plan) = plan {
             let g = plan.geometry();
             if (
                 context.geometry.width,
@@ -3081,20 +3071,25 @@ impl Generator for LtxGenerator {
                 context.budget,
                 context.predicted_peak_bytes,
             )?;
-            let continuity = requested_continuity(request).cloned();
-            (&adjusted, continuity)
+            &adjusted
         } else {
             if context.mode.as_key() == memory_strategy::carry::MODE {
                 return Err(gen_core::Error::Unsupported(
                     "ltx: continuity memory mode requires a native continuity request".into(),
                 ));
             }
-            (context, None)
+            context
         };
         let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
             return Ok(None);
         };
-        memory_strategy::prepare_execution(contract, tier, self.device.clone(), context, continuity)
+        memory_strategy::prepare_execution(
+            contract,
+            tier,
+            self.device.clone(),
+            context,
+            Some(request),
+        )
     }
 }
 

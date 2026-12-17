@@ -625,7 +625,7 @@ impl Generator for Ltx {
             return crate::memory_strategy_2_5::prepare_execution(contract, tier, context);
         }
         let mut priced = context.clone();
-        if crate::memory_strategy::requested_continuity(request).is_some() {
+        if gen_core_ltx::ltx_continuity::requested_continuity(request).is_some() {
             let plan = crate::drivers::render_plan_for_request(
                 gen_core_ltx::LtxModelFamily::Ltx23,
                 self.transformer_variant(),

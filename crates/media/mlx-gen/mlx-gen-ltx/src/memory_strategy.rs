@@ -20,8 +20,8 @@
 //! weights-free factory exists only for registry conformance and deliberately injects zero asset
 //! facts; production registry resolution never consults it.
 
+use gen_core_ltx::ltx_continuity::admitted_request_validator;
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
-use mlx_gen::gen_core::ltx_continuity::{LtxCarryState, LtxContinuity, LtxSceneSource};
 use mlx_gen::gen_core::{
     self, AdapterKind, AdapterResidencyMode, ComponentLifetimes, LoadSpec, MemoryAssetFacts,
     MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryCalibrationIdentity, MemoryComponentKind,
@@ -1725,62 +1725,6 @@ fn ltx_request_validator(
     }
 }
 
-pub(crate) fn requested_continuity(request: &GenerationRequest) -> Option<&LtxContinuity> {
-    request
-        .extensions
-        .ltx
-        .as_ref()
-        .and_then(|ltx| ltx.continuity.as_ref())
-        .filter(|carry| !carry.is_empty())
-}
-
-fn carry_states(carry: &LtxContinuity) -> [Option<&LtxCarryState>; 3] {
-    [
-        carry.input.as_ref().map(|input| &input.state),
-        carry.end.as_ref().map(|end| &end.state),
-        match &carry.scene.source {
-            LtxSceneSource::Replace(state) => Some(state),
-            _ => None,
-        },
-    ]
-}
-
-fn carry_admission_validator(
-    admitted: Option<&GenerationRequest>,
-) -> impl Fn(&GenerationRequest) -> gen_core::Result<()> + Send + Sync + 'static {
-    let clock = |req: &GenerationRequest| {
-        (
-            crate::model::Ltx::fps(req),
-            !matches!(req.video_mode.as_deref(), Some("no_audio" | "video_only")),
-        )
-    };
-    let continuity = admitted.and_then(requested_continuity).cloned();
-    let admitted_clock = admitted.map(clock);
-    move |request| {
-        match (&continuity, requested_continuity(request)) {
-            (None, None) => return Ok(()),
-            (Some(saved), Some(current))
-                if saved == current
-                    && admitted_clock == Some(clock(request))
-                    && carry_states(saved)
-                        .into_iter()
-                        .zip(carry_states(current))
-                        .all(|(saved, current)| match (saved, current) {
-                            (Some(saved), Some(current)) => saved.shares_storage(current),
-                            (None, None) => true,
-                            _ => false,
-                        }) =>
-            {
-                return Ok(());
-            }
-            _ => {}
-        }
-        Err(gen_core::Error::Unsupported(
-            "ltx_2_3: request changed its admitted continuity state or settings".into(),
-        ))
-    }
-}
-
 fn prepare_execution_with_cleanup(
     contract: &MemoryProviderContract,
     loaded_tier: MemoryNumericTier,
@@ -1807,9 +1751,13 @@ fn prepare_execution_with_cleanup(
                 .with_component_lifetimes(Some(lifetimes))
                 .with_transformer_blocks(transformer_blocks)?
                 .with_request_validator(validator);
-            plan.execution = plan
-                .execution
-                .with_admitted_request_validator(carry_admission_validator(request));
+            plan.execution =
+                plan.execution
+                    .with_admitted_request_validator(admitted_request_validator(
+                        crate::MODEL_ID,
+                        request,
+                        crate::positions::DEFAULT_FPS as u32,
+                    ));
             Ok(plan)
         },
     )
@@ -2235,7 +2183,7 @@ mod tests {
 
     #[test]
     fn prepared_execution_binds_ltx_continuity_before_apply_and_generation() {
-        use gen_core::ltx_continuity::{LtxCarryCapture, LtxCarrySink};
+        use gen_core::ltx_continuity::{LtxCarryCapture, LtxCarrySink, LtxContinuity};
 
         let spec = fixture_spec();
         let contract = weights_free_memory_strategy_contract(&spec).unwrap();
