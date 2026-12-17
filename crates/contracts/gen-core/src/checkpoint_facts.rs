@@ -1468,7 +1468,11 @@ mod tests {
                 assert_eq!(req.prompt, "timeline");
                 assert_eq!(job.total_frames, 1);
                 crate::CheckpointReceiptScope::register(std::slice::from_ref(&self.source), || {
-                    CheckpointWeightFacts::new(&mixed_plan(), nvfp4_capability(), honest_receipt())
+                    Ok(CheckpointWeightFacts::new(
+                        &mixed_plan(),
+                        nvfp4_capability(),
+                        honest_receipt(),
+                    )?)
                 });
                 on_progress(Progress::Decoding);
                 let frames = [crate::Image {
