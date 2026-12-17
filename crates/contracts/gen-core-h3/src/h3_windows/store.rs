@@ -37,6 +37,12 @@ pub(super) struct Checkpoint {
     pub counts: [usize; 2],
 }
 
+impl Checkpoint {
+    pub fn binding(&self) -> [u8; 32] {
+        super::digest(&[&self.key, &self.checksum])
+    }
+}
+
 pub(super) struct Store {
     root: PathBuf,
     _lock: File,
@@ -75,6 +81,12 @@ impl Store {
             fs::remove_file(pending)?;
         }
         Ok(Self { root, _lock: lock })
+    }
+
+    pub fn workspace(&self) -> &Path {
+        self.root
+            .parent()
+            .expect("checkpoint directory has a job workspace")
     }
 
     /// A missing, corrupt or stale slot is recomputed. Never let a different recipe's

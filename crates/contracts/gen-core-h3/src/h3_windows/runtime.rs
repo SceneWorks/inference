@@ -1,3 +1,4 @@
+use gen_core::h3_protection::{H3SceneFrame, H3SceneSource};
 use gen_core::video_windows::{
     VideoWindowChunk, VideoWindowEvaluation, VideoWindowFusion, VideoWindowRequest, VideoWindowRun,
     VideoWindowSink, VideoWindowStatus,
@@ -6,9 +7,8 @@ use gen_core::{CancelFlag, Error, Result};
 
 use super::store::{Checkpoint, Slot, Store};
 use super::{
-    digest, intersection, invalid, sample_span, units, H3CarryGeometry, H3SceneFrame,
-    H3SceneSource, H3Window, H3WindowBackend, H3WindowLatents, H3WindowPhase, H3WindowPlan,
-    H3WindowScene, AUDIO_RATE,
+    digest, intersection, invalid, sample_span, units, H3CarryGeometry, H3Window, H3WindowBackend,
+    H3WindowLatents, H3WindowPhase, H3WindowPlan, H3WindowScene, AUDIO_RATE,
 };
 
 /// Run a synchronized out-of-core H3 timeline. The provider owns one active native
@@ -60,14 +60,19 @@ pub fn run_windows(
         }
     }
     let allowance = plan.memory_allowance(native)?;
+    let checkpoint_bytes = allowance
+        .checkpoint_bytes
+        .checked_add(backend.extra_workspace_bytes()?)
+        .ok_or_else(|| invalid("combined checkpoint estimate overflows"))?;
     if job
         .checkpoint_byte_limit
-        .is_some_and(|limit| limit < allowance.checkpoint_bytes)
+        .is_some_and(|limit| limit < checkpoint_bytes)
     {
         return Err(invalid(
             "checkpoint estimate exceeds the job's storage reserve",
         ));
     }
+    backend.verify_unchanged()?;
     let initial_scene = selected_scene(
         plan,
         native,
@@ -76,6 +81,7 @@ pub fn run_windows(
             .unwrap_or(checkpoint_identity),
     )?;
     let store = Store::open(&job.workspace)?;
+    backend.begin(store.workspace())?;
     let geometry_bytes =
         serde_json::to_vec(&native).map_err(|error| invalid(&error.to_string()))?;
     let schedule = format!("{:?}", plan.schedule);
@@ -194,7 +200,7 @@ impl Runner<'_> {
         let index = 0;
         let slot = Slot::Early(window.index, index);
         let none = [0; 32];
-        let prev_zero = previous.first().map_or(none, |state| state.checksum);
+        let prev_zero = previous.first().map_or(none, Checkpoint::binding);
         let key = digest(&[&window_key, b"initial", &prev_zero]);
         let initial = match self.reuse(slot, key, counts)? {
             Some(initial) => initial,
@@ -213,13 +219,13 @@ impl Runner<'_> {
                 .as_ref()
                 .map_or(none, |(_, fingerprint)| *fingerprint);
             let previous_next = previous.get(index + 1).copied();
-            let previous_key = previous_next.map_or(none, |state| state.checksum);
+            let previous_key = previous_next.as_ref().map_or(none, Checkpoint::binding);
             let slot = Slot::Early(window.index, index + 1);
             let key = digest(&[
                 b"early",
                 &window_key,
                 &index.to_le_bytes(),
-                &source.checksum,
+                &source.binding(),
                 &previous_key,
                 &scene_key,
             ]);
@@ -272,7 +278,7 @@ impl Runner<'_> {
     fn bootstrap_scene(&mut self, window: &H3Window, handoff: Checkpoint) -> Result<()> {
         let width = units(self.native)?[0];
         let counts = [width * 2, 0];
-        let key = digest(&[b"clean-scene-v1", &self.base, &handoff.checksum]);
+        let key = digest(&[b"clean-scene-v1", &self.base, &handoff.binding()]);
         let checkpoint = match self.reuse(Slot::Scene, key, counts)? {
             Some(recovered) => recovered,
             None => {
@@ -292,7 +298,7 @@ impl Runner<'_> {
                 origin: state.video,
                 tail,
             },
-            checkpoint.checksum,
+            checkpoint.binding(),
         ));
         Ok(())
     }
@@ -326,7 +332,7 @@ impl Runner<'_> {
                 b"velocity",
                 &self.window_key(window),
                 &index.to_le_bytes(),
-                &state.checksum,
+                &state.binding(),
                 &scene_key,
             ]);
             let prediction = match self.reuse(slot, key, state.counts)? {
@@ -357,14 +363,14 @@ impl Runner<'_> {
             let relevant = video.start.min(audio.start)..video.end.max(audio.end);
             let mut neighbors = Vec::with_capacity(relevant.len() * 32);
             for neighbor in relevant.clone() {
-                neighbors.extend_from_slice(&predictions[neighbor].checksum);
+                neighbors.extend_from_slice(&predictions[neighbor].binding());
                 // Edge ramps may change when a later input extends the last window.
                 neighbors.extend_from_slice(&self.plan.weight_digest(neighbor));
             }
             let slot = Slot::Blended(window.index, index + 1);
             let key = digest(&[
                 b"synchronized-blend",
-                &state.checksum,
+                &state.binding(),
                 &neighbors,
                 &index.to_le_bytes(),
                 &[self.plan.blend as u8],
@@ -438,10 +444,12 @@ impl Runner<'_> {
             self.scene.as_ref().map(|(scene, _)| scene)
         };
         let velocity = self.backend.predict(window, step, latents, scene)?;
+        self.backend.verify_unchanged()?;
         self.sink.evaluation(VideoWindowEvaluation {
             window: window.index,
             step: step.index,
             phase: step.phase,
+            scene_front_applied: self.backend.applied_scene_front(step.index),
         })?;
         check_cancel(self.cancel)?;
         Ok(velocity)

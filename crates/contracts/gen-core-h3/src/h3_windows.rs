@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 use gen_core::h3_continuity::{
@@ -20,6 +21,8 @@ use crate::h3_schedule::{JointSchedule, AUDIO_SIGMA_SHIFT, VIDEO_SIGMA_SHIFT};
 
 mod runtime;
 mod store;
+#[cfg(test)]
+mod tests;
 
 pub use runtime::run_windows;
 
@@ -99,6 +102,16 @@ pub struct H3WindowDecoded {
 }
 
 pub trait H3WindowBackend {
+    /// Initialize backend-owned staging under the canonical job workspace. The scheduler
+    /// holds its exclusive lock. This method performs only storage setup, not model work.
+    fn begin(&mut self, _workspace: &Path) -> Result<()> {
+        Ok(())
+    }
+
+    fn extra_workspace_bytes(&self) -> Result<u64> {
+        Ok(0)
+    }
+
     fn geometry(&self, window: &H3Window) -> Result<H3CarryGeometry>;
 
     /// Evaluate native data-ward velocity from the supplied noisy target, excluding any
@@ -112,6 +125,11 @@ pub trait H3WindowBackend {
     ) -> Result<H3WindowLatents>;
 
     fn decode(&mut self, window: &H3Window, latents: &H3WindowLatents) -> Result<H3WindowDecoded>;
+
+    /// Actual model-view observation for the last successful call at this evaluation.
+    fn applied_scene_front(&self, _step: usize) -> bool {
+        false
+    }
 
     /// Recheck any source seals immediately before final publication.
     fn carry_weights_identity(&self) -> Option<[u8; 32]> {
@@ -131,6 +149,8 @@ pub struct H3WindowAllowance {
     pub device_bytes: u64,
     /// Bytes for all checkpoint slots plus one atomic replacement.
     pub checkpoint_bytes: u64,
+    /// Raw size of the streamed RGB and PCM; the sink can plan its own compressed staging.
+    pub output_bytes: u64,
 }
 
 impl H3WindowAllowance {
@@ -151,6 +171,7 @@ pub struct H3WindowPlan {
     protection: Option<H3Protection>,
     checkpoint: H3Checkpoint,
     job_digest: [u8; 32],
+    protection_sequence_rows: u64,
 }
 
 impl H3WindowPlan {
@@ -302,6 +323,39 @@ impl H3WindowPlan {
                 windows.len(),
             )?;
         }
+        let protection_sequence_rows = if protection.is_some() {
+            let (width, height) = if req.width == 0 && req.height == 0 {
+                let keys = req.keyframes();
+                if let Some(first) = keys.first() {
+                    crate::h3_keyframe::resolve_keyframe_canvas(
+                        first.image.width,
+                        first.image.height,
+                    )?
+                } else {
+                    (
+                        crate::h3_plan::H3_CANVAS_DEFAULT_WIDTH,
+                        crate::h3_plan::H3_CANVAS_DEFAULT_HEIGHT,
+                    )
+                }
+            } else {
+                (req.width, req.height)
+            };
+            let prompt = windows
+                .iter()
+                .max_by_key(|window| window.prompt.len())
+                .map_or(req.prompt.as_str(), |window| window.prompt.as_ref());
+            let request = gen_core::veda::workspace::Request {
+                width,
+                height,
+                frames: job.window_frames as u32,
+                prompt,
+                ..req.into()
+            };
+            // Unit spatial patch bounds runtime rows even when provider metadata is not available here.
+            crate::veda::workspace::h3_row_bound_with_patch(request, [1, 1, 1])?.0
+        } else {
+            0
+        };
         let input_digest = crate::h3_continuity::window_inputs_digest(req)?;
         let plan = Self {
             windows,
@@ -314,6 +368,7 @@ impl H3WindowPlan {
             protection,
             checkpoint: crate::h3_task::request_task(req)?.checkpoint,
             job_digest: job_digest(job),
+            protection_sequence_rows,
         };
         plan.validate_pause(job)?;
         Ok(plan)
@@ -461,10 +516,59 @@ impl H3WindowPlan {
         let slots = self.windows.len() as u128
             * (1 + self.handoff_step + 2 * (self.schedule.num_evals() - self.handoff_step)) as u128;
         let bytes = |bytes| u64::try_from(bytes).map_err(|_| invalid("window allowance overflows"));
+        let planned = self.windows.len() as u128;
+        let index_bytes = planned
+            * (std::mem::size_of::<H3Window>()
+                + std::mem::size_of::<H3CarryGeometry>()
+                + 3 * std::mem::size_of::<store::Checkpoint>()) as u128
+            + (self.handoff_step + 1) as u128
+                * 2
+                * std::mem::size_of::<store::Checkpoint>() as u128;
+        let protection = self.protection.as_ref().map_or(0, |settings| {
+            let plane = geometry.video_rows_per_latent as u128;
+            let values = units[0] as u128;
+            let held = self
+                .windows
+                .iter()
+                .map(|window| self.incoming_overlap(window).0)
+                .max()
+                .unwrap_or(0) as u128;
+            let motion = if settings.context_noise > 0.0 {
+                held * values * 5 * 4
+            } else {
+                0
+            };
+            let anchors = (usize::from(settings.front.is_some())
+                + usize::from(settings.trailing.is_some())) as u128;
+            let appended = if settings.trailing.is_some() {
+                plane * 4 * (12 * 56 * 128 + 2 * 14_336)
+            } else {
+                0
+            };
+            let attention = if settings
+                .attention
+                .as_ref()
+                .is_some_and(|attention| attention.balance != 1.0)
+            {
+                crate::h3_protection::H3_PROTECTION_SCORE_ELEMENTS as u128 * 24
+                    + u128::from(self.protection_sequence_rows) * 4 * 56 * 128 * 4
+            } else {
+                0
+            };
+            state + motion + anchors * values * 4 + appended + attention
+        });
+        let output = u128::from(self.total_frames)
+            * u128::from(geometry.width)
+            * u128::from(geometry.height)
+            * 3
+            + u128::from(sample_span(0, self.total_frames, AUDIO_RATE)?)
+                * geometry.audio_channels as u128
+                * 4;
         Ok(H3WindowAllowance {
-            host_bytes: bytes(5 * state + pcm + rgb)?,
-            device_bytes: bytes(2 * state)?,
+            host_bytes: bytes(5 * state + pcm + rgb + index_bytes)?,
+            device_bytes: bytes(2 * state + protection)?,
             checkpoint_bytes: bytes((slots + 2) * (state + store::HEADER_LIMIT as u128))?,
+            output_bytes: bytes(output)?,
         })
     }
 
