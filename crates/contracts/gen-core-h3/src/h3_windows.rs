@@ -93,11 +93,10 @@ impl H3Window {
         Ok(frame as f64 * f64::from(H3_CONTINUITY_AUDIO_HZ) / f64::from(H3_CONTINUITY_FPS))
     }
 
+    /// Attached guide sound starts at its exact pixel-frame time, as in native H3.
+    /// Generated audio latents continue to use their own integer clock.
     pub fn condition_audio_time(&self, local_frame: usize) -> Result<f64> {
-        Ok(clock_boundary(
-            self.condition_absolute_frame(local_frame)?,
-            H3_CONTINUITY_AUDIO_HZ,
-        )? as f64)
+        self.condition_video_time(local_frame)
     }
 
     fn condition_absolute_frame(&self, local_frame: usize) -> Result<u64> {
@@ -233,17 +232,21 @@ impl H3WindowAllowance {
 struct FrameAttachment {
     index: usize,
     absolute: Range<u64>,
+    sound_samples: usize,
     digest: [u8; 32],
 }
 
 impl FrameAttachment {
     fn local_frame(&self, window: &H3Window) -> Option<i32> {
         let physical_end = window.start_frame + window.frames as u64;
-        if self.absolute.start >= window.start_frame && self.absolute.end <= physical_end {
-            Some((self.absolute.start - window.start_frame) as i32)
-        } else {
-            None
+        if self.absolute.start < window.start_frame || self.absolute.end > physical_end {
+            return None;
         }
+        let local = (self.absolute.start - window.start_frame) as usize;
+        let sample_capacity =
+            crate::h3_task::guide_audio_capacity(window.audio_latents.len(), local)
+                * (AUDIO_RATE / H3_CONTINUITY_AUDIO_HZ) as usize;
+        (self.sound_samples <= sample_capacity).then_some(local as i32)
     }
 }
 
@@ -396,6 +399,7 @@ impl H3WindowPlan {
                 let mut hash = Sha256::new();
                 for attachment in &attachments {
                     if let Some(frame) = attachment.local_frame(window) {
+                        hash.update(b"absolute-frame-clock");
                         hash.update(attachment.digest);
                         hash.update(frame.to_le_bytes());
                     }
@@ -850,7 +854,7 @@ fn plan_attachments(
     let mut attachments = Vec::new();
     let mut keys = Vec::with_capacity(2);
     for (index, entry) in req.conditioning.iter().enumerate() {
-        let (position, span, key) = match entry {
+        let (position, span, sound_samples, key) = match entry {
             Conditioning::Keyframe {
                 frame_idx,
                 strength,
@@ -859,7 +863,7 @@ fn plan_attachments(
                 if *strength != 1.0 {
                     return Err(invalid("native keyframe strength must be 1"));
                 }
-                (*frame_idx, 1, true)
+                (*frame_idx, 1, 0, true)
             }
             Conditioning::GuideClip {
                 frames,
@@ -868,7 +872,7 @@ fn plan_attachments(
                 ..
             } => {
                 let picture = crate::h3_task::guide_kept_frames(frames.len()) as u64;
-                let sound = if let Some(audio) = audio {
+                let sound_samples = if let Some(audio) = audio {
                     if audio.sample_rate != AUDIO_RATE
                         || audio.channels == 0
                         || audio.samples.is_empty()
@@ -879,18 +883,19 @@ fn plan_attachments(
                     {
                         return Err(invalid("guide soundtrack requires nonempty aligned H3 PCM"));
                     }
-                    let frames = ((audio.samples.len() / usize::from(audio.channels)) as u128
-                        * u128::from(H3_CONTINUITY_FPS))
-                    .div_ceil(u128::from(audio.sample_rate));
-                    u64::try_from(frames).map_err(|_| invalid("guide duration overflows"))?
+                    audio.samples.len() / usize::from(audio.channels)
                 } else {
                     0
                 };
-                let span = picture.max(sound);
+                let sound_frames = (sound_samples as u128 * u128::from(H3_CONTINUITY_FPS))
+                    .div_ceil(u128::from(AUDIO_RATE));
+                let sound_frames =
+                    u64::try_from(sound_frames).map_err(|_| invalid("guide duration overflows"))?;
+                let span = picture.max(sound_frames);
                 if span == 0 {
                     return Err(invalid("guide needs video frames or a soundtrack"));
                 }
-                (*frame_idx, span, false)
+                (*frame_idx, span, sound_samples, false)
             }
             _ => continue,
         };
@@ -918,6 +923,7 @@ fn plan_attachments(
         let binding = FrameAttachment {
             index,
             absolute: start..end,
+            sound_samples,
             digest: crate::h3_continuity::window_attachment_digest(entry)?,
         };
         if !windows

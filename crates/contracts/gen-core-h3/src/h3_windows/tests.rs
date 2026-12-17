@@ -569,3 +569,291 @@ fn inherited_scene_bootstraps_once_and_reaches_all_blended_windows() {
         [(0, 3, true), (1, 3, true), (2, 3, true)]
     );
 }
+
+#[test]
+fn native_attachments_follow_the_logical_timeline() {
+    use crate::h3_plan::{H3BudgetDomainKey, H3EnvelopeSpec, H3RenderPlan};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let job = job(workspace.path());
+    let image = Image {
+        width: 32,
+        height: 32,
+        pixels: vec![160; 32 * 32 * 3],
+    };
+    let mut req = request();
+    req.conditioning = vec![
+        Conditioning::Reference {
+            image: image.clone(),
+            strength: None,
+        },
+        Conditioning::GuideClip {
+            frames: vec![image.clone(); 5],
+            audio: Some(AudioTrack {
+                samples: vec![0.0; 6_666 * 2],
+                channels: 2,
+                sample_rate: AUDIO_RATE,
+                stems: Vec::new(),
+            }),
+            frame_idx: 160,
+            trim_overlap: false,
+        },
+        Conditioning::Keyframe {
+            frame_idx: -1,
+            strength: 1.0,
+            image: image.clone(),
+        },
+    ];
+    let plan = H3WindowPlan::new(&req, &job).unwrap();
+    let [first, second, last] = plan.windows() else {
+        panic!("expected three physical windows");
+    };
+    for (window, position) in [(first, 160), (second, 7)] {
+        assert!(matches!(
+            plan.conditioning_for(&req, window).unwrap().as_slice(),
+            [Conditioning::Reference { .. }, Conditioning::GuideClip { frame_idx, audio: Some(_), .. }]
+                if *frame_idx == position
+        ));
+    }
+    assert_eq!(
+        first.condition_video_time(160).unwrap(),
+        second.condition_video_time(7).unwrap()
+    );
+    assert_eq!(
+        first.condition_audio_time(160).unwrap(),
+        second.condition_audio_time(7).unwrap()
+    );
+    assert_eq!(first.condition_audio_time(160).unwrap(), 800.0 / 3.0);
+    let final_inputs = plan.conditioning_for(&req, last).unwrap();
+    assert!(matches!(
+        final_inputs.as_slice(),
+        [
+            Conditioning::Reference { .. },
+            Conditioning::Keyframe { frame_idx: 175, .. }
+        ]
+    ));
+    assert_eq!(last.start_frame + 175, plan.total_frames() - 1);
+    let final_req = GenerationRequest {
+        conditioning: final_inputs,
+        ..request()
+    };
+    let (width, height) = plan.canvas();
+    let domain = H3BudgetDomainKey::DeviceVram;
+    let envelope = H3EnvelopeSpec::m5_24gib();
+    assert!(H3RenderPlan::from_window_video_request_with_geometry(
+        &final_req,
+        width,
+        height,
+        last.frames as u32,
+        domain,
+        envelope.clone()
+    )
+    .is_ok());
+    assert!(H3RenderPlan::from_video_request_with_geometry(
+        &final_req,
+        width,
+        height,
+        last.frames as u32,
+        domain,
+        envelope
+    )
+    .is_err());
+
+    req.conditioning[1] = Conditioning::GuideClip {
+        frames: Vec::new(),
+        audio: Some(AudioTrack {
+            samples: vec![0.0; 1_200 * 2],
+            channels: 2,
+            sample_rate: AUDIO_RATE,
+            stems: Vec::new(),
+        }),
+        frame_idx: 191,
+        trim_overlap: false,
+    };
+    let end_guide = H3WindowPlan::new(&req, &job).unwrap();
+    assert!(matches!(
+        end_guide.conditioning_for(&req, first).unwrap().as_slice(),
+        [Conditioning::Reference { .. }]
+    ));
+    assert!(matches!(
+        end_guide.conditioning_for(&req, second).unwrap().as_slice(),
+        [
+            Conditioning::Reference { .. },
+            Conditioning::GuideClip { frame_idx: 38, .. }
+        ]
+    ));
+
+    req.conditioning[1] = Conditioning::GuideClip {
+        frames: vec![image; 124],
+        audio: None,
+        frame_idx: 130,
+        trim_overlap: false,
+    };
+    assert!(H3WindowPlan::new(&req, &job)
+        .unwrap_err()
+        .to_string()
+        .contains("no physical H3 window covers the complete attached conditioning span"));
+}
+
+#[test]
+fn checkpoint_layout_edits_prune_slots_and_keep_verified_prefix() {
+    let workspace = tempfile::tempdir().unwrap();
+    let req = request();
+    let mut job = job(workspace.path());
+    let run = |job: &VideoWindowRequest| {
+        let mut evidence = Evidence::default();
+        execute(&req, job, &mut Backend::default(), &mut evidence).unwrap();
+        evidence
+    };
+    run(&job);
+    let store = workspace.path().join("h3-checkpoints-v1");
+    let reusable = store.join("early-0-1.bin");
+    let original = std::fs::read(&reusable).unwrap();
+    let note = store.join("user-note");
+    std::fs::write(&note, b"keep").unwrap();
+    let obsolete = ["early-2-0.bin", "prediction-2-2.bin", "blended-2-3.bin"];
+    assert!(obsolete.iter().all(|name| store.join(name).exists()));
+
+    let cap = |job: &VideoWindowRequest| {
+        let plan = H3WindowPlan::new(&req, job).unwrap();
+        plan.memory_allowance(Mock.shape(&plan.windows()[0]))
+            .unwrap()
+            .checkpoint_bytes
+    };
+    job.total_frames = 209;
+    job.checkpoint_byte_limit = Some(cap(&job));
+    let reduced = run(&job);
+    assert_eq!(reduced.frames, 209);
+    assert!(obsolete.iter().all(|name| !store.join(name).exists()));
+    assert_eq!(std::fs::read(&reusable).unwrap(), original);
+    assert!(reduced
+        .events
+        .iter()
+        .all(|event| event.phase != H3WindowPhase::Early || event.window != 0));
+
+    job.handoff_step = 1;
+    job.checkpoint_byte_limit = Some(cap(&job));
+    let earlier = run(&job);
+    assert_eq!(earlier.frames, 209);
+    assert!(!store.join("early-0-2.bin").exists());
+    assert_eq!(std::fs::read(reusable).unwrap(), original);
+    assert_eq!(std::fs::read(note).unwrap(), b"keep");
+    assert!(earlier
+        .events
+        .iter()
+        .all(|event| event.phase != H3WindowPhase::Early));
+}
+
+#[test]
+fn no_preview_early_pause_finishes_before_inherited_scene_bootstrap() {
+    use gen_core::h3_protection::{H3SceneAnchor, H3SceneFrame};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut req = request();
+    req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+        front: Some(H3SceneAnchor {
+            frame: H3SceneFrame::Origin,
+            start_step: 2,
+        }),
+        ..Default::default()
+    }));
+    let mut job = job(workspace.path());
+    job.pause_after_window = Some(0);
+    let mut stopped = Evidence::default();
+    let paused = execute(&req, &job, &mut Backend::default(), &mut stopped).unwrap();
+    assert_eq!(
+        (paused.status, paused.early_windows),
+        (VideoWindowStatus::Paused, 1)
+    );
+    assert_eq!(
+        (stopped.previews, stopped.frames, stopped.complete),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        stopped
+            .events
+            .iter()
+            .map(|e| (e.window, e.step, e.phase))
+            .collect::<Vec<_>>(),
+        [(0, 0, H3WindowPhase::Early), (0, 1, H3WindowPhase::Early)]
+    );
+    assert!(!workspace
+        .path()
+        .join("h3-checkpoints-v1/scene.bin")
+        .exists());
+
+    job.pause_after_window = None;
+    let mut resumed = Evidence::default();
+    let report = execute(&req, &job, &mut Backend::default(), &mut resumed).unwrap();
+    assert_eq!(report.status, VideoWindowStatus::Complete);
+    assert_eq!(
+        resumed
+            .events
+            .iter()
+            .filter(|e| e.window == 0 && e.phase != H3WindowPhase::Blend)
+            .map(|e| (e.step, e.phase))
+            .collect::<Vec<_>>(),
+        [(2, H3WindowPhase::Scene), (3, H3WindowPhase::Scene)]
+    );
+}
+
+#[test]
+fn scene_edits_require_an_effective_operation() {
+    use gen_core::h3_continuity::{H3CarryBuffers, H3CarryMetadata, H3CarrySampling, H3CarryState};
+    use gen_core::h3_protection::H3SceneSource;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut req = request();
+    let job = job(workspace.path());
+    let plan = H3WindowPlan::new(&req, &job).unwrap();
+    let metadata = H3CarryMetadata {
+        geometry: Mock.shape(&plan.windows()[0]),
+        checkpoint: plan.checkpoint(),
+        weights: [7; 32],
+        start_frame: 0,
+        tail_frames: 5,
+        head_frames: None,
+        parent: None,
+        end_anchor: None,
+        invocation: [0; 32],
+        sampling: H3CarrySampling {
+            seed: 0,
+            steps: 4,
+            guidance: 1.0,
+            shift: 1.0,
+        },
+        scene: None,
+    };
+    let values = metadata.value_counts().unwrap();
+    let state = H3CarryState::new(
+        metadata,
+        H3CarryBuffers {
+            origin: Arc::new(vec![1.0; values[0]]),
+            video_tail: vec![1.0; values[1]],
+            audio_tail: Some(vec![1.0; values[2]]),
+            video_head: None,
+            audio_head: None,
+            scene_tail: None,
+        },
+    )
+    .unwrap();
+    for (scene, message) in [
+        (
+            H3SceneSource::Replace(state),
+            "requires a front or trailing anchor",
+        ),
+        (
+            H3SceneSource::Reset,
+            "requires an explicit cut or new capture",
+        ),
+    ] {
+        req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            scene,
+            ..Default::default()
+        }));
+        assert!(H3WindowPlan::new(&req, &job)
+            .unwrap_err()
+            .to_string()
+            .contains(message));
+    }
+}
