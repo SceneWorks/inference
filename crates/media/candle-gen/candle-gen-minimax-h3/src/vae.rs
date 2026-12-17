@@ -269,6 +269,23 @@ impl MiniMaxH3VideoVae {
         })
     }
 
+    /// Weight-free stand-in for testing ownership of a retained VAE slot. Neither half can run.
+    #[cfg(test)]
+    pub(crate) fn retained_slot_fixture() -> Result<Self> {
+        let cfg = MiniMaxH3VaeConfig::default();
+        let c = cfg.latent_channels;
+        Ok(Self {
+            decode: None,
+            encode: None,
+            geometry: TemporalGeometry::new(&cfg)?,
+            latents_mean: Tensor::zeros((1, c, 1, 1, 1), DType::F32, &Device::Cpu)?,
+            latents_std: Tensor::ones((1, c, 1, 1, 1), DType::F32, &Device::Cpu)?,
+            cfg,
+            dtype: DType::F32,
+            tiling: SpatialTiling::default(),
+        })
+    }
+
     /// The tiling knobs in force, for both halves.
     pub fn tiling(&self) -> SpatialTiling {
         self.tiling
