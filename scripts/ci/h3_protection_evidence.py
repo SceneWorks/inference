@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -181,8 +182,8 @@ def verify_receipt(value: dict, backend: str) -> dict:
 
 
 
-def decode_contact_sheet(data: bytes) -> bytes:
-    return decode_rgb_png(data, *CONTACT_SHEET_SIZE, "H3 protection contact sheet")
+def decode_contact_sheet(data: bytes, size: tuple[int, int] = CONTACT_SHEET_SIZE) -> bytes:
+    return decode_rgb_png(data, *size, "H3 proof contact sheet")
 
 
 def verify_wav(path: Path, audio: dict) -> None:
@@ -191,17 +192,28 @@ def verify_wav(path: Path, audio: dict) -> None:
     # Accept the exact IEEE f32 stereo layout written by the shared native helper.
     expected = struct.pack("<4sI8sIHHIIHHH4sII4sI", b"RIFF", 50 + data_bytes, b"WAVEfmt ",
                            18, 3, 2, 32_000, 256_000, 8, 32, 0, b"fact", 4, frames, b"data", data_bytes)
-    with path.open("rb") as wave:
-        header = wave.read(len(expected))
-        data = wave.read(data_bytes + 1)
-    if header != expected or len(data) != data_bytes:
-        raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
     peak, energy = 0.0, 0.0
-    for (sample,) in struct.iter_unpack("<f", data):
-        if not math.isfinite(sample):
-            raise ValueError(f"H3 protection {path.name} contains nonfinite samples")
-        peak = max(peak, abs(sample))
-        energy += sample * sample
+    digest = hashlib.sha256()
+    with path.open("rb") as wave:
+        if wave.read(len(expected)) != expected:
+            raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
+        remaining = data_bytes
+        while remaining:
+            length = min(remaining, 64 * 1024)
+            data = wave.read(length)
+            if len(data) != length:
+                raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
+            remaining -= length
+            digest.update(data)
+            for (sample,) in struct.iter_unpack("<f", data):
+                if not math.isfinite(sample):
+                    raise ValueError(f"H3 protection {path.name} contains nonfinite samples")
+                peak = max(peak, abs(sample))
+                energy += sample * sample
+        if wave.read(1):
+            raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
+    if "pcm_sha256" in audio and digest.hexdigest() != audio["pcm_sha256"]:
+        raise ValueError(f"H3 proof {path.name} differs from the native PCM digest")
     rms = math.sqrt(energy / (frames * 2))
     if (peak <= 0 or rms <= 0 or peak != audio["peak_abs"]
             or not math.isclose(rms, audio["rms"], rel_tol=1e-9, abs_tol=1e-12)):
@@ -209,19 +221,22 @@ def verify_wav(path: Path, audio: dict) -> None:
 
 
 
+def verify_q8_projection(directory: Path, *, include_reference: bool) -> None:
+    projection_path = (Path(__file__).resolve().parents[2] /
+                       "crates/contracts/gen-core-h3/src/h3_q8_proof_inventory.json")
+    source = json.loads(projection_path.read_text(encoding="utf-8"))
+    if not include_reference:
+        source["components"].pop("transformer_ref")
+    actual = json.loads((directory / "h3-q8-source.json").read_text(encoding="utf-8"))
+    if actual != source:
+        raise ValueError("H3 proof source evidence does not match the exact Q8 projection")
+
+
 def verify_artifacts(directory: Path, backend: str) -> dict:
     """Recheck the published measurements, source projection and native preview formats."""
     receipt = json.loads((directory / "protection_receipt.json").read_text(encoding="utf-8"))
     comparisons = verify_receipt(receipt, backend)
-    projection_path = (Path(__file__).resolve().parents[2] /
-                       "crates/contracts/gen-core-h3/src/h3_q8_proof_inventory.json")
-    source = json.loads(projection_path.read_text(encoding="utf-8"))
-    if backend == "candle-cuda":
-        source["components"].pop("transformer_ref")
-    actual = json.loads((directory / "h3-q8-source.json").read_text(encoding="utf-8"))
-    if actual != source:
-        raise ValueError("H3 protection source evidence does not match the exact Q8 projection")
-
+    verify_q8_projection(directory, include_reference=backend == "mlx")
     decode_contact_sheet((directory / "protection_contact_sheet.png").read_bytes())
 
     for index, name in ((1, "control"), (4, "protected")):

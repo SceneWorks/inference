@@ -347,6 +347,11 @@ impl GuidePlan {
     }
 }
 
+// Physical H3 audio capacity after this anchor, using the same clock as guide packing.
+pub(crate) fn guide_audio_capacity(native_latents: usize, frame_idx: usize) -> usize {
+    (native_latents as f64 - FRAME_RESCALE * frame_idx as f64).floor() as usize
+}
+
 /// Resolve every guide clip against a `num_frames`-frame request, in request order — upstream
 /// `MiniMaxH3AddGuide` arithmetic, refusing (never clamping) a guide that does not fit.
 pub fn plan_guides(guides: &[GuideClipRef<'_>], num_frames: usize) -> Result<Vec<GuidePlan>> {
@@ -421,16 +426,14 @@ pub fn plan_guides(guides: &[GuideClipRef<'_>], num_frames: usize) -> Result<Vec
                         a.channels
                     )));
                 }
-                let remaining = (audio_latents_for_frames(num_frames) as f64
-                    - FRAME_RESCALE * frame_idx as f64)
-                    .floor();
-                if remaining < 1.0 {
+                let remaining = guide_audio_capacity(audio_latents, frame_idx);
+                if remaining == 0 {
                     return Err(Error::Msg(format!(
                         "minimax-h3: guide clip {i} anchors its soundtrack at frame {frame_idx}, \
                          past the end of the {audio_latents}-latent audio track"
                     )));
                 }
-                Some(remaining as usize)
+                Some(remaining)
             }
         };
         let trim = if g.trim_overlap {

@@ -35,6 +35,8 @@ tokenizers = { workspace = true }
 serde_json = { workspace = true }
 # Frozen predictor integrity, also used by exact-trainer receipt tests.
 sha2 = { workspace = true }
+# Provider-owned, request-local staging of per-window conditioning.
+tempfile = { workspace = true }
 
 [dev-dependencies]
 # Shared test comparison helpers (`mlx_gen::testing`, sc-27323).
@@ -46,10 +48,6 @@ mlx-gen = { path = "..", features = ["test-support"] }
 # invariant `scripts/check-workspace.py` asserts), so cargo unifies on one copy and
 # `mlx_rs::Array::as_ptr` hands back exactly this crate's `mlx_array` handle.
 mlx-sys = { workspace = true }
-# RAII fixture roots for the test helpers (sc-17791). A `TempDir` guard removes the tree on
-# `Drop` — including out of a panicking test, which is the only path the old
-# `env::temp_dir().join(..)` + trailing `remove_dir_all` shape ever leaked on.
-tempfile = { workspace = true }
 # The real-weight smoke reads the shard index to prove the loader's key set is exhaustive against
 # the published checkpoint, not just against the committed fixture.
 serde_json = { workspace = true }

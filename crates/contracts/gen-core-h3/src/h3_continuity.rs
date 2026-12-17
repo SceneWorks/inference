@@ -952,9 +952,92 @@ fn request_digest(
     options: &H3Continuity,
     protection: Option<&H3ProtectionPlan>,
 ) -> Result<[u8; 32]> {
+    request_digest_with_prompt(req, &req.prompt, options, protection, false)
+}
+
+pub(crate) fn window_inputs_digest(req: &GenerationRequest) -> Result<[u8; 32]> {
+    let inputs = request_digest_with_prompt(req, "", &H3Continuity::default(), None, true)?;
+    let mut hash = Sha256::new();
+    hash.update(b"sceneworks-h3-window-inputs-v1");
+    hash.update(inputs);
+    let h3 = req.extensions.h3.as_ref();
+    hash_config(
+        &mut hash,
+        format_args!(
+            "{:?}:{:?}:{:?}:{:?}:{:?}:{}:{}",
+            h3.and_then(|h3| h3.checkpoint),
+            req.features.nag,
+            req.memory,
+            req.approximation,
+            req.step_cache,
+            req.width,
+            req.height,
+        ),
+    );
+    hash_config(
+        &mut hash,
+        format_args!(
+            "{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            req.true_cfg,
+            req.guidance,
+            req.guidance_method,
+            req.guidance_eta,
+            req.guidance_momentum,
+            req.guidance_norm_threshold,
+            req.cfg_interval,
+            req.features.pag,
+            req.caption_overflow,
+        ),
+    );
+    if let Some(protection) = h3
+        .and_then(|h3| h3.protection.as_deref())
+        .filter(|p| !p.is_identity())
+    {
+        use crate::h3_protection::H3SceneFrame;
+
+        match &protection.scene {
+            H3SceneSource::Inherit => hash.update([1, 0]),
+            H3SceneSource::Reset => hash.update([1, 1]),
+            H3SceneSource::Replace(state) => {
+                hash.update([1, 2]);
+                hash.update(state.digest());
+            }
+        }
+        for anchor in [protection.front, protection.trailing] {
+            if let Some(anchor) = anchor {
+                hash.update([1, u8::from(anchor.frame == H3SceneFrame::Tail)]);
+                hash.update((anchor.start_step as u64).to_le_bytes());
+            } else {
+                hash.update([0]);
+            }
+        }
+        hash.update(protection.context_noise.to_le_bytes());
+        if let Some(attention) = protection.attention.as_ref().filter(|a| a.balance != 1.0) {
+            hash.update([1]);
+            hash.update(attention.balance.to_le_bytes());
+            hash.update((attention.blocks.len() as u64).to_le_bytes());
+            for &block in &attention.blocks {
+                hash.update((block as u64).to_le_bytes());
+            }
+        } else {
+            hash.update([0]);
+        }
+    } else {
+        hash.update([0]);
+    }
+    Ok(hash.finalize().into())
+}
+
+fn request_digest_with_prompt(
+    req: &GenerationRequest,
+    prompt: &str,
+    options: &H3Continuity,
+    protection: Option<&H3ProtectionPlan>,
+    skip_window_attachments: bool,
+) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(b"sceneworks-h3-continuity-invocation-v1");
-    hash_bytes(&mut hash, req.prompt.as_bytes());
+    hash_bytes(&mut hash, prompt.as_bytes());
     hash_config(
         &mut hash,
         format_args!(
@@ -1015,56 +1098,76 @@ fn request_digest(
         }
     }
     for condition in &req.conditioning {
-        hash_config(&mut hash, format_args!("{:?}", condition.kind()));
-        match condition {
-            Conditioning::Reference { image, strength } => {
-                hash_config(&mut hash, format_args!("{strength:?}"));
-                hash_images(&mut hash, std::slice::from_ref(image));
-            }
-            Conditioning::ReferenceAudio { audio, strength } => {
-                hash_config(&mut hash, format_args!("{strength:?}"));
-                hash_audio(&mut hash, Some(audio));
-            }
-            Conditioning::ReferenceVideo { frames, fps, audio } => {
-                hash.update(fps.to_le_bytes());
-                hash_images(&mut hash, frames);
-                hash_audio(&mut hash, audio.as_ref());
-            }
-            Conditioning::Keyframe {
-                image,
-                frame_idx,
-                strength,
-            } => {
-                hash.update(frame_idx.to_le_bytes());
-                hash.update(strength.to_le_bytes());
-                hash_images(&mut hash, std::slice::from_ref(image));
-            }
-            Conditioning::GuideClip {
-                frames,
-                audio,
-                frame_idx,
-                trim_overlap,
-            } => {
-                hash.update(frame_idx.to_le_bytes());
-                hash.update([u8::from(*trim_overlap)]);
-                hash_images(&mut hash, frames);
-                hash_audio(&mut hash, audio.as_ref());
-            }
-            Conditioning::RefModLatent {
-                latent,
-                strength,
-                options,
-            } => {
-                hash_config(
-                    &mut hash,
-                    format_args!("{:?}:{strength}:{options:?}", latent.shape()),
-                );
-                hash_floats(&mut hash, latent.data());
-            }
-            _ => return Err(invalid("unsupported conditioning for native H3 continuity")),
+        if skip_window_attachments
+            && matches!(
+                condition,
+                Conditioning::GuideClip { .. } | Conditioning::Keyframe { .. }
+            )
+        {
+            continue;
         }
+        hash_conditioning(&mut hash, condition)?;
     }
     Ok(hash.finalize().into())
+}
+
+pub(crate) fn window_attachment_digest(condition: &Conditioning) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    hash.update(b"h3-window-frame-attachment-v1");
+    hash_conditioning(&mut hash, condition)?;
+    Ok(hash.finalize().into())
+}
+
+fn hash_conditioning(hash: &mut Sha256, condition: &Conditioning) -> Result<()> {
+    hash_config(hash, format_args!("{:?}", condition.kind()));
+    match condition {
+        Conditioning::Reference { image, strength } => {
+            hash_config(hash, format_args!("{strength:?}"));
+            hash_images(hash, std::slice::from_ref(image));
+        }
+        Conditioning::ReferenceAudio { audio, strength } => {
+            hash_config(hash, format_args!("{strength:?}"));
+            hash_audio(hash, Some(audio));
+        }
+        Conditioning::ReferenceVideo { frames, fps, audio } => {
+            hash.update(fps.to_le_bytes());
+            hash_images(hash, frames);
+            hash_audio(hash, audio.as_ref());
+        }
+        Conditioning::Keyframe {
+            image,
+            frame_idx,
+            strength,
+        } => {
+            hash.update(frame_idx.to_le_bytes());
+            hash.update(strength.to_le_bytes());
+            hash_images(hash, std::slice::from_ref(image));
+        }
+        Conditioning::GuideClip {
+            frames,
+            audio,
+            frame_idx,
+            trim_overlap,
+        } => {
+            hash.update(frame_idx.to_le_bytes());
+            hash.update([u8::from(*trim_overlap)]);
+            hash_images(hash, frames);
+            hash_audio(hash, audio.as_ref());
+        }
+        Conditioning::RefModLatent {
+            latent,
+            strength,
+            options,
+        } => {
+            hash_config(
+                hash,
+                format_args!("{:?}:{strength}:{options:?}", latent.shape()),
+            );
+            hash_floats(hash, latent.data());
+        }
+        _ => return Err(invalid("unsupported conditioning for native H3 continuity")),
+    }
+    Ok(())
 }
 
 fn hash_config(hash: &mut Sha256, args: std::fmt::Arguments<'_>) {

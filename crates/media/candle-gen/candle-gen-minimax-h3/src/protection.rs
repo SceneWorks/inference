@@ -221,6 +221,29 @@ impl JointProtection {
         let Some(protection) = plan.protection() else {
             return Ok(None);
         };
+        let motion = plan
+            .video_holds()
+            .first()
+            .map_or(0..0, |hold| hold.target.clone());
+        Self::from_plan(
+            protection,
+            motion,
+            layout,
+            initial_video,
+            evaluations,
+            build_tables,
+        )
+        .map(Some)
+    }
+
+    pub(crate) fn from_plan(
+        protection: &H3ProtectionPlan,
+        motion: Range<usize>,
+        layout: &PackedLayout,
+        initial_video: &Tensor,
+        evaluations: usize,
+        build_tables: impl FnOnce(&Tensor) -> Result<MmRopeTables>,
+    ) -> Result<Self> {
         let plane = layout.rows_per_frame();
         let features = initial_video.dim(2)?;
         let upload = |values: &[f32]| {
@@ -239,20 +262,17 @@ impl JointProtection {
                 })
             })
             .transpose()?;
-        Ok(Some(Self {
+        Ok(Self {
             plan: protection.clone(),
             initial_video: initial_video.clone(),
-            motion: plan
-                .video_holds()
-                .first()
-                .map_or(0..0, |hold| hold.target.clone()),
+            motion,
             front,
             trailing,
             front_steps: Vec::new(),
             trailing_steps: Vec::new(),
             noised_steps: Vec::new(),
             balanced_layers_by_step: RefCell::new(vec![Vec::new(); evaluations]),
-        }))
+        })
     }
 
     pub(crate) fn trailing_at(&self, step: usize) -> Option<&TrailingScene> {
@@ -364,6 +384,10 @@ impl JointProtection {
         if inputs.noised {
             self.noised_steps.push(index);
         }
+    }
+
+    pub(crate) fn front_applied(&self, step: usize) -> bool {
+        self.front_steps.last() == Some(&step)
     }
 
     pub(crate) fn record_execution(&self) {

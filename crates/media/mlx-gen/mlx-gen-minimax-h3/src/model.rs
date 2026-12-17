@@ -71,6 +71,7 @@ mod load;
 mod prompt;
 mod ref2va;
 mod request;
+mod windows;
 pub use descriptor::*;
 pub use load::*;
 pub(crate) use request::*;
@@ -387,6 +388,16 @@ impl Generator for MiniMaxH3 {
             Ok(report)
         })?;
         finish_generation((completed, publication), uses_continuity(req), &req.cancel)
+    }
+
+    fn generate_video_windows(
+        &self,
+        req: &GenerationRequest,
+        job: &mlx_gen::gen_core::video_windows::VideoWindowRequest,
+        sink: &mut dyn mlx_gen::gen_core::video_windows::VideoWindowSink,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::video_windows::VideoWindowRun> {
+        self.generate_windows(req, job, sink, on_progress)
     }
 
     fn descriptor(&self) -> &ModelDescriptor {

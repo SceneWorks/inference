@@ -41,6 +41,25 @@ pub trait Generator {
     /// Identity + capabilities + modality (drives `validate` and consumer UI introspection).
     fn descriptor(&self) -> &ModelDescriptor;
 
+    /// Whether this loaded video provider supports bounded synchronized windows.
+    fn supports_video_windows(&self) -> bool {
+        false
+    }
+
+    /// Generate a continuous timeline into a bounded caller-owned output stream.
+    fn generate_video_windows(
+        &self,
+        _req: &GenerationRequest,
+        _job: &crate::video_windows::VideoWindowRequest,
+        _sink: &mut dyn crate::video_windows::VideoWindowSink,
+        _on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<crate::video_windows::VideoWindowRun> {
+        Err(crate::Error::Unsupported(format!(
+            "{}: continuous video windows are unsupported",
+            self.descriptor().id,
+        )))
+    }
+
     /// Device bytes of weights this provider keeps loaded **between** requests and releases before
     /// any request that does not reuse them — a warm set it holds only after checking that it fits.
     /// Metadata only; call within the serialized cache transaction. Admission may credit at most
