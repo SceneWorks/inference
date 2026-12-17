@@ -1,3 +1,4 @@
+use gen_core::h3_protection::{H3SceneFrame, H3SceneSource};
 use gen_core::video_windows::{
     VideoWindowChunk, VideoWindowEvaluation, VideoWindowFusion, VideoWindowRequest, VideoWindowRun,
     VideoWindowSink, VideoWindowStatus,
@@ -6,9 +7,8 @@ use gen_core::{CancelFlag, Error, Result};
 
 use super::store::{Checkpoint, Slot, Store};
 use super::{
-    digest, intersection, invalid, sample_span, units, H3CarryGeometry, H3SceneFrame,
-    H3SceneSource, H3Window, H3WindowBackend, H3WindowLatents, H3WindowPhase, H3WindowPlan,
-    H3WindowScene, AUDIO_RATE,
+    digest, intersection, invalid, sample_span, units, H3CarryGeometry, H3Window, H3WindowBackend,
+    H3WindowLatents, H3WindowPhase, H3WindowPlan, H3WindowScene, AUDIO_RATE,
 };
 
 /// Run a synchronized out-of-core H3 timeline. The provider owns one active native
