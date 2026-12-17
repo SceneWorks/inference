@@ -471,3 +471,31 @@ pub fn video_metrics(
 
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_chain_wav_keeps_the_proof_header_and_stereo_float_bits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preview.wav");
+        let samples = [0.125f32, -0.5, 0.75, -0.25];
+        write_float_wav(&path, 32_000, 2, &samples);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..4], b"RIFF");
+        assert_eq!(&bytes[4..8], &66u32.to_le_bytes());
+        assert_eq!(&bytes[16..20], &18u32.to_le_bytes());
+        assert_eq!(&bytes[38..50], b"fact\x04\0\0\0\x02\0\0\0");
+        assert_eq!(&bytes[50..58], b"data\x10\0\0\0");
+        assert_eq!(
+            &bytes[58..],
+            &samples
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(pcm_boundary(85, 32_000), 113_333);
+        assert_eq!(pcm_boundary(85 + 13, 32_000), 130_667);
+    }
+}
