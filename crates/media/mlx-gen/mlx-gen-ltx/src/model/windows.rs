@@ -783,8 +783,9 @@ impl LtxWindowBackend for WindowBackend<'_> {
             driver.evaluate_clean_estimate(&state, step.sigma, DriverEvaluationKind::Trajectory)?;
         if let Some(view) = token_view.as_ref() {
             let indices: Vec<_> = (0..view.target_tokens).collect();
-            let target =
-                clean_video.take_axis(Array::from_slice(&indices, &[view.target_tokens]), 1)?;
+            let target = clean_video
+                .take_axis(Array::from_slice(&indices, &[view.target_tokens]), 1)
+                .map_err(Error::from)?;
             clean_video = unpatchify_grid(&target, shape[1], shape[2], shape[3], shape[4])?;
         }
         let clean_audio =
