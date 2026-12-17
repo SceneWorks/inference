@@ -2931,7 +2931,7 @@ impl Generator for LtxGenerator {
         sink: &mut dyn gen_core::video_windows::VideoWindowSink,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::video_windows::VideoWindowRun> {
-        self.render_windows(req, job, sink, on_progress)
+        windows::with_window_execution(|| self.render_windows(req, job, sink, on_progress))
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {

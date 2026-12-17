@@ -29,6 +29,16 @@ const ATTEMPT_RANDOM_BYTES: usize = 12;
 const AUDIO_VALUES: usize =
     config::AUDIO_LATENT_CHANNELS as usize * config::AUDIO_MEL_BINS as usize;
 
+pub(super) fn with_window_execution<T>(work: impl FnOnce() -> T) -> T {
+    // Window checkpoint identity assumes exact forwards and lives independently of an
+    // enclosing ordinary generation whose callback may have started this job.
+    let disabled =
+        candle_gen::step_cache::is_active().then_some(gen_core::StepCacheConfig::default());
+    candle_gen::execution::outside_attempt(|| {
+        candle_gen::step_cache::with_step_cache(disabled, work).0
+    })
+}
+
 struct Denoiser {
     dit: AvDiT,
     upsampler: LatentUpsampler,
@@ -892,6 +902,42 @@ impl LtxGenerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ltx_windows_isolate_outer_step_cache_and_execution_receipt() {
+        use candle_gen::{execution, step_cache};
+
+        let attempt = execution::Attempt::begin();
+        let (result, telemetry) = step_cache::with_step_cache(
+            Some(gen_core::StepCacheConfig::first_block_cache(0.2)),
+            || {
+                execution::policy("outer_before", serde_json::json!(true));
+                assert!(step_cache::is_skipping_enabled());
+                step_cache::record_uncached_eval();
+                let result = with_window_execution(|| {
+                    assert!(!step_cache::is_skipping_enabled());
+                    step_cache::record_uncached_eval();
+                    execution::policy("window_only", serde_json::json!(true));
+                    let nested = execution::Attempt::begin();
+                    execution::policy("explicit_child", serde_json::json!(true));
+                    assert!(nested
+                        .finish_probe_policies()
+                        .contains_key("explicit_child"));
+                    Err::<(), _>(gen_core::Error::Canceled)
+                });
+                assert!(step_cache::is_skipping_enabled());
+                step_cache::record_uncached_eval();
+                execution::policy("outer_after", serde_json::json!(true));
+                result
+            },
+        );
+        assert!(matches!(result, Err(gen_core::Error::Canceled)));
+        assert_eq!(telemetry.unwrap().evaluated_steps, 2);
+        let observed = attempt.finish_probe_policies();
+        assert!(observed.contains_key("outer_before") && observed.contains_key("outer_after"));
+        assert!(!observed.contains_key("window_only") && !observed.contains_key("explicit_child"));
+        assert!(!step_cache::is_active());
+    }
 
     #[test]
     fn window_spill_reclaims_only_owned_abandoned_attempts() {
