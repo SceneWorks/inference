@@ -34,6 +34,7 @@ def receipt():
     }
     return {
         "schema_version": 1, "backend": "mlx", **evidence.GEOMETRY,
+        "conditioning": {"checkpoint": "base", "task": "t2va", "inputs": []},
         "scene_protection": {"front_frame": "origin", "start_step": 2},
         "windows": [{"start_frame": start, "physical_frames": 192, "valid_frames": frames,
                      "seed": i + 7534, "prompt": f"moving dialogue {i}"}
@@ -95,6 +96,19 @@ class H3WindowsEvidence(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "verified first late checkpoint"):
                     evidence.verify_receipt(data, "mlx")
 
+    def test_requires_effective_base_text_conditioning_for_both_backends(self):
+        for backend in ("mlx", "candle-cuda"):
+            data = receipt()
+            data["backend"] = backend
+            self.assertEqual(evidence.verify_receipt(data, backend)["conditioning"], evidence.CONDITIONING)
+            for key, wrong in (("checkpoint", "reference"), ("task", "ref2va"), ("inputs", ["image"])):
+                with self.subTest(backend=backend, key=key):
+                    data = receipt()
+                    data["backend"] = backend
+                    data["conditioning"][key] = wrong
+                    with self.assertRaisesRegex(ValueError, "resolved Base text-only"):
+                        evidence.verify_receipt(data, backend)
+
     def test_decodes_moving_previews_and_replays_real_pcm_hash(self):
         data = receipt()
         frames = 642_667
@@ -106,7 +120,10 @@ class H3WindowsEvidence(unittest.TestCase):
             (directory / "windows_receipt.json").write_text(json.dumps(data), encoding="utf-8")
             projection = (Path(evidence.__file__).resolve().parents[2] /
                           "crates/contracts/gen-core-h3/src/h3_q8_proof_inventory.json")
-            (directory / "h3-q8-source.json").write_bytes(projection.read_bytes())
+            q8_receipt = json.loads(projection.read_text(encoding="utf-8"))
+            reference = q8_receipt["components"].pop("transformer_ref")
+            asset_file = directory / "h3-q8-source.json"
+            asset_file.write_text(json.dumps(q8_receipt), encoding="utf-8")
 
             def chunk(name, data):
                 return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
@@ -123,6 +140,12 @@ class H3WindowsEvidence(unittest.TestCase):
                                  b"fact", 4, frames, b"data", len(samples))
             wav.write_bytes(header + samples)
             self.assertEqual(evidence.verify_artifacts(directory, "mlx")["frames"], 482)
+            q8_receipt["components"]["transformer_ref"] = reference
+            asset_file.write_text(json.dumps(q8_receipt), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "exact Q8 projection"):
+                evidence.verify_artifacts(directory, "mlx")
+            q8_receipt["components"].pop("transformer_ref")
+            asset_file.write_text(json.dumps(q8_receipt), encoding="utf-8")
             with wav.open("r+b") as stream:
                 stream.seek(58)
                 stream.write(struct.pack("<f", -0.5))  # Same peak and RMS, wrong samples.

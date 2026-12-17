@@ -21,6 +21,7 @@ STARTS = (0, 153, 306)
 VALID_FRAMES = (192, 192, 176)
 PHYSICAL_FRAMES = 192
 SHEET = (768, 336)
+CONDITIONING = {"checkpoint": "base", "task": "t2va", "inputs": []}
 SCENE_PROTECTION = {"front_frame": "origin", "start_step": 2}
 SCENE_BOOTSTRAP = frozenset(((0, 2), (0, 3)))
 EARLY = frozenset((window, step) for window in range(3) for step in (0, 1))
@@ -75,6 +76,8 @@ def verify_receipt(value: dict, backend: str) -> dict:
             or backend not in ("mlx", "candle-cuda") or value.get("backend") != backend
             or any(type(value.get(key)) is not int or value[key] != expected for key, expected in GEOMETRY.items())):
         raise ValueError("H3 window proof differs from the approved source geometry or backend")
+    if value.get("conditioning") != CONDITIONING:
+        raise ValueError("H3 window proof requires the resolved Base text-only conditioning route")
     if value.get("scene_protection") != SCENE_PROTECTION:
         raise ValueError("H3 window proof requires the approved delayed front-only scene anchor")
     windows = value.get("windows")
@@ -104,7 +107,7 @@ def verify_receipt(value: dict, backend: str) -> dict:
         raise ValueError("H3 resumed video or PCM differs from the uninterrupted stream")
     return {"frames": uninterrupted["frames"], "video_sha256": uninterrupted["video_sha256"],
             "audio": uninterrupted["audio"], "checkpoint": checkpoint,
-            "scene_protection": value["scene_protection"],
+            "conditioning": value["conditioning"], "scene_protection": value["scene_protection"],
             "scene_observations": {
                 name: {key: value[name][key] for key in ("scene_evaluations", "scene_front_applications")}
                 for name in ("uninterrupted", "resumed")
@@ -115,7 +118,7 @@ def verify_receipt(value: dict, backend: str) -> dict:
 def verify_artifacts(directory: Path, backend: str) -> dict:
     receipt = json.loads((directory / "windows_receipt.json").read_text(encoding="utf-8"))
     result = verify_receipt(receipt, backend)
-    verify_q8_projection(directory, backend)
+    verify_q8_projection(directory, include_reference=False)
     pixels = decode_contact_sheet((directory / "windows_contact_sheet.png").read_bytes(), size=SHEET)
     width, _ = SHEET
     stride, panel_width, panel_height = width * 3, width * 3 // 4, 112
