@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use candle_gen::candle_core::Device;
+use candle_gen::gen_core::ltx_continuity::LtxCarryGeometry;
 use candle_gen::gen_core::{self, AdapterSpec, Error, GenerationRequest, MemoryBudget, Result};
 use gen_core_ltx::ltx_continuity::LtxCarryPlan;
 use gen_core_ltx::{
@@ -263,11 +264,50 @@ pub(crate) fn price(
     decode_cap: Option<(u32, u32)>,
     adapters: &[AdapterSpec],
 ) -> Result<CarryDemand> {
-    let g = carry.geometry();
+    let allowance = carry.memory()?;
+    let audio_samples = carry
+        .audio_enabled()
+        .then(|| carry.output_audio_samples(48_000))
+        .transpose()?;
+    price_phases(
+        pipe,
+        req,
+        PhaseGeometry {
+            geometry: carry.geometry(),
+            audio_samples,
+            extra_host_bytes: allowance.host_bytes,
+            extra_device_bytes: allowance.device_bytes,
+            host_output_in_extra: false,
+        },
+        execution,
+        staged,
+        decode_cap,
+        adapters,
+    )
+}
+
+pub(crate) struct PhaseGeometry {
+    pub(crate) geometry: LtxCarryGeometry,
+    pub(crate) audio_samples: Option<u64>,
+    pub(crate) extra_host_bytes: u64,
+    pub(crate) extra_device_bytes: u64,
+    pub(crate) host_output_in_extra: bool,
+}
+
+pub(crate) fn price_phases(
+    pipe: &Pipeline,
+    req: &GenerationRequest,
+    phase: PhaseGeometry,
+    execution: TransformerExecution,
+    staged: bool,
+    decode_cap: Option<(u32, u32)>,
+    adapters: &[AdapterSpec],
+) -> Result<CarryDemand> {
+    let g = phase.geometry;
     let assets = phase_assets(
         pipe,
         !req.conditioning.is_empty(),
-        carry.audio_enabled(),
+        phase.audio_samples.is_some(),
         execution,
     )?;
     let mut baseline = LtxRenderPlanInput::from_generation_request(
@@ -304,14 +344,9 @@ pub(crate) fn price(
     }
     let render = LtxRenderPlan::build(baseline)?;
     let ordinary = render.memory;
-    let carry_bytes = carry.memory()?;
     let pixels = u64::from(g.width) * u64::from(g.height);
     let rgb = pixels * g.frames as u64 * 3;
-    let audio_samples = if carry.audio_enabled() {
-        carry.output_audio_samples(48_000)?
-    } else {
-        0
-    };
+    let audio_samples = phase.audio_samples.unwrap_or(0);
     // Existing stereo BigVGAN decode retains whole causal waveforms and residual work
     // buffers. Bound the latter conservatively at 128 FP32 values per output sample/channel.
     let audio_work = audio_samples.saturating_mul(128 * 4 * 2);
@@ -352,7 +387,7 @@ pub(crate) fn price(
         .saturating_add(decoded_work);
     let denoise = ordinary
         .primary_request_peak_bytes
-        .saturating_add(carry_bytes.device_bytes)
+        .saturating_add(phase.extra_device_bytes)
         .saturating_add(2 * config::LATENT_CHANNELS as u64 * 4);
     let device_peak = if staged {
         conditioning.max(denoise).max(decode)
@@ -367,17 +402,21 @@ pub(crate) fn price(
             .saturating_add(assets.audio_codecs)
             .saturating_add(text_work.max(encoder_work).max(decoded_work))
     };
+    let host_output = if phase.host_output_in_extra {
+        0
+    } else {
+        rgb.saturating_add(audio_samples.saturating_mul(2 * 4))
+    };
     let host_peak = ordinary
         .host_ram_peak_bytes
-        .saturating_add(carry_bytes.host_bytes)
-        .saturating_add(rgb)
-        .saturating_add(adapters)
-        .saturating_add(audio_samples.saturating_mul(2 * 4));
+        .saturating_add(phase.extra_host_bytes)
+        .saturating_add(host_output)
+        .saturating_add(adapters);
     Ok(CarryDemand {
         device_peak,
         host_peak,
         // The existing packed calibrated route never loaded a soundtrack chain.
-        device_increment: carry_bytes.device_bytes.saturating_add(if assets.packed {
+        device_increment: phase.extra_device_bytes.saturating_add(if assets.packed {
             assets.audio_codecs.saturating_add(audio_work)
         } else {
             0
