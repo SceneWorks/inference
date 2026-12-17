@@ -952,9 +952,54 @@ fn request_digest(
     options: &H3Continuity,
     protection: Option<&H3ProtectionPlan>,
 ) -> Result<[u8; 32]> {
+    request_digest_with_prompt(req, &req.prompt, options, protection)
+}
+
+pub(crate) fn window_inputs_digest(req: &GenerationRequest) -> Result<[u8; 32]> {
+    let inputs = request_digest_with_prompt(req, "", &H3Continuity::default(), None)?;
+    let mut hash = Sha256::new();
+    hash.update(b"sceneworks-h3-window-inputs-v1");
+    hash.update(inputs);
+    let h3 = req.extensions.h3.as_ref();
+    hash_config(
+        &mut hash,
+        format_args!(
+            "{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            h3.and_then(|h3| h3.checkpoint),
+            h3.and_then(|h3| h3.protection.as_ref())
+                .filter(|protection| !protection.is_identity()),
+            req.features.nag,
+            req.memory,
+            req.width,
+            req.height,
+        ),
+    );
+    hash_config(
+        &mut hash,
+        format_args!(
+            "{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+            req.true_cfg,
+            req.guidance,
+            req.guidance_method,
+            req.guidance_eta,
+            req.cfg_interval,
+            req.negative_prompt,
+            req.seed,
+            req.features.pag,
+        ),
+    );
+    Ok(hash.finalize().into())
+}
+
+fn request_digest_with_prompt(
+    req: &GenerationRequest,
+    prompt: &str,
+    options: &H3Continuity,
+    protection: Option<&H3ProtectionPlan>,
+) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     hash.update(b"sceneworks-h3-continuity-invocation-v1");
-    hash_bytes(&mut hash, req.prompt.as_bytes());
+    hash_bytes(&mut hash, prompt.as_bytes());
     hash_config(
         &mut hash,
         format_args!(

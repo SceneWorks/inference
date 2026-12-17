@@ -1,6 +1,7 @@
 //! Shared planning and numerical reference for MiniMax-H3 scene protection.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 pub use gen_core::h3_protection::{
     H3Protection, H3ProtectionAttention, H3SceneAnchor, H3SceneFrame, H3SceneSource,
@@ -10,6 +11,7 @@ use gen_core::{Error, GenerationRequest, Result};
 use crate::h3_continuity::{H3CarryGeometry, H3CarryState};
 use crate::h3_plan::{H3_DEFAULT_VIDEO_STEPS, H3_DIT_LAYERS, H3_MAX_VIDEO_STEPS};
 use crate::h3_schedule::{JointSchedule, AUDIO_SIGMA_SHIFT, VIDEO_SIGMA_SHIFT};
+use crate::h3_windows::{H3WindowPhase, H3WindowScene};
 
 /// Upper bound for the protected query tile, in FP32 score elements. Providers can honor a
 /// tighter attention budget by splitting queries or head groups further.
@@ -25,9 +27,24 @@ pub struct H3ProtectionAttentionLayout {
 }
 
 #[derive(Clone, Debug)]
+enum ProtectionSource {
+    Carry(H3CarryState),
+    Window(Arc<H3WindowScene>),
+}
+
+impl ProtectionSource {
+    fn carry(&self) -> Option<&H3CarryState> {
+        match self {
+            Self::Carry(state) => Some(state),
+            Self::Window(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct H3ProtectionPlan {
     options: H3Protection,
-    scene: Option<H3CarryState>,
+    scene: Option<ProtectionSource>,
     plane_rows: usize,
     target_video_planes: usize,
     sequence_bound: u64,
@@ -40,6 +57,26 @@ impl H3ProtectionPlan {
         req: &GenerationRequest,
         options: &H3Protection,
         scene: Option<H3CarryState>,
+        geometry: H3CarryGeometry,
+        target_video_planes: usize,
+        new_video: Range<usize>,
+        capture: bool,
+    ) -> Result<Self> {
+        Self::with_source(
+            req,
+            options,
+            scene.map(ProtectionSource::Carry),
+            geometry,
+            target_video_planes,
+            new_video,
+            capture,
+        )
+    }
+
+    fn with_source(
+        req: &GenerationRequest,
+        options: &H3Protection,
+        scene: Option<ProtectionSource>,
         geometry: H3CarryGeometry,
         target_video_planes: usize,
         new_video: Range<usize>,
@@ -77,12 +114,15 @@ impl H3ProtectionPlan {
             .flatten()
             .any(|anchor| anchor.frame == H3SceneFrame::Tail);
         if needs_tail
-            && scene.as_ref().is_some_and(|state| {
-                state.metadata().scene.as_ref().map_or_else(
-                    || state.metadata().parent.is_some(),
-                    |lineage| !lineage.has_tail,
-                )
-            })
+            && scene
+                .as_ref()
+                .and_then(ProtectionSource::carry)
+                .is_some_and(|state| {
+                    state.metadata().scene.as_ref().map_or_else(
+                        || state.metadata().parent.is_some(),
+                        |lineage| !lineage.has_tail,
+                    )
+                })
         {
             return Err(invalid("this legacy continuation has no original scene tail; select the first capture of the scene"));
         }
@@ -184,7 +224,47 @@ impl H3ProtectionPlan {
     }
 
     pub fn scene(&self) -> Option<&H3CarryState> {
-        self.scene.as_ref()
+        self.scene.as_ref().and_then(ProtectionSource::carry)
+    }
+
+    pub(crate) fn for_window(
+        req: &GenerationRequest,
+        options: &H3Protection,
+        geometry: H3CarryGeometry,
+        motion: usize,
+        phase: H3WindowPhase,
+        scene: Option<&H3WindowScene>,
+    ) -> Result<Option<Self>> {
+        let mut effective = options.clone();
+        effective.scene = H3SceneSource::Inherit;
+        if scene.is_none() {
+            // The original window is computed before its inherited scene has been captured.
+            effective.front = None;
+            effective.trailing = None;
+            effective.attention = None;
+        }
+        if motion == 0 {
+            effective.attention = None;
+        }
+        if motion == 0 || phase != H3WindowPhase::Early {
+            effective.context_noise = 0.0;
+        }
+        if effective.is_identity() {
+            return Ok(None);
+        }
+        let target =
+            gen_core::h3_continuity::video_latents_for_span(geometry.frames, geometry.frames)?;
+        let source = scene.map(|scene| ProtectionSource::Window(Arc::new(scene.clone())));
+        Self::with_source(
+            req,
+            &effective,
+            source,
+            geometry,
+            target,
+            motion..target,
+            false,
+        )
+        .map(Some)
     }
 
     pub fn resets_scene(&self) -> bool {
@@ -352,13 +432,85 @@ impl H3ProtectionPlan {
     fn active_anchor(&self, anchor: Option<H3SceneAnchor>, step: usize) -> Option<&[f32]> {
         let anchor = anchor.filter(|anchor| step >= anchor.start_step)?;
         let scene = self.scene.as_ref()?;
-        Some(match anchor.frame {
-            H3SceneFrame::Origin => scene.scene_origin(),
-            H3SceneFrame::Tail => scene
+        Some(match (scene, anchor.frame) {
+            (ProtectionSource::Carry(state), H3SceneFrame::Origin) => state.scene_origin(),
+            (ProtectionSource::Carry(state), H3SceneFrame::Tail) => state
                 .scene_tail()
-                .unwrap_or_else(|| scene.last_video_plane()),
+                .unwrap_or_else(|| state.last_video_plane()),
+            (ProtectionSource::Window(scene), H3SceneFrame::Origin) => &scene.origin,
+            (ProtectionSource::Window(scene), H3SceneFrame::Tail) => &scene.tail,
         })
     }
+}
+
+pub(crate) fn validate_window_options(
+    req: &GenerationRequest,
+    options: &H3Protection,
+    steps: usize,
+    window_count: usize,
+) -> Result<()> {
+    if !options.context_noise.is_finite() || !(0.0..=1.0).contains(&options.context_noise) {
+        return Err(invalid(
+            "context noise strength must be finite and in 0..=1",
+        ));
+    }
+    let anchors = [options.front, options.trailing];
+    if anchors
+        .iter()
+        .flatten()
+        .any(|anchor| anchor.start_step >= steps)
+    {
+        return Err(invalid(
+            "scene anchor start step must be within the effective schedule",
+        ));
+    }
+    let veda = req
+        .extensions
+        .h3
+        .as_ref()
+        .and_then(|h3| h3.veda.as_ref())
+        .is_some_and(|v| v.enabled);
+    if veda
+        && options
+            .trailing
+            .is_some_and(|anchor| anchor.start_step != 0)
+    {
+        return Err(invalid("delayed trailing scene changes the sparse layout"));
+    }
+    let attention = options
+        .attention
+        .as_ref()
+        .filter(|attention| attention.balance != 1.0);
+    if let Some(attention) = attention {
+        if !attention.balance.is_finite() || attention.balance < 0.0 {
+            return Err(invalid("attention balance must be finite and nonnegative"));
+        }
+        if attention.blocks.is_empty() || anchors.iter().all(Option::is_none) {
+            return Err(invalid(
+                "attention balance requires selected blocks and a scene anchor",
+            ));
+        }
+        let mut seen = [false; H3_DIT_LAYERS];
+        if attention.blocks.iter().any(|&block| {
+            seen.get_mut(block)
+                .is_none_or(|seen| std::mem::replace(seen, true))
+        }) {
+            return Err(invalid(
+                "select distinct H3 attention blocks from 0 through 49",
+            ));
+        }
+        if veda {
+            return Err(invalid(
+                "selective attention requires exact attention; disable Veda",
+            ));
+        }
+    }
+    if window_count == 1 && (options.context_noise > 0.0 || attention.is_some()) {
+        return Err(invalid(
+            "motion protection requires at least two native windows",
+        ));
+    }
+    Ok(())
 }
 
 /// Extra normalized attention mass transferred from motion to scene for one query/head.
