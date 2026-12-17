@@ -83271,7 +83271,7 @@
       "model-inference-proof"
     ],
     "cargo_profile": "release",
-    "fixture_identity": "Official H3 codecs/tokenizer and immutable 137ce668 Q8 model components. Three native 192-frame windows with independently observed early handoffs and late fusion. Exact 482-frame media clock and checkpoint replay.",
+    "fixture_identity": "Official H3 codecs/tokenizer plus immutable 137ce668 Q8 Base DiT and text encoder. Both providers resolve Base t2va with text-only conditioning. Three native 192-frame windows with independently observed early handoffs and late fusion. Exact 482-frame media clock and checkpoint replay.",
     "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/windows_model_proof.rs::model::windows_model_proof::h3_candle_windows_real",
     "required_environment": [
       "MINIMAX_H3_SNAPSHOT",
@@ -227916,7 +227916,7 @@
       "model-inference-proof"
     ],
     "cargo_profile": "release",
-    "fixture_identity": "Official H3 codecs/tokenizer and immutable 137ce668 Q8 model components. Three native 192-frame windows with independently observed early handoffs and late fusion. Exact 482-frame media clock and checkpoint replay.",
+    "fixture_identity": "Official H3 codecs/tokenizer plus immutable 137ce668 Q8 Base DiT and text encoder. Both providers resolve Base t2va with text-only conditioning. Three native 192-frame windows with independently observed early handoffs and late fusion. Exact 482-frame media clock and checkpoint replay.",
     "configuration_source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/windows_real.rs::windows_real::h3_native_windows_real",
     "required_environment": [
       "MINIMAX_H3_SNAPSHOT",

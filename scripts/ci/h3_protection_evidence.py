@@ -277,11 +277,11 @@ def verify_wav(path: Path, audio: dict) -> None:
 
 
 
-def verify_q8_projection(directory: Path, backend: str) -> None:
+def verify_q8_projection(directory: Path, *, include_reference: bool) -> None:
     projection_path = (Path(__file__).resolve().parents[2] /
                        "crates/contracts/gen-core-h3/src/h3_q8_proof_inventory.json")
     source = json.loads(projection_path.read_text(encoding="utf-8"))
-    if backend == "candle-cuda":
+    if not include_reference:
         source["components"].pop("transformer_ref")
     actual = json.loads((directory / "h3-q8-source.json").read_text(encoding="utf-8"))
     if actual != source:
@@ -292,7 +292,7 @@ def verify_artifacts(directory: Path, backend: str) -> dict:
     """Recheck the published measurements, source projection and native preview formats."""
     receipt = json.loads((directory / "protection_receipt.json").read_text(encoding="utf-8"))
     comparisons = verify_receipt(receipt, backend)
-    verify_q8_projection(directory, backend)
+    verify_q8_projection(directory, include_reference=backend == "mlx")
     decode_contact_sheet((directory / "protection_contact_sheet.png").read_bytes())
 
     for index, name in ((1, "control"), (4, "protected")):
