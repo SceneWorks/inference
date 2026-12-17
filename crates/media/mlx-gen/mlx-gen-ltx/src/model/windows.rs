@@ -48,6 +48,7 @@ impl Ltx {
         let mut guide_pin = None;
         let mut workspace_bytes = 0u64;
         let mut largest_clip_tokens = 0;
+        let mut largest_visual_encode = 0;
         let first = &plan.windows()[0];
         let packed = plan.geometry(first);
         for window in plan.windows() {
@@ -62,10 +63,17 @@ impl Ltx {
                 .checked_add(bounds.staging_bytes)
                 .ok_or_else(|| invalid("conditioning storage size overflows"))?;
             largest_clip_tokens = largest_clip_tokens.max(bounds.clip_tokens);
+            largest_visual_encode = largest_visual_encode.max(bounds.visual_encode_bytes);
         }
         check_cancel(req)?;
-        let decode_tiling =
-            self.admit_continuous(&plan, req, weights, packed, largest_clip_tokens)?;
+        let decode_tiling = self.admit_continuous(
+            &plan,
+            req,
+            weights,
+            packed,
+            largest_clip_tokens,
+            largest_visual_encode,
+        )?;
         let digest = weights.verified_digest(&req.cancel)?;
         let mut identity = Sha256::new();
         identity.update(b"sceneworks-ltx23-native-windows-mlx-v1");
@@ -117,6 +125,7 @@ impl Ltx {
         weights: &CarryWeights,
         geometry: LtxCarryGeometry,
         largest_clip_tokens: u64,
+        largest_visual_encode: u64,
     ) -> GenResult<Option<TilingConfig>> {
         let memory = req.memory.unwrap_or_default();
         let execution = match self.memory_strategy.as_ref() {
@@ -194,7 +203,7 @@ impl Ltx {
         };
         let component_peak = assets
             .conditioning_bytes
-            .saturating_add(2 * GIB)
+            .saturating_add((2 * GIB).max(largest_visual_encode))
             .max(denoise);
         let allowance = plan.memory_allowance()?.combined_bytes();
         let budget = crate::continuity::live_unified_budget()?;
@@ -237,6 +246,7 @@ fn invalid(message: &str) -> GenError {
 struct ConditioningSizes {
     staging_bytes: u64,
     clip_tokens: u64,
+    visual_encode_bytes: u64,
 }
 
 fn conditioning_sizes(
@@ -257,11 +267,35 @@ fn conditioning_sizes(
             )
         })
         .count() as u64;
-    let clip_rows = req
-        .video_clips()
+    let clips = req.video_clips();
+    let clip_rows = clips
         .iter()
         .map(|clip| clip.frames.len().div_ceil(TEMPORAL_SCALE as usize))
         .sum::<usize>() as u64;
+    // Bound the full fitted clip encoder while retaining the other staged native latents. The
+    // full F32 video codec model uses the measured decoder workspace slope as a conservative
+    // proxy for the shrinking encoder, and no visual work is charged for unconditioned windows.
+    let max_guide_frames = clips
+        .iter()
+        .map(|clip| clip.frames.len())
+        .max()
+        .unwrap_or(0);
+    let encode_bound = |width, height, frames| {
+        crate::pipeline::conservative_video_decode_peak_bytes(width, height, frames)
+            .ok_or_else(|| invalid("visual encoder allowance overflows"))
+    };
+    let image_peak = if keyframes > 0 {
+        encode_bound(geometry.width, geometry.height, 1)?
+    } else {
+        0
+    };
+    let guide_peak = if max_guide_frames > 0 {
+        let frames = u32::try_from(max_guide_frames)
+            .map_err(|_| invalid("guide frame count exceeds provider range"))?;
+        encode_bound(geometry.width / 2, geometry.height / 2, frames)?
+    } else {
+        0
+    };
     let smaller = geometry.video_plane_values(LtxCarryStage::Stage1)? as u64;
     let larger = geometry.video_plane_values(LtxCarryStage::Stage2)? as u64;
     let staging_bytes = 2 * STAGING_FILE_OVERHEAD
@@ -271,6 +305,7 @@ fn conditioning_sizes(
     Ok(ConditioningSizes {
         staging_bytes,
         clip_tokens: clip_rows * smaller / LATENT_CHANNELS as u64,
+        visual_encode_bytes: image_peak.max(guide_peak),
     })
 }
 
@@ -920,7 +955,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plain.clip_tokens, 0);
+        assert_eq!(plain.visual_encode_bytes, 0);
         assert_eq!(guided.clip_tokens, 24);
+        assert!(guided.visual_encode_bytes > 0);
         assert_eq!(guided.staging_bytes - plain.staging_bytes, 24 * 128 * 4);
     }
 
