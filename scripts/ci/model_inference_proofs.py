@@ -26,7 +26,7 @@ from scripts.ci.model_proof_parent_helpers import validate_parent_helpers
 from scripts.ci.model_proof_resources import validate_child_visibility
 from scripts.ci.model_proof_inputs import assess_inputs, receipt_claims, validate_contract
 from scripts.ci import model_proof_multi_cuda as multi_cuda
-from scripts.ci import h3_protection_evidence, krea_recovery, krea_paired, training_comparison
+from scripts.ci import h3_protection_evidence, krea_recovery, krea_paired, ltx_carry_evidence, training_comparison
 from scripts.ci.native_darwin_sdk import select_sdk as select_native_darwin_sdk
 from scripts.ci.prepare_iris_quant_proof_assets import validate_receipt as validate_iris_asset_receipt
 from scripts.ci.prepare_bespoke_training_proof_assets import exact_bindings as bespoke_training_bindings
@@ -662,6 +662,7 @@ def select(rows: tuple[dict, ...], selection: str, backend: str, configuration: 
         identity(row) not in SENSENOVA_PROOFS.values()
         and identity(row) not in H3_CONTINUITY_PROOFS.values()
         and identity(row) not in H3_PROTECTION_PROOFS.values()
+        and identity(row) not in ltx_carry_evidence.BINDINGS.values()
         and 'SCENEWORKS_QWEN4_LORA_FIXTURE' not in row.get('required_environment', [])))
     if configuration is not None and not any('configurations' in row for row in candidates):
         raise ValueError('selected cases declare no named configurations')
@@ -728,6 +729,7 @@ def request(raw: str, backend: str) -> dict:
     if backend == 'mlx' and value['selection'] in (H3_CONTINUITY_PROOFS['mlx'], H3_PROTECTION_PROOFS['mlx']):
         if value.get('runner') != 'nax-cv-validation' or value.get('download_missing') is not True:
             raise ValueError('H3 continuity requires the provisioned nax-cv-validation route and download_missing=true')
+    ltx_carry_evidence.check_route(value, backend)
     multi_cuda.validate_request(value, backend)
     return value
 
@@ -1472,6 +1474,8 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                     raise ValueError('missing declared model/fixture prerequisites: ' + ','.join(missing))
                 if row.get('hub_snapshots'):
                     result['hub_snapshots'] = staged_hub_snapshots(row, selection_snapshots, env)
+                if identity(row) in ltx_carry_evidence.BINDINGS.values():
+                    ltx_carry_evidence.verify_assets(result.get('hub_snapshots'), selection_snapshots, backend, preflight=True)
                 if identity(row) in IRIS_QUANT_PROOFS:
                     path = env.get('MODEL_PROOF_ASSET_RECEIPT')
                     if not path:
@@ -1634,6 +1638,11 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                     result['outputs'].append(published)
                 if identity(row) in H3_PROTECTION_PROOFS.values():
                     result['h3_protection_comparisons'] = h3_protection_evidence.verify_artifacts(
+                        case_artifact / 'generated', backend)
+                if identity(row) in ltx_carry_evidence.BINDINGS.values():
+                    ltx_carry_evidence.verify_readers(
+                        result.get('hub_snapshots'), selection_snapshots, backend, result['actual_inputs'])
+                    result['ltx_carry_comparisons'] = ltx_carry_evidence.verify_artifacts(
                         case_artifact / 'generated', backend)
                 if krea_recovery.applies(row) and krea_recovery.validate_binding(row):
                     krea_recovery.verify_metrics(row, json.loads((generated / 'krea_bounded_acceleration/metrics.json').read_text(encoding='utf-8')), result, expected)
@@ -2033,6 +2042,12 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
         if approved_uuids:
             multi_cuda.validate_case_evidence(approved_rows[index], value, case)
         assessment = assess_inputs(approved_rows[index], body)
+        if identity(approved_rows[index]) in ltx_carry_evidence.BINDINGS.values():
+            ltx_carry_evidence.verify_readers(
+                case.get('hub_snapshots'), bind_hub_snapshots(approved_rows, value), backend, assessment['actual_inputs'])
+            comparisons = ltx_carry_evidence.verify_artifacts(root / f'{index:05d}/generated', backend)
+            if comparisons != case.get('ltx_carry_comparisons'):
+                raise ValueError('LTX-2.3 carry comparison differs from its verified media receipt')
         if assessment['input_grade'] == 'no-input-executed':
             raise ValueError('external-absent: no input executed; cannot accept case evidence')
         if any(case.get(key) != value for key, value in assessment.items()):
