@@ -96,6 +96,15 @@ class H3WindowsEvidence(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "verified first late checkpoint"):
                     evidence.verify_receipt(data, "mlx")
 
+    def test_cuda_requires_a_per_window_prompt_change(self):
+        data = receipt()
+        data["backend"] = "candle-cuda"
+        prompt = data["windows"][0]["prompt"]
+        for window in data["windows"]:
+            window["prompt"] = prompt
+        with self.assertRaisesRegex(ValueError, "per-window prompt change"):
+            evidence.verify_receipt(data, "candle-cuda")
+
     def test_requires_effective_base_text_conditioning_for_both_backends(self):
         for backend in ("mlx", "candle-cuda"):
             data = receipt()
