@@ -93,8 +93,8 @@ def verify_receipt(value: dict, backend: str) -> dict:
             raise ValueError("H3 window proof has wrong starts, final crop, seed or prompt")
         seeds.add(window["seed"])
         prompts.add(window["prompt"])
-    if backend == "mlx" and len(prompts) < 2:
-        raise ValueError("H3 MLX window proof must include a per-window prompt change")
+    if len(prompts) < 2:
+        raise ValueError("H3 window proof must include a per-window prompt change")
     checkpoint = value.get("checkpoint")
     if (not isinstance(checkpoint, dict) or type(checkpoint.get("completed_late_steps")) is not int
             or checkpoint["completed_late_steps"] != 1 or not is_digest(checkpoint.get("sha256"))
