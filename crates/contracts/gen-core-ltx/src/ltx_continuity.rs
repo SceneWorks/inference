@@ -145,6 +145,25 @@ impl LtxCarryPlan {
         variant: LtxVariant,
         geometry: LtxCarryGeometry,
     ) -> Result<Option<Self>> {
+        Self::resolve(request, family, variant, geometry, true)
+    }
+
+    pub(crate) fn for_admission(
+        request: &GenerationRequest,
+        family: LtxModelFamily,
+        variant: LtxVariant,
+        geometry: LtxCarryGeometry,
+    ) -> Result<Option<Self>> {
+        Self::resolve(request, family, variant, geometry, false)
+    }
+
+    fn resolve(
+        request: &GenerationRequest,
+        family: LtxModelFamily,
+        variant: LtxVariant,
+        geometry: LtxCarryGeometry,
+        bind_invocation: bool,
+    ) -> Result<Option<Self>> {
         let Some(options) = request
             .extensions
             .ltx
@@ -208,7 +227,7 @@ impl LtxCarryPlan {
             scene: None,
             scene_anchor: None,
             capture: None,
-            invocation: invocation_digest(request, options),
+            invocation: [0; 32],
             options: options.clone(),
         };
         if let Some(input) = &options.input {
@@ -337,6 +356,7 @@ impl LtxCarryPlan {
             plan.scene_anchor = Some((row, strength));
         }
         plan.validate_keyframes(request)?;
+        plan.validate_positions()?;
         if let Some(capture) = &options.capture {
             let mut layout = LtxCaptureLayout {
                 rows: LtxCarryRows::for_capture(
@@ -353,8 +373,23 @@ impl LtxCarryPlan {
             }
             plan.capture_metadata([0; 32], 0)?.max_state_bytes()?;
             plan.capture = Some(layout);
+            if bind_invocation {
+                plan.invocation = invocation_digest(request, options);
+            }
         }
         Ok(Some(plan))
+    }
+
+    fn validate_positions(&self) -> Result<()> {
+        let [video_start, video_end] =
+            self.video_position_seconds(video_rows(self.geometry.frames)? - 1);
+        let [audio_start, audio_end] = self.audio_position_seconds(self.audio_frames() - 1);
+        if video_start >= video_end || audio_start >= audio_end {
+            return Err(invalid(
+                "window positions exceed the native rotary grid precision",
+            ));
+        }
+        Ok(())
     }
 
     fn validate_keyframes(&self, request: &GenerationRequest) -> Result<()> {
