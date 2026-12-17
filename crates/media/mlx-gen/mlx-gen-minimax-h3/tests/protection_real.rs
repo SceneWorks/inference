@@ -827,5 +827,9 @@ fn h3_native_long_chain_real() {
         serde_json::to_vec_pretty(&receipt).unwrap(),
     )
     .unwrap();
+    spec.source_inventory()
+        .expect("pinned proof inputs")
+        .verify_unchanged()
+        .expect("Q8 fixture changed during the long-chain proof");
     println!("\nMODEL_INFERENCE_BODY_COMPLETED {FQN}");
 }
