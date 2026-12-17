@@ -192,17 +192,29 @@ pub(super) fn hex(bytes: [u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub(super) fn proof_spec(out: &Path) -> (LoadSpec, PathBuf) {
-    let dit_dir = required_path("MINIMAX_H3_REFMOD_DIT");
-    let reference_dir = dit_dir.with_file_name(REFERENCE_DIT_PARTITION);
-    let spec = LoadSpec::new(WeightsSource::Dir(required_path("MINIMAX_H3_SNAPSHOT")))
+fn q8_base_load_spec(dit_dir: PathBuf) -> LoadSpec {
+    LoadSpec::new(WeightsSource::Dir(required_path("MINIMAX_H3_SNAPSHOT")))
         .with_component(DIT_COMPONENT, WeightsSource::Dir(dit_dir))
         .with_component(
             TEXT_ENCODER_COMPONENT,
             WeightsSource::Dir(required_path("MINIMAX_H3_REFMOD_TE")),
         )
         .with_quant(Quant::Q8)
-        .with_load_shape(LoadShape::DeferredMaterialization);
+        .with_load_shape(LoadShape::DeferredMaterialization)
+}
+
+#[cfg(feature = "model-inference-proof")]
+pub(super) fn base_proof_spec(out: &Path) -> LoadSpec {
+    let mut spec = q8_base_load_spec(required_path("MINIMAX_H3_REFMOD_DIT"));
+    gen_core_h3::h3_proof_inputs::authenticate_q8(&mut spec, out)
+        .expect("authenticate the pinned Base DiT and text encoder");
+    spec
+}
+
+pub(super) fn proof_spec(out: &Path) -> (LoadSpec, PathBuf) {
+    let dit_dir = required_path("MINIMAX_H3_REFMOD_DIT");
+    let reference_dir = dit_dir.with_file_name(REFERENCE_DIT_PARTITION);
+    let spec = q8_base_load_spec(dit_dir);
     #[cfg(feature = "model-inference-proof")]
     let spec = {
         let mut spec = spec.with_component(
