@@ -7,6 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use gen_core::ltx_continuity::{
+    LtxCarryGeometry, LTX_CARRY_AUDIO_HZ, LTX_CARRY_MAX_FRAMES, LTX_CARRY_SPATIAL_SCALE,
+    LTX_CARRY_STEPS, LTX_CARRY_TEMPORAL_SCALE, LTX_CARRY_VIDEO_CHANNELS,
+};
 use gen_core::multistream::{
     build_multistream_phase_live_set, build_stream_transition_live_set, LearnedUpsamplerComponent,
     PerTokenTimePolicy, ResolvedSchedule, ScheduleSource, StreamBundleSpec, StreamGeometry,
@@ -18,6 +22,7 @@ use gen_core::{
     RequestLiveSetPlan, Result, LTX_VIDEO_LATENT_SPACE,
 };
 
+use crate::ltx_continuity::{LtxCarryMemory, LtxCarryPlan};
 use crate::ltx_dfr::{resolve_canvas, MAX_TEMPORAL_UPSAMPLE_ROUNDS, TEMPORAL_ANCESTRAL_ETA};
 
 /// Half-resolution stage-one distilled rectified-flow sigma schedule (`8` outer steps).
@@ -31,22 +36,24 @@ pub const LTX_STAGE2_SIGMAS: [f32; 4] = [0.909_375, 0.725, 0.421_875, 0.0];
 /// DFR temporal-round sigma schedule (`4` outer steps, RF ancestral `eta = 0.5`).
 pub const LTX_TEMPORAL_SIGMAS: [f32; 5] = [0.975, 0.909_375, 0.725, 0.421_875, 0.0];
 
-pub const LTX_NATIVE_DISTILLED_STEPS: u32 = LTX_STAGE1_SIGMAS.len() as u32 - 1;
-pub const LTX_STAGE2_STEPS: u32 = LTX_STAGE2_SIGMAS.len() as u32 - 1;
+pub const LTX_NATIVE_DISTILLED_STEPS: u32 = LTX_CARRY_STEPS[0];
+pub const LTX_STAGE2_STEPS: u32 = LTX_CARRY_STEPS[1];
+const _: () = assert!(LTX_STAGE1_SIGMAS.len() as u32 == LTX_NATIVE_DISTILLED_STEPS + 1);
+const _: () = assert!(LTX_STAGE2_SIGMAS.len() as u32 == LTX_STAGE2_STEPS + 1);
 pub const LTX_DEV_STEPS: u32 = 30;
-pub const LTX_SPATIAL_SCALE: u32 = 32;
-pub const LTX_TEMPORAL_SCALE: u32 = 8;
+pub const LTX_SPATIAL_SCALE: u32 = LTX_CARRY_SPATIAL_SCALE as u32;
+pub const LTX_TEMPORAL_SCALE: u32 = LTX_CARRY_TEMPORAL_SCALE as u32;
 pub const LTX_SIZE_MULTIPLE: u32 = 2 * LTX_SPATIAL_SCALE;
-pub const LTX_MAX_FRAMES: u32 = 1025;
-pub const LTX_LATENT_CHANNELS: u16 = 128;
-pub const LTX_AUDIO_LATENT_CHANNELS: u16 = 8;
-pub const LTX_AUDIO_MEL_BINS: u16 = 16;
+pub const LTX_MAX_FRAMES: u32 = LTX_CARRY_MAX_FRAMES;
+pub const LTX_LATENT_CHANNELS: u16 = LTX_CARRY_VIDEO_CHANNELS;
+pub const LTX_AUDIO_LATENT_CHANNELS: u16 = LtxCarryGeometry::AUDIO_ROW_SHAPE[0] as u16;
+pub const LTX_AUDIO_MEL_BINS: u16 = LtxCarryGeometry::AUDIO_ROW_SHAPE[1] as u16;
 
 pub const LTX_SPATIAL_UPSAMPLER_COMPONENT_NAME: &str = "ltx_spatial_upsampler_x2";
 pub const LTX_TEMPORAL_UPSAMPLER_COMPONENT_NAME: &str = "ltx_temporal_upsampler_x2";
 pub const LTX_UPSAMPLER_NORMALIZATION: &str = "vae_per_channel_denorm_renorm";
 
-const AUDIO_LATENTS_PER_SECOND: f64 = 25.0;
+const AUDIO_LATENTS_PER_SECOND: f64 = LTX_CARRY_AUDIO_HZ as f64;
 
 fn py_round(x: f64) -> i64 {
     if !x.is_finite() {
@@ -233,6 +240,8 @@ pub struct LtxRenderPlan {
     pub stages: Vec<LtxStagePlanSpec>,
     pub transitions: Vec<StreamTransition>,
     pub memory: LtxDomainMemorySummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carry_memory: Option<LtxCarryMemory>,
     #[serde(skip)]
     cached_footprint: Option<LtxMemoryFootprintSpec>,
 }
@@ -339,7 +348,7 @@ impl LtxRenderPlan {
         fps: f32,
         has_temporal_upsampler: bool,
     ) -> Result<Self> {
-        Self::build(LtxRenderPlanInput::from_generation_request(
+        let input = LtxRenderPlanInput::from_generation_request(
             family,
             variant,
             domain,
@@ -347,12 +356,33 @@ impl LtxRenderPlan {
             resolved_frames,
             fps,
             has_temporal_upsampler,
-        ))
+        );
+        let carry = LtxCarryPlan::for_admission(
+            req,
+            family,
+            variant,
+            LtxCarryGeometry {
+                width: req.width,
+                height: req.height,
+                frames: resolved_frames as usize,
+                fps: fps as u32,
+            },
+        )?;
+        if carry.is_some() && fps.fract() != 0.0 {
+            return Err(Error::Unsupported(
+                "LTX-2.3 continuity requires a whole-frame cadence on its native clock".into(),
+            ));
+        }
+        Self::build_with_carry(input, carry.as_ref())
     }
 
     /// Validate geometry, variant, sampler, conditioning, and upsampler requirements BEFORE
     /// loading weights, refusing unsupported combinations with typed errors (`DEC-13`).
     pub fn build(input: LtxRenderPlanInput) -> Result<Self> {
+        Self::build_with_carry(input, None)
+    }
+
+    fn build_with_carry(input: LtxRenderPlanInput, carry: Option<&LtxCarryPlan>) -> Result<Self> {
         if input.width == 0
             || input.height == 0
             || !input.width.is_multiple_of(LTX_SIZE_MULTIPLE)
@@ -562,7 +592,10 @@ impl LtxRenderPlan {
         let w2 = (input.width / LTX_SPATIAL_SCALE) as usize;
         let h1 = h2 / 2;
         let w1 = w2 / 2;
-        let audio_frames = compute_audio_frames(canvas_frames as usize, f64::from(input.fps));
+        let audio_frames = carry.map_or_else(
+            || compute_audio_frames(canvas_frames as usize, f64::from(input.fps)),
+            LtxCarryPlan::audio_frames,
+        );
         let audio_duration_millis = ((f64::from(canvas_frames) / f64::from(input.fps)) * 1000.0)
             .round()
             .max(1.0) as u64;
@@ -585,7 +618,12 @@ impl LtxRenderPlan {
         }
         .resolve()?;
 
-        let video_policy = if per_token_video {
+        let video_policy = if per_token_video
+            || carry.is_some_and(|plan| {
+                plan.video_hold().is_some()
+                    || plan.end_video_hold().is_some()
+                    || plan.scene_anchor().is_some()
+            }) {
             PerTokenTimePolicy::PerTokenMask
         } else {
             PerTokenTimePolicy::Uniform
@@ -604,8 +642,13 @@ impl LtxRenderPlan {
                 channels: LTX_AUDIO_LATENT_CHANNELS,
                 duration_millis: audio_duration_millis,
             },
-            // Audio stays strictly uniform-sigma even when video uses per-token masks (PIPE-6).
-            token_time_policy: PerTokenTimePolicy::Uniform,
+            token_time_policy: if carry
+                .is_some_and(|plan| plan.audio_hold().is_some() || plan.end_audio_hold().is_some())
+            {
+                PerTokenTimePolicy::PerTokenMask
+            } else {
+                PerTokenTimePolicy::Uniform
+            },
         };
 
         let extra_tokens = match &input.conditioning {
@@ -809,7 +852,8 @@ impl LtxRenderPlan {
             total_outer_steps += temporal_table.num_steps();
         }
 
-        let memory = compute_memory_summary(&stages, &transitions, &input.footprint)?;
+        let carry_memory = carry.map(LtxCarryPlan::memory).transpose()?;
+        let memory = compute_memory_summary(&stages, &transitions, &input.footprint, carry_memory)?;
 
         Ok(Self {
             family: input.family,
@@ -828,6 +872,7 @@ impl LtxRenderPlan {
             stages,
             transitions,
             memory,
+            carry_memory,
             cached_footprint: Some(input.footprint),
         })
     }
@@ -843,8 +888,19 @@ impl LtxRenderPlan {
 
     /// Reconstruct the complete `MEM-3` [`RequestLiveSetPlan`] for explicit domain inspection.
     pub fn live_set_plan(&self) -> Result<RequestLiveSetPlan> {
-        let footprint = self.cached_footprint.clone().unwrap_or_default();
-        build_request_live_set(&self.stages, &self.transitions, &footprint)
+        let footprint = self
+            .cached_footprint
+            .clone()
+            .unwrap_or_else(|| LtxMemoryFootprintSpec {
+                domain: self.memory.domain,
+                ..Default::default()
+            });
+        build_request_live_set(
+            &self.stages,
+            &self.transitions,
+            &footprint,
+            self.carry_memory,
+        )
     }
 }
 
@@ -887,9 +943,24 @@ fn build_request_live_set(
     stages: &[LtxStagePlanSpec],
     transitions: &[StreamTransition],
     footprint: &LtxMemoryFootprintSpec,
+    carry: Option<LtxCarryMemory>,
 ) -> Result<RequestLiveSetPlan> {
     let domain = footprint.domain.to_domain();
     let mut operations = Vec::with_capacity(stages.len());
+    let carry_allocations = carry.map_or_else(Vec::new, |carry| {
+        let mut allocations = vec![PricedAllocation::new(
+            "ltx_carry_host",
+            MemoryBudgetDomain::HostRam,
+            carry.host_bytes,
+        )];
+        let bytes = if domain == MemoryBudgetDomain::UnifiedMemory {
+            carry.unified_bytes()
+        } else {
+            carry.device_bytes
+        };
+        allocations.push(PricedAllocation::new("ltx_carry_device", domain, bytes));
+        allocations
+    });
 
     for (idx, stage) in stages.iter().enumerate() {
         let mut stream_specs = Vec::with_capacity(stage.bundle.streams.len());
@@ -950,7 +1021,7 @@ fn build_request_live_set(
             resident_weights,
             Vec::new(),
             joint_ws,
-            Vec::new(),
+            carry_allocations.clone(),
         )?);
     }
 
@@ -1012,11 +1083,12 @@ fn build_request_live_set(
         } else {
             Vec::new()
         };
-        let handoff = vec![PricedAllocation::new(
+        let mut handoff = vec![PricedAllocation::new(
             format!("{}_handoff_latent", tr.transition_id),
             domain,
             16 * 1024 * 1024,
         )];
+        handoff.extend(carry_allocations.iter().cloned());
         live_transitions.push(build_stream_transition_live_set(
             tr,
             from_op,
@@ -1038,8 +1110,9 @@ fn compute_memory_summary(
     stages: &[LtxStagePlanSpec],
     transitions: &[StreamTransition],
     footprint: &LtxMemoryFootprintSpec,
+    carry: Option<LtxCarryMemory>,
 ) -> Result<LtxDomainMemorySummary> {
-    let plan = build_request_live_set(stages, transitions, footprint)?;
+    let plan = build_request_live_set(stages, transitions, footprint, carry)?;
     let primary = plan.price_domain(footprint.domain.to_domain())?;
     let host = plan.price_domain(MemoryBudgetDomain::HostRam)?;
     Ok(LtxDomainMemorySummary {

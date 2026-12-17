@@ -181,6 +181,8 @@ pub enum FamilyExtensionKind {
     H3RefMods,
     /// LTX-2.3 / LTX-2.5 DFR / duration-head / uncensored-enhancer controls (`LtxExtension`).
     Ltx,
+    /// LTX-2.3 native, stage-specific video and audio latent continuation.
+    LtxContinuity,
     /// SVD-XT micro-conditioning controls (`SvdExtension`).
     Svd,
     /// PuLID-FLUX CFG start-step scheduling (`PulidExtension`).
@@ -374,6 +376,8 @@ pub struct LtxExtension {
     pub auto_duration: Option<crate::duration_head::AutoDurationRange>,
     /// Use the separate uncensored 4-bit Gemma enhancer instead of the loaded text encoder.
     pub use_uncensored_enhancer: bool,
+    /// Reload or capture the two native LTX-2.3 latent stages.
+    pub continuity: Option<crate::ltx_continuity::LtxContinuity>,
 }
 
 impl LtxExtension {
@@ -382,6 +386,10 @@ impl LtxExtension {
             && self.temporal_upsample_rounds.is_none()
             && self.auto_duration.is_none()
             && !self.use_uncensored_enhancer
+            && self
+                .continuity
+                .as_ref()
+                .is_none_or(crate::ltx_continuity::LtxContinuity::is_empty)
     }
 
     pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
@@ -390,8 +398,12 @@ impl LtxExtension {
             temporal_upsample_rounds: _,
             auto_duration: _,
             use_uncensored_enhancer: _,
+            continuity,
         } = self;
-        None
+        continuity.as_ref().and_then(|value| {
+            let strength = value.scene.strength;
+            (!strength.is_finite()).then_some(("ltx.continuity.scene.strength", strength))
+        })
     }
 }
 

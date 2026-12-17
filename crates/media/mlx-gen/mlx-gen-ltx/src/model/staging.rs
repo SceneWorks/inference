@@ -58,7 +58,11 @@ impl Ltx {
     /// applying any LoRA/LoKr adapters (sc-2687/sc-2393). Called per-generate AFTER the text encoder is
     /// freed (sc-10976), so the 24 GB TE and the DiT never co-reside. LoRA is a forward-time residual
     /// over the (quantized/dense) base; `pass_scales` carries one strength per distilled denoise pass.
-    pub(super) fn build_transformer(&self, req: &GenerationRequest) -> Result<AvDiT> {
+    pub(super) fn build_transformer(
+        &self,
+        req: &GenerationRequest,
+        clip_adapter: Option<&mlx_gen::gen_core::PinnedWeightsFile>,
+    ) -> Result<AvDiT> {
         let plan = crate::weight_plan::transformer_plan(true);
         let source = WeightsSource::File(self.transformer_path.clone());
         let cancel = mlx_gen::CancelFlag::new();
@@ -121,10 +125,11 @@ impl Ltx {
                     crate::pipeline::NUM_DENOISE_PASSES,
                 )?;
             } else {
-                crate::adapters::apply_ltx_adapters(
+                crate::adapters::apply_ltx_adapters_for_guide(
                     &mut transformer,
                     &self.adapters,
                     crate::pipeline::NUM_DENOISE_PASSES,
+                    clip_adapter,
                 )?;
             }
         }

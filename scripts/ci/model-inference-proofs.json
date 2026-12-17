@@ -70346,6 +70346,91 @@
   },
   {
     "package": "candle-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ltx23_carry_real::ltx23_native_carry_real",
+    "source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_carry_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Pinned stock LTX-2.3 Distilled Q4, dense Gemma, and separately pinned Union Control IC-LoRA. A seeded A/V chain with matched scene-protected and control links, prompt change, and reset.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_carry_real",
+    "required_environment": [
+      "LTX_CARRY_MODEL_DIR",
+      "LTX_CARRY_GEMMA_DIR",
+      "LTX_CARRY_IC_LORA"
+    ],
+    "output_contract": "Native two-stage held video/audio equality after persistent reload, absolute overlap and audio clocks, matched scene comparison and reset, exact learned device set, and decoded clip controls. Verify native media and actual readers of the sealed snapshot paths. Review appearance and motion separately.",
+    "output_artifacts": [
+      "ltx23_carry_receipt.json",
+      "ltx23_carry_contact_sheet.png",
+      "control.wav",
+      "protected.wav",
+      "ltx23_decoded_guide.png"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "LTX_CARRY_MODEL_DIR",
+        "pin": "SceneWorks/ltx-2.3-candle@b308ef3423d6320f325a2ef52333e7c2f7fc6591/q4"
+      },
+      {
+        "environment": "LTX_CARRY_GEMMA_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/gemma"
+      },
+      {
+        "environment": "LTX_CARRY_IC_LORA",
+        "pin": "Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control@b4d1c4d8c9e544e9bbbd6811bb4363708b6093ff/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_carry_real",
+      "requirements": [
+        {
+          "slot": "gemma-tokenizer",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "candle-gen-ltx::Pipeline::load_phase1_text_encoder/tier_tokenizer",
+            "candle-gen-ltx::Pipeline::load_components_tier/tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "gemma-shards",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 5,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "candle-gen-ltx",
     "target": "candle_gen_ltx",
     "target_kind": "lib",
     "fqn": "adapters::tests::peft_lokr_routes_to_structured_residual_and_moves_forward",
@@ -218422,6 +218507,89 @@
       ],
       "source_identity": "crates/media/mlx-gen/mlx-gen-krea-realtime/src/generate.rs::generate::tests::next_read_eviction_is_bit_identical_to_eager_max_window_retention@b46870b3824db8b90cabfb8fa23f58d065e48cb7d65a6584943ff80a1db98b73"
     }
+  },
+  {
+    "package": "mlx-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ltx23_carry_real::ltx23_native_carry_real",
+    "source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_carry_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Pinned stock LTX-2.3 Distilled Q4, dense Gemma, and separately pinned Union Control IC-LoRA. A seeded A/V chain with matched scene-protected and control links, prompt change, and reset.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_carry_real",
+    "required_environment": [
+      "LTX_CARRY_MODEL_DIR",
+      "LTX_CARRY_GEMMA_DIR",
+      "LTX_CARRY_IC_LORA"
+    ],
+    "output_contract": "Native two-stage held video/audio equality after persistent reload, absolute overlap and audio clocks, matched scene comparison and reset, exact learned device set, and decoded clip controls. Verify native media and actual readers of the sealed snapshot paths. Review appearance and motion separately.",
+    "output_artifacts": [
+      "ltx23_carry_receipt.json",
+      "ltx23_carry_contact_sheet.png",
+      "control.wav",
+      "protected.wav",
+      "ltx23_decoded_guide.png"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "LTX_CARRY_MODEL_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/q4"
+      },
+      {
+        "environment": "LTX_CARRY_GEMMA_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/gemma"
+      },
+      {
+        "environment": "LTX_CARRY_IC_LORA",
+        "pin": "Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control@b4d1c4d8c9e544e9bbbd6811bb4363708b6093ff/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_carry_real",
+      "requirements": [
+        {
+          "slot": "gemma-tokenizer",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "gemma-shards",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 5,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
   },
   {
     "package": "mlx-gen-ltx",

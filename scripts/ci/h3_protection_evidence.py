@@ -9,7 +9,14 @@ import math
 from pathlib import Path
 import re
 import struct
-import zlib
+
+if __package__:
+    from .proof_png import decode_rgb_png
+else:
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from proof_png import decode_rgb_png
 
 
 TAKES = ("parent", "control", "anchor", "noise", "protected", "repeat")
@@ -175,71 +182,8 @@ def verify_receipt(value: dict, backend: str) -> dict:
 
 
 
-def paeth(left: int, up: int, corner: int) -> int:
-    estimate = left + up - corner
-    return min((left, up, corner), key=lambda neighbor: abs(estimate - neighbor))
-
-
 def decode_contact_sheet(data: bytes, size: tuple[int, int] = CONTACT_SHEET_SIZE) -> bytes:
-    """Decode the bounded noninterlaced RGB8 PNG produced by the native helper."""
-    width, height = size
-    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise ValueError("H3 protection contact sheet is missing its PNG signature")
-    offset, compressed = 8, bytearray()
-    while offset + 12 <= len(data):
-        size, kind = struct.unpack_from(">I4s", data, offset)
-        end = offset + 12 + size
-        if end > len(data):
-            raise ValueError("H3 protection contact sheet contains a truncated PNG chunk")
-        payload = data[offset + 8:end - 4]
-        if zlib.crc32(kind + payload) != struct.unpack_from(">I", data, end - 4)[0]:
-            raise ValueError("H3 protection contact sheet PNG CRC mismatch")
-        if offset == 8 and (kind != b"IHDR" or payload != struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)):
-            raise ValueError("H3 proof contact sheet has the wrong RGB geometry")
-        if kind == b"IDAT":
-            compressed.extend(payload)
-        elif kind not in (b"IHDR", b"IEND") and not (kind[0] & 32):
-            raise ValueError("H3 protection contact sheet has an unsupported critical PNG chunk")
-        if kind == b"IEND":
-            if size != 0 or end != len(data):
-                raise ValueError("H3 protection contact sheet has an invalid PNG terminator")
-            break
-        offset = end
-    else:
-        raise ValueError("H3 protection contact sheet lacks a complete PNG terminator")
-
-    stride = width * 3
-    expected_size = height * (stride + 1)
-    inflater = zlib.decompressobj()
-    try:
-        raw = inflater.decompress(compressed, expected_size + 1)
-    except zlib.error as error:
-        raise ValueError("H3 protection contact sheet PNG data cannot be decompressed") from error
-    if len(raw) != expected_size or not inflater.eof or inflater.unused_data:
-        raise ValueError("H3 protection contact sheet PNG data has the wrong decoded length")
-    pixels = bytearray()
-    up = bytearray(stride)
-    for offset in range(0, len(raw), stride + 1):
-        mode = raw[offset]
-        row = bytearray(raw[offset + 1:offset + stride + 1])
-        if mode > 4:
-            raise ValueError("H3 protection contact sheet uses an invalid PNG row filter")
-        for i in range(stride) if mode else ():
-            left = row[i - 3] if i >= 3 else 0
-            corner = up[i - 3] if i >= 3 else 0
-            match mode:
-                case 1:
-                    prediction = left
-                case 2:
-                    prediction = up[i]
-                case 3:
-                    prediction = (left + up[i]) // 2
-                case 4:
-                    prediction = paeth(left, up[i], corner)
-            row[i] = (row[i] + prediction) & 255
-        pixels.extend(row)
-        up = row
-    return bytes(pixels)
+    return decode_rgb_png(data, *size, "H3 proof contact sheet")
 
 
 def verify_wav(path: Path, audio: dict, *, span_ends: tuple[int, ...] | None = None) -> list[dict]:

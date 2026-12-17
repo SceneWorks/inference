@@ -29,6 +29,9 @@ mod connector_parity;
 #[path = "duration_head_golden.rs"]
 mod duration_head_golden;
 
+#[path = "ltx23_carry_real.rs"]
+mod ltx23_carry_real;
+
 #[path = "ltx_2_5_diffvae_parity.rs"]
 mod ltx_2_5_diffvae_parity;
 

@@ -263,6 +263,18 @@ class Staging(unittest.TestCase):
                 staging.stage({"HEAD": self.PIN}, hub, manifest=self.manifest, fetch=self.fetcher([]),
                               verify=verify, free_bytes=lambda _: 10**15)
 
+    def test_selected_staging_slot_carries_authenticated_file_versions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            hub = Path(temporary)
+            receipt = staging.stage({"SEALED": self.PIN}, hub, manifest=self.manifest,
+                                    fetch=self.fetcher([]), verify=self.verify, free_bytes=lambda _: 10**15,
+                                    seal_slots={"SEALED"})["SEALED"]
+            base = staging.snapshot_dir(hub, self.PIN["repository"], REV)
+            self.assertEqual(receipt["file_versions"], {
+                name: staging.snapshot_file_version(base / name)
+                for name in self.FILES if name.startswith("q8/")
+            })
+
     def stage_downloads(self, hub, bodies, *, manifest=None):
         def open_response(request, **_kwargs):
             data = bodies[request.full_url.split(f"/resolve/{REV}/", 1)[1]]

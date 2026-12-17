@@ -294,6 +294,12 @@
         "reader-binding"
       ]
     },
+    "candle-gen-ltx::Pipeline::load_phase1_text_encoder/tier_tokenizer": {
+      "role": "tokenizer",
+      "grades": [
+        "reader-binding"
+      ]
+    },
     "candle-gen-ltx::adapters::refinement::read_shipped/verified-weights": {
       "role": "artifact-input",
       "grades": [
