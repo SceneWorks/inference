@@ -105,14 +105,66 @@ impl WindowConditioning {
 /// An ephemeral conditioning cache, separate from the published and resumable denoise state.
 /// At most one offloaded conditioning block is loaded on the accelerator.
 struct ConditioningCache {
-    root: tempfile::TempDir,
+    root: PathBuf,
     media_origin: f64,
     slots: Vec<usize>,
 }
 
 impl ConditioningCache {
     fn path(&self, slot: usize) -> PathBuf {
-        self.root.path().join(format!("{slot}.safetensors"))
+        self.root.join(format!("{slot}.safetensors"))
+    }
+}
+
+const CONDITIONING_SPILL: &str = "h3-candle-conditioning-v1";
+
+/// The shared scheduler holds the job lock. This directory is private to Candle,
+/// and only numeric conditioning slot files are owned by this cache.
+fn clear_conditioning_slots(root: &Path) -> gen_core::Result<()> {
+    if !fs_entry_is_directory(root)? {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let path = Path::new(&name);
+        let slot = path.extension().is_some_and(|ext| ext == "safetensors")
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| {
+                    !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_digit())
+                });
+        if slot {
+            if !entry.file_type()?.is_file() {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{MODEL_ID}: conditioning spill slot is not a regular file"
+                )));
+            }
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn fs_entry_is_directory(path: &Path) -> gen_core::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: conditioning spill is not an owned directory"
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+impl Drop for ConditioningCache {
+    fn drop(&mut self) {
+        if let Err(error) = clear_conditioning_slots(&self.root) {
+            tracing::warn!(%error, "minimax-h3: clearing continuous conditioning scratch");
+        }
+        // A file outside this cache's owned slot pattern may keep the directory alive.
+        let _ = std::fs::remove_dir(&self.root);
     }
 }
 
@@ -173,10 +225,14 @@ impl Blender<'_> {
     }
 
     fn condition(&mut self) -> Result<ConditioningCache> {
-        let root = tempfile::Builder::new()
-            .prefix("candle-h3-condition-")
-            .tempdir_in(self.workspace.as_ref().expect("locked window workspace"))
-            .map_err(candle_gen::candle_core::Error::from)?;
+        let root = self
+            .workspace
+            .as_ref()
+            .expect("locked window workspace")
+            .clone();
+        if !fs_entry_is_directory(&root)? {
+            std::fs::create_dir(&root).map_err(candle_gen::candle_core::Error::from)?;
+        }
         let mut cache = ConditioningCache {
             root,
             media_origin: 0.0,
@@ -426,7 +482,7 @@ impl Blender<'_> {
         let track = finish_audio(
             track,
             &geometry,
-            window.native_audio_samples(AUDIO_SAMPLE_RATE)?,
+            window.decoder_audio_samples(AUDIO_SAMPLE_RATE)?,
         )?;
         self.seal.verify_unchanged()?;
         Ok(H3WindowDecoded {
@@ -446,7 +502,9 @@ impl Drop for Blender<'_> {
 
 impl H3WindowBackend for Blender<'_> {
     fn begin(&mut self, workspace: &Path) -> gen_core::Result<()> {
-        self.workspace = Some(workspace.to_owned());
+        let root = workspace.join(CONDITIONING_SPILL);
+        clear_conditioning_slots(&root)?;
+        self.workspace = Some(root);
         Ok(())
     }
 
@@ -516,7 +574,7 @@ fn conditioning_workspace_bytes(
     geometry: &RequestGeometry,
     shape: &H3CarryGeometry,
     windows: &[H3Window],
-) -> gen_core::Result<u64> {
+) -> gen_core::Result<(u64, u64)> {
     let native = crate::drivers::render_video_plan_for_request_geometry(
         request,
         geometry.width,
@@ -546,9 +604,26 @@ fn conditioning_workspace_bytes(
         .iter()
         .map(|window| (window.prompt.as_ref(), window.frames))
         .collect();
-    u64::try_from(bytes * unique.len() as u128).map_err(|_| {
-        gen_core::Error::Msg(format!("{MODEL_ID}: conditioning cache estimate overflows"))
-    })
+    let overflow =
+        |_| gen_core::Error::Msg(format!("{MODEL_ID}: conditioning cache estimate overflows"));
+    Ok((
+        u64::try_from(bytes * unique.len() as u128).map_err(overflow)?,
+        u64::try_from(bytes).map_err(overflow)?,
+    ))
+}
+
+fn admit_window_memory(pool: &str, required: u64, capacity: Option<u64>) -> gen_core::Result<()> {
+    let available = capacity.ok_or_else(|| {
+        gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: could not read available {pool} memory for continuous windows"
+        ))
+    })?;
+    if required > available {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: one physical window needs {required} bytes of {pool} memory, {available} available"
+        )));
+    }
+    Ok(())
 }
 
 impl MiniMaxH3 {
@@ -576,6 +651,16 @@ impl MiniMaxH3 {
         let (task, _, resolution) = self.resolve_task_with_resolution(&local)?;
         let geometry = self.request_geometry(&local)?;
         let cfg = self.task_dit_config(task)?;
+        if let Some(attention) = req
+            .extensions
+            .h3
+            .as_ref()
+            .and_then(|h3| h3.protection.as_deref())
+            .and_then(|protection| protection.attention.as_ref())
+            .filter(|attention| attention.balance != 1.0)
+        {
+            validate_scene_attention_layers(&attention.blocks, cfg.num_layers)?;
+        }
         let patch @ [pt, ph, pw] = cfg.patch_size;
         let g = geometry.joint;
         if pt != 1
@@ -606,7 +691,7 @@ impl MiniMaxH3 {
         let conditioning_count = job
             .pause_after_window
             .map_or(plan.windows().len(), |index| index + 1);
-        let workspace_bytes = conditioning_workspace_bytes(
+        let (workspace_bytes, active_conditioning_bytes) = conditioning_workspace_bytes(
             self,
             &local,
             &geometry,
@@ -614,17 +699,67 @@ impl MiniMaxH3 {
             &plan.windows()[..conditioning_count],
         )?;
         let allowance = plan.memory_allowance(shape)?;
+        let stream = local
+            .memory
+            .filter(|memory| memory.stream_transformer_blocks)
+            .map(|memory| memory.transformer_window_size.unwrap_or(1));
+        let device_base = crate::memory_strategy::video_estimate(
+            &self.contract,
+            &self.tiers.text_encoder_dir,
+            cfg.hidden_size as u64,
+            &local,
+            plan.schedule().num_evals(),
+            0,
+            stream,
+        )?
+        .staged_peak;
+        let device_peak = gen_core::checked_byte_total(
+            MODEL_ID,
+            "continuous window device peak",
+            [device_base, allowance.device_bytes],
+        )?;
+        let host_base = crate::memory_strategy::host_peak_bytes(
+            &self.continuity_source,
+            (&local).into(),
+            stream.is_some(),
+        )?;
+        let host_peak = gen_core::checked_byte_total(
+            MODEL_ID,
+            "continuous window host peak",
+            [
+                host_base,
+                allowance.host_bytes,
+                active_conditioning_bytes,
+                active_conditioning_bytes,
+            ],
+        )?;
+        let host_available = gen_core::core_llm::available_host_memory_bytes();
+        if self.device.is_cuda() {
+            let held = candle_gen::lock_recover(&self.warm).held_bytes();
+            let device_available =
+                crate::warm::device_free_bytes(&self.device).map(|free| free.saturating_add(held));
+            admit_window_memory("CUDA device", device_peak, device_available)?;
+            admit_window_memory("host", host_peak, host_available)?;
+        } else {
+            let unified = gen_core::checked_byte_total(
+                MODEL_ID,
+                "continuous window unified peak",
+                [device_peak, host_peak],
+            )?;
+            admit_window_memory("unified", unified, host_available)?;
+        }
         if let Some(mut admitted) = crate::memory_strategy::active_context() {
             admitted.predicted_peak_bytes = gen_core::checked_byte_total(
                 MODEL_ID,
                 "continuous window workspace",
                 [admitted.predicted_peak_bytes, allowance.device_bytes],
-            )?;
+            )?
+            .max(device_peak);
             candle_gen::request_scope::admit(self.memory_strategy_safety_check(&admitted))?;
         }
         tracing::info!(
-            host_bytes = allowance.host_bytes,
-            device_bytes = allowance.device_bytes,
+            host_peak,
+            device_peak,
             checkpoint_bytes = allowance.checkpoint_bytes,
             conditioning_cache_bytes = workspace_bytes,
             "minimax-h3: bounded continuous-window allowance"
@@ -669,5 +804,45 @@ impl MiniMaxH3 {
             sink,
             &req.cancel,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_windows_refuse_insufficient_device_and_host_budgets() {
+        for pool in ["CUDA device", "host", "unified"] {
+            let rejection = admit_window_memory(pool, 100, Some(99)).unwrap_err();
+            assert!(rejection.to_string().contains(pool));
+            assert!(admit_window_memory(pool, 100, None).is_err());
+            assert!(admit_window_memory(pool, 100, Some(100)).is_ok());
+        }
+    }
+
+    #[test]
+    fn protection_checks_the_loaded_checkpoint_layer_count() {
+        assert!(validate_scene_attention_layers(&[0, 30, 31], 32).is_ok());
+        let mismatch = validate_scene_attention_layers(&[31, 32], 32).unwrap_err();
+        assert!(mismatch
+            .to_string()
+            .contains("selected checkpoint's 32 layers"));
+    }
+
+    #[test]
+    fn reopening_conditioning_spill_reclaims_owned_slots_only() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().join(CONDITIONING_SPILL);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("0.safetensors"), b"aborted write").unwrap();
+        std::fs::write(root.join("123.safetensors"), b"stale").unwrap();
+        std::fs::write(root.join("notes.safetensors"), b"unrelated").unwrap();
+        std::fs::write(workspace.path().join("1.safetensors"), b"outside").unwrap();
+        clear_conditioning_slots(&root).unwrap();
+        assert!(!root.join("0.safetensors").exists());
+        assert!(!root.join("123.safetensors").exists());
+        assert!(root.join("notes.safetensors").is_file());
+        assert!(workspace.path().join("1.safetensors").is_file());
     }
 }

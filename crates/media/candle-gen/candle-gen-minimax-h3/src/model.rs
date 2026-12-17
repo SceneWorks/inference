@@ -3039,6 +3039,15 @@ fn uses_continuity(req: &GenerationRequest) -> bool {
     })
 }
 
+fn validate_scene_attention_layers(blocks: &[usize], layers: usize) -> gen_core::Result<()> {
+    if blocks.iter().any(|&block| block >= layers) {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: a scene attention block exceeds the selected checkpoint's {layers} layers"
+        )));
+    }
+    Ok(())
+}
+
 fn commit_continuity(
     req: &GenerationRequest,
     publication: Option<gen_core_h3::h3_continuity::H3CarryPublication>,
@@ -3212,16 +3221,7 @@ impl MiniMaxH3 {
             return Ok(None);
         };
         if let Some(protection) = plan.protection() {
-            if protection
-                .attention_blocks()
-                .iter()
-                .any(|&block| block >= cfg.num_layers)
-            {
-                return Err(gen_core::Error::Unsupported(format!(
-                    "{MODEL_ID}: a scene attention block exceeds the selected checkpoint's {} layers",
-                    cfg.num_layers
-                )));
-            }
+            validate_scene_attention_layers(protection.attention_blocks(), cfg.num_layers)?;
         }
         let weights = seal.ok_or_else(|| {
             gen_core::Error::Msg(format!(
