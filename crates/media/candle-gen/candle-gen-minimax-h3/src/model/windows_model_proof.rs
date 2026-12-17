@@ -8,9 +8,9 @@ use std::time::Instant;
 use gen_core::h3_continuity::clock_boundary;
 use gen_core::h3_protection::{H3Protection, H3SceneAnchor, H3SceneFrame};
 use gen_core::video_windows::{
-    VideoWindowBlend, VideoWindowChunk, VideoWindowConditioningObservation, VideoWindowEvaluation,
-    VideoWindowEvaluationPhase, VideoWindowFusion, VideoWindowOverride, VideoWindowRequest,
-    VideoWindowRun, VideoWindowSink, VideoWindowStatus,
+    VideoWindowBlend, VideoWindowChunk, VideoWindowCleanOrigin, VideoWindowConditioningObservation,
+    VideoWindowEvaluation, VideoWindowEvaluationPhase, VideoWindowFusion, VideoWindowOverride,
+    VideoWindowRequest, VideoWindowRun, VideoWindowSink, VideoWindowStatus,
 };
 use gen_core::{GenerationMemory, H3Checkpoint, LoadShape, TransformerComponent};
 use gen_core_h3::h3_protection_proof::{write_window_contact_sheet, WindowAudioWriter};
@@ -94,6 +94,11 @@ struct ProofSink {
     late: Vec<[usize; 2]>,
     scene: Vec<[usize; 2]>,
     scene_front: Vec<[usize; 2]>,
+    context: Vec<[usize; 2]>,
+    front_target: Vec<[usize; 2]>,
+    clean_av_context: Vec<[usize; 4]>,
+    excluded_front_video_planes: Vec<[usize; 3]>,
+    clean_origin: Option<([u8; 32], [u8; 32])>,
     fusions: Vec<[usize; 2]>,
     max_weight_error: f64,
     published: Option<Value>,
@@ -116,6 +121,11 @@ impl ProofSink {
             late: Vec::new(),
             scene: Vec::new(),
             scene_front: Vec::new(),
+            context: Vec::new(),
+            front_target: Vec::new(),
+            clean_av_context: Vec::new(),
+            excluded_front_video_planes: Vec::new(),
+            clean_origin: None,
             fusions: Vec::new(),
             max_weight_error: 0.0,
             published: None,
@@ -125,9 +135,17 @@ impl ProofSink {
     }
 
     fn receipt(&self, elapsed_seconds: f64) -> Value {
+        let (bootstrap, decode_input) = self.clean_origin.expect("verified first plane");
+        let hex = |digest| format!("{:x}", sha2::digest::Output::<Sha256>::from(digest));
         json!({
             "early_evaluations": self.early, "late_evaluations": self.late,
             "scene_evaluations": self.scene, "scene_front_applications": self.scene_front,
+            "context_evaluations": self.context, "front_target_evaluations": self.front_target,
+            "clean_av_context": self.clean_av_context,
+            "excluded_front_video_planes": self.excluded_front_video_planes,
+            "clean_origin": {
+                "bootstrap_sha256": hex(bootstrap), "decode_input_sha256": hex(decode_input),
+            },
             "fusions": self.fusions, "max_weight_sum_error": self.max_weight_error,
             "elapsed_seconds": elapsed_seconds, "output": self.published,
         })
@@ -185,10 +203,20 @@ impl VideoWindowSink for ProofSink {
             assert_eq!(evaluation.phase, VideoWindowEvaluationPhase::Blend);
             self.scene_front.push(entry);
         }
+        let video = evaluation.clean_motion_video_planes;
+        let audio = evaluation.clean_motion_audio_latents;
+        if video != 0 || audio != 0 {
+            assert_eq!(evaluation.phase, VideoWindowEvaluationPhase::Early);
+            assert!(video > 0 && audio > 0);
+            self.clean_av_context
+                .push([evaluation.window, evaluation.step, video, audio]);
+        }
         match evaluation.phase {
             VideoWindowEvaluationPhase::Early => self.early.push(entry),
             VideoWindowEvaluationPhase::Blend => self.late.push(entry),
             VideoWindowEvaluationPhase::Scene => self.scene.push(entry),
+            VideoWindowEvaluationPhase::Context => self.context.push(entry),
+            VideoWindowEvaluationPhase::FrontTarget => self.front_target.push(entry),
             VideoWindowEvaluationPhase::Preview => {
                 panic!("terminal render must not prepare a staged preview")
             }
@@ -215,6 +243,21 @@ impl VideoWindowSink for ProofSink {
             assert!(observed.video_overlap_rows > 0 && observed.audio_overlap_rows > 0);
             self.fusions.push([observed.window, observed.step]);
         }
+        if observed.excluded_front_video_planes != 0 {
+            self.excluded_front_video_planes.push([
+                observed.window,
+                observed.step,
+                observed.excluded_front_video_planes,
+            ]);
+        }
+        Ok(())
+    }
+
+    fn clean_origin(&mut self, origin: VideoWindowCleanOrigin) -> gen_core::Result<()> {
+        assert!(self.published.is_none());
+        assert_eq!(origin.bootstrap_sha256, origin.decode_input_sha256);
+        assert!(self.clean_origin.is_none());
+        self.clean_origin = Some((origin.bootstrap_sha256, origin.decode_input_sha256));
         Ok(())
     }
 
@@ -253,6 +296,10 @@ impl VideoWindowSink for NoPublication {
 
     fn evaluation(&mut self, _: VideoWindowEvaluation) -> gen_core::Result<()> {
         panic!("checkpoint verification reached native evaluation")
+    }
+
+    fn clean_origin(&mut self, _: VideoWindowCleanOrigin) -> gen_core::Result<()> {
+        panic!("checkpoint verification reached final decode")
     }
 
     fn checkpoint(&mut self, _: &VideoWindowRun) -> gen_core::Result<()> {
@@ -437,6 +484,29 @@ fn h3_candle_windows_real() {
     );
     assert_eq!(uninterrupted.scene, [[0, 2], [0, 3]]);
     assert_eq!(uninterrupted.scene_front, uninterrupted.late);
+    assert_eq!(uninterrupted.context, [[1, 2], [1, 3]]);
+    assert!(uninterrupted.front_target.is_empty());
+    assert_eq!(
+        uninterrupted.clean_av_context,
+        [
+            [1, 0, 12, 65],
+            [1, 1, 12, 65],
+            [2, 0, 12, 65],
+            [2, 1, 12, 65],
+        ]
+    );
+    assert_eq!(
+        uninterrupted.excluded_front_video_planes,
+        [
+            [0, 2, 1],
+            [1, 2, 2],
+            [2, 2, 1],
+            [0, 3, 1],
+            [1, 3, 2],
+            [2, 3, 1],
+        ]
+    );
+    assert!(uninterrupted.clean_origin.is_some());
     assert_eq!(uninterrupted.fusions, [[1, 2], [2, 2], [1, 3], [2, 3]]);
     assert!(uninterrupted.max_weight_error <= 1e-6);
     let (checkpoint_hash, checkpoint_bytes, damaged_slot) = uninterrupted
@@ -466,6 +536,14 @@ fn h3_candle_windows_real() {
     assert_eq!(resumed.late, [[0, 3], [1, 3], [2, 3]]);
     assert!(resumed.scene.is_empty());
     assert_eq!(resumed.scene_front, resumed.late);
+    assert!(resumed.context.is_empty());
+    assert!(resumed.front_target.is_empty());
+    assert!(resumed.clean_av_context.is_empty());
+    assert_eq!(
+        resumed.excluded_front_video_planes,
+        [[0, 3, 1], [1, 3, 2], [2, 3, 1]],
+    );
+    assert_eq!(uninterrupted.clean_origin, resumed.clean_origin);
     assert_eq!(resumed.fusions, [[1, 3], [2, 3]]);
     assert!(resumed.max_weight_error <= 1e-6);
     assert_eq!(uninterrupted.published, resumed.published);

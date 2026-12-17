@@ -15,8 +15,10 @@ use gen_core_h3::h3_windows::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::continuity::{replace_rows, RowReplacement};
 use crate::denoise::{JointStep, JointVelocity, PackedLayout};
 use crate::dit::adaln::TimestepSchedule;
+use crate::drivers::CandleH3AvState;
 use crate::pipeline::{prepend_condition_audio_rows, unpatchify_video_rows};
 
 use super::*;
@@ -233,6 +235,104 @@ pub(super) fn physical_request(
     Ok(local)
 }
 
+/// Overlay the predecessor's clean tail for this model call only. The shared scheduler keeps
+/// its own noisy state and still owns the positions, overlap restoration and Euler update.
+fn clean_motion_view(
+    layout: &mut PackedLayout,
+    base: CandleH3AvState,
+    compact: &H3WindowLatents,
+    step: &H3WindowStep,
+) -> Result<CandleH3AvState> {
+    let video_rows = step.held_video_latents * layout.rows_per_frame();
+    let video_prefix = layout.num_condition_video_rows();
+    let audio_prefix = layout.num_condition_audio_rows();
+    let audio_times = step.held_audio_latents;
+    let audio_stride = layout.geometry().num_audio_latents;
+    let audio_channels = layout.audio_channels();
+    let mut video_holds = Vec::new();
+    if video_rows != 0 {
+        video_holds.push(RowReplacement {
+            target: video_prefix..video_prefix + video_rows,
+            values: Tensor::from_slice(
+                &compact.video,
+                (1, video_rows, base.video.dim(2)?),
+                base.video.device(),
+            )?,
+        });
+    }
+    let mut audio_holds = Vec::new();
+    if audio_times != 0 {
+        let uploaded = Tensor::from_slice(
+            &compact.audio,
+            (1, audio_times * audio_channels, base.audio.dim(2)?),
+            base.audio.device(),
+        )?;
+        for channel in 0..audio_channels {
+            let start = audio_prefix + channel * audio_stride;
+            audio_holds.push(RowReplacement {
+                target: start..start + audio_times,
+                values: uploaded.narrow(1, channel * audio_times, audio_times)?,
+            });
+        }
+    }
+    layout.mark_clean_holds(
+        video_holds.iter().map(|hold| hold.target.clone()),
+        audio_holds.iter().map(|hold| hold.target.clone()),
+    )?;
+    let view = CandleH3AvState::new(
+        replace_rows(&base.video, &video_holds, None)?,
+        replace_rows(&base.audio, &audio_holds, None)?,
+    );
+
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    {
+        verify_clean_motion_rows(
+            &view.video,
+            &video_holds,
+            &compact.video,
+            layout.video_indices(),
+            layout,
+            crate::denoise::VIDEO_TAG,
+        )?;
+        verify_clean_motion_rows(
+            &view.audio,
+            &audio_holds,
+            &compact.audio,
+            layout.audio_indices(),
+            layout,
+            crate::denoise::AUDIO_TAG,
+        )?;
+    }
+    Ok(view)
+}
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+fn verify_clean_motion_rows(
+    rows: &Tensor,
+    holds: &[RowReplacement],
+    compact: &[f32],
+    positions: &[u32],
+    layout: &PackedLayout,
+    tag: u32,
+) -> Result<()> {
+    let mut expected = compact.iter().map(|value| value.to_bits());
+    for hold in holds {
+        let actual = rows
+            .narrow(1, hold.target.start, hold.target.len())?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert!(actual
+            .iter()
+            .all(|value| Some(value.to_bits()) == expected.next()));
+        assert!(positions[hold.target.clone()].iter().all(|&packed| {
+            layout.row_classes()[packed as usize] == crate::denoise::RowClass::ConditionAudio as u32
+                && layout.token_tags()[packed as usize] == tag
+        }));
+    }
+    assert!(expected.next().is_none());
+    Ok(())
+}
+
 struct Blender<'a> {
     provider: &'a MiniMaxH3,
     request: &'a GenerationRequest,
@@ -251,6 +351,7 @@ struct Blender<'a> {
     conditions: Option<ConditioningCache>,
     conditioning_count: usize,
     scene_front_applied: bool,
+    clean_motion_applied: (usize, usize),
     conditioning_observation: Option<VideoWindowConditioningObservation>,
 }
 
@@ -368,6 +469,7 @@ impl Blender<'_> {
         step: &H3WindowStep,
         latents: &H3WindowLatents,
         scene: Option<&H3WindowScene>,
+        clean_motion: Option<&H3WindowLatents>,
     ) -> Result<H3WindowLatents> {
         self.begin_prediction()?;
         let cache = self.conditions.as_ref().expect("prepared conditioning");
@@ -381,7 +483,7 @@ impl Blender<'_> {
             device,
         )?;
         let WindowConditioning {
-            layout,
+            mut layout,
             context,
             video,
             audio,
@@ -400,8 +502,18 @@ impl Blender<'_> {
             (1, audio_rows, self.shape.audio_features),
             device,
         )?;
-        let video_input = prepend_condition_rows(&layout, video.as_ref(), &video_latents)?;
-        let audio_input = prepend_condition_audio_rows(&layout, audio.as_ref(), &audio_latents)?;
+        let base = CandleH3AvState::new(
+            prepend_condition_rows(&layout, video.as_ref(), &video_latents)?,
+            prepend_condition_audio_rows(&layout, audio.as_ref(), &audio_latents)?,
+        );
+        drop((video_latents, audio_latents));
+        let CandleH3AvState {
+            video: video_input,
+            audio: audio_input,
+        } = match clean_motion {
+            Some(compact) => clean_motion_view(&mut layout, base, compact, step)?,
+            None => base,
+        };
         let mut model = JointDit::from_prepared(
             self.prepared.take().expect("prepared window DiT"),
             layout.clone(),
@@ -460,6 +572,9 @@ impl Blender<'_> {
         })?;
         drop(curved);
         self.scene_front_applied = model.window_front_applied(step.index);
+        self.clean_motion_applied = clean_motion.map_or((0, 0), |_| {
+            (step.held_video_latents, step.held_audio_latents)
+        });
         self.conditioning_observation = cache.observations.get(&slot).cloned();
         let video = video.narrow(1, layout.num_condition_video_rows(), video_rows)?;
         let audio = audio.narrow(1, layout.num_condition_audio_rows(), audio_rows)?;
@@ -607,6 +722,10 @@ impl H3WindowBackend for Blender<'_> {
         self.scene_front_applied
     }
 
+    fn applied_clean_motion(&self) -> (usize, usize) {
+        self.clean_motion_applied
+    }
+
     fn carry_weights_identity(&self) -> Option<[u8; 32]> {
         Some(self.seal.digest())
     }
@@ -621,13 +740,16 @@ impl H3WindowBackend for Blender<'_> {
         step: &H3WindowStep,
         latents: &H3WindowLatents,
         scene: Option<&H3WindowScene>,
+        clean_motion: Option<&H3WindowLatents>,
     ) -> gen_core::Result<H3WindowLatents> {
-        let prediction = self.predict_tensor(window, step, latents, scene)?;
+        let prediction = self.predict_tensor(window, step, latents, scene, clean_motion)?;
         let phase = match step.phase {
             H3WindowPhase::Early => "early",
             H3WindowPhase::Blend => "blend",
             H3WindowPhase::Scene => "scene",
             H3WindowPhase::Preview => "preview",
+            H3WindowPhase::Context => "context",
+            H3WindowPhase::FrontTarget => "front_target",
         };
         candle_gen::execution::policy(
             "h3_window_evaluation",
@@ -640,7 +762,10 @@ impl H3WindowBackend for Blender<'_> {
         let completed = match step.phase {
             H3WindowPhase::Early => Some(window.index * handoff + step.index + 1),
             H3WindowPhase::Blend => Some(count * step.index + window.index + 1),
-            H3WindowPhase::Scene | H3WindowPhase::Preview => None,
+            H3WindowPhase::Scene
+            | H3WindowPhase::Preview
+            | H3WindowPhase::Context
+            | H3WindowPhase::FrontTarget => None,
         };
         if let Some(completed) = completed {
             (self.progress)(Progress::Step {
@@ -910,6 +1035,7 @@ impl MiniMaxH3 {
             conditions: None,
             conditioning_count,
             scene_front_applied: false,
+            clean_motion_applied: (0, 0),
             conditioning_observation: None,
         };
         run_windows(
@@ -1089,6 +1215,7 @@ mod tests {
             conditions: None,
             conditioning_count: 0,
             scene_front_applied: false,
+            clean_motion_applied: (0, 0),
             conditioning_observation: None,
         };
         // The fully cached path calls decode directly after workspace setup, with no prediction
