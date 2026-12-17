@@ -234,6 +234,7 @@ fn apply_window_request(
     req.prompt.clear();
     req.prompt.push_str(&window.prompt);
     req.frames = Some(window.frames as u32);
+    (req.width, req.height) = plan.canvas();
     req.seed = Some(window.seed);
     req.conditioning = plan.conditioning_for(source, window)?;
     req.extensions.h3_mut().checkpoint = Some(plan.checkpoint());
