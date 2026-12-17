@@ -27,6 +27,7 @@ def digest(label):
 def fixture(backend, family):
     count = evidence.TAKE_COUNTS[backend]
     reset_index = evidence.RESET_INDICES[backend]
+    prompts = evidence.frozen_prompts(backend, family)
     spec = evidence.FIXTURES[family]
     geometry = spec.geometry
     frames = geometry["frames"]
@@ -41,11 +42,16 @@ def fixture(backend, family):
             reset = index == reset_index
             active = index and not reset and name == "protected"
             takes.append({
-                "index": index, "start_frame": start, "seed": 7545 + index, "prompt": f"Action {index}",
+                "index": index, "start_frame": start, "seed": 7545 + index, "prompt": prompts[index],
                 "join_cut_sample": h3.sample_boundary(start + geometry["audio_hold_frames"], rate) if index else None,
                 "state_digest": digest(label), "scene_digest": (
                     digest(label) if not index or reset else previous["scene_digest"]
                 ),
+                "metric_origin_index": reset_index if index >= reset_index else 0,
+                "metric_origin_frame": geometry["overlap_frames"] - geometry["regenerate_frames"]
+                if index >= reset_index else 0,
+                "metric_origin_digest": digest(f"{label}-decoded") if not index or reset
+                else previous["metric_origin_digest"],
                 "parent_digest": previous["state_digest"] if index else None,
                 "unheld_video_digest": digest(f"{label}-motion"), "scene_reset_verified": reset,
                 "elapsed_seconds": 105.5, "video_hold_exact": True if index else None,
@@ -161,6 +167,50 @@ class LongChainEvidence(unittest.TestCase):
             data["protected"] = deepcopy(data["control"])
             with self.assertRaises(ValueError):
                 evidence.verify_receipt(data, backend, family)
+
+    def test_schedule_preserves_the_original_cycle_at_the_cut(self):
+        schedule = json.loads(evidence.PROMPT_FIXTURE.read_text(encoding="utf-8"))
+        subject = schedule["subject"]["h3"]
+        mlx = evidence.frozen_prompts("mlx", "h3")
+        self.assertEqual(mlx[0], schedule["parent"]["h3"])
+        self.assertEqual(mlx[1], f"{subject} {schedule['beats'][0]}")
+        self.assertEqual(mlx[9], f"{subject} {schedule['beats'][8]}")
+        self.assertEqual(mlx[10], f"{subject} {schedule['reset_beat']}")
+        self.assertEqual(mlx[11], f"{subject} {schedule['beats'][1]}")
+        self.assertEqual(mlx[19], mlx[1])
+
+    def test_rejects_changed_matched_prompts_at_and_after_reset(self):
+        for backend in evidence.TAKE_COUNTS:
+            data = fixture(backend, "ltx_2_3")
+            indices = (0, 1, evidence.RESET_INDICES[backend], evidence.TAKE_COUNTS[backend] - 1)
+            for index in set(indices):
+                invalid = deepcopy(data)
+                for arm in ("control", "protected"):
+                    invalid[arm][index]["prompt"] = "The same subject sits quietly in an empty room."
+                if index == 1:
+                    invalid["decoded_guide"]["prompt"] = invalid["control"][index]["prompt"]
+                with self.subTest(backend=backend, index=index), self.assertRaisesRegex(ValueError, "frozen prompt"):
+                    evidence.verify_receipt(invalid, backend, "ltx_2_3")
+
+    def test_metric_origin_tracks_each_arms_own_later_scene(self):
+        reset = evidence.RESET_INDICES["mlx"]
+        for field, wrong in (
+            ("metric_origin_frame", 0), ("metric_origin_index", 0), ("metric_origin_digest", digest("earlier frame")),
+        ):
+            data = fixture("mlx", "h3")
+            data["protected"][reset + 1][field] = wrong
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "metric.origin"):
+                evidence.verify_receipt(data, "mlx", "h3")
+        data = fixture("mlx", "h3")
+        data["protected"][reset]["metric_origin_digest"] = data["protected"][0]["metric_origin_digest"]
+        with self.assertRaisesRegex(ValueError, "decoded scene metric origin"):
+            evidence.verify_receipt(data, "mlx", "h3")
+
+        # An independently measured origin can contain identical pixels across arms.
+        shared_decoded_pixels = data["control"][reset]["metric_origin_digest"]
+        for take in data["protected"][reset:]:
+            take["metric_origin_digest"] = shared_decoded_pixels
+        evidence.verify_receipt(data, "mlx", "h3")
 
     def test_media_replay_rejects_flat_preview_and_pcm_tampering(self):
         data = fixture("candle-cuda", "ltx_2_3")
