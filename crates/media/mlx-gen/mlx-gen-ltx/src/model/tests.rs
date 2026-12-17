@@ -49,6 +49,113 @@ fn ltx25_split_audio_pipeline_loads_the_vocoder_component() {
     assert!(!wiring.contains("LtxVocoder::from_weights(&audio_w"));
 }
 
+/// SW-7523: the exported LTX-2.5 route declares, per transformer checkpoint, the capability
+/// surface the loaded provider serves, so a consumer refuses NAG on `dev` before enqueue. Same
+/// axis, values and default as the Candle route.
+#[test]
+fn ltx25_export_declares_nag_per_transformer_variant() {
+    let record = route_25();
+    assert!(
+        mlx_gen::gen_core::route_record_conformance_errors(&record).is_empty(),
+        "{:?}",
+        mlx_gen::gen_core::route_record_conformance_errors(&record)
+    );
+    let exported =
+        mlx_gen::gen_core::export::ExportedRouteV2::from_route_record(&record, None, false);
+    let variants = exported
+        .checkpoint_variants
+        .as_ref()
+        .expect("the LTX-2.5 route exports its transformer variants");
+    assert_eq!(variants.axis, gen_core_ltx::LTX_TRANSFORMER_VARIANT_AXIS);
+    assert_eq!(variants.axis, "transformer_variant");
+    assert_eq!(variants.default, "distilled");
+    assert_eq!(
+        variants.variants.keys().collect::<Vec<_>>(),
+        ["dev", "distilled"]
+    );
+    assert_eq!(
+        variants.variants["distilled"].capabilities.nag,
+        Some(gen_core_ltx::nag::ltx_distilled_nag_capability())
+    );
+    assert_eq!(variants.variants["dev"].capabilities.nag, None);
+    // Each variant's surface is exactly what its loaded provider advertises.
+    for variant in [TransformerVariant::Distilled, TransformerVariant::Dev] {
+        assert_eq!(
+            variants.variants[variant.id()].capabilities,
+            mlx_gen::gen_core::export::ExportedCapabilitiesV2::from_capabilities(
+                &weights_free_ltx25(variant).descriptor().capabilities
+            )
+        );
+    }
+    // LTX-2.3 has one checkpoint identity.
+    assert!(
+        mlx_gen::gen_core::export::ExportedRouteV2::from_route_record(&route(), None, false)
+            .checkpoint_variants
+            .is_none()
+    );
+}
+
+/// SW-7523 review: unlike the Candle route (whose route level IS the default `distilled`
+/// surface), the MLX LTX-2.5 route-level surface is the UNION over its checkpoint variants (see
+/// `route_25`). Pin that documented relation so the two exports cannot drift silently: the route
+/// level admits whatever any loaded variant serves, the default variant's NAG is the route's, and
+/// a consumer that needs exactly what the default variant serves reads `variants[default]`.
+#[test]
+fn ltx25_route_level_surface_is_the_union_of_its_checkpoint_variants() {
+    let route_caps = descriptor_25().capabilities;
+    let exported =
+        mlx_gen::gen_core::export::ExportedRouteV2::from_route_record(&route_25(), None, false);
+    assert_eq!(
+        exported.capabilities,
+        mlx_gen::gen_core::export::ExportedCapabilitiesV2::from_capabilities(&route_caps)
+    );
+    let variants = exported
+        .checkpoint_variants
+        .as_ref()
+        .expect("the LTX-2.5 route exports its transformer variants");
+    assert_eq!(variants.default, TransformerVariant::Distilled.id());
+    // NAG at the route level is the default variant's, so a consumer selecting nothing reads it.
+    assert_eq!(
+        route_caps.nag,
+        descriptor_25_for_variant(TransformerVariant::Distilled)
+            .capabilities
+            .nag
+    );
+    let mut any_negative_prompt = false;
+    for variant in [TransformerVariant::Distilled, TransformerVariant::Dev] {
+        let caps = descriptor_25_for_variant(variant).capabilities;
+        any_negative_prompt |= caps.supports_negative_prompt;
+        assert!(
+            !caps.supports_negative_prompt || route_caps.supports_negative_prompt,
+            "{variant:?}: the route level must admit the variant's negative prompt"
+        );
+        match &caps.supported_steps {
+            StepSupport::Exact(steps) => assert!(
+                steps
+                    .iter()
+                    .all(|&step| route_caps.supported_steps.admits(step)),
+                "{variant:?}: the route level must admit every step count the variant runs"
+            ),
+            other => {
+                panic!("{variant:?}: LTX-2.5 variants declare exact step menus, got {other:?}")
+            }
+        }
+        assert!(
+            caps.samplers
+                .iter()
+                .all(|sampler| route_caps.samplers.contains(sampler)),
+            "{variant:?}: the route level must list every sampler the variant serves"
+        );
+    }
+    // The union is exactly as wide as its variants: no surface beyond what one of them serves.
+    assert_eq!(route_caps.supports_negative_prompt, any_negative_prompt);
+    // ...and it is wider than the default here, which is why the export documents the relation.
+    assert_ne!(
+        variants.variants[variants.default.as_str()].capabilities,
+        exported.capabilities
+    );
+}
+
 #[test]
 fn ltx25_loaded_variant_narrows_steps_and_negative_conditioning() {
     let distilled = descriptor_25_for_variant(TransformerVariant::Distilled);

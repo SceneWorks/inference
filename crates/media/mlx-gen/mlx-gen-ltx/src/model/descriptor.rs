@@ -4,10 +4,10 @@ use mlx_gen::gen_core::{
     AdapterInstallPolicy, AdapterSurface, ConditioningSurface, FamilyDriverSpec,
     LatentCodecDeclaration, ModelBinding, OutputSurface, Pass0ConditioningRequirement,
     PreviewSupport, ProductLimits, ResidencyPhaseKind, ResidencyPhaseNode, ResidencySurface,
-    RouteBindings, RouteDefaults, RouteRecord, RouteStructure, SamplingSurface,
-    SeedAndBatchSemantics, SeedScheme, SizeFloor, TextEncoderDeclaration, TextEncoderSurface,
-    UpsamplerSurface, VideoSurface, WeightPlanDeclaration, WeightSourceKind,
-    LTX_VIDEO_LATENT_SPACE,
+    RouteBindings, RouteCheckpointVariant, RouteCheckpointVariants, RouteDefaults, RouteRecord,
+    RouteStructure, SamplingSurface, SeedAndBatchSemantics, SeedScheme, SizeFloor,
+    TextEncoderDeclaration, TextEncoderSurface, UpsamplerSurface, VideoSurface,
+    WeightPlanDeclaration, WeightSourceKind, LTX_VIDEO_LATENT_SPACE,
 };
 
 use super::*;
@@ -151,6 +151,14 @@ pub fn route() -> RouteRecord {
 }
 
 /// Primary typed route declaration for LTX-2.5 AudioVideo (`REG-1`, `AP5`).
+///
+/// The route-level surface is the UNION over the route's checkpoint variants
+/// (`LTX_25_CHECKPOINT_VARIANTS`): it admits the negative prompt and the 30-step menu the `dev`
+/// checkpoint serves beside the distilled 8-step menu, and the loader narrows it to the loaded
+/// variant (`descriptor_25_for_variant`). NAG at the route level is the default (`distilled`)
+/// variant's. The Candle route instead declares the default variant's surface at the route level;
+/// a consumer that needs exactly what the default variant serves reads the exported
+/// `checkpoint_variants.variants[default]`, which is the same on both backends.
 pub fn route_25() -> RouteRecord {
     let mut out = route();
     out.route_id = MODEL_25_ID;
@@ -192,8 +200,37 @@ pub fn route_25() -> RouteRecord {
             .with_memory_runtime_facts(crate::memory_strategy_2_5::runtime_facts)
             .with_memory_execution_registration(
                 crate::memory_strategy_2_5::LTX_2_5_MEMORY_EXECUTION,
-            );
+            )
+            .with_checkpoint_variants(LTX_25_CHECKPOINT_VARIANTS);
     out
+}
+
+/// Both split-transformer checkpoints the LTX-2.5 route loads (SW-7523). The loader binds the
+/// variant from the transformer's `variant` identity and returns
+/// `descriptor_25_for_variant(variant)`, so the export carries each one's capability surface: a
+/// consumer refuses NAG on `dev` (whose fixed CFG + STG guider declares no NAG capability) before
+/// enqueue, from data rather than a model id. The Candle route declares the same axis and values.
+const LTX_25_CHECKPOINT_VARIANTS: RouteCheckpointVariants = RouteCheckpointVariants {
+    axis: gen_core_ltx::LTX_TRANSFORMER_VARIANT_AXIS,
+    default: TransformerVariant::Distilled.id(),
+    variants: &[
+        RouteCheckpointVariant {
+            id: TransformerVariant::Distilled.id(),
+            descriptor: descriptor_25_distilled,
+        },
+        RouteCheckpointVariant {
+            id: TransformerVariant::Dev.id(),
+            descriptor: descriptor_25_dev,
+        },
+    ],
+};
+
+fn descriptor_25_distilled() -> ModelDescriptor {
+    descriptor_25_for_variant(TransformerVariant::Distilled)
+}
+
+fn descriptor_25_dev() -> ModelDescriptor {
+    descriptor_25_for_variant(TransformerVariant::Dev)
 }
 
 /// Stable identity + advertised capabilities for the LTX-2.3 AudioVideo model, computed from

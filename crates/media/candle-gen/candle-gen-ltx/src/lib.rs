@@ -3225,7 +3225,8 @@ pub(crate) fn route_ltx_2_5_for_variant(
     let mut bindings = gen_core::RouteBindings::generator(descriptor_25, load_25)
         .with_footprint(memory_strategy_2_5::component_footprint)
         .with_snapshot_architecture(memory_strategy_2_5::snapshot_architecture_facts)
-        .with_memory_runtime_facts(memory_strategy_2_5::runtime_facts);
+        .with_memory_runtime_facts(memory_strategy_2_5::runtime_facts)
+        .with_checkpoint_variants(LTX_25_CHECKPOINT_VARIANTS);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
@@ -3238,6 +3239,26 @@ pub(crate) fn route_ltx_2_5_for_variant(
     route.structure.memory_contract = Some(memory_strategy_2_5::memory_contract_spec());
     route
 }
+
+/// Both split-transformer checkpoints the LTX-2.5 route loads (SW-7523). The loader binds the
+/// variant from the transformer's `variant` identity and returns that variant's descriptor, so the
+/// export carries each one's capability surface: a consumer refuses NAG on `dev` (whose fixed
+/// CFG + STG guider declares no NAG capability) before enqueue, from data rather than a model id.
+const LTX_25_CHECKPOINT_VARIANTS: gen_core::RouteCheckpointVariants =
+    gen_core::RouteCheckpointVariants {
+        axis: gen_core_ltx::LTX_TRANSFORMER_VARIANT_AXIS,
+        default: TransformerVariant::Distilled.id(),
+        variants: &[
+            gen_core::RouteCheckpointVariant {
+                id: TransformerVariant::Distilled.id(),
+                descriptor: descriptor_25,
+            },
+            gen_core::RouteCheckpointVariant {
+                id: TransformerVariant::Dev.id(),
+                descriptor: descriptor_25_dev,
+            },
+        ],
+    };
 
 /// Primary typed route declaration for Candle LTX-2.5 distilled (`SW-6979`, `REG-1`).
 pub(crate) fn route_ltx_2_5() -> gen_core::RouteRecord {
@@ -3259,6 +3280,11 @@ pub fn descriptor_25() -> ModelDescriptor {
 /// identity has been parsed.
 fn descriptor_25_for_variant(transformer_variant: TransformerVariant) -> ModelDescriptor {
     route_ltx_2_5_for_variant(transformer_variant).compute_descriptor()
+}
+
+/// The descriptor of an LTX-2.5 split load whose transformer is the dev checkpoint.
+fn descriptor_25_dev() -> ModelDescriptor {
+    descriptor_25_for_variant(TransformerVariant::Dev)
 }
 
 /// The single full **dense bf16** LTX-2.3 checkpoint in `root` — the 22B model bundling DiT + VAE +
@@ -4341,6 +4367,57 @@ mod tests {
             ..nag_request(0.0)
         })
         .unwrap();
+    }
+
+    /// SW-7523: the exported LTX-2.5 route declares, per transformer checkpoint, the capability
+    /// surface the loaded provider serves, so a consumer refuses NAG on `dev` before enqueue.
+    #[test]
+    fn ltx25_export_declares_nag_per_transformer_variant() {
+        let route = route_ltx_2_5();
+        assert!(
+            gen_core::route_record_conformance_errors(&route).is_empty(),
+            "{:?}",
+            gen_core::route_record_conformance_errors(&route)
+        );
+        let exported = gen_core::export::ExportedRouteV2::from_route_record(&route, None, false);
+        let variants = exported
+            .checkpoint_variants
+            .as_ref()
+            .expect("the LTX-2.5 route exports its transformer variants");
+        assert_eq!(variants.axis, gen_core_ltx::LTX_TRANSFORMER_VARIANT_AXIS);
+        assert_eq!(variants.axis, "transformer_variant");
+        assert_eq!(variants.default, "distilled");
+        assert_eq!(
+            variants.variants.keys().collect::<Vec<_>>(),
+            ["dev", "distilled"]
+        );
+        let distilled = &variants.variants["distilled"].capabilities;
+        let dev = &variants.variants["dev"].capabilities;
+        assert_eq!(
+            distilled.nag,
+            Some(gen_core_ltx::nag::ltx_distilled_nag_capability())
+        );
+        assert_eq!(dev.nag, None);
+        // Each variant's surface is exactly what its loaded provider advertises.
+        for variant in [TransformerVariant::Distilled, TransformerVariant::Dev] {
+            assert_eq!(
+                variants.variants[variant.id()].capabilities,
+                gen_core::export::ExportedCapabilitiesV2::from_capabilities(
+                    &weights_free_ltx25_generator(variant)
+                        .descriptor()
+                        .capabilities
+                )
+            );
+        }
+        // The default variant is the route-level surface; LTX-2.3 has one checkpoint identity.
+        assert_eq!(distilled, &exported.capabilities);
+        assert!(gen_core::export::ExportedRouteV2::from_route_record(
+            &route_ltx_2_3(),
+            None,
+            false
+        )
+        .checkpoint_variants
+        .is_none());
     }
 
     fn nag_price_request(frames: Option<u32>, phi: f32) -> GenerationRequest {

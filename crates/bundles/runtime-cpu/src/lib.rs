@@ -772,6 +772,34 @@ mod tests {
     /// both shipping feature sets (`candle-cpu` and `candle-cuda`) without CUDA toolkit, preserve
     /// 1-to-1 registry parity, emit byte-deterministic canonical JSON with zero pin/timestamp
     /// metadata, and refuse runtime-vs-export disagreements with typed reasons.
+    /// SW-7523: both shipped Candle exports declare LTX-2.5's transformer checkpoints with each
+    /// one's NAG capability, so a consumer refuses NAG on `dev` before enqueue without a model-id
+    /// rule.
+    #[cfg(all(feature = "media", feature = "audio"))]
+    #[test]
+    fn exports_declare_ltx25_nag_per_transformer_variant() {
+        for export in [
+            super::capabilities_export().expect("candle-cpu export"),
+            super::cuda_descriptor_capabilities_export().expect("candle-cuda export"),
+        ] {
+            let ctx = &export.feature_set;
+            let variants = export.routes["ltx_2_5_distilled"]
+                .checkpoint_variants
+                .as_ref()
+                .unwrap_or_else(|| panic!("{ctx}: ltx_2_5_distilled exports its variants"));
+            assert_eq!(variants.axis, "transformer_variant", "{ctx}");
+            assert_eq!(variants.default, "distilled", "{ctx}");
+            assert!(
+                variants.variants["distilled"].capabilities.nag.is_some(),
+                "{ctx}: distilled declares NAG"
+            );
+            assert_eq!(
+                variants.variants["dev"].capabilities.nag, None,
+                "{ctx}: dev declares no NAG"
+            );
+        }
+    }
+
     #[cfg(all(feature = "media", feature = "audio"))]
     #[test]
     fn descriptor_only_exports_cover_candle_cpu_and_candle_cuda_with_parity() {

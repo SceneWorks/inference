@@ -946,6 +946,42 @@ impl std::fmt::Debug for RouteFeatureBinding {
     }
 }
 
+/// One checkpoint variant a route may load: the same `route_id` served by different weights whose
+/// loaded provider advertises a different capability surface (for example a distilled and a
+/// non-distilled transformer of one architecture).
+#[derive(Clone, Copy)]
+pub struct RouteCheckpointVariant {
+    /// Stable variant value on the declared axis (e.g. `"distilled"`, `"dev"`), the same identity
+    /// the loader reads from the weights.
+    pub id: &'static str,
+    /// The descriptor a provider loaded with this variant returns from `Generator::descriptor`.
+    pub descriptor: fn() -> ModelDescriptor,
+}
+
+impl std::fmt::Debug for RouteCheckpointVariant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RouteCheckpointVariant")
+            .field("id", &self.id)
+            .field("descriptor", &"<fn>")
+            .finish()
+    }
+}
+
+/// The checkpoint variants of one route, declared so a consumer can read each variant's capability
+/// surface (and refuse what a variant cannot serve) before weights load. The route-level descriptor
+/// remains the registry's pre-load identity; this declares what each selectable checkpoint serves.
+/// That identity may be the default variant's surface or the union over the variants, so a consumer
+/// reads the `default` variant's descriptor, not the route level, for what an unselected load serves.
+#[derive(Clone, Copy, Debug)]
+pub struct RouteCheckpointVariants {
+    /// Stable snake_case axis name the variant is selected on (e.g. `"transformer_variant"`).
+    pub axis: &'static str,
+    /// Variant loaded when the consumer selects none. Must be one of `variants`.
+    pub default: &'static str,
+    /// Every selectable variant, in declaration order.
+    pub variants: &'static [RouteCheckpointVariant],
+}
+
 /// Memory contract builder function pointer.
 pub type MemoryContractFn = fn(&LoadSpec) -> Result<MemoryProviderContract>;
 /// Memory safety-check function pointer.
@@ -1027,6 +1063,8 @@ pub struct RouteBindings {
     pub memory: RouteMemoryBindings,
     pub activation_memory: Option<ActivationMemoryAnchor>,
     pub reference_workspace: Option<fn(&LoadSpec, &MemoryReferenceResourceFacts) -> Result<u64>>,
+    /// Checkpoint variants this route's generator may load, each with its own capability surface.
+    pub checkpoint_variants: Option<RouteCheckpointVariants>,
 }
 
 impl std::fmt::Debug for RouteBindings {
@@ -1044,6 +1082,7 @@ impl std::fmt::Debug for RouteBindings {
                 "has_reference_workspace",
                 &self.reference_workspace.is_some(),
             )
+            .field("checkpoint_variants", &self.checkpoint_variants)
             .finish()
     }
 }
@@ -1242,6 +1281,13 @@ impl RouteBindings {
         reference_workspace_bytes: fn(&LoadSpec, &MemoryReferenceResourceFacts) -> Result<u64>,
     ) -> Self {
         self.reference_workspace = Some(reference_workspace_bytes);
+        self
+    }
+
+    /// Declare the checkpoint variants this route's generator may load (exported per variant so a
+    /// consumer can refuse a capability a selected variant lacks before weights load).
+    pub fn with_checkpoint_variants(mut self, variants: RouteCheckpointVariants) -> Self {
+        self.checkpoint_variants = Some(variants);
         self
     }
 }
