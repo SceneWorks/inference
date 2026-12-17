@@ -28,14 +28,15 @@ const OVERLAP: usize = 39;
 const HANDOFF: usize = 2;
 const PCM_FRAMES: u32 = 642_667;
 const PROMPTS: [&str; 3] = [
-    "A person in a red coat walks right through a warmly lit station. The camera tracks beside them as they speak calmly.",
-    "The same person in the red coat walks right and turns to look over their shoulder. The camera tracks the turn as they keep speaking.",
-    "The red-coated person faces forward and walks through the open doorway. The camera pans closer as they finish speaking.",
+    "A person in a red coat walks toward a window, speaking calmly as the camera tracks beside them.",
+    "The same person in the red coat turns to glance over one shoulder while walking and speaking. The camera follows the turn.",
+    "The person in the red coat looks forward and walks toward the window, still speaking. The camera follows them along the hallway.",
 ];
 
 struct CheckpointEvidence {
     digest: String,
     bytes: u64,
+    scene_digest: String,
 }
 
 #[derive(Default)]
@@ -286,10 +287,18 @@ fn snapshot(from: &Path, to: &Path) -> Result<CheckpointEvidence> {
         copy.sync_all()?;
     }
     assert!(bytes > 0);
+    let scene_digest = scene_digest(&to)?;
     Ok(CheckpointEvidence {
+        scene_digest,
         digest: format!("{:x}", digest.finalize()),
         bytes,
     })
+}
+
+fn scene_digest(checkpoint_root: &Path) -> Result<String> {
+    let scene = fs::read(checkpoint_root.join("scene.bin"))?;
+    assert!(!scene.is_empty());
+    Ok(format!("{:x}", Sha256::digest(&scene)))
 }
 
 fn verify_wav(path: &Path, expected: &Value) -> Result<()> {
@@ -447,6 +456,8 @@ fn h3_native_windows_real() {
         .expect("snapshot at the first fused step");
     verify_wav(&baseline_audio, &baseline_receipt["output"]["audio"]).unwrap();
 
+    drop(generator);
+    let generator = mlx_gen_minimax_h3::load(&spec).expect("open an independent replay provider");
     let mut verify = VerificationSink {
         cancel_on_checkpoint: None,
     };
@@ -467,7 +478,10 @@ fn h3_native_windows_real() {
     let changed = generator
         .generate_video_windows(&req, &edited, &mut verify, &mut |_| {})
         .expect_err("changed inputs must fail strict recovery");
-    assert!(changed.to_string().contains("resume"), "{changed}");
+    assert!(
+        changed.to_string().contains("required recovery checkpoint"),
+        "{changed}"
+    );
     let changed_slot = replay_job
         .workspace
         .join("h3-checkpoints-v1")
@@ -476,7 +490,10 @@ fn h3_native_windows_real() {
     let corrupt = generator
         .generate_video_windows(&req, &replay_job, &mut verify, &mut |_| {})
         .expect_err("corrupted native checkpoint must fail strict recovery");
-    assert!(corrupt.to_string().contains("resume"), "{corrupt}");
+    assert!(
+        corrupt.to_string().contains("required recovery checkpoint"),
+        "{corrupt}"
+    );
     flip_last_byte(&changed_slot).unwrap();
 
     let mut cancel_req = req.clone();
@@ -497,7 +514,11 @@ fn h3_native_windows_real() {
     assert_eq!(completed.status, VideoWindowStatus::Complete);
     assert!(completed.reused_checkpoints > 0);
     let resumed_receipt = resumed.receipt(started, true);
-    assert_eq!(baseline_receipt["output"], resumed_receipt["output"]);
+    assert_eq!(baseline.output, resumed.output);
+    assert_eq!(
+        checkpoint.scene_digest,
+        scene_digest(&replay_job.workspace.join("h3-checkpoints-v1")).unwrap(),
+    );
     verify_wav(&replay_audio, &resumed_receipt["output"]["audio"]).unwrap();
 
     write_window_contact_sheet(
@@ -509,8 +530,11 @@ fn h3_native_windows_real() {
     let receipt = json!({
         "schema_version": 1, "backend": "mlx", "width": WIDTH, "height": HEIGHT, "fps": 24,
         "frames": TIMELINE, "steps": STEPS, "early_steps": HANDOFF, "overlap_frames": OVERLAP,
-        "windows": windows, "checkpoint": {
+        "windows": windows,
+        "scene_protection": { "front_frame": "origin", "start_step": HANDOFF },
+        "checkpoint": {
             "completed_late_steps": 1, "sha256": checkpoint.digest, "bytes": checkpoint.bytes,
+            "scene_sha256": checkpoint.scene_digest,
             "resume_verified": true, "corruption_rejected": true,
             "changed_input_rejected": true, "partial_output_refused": true,
         },

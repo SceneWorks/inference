@@ -15,7 +15,7 @@ use mlx_gen::gen_core::{Error as GenError, Result as GenResult};
 use mlx_rs::{Array, Dtype};
 use sha2::{Digest, Sha256};
 
-use super::generate::{PreparedVideoConditioning, VideoLayout};
+use super::generate::VideoLayout;
 use super::*;
 use crate::denoise::PackedLayout;
 use crate::dit::adaln::TimestepSchedule;
@@ -250,7 +250,7 @@ impl WindowBackend<'_> {
         let mut layout = self.staged[&window.index].pack(&geometry, self.patch)?;
         layout.place_window_targets(
             self.origin.expect("window zero established the clock"),
-            window.start_frame,
+            window.video_latents.start,
             window.audio_latents.start,
         )?;
         let mut inputs = Array::load_safetensors(self.scratch_file(window.index))?;
