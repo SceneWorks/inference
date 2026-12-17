@@ -22,16 +22,19 @@ def receipt():
     output = {"frames": 482, "video_sha256": "b" * 64, "audio": audio}
     uninterrupted = {
         "early_evaluations": pairs(evidence.EARLY), "late_evaluations": pairs(evidence.LATE),
+        "scene_evaluations": [[0, 2], [0, 3]], "scene_front_applications": pairs(evidence.LATE),
         "fusions": pairs(evidence.FUSIONS), "max_weight_sum_error": 1e-7,
         "elapsed_seconds": 100.0, "output": output,
     }
     resumed = {
         "early_evaluations": [], "late_evaluations": [[0, 3], [1, 3], [2, 3]],
+        "scene_evaluations": [], "scene_front_applications": [[0, 3], [1, 3], [2, 3]],
         "fusions": [[1, 3], [2, 3]], "max_weight_sum_error": 1e-7,
         "elapsed_seconds": 20.0, "output": deepcopy(output),
     }
     return {
         "schema_version": 1, "backend": "mlx", **evidence.GEOMETRY,
+        "scene_protection": {"front_frame": "origin", "start_step": 2},
         "windows": [{"start_frame": start, "physical_frames": 192, "valid_frames": frames,
                      "seed": i + 7534, "prompt": f"moving dialogue {i}"}
                     for i, (start, frames) in enumerate(zip(evidence.STARTS, evidence.VALID_FRAMES))],
@@ -61,6 +64,23 @@ class H3WindowsEvidence(unittest.TestCase):
                     evidence.verify_receipt(mutated, "mlx")
         data["resumed"]["output"]["audio"]["pcm_sha256"] = "e" * 64
         with self.assertRaisesRegex(ValueError, "differs from the uninterrupted stream"):
+            evidence.verify_receipt(data, "mlx")
+
+    def test_requires_actual_scene_bootstrap_and_reuse(self):
+        for arm, key, wrong in (
+            ("uninterrupted", "scene_evaluations", []),
+            ("resumed", "scene_evaluations", [[0, 2]]),
+            ("uninterrupted", "scene_front_applications", [[0, 1], *pairs(evidence.LATE)[1:]]),
+            ("resumed", "scene_front_applications", [[0, 3], [1, 3]]),
+        ):
+            with self.subTest(arm=arm, key=key):
+                data = receipt()
+                data[arm][key] = wrong
+                with self.assertRaisesRegex(ValueError, "scene"):
+                    evidence.verify_receipt(data, "mlx")
+        data = receipt()
+        data["scene_protection"]["start_step"] = 0
+        with self.assertRaisesRegex(ValueError, "delayed front-only"):
             evidence.verify_receipt(data, "mlx")
 
     def test_rejects_uncropped_timeline_and_unverified_checkpoint(self):

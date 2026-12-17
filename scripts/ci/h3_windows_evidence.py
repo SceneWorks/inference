@@ -21,6 +21,8 @@ STARTS = (0, 153, 306)
 VALID_FRAMES = (192, 192, 176)
 PHYSICAL_FRAMES = 192
 SHEET = (768, 336)
+SCENE_PROTECTION = {"front_frame": "origin", "start_step": 2}
+SCENE_BOOTSTRAP = frozenset(((0, 2), (0, 3)))
 EARLY = frozenset((window, step) for window in range(3) for step in (0, 1))
 LATE = frozenset((window, step) for window in range(3) for step in (2, 3))
 FUSIONS = frozenset((window, step) for window in (1, 2) for step in (2, 3))
@@ -48,6 +50,9 @@ def verify_run(run, resumed: bool) -> dict:
     fusions = frozenset(pair for pair in FUSIONS if pair[1] == 3) if resumed else FUSIONS
     verify_pairs(run.get("early_evaluations"), frozenset() if resumed else EARLY, f"{label} early")
     verify_pairs(run.get("late_evaluations"), late, f"{label} late")
+    verify_pairs(run.get("scene_evaluations"), frozenset() if resumed else SCENE_BOOTSTRAP,
+                 f"{label} scene bootstrap")
+    verify_pairs(run.get("scene_front_applications"), late, f"{label} scene front anchor")
     verify_pairs(run.get("fusions"), fusions, f"{label} fusion")
     if not bounded_number(run.get("max_weight_sum_error"), 1e-6):
         raise ValueError(f"H3 window proof {label} fusion weights are not normalized")
@@ -70,6 +75,8 @@ def verify_receipt(value: dict, backend: str) -> dict:
             or backend not in ("mlx", "candle-cuda") or value.get("backend") != backend
             or any(type(value.get(key)) is not int or value[key] != expected for key, expected in GEOMETRY.items())):
         raise ValueError("H3 window proof differs from the approved source geometry or backend")
+    if value.get("scene_protection") != SCENE_PROTECTION:
+        raise ValueError("H3 window proof requires the approved delayed front-only scene anchor")
     windows = value.get("windows")
     if not isinstance(windows, list) or len(windows) != len(STARTS):
         raise ValueError("H3 window proof needs all three native windows")
@@ -97,6 +104,11 @@ def verify_receipt(value: dict, backend: str) -> dict:
         raise ValueError("H3 resumed video or PCM differs from the uninterrupted stream")
     return {"frames": uninterrupted["frames"], "video_sha256": uninterrupted["video_sha256"],
             "audio": uninterrupted["audio"], "checkpoint": checkpoint,
+            "scene_protection": value["scene_protection"],
+            "scene_observations": {
+                name: {key: value[name][key] for key in ("scene_evaluations", "scene_front_applications")}
+                for name in ("uninterrupted", "resumed")
+            },
             "elapsed_seconds": {name: value[name]["elapsed_seconds"] for name in ("uninterrupted", "resumed")}}
 
 
