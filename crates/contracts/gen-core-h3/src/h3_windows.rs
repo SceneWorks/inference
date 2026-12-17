@@ -55,6 +55,29 @@ impl H3Window {
             .map_err(|_| invalid("native audio length exceeds platform limits"))
     }
 
+    /// Absolute sample corresponding to this window's first packed audio latent.
+    pub fn decoder_audio_origin(&self, rate: u32) -> Result<u64> {
+        if rate == 0 {
+            return Err(invalid("audio sample rate must be positive"));
+        }
+        let hz = u128::from(H3_CONTINUITY_AUDIO_HZ);
+        u64::try_from((self.audio_latents.start as u128 * u128::from(rate) + hz / 2) / hz)
+            .map_err(|_| invalid("audio latent sample origin overflows"))
+    }
+
+    /// Fit decoded PCM from the latent origin through the physical window's absolute end.
+    /// This can differ from the frame-to-frame sample span by one fraction of a latent tick.
+    pub fn decoder_audio_samples(&self, rate: u32) -> Result<usize> {
+        let end = self
+            .start_frame
+            .checked_add(self.frames as u64)
+            .ok_or_else(|| invalid("window end overflows"))?;
+        let count = clock_boundary(end, rate)?
+            .checked_sub(self.decoder_audio_origin(rate)?)
+            .ok_or_else(|| invalid("audio latent origin is past the physical window"))?;
+        usize::try_from(count).map_err(|_| invalid("native audio length exceeds platform limits"))
+    }
+
     /// Offset on the H3 video rotary clock. Add to target position time only.
     pub fn video_time_offset(&self) -> f32 {
         (self.start_frame as f64 * f64::from(H3_CONTINUITY_AUDIO_HZ) / f64::from(H3_CONTINUITY_FPS))
@@ -505,11 +528,17 @@ impl H3WindowPlan {
                 for channel in 0..channels {
                     for row in span.clone() {
                         let first = self.owners(row..row + 1, audio).start;
-                        let seed = self.windows[first].seed
-                            ^ mix(row as u64)
-                            ^ mix(channel as u64 + if audio { 17 } else { 0 });
+                        let modality = if audio {
+                            0x72fa49a5d0e32c17
+                        } else {
+                            0x290ff057dce8eb61
+                        };
+                        let stream = mix(self.windows[first].seed ^ modality);
+                        let row_key = mix(stream ^ mix(row as u64 ^ 0x7016e2b84365ca97));
+                        let channel_key = mix(row_key ^ mix(channel as u64 ^ 0x8eca0478d7d146a3));
                         for feature in 0..width {
-                            values.push(normal(seed ^ mix(feature as u64)));
+                            let key = mix(channel_key ^ mix(feature as u64 ^ 0x2877ac1c5e869415));
+                            values.push(normal(key));
                         }
                     }
                 }
@@ -595,7 +624,7 @@ impl H3WindowPlan {
                 * geometry.audio_channels as u128
                 * 4;
         Ok(H3WindowAllowance {
-            host_bytes: bytes(5 * state + pcm + rgb + index_bytes)?,
+            host_bytes: bytes(5 * state + 2 * pcm + rgb + index_bytes)?,
             device_bytes: bytes(2 * state + protection)?,
             checkpoint_bytes: bytes((slots + 2) * (state + store::HEADER_LIMIT as u128))?,
             output_bytes: bytes(output)?,

@@ -100,6 +100,25 @@ fn all_overlapping_owners_have_normalized_weights_and_noise() {
     assert_eq!(first.video[5..37], other.video[..32]);
     assert_eq!(first.audio[28..207], other.audio[..179]);
 
+    let wide = H3CarryGeometry {
+        video_features: 8,
+        ..Mock.shape(&windows[0])
+    };
+    let draws = plan.initial_latents(&windows[0], wide).unwrap().video;
+    let cell = |row, feature| draws[row * 8 + feature];
+    assert_ne!(cell(2, 5), cell(5, 2));
+    assert_ne!(cell(1, 1), cell(2, 2));
+    let shared = plan
+        .initial_latents(
+            next,
+            H3CarryGeometry {
+                frames: next.frames,
+                ..wide
+            },
+        )
+        .unwrap();
+    assert_eq!(draws[5 * 8..37 * 8], shared.video[..32 * 8]);
+
     let target = &windows[1];
     let row = target.video_latents.start;
     let owners = plan.owners(row..row + 1, false);
@@ -115,6 +134,39 @@ fn all_overlapping_owners_have_normalized_weights_and_noise() {
         plan.weight(1, row, false) / total,
         neutral.weight(1, row, false) / 2.0
     );
+}
+
+#[test]
+fn fractional_window_pcm_uses_absolute_latent_origins() {
+    let path = tempfile::tempdir().unwrap();
+    let mut job = job(path.path());
+    job.total_frames = 199;
+    job.window_frames = 124;
+    job.overlap_frames = 107;
+    let plan = H3WindowPlan::new(&request(), &job).unwrap();
+    for (window, nominal, origin) in [
+        (&plan.windows()[0], 0, 0),
+        (&plan.windows()[1], 22_667, 22_400),
+        (&plan.windows()[2], 45_333, 45_600),
+    ] {
+        assert_eq!(
+            sample_span(0, window.start_frame, AUDIO_RATE).unwrap(),
+            nominal
+        );
+        assert_eq!(window.decoder_audio_origin(AUDIO_RATE).unwrap(), origin);
+        let pcm = (origin..origin + window.decoder_audio_samples(AUDIO_RATE).unwrap() as u64)
+            .map(|sample| sample as f32)
+            .collect::<Vec<_>>();
+        let look = super::runtime::aligned_pcm(&pcm, 1, origin, 60_000..60_004).unwrap();
+        assert_eq!(&*look, &[60_000.0, 60_001.0, 60_002.0, 60_003.0]);
+        let prefix = super::runtime::aligned_pcm(&pcm, 1, origin, nominal..nominal + 268).unwrap();
+        if origin > nominal {
+            assert!(prefix[..267].iter().all(|value| *value == 0.0));
+            assert_eq!(prefix[267], origin as f32);
+        } else {
+            assert_eq!(prefix[0], nominal as f32);
+        }
+    }
 }
 
 struct Mock;
@@ -187,7 +239,7 @@ impl H3WindowBackend for Backend {
             };
             window.frames
         ];
-        let sample_frames = window.native_audio_samples(32000)?;
+        let sample_frames = window.decoder_audio_samples(32000)?;
         let samples = (0..sample_frames)
             .flat_map(|i| {
                 let index = i * window.audio_latents.len() / sample_frames;
