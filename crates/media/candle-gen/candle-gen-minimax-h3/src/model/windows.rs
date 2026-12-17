@@ -345,6 +345,7 @@ impl Blender<'_> {
     fn begin_prediction(&mut self) -> Result<()> {
         if self.conditions.is_none() {
             self.seal.verify_unchanged()?;
+            self.begin_staged_native()?;
             self.conditions = Some(self.condition()?);
         }
         if self.prepared.is_none() {
@@ -483,6 +484,16 @@ impl Blender<'_> {
         Ok(())
     }
 
+    fn begin_staged_native(&self) -> Result<()> {
+        if self.request.cancel.is_cancelled() {
+            return Err(CandleError::Canceled);
+        }
+        // Admission credits components left by ordinary resident rendering. Checkpoint-only
+        // replay may decode without conditioning or prediction, so reclaim them at this boundary.
+        self.provider
+            .evict_staged_warm(&mut candle_gen::lock_recover(&self.provider.warm))
+    }
+
     fn decode_window(
         &mut self,
         window: &H3Window,
@@ -491,10 +502,11 @@ impl Blender<'_> {
         // Keep the staged decode peak independent of whether denoising was resumed.
         self.release_prediction()?;
         self.seal.verify_unchanged()?;
+        self.begin_staged_native()?;
+        (self.progress)(Progress::Decoding);
         if self.request.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
-        (self.progress)(Progress::Decoding);
         let geometry = self.geometry_for(window)?;
         let g = geometry.joint;
         let device = &self.provider.device;
@@ -913,6 +925,111 @@ impl MiniMaxH3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candle_h3_advertises_continuous_windows_without_weights() {
+        let provider = super::super::tests::validator();
+        let generator: &dyn Generator = &provider;
+        assert!(generator.supports_video_windows());
+    }
+
+    #[test]
+    fn cached_window_decode_evicts_credited_warm_weights_before_loading_codecs() {
+        let source = tempfile::tempdir().unwrap();
+        let root = super::super::tests::staged_root(&source);
+        let mut provider = MiniMaxH3::load(&LoadSpec::new(WeightsSource::Dir(root))).unwrap();
+        provider.device = Device::Cpu;
+        let task = MiniMaxH3Task::T2va;
+        let seal = provider.continuity_weights_seal(task).unwrap();
+        {
+            let mut warm = candle_gen::lock_recover(&provider.warm);
+            warm.video_vae = Some(Held {
+                item: MiniMaxH3VideoVae::retained_slot_fixture().unwrap(),
+                bytes: 1024,
+            });
+        }
+        assert_eq!(provider.retained_weight_bytes(), Some(1024));
+
+        let request = GenerationRequest {
+            prompt: "cached window".into(),
+            width: 384,
+            height: 224,
+            frames: Some(124),
+            steps: Some(2),
+            ..Default::default()
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let job = VideoWindowRequest {
+            total_frames: 124,
+            window_frames: 124,
+            overlap_frames: 39,
+            handoff_step: 1,
+            blend: gen_core::video_windows::VideoWindowBlend::Linear,
+            blend_strength: 1.0,
+            seed: 17,
+            windows: Vec::new(),
+            workspace: workspace.path().to_path_buf(),
+            checkpoint_byte_limit: None,
+            pause_after_window: None,
+            pause_after_blend_step: None,
+            require_resume_after_blend_step: None,
+            preview_on_pause: false,
+        };
+        let plan = H3WindowPlan::new(&request, &job).unwrap();
+        let geometry = provider.request_geometry(&request).unwrap();
+        let shape = H3CarryGeometry {
+            width: geometry.width,
+            height: geometry.height,
+            frames: geometry.joint.num_frames,
+            video_rows_per_latent: geometry.joint.latent_height * geometry.joint.latent_width / 4,
+            video_features: crate::config::LATENT_CHANNELS * 4,
+            audio_channels: AUDIO_OUTPUT_CHANNELS as usize,
+            audio_features: crate::audio_config::AUDIO_LATENT_CHANNELS,
+        };
+        let mut progress_seen = false;
+        let mut progress = |event| {
+            assert!(matches!(event, Progress::Decoding));
+            assert_eq!(provider.retained_weight_bytes(), None);
+            progress_seen = true;
+            // This observes the actual decode lifecycle without loading either codec.
+            request.cancel.cancel();
+        };
+        let mut backend = Blender {
+            provider: &provider,
+            request: &request,
+            plan: &plan,
+            task,
+            geometry,
+            shape,
+            schedule: crate::denoise::adaln_schedule(plan.schedule()).unwrap(),
+            patch: [1, 2, 2],
+            seal: &seal,
+            workspace: None,
+            workspace_bytes: 0,
+            progress: &mut progress,
+            residency: None,
+            prepared: None,
+            conditions: None,
+            conditioning_count: 0,
+            scene_front_applied: false,
+            conditioning_observation: None,
+        };
+        // The fully cached path calls decode directly after workspace setup, with no prediction
+        // or conditioning preparation to reclaim a previous ordinary render's warm components.
+        backend.begin(&job.workspace).unwrap();
+        assert_eq!(provider.retained_weight_bytes(), Some(1024));
+        let cached = H3WindowLatents {
+            video: Vec::new(),
+            audio: Vec::new(),
+        };
+        assert!(matches!(
+            backend.decode(&plan.windows()[0], &cached),
+            Err(gen_core::Error::Canceled)
+        ));
+        drop(backend);
+        assert!(progress_seen);
+        assert_eq!(provider.retained_weight_bytes(), None);
+    }
 
     #[test]
     fn continuous_windows_refuse_insufficient_device_and_host_budgets() {
