@@ -631,6 +631,7 @@ impl DitBlock {
             veda,
             cancel,
             None,
+            None,
         )
     }
 
@@ -645,6 +646,7 @@ impl DitBlock {
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
         cancel: Option<&candle_gen::gen_core::CancelFlag>,
         pag_prefix_len: Option<usize>,
+        protection: Option<&gen_core_h3::h3_protection::H3ProtectionAttentionLayout>,
     ) -> Result<Tensor> {
         let s = x.dims();
         if s.len() != 3 {
@@ -679,6 +681,7 @@ impl DitBlock {
                 veda,
                 cancel,
                 pag_prefix_len,
+                protection,
             )?;
             let gate = gate_rows(&modulation.gate_msa, &idx, rows, x.dtype())?;
             x.add(&gate.broadcast_mul(&attn)?)?

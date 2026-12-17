@@ -755,6 +755,77 @@ impl PackedLayout {
         &self.row_classes
     }
 
+    /// Append a model-only clean video plane after the target timeline, preserving every
+    /// existing packed index and rotary coordinate. In the modality-local video block, the
+    /// added plane is the last conditioning block immediately before the generated rows.
+    pub(crate) fn with_trailing_scene(&self) -> Result<Self> {
+        let generated = self.generated_video_rows();
+        let stride = self.rows_per_frame as usize;
+        let first = generated[0] as usize;
+        let mut positions = self.position_rows.clone();
+        let time = positions[first][0] + self.geometry.video_rope_span();
+        positions.extend(
+            self.position_rows[first..first + stride]
+                .iter()
+                .map(|&[_, h, w]| [time, h, w]),
+        );
+        let new_len = self.seq_len + self.rows_per_frame;
+        let mut index = self.video_indices.clone();
+        index.splice(
+            self.num_condition_video_rows as usize..self.num_condition_video_rows as usize,
+            self.seq_len..new_len,
+        );
+        let mut result = Self::assemble(
+            self.geometry,
+            self.num_text_tokens,
+            self.audio_channels,
+            self.rows_per_frame,
+            self.num_condition_video_rows + self.rows_per_frame,
+            self.num_condition_audio_rows,
+            new_len,
+            to_array(&positions)?,
+            positions,
+            // A fixed appended plane stays a dense global under Veda. Its position follows
+            // the last tiled span, which must continue to be the generated video.
+            self.condition_spans.clone(),
+            &mlx_gen::array::host_i32(&self.token_tags)?[..self.num_text_tokens as usize],
+            index,
+            self.audio_indices.clone(),
+            self.text_indices.clone(),
+        )?;
+        let mut classes = mlx_gen::array::host_i32(&self.row_classes)?;
+        classes.resize(new_len as usize, RowClass::CLEAN as i32);
+        result.row_classes = Array::from_slice(&classes, &[new_len]);
+        Ok(result)
+    }
+
+    /// Derive one call's classes from the ordinary layout, preserving the solver's clean hold
+    /// classes and remapping only explicitly noised or swapped generated-video rows.
+    pub(crate) fn protection_row_classes(
+        &self,
+        noised: Option<std::ops::Range<usize>>,
+        clean_front: bool,
+    ) -> Result<Array> {
+        if noised.is_none() && !clean_front {
+            return Ok(self.row_classes.clone());
+        }
+        let mut classes = mlx_gen::array::host_i32(&self.row_classes)?;
+        let generated = self.generated_video_rows();
+        if let Some(noised) = noised {
+            for &row in generated.get(noised).ok_or_else(|| {
+                Error::Msg("minimax-h3 protection: noised rows exceed the video suffix".into())
+            })? {
+                classes[row as usize] = RowClass::Video as i32;
+            }
+        }
+        if clean_front {
+            for &row in &generated[..self.rows_per_frame as usize] {
+                classes[row as usize] = RowClass::CLEAN as i32;
+            }
+        }
+        Ok(Array::from_slice(&classes, &[self.seq_len]))
+    }
+
     /// Assign clean AdaLN time to held targets without changing modality, coordinates or ownership.
     pub(crate) fn mark_clean_targets(
         &mut self,
@@ -1282,6 +1353,41 @@ mod tests {
         assert_eq!(t[RowClass::ConditionAudio as usize], 1.0);
         // Once the video schedule passes 0.999 the anchors follow it.
         assert_eq!(PackedLayout::row_timesteps(0.9995, 0.7)[2], 0.9995);
+    }
+
+    #[test]
+    fn trailing_scene_preserves_every_original_packed_row() {
+        let original = layout(&[KeyframeAnchor::First]);
+        let trailing = original.with_trailing_scene().unwrap();
+        let stride = original.rows_per_frame() as usize;
+        let start = original.seq_len() as usize;
+        assert_eq!(trailing.seq_len() as usize, start + stride);
+        assert_eq!(&trailing.position_rows[..start], &original.position_rows);
+        assert_eq!(
+            trailing.generated_video_rows(),
+            original.generated_video_rows()
+        );
+        assert_eq!(
+            trailing.generated_audio_rows(),
+            original.generated_audio_rows()
+        );
+        assert_eq!(trailing.text_indices(), original.text_indices());
+        let prefix = original.num_condition_video_rows() as usize;
+        let added = &trailing.video_indices()[prefix..prefix + stride];
+        assert!(added.iter().copied().eq(start as i32..trailing.seq_len()));
+        let target = original.generated_video_rows()[0] as usize;
+        let time = original.position_rows[target][0] + original.geometry().video_rope_span();
+        for (i, [t, h, w]) in trailing.position_rows[start..].iter().copied().enumerate() {
+            assert_eq!(t, time);
+            assert_eq!([h, w], original.position_rows[target + i][1..]);
+        }
+        let old_classes = original.row_classes().as_slice::<i32>();
+        let classes = trailing.row_classes().as_slice::<i32>();
+        assert_eq!(&classes[..start], old_classes);
+        assert!(classes[start..]
+            .iter()
+            .all(|&class| class == RowClass::CLEAN as i32));
+        assert_eq!(trailing.condition_spans, original.condition_spans);
     }
 
     #[test]

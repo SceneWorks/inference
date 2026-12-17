@@ -677,7 +677,7 @@ impl PackedLayout {
             self.geometry.latent_height / 2,
             self.geometry.latent_width / 2,
         ];
-        let generated = &self.video_indices[self.num_condition_video_rows..];
+        let generated = self.generated_video_rows();
         let start = *generated
             .first()
             .ok_or_else(|| CandleError::Msg("Veda missing target rows".into()))?
@@ -777,6 +777,48 @@ impl PackedLayout {
         Ok(())
     }
 
+    /// Append a clean scene plane without changing the indices or positions of existing rows.
+    pub(crate) fn with_trailing_scene(&self) -> Result<Self> {
+        let first = self.generated_video_rows()[0] as usize;
+        let last_frame = self.seq_len - self.rows_per_frame;
+        let native_time = temporal_grid(
+            self.geometry.num_latent_frames + 1,
+            self.position_rows[first][0],
+        )?[self.geometry.num_latent_frames];
+        let seq_len = self.seq_len + self.rows_per_frame;
+        let mut positions = self.position_rows.clone();
+        positions.extend(
+            self.position_rows[last_frame..]
+                .iter()
+                .map(|&[_, h, w]| [native_time, h, w]),
+        );
+        let device = self.position_ids.device();
+        let position_ids = to_tensor(&positions, device)?;
+        let mut video_indices = self.video_indices.clone();
+        video_indices.extend((self.seq_len..seq_len).map(|i| i as u32));
+        // The extra scene remains a dense global row block if the rest uses Veda.
+        let mut layout = Self::assemble(
+            self.geometry,
+            self.num_text_tokens,
+            self.audio_channels,
+            self.rows_per_frame,
+            self.num_condition_video_rows,
+            self.num_condition_audio_rows,
+            seq_len,
+            positions,
+            position_ids,
+            self.condition_spans.clone(),
+            &self.token_tags[..self.num_text_tokens],
+            video_indices,
+            self.audio_indices.clone(),
+            self.text_indices.clone(),
+            device,
+        )?;
+        layout.row_classes[..self.seq_len].copy_from_slice(&self.row_classes);
+        layout.row_classes[self.seq_len..].fill(RowClass::ConditionAudio as u32);
+        Ok(layout)
+    }
+
     /// Rows the video stream owns: conditioning anchors first, then the target rows.
     pub fn video_indices(&self) -> &[u32] {
         &self.video_indices
@@ -840,7 +882,9 @@ impl PackedLayout {
 
     /// The generated (non-conditioning) tail of a video row block — the rows the scheduler writes.
     pub fn generated_video_rows(&self) -> &[u32] {
-        &self.video_indices[self.num_condition_video_rows..]
+        let start = self.num_condition_video_rows;
+        let target = self.geometry.num_latent_frames * self.rows_per_frame;
+        &self.video_indices[start..start + target]
     }
 
     /// The generated tail of an audio row block.
@@ -904,6 +948,50 @@ mod tests {
 
     fn flat(t: &Tensor) -> Vec<f32> {
         t.flatten_all().unwrap().to_vec1::<f32>().unwrap()
+    }
+
+    #[test]
+    fn trailing_scene_preserves_original_targets_and_stays_global_for_veda() {
+        use candle_gen::gen_core::veda::contract::TileShape;
+
+        let mut original = layout(&[]);
+        let plane = original.rows_per_frame();
+        original
+            .mark_clean_holds(std::iter::once(0..plane), std::iter::empty())
+            .unwrap();
+        let trailing = original.with_trailing_scene().unwrap();
+        let start = original.seq_len();
+        assert_eq!(trailing.seq_len(), start + plane);
+        assert_eq!(
+            trailing.generated_video_rows(),
+            original.generated_video_rows()
+        );
+        assert_eq!(trailing.audio_indices(), original.audio_indices());
+        assert_eq!(trailing.text_indices(), original.text_indices());
+        assert_eq!(&trailing.position_rows()[..start], original.position_rows());
+        assert_eq!(&trailing.row_classes()[..start], original.row_classes());
+        assert_eq!(&trailing.token_tags()[..start], original.token_tags());
+        assert_eq!(
+            &trailing.video_indices()[original.video_indices().len()..],
+            &(start as u32..(start + plane) as u32).collect::<Vec<_>>()
+        );
+        let new_rows = &trailing.position_rows()[start..];
+        let base_rows = &original.position_rows()[start - plane..];
+        for (appended, previous) in new_rows.iter().zip(base_rows) {
+            assert!(appended[0] > previous[0]);
+            assert_eq!(appended[1..], previous[1..]);
+        }
+        assert!(trailing.row_classes()[start..]
+            .iter()
+            .all(|&class| class == RowClass::ConditionAudio as u32));
+        assert!(trailing.token_tags()[start..]
+            .iter()
+            .all(|&tag| tag == VIDEO_TAG));
+        let original_tiles = original.veda_layout(TileShape([2, 4, 16])).unwrap();
+        let trailing_tiles = trailing.veda_layout(TileShape([2, 4, 16])).unwrap();
+        assert_eq!(trailing_tiles.target_tokens, original_tiles.target_tokens);
+        assert_eq!(trailing_tiles.ref_tokens, original_tiles.ref_tokens);
+        assert_eq!(trailing_tiles.valid.iter().sum::<usize>(), start + plane);
     }
 
     #[test]

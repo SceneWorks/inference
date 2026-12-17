@@ -7,10 +7,13 @@ use gen_core_h3::h3_plan::H3RenderPlan;
 use super::*;
 
 pub(super) fn uses_continuity(req: &GenerationRequest) -> bool {
-    req.extensions
-        .h3
-        .as_ref()
-        .is_some_and(|options| options.continuity.is_some())
+    req.extensions.h3.as_ref().is_some_and(|options| {
+        options.continuity.is_some()
+            || options
+                .protection
+                .as_ref()
+                .is_some_and(|p| !p.is_identity())
+    })
 }
 
 impl MiniMaxH3 {
@@ -27,6 +30,25 @@ impl MiniMaxH3 {
 
         if !uses_continuity(req) {
             return Ok(None);
+        }
+        if req
+            .extensions
+            .h3
+            .as_ref()
+            .and_then(|h3| h3.protection.as_ref())
+            .and_then(|protection| protection.attention.as_ref())
+            .filter(|attention| attention.balance != 1.0)
+            .is_some_and(|attention| {
+                attention
+                    .blocks
+                    .iter()
+                    .any(|&layer| layer >= cfg.num_layers as usize)
+            })
+        {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: selective scene attention names a block outside the selected checkpoint's {} layers",
+                cfg.num_layers,
+            )));
         }
         let [pt, ph, pw] = cfg.patch_size;
         let g = &geometry.joint;

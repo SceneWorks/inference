@@ -147,6 +147,8 @@ pub struct Request<'a> {
     /// SW-6060: the caller's explicit video checkpoint (`None` = derived from the conditioning),
     /// so every pricer resolves the same DiT the engines load.
     pub checkpoint: Option<crate::H3Checkpoint>,
+    /// A temporary trailing scene plane is priced as dense global conditioning.
+    pub trailing_scene: bool,
 }
 impl<'a> From<&'a GenerationRequest> for Request<'a> {
     fn from(r: &'a GenerationRequest) -> Self {
@@ -167,6 +169,9 @@ impl<'a> From<&'a GenerationRequest> for Request<'a> {
             reference_image_resize_mode: h3.and_then(|ext| ext.reference_image_resize_mode),
             refmods: h3.and_then(|ext| ext.refmods.as_ref()),
             checkpoint: h3.and_then(|ext| ext.checkpoint),
+            trailing_scene: h3
+                .and_then(|ext| ext.protection.as_ref())
+                .is_some_and(|p| p.trailing.is_some()),
         }
     }
 }

@@ -20,18 +20,18 @@ use mlx_gen_minimax_h3::memory_strategy::TRANSFORMER_WINDOW_SIZE;
 use mlx_gen_minimax_h3::model::{DIT_COMPONENT, REFERENCE_DIT_PARTITION, TEXT_ENCODER_COMPONENT};
 use serde_json::json;
 
-const WIDTH: u32 = 384;
-const HEIGHT: u32 = 224;
-const FRAMES: u32 = 124;
-const STEPS: u32 = 4;
-const OVERLAP: usize = 39;
-const REGENERATE: usize = 17;
-const AUDIO_HOLD: usize = 13;
+pub(super) const WIDTH: u32 = 384;
+pub(super) const HEIGHT: u32 = 224;
+pub(super) const FRAMES: u32 = 124;
+pub(super) const STEPS: u32 = 4;
+pub(super) const OVERLAP: usize = 39;
+pub(super) const REGENERATE: usize = 17;
+pub(super) const AUDIO_HOLD: usize = 13;
 const END: usize = 5;
 const PARENT_SEED: u64 = 7530;
 const CHILD_SEED: u64 = 7531;
 
-fn required_path(key: &str) -> PathBuf {
+pub(super) fn required_path(key: &str) -> PathBuf {
     let value = std::env::var_os(key).unwrap_or_else(|| panic!("set {key}"));
     assert!(!value.is_empty(), "set {key}");
     PathBuf::from(value)
@@ -56,7 +56,7 @@ fn reference_plate() -> Image {
     }
 }
 
-fn request(prompt: &str, seed: u64, continuity: H3Continuity) -> GenerationRequest {
+pub(super) fn request(prompt: &str, seed: u64, continuity: H3Continuity) -> GenerationRequest {
     let mut req = GenerationRequest {
         prompt: prompt.into(),
         width: WIDTH,
@@ -83,7 +83,7 @@ fn request(prompt: &str, seed: u64, continuity: H3Continuity) -> GenerationReque
     req
 }
 
-fn capture(
+pub(super) fn capture(
     tail_frames: usize,
     head_frames: usize,
     state: &Arc<Mutex<Option<H3CarryState>>>,
@@ -174,11 +174,11 @@ fn selected_pcm_frames(audio: &AudioTrack, samples: Range<u64>) -> usize {
         / channels
 }
 
-fn same_bits(a: &[f32], b: &[f32]) -> bool {
+pub(super) fn same_bits(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
 }
 
-fn packed_audio<'a>(
+pub(super) fn packed_audio<'a>(
     samples: &'a [f32],
     window_latents: usize,
     channel: usize,
@@ -188,15 +188,11 @@ fn packed_audio<'a>(
     &samples[(first + span.start) * 32..(first + span.end) * 32]
 }
 
-fn hex(bytes: [u8; 32]) -> String {
+pub(super) fn hex(bytes: [u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[test]
-#[ignore = "model inference; explicit model-proof workflow"]
-fn h3_native_continuity_real() {
-    let out = required_path("MODEL_PROOF_OUTPUT_DIR");
-    fs::create_dir_all(&out).expect("create proof directory");
+pub(super) fn proof_spec(out: &Path) -> (LoadSpec, PathBuf) {
     let dit_dir = required_path("MINIMAX_H3_REFMOD_DIT");
     let reference_dir = dit_dir.with_file_name(REFERENCE_DIT_PARTITION);
     let spec = LoadSpec::new(WeightsSource::Dir(required_path("MINIMAX_H3_SNAPSHOT")))
@@ -213,10 +209,21 @@ fn h3_native_continuity_real() {
             REFERENCE_DIT_PARTITION,
             WeightsSource::Dir(reference_dir.clone()),
         );
-        gen_core_h3::h3_proof_inputs::authenticate_q8(&mut spec, &out)
+        gen_core_h3::h3_proof_inputs::authenticate_q8(&mut spec, out)
             .expect("authenticate the pinned Q8 fixture");
         spec
     };
+    #[cfg(not(feature = "model-inference-proof"))]
+    let _ = out;
+    (spec, reference_dir)
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn h3_native_continuity_real() {
+    let out = required_path("MODEL_PROOF_OUTPUT_DIR");
+    fs::create_dir_all(&out).expect("create proof directory");
+    let (spec, reference_dir) = proof_spec(&out);
     let generator = mlx_gen_minimax_h3::load(&spec).expect("load the production provider");
     let parent_capture = Arc::new(Mutex::new(None));
     let parent_request = request(

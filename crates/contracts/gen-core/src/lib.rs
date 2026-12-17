@@ -139,6 +139,7 @@ pub mod h3_conditioning_memory;
 pub mod h3_continuity;
 pub mod h3_image;
 pub mod h3_memory;
+pub mod h3_protection;
 pub mod h3_reference;
 pub mod hdr;
 mod headwise;

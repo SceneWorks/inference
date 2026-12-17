@@ -49,6 +49,10 @@ pub mod heads;
 pub mod layers;
 pub mod model;
 pub mod positions;
+mod protection;
+#[cfg(feature = "model-inference-proof")]
+#[doc(hidden)]
+pub use protection::attend as attend_scene_protection_for_proof;
 pub mod pruned_adaln;
 pub mod qkv;
 pub mod refiner;

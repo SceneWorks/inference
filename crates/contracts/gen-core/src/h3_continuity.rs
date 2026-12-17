@@ -15,7 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{Error, H3Checkpoint, Result};
 
-const MAGIC: &[u8; 8] = b"H3CARRY\x01";
+const MAGIC_V1: &[u8; 8] = b"H3CARRY\x01";
+const MAGIC_V2: &[u8; 8] = b"H3CARRY\x02";
 const MAX_METADATA: usize = 16 * 1024;
 const MAX_VALUES: usize = 128 * 1024 * 1024;
 pub const H3_CONTINUITY_FPS: u32 = 24;
@@ -109,6 +110,76 @@ impl H3CarryGeometry {
     pub fn has_audio(self) -> bool {
         self.audio_channels != 0
     }
+
+    /// Exact packed capture counts without fabricating weight or sampling provenance.
+    pub fn capture_payload_counts(
+        self,
+        start_frame: u64,
+        tail_frames: usize,
+        head_frames: Option<usize>,
+        store_scene_tail: bool,
+    ) -> Result<[usize; 6]> {
+        self.validate()?;
+        let geometry = self;
+        let tail = video_latents_for_span(tail_frames, geometry.frames)?;
+        let head = match head_frames {
+            Some(frames) => video_latents_for_span(frames, geometry.frames)?,
+            None => 0,
+        };
+        let origin = product(&[geometry.video_rows_per_latent, geometry.video_features])?;
+        let audio_row = product(&[geometry.audio_channels, geometry.audio_features])?;
+        let counts = [
+            origin,
+            product(&[tail, origin])?,
+            product(&[
+                audio_tail_range(start_frame, geometry.frames, tail_frames)?.len(),
+                audio_row,
+            ])?,
+            product(&[head, origin])?,
+            product(&[
+                audio_head_range(geometry.frames, head_frames.unwrap_or(0))?.len(),
+                audio_row,
+            ])?,
+            if store_scene_tail { origin } else { 0 },
+        ];
+        if counts.iter().sum::<usize>() > MAX_VALUES {
+            return Err(invalid("capture exceeds the H3 state size limit"));
+        }
+        start_frame
+            .checked_add(geometry.frames as u64)
+            .ok_or_else(|| invalid("window crosses the end of the frame timeline"))?;
+        Ok(counts)
+    }
+
+    /// Largest packed payload across the three phases of the 40 Hz / 24 fps clock.
+    pub fn max_capture_payload_counts(
+        self,
+        tail_frames: usize,
+        head_frames: Option<usize>,
+        store_scene_tail: bool,
+    ) -> Result<[usize; 6]> {
+        let mut peak =
+            self.capture_payload_counts(0, tail_frames, head_frames, store_scene_tail)?;
+        for phase in 1..3 {
+            let candidate =
+                self.capture_payload_counts(phase, tail_frames, head_frames, store_scene_tail)?;
+            peak[2] = peak[2].max(candidate[2]);
+        }
+        Ok(peak)
+    }
+
+    /// Upper bound for one serialized capture, including version, metadata and digest.
+    pub fn max_capture_state_bytes(
+        self,
+        tail_frames: usize,
+        head_frames: Option<usize>,
+        store_scene_tail: bool,
+    ) -> Result<u64> {
+        let values = self.max_capture_payload_counts(tail_frames, head_frames, store_scene_tail)?;
+        let payload_bytes =
+            values.into_iter().sum::<usize>() as u64 * std::mem::size_of::<f32>() as u64;
+        Ok(payload_bytes + (MAGIC_V1.len() + 4 + MAX_METADATA + 32) as u64)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -118,6 +189,29 @@ pub struct H3CarrySampling {
     pub steps: usize,
     pub guidance: f32,
     pub shift: f32,
+}
+
+/// Optional scene lineage persisted with its clean trailing latent. A missing source denotes
+/// a scene first captured in this render. A continued scene carries the first source digest
+/// across descendants, independently of the latest motion parent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct H3SceneLineage {
+    pub source: Option<[u8; 32]>,
+    /// False when a selected legacy continuation kept only the original scene head.
+    #[serde(
+        default = "has_scene_tail",
+        skip_serializing_if = "keep_default_scene_tail"
+    )]
+    pub has_tail: bool,
+}
+
+fn has_scene_tail() -> bool {
+    true
+}
+
+fn keep_default_scene_tail(value: &bool) -> bool {
+    *value
 }
 
 /// Provenance of the window that produced these rows. The format version fixes the native
@@ -135,13 +229,14 @@ pub struct H3CarryMetadata {
     pub end_anchor: Option<[u8; 32]>,
     pub invocation: [u8; 32],
     pub sampling: H3CarrySampling,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<H3SceneLineage>,
 }
 
 impl H3CarryMetadata {
-    /// Packed value counts in file order: origin, video tail, audio tail, video head, audio head.
-    pub fn value_counts(&self) -> Result<[usize; 5]> {
-        let geometry = self.geometry;
-        geometry.validate()?;
+    /// Packed value counts in file order: origin, video tail, audio tail, video head, audio head,
+    /// optional scene tail. A legacy capture uses zero values for the optional scene tail.
+    pub fn value_counts(&self) -> Result<[usize; 6]> {
         if self.sampling.steps == 0
             || !self.sampling.guidance.is_finite()
             || !self.sampling.shift.is_finite()
@@ -149,33 +244,12 @@ impl H3CarryMetadata {
         {
             return Err(invalid("invalid effective H3 sampling settings"));
         }
-        let tail = video_latents_for_span(self.tail_frames, geometry.frames)?;
-        let head = match self.head_frames {
-            Some(frames) => video_latents_for_span(frames, geometry.frames)?,
-            None => 0,
-        };
-        let origin = product(&[geometry.video_rows_per_latent, geometry.video_features])?;
-        let audio_row = product(&[geometry.audio_channels, geometry.audio_features])?;
-        let counts = [
-            origin,
-            product(&[tail, origin])?,
-            product(&[
-                audio_tail_range(self.start_frame, geometry.frames, self.tail_frames)?.len(),
-                audio_row,
-            ])?,
-            product(&[head, origin])?,
-            product(&[
-                audio_head_range(geometry.frames, self.head_frames.unwrap_or(0))?.len(),
-                audio_row,
-            ])?,
-        ];
-        if counts.iter().sum::<usize>() > MAX_VALUES {
-            return Err(invalid("capture exceeds the H3 state size limit"));
-        }
-        self.start_frame
-            .checked_add(geometry.frames as u64)
-            .ok_or_else(|| invalid("window crosses the end of the frame timeline"))?;
-        Ok(counts)
+        self.geometry.capture_payload_counts(
+            self.start_frame,
+            self.tail_frames,
+            self.head_frames,
+            self.scene.as_ref().is_some_and(|scene| scene.has_tail),
+        )
     }
 }
 
@@ -301,6 +375,7 @@ struct State {
     audio_tail: Vec<f32>,
     video_head: Vec<f32>,
     audio_head: Vec<f32>,
+    scene_tail: Option<Arc<Vec<f32>>>,
     digest: [u8; 32],
 }
 
@@ -326,10 +401,15 @@ pub struct H3CarryBuffers {
     pub audio_tail: Option<Vec<f32>>,
     pub video_head: Option<Vec<f32>>,
     pub audio_head: Option<Vec<f32>>,
+    pub scene_tail: Option<Arc<Vec<f32>>>,
 }
 
 impl H3CarryState {
     pub fn new(metadata: H3CarryMetadata, buffers: H3CarryBuffers) -> Result<Self> {
+        let declared_scene_tail = metadata.scene.as_ref().is_some_and(|scene| scene.has_tail);
+        if declared_scene_tail != buffers.scene_tail.is_some() {
+            return Err(invalid("scene tail presence does not match its metadata"));
+        }
         let counts = metadata.value_counts()?;
         let mut state = State {
             metadata,
@@ -338,6 +418,7 @@ impl H3CarryState {
             audio_tail: buffers.audio_tail.unwrap_or_default(),
             video_head: buffers.video_head.unwrap_or_default(),
             audio_head: buffers.audio_head.unwrap_or_default(),
+            scene_tail: buffers.scene_tail,
             digest: [0; 32],
         };
         if state.rows().map(<[f32]>::len) != counts {
@@ -363,6 +444,21 @@ impl H3CarryState {
 
     pub fn shared_scene_origin(&self) -> Arc<Vec<f32>> {
         self.0.origin.clone()
+    }
+
+    /// The selected scene's clean final plane. Original captures predating protection do
+    /// not have a separate copy. Selection resolves their actual trailing plane explicitly.
+    pub fn shared_scene_tail(&self) -> Option<Arc<Vec<f32>>> {
+        self.0.scene_tail.clone()
+    }
+
+    pub fn scene_tail(&self) -> Option<&[f32]> {
+        self.0.scene_tail.as_deref().map(Vec::as_slice)
+    }
+
+    pub fn last_video_plane(&self) -> &[f32] {
+        let tail = self.video_tail();
+        &tail[tail.len() - self.scene_origin().len()..]
     }
 
     pub fn video_tail(&self) -> &[f32] {
@@ -411,7 +507,7 @@ impl H3CarryState {
     pub fn read_from(mut reader: impl Read) -> Result<Self> {
         let mut magic = [0; 8];
         reader.read_exact(&mut magic)?;
-        if &magic != MAGIC {
+        if &magic != MAGIC_V1 && &magic != MAGIC_V2 {
             return Err(invalid("unknown H3 state version"));
         }
         let mut size = [0; 4];
@@ -428,10 +524,14 @@ impl H3CarryState {
         hash.update(&header);
         let metadata: H3CarryMetadata =
             serde_json::from_slice(&header).map_err(|e| invalid(&e.to_string()))?;
+        if &magic != state_version(&metadata) {
+            return Err(invalid("H3 state version does not match its metadata"));
+        }
         if metadata_header(&metadata)? != header {
             return Err(invalid("noncanonical H3 state metadata"));
         }
-        let [origin, video_tail, audio_tail, video_head, audio_head] = metadata.value_counts()?;
+        let [origin, video_tail, audio_tail, video_head, audio_head, scene_tail] =
+            metadata.value_counts()?;
         let mut read_values = |count| read_rows(&mut reader, &mut hash, count);
         let state = State {
             metadata,
@@ -440,6 +540,9 @@ impl H3CarryState {
             audio_tail: read_values(audio_tail)?,
             video_head: read_values(video_head)?,
             audio_head: read_values(audio_head)?,
+            scene_tail: (scene_tail != 0)
+                .then(|| read_values(scene_tail).map(Arc::new))
+                .transpose()?,
             digest: hash.finalize().into(),
         };
         let mut checksum = [0; 32];
@@ -452,14 +555,23 @@ impl H3CarryState {
 }
 
 impl State {
-    fn rows(&self) -> [&[f32]; 5] {
+    fn rows(&self) -> [&[f32]; 6] {
         [
             &self.origin,
             &self.video_tail,
             &self.audio_tail,
             &self.video_head,
             &self.audio_head,
+            self.scene_tail.as_deref().map_or(&[], Vec::as_slice),
         ]
+    }
+}
+
+fn state_version(metadata: &H3CarryMetadata) -> &'static [u8; 8] {
+    if metadata.scene.is_some() {
+        MAGIC_V2
+    } else {
+        MAGIC_V1
     }
 }
 
@@ -480,7 +592,7 @@ fn write_payload(
         checksum.write_all(bytes)?;
         Ok(())
     };
-    write(MAGIC)?;
+    write(state_version(&state.metadata))?;
     write(&size)?;
     write(&metadata)?;
     let mut bytes = [0; 8192];

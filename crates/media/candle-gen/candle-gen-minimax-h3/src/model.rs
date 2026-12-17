@@ -1364,11 +1364,7 @@ impl MiniMaxH3 {
         Option<gen_core_h3::h3_continuity::H3CarryPublication>,
     )> {
         let reached_device = std::cell::Cell::new(false);
-        let uses_continuity = req
-            .extensions
-            .h3
-            .as_ref()
-            .is_some_and(|h3| h3.continuity.is_some());
+        let uses_continuity = uses_continuity(req);
         let mut continuity = None;
         let result = self
             .render(req, &reached_device, &mut continuity, on_progress)
@@ -1746,6 +1742,9 @@ impl MiniMaxH3 {
             .map(|c| crate::continuity::HeldRows::new(&c.plan, &mut layout, &video_rows))
             .transpose()?;
         let mut model = JointDit::from_prepared(prepared, layout.clone(), &context)?;
+        if let Some(carry) = continuity.as_ref() {
+            model.set_protection(&carry.plan, &video_rows, schedule.num_evals())?;
+        }
         // Per-layer (and, on the budgeted fallback, per-attention-chunk) cancellation: a forward
         // over a long packed sequence is minutes, far too coarse for a step-boundary check alone.
         model.set_cancel(&req.cancel);
@@ -1809,6 +1808,7 @@ impl MiniMaxH3 {
         )?;
         phase.done();
         drop(curved);
+        model.record_protection_execution();
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry =
                 Some(probe.finish(if self.device.is_cuda() {
@@ -2391,6 +2391,9 @@ impl MiniMaxH3 {
             .map(|c| crate::continuity::HeldRows::new(&c.plan, &mut layout, &video_rows))
             .transpose()?;
         let mut model = JointDit::from_prepared(prepared, layout.clone(), &context)?;
+        if let Some(carry) = continuity.as_ref() {
+            model.set_protection(&carry.plan, &video_rows, schedule.num_evals())?;
+        }
         // Per-layer (and, on the budgeted fallback, per-attention-chunk) cancellation: a forward
         // over a long packed sequence is minutes, far too coarse for a step-boundary check alone.
         model.set_cancel(&req.cancel);
@@ -2457,6 +2460,7 @@ impl MiniMaxH3 {
         )?;
         phase.done();
         drop(curved);
+        model.record_protection_execution();
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry =
                 Some(probe.finish(if self.device.is_cuda() {
@@ -2983,6 +2987,16 @@ fn record_h3_adapter_observations(loaded_adapter_count: usize) {
     );
 }
 
+fn uses_continuity(req: &GenerationRequest) -> bool {
+    req.extensions.h3.as_ref().is_some_and(|h3| {
+        h3.continuity.is_some()
+            || h3
+                .protection
+                .as_ref()
+                .is_some_and(|protection| !protection.is_identity())
+    })
+}
+
 fn commit_continuity(
     req: &GenerationRequest,
     publication: Option<gen_core_h3::h3_continuity::H3CarryPublication>,
@@ -3110,12 +3124,7 @@ impl MiniMaxH3 {
             geometry.height,
             geometry.joint.num_frames as u32,
         )?;
-        if req
-            .extensions
-            .h3
-            .as_ref()
-            .is_none_or(|h3| h3.continuity.is_none())
-        {
+        if !uses_continuity(req) {
             return Ok(None);
         }
         let cfg = self.task_dit_config(task)?;
@@ -3160,6 +3169,18 @@ impl MiniMaxH3 {
         let Some(plan) = plan else {
             return Ok(None);
         };
+        if let Some(protection) = plan.protection() {
+            if protection
+                .attention_blocks()
+                .iter()
+                .any(|&block| block >= cfg.num_layers)
+            {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{MODEL_ID}: a scene attention block exceeds the selected checkpoint's {} layers",
+                    cfg.num_layers
+                )));
+            }
+        }
         let weights = seal.ok_or_else(|| {
             gen_core::Error::Msg(format!(
                 "{MODEL_ID}: continuity state has no verified weight sources"
@@ -3246,12 +3267,7 @@ impl Generator for MiniMaxH3 {
         _plan: Option<&candle_gen::gen_core::RenderPlan>,
     ) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::MemoryRunHandle<'_>>> {
         let mut admitted = context.clone();
-        if request
-            .extensions
-            .h3
-            .as_ref()
-            .is_some_and(|h3| h3.continuity.is_some())
-        {
+        if uses_continuity(request) {
             let geometry = self.request_geometry(request)?;
             let render = crate::drivers::render_video_plan_for_request_geometry(
                 request,
@@ -7012,3 +7028,6 @@ mod tests {
 
 #[cfg(test)]
 mod continuity_model_proof;
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+mod protection_model_proof;

@@ -25,6 +25,7 @@
 //!   length-aware `decode_attention` (`attend_decode_cuda`).
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use candle_core::{DType, Device, Tensor, D};
@@ -2092,6 +2093,97 @@ fn select_softmax(scores: &Tensor, composable: bool) -> candle_core::Result<Tens
     }
 }
 
+struct AttentionKeyGroups {
+    ordered: Vec<(Range<usize>, bool)>,
+    keys: usize,
+}
+
+impl AttentionKeyGroups {
+    fn new(receiver_keys: &[Range<usize>], donor_keys: Range<usize>, keys: usize) -> Result<Self> {
+        let mut ordered = vec![(donor_keys, false)];
+        ordered.extend(receiver_keys.iter().cloned().map(|range| (range, true)));
+        ordered.sort_unstable_by_key(|(range, _)| range.start);
+        if ordered.len() < 2
+            || ordered
+                .iter()
+                .any(|(range, _)| range.is_empty() || range.end > keys)
+            || ordered
+                .windows(2)
+                .any(|pair| pair[0].0.end > pair[1].0.start)
+        {
+            return Err(CandleError::Msg(
+                "invalid attention balance key groups".into(),
+            ));
+        }
+        Ok(Self { ordered, keys })
+    }
+
+    /// Multiply the receiver odds within the two groups while preserving their original combined
+    /// share. Entries outside both groups pass through unchanged.
+    fn redistribute(&self, probabilities: Tensor, balance: f32) -> Result<Tensor> {
+        let mut receiver = None::<Tensor>;
+        let mut donor = None::<Tensor>;
+        for (range, is_receiver) in &self.ordered {
+            let mass = probabilities
+                .narrow(3, range.start, range.len())?
+                .sum_keepdim(3)?;
+            let group = if *is_receiver {
+                &mut receiver
+            } else {
+                &mut donor
+            };
+            *group = Some(match group.take() {
+                Some(prior) => (&prior + &mass)?,
+                None => mass,
+            });
+        }
+        let (receiver, donor) = receiver
+            .zip(donor)
+            .ok_or_else(|| CandleError::Msg("attention balance key groups are missing".into()))?;
+        let active = (receiver.gt(0f32)? * donor.gt(0f32)?)?;
+        let ones = receiver.ones_like()?;
+        let receiver_denominator = active.where_cond(&receiver, &ones)?;
+        let donor_denominator = active.where_cond(&donor, &ones)?;
+        // These masses have one value per query/head. Widen only those values so the weighted
+        // receiver share remains representable across the full finite f32 balance range.
+        let receiver = receiver.to_dtype(DType::F64)?;
+        let donor = donor.to_dtype(DType::F64)?;
+        let combined = (&receiver + &donor)?;
+        let weighted_receiver = (&receiver * f64::from(balance))?;
+        let weighted = (&weighted_receiver + &donor)?;
+        let denominator = active.where_cond(&weighted, &weighted.ones_like()?)?;
+        let receiver_share =
+            ((&weighted_receiver / &denominator)? * &combined)?.to_dtype(DType::F32)?;
+        let donor_share = ((&donor / &denominator)? * &combined)?.to_dtype(DType::F32)?;
+        let mut output = Vec::with_capacity(self.ordered.len() * 2 + 1);
+        let mut start = 0;
+        for (range, is_receiver) in &self.ordered {
+            if start < range.start {
+                output.push(probabilities.narrow(3, start, range.start - start)?);
+            }
+            let values = probabilities.narrow(3, range.start, range.len())?;
+            let (mass, share) = if *is_receiver {
+                (&receiver_denominator, &receiver_share)
+            } else {
+                (&donor_denominator, &donor_share)
+            };
+            // Normalize each element before transferring group mass. Computing share/mass
+            // first overflows when a positive donor probability is subnormal at zero balance.
+            let adjusted = values.broadcast_div(mass)?.broadcast_mul(share)?;
+            output.push(
+                active
+                    .broadcast_as(values.shape())?
+                    .where_cond(&adjusted, &values)?,
+            );
+            start = range.end;
+        }
+        if start < self.keys {
+            output.push(probabilities.narrow(3, start, self.keys - start)?);
+        }
+        Ok(Tensor::cat(&output, 3)?)
+    }
+}
+
 /// Single production Candle attention operator (`BACK-2`).
 pub struct AttentionOp;
 
@@ -2780,8 +2872,8 @@ impl AttentionOp {
         plan: AttentionPlan<'_>,
         refusal_for_counting: Option<FlashRefusal>,
     ) -> Result<Tensor> {
-        let composable = crate::op_mode::any_composable(&[q, k, v]);
         if q.dtype() == DType::F32 {
+            let composable = crate::op_mode::any_composable(&[q, k, v]);
             if refusal_for_counting == Some(FlashRefusal::Materialized) {
                 return Self::attend_bhsd_materialized(
                     q,
@@ -2806,30 +2898,101 @@ impl AttentionOp {
         if let Some(refusal) = refusal_for_counting {
             record_attention_path(AttentionKernel::Budgeted(refusal));
         }
+        Self::attend_bhsd_f32_score_blocks((q, k, v), scale, plan, Ok)
+    }
+
+    /// Exact, unmasked attention over selected query rows with rebalanced key partitions.
+    /// `balance` multiplies the receiver's odds within the existing receiver + donor share.
+    /// Keys in neither group retain their original probabilities. Only these queries require
+    /// materialized probabilities, so pass any untouched query regions to ordinary attention.
+    pub fn attend_partitioned_balance_bhsd(
+        (q, k, v): (&Tensor, &Tensor, &Tensor),
+        scale: f64,
+        receiver_keys: &[Range<usize>],
+        donor_keys: Range<usize>,
+        balance: f32,
+        plan: AttentionPlan<'_>,
+    ) -> Result<Tensor> {
+        if plan.is_cancelled() {
+            return Err(CandleError::Canceled);
+        }
+        if balance == 1.0 {
+            return Self::attend_bhsd_f32_scores(q, k, v, scale, plan, None);
+        }
+        if !balance.is_finite() || balance < 0.0 {
+            return Err(CandleError::Msg("invalid attention balance".into()));
+        }
+        let (batch, heads, queries, _) = q.dims4()?;
+        let keys = k.dim(2)?;
+        let row = batch
+            .checked_mul(heads)
+            .and_then(|n| n.checked_mul(keys))
+            .filter(|&n| n != 0 && n as u64 <= plan.budget.max_score_elements());
+        if queries == 0 || row.is_none() {
+            return Err(CandleError::Msg(
+                "attention budget cannot fit one balanced score row".into(),
+            ));
+        }
+        let groups = AttentionKeyGroups::new(receiver_keys, donor_keys, keys)?;
+        record_materialized_call();
+        Self::attend_bhsd_f32_score_blocks((q, k, v), scale, plan, |probabilities| {
+            groups.redistribute(probabilities, balance)
+        })
+    }
+
+    /// Inspect the native probability transform in a registered model proof, including
+    /// explicitly supplied subnormal probabilities that a real softmax may underflow.
+    #[cfg(feature = "model-inference-proof")]
+    pub fn redistribute_partitioned_probabilities_for_proof(
+        probabilities: Tensor,
+        receiver_keys: &[Range<usize>],
+        donor_keys: Range<usize>,
+        balance: f32,
+    ) -> Result<Tensor> {
+        AttentionKeyGroups::new(receiver_keys, donor_keys, probabilities.dim(3)?)?
+            .redistribute(probabilities, balance)
+    }
+
+    fn attend_bhsd_f32_score_blocks(
+        (q, k, v): (&Tensor, &Tensor, &Tensor),
+        scale: f64,
+        plan: AttentionPlan<'_>,
+        transform: impl Fn(Tensor) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let composable = crate::op_mode::any_composable(&[q, k, v]);
         let (b, h, sq, _) = q.dims4()?;
         let (k, v) = expand_kv_bhsd_if_grouped(q, k, v)?;
         let sk = k.dim(2)?;
-        let k_t = k.transpose(2, 3)?.to_dtype(DType::F32)?;
+        // F32 inputs keep their original strides on a no-op cast. Pack both matmul
+        // operands after conversion so transposed BHSD views also reach CUDA GEMM.
+        let k_t = k.transpose(2, 3)?.to_dtype(DType::F32)?.contiguous()?;
         let v = v.contiguous()?;
         let attend = |start: usize, len: usize| -> Result<Tensor> {
+            if plan.is_cancelled() {
+                return Err(CandleError::Canceled);
+            }
             let probs = {
-                let q = q.narrow(2, start, len)?.to_dtype(DType::F32)?;
+                let q = q
+                    .narrow(2, start, len)?
+                    .to_dtype(DType::F32)?
+                    .contiguous()?;
                 let scores = (q.matmul(&k_t)? * scale)?;
                 select_softmax(&scores, composable)?
             };
-            Ok(probs.to_dtype(v.dtype())?.matmul(&v)?)
+            // A key-axis partition can return a transposed concatenation. An F32
+            // value stream keeps those strides through the cast, so pack before PV.
+            let probs = transform(probs)?.to_dtype(v.dtype())?.contiguous()?;
+            Ok(probs.matmul(&v)?)
         };
         let block = plan.budget.query_block_rows((b * h * sk) as u64, sq as u64) as usize;
         if block >= sq {
+            let output = attend(0, sq)?;
             chunk_probe::record_chunk_count(1);
-            return attend(0, sq);
+            return Ok(output);
         }
         let mut blocks = Vec::new();
         let mut start = 0;
         while start < sq {
-            if plan.is_cancelled() {
-                return Err(CandleError::Canceled);
-            }
             let len = block.min(sq - start);
             blocks.push(attend(start, len)?);
             start += len;
