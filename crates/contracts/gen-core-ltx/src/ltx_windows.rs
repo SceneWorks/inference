@@ -154,7 +154,7 @@ impl LtxWindowAllowance {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 struct Attachment {
     request_index: usize,
     local_row: i32,
@@ -173,7 +173,7 @@ pub struct LtxWindowPlan {
     blend: VideoWindowBlend,
     blend_strength: f32,
     attachments: Vec<Vec<Attachment>>,
-    keys: Vec<[u8; 32]>,
+    keys: Option<Vec<[u8; 32]>>,
     input_identity: [u8; 32],
     job_identity: [u8; 32],
     scene_rows: Vec<Option<usize>>,
@@ -358,40 +358,15 @@ impl LtxWindowPlan {
             &[u8::from(audio_enabled)],
             &req.strength.unwrap_or(1.0).to_bits().to_le_bytes(),
         ]);
-        let condition_keys: Vec<_> = req
-            .conditioning
-            .iter()
-            .map(crate::ltx_continuity::condition_digest)
-            .collect();
-        let keys = windows
-            .iter()
-            .zip(&attachments)
-            .map(|(window, attached)| {
-                let mut hash = Sha256::new();
-                hash.update(digest(&[
-                    window.prompt.as_bytes(),
-                    &window.seed.to_le_bytes(),
-                    &window.start_frame.to_le_bytes(),
-                    &(window.frames as u64).to_le_bytes(),
-                ]));
-                for entry in attached {
-                    hash.update(condition_keys[entry.request_index]);
-                    hash.update(entry.local_row.to_le_bytes());
-                }
-                hash.finalize().into()
-            })
-            .collect();
-        let image_bytes = |image: &Image| image.pixels.len() as u64;
-        let conditioning_bytes = req.conditioning.iter().fold(0u64, |total, entry| {
-            let bytes = match entry {
-                Conditioning::Reference { image, .. } | Conditioning::Keyframe { image, .. } => {
-                    image_bytes(image)
-                }
-                Conditioning::VideoClip { frames, .. } => frames.iter().map(image_bytes).sum(),
-                _ => 0,
-            };
-            total.saturating_add(bytes)
+        // Conditioning payloads can be large. Leave their content identity
+        // unbound until the provider has admitted the request and workspace.
+        let keys = req.conditioning.is_empty().then(|| {
+            windows
+                .iter()
+                .map(|window| window_key(window, &[], &[]))
+                .collect()
         });
+        let conditioning_bytes = conditioning_bytes(req);
         Ok(Self {
             windows,
             width: req.width,
@@ -410,6 +385,77 @@ impl LtxWindowPlan {
             scene_rows,
             conditioning_bytes,
         })
+    }
+
+    /// Check numeric workspace admission before reading adapter or model
+    /// sources or hashing decoded conditioning. The locked store will also
+    /// enforce the actual retained bytes and every atomic write.
+    pub fn check_workspace(&self, job: &VideoWindowRequest, provider_bytes: u64) -> Result<()> {
+        self.workspace_limit(job, provider_bytes).map(|_| ())
+    }
+
+    fn workspace_limit(
+        &self,
+        job: &VideoWindowRequest,
+        provider_bytes: u64,
+    ) -> Result<Option<u64>> {
+        if self.job_identity != job_identity(job) {
+            return Err(invalid(
+                "window execution settings differ from the validated plan",
+            ));
+        }
+        let late = LTX_NATIVE_DISTILLED_STEPS as usize + LTX_STAGE2_STEPS as usize
+            - self.handoff.into_iter().sum::<usize>();
+        validate_pause(job, self.windows.len(), late)?;
+        if job.workspace.as_os_str().is_empty() {
+            return Err(invalid("checkpoint directory is missing"));
+        }
+        let reserve = self.memory_allowance()?.checkpoint_bytes;
+        let required = reserve
+            .checked_add(provider_bytes)
+            .ok_or_else(|| invalid("checkpoint and provider staging size overflows"))?;
+        if job
+            .checkpoint_byte_limit
+            .is_some_and(|limit| limit < required)
+        {
+            return Err(invalid(
+                "checkpoint and provider staging exceed the storage reserve",
+            ));
+        }
+        Ok(job
+            .checkpoint_byte_limit
+            .map(|limit| limit - provider_bytes))
+    }
+
+    /// Bind original decoded image and guide bytes to checkpoint keys after
+    /// cheap admission. A request with new conditions needs a new plan.
+    pub fn bind_conditioning(&mut self, req: &GenerationRequest) -> Result<()> {
+        if attach(req, &self.windows, self.total_frames)? != self.attachments
+            || conditioning_bytes(req) != self.conditioning_bytes
+        {
+            return Err(invalid("conditioning no longer matches the window plan"));
+        }
+        if self.keys.is_some() {
+            if req.conditioning.is_empty() {
+                return Ok(());
+            }
+            return Err(invalid(
+                "conditioning has already been bound to this window plan",
+            ));
+        }
+        let conditions: Vec<_> = req
+            .conditioning
+            .iter()
+            .map(crate::ltx_continuity::condition_digest)
+            .collect();
+        self.keys = Some(
+            self.windows
+                .iter()
+                .zip(&self.attachments)
+                .map(|(window, attached)| window_key(window, attached, &conditions))
+                .collect(),
+        );
+        Ok(())
     }
 
     pub fn windows(&self) -> &[LtxWindow] {
@@ -547,6 +593,39 @@ impl LtxWindowPlan {
     fn handoff(&self, stage: LtxCarryStage) -> usize {
         self.handoff[stage_index(stage)]
     }
+}
+
+fn window_key(
+    window: &LtxWindow,
+    attached: &[Attachment],
+    condition_keys: &[[u8; 32]],
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(digest(&[
+        window.prompt.as_bytes(),
+        &window.seed.to_le_bytes(),
+        &window.start_frame.to_le_bytes(),
+        &(window.frames as u64).to_le_bytes(),
+    ]));
+    for entry in attached {
+        hash.update(condition_keys[entry.request_index]);
+        hash.update(entry.local_row.to_le_bytes());
+    }
+    hash.finalize().into()
+}
+
+fn conditioning_bytes(req: &GenerationRequest) -> u64 {
+    let image_bytes = |image: &Image| image.pixels.len() as u64;
+    req.conditioning.iter().fold(0u64, |total, entry| {
+        let bytes = match entry {
+            Conditioning::Reference { image, .. } | Conditioning::Keyframe { image, .. } => {
+                image_bytes(image)
+            }
+            Conditioning::VideoClip { frames, .. } => frames.iter().map(image_bytes).sum(),
+            _ => 0,
+        };
+        total.saturating_add(bytes)
+    })
 }
 
 fn attach(
