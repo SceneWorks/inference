@@ -129,6 +129,7 @@ impl CloneLaw for LoadSpec {
             extra_controls,
             ip_adapter,
             adapters,
+            ltx23_ic_lora_digests,
             pid,
             identity,
             text_encoder,
@@ -156,6 +157,7 @@ impl CloneLaw for LoadSpec {
             extra_controls.clone_bytes(),
             ip_adapter.clone_bytes(),
             adapters.clone_bytes(),
+            ltx23_ic_lora_digests.clone_bytes(),
             pid.clone_bytes(),
             identity.clone_bytes(),
             text_encoder.clone_bytes(),
@@ -164,5 +166,21 @@ impl CloneLaw for LoadSpec {
             scalar(load_shape_declaration_result),
             components.clone_bytes(),
         ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ltx_ic_lora_roles_are_retained_and_priced_by_load_spec_clone() {
+        let mut spec = LoadSpec::new(WeightsSource::Dir("model".into()));
+        let empty = spec.clone_bytes().unwrap();
+        spec.ltx23_ic_lora_digests
+            .insert("resolved.safetensors".into(), [7; 32]);
+        let copy = spec.clone();
+        assert_eq!(copy.ltx23_ic_lora_digests(), spec.ltx23_ic_lora_digests());
+        assert!(spec.clone_bytes().unwrap() > empty);
     }
 }

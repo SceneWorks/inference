@@ -86,7 +86,7 @@ pub struct LoadSpec {
     /// fork likewise applies adapters in its initializer. Changing the adapter set means reloading.
     pub adapters: Vec<AdapterSpec>,
     /// Installed LTX-2.3 IC-LoRA roles declared by a trusted caller for exact prepared bytes.
-    ltx23_ic_lora_digests: BTreeMap<PathBuf, [u8; 32]>,
+    pub(crate) ltx23_ic_lora_digests: BTreeMap<PathBuf, [u8; 32]>,
     /// Auxiliary **PiD** (NVIDIA Pixel-Diffusion) decoder weights overlaid at load time (epic 7840) —
     /// the optional super-resolving replacement for the model's VAE decode step. `None` for the plain
     /// VAE-decoding model; `Some` makes the PiD decoder *available*, after which the per-generation
@@ -1538,6 +1538,14 @@ impl LoadSpec {
             .collect::<std::io::Result<Vec<_>>>()?;
         let mut result = self.clone();
         result.adapters = incoming.adapters.clone();
+        result.ltx23_ic_lora_digests = incoming.ltx23_ic_lora_digests.clone();
+        for path in result.ltx23_ic_lora_digests.keys() {
+            incoming.ltx23_ic_lora_pin(path)?.ok_or_else(|| {
+                crate::Error::Unsupported(
+                    "reconfigured IC-LoRA role has no matching selected source".into(),
+                )
+            })?;
+        }
         let files = result
             .file_source_paths()
             .into_iter()
@@ -1576,6 +1584,7 @@ impl LoadSpec {
         if let Some(inventory) = &self.source_inventory {
             let mut base = self.clone();
             base.adapters.clear();
+            base.ltx23_ic_lora_digests.clear();
             result.bind_source_inventory(inventory.recompose_adapters(&base, &result)?)?;
         }
         result.validate_prepared_file_pins()?;
@@ -1583,6 +1592,12 @@ impl LoadSpec {
     }
 
     pub fn with_adapters(mut self, adapters: Vec<AdapterSpec>) -> Self {
+        self.ltx23_ic_lora_digests.retain(|path, _| {
+            adapters.iter().any(|adapter| {
+                adapter.kind == AdapterKind::Lora
+                    && std::path::absolute(&adapter.path).is_ok_and(|candidate| &candidate == path)
+            })
+        });
         self.adapters = adapters;
         self
     }
