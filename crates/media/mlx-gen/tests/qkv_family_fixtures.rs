@@ -530,11 +530,11 @@ fn pid_backbone_prologue_is_bit_exact() {
 
 // ── Chroma ───────────────────────────────────────────────────────────────────────────────────
 
-/// **Chroma** — `mlx-gen-chroma/src/transformer.rs`.
+/// **Chroma** — the retired Chroma crate.
 ///
 /// Geometry: `num_attention_heads = 24`, `attention_head_dim = 128`
-/// (`mlx-gen-chroma/src/config.rs:186-187`), `QK_RMS_EPS = 1e-6`
-/// (`mlx-gen-chroma/src/transformer.rs:45`), FluxPosEmbed tables `[N, head_dim/2]` (`:121`),
+/// (the retired Chroma crate), `QK_RMS_EPS = 1e-6`
+/// (the retired Chroma crate), FluxPosEmbed tables `[N, head_dim/2]` (`:121`),
 /// separate q/k/v, the f32-promoting `proj_heads` policy ([`NormDtype::PromoteToF32`], which
 /// promotes `v` too), head-major adjacent-pair rotation, and **knob 8's concat-then-RoPE arm** with
 /// a `[txt, img]` join.

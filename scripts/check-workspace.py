@@ -14,7 +14,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_MEMBER_COUNT = 133
+EXPECTED_MEMBER_COUNT = 131
 INTERNAL_PACKAGES = {
     "sceneworks-gen-backend",
     "sceneworks-gen-cv",
@@ -407,23 +407,6 @@ CROSS_BACKEND_GEOMETRY_EXEMPTIONS: dict[tuple[str, str], str] = {
         "each backend's own inventory of platform-owned crates, not a shared declaration: candle "
         "ships `pulid`, mlx ships it as `pulid_flux` and ships `sam2`, which candle has no port of. "
         "Both doc comments already say so."
-    ),
-    ("chroma", "ATTENTION_CHUNK_SIZE"): (
-        "same 64 Mi score-element budget (`67_108_864`) spelled as a literal on candle and via "
-        "`mlx_gen::attention::CONSTRAINED_ATTN_SCORES_BUDGET as u32` on mlx; `_const_numbers` "
-        "resolves same-crate names only (SW-7439)."
-    ),
-    ("chroma", "DEFAULT_SAMPLER"): (
-        "candle advertises the legacy `flow_match` alias, mlx advertises `euler`. Both resolve to "
-        "the same integrator — `candle_gen::menu_with_aliases` documents `flow_match` as falling "
-        "back to euler — but the advertised strings differ, and which one is right against the "
-        "released checkpoint is sc-19495. Exempted so the value question stays on that story "
-        "instead of being settled by whichever backend someone copies."
-    ),
-    ("chroma", "TRANSFORMER_WINDOW_SIZES"): (
-        "per-backend published rung-4 window ladder, analogous to `qwen-image` and `z-image`: "
-        "candle publishes `&[TRANSFORMER_WINDOW_SIZE]` (`&[1]`), while mlx publishes the Metal "
-        "sweep ladder `&[1, 2, 5, 10]` (SW-7439)."
     ),
     ("flux", "DECODE_OVERLAP"): (
         "per-backend measured VAE tile overlap: candle 128 on CUDA, mlx 64 on Metal. Measured "
@@ -3053,9 +3036,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
     ("candle-gen-anima", "safety_check"): (
         "route gate binds the context overlay to the loaded adapter-stack identity derived from the LoadSpec, which a contract+context+tier gate cannot see"
     ),
-    ("candle-gen-chroma", "registered_valid_fixture"): (
-        "estimate-authority StagedResidency fixture bound to a synthesized exact turnkey LoadSpec"
-    ),
     ("candle-gen-flux3", "architecture_facts"): (
         "reads the already-parsed package Flux3Config the caller resolved, not a snapshot root"
     ),
@@ -3138,9 +3118,6 @@ BESPOKE_MEMORY_SKELETONS: dict[tuple[str, str], str] = {
         "I2V admission is the shared gen_core::wan_i2v_memory::validate_context over a PreparedWanI2vMemory receipt"
     ),
     ("mlx-gen-anima", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
-    ("mlx-gen-chroma", "safety_check"): (
-        "route gate reads the loaded LoadSpec (route mode, references, overlay, PiD overlay)"
-    ),
     ("mlx-gen-flux", "architecture_facts"): _MLX_PRESET_ARCHITECTURE,
     ("mlx-gen-flux", "registered_safety_check"): (
         "route gate reads the loaded LoadSpec (route mode, references, overlay, PiD overlay)"

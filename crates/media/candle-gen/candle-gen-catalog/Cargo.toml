@@ -8,7 +8,6 @@ license = "Apache-2.0"
 [dependencies]
 candle-gen = { path = "../candle-gen" }
 candle-gen-anima = { path = "../candle-gen-anima" }
-candle-gen-chroma = { path = "../candle-gen-chroma" }
 candle-gen-clip = { path = "../candle-gen-clip" }
 candle-gen-flux = { path = "../candle-gen-flux" }
 candle-gen-flux2 = { path = "../candle-gen-flux2" }
@@ -51,7 +50,6 @@ default = []
 metal = [
     "candle-gen/metal",
     "candle-gen-anima/metal",
-    "candle-gen-chroma/metal",
     "candle-gen-clip/metal",
     "candle-gen-flux/metal",
     "candle-gen-flux2/metal",
@@ -87,7 +85,6 @@ metal = [
 cuda = [
     "candle-gen/cuda",
     "candle-gen-anima/cuda",
-    "candle-gen-chroma/cuda",
     "candle-gen-clip/cuda",
     "candle-gen-flux/cuda",
     "candle-gen-flux2/cuda",

@@ -12,7 +12,6 @@ from pathlib import Path
 # (file that loads the source, one or more projection constructor files).
 MLX_MEDIA = {
     "anima": ("loader.rs", ("conditioner.rs", "transformer.rs")),
-    "chroma": ("loader.rs", ("quant.rs",)),
     "clip": ("lib.rs", ("lib.rs",)),
     "flux": ("loader.rs", ("ip_adapter.rs", "text_encoder.rs", "transformer.rs")),
     "flux2": ("loader.rs", ("text_encoder/mod.rs", "transformer.rs")),
@@ -46,7 +45,6 @@ MLX_MEDIA = {
 # Reviewing a new registration requires locating that variant's concrete consumer.
 MLX_REGISTRATIONS = {
     "anima": "route:model::route_aesthetic route:model::route_base route:model::route_turbo trainer:training::AESTHETIC_TRAINER_REGISTRATION trainer:training::BASE_TRAINER_REGISTRATION trainer:training::TURBO_TRAINER_REGISTRATION",
-    "chroma": "route:model::route_base route:model::route_flash route:model::route_hd",
     "clip": "image_embedder:IMAGE_REGISTRATION text_embedder:TEXT_REGISTRATION",
     "flux": "route:model::route_dev route:model::route_dev_ip_adapter route:model::route_schnell route:model::route_schnell_ip_adapter route:model_control::route_dev_control",
     "flux2": "route:model::route_dev route:model::route_dev_edit route:model::route_klein route:model::route_klein_edit route:model::route_klein_kv_edit route:model_control::route_dev_control",

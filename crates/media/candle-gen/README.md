@@ -26,7 +26,6 @@ backend is underneath.
 > | FLUX.2 | `flux2_klein_9b`, `flux2_dev`, `flux2_dev_edit`, `flux2_dev_control` | from-scratch MMDiT; txt2img + Edit + Fun-Controlnet-Union |
 > | Qwen-Image | `qwen_image` | 60-layer dual-stream MMDiT; txt2img + Edit + Fun-Controlnet-Union (VACE) + Lightning + LoRA/LoKr + MLX-packed quant |
 > | Anima | `anima_base`, `anima_aesthetic`, `anima_turbo` | Cosmos-Predict2 DiT anime T2I (ER-SDE-3 sampler) |
-> | Chroma | `chroma1_hd`, `chroma1_base`, `chroma1_flash` | FLUX-schnell-derived MMDiT |
 > | Kolors | `kolors` | SDXL UNet + ChatGLM3-6B encoder |
 > | SenseNova-U1 | `sensenova_u1_8b` | NEO-Unify dual-path Qwen3 MoT + flow head; + distilled fast tier |
 > | Ideogram 4 | `ideogram_4` | + Turbo + edit |
@@ -81,7 +80,6 @@ candle-gen/                 # workspace root
   candle-gen-flux2/         # FLUX.2 klein-9B + dev + dev-edit + dev-control (from-scratch MMDiT + Qwen3)
   candle-gen-qwen-image/    # Qwen-Image: txt2img + Edit + Fun-Controlnet-Union + Lightning + LoRA + packed quant
   candle-gen-anima/         # Anima (Cosmos-Predict2 DiT) anime T2I — base/aesthetic/turbo
-  candle-gen-chroma/        # Chroma (chroma1_hd/base/flash) FLUX-schnell-derived MMDiT
   candle-gen-kolors/        # Kolors (SDXL UNet + ChatGLM3-6B encoder)
   candle-gen-sensenova/     # SenseNova-U1 (NEO-Unify Qwen3 MoT + flow head) + distilled fast tier
   candle-gen-ideogram/      # Ideogram 4 (+ Turbo, edit)
@@ -393,7 +391,7 @@ cosine → ~2 sparse outliers 0.984 → 8 → 0.966 → dense → 0.000). So the
 * **Scope.** `contains("proj_out")` over-fires. The 438× measurement is SANA's single **top-level**
   head, but the bare substring also matches per-block layers that are the spike's explicitly *benign*
   W4A4 class — `candle-gen-ltx` remaps `ff.net.2` → `ff.proj_out` (the FF output of all 48 blocks), and
-  `candle-gen-flux`/`candle-gen-chroma` name `single_transformer_blocks.{i}.proj_out` (the fused
+  `candle-gen-flux` names `single_transformer_blocks.{i}.proj_out` (the fused
   attn+MLP output `[5·hidden → hidden]`, the largest GEMM in each of 38 single blocks). Firing there
   would pull the compute bulk out of the FP4 lane. The final head is therefore **stated by the
   provider** (`LayerRole::final_proj()`, the same seam as `is_edge_block`), with a conservative

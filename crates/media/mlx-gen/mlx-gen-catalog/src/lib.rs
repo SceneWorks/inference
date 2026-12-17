@@ -20,7 +20,6 @@ pub use licenses::{
 /// `sam3` are intentionally bespoke utilities consumed through provider-specific APIs.
 pub mod providers {
     pub use mlx_gen_anima as anima;
-    pub use mlx_gen_chroma as chroma;
     pub use mlx_gen_clip as clip;
     pub use mlx_gen_depth as depth;
     pub use mlx_gen_face as face;
@@ -86,7 +85,6 @@ pub fn benchmark_toggle_capabilities(provider_id: &str) -> Option<&'static [&'st
 pub fn register_providers(registry: ProviderRegistryBuilder) -> ProviderRegistryBuilder {
     let registry = mlx_gen::logical_weights::register_checkpoint_codecs(registry);
     let registry = mlx_gen_anima::register_providers(registry);
-    let registry = mlx_gen_chroma::register_providers(registry);
     let registry = mlx_gen_clip::register_providers(registry);
     let registry = mlx_gen_flux::register_providers(registry);
     let registry = mlx_gen_flux2::register_providers(registry);
@@ -690,7 +688,7 @@ mod tests {
         }
     }
 
-    const PREVIEW_PROVIDER_IDS: [&str; 37] = [
+    const PREVIEW_PROVIDER_IDS: [&str; 34] = [
         "anima_base",
         "anima_aesthetic",
         "anima_turbo",
@@ -719,9 +717,6 @@ mod tests {
         "sd3_5_medium",
         "sdxl",
         "kolors",
-        "chroma1_hd",
-        "chroma1_base",
-        "chroma1_flash",
         "pulid_flux",
         "z_image",
         "z_image_control",
@@ -749,7 +744,7 @@ mod tests {
                 "qwen-image-2-1" => Some(&QWEN_IMAGE_2_1_Z64_LATENT_SPACE),
                 "wan" if descriptor.id == "wan2_2_ti2v_5b" => Some(&WAN_Z48_LATENT_SPACE),
                 "scail2" | "wan" => Some(&WAN_Z16_VIDEO_LATENT_SPACE),
-                "flux" | "chroma" | "z-image" | "pulid" => Some(&FLUX1_LATENT_SPACE),
+                "flux" | "z-image" | "pulid" => Some(&FLUX1_LATENT_SPACE),
                 "sd3" => Some(&SD3_LATENT_SPACE),
                 "sdxl" | "kolors" | "instantid" => Some(&SDXL_LATENT_SPACE),
                 // Ideogram 4.6 Dev normalizes with its own per-channel shift/scale and upstream
@@ -957,7 +952,8 @@ mod tests {
         // +4 surfaces) — 61 -> 62 registrations, 3 -> 2 resident-only routes, 592 -> 614 surfaces.
         // SW-7542 retires `bernini`, `bernini_renderer`, `krea_realtime_14b` and `svd_xt` (-4);
         // SW-7278 adds `kandinsky_imagesr_2` (+1 composed memory registration) — 63 -> 60.
-        assert_eq!(registry.memory_strategy_registrations().len(), 60);
+        // SW-7547 retires `chroma1_hd`, `chroma1_base` and `chroma1_flash` (-3) — 60 -> 57.
+        assert_eq!(registry.memory_strategy_registrations().len(), 57);
         let route_derived: Vec<_> = registry
             .memory_strategy_registrations()
             .filter(|registration| {
@@ -1038,10 +1034,11 @@ mod tests {
         // joins the 12-apiece group — 52 -> 53, 690 -> 698.
         // SW-7542 retires three 12-surface routes (`bernini`, `bernini_renderer`,
         // `krea_realtime_14b`: 53 -> 50) and `svd_xt`'s +4; SW-7278 adds `kandinsky_imagesr_2`
-        // (+4 Bf16Only surfaces) — 662 total.
+        // (+4 Bf16Only surfaces) — 662 total. SW-7547 retires the three 12-surface Chroma routes
+        // (`chroma1_hd`, `chroma1_base`, `chroma1_flash`: 50 -> 47) — 626 total.
         assert_eq!(
             surfaces.len(),
-            50 * 12 + 12 + 4 + 12 + 12 + 2 + 4 + 8 + 4 + 4
+            47 * 12 + 12 + 4 + 12 + 12 + 2 + 4 + 8 + 4 + 4
         );
         // The MLX catalog's composed memory routes are Iris depth (a provider-specific API),
         // Iris restoration (a transform), and Kandinsky ImageSR 2.0 (a transform): real routes
@@ -1082,9 +1079,6 @@ mod tests {
             "anima_base",
             "anima_aesthetic",
             "anima_turbo",
-            "chroma1_hd",
-            "chroma1_base",
-            "chroma1_flash",
             "kolors",
             "z_image",
         ] {
@@ -1676,9 +1670,6 @@ mod tests {
                 "anima_base",
                 "anima_aesthetic",
                 "anima_turbo",
-                "chroma1_hd",
-                "chroma1_base",
-                "chroma1_flash",
                 "flux1_schnell",
                 "flux1_dev",
                 "flux1_dev_control",
@@ -1809,8 +1800,10 @@ mod tests {
         // SW-7542 retires `bernini`, `bernini_renderer`, `krea_realtime_14b` and `svd_xt` (four
         // generator ids, four component rows): 69 / 65 — the same counts `licenses::tests` pins
         // (registered 69, mapped 65).
-        assert_eq!(distinct.len(), 69);
-        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 65);
+        // SW-7547 retires the three Chroma generators (three ids, three component rows): 66 / 62 —
+        // the same counts `licenses::tests` pins (registered 66, mapped 62).
+        assert_eq!(distinct.len(), 66);
+        assert_eq!(super::MLX_MEDIA_PROVIDER_COMPONENTS.len(), 62);
     }
 
     /// Every shipped generator that advertises [`ConditioningKind::Control`] must also say **which**

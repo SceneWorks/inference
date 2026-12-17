@@ -64,7 +64,6 @@ CANONICAL_SHARED_PREFIXES = (
 # Migrated KL-2D delegates that MUST delegate to shared `AutoencoderKl2d`.
 KL2D_DELEGATE_FILES = frozenset(
     {
-        "crates/media/candle-gen/candle-gen-chroma/src/vae.rs",
         "crates/media/candle-gen/candle-gen-flux/src/vae/diffusers.rs",
         "crates/media/candle-gen/candle-gen-flux/src/vae/native.rs",
         "crates/media/candle-gen/candle-gen-sd3/src/vae.rs",
@@ -137,7 +136,6 @@ ALLOWED_CONV3D_FILES = CONV3D_KIT_DELEGATE_FILES | {"crates/media/candle-gen/can
 # Closed allowlist of thin facade/codec structs per delegated KL-2D and Wan file so secondary
 # duplicate decoder/encoder/codec structs cannot be introduced alongside the shared import.
 EXPECTED_DELEGATE_CODEC_STRUCTS: dict[str, frozenset[str]] = {
-    "crates/media/candle-gen/candle-gen-chroma/src/vae.rs": frozenset({"Vae"}),
     "crates/media/candle-gen/candle-gen-flux/src/vae/diffusers.rs": frozenset(
         {"VaeConfig", "AutoEncoderKL"}
     ),

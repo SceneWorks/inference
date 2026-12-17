@@ -424,7 +424,7 @@ mod tests {
     /// rows that would have caught it are `#[ignore]`d and CUDA-only.
     ///
     /// The `&PreviewHook` parameter makes going dark a **type error**, which is the same immunity
-    /// `candle-gen-chroma` has. This row pins the parameter so that immunity cannot be undone by
+    /// the retired Chroma crate has. This row pins the parameter so that immunity cannot be undone by
     /// quietly widening it back, and pins the sink so the hook cannot be built over an inert one
     /// instead — the one way left to go dark without changing a type.
     #[test]

@@ -2233,7 +2233,7 @@ impl KreaHeavy {
 /// adapter certifies an anchor's lifecycle by injecting an authorized fault at a phase boundary and
 /// then reading the engine's retained bytes, so the phase's real allocation must already exist when
 /// the fault is returned; faulting on the phase's *entry* would hand the adapter a pre-denoise heap
-/// and certify nothing. Mirrors `mlx-gen-chroma/src/model.rs` (`eval` of `final_latents`, then the
+/// and certify nothing. Mirrors the retired Chroma crate (`eval` of `final_latents`, then the
 /// `Denoise` fault).
 ///
 /// The `eval` is armed-only, mirroring `mlx-gen-flux/src/model.rs`'s guarded force-eval of its lazy
@@ -3064,7 +3064,7 @@ mod tests {
 
     /// sc-22738 (coordinator decision): both render-side faults fire at their phase's EXIT — the
     /// Denoise fault after the sampler produced the latent, the Decode fault after the VAE produced
-    /// the image — the FLUX/Chroma/Qwen convention (`mlx-gen-chroma/src/model.rs` evals
+    /// the image — the FLUX/Chroma/Qwen convention (the retired Chroma crate evals
     /// `final_latents` then faults; `mlx-gen-flux/src/model.rs` force-evals its lazy decode then
     /// faults). `decode_latents` is the one denoise-exit/decode-exit pair for the
     /// t2i/img2img/edit/multi-phase routes; the pose-control route decodes through

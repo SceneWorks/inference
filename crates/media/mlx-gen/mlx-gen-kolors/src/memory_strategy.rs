@@ -616,7 +616,7 @@ fn clean_base(spec: &LoadSpec) -> bool {
 /// which this engine refuses to load anyway (`registry::resolve_root`). The inner `Option<Quant>`
 /// is the tier itself, with `None` meaning dense/bf16.
 ///
-/// This crate pins no turnkey repository/revision list, so — exactly as `mlx-gen-chroma` does, the
+/// This crate pins no turnkey repository/revision list, so — exactly as the retired Chroma crate does, the
 /// accepted precedent for an unpinned MLX crate — the on-disk marker alone is the proof, and no
 /// pinned list is invented here to dress it up as a stronger one. The UNet and the ChatGLM3 tower
 /// must AGREE: a snapshot whose two heavy components are packed differently is an error, not a

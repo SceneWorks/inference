@@ -6,10 +6,6 @@
       "rope": "shared: qkv::prepare RotateHalf (DiT, conditioner) + nn::apply_text_rope (text encoder); cos/sin (Cosmos 3-axis)",
       "modulate": "shared: nn::modulate (compiled glue, one_matches_scale=true)"
     },
-    "mlx-gen-chroma": {
-      "rope": "shared: qkv::prepare + qkv::apply_rope AdjacentPair (concat-then-RoPE); cos/sin (3-axis)",
-      "modulate": "shared: nn::modulate (compiled glue, strong-f32 1)"
-    },
     "mlx-gen-flux": {
       "rope": "shared: qkv::apply_rope AdjacentPair head-major over the f32 stream (SW-6140); cos/sin (3-axis)",
       "modulate": "shared: nn::modulate (compiled glue, one_matches_scale=true)"

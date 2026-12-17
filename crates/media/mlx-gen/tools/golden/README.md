@@ -568,18 +568,6 @@ inputs, and **real-weight** goldens (`*_realweight_golden.safetensors`) for the 
 | `distill_golden.safetensors` | `dump_sensenova_distill_golden.py` | `tests/distill_parity.rs` | fast 8-step distill-LoRA merge (sc-3192). |
 | `fast_realweight_golden.safetensors` | `dump_sensenova_fast_realweight.py` | `tests/fast_realweight.rs` | fast variant real-weight e2e. |
 
-### Chroma (`mlx-gen-chroma`, epic 3531)
-
-FLUX-derived DiT with a distilled-guidance Approximator; T5-only conditioning. Dumped from the
-diffusers `ChromaPipeline` reference.
-
-| golden | dump script | consumed by | notes |
-|---|---|---|---|
-| `chroma_tiny_io.safetensors`, `chroma_tiny_weights.safetensors` | `dump_chroma_golden.py` | `tests/transformer_parity.rs`, `tests/approximator_parity.rs`, `tests/adapter_routing.rs` | tiny synthetic DiT + Approximator forward (+ LoRA/LoKr routing). |
-| `chroma_text_mask.safetensors` | `dump_chroma_text_mask_golden.py` | `tests/text_mask_parity.rs` | MMDiT text-mask construction. |
-| `chroma_e2e.safetensors` (`_hd`/`_base`/`_flash`) | `dump_chroma_e2e_golden.py {hd,base,flash}` | `tests/e2e_real_weights.rs` | full e2e parity for all three variants. |
-| _(tokenizer build, no golden)_ | `build_chroma_t5_tokenizer.py` | — | materializes the T5 `tokenizer.json` into the snapshot `tokenizer/` dir. |
-
 ### Mage-Flow (`mlx-gen-mage` / `candle-gen-mage`, sc-14036 / epic 14034)
 
 Unlike every other family here, the Mage-Flow reference is **vendored in-tree** at
@@ -708,7 +696,7 @@ generated are listed.
 
 > **Coverage caveat (F-153):** the committed `CHECKSUMS.txt` was last blessed against the
 > Z-Image / Qwen / FLUX.2 / SDXL families, plus the seven Mage-Flow goldens appended under
-> sc-14036. It still does **not** list the LTX, Wan-VACE, SenseNova or Chroma goldens
+> sc-14036. It still does **not** list the LTX, Wan-VACE or SenseNova goldens
 > documented in the manifest above. It can only be regenerated on a machine that actually holds
 > the (gitignored, weights-dependent) goldens. **Re-bless from the full directory** so every
 > family is covered, rather than hand-editing a subset:

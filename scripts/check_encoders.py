@@ -212,8 +212,6 @@ MIGRATED_DELEGATE_FILES: dict[str, tuple[str, ...]] = {
         "Qwen3VLVisionModel",
     ),
     # Shared L2 T5 / UMT5 delegates
-    "crates/media/mlx-gen/mlx-gen-chroma/src/text.rs": ("towers::t5", "T5TextEncoder"),
-    "crates/media/candle-gen/candle-gen-chroma/src/text.rs": ("towers::t5", "T5Encoder"),
     "crates/media/mlx-gen/mlx-gen-mochi/src/text_encoder.rs": ("towers::t5", "T5TextEncoder"),
     "crates/media/candle-gen/candle-gen-mochi/src/text_encoder.rs": (
         "towers::t5",
