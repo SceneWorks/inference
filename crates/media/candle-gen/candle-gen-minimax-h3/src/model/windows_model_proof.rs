@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use gen_core::h3_continuity::clock_boundary;
+use gen_core::h3_protection::{H3Protection, H3SceneAnchor, H3SceneFrame};
 use gen_core::video_windows::{
     VideoWindowBlend, VideoWindowChunk, VideoWindowEvaluation, VideoWindowEvaluationPhase,
     VideoWindowFusion, VideoWindowOverride, VideoWindowRequest, VideoWindowRun, VideoWindowSink,
@@ -25,6 +26,7 @@ const FRAMES: u32 = 482;
 const PCM_FRAMES: u32 = 642_667;
 const STEPS: u32 = 4;
 const EARLY: usize = 2;
+const FRONT_STEP: usize = 2;
 const WINDOW: usize = 192;
 const OVERLAP: usize = 39;
 const CHECKPOINTS: &str = "h3-checkpoints-v1";
@@ -42,6 +44,9 @@ fn copy_checkpoint(from: &Path, to: &Path) -> gen_core::Result<(String, u64, Pat
         .collect::<std::io::Result<Vec<_>>>()?;
     files.retain(|path| path.extension().is_some_and(|ext| ext == "bin"));
     files.sort_unstable();
+    assert!(files
+        .iter()
+        .any(|p| p.file_name().is_some_and(|file| file == "scene.bin")));
     let mut digest = Sha256::new();
     let mut checkpoint_bytes = 0;
     let mut blend = None;
@@ -87,6 +92,8 @@ struct ProofSink {
     snapshot: Option<(PathBuf, PathBuf)>,
     early: Vec<[usize; 2]>,
     late: Vec<[usize; 2]>,
+    scene: Vec<[usize; 2]>,
+    scene_front: Vec<[usize; 2]>,
     fusions: Vec<[usize; 2]>,
     max_weight_error: f64,
     published: Option<Value>,
@@ -106,6 +113,8 @@ impl ProofSink {
             snapshot,
             early: Vec::new(),
             late: Vec::new(),
+            scene: Vec::new(),
+            scene_front: Vec::new(),
             fusions: Vec::new(),
             max_weight_error: 0.0,
             published: None,
@@ -116,6 +125,7 @@ impl ProofSink {
     fn receipt(&self, elapsed_seconds: f64) -> Value {
         json!({
             "early_evaluations": self.early, "late_evaluations": self.late,
+            "scene_evaluations": self.scene, "scene_front_applications": self.scene_front,
             "fusions": self.fusions, "max_weight_sum_error": self.max_weight_error,
             "elapsed_seconds": elapsed_seconds, "output": self.published,
         })
@@ -169,10 +179,14 @@ impl VideoWindowSink for ProofSink {
 
     fn evaluation(&mut self, evaluation: VideoWindowEvaluation) -> gen_core::Result<()> {
         let entry = [evaluation.window, evaluation.step];
+        if evaluation.scene_front_applied {
+            assert_eq!(evaluation.phase, VideoWindowEvaluationPhase::Blend);
+            self.scene_front.push(entry);
+        }
         match evaluation.phase {
             VideoWindowEvaluationPhase::Early => self.early.push(entry),
             VideoWindowEvaluationPhase::Blend => self.late.push(entry),
-            VideoWindowEvaluationPhase::Scene => {}
+            VideoWindowEvaluationPhase::Scene => self.scene.push(entry),
             VideoWindowEvaluationPhase::Preview => {
                 panic!("terminal render must not prepare a staged preview")
             }
@@ -212,7 +226,10 @@ impl VideoWindowSink for ProofSink {
     }
 }
 
-struct NoPublication;
+#[derive(Default)]
+struct NoPublication {
+    cancel_at_checkpoint: Option<gen_core::CancelFlag>,
+}
 
 impl VideoWindowSink for NoPublication {
     fn push(&mut self, _: VideoWindowChunk<'_>) -> gen_core::Result<()> {
@@ -221,6 +238,13 @@ impl VideoWindowSink for NoPublication {
 
     fn evaluation(&mut self, _: VideoWindowEvaluation) -> gen_core::Result<()> {
         panic!("checkpoint verification reached native evaluation")
+    }
+
+    fn checkpoint(&mut self, _: &VideoWindowRun) -> gen_core::Result<()> {
+        if let Some(cancel) = &self.cancel_at_checkpoint {
+            cancel.cancel();
+        }
+        Ok(())
     }
 
     fn complete(&mut self, _: &VideoWindowRun) -> gen_core::Result<()> {
@@ -237,7 +261,7 @@ fn verify_staged_recovery(
     verify.pause_after_blend_step = Some(1);
     let unstarted = &mut |_| panic!("checkpoint verification started native work");
     let paused = generator
-        .generate_video_windows(request, &verify, &mut NoPublication, unstarted)
+        .generate_video_windows(request, &verify, &mut NoPublication::default(), unstarted)
         .unwrap();
     assert_eq!(paused.status, VideoWindowStatus::Paused);
     assert_eq!(paused.blend_steps, 1);
@@ -247,14 +271,16 @@ fn verify_staged_recovery(
     let mut changed = verify.clone();
     changed.windows[0].prompt = Some("A different cast enters an unrelated scene.".into());
     assert!(generator
-        .generate_video_windows(request, &changed, &mut NoPublication, unstarted)
+        .generate_video_windows(request, &changed, &mut NoPublication::default(), unstarted)
         .is_err());
 
     let mut canceled = request.clone();
     canceled.cancel = gen_core::CancelFlag::new();
-    canceled.cancel.cancel();
+    let mut stopping = NoPublication {
+        cancel_at_checkpoint: Some(canceled.cancel.clone()),
+    };
     assert!(matches!(
-        generator.generate_video_windows(&canceled, &verify, &mut NoPublication, unstarted),
+        generator.generate_video_windows(&canceled, &verify, &mut stopping, unstarted),
         Err(gen_core::Error::Canceled),
     ));
 }
@@ -315,7 +341,15 @@ fn h3_candle_windows_real() {
         }),
         ..Default::default()
     };
-    request.extensions.h3_mut().checkpoint = Some(H3Checkpoint::Base);
+    let h3 = request.extensions.h3_mut();
+    h3.checkpoint = Some(H3Checkpoint::Base);
+    h3.protection = Some(Box::new(H3Protection {
+        front: Some(H3SceneAnchor {
+            frame: H3SceneFrame::Origin,
+            start_step: FRONT_STEP,
+        }),
+        ..Default::default()
+    }));
     let job = VideoWindowRequest {
         total_frames: FRAMES as usize,
         window_frames: WINDOW,
@@ -367,6 +401,8 @@ fn h3_candle_windows_real() {
         uninterrupted.late,
         [[0, 2], [1, 2], [2, 2], [0, 3], [1, 3], [2, 3]]
     );
+    assert_eq!(uninterrupted.scene, [[0, 2], [0, 3]]);
+    assert_eq!(uninterrupted.scene_front, uninterrupted.late);
     assert_eq!(uninterrupted.fusions, [[1, 2], [2, 2], [1, 3], [2, 3]]);
     assert!(uninterrupted.max_weight_error <= 1e-6);
     let (checkpoint_hash, checkpoint_bytes, damaged_slot) = uninterrupted
@@ -387,6 +423,8 @@ fn h3_candle_windows_real() {
     assert!(completed.reused_checkpoints > 0);
     assert!(resumed.early.is_empty());
     assert_eq!(resumed.late, [[0, 3], [1, 3], [2, 3]]);
+    assert!(resumed.scene.is_empty());
+    assert_eq!(resumed.scene_front, resumed.late);
     assert_eq!(resumed.fusions, [[1, 3], [2, 3]]);
     assert!(resumed.max_weight_error <= 1e-6);
     assert_eq!(uninterrupted.published, resumed.published);
@@ -395,9 +433,12 @@ fn h3_candle_windows_real() {
     let mut verify = resume.clone();
     verify.pause_after_blend_step = Some(1);
     assert!(consumer
-        .generate_video_windows(&request, &verify, &mut NoPublication, &mut |_| {
-            panic!("corrupt checkpoint reached native work")
-        })
+        .generate_video_windows(
+            &request,
+            &verify,
+            &mut NoPublication::default(),
+            &mut |_| { panic!("corrupt checkpoint reached native work") }
+        )
         .is_err());
 
     let mut wav = File::open(&uninterrupted_audio).unwrap();
@@ -433,6 +474,7 @@ fn h3_candle_windows_real() {
         "width": WIDTH, "height": HEIGHT, "fps": 24, "frames": FRAMES,
         "steps": STEPS, "early_steps": EARLY, "overlap_frames": OVERLAP,
         "windows": windows,
+        "scene_protection": {"front_frame": "origin", "start_step": FRONT_STEP},
         "checkpoint": {
             "completed_late_steps": 1, "sha256": checkpoint_hash, "bytes": checkpoint_bytes,
             "resume_verified": true, "corruption_rejected": true,

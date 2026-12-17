@@ -20,11 +20,15 @@ use crate::pipeline::{prepend_condition_audio_rows, unpatchify_video_rows};
 use super::*;
 
 pub(super) enum VideoRender {
-    Complete(GenerationOutput),
+    Complete(Box<GenerationOutput>),
     WindowConditioning(Box<WindowConditioning>),
 }
 
 impl VideoRender {
+    pub(super) fn complete(output: GenerationOutput) -> Self {
+        Self::Complete(Box::new(output))
+    }
+
     pub(super) fn conditioning(
         layout: PackedLayout,
         context: Tensor,
@@ -152,6 +156,7 @@ struct Blender<'a> {
     conditions: Option<ConditioningCache>,
     conditioning_count: usize,
     completed_evaluations: u32,
+    scene_front_applied: bool,
 }
 
 impl Blender<'_> {
@@ -332,6 +337,7 @@ impl Blender<'_> {
             row_timesteps,
         })?;
         drop(curved);
+        self.scene_front_applied = model.window_front_applied(step.index);
         let video = video.narrow(1, layout.num_condition_video_rows(), video_rows)?;
         let audio = audio.narrow(1, layout.num_condition_audio_rows(), audio_rows)?;
         self.prepared = model.into_prepared();
@@ -446,6 +452,10 @@ impl Drop for Blender<'_> {
 impl H3WindowBackend for Blender<'_> {
     fn verify_unchanged(&self) -> gen_core::Result<()> {
         self.seal.verify_unchanged()
+    }
+
+    fn applied_scene_front(&self, _step: usize) -> bool {
+        self.scene_front_applied
     }
 
     fn carry_weights_identity(&self) -> Option<[u8; 32]> {
@@ -593,6 +603,7 @@ impl MiniMaxH3 {
                 .pause_after_window
                 .map_or(plan.windows().len(), |index| index + 1),
             completed_evaluations: 0,
+            scene_front_applied: false,
         };
         run_windows(
             &plan,

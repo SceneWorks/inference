@@ -1505,6 +1505,12 @@ impl JointDit {
         Ok(())
     }
 
+    pub(crate) fn window_front_applied(&self, step: usize) -> bool {
+        self.protection
+            .as_ref()
+            .is_some_and(|protection| protection.front_applied(step))
+    }
+
     pub(crate) fn record_protection_execution(&self) {
         if let Some(protection) = self.protection.as_ref() {
             protection.record_execution();
