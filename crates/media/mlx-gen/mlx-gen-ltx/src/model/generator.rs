@@ -479,8 +479,12 @@ impl Ltx {
         req: &GenerationRequest,
     ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::PinnedWeightsFile>> {
         self.validate_request_shape(req)?;
-        if self.descriptor.id == MODEL_ID {
-            gen_core_ltx::clip_adapter::seal_clip_adapter(req, &self.adapters)
+        if let Some(weights) = self.carry_weights.as_ref() {
+            gen_core_ltx::clip_adapter::seal_clip_adapter_with_spec(
+                req,
+                &self.adapters,
+                weights.load_spec(),
+            )
         } else {
             Ok(None)
         }

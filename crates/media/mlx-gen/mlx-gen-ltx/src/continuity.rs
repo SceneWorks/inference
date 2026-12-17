@@ -286,6 +286,10 @@ impl CarryWeights {
         }
     }
 
+    pub(crate) fn load_spec(&self) -> &LoadSpec {
+        &self.spec
+    }
+
     pub(crate) fn verified_digest(&self, cancel: &mlx_gen::CancelFlag) -> Result<[u8; 32]> {
         let mut seal = self.seal.borrow_mut();
         if seal.is_none() {

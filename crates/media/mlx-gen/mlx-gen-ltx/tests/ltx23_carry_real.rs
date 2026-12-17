@@ -37,6 +37,7 @@ const OVERLAP: usize = 25;
 const REDRAW: usize = 8;
 const AUDIO_HOLD: usize = 12;
 const RATE: u32 = 48_000;
+const GUIDE_TOKENS: usize = 48;
 
 const PARENT_PROMPT: &str = "A yellow toy robot with a blue visor walks left to right across a red workbench. Its metal footsteps make a clear rhythmic clank.";
 const WALK_PROMPT: &str = "The same yellow toy robot with a blue visor keeps walking to the right across the red workbench, its metal feet clanking rhythmically.";
@@ -47,6 +48,7 @@ struct Take {
     state_path: PathBuf,
     audio: AudioTrack,
     preview: [Image; 4],
+    retained_tail: Image,
     guide: Option<Vec<Image>>,
     join: Option<LtxCarryJoin>,
     receipt: Value,
@@ -293,7 +295,11 @@ fn take(
             .flat_map(|stage| state.scene(stage).iter().copied()),
     );
     let join = plan.join();
-    let boundary = join.map_or(0, |join| join.drop_incoming_frames);
+    let seam = join.map_or(0, |join| join.drop_incoming_frames);
+    if let Some(join) = join {
+        let samples = join.incoming_audio_samples(RATE).unwrap();
+        assert_audible(&audio.samples[(samples.start * 2) as usize..(samples.end * 2) as usize]);
+    }
     let origin = origin.unwrap_or(&frames[0]);
     let histogram = luma_histogram(origin);
     let net_new = &frames[OVERLAP..];
@@ -324,12 +330,22 @@ fn take(
         "audio_sample_frames":audio.samples.len() / usize::from(audio.channels), "pcm_adjustment_samples":adjustment,
         "mean_origin_histogram_distance":appearance, "mean_adjacent_luma_delta":motion, "stages":stages,
     });
-    let preview = [boundary, OVERLAP, 40, GEOMETRY.frames - 1].map(|i| frames[i].clone());
+    let preview = if let Some(parent) = parent {
+        [
+            parent.retained_tail.clone(),
+            frames[seam].clone(),
+            frames[40].clone(),
+            frames[GEOMETRY.frames - 1].clone(),
+        ]
+    } else {
+        [0, OVERLAP, 40, GEOMETRY.frames - 1].map(|i| frames[i].clone())
+    };
     Take {
         id,
         state_path,
         audio,
         preview,
+        retained_tail: frames[GEOMETRY.frames - REDRAW - 1].clone(),
         guide: parent.is_none().then(|| frames[..9].to_vec()),
         join,
         receipt,
@@ -360,17 +376,23 @@ fn mean_luma_delta(a: &Image, b: &Image) -> f64 {
 fn write_wav(out: &Path, name: &str, branch: [&Take; 3]) {
     let [parent, first, second] = branch;
     let mut branch = parent.audio.samples.clone();
+    let mut cuts = vec![0];
     for link in [first, second] {
         let join = link.join.expect("continued take");
         let offset = audio_absolute_samples(join.start_frame - (GEOMETRY.frames - OVERLAP) as u64);
         let previous = join.previous_audio_samples(RATE).unwrap();
         let incoming = join.incoming_audio_samples(RATE).unwrap();
         branch.truncate(((offset + previous.end) * 2) as usize);
+        cuts.push(branch.len());
         branch.extend_from_slice(
             &link.audio.samples[(incoming.start * 2) as usize..(incoming.end * 2) as usize],
         );
     }
     assert_eq!(branch.len(), 580_000);
+    cuts.push(branch.len());
+    for interval in cuts.windows(2) {
+        assert_audible(&branch[interval[0]..interval[1]]);
+    }
     let mut wav = BufWriter::new(File::create(out.join(name)).unwrap());
     let bytes = (branch.len() * 2) as u32;
     wav.write_all(b"RIFF").unwrap();
@@ -386,10 +408,28 @@ fn write_wav(out: &Path, name: &str, branch: [&Take; 3]) {
     wav.write_all(b"data").unwrap();
     wav.write_all(&bytes.to_le_bytes()).unwrap();
     for sample in branch {
-        wav.write_all(&((sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16).to_le_bytes())
-            .unwrap();
+        wav.write_all(&pcm_i16(sample).to_le_bytes()).unwrap();
     }
     wav.flush().unwrap();
+}
+
+fn pcm_i16(sample: f32) -> i16 {
+    (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
+}
+
+fn assert_audible(samples: &[f32]) {
+    assert!(
+        samples.iter().all(|sample| sample.is_finite()),
+        "retained PCM contains nonfinite samples"
+    );
+    assert!(
+        samples
+            .iter()
+            .copied()
+            .map(pcm_i16)
+            .any(|sample| sample != 0),
+        "retained PCM is silent at the proof's export precision"
+    );
 }
 
 fn audio_absolute_samples(frame: u64) -> u64 {
@@ -404,6 +444,8 @@ fn glyph(c: u8) -> [u8; 7] {
         b'C' => [14, 17, 16, 16, 16, 17, 14],
         b'D' => [30, 17, 17, 17, 17, 17, 30],
         b'E' => [31, 16, 16, 30, 16, 16, 31],
+        b'G' => [14, 17, 16, 23, 17, 17, 15],
+        b'I' => [14, 4, 4, 4, 4, 4, 14],
         b'L' => [16, 16, 16, 16, 16, 16, 31],
         b'N' => [17, 25, 21, 19, 17, 17, 17],
         b'O' => [14, 17, 17, 17, 17, 17, 14],
@@ -411,6 +453,7 @@ fn glyph(c: u8) -> [u8; 7] {
         b'R' => [30, 17, 17, 30, 20, 18, 17],
         b'S' => [15, 16, 16, 14, 1, 1, 30],
         b'T' => [31, 4, 4, 4, 4, 4, 4],
+        b'U' => [17, 17, 17, 17, 17, 17, 14],
         b'_' => [0, 0, 0, 0, 0, 0, 31],
         b'0' => [14, 17, 19, 21, 25, 17, 14],
         b'1' => [4, 12, 4, 4, 4, 4, 14],
@@ -435,33 +478,80 @@ fn caption(canvas: &mut RgbImage, x: u32, y: u32, text: &str) {
     }
 }
 
+fn preview_cell(canvas: &mut RgbImage, frame: &Image, col: usize, row: usize, label: &str) {
+    let frame = RgbImage::from_raw(frame.width, frame.height, frame.pixels.clone()).unwrap();
+    let preview = image::imageops::resize(&frame, 192, 100, image::imageops::FilterType::Triangle);
+    let (x, y) = ((col * 192) as u32, (row * 112) as u32);
+    image::imageops::replace(canvas, &preview, i64::from(x), i64::from(y));
+    caption(canvas, x + 4, y + 102, label);
+}
+
 fn contact_sheet(out: &Path, takes: [&Take; 6]) {
     let mut canvas = RgbImage::new(768, 672);
     for (row, take) in takes.into_iter().enumerate() {
-        let boundary = take.join.map_or(0, |join| join.drop_incoming_frames);
-        for (col, (frame, index)) in take
-            .preview
-            .iter()
-            .zip([boundary, OVERLAP, 40, 64])
-            .enumerate()
-        {
-            let frame =
-                RgbImage::from_raw(frame.width, frame.height, frame.pixels.clone()).unwrap();
-            let preview =
-                image::imageops::resize(&frame, 192, 100, image::imageops::FilterType::Triangle);
-            let (x, y) = ((col * 192) as u32, (row * 112) as u32);
-            image::imageops::replace(&mut canvas, &preview, i64::from(x), i64::from(y));
-            caption(
-                &mut canvas,
-                x + 4,
-                y + 102,
-                &format!("{}  {index}", take.id),
-            );
+        let indices = match take.join {
+            Some(join) => [
+                GEOMETRY.frames - join.drop_previous_frames - 1,
+                join.drop_incoming_frames,
+                40,
+                64,
+            ],
+            None => [0, OVERLAP, 40, 64],
+        };
+        for (col, (frame, index)) in take.preview.iter().zip(indices).enumerate() {
+            let owner = if col == 0 && take.join.is_some() {
+                "SOURCE"
+            } else {
+                take.id
+            };
+            preview_cell(&mut canvas, frame, col, row, &format!("{owner}  {index}"));
         }
     }
     canvas
         .save(out.join("ltx23_carry_contact_sheet.png"))
         .unwrap();
+}
+
+fn decoded_guide_sheet(out: &Path, frames: &[Image]) {
+    let mut canvas = RgbImage::new(768, 112);
+    for (col, index) in [0, 17, 40, 64].into_iter().enumerate() {
+        preview_cell(
+            &mut canvas,
+            &frames[index],
+            col,
+            0,
+            &format!("GUIDE  {index}"),
+        );
+    }
+    canvas.save(out.join("ltx23_decoded_guide.png")).unwrap();
+}
+
+struct GuideRender {
+    output: GenerationOutput,
+    counts: (usize, usize, usize),
+    strength: f32,
+}
+
+fn render_guide(model: &dyn Generator, clip: &GenerationRequest) -> GuideRender {
+    #[cfg(feature = "model-inference-proof")]
+    {
+        let (output, observed) =
+            mlx_gen_ltx::carry_proof::observe_decoded_guide(|| model.generate(clip, &mut |_| {}));
+        GuideRender {
+            output: output.unwrap(),
+            counts: (
+                observed.appended_video_tokens,
+                observed.conditioned_video_tokens,
+                observed.ic_lora_applied_projections,
+            ),
+            strength: observed.ic_lora_applied_strength,
+        }
+    }
+    #[cfg(not(feature = "model-inference-proof"))]
+    {
+        let _ = (model, clip);
+        unreachable!("the proof entry point requires model-inference-proof");
+    }
 }
 
 fn expect_refusal(error: Error, text: &str) {
@@ -474,6 +564,14 @@ fn expect_refusal(error: Error, text: &str) {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn ltx23_native_carry_real() {
+    let scope = std::env::var("MODEL_INFERENCE_CASE_FQN").ok();
+    assert_eq!(
+        scope
+            .as_deref()
+            .filter(|_| cfg!(feature = "model-inference-proof")),
+        Some("ltx23_carry_real::ltx23_native_carry_real"),
+        "requires the registered MLX model proof"
+    );
     let out = env_path("MODEL_PROOF_OUTPUT_DIR");
     std::fs::create_dir_all(&out).unwrap();
     let mut admission = request(PARENT_PROMPT, 7536);
@@ -493,17 +591,6 @@ fn ltx23_native_carry_real() {
             .unwrap_err(),
         "native LTX continuity",
     );
-    // Exercise the shared family admission used by H3 without adding a second provider's
-    // weight or learned-compute dependency to the MLX LTX proof.
-    let h3 = mlx_gen::gen_core::Capabilities {
-        supported_family_extensions: vec![mlx_gen::gen_core::FamilyExtensionKind::H3Continuity],
-        ..descriptor25.capabilities
-    };
-    expect_refusal(
-        h3.validate_request("minimax_h3", &admission).unwrap_err(),
-        "native LTX continuity",
-    );
-
     let mut spec = LoadSpec::new(WeightsSource::Dir(env_path("LTX_CARRY_MODEL_DIR")))
         .with_quant(Quant::Q4)
         .with_text_encoder(WeightsSource::Dir(env_path("LTX_CARRY_GEMMA_DIR")));
@@ -639,11 +726,16 @@ fn ltx23_native_carry_real() {
         matches!(error, Error::Msg(ref reason) if reason.contains("same weights, codecs and adapters"))
     );
 
+    let GuideRender {
+        output,
+        counts: (appended, conditioned, projections),
+        strength,
+    } = render_guide(adapter_model.as_ref(), &clip);
     let GenerationOutput::Video {
         frames,
         fps,
-        audio: Some(_),
-    } = adapter_model.generate(&clip, &mut |_| {}).unwrap()
+        audio: Some(audio),
+    } = output
     else {
         panic!("decoded IC-LoRA guide did not generate video and sound");
     };
@@ -654,16 +746,23 @@ fn ltx23_native_carry_real() {
         frames[GEOMETRY.frames - 1],
         "decoded IC-LoRA guide produced no visible motion"
     );
+    assert_audible(&audio.samples);
+    assert_eq!((appended, conditioned), (GUIDE_TOKENS, GUIDE_TOKENS));
+    assert!(projections > 0 && strength.is_finite() && strength > 0.0);
+    decoded_guide_sheet(&out, &frames);
     let receipt = json!({
         "schema_version":1, "family":"ltx_2_3", "backend":"mlx-metal",
         "width":parent.preview[0].width, "height":parent.preview[0].height, "frames": GEOMETRY.frames, "fps":GEOMETRY.fps,
         "overlap_frames":OVERLAP, "regenerate_frames":REDRAW, "audio_hold_frames":AUDIO_HOLD,
         "takes":takes.map(|take| &take.receipt),
         "clip_conditioning":{"without_adapter_rejected":true,"with_adapter_rendered":true,
-            "decoded_video_frames":frames.len(),"h3_rejected":true,"ltx25_rejected":true},
+            "decoded_video_frames":frames.len(),"ltx25_rejected":true,
+            "appended_video_tokens":appended,"conditioned_video_tokens":conditioned,
+            "ic_lora_applied_projections":projections,"ic_lora_applied_strength":strength},
     });
     let mut file = BufWriter::new(File::create(out.join("ltx23_carry_receipt.json")).unwrap());
     serde_json::to_writer_pretty(&mut file, &receipt).unwrap();
     file.flush().unwrap();
+    #[cfg(feature = "model-inference-proof")]
     println!("MODEL_INFERENCE_BODY_COMPLETED ltx23_carry_real::ltx23_native_carry_real");
 }

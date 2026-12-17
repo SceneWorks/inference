@@ -2282,6 +2282,8 @@ fn append_iclora_clips(
             start_frame,
         )?;
     }
+    #[cfg(feature = "model-inference-proof")]
+    crate::carry_proof::observe_appended_guide(&state)?;
     Ok(state)
 }
 
