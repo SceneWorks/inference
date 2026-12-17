@@ -49,11 +49,14 @@ use crate::conditioning::{
     Keyframe, VideoTokenState,
 };
 use crate::contiguous;
+use crate::continuity::{self, AudioHold};
 use crate::positions::{SPATIAL_SCALE, TEMPORAL_SCALE};
 use crate::transformer::{to_denoised, AvDiT, AvPerturbation, LtxDiT};
 use crate::upsampler::{upsample_latents, LatentUpsampler};
 use crate::vae::LtxVideoVae;
 use crate::vocoder::LtxVocoder;
+use gen_core_ltx::ltx_continuity::LtxCarryPlan;
+use mlx_gen::gen_core::ltx_continuity::{LtxCarryStage, LtxCarryStageBuffers};
 
 /// Number of distilled denoise passes (stage-1 + stage-2). Drives the per-pass LoRA strength
 /// schedule (sc-2687): `pass_scales` on an [`AdapterSpec`](mlx_gen::AdapterSpec) carries one entry
@@ -900,6 +903,41 @@ fn denoise_av_with_scales(
     on_step: &mut dyn FnMut(usize),
     adapter_scales: Option<&ScaleContext<'_>>,
 ) -> Result<(Array, Array)> {
+    denoise_av_with_carry(
+        dit,
+        video,
+        audio,
+        video_ctx,
+        audio_ctx,
+        video_pos,
+        audio_pos,
+        sigmas,
+        video_state,
+        cancel,
+        on_step,
+        adapter_scales,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn denoise_av_with_carry(
+    dit: &AvDiT,
+    video: &Array,
+    audio: &Array,
+    video_ctx: &Array,
+    audio_ctx: &Array,
+    video_pos: &Array,
+    audio_pos: &Array,
+    sigmas: &[f32],
+    video_state: Option<&I2vConditioning>,
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    adapter_scales: Option<&ScaleContext<'_>>,
+    exact_video: bool,
+    audio_hold: Option<&AudioHold>,
+) -> Result<(Array, Array)> {
     mlx_gen::video_execution::sampling(
         "ltx_denoise_av",
         "distilled_euler",
@@ -946,7 +984,8 @@ fn denoise_av_with_scales(
             )?;
             Ok((vvel, Some(avel)))
         },
-    );
+    )
+    .with_carry(exact_video, audio_hold)?;
     let mut run_state = DriverRunState::new();
     let mut on_progress = |event: Progress| {
         if let Progress::Step { current, .. } = event {
@@ -1351,6 +1390,37 @@ pub(crate) fn denoise_av_tokens_with_scales(
     on_step: &mut dyn FnMut(usize),
     adapter_scales: Option<&ScaleContext<'_>>,
 ) -> Result<(VideoTokenState, Array)> {
+    denoise_av_tokens_with_carry(
+        dit,
+        video,
+        audio,
+        video_ctx,
+        audio_ctx,
+        audio_pos,
+        sigmas,
+        cancel,
+        on_step,
+        adapter_scales,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn denoise_av_tokens_with_carry(
+    dit: &AvDiT,
+    video: &VideoTokenState,
+    audio: &Array,
+    video_ctx: &Array,
+    audio_ctx: &Array,
+    audio_pos: &Array,
+    sigmas: &[f32],
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    adapter_scales: Option<&ScaleContext<'_>>,
+    exact_video: bool,
+    audio_hold: Option<&AudioHold>,
+) -> Result<(VideoTokenState, Array)> {
     mlx_gen::video_execution::sampling(
         "ltx_denoise_av_tokens",
         "distilled_euler",
@@ -1395,7 +1465,8 @@ pub(crate) fn denoise_av_tokens_with_scales(
             )?;
             Ok((vvel, Some(avel)))
         },
-    );
+    )
+    .with_carry(exact_video, audio_hold)?;
     let mut run_state = DriverRunState::new();
     let mut on_progress = |event: Progress| {
         if let Progress::Step { current, .. } = event {
@@ -1850,6 +1921,63 @@ pub fn generate_av_latents_for_variant(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
 ) -> Result<(Array, Array)> {
+    generate_av_latents_with_carry(
+        dit,
+        upsampler,
+        video_s1_noise,
+        video_pos1,
+        video_s2_noise,
+        video_pos2,
+        audio_s1_noise,
+        audio_s2_noise,
+        audio_pos,
+        video_ctx,
+        audio_ctx,
+        negative_video_ctx,
+        negative_audio_ctx,
+        variant,
+        latent_mean,
+        latent_std,
+        video_keyframes,
+        sampler,
+        seed,
+        cancel,
+        on_step,
+        None,
+    )
+}
+
+pub(crate) struct CarrySampling<'a> {
+    pub(crate) plan: &'a LtxCarryPlan,
+    pub(crate) clips: &'a [StageClip<'a>],
+    pub(crate) stages: Option<[LtxCarryStageBuffers; 2]>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_av_latents_with_carry(
+    dit: &AvDiT,
+    upsampler: &LatentUpsampler,
+    video_s1_noise: &Array,
+    video_pos1: &Array,
+    video_s2_noise: &Array,
+    video_pos2: &Array,
+    audio_s1_noise: &Array,
+    audio_s2_noise: &Array,
+    audio_pos: &Array,
+    video_ctx: &Array,
+    audio_ctx: &Array,
+    negative_video_ctx: Option<&Array>,
+    negative_audio_ctx: Option<&Array>,
+    variant: crate::dev_sampler::TransformerVariant,
+    latent_mean: &Array,
+    latent_std: &Array,
+    video_keyframes: &[StageKeyframe],
+    sampler: Option<&str>,
+    seed: u64,
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    mut carry: Option<&mut CarrySampling<'_>>,
+) -> Result<(Array, Array)> {
     // sc-2963 (rollout of sc-2957): compiled elementwise glue across the joint video/audio/cross-modal
     // AvDiT forward — see `generate_t2v_latents`. Bit-exact, dtype-preserving, enabled at the
     // production boundary (the shared `denoise_av` stays eager for the parity tests). sc-4045/F-049:
@@ -1861,11 +1989,33 @@ pub fn generate_av_latents_for_variant(
         serde_json::json!({"plan":format!("{execution_plan:?}")}),
     );
     let stage1_sigmas = execution_plan.sigmas.as_slice();
+    let plan = carry.as_ref().map(|carry| carry.plan);
+    let needs_exact_video =
+        plan.is_some_and(|plan| plan.video_hold().is_some() || plan.end_video_hold().is_some());
+    let video_state = |base: &Array, stage| match plan {
+        Some(plan) => continuity::video_state(base, video_keyframes, plan, stage),
+        None => stage_keyframe_state(base, video_keyframes, stage == LtxCarryStage::Stage1),
+    };
+    let audio_hold = |base: &Array, noise: &Array, sigma, stage| match plan {
+        Some(plan) if plan.audio_hold().is_some() || plan.end_audio_hold().is_some() => {
+            AudioHold::new(base, noise, sigma, plan, stage)
+        }
+        _ => Ok(None),
+    };
+    let audio_hold1 = audio_hold(
+        audio_s1_noise,
+        audio_s1_noise,
+        stage1_sigmas[0],
+        LtxCarryStage::Stage1,
+    )?;
+    let audio_start1 = audio_hold1
+        .as_ref()
+        .map_or(audio_s1_noise, |hold| &hold.latent);
     // Stage 1: video init = conditioned+noised (replace-latent) or pure noise (T2V); audio = noise.
     let (vlat1, vstate1): (Array, Option<I2vConditioning>) = {
         let zeros =
             Array::zeros::<f32>(video_s1_noise.shape())?.as_dtype(video_s1_noise.dtype())?;
-        match stage_keyframe_state(&zeros, video_keyframes, true)? {
+        match video_state(&zeros, LtxCarryStage::Stage1)? {
             Some(st) => {
                 let st = st.noised(video_s1_noise, stage1_sigmas[0])?;
                 (st.latent.clone(), Some(st))
@@ -1879,6 +2029,7 @@ pub fn generate_av_latents_for_variant(
     // two-stream `denoise_av_curated`; the native distilled Euler default stays on `denoise_av` (N1).
     // Curated only reaches here for pure T2V (`vstate = None`) — the keyframe/I2V per-token-σ path is
     // rejected upstream and falls to the native arm here too as a belt-and-suspenders.
+    let clips = carry.as_ref().map_or(&[][..], |carry| carry.clips);
     let (v, a) = match variant {
         crate::dev_sampler::TransformerVariant::Dev => {
             if sampler.is_some() {
@@ -1915,6 +2066,42 @@ pub fn generate_av_latents_for_variant(
                 Some(&stage_one_scales),
             )?
         }
+        crate::dev_sampler::TransformerVariant::Distilled if !clips.is_empty() => {
+            let plan = plan.expect("clips enter this path only for native carry");
+            let base = match vstate1.as_ref() {
+                Some(state) => VideoTokenState::from_i2v(state, video_pos1)?,
+                None => VideoTokenState::base(&vlat1, video_pos1)?,
+            };
+            let start = i32::try_from(plan.start_frame()).map_err(|_| {
+                Error::Msg("LTX-2.3 appended clip start exceeds native range".into())
+            })?;
+            let clips = clips
+                .iter()
+                .map(|clip| {
+                    let frame_idx = clip.frame_idx.checked_add(start).ok_or_else(|| {
+                        Error::Msg("LTX-2.3 appended clip position exceeds native range".into())
+                    })?;
+                    Ok(StageClip { frame_idx, ..*clip })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let tokens = append_iclora_clips(base, &clips, plan.geometry().fps as f32)?;
+            let (output, audio) = denoise_av_tokens_with_carry(
+                dit,
+                &tokens,
+                audio_start1,
+                video_ctx,
+                audio_ctx,
+                audio_pos,
+                stage1_sigmas,
+                cancel,
+                on_step,
+                Some(&stage_one_scales),
+                needs_exact_video,
+                audio_hold1.as_ref(),
+            )?;
+            let video = generated_grid(&output, &vlat1)?;
+            (video, audio)
+        }
         crate::dev_sampler::TransformerVariant::Distilled => match (sampler, vstate1.as_ref()) {
             (Some(name), None) => denoise_av_curated_with_scales(
                 dit,
@@ -1935,10 +2122,10 @@ pub fn generate_av_latents_for_variant(
                 },
                 Some(&stage_one_scales),
             )?,
-            _ => denoise_av_with_scales(
+            _ => denoise_av_with_carry(
                 dit,
                 &vlat1,
-                audio_s1_noise,
+                audio_start1,
                 video_ctx,
                 audio_ctx,
                 video_pos1,
@@ -1948,9 +2135,20 @@ pub fn generate_av_latents_for_variant(
                 cancel,
                 on_step,
                 Some(&stage_one_scales),
+                needs_exact_video,
+                audio_hold1.as_ref(),
             )?,
         },
     };
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled);
+    }
+    let layout = plan.and_then(LtxCarryPlan::capture_layout);
+    let first_capture = layout
+        .map(|layout| continuity::capture_stage(layout, &v, &a))
+        .transpose()?;
+    drop(vstate1);
+    drop(audio_hold1);
     // Guard stage transitions per stream: video spatially upsamples + renoises; audio renoises only (PIPE-4).
     let v_tr = stage2_video_transition(384 * 1024 * 1024)?;
     let a_tr = stage2_audio_transition()?;
@@ -1965,7 +2163,7 @@ pub fn generate_av_latents_for_variant(
         BoundaryState::CleanEstimate { latent: clean, .. } => {
             let v = upsample_latents(&clean, upsampler, latent_mean, latent_std)
                 .map_err(mlx_gen::gen_core::Error::from)?;
-            let out = match stage_keyframe_state(&v, video_keyframes, false)
+            let out = match video_state(&v, LtxCarryStage::Stage2)
                 .map_err(mlx_gen::gen_core::Error::from)?
             {
                 Some(st) => {
@@ -1988,6 +2186,7 @@ pub fn generate_av_latents_for_variant(
         Err(err) => return Err(err.into()),
         _ => unreachable!(),
     };
+    let mut audio_hold2 = None;
     let BoundaryState::XSigma(a) = apply_mlx_stream_transition(
         StreamId::Audio,
         &a_tr,
@@ -1995,13 +2194,24 @@ pub fn generate_av_latents_for_variant(
             latent: a,
             source: EstimateSource::EndpointEvaluation,
         },
-        |clean_a| renoise(&clean_a, audio_s2_noise, STAGE2_SIGMAS[0]),
+        |clean_a| {
+            audio_hold2 = audio_hold(
+                &clean_a,
+                audio_s2_noise,
+                STAGE2_SIGMAS[0],
+                LtxCarryStage::Stage2,
+            )?;
+            match audio_hold2.as_ref() {
+                Some(hold) => Ok(hold.latent.clone()),
+                None => renoise(&clean_a, audio_s2_noise, STAGE2_SIGMAS[0]),
+            }
+        },
     )?
     else {
         unreachable!();
     };
     let stage_two_scales = ScaleContext::new().with_pass(1);
-    match (sampler, vstate2.as_ref()) {
+    let (video, audio) = match (sampler, vstate2.as_ref()) {
         (Some(name), None) => denoise_av_curated_with_scales(
             dit,
             name,
@@ -2023,7 +2233,7 @@ pub fn generate_av_latents_for_variant(
             },
             Some(&stage_two_scales),
         ),
-        _ => denoise_av_with_scales(
+        _ => denoise_av_with_carry(
             dit,
             &vlat2,
             &a,
@@ -2036,8 +2246,17 @@ pub fn generate_av_latents_for_variant(
             cancel,
             on_step,
             Some(&stage_two_scales),
+            needs_exact_video,
+            audio_hold2.as_ref(),
         ),
+    }?;
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled);
     }
+    if let (Some(carry), Some(layout), Some(first)) = (carry.as_mut(), layout, first_capture) {
+        carry.stages = Some([first, continuity::capture_stage(layout, &video, &audio)?]);
+    }
+    Ok((video, audio))
 }
 
 /// A stage-1 in-context conditioning clip (extend_clip / video_bridge): the source clip VAE-encoded at
@@ -2073,6 +2292,16 @@ fn append_iclora_clips(
         )?;
     }
     Ok(state)
+}
+
+fn generated_grid(state: &VideoTokenState, grid: &Array) -> Result<Array> {
+    let [_, channels, frames, height, width] =
+        <[i32; 5]>::try_from(grid.shape()).expect("video grid");
+    let indices: Vec<i32> = (0..state.target_tokens).collect();
+    let generated = state
+        .latent
+        .take_axis(Array::from_slice(&indices, &[state.target_tokens]), 1)?;
+    unpatchify_grid(&generated, channels, frames, height, width)
 }
 
 /// The full 2-stage **IC-LoRA** (keyframe-append) A/V pipeline for extend_clip / video_bridge: stage-1
@@ -2403,17 +2632,18 @@ mod tests {
 
     #[test]
     fn native_and_curated_denoisers_receive_the_stage_adapter_scales() {
-        let body = fn_body("generate_av_latents_for_variant");
+        let body = fn_body("generate_av_latents_with_carry");
         let (first, second) = body
             .split_once("let stage_two_scales = ScaleContext::new().with_pass(1)")
             .expect("AV stage two must select adapter pass 1");
         assert!(first.contains("let stage_one_scales = ScaleContext::new().with_pass(0)"));
         assert!(first.contains("denoise_av_dev_with_scales("));
         assert!(first.contains("denoise_av_curated_with_scales("));
-        assert!(first.contains("denoise_av_with_scales("));
-        assert_eq!(first.matches("Some(&stage_one_scales)").count(), 3);
+        assert!(first.contains("denoise_av_with_carry("));
+        assert!(first.contains("denoise_av_tokens_with_carry("));
+        assert_eq!(first.matches("Some(&stage_one_scales)").count(), 4);
         assert!(second.contains("denoise_av_curated_with_scales("));
-        assert!(second.contains("denoise_av_with_scales("));
+        assert!(second.contains("denoise_av_with_carry("));
         assert_eq!(second.matches("Some(&stage_two_scales)").count(), 2);
         assert!(!body.contains("set_lora_pass("));
     }

@@ -42,6 +42,7 @@ pub mod bundle;
 pub mod conditioning;
 pub mod config;
 pub mod connector;
+mod continuity;
 pub mod convert;
 pub mod dev_sampler;
 pub mod dfr;

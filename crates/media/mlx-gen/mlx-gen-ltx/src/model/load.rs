@@ -184,6 +184,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
     let gemma_dir = resolve_gemma_dir(spec.text_encoder.as_ref())?;
     // Selectively quantize the Gemma backbone iff the snapshot's `config.json` says so (the reference
     // `apply_quantization` path; sc-2686). The default `…-bf16` snapshot ⇒ `None` ⇒ dense bf16 TE.
+    let carry_weights = crate::continuity::CarryWeights::new(spec, root, &gemma_dir);
     let gemma_quant = resolve_gemma_quant(&gemma_dir)?;
     for f in ["connector.safetensors", "transformer.safetensors"] {
         if !root.join(f).exists() {
@@ -308,6 +309,7 @@ pub fn load(spec: &LoadSpec) -> Result<Box<dyn Generator>> {
         memory_strategy,
         memory_tier,
         memory_overlay,
+        carry_weights: Some(carry_weights),
         tokenizer: Tokenizer::Gemma3(tokenizer),
         transformer_path: root.join("transformer.safetensors"),
         config,
@@ -556,6 +558,7 @@ pub(super) fn build_ltx25(
         memory_strategy: Some(memory_strategy),
         memory_tier: Some(memory_tier),
         memory_overlay: None,
+        carry_weights: None,
         tokenizer: Tokenizer::Gemma4(tokenizer),
         transformer_path: bundle
             .require(LtxComponent::Transformer)?
