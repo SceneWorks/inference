@@ -275,6 +275,7 @@ pub(crate) fn generator_with(dit_dir: &str, load_shape: mlx_gen::gen_core::LoadS
         veda_component: None,
         veda_report: Default::default(),
         descriptor: descriptor(),
+        reference_enabled: true,
         root: PathBuf::from("/snap"),
         dit_dir: PathBuf::from(dit_dir),
         text_encoder_dir: PathBuf::from("/snap/text_encoder"),
@@ -352,6 +353,62 @@ fn weightless_snapshot(root: &Path) {
         shard.write_all(header.as_bytes()).unwrap();
         shard.set_len(bytes).expect("sparse shard");
     }
+}
+
+#[test]
+fn base_scope_loads_a_q8_split_without_reading_a_reference_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    for probe in [
+        "vae/config.json",
+        "audio_vae/config.json",
+        "tokenizer/tokenizer.json",
+        "FL2VA/audio_vae/config.json",
+        "FL2VA/audio_vae/config.yaml",
+        "FL2VA/audio_vae/metadata.json",
+    ] {
+        let path = root.path().join("snapshot").join(probe);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"{}").unwrap();
+    }
+    let base = root.path().join("tier/transformer");
+    let text = root.path().join("tier/text_encoder");
+    for path in [&base, &text] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(
+            path.join("config.json"),
+            br#"{"quantization":{"bits":8,"group_size":64}}"#,
+        )
+        .unwrap();
+    }
+    let mut spec = LoadSpec::new(WeightsSource::Dir(root.path().join("snapshot")))
+        .with_component(DIT_COMPONENT, WeightsSource::Dir(base))
+        .with_component(TEXT_ENCODER_COMPONENT, WeightsSource::Dir(text))
+        .with_quant(Quant::Q8)
+        .with_load_shape(mlx_gen::gen_core::LoadShape::DeferredMaterialization);
+    spec.bind_source_inventory(mlx_gen::gen_core::SourceInventory::capture(&spec).unwrap())
+        .unwrap();
+
+    let provider = load_base(&spec).expect("only Base and its shared sources are needed");
+    assert!(provider.supports_video_windows());
+    let mut req = GenerationRequest {
+        prompt: "a Base-only timeline".into(),
+        width: 384,
+        height: 224,
+        ..Default::default()
+    };
+    req.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Base);
+    provider.validate(&req).unwrap();
+    req.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Reference);
+    assert!(provider
+        .validate(&req)
+        .unwrap_err()
+        .to_string()
+        .contains("Base-only"));
+    assert!(load(&spec)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains(REFERENCE_DIT_PARTITION));
 }
 
 #[test]

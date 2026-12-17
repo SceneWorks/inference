@@ -22,7 +22,7 @@ use mlx_gen::media::Image;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::continuity_real::{proof_spec, required_path, HEIGHT, STEPS, WIDTH};
+use super::continuity_real::{base_proof_spec, required_path, HEIGHT, STEPS, WIDTH};
 
 const TIMELINE: usize = 482;
 const WINDOW: usize = 192;
@@ -449,8 +449,9 @@ fn h3_native_windows_real() {
         .prefix("native-window-proof-")
         .tempdir_in(&output)
         .unwrap();
-    let (spec, _) = proof_spec(&output);
-    let generator = mlx_gen_minimax_h3::load(&spec).expect("load authenticated Q8 MiniMax-H3");
+    let spec = base_proof_spec(&output);
+    let generator =
+        mlx_gen_minimax_h3::model::load_base(&spec).expect("load authenticated Q8 MiniMax-H3");
     assert!(matches!(
         mlx_rs::Stream::task_local_or_default()
             .get_device()
@@ -501,7 +502,8 @@ fn h3_native_windows_real() {
     verify_wav(&baseline_audio, &baseline_receipt["output"]["audio"]).unwrap();
 
     drop(generator);
-    let generator = mlx_gen_minimax_h3::load(&spec).expect("open an independent replay provider");
+    let generator =
+        mlx_gen_minimax_h3::model::load_base(&spec).expect("open an independent replay provider");
     let mut verify = VerificationSink {
         cancel_on_checkpoint: None,
     };
