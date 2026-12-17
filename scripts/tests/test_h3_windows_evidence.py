@@ -1,0 +1,110 @@
+"""CPU-only coverage of native H3 continuous proof evidence contracts."""
+
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+import zlib
+
+from scripts.ci import h3_windows_evidence as evidence
+
+
+def pairs(items):
+    return [list(pair) for pair in sorted(items)]
+
+
+def receipt():
+    audio = {"sample_rate": 32_000, "channels": 2, "samples_per_channel": 642_667,
+             "pcm_sha256": "a" * 64, "peak_abs": 0.5, "rms": 0.5}
+    output = {"frames": 482, "video_sha256": "b" * 64, "audio": audio}
+    uninterrupted = {
+        "early_evaluations": pairs(evidence.EARLY), "late_evaluations": pairs(evidence.LATE),
+        "fusions": pairs(evidence.FUSIONS), "max_weight_sum_error": 1e-7,
+        "elapsed_seconds": 100.0, "output": output,
+    }
+    resumed = {
+        "early_evaluations": [], "late_evaluations": [[0, 3], [1, 3], [2, 3]],
+        "fusions": [[1, 3], [2, 3]], "max_weight_sum_error": 1e-7,
+        "elapsed_seconds": 20.0, "output": deepcopy(output),
+    }
+    return {
+        "schema_version": 1, "backend": "mlx", **evidence.GEOMETRY,
+        "windows": [{"start_frame": start, "physical_frames": 192, "valid_frames": frames,
+                     "seed": i + 7534, "prompt": f"moving dialogue {i}"}
+                    for i, (start, frames) in enumerate(zip(evidence.STARTS, evidence.VALID_FRAMES))],
+        "checkpoint": {"completed_late_steps": 1, "sha256": "c" * 64, "bytes": 1024,
+                       **dict.fromkeys(evidence.CHECKPOINT_FLAGS, True)},
+        "uninterrupted": uninterrupted, "resumed": resumed,
+    }
+
+
+class H3WindowsEvidence(unittest.TestCase):
+    def test_exact_beyond_cap_scenario_and_independent_resume(self):
+        data = receipt()
+        expected = evidence.verify_receipt(data, "mlx")
+        self.assertEqual(expected["frames"], 482)
+        self.assertEqual(expected["audio"]["samples_per_channel"], 642_667)
+        mutations = (
+            ("late_evaluations", [[0, 3], [1, 3], [1, 3]]),
+            ("early_evaluations", [[0, 0]]),
+            ("fusions", [[1, 3]]),
+            ("max_weight_sum_error", 0.01),
+        )
+        for key, invalid in mutations:
+            with self.subTest(key=key):
+                mutated = receipt()
+                mutated["resumed"][key] = invalid
+                with self.assertRaises(ValueError):
+                    evidence.verify_receipt(mutated, "mlx")
+        data["resumed"]["output"]["audio"]["pcm_sha256"] = "e" * 64
+        with self.assertRaisesRegex(ValueError, "differs from the uninterrupted stream"):
+            evidence.verify_receipt(data, "mlx")
+
+    def test_rejects_uncropped_timeline_and_unverified_checkpoint(self):
+        data = receipt()
+        data["windows"][2]["valid_frames"] = 192
+        with self.assertRaisesRegex(ValueError, "final crop"):
+            evidence.verify_receipt(data, "mlx")
+        for flag in evidence.CHECKPOINT_FLAGS:
+            with self.subTest(flag=flag):
+                data = receipt()
+                data["checkpoint"][flag] = False
+                with self.assertRaisesRegex(ValueError, "verified first late checkpoint"):
+                    evidence.verify_receipt(data, "mlx")
+
+    def test_decodes_moving_previews_and_replays_real_pcm_hash(self):
+        data = receipt()
+        frames = 642_667
+        samples = struct.pack("<ff", 0.5, -0.5) * frames
+        for key in ("uninterrupted", "resumed"):
+            data[key]["output"]["audio"]["pcm_sha256"] = hashlib.sha256(samples).hexdigest()
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "windows_receipt.json").write_text(json.dumps(data), encoding="utf-8")
+            projection = (Path(evidence.__file__).resolve().parents[2] /
+                          "crates/contracts/gen-core-h3/src/h3_q8_proof_inventory.json")
+            (directory / "h3-q8-source.json").write_bytes(projection.read_bytes())
+
+            def chunk(name, data):
+                return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+
+            width, height = 768, 336
+            scanline = b"\0" + b"".join(bytes([n, n, n]) * 192 for n in (0, 32, 64, 128))
+            png = (b"\x89PNG\r\n\x1a\n"
+                   + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                   + chunk(b"IDAT", zlib.compress(scanline * height)) + chunk(b"IEND", b""))
+            (directory / "windows_contact_sheet.png").write_bytes(png)
+            wav = directory / "continuous.wav"
+            header = struct.pack("<4sI8sIHHIIHHH4sII4sI", b"RIFF", 50 + len(samples),
+                                 b"WAVEfmt ", 18, 3, 2, 32_000, 256_000, 8, 32, 0,
+                                 b"fact", 4, frames, b"data", len(samples))
+            wav.write_bytes(header + samples)
+            self.assertEqual(evidence.verify_artifacts(directory, "mlx")["frames"], 482)
+            with wav.open("r+b") as stream:
+                stream.seek(58)
+                stream.write(struct.pack("<f", -0.5))  # Same peak and RMS, wrong samples.
+            with self.assertRaisesRegex(ValueError, "native PCM digest"):
+                evidence.verify_artifacts(directory, "mlx")
