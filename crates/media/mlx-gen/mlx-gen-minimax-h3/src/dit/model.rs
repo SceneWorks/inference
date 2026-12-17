@@ -1270,6 +1270,12 @@ impl JointDit {
         Ok(())
     }
 
+    pub(crate) fn applied_scene_front(&self, step: usize) -> bool {
+        self.protected_video
+            .as_ref()
+            .is_some_and(|protection| protection.applied.borrow().front_steps.contains(&step))
+    }
+
     pub(crate) fn record_protection(
         &self,
         carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,

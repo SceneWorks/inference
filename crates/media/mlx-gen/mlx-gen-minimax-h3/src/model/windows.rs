@@ -1,7 +1,8 @@
 //! Native MLX conditioning, prediction and decode for the shared H3 timeline sampler.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use gen_core_h3::h3_continuity::{seal_weights_with_sources, H3CarryWeightSeal};
 use gen_core_h3::h3_task::H3TaskResolution;
@@ -109,11 +110,12 @@ impl MiniMaxH3 {
             task,
             resolution,
             patch: cfg.patch_size,
+            text_features: cfg.text_dim as u64,
             transformer_window,
             packed,
             schedule,
             adaln,
-            workspace: job.workspace.clone(),
+            staging_root: None,
             scratch: None,
             staged: BTreeMap::new(),
             model: None,
@@ -149,11 +151,12 @@ struct WindowBackend<'a> {
     task: MiniMaxH3Task,
     resolution: H3TaskResolution,
     patch: [i32; 3],
+    text_features: u64,
     transformer_window: Option<u32>,
     packed: H3CarryGeometry,
     schedule: JointSchedule,
     adaln: TimestepSchedule,
-    workspace: PathBuf,
+    staging_root: Option<PathBuf>,
     scratch: Option<tempfile::TempDir>,
     staged: BTreeMap<usize, VideoLayout>,
     model: Option<JointDit>,
@@ -179,9 +182,11 @@ impl WindowBackend<'_> {
         // Conditioning and the DiT use the same residency boundary as ordinary generation.
         release((self.active.take(), self.model.take()));
         if self.scratch.is_none() {
-            let dir = tempfile::Builder::new()
-                .prefix("mlx-conditioning-")
-                .tempdir_in(&self.workspace)?;
+            let dir = tempfile::Builder::new().prefix("attempt-").tempdir_in(
+                self.staging_root
+                    .as_ref()
+                    .expect("the job owns its staging root"),
+            )?;
             self.scratch = Some(dir);
         }
         self.req.prompt.clear();
@@ -189,7 +194,7 @@ impl WindowBackend<'_> {
         self.req.seed = Some(window.seed);
         self.req.frames = Some(window.frames as u32);
         let geometry = self.native_geometry(window)?;
-        let prepared = if self.resolution.is_composed() {
+        let mut prepared = if self.resolution.is_composed() {
             let references = request_references(&self.req)?;
             self.provider.prepare_composed_conditioning(
                 &self.req,
@@ -212,8 +217,13 @@ impl WindowBackend<'_> {
         if window.index == 0 {
             self.origin = Some(prepared.layout.pack(&geometry, self.patch)?.media_origin());
         }
+        // The tag sequence can be long for image/video references. Spill it with the context,
+        // leaving only the compact reference and anchor geometry on the host across a sweep.
+        let text_tags = std::mem::take(prepared.layout.text_tags_mut());
+        let text_tags = Array::from_slice(&text_tags, &[text_tags.len() as i32]);
         let entries = [
             ("context", Some(&prepared.context)),
+            ("text_tags", Some(&text_tags)),
             ("video", prepared.video.as_ref()),
             ("audio", prepared.audio.as_ref()),
             ("blurred", prepared.blurred_video.as_ref()),
@@ -247,13 +257,18 @@ impl WindowBackend<'_> {
         self.req.prompt.push_str(&window.prompt);
         self.req.seed = Some(window.seed);
         let geometry = self.native_geometry(window)?;
-        let mut layout = self.staged[&window.index].pack(&geometry, self.patch)?;
+        let mut inputs = Array::load_safetensors(self.scratch_file(window.index))?;
+        let text_tags = inputs
+            .remove("text_tags")
+            .ok_or_else(|| Error::Msg("minimax-h3 windows: staged text tags are missing".into()))?;
+        let mut layout_spec = self.staged[&window.index].clone();
+        *layout_spec.text_tags_mut() = mlx_gen::array::host_i32(&text_tags)?;
+        let mut layout = layout_spec.pack(&geometry, self.patch)?;
         layout.place_window_targets(
             self.origin.expect("window zero established the clock"),
             window.video_latents.start,
             window.audio_latents.start,
         )?;
-        let mut inputs = Array::load_safetensors(self.scratch_file(window.index))?;
         let context = inputs
             .remove("context")
             .ok_or_else(|| Error::Msg("minimax-h3 windows: staged context is missing".into()))?;
@@ -453,6 +468,68 @@ impl H3WindowBackend for WindowBackend<'_> {
         })
     }
 
+    fn begin(&mut self, workspace: &Path) -> GenResult<()> {
+        let root = workspace.join(".mlx-h3-conditioning-v1");
+        match fs::create_dir(&root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&root)?.file_type().is_dir()
+                    || fs::canonicalize(&root)? != root
+                {
+                    return Err(GenError::Msg(
+                        "minimax-h3 windows: invalid conditioning scratch directory".into(),
+                    ));
+                }
+                // The shared scheduler holds the exclusive job lock. Only delete recognized
+                // private output from an earlier process that did not get to run TempDir::drop.
+                remove_stale_conditioning(&root)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.staging_root = Some(root);
+        Ok(())
+    }
+
+    fn extra_workspace_bytes(&self) -> GenResult<u64> {
+        let request = mlx_gen::gen_core::veda::workspace::Request::from(&self.req);
+        let curve = gen_core_h3::h3_refmod::request_step_curve(&self.req).is_some();
+        let width = self
+            .text_features
+            .max((self.packed.video_features * (1 + usize::from(curve))) as u64)
+            .max(self.packed.audio_features as u64)
+            + 1; // per-text-row tag alongside context
+        self.plan.windows().iter().try_fold(0_u64, |total, window| {
+            let geometry = mlx_gen::gen_core::veda::workspace::Request {
+                width: self.packed.width,
+                height: self.packed.height,
+                frames: window.frames as u32,
+                prompt: &window.prompt,
+                trailing_scene: false, // built and discarded in the model view
+                ..request
+            };
+            let (rows, _) = gen_core_h3::veda::workspace::h3_row_bound_with_patch(
+                geometry,
+                self.patch.map(|extent| extent as usize),
+            )?;
+            let targets = window.video_latents.len() * self.packed.video_rows_per_latent
+                + window.audio_latents.len() * self.packed.audio_channels;
+            // At most five safetensors headers plus shape/offset metadata in a single file.
+            rows.saturating_sub(targets as u64)
+                .checked_mul(width * 4) // conservative even for BF16 conditioning
+                .and_then(|bytes| bytes.checked_add(4096))
+                .and_then(|bytes| total.checked_add(bytes))
+                .ok_or_else(|| {
+                    GenError::Msg("minimax-h3 windows: conditioning reserve overflows".into())
+                })
+        })
+    }
+
+    fn applied_scene_front(&self, step: usize) -> bool {
+        self.model
+            .as_ref()
+            .is_some_and(|model| model.applied_scene_front(step))
+    }
+
     fn carry_weights_identity(&self) -> Option<[u8; 32]> {
         Some(self.seal.digest())
     }
@@ -484,4 +561,36 @@ impl H3WindowBackend for WindowBackend<'_> {
         let audio = fit_audio_to_sample_count(audio, &geometry, sample_count)?;
         Ok(H3WindowDecoded { frames, audio })
     }
+}
+
+fn remove_stale_conditioning(root: &Path) -> GenResult<()> {
+    for attempt in fs::read_dir(root)? {
+        let attempt = attempt?;
+        if !attempt.file_type()?.is_dir()
+            || !attempt
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("attempt-"))
+        {
+            return Err(GenError::Msg(
+                "minimax-h3 windows: unknown entry in conditioning scratch".into(),
+            ));
+        }
+        for file in fs::read_dir(attempt.path())? {
+            let file = file?;
+            let typed = file.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix("conditioning-")
+                    .and_then(|name| name.strip_suffix(".safetensors"))
+                    .is_some_and(|index| index.parse::<usize>().is_ok())
+            });
+            if !typed || !file.file_type()?.is_file() {
+                return Err(GenError::Msg(
+                    "minimax-h3 windows: unknown staged conditioning file".into(),
+                ));
+            }
+            fs::remove_file(file.path())?;
+        }
+        fs::remove_dir(attempt.path())?;
+    }
+    Ok(())
 }
