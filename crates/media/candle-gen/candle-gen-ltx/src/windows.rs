@@ -260,7 +260,7 @@ impl NativeWindows<'_> {
     fn prepare_conditioning(&mut self) -> CResult<()> {
         self.release_warm_components()?;
         let windows = &self.plan.windows()[..self.conditioning_count];
-        let mut used = 0;
+        let mut used = 0u64;
         {
             let (te, tokenizer, _) = self.pipe.load_phase1_text_encoder()?;
             // Reuse exact matching prompts while keeping only the current context in memory.
@@ -634,10 +634,14 @@ impl LtxWindowBackend for NativeWindows<'_> {
         scene: Option<&LtxWindowScene>,
     ) -> gen_core::Result<LtxWindowLatents> {
         let result = self.predict_window(window, step, latents, clean_motion, scene)?;
+        let stage = match step.stage {
+            LtxCarryStage::Stage1 => 1,
+            LtxCarryStage::Stage2 => 2,
+        };
         candle_gen::execution::policy(
             "ltx23_window_evaluation",
             serde_json::json!({
-                "window": window.index, "stage": step.stage, "step": step.index, "phase": step.phase,
+                "window": window.index, "stage": stage, "step": step.index, "phase": step.phase,
                 "clean_motion_video_planes": self.clean_motion.0,
                 "clean_motion_audio_latents": self.clean_motion.1,
                 "scene_front_applied": self.scene_applied,
