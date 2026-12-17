@@ -402,6 +402,31 @@ fn edit_and_corruption_fail_strict_recovery_then_recompute_dependencies() {
 }
 
 #[test]
+fn changing_the_blend_control_reuses_early_and_first_late_predictions() {
+    let staged = tempfile::tempdir().unwrap();
+    let req = request();
+    let mut job = job(staged.path());
+    job.pause_after_blend_step = Some(1);
+    execute(
+        &req,
+        &job,
+        &mut Backend::default(),
+        &mut Evidence::default(),
+    )
+    .unwrap();
+    job.blend_strength = 0.25;
+    job.require_resume_after_blend_step = Some(1);
+    let mut refused = Evidence::default();
+    assert!(execute(&req, &job, &mut Backend::default(), &mut refused).is_err());
+    assert!(refused.events.is_empty());
+    job.require_resume_after_blend_step = None;
+    let mut recomputed = Evidence::default();
+    execute(&req, &job, &mut Backend::default(), &mut recomputed).unwrap();
+    assert!(recomputed.events.is_empty());
+    assert_eq!(recomputed.fusions.len(), 3);
+}
+
+#[test]
 fn preview_and_cancellation_do_not_publish_final_media() {
     let staged = tempfile::tempdir().unwrap();
     let mut job = job(staged.path());
