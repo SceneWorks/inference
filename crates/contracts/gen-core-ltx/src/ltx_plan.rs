@@ -7,7 +7,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use gen_core::ltx_continuity::LtxCarryGeometry;
+use gen_core::ltx_continuity::{
+    LtxCarryGeometry, LTX_CARRY_AUDIO_HZ, LTX_CARRY_MAX_FRAMES, LTX_CARRY_SPATIAL_SCALE,
+    LTX_CARRY_STEPS, LTX_CARRY_TEMPORAL_SCALE, LTX_CARRY_VIDEO_CHANNELS,
+};
 use gen_core::multistream::{
     build_multistream_phase_live_set, build_stream_transition_live_set, LearnedUpsamplerComponent,
     PerTokenTimePolicy, ResolvedSchedule, ScheduleSource, StreamBundleSpec, StreamGeometry,
@@ -33,22 +36,24 @@ pub const LTX_STAGE2_SIGMAS: [f32; 4] = [0.909_375, 0.725, 0.421_875, 0.0];
 /// DFR temporal-round sigma schedule (`4` outer steps, RF ancestral `eta = 0.5`).
 pub const LTX_TEMPORAL_SIGMAS: [f32; 5] = [0.975, 0.909_375, 0.725, 0.421_875, 0.0];
 
-pub const LTX_NATIVE_DISTILLED_STEPS: u32 = LTX_STAGE1_SIGMAS.len() as u32 - 1;
-pub const LTX_STAGE2_STEPS: u32 = LTX_STAGE2_SIGMAS.len() as u32 - 1;
+pub const LTX_NATIVE_DISTILLED_STEPS: u32 = LTX_CARRY_STEPS[0];
+pub const LTX_STAGE2_STEPS: u32 = LTX_CARRY_STEPS[1];
+const _: () = assert!(LTX_STAGE1_SIGMAS.len() as u32 == LTX_NATIVE_DISTILLED_STEPS + 1);
+const _: () = assert!(LTX_STAGE2_SIGMAS.len() as u32 == LTX_STAGE2_STEPS + 1);
 pub const LTX_DEV_STEPS: u32 = 30;
-pub const LTX_SPATIAL_SCALE: u32 = 32;
-pub const LTX_TEMPORAL_SCALE: u32 = 8;
+pub const LTX_SPATIAL_SCALE: u32 = LTX_CARRY_SPATIAL_SCALE as u32;
+pub const LTX_TEMPORAL_SCALE: u32 = LTX_CARRY_TEMPORAL_SCALE as u32;
 pub const LTX_SIZE_MULTIPLE: u32 = 2 * LTX_SPATIAL_SCALE;
-pub const LTX_MAX_FRAMES: u32 = 1025;
-pub const LTX_LATENT_CHANNELS: u16 = 128;
-pub const LTX_AUDIO_LATENT_CHANNELS: u16 = 8;
-pub const LTX_AUDIO_MEL_BINS: u16 = 16;
+pub const LTX_MAX_FRAMES: u32 = LTX_CARRY_MAX_FRAMES;
+pub const LTX_LATENT_CHANNELS: u16 = LTX_CARRY_VIDEO_CHANNELS;
+pub const LTX_AUDIO_LATENT_CHANNELS: u16 = LtxCarryGeometry::AUDIO_ROW_SHAPE[0] as u16;
+pub const LTX_AUDIO_MEL_BINS: u16 = LtxCarryGeometry::AUDIO_ROW_SHAPE[1] as u16;
 
 pub const LTX_SPATIAL_UPSAMPLER_COMPONENT_NAME: &str = "ltx_spatial_upsampler_x2";
 pub const LTX_TEMPORAL_UPSAMPLER_COMPONENT_NAME: &str = "ltx_temporal_upsampler_x2";
 pub const LTX_UPSAMPLER_NORMALIZATION: &str = "vae_per_channel_denorm_renorm";
 
-const AUDIO_LATENTS_PER_SECOND: f64 = 25.0;
+const AUDIO_LATENTS_PER_SECOND: f64 = LTX_CARRY_AUDIO_HZ as f64;
 
 fn py_round(x: f64) -> i64 {
     if !x.is_finite() {
