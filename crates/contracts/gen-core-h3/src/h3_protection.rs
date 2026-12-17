@@ -454,6 +454,17 @@ pub(crate) fn validate_window_options(
             "context noise strength must be finite and in 0..=1",
         ));
     }
+    match options.scene {
+        H3SceneSource::Replace(_) if options.front.is_none() && options.trailing.is_none() => {
+            return Err(invalid(
+                "a replacement scene requires a front or trailing anchor",
+            ));
+        }
+        H3SceneSource::Reset => {
+            return Err(invalid("scene reset requires an explicit cut or new capture; remove Reset to inherit this timeline's first window"));
+        }
+        _ => {}
+    }
     let anchors = [options.front, options.trailing];
     if anchors
         .iter()

@@ -641,6 +641,35 @@ impl H3RenderPlan {
         domain: H3BudgetDomainKey,
         envelope: H3EnvelopeSpec,
     ) -> Result<Self> {
+        Self::from_video_request_with_keyframe_policy(
+            req, width, height, frames, domain, envelope, false,
+        )
+    }
+
+    /// Price and validate a physical continuous window whose attached keyframes have already
+    /// been resolved to local frame positions by the logical timeline.
+    pub fn from_window_video_request_with_geometry(
+        req: &GenerationRequest,
+        width: u32,
+        height: u32,
+        frames: u32,
+        domain: H3BudgetDomainKey,
+        envelope: H3EnvelopeSpec,
+    ) -> Result<Self> {
+        Self::from_video_request_with_keyframe_policy(
+            req, width, height, frames, domain, envelope, true,
+        )
+    }
+
+    fn from_video_request_with_keyframe_policy(
+        req: &GenerationRequest,
+        width: u32,
+        height: u32,
+        frames: u32,
+        domain: H3BudgetDomainKey,
+        envelope: H3EnvelopeSpec,
+        interior_keyframes: bool,
+    ) -> Result<Self> {
         if req.prompt.trim().is_empty() {
             return Err(Error::Msg("minimax_h3: prompt must not be empty".into()));
         }
@@ -694,7 +723,12 @@ impl H3RenderPlan {
                 )));
             }
         }
-        if !keyframes.is_empty() {
+        if interior_keyframes {
+            crate::h3_windows::resolve_window_keyframes(
+                keyframes.iter().map(|kf| kf.frame_idx),
+                frames as usize,
+            )?;
+        } else if !keyframes.is_empty() {
             resolve_keyframe_slots(keyframes.iter().map(|kf| kf.frame_idx), frames as usize)?;
         }
 
