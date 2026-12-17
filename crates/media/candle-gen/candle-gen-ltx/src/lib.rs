@@ -196,7 +196,10 @@ enum TextEncoder {
 impl TextEncoder {
     fn encode_both(&self, input_ids: &Tensor, mask01: &[u32]) -> CResult<(Tensor, Tensor)> {
         match self {
-            Self::Gemma3(te) => Ok(te.encode_both(input_ids, mask01)?),
+            Self::Gemma3(te) => Ok(__model_proof_output!(
+                te.encode_both(input_ids, mask01),
+                pair
+            )?),
             Self::Gemma4(te) => Ok(te.encode_both(input_ids, mask01)?),
         }
     }
@@ -1619,6 +1622,8 @@ impl Pipeline {
                 }
             }
         };
+        #[cfg(feature = "model-inference-proof")]
+        __model_proof_device!(&decoded);
         let images = pipeline::frames_to_images(&decoded)?;
         // Audio decode only when the audio chain is loaded (the dense bundle); the packed MLX tier is
         // video-only (sc-9545) — its audio VAE/vocoder are a separate ingestion slice.
@@ -3529,7 +3534,10 @@ pub(crate) fn component_footprint(spec: &LoadSpec) -> gen_core::Result<PerCompon
                 + spec_upsampler_file(spec, &paths.tier_dir)
                     .map(gen_core::safetensors_path_bytes)
                     .unwrap_or(0),
-            vae: tier_file("vae_decoder.safetensors") + tier_file("vae_encoder.safetensors"),
+            vae: tier_file("vae_decoder.safetensors")
+                + tier_file("vae_encoder.safetensors")
+                + tier_file("audio_vae.safetensors")
+                + tier_file("vocoder.safetensors"),
         });
     }
     Ok(PerComponentBytes {
@@ -5598,8 +5606,8 @@ mod tests {
             ("connector.safetensors", 700),         // loaded
             ("vae_decoder.safetensors", 300),       // loaded
             ("vae_encoder.safetensors", 9_000),     // loaded for video conditioning
-            ("audio_vae.safetensors", 8_000),       // NOT loaded
-            ("vocoder.safetensors", 7_000),         // NOT loaded
+            ("audio_vae.safetensors", 8_000),       // loaded for audible continuity
+            ("vocoder.safetensors", 7_000),         // loaded for audible continuity
             ("upsampler.safetensors", 6_000),       // loaded for stage two
         ] {
             std::fs::File::create(tier.join(name))
@@ -5619,9 +5627,12 @@ mod tests {
         let fp = component_footprint(&spec).expect("footprint");
 
         assert_eq!(fp.dit, 11_700, "transformer + connector + upsampler");
-        assert_eq!(fp.vae, 9_300, "decoder + conditioning encoder");
+        assert_eq!(
+            fp.vae, 24_300,
+            "video + conditioning + continuity audio codecs"
+        );
         assert_eq!(fp.text_encoder, 4_000, "the sibling gemma/ dir");
-        assert_eq!(fp.text_encoder + fp.dit + fp.vae, 25_000);
+        assert_eq!(fp.text_encoder + fp.dit + fp.vae, 40_000);
     }
 
     /// An unresolvable snapshot reports NO SIGNAL rather than erroring: the footprint is a pre-load
