@@ -83250,6 +83250,108 @@
     "package": "candle-gen-minimax-h3",
     "target": "candle_gen_minimax_h3",
     "target_kind": "lib",
+    "fqn": "model::windows_model_proof::h3_candle_windows_real",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/windows_model_proof.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Official H3 codecs/tokenizer plus immutable 137ce668 Q8 Base DiT and text encoder. Both providers resolve Base t2va with text-only conditioning. Three native 192-frame windows with independently observed early handoffs and late fusion. Exact 482-frame media clock and checkpoint replay.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/windows_model_proof.rs::model::windows_model_proof::h3_candle_windows_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE"
+    ],
+    "output_contract": "Verify the exact window plan, the clean bootstrap first plane, applied delayed front anchors, clean AV predecessor contexts, early and late evaluations, normalized fusion with substituted velocities excluded, checkpoint refusals, bit-identical replay, and per-span PCM and RGB motion readback. Require the exact learned device set and one late BODY.",
+    "output_artifacts": [
+      "windows_receipt.json",
+      "h3-q8-source.json",
+      "windows_contact_sheet.png",
+      "continuous.wav"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/windows_model_proof.rs::model::windows_model_proof::h3_candle_windows_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-pair",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/tokenizer-pair"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-text-encoder-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3TeConfig::from_component_dir/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files_filtered"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::model::MiniMaxH3::audio_vae_config/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 3,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_witness": "Successful learned tensor boundaries on the registered CUDA card. The pinned affine Q8 token table selects packed bytes on the host, then dequantizes and gathers the output rows on the CUDA index device."
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
     "fqn": "alias_free::tests::snakebeta_log_scale_is_load_bearing",
     "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/alias_free.rs",
     "cargo_target_metadata": {
@@ -227751,6 +227853,85 @@
     "input_contract": {
       "fixture_kind": "external",
       "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/protection_real.rs::protection_real::h3_native_protection_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-json",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_files/tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "tokenizer-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "windows_real::h3_native_windows_real",
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/windows_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Official H3 codecs/tokenizer plus immutable 137ce668 Q8 Base DiT and text encoder. Both providers resolve Base t2va with text-only conditioning. Three native 192-frame windows with independently observed early handoffs and late fusion. Exact 482-frame media clock and checkpoint replay.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/windows_real.rs::windows_real::h3_native_windows_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE"
+    ],
+    "output_contract": "Verify the exact window plan, the clean bootstrap first plane, applied delayed front anchors, clean AV predecessor contexts, early and late evaluations, normalized fusion with substituted velocities excluded, checkpoint refusals, bit-identical replay, and per-span PCM and RGB motion readback. Require the exact learned device set and one late BODY.",
+    "output_artifacts": [
+      "windows_receipt.json",
+      "h3-q8-source.json",
+      "windows_contact_sheet.png",
+      "continuous.wav"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/windows_real.rs::windows_real::h3_native_windows_real",
       "requirements": [
         {
           "slot": "actual-tokenizer-json",

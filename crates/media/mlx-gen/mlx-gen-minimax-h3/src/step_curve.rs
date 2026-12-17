@@ -101,7 +101,7 @@ pub fn refmod_blurred_condition_rows(
 }
 
 /// One request's condition-row pair and its step curve.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct StepCurveRows {
     pristine: Array,
     blurred: Array,

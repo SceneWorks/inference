@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -179,9 +180,9 @@ def paeth(left: int, up: int, corner: int) -> int:
     return min((left, up, corner), key=lambda neighbor: abs(estimate - neighbor))
 
 
-def decode_contact_sheet(data: bytes) -> bytes:
+def decode_contact_sheet(data: bytes, size: tuple[int, int] = CONTACT_SHEET_SIZE) -> bytes:
     """Decode the bounded noninterlaced RGB8 PNG produced by the native helper."""
-    width, height = CONTACT_SHEET_SIZE
+    width, height = size
     if not data.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ValueError("H3 protection contact sheet is missing its PNG signature")
     offset, compressed = 8, bytearray()
@@ -194,7 +195,7 @@ def decode_contact_sheet(data: bytes) -> bytes:
         if zlib.crc32(kind + payload) != struct.unpack_from(">I", data, end - 4)[0]:
             raise ValueError("H3 protection contact sheet PNG CRC mismatch")
         if offset == 8 and (kind != b"IHDR" or payload != struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)):
-            raise ValueError("H3 protection contact sheet is not the ten-by-four RGB preview")
+            raise ValueError("H3 proof contact sheet has the wrong RGB geometry")
         if kind == b"IDAT":
             compressed.extend(payload)
         elif kind not in (b"IHDR", b"IEND") and not (kind[0] & 32):
@@ -241,43 +242,75 @@ def decode_contact_sheet(data: bytes) -> bytes:
     return bytes(pixels)
 
 
-def verify_wav(path: Path, audio: dict) -> None:
+def verify_wav(path: Path, audio: dict, *, span_ends: tuple[int, ...] | None = None) -> list[dict]:
     frames = audio["samples_per_channel"]
     data_bytes = frames * 8
     # Accept the exact IEEE f32 stereo layout written by the shared native helper.
     expected = struct.pack("<4sI8sIHHIIHHH4sII4sI", b"RIFF", 50 + data_bytes, b"WAVEfmt ",
                            18, 3, 2, 32_000, 256_000, 8, 32, 0, b"fact", 4, frames, b"data", data_bytes)
-    with path.open("rb") as wave:
-        header = wave.read(len(expected))
-        data = wave.read(data_bytes + 1)
-    if header != expected or len(data) != data_bytes:
-        raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
+    ends = span_ends if span_ends is not None else (frames,)
+    if (not ends or ends[-1] != frames
+            or any(start >= end for start, end in zip((0, *ends[:-1]), ends, strict=True))):
+        raise ValueError("H3 proof WAV spans do not partition the exact sample timeline")
     peak, energy = 0.0, 0.0
-    for (sample,) in struct.iter_unpack("<f", data):
-        if not math.isfinite(sample):
-            raise ValueError(f"H3 protection {path.name} contains nonfinite samples")
-        peak = max(peak, abs(sample))
-        energy += sample * sample
+    digest = hashlib.sha256()
+    spans = []
+    with path.open("rb") as wave:
+        if wave.read(len(expected)) != expected:
+            raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
+        for start, end in zip((0, *ends[:-1]), ends, strict=True):
+            remaining = (end - start) * 8
+            span_peak = left_energy = right_energy = 0.0
+            while remaining:
+                length = min(remaining, 64 * 1024)
+                data = wave.read(length)
+                if len(data) != length:
+                    raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
+                remaining -= length
+                digest.update(data)
+                for left, right in struct.iter_unpack("<ff", data):
+                    if not math.isfinite(left) or not math.isfinite(right):
+                        raise ValueError(f"H3 protection {path.name} contains nonfinite samples")
+                    span_peak = max(span_peak, abs(left), abs(right))
+                    left_sq, right_sq = left * left, right * right
+                    left_energy += left_sq
+                    right_energy += right_sq
+                    energy += left_sq
+                    energy += right_sq
+            if span_ends is not None and (left_energy <= 0.0 or right_energy <= 0.0):
+                raise ValueError(f"H3 proof {path.name} has a silent channel in sample span {start}..{end}")
+            peak = max(peak, span_peak)
+            spans.append({"sample_start": start, "sample_end": end, "peak_abs": span_peak,
+                          "rms_per_channel": [math.sqrt(channel / (end - start))
+                                              for channel in (left_energy, right_energy)]})
+        if wave.read(1):
+            raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
+    if "pcm_sha256" in audio and digest.hexdigest() != audio["pcm_sha256"]:
+        raise ValueError(f"H3 proof {path.name} differs from the native PCM digest")
     rms = math.sqrt(energy / (frames * 2))
     if (peak <= 0 or rms <= 0 or peak != audio["peak_abs"]
             or not math.isclose(rms, audio["rms"], rel_tol=1e-9, abs_tol=1e-12)):
         raise ValueError(f"H3 protection {path.name} differs from reported PCM peak/RMS")
+    return spans
 
+
+
+def verify_q8_projection(directory: Path, *, include_reference: bool) -> None:
+    projection_path = (Path(__file__).resolve().parents[2] /
+                       "crates/contracts/gen-core-h3/src/h3_q8_proof_inventory.json")
+    source = json.loads(projection_path.read_text(encoding="utf-8"))
+    if not include_reference:
+        source["components"].pop("transformer_ref")
+    actual = json.loads((directory / "h3-q8-source.json").read_text(encoding="utf-8"))
+    if actual != source:
+        raise ValueError("H3 proof source evidence does not match the exact Q8 projection")
 
 
 def verify_artifacts(directory: Path, backend: str) -> dict:
     """Recheck the published measurements, source projection and native preview formats."""
     receipt = json.loads((directory / "protection_receipt.json").read_text(encoding="utf-8"))
     comparisons = verify_receipt(receipt, backend)
-    projection_path = (Path(__file__).resolve().parents[2] /
-                       "crates/contracts/gen-core-h3/src/h3_q8_proof_inventory.json")
-    source = json.loads(projection_path.read_text(encoding="utf-8"))
-    if backend == "candle-cuda":
-        source["components"].pop("transformer_ref")
-    actual = json.loads((directory / "h3-q8-source.json").read_text(encoding="utf-8"))
-    if actual != source:
-        raise ValueError("H3 protection source evidence does not match the exact Q8 projection")
-
+    verify_q8_projection(directory, include_reference=backend == "mlx")
     decode_contact_sheet((directory / "protection_contact_sheet.png").read_bytes())
 
     for index, name in ((1, "control"), (4, "protected")):

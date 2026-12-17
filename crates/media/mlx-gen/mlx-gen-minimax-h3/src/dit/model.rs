@@ -977,15 +977,7 @@ impl JointDit {
             )));
         }
         dit.verify_head_sources()?;
-        let text_rows = dit.embed_context(context)?;
-        if text_rows.shape()[1] != layout.num_text_tokens() {
-            return Err(Error::Msg(format!(
-                "minimax-h3 dit: the context carries {} rows but the layout declares {} text rows",
-                text_rows.shape()[1],
-                layout.num_text_tokens()
-            )));
-        }
-        let tables = dit.rope.tables(layout.position_ids())?;
+        let (text_rows, tables) = Self::embed_layout(&dit, &layout, context)?;
 
         // Both residencies consume `adaln_proj` next: the precompute reads all of it at once, the
         // resident sampler reads it per step. Verify it here, once, before either.
@@ -1151,15 +1143,7 @@ impl JointDit {
         // The resident head is all a deferred load holds; its blocks are verified per window by
         // `DitBlockStream::materialize` / `materialize_adaln` (sc-23402).
         dit.verify_head_sources()?;
-        let text_rows = dit.embed_context(context)?;
-        if text_rows.shape()[1] != layout.num_text_tokens() {
-            return Err(Error::Msg(format!(
-                "minimax-h3 dit: the context carries {} rows but the layout declares {} text rows",
-                text_rows.shape()[1],
-                layout.num_text_tokens()
-            )));
-        }
-        let tables = dit.rope.tables(layout.position_ids())?;
+        let (text_rows, tables) = Self::embed_layout(&dit, &layout, context)?;
         if dit.pruned.is_some() {
             dit.verify_adaln_sources()?;
         }
@@ -1207,6 +1191,66 @@ impl JointDit {
         })
     }
 
+    /// Swap the active packed window while retaining the checkpoint and its unchanged AdaLN
+    /// schedule. No context, RoPE table or predictor tensors from the previous window are kept.
+    pub(crate) fn bind_window(&mut self, layout: PackedLayout, context: &Array) -> Result<()> {
+        if !matches!(self.modulation, Modulation::Cached(_)) {
+            return Err(Error::Msg(
+                "minimax-h3 windows require the precomputed AdaLN schedule".into(),
+            ));
+        }
+        let (text_rows, tables) = Self::embed_layout(&self.dit, &layout, context)?;
+        self.protected_video = None;
+        self.veda = None;
+        self.layout = layout;
+        self.text_rows = text_rows;
+        self.tables = tables;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_window_protection(
+        &mut self,
+        plan: Option<&gen_core_h3::h3_protection::H3ProtectionPlan>,
+        layout: &PackedLayout,
+        video_features: i32,
+        prefix_noise: Option<Array>,
+        schedule: &crate::denoise::JointSchedule,
+        cancel: &CancelFlag,
+    ) -> Result<()> {
+        self.protected_video = match plan {
+            Some(plan) => ProtectedVideo::prepare_for_plan(
+                plan,
+                layout,
+                &self.dit.rope,
+                video_features,
+                prefix_noise,
+                schedule,
+            )?,
+            None => None,
+        };
+        if plan.is_some_and(|plan| plan.has_selective_attention()) {
+            self.set_attention_cancel(cancel.clone());
+        }
+        Ok(())
+    }
+
+    fn embed_layout(
+        dit: &MiniMaxH3Dit,
+        layout: &PackedLayout,
+        context: &Array,
+    ) -> Result<(Array, MmRopeTables)> {
+        let text_rows = dit.embed_context(context)?;
+        if text_rows.shape()[1] != layout.num_text_tokens() {
+            return Err(Error::Msg(format!(
+                "minimax-h3 dit: the context carries {} rows but the layout declares {} text rows",
+                text_rows.shape()[1],
+                layout.num_text_tokens()
+            )));
+        }
+        let tables = dit.rope.tables(layout.position_ids())?;
+        Ok((text_rows, tables))
+    }
+
     /// Install a separate model-call layout only for opt-in protection.
     pub(crate) fn prepare_protection(
         &mut self,
@@ -1225,6 +1269,12 @@ impl JointDit {
             self.set_attention_cancel(cancel.clone());
         }
         Ok(())
+    }
+
+    pub(crate) fn applied_scene_front(&self, step: usize) -> bool {
+        self.protected_video
+            .as_ref()
+            .is_some_and(|protection| protection.applied.borrow().front_steps.contains(&step))
     }
 
     pub(crate) fn record_protection(
@@ -1381,9 +1431,9 @@ impl JointVelocity for JointDit {
         let protected = self
             .protected_video
             .as_ref()
-            .map(|video| video.model_call(step, &self.layout, &self.tables))
+            .map(|video| video.model_call(step, step.layout, &self.tables))
             .transpose()?;
-        let layout = protected.as_ref().map_or(&self.layout, |call| call.layout);
+        let layout = protected.as_ref().map_or(step.layout, |call| call.layout);
         if self.veda.is_none() {
             if let Some(report) = &self.veda_report {
                 let mut report = report.borrow_mut();
@@ -1509,7 +1559,7 @@ impl JointVelocity for JointDit {
             if call.context_noised {
                 applied.noised_steps.push(step.index);
             }
-            return Ok((call.strip_trailing(video, &self.layout)?, audio));
+            return Ok((call.strip_trailing(video, step.layout)?, audio));
         }
         Ok((video, audio))
     }

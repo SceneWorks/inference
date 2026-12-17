@@ -89,13 +89,58 @@ impl CarryRows {
         if rows.video.is_empty() && rows.audio.is_empty() {
             return Ok(None);
         }
-        // Prefix and end holds are separate per audio channel, in channel-major row order.
-        rows.audio.sort_unstable_by_key(|rows| rows.target.start);
-        layout.mark_clean_targets(
-            rows.video.iter().map(|row| row.target.clone()),
-            rows.audio.iter().map(|row| row.target.clone()),
-        )?;
+        rows.mark_layout(layout)?;
         Ok(Some(rows))
+    }
+
+    /// Install compact clean predecessor rows in an early window's predictor view.
+    /// The shared window solver continues to own its step-relative packed trajectory.
+    pub(crate) fn prepare_window_prefix(
+        layout: &mut PackedLayout,
+        motion: &gen_core_h3::h3_windows::H3WindowLatents,
+        video_latents: usize,
+        audio_latents: usize,
+        state: &MlxH3AvState,
+    ) -> Result<Self> {
+        let span = |frames| H3CarrySpan {
+            source: 0..frames,
+            target: 0..frames,
+        };
+        let video = if video_latents == 0 {
+            Vec::new()
+        } else {
+            vec![held_rows(
+                &span(video_latents),
+                &motion.video,
+                layout.num_condition_video_rows(),
+                layout.rows_per_frame(),
+                state.video.shape()[2],
+            )?]
+        };
+        let audio = if audio_latents == 0 {
+            Vec::new()
+        } else {
+            held_audio(
+                &span(audio_latents),
+                Some(&motion.audio),
+                audio_latents,
+                layout.geometry().num_audio_latents as usize,
+                layout.num_condition_audio_rows(),
+                state.audio.shape()[2],
+            )?
+        };
+        let mut rows = Self { video, audio };
+        rows.mark_layout(layout)?;
+        Ok(rows)
+    }
+
+    fn mark_layout(&mut self, layout: &mut PackedLayout) -> Result<()> {
+        // Prefix and end holds are separate per audio channel, in channel-major row order.
+        self.audio.sort_unstable_by_key(|rows| rows.target.start);
+        layout.mark_clean_targets(
+            self.video.iter().map(|row| row.target.clone()),
+            self.audio.iter().map(|row| row.target.clone()),
+        )
     }
 
     pub(crate) fn apply(&self, state: MlxH3AvState) -> Result<MlxH3AvState> {
@@ -267,9 +312,8 @@ fn read_rows(rows: &Array, start: i32, count: i32) -> Result<Vec<f32>> {
         })
 }
 
-/// Direct generation can bypass an admitted execution handle. Check its incremental carry
-/// allocation against the current MLX unified-memory headroom before staging components.
-pub(crate) fn check_live_headroom(extra_bytes: u64) -> Result<()> {
+/// Snapshot the same unified pool for direct linked-clip and continuous generation.
+pub(crate) fn live_unified_budget() -> Result<mlx_gen::gen_core::MemoryBudget> {
     let allocator_limit = mlx_rs::memory::get_memory_limit() as u64;
     let total_bytes = match mlx_gen::memory::recommended_working_set_bytes() {
         Some(recommended) if allocator_limit != 0 => recommended.min(allocator_limit),
@@ -278,11 +322,18 @@ pub(crate) fn check_live_headroom(extra_bytes: u64) -> Result<()> {
     };
     if total_bytes == 0 {
         return Err(Error::Unsupported(
-            "minimax-h3 continuity: unified-memory capacity is unavailable".into(),
+            "minimax-h3: unified-memory capacity is unavailable".into(),
         ));
     }
     let mut budget = mlx_gen::memory::training_budget(total_bytes);
     budget.committed_bytes = mlx_rs::memory::get_active_memory() as u64;
+    Ok(budget)
+}
+
+/// Direct generation can bypass an admitted execution handle. Check its incremental carry
+/// allocation against the current MLX unified-memory headroom before staging components.
+pub(crate) fn check_live_headroom(extra_bytes: u64) -> Result<()> {
+    let budget = live_unified_budget()?;
     if !budget.fits(extra_bytes) {
         return Err(Error::Unsupported(format!(
             "minimax-h3 continuity: carry needs {extra_bytes} additional unified-memory bytes but only {} are available",

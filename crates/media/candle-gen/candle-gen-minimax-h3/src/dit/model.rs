@@ -1487,6 +1487,30 @@ impl JointDit {
         Ok(())
     }
 
+    pub(crate) fn set_window_protection(
+        &mut self,
+        protection: &gen_core_h3::h3_protection::H3ProtectionPlan,
+        held_video_latents: usize,
+        initial_video: &Tensor,
+        evaluations: usize,
+    ) -> Result<()> {
+        self.protection = Some(crate::protection::JointProtection::from_plan(
+            protection,
+            0..held_video_latents,
+            &self.layout,
+            initial_video,
+            evaluations,
+            |positions| self.dit.rope.tables(positions),
+        )?);
+        Ok(())
+    }
+
+    pub(crate) fn window_front_applied(&self, step: usize) -> bool {
+        self.protection
+            .as_ref()
+            .is_some_and(|protection| protection.front_applied(step))
+    }
+
     pub(crate) fn record_protection_execution(&self) {
         if let Some(protection) = self.protection.as_ref() {
             protection.record_execution();
