@@ -57,7 +57,7 @@ pub struct Fixture {
 
 pub trait Take {
     fn record(&self) -> &Value;
-    fn previews(&self, predecessor: Option<&Self>) -> [&Image; 4];
+    fn previews<'a>(&'a self, predecessor: Option<&'a Self>) -> [&'a Image; 4];
     fn audio(&self) -> &AudioTrack;
     fn retire(&self) {}
 }
@@ -161,7 +161,7 @@ pub fn run<T: Take>(
             row += 1;
             let start = index * (fixture.frames - fixture.overlap);
             let predecessor_start = start - (fixture.frames - fixture.overlap);
-            let absolute_cut = pcm_boundary(start + fixture.audio_hold, fixture.sample_rate);
+            let absolute_cut = observed["join_cut_sample"].as_u64().unwrap() as usize;
             let prev_cut =
                 (absolute_cut - pcm_boundary(predecessor_start, fixture.sample_rate)) * 2;
             let child_cut = (absolute_cut - pcm_boundary(start, fixture.sample_rate)) * 2;
@@ -272,6 +272,8 @@ fn verify_take<T: Take>(
     record["arm"] = json!(link.arm.name());
     record["index"] = json!(link.index);
     record["scene_reset_verified"] = json!(link.reset);
+    record["join_cut_sample"] =
+        json!(source.map(|_| pcm_boundary(start + fixture.audio_hold, audio.sample_rate)));
     record["metrics"]["audio"] = pcm_metrics(audio.sample_rate, audio.channels, &audio.samples);
     record
 }
@@ -323,9 +325,9 @@ fn write_float_wav(path: &Path, sample_rate: u32, channels: u16, samples: &[f32]
     let data = u32::try_from(samples.len() * 4).unwrap();
     let mut file = BufWriter::new(File::create(path).unwrap());
     file.write_all(b"RIFF").unwrap();
-    file.write_all(&(data + 36).to_le_bytes()).unwrap();
+    file.write_all(&(data + 50).to_le_bytes()).unwrap();
     file.write_all(b"WAVEfmt ").unwrap();
-    file.write_all(&16u32.to_le_bytes()).unwrap();
+    file.write_all(&18u32.to_le_bytes()).unwrap();
     file.write_all(&3u16.to_le_bytes()).unwrap();
     file.write_all(&channels.to_le_bytes()).unwrap();
     file.write_all(&sample_rate.to_le_bytes()).unwrap();
@@ -334,6 +336,11 @@ fn write_float_wav(path: &Path, sample_rate: u32, channels: u16, samples: &[f32]
         .unwrap();
     file.write_all(&align.to_le_bytes()).unwrap();
     file.write_all(&32u16.to_le_bytes()).unwrap();
+    file.write_all(&0u16.to_le_bytes()).unwrap();
+    file.write_all(b"fact").unwrap();
+    file.write_all(&4u32.to_le_bytes()).unwrap();
+    let frames = u32::try_from(samples.len() / usize::from(channels)).unwrap();
+    file.write_all(&frames.to_le_bytes()).unwrap();
     file.write_all(b"data").unwrap();
     file.write_all(&data.to_le_bytes()).unwrap();
     for sample in samples {

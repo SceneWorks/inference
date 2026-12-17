@@ -200,6 +200,9 @@ fn take(
         scene_anchor.len(),
         usize::from(plan.scene_anchor().is_some()) * 2
     );
+    for observed in &scene_anchor {
+        assert_eq!(observed["strength"], json!(plan.scene_anchor().unwrap().1));
+    }
     let adjustment = policies(policy, "ltx_carry_pcm")[0]["adjustment_samples"]
         .as_i64()
         .unwrap();
@@ -525,7 +528,7 @@ fn contact_sheet(out: &Path, takes: [&Take; 6]) {
             let owner = if col == 0 && take.join.is_some() {
                 "SOURCE"
             } else {
-                take.id
+                take.id.as_str()
             };
             preview_cell(&mut canvas, frame, col, row, &format!("{owner}  {index}"));
         }
@@ -815,7 +818,7 @@ impl gen_core_testkit::long_chain::Take for Take {
         &self.receipt
     }
 
-    fn previews(&self, source: Option<&Self>) -> [&Image; 4] {
+    fn previews<'a>(&'a self, source: Option<&'a Self>) -> [&'a Image; 4] {
         let _ = source;
         [
             &self.preview[0],

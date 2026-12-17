@@ -662,7 +662,7 @@ impl gen_core_testkit::long_chain::Take for Take {
         &self.receipt
     }
 
-    fn previews(&self, source: Option<&Self>) -> [&Image; 4] {
+    fn previews<'a>(&'a self, source: Option<&'a Self>) -> [&'a Image; 4] {
         let seam = self.join.map_or(0, |join| join.drop_incoming_frames);
         [
             source.map_or(&self.frames[0], |take| &take.frames[FRAMES - REDRAW - 1]),

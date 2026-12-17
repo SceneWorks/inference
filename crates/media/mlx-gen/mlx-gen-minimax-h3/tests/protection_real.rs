@@ -712,7 +712,7 @@ impl gen_core_testkit::long_chain::Take for RenderedTake {
         &self.receipt
     }
 
-    fn previews(&self, predecessor: Option<&Self>) -> [&Image; 4] {
+    fn previews<'a>(&'a self, predecessor: Option<&'a Self>) -> [&'a Image; 4] {
         [
             predecessor.map_or(&self.preview[0], |take| &take.last_retained),
             &self.preview[1],
