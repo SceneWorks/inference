@@ -390,6 +390,10 @@ impl Generator for MiniMaxH3 {
         finish_generation((completed, publication), uses_continuity(req), &req.cancel)
     }
 
+    fn supports_video_windows(&self) -> bool {
+        true
+    }
+
     fn generate_video_windows(
         &self,
         req: &GenerationRequest,
