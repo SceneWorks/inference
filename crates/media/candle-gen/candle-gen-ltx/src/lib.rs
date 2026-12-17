@@ -2549,6 +2549,7 @@ impl Pipeline {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LtxComponentsKey {
     with_vae_encoder: bool,
+    decoded_adapter: Option<[u8; 32]>,
     carry_weights: Option<[u8; 32]>,
     muted_carry: bool,
     execution: memory_strategy_2_5::TransformerExecution,
@@ -3017,7 +3018,7 @@ impl LtxGenerator {
                     pipe.upsampler_file()?,
                 )
             };
-            let seal = gen_core_ltx::ltx_continuity::seal_weights(
+            let seal = gen_core_ltx::ltx_continuity::seal_weights_with_cancel(
                 &self.load_spec,
                 &[
                     ("checkpoint", &primary),
@@ -3025,6 +3026,7 @@ impl LtxGenerator {
                     ("tokenizer", &tokenizer),
                     ("spatial_upsampler", &upsampler),
                 ],
+                cancel,
             )?;
             let weights = Arc::new(seal);
             *cached = Some(Arc::clone(&weights));
@@ -3041,7 +3043,11 @@ impl LtxGenerator {
     ) -> gen_core::Result<GenerationOutput> {
         let plan = self.validate_request(req)?;
         candle_gen::residency::check_cancel(&req.cancel)?;
-        gen_core_ltx::clip_adapter::validate_clip_adapters(req, &self.adapters)?;
+        let decoded_adapter = gen_core_ltx::clip_adapter::seal_clip_adapter(req, &self.adapters)?;
+        let adapter_digest = decoded_adapter
+            .as_ref()
+            .map(|pin| pin.require_content_sha256().copied())
+            .transpose()?;
         let pipe = Pipeline::load(
             &self.root,
             &self.device,
@@ -3069,6 +3075,7 @@ impl LtxGenerator {
         } else {
             let key = LtxComponentsKey {
                 with_vae_encoder: needs_ltx_vae_encoder(req),
+                decoded_adapter: adapter_digest,
                 carry_weights: carry.as_ref().map(|carry| carry.weights.digest()),
                 muted_carry: carry
                     .as_ref()
@@ -3076,8 +3083,14 @@ impl LtxGenerator {
                 execution,
             };
             let components = self.components(&pipe, key, &req.cancel)?;
+            if let Some(pin) = &decoded_adapter {
+                pin.ensure_unchanged()?;
+            }
             pipe.render(req, &components, carry.as_mut(), on_progress)?
         };
+        if let Some(pin) = decoded_adapter {
+            pin.ensure_unchanged()?;
+        }
         if let Some(carry) = carry {
             candle_gen::residency::check_cancel(&req.cancel)?;
             let publication = carry.finish(&frames, &mut audio)?;
@@ -4010,6 +4023,7 @@ impl Ltx25Generator {
             let mut slot = candle_gen::lock_recover(&self.components);
             let key = LtxComponentsKey {
                 with_vae_encoder: needs_ltx_vae_encoder(req),
+                decoded_adapter: None,
                 carry_weights: None,
                 muted_carry: false,
                 execution,

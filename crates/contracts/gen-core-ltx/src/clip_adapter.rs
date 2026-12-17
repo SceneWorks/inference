@@ -65,34 +65,59 @@ fn declared_factors(file: &gen_core::weightsmeta::SafetensorsFileLayout) -> bool
     })
 }
 
+fn compatible_declaration(
+    path: &std::path::Path,
+    file: &gen_core::weightsmeta::SafetensorsFileLayout,
+) -> Result<bool> {
+    let metadata = gen_core::weightsmeta::safetensors_metadata_from_json(path, &file.header_json)?;
+    Ok(declared_ic_lora(&metadata) && declared_factors(file))
+}
+
 /// Require an active LTX-2.3 IC-LoRA before either provider encodes a decoded
 /// clip. The native installer still checks the actual targets and dimensions.
 pub fn validate_clip_adapters(request: &GenerationRequest, adapters: &[AdapterSpec]) -> Result<()> {
+    seal_clip_adapter(request, adapters).map(|_| ())
+}
+
+/// Return the recognized adapter's immutable content binding for use at the
+/// native load boundary and in model component cache identities.
+pub fn seal_clip_adapter(
+    request: &GenerationRequest,
+    adapters: &[AdapterSpec],
+) -> Result<Option<PinnedWeightsFile>> {
     if request.video_clips().is_empty() && request.control_clip().is_none() {
-        return Ok(());
+        return Ok(None);
     }
     for adapter in adapters.iter().filter(|adapter| stage_one_active(adapter)) {
-        if request.cancel.is_cancelled() {
-            return Err(Error::Canceled);
-        }
+        let check_cancel = || {
+            if request.cancel.is_cancelled() {
+                Err(Error::Canceled)
+            } else {
+                Ok(())
+            }
+        };
+        check_cancel()?;
         let file = gen_core::safetensors_file_tensor_locations(&adapter.path)?;
-        let metadata = gen_core::weightsmeta::safetensors_metadata_from_json(
-            &adapter.path,
-            &file.header_json,
-        )?;
-        if declared_ic_lora(&metadata) && declared_factors(&file) {
-            return Ok(());
+        let catalog = CATALOG.iter().find(|(size, _)| *size == file.file_len);
+        let declared = compatible_declaration(&adapter.path, &file)?;
+        if catalog.is_none() && !declared {
+            continue;
         }
-        if let Some((_, expected)) = CATALOG.iter().find(|(size, _)| *size == file.file_len) {
-            let pin = PinnedWeightsFile::pin_with_check(&adapter.path, || {
-                if request.cancel.is_cancelled() {
-                    Err(Error::Canceled)
-                } else {
-                    Ok(())
-                }
-            })?;
-            if pin.content_sha256_hex().as_deref() == Some(*expected) {
-                return Ok(());
+        let pin = PinnedWeightsFile::pin_with_check(&adapter.path, check_cancel)?;
+        if catalog
+            .is_some_and(|(_, expected)| pin.content_sha256_hex().as_deref() == Some(*expected))
+        {
+            return Ok(Some(pin));
+        }
+        // The first header was a cheap filter before hashing. Confirm role and
+        // factor shapes on the pinned bytes in case the source changed in between.
+        if declared {
+            pin.ensure_unchanged()?;
+            let bound_header = gen_core::safetensors_file_tensor_locations(pin.loader_path())?;
+            let declared = compatible_declaration(pin.loader_path(), &bound_header)?;
+            pin.ensure_unchanged()?;
+            if declared {
+                return Ok(Some(pin));
             }
         }
     }
@@ -133,6 +158,42 @@ mod tests {
             });
         assert!(matches!(
             validate_clip_adapters(&request, &[]),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn a_role_and_real_factor_headers_are_bound_to_the_bytes() {
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("adapter.safetensors");
+        let fixture = |role: &str| {
+            let header = serde_json::json!({
+                "__metadata__": {"conditioning_role": role, "model_version": "2.3.0"},
+                "transformer_blocks.0.attn1.to_q.lora_A.weight": {"dtype": "F32", "shape": [1, 2], "data_offsets": [0, 8]},
+                "transformer_blocks.0.attn1.to_q.lora_B.weight": {"dtype": "F32", "shape": [2, 1], "data_offsets": [8, 16]},
+            }).to_string();
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(&(header.len() as u64).to_le_bytes())
+                .unwrap();
+            file.write_all(header.as_bytes()).unwrap();
+            file.write_all(&[1; 16]).unwrap();
+        };
+        let request = GenerationRequest {
+            conditioning: vec![gen_core::Conditioning::VideoClip {
+                frames: Vec::new(),
+                frame_idx: 0,
+                strength: 1.0,
+            }],
+            ..Default::default()
+        };
+        let adapters = [AdapterSpec::new(path.clone(), 0.8, AdapterKind::Lora)];
+        fixture("ic_lora");
+        let pinned = seal_clip_adapter(&request, &adapters).unwrap().unwrap();
+        fixture("ordinary");
+        assert!(pinned.ensure_unchanged().is_err());
+        assert!(matches!(
+            seal_clip_adapter(&request, &adapters),
             Err(Error::Unsupported(_))
         ));
     }
