@@ -16,6 +16,7 @@ pub(super) enum Slot {
     Prediction(usize, usize),
     Blended(usize, usize),
     Scene,
+    Context(usize),
 }
 
 impl Slot {
@@ -23,7 +24,12 @@ impl Slot {
         if name == "scene.bin" {
             return Some(Self::Scene);
         }
-        let mut fields = name.strip_suffix(".bin")?.split('-');
+        let stem = name.strip_suffix(".bin")?;
+        if let Some(index) = stem.strip_prefix("context-") {
+            let slot = Self::Context(index.parse().ok()?);
+            return (slot.name() == name).then_some(slot);
+        }
+        let mut fields = stem.split('-');
         let stage = fields.next()?;
         let window = fields.next()?.parse().ok()?;
         let step = fields.next()?.parse().ok()?;
@@ -42,6 +48,7 @@ impl Slot {
             Self::Prediction(window, step) => format!("prediction-{window}-{step}.bin"),
             Self::Blended(window, step) => format!("blended-{window}-{step}.bin"),
             Self::Scene => "scene.bin".into(),
+            Self::Context(window) => format!("context-{window}.bin"),
         }
     }
 }
@@ -65,6 +72,7 @@ pub(super) struct StoreLayout<'a> {
     pub handoff: usize,
     pub evaluations: usize,
     pub scene_values: Option<usize>,
+    pub context_counts: &'a [[usize; 2]],
 }
 
 impl StoreLayout<'_> {
@@ -80,6 +88,7 @@ impl StoreLayout<'_> {
                 self.counts.get(window).copied()
             }
             Slot::Scene => self.scene_values.map(|values| [values, 0]),
+            Slot::Context(window) => self.context_counts.get(window).copied(),
             _ => None,
         }
     }
