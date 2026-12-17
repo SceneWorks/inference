@@ -45,6 +45,9 @@ serde_json = { workspace = true }
 tracing = "0.1"
 sha2 = { workspace = true }
 
+# Isolated continuous-conditioning attempts under the job's shared storage lock.
+tempfile = { workspace = true }
+
 [features]
 model-inference-proof = ["candle-gen/model-inference-proof", "candle-llm/model-inference-proof", "sceneworks-gen-core-h3/model-inference-proof", "sceneworks-gen-core-tokenizer/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]
 default = []
@@ -58,8 +61,6 @@ cuda = ["candle-gen/cuda", "candle-llm/cuda"]
 flash-attn = ["cuda", "candle-gen/flash-attn"]
 
 [dev-dependencies]
-# RAII fixture and proof workspaces.
-tempfile = { workspace = true }
 # The turbo-LoRA fixtures (sc-18728) must carry a top-level `__metadata__["alpha"]`, which is the
 # thing under test — candle's own `safetensors::save` writes no metadata at all, so the fixture
 # writer serializes through the `safetensors` crate directly.
