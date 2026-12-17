@@ -694,7 +694,7 @@ fn ltx23_native_long_chain_real() {
     );
     let out = fixture_path("MODEL_PROOF_OUTPUT_DIR");
     std::fs::create_dir_all(&out).unwrap();
-    let scratch = tempfile::tempdir_in(out.parent().expect("proof workspace")).unwrap();
+    let scratch = gen_core_testkit::long_chain::private_scratch(&out);
     let fixture = Fixture {
         family: "ltx_2_3",
         backend: "candle-cuda",
