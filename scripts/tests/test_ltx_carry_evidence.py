@@ -220,12 +220,12 @@ class LtxCarryEvidenceTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             directory = Path(directory)
             receipt, sheet, control, protected, guide = (directory / name for name in evidence.ARTIFACTS)
-            receipt.write_text(json.dumps(fixture_receipt()))
+            receipt.write_text(json.dumps(fixture_receipt()), encoding="utf-8")
             sheet.write_bytes(png(768, 672, bytes(range(256)) * (768 * 672 * 3 // 256)))
             guide_pixels = bytes(range(256)) * (768 * 112 * 3 // 256)
             guide.write_bytes(png(768, 112, guide_pixels))
             for path in (control, protected):
-                with wave.open(str(path), "wb") as stream:
+                with wave.open(str(path), mode="wb") as stream:
                     stream.setparams((2, 2, 48000, 0, "NONE", ""))
                     stream.writeframes(struct.pack("<hh", 500, -500) * 290000)
             evidence.verify_artifacts(directory, "mlx")
