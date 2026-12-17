@@ -535,7 +535,7 @@ where
         Ok(())
     }
 
-    fn evaluate_clean_estimate(
+    pub(crate) fn evaluate_clean_estimate(
         &self,
         cur: &MlxAvState,
         sigma: f32,

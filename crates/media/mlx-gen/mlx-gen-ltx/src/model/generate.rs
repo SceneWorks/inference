@@ -152,15 +152,7 @@ impl Ltx {
         // Materialize every conditioned latent inside one encoder-residency scope. The VAE encoder
         // is request-only: once these arrays are forced, no denoise or decode operation needs its
         // weights. Release it on success, cancellation, and error before the 48-block AvDiT loads.
-        let conditioned = (|| {
-            let keyframes = self.build_keyframes(req)?;
-            let clips = self.build_clips(req)?;
-            Ok::<_, Error>((keyframes, clips))
-        })();
-        if self.vae.release_encoder() {
-            mlx_rs::memory::clear_cache();
-        }
-        let (kf_owned, clip_owned) = conditioned?;
+        let (kf_owned, clip_owned) = self.stage_visual_conditioning(req)?;
         // Replace-latent conditioning: VAE-encode each keyframe at both stage resolutions (half/full).
         // I2V = a single `Reference` at frame 0; first_last_frame / multi-keyframe = `Keyframe`s.
         let keyframes: Vec<StageKeyframe> = kf_owned

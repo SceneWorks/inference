@@ -129,7 +129,7 @@ pub fn denoise(
     )
 }
 
-fn resolve_mlx_schedule(table_id: &str, sigmas: &[f32]) -> Result<ResolvedSchedule> {
+pub(crate) fn resolve_mlx_schedule(table_id: &str, sigmas: &[f32]) -> Result<ResolvedSchedule> {
     ScheduleSource::ExplicitTable {
         table_id: table_id.to_owned(),
         sigmas: sigmas.to_vec(),
@@ -921,6 +921,44 @@ fn denoise_av_with_scales(
     )
 }
 
+/// Inputs for one native distilled joint predictor call. The ordinary driver and the
+/// continuous window solver share the exact forward path and its adapter pass routing.
+pub(crate) struct DistilledAvConditioning<'a> {
+    pub(crate) video_ctx: &'a Array,
+    pub(crate) audio_ctx: &'a Array,
+    pub(crate) video_pos: &'a Array,
+    pub(crate) audio_pos: &'a Array,
+    pub(crate) generated_slots: Option<&'a Array>,
+    pub(crate) rope_epoch: Option<u64>,
+}
+
+impl DistilledAvConditioning<'_> {
+    pub(crate) fn predict(
+        &self,
+        dit: &AvDiT,
+        video: (&Array, &Array),
+        audio: (&Array, &Array),
+        scales: Option<&ScaleContext<'_>>,
+    ) -> Result<(Array, Array)> {
+        dit.forward_controlled_with_scales(
+            video.0,
+            video.1,
+            self.video_ctx,
+            None,
+            self.video_pos,
+            audio.0,
+            audio.1,
+            self.audio_ctx,
+            None,
+            self.audio_pos,
+            self.generated_slots,
+            self.rope_epoch,
+            AvPerturbation::NONE,
+            scales,
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn denoise_av_with_carry(
     dit: &AvDiT,
@@ -952,6 +990,14 @@ fn denoise_av_with_carry(
     let total_steps = schedule.num_steps();
     // One fresh RoPE epoch for this stage: both position grids are constant across the loop (sc-7141).
     let rope_epoch = Some(dit.next_rope_epoch());
+    let conditioning = DistilledAvConditioning {
+        video_ctx,
+        audio_ctx,
+        video_pos: video_pos,
+        audio_pos,
+        generated_slots: None,
+        rope_epoch,
+    };
     let driver = LtxMlxAvDistilledDriver::new(
         "mlx_ltx_denoise_av",
         schedule,
@@ -965,23 +1011,8 @@ fn denoise_av_with_carry(
          audio_in: Option<(&Array, &Array)>,
          _sigma: f32,
          _kind: DriverEvaluationKind| {
-            let (aflat, ats) = audio_in.expect("audio stream active in denoise_av");
-            let (vvel, avel) = dit.forward_controlled_with_scales(
-                vflat,
-                vts,
-                video_ctx,
-                None,
-                video_pos,
-                aflat,
-                ats,
-                audio_ctx,
-                None,
-                audio_pos,
-                None,
-                rope_epoch,
-                AvPerturbation::NONE,
-                adapter_scales,
-            )?;
+            let audio = audio_in.expect("audio stream active on the distilled A/V path");
+            let (vvel, avel) = conditioning.predict(dit, (vflat, vts), audio, adapter_scales)?;
             Ok((vvel, Some(avel)))
         },
     )
@@ -1433,6 +1464,14 @@ fn denoise_av_tokens_with_carry(
     let total_steps = schedule.num_steps();
     let rope_epoch = Some(dit.next_rope_epoch());
 
+    let conditioning = DistilledAvConditioning {
+        video_ctx,
+        audio_ctx,
+        video_pos: &video.positions,
+        audio_pos,
+        generated_slots: video.keyframes_mask.as_ref(),
+        rope_epoch,
+    };
     let driver = LtxMlxAvDistilledDriver::new(
         "mlx_ltx_denoise_av_tokens",
         schedule,
@@ -1446,23 +1485,8 @@ fn denoise_av_tokens_with_carry(
          audio_in: Option<(&Array, &Array)>,
          _sigma: f32,
          _kind: DriverEvaluationKind| {
-            let (aflat, ats) = audio_in.expect("audio stream active in denoise_av_tokens");
-            let (vvel, avel) = dit.forward_controlled_with_scales(
-                vtok,
-                vts,
-                video_ctx,
-                None,
-                &video.positions,
-                aflat,
-                ats,
-                audio_ctx,
-                None,
-                audio_pos,
-                video.keyframes_mask.as_ref(),
-                rope_epoch,
-                AvPerturbation::NONE,
-                adapter_scales,
-            )?;
+            let audio = audio_in.expect("audio stream active on the distilled A/V path");
+            let (vvel, avel) = conditioning.predict(dit, (vtok, vts), audio, adapter_scales)?;
             Ok((vvel, Some(avel)))
         },
     )
@@ -2264,7 +2288,7 @@ pub struct StageClip<'a> {
 
 /// Append all IC-LoRA clips using the request's output cadence. The appended-token grid is a
 /// secondary video position grid, so it must share the main video grid's `frames / fps` clock.
-fn append_iclora_clips(
+pub(crate) fn append_iclora_clips(
     mut state: VideoTokenState,
     clips: &[StageClip<'_>],
     fps: f32,

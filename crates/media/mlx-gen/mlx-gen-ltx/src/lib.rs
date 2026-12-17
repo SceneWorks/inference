@@ -600,5 +600,5 @@ mod compile_glue_guard_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "model-inference-proof"))]
 pub(crate) mod model_inference_device;

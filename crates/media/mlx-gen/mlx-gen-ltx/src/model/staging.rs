@@ -136,6 +136,15 @@ impl Ltx {
         Ok(transformer)
     }
 
+    pub(super) fn encode_text_context(
+        &self,
+        encoder: &StagedTextEncoder,
+        prompt: &str,
+    ) -> Result<(Array, Array)> {
+        let (ids, mask) = self.tokenizer.encode(prompt, MAX_PROMPT_TOKENS)?;
+        encoder.encode_av(&ids, &mask)
+    }
+
     /// Stage the text phase (sc-10976): build the Gemma TE, run the optional prompt enhancer + the
     /// video/audio encode inside its scope, `eval` so the encode completes, then let the TE drop at
     /// end of scope. Returns the (optional) enhanced prompt + the `(video_ctx, audio_ctx)` embeddings.
@@ -160,15 +169,13 @@ impl Ltx {
                 on_progress,
                 || -> std::result::Result<_, mlx_gen::Error> {
                     let prompt = enhanced.as_deref().unwrap_or(req.prompt.as_str());
-                    let (ids, mask) = self.tokenizer.encode(prompt, MAX_PROMPT_TOKENS)?;
-                    let (video_ctx, audio_ctx) = te.encode_av(&ids, &mask)?;
+                    let (video_ctx, audio_ctx) = self.encode_text_context(&te, prompt)?;
                     let negative = if self.transformer_variant().is_dev() {
                         let prompt = req
                             .negative_prompt
                             .as_deref()
                             .unwrap_or(DEFAULT_NEGATIVE_PROMPT);
-                        let (ids, mask) = self.tokenizer.encode(prompt, MAX_PROMPT_TOKENS)?;
-                        let (video, audio) = te.encode_av(&ids, &mask)?;
+                        let (video, audio) = self.encode_text_context(&te, prompt)?;
                         Some((video, audio))
                     } else {
                         None

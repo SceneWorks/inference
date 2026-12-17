@@ -106,6 +106,7 @@ mod generator;
 mod load;
 mod prompt_enhance;
 mod staging;
+mod windows;
 pub use conditioning::*;
 pub use descriptor::*;
 use generate::*;

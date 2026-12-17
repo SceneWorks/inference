@@ -74,6 +74,37 @@ pub fn create_position_grid_with(
     )
 }
 
+/// Native causal video grid with temporal coordinates supplied by a linked or continuous window.
+pub(crate) fn video_grid_with_intervals(
+    frames: usize,
+    height: usize,
+    width: usize,
+    fps: f32,
+    time_at: impl Fn(usize) -> [f32; 2],
+) -> Vec<f32> {
+    let mut grid = create_position_grid_data_with(
+        1,
+        frames,
+        height,
+        width,
+        TEMPORAL_SCALE,
+        SPATIAL_SCALE,
+        fps,
+        true,
+    );
+    let plane = height * width;
+    for (row, positions) in grid[..frames * plane * 2]
+        .chunks_exact_mut(plane * 2)
+        .enumerate()
+    {
+        let interval = time_at(row);
+        for position in positions.chunks_exact_mut(2) {
+            position.copy_from_slice(&interval);
+        }
+    }
+    grid
+}
+
 /// Host-only position-grid values in the same C-order layout as [`create_position_grid_with`].
 /// Keeping the time-base construction free of MLX allocation lets the request-clock contract be
 /// tested without initializing Metal or loading model weights.
