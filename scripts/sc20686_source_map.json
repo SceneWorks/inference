@@ -105,14 +105,14 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "register_cache",
-              "line": 613
+              "line": 612
             }
           ],
           "reads": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "record_cache_read",
-              "line": 722
+              "line": 721
             }
           ],
           "release": [
@@ -148,14 +148,14 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "register_cache",
-              "line": 613
+              "line": 612
             }
           ],
           "reads": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "record_cache_read",
-              "line": 722
+              "line": 721
             }
           ],
           "release": [
@@ -191,14 +191,14 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "register_cache",
-              "line": 613
+              "line": 612
             }
           ],
           "reads": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "record_cache_read",
-              "line": 722
+              "line": 721
             }
           ],
           "release": [
@@ -234,14 +234,14 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "register_cache",
-              "line": 613
+              "line": 612
             }
           ],
           "reads": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "record_cache_read",
-              "line": 722
+              "line": 721
             }
           ],
           "release": [
@@ -277,14 +277,14 @@
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "register_cache",
-              "line": 613
+              "line": 612
             }
           ],
           "reads": [
             {
               "path": "crates/media/candle-gen/candle-gen-wan/src/transformer.rs",
               "symbol": "record_cache_read",
-              "line": 722
+              "line": 721
             }
           ],
           "release": [
