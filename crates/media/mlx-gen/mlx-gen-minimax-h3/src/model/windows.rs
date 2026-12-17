@@ -808,6 +808,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn auto_sized_portrait_canvas_reaches_mlx_window_admission_without_later_keyframes() {
+        use mlx_gen::gen_core::video_windows::VideoWindowBlend;
+
+        let source = GenerationRequest {
+            prompt: "a portrait timeline".into(),
+            width: 0,
+            height: 0,
+            steps: Some(4),
+            conditioning: vec![Conditioning::Keyframe {
+                image: mlx_gen::media::Image {
+                    width: 36,
+                    height: 64,
+                    pixels: vec![127; 36 * 64 * 3],
+                },
+                frame_idx: 0,
+                strength: 1.0,
+            }],
+            ..Default::default()
+        };
+        let job = VideoWindowRequest {
+            total_frames: 482,
+            window_frames: 192,
+            overlap_frames: 39,
+            handoff_step: 2,
+            blend: VideoWindowBlend::Linear,
+            blend_strength: 1.0,
+            seed: 7534,
+            windows: Vec::new(),
+            workspace: PathBuf::from("unused"),
+            checkpoint_byte_limit: None,
+            pause_after_window: None,
+            pause_after_blend_step: None,
+            require_resume_after_blend_step: None,
+            preview_on_pause: false,
+        };
+
+        let plan = H3WindowPlan::new(&source, &job).unwrap();
+        let expected_canvas = (768, 1344);
+        assert_eq!(plan.canvas(), expected_canvas);
+        assert_eq!(plan.windows().len(), 3);
+        let caps = descriptor().capabilities;
+        for window in plan.windows() {
+            let mut physical = source.clone();
+            apply_window_request(&plan, &source, &mut physical, window).unwrap();
+            assert_eq!((physical.width, physical.height), expected_canvas);
+            assert_eq!(physical.conditioning.len(), usize::from(window.index == 0));
+
+            let geometry = request_geometry(&physical).unwrap();
+            assert_eq!((geometry.width, geometry.height), expected_canvas);
+            let admission = validate_window_request(&caps, &physical).unwrap();
+            assert_eq!((admission.width, admission.height), expected_canvas);
+            assert_eq!(admission.frames as usize, window.frames);
+            assert_eq!(admission.condition_video_tokens > 0, window.index == 0);
+        }
+    }
+
+    #[test]
     fn repeated_clock_windows_have_one_conditioning_load_per_recipe() {
         let mut window = H3Window {
             index: 0,
