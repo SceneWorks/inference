@@ -5284,6 +5284,19 @@ mod tests {
     }
 
     #[test]
+    fn ltx23_window_proof_matches_the_lazy_candle_descriptor() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(root.path().to_path_buf()));
+        let generator = load(&spec).expect("lazy LTX-2.3 provider without weight files");
+        let descriptor = generator.descriptor();
+        assert_eq!(descriptor.id, "ltx_2_3_distilled");
+        assert_eq!(descriptor.backend, "candle");
+        assert!(generator.supports_video_windows());
+        #[cfg(feature = "model-inference-proof")]
+        gen_core_ltx::ltx_windows_proof::assert_windows_provider("candle-cuda", generator.as_ref());
+    }
+
+    #[test]
     fn descriptor_declares_selectable_staged_residency() {
         for caps in [descriptor().capabilities, descriptor_25().capabilities] {
             assert!(!caps.unconditionally_engages_staged_residency);

@@ -507,6 +507,21 @@ fn verify_paused(
     paused
 }
 
+/// Check the native provider selected by a guarded LTX-2.3 window proof.
+pub fn assert_windows_provider(backend: &str, generator: &dyn Generator) {
+    let (expected_id, expected_backend) = match backend {
+        "candle-cuda" => ("ltx_2_3_distilled", "candle"),
+        "mlx-metal" => ("ltx_2_3", "mlx"),
+        _ => panic!("unknown LTX-2.3 window proof backend {backend}"),
+    };
+    let descriptor = generator.descriptor();
+    assert_eq!(
+        (descriptor.id.as_str(), descriptor.backend.as_str()),
+        (expected_id, expected_backend)
+    );
+    assert!(generator.supports_video_windows());
+}
+
 /// Run the matched proof using the native registered case's provider and PNG writer.
 pub fn verify_windows(
     mut factory: impl FnMut() -> Box<dyn Generator>,
@@ -575,8 +590,7 @@ pub fn verify_windows(
         Some((job.workspace.clone(), resume.workspace.clone())),
     );
     let producer = factory();
-    assert_eq!(producer.descriptor().id, "ltx_2_3");
-    assert!(producer.supports_video_windows());
+    assert_windows_provider(backend, producer.as_ref());
     let (run, elapsed) = run_arm(
         producer.as_ref(),
         &request,
@@ -593,6 +607,7 @@ pub fn verify_windows(
     drop(producer);
 
     let consumer = factory();
+    assert_windows_provider(backend, consumer.as_ref());
     let paused = verify_paused(consumer.as_ref(), &request, &resume);
     let mut resumed = Capture::new(&work.path().join("resumed.wav"), None);
     let (run, resumed_elapsed) =
