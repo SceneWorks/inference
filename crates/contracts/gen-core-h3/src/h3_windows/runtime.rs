@@ -173,15 +173,17 @@ impl Runner<'_> {
             self.run.early_windows += 1;
             self.sink.checkpoint(&self.run)?;
             check_cancel(self.cancel)?;
-            if self.job.pause_after_window == Some(window.index) {
-                if self.job.preview_on_pause {
-                    let preview = self.finish_local(window, handoff, H3WindowPhase::Preview)?;
-                    self.emit(window, &preview, true)?;
-                }
+            let pause = self.job.pause_after_window == Some(window.index);
+            if pause && !self.job.preview_on_pause {
                 return Ok(self.run);
             }
             if window.index == 0 && needs_bootstrap_scene(self.plan) && self.scene.is_none() {
                 self.bootstrap_scene(window, handoff)?;
+            }
+            if pause {
+                let preview = self.finish_local(window, handoff, H3WindowPhase::Preview)?;
+                self.emit(window, &preview, true)?;
+                return Ok(self.run);
             }
         }
 
