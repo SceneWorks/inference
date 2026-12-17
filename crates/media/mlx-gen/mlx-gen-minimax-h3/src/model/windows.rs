@@ -39,7 +39,7 @@ impl MiniMaxH3 {
     ) -> GenResult<VideoWindowRun> {
         let plan = H3WindowPlan::new(req, job)?;
         let first = &plan.windows()[0];
-        let mut native_req = req.clone();
+        let mut native_req = req.clone_with_conditioning(Vec::new());
         native_req.duration = None;
         apply_window_request(&plan, req, &mut native_req, first)?;
         // The ordinary clip gate checks the model inputs without expecting a linked carry
@@ -238,6 +238,7 @@ fn apply_window_request(
     req.frames = Some(window.frames as u32);
     (req.width, req.height) = plan.canvas();
     req.seed = Some(window.seed);
+    req.conditioning.clear();
     req.conditioning = plan.conditioning_for(source, window)?;
     req.extensions.h3_mut().checkpoint = Some(plan.checkpoint());
     Ok(())

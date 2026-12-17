@@ -217,7 +217,7 @@ pub(super) fn physical_request(
     plan: &H3WindowPlan,
     window: &H3Window,
 ) -> gen_core::Result<GenerationRequest> {
-    let mut local = req.clone();
+    let mut local = req.clone_with_conditioning(plan.conditioning_for(req, window)?);
     (local.width, local.height) = plan.canvas();
     local.frames = Some(window.frames as u32);
     local.duration = None;
@@ -227,7 +227,6 @@ pub(super) fn physical_request(
         .memory
         .get_or_insert_with(Default::default)
         .stage_residency = true;
-    local.conditioning = plan.conditioning_for(req, window)?;
     let h3 = local.extensions.h3_mut();
     h3.continuity = None;
     h3.protection = None;

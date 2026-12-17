@@ -449,19 +449,7 @@ impl H3WindowPlan {
         let protection_sequence_rows = if protection.is_some() {
             // Price all attachments simultaneously at the largest native size. As the
             // window bindings can only remove attachments, this bounds any mapped window.
-            let conditioning = req
-                .conditioning
-                .iter()
-                .cloned()
-                .map(|mut entry| {
-                    match &mut entry {
-                        Conditioning::Keyframe { frame_idx, .. }
-                        | Conditioning::GuideClip { frame_idx, .. } => *frame_idx = 0,
-                        _ => {}
-                    }
-                    entry
-                })
-                .collect::<Vec<_>>();
+            // Row pricing reads their shape, so absolute attachment positions need no remap.
             let prompt = windows
                 .iter()
                 .max_by_key(|window| window.prompt.len())
@@ -471,7 +459,6 @@ impl H3WindowPlan {
                 height: canvas.1,
                 frames: job.window_frames as u32,
                 prompt,
-                conditioning: &conditioning,
                 ..req.into()
             };
             // Unit spatial patch bounds runtime rows even when provider metadata is not available here.

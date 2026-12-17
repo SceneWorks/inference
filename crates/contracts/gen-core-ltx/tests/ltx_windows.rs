@@ -1,5 +1,7 @@
 //! Portable scheduler tests. The backend manipulates scalar markers and never executes a model.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::path::Path;
 
 use gen_core::ltx_continuity::LtxCarryStage;
@@ -16,6 +18,43 @@ use gen_core_ltx::ltx_windows::{
 use sha2::{Digest, Sha256};
 
 const CHECKPOINT: [u8; 32] = [42; 32];
+
+const GUIDE_FRAME_BYTES: usize = 512 * 512 * 3;
+struct GuideAllocationCounter;
+
+thread_local! {
+    static LARGE_ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+unsafe impl GlobalAlloc for GuideAllocationCounter {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() >= GUIDE_FRAME_BYTES {
+            let _ = LARGE_ALLOCATIONS.try_with(|count| {
+                if let Some(n) = count.get() {
+                    count.set(Some(n + 1));
+                }
+            });
+        }
+        // SAFETY: this forwards the caller's allocation layout unchanged.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // SAFETY: `pointer` and `layout` came from the system allocator above.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: GuideAllocationCounter = GuideAllocationCounter;
+
+fn count_large_allocations<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    LARGE_ALLOCATIONS.with(|count| {
+        assert!(count.replace(Some(0)).is_none());
+        let output = run();
+        (output, count.replace(None).unwrap())
+    })
+}
 
 fn request() -> GenerationRequest {
     GenerationRequest {
@@ -512,6 +551,61 @@ fn guide_request() -> GenerationRequest {
         strength: 0.75,
     });
     req
+}
+
+#[test]
+fn physical_requests_only_allocate_for_their_attached_large_guide() {
+    let directory = tempfile::tempdir().unwrap();
+    let job = job(directory.path());
+    let mut req = guide_request();
+    req.steps = Some(8);
+    req.strength = Some(0.8);
+    req.video_mode = Some(gen_core::VideoMode::NoAudio);
+    req.sampler = Some("rectified-flow".into());
+    req.memory = Some(gen_core::GenerationMemory {
+        stage_residency: true,
+        ..Default::default()
+    });
+    let Conditioning::VideoClip { frames, .. } = &mut req.conditioning[0] else {
+        unreachable!("fixture uses a guide clip");
+    };
+    for frame in frames.iter_mut() {
+        *frame = Image {
+            width: 512,
+            height: 512,
+            pixels: vec![9; GUIDE_FRAME_BYTES],
+        };
+    }
+    let guide_frames = frames.len();
+    let plan = LtxWindowPlan::new(&req, &job).unwrap();
+    let (attached, allocated) =
+        count_large_allocations(|| plan.conditioning_for(&req, &plan.windows()[0]));
+    // Exactly one copy of each frame in the matched guide. This also verifies the counter sees
+    // native Vec allocations of the decoded payload size.
+    assert_eq!(allocated, guide_frames);
+    let attached = attached.unwrap();
+    assert!(
+        matches!(&attached.conditioning[..], [Conditioning::VideoClip { frames, frame_idx: 0, .. }]
+        if frames.len() == guide_frames && frames[0].pixels.len() == GUIDE_FRAME_BYTES)
+    );
+
+    for window in &plan.windows()[1..] {
+        let (local, allocated) = count_large_allocations(|| plan.conditioning_for(&req, window));
+        assert_eq!(allocated, 0);
+        let local = local.unwrap();
+        assert!(local.conditioning.is_empty());
+        assert_eq!(local.steps, req.steps);
+        assert_eq!(local.strength, req.strength);
+        assert_eq!(local.video_mode, req.video_mode);
+        assert_eq!(local.memory, req.memory);
+        assert_eq!(local.prompt, window.prompt.as_ref());
+        assert_eq!(local.frames, Some(window.frames as u32));
+        assert_eq!(local.seed, Some(window.seed));
+        assert_eq!(local.fps, Some(24));
+        assert_eq!(local.sampler, Some(gen_core::SolverId::Euler));
+    }
+    req.cancel.cancel();
+    assert!(attached.cancel.is_cancelled());
 }
 
 #[test]

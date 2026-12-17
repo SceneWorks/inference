@@ -484,10 +484,8 @@ impl LtxWindowPlan {
         req: &GenerationRequest,
         window: &LtxWindow,
     ) -> Result<GenerationRequest> {
-        let mut bound = GenerationRequest {
-            conditioning: Vec::new(),
-            ..req.clone()
-        };
+        let attachments = &self.attachments[window.index];
+        let mut bound = req.clone_with_conditioning(Vec::with_capacity(attachments.len()));
         bound.prompt = window.prompt.to_string();
         bound.seed = Some(window.seed);
         bound.frames = Some(window.frames as u32);
@@ -495,7 +493,7 @@ impl LtxWindowPlan {
         if bound.sampler.as_deref() == Some("rectified-flow") {
             bound.sampler = Some(gen_core::SolverId::Euler);
         }
-        for attachment in &self.attachments[window.index] {
+        for attachment in attachments {
             let mut condition = req
                 .conditioning
                 .get(attachment.request_index)
