@@ -64,6 +64,27 @@ impl H3Window {
     pub fn audio_time_offset(&self) -> f32 {
         self.audio_latents.start as f32
     }
+
+    /// Canonical position of one target video plane on the shared 40 Hz rotary clock.
+    /// Absolute five-plane groups carry 17 frames with the native [1,4,4,4,4] cadence.
+    /// Accept the next virtual plane for a temporary trailing scene condition.
+    pub fn video_latent_time(&self, local_plane: usize) -> Result<f64> {
+        if local_plane > self.video_latents.len() {
+            return Err(invalid(
+                "video plane is outside the native or trailing layout",
+            ));
+        }
+        let plane = self.video_latents.start + local_plane;
+        let pixel = plane / 5 * 17 + [0, 1, 5, 9, 13][plane % 5];
+        Ok(pixel as f64 * f64::from(H3_CONTINUITY_AUDIO_HZ) / f64::from(H3_CONTINUITY_FPS))
+    }
+
+    pub fn audio_latent_time(&self, local_row: usize) -> Result<f64> {
+        if local_row >= self.audio_latents.len() {
+            return Err(invalid("audio row is outside the native window"));
+        }
+        Ok((self.audio_latents.start + local_row) as f64)
+    }
 }
 
 pub use gen_core::video_windows::VideoWindowEvaluationPhase as H3WindowPhase;
@@ -296,6 +317,15 @@ impl H3WindowPlan {
                 audio_latents: audio_start..audio_start + audio_count,
                 output_frames: 0..0,
             });
+        }
+        let guides = crate::h3_task::request_guides(&req.conditioning);
+        let keyframes = req.keyframes();
+        for frames in [windows[0].frames, windows[count - 1].frames] {
+            crate::h3_task::plan_guides(&guides, frames)?;
+            crate::h3_keyframe::resolve_keyframe_slots(
+                keyframes.iter().map(|key| key.frame_idx),
+                frames,
+            )?;
         }
         let mut start = 0;
         for index in 0..windows.len() {
