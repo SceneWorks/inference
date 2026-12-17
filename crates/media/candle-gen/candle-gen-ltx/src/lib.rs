@@ -56,6 +56,7 @@ pub mod bundle;
 pub mod conditioning;
 pub mod config;
 pub mod connector;
+mod continuity;
 pub mod conv3d;
 pub mod dev_sampler;
 pub mod dfr;
@@ -99,9 +100,11 @@ use candle_gen::gen_core::{
     Progress, Quant, StepSupport, WeightsSource,
 };
 use candle_gen::{run_av_curated_sampler, AvLatents, CandleError, Result as CResult};
+use gen_core::ltx_continuity::{LtxCarryGeometry, LtxCarryStage};
 #[cfg(test)]
 use gen_core_ltx::ltx_checkpoint::LtxBundleBuilder;
 use gen_core_ltx::ltx_checkpoint::{LtxBundle, LtxCheckpointLayout, LtxComponent};
+use gen_core_ltx::ltx_continuity::LtxCarryPlan;
 
 use audio_vae::AudioDecoder;
 use config::{
@@ -418,6 +421,7 @@ impl Pipeline {
         &self,
         adapters: &[AdapterSpec],
         with_vae_encoder: bool,
+        muted_carry: bool,
         execution: memory_strategy_2_5::TransformerExecution,
         cancel: &gen_core::CancelFlag,
     ) -> CResult<Components> {
@@ -468,9 +472,11 @@ impl Pipeline {
         // winning.
         let upsampler = LatentUpsampler::from_checkpoint(&upsampler_file, VAE_DTYPE, &self.device)?;
         // The audio VAE decoder + vocoder run f32 (post-sampling quality islands).
-        let audio_decoder = AudioDecoder::load(&vb_f32.pp("audio_vae"), &self.audio_vae_cfg)?;
-        let vocoder = LtxVocoder::load(vb_f32, &self.device, &self.vocoder_cfg)?;
-        let audio_sample_rate = self.vocoder_cfg.final_sample_rate() as u32;
+        let audio = if muted_carry {
+            None
+        } else {
+            Some(self.load_audio_chain(vb_f32.clone(), vb_f32)?)
+        };
 
         let tok_path = gemma_dir.join("tokenizer.json");
         let tokenizer = candle_gen::gen_core::__model_input_reader!(
@@ -490,11 +496,7 @@ impl Pipeline {
             duration_head: None,
             upsampler: Arc::new(upsampler),
             temporal_upsampler: None,
-            audio: Some(AudioChain {
-                decoder: Arc::new(audio_decoder),
-                vocoder: Arc::new(vocoder),
-                sample_rate: audio_sample_rate,
-            }),
+            audio,
             tokenizer: Arc::new(PromptTokenizer::Gemma3(tokenizer)),
         })
     }
@@ -684,8 +686,8 @@ impl Pipeline {
                 )));
             }
             (
-                tier::ltx25_audio_vae_vb(audio, VAE_DTYPE, &self.device)?,
-                tier::ltx25_vocoder_vb(&vocoder_path, VAE_DTYPE, &self.device)?,
+                tier::converted_audio_vae_vb(audio, VAE_DTYPE, &self.device)?,
+                tier::converted_vocoder_vb(&vocoder_path, VAE_DTYPE, &self.device)?,
             )
         } else {
             let audio_vb =
@@ -1158,6 +1160,7 @@ impl Pipeline {
     /// audio decode chain after `AvDiT` has been dropped.
     fn load_phase3_decoders(
         &self,
+        carry_audio: Option<bool>,
     ) -> CResult<(
         Option<LtxVideoVae>,
         Option<NaDiffusionDecoder>,
@@ -1226,8 +1229,8 @@ impl Pipeline {
                     )));
                 }
                 (
-                    tier::ltx25_audio_vae_vb(audio, VAE_DTYPE, &self.device)?,
-                    tier::ltx25_vocoder_vb(&vocoder_path, VAE_DTYPE, &self.device)?,
+                    tier::converted_audio_vae_vb(audio, VAE_DTYPE, &self.device)?,
+                    tier::converted_vocoder_vb(&vocoder_path, VAE_DTYPE, &self.device)?,
                 )
             } else {
                 let audio_vb =
@@ -1250,23 +1253,45 @@ impl Pipeline {
         if let Some(paths) = tier::TierPaths::detect(&self.root, self.gemma_override.as_deref()) {
             let vae_vb = paths.vae_vb(VAE_DTYPE, &self.device)?;
             let vae = LtxVideoVae::new(vae_vb.pp("vae"), config::LATENT_CHANNELS, 4)?;
-            return Ok((Some(vae), None, None));
+            let audio = if carry_audio == Some(true) {
+                Some(self.load_tier_audio(&paths)?)
+            } else {
+                None
+            };
+            return Ok((Some(vae), None, audio));
         }
 
         let ltx_file = self.ltx_checkpoint()?;
         let vb_f32 = candle_gen::mmap_var_builder(&[ltx_file], VAE_DTYPE, &self.device)?;
         let vae = LtxVideoVae::new(vb_f32.pp("vae"), config::LATENT_CHANNELS, 4)?;
-        let audio_decoder = AudioDecoder::load(&vb_f32.pp("audio_vae"), &self.audio_vae_cfg)?;
-        let vocoder = LtxVocoder::load(vb_f32, &self.device, &self.vocoder_cfg)?;
-        Ok((
-            Some(vae),
-            None,
-            Some(AudioChain {
-                decoder: Arc::new(audio_decoder),
-                vocoder: Arc::new(vocoder),
-                sample_rate: self.vocoder_cfg.final_sample_rate() as u32,
-            }),
-        ))
+        let audio = if carry_audio == Some(false) {
+            None
+        } else {
+            Some(self.load_audio_chain(vb_f32.clone(), vb_f32)?)
+        };
+        Ok((Some(vae), None, audio))
+    }
+
+    fn load_tier_audio(&self, paths: &tier::TierPaths) -> CResult<AudioChain> {
+        let (audio, vocoder) = paths.audio_files()?;
+        self.load_audio_chain(
+            tier::converted_audio_vae_vb(&audio, VAE_DTYPE, &self.device)?,
+            tier::converted_vocoder_vb(&vocoder, VAE_DTYPE, &self.device)?,
+        )
+    }
+
+    fn load_audio_chain(
+        &self,
+        audio: candle_gen::candle_nn::VarBuilder<'static>,
+        vocoder: candle_gen::candle_nn::VarBuilder<'static>,
+    ) -> CResult<AudioChain> {
+        let decoder = AudioDecoder::load(&audio.pp("audio_vae"), &self.audio_vae_cfg)?;
+        let vocoder = LtxVocoder::load(vocoder, &self.device, &self.vocoder_cfg)?;
+        Ok(AudioChain {
+            decoder: Arc::new(decoder),
+            vocoder: Arc::new(vocoder),
+            sample_rate: self.vocoder_cfg.final_sample_rate() as u32,
+        })
     }
 
     /// Tokenize `prompt` with the Gemma tokenizer (exactly one leading BOS, right-truncate then
@@ -1674,21 +1699,52 @@ impl Pipeline {
         keyframes: &[EncodedKeyframe],
         stage2_keyframes: &[EncodedKeyframe],
         clips: &[EncodedClip],
+        mut carry: Option<&mut continuity::CarryRender>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Tensor, Tensor)> {
         let mut orchestration = pipeline::TwoStageOrchestration::new(seed);
         let geometry = pipeline::two_stage_geometry(frames, req.width, req.height);
         let (t_lat, h_lat, w_lat) = (geometry.t, geometry.h1, geometry.w1);
-        let af = compute_audio_frames(frames as usize, fps as f64).max(1);
-        let video_grid = rope::create_position_grid(t_lat, h_lat, w_lat, fps as f32, &self.device)?;
-        let audio_grid = rope::create_audio_position_grid(af, &self.device)?;
+        let plan = carry.as_ref().map(|carry| &carry.plan);
+        let af = plan.map_or_else(
+            || compute_audio_frames(frames as usize, fps as f64).max(1),
+            LtxCarryPlan::audio_frames,
+        );
+        let video_start = plan.map_or(0, |plan| {
+            plan.start_frame() as usize / config::TEMPORAL_SCALE
+        });
+        let audio_start = plan.map_or(0, |plan| plan.audio_start_latent() as usize);
+        let video_grid = rope::create_position_grid_at(
+            t_lat,
+            h_lat,
+            w_lat,
+            fps as f32,
+            video_start,
+            &self.device,
+        )?;
+        let audio_grid = rope::create_audio_position_grid_at(af, audio_start, &self.device)?;
 
+        let stage1_carry = plan
+            .map(|plan| {
+                continuity::NativeCarryStage::new(
+                    plan,
+                    LtxCarryStage::Stage1,
+                    h_lat,
+                    w_lat,
+                    &self.device,
+                )
+            })
+            .transpose()?;
+        let stage1_has_keys = !keyframes.is_empty()
+            || stage1_carry
+                .as_ref()
+                .is_some_and(continuity::NativeCarryStage::has_video_conditioning);
         let (stage_seeds, stage1_scales) =
-            orchestration.stage1_setup(!keyframes.is_empty(), !clips.is_empty());
+            orchestration.stage1_setup(stage1_has_keys, !clips.is_empty());
         let vnoise =
             pipeline::create_noise(stage_seeds.video_stage1, t_lat, h_lat, w_lat, &self.device)?;
         let anoise = pipeline::create_audio_noise(stage_seeds.audio_stage1, af, &self.device)?;
-        let conditioned = !keyframes.is_empty() || !clips.is_empty();
+        let conditioned = stage1_has_keys || !clips.is_empty();
         if conditioned
             && !matches!(
                 req.sampler.as_deref(),
@@ -1773,7 +1829,7 @@ impl Pipeline {
                 audio,
             )
         } else if conditioned {
-            let mut state = if keyframes.is_empty() {
+            let mut state = if !stage1_has_keys {
                 conditioning::VideoTokenState::base(&vnoise, &video_grid)?
             } else {
                 let zeros = Tensor::zeros_like(&vnoise)?;
@@ -1784,18 +1840,24 @@ impl Pipeline {
                         frame_idx: keyframe.frame_idx,
                         strength: keyframe.strength,
                     })
+                    .chain(
+                        stage1_carry
+                            .iter()
+                            .flat_map(continuity::NativeCarryStage::video_keyframes),
+                    )
                     .collect::<Vec<_>>();
                 let i2v = conditioning::apply_keyframes(&zeros, &borrowed)?
                     .noised(&vnoise, STAGE1_SIGMAS[0])?;
                 conditioning::VideoTokenState::from_i2v(&i2v, &video_grid)?
             };
             for clip in clips {
-                state = conditioning::append_keyframe_clip(
+                state = conditioning::append_keyframe_clip_at(
                     &state,
                     &clip.latent,
                     clip.frame_offset,
                     clip.strength,
                     fps as f32,
+                    video_start,
                 )?;
             }
             let mut stage1_forward = || Ok(());
@@ -1809,6 +1871,7 @@ impl Pipeline {
                 &audio_grid,
                 &STAGE1_SIGMAS,
                 &stage1_scales,
+                stage1_carry.as_ref(),
                 &req.cancel,
                 &mut stage1_forward,
                 &mut stage1_progress,
@@ -1865,6 +1928,20 @@ impl Pipeline {
             (out.video, out.audio)
         };
 
+        if let Some(carry) = carry.as_deref_mut() {
+            carry.observe_stage(
+                LtxCarryStage::Stage1,
+                stage1_steps,
+                &vlat,
+                &alat,
+                &video_grid,
+                &audio_grid,
+                stage1_carry.as_ref(),
+            )?;
+        }
+        drop(stage1_carry);
+        drop(video_grid);
+        candle_gen::residency::check_cancel(&req.cancel)?;
         let v_upsample_tr = pipeline::stage2_video_upsample_transition(384 * 1024 * 1024)?;
         let v_renoise_tr = pipeline::stage2_stream_renoise_transition(
             candle_gen::driver::StreamId::Video,
@@ -1903,11 +1980,12 @@ impl Pipeline {
         )?;
         let stage2_audio_noise =
             pipeline::create_audio_noise(stage_seeds.audio_stage2, af, &self.device)?;
-        let stage2_grid = rope::create_position_grid(
+        let stage2_grid = rope::create_position_grid_at(
             geometry.t,
             geometry.h2,
             geometry.w2,
             fps as f32,
+            video_start,
             &self.device,
         )?;
         let (stage2_initial, stage2_scales) =
@@ -1958,7 +2036,23 @@ impl Pipeline {
                 on_progress(event);
             }
         };
-        let stage2 = if stage2_keyframes.is_empty() {
+        let stage2_carry = carry
+            .as_ref()
+            .map(|carry| {
+                continuity::NativeCarryStage::new(
+                    &carry.plan,
+                    LtxCarryStage::Stage2,
+                    geometry.h2,
+                    geometry.w2,
+                    &self.device,
+                )
+            })
+            .transpose()?;
+        let stage2_has_keys = !stage2_keyframes.is_empty()
+            || stage2_carry
+                .as_ref()
+                .is_some_and(continuity::NativeCarryStage::has_video_conditioning);
+        let stage2 = if !stage2_has_keys {
             let stage2_video_request = pipeline::flatten_latent(&stage2_initial.video)?;
             let stage2_audio_request = pipeline::flatten_audio_latent(&stage2_initial.audio)?;
             let stage2_rope = avdit.prepare_rope(
@@ -2012,6 +2106,11 @@ impl Pipeline {
                     frame_idx: keyframe.frame_idx,
                     strength: keyframe.strength,
                 })
+                .chain(
+                    stage2_carry
+                        .iter()
+                        .flat_map(continuity::NativeCarryStage::video_keyframes),
+                )
                 .collect::<Vec<_>>();
             let conditioned = orchestration.stage2_keyframes(|| {
                 Ok(conditioning::apply_keyframes(&upsampled, &borrowed)?
@@ -2033,6 +2132,7 @@ impl Pipeline {
                 &audio_grid,
                 &STAGE2_SIGMAS,
                 &stage2_scales,
+                stage2_carry.as_ref(),
                 &req.cancel,
                 &mut stage2_forward,
                 &mut stage2_progress,
@@ -2048,6 +2148,17 @@ impl Pipeline {
                 audio,
             }
         };
+        if let Some(carry) = carry {
+            carry.observe_stage(
+                LtxCarryStage::Stage2,
+                (STAGE2_SIGMAS.len() - 1) as u32,
+                &stage2.video,
+                &stage2.audio,
+                &stage2_grid,
+                &audio_grid,
+                stage2_carry.as_ref(),
+            )?;
+        }
         Ok((stage2.video, stage2.audio))
     }
 
@@ -2055,6 +2166,7 @@ impl Pipeline {
         &self,
         req: &GenerationRequest,
         comps: &Components,
+        carry: Option<&mut continuity::CarryRender>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32, Option<AudioTrack>)> {
         candle_gen::execution::policy(
@@ -2068,7 +2180,10 @@ impl Pipeline {
             }),
         );
         let fps = req.fps.unwrap_or(DEFAULT_FPS);
-        let seed = req.seed.unwrap_or_else(gen_core::default_seed);
+        let seed = carry.as_ref().map_or_else(
+            || req.seed.unwrap_or_else(gen_core::default_seed),
+            |carry| carry.seed,
+        );
         // Text encode → video (1,256,4096) + audio (1,256,2048) contexts (one Gemma pass).
         let (input_ids, mask01) = self.tokenize(&comps.tokenizer, &req.prompt)?;
         let (video_ctx, audio_ctx, negative_context) = candle_gen::gen_core::with_prompt_encoding(
@@ -2145,6 +2260,7 @@ impl Pipeline {
         let stage2_keyframes =
             self.build_keyframes(req, &comps.vae, geometry.t, req.width, req.height)?;
         let clips = self.build_clips(req, &comps.vae, geometry.t, req.width / 2, req.height / 2)?;
+        let carry_audio = carry.as_ref().map(|carry| carry.plan.audio_enabled());
         let (vlat, alat) = self.denoise_two_stage_latents(
             req,
             &comps.avdit,
@@ -2161,8 +2277,24 @@ impl Pipeline {
             &keyframes,
             &stage2_keyframes,
             &clips,
+            carry,
             on_progress,
         )?;
+        candle_gen::residency::check_cancel(&req.cancel)?;
+        let tier_audio = if carry_audio == Some(true) && comps.audio.is_none() {
+            let tier = tier::TierPaths::detect(&self.root, self.gemma_override.as_deref())
+                .ok_or_else(|| {
+                    CandleError::Msg("ltx: cannot find packed continuity audio decoder".into())
+                })?;
+            Some(self.load_tier_audio(&tier)?)
+        } else {
+            None
+        };
+        let audio_chain = if carry_audio == Some(false) {
+            None
+        } else {
+            comps.audio.as_ref().or(tier_audio.as_ref())
+        };
         let (images, audio) = self.decode_av_outputs(
             req,
             seed,
@@ -2170,7 +2302,7 @@ impl Pipeline {
             &alat,
             Some(&comps.vae),
             comps.diffusion_decoder.as_deref(),
-            comps.audio.as_ref(),
+            audio_chain,
             on_progress,
         )?;
         Ok((images, fps, audio))
@@ -2187,10 +2319,14 @@ impl Pipeline {
         req: &GenerationRequest,
         adapters: &[AdapterSpec],
         execution: memory_strategy_2_5::TransformerExecution,
+        carry: Option<&mut continuity::CarryRender>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32, Option<AudioTrack>)> {
         let fps = req.fps.unwrap_or(DEFAULT_FPS);
-        let seed = req.seed.unwrap_or_else(gen_core::default_seed);
+        let seed = carry.as_ref().map_or_else(
+            || req.seed.unwrap_or_else(gen_core::default_seed),
+            |carry| carry.seed,
+        );
 
         // Phase 1a: Gemma text encoder ONLY -> encode -> explicit drop + sync BEFORE DiT load.
         let (video_ctx, audio_ctx, negative_context, frames) = {
@@ -2302,6 +2438,7 @@ impl Pipeline {
             (None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
 
+        let carry_audio = carry.as_ref().map(|carry| carry.plan.audio_enabled());
         // Phase 2: AvDiT (resident or block-streamed) + upsamplers + stats-only VAE -> denoise ->
         // explicit drop (including Phase-1 conditioning tensors) + sync BEFORE video/audio decoders load.
         let (vlat, alat, out_fps) = {
@@ -2362,6 +2499,7 @@ impl Pipeline {
                     &keyframes,
                     &stage2_keyframes,
                     &clips,
+                    carry,
                     on_progress,
                 )?;
                 (vlat, alat, fps)
@@ -2383,7 +2521,7 @@ impl Pipeline {
 
         // Phase 3: Video + audio decoders ONLY -> decode -> explicit drop + sync.
         candle_gen::residency::check_cancel(&req.cancel)?;
-        let (vae, diffusion_decoder, audio_chain) = self.load_phase3_decoders()?;
+        let (vae, diffusion_decoder, audio_chain) = self.load_phase3_decoders(carry_audio)?;
         candle_gen::residency::check_cancel(&req.cancel)?;
         let (images, audio) = self.decode_av_outputs(
             req,
@@ -2406,11 +2544,15 @@ impl Pipeline {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LtxComponentsKey {
     with_vae_encoder: bool,
+    carry_weights: Option<[u8; 32]>,
+    muted_carry: bool,
     execution: memory_strategy_2_5::TransformerExecution,
 }
 
 pub struct LtxGenerator {
     descriptor: ModelDescriptor,
+    load_spec: LoadSpec,
+    carry_weights: Mutex<Option<std::sync::Arc<gen_core_ltx::ltx_continuity::LtxCarryWeightSeal>>>,
     root: PathBuf,
     device: Device,
     /// Optional Gemma-encoder snapshot dir from `LoadSpec::text_encoder` (sc-8827); wins over the
@@ -2456,8 +2598,13 @@ impl LtxGenerator {
             if slot.take().is_some() {
                 pipe.sync_device()?;
             }
-            let loaded =
-                pipe.load_components(&self.adapters, key.with_vae_encoder, key.execution, cancel)?;
+            let loaded = pipe.load_components(
+                &self.adapters,
+                key.with_vae_encoder,
+                key.muted_carry,
+                key.execution,
+                cancel,
+            )?;
             *slot = Some((key, loaded));
         }
         Ok(slot.as_ref().expect("component cache populated").1.clone())
@@ -2475,7 +2622,7 @@ fn validate_ltx_request(
     variant: TransformerVariant,
     has_temporal_upsampler: bool,
     req: &GenerationRequest,
-) -> gen_core::Result<()> {
+) -> gen_core::Result<Option<LtxCarryPlan>> {
     // DFR knobs (sc-18789): the 2.3 checkpoint has no learned keyframe-slot marker
     // (`use_keyframes_abs_pos_embedding: false`); refuse up front like the reference's
     // `assert_generated_keyframes_supported`, typed as `Unsupported` (the mlx twin refuses the
@@ -2714,7 +2861,20 @@ fn validate_ltx_request(
     // `Capabilities::supported_steps` — NOT by an `if` here. It used to be one, and that is
     // exactly how the two lanes drifted: candle refused `steps: 30` while mlx never read the
     // field (sc-19502). One declaration, one enforcement site, both lanes.
-    Ok(())
+    LtxCarryPlan::build(
+        req,
+        family,
+        match variant {
+            TransformerVariant::Distilled => gen_core_ltx::LtxVariant::Distilled,
+            TransformerVariant::Dev => gen_core_ltx::LtxVariant::Dev,
+        },
+        LtxCarryGeometry {
+            width: req.width,
+            height: req.height,
+            frames: eff_frames as usize,
+            fps: req.fps.unwrap_or(DEFAULT_FPS),
+        },
+    )
 }
 
 impl Generator for LtxGenerator {
@@ -2723,21 +2883,7 @@ impl Generator for LtxGenerator {
     }
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
-        validate_ltx_request(
-            MODEL_ID,
-            &self.descriptor.capabilities,
-            gen_core_ltx::LtxModelFamily::Ltx23,
-            TransformerVariant::Distilled,
-            false,
-            req,
-        )?;
-        memory_strategy_2_5::transformer_execution_for_provider(
-            MODEL_ID,
-            req,
-            self.memory_strategy.as_ref(),
-            false,
-        )?;
-        Ok(())
+        self.validate_request(req).map(|_| ())
     }
 
     fn generate_with_report(
@@ -2808,18 +2954,99 @@ impl Generator for LtxGenerator {
 }
 
 impl LtxGenerator {
+    fn validate_request(&self, req: &GenerationRequest) -> gen_core::Result<Option<LtxCarryPlan>> {
+        let plan = validate_ltx_request(
+            MODEL_ID,
+            &self.descriptor.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx23,
+            TransformerVariant::Distilled,
+            false,
+            req,
+        )?;
+        memory_strategy_2_5::transformer_execution_for_provider(
+            MODEL_ID,
+            req,
+            self.memory_strategy.as_ref(),
+            false,
+        )?;
+        Ok(plan)
+    }
+
+    fn begin_carry(
+        &self,
+        pipe: &Pipeline,
+        plan: LtxCarryPlan,
+        cancel: &gen_core::CancelFlag,
+        seed: Option<u64>,
+    ) -> gen_core::Result<continuity::CarryRender> {
+        let mut cached = candle_gen::lock_recover(&self.carry_weights);
+        let tier = tier::TierPaths::detect(&pipe.root, pipe.gemma_override.as_deref());
+        if plan.audio_enabled() {
+            if let Some(tier) = &tier {
+                tier.audio_files()?;
+            }
+        }
+        let weights = if let Some(weights) = cached.as_ref() {
+            weights.verify_unchanged()?;
+            Arc::clone(weights)
+        } else {
+            // Source digests come from the exact resolvers used by the component readers.
+            let (primary, gemma, tokenizer, upsampler) = if let Some(tier) = tier {
+                let upsampler = if pipe.upsampler_override.is_some() {
+                    pipe.upsampler_file()?
+                } else {
+                    tier.upsampler_file()?
+                };
+                (
+                    tier.tier_dir.clone(),
+                    tier.gemma_dir.clone(),
+                    tier.tokenizer_path(),
+                    upsampler,
+                )
+            } else {
+                let gemma = pipe.gemma_dir()?;
+                (
+                    pipe.ltx_checkpoint()?,
+                    gemma.clone(),
+                    gemma.join("tokenizer.json"),
+                    pipe.upsampler_file()?,
+                )
+            };
+            let seal = gen_core_ltx::ltx_continuity::seal_weights(
+                &self.load_spec,
+                &[
+                    ("checkpoint", &primary),
+                    ("gemma", &gemma),
+                    ("tokenizer", &tokenizer),
+                    ("spatial_upsampler", &upsampler),
+                ],
+            )?;
+            let weights = Arc::new(seal);
+            *cached = Some(Arc::clone(&weights));
+            weights
+        };
+        candle_gen::residency::check_cancel(cancel)?;
+        continuity::CarryRender::new(plan, weights, seed.unwrap_or_else(gen_core::default_seed))
+    }
+
     fn generate_inner(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        self.validate(req)?;
+        let plan = self.validate_request(req)?;
+        candle_gen::residency::check_cancel(&req.cancel)?;
+        gen_core_ltx::clip_adapter::validate_clip_adapters(req, &self.adapters)?;
         let pipe = Pipeline::load(
             &self.root,
             &self.device,
             self.gemma_override.clone(),
             self.upsampler_override.clone(),
         );
+        let mut carry = plan
+            .map(|plan| self.begin_carry(&pipe, plan, &req.cancel, req.seed))
+            .transpose()?;
+
         let execution = memory_strategy_2_5::transformer_execution_for_provider(
             MODEL_ID,
             req,
@@ -2828,20 +3055,32 @@ impl LtxGenerator {
         )?;
         let stage_residency = self.offload_policy == gen_core::OffloadPolicy::Sequential
             || req.memory.as_ref().is_some_and(|m| m.stage_residency);
-        let (frames, fps, audio) = if stage_residency {
+        let (frames, fps, mut audio) = if stage_residency {
             // Release any previously cached resident components before staged execution.
             if candle_gen::lock_recover(&self.components).take().is_some() {
                 pipe.sync_device()?;
             }
-            pipe.render_staged(req, &self.adapters, execution, on_progress)?
+            pipe.render_staged(req, &self.adapters, execution, carry.as_mut(), on_progress)?
         } else {
             let key = LtxComponentsKey {
                 with_vae_encoder: needs_ltx_vae_encoder(req),
+                carry_weights: carry.as_ref().map(|carry| carry.weights.digest()),
+                muted_carry: carry
+                    .as_ref()
+                    .is_some_and(|carry| !carry.plan.audio_enabled()),
                 execution,
             };
             let components = self.components(&pipe, key, &req.cancel)?;
-            pipe.render(req, &components, on_progress)?
+            pipe.render(req, &components, carry.as_mut(), on_progress)?
         };
+        if let Some(carry) = carry {
+            candle_gen::residency::check_cancel(&req.cancel)?;
+            let publication = carry.finish(&frames, &mut audio)?;
+            candle_gen::residency::check_cancel(&req.cancel)?;
+            if let Some(publication) = publication {
+                publication.commit();
+            }
+        }
         Ok(GenerationOutput::Video { frames, fps, audio })
     }
 }
@@ -2981,6 +3220,7 @@ pub(crate) fn route_ltx_2_3() -> gen_core::RouteRecord {
                 supports_hdr: false,
                 supports_alpha_output: false,
             },
+            supported_family_extensions: vec![gen_core::FamilyExtensionKind::LtxContinuity],
             memory_contract: Some(memory_strategy::memory_contract_spec()),
             ..Default::default()
         },
@@ -3016,6 +3256,10 @@ pub(crate) fn route_ltx_2_5_for_variant(
 ) -> gen_core::RouteRecord {
     let mut route = route_ltx_2_3();
     route.route_id = MODEL_25_ID;
+    route
+        .structure
+        .supported_family_extensions
+        .retain(|kind| *kind != gen_core::FamilyExtensionKind::LtxContinuity);
     route.structure.text_encoders.encoders = vec![gen_core::TextEncoderDeclaration::new(
         "gemma4",
         Some(TEXT_MAX_LENGTH as u32),
@@ -3395,6 +3639,8 @@ pub fn load(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     let device = candle_gen::default_device()?;
     Ok(Box::new(LtxGenerator {
         descriptor: descriptor(),
+        load_spec: spec.clone(),
+        carry_weights: Mutex::new(None),
         root,
         device,
         gemma_override,
@@ -3751,11 +3997,13 @@ impl Ltx25Generator {
             if candle_gen::lock_recover(&self.components).take().is_some() {
                 pipe.sync_device()?;
             }
-            pipe.render_staged(req, &self.adapters, execution, on_progress)?
+            pipe.render_staged(req, &self.adapters, execution, None, on_progress)?
         } else {
             let mut slot = candle_gen::lock_recover(&self.components);
             let key = LtxComponentsKey {
                 with_vae_encoder: needs_ltx_vae_encoder(req),
+                carry_weights: None,
+                muted_carry: false,
                 execution,
             };
             if slot
@@ -3781,7 +4029,7 @@ impl Ltx25Generator {
             }
             let components = slot.as_ref().expect("split components populated").1.clone();
             drop(slot);
-            pipe.render(req, &components, on_progress)?
+            pipe.render(req, &components, None, on_progress)?
         };
         Ok(GenerationOutput::Video { frames, fps, audio })
     }
@@ -4457,7 +4705,7 @@ mod tests {
             .split("impl Generator for Ltx25Generator")
             .nth(1)
             .expect("LTX-2.5 provider implementation exists");
-        assert!(provider.contains("pipe.render(req, &components, on_progress)"));
+        assert!(provider.contains("pipe.render(req, &components, None, on_progress)"));
         assert!(provider.contains("pipe.render_staged("));
         let renderer = source
             .split("fn render(")
@@ -4518,8 +4766,8 @@ mod tests {
         assert!(loader.contains("tier::ltx25_transformer_vb("));
         assert!(loader.contains("tier::ltx25_connector_vb("));
         assert!(loader.contains("tier::ltx25_vae_encoder_vb("));
-        assert!(loader.contains("tier::ltx25_audio_vae_vb("));
-        assert!(loader.contains("tier::ltx25_vocoder_vb("));
+        assert!(loader.contains("tier::converted_audio_vae_vb("));
+        assert!(loader.contains("tier::converted_vocoder_vb("));
         assert!(loader.contains("LtxVideoVae::new_encoder_only("));
         assert!(loader.contains("LtxVideoVae::new_statistics_only("));
         assert!(loader.contains(".and_then(tier::Ltx25Tier::quant)"));
