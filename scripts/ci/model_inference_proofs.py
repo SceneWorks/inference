@@ -768,11 +768,19 @@ def executed_policy(receipt: dict, value: dict, rows=()) -> dict:
     if len(fixed) > 1:
         raise ValueError('selected cases fix different CUDA cards')
     named = next(iter(fixed), None)
-    cases = [case for case in receipt.get('cases', []) if isinstance(case, dict)]
-    claimed = [case for case in cases if isinstance(case.get('physical_execution'), dict)
-               and 'device_uuid' in case['physical_execution']]
-    # Nothing ran: no case reached a body claim, none completed, and the receipt is unsuccessful.
-    unstarted = not claimed and receipt.get('accepted') is False and receipt.get('completed') == 0
+    observed = []
+    for case in receipt.get('cases', []):
+        if not isinstance(case, dict):
+            continue
+        physical = case.get('physical_execution')
+        claimed = isinstance(physical, dict) and ('device_uuid' in physical or 'physical_index' in physical)
+        completed_body = (case.get('accepted') is True or case.get('body_proof_accepted') is True
+                          or bool(case.get('body_completed')))
+        body = [item for item in case.get('commands', []) if '--list' not in item.get('argv', [])]
+        if claimed or completed_body or body:
+            observed.append((case, physical, completed_body, body))
+    # Failed discovery has no body command, completed body or device claim to bind.
+    unstarted = not observed and receipt.get('accepted') is False and receipt.get('completed') == 0
     executed = executed_card_policy(value['policy'], receipt.get('cuda_card_selection'), named=named,
                                     refusal=receipt.get(SELECTION_REFUSAL), unstarted=unstarted)
     if executed is None:
@@ -783,8 +791,7 @@ def executed_policy(receipt: dict, value: dict, rows=()) -> dict:
     if executed['backend'] == 'windows-cuda' and not multi_cuda.FIELDS.intersection(value):
         uuid = executed['cudaDeviceUuid']
         expected_index = REGISTERED_CUDA_CARDS.get(uuid)
-        for case in claimed:
-            physical = case['physical_execution']
+        for case, physical, completed_body, body in observed:
             require_claimed_card(physical, executed)
             index = physical.get('physical_index')
             if expected_index is not None and (type(index) is not int or index != expected_index):
@@ -792,11 +799,12 @@ def executed_policy(receipt: dict, value: dict, rows=()) -> dict:
             visible = case.get('configuration_environment', {}).get('CUDA_VISIBLE_DEVICES', {})
             if not isinstance(visible, dict) or visible.get('present') is not True or visible.get('value') != uuid:
                 raise ValueError('recorded CUDA visibility differs from the claimed card')
-            for command_record in case.get('commands', []):
-                if '--list' not in command_record.get('argv', []):
-                    admission = command_record.get('supervision', {}).get('admission', {})
-                    if not isinstance(admission, dict) or admission.get('cudaDeviceUuid') != uuid:
-                        raise ValueError('recorded CUDA body admission differs from the claimed card')
+            if (completed_body or body) and len(body) != 1:
+                raise ValueError('recorded CUDA execution lacks its single supervised body command')
+            if body:
+                admission = body[0].get('supervision', {}).get('admission', {})
+                if not isinstance(admission, dict) or admission.get('cudaDeviceUuid') != uuid:
+                    raise ValueError('recorded CUDA body admission differs from the claimed card')
     return executed
 
 
