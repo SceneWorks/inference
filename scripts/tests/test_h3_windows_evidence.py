@@ -10,6 +10,8 @@ import unittest
 import zlib
 
 from scripts.ci import h3_windows_evidence as evidence
+from scripts.ci import model_inference_proofs as proof
+from scripts.ci import model_proof_resources as resources
 
 
 def pairs(items):
@@ -53,6 +55,27 @@ def receipt():
 
 
 class H3WindowsEvidence(unittest.TestCase):
+    def test_cuda_windows_selects_either_registered_card_or_automatic(self):
+        backend = "candle-cuda"
+        selection = proof.H3_WINDOWS_PROOFS[backend]
+        registry = json.loads(proof.REGISTRY_PATH.read_text(encoding="utf-8"))
+        rows = proof.select(tuple(row for row in registry if proof.identity(row) == selection), selection, backend)
+        self.assertEqual(resources.fixed_cards(rows), set())
+        self.assertEqual(proof.device_set(rows[0]), frozenset({"candle-cuda"}))
+        base = {"backend": proof.POLICY_BACKENDS[backend]}
+        for uuid in resources.REGISTERED_CUDA_CARDS:
+            with self.subTest(uuid=uuid):
+                policy = dict(base, cudaDeviceUuid=uuid)
+                value = {"selection": selection, "policy": policy}
+                self.assertEqual(proof.request(json.dumps(value), backend), value)
+                self.assertFalse(resources.card_free_policy(policy))
+        automatic = proof.request(json.dumps({"selection": selection, "policy": base}), backend)
+        self.assertTrue(resources.card_free_policy(automatic["policy"]))
+        for invalid in ("GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", None):
+            with self.subTest(uuid=invalid), self.assertRaisesRegex(ValueError, "registered CUDA UUID"):
+                proof.request(json.dumps({"selection": selection, "policy": dict(base, cudaDeviceUuid=invalid)}), backend)
+
+
     def test_exact_beyond_cap_scenario_and_independent_resume(self):
         data = receipt()
         expected = evidence.verify_receipt(data, "mlx")
