@@ -57,7 +57,7 @@ pub struct Fixture {
 
 pub trait Take {
     fn record(&self) -> &Value;
-    fn previews(&self, predecessor: Option<&Self>) -> [&Image; 4];
+    fn previews<'a>(&'a self, predecessor: Option<&'a Self>) -> [&'a Image; 4];
     fn audio(&self) -> &AudioTrack;
     fn retire(&self) {}
 }
@@ -80,6 +80,15 @@ const BEATS: [&str; 9] = [
     "Move through a shadow toward a bright window. Hold the directional change as the camera tracks laterally.",
     "Move to the right again while the camera pushes in, with the same audible cue in close perspective.",
 ];
+
+pub fn private_scratch(out: &Path) -> tempfile::TempDir {
+    let configured =
+        std::env::var_os("LONG_CHAIN_SCRATCH_DIR").expect("stage private carry scratch");
+    let scratch = std::fs::canonicalize(configured).expect("private carry scratch directory");
+    let output = std::fs::canonicalize(out).expect("proof output directory");
+    assert!(!scratch.starts_with(&output) && !output.starts_with(&scratch));
+    tempfile::tempdir_in(scratch).expect("create bounded private carry storage")
+}
 
 pub fn take_count(fixture: Fixture) -> usize {
     let expected = if fixture.backend == "mlx-metal" {
@@ -112,15 +121,18 @@ pub fn run<T: Take>(
         reset: false,
     };
     let parent = render(&parent_link, None, None);
-    let mut takes = vec![verify_take(
-        &mut sheet,
-        0,
-        fixture,
-        &parent_link,
-        &parent,
-        None,
-    )];
-    let mut arms = [vec![takes[0].clone()], vec![takes[0].clone()]];
+    let mut root = verify_take(&mut sheet, 0, fixture, &parent_link, &parent, None);
+    let half_segment = (fixture.sample_rate / 4) as usize * 2;
+    let first_segment = &parent.audio().samples[..half_segment * 2];
+    root["metrics"]["audio"]["join_pcm_sha256"] = json!(hash_rows(first_segment));
+    let empty_review = || {
+        let mut samples = Vec::with_capacity(count * half_segment * 2);
+        samples.extend_from_slice(first_segment);
+        samples
+    };
+    let mut review = [empty_review(), empty_review()];
+    let mut arms = [vec![root.clone()], vec![root]];
+    let mut row = 1;
     let mut predecessors = [None, None];
     let mut subjects = Vec::with_capacity(BEATS.len() + 1);
     for beat in BEATS {
@@ -145,15 +157,22 @@ pub fn run<T: Take>(
                 reset,
             };
             let take = render(&link, Some(previous), Some(&parent));
-            takes.push(verify_take(
-                &mut sheet,
-                takes.len(),
-                fixture,
-                &link,
-                &take,
-                Some(previous),
-            ));
-            arms[branch].push(takes.last().expect("current take").clone());
+            let mut observed = verify_take(&mut sheet, row, fixture, &link, &take, Some(previous));
+            row += 1;
+            let start = index * (fixture.frames - fixture.overlap);
+            let predecessor_start = start - (fixture.frames - fixture.overlap);
+            let absolute_cut = observed["join_cut_sample"].as_u64().unwrap() as usize;
+            let prev_cut =
+                (absolute_cut - pcm_boundary(predecessor_start, fixture.sample_rate)) * 2;
+            let child_cut = (absolute_cut - pcm_boundary(start, fixture.sample_rate)) * 2;
+            let segment_start = review[branch].len();
+            review[branch]
+                .extend_from_slice(&previous.audio().samples[prev_cut - half_segment..prev_cut]);
+            review[branch]
+                .extend_from_slice(&take.audio().samples[child_cut..child_cut + half_segment]);
+            observed["metrics"]["audio"]["join_pcm_sha256"] =
+                json!(hash_rows(&review[branch][segment_start..]));
+            arms[branch].push(observed);
             if index == count - 1 {
                 write_wav(&out.join(format!("{}.wav", arm.name())), take.audio());
             }
@@ -162,10 +181,9 @@ pub fn run<T: Take>(
             }
         }
         if !reset {
-            let (control, protected) = takes[takes.len() - 2..].split_at(1);
             assert_ne!(
-                control[0]["unheld_video_digest"],
-                protected[0]["unheld_video_digest"]
+                arms[0][index]["unheld_video_digest"],
+                arms[1][index]["unheld_video_digest"]
             );
         }
     }
@@ -183,25 +201,30 @@ pub fn run<T: Take>(
             reset: false,
         };
         let take = render(&link, Some(&parent), Some(&parent));
-        let observed = verify_take(
-            &mut sheet,
-            takes.len(),
-            fixture,
-            &link,
-            &take,
-            Some(&parent),
-        );
+        let observed = verify_take(&mut sheet, row, fixture, &link, &take, Some(&parent));
         take.retire();
         observed
     });
     sheet.save(out.join("contact_sheet.png")).unwrap();
+    let join_audio = [Arm::Control, Arm::Protected]
+        .into_iter()
+        .zip(review)
+        .map(|(arm, samples)| {
+            let path = out.join(format!("{}_joins.wav", arm.name()));
+            write_float_wav(&path, fixture.sample_rate, 2, &samples);
+            (
+                arm.name().to_owned(),
+                pcm_metrics(fixture.sample_rate, 2, &samples),
+            )
+        })
+        .collect::<serde_json::Map<String, Value>>();
     let mut receipt = json!({
         "schema_version": 1, "family": fixture.family, "backend": fixture.backend,
         "width": fixture.width, "height": fixture.height, "frames": fixture.frames, "fps": 24,
         "overlap_frames": fixture.overlap, "regenerate_frames": fixture.regenerate,
         "audio_hold_frames": fixture.audio_hold, "sample_rate": fixture.sample_rate,
         "stage_steps": fixture.steps, "control": arms[0], "protected": arms[1],
-        "decoded_guide": null,
+        "decoded_guide": null, "join_audio": join_audio,
     });
     if let Some(ablation) = full_ablation {
         receipt["full_ablation"] = ablation;
@@ -239,36 +262,19 @@ fn verify_take<T: Take>(
         (audio.sample_rate, audio.channels),
         (fixture.sample_rate, 2)
     );
-    let boundary = |frame: usize| (frame * audio.sample_rate as usize + 12) / 24;
     assert_eq!(
         audio.samples.len(),
-        2 * (boundary(start + fixture.frames) - boundary(start))
+        2 * (pcm_boundary(start + fixture.frames, audio.sample_rate)
+            - pcm_boundary(start, audio.sample_rate))
     );
-    assert!(audio.samples.iter().all(|value| value.is_finite()));
-    let rms = (audio
-        .samples
-        .iter()
-        .map(|&sample| f64::from(sample).powi(2))
-        .sum::<f64>()
-        / audio.samples.len() as f64)
-        .sqrt();
-    assert!(rms > 0.0);
     paint_row(sheet, row, take.previews(source));
     record["id"] = json!(link.id);
     record["arm"] = json!(link.arm.name());
     record["index"] = json!(link.index);
     record["scene_reset_verified"] = json!(link.reset);
-    let peak = audio
-        .samples
-        .iter()
-        .map(|sample| sample.abs())
-        .fold(0.0, f32::max);
-    let digest = hash_rows(&audio.samples);
-    record["metrics"]["audio"] = json!({
-        "sample_rate": audio.sample_rate, "channels": audio.channels,
-        "samples_per_channel": audio.samples.len()/2, "rms": rms,
-        "peak_abs": peak, "pcm_sha256": digest,
-    });
+    record["join_cut_sample"] =
+        json!(source.map(|_| pcm_boundary(start + fixture.audio_hold, audio.sample_rate)));
+    record["metrics"]["audio"] = pcm_metrics(audio.sample_rate, audio.channels, &audio.samples);
     record
 }
 
@@ -289,24 +295,55 @@ pub fn hash_rows(rows: &[f32]) -> String {
     format!("{:x}", hash.finalize())
 }
 
+fn pcm_boundary(frame: usize, rate: u32) -> usize {
+    (frame * rate as usize + 12) / 24
+}
+
+fn pcm_metrics(sample_rate: u32, channels: u16, samples: &[f32]) -> Value {
+    assert!(samples.iter().all(|sample| sample.is_finite()));
+    let rms = (samples
+        .iter()
+        .map(|&sample| f64::from(sample).powi(2))
+        .sum::<f64>()
+        / samples.len() as f64)
+        .sqrt();
+    let peak = samples
+        .iter()
+        .map(|sample| sample.abs())
+        .fold(0.0, f32::max);
+    assert!(rms > 0.0);
+    json!({ "sample_rate": sample_rate, "channels": channels,
+        "samples_per_channel": samples.len()/usize::from(channels), "rms": rms,
+        "peak_abs": peak, "pcm_sha256": hash_rows(samples) })
+}
+
 fn write_wav(path: &Path, audio: &AudioTrack) {
-    let data = u32::try_from(audio.samples.len() * 4).unwrap();
+    write_float_wav(path, audio.sample_rate, audio.channels, &audio.samples);
+}
+
+fn write_float_wav(path: &Path, sample_rate: u32, channels: u16, samples: &[f32]) {
+    let data = u32::try_from(samples.len() * 4).unwrap();
     let mut file = BufWriter::new(File::create(path).unwrap());
     file.write_all(b"RIFF").unwrap();
-    file.write_all(&(data + 36).to_le_bytes()).unwrap();
+    file.write_all(&(data + 50).to_le_bytes()).unwrap();
     file.write_all(b"WAVEfmt ").unwrap();
-    file.write_all(&16u32.to_le_bytes()).unwrap();
+    file.write_all(&18u32.to_le_bytes()).unwrap();
     file.write_all(&3u16.to_le_bytes()).unwrap();
-    file.write_all(&audio.channels.to_le_bytes()).unwrap();
-    file.write_all(&audio.sample_rate.to_le_bytes()).unwrap();
-    let align = audio.channels * 4;
-    file.write_all(&(audio.sample_rate * u32::from(align)).to_le_bytes())
+    file.write_all(&channels.to_le_bytes()).unwrap();
+    file.write_all(&sample_rate.to_le_bytes()).unwrap();
+    let align = channels * 4;
+    file.write_all(&(sample_rate * u32::from(align)).to_le_bytes())
         .unwrap();
     file.write_all(&align.to_le_bytes()).unwrap();
     file.write_all(&32u16.to_le_bytes()).unwrap();
+    file.write_all(&0u16.to_le_bytes()).unwrap();
+    file.write_all(b"fact").unwrap();
+    file.write_all(&4u32.to_le_bytes()).unwrap();
+    let frames = u32::try_from(samples.len() / usize::from(channels)).unwrap();
+    file.write_all(&frames.to_le_bytes()).unwrap();
     file.write_all(b"data").unwrap();
     file.write_all(&data.to_le_bytes()).unwrap();
-    for sample in &audio.samples {
+    for sample in samples {
         file.write_all(&sample.to_le_bytes()).unwrap();
     }
     file.flush().unwrap();

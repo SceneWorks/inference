@@ -712,7 +712,7 @@ impl gen_core_testkit::long_chain::Take for RenderedTake {
         &self.receipt
     }
 
-    fn previews(&self, predecessor: Option<&Self>) -> [&Image; 4] {
+    fn previews<'a>(&'a self, predecessor: Option<&'a Self>) -> [&'a Image; 4] {
         [
             predecessor.map_or(&self.preview[0], |take| &take.last_retained),
             &self.preview[1],
@@ -738,7 +738,7 @@ fn h3_native_long_chain_real() {
     );
     let output = required_path("MODEL_PROOF_OUTPUT_DIR");
     std::fs::create_dir_all(&output).unwrap();
-    let scratch = tempfile::tempdir_in(output.parent().expect("proof workspace")).unwrap();
+    let scratch = gen_core_testkit::long_chain::private_scratch(&output);
     let fixture = Fixture {
         family: "h3",
         backend: "mlx-metal",

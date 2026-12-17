@@ -579,7 +579,7 @@ fn assert_bf16_attention(device: &candle_gen::candle_core::Device) {
     });
 }
 
-fn load_protection_model(_output: &Path) -> MiniMaxH3 {
+fn load_protection_model(_output: &Path) -> (MiniMaxH3, LoadSpec) {
     let mut spec = LoadSpec::new(WeightsSource::Dir(required_path("MINIMAX_H3_SNAPSHOT")))
         .with_component(
             crate::tier::DIT_COMPONENT,
@@ -601,7 +601,7 @@ fn load_protection_model(_output: &Path) -> MiniMaxH3 {
         candle_gen::candle_core::DeviceLocation::Cuda { gpu_id: 0 }
     ));
 
-    generator
+    (generator, spec)
 }
 
 #[test]
@@ -609,7 +609,7 @@ fn load_protection_model(_output: &Path) -> MiniMaxH3 {
 fn h3_candle_protection_real() {
     let output = required_path("MODEL_PROOF_OUTPUT_DIR");
     std::fs::create_dir_all(&output).expect("create proof artifact directory");
-    let generator = load_protection_model(&output);
+    let (generator, _spec) = load_protection_model(&output);
 
     #[cfg(feature = "model-inference-proof")]
     crate::protection::assert_probability_redistribution_for_proof(generator.device());
@@ -765,7 +765,8 @@ fn h3_candle_protection_real() {
     .unwrap();
 
     #[cfg(feature = "model-inference-proof")]
-    spec.source_inventory()
+    _spec
+        .source_inventory()
         .expect("pinned proof inputs")
         .verify_unchanged()
         .expect("Q8 fixture must stay unchanged across all ten renders");
@@ -782,7 +783,7 @@ impl gen_core_testkit::long_chain::Take for RenderedTake {
         &self.receipt
     }
 
-    fn previews(&self, predecessor: Option<&Self>) -> [&Image; 4] {
+    fn previews<'a>(&'a self, predecessor: Option<&'a Self>) -> [&'a Image; 4] {
         [
             predecessor.map_or(&self.preview[0], |take| &take.last_retained),
             &self.preview[1],
@@ -809,7 +810,7 @@ fn h3_native_long_chain_real() {
     );
     let output = required_path("MODEL_PROOF_OUTPUT_DIR");
     std::fs::create_dir_all(&output).unwrap();
-    let scratch = tempfile::tempdir_in(output.parent().expect("proof workspace")).unwrap();
+    let scratch = gen_core_testkit::long_chain::private_scratch(&output);
     let fixture = Fixture {
         family: "h3",
         backend: "candle-cuda",
@@ -828,7 +829,7 @@ fn h3_native_long_chain_real() {
         full_ablation: false,
     };
     gen_core_testkit::long_chain::take_count(fixture);
-    let generator = load_protection_model(&output);
+    let (generator, spec) = load_protection_model(&output);
     let (parent, mut receipt) = run(
         &output,
         fixture,
@@ -948,5 +949,9 @@ fn h3_native_long_chain_real() {
         serde_json::to_vec_pretty(&receipt).unwrap(),
     )
     .unwrap();
+    spec.source_inventory()
+        .expect("pinned proof inputs")
+        .verify_unchanged()
+        .expect("Q8 fixture changed during the long-chain proof");
     println!("\nMODEL_INFERENCE_BODY_COMPLETED {FQN}");
 }

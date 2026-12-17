@@ -662,7 +662,7 @@ impl gen_core_testkit::long_chain::Take for Take {
         &self.receipt
     }
 
-    fn previews(&self, source: Option<&Self>) -> [&Image; 4] {
+    fn previews<'a>(&'a self, source: Option<&'a Self>) -> [&'a Image; 4] {
         let seam = self.join.map_or(0, |join| join.drop_incoming_frames);
         [
             source.map_or(&self.frames[0], |take| &take.frames[FRAMES - REDRAW - 1]),
@@ -694,7 +694,7 @@ fn ltx23_native_long_chain_real() {
     );
     let out = fixture_path("MODEL_PROOF_OUTPUT_DIR");
     std::fs::create_dir_all(&out).unwrap();
-    let scratch = tempfile::tempdir_in(out.parent().expect("proof workspace")).unwrap();
+    let scratch = gen_core_testkit::long_chain::private_scratch(&out);
     let fixture = Fixture {
         family: "ltx_2_3",
         backend: "candle-cuda",
