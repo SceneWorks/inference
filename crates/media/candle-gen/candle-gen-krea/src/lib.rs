@@ -1043,16 +1043,9 @@ fn validate_krea_request(
             )));
         }
         let steps = req.steps.unwrap_or(TURBO_STEPS as u32) as usize;
+        // Any switch step the shared resolver admits (1 <= k < steps) runs: a late switch can leave
+        // a faint outline of the low-resolution layout, which is the user's call to try.
         low_res.resolve_for_descriptor(descriptor, req, steps, SIZE_MULTIPLE)?;
-        // Past the midpoint too little noise is left to rebuild the upscaled edges: real renders at
-        // 5 of 8 and 6 of 10 steps leave a translucent ghost outline, 4 of 8 and 5 of 10 do not.
-        if low_res.k > steps / 2 {
-            return Err(gen_core::Error::Unsupported(format!(
-                "{id}: low_res_start must switch to full resolution by step {} of {steps} (got {})",
-                steps / 2,
-                low_res.k
-            )));
-        }
     }
     if !request_uses_cfg(id, req)
         && req
@@ -7690,7 +7683,7 @@ mod tests {
         let spec = valid_directory_spec(fixture.path());
         let turbo = registry.load(KREA_2_TURBO_ID, &spec).unwrap();
         turbo.validate(&request).unwrap();
-        for (steps, k, accepted) in [(8, 5, false), (8, 8, false), (10, 5, true), (10, 6, false)] {
+        for (steps, k, accepted) in [(8, 5, true), (8, 7, true), (8, 8, false), (10, 9, true)] {
             let mut boundary = request.clone();
             boundary.steps = Some(steps);
             boundary.features.low_res_start = Some(LowResStartSpec::new(k, Some(0.5)));
