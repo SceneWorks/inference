@@ -46,6 +46,12 @@ fn ltx23_native_windows_real() {
             || mlx_gen_ltx::load(&spec).expect("load the native LTX-2.3 MLX provider"),
             "mlx-metal",
             &output,
+            |path, sheet| {
+                image::RgbImage::from_raw(sheet.width, sheet.height, sheet.pixels)
+                    .expect("RGB contact sheet")
+                    .save(path)
+                    .expect("write the MLX windows contact sheet");
+            },
         );
         println!("MODEL_INFERENCE_BODY_COMPLETED ltx23_windows_real::ltx23_native_windows_real");
     }
