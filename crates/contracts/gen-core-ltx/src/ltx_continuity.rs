@@ -5,9 +5,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use gen_core::ltx_continuity::{
-    audio_boundary, audio_rows, checked_frame, pcm_boundary, video_rows, LtxCarryGeometry,
-    LtxCarryMetadata, LtxCarryRows, LtxCarrySampling, LtxCarrySink, LtxCarryStage,
-    LtxCarryStageBuffers, LtxCarryState, LtxContinuity, LtxSceneSource, LTX_CARRY_TEMPORAL_SCALE,
+    audio_boundary, audio_rows, checked_frame, pcm_boundary, video_rows, LtxCarryEndSettings,
+    LtxCarryGeometry, LtxCarryMetadata, LtxCarryOverlapSettings, LtxCarryRows, LtxCarrySampling,
+    LtxCarrySink, LtxCarryStage, LtxCarryStageBuffers, LtxCarryState, LtxContinuity,
+    LtxSceneSource, LTX_CARRY_TEMPORAL_SCALE,
 };
 use gen_core::{
     AudioTrack, Conditioning, Error, GenerationRequest, Image, LoadSpec, Result, SourceInventory,
@@ -136,6 +137,7 @@ pub struct LtxCarryPlan {
     scene_anchor: Option<(usize, f32)>,
     capture: Option<LtxCaptureLayout>,
     invocation: [u8; 32],
+    solver: String,
 }
 
 impl LtxCarryPlan {
@@ -228,6 +230,7 @@ impl LtxCarryPlan {
             scene_anchor: None,
             capture: None,
             invocation: [0; 32],
+            solver: request.sampler.as_deref().unwrap_or("euler").to_owned(),
             options: options.clone(),
         };
         if let Some(input) = &options.input {
@@ -381,10 +384,11 @@ impl LtxCarryPlan {
     }
 
     fn validate_positions(&self) -> Result<()> {
-        let [video_start, video_end] =
-            self.video_position_seconds(video_rows(self.geometry.frames)? - 1);
-        let [audio_start, audio_end] = self.audio_position_seconds(self.audio_frames() - 1);
-        if video_start >= video_end || audio_start >= audio_end {
+        let collapsed = |[start, end]: [f32; 2]| start >= end;
+        if (0..video_rows(self.geometry.frames)?)
+            .any(|row| collapsed(self.video_position_seconds(row)))
+            || (0..self.audio_frames()).any(|row| collapsed(self.audio_position_seconds(row)))
+        {
             return Err(invalid(
                 "window positions exceed the native rotary grid precision",
             ));
@@ -534,6 +538,23 @@ impl LtxCarryPlan {
                 stage2_steps: LTX_STAGE2_STEPS,
                 invocation: self.invocation,
                 scene_strength: self.options.scene.strength,
+                solver: self.solver.clone(),
+                overlap: self
+                    .options
+                    .input
+                    .as_ref()
+                    .map(|input| LtxCarryOverlapSettings {
+                        frames: input.overlap_frames,
+                        regenerate_frames: input.regenerate_frames,
+                        audio_hold_frames: input.audio_hold_frames,
+                    }),
+                end: self.options.end.as_ref().map(|end| LtxCarryEndSettings {
+                    frames: end.frames,
+                    audio_hold_frames: end.audio_hold_frames,
+                }),
+                scene_anchor_row: self.scene_anchor.map(|(row, _)| row),
+                scene_reset: self.options.scene.source == LtxSceneSource::Reset,
+                scene_reference: self.scene_state().map(LtxCarryState::digest),
             },
         })
     }
@@ -626,13 +647,13 @@ impl LtxCarryPlan {
 
     pub fn memory(&self) -> Result<LtxCarryMemory> {
         let mut host_bytes = 0u64;
-        let mut counted = Vec::new();
+        let mut counted: Vec<&LtxCarryState> = Vec::new();
         for state in [self.input_state(), self.end_state(), self.scene_state()]
             .into_iter()
             .flatten()
         {
-            if !counted.contains(&state.digest()) {
-                counted.push(state.digest());
+            if !counted.iter().any(|saved| state.shares_storage(saved)) {
+                counted.push(state);
                 host_bytes = host_bytes.saturating_add(state.metadata().max_state_bytes()?);
             }
         }
