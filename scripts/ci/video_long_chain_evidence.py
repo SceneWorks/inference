@@ -8,6 +8,7 @@ from typing import NamedTuple
 
 from scripts.ci import h3_protection_evidence as protection
 from scripts.ci import ltx_carry_evidence as ltx
+from scripts.ci.model_proof_resources import require_registered_cuda_route
 from scripts.ci.proof_wav import verify_float_stereo_wav
 
 H3_BINDINGS = {
@@ -76,7 +77,7 @@ def check_route(value: dict, backend: str) -> None:
     if backend == "mlx" and value.get("runner") != "nax-cv-validation":
         raise ValueError("Long-chain MLX proof requires the provisioned nax-cv-validation route")
     if backend == "candle-cuda":
-        ltx.check_cuda_route(value["policy"])
+        require_registered_cuda_route(value["policy"])
 
 
 def frozen_prompts(backend: str, family: str) -> list[str]:

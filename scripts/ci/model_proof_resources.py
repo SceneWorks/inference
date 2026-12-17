@@ -559,6 +559,15 @@ def card_free_policy(payload: dict) -> bool:
     return isinstance(payload, dict) and payload.get('backend') == 'windows-cuda' and 'cudaDeviceUuid' not in payload
 
 
+def require_registered_cuda_route(policy: dict) -> None:
+    """Require an explicit registered card or the existing automatic CUDA selection."""
+    if card_free_policy(policy):
+        return
+    uuid = policy.get('cudaDeviceUuid')
+    if not isinstance(uuid, str) or uuid not in REGISTERED_CUDA_CARDS:
+        raise ValueError('proof requires a registered CUDA UUID or automatic card selection')
+
+
 # The single driver read a switch makes before giving up its card (no polling, its own budget).
 SWITCH_READ_SECONDS = 30
 
