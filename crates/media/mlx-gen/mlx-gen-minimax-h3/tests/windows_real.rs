@@ -42,6 +42,7 @@ struct CheckpointEvidence {
 struct Events {
     early: Vec<[usize; 2]>,
     late: Vec<[usize; 2]>,
+    scene: Vec<[usize; 2]>,
     fusions: Vec<[usize; 2]>,
     max_weight_error: f64,
 }
@@ -52,14 +53,19 @@ impl Events {
         match evaluation.phase {
             VideoWindowEvaluationPhase::Early => self.early.push(pair),
             VideoWindowEvaluationPhase::Blend => self.late.push(pair),
-            VideoWindowEvaluationPhase::Scene | VideoWindowEvaluationPhase::Preview => {}
+            VideoWindowEvaluationPhase::Scene => self.scene.push(pair),
+            VideoWindowEvaluationPhase::Preview => panic!("unexpected preview evaluation"),
         }
     }
 
     fn fusion(&mut self, observed: VideoWindowFusion) {
         assert!(observed.video_overlap_rows > 0);
         assert!(observed.audio_overlap_rows > 0);
-        self.fusions.push([observed.window, observed.step]);
+        // The shared sweep updates the outgoing copy in window zero as well. The receipt
+        // records the two incoming overlap boundaries, and validates both modalities above.
+        if observed.window > 0 {
+            self.fusions.push([observed.window, observed.step]);
+        }
         self.max_weight_error = self.max_weight_error.max(observed.max_weight_sum_error);
     }
 
@@ -83,12 +89,19 @@ impl Events {
         assert_eq!(self.early, if resumed { Vec::new() } else { early });
         assert_eq!(self.late, late);
         assert_eq!(self.fusions, fusion);
+        assert_eq!(
+            self.scene,
+            if resumed {
+                Vec::new()
+            } else {
+                vec![[0, 2], [0, 3]]
+            }
+        );
         assert!(self.max_weight_error.is_finite() && self.max_weight_error <= 1e-6);
     }
 }
 
 struct VerificationSink {
-    events: Events,
     cancel_on_checkpoint: Option<mlx_gen::CancelFlag>,
 }
 
@@ -97,8 +110,7 @@ impl VideoWindowSink for VerificationSink {
         panic!("verification or cancellation emitted terminal media")
     }
 
-    fn evaluation(&mut self, evaluation: VideoWindowEvaluation) -> Result<()> {
-        self.events.evaluation(evaluation);
+    fn evaluation(&mut self, _: VideoWindowEvaluation) -> Result<()> {
         panic!("verification or cancellation reran a model evaluation")
     }
 
@@ -151,9 +163,10 @@ impl<'a> MediaSink<'a> {
             "early_evaluations": self.events.early,
             "late_evaluations": self.events.late,
             "fusions": self.events.fusions,
+            "scene_evaluations": self.events.scene,
             "max_weight_sum_error": self.events.max_weight_error,
             "elapsed_seconds": started.elapsed().as_secs_f64(),
-            "allocator_peak_bytes": self.native_peak,
+            "allocator_peak_bytes_cumulative": self.native_peak,
             "output": self.output.as_ref().expect("the native stream was committed"),
         })
     }
@@ -435,7 +448,6 @@ fn h3_native_windows_real() {
     verify_wav(&baseline_audio, &baseline_receipt["output"]["audio"]).unwrap();
 
     let mut verify = VerificationSink {
-        events: Events::default(),
         cancel_on_checkpoint: None,
     };
     replay_job.require_resume_after_blend_step = Some(1);
@@ -459,7 +471,7 @@ fn h3_native_windows_real() {
     let changed_slot = replay_job
         .workspace
         .join("h3-checkpoints-v1")
-        .join("blended-1-2.bin");
+        .join("blended-1-3.bin");
     flip_last_byte(&changed_slot).unwrap();
     let corrupt = generator
         .generate_video_windows(&req, &replay_job, &mut verify, &mut |_| {})

@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use gen_core_h3::h3_continuity::{seal_weights_with_sources, H3CarryWeightSeal};
 use gen_core_h3::h3_task::H3TaskResolution;
 use gen_core_h3::h3_windows::{
-    run_windows, H3Window, H3WindowBackend, H3WindowDecoded, H3WindowLatents, H3WindowPlan,
-    H3WindowScene, H3WindowStep,
+    run_windows, H3Window, H3WindowBackend, H3WindowDecoded, H3WindowLatents, H3WindowPhase,
+    H3WindowPlan, H3WindowScene, H3WindowStep,
 };
 use mlx_gen::gen_core::h3_continuity::H3CarryGeometry;
 use mlx_gen::gen_core::video_windows::{VideoWindowRequest, VideoWindowRun, VideoWindowSink};
@@ -35,7 +35,7 @@ impl MiniMaxH3 {
         let plan = H3WindowPlan::new(req, job)?;
         let first = &plan.windows()[0];
         let mut native_req = req.clone();
-        native_req.prompt.clone_from(&first.prompt);
+        native_req.prompt = first.prompt.to_string();
         native_req.frames = Some(first.frames as u32);
         native_req.duration = None;
         // The ordinary clip gate validates model inputs without expecting a linked carry state.
@@ -184,7 +184,8 @@ impl WindowBackend<'_> {
                 .tempdir_in(&self.workspace)?;
             self.scratch = Some(dir);
         }
-        self.req.prompt.clone_from(&window.prompt);
+        self.req.prompt.clear();
+        self.req.prompt.push_str(&window.prompt);
         self.req.seed = Some(window.seed);
         self.req.frames = Some(window.frames as u32);
         let geometry = self.native_geometry(window)?;
@@ -242,7 +243,8 @@ impl WindowBackend<'_> {
         }
         self.prepare_conditioning(window)?;
         self.req.frames = Some(window.frames as u32);
-        self.req.prompt.clone_from(&window.prompt);
+        self.req.prompt.clear();
+        self.req.prompt.push_str(&window.prompt);
         self.req.seed = Some(window.seed);
         let geometry = self.native_geometry(window)?;
         let mut layout = self.staged[&window.index].pack(&geometry, self.patch)?;
@@ -433,10 +435,26 @@ impl H3WindowBackend for WindowBackend<'_> {
                 )));
             }
         }
+        let windows = self.plan.windows().len();
+        let current = match step.phase {
+            H3WindowPhase::Early => Some(window.index * self.plan.handoff_step() + step.index + 1),
+            H3WindowPhase::Blend => Some(step.index * windows + window.index + 1),
+            H3WindowPhase::Scene | H3WindowPhase::Preview => None,
+        };
+        if let Some(current) = current {
+            (self.on_progress)(Progress::Step {
+                current: current as u32,
+                total: (windows * self.schedule.num_evals()) as u32,
+            });
+        }
         Ok(H3WindowLatents {
             video: video.as_slice::<f32>().to_vec(),
             audio: audio.as_slice::<f32>().to_vec(),
         })
+    }
+
+    fn carry_weights_identity(&self) -> Option<[u8; 32]> {
+        Some(self.seal.digest())
     }
 
     fn verify_unchanged(&self) -> GenResult<()> {
