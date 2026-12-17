@@ -722,6 +722,11 @@ def request(raw: str, backend: str) -> dict:
     policy = value['policy']
     if not isinstance(policy, dict) or policy.get('backend') != POLICY_BACKENDS[backend]:
         raise ValueError('resource policy backend must match the fixed workflow lane')
+    if backend == 'candle-cuda' and value['selection'] == H3_WINDOWS_PROOFS[backend]:
+        from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, card_free_policy
+        uuid = policy.get('cudaDeviceUuid')
+        if not card_free_policy(policy) and (not isinstance(uuid, str) or uuid not in REGISTERED_CUDA_CARDS):
+            raise ValueError('H3 continuous proof requires a registered CUDA UUID or automatic card selection')
     if value.get('selection') == SENSENOVA_PROOFS.get(backend):
         if not isinstance(value.get('sensenova_source_sha'), str) or not re.fullmatch(
             r'[0-9a-f]{40}', value['sensenova_source_sha']
