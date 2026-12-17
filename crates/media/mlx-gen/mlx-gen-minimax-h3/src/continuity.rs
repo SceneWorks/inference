@@ -267,9 +267,8 @@ fn read_rows(rows: &Array, start: i32, count: i32) -> Result<Vec<f32>> {
         })
 }
 
-/// Direct generation can bypass an admitted execution handle. Check its incremental carry
-/// allocation against the current MLX unified-memory headroom before staging components.
-pub(crate) fn check_live_headroom(extra_bytes: u64) -> Result<()> {
+/// Snapshot the same unified pool for direct linked-clip and continuous generation.
+pub(crate) fn live_unified_budget() -> Result<mlx_gen::gen_core::MemoryBudget> {
     let allocator_limit = mlx_rs::memory::get_memory_limit() as u64;
     let total_bytes = match mlx_gen::memory::recommended_working_set_bytes() {
         Some(recommended) if allocator_limit != 0 => recommended.min(allocator_limit),
@@ -278,11 +277,18 @@ pub(crate) fn check_live_headroom(extra_bytes: u64) -> Result<()> {
     };
     if total_bytes == 0 {
         return Err(Error::Unsupported(
-            "minimax-h3 continuity: unified-memory capacity is unavailable".into(),
+            "minimax-h3: unified-memory capacity is unavailable".into(),
         ));
     }
     let mut budget = mlx_gen::memory::training_budget(total_bytes);
     budget.committed_bytes = mlx_rs::memory::get_active_memory() as u64;
+    Ok(budget)
+}
+
+/// Direct generation can bypass an admitted execution handle. Check its incremental carry
+/// allocation against the current MLX unified-memory headroom before staging components.
+pub(crate) fn check_live_headroom(extra_bytes: u64) -> Result<()> {
+    let budget = live_unified_budget()?;
     if !budget.fits(extra_bytes) {
         return Err(Error::Unsupported(format!(
             "minimax-h3 continuity: carry needs {extra_bytes} additional unified-memory bytes but only {} are available",

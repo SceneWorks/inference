@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use gen_core_h3::h3_continuity::{seal_weights_with_sources, H3CarryWeightSeal};
+use gen_core_h3::h3_memory::NativeAllocationFactsExt;
 use gen_core_h3::h3_task::H3TaskResolution;
 use gen_core_h3::h3_windows::{
     run_windows, H3Window, H3WindowBackend, H3WindowDecoded, H3WindowLatents, H3WindowPhase,
@@ -12,7 +13,7 @@ use gen_core_h3::h3_windows::{
 };
 use mlx_gen::gen_core::h3_continuity::H3CarryGeometry;
 use mlx_gen::gen_core::video_windows::{VideoWindowRequest, VideoWindowRun, VideoWindowSink};
-use mlx_gen::gen_core::{Error as GenError, Result as GenResult};
+use mlx_gen::gen_core::{Error as GenError, MemoryBudget, Result as GenResult};
 use mlx_rs::{Array, Dtype};
 use sha2::{Digest, Sha256};
 
@@ -69,7 +70,18 @@ impl MiniMaxH3 {
         if req.cancel.is_cancelled() {
             return Err(GenError::Canceled);
         }
-        crate::continuity::check_live_headroom(plan.memory_allowance(packed)?.combined_bytes())?;
+        let native_peak = self.native_window_peak(
+            &native_req,
+            &plan,
+            packed,
+            cfg.text_dim as u64,
+            transformer_window,
+        )?;
+        require_window_headroom(
+            crate::continuity::live_unified_budget()?,
+            native_peak,
+            plan.memory_allowance(packed)?.combined_bytes(),
+        )?;
         let selected = self.task_dit_dir(task);
         let seal = seal_weights_with_sources(&self.load_spec, &[("selected_dit", &selected)])?;
         let memory = native_req.memory.unwrap_or_default();
@@ -115,6 +127,155 @@ impl MiniMaxH3 {
             sink,
             &req.cancel,
         )
+    }
+
+    fn native_window_peak(
+        &self,
+        req: &GenerationRequest,
+        plan: &H3WindowPlan,
+        packed: H3CarryGeometry,
+        text_width: u64,
+        transformer_window: Option<u32>,
+    ) -> GenResult<u64> {
+        use mlx_gen::gen_core::veda::workspace::Request;
+        let contract = &self.memory_strategy;
+        let native = contract
+            .phase_facts
+            .as_ref()
+            .and_then(|facts| facts.native_quant.as_ref())
+            .ok_or_else(|| {
+                admission_error("selected source lacks H3 native allocation metadata")
+            })?;
+        let conditioning = native
+            .conditioning
+            .as_ref()
+            .ok_or_else(|| admission_error("selected source lacks H3 codec allocation metadata"))?;
+        let text_weights = native
+            .conditioning_stream
+            .as_ref()
+            .map_or(contract.asset_facts.conditioning_bytes, |facts| {
+                facts.peak_bytes(transformer_window)
+            });
+        let base = Request::from(req);
+        let evaluations = plan.schedule().num_evals();
+        plan.windows().iter().try_fold(0, |peak: u64, window| {
+            let actual = Request {
+                width: packed.width,
+                height: packed.height,
+                frames: window.frames as u32,
+                prompt: &window.prompt,
+                ..base
+            };
+            // The window allowance already charges the protected model view and trailing plane.
+            let shape = Request {
+                trailing_scene: false,
+                ..actual
+            };
+            let rows = native.request_rows(shape, evaluations)?;
+            let codec = gen_core_h3::h3_conditioning_memory::workspace_with_patch(
+                &shape,
+                conditioning,
+                native.selected_patch(shape)?,
+            )?;
+            let mut denoise = native.denoise_peak_bytes_windowed(rows, transformer_window)?;
+            let veda = crate::memory_strategy::veda_workspace_bound_for_contract(actual, contract)?;
+            if let Some(veda) = &veda {
+                denoise = denoise.max(native.denoise_peak_bytes_with_veda(
+                    rows,
+                    transformer_window,
+                    veda,
+                )?);
+            }
+            let overlay = native.adapter_resident_bytes_windowed(rows, transformer_window)?;
+            let dit = native
+                .precompute_peak_bytes_windowed(rows, transformer_window)?
+                .max(native.resident_peak_bytes_windowed(rows, transformer_window)?)
+                .max(denoise);
+            // The F32 conditioner context survives until the native DiT binds its input.
+            let text_context = rows
+                .conditioning
+                .saturating_mul(text_width)
+                .saturating_mul(4);
+            let encode = if codec.conditioning_bytes == 0 {
+                0
+            } else {
+                native
+                    .conditioning_resident_bytes
+                    .saturating_add(codec.conditioning_bytes)
+                    .max(native.conditioning_load_bytes)
+            };
+            let codec_peak = native
+                .video_decode_resident_bytes
+                .saturating_add(codec.video_decode_bytes)
+                .max(native.video_decode_load_bytes)
+                .max(
+                    native
+                        .audio_decode_resident_bytes
+                        .saturating_add(codec.audio_decode_bytes),
+                )
+                .max(native.audio_decode_load_bytes);
+            let window_peak = text_weights
+                .saturating_add(text_context)
+                .max(encode.saturating_add(text_context))
+                .max(
+                    dit.saturating_add(overlay)
+                        .saturating_add(codec.step_curve_bytes)
+                        .saturating_add(text_context),
+                )
+                .max(codec_peak);
+            Ok(peak.max(window_peak))
+        })
+    }
+}
+
+fn admission_error(message: &str) -> GenError {
+    GenError::Unsupported(format!("{MODEL_ID} windows: {message}"))
+}
+
+fn require_window_headroom(
+    budget: MemoryBudget,
+    native_peak: u64,
+    window_allowance: u64,
+) -> GenResult<()> {
+    let needed = native_peak
+        .checked_add(window_allowance)
+        .ok_or_else(|| admission_error("native window estimate overflows"))?;
+    if !budget.fits(needed) {
+        return Err(admission_error(&format!(
+            "{needed} unified-memory bytes needed for the native physical window and its solver, {} available",
+            budget.effective_bytes(),
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_a_budget_that_only_fits_the_solver_allowance() {
+        let low = MemoryBudget {
+            total_bytes: 150,
+            committed_bytes: 20,
+            reclaimable_bytes: 0,
+            reserved_headroom_bytes: 11,
+        };
+        assert!(low.fits(20));
+        assert!(low.fits(100));
+        assert!(matches!(
+            require_window_headroom(low, 100, 20),
+            Err(GenError::Unsupported(message)) if message.contains("120") && message.contains("119")
+        ));
+        require_window_headroom(
+            MemoryBudget {
+                total_bytes: 151,
+                ..low
+            },
+            100,
+            20,
+        )
+        .expect("the combined peak prices the solver allowance once");
     }
 }
 
@@ -547,7 +708,7 @@ impl H3WindowBackend for WindowBackend<'_> {
             return Err(GenError::Canceled);
         }
         let audio = self.provider.decode_audio(&unpacked.audio)?;
-        let sample_count = window.native_audio_samples(audio.sample_rate)?;
+        let sample_count = window.decoder_audio_samples(audio.sample_rate)?;
         let audio = fit_audio_to_sample_count(audio, &geometry, sample_count)?;
         Ok(H3WindowDecoded { frames, audio })
     }
