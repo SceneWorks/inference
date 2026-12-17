@@ -2,6 +2,26 @@
 //! bookkeeping behind `Generator::generate`.
 
 use super::*;
+use crate::{
+    continuity,
+    pipeline::{self, CarrySampling},
+};
+use gen_core_ltx::ltx_continuity::{LtxCarryPlan, LtxCarryPublication};
+use mlx_gen::gen_core::ltx_continuity::LtxCarryGeometry;
+
+pub(super) fn carry_plan(req: &GenerationRequest) -> Result<Option<LtxCarryPlan>> {
+    Ok(LtxCarryPlan::build(
+        req,
+        gen_core_ltx::LtxModelFamily::Ltx23,
+        gen_core_ltx::LtxVariant::Distilled,
+        LtxCarryGeometry {
+            width: req.width,
+            height: req.height,
+            frames: req.frames.unwrap_or(1) as usize,
+            fps: req.fps.unwrap_or(DEFAULT_FPS as u32),
+        },
+    )?)
+}
 
 /// Apply the shared frame-count resolver to the actual provider request.  The predictor is injected
 /// solely so the provider-path test can prove that its result changes the allocated-frame plan;
@@ -119,8 +139,9 @@ impl Ltx {
         video_s2: &Array,
         audio_s1: &Array,
         audio_s2: &Array,
+        carry: Option<(&LtxCarryPlan, [u8; 32])>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<(GenerationOutput, Option<LtxCarryPublication>)> {
         // F-051: honor a cancel before the (unbounded) per-keyframe/per-clip VAE conditioning encodes,
         // ahead of the first denoise-loop check. (The Gemma TE encode already ran + dropped in the
         // staged text phase.)
@@ -172,6 +193,7 @@ impl Ltx {
             audio_s2,
             &keyframes,
             &clips,
+            carry,
             on_progress,
         )
     }
@@ -194,8 +216,9 @@ impl Ltx {
         audio_s2: &Array,
         video_keyframes: &[StageKeyframe],
         video_clips: &[StageClip],
+        carry: Option<(&LtxCarryPlan, [u8; 32])>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<(GenerationOutput, Option<LtxCarryPublication>)> {
         let dfr_plan = self.dfr_plan(req)?;
         mlx_gen::video_execution::policy(
             "ltx_dfr_plan",
@@ -236,7 +259,13 @@ impl Ltx {
             Some(_) => audio_s1.shape()[2] as usize,
             None => Self::audio_frames(req),
         };
-        let (pos1, pos2, audio_pos) = if dfr_plan.is_some() {
+        let (pos1, pos2, audio_pos) = if let Some((plan, _)) = carry {
+            (
+                continuity::video_position_grid(plan, lf, h1, w1),
+                continuity::video_position_grid(plan, lf, h2, w2),
+                continuity::audio_position_grid(plan),
+            )
+        } else if dfr_plan.is_some() {
             (
                 create_position_grid_with(
                     1,
@@ -357,8 +386,39 @@ impl Ltx {
             )?;
             Ok((dfr.video_latent, dfr.audio_latent, dfr.playback_fps as u32))
         };
+        let mut sampling = carry.map(|(plan, _)| CarrySampling {
+            plan,
+            clips: video_clips,
+            stages: None,
+        });
         let run_plain = |on_step: &mut dyn FnMut(usize)| {
-            if !video_clips.is_empty() {
+            if let Some(sampling) = sampling.as_mut() {
+                pipeline::generate_av_latents_with_carry(
+                    &transformer,
+                    &self.upsampler,
+                    video_s1,
+                    &pos1,
+                    video_s2,
+                    &pos2,
+                    audio_s1,
+                    audio_s2,
+                    &audio_pos,
+                    video_ctx,
+                    audio_ctx,
+                    negative_video_ctx,
+                    negative_audio_ctx,
+                    self.transformer_variant(),
+                    &self.latent_mean,
+                    &self.latent_std,
+                    video_keyframes,
+                    curated,
+                    seed,
+                    &req.cancel,
+                    on_step,
+                    Some(sampling),
+                )
+                .map(|(video, audio)| (video, audio, fps as u32))
+            } else if !video_clips.is_empty() {
                 generate_av_latents_iclora(
                     &transformer,
                     &self.upsampler,
@@ -425,7 +485,7 @@ impl Ltx {
         let frames = self.decode_video(req, &video_latents, seed)?;
         let images = mlx_gen::image::u8_frames_to_images(&frames)?;
         // Audio always denoised (it conditions the video); decode it unless `--no-audio`.
-        let audio = if Self::no_audio(req) {
+        let mut audio = if Self::no_audio(req) {
             None
         } else {
             Some(decode_audio_track(
@@ -437,11 +497,47 @@ impl Ltx {
             )?)
         };
         finish_calibration_phase(req, mlx_gen::gen_core::MemoryPhase::Decode, || Ok(()))?;
-        Ok(GenerationOutput::Video {
-            frames: images,
-            fps: playback_fps,
-            audio,
-        })
+        let publication = if let (Some((plan, digest)), Some(sampling)) = (carry, sampling) {
+            if images.len() != plan.geometry().frames {
+                return Err(Error::Msg(
+                    "LTX-2.3 decoded frame count does not match the carry window".into(),
+                ));
+            }
+            if let Some(audio) = audio.as_mut() {
+                let adjustment = plan.fit_output_audio(audio)?;
+                mlx_gen::video_execution::policy(
+                    "ltx_carry_pcm",
+                    serde_json::json!({"adjustment_samples":adjustment}),
+                );
+            }
+            let publication = match sampling.stages {
+                Some(stages) => Some(plan.prepare_capture(digest, seed, stages)?),
+                None if plan.capture_layout().is_none() => None,
+                None => {
+                    return Err(Error::Msg(
+                        "LTX-2.3 carry capture missed a native stage".into(),
+                    ))
+                }
+            };
+            self.carry_weights
+                .as_ref()
+                .expect("loaded LTX-2.3 carry weights")
+                .verified_digest()?;
+            if req.cancel.is_cancelled() {
+                return Err(Error::Canceled);
+            }
+            publication
+        } else {
+            None
+        };
+        Ok((
+            GenerationOutput::Video {
+                frames: images,
+                fps: playback_fps,
+                audio,
+            },
+            publication,
+        ))
     }
 }
 
@@ -478,13 +574,28 @@ impl Ltx {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
         warnings: &mut Vec<GenerationWarning>,
-    ) -> Result<GenerationOutput> {
+    ) -> Result<(GenerationOutput, Option<LtxCarryPublication>)> {
         self.validate(req)?;
         // sc-10976 staged text phase: build the Gemma TE, run the optional prompt enhancer (sc-2845 —
         // rewrites `req.prompt` before encoding; default off, falls back to the original prompt on any
         // failure, so the `enhance_prompt = false` parity seams are untouched) + the video/audio encode
         // inside one TE scope, then drop the ~24 GB Gemma before the DiT loads. Honor a cancel before
         // this (unbounded) text stage.
+        if req.cancel.is_cancelled() {
+            return Err(Error::Canceled);
+        }
+        let mut carry = carry_plan(req)?;
+        let mut weights = None;
+        if let Some(plan) = carry.as_ref() {
+            continuity::check_live_headroom(plan)?;
+            let digest = self
+                .carry_weights
+                .as_ref()
+                .ok_or_else(|| Error::Unsupported("native LTX continuity requires LTX-2.3".into()))?
+                .verified_digest()?;
+            plan.verify_weights(digest)?;
+            weights = Some(digest);
+        }
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -502,7 +613,13 @@ impl Ltx {
                 ),
             });
         }
-        let prompted = request_with_effective_prompt(req, conditioning.enhanced_prompt.clone());
+        let mut prompted = request_with_effective_prompt(req, conditioning.enhanced_prompt.clone());
+        if carry.is_some() {
+            prompted.seed = Some(req.seed.unwrap_or_else(default_seed));
+            if prompted.prompt != req.prompt {
+                carry = carry_plan(&prompted)?;
+            }
+        }
         mlx_gen::video_execution::text_digest("ltx_effective_prompt", &prompted.prompt);
         mlx_gen::video_execution::policy(
             "ltx_prompt_enhancement",
@@ -530,7 +647,10 @@ impl Ltx {
             _ => req.clone(),
         };
         let (lf, h1, w1, h2, w2) = Self::latent_dims(&noise_request);
-        let af = Self::audio_frames(&noise_request) as i32;
+        let af = carry.as_ref().map_or_else(
+            || Self::audio_frames(&noise_request),
+            LtxCarryPlan::audio_frames,
+        ) as i32;
         let seed = req.seed.unwrap_or_else(default_seed);
         // Seeded noise at the path dtype (the reference seeds `normal(...).astype(model_dtype)`). RNG
         // is not portable to mlx-python, so the pixel/waveform parity gate injects the reference
@@ -571,6 +691,7 @@ impl Ltx {
             &video_s2,
             &audio_s1,
             &audio_s2,
+            carry.as_ref().zip(weights),
             on_progress,
         )
     }
