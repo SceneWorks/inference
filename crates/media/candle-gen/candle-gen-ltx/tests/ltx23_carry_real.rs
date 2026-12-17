@@ -715,7 +715,7 @@ fn ltx23_native_long_chain_real() {
     gen_core_testkit::long_chain::take_count(fixture);
     let spec = carry_spec();
     let model = candle_gen_ltx::load(&spec).unwrap();
-    let (parent, mut receipt) = run(&out, fixture, |link, predecessor, parent: Option<&Take>| {
+    let (parent, mut receipt) = run(&out, fixture, |link, predecessor: Option<&Take>, origin| {
         let strength = if link.arm == Arm::Protected && !link.reset {
             0.25
         } else {
@@ -730,11 +730,13 @@ fn ltx23_native_long_chain_real() {
             link.prompt,
             strength,
             link.reset,
-            parent.map(|take| luma_histogram(&take.frames)),
+            None,
         );
+        let origin = origin.frame(&take.frames);
+        let metric_origin_digest = gen_core_testkit::long_chain::metric_origin_digest(origin);
         let metrics = gen_core_testkit::long_chain::video_metrics(
             &take.frames,
-            parent.map_or(&take.frames[0], |root| &root.frames[0]),
+            origin,
             predecessor.map(|prior| {
                 (
                     &prior.frames[FRAMES - REDRAW - 1],
@@ -755,6 +757,11 @@ fn ltx23_native_long_chain_real() {
         take.receipt["audio_hold_exact"] = audio_exact;
         take.receipt["ltx_scene_strength"] = take.receipt["scene_strength"].clone();
         take.receipt["h3_front_steps"] = json!([]);
+        take.receipt
+            .as_object_mut()
+            .unwrap()
+            .remove("mean_origin_histogram_distance");
+        take.receipt["metric_origin_digest"] = json!(metric_origin_digest);
         take.receipt["metrics"] = metrics;
         take.receipt["elapsed_seconds"] = json!(take.elapsed);
         take

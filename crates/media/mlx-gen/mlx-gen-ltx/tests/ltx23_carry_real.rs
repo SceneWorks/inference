@@ -57,6 +57,8 @@ struct Take {
     elapsed: f64,
     #[cfg(feature = "model-inference-proof")]
     long_metrics: Value,
+    #[cfg(feature = "model-inference-proof")]
+    metric_origin_digest: String,
 }
 
 fn env_path(name: &str) -> PathBuf {
@@ -141,6 +143,20 @@ fn take(
     parent: Option<&Take>,
     scene: LtxScene,
     origin: Option<&Image>,
+) -> Take {
+    take_with_metric_origin(model, out, id, prompt, seed, parent, scene, origin.into())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn take_with_metric_origin(
+    model: &dyn Generator,
+    out: &Path,
+    id: &str,
+    prompt: &str,
+    seed: u64,
+    parent: Option<&Take>,
+    scene: LtxScene,
+    origin: gen_core_testkit::long_chain::MetricOrigin<'_>,
 ) -> Take {
     let saved = parent.map(|parent| reload(&parent.state_path));
     let publication = Arc::new(Mutex::new(None));
@@ -311,7 +327,7 @@ fn take(
         let samples = join.incoming_audio_samples(RATE).unwrap();
         assert_audible(&audio.samples[(samples.start * 2) as usize..(samples.end * 2) as usize]);
     }
-    let origin = origin.unwrap_or(&frames[0]);
+    let origin = origin.frame(&frames);
     let histogram = luma_histogram(origin);
     let net_new = &frames[OVERLAP..];
     let appearance = net_new
@@ -375,6 +391,8 @@ fn take(
         elapsed,
         #[cfg(feature = "model-inference-proof")]
         long_metrics,
+        #[cfg(feature = "model-inference-proof")]
+        metric_origin_digest: gen_core_testkit::long_chain::metric_origin_digest(origin),
     }
 }
 
@@ -871,13 +889,13 @@ fn ltx23_native_long_chain_real() {
     gen_core_testkit::long_chain::take_count(fixture);
     let spec = carry_spec();
     let model = mlx_gen_ltx::load(&spec).unwrap();
-    let (parent, mut receipt) = run(&out, fixture, |link, predecessor, parent: Option<&Take>| {
+    let (parent, mut receipt) = run(&out, fixture, |link, predecessor: Option<&Take>, origin| {
         let strength = if link.arm == Arm::Protected && !link.reset {
             0.25
         } else {
             0.0
         };
-        let mut take = take(
+        let mut take = take_with_metric_origin(
             model.as_ref(),
             scratch.path(),
             &link.id,
@@ -892,7 +910,7 @@ fn ltx23_native_long_chain_real() {
                 },
                 strength,
             },
-            parent.map(|take| &take.preview[0]),
+            origin,
         );
         let metrics = take.long_metrics.clone();
         let stage = &take.receipt["stages"][1];
@@ -907,6 +925,11 @@ fn ltx23_native_long_chain_real() {
         take.receipt["audio_hold_exact"] = audio_exact;
         take.receipt["ltx_scene_strength"] = take.receipt["scene_strength"].clone();
         take.receipt["h3_front_steps"] = json!([]);
+        take.receipt
+            .as_object_mut()
+            .unwrap()
+            .remove("mean_origin_histogram_distance");
+        take.receipt["metric_origin_digest"] = json!(take.metric_origin_digest);
         take.receipt["metrics"] = metrics;
         take.receipt["elapsed_seconds"] = json!(take.elapsed);
         take
