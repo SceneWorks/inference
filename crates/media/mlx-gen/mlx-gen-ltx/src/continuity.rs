@@ -16,32 +16,18 @@ pub(crate) fn video_position_grid(
     height: usize,
     width: usize,
 ) -> Array {
-    let spatial = crate::positions::SPATIAL_SCALE;
-    let mut grid = crate::positions::create_position_grid_data_with(
-        1,
+    let grid = crate::positions::video_grid_with_intervals(
         frames,
         height,
         width,
-        crate::positions::TEMPORAL_SCALE,
-        spatial,
         plan.geometry().fps as f32,
-        true,
+        |row| plan.video_position_seconds(row),
     );
-    let plane = height * width;
-    for (row, times) in grid[..frames * plane * 2]
-        .chunks_exact_mut(plane * 2)
-        .enumerate()
-    {
-        let interval = plan.video_position_seconds(row);
-        for position in times.chunks_exact_mut(2) {
-            position.copy_from_slice(&interval);
-        }
-    }
     mlx_gen::video_execution::policy(
         "ltx_carry_video_positions",
         serde_json::json!({"first_seconds": &grid[..2]}),
     );
-    Array::from_slice(&grid, &[1, 3, (frames * plane) as i32, 2])
+    Array::from_slice(&grid, &[1, 3, (frames * height * width) as i32, 2])
 }
 
 pub(crate) fn audio_position_grid(plan: &LtxCarryPlan) -> Array {
@@ -56,9 +42,14 @@ pub(crate) fn audio_position_grid(plan: &LtxCarryPlan) -> Array {
     Array::from_slice(&data, &[1, 1, frames as i32, 2])
 }
 
-fn video_grid(values: &[f32], rows: usize, dimensions: [usize; 3]) -> Result<Array> {
+pub(crate) fn video_grid(values: &[f32], rows: usize, dimensions: [usize; 3]) -> Result<Array> {
     let [c, h, w] = dimensions.map(|axis| axis as i32);
     Ok(Array::from_slice(values, &[1, rows as i32, c, h, w]).transpose_axes(&[0, 2, 1, 3, 4])?)
+}
+
+pub(crate) fn audio_grid(values: &[f32], rows: usize, channels: i32, bins: i32) -> Result<Array> {
+    Ok(Array::from_slice(values, &[1, rows as i32, channels, bins])
+        .transpose_axes(&[0, 2, 1, 3])?)
 }
 
 fn select_rows<'a>(values: &'a [f32], rows: &Range<usize>, plane: usize) -> &'a [f32] {
@@ -135,6 +126,30 @@ pub(crate) struct AudioHold {
 }
 
 impl AudioHold {
+    /// Overlay a clean model-view prefix without modifying the continuous solver's state.
+    pub(crate) fn window_prefix(base: &Array, prefix: &[f32], held: usize) -> Result<Self> {
+        let [_, c, t, f] = <[i32; 4]>::try_from(base.shape()).expect("audio grid");
+        let values = (c * f) as usize;
+        if held == 0 || held > t as usize || prefix.len() != held * values {
+            return Err(Error::Msg(
+                "LTX-2.3 continuous audio hold shape mismatch".into(),
+            ));
+        }
+        let clean = audio_grid(prefix, held, c, f)?.as_dtype(base.dtype())?;
+        let clean = if held < t as usize {
+            let tail = Array::zeros::<f32>(&[1, c, t - held as i32, f])?.as_dtype(base.dtype())?;
+            ops::concatenate_axis(&[&clean, &tail], 2)?
+        } else {
+            clean
+        };
+        let mut rows = vec![1.0f32; t as usize];
+        rows[..held].fill(0.0);
+        let mask = Array::from_slice(&rows, &[1, 1, t, 1]).as_dtype(base.dtype())?;
+        let pins = ExactHold::new(&clean, &mask)?;
+        let latent = pins.restore(base)?;
+        Ok(Self { latent, mask, pins })
+    }
+
     pub(crate) fn new(
         base: &Array,
         noise: &Array,
@@ -227,7 +242,7 @@ pub(crate) fn capture_stage(
     })
 }
 
-fn read_rows(native: &Array, rows: &Range<usize>, order: &[i32]) -> Result<Vec<f32>> {
+pub(crate) fn read_rows(native: &Array, rows: &Range<usize>, order: &[i32]) -> Result<Vec<f32>> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -348,8 +363,7 @@ fn same_file(a: &Metadata, b: &Metadata) -> bool {
 
 /// Direct renders can bypass a prepared execution handle. Charge the same incremental
 /// allocation against the currently available unified memory before staging model work.
-pub(crate) fn check_live_headroom(plan: &LtxCarryPlan) -> Result<()> {
-    let needed = plan.memory()?.unified_bytes();
+pub(crate) fn live_unified_budget() -> Result<mlx_gen::gen_core::MemoryBudget> {
     let limit = mlx_rs::memory::get_memory_limit() as u64;
     let recommended = mlx_gen::memory::recommended_working_set_bytes().unwrap_or(limit);
     let total = if limit > 0 {
@@ -359,7 +373,18 @@ pub(crate) fn check_live_headroom(plan: &LtxCarryPlan) -> Result<()> {
     };
     let mut budget = mlx_gen::memory::training_budget(total);
     budget.committed_bytes = mlx_rs::memory::get_active_memory() as u64;
-    if total == 0 || !budget.fits(needed) {
+    if total == 0 {
+        return Err(Error::Unsupported(
+            "LTX-2.3 requires a reported unified-memory capacity".into(),
+        ));
+    }
+    Ok(budget)
+}
+
+pub(crate) fn check_live_headroom(plan: &LtxCarryPlan) -> Result<()> {
+    let needed = plan.memory()?.unified_bytes();
+    let budget = live_unified_budget()?;
+    if !budget.fits(needed) {
         return Err(Error::Unsupported(format!(
             "LTX-2.3 carry requires {needed} extra unified-memory bytes; {} are available",
             budget.effective_bytes()

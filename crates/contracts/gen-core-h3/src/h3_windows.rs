@@ -449,19 +449,7 @@ impl H3WindowPlan {
         let protection_sequence_rows = if protection.is_some() {
             // Price all attachments simultaneously at the largest native size. As the
             // window bindings can only remove attachments, this bounds any mapped window.
-            let conditioning = req
-                .conditioning
-                .iter()
-                .cloned()
-                .map(|mut entry| {
-                    match &mut entry {
-                        Conditioning::Keyframe { frame_idx, .. }
-                        | Conditioning::GuideClip { frame_idx, .. } => *frame_idx = 0,
-                        _ => {}
-                    }
-                    entry
-                })
-                .collect::<Vec<_>>();
+            // Row pricing reads their shape, so absolute attachment positions need no remap.
             let prompt = windows
                 .iter()
                 .max_by_key(|window| window.prompt.len())
@@ -471,7 +459,6 @@ impl H3WindowPlan {
                 height: canvas.1,
                 frames: job.window_frames as u32,
                 prompt,
-                conditioning: &conditioning,
                 ..req.into()
             };
             // Unit spatial patch bounds runtime rows even when provider metadata is not available here.
@@ -888,17 +875,14 @@ impl H3WindowPlan {
         } else {
             intersection(&span(window + 1), &current).len()
         };
-        let edge = |distance: usize, overlap: usize| {
-            ((distance + 1) as f64 / (overlap + 1) as f64).min(1.0)
-        };
-        let t = edge(row - current.start, left).min(edge(current.end - row - 1, right));
-        let raw = match self.blend {
-            VideoWindowBlend::Uniform => 1.0,
-            VideoWindowBlend::Linear => t,
-            VideoWindowBlend::Cosine => 0.5 - 0.5 * (std::f64::consts::PI * t).cos(),
-        };
-        let strength = f64::from(self.blend_strength);
-        (1.0 - strength) + strength * raw
+        gen_core::window_fusion::raw_overlap_weight(
+            row,
+            &current,
+            left,
+            right,
+            self.blend,
+            self.blend_strength,
+        )
     }
 }
 

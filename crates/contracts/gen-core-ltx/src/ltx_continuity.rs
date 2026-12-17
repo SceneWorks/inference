@@ -540,16 +540,14 @@ impl LtxCarryPlan {
     }
 
     pub fn video_position_seconds(&self, row: usize) -> [f32; 2] {
-        self.video_interval_frames(row)
-            .map(|frame| frame as f32 / self.geometry.fps as f32)
+        video_position(
+            self.start_frame / LTX_CARRY_TEMPORAL_SCALE as u64 + row as u64,
+            self.geometry.fps,
+        )
     }
 
     pub fn audio_position_seconds(&self, row: usize) -> [f32; 2] {
-        let index = self.audio_lattice.start + row as u64;
-        [index, index + 1].map(|index| {
-            let mel = (u128::from(index) * 4).saturating_sub(3);
-            mel as f32 * 160.0 / 16_000.0
-        })
+        audio_position(self.audio_lattice.start + row as u64)
     }
 
     pub fn verify_weights(&self, weights: [u8; 32]) -> Result<()> {
@@ -651,53 +649,8 @@ impl LtxCarryPlan {
     /// full PCM timeline exact and return added (positive) or trimmed samples
     /// per channel for the execution receipt.
     pub fn fit_output_audio(&self, audio: &mut AudioTrack) -> Result<i64> {
-        let channels = usize::from(audio.channels);
-        if channels != 2
-            || audio.sample_rate == 0
-            || audio.samples.is_empty()
-            || !audio.samples.len().is_multiple_of(channels)
-            || !audio.stems.is_empty()
-        {
-            return Err(invalid(
-                "expected a nonempty interleaved native stereo soundtrack",
-            ));
-        }
         let expected = self.output_audio_samples(audio.sample_rate)?;
-        let actual = (audio.samples.len() / channels) as u64;
-        // A window can differ by one 40 ms latent tick. The audio VAE's
-        // first-frame convention removes three 10 ms mel frames.
-        let allowance = (u64::from(audio.sample_rate) * 70).div_ceil(1000) + 1;
-        if actual.abs_diff(expected) > allowance {
-            return Err(invalid(
-                "decoded PCM lies outside the native audio clock tolerance",
-            ));
-        }
-        let len = usize::try_from(expected)
-            .ok()
-            .and_then(|frames| frames.checked_mul(channels))
-            .ok_or_else(|| invalid("PCM window exceeds platform limits"))?;
-        if actual < expected {
-            let fade = ((u64::from(audio.sample_rate) + 500) / 1000)
-                .max(1)
-                .min(actual) as usize;
-            let start = audio.samples.len() - fade * channels;
-            for (index, frame) in audio.samples[start..]
-                .chunks_exact_mut(channels)
-                .enumerate()
-            {
-                let gain = if fade == 1 {
-                    0.0
-                } else {
-                    let phase = std::f32::consts::PI * index as f32 / (fade - 1) as f32;
-                    0.5 * (1.0 + phase.cos())
-                };
-                for channel in frame {
-                    *channel *= gain;
-                }
-            }
-        }
-        audio.samples.resize(len, 0.0);
-        Ok(expected as i64 - actual as i64)
+        fit_pcm(audio, expected)
     }
 
     pub fn memory(&self) -> Result<LtxCarryMemory> {
@@ -741,6 +694,71 @@ impl LtxCarryPlan {
             capture_storage_bytes,
         })
     }
+}
+
+pub(crate) fn video_position(index: u64, fps: u32) -> [f32; 2] {
+    let frame = index * LTX_CARRY_TEMPORAL_SCALE as u64;
+    [
+        frame.saturating_sub((LTX_CARRY_TEMPORAL_SCALE - 1) as u64),
+        frame + 1,
+    ]
+    .map(|pos| pos as f32 / fps as f32)
+}
+
+pub(crate) fn audio_position(index: u64) -> [f32; 2] {
+    [index, index + 1].map(|index| {
+        let mel = (u128::from(index) * 4).saturating_sub(3);
+        mel as f32 * 160.0 / 16_000.0
+    })
+}
+
+pub(crate) fn fit_pcm(audio: &mut AudioTrack, expected: u64) -> Result<i64> {
+    let channels = usize::from(audio.channels);
+    if channels != 2
+        || audio.sample_rate == 0
+        || audio.samples.is_empty()
+        || !audio.samples.len().is_multiple_of(channels)
+        || !audio.stems.is_empty()
+    {
+        return Err(invalid(
+            "expected a nonempty interleaved native stereo soundtrack",
+        ));
+    }
+    let actual = (audio.samples.len() / channels) as u64;
+    // A window can differ by one 40 ms latent tick. The audio VAE's
+    // first-frame convention removes three 10 ms mel frames.
+    let allowance = (u64::from(audio.sample_rate) * 70).div_ceil(1000) + 1;
+    if actual.abs_diff(expected) > allowance {
+        return Err(invalid(
+            "decoded PCM lies outside the native audio clock tolerance",
+        ));
+    }
+    let len = usize::try_from(expected)
+        .ok()
+        .and_then(|frames| frames.checked_mul(channels))
+        .ok_or_else(|| invalid("PCM window exceeds platform limits"))?;
+    if actual < expected {
+        let fade = ((u64::from(audio.sample_rate) + 500) / 1000)
+            .max(1)
+            .min(actual) as usize;
+        let start = audio.samples.len() - fade * channels;
+        for (index, frame) in audio.samples[start..]
+            .chunks_exact_mut(channels)
+            .enumerate()
+        {
+            let gain = if fade == 1 {
+                0.0
+            } else {
+                let phase = std::f32::consts::PI * index as f32 / (fade - 1) as f32;
+                0.5 * (1.0 + phase.cos())
+            };
+            for channel in frame {
+                *channel *= gain;
+            }
+        }
+    }
+    audio.samples.resize(len, 0.0);
+    Ok(expected as i64 - actual as i64)
 }
 
 fn validate_geometry(source: LtxCarryGeometry, target: LtxCarryGeometry) -> Result<()> {
@@ -950,57 +968,63 @@ fn invocation_digest(request: &GenerationRequest, options: &LtxContinuity) -> [u
         }
     }
     for entry in &request.conditioning {
-        match entry {
-            Conditioning::Reference { image, strength } => {
-                hash_bytes(&mut hash, format!("reference:{strength:?}").as_bytes());
-                hash_images(&mut hash, std::slice::from_ref(image));
-            }
-            Conditioning::Keyframe {
-                image,
-                frame_idx,
-                strength,
-            } => {
-                hash_bytes(
-                    &mut hash,
-                    format!("keyframe:{frame_idx}:{strength:?}").as_bytes(),
-                );
-                hash_images(&mut hash, std::slice::from_ref(image));
-            }
-            Conditioning::MultiReference { images } => {
-                hash_bytes(&mut hash, b"multi_reference");
-                hash_images(&mut hash, images);
-            }
-            Conditioning::VideoClip {
-                frames,
-                frame_idx,
-                strength,
-            } => {
-                hash_bytes(
-                    &mut hash,
-                    format!("clip:{frame_idx}:{strength:?}").as_bytes(),
-                );
-                hash_images(&mut hash, frames);
-            }
-            Conditioning::ControlClip {
-                frames,
-                mask,
-                masking_strength,
-                start_frame,
-                mode,
-            } => {
-                hash_bytes(
-                    &mut hash,
-                    format!("control_clip:{start_frame}:{masking_strength:?}:{mode:?}").as_bytes(),
-                );
-                hash_images(&mut hash, frames);
-                hash_images(&mut hash, mask);
-            }
-            _ => {}
-        }
+        hash_condition(&mut hash, entry);
     }
     hash.finalize().into()
 }
 
+pub(crate) fn condition_digest(entry: &Conditioning) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash_condition(&mut hash, entry);
+    hash.finalize().into()
+}
+
+fn hash_condition(hash: &mut Sha256, entry: &Conditioning) {
+    match entry {
+        Conditioning::Reference { image, strength } => {
+            hash_bytes(hash, format!("reference:{strength:?}").as_bytes());
+            hash_images(hash, std::slice::from_ref(image));
+        }
+        Conditioning::Keyframe {
+            image,
+            frame_idx,
+            strength,
+        } => {
+            hash_bytes(
+                hash,
+                format!("keyframe:{frame_idx}:{strength:?}").as_bytes(),
+            );
+            hash_images(hash, std::slice::from_ref(image));
+        }
+        Conditioning::MultiReference { images } => {
+            hash_bytes(hash, b"multi_reference");
+            hash_images(hash, images);
+        }
+        Conditioning::VideoClip {
+            frames,
+            frame_idx,
+            strength,
+        } => {
+            hash_bytes(hash, format!("clip:{frame_idx}:{strength:?}").as_bytes());
+            hash_images(hash, frames);
+        }
+        Conditioning::ControlClip {
+            frames,
+            mask,
+            masking_strength,
+            start_frame,
+            mode,
+        } => {
+            hash_bytes(
+                hash,
+                format!("control_clip:{start_frame}:{masking_strength:?}:{mode:?}").as_bytes(),
+            );
+            hash_images(hash, frames);
+            hash_images(hash, mask);
+        }
+        _ => {}
+    }
+}
 fn hash_images(hash: &mut Sha256, images: &[Image]) {
     hash.update((images.len() as u64).to_le_bytes());
     for image in images {

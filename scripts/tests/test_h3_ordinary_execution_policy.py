@@ -503,6 +503,13 @@ CONTINUITY_PROOF_ROUTES = {
         CANDLE_SRC / "model/protection_model_proof.rs",
         "candle-gen-minimax-h3", "candle_gen_minimax_h3", "lib", "candle-cuda",
     ),
+    ("mlx", "protection_real", "h3_native_long_chain_real"): (
+        MLX_TESTS / "protection_real.rs", "mlx-gen-minimax-h3", "integration", "test", "mlx",
+    ),
+    ("candle", "model::protection_model_proof", "h3_native_long_chain_real"): (
+        CANDLE_SRC / "model/protection_model_proof.rs",
+        "candle-gen-minimax-h3", "candle_gen_minimax_h3", "lib", "candle-cuda",
+    ),
     ("mlx", "windows_real", "h3_native_windows_real"): (
         MLX_TESTS / "windows_real.rs", "mlx-gen-minimax-h3", "integration", "test", "mlx",
     ),

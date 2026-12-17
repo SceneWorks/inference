@@ -469,7 +469,7 @@ def main() -> int:
     if plan.get("request", {}).get("download_missing") is True:
         token = env.get("MODEL_PROOF_HF_TOKEN") or env.get("HF_TOKEN")
     options = {"native_home": home, "gated_token": token}
-    if plan.get("request", {}).get("selection") == ltx_carry_evidence.BINDINGS.get(plan.get("backend"), ""):
+    if plan.get("request", {}).get("selection") in ltx_carry_evidence.NATIVE_PROOFS:
         options["seal_slots"] = frozenset(snapshots)
     receipt = {"hub_root": str(hub), "snapshots": stage(snapshots, hub, **options)}
     receipt_path = Path(temporary) / "model-proof-hub-snapshots.json"

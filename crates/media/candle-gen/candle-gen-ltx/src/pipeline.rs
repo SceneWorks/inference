@@ -67,6 +67,31 @@ pub(crate) fn stage2_video_upsample_transition(
     .map_err(Into::into)
 }
 
+pub(crate) fn upsample_stage2_video(
+    video: Tensor,
+    stats: &crate::vae::LtxVideoVae,
+    upsampler: &crate::upsampler::LatentUpsampler,
+) -> candle_gen::Result<Tensor> {
+    let transition = stage2_video_upsample_transition(384 * 1024 * 1024)?;
+    let BoundaryState::CleanEstimate { latent, .. } =
+        crate::drivers::apply_candle_stream_transition(
+            StreamId::Video,
+            &transition,
+            BoundaryState::CleanEstimate {
+                latent: video,
+                source: candle_gen::gen_core::EstimateSource::EndpointEvaluation,
+            },
+            |clean| {
+                Ok(stats
+                    .normalize_latents(&upsampler.forward(&stats.denormalize_latents(&clean)?)?)?)
+            },
+        )?
+    else {
+        unreachable!("the learned spatial transition returns a clean estimate");
+    };
+    Ok(latent)
+}
+
 pub(crate) fn stage2_stream_renoise_transition(
     stream: StreamId,
     label: &str,

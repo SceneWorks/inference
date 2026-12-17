@@ -111,21 +111,23 @@ fn luma_motion(frames: &[Image]) -> f64 {
 }
 
 struct Take {
-    id: &'static str,
-    parent_id: Option<&'static str>,
+    id: String,
+    parent_id: Option<String>,
     path: PathBuf,
     state: LtxCarryState,
     frames: Vec<Image>,
     audio: AudioTrack,
     join: Option<LtxCarryJoin>,
     receipt: Value,
+    #[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+    elapsed: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render(
     generator: &dyn Generator,
     out: &Path,
-    id: &'static str,
+    id: &str,
     parent: Option<&Take>,
     seed: u64,
     prompt: &str,
@@ -171,6 +173,8 @@ fn render(
     let plan = plan(&req);
     let mut steps = 0;
     let attempt = candle_gen::execution::Attempt::begin();
+    #[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+    let started = std::time::Instant::now();
     let output = generator
         .generate(&req, &mut |progress| {
             if let Progress::Step { current, total } = progress {
@@ -180,6 +184,8 @@ fn render(
             }
         })
         .expect("native Candle LTX-2.3 render");
+    #[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+    let elapsed = started.elapsed().as_secs_f64();
     let policies = attempt.finish_probe_policies();
     assert_eq!(steps, 11);
     let GenerationOutput::Video {
@@ -270,7 +276,7 @@ fn render(
     assert!(mean_luma_motion > 0.0);
     let metadata = state.metadata();
     let receipt = json!({
-        "id": id, "parent_id": parent.map(|parent| parent.id),
+        "id": id, "parent_id": parent.map(|parent| parent.id.as_str()),
         "seed": metadata.sampling.seed, "prompt": req.prompt, "start_frame": metadata.start_frame,
         "state_sha256": hex(state.digest()),
         "reloaded_parent_sha256": loaded.as_ref().map(|source| hex(source.digest())),
@@ -284,14 +290,16 @@ fn render(
         "stages": stages,
     });
     Take {
-        id,
-        parent_id: parent.map(|parent| parent.id),
+        id: id.into(),
+        parent_id: parent.map(|parent| parent.id.clone()),
         path,
         state,
         frames,
         audio,
         join: plan.join(),
         receipt,
+        #[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+        elapsed,
     }
 }
 
@@ -352,7 +360,7 @@ fn paint_preview(sheet: &mut image::RgbImage, row: usize, col: usize, frame: &Im
 fn contact_sheet(path: &Path, takes: [&Take; 6]) {
     let mut sheet = image::RgbImage::new(768, 672);
     for (row, take) in takes.iter().enumerate() {
-        let previews = if let Some(parent_id) = take.parent_id {
+        let previews = if let Some(parent_id) = take.parent_id.as_deref() {
             let parent = takes.iter().find(|parent| parent.id == parent_id).unwrap();
             let join = take.join.expect("a linked take has a visual cut");
             [
@@ -425,20 +433,7 @@ fn expect_admission_refusal(
     );
 }
 
-#[test]
-#[ignore = "model inference; explicit model-proof workflow"]
-fn ltx23_native_carry_real() {
-    let scope = std::env::var("MODEL_INFERENCE_CASE_FQN").ok();
-    assert_eq!(
-        scope
-            .as_deref()
-            .filter(|_| cfg!(all(feature = "cuda", feature = "model-inference-proof"))),
-        Some("ltx23_carry_real::ltx23_native_carry_real"),
-        "requires the registered CUDA model proof"
-    );
-    let out = fixture_path("MODEL_PROOF_OUTPUT_DIR");
-    std::fs::create_dir_all(&out).unwrap();
-
+fn carry_spec() -> LoadSpec {
     let mut probe = request(7536, PARENT);
     probe.extensions.ltx_mut().continuity = Some(LtxContinuity {
         capture: Some(LtxCarryCapture {
@@ -456,6 +451,93 @@ fn ltx23_native_carry_real() {
         .with_quant(Quant::Q4)
         .with_offload_policy(OffloadPolicy::Sequential);
     spec.precision = gen_core::Precision::Bf16;
+    spec
+}
+
+fn decoded_guide(
+    out: &Path,
+    spec: LoadSpec,
+    generator: Box<dyn Generator>,
+    parent: &Take,
+    matched: Option<(u64, &str)>,
+) -> Value {
+    let (seed, prompt) = matched.unwrap_or((7540, FIRST));
+    let start = if matched.is_some() {
+        FRAMES - OVERLAP
+    } else {
+        0
+    };
+    let mut guide = request(seed, prompt);
+    guide.conditioning.push(Conditioning::VideoClip {
+        frames: parent.frames[start..start + 9].to_vec(),
+        frame_idx: 0,
+        strength: 1.0,
+    });
+    let error = generator
+        .generate(&guide, &mut |_| {})
+        .expect_err("decoded source clip without its IC-LoRA");
+    assert!(
+        matches!(error, gen_core::Error::Unsupported(ref message) if message.contains("requires a compatible IC-LoRA")),
+        "{error:?}"
+    );
+    drop(generator);
+    let guide_spec = spec.with_adapters(vec![gen_core::AdapterSpec::new(
+        fixture_path("LTX_CARRY_IC_LORA"),
+        0.8,
+        gen_core::AdapterKind::Lora,
+    )]);
+    let attempt = candle_gen::execution::Attempt::begin();
+    let output = candle_gen_ltx::load(&guide_spec)
+        .expect("configured IC-LoRA generator")
+        .generate(&guide, &mut |_| {})
+        .expect("decoded guide with compatible IC-LoRA");
+    let policies = attempt.finish_probe_policies();
+    let applied = &policies["ltx_decoded_guide"][0]["value"];
+    assert_eq!(applied["appended_video_tokens"], json!(48));
+    assert!(applied["ic_lora_applied_projections"].as_u64().unwrap() > 0);
+    let strength = applied["ic_lora_applied_strength"].as_f64().unwrap();
+    assert!(strength.is_finite() && strength > 0.0);
+    let GenerationOutput::Video {
+        frames: guide_video,
+        fps,
+        ..
+    } = output
+    else {
+        panic!("guide produced no video")
+    };
+    assert_eq!((guide_video.len(), fps), (FRAMES, FPS));
+    assert!(luma_motion(&guide_video) > 0.0);
+    let mut guide_preview = image::RgbImage::new(768, 112);
+    for (col, frame) in [0, 16, 32, 57].into_iter().enumerate() {
+        paint_preview(&mut guide_preview, 0, col, &guide_video[frame]);
+    }
+    guide_preview
+        .save(out.join("ltx23_decoded_guide.png"))
+        .unwrap();
+    json!({
+        "without_adapter_rejected": true, "with_adapter_rendered": true,
+        "decoded_video_frames": guide_video.len(), "ltx25_rejected": true,
+        "appended_video_tokens": applied["appended_video_tokens"],
+        "ic_lora_applied_projections": applied["ic_lora_applied_projections"],
+        "ic_lora_applied_strength": applied["ic_lora_applied_strength"],
+    })
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn ltx23_native_carry_real() {
+    let scope = std::env::var("MODEL_INFERENCE_CASE_FQN").ok();
+    assert_eq!(
+        scope
+            .as_deref()
+            .filter(|_| cfg!(all(feature = "cuda", feature = "model-inference-proof"))),
+        Some("ltx23_carry_real::ltx23_native_carry_real"),
+        "requires the registered CUDA model proof"
+    );
+    let out = fixture_path("MODEL_PROOF_OUTPUT_DIR");
+    std::fs::create_dir_all(&out).unwrap();
+
+    let spec = carry_spec();
     let generator = candle_gen_ltx::load(&spec).expect("pinned Candle Q4 and dense Gemma");
     let parent = render(
         generator.as_ref(),
@@ -540,53 +622,7 @@ fn ltx23_native_carry_real() {
         }
     }
 
-    let mut guide = request(7540, FIRST);
-    guide.conditioning.push(Conditioning::VideoClip {
-        frames: parent.frames[..9].to_vec(),
-        frame_idx: 0,
-        strength: 1.0,
-    });
-    let error = generator
-        .generate(&guide, &mut |_| {})
-        .expect_err("decoded source clip without its IC-LoRA");
-    assert!(
-        matches!(error, gen_core::Error::Unsupported(ref message) if message.contains("requires a compatible IC-LoRA")),
-        "{error:?}"
-    );
-    drop(generator);
-    let guide_spec = spec.with_adapters(vec![gen_core::AdapterSpec::new(
-        fixture_path("LTX_CARRY_IC_LORA"),
-        0.8,
-        gen_core::AdapterKind::Lora,
-    )]);
-    let attempt = candle_gen::execution::Attempt::begin();
-    let output = candle_gen_ltx::load(&guide_spec)
-        .expect("configured IC-LoRA generator")
-        .generate(&guide, &mut |_| {})
-        .expect("decoded guide with compatible IC-LoRA");
-    let policies = attempt.finish_probe_policies();
-    let applied = &policies["ltx_decoded_guide"][0]["value"];
-    assert_eq!(applied["appended_video_tokens"], json!(48));
-    assert!(applied["ic_lora_applied_projections"].as_u64().unwrap() > 0);
-    let strength = applied["ic_lora_applied_strength"].as_f64().unwrap();
-    assert!(strength.is_finite() && strength > 0.0);
-    let GenerationOutput::Video {
-        frames: guide_video,
-        fps,
-        ..
-    } = output
-    else {
-        panic!("guide produced no video")
-    };
-    assert_eq!((guide_video.len(), fps), (FRAMES, FPS));
-    assert!(luma_motion(&guide_video) > 0.0);
-    let mut guide_preview = image::RgbImage::new(768, 112);
-    for (col, frame) in [0, 16, 32, 57].into_iter().enumerate() {
-        paint_preview(&mut guide_preview, 0, col, &guide_video[frame]);
-    }
-    guide_preview
-        .save(out.join("ltx23_decoded_guide.png"))
-        .unwrap();
+    let guide_receipt = decoded_guide(&out, spec, generator, &parent, None);
     let takes = [
         &parent,
         &control,
@@ -609,13 +645,7 @@ fn ltx23_native_carry_real() {
         "width": WIDTH, "height": HEIGHT, "frames": FRAMES, "fps": FPS,
         "overlap_frames": OVERLAP, "regenerate_frames": REDRAW, "audio_hold_frames": AUDIO_HOLD,
         "takes": takes.map(|take| &take.receipt),
-        "clip_conditioning": {
-            "without_adapter_rejected": true, "with_adapter_rendered": true,
-            "decoded_video_frames": guide_video.len(), "ltx25_rejected": true,
-            "appended_video_tokens": applied["appended_video_tokens"],
-            "ic_lora_applied_projections": applied["ic_lora_applied_projections"],
-            "ic_lora_applied_strength": applied["ic_lora_applied_strength"],
-        },
+        "clip_conditioning": guide_receipt,
     });
     std::fs::write(
         out.join("ltx23_carry_receipt.json"),
@@ -624,4 +654,137 @@ fn ltx23_native_carry_real() {
     .unwrap();
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED ltx23_carry_real::ltx23_native_carry_real");
+}
+
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+impl gen_core_testkit::long_chain::Take for Take {
+    fn record(&self) -> &Value {
+        &self.receipt
+    }
+
+    fn previews<'a>(&'a self, source: Option<&'a Self>) -> [&'a Image; 4] {
+        let seam = self.join.map_or(0, |join| join.drop_incoming_frames);
+        [
+            source.map_or(&self.frames[0], |take| &take.frames[FRAMES - REDRAW - 1]),
+            &self.frames[seam],
+            &self.frames[40],
+            &self.frames[FRAMES - 1],
+        ]
+    }
+
+    fn audio(&self) -> &AudioTrack {
+        &self.audio
+    }
+
+    fn retire(&self) {
+        std::fs::remove_file(&self.path).unwrap();
+    }
+}
+
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn ltx23_native_long_chain_real() {
+    use gen_core_testkit::long_chain::{run, Arm, Fixture};
+
+    const FQN: &str = "ltx23_carry_real::ltx23_native_long_chain_real";
+    assert_eq!(
+        std::env::var("MODEL_INFERENCE_CASE_FQN").as_deref(),
+        Ok(FQN)
+    );
+    let out = fixture_path("MODEL_PROOF_OUTPUT_DIR");
+    std::fs::create_dir_all(&out).unwrap();
+    let configured_scratch =
+        std::env::var_os("LONG_CHAIN_SCRATCH_DIR").expect("stage private carry scratch");
+    let scratch =
+        gen_core_testkit::long_chain::private_scratch(&out, Path::new(&configured_scratch));
+    let fixture = Fixture {
+        family: "ltx_2_3",
+        backend: "candle-cuda",
+        width: WIDTH,
+        height: HEIGHT,
+        frames: FRAMES,
+        overlap: OVERLAP,
+        regenerate: REDRAW,
+        audio_hold: AUDIO_HOLD,
+        sample_rate: RATE,
+        steps: &[8, 3],
+        seed: 7545,
+        parent_prompt: PARENT,
+        subject: "The yellow toy robot with a blue visor makes rhythmic metallic footstep sounds.",
+        takes_env: "LTX23_LONG_CHAIN_TAKES",
+        full_ablation: false,
+    };
+    gen_core_testkit::long_chain::take_count(fixture);
+    let spec = carry_spec();
+    let model = candle_gen_ltx::load(&spec).unwrap();
+    let (parent, mut receipt) = run(&out, fixture, |link, predecessor: Option<&Take>, origin| {
+        let strength = if link.arm == Arm::Protected && !link.reset {
+            0.25
+        } else {
+            0.0
+        };
+        let mut take = render(
+            model.as_ref(),
+            scratch.path(),
+            &link.id,
+            predecessor,
+            link.seed,
+            link.prompt,
+            strength,
+            link.reset,
+            None,
+        );
+        let origin = origin.frame(&take.frames);
+        let metric_origin_digest = gen_core_testkit::long_chain::metric_origin_digest(origin);
+        let metrics = gen_core_testkit::long_chain::video_metrics(
+            &take.frames,
+            origin,
+            predecessor.map(|prior| {
+                (
+                    &prior.frames[FRAMES - REDRAW - 1],
+                    take.join.unwrap().drop_incoming_frames,
+                )
+            }),
+        )
+        .unwrap();
+        let stage = &take.receipt["stages"][1];
+        let stage_video = stage["unheld_video_sha256"].clone();
+        let video_exact = stage["video_hold_exact"].clone();
+        let audio_exact = stage["audio_hold_exact"].clone();
+        take.receipt["state_digest"] = take.receipt["state_sha256"].clone();
+        take.receipt["parent_digest"] = take.receipt["reloaded_parent_sha256"].clone();
+        take.receipt["scene_digest"] = take.receipt["scene_sha256"].clone();
+        take.receipt["unheld_video_digest"] = stage_video;
+        take.receipt["video_hold_exact"] = video_exact;
+        take.receipt["audio_hold_exact"] = audio_exact;
+        take.receipt["ltx_scene_strength"] = take.receipt["scene_strength"].clone();
+        take.receipt["h3_front_steps"] = json!([]);
+        take.receipt
+            .as_object_mut()
+            .unwrap()
+            .remove("mean_origin_histogram_distance");
+        take.receipt["metric_origin_digest"] = json!(metric_origin_digest);
+        take.receipt["metrics"] = metrics;
+        take.receipt["elapsed_seconds"] = json!(take.elapsed);
+        take
+    });
+    let first = &receipt["control"][1];
+    let seed = first["seed"].as_u64().unwrap();
+    let prompt = first["prompt"].as_str().unwrap();
+    let mut decoded = decoded_guide(&out, spec, model, &parent, Some((seed, prompt)));
+    decoded["index"] = json!(1);
+    decoded["seed"] = json!(seed);
+    decoded["prompt"] = json!(prompt);
+    decoded["parent_digest"] = parent.receipt["state_digest"].clone();
+    decoded["native_carry_used"] = json!(false);
+    decoded["source_frame_start"] = json!(FRAMES - OVERLAP);
+    decoded["source_frame_count"] = json!(9);
+    receipt["decoded_guide"] = decoded;
+    std::fs::write(
+        out.join("long_chain_receipt.json"),
+        serde_json::to_vec_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED ltx23_carry_real::ltx23_native_long_chain_real");
 }

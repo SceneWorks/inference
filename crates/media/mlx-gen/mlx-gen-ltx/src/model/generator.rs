@@ -552,6 +552,29 @@ impl Generator for Ltx {
         Ok(completed)
     }
 
+    fn supports_video_windows(&self) -> bool {
+        self.descriptor.id == MODEL_ID
+    }
+
+    fn generate_video_windows(
+        &self,
+        req: &GenerationRequest,
+        job: &mlx_gen::gen_core::video_windows::VideoWindowRequest,
+        sink: &mut dyn mlx_gen::gen_core::video_windows::VideoWindowSink,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::video_windows::VideoWindowRun> {
+        // A callback on an ordinary render can start a window job on the same thread.
+        // Keep the enclosing render's step cache and attempt observations away from this solver.
+        let disabled = mlx_gen::step_cache::is_active()
+            .then_some(mlx_gen::gen_core::StepCacheConfig::default());
+        mlx_gen::video_execution::without_capture(|| {
+            mlx_gen::step_cache::with_step_cache(disabled, || {
+                self.generate_windows(req, job, sink, on_progress)
+            })
+            .0
+        })
+    }
+
     fn descriptor(&self) -> &ModelDescriptor {
         &self.descriptor
     }

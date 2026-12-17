@@ -183,7 +183,7 @@ fn select_rows<'a>(source: &'a [f32], hold: &LtxCarryHold, stride: usize) -> &'a
 }
 
 // Reinsert frozen rows without arithmetic, including signed zeros and the final sigma-zero state.
-fn replace_rows(
+pub(crate) fn replace_rows(
     base: &Tensor,
     dim: usize,
     holds: impl Iterator<Item = Result<(Range<usize>, Tensor)>>,

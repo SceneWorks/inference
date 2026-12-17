@@ -44,16 +44,20 @@ const RESET_PROMPT: &str =
 
 struct RenderedTake {
     state: H3CarryState,
+    #[cfg(feature = "model-inference-proof")]
+    audio: AudioTrack,
     guide: Vec<Image>,
     guide_audio: AudioTrack,
     last_retained: Image,
     preview: Vec<Image>,
     receipt: Value,
+    #[cfg(feature = "model-inference-proof")]
+    metric_origin_digest: String,
 }
 
 struct Take<'a> {
-    name: &'static str,
-    prompt: &'static str,
+    name: &'a str,
+    prompt: &'a str,
     seed: u64,
     source: Option<&'a RenderedTake>,
     protection: Option<H3Protection>,
@@ -231,6 +235,15 @@ fn render(
     origin: Option<&Image>,
     output: &Path,
 ) -> RenderedTake {
+    render_with_metric_origin(generator, take, origin.into(), output)
+}
+
+fn render_with_metric_origin(
+    generator: &MiniMaxH3,
+    take: Take<'_>,
+    origin: gen_core_testkit::long_chain::MetricOrigin<'_>,
+    output: &Path,
+) -> RenderedTake {
     let saved = Arc::new(Mutex::new(None));
     let req = take.request(&saved);
     let task = generator.resolve_task_with_resolution(&req).unwrap().2;
@@ -276,13 +289,14 @@ fn render(
     assert_eq!(state.metadata().start_frame, start);
     assert_eq!(state.metadata().sampling.seed, take.seed);
     assert_eq!(state.metadata().sampling.steps, STEPS as usize);
-    let expected_pcm = if start == 85 { 165_334 } else { 165_333 };
+    let expected_pcm = (clock_boundary(start + FRAMES as u64, 32_000).unwrap()
+        - clock_boundary(start, 32_000).unwrap()) as usize;
     assert_eq!((audio.sample_rate, audio.channels), (32_000, 2));
     assert_eq!(audio.samples.len(), expected_pcm * 2);
     assert!(audio.samples.iter().all(|sample| sample.is_finite()));
     let seam = take.source.map(|source| (&source.last_retained, HELD));
-    let metrics =
-        summarize_take(&frames, Some(&audio), origin.unwrap_or(&frames[0]), seam).unwrap();
+    let origin = origin.frame(&frames);
+    let metrics = summarize_take(&frames, Some(&audio), origin, seam).unwrap();
     assert!(
         metrics["moving_pairs"].as_u64().unwrap() > 0,
         "{} froze",
@@ -327,11 +341,15 @@ fn render(
     };
     RenderedTake {
         state,
+        #[cfg(feature = "model-inference-proof")]
+        audio,
         guide: frames[ADVANCE..ADVANCE + HELD].to_vec(),
         guide_audio,
         last_retained: frames[FRAMES - REGENERATE - 1].clone(),
         preview,
         receipt,
+        #[cfg(feature = "model-inference-proof")]
+        metric_origin_digest: gen_core_testkit::long_chain::metric_origin_digest(origin),
     }
 }
 
@@ -574,11 +592,7 @@ fn assert_bf16_attention(device: &candle_gen::candle_core::Device) {
     });
 }
 
-#[test]
-#[ignore = "model inference; explicit model-proof workflow"]
-fn h3_candle_protection_real() {
-    let output = required_path("MODEL_PROOF_OUTPUT_DIR");
-    std::fs::create_dir_all(&output).expect("create proof artifact directory");
+fn load_protection_model(_output: &Path) -> (MiniMaxH3, LoadSpec) {
     let mut spec = LoadSpec::new(WeightsSource::Dir(required_path("MINIMAX_H3_SNAPSHOT")))
         .with_component(
             crate::tier::DIT_COMPONENT,
@@ -592,13 +606,23 @@ fn h3_candle_protection_real() {
     spec.precision = Precision::Bf16;
     spec.load_shape = LoadShape::DeferredMaterialization;
     #[cfg(feature = "model-inference-proof")]
-    gen_core_h3::h3_proof_inputs::authenticate_q8(&mut spec, &output)
+    gen_core_h3::h3_proof_inputs::authenticate_q8(&mut spec, _output)
         .expect("authenticate the pinned Q8 fixture");
     let generator = MiniMaxH3::load(&spec).expect("load authenticated Q8 MiniMax-H3");
     assert!(matches!(
         generator.device().location(),
         candle_gen::candle_core::DeviceLocation::Cuda { gpu_id: 0 }
     ));
+
+    (generator, spec)
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn h3_candle_protection_real() {
+    let output = required_path("MODEL_PROOF_OUTPUT_DIR");
+    std::fs::create_dir_all(&output).expect("create proof artifact directory");
+    let (generator, _spec) = load_protection_model(&output);
 
     #[cfg(feature = "model-inference-proof")]
     crate::protection::assert_probability_redistribution_for_proof(generator.device());
@@ -754,7 +778,8 @@ fn h3_candle_protection_real() {
     .unwrap();
 
     #[cfg(feature = "model-inference-proof")]
-    spec.source_inventory()
+    _spec
+        .source_inventory()
         .expect("pinned proof inputs")
         .verify_unchanged()
         .expect("Q8 fixture must stay unchanged across all ten renders");
@@ -762,5 +787,190 @@ fn h3_candle_protection_real() {
     #[cfg(feature = "model-inference-proof")]
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED model::protection_model_proof::h3_candle_protection_real"
+    );
+}
+
+#[cfg(feature = "model-inference-proof")]
+impl gen_core_testkit::long_chain::Take for RenderedTake {
+    fn record(&self) -> &Value {
+        &self.receipt
+    }
+
+    fn previews<'a>(&'a self, predecessor: Option<&'a Self>) -> [&'a Image; 4] {
+        [
+            predecessor.map_or(&self.preview[0], |take| &take.last_retained),
+            &self.preview[1],
+            &self.preview[2],
+            &self.preview[3],
+        ]
+    }
+
+    fn audio(&self) -> &AudioTrack {
+        &self.audio
+    }
+}
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn h3_native_long_chain_real() {
+    use gen_core_testkit::long_chain::{hash_rows, run, write_preview_row, Arm, Fixture};
+
+    const FQN: &str = "model::protection_model_proof::h3_native_long_chain_real";
+    assert_eq!(
+        std::env::var("MODEL_INFERENCE_CASE_FQN").as_deref(),
+        Ok(FQN)
+    );
+    let output = required_path("MODEL_PROOF_OUTPUT_DIR");
+    std::fs::create_dir_all(&output).unwrap();
+    let configured_scratch =
+        std::env::var_os("LONG_CHAIN_SCRATCH_DIR").expect("stage private carry scratch");
+    let scratch =
+        gen_core_testkit::long_chain::private_scratch(&output, Path::new(&configured_scratch));
+    let fixture = Fixture {
+        family: "h3",
+        backend: "candle-cuda",
+        width: WIDTH,
+        height: HEIGHT,
+        frames: FRAMES,
+        overlap: OVERLAP,
+        regenerate: REGENERATE,
+        audio_hold: AUDIO_HOLD,
+        sample_rate: 32_000,
+        steps: &[4],
+        seed: 7545,
+        parent_prompt: PARENT_PROMPT,
+        subject: "A person in a red coat keeps speaking calmly while moving.",
+        takes_env: "H3_LONG_CHAIN_TAKES",
+        full_ablation: false,
+    };
+    gen_core_testkit::long_chain::take_count(fixture);
+    let (generator, spec) = load_protection_model(&output);
+    let (parent, mut receipt) = run(
+        &output,
+        fixture,
+        |link, previous: Option<&RenderedTake>, origin| {
+            let protection = if link.reset {
+                Some(H3Protection {
+                    scene: H3SceneSource::Reset,
+                    ..Default::default()
+                })
+            } else {
+                match link.arm {
+                    Arm::Protected => Some(H3Protection {
+                        front: Some(H3SceneAnchor {
+                            frame: H3SceneFrame::Origin,
+                            start_step: 2,
+                        }),
+                        ..Default::default()
+                    }),
+                    Arm::FullAblation => Some(protection(0.15, true)),
+                    Arm::Parent | Arm::Control => None,
+                }
+            };
+            let mut completed = render_with_metric_origin(
+                &generator,
+                Take {
+                    name: &link.id,
+                    seed: link.seed,
+                    prompt: link.prompt,
+                    source: previous,
+                    protection,
+                },
+                origin,
+                &output,
+            );
+            let mut saved = tempfile::NamedTempFile::new_in(scratch.path()).unwrap();
+            completed.state.write_to(saved.as_file_mut()).unwrap();
+            let reopened =
+                H3CarryState::read_from(std::io::BufReader::new(saved.reopen().unwrap())).unwrap();
+            assert_eq!(reopened.digest(), completed.state.digest());
+            completed.state = reopened;
+            completed.receipt["metric_origin_digest"] = json!(completed.metric_origin_digest);
+            completed.receipt["scene_digest"] = json!(hash_rows(completed.state.scene_origin()));
+            completed.receipt["unheld_video_digest"] =
+                json!(hash_rows(completed.state.video_tail()));
+            completed.receipt["video_hold_exact"] = json!(previous.map(|_| true));
+            completed.receipt["audio_hold_exact"] = json!(previous.map(|_| true));
+            completed.receipt["h3_front_steps"] = completed.receipt["observed_protection"]
+                ["front_steps"]
+                .as_array()
+                .map_or_else(|| json!([]), |steps| json!(steps));
+            completed.receipt["ltx_scene_strength"] = json!(0.0);
+            completed
+        },
+    );
+    let first = &receipt["control"][1];
+    let seed = first["seed"].as_u64().unwrap();
+    let prompt = first["prompt"].as_str().unwrap();
+    let saved = Arc::new(Mutex::new(None));
+    let mut decoded_request = Take {
+        name: "decoded-guide",
+        prompt,
+        seed,
+        source: Some(&parent),
+        protection: None,
+    }
+    .request(&saved);
+    decoded_request.extensions.h3_mut().continuity = None;
+    assert!(generator
+        .validate_video_request(&decoded_request)
+        .unwrap()
+        .is_none());
+    let task = generator
+        .resolve_task_with_resolution(&decoded_request)
+        .unwrap()
+        .2;
+    assert!(task.is_composed());
+    let started = Instant::now();
+    let result = generator
+        .generate_with_execution_report(&decoded_request, &mut |_| {})
+        .unwrap();
+    let elapsed = started.elapsed().as_secs_f64();
+    let Some(GenerationOutput::Video {
+        frames,
+        fps,
+        audio: Some(audio),
+    }) = result.generation.output
+    else {
+        panic!("composed decoded guide must generate video and a soundtrack");
+    };
+    assert_eq!((frames.len(), fps), (FRAMES, FPS));
+    assert!(lock_recover(&saved).is_none());
+    let metrics = summarize_take(
+        &frames,
+        Some(&audio),
+        &parent.preview[0],
+        Some((&parent.last_retained, HELD)),
+    )
+    .unwrap();
+    assert!(metrics["moving_pairs"].as_u64().unwrap() > 0);
+    write_preview_row(
+        &output.join("h3_decoded_guide.png"),
+        [
+            &parent.last_retained,
+            &frames[HELD],
+            &frames[FRAMES / 2],
+            &frames[FRAMES - 1],
+        ],
+    );
+    receipt["decoded_guide"] = json!({
+        "index": 1, "seed": seed, "prompt": prompt, "parent_digest": parent.receipt["state_digest"],
+        "decoded_video_frames": frames.len(), "native_carry_used": false, "composed_guide": true,
+        "source_frame_start": ADVANCE, "source_frame_count": parent.guide.len(),
+        "source_audio_sample_frames": parent.guide_audio.samples.len()/2,
+        "metrics": metrics, "elapsed_seconds": elapsed,
+    });
+    std::fs::write(
+        output.join("long_chain_receipt.json"),
+        serde_json::to_vec_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+    spec.source_inventory()
+        .expect("pinned proof inputs")
+        .verify_unchanged()
+        .expect("Q8 fixture changed during the long-chain proof");
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED model::protection_model_proof::h3_native_long_chain_real"
     );
 }

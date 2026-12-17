@@ -34,7 +34,9 @@ use mlx_gen::gen_core::phase::ScaleContext;
 use mlx_gen::gen_core::{BoundaryState, EstimateSource};
 use mlx_gen::image::resize_lanczos_u8;
 use mlx_gen::media::AudioTrack;
-use mlx_gen::tiling::{budgeted_plan, TileCandidates, TilingBudgetError, TilingConfig};
+use mlx_gen::tiling::{
+    budgeted_plan, SpatialTiling, TileCandidates, TilingBudgetError, TilingConfig,
+};
 use mlx_gen::{AvLatents, CancelFlag, Error, Image, Progress, Result};
 
 use crate::drivers::{
@@ -129,7 +131,7 @@ pub fn denoise(
     )
 }
 
-fn resolve_mlx_schedule(table_id: &str, sigmas: &[f32]) -> Result<ResolvedSchedule> {
+pub(crate) fn resolve_mlx_schedule(table_id: &str, sigmas: &[f32]) -> Result<ResolvedSchedule> {
     ScheduleSource::ExplicitTable {
         table_id: table_id.to_owned(),
         sigmas: sigmas.to_vec(),
@@ -291,6 +293,18 @@ pub(crate) fn decode_to_frames_with_tiling(
         Some(config) => Some(*config),
         None => auto_tiling_budgeted_ltx(out_h, out_w, out_f)?,
     };
+    decode_to_frames_selected(vae, latents, cancel, selected)
+}
+
+pub(crate) fn decode_to_frames_selected(
+    vae: &LtxVideoVae,
+    latents: &Array,
+    cancel: &CancelFlag,
+    selected: Option<TilingConfig>,
+) -> Result<Array> {
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled);
+    }
     mlx_gen::video_execution::policy(
         "ltx_vae_decode",
         serde_json::json!({"tiling":format!("{selected:?}"),"latent_dtype":format!("{:?}",latents.dtype())}),
@@ -409,6 +423,21 @@ pub fn auto_tiling_budgeted_ltx(
     plan_ltx_tiling(height, width, out_frames, budget_gib * 0.85)
 }
 
+/// Budget continuous decode with the same tile candidates used by ordinary LTX. Long physical
+/// windows must use bounded temporal tiles: the short-clip single-pass memory fit does not bound
+/// the live activations and allocator residency of a several-hundred-frame MLX graph.
+pub(crate) fn window_decode_tiling(
+    height: i32,
+    width: i32,
+    frames: i32,
+    spatial: Option<SpatialTiling>,
+    budget: u64,
+) -> Result<Option<TilingConfig>> {
+    let safe_gib = budget as f64 / (1u64 << 30) as f64;
+    let max_tile_frames = LTX_VAE_TEMPORAL_FR[0].0;
+    plan_ltx_decode(height, width, frames, safe_gib, spatial, max_tile_frames)
+}
+
 /// Budget the exact spatial tile admitted by the shared memory contract while retaining LTX's
 /// shipped temporal candidate search. A spatial-only override is unsafe for long clips: it can erase
 /// the temporal bound selected by [`auto_tiling_budgeted_ltx`]. If the admitted edge cannot fit even
@@ -434,14 +463,41 @@ fn plan_ltx_tiling_for_selected_spatial(
     tile_edge: i32,
     overlap: i32,
 ) -> Result<TilingConfig> {
-    let spatial = [tile_edge];
+    let spatial = SpatialTiling {
+        tile_px: tile_edge,
+        overlap_px: overlap,
+    };
+    Ok(plan_ltx_decode(
+        height,
+        width,
+        out_frames,
+        safe_gib,
+        Some(spatial),
+        out_frames,
+    )?
+    .expect("an explicit spatial selection always produces a config"))
+}
+
+fn plan_ltx_decode(
+    height: i32,
+    width: i32,
+    out_frames: i32,
+    safe_gib: f64,
+    spatial: Option<SpatialTiling>,
+    max_tile_frames: i32,
+) -> Result<Option<TilingConfig>> {
+    let edge = [spatial.map_or(0, |select| select.tile_px)];
     let candidates = TileCandidates {
-        spatial_px: &spatial,
-        spatial_overlap_px: overlap,
+        spatial_px: if spatial.is_some() {
+            &edge
+        } else {
+            &LTX_VAE_SPATIAL_PX
+        },
+        spatial_overlap_px: spatial.map_or(64, |select| select.overlap_px),
         temporal: &LTX_VAE_TEMPORAL_FR,
         temporal_overlap_policy: mlx_gen::tiling::TemporalOverlapPolicy::HalfTile,
     };
-    let selected_edge = tile_edge as i64;
+    let max_edge = i64::from(spatial.map_or(i32::MAX, |select| select.tile_px));
     let plan = budgeted_plan(
         LtxVideoVae::VAE_TILING,
         height,
@@ -450,10 +506,11 @@ fn plan_ltx_tiling_for_selected_spatial(
         safe_gib,
         candidates,
         |out_f, out_h, out_w, tile_f, tile_h, tile_w| {
-            // `budgeted_plan` always includes the full spatial extent as a no-spatial-tiling
-            // candidate. Make that candidate unaffordable when it exceeds the admitted edge, while
-            // preserving the zero-tile accumulator probe.
-            if tile_f != 0 && (tile_h > selected_edge || tile_w > selected_edge) {
+            // The shared planner always considers full extents. Exclude any full axis outside
+            // the admitted bounds, while preserving the zero-tile accumulator probe.
+            if tile_f != 0
+                && (tile_f > i64::from(max_tile_frames) || tile_h > max_edge || tile_w > max_edge)
+            {
                 f64::INFINITY
             } else {
                 estimated_ltx_decode_peak_gib(out_f, out_h, out_w, tile_f, tile_h, tile_w)
@@ -462,15 +519,13 @@ fn plan_ltx_tiling_for_selected_spatial(
     )
     .map_err(|error| ltx_decode_budget_error(width, height, out_frames, error))?;
 
-    let mut config = plan.unwrap_or_default();
-    // Even when the entire output is no larger than the selected edge, route through `decode_tiled`
-    // as requested. The resulting one-tile spatial plan is equivalent but keeps the selected carrier
-    // observable instead of silently falling back to the ordinary decode.
-    config.spatial = Some(mlx_gen::tiling::SpatialTiling {
-        tile_px: tile_edge,
-        overlap_px: overlap,
-    });
-    Ok(config)
+    Ok(match spatial {
+        Some(spatial) => Some(TilingConfig {
+            spatial: Some(spatial),
+            ..plan.unwrap_or_default()
+        }),
+        None => plan,
+    })
 }
 
 /// Pure LTX tile selector behind [`auto_tiling_budgeted_ltx`] (the `safe_gib` ceiling is injected so it
@@ -482,22 +537,7 @@ fn plan_ltx_tiling(
     out_frames: i32,
     safe_gib: f64,
 ) -> Result<Option<TilingConfig>> {
-    let candidates = TileCandidates {
-        spatial_px: &LTX_VAE_SPATIAL_PX,
-        spatial_overlap_px: 64,
-        temporal: &LTX_VAE_TEMPORAL_FR,
-        temporal_overlap_policy: mlx_gen::tiling::TemporalOverlapPolicy::HalfTile,
-    };
-    budgeted_plan(
-        LtxVideoVae::VAE_TILING,
-        height,
-        width,
-        out_frames,
-        safe_gib,
-        candidates,
-        estimated_ltx_decode_peak_gib,
-    )
-    .map_err(|e| ltx_decode_budget_error(width, height, out_frames, e))
+    plan_ltx_decode(height, width, out_frames, safe_gib, None, out_frames)
 }
 
 /// Map gen-core's neutral [`TilingBudgetError`] to an LTX-facing catchable decode error.
@@ -921,6 +961,44 @@ fn denoise_av_with_scales(
     )
 }
 
+/// Inputs for one native distilled joint predictor call. The ordinary driver and the
+/// continuous window solver share the exact forward path and its adapter pass routing.
+pub(crate) struct DistilledAvConditioning<'a> {
+    pub(crate) video_ctx: &'a Array,
+    pub(crate) audio_ctx: &'a Array,
+    pub(crate) video_pos: &'a Array,
+    pub(crate) audio_pos: &'a Array,
+    pub(crate) generated_slots: Option<&'a Array>,
+    pub(crate) rope_epoch: Option<u64>,
+}
+
+impl DistilledAvConditioning<'_> {
+    pub(crate) fn predict(
+        &self,
+        dit: &AvDiT,
+        video: (&Array, &Array),
+        audio: (&Array, &Array),
+        scales: Option<&ScaleContext<'_>>,
+    ) -> Result<(Array, Array)> {
+        dit.forward_controlled_with_scales(
+            video.0,
+            video.1,
+            self.video_ctx,
+            None,
+            self.video_pos,
+            audio.0,
+            audio.1,
+            self.audio_ctx,
+            None,
+            self.audio_pos,
+            self.generated_slots,
+            self.rope_epoch,
+            AvPerturbation::NONE,
+            scales,
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn denoise_av_with_carry(
     dit: &AvDiT,
@@ -952,6 +1030,14 @@ fn denoise_av_with_carry(
     let total_steps = schedule.num_steps();
     // One fresh RoPE epoch for this stage: both position grids are constant across the loop (sc-7141).
     let rope_epoch = Some(dit.next_rope_epoch());
+    let conditioning = DistilledAvConditioning {
+        video_ctx,
+        audio_ctx,
+        video_pos,
+        audio_pos,
+        generated_slots: None,
+        rope_epoch,
+    };
     let driver = LtxMlxAvDistilledDriver::new(
         "mlx_ltx_denoise_av",
         schedule,
@@ -965,23 +1051,8 @@ fn denoise_av_with_carry(
          audio_in: Option<(&Array, &Array)>,
          _sigma: f32,
          _kind: DriverEvaluationKind| {
-            let (aflat, ats) = audio_in.expect("audio stream active in denoise_av");
-            let (vvel, avel) = dit.forward_controlled_with_scales(
-                vflat,
-                vts,
-                video_ctx,
-                None,
-                video_pos,
-                aflat,
-                ats,
-                audio_ctx,
-                None,
-                audio_pos,
-                None,
-                rope_epoch,
-                AvPerturbation::NONE,
-                adapter_scales,
-            )?;
+            let audio = audio_in.expect("audio stream active on the distilled A/V path");
+            let (vvel, avel) = conditioning.predict(dit, (vflat, vts), audio, adapter_scales)?;
             Ok((vvel, Some(avel)))
         },
     )
@@ -1433,6 +1504,14 @@ fn denoise_av_tokens_with_carry(
     let total_steps = schedule.num_steps();
     let rope_epoch = Some(dit.next_rope_epoch());
 
+    let conditioning = DistilledAvConditioning {
+        video_ctx,
+        audio_ctx,
+        video_pos: &video.positions,
+        audio_pos,
+        generated_slots: video.keyframes_mask.as_ref(),
+        rope_epoch,
+    };
     let driver = LtxMlxAvDistilledDriver::new(
         "mlx_ltx_denoise_av_tokens",
         schedule,
@@ -1446,23 +1525,8 @@ fn denoise_av_tokens_with_carry(
          audio_in: Option<(&Array, &Array)>,
          _sigma: f32,
          _kind: DriverEvaluationKind| {
-            let (aflat, ats) = audio_in.expect("audio stream active in denoise_av_tokens");
-            let (vvel, avel) = dit.forward_controlled_with_scales(
-                vtok,
-                vts,
-                video_ctx,
-                None,
-                &video.positions,
-                aflat,
-                ats,
-                audio_ctx,
-                None,
-                audio_pos,
-                video.keyframes_mask.as_ref(),
-                rope_epoch,
-                AvPerturbation::NONE,
-                adapter_scales,
-            )?;
+            let audio = audio_in.expect("audio stream active on the distilled A/V path");
+            let (vvel, avel) = conditioning.predict(dit, (vtok, vts), audio, adapter_scales)?;
             Ok((vvel, Some(avel)))
         },
     )
@@ -2264,7 +2328,7 @@ pub struct StageClip<'a> {
 
 /// Append all IC-LoRA clips using the request's output cadence. The appended-token grid is a
 /// secondary video position grid, so it must share the main video grid's `frames / fps` clock.
-fn append_iclora_clips(
+pub(crate) fn append_iclora_clips(
     mut state: VideoTokenState,
     clips: &[StageClip<'_>],
     fps: f32,
@@ -2461,6 +2525,28 @@ pub fn decode_audio_track(
     }
     let mel = decoder.decode(audio_latents)?;
     let wav = vocoder.forward(&mel)?; // (B, channels, samples)
+    interleave_audio_waveform(wav, sample_rate)
+}
+
+/// Continuous windows can carry hundreds of frames of audio. Finish the native mel before
+/// evaluating the staged vocoder so its scratch does not share a graph with the audio VAE.
+pub(crate) fn decode_window_audio_track(
+    decoder: &AudioDecoder,
+    vocoder: &LtxVocoder,
+    audio_latents: &Array,
+    sample_rate: u32,
+    cancel: &CancelFlag,
+) -> Result<AudioTrack> {
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled);
+    }
+    let mel = decoder.decode(audio_latents)?;
+    mlx_gen::exec_policy::materialize(&mel)?;
+    mlx_rs::memory::clear_cache();
+    interleave_audio_waveform(vocoder.forward_window(&mel, cancel)?, sample_rate)
+}
+
+fn interleave_audio_waveform(wav: Array, sample_rate: u32) -> Result<AudioTrack> {
     let sh = wav.shape();
     // F-113: the reshape below drops the batch axis (`(B,C,S) → (C,S)`), which only holds for B==1.
     // A B>1 waveform would silently fold extra batches into the channel/sample layout — reject it.
@@ -2816,6 +2902,31 @@ mod tests {
         // A short, low-res LTX clip fits a single-pass decode → no tiling.
         let plan = plan_ltx_tiling(256, 256, 25, 60.0).unwrap();
         assert!(plan.is_none(), "small LTX clip should not tile: {plan:?}");
+    }
+
+    #[test]
+    fn continuous_decode_bounds_long_graphs_even_when_the_single_pass_estimate_fits() {
+        let budget = 64 * (1u64 << 30);
+        assert!(plan_ltx_tiling(192, 256, 361, 64.0).unwrap().is_none());
+        assert!(window_decode_tiling(192, 256, 89, None, budget)
+            .unwrap()
+            .is_none());
+        let spatial = SpatialTiling {
+            tile_px: 192,
+            overlap_px: 64,
+        };
+        for selected in [None, Some(spatial)] {
+            let plan = window_decode_tiling(192, 256, 361, selected, budget)
+                .unwrap()
+                .expect("the continuous decoder must bound a long physical window");
+            let spatial_params = |tile: SpatialTiling| (tile.tile_px, tile.overlap_px);
+            assert_eq!(
+                plan.spatial.map(spatial_params),
+                selected.map(spatial_params)
+            );
+            assert_eq!(plan.temporal.unwrap().tile_frames, LTX_VAE_TEMPORAL_FR[0].0);
+            assert!(plan.needs_tiling(LtxVideoVae::VAE_TILING, 46, 6, 8));
+        }
     }
 
     #[test]

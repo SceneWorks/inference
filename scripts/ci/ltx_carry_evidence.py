@@ -16,6 +16,15 @@ BINDINGS = {
     "mlx": "mlx-gen-ltx/integration/ltx23_carry_real::ltx23_native_carry_real",
     "candle-cuda": "candle-gen-ltx/integration/ltx23_carry_real::ltx23_native_carry_real",
 }
+WINDOW_BINDINGS = {
+    "mlx": "mlx-gen-ltx/integration/ltx23_windows_real::ltx23_native_windows_real",
+    "candle-cuda": "candle-gen-ltx/integration/ltx23_windows_real::ltx23_native_windows_real",
+}
+LONG_CHAIN_BINDINGS = {
+    backend: f"{package}/integration/ltx23_carry_real::ltx23_native_long_chain_real"
+    for backend, package in (("mlx", "mlx-gen-ltx"), ("candle-cuda", "candle-gen-ltx"))
+}
+NATIVE_PROOFS = frozenset((*BINDINGS.values(), *WINDOW_BINDINGS.values(), *LONG_CHAIN_BINDINGS.values()))
 DEVICE = {"mlx": "mlx-metal", "candle-cuda": "candle-cuda"}
 MODEL = "LTX_CARRY_MODEL_DIR"
 GEMMA = "LTX_CARRY_GEMMA_DIR"
@@ -48,10 +57,10 @@ ARTIFACTS = ("ltx23_carry_receipt.json", "ltx23_carry_contact_sheet.png", "contr
 
 
 def check_route(value: dict, backend: str) -> None:
-    if value["selection"] != BINDINGS.get(backend):
+    if value["selection"] not in (BINDINGS.get(backend), WINDOW_BINDINGS.get(backend)):
         return
     if backend == "mlx" and value.get("runner") != "nax-cv-validation":
-        raise ValueError("LTX-2.3 carry requires the provisioned nax-cv-validation route")
+        raise ValueError("LTX-2.3 proof requires the provisioned nax-cv-validation route")
     if backend == "candle-cuda":
         require_registered_cuda_route(value["policy"])
 
@@ -60,15 +69,15 @@ def digest(value: object) -> bool:
     return isinstance(value, str) and value != "0" * 64 and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def exact(value: object, fields: dict, label: str) -> None:
+def exact(value: object, fields: dict, label: str, *, model: str = "LTX-2.3") -> None:
     if not isinstance(value, dict):
-        raise ValueError(f"LTX-2.3 {label} is not a receipt object")
+        raise ValueError(f"{model} {label} is not a receipt object")
     for key, expected in fields.items():
         actual = value.get(key)
         if key not in value or actual != expected or (
             isinstance(expected, (int, bool)) and type(actual) is not type(expected)
         ):
-            raise ValueError(f"LTX-2.3 {label} has an invalid {key}")
+            raise ValueError(f"{model} {label} has an invalid {key}")
 
 
 def audio_boundary(frame: int) -> int:
@@ -149,7 +158,11 @@ def verify_receipt(receipt: dict, backend: str) -> dict:
         comparisons[label] = {key: right[key] - left[key] for key in METRICS}
     if by_id["control"]["prompt"] == by_id["control_repeat"]["prompt"]:
         raise ValueError("LTX-2.3 comparison lacks a changed repeat prompt")
-    clip = receipt.get("clip_conditioning")
+    verify_decoded_guide(receipt.get("clip_conditioning"))
+    return comparisons
+
+
+def verify_decoded_guide(clip: dict) -> None:
     exact(clip, {"without_adapter_rejected": True, "with_adapter_rendered": True, "ltx25_rejected": True,
                  "decoded_video_frames": 65, "appended_video_tokens": 48}, "clip conditioning")
     if "h3_rejected" in clip:
@@ -157,7 +170,6 @@ def verify_receipt(receipt: dict, backend: str) -> dict:
     count, strength = clip.get("ic_lora_applied_projections"), clip.get("ic_lora_applied_strength")
     if type(count) is not int or count <= 0 or type(strength) not in (int, float) or not 0 < strength < math.inf:
         raise ValueError("LTX-2.3 decoded clip requires observed effective IC-LoRA projections and strength")
-    return comparisons
 
 
 def wav_metrics(path: Path) -> dict:
@@ -228,12 +240,17 @@ def verify_artifacts(directory: Path, backend: str) -> dict:
 
 
 def verify_assets(snapshots: object, pins: dict, backend: str, *,
-                  check_disk: bool = False, rehash: bool = False) -> tuple[dict, dict]:
+                  check_disk: bool = False, rehash: bool = False,
+                  with_clip_adapter: bool = True) -> tuple[dict, dict]:
     """Verify the staged inventory and return expected reader paths and raw hashes."""
-    if not isinstance(snapshots, dict) or set(snapshots) != {MODEL, GEMMA, ADAPTER}:
-        raise ValueError("LTX-2.3 carry requires all three authenticated snapshot slots")
+    slots = {MODEL, GEMMA, ADAPTER} if with_clip_adapter else {MODEL, GEMMA}
+    if not isinstance(snapshots, dict) or set(snapshots) != slots:
+        raise ValueError("LTX-2.3 proof requires its exact authenticated snapshot slots")
     path_type = PureWindowsPath if backend == "candle-cuda" else PurePosixPath
     expected = {"model-weights": set(), "tokenizer": set(), "adapter": set()}
+    if not with_clip_adapter:
+        expected.pop("adapter")
+    weights = MODEL_WEIGHTS if with_clip_adapter else MODEL_WEIGHTS - {"vae_encoder.safetensors"}
     hashes = {}
     for name, entry in snapshots.items():
         exact(entry, {"status": "hub_content_verified", **pins[name]}, name)
@@ -276,7 +293,7 @@ def verify_assets(snapshots: object, pins: dict, backend: str, *,
                 if len(members) != 1 or member_path != folder or identity != ADAPTER_SHA256 or root.name != folder.name:
                     raise ValueError("LTX-2.3 clip guide did not use the pinned IC-LoRA file")
                 expected["adapter"].add(root)
-            elif relative.as_posix() in MODEL_WEIGHTS | GEMMA_WEIGHTS:
+            elif relative.as_posix() in weights | GEMMA_WEIGHTS:
                 expected["model-weights"].add(root / relative.name)
             elif name == GEMMA and relative.as_posix() == "tokenizer.json":
                 expected["tokenizer"].add(root / relative.name)
@@ -302,8 +319,9 @@ def verify_assets(snapshots: object, pins: dict, backend: str, *,
     return expected, hashes
 
 
-def verify_readers(snapshots: object, pins: dict, backend: str, receipts: list) -> None:
-    expected, hashes = verify_assets(snapshots, pins, backend)
+def verify_readers(snapshots: object, pins: dict, backend: str, receipts: list, *,
+                   with_clip_adapter: bool = True) -> None:
+    expected, hashes = verify_assets(snapshots, pins, backend, with_clip_adapter=with_clip_adapter)
     path_type = PureWindowsPath if backend == "candle-cuda" else PurePosixPath
     seen = {role: set() for role in expected}
     for receipt in receipts:
@@ -316,7 +334,7 @@ def verify_readers(snapshots: object, pins: dict, backend: str, receipts: list) 
                 raise ValueError(f"LTX-2.3 {path.name} reader digest differs from the authenticated snapshot")
             if receipt["role"] in ("model-weights", "tokenizer"):
                 seen[receipt["role"]].add(path)
-            if receipt["reader"] in (
+            if with_clip_adapter and receipt["reader"] in (
                 "mlx-gen::Weights::from_file",
                 "crates/media/candle-gen/candle-gen/src/train/merge.rs::read_adapter_capped::std::fs::read@8751",
             ):
@@ -325,5 +343,8 @@ def verify_readers(snapshots: object, pins: dict, backend: str, receipts: list) 
         if not paths or not paths <= seen[role]:
             missing = ", ".join(sorted(path.name for path in paths - seen[role]))
             raise ValueError(f"LTX-2.3 authenticated {role} lacks actual reader evidence: {missing}")
-    if seen["model-weights"] - expected["model-weights"] - expected["adapter"]:
+    approved = expected["model-weights"] | expected.get("adapter", set())
+    if not with_clip_adapter:
+        approved.add(path_type(snapshots[MODEL]["path"]) / "vae_encoder.safetensors")
+    if seen["model-weights"] - approved:
         raise ValueError("LTX-2.3 native readers opened an unapproved checkpoint")

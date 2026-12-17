@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 from pathlib import Path
 import re
-import struct
 
 if __package__:
     from .proof_png import decode_rgb_png
+    from .proof_wav import verify_float_stereo_wav
 else:
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from proof_png import decode_rgb_png
+    from proof_wav import verify_float_stereo_wav
 
 
 TAKES = ("parent", "control", "anchor", "noise", "protected", "repeat")
@@ -52,11 +52,11 @@ def bounded_number(value, upper: float | None = None) -> bool:
             and (upper is None or value <= upper))
 
 
-def sample_boundary(frame: int) -> int:
-    return (frame * 32_000 + 12) // 24
+def sample_boundary(frame: int, sample_rate: int = 32_000) -> int:
+    return (frame * sample_rate + 12) // 24
 
 
-def verify_metrics(metrics: dict, frames: int, start: int, *, joined: bool) -> None:
+def verify_metrics(metrics: dict, frames: int, start: int, *, joined: bool, sample_rate: int = 32_000) -> None:
     if not isinstance(metrics, dict) or metrics.get("frame_count") != frames:
         raise ValueError("H3 protection metrics do not cover all native video frames")
     for key in FEATURES:
@@ -71,8 +71,8 @@ def verify_metrics(metrics: dict, frames: int, start: int, *, joined: bool) -> N
             or metrics["mean_adjacent_luma_delta"] <= 0.0):
         raise ValueError("H3 protection take lacks observed frame-to-frame motion")
     audio = metrics.get("audio")
-    count = sample_boundary(start + frames) - sample_boundary(start)
-    if (not isinstance(audio, dict) or audio.get("sample_rate") != 32_000
+    count = sample_boundary(start + frames, sample_rate) - sample_boundary(start, sample_rate)
+    if (not isinstance(audio, dict) or audio.get("sample_rate") != sample_rate
             or audio.get("channels") != 2 or audio.get("samples_per_channel") != count
             or not bounded_number(audio.get("peak_abs")) or not bounded_number(audio.get("rms"))
             or not 0 < audio["rms"] <= audio["peak_abs"] + 1e-12):
@@ -187,56 +187,7 @@ def decode_contact_sheet(data: bytes, size: tuple[int, int] = CONTACT_SHEET_SIZE
 
 
 def verify_wav(path: Path, audio: dict, *, span_ends: tuple[int, ...] | None = None) -> list[dict]:
-    frames = audio["samples_per_channel"]
-    data_bytes = frames * 8
-    # Accept the exact IEEE f32 stereo layout written by the shared native helper.
-    expected = struct.pack("<4sI8sIHHIIHHH4sII4sI", b"RIFF", 50 + data_bytes, b"WAVEfmt ",
-                           18, 3, 2, 32_000, 256_000, 8, 32, 0, b"fact", 4, frames, b"data", data_bytes)
-    ends = span_ends if span_ends is not None else (frames,)
-    if (not ends or ends[-1] != frames
-            or any(start >= end for start, end in zip((0, *ends[:-1]), ends, strict=True))):
-        raise ValueError("H3 proof WAV spans do not partition the exact sample timeline")
-    peak, energy = 0.0, 0.0
-    digest = hashlib.sha256()
-    spans = []
-    with path.open("rb") as wave:
-        if wave.read(len(expected)) != expected:
-            raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
-        for start, end in zip((0, *ends[:-1]), ends, strict=True):
-            remaining = (end - start) * 8
-            span_peak = left_energy = right_energy = 0.0
-            while remaining:
-                length = min(remaining, 64 * 1024)
-                data = wave.read(length)
-                if len(data) != length:
-                    raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
-                remaining -= length
-                digest.update(data)
-                for left, right in struct.iter_unpack("<ff", data):
-                    if not math.isfinite(left) or not math.isfinite(right):
-                        raise ValueError(f"H3 protection {path.name} contains nonfinite samples")
-                    span_peak = max(span_peak, abs(left), abs(right))
-                    left_sq, right_sq = left * left, right * right
-                    left_energy += left_sq
-                    right_energy += right_sq
-                    energy += left_sq
-                    energy += right_sq
-            if span_ends is not None and (left_energy <= 0.0 or right_energy <= 0.0):
-                raise ValueError(f"H3 proof {path.name} has a silent channel in sample span {start}..{end}")
-            peak = max(peak, span_peak)
-            spans.append({"sample_start": start, "sample_end": end, "peak_abs": span_peak,
-                          "rms_per_channel": [math.sqrt(channel / (end - start))
-                                              for channel in (left_energy, right_energy)]})
-        if wave.read(1):
-            raise ValueError(f"H3 protection {path.name} differs from the exact native sample receipt")
-    if "pcm_sha256" in audio and digest.hexdigest() != audio["pcm_sha256"]:
-        raise ValueError(f"H3 proof {path.name} differs from the native PCM digest")
-    rms = math.sqrt(energy / (frames * 2))
-    if (peak <= 0 or rms <= 0 or peak != audio["peak_abs"]
-            or not math.isclose(rms, audio["rms"], rel_tol=1e-9, abs_tol=1e-12)):
-        raise ValueError(f"H3 protection {path.name} differs from reported PCM peak/RMS")
-    return spans
-
+    return verify_float_stereo_wav(path, audio, sample_rate=32_000, span_ends=span_ends)
 
 
 def verify_q8_projection(directory: Path, *, include_reference: bool) -> None:

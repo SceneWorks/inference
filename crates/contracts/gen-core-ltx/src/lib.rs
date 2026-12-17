@@ -14,6 +14,7 @@ pub mod ltx_checkpoint;
 pub mod ltx_continuity;
 pub mod ltx_dfr;
 pub mod ltx_plan;
+pub mod ltx_windows;
 pub mod training_clip;
 
 pub use ltx_plan::{
@@ -34,3 +35,6 @@ pub use ltx_checkpoint::{
     GemmaSourceCheckpoint, GemmaVersionCheck, LtxBundle, LtxBundleBuilder, LtxCheckpointLayout,
     LtxCheckpointMetadata, LtxComponent, LtxConfigRoot, LtxResolvedComponent,
 };
+
+#[cfg(feature = "model-inference-proof")]
+pub mod ltx_windows_proof;
