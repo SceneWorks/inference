@@ -8,7 +8,7 @@ use gen_core::ltx_continuity::{
 };
 use gen_core::multistream::{PerTokenTimePolicy, StreamGeometry, StreamId};
 use gen_core::{AudioTrack, Conditioning, GenerationRequest, Image};
-use gen_core_ltx::ltx_continuity::{seal_weights, LtxCarryPlan};
+use gen_core_ltx::ltx_continuity::{seal_weights, seal_weights_with_cancel, LtxCarryPlan};
 use gen_core_ltx::{LtxModelFamily, LtxRenderPlan, LtxVariant, MemoryBudgetDomainKey};
 
 const GEOMETRY: LtxCarryGeometry = LtxCarryGeometry {
@@ -456,11 +456,17 @@ fn weight_seal_includes_resolved_codec_sources() {
     std::fs::write(&codec, b"codec bytes").unwrap();
     let spec = gen_core::LoadSpec::new(gen_core::WeightsSource::File(weights));
     let base = seal_weights(&spec, &[]).unwrap();
-    let seal = seal_weights(&spec, &[("codec", &codec)]).unwrap();
+    let cancel = gen_core::CancelFlag::default();
+    let seal = seal_weights_with_cancel(&spec, &[("codec", &codec)], &cancel).unwrap();
     assert_ne!(base.digest(), seal.digest());
     seal.verify_unchanged().unwrap();
     std::fs::write(&codec, b"different codec bytes").unwrap();
     assert!(seal.verify_unchanged().is_err());
+    cancel.cancel();
+    assert!(matches!(
+        seal_weights_with_cancel(&spec, &[("codec", &codec)], &cancel),
+        Err(gen_core::Error::Canceled)
+    ));
 }
 
 #[test]

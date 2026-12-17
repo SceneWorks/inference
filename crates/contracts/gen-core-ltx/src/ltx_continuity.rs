@@ -11,7 +11,8 @@ use gen_core::ltx_continuity::{
     LtxSceneSource, LTX_CARRY_TEMPORAL_SCALE,
 };
 use gen_core::{
-    AudioTrack, Conditioning, Error, GenerationRequest, Image, LoadSpec, Result, SourceInventory,
+    AudioTrack, CancelFlag, Conditioning, Error, GenerationRequest, Image, LoadSpec, Result,
+    SourceInventory,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -285,7 +286,7 @@ impl LtxCarryPlan {
             let saved = source.rows()?;
             let held = video_rows(end.frames)?;
             if end.frames >= geometry.frames
-                || !source.head_frames.is_some_and(|head| end.frames <= head)
+                || source.head_frames.is_none_or(|head| end.frames > head)
                 || end.audio_hold_frames > end.frames
             {
                 return Err(invalid("end hold exceeds the saved head or target"));
@@ -746,12 +747,35 @@ impl LtxCarryWeightSeal {
 }
 
 pub fn seal_weights(spec: &LoadSpec, effective: &[(&str, &Path)]) -> Result<LtxCarryWeightSeal> {
+    seal_weights_with_check(spec, effective, || Ok(()))
+}
+
+pub fn seal_weights_with_cancel(
+    spec: &LoadSpec,
+    effective: &[(&str, &Path)],
+    cancel: &CancelFlag,
+) -> Result<LtxCarryWeightSeal> {
+    seal_weights_with_check(spec, effective, || {
+        if cancel.is_cancelled() {
+            Err(Error::Canceled)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn seal_weights_with_check(
+    spec: &LoadSpec,
+    effective: &[(&str, &Path)],
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<LtxCarryWeightSeal> {
+    check()?;
     let inventory = match spec.retained_source_inventory() {
         Some(inventory) => {
             inventory.verify_for(spec)?;
             inventory
         }
-        None => Arc::new(SourceInventory::capture(spec)?),
+        None => Arc::new(SourceInventory::capture_with_check(spec, &mut check)?),
     };
     let required = |inventory: &SourceInventory, path: &Path| {
         inventory
@@ -791,18 +815,20 @@ pub fn seal_weights(spec: &LoadSpec, effective: &[(&str, &Path)]) -> Result<LtxC
     let mut effective = effective.to_vec();
     effective.sort_unstable_by_key(|(role, _)| *role);
     for (role, path) in effective {
+        check()?;
         hash_bytes(&mut hash, format!("resolved:{role}").as_bytes());
         let digest = if let Some(digest) = inventory.source_digest(path)? {
             digest
         } else {
             let selected = LoadSpec::new(gen_core::WeightsSource::from_path(path));
-            let verified = SourceInventory::capture(&selected)?;
+            let verified = SourceInventory::capture_with_check(&selected, &mut check)?;
             let digest = required(&verified, path)?;
             external.push(verified);
             digest
         };
         hash.update(digest);
     }
+    check()?;
     Ok(LtxCarryWeightSeal {
         digest: hash.finalize().into(),
         inventory,
