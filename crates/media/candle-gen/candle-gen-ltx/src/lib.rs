@@ -104,7 +104,7 @@ use gen_core::ltx_continuity::{LtxCarryGeometry, LtxCarryStage};
 #[cfg(test)]
 use gen_core_ltx::ltx_checkpoint::LtxBundleBuilder;
 use gen_core_ltx::ltx_checkpoint::{LtxBundle, LtxCheckpointLayout, LtxComponent};
-use gen_core_ltx::ltx_continuity::LtxCarryPlan;
+use gen_core_ltx::ltx_continuity::{LtxCarryPlan, LtxCarryPublication};
 
 use audio_vae::AudioDecoder;
 use config::{
@@ -2572,20 +2572,43 @@ pub struct LtxGenerator {
     components: Mutex<Option<(LtxComponentsKey, Components)>>,
 }
 
-fn capture_ltx_execution<G: Generator + ?Sized>(
-    generator: &G,
+type PendingCarry<T> = (T, Option<LtxCarryPublication>);
+
+fn publish_carry<T>(
+    req: &GenerationRequest,
+    (output, publication): PendingCarry<T>,
+) -> gen_core::Result<T> {
+    if let Some(publication) = publication {
+        candle_gen::residency::check_cancel(&req.cancel)?;
+        // The sink is a consumer callback. Once it has committed, this attempt has succeeded.
+        candle_gen::execution::outside_attempt(|| publication.commit());
+    }
+    Ok(output)
+}
+
+fn capture_ltx_execution(
+    descriptor: &ModelDescriptor,
     req: &GenerationRequest,
     on_progress: &mut dyn FnMut(Progress),
     selected_adapter_count: usize,
-) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-    candle_gen::execution::capture_with(generator, req, on_progress, || {
-        // The lazy component installers do not retain a byte-bound record of the applied
-        // targets and per-pass strengths. A selected stack alone cannot prove what ran.
-        candle_gen::execution::unobserved_adapters(
-            selected_adapter_count,
-            "candle-gen-ltx/src/lib.rs",
-        );
-    })
+    run: impl FnOnce(
+        &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<PendingCarry<gen_core::GenerationReport>>,
+) -> gen_core::Result<PendingCarry<gen_core::generator::CompletedGeneration>> {
+    let mut publication = None;
+    let completed =
+        candle_gen::execution::capture_generation(descriptor, req, on_progress, |on_progress| {
+            // The lazy component installers do not retain a byte-bound record of the applied
+            // targets and per-pass strengths. A selected stack alone cannot prove what ran.
+            candle_gen::execution::unobserved_adapters(
+                selected_adapter_count,
+                "candle-gen-ltx/src/lib.rs",
+            );
+            let (report, pending) = run(on_progress)?;
+            publication = pending;
+            Ok(report)
+        })?;
+    Ok((completed, publication))
 }
 
 impl LtxGenerator {
@@ -2897,20 +2920,40 @@ impl Generator for LtxGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<gen_core::GenerationReport> {
-        let (out, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
-            self.generate_inner(req, on_progress)
-        });
-        let mut report = gen_core::GenerationReport::from_output(out?);
-        report.step_cache = step_cache;
-        Ok(report)
+        publish_carry(req, self.generate_report_pending(req, on_progress)?)
     }
 
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        capture_ltx_execution(self, req, on_progress, self.adapters.len())
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        publish_carry(req, self.generate_execution_pending(req, on_progress)?)
+    }
+
+    fn generate_video_planned_with_execution(
+        &self,
+        req: &GenerationRequest,
+        plan: &gen_core::VideoRenderPlan,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        plan.check_provider(self.descriptor(), self.video_load_binding())?;
+        let mut publication = None;
+        let completed = plan.run_with_execution(
+            req,
+            self.memory_strategy_contract(),
+            execution,
+            observer,
+            |_| {
+                self.validate_video_plan(plan, req)?;
+                let (completed, pending) = self.generate_execution_pending(req, on_progress)?;
+                publication = pending;
+                Ok(completed)
+            },
+        )?;
+        publish_carry(req, (completed, publication))
     }
 
     fn generate(
@@ -2918,10 +2961,10 @@ impl Generator for LtxGenerator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        candle_gen::step_cache::with_step_cache(req.step_cache, || {
+        let (result, _) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
             self.generate_inner(req, on_progress)
-        })
-        .0
+        });
+        publish_carry(req, result?)
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -3036,11 +3079,39 @@ impl LtxGenerator {
         continuity::CarryRender::new(plan, weights, seed.unwrap_or_else(gen_core::default_seed))
     }
 
+    fn generate_report_pending(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<PendingCarry<gen_core::GenerationReport>> {
+        let (result, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_inner(req, on_progress)
+        });
+        let (output, publication) = result?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.step_cache = step_cache;
+        Ok((report, publication))
+    }
+
+    fn generate_execution_pending(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<PendingCarry<gen_core::generator::CompletedGeneration>> {
+        capture_ltx_execution(
+            self.descriptor(),
+            req,
+            on_progress,
+            self.adapters.len(),
+            |on_progress| self.generate_report_pending(req, on_progress),
+        )
+    }
+
     fn generate_inner(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
+    ) -> gen_core::Result<PendingCarry<GenerationOutput>> {
         let plan = self.validate_request(req)?;
         candle_gen::residency::check_cancel(&req.cancel)?;
         let decoded_adapter = gen_core_ltx::clip_adapter::seal_clip_adapter(req, &self.adapters)?;
@@ -3091,15 +3162,15 @@ impl LtxGenerator {
         if let Some(pin) = decoded_adapter {
             pin.ensure_unchanged()?;
         }
-        if let Some(carry) = carry {
+        let publication = if let Some(carry) = carry {
             candle_gen::residency::check_cancel(&req.cancel)?;
             let publication = carry.finish(&frames, &mut audio)?;
             candle_gen::residency::check_cancel(&req.cancel)?;
-            if let Some(publication) = publication {
-                publication.commit();
-            }
-        }
-        Ok(GenerationOutput::Video { frames, fps, audio })
+            publication
+        } else {
+            None
+        };
+        Ok((GenerationOutput::Video { frames, fps, audio }, publication))
     }
 }
 
@@ -3934,7 +4005,17 @@ impl Generator for Ltx25Generator {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        capture_ltx_execution(self, req, on_progress, self.adapters.len())
+        capture_ltx_execution(
+            self.descriptor(),
+            req,
+            on_progress,
+            self.adapters.len(),
+            |on_progress| {
+                self.generate_with_report(req, on_progress)
+                    .map(|report| (report, None))
+            },
+        )
+        .map(|(completed, _)| completed)
     }
 
     fn generate(
@@ -4231,14 +4312,26 @@ mod tests {
         for descriptor in [descriptor(), descriptor_25()] {
             let fixture = ReportFixture(descriptor);
             let request = GenerationRequest::default();
-            let clean = capture_ltx_execution(&fixture, &request, &mut |_| {}, 0).unwrap();
+            let run = |count| {
+                capture_ltx_execution(
+                    fixture.descriptor(),
+                    &request,
+                    &mut |_| {},
+                    count,
+                    |progress| {
+                        fixture
+                            .generate_with_report(&request, progress)
+                            .map(|report| (report, None))
+                    },
+                )
+            };
+            let (clean, _) = run(0).unwrap();
             assert!(matches!(
                 clean.execution,
                 ExecutionIdentity::Resolved { .. }
             ));
             for count in [1, 2] {
-                let adapted =
-                    capture_ltx_execution(&fixture, &request, &mut |_| {}, count).unwrap();
+                let (adapted, _) = run(count).unwrap();
                 let ExecutionIdentity::Unavailable { reason } = adapted.execution else {
                     panic!("selected adapters must refuse a completed resolved identity")
                 };
@@ -4251,6 +4344,113 @@ mod tests {
                     ))));
             }
         }
+    }
+
+    fn pending_fixture(
+        sink: gen_core::ltx_continuity::LtxCarrySink,
+        cancel: gen_core::CancelFlag,
+    ) -> (GenerationRequest, LtxCarryPublication) {
+        use gen_core::ltx_continuity::{LtxCarryCapture, LtxCarryStageBuffers, LtxContinuity};
+        let geometry = LtxCarryGeometry {
+            width: 64,
+            height: 64,
+            frames: 1,
+            fps: 24,
+        };
+        let mut req = GenerationRequest {
+            width: geometry.width,
+            height: geometry.height,
+            frames: Some(geometry.frames as u32),
+            fps: Some(geometry.fps),
+            video_mode: Some("no_audio".into()),
+            cancel,
+            ..Default::default()
+        };
+        req.extensions.ltx_mut().continuity = Some(LtxContinuity {
+            capture: Some(LtxCarryCapture {
+                tail_frames: 1,
+                head_frames: None,
+                sink,
+            }),
+            ..Default::default()
+        });
+        let plan = LtxCarryPlan::build(
+            &req,
+            gen_core_ltx::LtxModelFamily::Ltx23,
+            gen_core_ltx::LtxVariant::Distilled,
+            geometry,
+        )
+        .unwrap()
+        .unwrap();
+        let stages = LtxCarryStage::ALL.map(|stage| {
+            let n = geometry.video_plane_values(stage).unwrap();
+            LtxCarryStageBuffers {
+                video_tail: vec![1.0; n],
+                scene: Arc::new(vec![1.0; n]),
+                ..Default::default()
+            }
+        });
+        (req, plan.prepare_capture([7; 32], 17, stages).unwrap())
+    }
+
+    #[test]
+    fn carry_is_discarded_when_canceled_before_publication() {
+        use gen_core::ltx_continuity::LtxCarrySink;
+        for cancel_during_capture in [true, false] {
+            let fixture = ReportFixture(descriptor());
+            let sink = LtxCarrySink::new(|_| panic!("a canceled attempt must not publish"));
+            let (req, publication) = pending_fixture(sink, gen_core::CancelFlag::default());
+            let captured =
+                capture_ltx_execution(fixture.descriptor(), &req, &mut |_| {}, 0, |progress| {
+                    let report = fixture.generate_with_report(&req, progress)?;
+                    if cancel_during_capture {
+                        req.cancel.cancel();
+                    }
+                    Ok((report, Some(publication)))
+                });
+            if !cancel_during_capture {
+                assert!(captured.is_ok(), "the cancellation follows report capture");
+                req.cancel.cancel();
+            }
+            let result = captured.and_then(|completed| publish_carry(&req, completed));
+            assert!(matches!(result, Err(gen_core::Error::Canceled)));
+        }
+    }
+
+    #[test]
+    fn carry_sink_cancellation_does_not_undo_a_completed_report() {
+        use gen_core::ltx_continuity::LtxCarrySink;
+        use std::sync::atomic::AtomicUsize;
+
+        let fixture = ReportFixture(descriptor());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cancel = gen_core::CancelFlag::default();
+        let sink = {
+            let calls = Arc::clone(&calls);
+            let cancel = cancel.clone();
+            LtxCarrySink::new(move |state| {
+                assert_eq!(state.metadata().sampling.seed, 17);
+                calls.fetch_add(1, Ordering::Relaxed);
+                cancel.cancel();
+            })
+        };
+        let (req, publication) = pending_fixture(sink, cancel);
+        let captured =
+            capture_ltx_execution(fixture.descriptor(), &req, &mut |_| {}, 0, |progress| {
+                Ok((
+                    fixture.generate_with_report(&req, progress)?,
+                    Some(publication),
+                ))
+            })
+            .expect("execution report completes before publication");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let completed = publish_carry(&req, captured).expect("publication is the last boundary");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(req.cancel.is_cancelled());
+        assert!(matches!(
+            completed.generation.output,
+            Some(GenerationOutput::Video { .. })
+        ));
     }
 
     fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
