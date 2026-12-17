@@ -84,7 +84,13 @@ impl LtxWindowBackend for Markers {
             self.motion,
             (step.held_video_latents, step.held_audio_latents)
         );
-        let marker = window.index as f32 * 0.05 + step.sigma * 0.01;
+        let marker = window.index as f32 * 0.05
+            + step.sigma * 0.01
+            + if window.prompt.contains("Replacement") {
+                0.4
+            } else {
+                0.0
+            };
         let mut result = latents.clone();
         for value in result.video.iter_mut().chain(&mut result.audio) {
             *value = *value * 0.25 + marker;
@@ -285,6 +291,8 @@ fn absolute_geometry_resolves_partial_final_and_authored_frame() {
     ));
     let final_window = plan.conditioning_for(&request, &windows[2]).unwrap();
     assert!(final_window.conditioning.is_empty());
+    assert_eq!(plan.scene_anchor_row(&windows[1]), None);
+    assert_eq!(plan.scene_anchor_row(&windows[2]), Some(2));
     assert!(plan.memory_allowance().unwrap().checkpoint_bytes > 0);
 }
 
@@ -385,4 +393,82 @@ fn early_preview_publishes_only_preview_and_cancel_prevents_any_work() {
         &cancel,
     );
     assert!(matches!(result, Err(gen_core::Error::Canceled)));
+}
+
+#[test]
+fn edit_after_pause_reuses_unaffected_early_dependencies_and_rejects_strict_replay() {
+    let folder = tempfile::tempdir().unwrap();
+    let request = request();
+    let mut job = job(folder.path());
+    job.pause_after_blend_step = Some(5);
+    run(
+        &request,
+        &job,
+        &mut Markers::default(),
+        &mut Capture::default(),
+    )
+    .unwrap();
+    job.windows[0].prompt = Some("Replacement action for the middle window.".into());
+    job.require_resume_after_blend_step = Some(5);
+    let mut forbidden = Markers {
+        forbid_calls: true,
+        ..Default::default()
+    };
+    let mismatch = run(&request, &job, &mut forbidden, &mut Capture::default()).unwrap_err();
+    assert!(mismatch.to_string().contains("checkpoint 1-early-1-0.bin"));
+    assert_eq!(forbidden.calls, 0);
+
+    job.require_resume_after_blend_step = None;
+    job.pause_after_blend_step = None;
+    let mut capture = Capture::default();
+    let report = run(&request, &job, &mut Markers::default(), &mut capture).unwrap();
+    assert_eq!(report.status, VideoWindowStatus::Complete);
+    assert!(report.reused_checkpoints > 0);
+    assert!(!capture.evaluations.iter().any(|event| event.window == 0
+        && event.step < 8
+        && event.phase == VideoWindowEvaluationPhase::Early));
+    assert!(capture.evaluations.iter().any(|event| event.window == 1
+        && event.step < 8
+        && event.phase == VideoWindowEvaluationPhase::Early));
+
+    let fresh = tempfile::tempdir().unwrap();
+    job.workspace = fresh.path().to_owned();
+    let mut fresh_capture = Capture::default();
+    run(&request, &job, &mut Markers::default(), &mut fresh_capture).unwrap();
+    assert_eq!(capture.digest(), fresh_capture.digest());
+}
+
+#[test]
+fn admission_refuses_insufficient_storage_and_invalid_window_configuration() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut request = request();
+    let mut job = job(folder.path());
+    request.extensions.ltx_mut().temporal_upsample_rounds = Some(0);
+    request.sampler = Some(gen_core::SolverId::from_name("rectified-flow"));
+    let plan = LtxWindowPlan::new(&request, &job).unwrap();
+    assert_eq!(
+        plan.conditioning_for(&request, &plan.windows()[0])
+            .unwrap()
+            .sampler,
+        Some(gen_core::SolverId::Euler)
+    );
+    job.checkpoint_byte_limit = Some(plan.memory_allowance().unwrap().checkpoint_bytes - 1);
+    let mut forbidden = Markers {
+        forbid_calls: true,
+        ..Default::default()
+    };
+    let refused = run_windows(
+        &plan,
+        &job,
+        CHECKPOINT,
+        &mut forbidden,
+        &mut Capture::default(),
+        &CancelFlag::default(),
+    )
+    .unwrap_err();
+    assert!(refused.to_string().contains("exceed the storage reserve"));
+    assert_eq!(forbidden.calls, 0);
+
+    job.overlap_frames = 8;
+    assert!(LtxWindowPlan::new(&request, &job).is_err());
 }
