@@ -430,6 +430,9 @@ impl LtxWindowPlan {
         bound.seed = Some(window.seed);
         bound.frames = Some(window.frames as u32);
         bound.fps = Some(self.fps);
+        if bound.sampler.as_deref() == Some("rectified-flow") {
+            bound.sampler = Some(gen_core::SolverId::Euler);
+        }
         for attachment in &self.attachments[window.index] {
             let mut condition = req
                 .conditioning
