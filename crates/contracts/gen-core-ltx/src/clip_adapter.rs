@@ -56,7 +56,7 @@ fn declared_factors(file: &gen_core::weightsmeta::SafetensorsFileLayout) -> bool
         .collect::<BTreeMap<_, _>>();
     file.tensors.iter().any(|item| {
         let down = &item.header;
-        [(".lora_A.weight", ".lora_B.weight"), (".lora_down.weight", ".lora_up.weight")]
+        [(".lora_A.weight", ".lora_B.weight"), (".lora_down.weight", ".lora_up.weight"), (".lora_A.default.weight", ".lora_B.default.weight"), (".lora_down.default.weight", ".lora_up.default.weight")]
             .into_iter().any(|(suffix, partner)| {
                 let Some(stem) = down.name.strip_suffix(suffix) else { return false; };
                 let Some(up) = factors.get(&format!("{stem}{partner}")) else { return false; };

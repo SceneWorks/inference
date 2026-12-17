@@ -2948,6 +2948,36 @@ impl Generator for LtxGenerator {
         publish_carry(req, self.generate_execution_pending(req, on_progress)?)
     }
 
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if req
+            .extensions
+            .ltx
+            .as_ref()
+            .and_then(|ltx| ltx.continuity.as_ref())
+            .is_some_and(|carry| !carry.is_empty())
+        {
+            if let Some(execution) = execution {
+                execution.validate_admitted_request(req)?;
+                let plan = self.validate_request(req)?.expect("nonempty native carry");
+                let demand = self.carry_memory_demand(req, &plan, req.memory)?;
+                // The prepared peak already contains the carry increment. Keep that
+                // floor when repricing the current request without adding it twice.
+                let demand = memory_strategy::carry::CarryDemand {
+                    device_peak: demand.device_peak.max(execution.predicted_peak_bytes),
+                    ..demand
+                };
+                memory_strategy::carry::check_admitted(demand, execution.budget, 0)?;
+            }
+        }
+        self.generate_with_execution_report(req, on_progress)
+    }
+
     fn generate_video_planned_with_execution(
         &self,
         req: &GenerationRequest,
@@ -3008,14 +3038,55 @@ impl Generator for LtxGenerator {
 
     fn prepare_memory_execution(
         &self,
-        _request: &GenerationRequest,
+        request: &GenerationRequest,
         context: &gen_core::MemoryRunContext,
         _plan: Option<&gen_core::RenderPlan>,
     ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        let plan = self.validate_request(request)?;
+        let mut adjusted;
+        let (context, continuity) = if let Some(plan) = plan {
+            let g = plan.geometry();
+            if (
+                context.geometry.width,
+                context.geometry.height,
+                context.geometry.frames,
+            ) != (g.width, g.height, g.frames as u32)
+                || context.geometry.batch != 1
+            {
+                return Err(gen_core::Error::Unsupported(
+                    "ltx: the admitted memory geometry differs from native continuity".into(),
+                ));
+            }
+            let memory = self
+                .memory_strategy
+                .as_ref()
+                .and_then(|contract| contract.generation_memory(&context.selection))
+                .or(request.memory);
+            let demand = self.carry_memory_demand(request, &plan, memory)?;
+            adjusted = context.clone();
+            adjusted.predicted_peak_bytes = memory_strategy::carry::check_admitted(
+                demand,
+                context.budget,
+                context.predicted_peak_bytes,
+            )?;
+            let continuity = request
+                .extensions
+                .ltx
+                .as_ref()
+                .and_then(|ltx| ltx.continuity.clone());
+            (&adjusted, continuity)
+        } else {
+            if context.mode.as_key() == memory_strategy::carry::MODE {
+                return Err(gen_core::Error::Unsupported(
+                    "ltx: continuity memory mode requires a native continuity request".into(),
+                ));
+            }
+            (context, None)
+        };
         let (Some(contract), Some(tier)) = (self.memory_strategy.as_ref(), self.memory_tier) else {
             return Ok(None);
         };
-        memory_strategy::prepare_execution(contract, tier, self.device.clone(), context)
+        memory_strategy::prepare_execution(contract, tier, self.device.clone(), context, continuity)
     }
 }
 
@@ -3036,6 +3107,61 @@ impl LtxGenerator {
             false,
         )?;
         Ok(plan)
+    }
+
+    fn carry_memory_demand(
+        &self,
+        request: &GenerationRequest,
+        plan: &LtxCarryPlan,
+        memory: Option<gen_core::GenerationMemory>,
+    ) -> gen_core::Result<memory_strategy::carry::CarryDemand> {
+        let controls = GenerationRequest {
+            memory,
+            ..Default::default()
+        };
+        let execution = memory_strategy_2_5::transformer_execution_for_provider(
+            MODEL_ID,
+            &controls,
+            self.memory_strategy.as_ref(),
+            false,
+        )?;
+        let staged = self.offload_policy == gen_core::OffloadPolicy::Sequential
+            || memory.is_some_and(|memory| memory.stage_residency);
+        let pipe = Pipeline::load(
+            &self.root,
+            &self.device,
+            self.gemma_override.clone(),
+            self.upsampler_override.clone(),
+        );
+        memory_strategy::carry::price(
+            &pipe,
+            request,
+            plan,
+            execution,
+            staged,
+            pipe.selected_decode_cap(&controls)?,
+            &self.adapters,
+        )
+    }
+
+    fn admit_live_carry(
+        &self,
+        request: &GenerationRequest,
+        plan: &LtxCarryPlan,
+    ) -> gen_core::Result<()> {
+        let demand = self.carry_memory_demand(request, plan, request.memory)?;
+        if let Err(error) = memory_strategy::carry::check_live(demand, &self.device) {
+            // An unrelated resident request can be evicted before allocating carry state.
+            // Re-read live availability after returning its actual buffers to the device.
+            if candle_gen::lock_recover(&self.components).take().is_none() {
+                return Err(error);
+            }
+            let policy = candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone());
+            gen_core::exec_policy::ExecPolicy::synchronize(&policy)
+                .map_err(|error| gen_core::Error::Msg(error.to_string()))?;
+            memory_strategy::carry::check_live(demand, &self.device)?;
+        }
+        Ok(())
     }
 
     fn begin_carry(
@@ -3131,6 +3257,9 @@ impl LtxGenerator {
     ) -> gen_core::Result<PendingCarry<GenerationOutput>> {
         let plan = self.validate_request(req)?;
         candle_gen::residency::check_cancel(&req.cancel)?;
+        if let Some(plan) = plan.as_ref() {
+            self.admit_live_carry(req, plan)?;
+        }
         let decoded_adapter = gen_core_ltx::clip_adapter::seal_clip_adapter_with_spec(
             req,
             &self.adapters,

@@ -6,6 +6,8 @@
 //! first/last keyframes at strength 1.0. Dense and q8 snapshots remain usable as historical
 //! generator routes, but cannot borrow this q4 evidence.
 
+pub(crate) mod carry;
+
 use candle_gen::candle_core::Device;
 use candle_gen::gen_core::{
     self, GenerationRequest, LoadShape, LoadSpec, MemoryAssetFacts, MemoryCalibrationIdentity,
@@ -21,7 +23,7 @@ use candle_gen::gen_core::{
     RouteWindowSequentialOffload, TransformerComponent, WeightsSource,
 };
 
-use crate::config::{DEFAULT_FRAMES, MODEL_ID};
+use crate::config::{DEFAULT_FPS, DEFAULT_FRAMES, MODEL_ID};
 use candle_gen::gen_core::{MemoryBehaviorFixture, MemoryBehaviorRoute, MemoryMode};
 
 /// The identity of the **q4** cell — the tier this route's evidence campaign named, and the only
@@ -624,6 +626,29 @@ fn route_gate(
     contract: &MemoryProviderContract,
     context: &MemoryRunContext,
 ) -> gen_core::Result<()> {
+    if context.mode.as_key() == carry::MODE {
+        let geometry = context.geometry;
+        gen_core::ltx_continuity::LtxCarryGeometry {
+            width: geometry.width,
+            height: geometry.height,
+            frames: geometry.frames as usize,
+            // The loader's request validator checks the actual, separately supplied FPS.
+            fps: DEFAULT_FPS,
+        }
+        .validate()?;
+        if geometry.batch != 1 || context.use_pid || context.has_phases {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{MODEL_ID}: continuity requires one ordinary two-stage video without PiD or an external phase chain"
+            )));
+        }
+        if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
+            validate_decode(
+                context.selection.parameters.decode_tile_edge,
+                context.selection.parameters.decode_overlap,
+            )?;
+        }
+        return Ok(());
+    }
     let i2v = context.mode.as_key() == "image_to_video"
         && context.geometry.reference_count == 1
         && context.has_reference;
@@ -847,6 +872,7 @@ pub(crate) fn prepare_execution(
     loaded_tier: MemoryNumericTier,
     device: Device,
     context: &MemoryRunContext,
+    continuity: Option<gen_core::ltx_continuity::LtxContinuity>,
 ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
     if let MemorySafetyDecision::Reject { reason } =
         safety_check_for_tier(contract, loaded_tier, context)
@@ -865,7 +891,27 @@ pub(crate) fn prepare_execution(
     .with_default_frames(DEFAULT_FRAMES)
     .with_transformer_blocks(48)?
     .with_request_validator(move |request| {
-        validate_admitted_request(&admitted_mode, admitted_overlay.as_deref(), request)
+        let current = request
+            .extensions
+            .ltx
+            .as_ref()
+            .and_then(|ltx| ltx.continuity.as_ref())
+            .filter(|carry| !carry.is_empty());
+        if current != continuity.as_ref() {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{MODEL_ID}: request changed its admitted continuity state or settings"
+            )));
+        }
+        if admitted_mode == carry::MODE {
+            if current.is_none() {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "{MODEL_ID}: continuity memory mode requires a native continuity request"
+                )));
+            }
+            Ok(())
+        } else {
+            validate_admitted_request(&admitted_mode, admitted_overlay.as_deref(), request)
+        }
     });
     if contract.engages_selection(&context.selection, MemoryStrategy::BoundedAttention) {
         plan.execution = plan
@@ -906,7 +952,7 @@ fn registered_execution(
     context: &MemoryRunContext,
     loaded_tier: MemoryNumericTier,
 ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'static>>> {
-    prepare_execution(contract, loaded_tier, Device::Cpu, context)
+    prepare_execution(contract, loaded_tier, Device::Cpu, context, None)
 }
 
 fn registered_valid_fixtures(
