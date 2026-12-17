@@ -82,6 +82,18 @@ fn all_overlapping_owners_have_normalized_weights_and_noise() {
     assert_eq!(next.native_audio_samples(32000).unwrap(), 165333);
     assert_eq!(windows[2].native_audio_samples(32000).unwrap(), 165334);
     assert!(plan.owners(16..17, false).len() > 2);
+    for row in 0..7 {
+        assert_eq!(
+            next.video_latent_time(row).unwrap(),
+            windows[0].video_latent_time(5 + row).unwrap()
+        );
+        assert_eq!(
+            next.audio_latent_time(row).unwrap(),
+            windows[0].audio_latent_time(28 + row).unwrap()
+        );
+    }
+    assert_eq!(next.video_latent_time(0).unwrap(), 85.0 / 3.0);
+    assert_eq!(next.video_latent_time(1).unwrap(), 30.0);
     let noise = |w: &H3Window| plan.initial_latents(w, Mock.shape(w)).unwrap();
     let first = noise(&windows[0]);
     let other = noise(next);
@@ -124,7 +136,8 @@ impl Mock {
 #[derive(Default)]
 struct Backend {
     evaluations: Vec<(usize, usize, H3WindowPhase, H3WindowLatents)>,
-    verification_count: usize,
+    anchor_delay: Option<usize>,
+    applied_front: Option<usize>,
 }
 
 impl H3WindowBackend for Backend {
@@ -137,8 +150,10 @@ impl H3WindowBackend for Backend {
         window: &H3Window,
         step: &H3WindowStep,
         latents: &H3WindowLatents,
-        _scene: Option<&H3WindowScene>,
+        scene: Option<&H3WindowScene>,
     ) -> Result<H3WindowLatents> {
+        let applied = scene.is_some() && self.anchor_delay.is_some_and(|delay| step.index >= delay);
+        self.applied_front = applied.then_some(step.index);
         self.evaluations
             .push((window.index, step.index, step.phase, latents.clone()));
         let per_prompt = if window.prompt.contains("turns") {
@@ -158,8 +173,11 @@ impl H3WindowBackend for Backend {
         })
     }
 
+    fn applied_scene_front(&self, step: usize) -> bool {
+        self.applied_front == Some(step)
+    }
+
     fn decode(&mut self, window: &H3Window, latents: &H3WindowLatents) -> Result<H3WindowDecoded> {
-        self.verification_count += 1;
         let color = (latents.video[0] * 24.0 + 96.0).round() as u8;
         let frames = vec![
             Image {
@@ -422,5 +440,55 @@ fn preview_and_cancellation_do_not_publish_final_media() {
     assert_eq!(
         (canceled.events.len(), canceled.frames, canceled.complete),
         (1, 0, 0)
+    );
+}
+
+#[test]
+fn inherited_scene_bootstraps_once_and_reaches_all_blended_windows() {
+    use gen_core::h3_protection::{H3Protection, H3SceneAnchor, H3SceneFrame};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut req = request();
+    req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+        front: Some(H3SceneAnchor {
+            frame: H3SceneFrame::Origin,
+            start_step: 2,
+        }),
+        ..Default::default()
+    }));
+    let mut job = job(workspace.path());
+    job.pause_after_blend_step = Some(1);
+    let mut first = Evidence::default();
+    let mut backend = Backend {
+        anchor_delay: Some(2),
+        ..Default::default()
+    };
+    execute(&req, &job, &mut backend, &mut first).unwrap();
+    let bootstrap = first
+        .events
+        .iter()
+        .filter(|event| event.phase == H3WindowPhase::Scene)
+        .map(|event| (event.window, event.step, event.scene_front_applied))
+        .collect::<Vec<_>>();
+    assert_eq!(bootstrap, [(0, 2, false), (0, 3, false)]);
+    let active = first
+        .events
+        .iter()
+        .filter(|event| event.scene_front_applied)
+        .map(|event| (event.window, event.step))
+        .collect::<Vec<_>>();
+    assert_eq!(active, [(0, 2), (1, 2), (2, 2)]);
+
+    job.pause_after_blend_step = None;
+    job.require_resume_after_blend_step = Some(1);
+    let mut replay = Evidence::default();
+    execute(&req, &job, &mut backend, &mut replay).unwrap();
+    assert_eq!(
+        replay
+            .events
+            .iter()
+            .map(|event| (event.window, event.step, event.scene_front_applied))
+            .collect::<Vec<_>>(),
+        [(0, 3, true), (1, 3, true), (2, 3, true)]
     );
 }
