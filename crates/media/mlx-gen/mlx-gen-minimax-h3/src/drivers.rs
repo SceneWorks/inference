@@ -292,22 +292,39 @@ impl<'a, M: JointVelocity> MlxH3JointDriver<'a, M> {
     }
 
     fn forward_at(&self, index: usize, cur: &MlxH3AvState) -> Result<(Array, Array)> {
-        let adaln_indices =
-            self.adaln
-                .adaln_indices(index, self.layout.row_classes(), self.layout.token_tags())?;
-        let row_timesteps = PackedLayout::row_timesteps(
-            self.schedule.video().timesteps()[index],
-            self.schedule.audio().timesteps()[index],
-        );
-        self.model.borrow_mut().forward(&JointStep {
+        predict_joint_step(
+            &mut *self.model.borrow_mut(),
+            &self.layout,
+            &self.schedule,
+            &self.adaln,
             index,
-            layout: &self.layout,
-            video_rows: &cur.video,
-            audio_rows: &cur.audio,
-            adaln_indices: &adaln_indices,
-            row_timesteps,
-        })
+            cur,
+        )
     }
+}
+
+/// Evaluate the native AV predictor without advancing its solver state.
+pub(crate) fn predict_joint_step(
+    model: &mut dyn JointVelocity,
+    layout: &PackedLayout,
+    schedule: &JointSchedule,
+    adaln: &TimestepSchedule,
+    index: usize,
+    cur: &MlxH3AvState,
+) -> Result<(Array, Array)> {
+    let adaln_indices = adaln.adaln_indices(index, layout.row_classes(), layout.token_tags())?;
+    let row_timesteps = PackedLayout::row_timesteps(
+        schedule.video().timesteps()[index],
+        schedule.audio().timesteps()[index],
+    );
+    model.forward(&JointStep {
+        index,
+        layout,
+        video_rows: &cur.video,
+        audio_rows: &cur.audio,
+        adaln_indices: &adaln_indices,
+        row_timesteps,
+    })
 }
 
 impl<M: JointVelocity> FamilyDriver<MlxH3AvState> for MlxH3JointDriver<'_, M> {

@@ -67,6 +67,8 @@ pub(crate) enum BlockGuidance<'a> {
     Ordinary(Option<usize>),
     /// The packed rows hold both prompts of a NAG request.
     Nag(AttnNag<'a>),
+    /// Scene-anchor and carried-motion attention mass redistributed on the original rows.
+    Protected(&'a gen_core_h3::h3_protection::H3ProtectionAttentionLayout),
 }
 
 /// The six modulation vectors of one block, each `[num_timesteps · MODALITY_NUM, hidden_size]`.

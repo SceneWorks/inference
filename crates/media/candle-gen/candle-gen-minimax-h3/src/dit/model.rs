@@ -551,7 +551,7 @@ impl MiniMaxH3Dit {
         blocks: BlockModulation<'_>,
         norm_out: &NormOutModulation,
     ) -> Result<(Tensor, Tensor)> {
-        self.forward_packed_veda(packed, blocks, norm_out, None, None, None, None)
+        self.forward_packed_veda(packed, blocks, norm_out, None, None, None, None, None)
     }
 
     /// [`Self::forward_packed`] with the Veda runtime and the request's cancel flag.
@@ -577,6 +577,7 @@ impl MiniMaxH3Dit {
         veda: Option<(&crate::veda::VedaRuntime, usize)>,
         cancel: Option<&CancelFlag>,
         nag: Option<AttnNag<'_>>,
+        protection: Option<crate::protection::ProtectionAttention<'_>>,
         observe: Option<&mut LayerObserver<'_>>,
     ) -> Result<(Tensor, Tensor)> {
         if nag.is_some() && veda.is_some() {
@@ -639,6 +640,7 @@ impl MiniMaxH3Dit {
             cancel,
             nag,
             None,
+            protection,
             observe,
         )?;
         // 3. The shared output norm, then the two heads over their own rows. Gathering before
@@ -688,6 +690,7 @@ impl MiniMaxH3Dit {
         cancel: Option<&CancelFlag>,
         nag: Option<AttnNag<'_>>,
         pag_perturbation: Option<(&[u32], usize)>,
+        protection: Option<crate::protection::ProtectionAttention<'_>>,
         mut observe: Option<&mut LayerObserver<'_>>,
     ) -> Result<Tensor> {
         // The AdaLN index bounds-check runs ONCE here rather than per block: it is a blocking D2H
@@ -717,9 +720,26 @@ impl MiniMaxH3Dit {
                         return Err(CandleError::Canceled);
                     }
                 }
-                let guidance = match nag {
-                    Some(nag) => BlockGuidance::Nag(nag),
-                    None => BlockGuidance::Ordinary(pag_perturbation.and_then(
+                let protected = protection
+                    .map(|active| {
+                        active.plan.attention_layout(
+                            active.step,
+                            layer,
+                            active.first_video,
+                            active.trailing_start,
+                        )
+                    })
+                    .transpose()?
+                    .flatten();
+                let guidance = match (nag, protected.as_ref()) {
+                    (Some(nag), None) => BlockGuidance::Nag(nag),
+                    (None, Some(protected)) => BlockGuidance::Protected(protected),
+                    (Some(_), Some(_)) => {
+                        return Err(CandleError::Unsupported(
+                            "minimax-h3: NAG cannot rebalance selective scene attention".into(),
+                        ))
+                    }
+                    (None, None) => BlockGuidance::Ordinary(pag_perturbation.and_then(
                         |(layers, prefix_len)| {
                             layers.contains(&(layer as u32)).then_some(prefix_len)
                         },
@@ -757,6 +777,9 @@ impl MiniMaxH3Dit {
                         guidance,
                     )?,
                 };
+                if let Some(active) = protection.filter(|_| protected.is_some()) {
+                    active.record_balanced_layer(layer);
+                }
                 if let Some(observe) = observe.as_mut() {
                     observe(layer, &x)?;
                 }
@@ -995,6 +1018,7 @@ impl MiniMaxH3Dit {
             cancel,
             packed.nag,
             pag_perturbation,
+            None,
             Some(&mut record),
         )?;
         let x = self
@@ -1084,16 +1108,19 @@ pub struct PackedForward<'a> {
 /// The resident path's per-row AdaLN index (`row_class · MODALITY_NUM + token_tag`) and its
 /// per-row bare row-class index (`norm_out` gathers with), both constant across steps because
 /// neither the class nor the tag of a row ever moves.
-fn resident_local_indices(layout: &PackedLayout, device: &Device) -> Result<(Tensor, Tensor)> {
-    let local: Vec<u32> = layout
-        .row_classes()
+fn resident_local_indices(
+    classes: &[u32],
+    tags: &[u32],
+    device: &Device,
+) -> Result<(Tensor, Tensor)> {
+    let local: Vec<u32> = classes
         .iter()
-        .zip(layout.token_tags())
+        .zip(tags)
         .map(|(&c, &t)| c * MODALITY_NUM as u32 + t)
         .collect();
     let seq = local.len();
     let local = Tensor::from_vec(local, (seq,), device)?;
-    let classes = Tensor::from_vec(layout.row_classes().to_vec(), (seq,), device)?;
+    let classes = Tensor::from_slice(classes, (seq,), device)?;
     Ok((local, classes))
 }
 
@@ -1205,6 +1232,7 @@ pub struct JointDit {
     schedule: TimestepSchedule,
     forwards: usize,
     veda: Option<crate::veda::VedaRuntime>,
+    protection: Option<crate::protection::JointProtection>,
     /// The request's cancel flag, observed between layers and inside the attention
     /// ([`Self::set_cancel`], sc-26691). `None` keeps the step-boundary check only.
     cancel: Option<CancelFlag>,
@@ -1400,7 +1428,8 @@ impl JointDit {
         // `row_class · MODALITY_NUM + tag`, which is constant across steps because neither the
         // class nor the tag of a row ever moves. The pruned (sc-26684) path re-interpolates its
         // curve per step the same way.
-        let (local, classes) = resident_local_indices(&layout, &dit.device)?;
+        let (local, classes) =
+            resident_local_indices(layout.row_classes(), layout.token_tags(), &dit.device)?;
         Ok(Self {
             dit,
             layout,
@@ -1414,6 +1443,7 @@ impl JointDit {
             schedule,
             forwards: 0,
             veda: None,
+            protection: None,
             cancel: None,
             nag: None,
         })
@@ -1466,6 +1496,7 @@ impl JointDit {
             schedule,
             forwards: 0,
             veda: None,
+            protection: None,
             cancel: None,
             nag: None,
         })
@@ -1485,6 +1516,52 @@ impl JointDit {
             released_bytes: self.released_bytes,
             schedule: self.schedule,
         })
+    }
+
+    pub(crate) fn set_protection(
+        &mut self,
+        plan: &gen_core_h3::h3_continuity::H3CarryPlan,
+        initial_video: &Tensor,
+        evaluations: usize,
+    ) -> Result<()> {
+        self.protection = crate::protection::JointProtection::new(
+            plan,
+            &self.layout,
+            initial_video,
+            evaluations,
+            |positions| self.dit.rope.tables(positions),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn set_window_protection(
+        &mut self,
+        protection: &gen_core_h3::h3_protection::H3ProtectionPlan,
+        held_video_latents: usize,
+        initial_video: &Tensor,
+        evaluations: usize,
+    ) -> Result<()> {
+        self.protection = Some(crate::protection::JointProtection::from_plan(
+            protection,
+            0..held_video_latents,
+            &self.layout,
+            initial_video,
+            evaluations,
+            |positions| self.dit.rope.tables(positions),
+        )?);
+        Ok(())
+    }
+
+    pub(crate) fn window_front_applied(&self, step: usize) -> bool {
+        self.protection
+            .as_ref()
+            .is_some_and(|protection| protection.front_applied(step))
+    }
+
+    pub(crate) fn record_protection_execution(&self) {
+        if let Some(protection) = self.protection.as_ref() {
+            protection.record_execution();
+        }
     }
 
     /// Attach the request's cancel flag so a cancel or stall stop lands within one layer (or one
@@ -1609,18 +1686,34 @@ impl JointDit {
 
     /// The step's AdaLN rows for the blocks: the layout's, then a bound negative caption's at the
     /// step's own text-row timestep.
-    fn packed_adaln_indices(&self, step: &JointStep<'_>) -> Result<Tensor> {
+    fn packed_adaln_indices(&self, index: usize, base: &Tensor) -> Result<Tensor> {
         let (Some(nag), Modulation::Cached(cache)) = (&self.nag, &self.modulation) else {
-            return Ok(step.adaln_indices.clone());
+            return Ok(base.clone());
         };
         let class = crate::denoise::RowClass::Video as u32;
         let appended = cache.schedule().adaln_indices(
-            step.index,
+            index,
             &vec![class; nag.tags.len()],
             &nag.tags,
-            step.adaln_indices.device(),
+            base.device(),
         )?;
-        Ok(Tensor::cat(&[step.adaln_indices, &appended], 0)?)
+        self.insert_negative_before_trailing(base, &appended)
+    }
+
+    fn insert_negative_before_trailing(&self, base: &Tensor, negative: &Tensor) -> Result<Tensor> {
+        let original = self.layout.seq_len();
+        let total = base.dim(0)?;
+        if total == original {
+            return Ok(Tensor::cat(&[base, negative], 0)?);
+        }
+        Ok(Tensor::cat(
+            &[
+                &base.narrow(0, 0, original)?,
+                negative,
+                &base.narrow(0, original, total - original)?,
+            ],
+            0,
+        )?)
     }
 
     pub fn prepare_veda(
@@ -1630,10 +1723,15 @@ impl JointDit {
         report: crate::veda::ReportSink,
     ) {
         let cfg = self.dit.config();
+        let layout = self
+            .protection
+            .as_ref()
+            .and_then(|p| p.trailing_at(0))
+            .map_or(&self.layout, |scene| &scene.layout);
         self.veda = crate::veda::VedaRuntime::prepare(
             request,
             predictor,
-            &self.layout,
+            layout,
             cfg.num_layers,
             cfg.num_attention_heads,
             cfg.attention_head_dim,
@@ -1685,29 +1783,124 @@ impl JointDit {
     ) -> Result<(Tensor, Tensor)> {
         self.forwards += 1;
 
+        let trailing = self
+            .protection
+            .as_ref()
+            .and_then(|p| p.trailing_at(step.index));
+        let (layout, tables) = trailing.map_or((&self.layout, &self.tables), |scene| {
+            (&scene.layout, &scene.tables)
+        });
+        // Keep the bound negative caption at its original packed indices. A temporary trailing
+        // scene follows it as shared K/V context and keeps the existing generated rows as targets.
+        let original = self.layout.seq_len();
+        let trailing_rows = layout.seq_len() - original;
+        let trailing_nag = self.nag.as_ref().filter(|_| trailing_rows != 0);
+        let extended_tables = trailing_nag
+            .map(|_| -> Result<MmRopeTables> {
+                Ok(MmRopeTables {
+                    cos: Tensor::cat(
+                        &[
+                            &self.tables.cos,
+                            &tables.cos.narrow(0, original, trailing_rows)?,
+                        ],
+                        0,
+                    )?,
+                    sin: Tensor::cat(
+                        &[
+                            &self.tables.sin,
+                            &tables.sin.narrow(0, original, trailing_rows)?,
+                        ],
+                        0,
+                    )?,
+                })
+            })
+            .transpose()?;
+        let tables = extended_tables.as_ref().unwrap_or(tables);
+        let extended_nag = trailing_nag
+            .map(|nag| nag.layout.with_shared_suffix(trailing_rows))
+            .transpose()?;
+        let nag_attention = self.attn_nag().map(|mut nag| {
+            if let Some(layout) = &extended_nag {
+                nag.layout = layout;
+            }
+            nag
+        });
+        let video_indices = trailing_nag.map(|nag| {
+            let mut indices = layout.video_indices().to_vec();
+            let first_trailing = indices.len() - trailing_rows;
+            for i in &mut indices[first_trailing..] {
+                *i += nag.tags.len() as u32;
+            }
+            indices
+        });
+        let inputs = self
+            .protection
+            .as_ref()
+            .map(|p| p.prepare_step(step, layout, trailing))
+            .transpose()?;
+        let attention = self
+            .protection
+            .as_ref()
+            .map(|p| p.attention_at(step.index, &self.layout, trailing));
+
         // The two row-addressing tensors. `timestep_indices` is DERIVED from `adaln_indices` rather
         // than rebuilt, so the block stack and `norm_out` cannot be handed inconsistent rows.
         let (adaln_indices, timestep_indices, resident_temb) = match &self.modulation {
             Modulation::Cached(_) => {
-                let adaln_indices = self.packed_adaln_indices(step)?;
-                let timestep_indices =
-                    AdaLayerNormOut::timestep_indices_from_adaln(&adaln_indices)?;
-                (adaln_indices, timestep_indices, None)
+                let indices = match &inputs {
+                    Some(inputs) => self.schedule.adaln_indices(
+                        step.index,
+                        &inputs.classes,
+                        layout.token_tags(),
+                        &self.dit.device,
+                    )?,
+                    None => step.adaln_indices.clone(),
+                };
+                let indices = self.packed_adaln_indices(step.index, &indices)?;
+                let timesteps = AdaLayerNormOut::timestep_indices_from_adaln(&indices)?;
+                (indices, timesteps, None)
             }
             Modulation::Resident => {
-                let local = self.resident_adaln_indices.as_ref().ok_or_else(|| {
-                    CandleError::Msg(
-                        "minimax-h3 dit: resident residency without its local AdaLN index".into(),
-                    )
-                })?;
-                let classes = self.resident_timestep_indices.as_ref().ok_or_else(|| {
-                    CandleError::Msg(
-                        "minimax-h3 dit: resident residency without its row-class index".into(),
-                    )
-                })?;
+                let (local, classes) = match &inputs {
+                    Some(inputs) => resident_local_indices(
+                        &inputs.classes,
+                        layout.token_tags(),
+                        &self.dit.device,
+                    )?,
+                    None => self
+                        .resident_adaln_indices
+                        .clone()
+                        .zip(self.resident_timestep_indices.clone())
+                        .ok_or_else(|| {
+                            CandleError::Msg("minimax-h3 dit: resident row indices missing".into())
+                        })?,
+                };
+                let (local, classes) =
+                    if let Some(nag) = self.nag.as_ref().filter(|_| inputs.is_some()) {
+                        let negative_indices = |resident: &Option<Tensor>| -> Result<Tensor> {
+                            let rows = resident.as_ref().ok_or_else(|| {
+                                CandleError::Msg(
+                                    "minimax-h3 dit: resident negative rows missing".into(),
+                                )
+                            })?;
+                            Ok(rows.narrow(0, original, nag.tags.len())?)
+                        };
+                        (
+                            self.insert_negative_before_trailing(
+                                &local,
+                                &negative_indices(&self.resident_adaln_indices)?,
+                            )?,
+                            self.insert_negative_before_trailing(
+                                &classes,
+                                &negative_indices(&self.resident_timestep_indices)?,
+                            )?,
+                        )
+                    } else {
+                        (local, classes)
+                    };
                 (
-                    local.clone(),
-                    classes.clone(),
+                    local,
+                    classes,
                     Some(if self.dit.curve.is_some() {
                         self.dit.curve_coordinates(&step.row_timesteps)?
                     } else {
@@ -1736,20 +1929,25 @@ impl JointDit {
         };
 
         let packed = PackedForward {
-            video_rows: step.video_rows,
+            video_rows: inputs
+                .as_ref()
+                .map_or(step.video_rows, |inputs| &inputs.video),
             audio_rows: step.audio_rows,
             text_rows: &self.text_rows,
             adaln_indices: &adaln_indices,
             timestep_indices: &timestep_indices,
-            tables: &self.tables,
+            tables,
             // The layout's OWN index tensors drive the scatter, so a wrong one produces a wrong
             // sequence rather than a coincidentally-right concatenation. A bound negative caption's
             // rows follow the layout's text rows.
-            text_indices: self.nag.as_ref().map_or(self.layout.text_indices(), |nag| {
-                nag.text_indices.as_slice()
-            }),
-            video_indices: self.layout.video_indices(),
-            audio_indices: self.layout.audio_indices(),
+            text_indices: self
+                .nag
+                .as_ref()
+                .map_or(layout.text_indices(), |nag| nag.text_indices.as_slice()),
+            video_indices: video_indices
+                .as_deref()
+                .unwrap_or_else(|| layout.video_indices()),
+            audio_indices: layout.audio_indices(),
         };
         let blocks = match (&self.modulation, &resident_temb) {
             (Modulation::Cached(cache), _) => BlockModulation::Cached(cache),
@@ -1766,15 +1964,26 @@ impl JointDit {
                 ))
             }
         };
-        self.dit.forward_packed_veda(
+        let (video, audio) = self.dit.forward_packed_veda(
             &packed,
             blocks,
             &norm_out,
             self.veda.as_ref().map(|v| (v, step.index)),
             self.cancel.as_ref(),
-            self.attn_nag(),
+            nag_attention,
+            attention,
             observe,
-        )
+        )?;
+        let has_trailing = trailing.is_some();
+        let video = if has_trailing {
+            video.narrow(1, 0, self.layout.video_indices().len())?
+        } else {
+            video
+        };
+        if let Some((protection, inputs)) = self.protection.as_mut().zip(inputs.as_ref()) {
+            protection.record_evaluation(step.index, inputs, has_trailing);
+        }
+        Ok((video, audio))
     }
 }
 

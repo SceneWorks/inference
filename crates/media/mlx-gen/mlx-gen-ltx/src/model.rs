@@ -106,6 +106,7 @@ mod generator;
 mod load;
 mod prompt_enhance;
 mod staging;
+mod windows;
 pub use conditioning::*;
 pub use descriptor::*;
 use generate::*;
@@ -349,6 +350,7 @@ pub struct Ltx {
     memory_strategy: Option<mlx_gen::gen_core::MemoryProviderContract>,
     memory_tier: Option<mlx_gen::gen_core::MemoryNumericTier>,
     memory_overlay: Option<String>,
+    carry_weights: Option<crate::continuity::CarryWeights>,
     tokenizer: Tokenizer,
     // sc-10976 (epic 10975): the two GIANTS — the ~24 GB Gemma-3-12B text encoder and the AvDiT — are
     // NOT held resident. They are built on demand inside `generate` (load → use → drop), mirroring

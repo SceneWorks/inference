@@ -25,6 +25,17 @@ pub fn create_position_grid(
     fps: f32,
     device: &Device,
 ) -> Result<Tensor> {
+    create_position_grid_at(frames, height, width, fps, 0, device)
+}
+
+pub(crate) fn create_position_grid_at(
+    frames: usize,
+    height: usize,
+    width: usize,
+    fps: f32,
+    absolute_start: usize,
+    device: &Device,
+) -> Result<Tensor> {
     let hw = height * width;
     let num_patches = frames * hw;
     let ts = TEMPORAL_SCALE as i64;
@@ -32,15 +43,13 @@ pub fn create_position_grid(
     // Row-major (3, T, 2): axis d, patch p, endpoint e.
     let mut data = vec![0f32; 3 * num_patches * 2];
     for p in 0..num_patches {
-        let t = (p / hw) as i64;
+        let t = (absolute_start + p / hw) as i64;
         let rem = p % hw;
         let h = (rem / width) as i64;
         let w = (rem % width) as i64;
         for e in 0..2i64 {
-            let frame_pix = (t + e) * ts;
-            let mut frame_f = frame_pix as f32;
-            frame_f = (frame_f + 1.0 - ts as f32).max(0.0);
-            frame_f /= fps;
+            let frame_pix = ((t + e) * ts + 1 - ts).max(0);
+            let frame_f = frame_pix as f32 / fps;
             let height_f = ((h + e) * ss) as f32;
             let width_f = ((w + e) * ss) as f32;
             let pe = p * 2 + e as usize;
@@ -214,21 +223,29 @@ pub fn time_axis(grid: &Tensor) -> Result<Tensor> {
 /// frame `t`: `mel = max(t·4 + 1 − 4, 0)` (start) / `(t+1)·4 + 1 − 4` (end); `time = mel · hop /
 /// sample_rate` — the causal-aligned mel→second map (`create_audio_position_grid`). Always f32.
 pub fn create_audio_position_grid(audio_frames: usize, device: &Device) -> Result<Tensor> {
+    create_audio_position_grid_at(audio_frames, 0, device)
+}
+
+pub(crate) fn create_audio_position_grid_at(
+    audio_frames: usize,
+    absolute_start: usize,
+    device: &Device,
+) -> Result<Tensor> {
     use crate::config::{
         AUDIO_HOP_LENGTH, AUDIO_LATENT_DOWNSAMPLE_FACTOR, AUDIO_LATENT_SAMPLE_RATE,
     };
-    let df = AUDIO_LATENT_DOWNSAMPLE_FACTOR as f32;
+    let df = AUDIO_LATENT_DOWNSAMPLE_FACTOR;
     let hop = AUDIO_HOP_LENGTH as f32;
     let sr = AUDIO_LATENT_SAMPLE_RATE as f32;
     let time = |latent: i64| -> f32 {
-        let mel = ((latent as f32) * df + 1.0 - df).max(0.0);
-        (mel * hop) / sr
+        let mel = (latent * df + 1 - df).max(0);
+        (mel as f32 * hop) / sr
     };
     let t = audio_frames;
     let mut data = vec![0f32; t * 2];
     for f in 0..t {
-        data[f * 2] = time(f as i64);
-        data[f * 2 + 1] = time(f as i64 + 1);
+        data[f * 2] = time((absolute_start + f) as i64);
+        data[f * 2 + 1] = time((absolute_start + f) as i64 + 1);
     }
     Tensor::from_vec(data, (1, 1, t, 2), device)
 }

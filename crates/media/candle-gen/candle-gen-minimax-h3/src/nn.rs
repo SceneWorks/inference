@@ -451,7 +451,7 @@ pub(crate) fn sdpa_masked(
 
 /// Derive the executed chunk maximum using the same planner as shared SDPA. A ragged last
 /// chunk cannot exceed the first chunk; an all-rows call reports its actual size, not the budget.
-fn materializing_chunk_shape(
+pub(crate) fn materializing_chunk_shape(
     b: usize,
     h: usize,
     sq: usize,
@@ -474,7 +474,7 @@ fn materializing_chunk_shape(
     Ok((query_rows, score_elements))
 }
 
-fn record_attention_execution(
+pub(crate) fn record_attention_execution(
     materialized: bool,
     query_rows: u64,
     score_elements: u64,

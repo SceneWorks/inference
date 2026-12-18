@@ -44,7 +44,20 @@ macro_rules! scalars {
         fn clone_bytes(&self) -> Result<u64> { scalar(self) }
     })* };
 }
-scalars!((), bool, u8, u16, u32, u64, usize, i32, i64, f32, f64);
+scalars!(
+    (),
+    bool,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    i32,
+    i64,
+    f32,
+    f64,
+    [u8; 32]
+);
 impl CloneLaw for String {
     fn clone_bytes(&self) -> Result<u64> {
         array::<u8>(self.len())

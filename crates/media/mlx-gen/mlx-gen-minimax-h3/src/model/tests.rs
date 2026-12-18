@@ -15,6 +15,7 @@ fn render_wires_selected_patch_and_actual_reference_channels_before_conditioning
         include_str!("prompt.rs"),
         include_str!("ref2va.rs"),
         include_str!("request.rs"),
+        include_str!("windows.rs"),
     ]
     .concat();
     assert!(
@@ -22,12 +23,8 @@ fn render_wires_selected_patch_and_actual_reference_channels_before_conditioning
         "render conditioning cannot use the stock patch constant"
     );
     let compact: String = src.chars().filter(|c| !c.is_whitespace()).collect();
-    assert_eq!(
-        compact
-            .matches("letpatch=self.task_dit_config(task)?.patch_size;")
-            .count(),
-        2
-    );
+    assert!(compact.contains("letcfg=self.task_dit_config(task)?;letpatch=cfg.patch_size;"));
+    assert!(compact.contains("letpatch=self.task_dit_config(task)?.patch_size;"));
     // SW-6060: the composed body encodes every anchor and native reference through one visual
     // encoder closure, at the selected patch.
     assert_eq!(
@@ -55,18 +52,21 @@ fn render_wires_selected_patch_and_actual_reference_channels_before_conditioning
     assert!(compact.contains("refmod_condition_rows_with_blur(refmods,patch,self.dtype,&KeyframeNoise::Seeded,noise_index+normalized.len(),blur,)"));
     assert_eq!(
         compact
-            .matches("crate::step_curve::StepCurveVelocity::new(&mutmodel,curved);")
+            .matches("crate::step_curve::StepCurveVelocity::new(&mutmodel,curve);")
             .count(),
         2
     );
     assert_eq!(
         compact
-            .matches("render_latents_with_observer(&mutcurved,")
+            .matches("render_latents_with_carry(&mutcurved,")
             .count(),
         2
     );
     assert!(compact.contains("reference_audio_channels.push(t.shape()[0]);"));
-    assert!(compact.contains("composed_layout(geometry,&text_tags,&anchor_geometries,&geometries,&reference_audio_channels,patch"));
+    assert!(compact.contains("crate::pipeline::composed_layout(geometry,text_tags,anchors,references,audio_channels,patch,)"));
+    assert!(compact.contains("layout:VideoLayout::Composed{text_tags,anchors:anchor_geometries,references:geometries,audio_channels:reference_audio_channels,}"));
+    assert_eq!(compact.matches("letcurve=prepared.curve(req)?;").count(), 2);
+    assert!(compact.contains("StepCurveVelocity::new(model,conditioning.curve.clone())"));
 }
 
 #[test]
@@ -275,6 +275,7 @@ pub(crate) fn generator_with(dit_dir: &str, load_shape: mlx_gen::gen_core::LoadS
         veda_component: None,
         veda_report: Default::default(),
         descriptor: descriptor(),
+        reference_enabled: true,
         root: PathBuf::from("/snap"),
         dit_dir: PathBuf::from(dit_dir),
         text_encoder_dir: PathBuf::from("/snap/text_encoder"),
@@ -283,6 +284,7 @@ pub(crate) fn generator_with(dit_dir: &str, load_shape: mlx_gen::gen_core::LoadS
         load_shape,
         memory_strategy: crate::memory_strategy::contract_for(&spec).expect("contract"),
         memory_tier: crate::memory_strategy::numeric_tier(&spec),
+        load_spec: spec,
     }
 }
 
@@ -351,6 +353,72 @@ fn weightless_snapshot(root: &Path) {
         shard.write_all(header.as_bytes()).unwrap();
         shard.set_len(bytes).expect("sparse shard");
     }
+}
+
+#[test]
+fn base_scope_loads_a_q8_split_without_reading_a_reference_checkpoint() {
+    let root = tempfile::tempdir().unwrap();
+    for probe in [
+        "vae/config.json",
+        "audio_vae/config.json",
+        "tokenizer/tokenizer.json",
+        "FL2VA/audio_vae/config.json",
+        "FL2VA/audio_vae/config.yaml",
+        "FL2VA/audio_vae/metadata.json",
+    ] {
+        let path = root.path().join("snapshot").join(probe);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"{}").unwrap();
+    }
+    let base = root.path().join("tier/transformer");
+    let text = root.path().join("tier/text_encoder");
+    for path in [&base, &text] {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(
+            path.join("config.json"),
+            br#"{"quantization":{"bits":8,"group_size":64}}"#,
+        )
+        .unwrap();
+    }
+    let mut spec = LoadSpec::new(WeightsSource::Dir(root.path().join("snapshot")))
+        .with_component(DIT_COMPONENT, WeightsSource::Dir(base))
+        .with_component(TEXT_ENCODER_COMPONENT, WeightsSource::Dir(text))
+        .with_quant(Quant::Q8)
+        .with_load_shape(mlx_gen::gen_core::LoadShape::DeferredMaterialization);
+    spec.bind_source_inventory(mlx_gen::gen_core::SourceInventory::capture(&spec).unwrap())
+        .unwrap();
+
+    let provider = load_base(&spec).expect("only Base and its shared sources are needed");
+    assert!(provider.supports_video_windows());
+    let mut req = GenerationRequest {
+        prompt: "a Base-only timeline".into(),
+        width: 384,
+        height: 224,
+        ..Default::default()
+    };
+    req.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Base);
+    provider.validate(&req).unwrap();
+    req.extensions.h3_mut().checkpoint = Some(mlx_gen::gen_core::H3Checkpoint::Reference);
+    assert!(provider
+        .validate(&req)
+        .unwrap_err()
+        .to_string()
+        .contains("Base-only"));
+    assert!(load(&spec)
+        .err()
+        .unwrap()
+        .to_string()
+        .contains(REFERENCE_DIT_PARTITION));
+}
+
+#[test]
+fn loaded_mlx_h3_advertises_continuous_video_windows() {
+    let root = tempfile::tempdir().expect("fixture root");
+    weightless_snapshot(root.path());
+    let spec = LoadSpec::new(WeightsSource::Dir(root.path().to_path_buf()));
+    let generator = load(&spec).expect("weights-free provider load");
+
+    assert!(generator.supports_video_windows());
 }
 
 /// **The loaded generator publishes the provider's memory-strategy contract** (sc-18650).
@@ -2422,6 +2490,182 @@ fn turbo_shaped_refmod_request_through_the_provider() {
     );
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::turbo_shaped_refmod_request_through_the_provider");
+}
+
+#[test]
+fn continuity_publication_respects_the_final_cancellation_boundary() {
+    use gen_core_h3::h3_continuity::prepare;
+    use mlx_gen::gen_core::h3_continuity::{
+        H3CarryCapture, H3CarryGeometry, H3CarrySink, H3Continuity,
+    };
+    use mlx_gen::gen_core::H3Checkpoint;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let cancel = mlx_gen::CancelFlag::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut request = GenerationRequest::default();
+    let call_count = Arc::clone(&calls);
+    let sink_cancel = cancel.clone();
+    request.extensions.h3_mut().continuity = Some(H3Continuity {
+        capture: Some(H3CarryCapture {
+            tail_frames: 1,
+            head_frames: None,
+            sink: H3CarrySink::new(move |_| {
+                call_count.fetch_add(1, Ordering::Relaxed);
+                sink_cancel.cancel();
+            }),
+        }),
+        ..Default::default()
+    });
+    let mut plan = prepare(
+        &request,
+        &H3CarryGeometry {
+            width: 32,
+            height: 32,
+            frames: 124,
+            video_rows_per_latent: 1,
+            video_features: 1,
+            audio_channels: 0,
+            audio_features: 0,
+        },
+        H3Checkpoint::Base,
+        [9; 32],
+    )
+    .unwrap()
+    .unwrap();
+    plan.record_sampling(1, 4, 1.0, 12.0);
+    let publication = || {
+        plan.build_publication(Some(vec![1.0]), vec![2.0], None, None, None)
+            .unwrap()
+    };
+
+    let canceled = mlx_gen::CancelFlag::default();
+    canceled.cancel();
+    assert!(matches!(
+        finish_generation((1, Some(publication())), true, &canceled),
+        Err(mlx_gen::gen_core::Error::Canceled)
+    ));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        finish_generation((1, Some(publication())), true, &cancel).unwrap(),
+        1
+    );
+    assert!(
+        cancel.is_cancelled(),
+        "the sink canceled only after the commit point"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn native_memory_prepare_prices_the_unified_carry_allowance_once() {
+    use mlx_gen::gen_core::{
+        h3_continuity::{H3CarryCapture, H3CarrySink, H3Continuity},
+        LoadShape, MemoryStrategy,
+    };
+
+    let root = tempfile::tempdir().expect("fixture root");
+    weightless_snapshot(root.path());
+    let spec = LoadSpec::new(WeightsSource::Dir(root.path().to_path_buf()))
+        .with_load_shape(LoadShape::DeferredMaterialization);
+    let model = load(&spec).expect("weights-free load");
+    let contract = model
+        .memory_strategy_contract()
+        .expect("loaded memory contract");
+    let mut context =
+        crate::memory_strategy::registered_fixture(&spec, contract, MemoryStrategy::BoundedDecode)
+            .expect("bounded decode contexts")
+            .into_iter()
+            .next()
+            .expect("text-to-video context")
+            .context;
+    let mut req = GenerationRequest {
+        prompt: "a lighthouse".into(),
+        width: context.geometry.width,
+        height: context.geometry.height,
+        frames: Some(context.geometry.frames),
+        ..Default::default()
+    };
+    let baseline = context.predicted_peak_bytes;
+    let mut plain = req.clone();
+    let mut ordinary = model
+        .prepare_memory_execution(&plain, &context, None)
+        .unwrap()
+        .unwrap();
+    ordinary.apply_to_request(&mut plain).unwrap();
+    ordinary.validate_admitted_request(&plain).unwrap();
+    req.extensions.h3_mut().continuity = Some(H3Continuity {
+        capture: Some(H3CarryCapture {
+            tail_frames: 39,
+            head_frames: None,
+            sink: H3CarrySink::new(|_| panic!("native memory preparation must not publish")),
+        }),
+        ..Default::default()
+    });
+    let allowance = crate::drivers::render_video_plan_for_request(&req)
+        .unwrap()
+        .continuity_memory_allowance()
+        .unwrap()
+        .combined_bytes();
+    assert!(allowance > 0);
+    let assert_continuity_refusal = |error: mlx_gen::gen_core::Error| {
+        assert!(error.to_string().contains("admitted"), "{error}");
+    };
+    assert_continuity_refusal(ordinary.apply_to_request(&mut req).unwrap_err());
+    let mut added = req.clone();
+    added.memory = plain.memory;
+    assert_continuity_refusal(ordinary.validate_admitted_request(&added).unwrap_err());
+    assert_continuity_refusal(
+        ordinary
+            .execution()
+            .validate_admitted_request(&added)
+            .unwrap_err(),
+    );
+    drop(ordinary);
+    context.budget.total_bytes = baseline + allowance - 1;
+    let refusal = model
+        .prepare_memory_execution(&req, &context, None)
+        .err()
+        .expect("one byte below the carry budget must be refused");
+    assert!(
+        refusal.to_string().contains("exceeds effective budget"),
+        "{refusal}"
+    );
+    context.budget.total_bytes += 1;
+    let mut admitted = model
+        .prepare_memory_execution(&req, &context, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        admitted.execution().predicted_peak_bytes,
+        baseline + allowance
+    );
+    admitted.apply_to_request(&mut req).unwrap();
+    admitted.validate_admitted_request(&req).unwrap();
+    admitted
+        .execution()
+        .validate_admitted_request(&req.clone())
+        .unwrap();
+    req.extensions
+        .h3_mut()
+        .continuity
+        .as_mut()
+        .unwrap()
+        .capture
+        .as_mut()
+        .unwrap()
+        .tail_frames = 56;
+    assert_continuity_refusal(admitted.apply_to_request(&mut req).unwrap_err());
+    assert_continuity_refusal(admitted.validate_admitted_request(&req).unwrap_err());
+    assert_continuity_refusal(
+        admitted
+            .execution()
+            .validate_admitted_request(&req)
+            .unwrap_err(),
+    );
 }
 
 /// SW-7522: the video routes declare the one H3 NAG capability, resolve and report an active

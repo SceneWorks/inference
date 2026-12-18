@@ -361,6 +361,13 @@ impl TierPaths {
         Ok(vb)
     }
 
+    pub(crate) fn audio_files(&self) -> CResult<(PathBuf, PathBuf)> {
+        Ok((
+            self.file("audio_vae.safetensors")?,
+            self.file("vocoder.safetensors")?,
+        ))
+    }
+
     /// The Gemma tokenizer path (`gemma/tokenizer.json`).
     pub fn tokenizer_path(&self) -> PathBuf {
         self.gemma_dir.join("tokenizer.json")
@@ -899,7 +906,7 @@ pub(crate) fn ltx25_diff_vae_vb(
     Ok((body, stats))
 }
 
-pub(crate) fn ltx25_audio_vae_vb(
+pub(crate) fn converted_audio_vae_vb(
     path: &Path,
     dtype: DType,
     device: &Device,
@@ -912,7 +919,7 @@ pub(crate) fn ltx25_audio_vae_vb(
     ))
 }
 
-pub(crate) fn ltx25_vocoder_vb(
+pub(crate) fn converted_vocoder_vb(
     path: &Path,
     dtype: DType,
     device: &Device,
@@ -2491,7 +2498,7 @@ mod tests {
 
         let audio = dir.path().join("audio_vae.safetensors");
         write_f32(&audio, "conv_in.conv.weight", vec![2, 3, 5, 4]);
-        let audio = ltx25_audio_vae_vb(&audio, DType::F32, &device)?.pp("audio_vae");
+        let audio = converted_audio_vae_vb(&audio, DType::F32, &device)?.pp("audio_vae");
         assert_eq!(
             audio.get_unchecked("decoder.conv_in.conv.weight")?.dims(),
             &[2, 4, 3, 5]
@@ -2499,7 +2506,7 @@ mod tests {
 
         let vocoder = dir.path().join("vocoder.safetensors");
         write_f32(&vocoder, "conv_pre.weight", vec![8, 3, 4]);
-        let vocoder = ltx25_vocoder_vb(&vocoder, DType::F32, &device)?;
+        let vocoder = converted_vocoder_vb(&vocoder, DType::F32, &device)?;
         assert_eq!(
             vocoder
                 .get_unchecked("vocoder.vocoder.conv_pre.weight")?

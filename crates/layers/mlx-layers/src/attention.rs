@@ -19,11 +19,13 @@
 //!   Apple M5 NAX-safe `f32` GEMV, and MOSS-Image edit `bf16`-rounded eager.
 //! - Training activation-checkpoint wrapper (`attend_checkpointed`).
 
+use std::ops::Range;
+
 use mlx_rs::fast::{scaled_dot_product_attention, ScaledDotProductAttentionMask};
 use mlx_rs::ops::indexing::TryIndexOp;
 use mlx_rs::ops::{
-    add, broadcast_to, concatenate_axis, divide, matmul, max_axes, maximum, multiply, softmax_axis,
-    subtract, sum_axes, tanh, which,
+    add, broadcast_to, concatenate_axis, divide, exp, gt, logaddexp, logical_and, matmul, max_axes,
+    maximum, multiply, sigmoid, softmax_axis, subtract, sum_axes, tanh, which,
 };
 use mlx_rs::{Array, Dtype};
 
@@ -1287,6 +1289,181 @@ impl AttentionOp {
         }
         check()?;
         Ok(output)
+    }
+
+    /// Exact dense attention with a local transfer of probability mass between key groups.
+    ///
+    /// For the supplied queries, modify the receiver group's odds relative to the donor
+    /// while keeping their combined mass, within-group proportions, and all other key
+    /// probabilities fixed. The inputs are unmasked BHSD, with a single batch and matching
+    /// heads and head dimensions. The caller can supply a slice of query rows. One head and
+    /// one FP32 score tile are evaluated at a time, following the plan's score cap and cancel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_partitioned_balance_bhsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        receiver_keys: &[Range<usize>],
+        donor_keys: Range<usize>,
+        balance: f32,
+        plan: AttentionPlan<'_>,
+    ) -> Result<Array> {
+        if balance == 1.0 {
+            return Self::attend_bhsd(
+                q,
+                k,
+                v,
+                scale,
+                AttnMask::None,
+                AttnPolicy::dense().with_plan(plan),
+            );
+        }
+        let [batch, heads, query_rows, dim] = q.shape() else {
+            return Err(Error::Msg(
+                "partitioned attention balance expects BHSD queries".into(),
+            ));
+        };
+        let [key_batch, key_heads, key_rows, key_dim] = k.shape() else {
+            return Err(Error::Msg(
+                "partitioned attention balance expects BHSD keys".into(),
+            ));
+        };
+        if *batch != 1
+            || key_batch != batch
+            || key_heads != heads
+            || key_dim != dim
+            || v.shape() != k.shape()
+            || *heads <= 0
+            || *query_rows <= 0
+            || *key_rows <= 0
+            || *dim <= 0
+        {
+            return Err(Error::Msg(
+                "partitioned attention balance has incompatible Q/K/V shapes".into(),
+            ));
+        }
+        let key_rows = *key_rows as usize;
+        let query_rows = *query_rows as usize;
+        let valid = |span: &Range<usize>| !span.is_empty() && span.end <= key_rows;
+        let overlaps = |a: &Range<usize>, b: &Range<usize>| a.start < b.end && b.start < a.end;
+        if receiver_keys.is_empty()
+            || receiver_keys.len() > 2
+            || !valid(&donor_keys)
+            || receiver_keys
+                .iter()
+                .any(|span| !valid(span) || overlaps(span, &donor_keys))
+            || receiver_keys
+                .get(1)
+                .is_some_and(|span| overlaps(&receiver_keys[0], span))
+            || !balance.is_finite()
+            || balance < 0.0
+        {
+            return Err(Error::Msg(
+                "partitioned attention balance requires valid disjoint key groups".into(),
+            ));
+        }
+        let budget = plan.budget;
+        let score_limit = budget.max_score_elements();
+        if score_limit < key_rows as u64 {
+            return Err(Error::Unsupported(format!(
+                "partitioned attention balance budget of {score_limit} scores cannot fit a {key_rows}-key row"
+            )));
+        }
+        let tile_rows = budget.query_block_rows(key_rows as u64, query_rows as u64) as usize;
+        let dtype = v.dtype();
+        let mut head_outputs = Vec::with_capacity(*heads as usize);
+        for head in 0..*heads {
+            let q = slice_axis(q, 1, head, 1)?;
+            let k = slice_axis(k, 1, head, 1)?
+                .as_dtype(Dtype::Float32)?
+                .transpose_axes(&[0, 1, 3, 2])?;
+            let v = slice_axis(v, 1, head, 1)?.as_dtype(Dtype::Float32)?;
+            let mut tiles = Vec::with_capacity(query_rows.div_ceil(tile_rows));
+            for start in (0..query_rows).step_by(tile_rows) {
+                if plan.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                let count = tile_rows.min(query_rows - start);
+                let query =
+                    slice_axis(&q, 2, start as i32, count as i32)?.as_dtype(Dtype::Float32)?;
+                let scores = multiply(&query, Array::from_f32(scale))?.matmul(&k)?;
+                let tile = Self::apply_partitioned_balance(
+                    &scores,
+                    &v,
+                    receiver_keys,
+                    &donor_keys,
+                    balance,
+                )?
+                .as_dtype(dtype)?;
+                crate::exec_policy::materialize(&tile)?;
+                tiles.push(tile);
+            }
+            let head_output = concatenate_axis(&tiles, 2)?;
+            crate::exec_policy::materialize(&head_output)?;
+            head_outputs.push(head_output);
+        }
+        let output = concatenate_axis(&head_outputs, 1)?;
+        crate::exec_policy::materialize(&output)?;
+        Ok(output)
+    }
+
+    /// Transfer mass between the two groups. Normalize each group's conditional weights
+    /// before multiplying by its values, so positive subnormal mass does not amplify a
+    /// rounded probability-weighted sum or require a reciprocal of that mass.
+    fn apply_partitioned_balance(
+        scores: &Array,
+        values: &Array,
+        receiver_keys: &[Range<usize>],
+        donor_keys: &Range<usize>,
+        balance: f32,
+    ) -> Result<Array> {
+        let subset = |range: &Range<usize>| -> Result<(Array, Array)> {
+            let start = range.start as i32;
+            let count = range.len() as i32;
+            Ok((
+                slice_axis(scores, 3, start, count)?,
+                slice_axis(values, 2, start, count)?,
+            ))
+        };
+        let (mut receiver_scores, mut receiver_values) = subset(&receiver_keys[0])?;
+        if let Some(range) = receiver_keys.get(1) {
+            let (extra_scores, extra_values) = subset(range)?;
+            receiver_scores = concatenate_axis(&[receiver_scores, extra_scores], 3)?;
+            receiver_values = concatenate_axis(&[receiver_values, extra_values], 2)?;
+        }
+        let (donor_scores, donor_values) = subset(donor_keys)?;
+        let full_norm = scores.logsumexp_axis(-1, true)?;
+        let receiver_norm = receiver_scores.logsumexp_axis(-1, true)?;
+        let donor_norm = donor_scores.logsumexp_axis(-1, true)?;
+        let mean_receiver = softmax_axis(&receiver_scores, -1, true)?.matmul(&receiver_values)?;
+        let mean_donor = softmax_axis(&donor_scores, -1, true)?.matmul(&donor_values)?;
+        let ordinary = softmax_axis(scores, -1, true)?.matmul(values)?;
+
+        // Use the log-normalizers for odds. This retains a positive subnormal receiver share
+        // even on a device that flushes exp(log_mass) to zero before applying a large balance.
+        let log_odds = subtract(&receiver_norm, &donor_norm)?;
+        let original_share = sigmoid(&log_odds)?;
+        let shifted_share = sigmoid(&add(&log_odds, Array::from_f32(balance.ln()))?)?;
+        let pool = exp(&subtract(
+            &logaddexp(&receiver_norm, &donor_norm)?,
+            &full_norm,
+        )?)?;
+        let delta = multiply(&pool, &subtract(&shifted_share, &original_share)?)?;
+        let correction = multiply(&delta, &subtract(&mean_receiver, &mean_donor)?)?;
+        let updated = add(&ordinary, &correction)?;
+
+        // Round-to-nearest FP32 is zero at or below half of the smallest subnormal.
+        // Above this threshold either group's share can participate without flooring.
+        let log_half_min_subnormal = Array::from_f32(-150.0 * std::f32::consts::LN_2);
+        let nonzero_groups = logical_and(
+            &gt(
+                &subtract(&receiver_norm, &full_norm)?,
+                &log_half_min_subnormal,
+            )?,
+            &gt(&subtract(&donor_norm, &full_norm)?, &log_half_min_subnormal)?,
+        )?;
+        Ok(which(&nonzero_groups, &updated, &ordinary)?)
     }
 
     /// Native-dtype eager attention with `f32`-accumulated softmax (`softmax(..., precise = true)`),

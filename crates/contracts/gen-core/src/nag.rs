@@ -211,6 +211,20 @@ impl NagLayout {
         Self::new(spans.clone(), spans)
     }
 
+    /// Add unguided context after the existing queries and keys. The appended queries keep the
+    /// positive result, and the appended keys are visible to both branches. Existing packed row
+    /// coordinates do not move.
+    pub fn with_shared_suffix(&self, rows: usize) -> Result<Self> {
+        if rows == 0 {
+            return Ok(self.clone());
+        }
+        let mut queries = self.queries.clone();
+        let mut keys = self.keys.clone();
+        queries.push(NagSpan::shared(rows));
+        keys.push(NagSpan::shared(rows));
+        Self::new(queries, keys)
+    }
+
     /// Cached text prefix: q = `[target]`, k = `[positive prefix, target, negative prefix]`.
     pub fn cached_prefix(positive: usize, target: usize, negative: usize) -> Result<Self> {
         Self::new(
@@ -497,6 +511,31 @@ pub fn normalized_attention_guidance<O: NagOps>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_suffix_keeps_nag_target_positions_and_serves_both_branches() {
+        let base = NagLayout::joint([
+            NagSpan::positive(1),
+            NagSpan::target(2),
+            NagSpan::negative(1),
+        ])
+        .unwrap();
+        assert_eq!(base.with_shared_suffix(0).unwrap(), base);
+        let with_scene = base.with_shared_suffix(2).unwrap();
+        assert_eq!(with_scene.target_rows(), 2);
+        assert_eq!(
+            with_scene.query_ranges(NagBranch::Negative),
+            base.query_ranges(NagBranch::Negative)
+        );
+        assert_eq!(with_scene.key_ranges(NagBranch::Positive), vec![0..3, 4..6]);
+        assert_eq!(with_scene.key_ranges(NagBranch::Negative), vec![1..6]);
+        assert_eq!(
+            with_scene.outputs().last(),
+            Some(&(NagOutput::Positive, 4..6))
+        );
+        assert!(base.with_shared_suffix(usize::MAX).is_err());
+    }
+
     use NagBranch::{Negative, Positive};
 
     /// Krea's edit order: positive text, references, target, negative text.

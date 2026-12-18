@@ -7,11 +7,14 @@
 //! the duration head. The auto-duration range a request carries stays in
 //! `gen_core::duration_head` and is re-exported from [`duration_head`].
 
+pub mod clip_adapter;
 pub mod duration_head;
 pub mod gemma_assets;
 pub mod ltx_checkpoint;
+pub mod ltx_continuity;
 pub mod ltx_dfr;
 pub mod ltx_plan;
+pub mod ltx_windows;
 pub mod nag;
 pub mod training_clip;
 
@@ -33,3 +36,6 @@ pub use ltx_checkpoint::{
     GemmaSourceCheckpoint, GemmaVersionCheck, LtxBundle, LtxBundleBuilder, LtxCheckpointLayout,
     LtxCheckpointMetadata, LtxComponent, LtxConfigRoot, LtxResolvedComponent,
 };
+
+#[cfg(feature = "model-inference-proof")]
+pub mod ltx_windows_proof;

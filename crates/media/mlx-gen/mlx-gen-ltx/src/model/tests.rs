@@ -1851,6 +1851,7 @@ fn nag_negative_text_reaches_every_distilled_route() {
     let dfr_end = dfr_start + body[dfr_start..].find("&DfrRequest").expect("DFR request");
     assert!(body[dfr_start..dfr_end].contains("nag,"));
     for call in [
+        "generate_av_latents_with_carry(",
         "generate_av_latents_iclora(",
         "generate_av_latents_for_variant(",
     ] {
@@ -1899,6 +1900,76 @@ fn nag_price_25(req: &GenerationRequest) -> mlx_gen::gen_core::Result<Option<u64
         descriptor.capabilities.max_temporal_upsample_rounds > 0,
         req,
     )
+}
+
+/// A direct linked render needs both increments under the live budget before any learned work.
+/// Neutral guidance preserves the carry-only bound (and the caller still owns prepared NAG pricing).
+#[test]
+fn live_carry_headroom_requires_the_combined_nag_workspace() {
+    use gen_core_ltx::ltx_continuity::LtxCarryPlan;
+    use mlx_gen::gen_core::{
+        ltx_continuity::{LtxCarryCapture, LtxCarryGeometry, LtxCarrySink, LtxContinuity},
+        MemoryBudget,
+    };
+
+    let mut request = nag_price_request(Some(65), 4.0);
+    request.fps = Some(24);
+    request.extensions.ltx.get_or_insert_default().continuity = Some(LtxContinuity {
+        capture: Some(LtxCarryCapture {
+            tail_frames: 17,
+            head_frames: None,
+            sink: LtxCarrySink::new(|_| panic!("memory admission must never publish carry")),
+        }),
+        ..Default::default()
+    });
+    let family = gen_core_ltx::LtxModelFamily::Ltx23;
+    let plan = LtxCarryPlan::build(
+        &request,
+        family,
+        gen_core_ltx::LtxVariant::Distilled,
+        LtxCarryGeometry {
+            width: request.width,
+            height: request.height,
+            frames: 65,
+            fps: 24,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let carry_bytes = plan.memory().unwrap().unified_bytes();
+    let caps = descriptor().capabilities;
+    let price = |request: &GenerationRequest| {
+        ltx_nag_workspace_bytes(&caps, family, TransformerVariant::Distilled, false, request)
+            .unwrap()
+            .unwrap_or(0)
+    };
+    let nag_bytes = price(&request);
+    assert!(carry_bytes > 0 && nag_bytes > 0);
+
+    let mut budget = MemoryBudget {
+        total_bytes: carry_bytes + 30,
+        committed_bytes: 20,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 10,
+    };
+    let mut no_nag = request.clone();
+    no_nag.features.nag = None;
+    let mut neutral = request.clone();
+    neutral.features.nag.as_mut().unwrap().phi = 0.0;
+    let mut neutral_alpha = request.clone();
+    neutral_alpha.features.nag.as_mut().unwrap().alpha = 0.0;
+    for inactive in [&no_nag, &neutral, &neutral_alpha] {
+        let bytes = price(inactive);
+        assert_eq!(bytes, 0);
+        crate::continuity::check_live_headroom(&plan, bytes, budget).unwrap();
+    }
+    assert!(crate::continuity::check_live_headroom(&plan, nag_bytes, budget).is_err());
+    budget.total_bytes += nag_bytes - 1;
+    let error = crate::continuity::check_live_headroom(&plan, nag_bytes, budget).unwrap_err();
+    assert!(matches!(error, Error::Unsupported(message)
+        if message.contains("carry and NAG") && message.contains(&(carry_bytes + nag_bytes).to_string())));
+    budget.total_bytes += 1;
+    crate::continuity::check_live_headroom(&plan, nag_bytes, budget).unwrap();
 }
 
 /// SW-7522: the NAG price reads the clip this provider renders: one frame when `frames` is omitted

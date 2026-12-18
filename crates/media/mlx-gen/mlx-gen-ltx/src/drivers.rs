@@ -21,6 +21,7 @@ use mlx_rs::ops::{add, broadcast_to, multiply};
 use mlx_rs::{Array, Dtype};
 
 use crate::conditioning::{apply_denoise_mask, token_timesteps, I2vConditioning};
+use crate::continuity::{AudioHold, ExactHold};
 use crate::pipeline::euler_step;
 use crate::transformer::to_denoised;
 
@@ -467,6 +468,8 @@ pub struct LtxMlxAvDistilledDriver<'a, F> {
     schedule: ResolvedSchedule,
     video_layout: MlxVideoLayout<'a>,
     audio_layout: Option<MlxAudioLayout>,
+    audio_hold: Option<&'a AudioHold>,
+    video_hold: Option<ExactHold>,
     forward: RefCell<F>,
 }
 
@@ -492,11 +495,47 @@ where
             schedule,
             video_layout,
             audio_layout,
+            audio_hold: None,
+            video_hold: None,
             forward: RefCell::new(forward),
         }
     }
 
-    fn evaluate_clean_estimate(
+    pub(crate) fn with_carry(
+        mut self,
+        exact_video: bool,
+        audio_hold: Option<&'a AudioHold>,
+    ) -> Result<Self> {
+        self.audio_hold = audio_hold;
+        if exact_video {
+            let conditioning = match self.video_layout {
+                MlxVideoLayout::Grid {
+                    i2v: Some(state), ..
+                } => Some((&state.clean_latent, &state.denoise_mask)),
+                MlxVideoLayout::Tokens {
+                    clean_latent,
+                    denoise_mask,
+                } => Some((clean_latent, denoise_mask)),
+                _ => None,
+            };
+            self.video_hold = conditioning
+                .map(|(clean, mask)| ExactHold::new(clean, mask))
+                .transpose()?;
+        }
+        Ok(self)
+    }
+
+    fn restore_carry(&self, state: &mut MlxAvState) -> Result<()> {
+        if let Some(hold) = self.video_hold.as_ref() {
+            state.video = hold.restore(&state.video)?;
+        }
+        if let (Some(hold), Some(audio)) = (self.audio_hold, state.audio.as_mut()) {
+            *audio = hold.pins.restore(audio)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn evaluate_clean_estimate(
         &self,
         cur: &MlxAvState,
         sigma: f32,
@@ -506,7 +545,13 @@ where
         let vflat = flatten_video(&self.video_layout, &cur.video)?;
         let vts = video_timesteps(&self.video_layout, dt, sigma)?;
         let audio_inputs = match (&cur.audio, self.audio_layout) {
-            (Some(alat), Some(al)) => Some(flatten_audio(al, alat, dt, sigma)?),
+            (Some(alat), Some(al)) => {
+                let (aflat, mut timestep) = flatten_audio(al, alat, dt, sigma)?;
+                if let Some(hold) = self.audio_hold {
+                    timestep = multiply(&timestep, &hold.mask.reshape(timestep.shape())?)?;
+                }
+                Some((aflat, timestep))
+            }
             _ => None,
         };
         let audio_ref = audio_inputs.as_ref().map(|(aflat, ats)| (aflat, ats));
@@ -514,11 +559,19 @@ where
             (self.forward.borrow_mut())(&vflat, &vts, audio_ref, sigma, kind)?;
         let vvel = unflatten_video(&self.video_layout, vvel_tokens)?;
         let sig = scalar(sigma).as_dtype(dt)?;
-        let vden = pin_video_denoised(&self.video_layout, to_denoised(&cur.video, &vvel, &sig)?)?;
+        let mut vden =
+            pin_video_denoised(&self.video_layout, to_denoised(&cur.video, &vvel, &sig)?)?;
+        if let Some(hold) = self.video_hold.as_ref() {
+            vden = hold.restore(&vden)?;
+        }
         let aden = match (&cur.audio, self.audio_layout, avel_tokens) {
             (Some(alat), Some(al), Some(av)) => {
                 let avel = unflatten_audio(al, av)?;
-                Some(to_denoised(alat, &avel, &sig)?)
+                let denoised = to_denoised(alat, &avel, &sig)?;
+                Some(match self.audio_hold {
+                    Some(hold) => hold.pins.restore(&denoised)?,
+                    None => denoised,
+                })
             }
             _ => None,
         };
@@ -562,6 +615,7 @@ where
         } = input;
         let mut cur = extract_state(boundary_state);
         let has_audio = cur.audio.is_some() && self.audio_layout.is_some();
+        self.restore_carry(&mut cur).map_err(core_err)?;
 
         for step in span.clone() {
             if cancel.is_cancelled() {
@@ -595,6 +649,7 @@ where
             }
 
             cur = hooks.post_step(&info, cur)?;
+            self.restore_carry(&mut cur).map_err(core_err)?;
             eval_av_state(&cur).map_err(core_err)?;
             hooks.materialize(&info, &cur)?;
             state.record_outer_step(step);

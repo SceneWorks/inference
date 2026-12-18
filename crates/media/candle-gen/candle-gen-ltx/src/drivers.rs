@@ -184,7 +184,7 @@ fn make_stream_sigmas(has_audio: bool, sigma: f32, next_sigma: f32) -> Vec<Strea
     }
 }
 
-fn audio_denoised(
+pub(crate) fn audio_denoised(
     alat: &Tensor,
     avel: &Tensor,
     audio_frames: usize,

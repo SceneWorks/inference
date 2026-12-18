@@ -407,7 +407,21 @@ pub(crate) fn runtime_facts(
     _route_id: &str,
     spec: &LoadSpec,
 ) -> mlx_gen::gen_core::Result<RouteMemoryRuntimeFacts> {
-    let components = ComponentBytes::resolve(spec)?;
+    runtime_facts_in_scope(spec, true)
+}
+
+fn base_runtime_facts(
+    _route_id: &str,
+    spec: &LoadSpec,
+) -> mlx_gen::gen_core::Result<RouteMemoryRuntimeFacts> {
+    runtime_facts_in_scope(spec, false)
+}
+
+fn runtime_facts_in_scope(
+    spec: &LoadSpec,
+    reference_enabled: bool,
+) -> mlx_gen::gen_core::Result<RouteMemoryRuntimeFacts> {
+    let components = ComponentBytes::resolve(spec, reference_enabled)?;
     let load_shape = resolved_load_shape(spec);
     let calibration = production_calibration_fingerprint(spec)
         .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, load_shape));
@@ -480,6 +494,14 @@ pub(crate) fn runtime_facts(
 /// The production contract: asset facts read off the resolved snapshot.
 pub fn contract_for(spec: &LoadSpec) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
     crate::model::route().memory_contract_for_route(spec)
+}
+
+pub(crate) fn base_contract_for(
+    spec: &LoadSpec,
+) -> mlx_gen::gen_core::Result<MemoryProviderContract> {
+    let mut route = crate::model::route();
+    route.bindings = route.bindings.with_memory_runtime_facts(base_runtime_facts);
+    route.memory_contract_for_route(spec)
 }
 
 /// The weights-free fixture contract: the identical route declaration with zero asset facts.

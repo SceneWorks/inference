@@ -831,6 +831,14 @@ impl DitAttention {
                 ))
             }
             (BlockGuidance::Nag(nag), None) => sdpa_planned_nag(&qh, &kh, &vh, nag, cancel)?,
+            (BlockGuidance::Protected(_), Some(_)) => {
+                return Err(CandleError::Unsupported(
+                    "minimax-h3: active Veda cannot apply scene attention".into(),
+                ));
+            }
+            (BlockGuidance::Protected(protection), None) => {
+                crate::protection::attention(&qh, &kh, &vh, scale, protection, cancel)?
+            }
             (BlockGuidance::Ordinary(_), Some((runtime, layer, step))) => {
                 runtime.attention_with_cancel(layer, step, &qh, &kh, &vh, scale, cancel)?
             }

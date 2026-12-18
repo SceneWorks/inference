@@ -339,6 +339,29 @@ jobs:
           "%REVIEWED_PYTHON%" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes --target "%RUNNER_TEMP%\huggingface-hub" -r .github/requirements/real-weights-huggingface-hub-windows-x64-py312.txt || exit /b 1
           set "PROOF_HF_HUB_PATH=%RUNNER_TEMP%\huggingface-hub"
           "%REVIEWED_PYTHON%" -I scripts\ci\prepare_cohort_training_proof_assets.py
+      - name: Materialize pinned MiniMax-H3 continuity inputs on macOS
+        if: matrix.asset_setup == 'h3-continuity' && runner.os == 'macOS'
+        shell: bash
+        env:
+          MINIMAX_H3_SNAPSHOT: ${{ vars.MINIMAX_H3_SNAPSHOT }}
+          MINIMAX_H3_REFMOD_TIER: q8
+        run: |
+          source scripts/ci/real-weights/mlx-minimax-h3-refmod/require-the-operator-provisioned-snapshot-path.sh
+          source scripts/ci/real-weights/mlx-minimax-h3-refmod/materialize-the-render-weights.sh
+          printf 'MINIMAX_H3_SNAPSHOT=%s\n' "$MINIMAX_H3_SNAPSHOT" >> "$GITHUB_ENV"
+      - name: Verify provisioned MiniMax-H3 continuity inputs on Windows
+        if: matrix.asset_setup == 'h3-continuity' && runner.os == 'Windows'
+        shell: cmd
+        env:
+          MINIMAX_H3_SNAPSHOT: ${{ vars.CANDLE_MINIMAX_H3_SNAPSHOT }}
+          MINIMAX_H3_REFMOD_DIT: ${{ vars.CANDLE_MINIMAX_H3_Q8_DIT_DIR }}
+          MINIMAX_H3_REFMOD_TE: ${{ vars.CANDLE_MINIMAX_H3_Q8_TE_DIR }}
+        run: |
+          "%REVIEWED_PYTHON%" -I scripts\release\verify_model_snapshot.py --model minimax-h3 --snapshot "%MINIMAX_H3_SNAPSHOT%" || exit /b 1
+          "%REVIEWED_PYTHON%" -I scripts\ci\validate_h3_vram_staging.py --root "%MINIMAX_H3_SNAPSHOT%" --tier q8 --dit "%MINIMAX_H3_REFMOD_DIT%" --te "%MINIMAX_H3_REFMOD_TE%" || exit /b 1
+          >>"%GITHUB_ENV%" echo MINIMAX_H3_SNAPSHOT=%MINIMAX_H3_SNAPSHOT%
+          >>"%GITHUB_ENV%" echo MINIMAX_H3_REFMOD_DIT=%MINIMAX_H3_REFMOD_DIT%
+          >>"%GITHUB_ENV%" echo MINIMAX_H3_REFMOD_TE=%MINIMAX_H3_REFMOD_TE%
       - name: Stage and bind declared pinned Hub snapshots (Linux/macOS)
         working-directory: ${{ env.MODEL_PROOF_CWD }}
         if: matrix.asset_setup == 'hub-snapshots' && runner.os != 'Windows'

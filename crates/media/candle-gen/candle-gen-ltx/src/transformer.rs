@@ -3702,6 +3702,7 @@ pub struct AvDiT {
     video: AvStream,
     audio: Option<AvStream>,
     pub(crate) blocks: AvBlocks,
+    pub(crate) ic_lora_effect: Option<crate::adapters::IcLoraEffect>,
     /// Rung 4's synchronized window schedule. Unused by a resident stack. The selected value is
     /// per-request and must be the one `forward` executes, or calibration evidence would describe a
     /// run that never happened.
@@ -3856,6 +3857,7 @@ impl AvDiT {
             cancel: CancelFlag::default(),
             cfg: cfg.clone(),
             device,
+            ic_lora_effect: None,
             load_id: next_avdit_load_id(),
             training_rope: None,
         })
@@ -3904,6 +3906,7 @@ impl AvDiT {
                 ..AvConfig::ltx_2_3()
             },
             device,
+            ic_lora_effect: None,
             load_id: next_avdit_load_id(),
             training_rope: None,
         })
@@ -3960,6 +3963,7 @@ impl AvDiT {
             cancel: CancelFlag::default(),
             cfg: cfg.clone(),
             device,
+            ic_lora_effect: None,
             load_id: next_avdit_load_id(),
             training_rope: None,
         })
@@ -4463,6 +4467,42 @@ impl AvDiT {
         scales: &ScaleContext<'_>,
         nag: Option<LtxVideoNag<'_>>,
     ) -> Result<(Tensor, Tensor)> {
+        self.forward_conditioned_prepared_timed(
+            video_latent,
+            audio_latent,
+            video_timesteps,
+            audio_sigma,
+            None,
+            video_context,
+            audio_context,
+            video_grid,
+            audio_grid,
+            video_keyframes_mask,
+            prepared,
+            perturbation,
+            scales,
+            nag,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_conditioned_prepared_timed(
+        &self,
+        video_latent: &Tensor,
+        audio_latent: &Tensor,
+        video_timesteps: &Tensor,
+        audio_sigma: f64,
+        audio_timesteps: Option<&Tensor>,
+        video_context: &Tensor,
+        audio_context: &Tensor,
+        video_grid: &Tensor,
+        audio_grid: &Tensor,
+        video_keyframes_mask: Option<&Tensor>,
+        prepared: &PreparedAvRope,
+        perturbation: &AvPerturbation,
+        scales: &ScaleContext<'_>,
+        nag: Option<LtxVideoNag<'_>>,
+    ) -> Result<(Tensor, Tensor)> {
         prepared.request.validate(
             self.load_id,
             video_latent,
@@ -4484,7 +4524,17 @@ impl AvDiT {
         let v_ts = self
             .video
             .ts_embeds_tokens(video_timesteps, ts_mult, &self.device, scales)?;
-        let a_ts = audio.ts_embeds(audio_sigma, ts_mult, b, &self.device, scales)?;
+        let a_ts = match audio_timesteps {
+            Some(timesteps) => {
+                if timesteps.dims2()? != (b, audio_latent.dim(1)?) {
+                    candle_gen::candle_core::bail!(
+                        "ltx: audio timestep shape must match the audio tokens"
+                    );
+                }
+                audio.ts_embeds_tokens(timesteps, ts_mult, &self.device, scales)?
+            }
+            None => audio.ts_embeds(audio_sigma, ts_mult, b, &self.device, scales)?,
+        };
         self.forward_with_ts(
             video_latent,
             audio_latent,
@@ -4530,6 +4580,11 @@ impl AvDiT {
             None,
             &mut candle_gen::block_stack::NoopBlockHooks,
         )?;
+        #[cfg(feature = "model-inference-proof")]
+        {
+            __model_proof_device!(&v_vel);
+            __model_proof_device!(&a_vel);
+        }
         Ok((v_vel, a_vel))
     }
 

@@ -53,9 +53,26 @@ pub struct AdditiveReport {
 struct PendingLora {
     a: Tensor,
     b: Tensor,
+    alpha_over_rank: f64,
     pass_scales: Vec<f64>,
     /// Index of the selected [`AdapterSpec`] that supplied this residual.
     source: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct IcLoraEffect {
+    pub(crate) projections: usize,
+    pub(crate) max_abs_stage_one_strength: f64,
+}
+
+impl IcLoraEffect {
+    fn observe_projection(&mut self, alpha_over_rank: f64, stage_one_scale: f64) {
+        let strength = (alpha_over_rank * stage_one_scale).abs();
+        if strength.is_finite() && strength > 0.0 {
+            self.projections += 1;
+            self.max_abs_stage_one_strength = self.max_abs_stage_one_strength.max(strength);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -340,6 +357,13 @@ impl<F> Default for LoraFactors<F> {
     }
 }
 
+struct StagedLoraPair {
+    path: String,
+    a: Tensor,
+    b: Tensor,
+    alpha_over_rank: f64,
+}
+
 struct LoraPairStaging<'a> {
     spec: &'a AdapterSpec,
     strict_scale: Option<Ltx25Scale>,
@@ -354,7 +378,7 @@ impl LoraPairStaging<'_> {
         factors: impl IntoIterator<Item = (String, F)>,
         mut read_factor: impl FnMut(F) -> Result<Tensor>,
         report: &mut AdditiveReport,
-    ) -> Result<Vec<(String, Tensor, Tensor)>> {
+    ) -> Result<Vec<StagedLoraPair>> {
         let mut triples: BTreeMap<String, LoraFactors<F>> = BTreeMap::new();
         let mut lora_tensors = 0;
         for (key, factor) in factors {
@@ -430,16 +454,22 @@ impl LoraPairStaging<'_> {
                     "ltx: LoRA target `{path}` has non-finite alpha"
                 )));
             }
+            let alpha_over_rank = f64::from(alpha) / f64::from(scale_rank);
             let (a, b) = prepare_lora_pair(
                 down,
                 up,
-                alpha as f64 / scale_rank as f64,
+                alpha_over_rank,
                 self.device,
                 self.refinement_cancel,
             )?;
             debug_assert_eq!(a.dims(), &[in_features, rank]);
             debug_assert_eq!(b.dims(), &[rank, out_features]);
-            staged.push((path, a, b));
+            staged.push(StagedLoraPair {
+                path,
+                a,
+                b,
+                alpha_over_rank,
+            });
         }
         Ok(staged)
     }
@@ -450,14 +480,28 @@ impl LoraPairStaging<'_> {
 /// A resolved module outside the exact training surface is an error, as is an incomplete or
 /// shape-mismatched pair. Thus a non-empty adapter can never silently render as the base model.
 pub fn install_ltx_adapters(dit: &mut AvDiT, specs: &[AdapterSpec]) -> Result<AdditiveReport> {
-    install_ltx_adapters_with_policy(dit, specs, InstallPolicy::Ltx23)
+    install_ltx_adapters_with_policy(dit, specs, InstallPolicy::Ltx23, None)
+        .map(|(report, _)| report)
+}
+
+pub(crate) fn install_ic_lora(
+    dit: &mut AvDiT,
+    specs: &[AdapterSpec],
+    pin: &candle_gen::gen_core::PinnedWeightsFile,
+) -> Result<IcLoraEffect> {
+    pin.ensure_unchanged()?;
+    let result =
+        install_ltx_adapters_with_policy(dit, specs, InstallPolicy::Ltx23, Some(pin.loader_path()));
+    pin.ensure_unchanged()?;
+    result.map(|(_, effect)| effect)
 }
 
 fn install_ltx_adapters_with_policy(
     dit: &mut AvDiT,
     specs: &[AdapterSpec],
     policy: InstallPolicy<'_>,
-) -> Result<AdditiveReport> {
+    ic_lora: Option<&std::path::Path>,
+) -> Result<(AdditiveReport, IcLoraEffect)> {
     if !specs.is_empty() {
         let (route_id, surface) = match policy {
             InstallPolicy::Ltx23 => ("ltx_2_3", crate::route_ltx_2_3().structure.adapters),
@@ -473,10 +517,18 @@ fn install_ltx_adapters_with_policy(
     let mut pending_lokr: BTreeMap<String, Vec<PendingLokr>> = BTreeMap::new();
     let mut report = AdditiveReport::default();
     let mut used_refinement = false;
+    let mut selected_ic_lora = vec![false; specs.len()];
+    let mut ic_lora_effect = IcLoraEffect::default();
     let device = dit.device().clone();
 
     for (source, spec) in specs.iter().enumerate() {
         let pass_scales = effective_pass_scales(spec)?;
+        let is_ic_lora = ic_lora.is_some_and(|path| {
+            std::path::absolute(&spec.path).is_ok_and(|candidate| candidate.as_path() == path)
+                && spec.kind == AdapterKind::Lora
+                && pass_scales[0] != 0.0
+        });
+        selected_ic_lora[source] = is_ic_lora;
         let (refinement, refinement_cancel) = match policy {
             InstallPolicy::Ltx25Dev(cancel) => (
                 refinement::read_shipped(spec, &mut used_refinement, cancel)?,
@@ -504,6 +556,14 @@ fn install_ltx_adapters_with_policy(
             ensure_no_diff_patch(spec)?;
             let file = read_adapter(&spec.path)?;
             let format = classify_format(spec, &file)?;
+            if is_ic_lora
+                && (format != AdapterFormat::Lora
+                    || weightsmeta::keys_contain_lokr(file.tensors.keys().map(String::as_str)))
+            {
+                return Err(CandleError::Msg(
+                    "ltx: the selected IC-LoRA must be a pure LoRA adapter".into(),
+                ));
+            }
             let strict_scale = if !matches!(policy, InstallPolicy::Ltx23) {
                 if spec.kind != AdapterKind::Lora || format != AdapterFormat::Lora {
                     return Err(CandleError::Msg(format!(
@@ -586,10 +646,17 @@ fn install_ltx_adapters_with_policy(
             }
             .stage(&file.meta, file.tensors, Ok, &mut report)?
         };
-        for (path, a, b) in pairs {
+        for StagedLoraPair {
+            path,
+            a,
+            b,
+            alpha_over_rank,
+        } in pairs
+        {
             pending.entry(path).or_default().push(PendingLora {
                 a,
                 b,
+                alpha_over_rank,
                 pass_scales: pass_scales.clone(),
                 source,
             });
@@ -626,6 +693,9 @@ fn install_ltx_adapters_with_policy(
                 )?;
                 report.applied += 1;
                 applied_by_spec[residual.source] += 1;
+                if selected_ic_lora[residual.source] {
+                    ic_lora_effect.observe_projection(residual.alpha_over_rank, residual.pass_scales[0]);
+                }
             }
             matched.insert(path.to_string());
         }
@@ -689,14 +759,20 @@ fn install_ltx_adapters_with_policy(
         )));
     }
     debug_assert_eq!(report.applied, applied_by_spec.into_iter().sum::<usize>());
-    Ok(report)
+    if ic_lora.is_some() && ic_lora_effect.projections == 0 {
+        return Err(CandleError::Msg(
+            "ltx: selected IC-LoRA applied zero nonzero stage-one projection residuals".into(),
+        ));
+    }
+    Ok((report, ic_lora_effect))
 }
 
 /// Strict LTX-2.5 adapter install.  The underlying projection walker is shared with LTX-2.3, but
 /// its source-scale fallback is disabled and unmatched targets remain fatal, so a selected adapter
 /// can never be accepted without affecting the split-provider DiT.
 pub fn install_ltx25_adapters(dit: &mut AvDiT, specs: &[AdapterSpec]) -> Result<AdditiveReport> {
-    install_ltx_adapters_with_policy(dit, specs, InstallPolicy::Ltx25)
+    install_ltx_adapters_with_policy(dit, specs, InstallPolicy::Ltx25, None)
+        .map(|(report, _)| report)
 }
 
 pub(crate) fn install_ltx25_dev_adapters(
@@ -704,7 +780,8 @@ pub(crate) fn install_ltx25_dev_adapters(
     specs: &[AdapterSpec],
     cancel: &CancelFlag,
 ) -> Result<AdditiveReport> {
-    install_ltx_adapters_with_policy(dit, specs, InstallPolicy::Ltx25Dev(cancel))
+    install_ltx_adapters_with_policy(dit, specs, InstallPolicy::Ltx25Dev(cancel), None)
+        .map(|(report, _)| report)
 }
 
 #[cfg(test)]
@@ -787,10 +864,21 @@ mod tests {
             .unwrap();
         assert_eq!(actual_order, [0, 1, 2, 3]);
         assert_eq!(buffered_report, deferred_report);
-        for ((name, a, b), (buffered_name, buffered_a, buffered_b)) in
-            pairs.into_iter().zip(buffered_pairs)
-        {
+        for (pair, buffered) in pairs.into_iter().zip(buffered_pairs) {
+            let StagedLoraPair {
+                path: name,
+                a,
+                b,
+                alpha_over_rank,
+            } = pair;
+            let StagedLoraPair {
+                path: buffered_name,
+                a: buffered_a,
+                b: buffered_b,
+                alpha_over_rank: buffered_scale,
+            } = buffered;
             assert_eq!(name, buffered_name);
+            assert_eq!(alpha_over_rank, buffered_scale);
             assert_eq!(a.to_vec2::<f32>().unwrap(), vec![vec![1.0], vec![-2.0]]);
             assert_eq!(b.to_vec2::<f32>().unwrap(), vec![vec![9.0, 12.0]]);
             assert_eq!(
@@ -802,6 +890,18 @@ mod tests {
                 buffered_b.to_vec2::<f32>().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn ic_lora_requires_effective_stage_one_scale_on_a_resolved_pair() {
+        let mut effect = IcLoraEffect::default();
+        effect.observe_projection(0.0, 0.8);
+        effect.observe_projection(3.0, 0.0);
+        assert_eq!(effect, IcLoraEffect::default());
+        effect.observe_projection(3.0, -0.5);
+        effect.observe_projection(1.0, 0.5);
+        assert_eq!(effect.projections, 2);
+        assert_eq!(effect.max_abs_stage_one_strength, 1.5);
     }
 
     #[test]

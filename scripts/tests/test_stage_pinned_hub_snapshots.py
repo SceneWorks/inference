@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import yaml
 
+from scripts.ci import ltx_carry_evidence as ltx
 from scripts.ci import model_inference_proofs as proofs
 from scripts.ci import stage_pinned_hub_snapshots as staging
 from scripts.ci import flux1_conditional_asset_inventory as inventory
@@ -262,6 +263,70 @@ class Staging(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'changed during content verification'):
                 staging.stage({"HEAD": self.PIN}, hub, manifest=self.manifest, fetch=self.fetcher([]),
                               verify=verify, free_bytes=lambda _: 10**15)
+
+    def test_selected_staging_slot_carries_authenticated_file_versions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            hub = Path(temporary)
+            receipt = staging.stage({"SEALED": self.PIN}, hub, manifest=self.manifest,
+                                    fetch=self.fetcher([]), verify=self.verify, free_bytes=lambda _: 10**15,
+                                    seal_slots={"SEALED"})["SEALED"]
+            base = staging.snapshot_dir(hub, self.PIN["repository"], REV)
+            self.assertEqual(receipt["file_versions"], {
+                name: staging.snapshot_file_version(base / name)
+                for name in self.FILES if name.startswith("q8/")
+            })
+
+    def test_registered_ltx_long_chain_staging_receipts_pass_preflight_on_both_lanes(self):
+        registry = tuple(json.loads(proofs.REGISTRY_PATH.read_text(encoding="utf-8")))
+        for backend, binding in ltx.LONG_CHAIN_BINDINGS.items():
+            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as temporary:
+                selected, = proofs.select(registry, binding, backend)
+                pins = proofs.bind_hub_snapshots((selected,), {})
+                self.assertEqual(set(pins), {ltx.MODEL, ltx.GEMMA, ltx.ADAPTER})
+                root = Path(temporary).resolve()
+                plan = root / "plan.json"
+                env_file = root / "github-env"
+                plan.write_text(json.dumps({
+                    "asset_setup": "hub-snapshots", "backend": backend,
+                    "request": {"selection": binding}, "hub_snapshots": pins,
+                }), encoding="utf-8")
+                inventories = {}
+                contents = b"portable fixture"
+                for name, pin in pins.items():
+                    repository, revision, folder = pin["repository"], pin["revision"], pin["subfolder"]
+                    base = staging.snapshot_dir(root, repository, revision)
+                    members = ([folder] if name == ltx.ADAPTER
+                               else [f"{folder}/{filename}" for filename in ltx.REQUIRED_FILES[name]])
+                    inventory = inventories.setdefault((repository, revision), {})
+                    for member in members:
+                        path = base / member
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(contents)
+                        inventory[member] = sibling(member, contents)
+
+                def manifest(repository, revision):
+                    return "url", b"portable manifest", inventories[(repository, revision)]
+
+                stage = staging.stage
+                with (patch.dict(os.environ, GITHUB_ENV=str(env_file), RUNNER_TEMP=str(root)),
+                      patch.object(sys, "argv", ["stage", "--plan", str(plan)]),
+                      patch.object(staging, "hub_root", return_value=root),
+                      patch("scripts.ci.pinned_hub_source.pinned_manifest", side_effect=manifest),
+                      patch.object(staging, "stage", side_effect=lambda slots, hub, **options: stage(
+                          slots, hub, manifest=manifest, free_bytes=lambda _: 10**15, **options))):
+                    self.assertEqual(staging.main(), 0)
+                env = dict(line.split("=", 1) for line in env_file.read_text(encoding="utf-8").splitlines())
+                receipt = proofs.staged_hub_snapshots(selected, pins, env)
+                for name in pins:
+                    self.assertEqual(set(receipt[name]["file_versions"]),
+                                     {file["path"] for file in receipt[name]["files"]})
+                # Paths on disk use the local test host's dialect on either registered lane.
+                native_lane = "candle-cuda" if os.name == "nt" else "mlx"
+                with patch.object(ltx, "ADAPTER_SHA256", hashlib.sha256(contents).hexdigest()):
+                    ltx.verify_assets(receipt, pins, native_lane, check_disk=True)
+                    receipt[ltx.MODEL].pop("file_versions")
+                    with self.assertRaisesRegex(ValueError, "lacks absolute staged reader paths"):
+                        ltx.verify_assets(receipt, pins, native_lane, check_disk=True)
 
     def stage_downloads(self, hub, bodies, *, manifest=None):
         def open_response(request, **_kwargs):

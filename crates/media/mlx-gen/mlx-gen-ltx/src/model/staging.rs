@@ -58,7 +58,11 @@ impl Ltx {
     /// applying any LoRA/LoKr adapters (sc-2687/sc-2393). Called per-generate AFTER the text encoder is
     /// freed (sc-10976), so the 24 GB TE and the DiT never co-reside. LoRA is a forward-time residual
     /// over the (quantized/dense) base; `pass_scales` carries one strength per distilled denoise pass.
-    pub(super) fn build_transformer(&self, req: &GenerationRequest) -> Result<AvDiT> {
+    pub(super) fn build_transformer(
+        &self,
+        req: &GenerationRequest,
+        clip_adapter: Option<&mlx_gen::gen_core::PinnedWeightsFile>,
+    ) -> Result<AvDiT> {
         let plan = crate::weight_plan::transformer_plan(true);
         let source = WeightsSource::File(self.transformer_path.clone());
         let cancel = mlx_gen::CancelFlag::new();
@@ -121,14 +125,24 @@ impl Ltx {
                     crate::pipeline::NUM_DENOISE_PASSES,
                 )?;
             } else {
-                crate::adapters::apply_ltx_adapters(
+                crate::adapters::apply_ltx_adapters_for_guide(
                     &mut transformer,
                     &self.adapters,
                     crate::pipeline::NUM_DENOISE_PASSES,
+                    clip_adapter,
                 )?;
             }
         }
         Ok(transformer)
+    }
+
+    pub(super) fn encode_text_context(
+        &self,
+        encoder: &StagedTextEncoder,
+        prompt: &str,
+    ) -> Result<(Array, Array)> {
+        let (ids, mask) = self.tokenizer.encode(prompt, MAX_PROMPT_TOKENS)?;
+        encoder.encode_av(&ids, &mask)
     }
 
     /// Stage the text phase (sc-10976): build the Gemma TE, run the optional prompt enhancer + the
@@ -170,15 +184,13 @@ impl Ltx {
             on_progress,
             || -> std::result::Result<_, mlx_gen::Error> {
                 let prompt = enhanced.as_deref().unwrap_or(req.prompt.as_str());
-                let (ids, mask) = self.tokenizer.encode(prompt, MAX_PROMPT_TOKENS)?;
-                let (video_ctx, audio_ctx) = te.encode_av(&ids, &mask)?;
+                let (video_ctx, audio_ctx) = self.encode_text_context(&te, prompt)?;
                 let negative = if self.transformer_variant().is_dev() {
                     let prompt = req
                         .negative_prompt
                         .as_deref()
                         .unwrap_or(DEFAULT_NEGATIVE_PROMPT);
-                    let (ids, mask) = self.tokenizer.encode(prompt, MAX_PROMPT_TOKENS)?;
-                    let (video, audio) = te.encode_av(&ids, &mask)?;
+                    let (video, audio) = self.encode_text_context(&te, prompt)?;
                     Some((video, audio))
                 } else {
                     None
@@ -186,10 +198,8 @@ impl Ltx {
                 // Only the video context is read: NAG guides the video text cross-attention.
                 let nag = match nag_config {
                     Some(config) => {
-                        let (ids, mask) = self
-                            .tokenizer
-                            .encode(&config.negative_prompt, MAX_PROMPT_TOKENS)?;
-                        let (video, _audio) = te.encode_av(&ids, &mask)?;
+                        let (video, _audio) =
+                            self.encode_text_context(&te, &config.negative_prompt)?;
                         mlx_gen::exec_policy::materialize_all([&video])?;
                         Some(LtxNagText::new(video, config.clone()))
                     }

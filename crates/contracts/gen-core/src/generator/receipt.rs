@@ -1,5 +1,6 @@
 //! Keep reader publication attached to the loaded provider, including request-time materialization.
 use super::*;
+use crate::video_windows::{VideoWindowRequest, VideoWindowRun, VideoWindowSink};
 use crate::{CheckpointReceiptScope, MemoryRunHandle, PhaseObserver, PreparedMemoryExecution};
 
 pub(crate) struct ReceiptGenerator {
@@ -156,6 +157,21 @@ impl Generator for ReceiptGenerator {
                 observer,
                 on_progress,
             )
+        })
+    }
+    fn supports_video_windows(&self) -> bool {
+        self.inner.supports_video_windows()
+    }
+    fn generate_video_windows(
+        &self,
+        req: &GenerationRequest,
+        job: &VideoWindowRequest,
+        sink: &mut dyn VideoWindowSink,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<VideoWindowRun> {
+        self.scope.with_prepared(|| {
+            self.inner
+                .generate_video_windows(req, job, sink, on_progress)
         })
     }
     fn generate_streaming(

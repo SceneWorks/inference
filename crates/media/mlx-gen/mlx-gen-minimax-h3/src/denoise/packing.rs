@@ -41,7 +41,7 @@
 //! | [`RowClass::Video`] | target video **and text** | the video schedule's `t` |
 //! | [`RowClass::Audio`] | target audio | the audio schedule's `t` |
 //! | [`RowClass::ConditionVideo`] | `fl2va` keyframe anchors | `max(video_t, 0.999)` |
-//! | [`RowClass::ConditionAudio`] | `ref2va` reference soundtrack | `1.0` |
+//! | [`RowClass::ConditionAudio`] | reference soundtrack and held continuation rows | `1.0` |
 //!
 //! **Text rows take the VIDEO timestep, not `1.0`.** They are simply never overwritten by any of
 //! the three assignments, so they keep the default fill. [`crate::dit::adaln`]'s module docs and
@@ -98,8 +98,20 @@ pub enum RowClass {
     Audio = 1,
     /// `fl2va` keyframe conditioning rows — `max(video_t, 0.999)`.
     ConditionVideo = 2,
-    /// `ref2va` reference-soundtrack rows — `1.0`.
+    /// Clean rows, originally used by the `ref2va` reference soundtrack — `1.0`.
     ConditionAudio = 3,
+}
+
+impl RowClass {
+    /// The existing constant AdaLN coordinate for any clean conditioning or held row.
+    pub(crate) const CLEAN: Self = Self::ConditionAudio;
+}
+
+#[derive(Debug, Clone)]
+struct TargetAnchorRows {
+    frame: usize,
+    video: std::ops::Range<usize>,
+    audio: std::ops::Range<usize>,
 }
 
 /// One assembled packed sequence's structure — everything about the rows, and nothing about their
@@ -119,6 +131,8 @@ pub struct PackedLayout {
     seq_len: i32,
     position_ids: Array,
     position_rows: Vec<[f64; 3]>,
+    timeline_trailing_time: Option<f64>,
+    target_anchors: Vec<TargetAnchorRows>,
     token_tags: Array,
     row_classes: Array,
     video_indices: Vec<i32>,
@@ -334,6 +348,8 @@ impl PackedLayout {
             seq_len,
             position_ids,
             position_rows,
+            timeline_trailing_time: None,
+            target_anchors: Vec::new(),
             condition_spans,
             token_tags: Array::from_slice(&tags, &[seq_len]),
             row_classes: Array::from_slice(&classes, &[seq_len]),
@@ -534,6 +550,7 @@ impl PackedLayout {
         let mut rows: Vec<[f64; 3]> = text_position_ids(num_text_tokens)?;
         let mut video_indices: Vec<i32> = Vec::new();
         let mut audio_indices: Vec<i32> = Vec::new();
+        let mut target_anchors = Vec::with_capacity(anchors.len());
         let mut condition_spans = Vec::new();
         let mut cursor = num_text_tokens;
 
@@ -557,11 +574,17 @@ impl PackedLayout {
             if cursor > video_start {
                 condition_spans.push(video_start as usize..cursor as usize);
             }
+            let audio_start = cursor;
             for row in audio_rows {
                 audio_indices.push(cursor);
                 rows.push(row);
                 cursor += 1;
             }
+            target_anchors.push(TargetAnchorRows {
+                frame: a.frame_idx,
+                video: video_start as usize..audio_start as usize,
+                audio: audio_start as usize..cursor as usize,
+            });
         }
 
         // --- then the reference blocks, in packed order (audio first within a block) -------------
@@ -616,7 +639,7 @@ impl PackedLayout {
         video_indices.extend(video_start..seq_len);
         let text_indices: Vec<i32> = (0..num_text_tokens).collect();
 
-        Self::assemble(
+        let mut layout = Self::assemble(
             geometry,
             num_text_tokens,
             audio_channels,
@@ -631,7 +654,9 @@ impl PackedLayout {
             video_indices,
             audio_indices,
             text_indices,
-        )
+        )?;
+        layout.target_anchors = target_anchors;
+        Ok(layout)
     }
 
     /// Packed conditioning segments [`Self::veda_layout`] leaves as dense globals, each with
@@ -750,6 +775,152 @@ impl PackedLayout {
         &self.row_classes
     }
 
+    /// The packed clock's media origin after text and references.
+    pub(crate) fn media_origin(&self) -> f64 {
+        self.position_rows[self.generated_video_rows()[0] as usize][0]
+    }
+
+    /// Give every target row a stable timeline position even when window prompts differ in
+    /// token count. Target-bound anchors share the same global clock, while text and independent
+    /// reference blocks retain their existing positions.
+    pub(crate) fn place_window_targets(
+        &mut self,
+        media_origin: f64,
+        window: &gen_core_h3::h3_windows::H3Window,
+    ) -> Result<()> {
+        let shift_anchor = |rows: &mut [[f64; 3]], origin| {
+            if let Some(first) = rows.first() {
+                let start = first[0];
+                for row in rows {
+                    row[0] = origin + (row[0] - start);
+                }
+            }
+        };
+        for anchor in &self.target_anchors {
+            shift_anchor(
+                &mut self.position_rows[anchor.video.clone()],
+                media_origin + window.condition_video_time(anchor.frame)?,
+            );
+            shift_anchor(
+                &mut self.position_rows[anchor.audio.clone()],
+                media_origin + window.condition_audio_time(anchor.frame)?,
+            );
+        }
+        let video = &self.video_indices[self.num_condition_video_rows as usize..];
+        for (plane, rows) in video.chunks_exact(self.rows_per_frame as usize).enumerate() {
+            let time = media_origin + window.video_latent_time(plane)?;
+            for &row in rows {
+                self.position_rows[row as usize][0] = time;
+            }
+        }
+        let audio = &self.audio_indices[self.num_condition_audio_rows as usize..];
+        for (index, &row) in audio.iter().enumerate() {
+            let latent = index % self.geometry.num_audio_latents as usize;
+            self.position_rows[row as usize][0] =
+                media_origin + window.audio_latent_time(latent)?;
+        }
+        self.timeline_trailing_time =
+            Some(media_origin + window.video_latent_time(window.video_latents.len())?);
+        self.position_ids = to_array(&self.position_rows)?;
+        Ok(())
+    }
+
+    /// Append a model-only clean video plane after the target timeline, preserving every
+    /// existing packed index and rotary coordinate. In the modality-local video block, the
+    /// added plane is the last conditioning block immediately before the generated rows.
+    pub(crate) fn with_trailing_scene(&self) -> Result<Self> {
+        let generated = self.generated_video_rows();
+        let stride = self.rows_per_frame as usize;
+        let first = generated[0] as usize;
+        let mut positions = self.position_rows.clone();
+        let time = self
+            .timeline_trailing_time
+            .unwrap_or_else(|| positions[first][0] + self.geometry.video_rope_span());
+        positions.extend(
+            self.position_rows[first..first + stride]
+                .iter()
+                .map(|&[_, h, w]| [time, h, w]),
+        );
+        let new_len = self.seq_len + self.rows_per_frame;
+        let mut index = self.video_indices.clone();
+        index.splice(
+            self.num_condition_video_rows as usize..self.num_condition_video_rows as usize,
+            self.seq_len..new_len,
+        );
+        let mut result = Self::assemble(
+            self.geometry,
+            self.num_text_tokens,
+            self.audio_channels,
+            self.rows_per_frame,
+            self.num_condition_video_rows + self.rows_per_frame,
+            self.num_condition_audio_rows,
+            new_len,
+            to_array(&positions)?,
+            positions,
+            // A fixed appended plane stays a dense global under Veda. Its position follows
+            // the last tiled span, which must continue to be the generated video.
+            self.condition_spans.clone(),
+            &mlx_gen::array::host_i32(&self.token_tags)?[..self.num_text_tokens as usize],
+            index,
+            self.audio_indices.clone(),
+            self.text_indices.clone(),
+        )?;
+        let mut classes = mlx_gen::array::host_i32(&self.row_classes)?;
+        classes.resize(new_len as usize, RowClass::CLEAN as i32);
+        result.row_classes = Array::from_slice(&classes, &[new_len]);
+        Ok(result)
+    }
+
+    /// Derive one call's classes from the ordinary layout, preserving the solver's clean hold
+    /// classes and remapping only explicitly noised or swapped generated-video rows.
+    pub(crate) fn protection_row_classes(
+        &self,
+        noised: Option<std::ops::Range<usize>>,
+        clean_front: bool,
+    ) -> Result<Array> {
+        if noised.is_none() && !clean_front {
+            return Ok(self.row_classes.clone());
+        }
+        let mut classes = mlx_gen::array::host_i32(&self.row_classes)?;
+        let generated = self.generated_video_rows();
+        if let Some(noised) = noised {
+            for &row in generated.get(noised).ok_or_else(|| {
+                Error::Msg("minimax-h3 protection: noised rows exceed the video suffix".into())
+            })? {
+                classes[row as usize] = RowClass::Video as i32;
+            }
+        }
+        if clean_front {
+            for &row in &generated[..self.rows_per_frame as usize] {
+                classes[row as usize] = RowClass::CLEAN as i32;
+            }
+        }
+        Ok(Array::from_slice(&classes, &[self.seq_len]))
+    }
+
+    /// Assign clean AdaLN time to held targets without changing modality, coordinates or ownership.
+    pub(crate) fn mark_clean_targets(
+        &mut self,
+        video: impl IntoIterator<Item = std::ops::Range<i32>>,
+        audio: impl IntoIterator<Item = std::ops::Range<i32>>,
+    ) -> Result<()> {
+        let mut classes = mlx_gen::array::host_i32(&self.row_classes)?;
+        mark_clean_rows(
+            &mut classes,
+            &self.video_indices,
+            self.num_condition_video_rows,
+            video,
+        )?;
+        mark_clean_rows(
+            &mut classes,
+            &self.audio_indices,
+            self.num_condition_audio_rows,
+            audio,
+        )?;
+        self.row_classes = Array::from_slice(&classes, &[self.seq_len]);
+        Ok(())
+    }
+
     /// Rows the video stream owns: conditioning anchors first, then the target rows.
     pub fn video_indices(&self) -> &[i32] {
         &self.video_indices
@@ -849,6 +1020,25 @@ impl PackedLayout {
     }
 }
 
+fn mark_clean_rows(
+    classes: &mut [i32],
+    owners: &[i32],
+    prefix: i32,
+    ranges: impl IntoIterator<Item = std::ops::Range<i32>>,
+) -> Result<()> {
+    for span in ranges {
+        if span.start < prefix || span.end < span.start || span.end as usize > owners.len() {
+            return Err(Error::Msg(
+                "minimax-h3 continuity: clean hold must fit the generated rows".into(),
+            ));
+        }
+        for &row in &owners[span.start as usize..span.end as usize] {
+            classes[row as usize] = RowClass::CLEAN as i32;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,6 +1056,95 @@ mod tests {
     fn layout(anchors: &[KeyframeAnchor]) -> PackedLayout {
         let geometry = JointGeometry::new(TEST_FRAMES, 4, 6).unwrap();
         PackedLayout::build(geometry, [1, 2, 2], &[TEXT_TAG; 5], 2, anchors).unwrap()
+    }
+
+    #[test]
+    fn continuous_anchors_follow_the_later_window_clock_and_logical_end() {
+        use crate::reference::ReferenceKind;
+        use gen_core_h3::h3_windows::H3Window;
+
+        let geometry = JointGeometry::new(TEST_FRAMES, 4, 6).unwrap();
+        let references = [ReferenceLatentGeometry {
+            kind: ReferenceKind::Video,
+            num_latent_frames: 2,
+            latent_height: 4,
+            latent_width: 6,
+            num_audio_latents: 8,
+        }];
+        let first = PackedLayout::build_composed(
+            geometry,
+            [1, 2, 2],
+            &[TEXT_TAG; 5],
+            2,
+            &[],
+            &references,
+            &[2],
+        )
+        .unwrap();
+        let anchors = [
+            AnchorLatentGeometry {
+                frame_idx: 17,
+                num_latent_frames: 3,
+                num_audio_latents: 4,
+                audio_channels: 2,
+            },
+            AnchorLatentGeometry {
+                // The last visible frame is local 112, though the physical clip ends at 123.
+                frame_idx: 112,
+                num_latent_frames: 1,
+                num_audio_latents: 0,
+                audio_channels: 0,
+            },
+        ];
+        let mut later = PackedLayout::build_composed(
+            geometry,
+            [1, 2, 2],
+            &[TEXT_TAG; 13],
+            2,
+            &anchors,
+            &references,
+            &[2],
+        )
+        .unwrap();
+        let original = later.position_rows.clone();
+        let anchor_rows = later.target_anchors.clone();
+        let window = H3Window {
+            index: 2,
+            start_frame: 170,
+            frames: TEST_FRAMES as usize,
+            prompt: "a longer caption in the last window".into(),
+            seed: 1,
+            video_latents: 50..87,
+            audio_latents: 283..490,
+            output_frames: 192..283,
+        };
+        later
+            .place_window_targets(first.media_origin(), &window)
+            .unwrap();
+        let guide = &anchor_rows[0];
+        let end = &anchor_rows[1];
+        assert_eq!(
+            later.position_rows[guide.video.start][0],
+            first.media_origin() + window.condition_video_time(17).unwrap()
+        );
+        assert_eq!(
+            later.position_rows[guide.audio.start][0],
+            first.media_origin() + window.condition_audio_time(17).unwrap()
+        );
+        assert_eq!(
+            later.position_rows[end.video.start][0],
+            first.media_origin() + window.condition_video_time(112).unwrap()
+        );
+        assert_ne!(
+            later.position_rows[end.video.start][0],
+            first.media_origin() + window.condition_video_time(123).unwrap()
+        );
+        let references = end.video.end..later.generated_audio_rows()[0] as usize;
+        assert_eq!(
+            later.position_rows[references.clone()],
+            original[references]
+        );
+        assert_eq!(later.position_rows[..13], original[..13]);
     }
 
     #[test]
@@ -1235,6 +1514,77 @@ mod tests {
         assert_eq!(t[RowClass::ConditionAudio as usize], 1.0);
         // Once the video schedule passes 0.999 the anchors follow it.
         assert_eq!(PackedLayout::row_timesteps(0.9995, 0.7)[2], 0.9995);
+    }
+
+    #[test]
+    fn trailing_scene_preserves_every_original_packed_row() {
+        let original = layout(&[KeyframeAnchor::First]);
+        let trailing = original.with_trailing_scene().unwrap();
+        let stride = original.rows_per_frame() as usize;
+        let start = original.seq_len() as usize;
+        assert_eq!(trailing.seq_len() as usize, start + stride);
+        assert_eq!(&trailing.position_rows[..start], &original.position_rows);
+        assert_eq!(
+            trailing.generated_video_rows(),
+            original.generated_video_rows()
+        );
+        assert_eq!(
+            trailing.generated_audio_rows(),
+            original.generated_audio_rows()
+        );
+        assert_eq!(trailing.text_indices(), original.text_indices());
+        let prefix = original.num_condition_video_rows() as usize;
+        let added = &trailing.video_indices()[prefix..prefix + stride];
+        assert!(added.iter().copied().eq(start as i32..trailing.seq_len()));
+        let target = original.generated_video_rows()[0] as usize;
+        let time = original.position_rows[target][0] + original.geometry().video_rope_span();
+        for (i, [t, h, w]) in trailing.position_rows[start..].iter().copied().enumerate() {
+            assert_eq!(t, time);
+            assert_eq!([h, w], original.position_rows[target + i][1..]);
+        }
+        let old_classes = original.row_classes().as_slice::<i32>();
+        let classes = trailing.row_classes().as_slice::<i32>();
+        assert_eq!(&classes[..start], old_classes);
+        assert!(classes[start..]
+            .iter()
+            .all(|&class| class == RowClass::CLEAN as i32));
+        assert_eq!(trailing.condition_spans, original.condition_spans);
+    }
+
+    #[test]
+    fn held_targets_use_clean_time_without_changing_other_rows() {
+        let mut layout = layout(&[KeyframeAnchor::First]);
+        let original = layout.row_classes().as_slice::<i32>().to_vec();
+        let original_tags = layout.token_tags().as_slice::<i32>().to_vec();
+        let prefix = layout.num_condition_video_rows();
+        let last = layout.video_indices().len() as i32 - 1;
+        let selected = [
+            layout.video_indices()[prefix as usize],
+            layout.video_indices()[last as usize],
+            layout.audio_indices()[1],
+            layout.audio_indices()[2],
+        ];
+        assert!(layout
+            .mark_clean_targets(std::iter::once(0..1), [])
+            .is_err());
+        layout
+            .mark_clean_targets([prefix..prefix + 1, last..last + 1], std::iter::once(1..3))
+            .unwrap();
+        let classes = layout.row_classes().as_slice::<i32>();
+        for (row, &before) in original.iter().enumerate() {
+            let expected = if selected.contains(&(row as i32)) {
+                RowClass::CLEAN as i32
+            } else {
+                before
+            };
+            assert_eq!(classes[row], expected, "packed row {row}");
+        }
+        assert_eq!(layout.token_tags().as_slice::<i32>(), original_tags);
+        assert_eq!(layout.num_condition_video_rows(), prefix);
+        assert_eq!(
+            PackedLayout::row_timesteps(0.0, 0.25)[RowClass::CLEAN as usize],
+            1.0
+        );
     }
 
     /// Tags and classes are assigned per row, and the conditioning anchors are tagged **video**

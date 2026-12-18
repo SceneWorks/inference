@@ -159,9 +159,9 @@ use crate::denoise::{JointSchedule, AUDIO_SIGMA_SHIFT, MINIMAX_H3_FPS, VIDEO_SIG
 use crate::dit::model::{JointDit, MiniMaxH3Dit, PreparedJointDit};
 use crate::dit::positions::KeyframeAnchor;
 use crate::pipeline::{
-    decoded_frames_to_images, fit_audio_to_video, fl2va_layout, initial_latents,
-    prepend_condition_rows, render_latents_with_observer, resolve_geometry, t2va_layout,
-    RequestGeometry, CANVAS_SHORT_EDGE, MAX_CANVAS_EDGE, SPATIAL_STRIDE,
+    decoded_frames_to_images, fl2va_layout, initial_latents, prepend_condition_rows,
+    render_latents_with_continuity, resolve_geometry, t2va_layout, RequestGeometry,
+    CANVAS_SHORT_EDGE, MAX_CANVAS_EDGE, SPATIAL_STRIDE,
 };
 use crate::reference::{Ref2VaReference, Ref2VaReferences, VideoReference};
 use crate::text_encoder::{
@@ -632,6 +632,7 @@ pub(crate) fn route_video() -> gen_core::RouteRecord {
                 gen_core::FamilyExtensionKind::H3Veda,
                 gen_core::FamilyExtensionKind::H3Reference,
                 gen_core::FamilyExtensionKind::H3RefMods,
+                gen_core::FamilyExtensionKind::H3Continuity,
             ],
             memory_contract: Some(crate::memory_strategy::video_memory_contract_spec()),
             ..Default::default()
@@ -701,6 +702,8 @@ struct VideoWarm {
     /// The per-component warm weights of the current resident request, recorded beside each slot
     /// it fills.
     priced: Option<crate::memory_strategy::VideoWarmWeights>,
+    /// Present only when every retained component has an authenticated carry identity.
+    continuity_weights: Option<(&'static str, [u8; 32])>,
 }
 
 impl VideoWarm {
@@ -770,6 +773,8 @@ pub struct MiniMaxH3 {
     dtype: DType,
     offload: OffloadPolicy,
     load_shape: candle_gen::gen_core::LoadShape,
+    /// Source information for deriving the identity of opted-in continuity state.
+    continuity_source: LoadSpec,
     contract: MemoryProviderContract,
     /// The staged adapter specs, held as **paths and strengths** rather than tensors — the same
     /// discipline the rest of this struct keeps. They are read once per render, in
@@ -989,6 +994,7 @@ impl MiniMaxH3 {
             // **Not `spec.offload_policy`.** See [`OFFLOAD_POLICY`] and the module docs.
             offload: OFFLOAD_POLICY,
             load_shape: spec.load_shape,
+            continuity_source: spec.clone(),
             contract: crate::memory_strategy::contract_for(spec)?,
             adapters: spec.adapters.clone(),
             veda_report: Default::default(),
@@ -1122,6 +1128,19 @@ impl MiniMaxH3 {
                  `{BASE_DIT_PARTITION}` and `{REFERENCE_DIT_PARTITION}`"
             )))
         }
+    }
+
+    fn continuity_weights_seal(
+        &self,
+        task: MiniMaxH3Task,
+    ) -> gen_core::Result<gen_core_h3::h3_continuity::H3CarryWeightSeal> {
+        // A staged reference DiT can be outside the LoadSpec inventory, beside its base DiT.
+        let mut effective = vec![("selected_dit", self.partition_dir(task.partition())?)];
+        if matches!(self.continuity_source.weights, WeightsSource::File(_)) {
+            // This provider resolves the codec, tokenizer and unstaged components beside the file.
+            effective.push(("snapshot", self.root.as_path()));
+        }
+        gen_core_h3::h3_continuity::seal_weights_with_sources(&self.continuity_source, &effective)
     }
 
     /// Read only the selected partition's JSON header, before any conditioner/VAE weights.
@@ -1365,21 +1384,56 @@ impl MiniMaxH3 {
     /// [`Self::render`], clearing the warm set after a render that failed once it reached the
     /// device: an out-of-memory load among the failures leaves no half-built warm set behind for
     /// the next request to inherit. A request refused before the warm decision (validation,
-    /// geometry, steps) leaves the set alone, and a cancelled render keeps what it loaded.
+    /// geometry, steps) leaves the set alone. An ordinary cancelled render keeps what it loaded.
+    /// A cancelled continuity render has not verified its sources and must release the warm set.
     fn generate_impl(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<(
+        GenerationOutput,
+        Option<gen_core_h3::h3_continuity::H3CarryPublication>,
+    )> {
         let reached_device = std::cell::Cell::new(false);
-        let result = self.render(req, &reached_device, on_progress);
+        let uses_continuity = uses_continuity(req);
+        let mut continuity = None;
+        let result = self
+            .render(req, &reached_device, &mut continuity, false, on_progress)
+            .and_then(|rendered| {
+                let windows::VideoRender::Complete(output) = rendered else {
+                    return Err(CandleError::Msg(format!(
+                        "{MODEL_ID}: video render did not finish"
+                    )));
+                };
+                let output = *output;
+                let Some(continuity) = continuity else {
+                    return Ok((output, None));
+                };
+                if req.cancel.is_cancelled() {
+                    return Err(CandleError::Canceled);
+                }
+                continuity.weights.verify_unchanged()?;
+                Ok((output, continuity.into_publication()?))
+            });
         if reached_device.get()
-            && matches!(&result, Err(error) if !matches!(error, CandleError::Canceled))
+            && matches!(&result, Err(error) if uses_continuity || !matches!(error, CandleError::Canceled))
         {
             *candle_gen::lock_recover(&self.warm) = VideoWarm::default();
             if let Err(release) = crate::dit::release_device_memory(&self.device) {
                 tracing::warn!(%release, "minimax-h3: releasing the warm set after a failed render");
             }
+        }
+        if result.is_ok() {
+            let report = self.veda_report.borrow();
+            candle_gen::execution::policy(
+                "h3_veda_completed",
+                serde_json::json!({
+                    "kernel": report.kernel, "predictor": report.predictor, "plan": report.plan,
+                    "exact_plan": report.exact_plan, "execution_grid": report.execution_grid,
+                    "plan_grid": report.plan_grid, "sparse_calls": report.sparse_calls,
+                    "dense_calls": report.dense_calls, "dense_fallback": report.fallback_reason.is_some()
+                }),
+            );
         }
         result
     }
@@ -1392,16 +1446,32 @@ impl MiniMaxH3 {
         req: &GenerationRequest,
         task: MiniMaxH3Task,
         evaluations: usize,
+        continuity: Option<&crate::continuity::RenderContinuity>,
         warm: &mut VideoWarm,
     ) -> Result<bool> {
+        let identity = continuity.map(|carry| (task.partition(), carry.plan.weights()));
+        if let Some(identity) = identity {
+            if !warm.is_empty() && warm.continuity_weights != Some(identity) {
+                let stale = warm
+                    .continuity_weights
+                    .is_some_and(|(partition, _)| partition == task.partition());
+                *warm = VideoWarm::default();
+                crate::dit::release_device_memory(&self.device)?;
+                if stale {
+                    return Err(CandleError::Msg(format!(
+                        "{MODEL_ID}: cached continuity weights or codec changed; retry with freshly loaded weights"
+                    )));
+                }
+            }
+        }
+        let continuity_device_bytes = continuity.map_or(0, |carry| carry.device_bytes);
         let keep = crate::warm::keeps_components_warm(req)
             && crate::residency::current().is_none()
-            && self.warm_set_fits_now(req, task, evaluations, warm);
-        if !keep && !warm.is_empty() {
-            *warm = VideoWarm::default();
-            crate::dit::release_device_memory(&self.device)?;
-            tracing::info!("minimax-h3: released the warm components for a staged request");
+            && self.warm_set_fits_now(req, task, evaluations, continuity_device_bytes, warm);
+        if !keep {
+            self.evict_staged_warm(warm)?;
         }
+        warm.continuity_weights = if keep { identity } else { None };
         if keep {
             // Components this request does not use are not part of its warm estimate, so they are
             // released rather than held unpriced: the vision tower without keyframes or references,
@@ -1429,6 +1499,15 @@ impl MiniMaxH3 {
         Ok(keep)
     }
 
+    fn evict_staged_warm(&self, warm: &mut VideoWarm) -> Result<()> {
+        if !warm.is_empty() {
+            *warm = VideoWarm::default();
+            crate::dit::release_device_memory(&self.device)?;
+            tracing::info!("minimax-h3: released the warm components for a staged request");
+        }
+        Ok(())
+    }
+
     /// Whether this request's warm set fits the device now, logging the figures the decision used.
     /// `false` when the source's headers cannot price it.
     fn warm_set_fits_now(
@@ -1436,6 +1515,7 @@ impl MiniMaxH3 {
         req: &GenerationRequest,
         task: MiniMaxH3Task,
         evaluations: usize,
+        continuity_device_bytes: u64,
         warm: &mut VideoWarm,
     ) -> bool {
         let estimate = self.task_dit_config(task).and_then(|cfg| {
@@ -1445,6 +1525,7 @@ impl MiniMaxH3 {
                 cfg.hidden_size as u64,
                 req,
                 evaluations,
+                continuity_device_bytes,
             )
             .map_err(|e| CandleError::Msg(e.to_string()))
         });
@@ -1510,8 +1591,10 @@ impl MiniMaxH3 {
         &self,
         req: &GenerationRequest,
         reached_device: &std::cell::Cell<bool>,
+        continuity: &mut Option<crate::continuity::RenderContinuity>,
+        prepare_window: bool,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<windows::VideoRender> {
         let _stream_request =
             crate::residency::RequestGuard::enter(req, self.load_shape, &self.device)?;
         *self.veda_report.borrow_mut() = candle_gen::gen_core::VedaExecutionReport {
@@ -1523,13 +1606,18 @@ impl MiniMaxH3 {
                 .is_some_and(|v| v.enabled),
             ..Default::default()
         };
-        Generator::validate(self, req)?;
+        *continuity = self.validate_video_request_mode(req, prepare_window)?;
         // SW-7522: the request's active NAG, `None` when it is off (phi or alpha 0).
         let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
         if req.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
         let geometry = self.request_geometry(req)?;
+        let output_audio_samples = continuity
+            .as_ref()
+            .map(|carry| carry.plan.output_audio_samples(AUDIO_SAMPLE_RATE))
+            .transpose()?
+            .unwrap_or_else(|| geometry.delivered_audio_samples());
         let evaluations = req.steps.unwrap_or(DEFAULT_STEPS);
         if evaluations > MAX_STEPS {
             return Err(CandleError::Msg(format!(
@@ -1546,6 +1634,13 @@ impl MiniMaxH3 {
         let schedule =
             JointSchedule::with_shifts(evaluations as usize + 1, video_shift, AUDIO_SIGMA_SHIFT)?;
         let seed = resolve_seed(req);
+        if let Some(carry) = continuity.as_mut() {
+            carry.weights.verify_unchanged()?;
+            // The checkpoint is guidance-distilled and uses a single unguided forward.
+            carry
+                .plan
+                .record_sampling(seed, schedule.num_evals(), 1.0, video_shift);
+        }
 
         // --- 1. conditioning -----------------------------------------------------------------
         let keyframes = req.keyframes();
@@ -1567,8 +1662,14 @@ impl MiniMaxH3 {
         // request releases them first, so its staged phases have the device to themselves.
         let mut warm = candle_gen::lock_recover(&self.warm);
         reached_device.set(true);
-        let keep = self.decide_warm(req, task, schedule.num_evals(), &mut warm)?;
-        if resolution.is_composed() {
+        let keep = self.decide_warm(
+            req,
+            task,
+            schedule.num_evals(),
+            continuity.as_ref(),
+            &mut warm,
+        )?;
+        if resolution.is_composed() || (prepare_window && !keyframes.is_empty()) {
             return self.generate_composed(
                 req,
                 &resolution,
@@ -1577,7 +1678,10 @@ impl MiniMaxH3 {
                 &geometry,
                 &schedule,
                 seed,
+                output_audio_samples,
+                continuity.as_mut(),
                 (&mut warm, keep),
+                prepare_window,
                 on_progress,
             );
         }
@@ -1655,6 +1759,24 @@ impl MiniMaxH3 {
             return Err(CandleError::Canceled);
         }
 
+        let make_layout = || {
+            if anchors.is_empty() {
+                t2va_layout(&geometry, context.dims()[1], patch, &self.device)
+            } else {
+                fl2va_layout(&geometry, &text_tags, &anchors, patch, &self.device)
+            }
+        };
+        if prepare_window {
+            let layout = make_layout()?;
+            return Ok(windows::VideoRender::conditioning(
+                layout,
+                context,
+                condition_rows,
+                None,
+                blurred_rows,
+            ));
+        }
+
         // --- 2. denoise -----------------------------------------------------------------------
         // The warm DiT when it serves this task and schedule; else, through the adapter seam, at
         // the partition THIS task selected — so `ref2va` (sc-17157) gets the staged LoRA folded
@@ -1675,16 +1797,19 @@ impl MiniMaxH3 {
             }
         };
         debug_assert_eq!(patch, prepared.dit().config().patch_size);
-        let layout = if anchors.is_empty() {
-            t2va_layout(&geometry, context.dims()[1], patch, &self.device)?
-        } else {
-            fl2va_layout(&geometry, &text_tags, &anchors, patch, &self.device)?
-        };
+        let mut layout = make_layout()?;
         PackedBreakdown::of(&layout, &text_tags).log(task);
         let (video_rows, audio_rows) = initial_latents(&geometry, patch, seed, &self.device)?;
         // The anchors LEAD the video row stream; the scheduler then writes only the tail.
         let video_rows = prepend_condition_rows(&layout, condition_rows.as_ref(), &video_rows)?;
+        let held = continuity
+            .as_ref()
+            .map(|c| crate::continuity::HeldRows::new(&c.plan, &mut layout, &video_rows))
+            .transpose()?;
         let mut model = JointDit::from_prepared(prepared, layout.clone(), &context)?;
+        if let Some(carry) = continuity.as_ref() {
+            model.set_protection(&carry.plan, &video_rows, schedule.num_evals())?;
+        }
         // Per-layer (and, on the budgeted fallback, per-attention-chunk) cancellation: a forward
         // over a long packed sequence is minutes, far too coarse for a step-boundary check alone.
         model.set_cancel(&req.cancel);
@@ -1735,7 +1860,7 @@ impl MiniMaxH3 {
             _ => None,
         };
         let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
-        let rendered = render_latents_with_observer(
+        let rendered = render_latents_with_continuity(
             &mut curved,
             &layout,
             &schedule,
@@ -1747,9 +1872,12 @@ impl MiniMaxH3 {
             &mut on_step,
             h3_terminal_telemetry
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
+            held,
+            continuity.as_mut(),
         )?;
         phase.done();
         drop(curved);
+        model.record_protection_execution();
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry =
                 Some(probe.finish(if self.device.is_cuda() {
@@ -1780,7 +1908,7 @@ impl MiniMaxH3 {
         #[cfg(test)]
         if self.fixture {
             let frames = geometry.joint.num_frames;
-            return Ok(GenerationOutput::Video {
+            return Ok(windows::VideoRender::complete(GenerationOutput::Video {
                 frames: crate::render_fixture::decode_video(frames, &rendered.video)?,
                 fps: MINIMAX_H3_FPS as u32,
                 audio: Some(finish_audio(
@@ -1789,8 +1917,9 @@ impl MiniMaxH3 {
                         frames * AUDIO_SAMPLE_RATE as usize / MINIMAX_H3_FPS as usize,
                     )?,
                     &geometry,
+                    output_audio_samples,
                 )?),
-            });
+            }));
         }
         let phase = PhaseLog::start("video_vae_decode");
         let frames = {
@@ -1835,7 +1964,7 @@ impl MiniMaxH3 {
             track?
         };
         phase.done();
-        let audio = finish_audio(audio, &geometry)?;
+        let audio = finish_audio(audio, &geometry, output_audio_samples)?;
         if frames.len() != geometry.joint.num_frames {
             return Err(CandleError::Msg(format!(
                 "{MODEL_ID}: decoded {} frames for a {}-frame request",
@@ -1843,11 +1972,11 @@ impl MiniMaxH3 {
                 geometry.joint.num_frames
             )));
         }
-        Ok(GenerationOutput::Video {
+        Ok(windows::VideoRender::complete(GenerationOutput::Video {
             frames,
             fps: MINIMAX_H3_FPS as u32,
             audio: Some(audio),
-        })
+        }))
     }
 
     /// The **composed render** (SW-6060) — every request that is not a plain `t2va` / `fl2va` one
@@ -1875,9 +2004,12 @@ impl MiniMaxH3 {
         geometry: &RequestGeometry,
         schedule: &JointSchedule,
         seed: u64,
+        output_audio_samples: usize,
+        continuity: Option<&mut crate::continuity::RenderContinuity>,
         (warm, keep): (&mut VideoWarm, bool),
+        prepare_window: bool,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> Result<GenerationOutput> {
+    ) -> Result<windows::VideoRender> {
         use crate::conditioning::{
             encode_reference_condition, keyframe_condition_rows, reference_audio_rows,
             reference_clip_to_vae_pixels, KeyframeNoise,
@@ -1913,37 +2045,40 @@ impl MiniMaxH3 {
         let num_frames = geometry.joint.num_frames;
 
         // --- 0a. anchors: first/last keyframes, then guide clips, fitted to the target canvas -----
-        let keyframes = req.keyframes();
-        let slots = if keyframes.is_empty() {
-            None
+        let mut keyframes = req.keyframes();
+        let (keyframe_images, keyframe_frames): (Vec<_>, Vec<_>) = if prepare_window {
+            keyframes.sort_by_key(|keyframe| keyframe.frame_idx);
+            keyframes
+                .iter()
+                .map(|keyframe| (keyframe.image, keyframe.frame_idx as usize))
+                .unzip()
         } else {
-            Some(keyframe_slots(&keyframes, num_frames)?)
-        };
-        let fitted_keyframes = match &slots {
-            None => Vec::new(),
-            Some(slots) => {
-                let images: Vec<&Image> =
-                    slots.order().iter().map(|&i| keyframes[i].image).collect();
-                // Beside native references every keyframe is a cover-cropped guide (upstream
-                // AddGuide); otherwise the fl2va fit.
-                gen_core_h3::h3_task::fit_anchor_keyframes(
-                    &images,
-                    geometry.width,
-                    geometry.height,
-                    resolution.presentation,
-                )?
-            }
-        };
-        let keyframe_frames: Vec<usize> = slots.as_ref().map_or_else(Vec::new, |slots| {
-            slots
+            let slots = keyframe_slots(&keyframes, num_frames)?;
+            let frames = slots
                 .anchors()
                 .into_iter()
-                .map(|a| match a {
-                    crate::dit::positions::KeyframeAnchor::First => 0,
-                    crate::dit::positions::KeyframeAnchor::Last => num_frames - 1,
+                .map(|anchor| match anchor {
+                    KeyframeAnchor::First => 0,
+                    KeyframeAnchor::Last => num_frames - 1,
                 })
-                .collect()
-        });
+                .collect();
+            (
+                slots
+                    .order()
+                    .iter()
+                    .map(|&index| keyframes[index].image)
+                    .collect(),
+                frames,
+            )
+        };
+        // Beside native references every keyframe is a cover-cropped guide (upstream
+        // AddGuide); otherwise use the grounded fl2va fit.
+        let fitted_keyframes = gen_core_h3::h3_task::fit_anchor_keyframes(
+            &keyframe_images,
+            geometry.width,
+            geometry.height,
+            resolution.presentation,
+        )?;
         let guide_clips = gen_core_h3::h3_task::request_guides(&req.conditioning);
         let guide_plans = gen_core_h3::h3_task::plan_guides(&guide_clips, num_frames)?;
         let trim = gen_core_h3::h3_task::output_trim(&guide_plans, num_frames)?;
@@ -2302,6 +2437,33 @@ impl MiniMaxH3 {
         };
         drop((condition_rows, condition_audio_rows));
 
+        let make_layout = || {
+            composed_layout(
+                geometry,
+                &text_tags,
+                &anchor_geometries,
+                &geometries,
+                &reference_audio_channels,
+                patch,
+                &self.device,
+            )
+        };
+        if prepare_window {
+            let layout = make_layout()?;
+            let blurred = if blurred_rows.is_empty() {
+                None
+            } else {
+                Some(Tensor::cat(&blurred_rows, 1)?.contiguous()?)
+            };
+            return Ok(windows::VideoRender::conditioning(
+                layout,
+                context,
+                condition_video,
+                condition_audio,
+                blurred,
+            ));
+        }
+
         // --- 3. denoise on the resolved checkpoint ----------------------------------------------
         // Through `load_task_dit`, NOT a bare `MiniMaxH3Dit::load`. sc-17157 and sc-18728 landed on
         // separate branches and met here: the reference render is the exact case the seam's doc
@@ -2320,21 +2482,20 @@ impl MiniMaxH3 {
             }
         };
         debug_assert_eq!(patch, prepared.dit().config().patch_size);
-        let layout = composed_layout(
-            geometry,
-            &text_tags,
-            &anchor_geometries,
-            &geometries,
-            &reference_audio_channels,
-            patch,
-            &self.device,
-        )?;
+        let mut layout = make_layout()?;
         PackedBreakdown::of(&layout, &text_tags).log(task);
         let (video_rows, audio_rows) = initial_latents(geometry, patch, seed, &self.device)?;
         let video_rows = prepend_condition_rows(&layout, condition_video.as_ref(), &video_rows)?;
         let audio_rows =
             prepend_condition_audio_rows(&layout, condition_audio.as_ref(), &audio_rows)?;
+        let held = continuity
+            .as_ref()
+            .map(|c| crate::continuity::HeldRows::new(&c.plan, &mut layout, &video_rows))
+            .transpose()?;
         let mut model = JointDit::from_prepared(prepared, layout.clone(), &context)?;
+        if let Some(carry) = continuity.as_ref() {
+            model.set_protection(&carry.plan, &video_rows, schedule.num_evals())?;
+        }
         // Per-layer (and, on the budgeted fallback, per-attention-chunk) cancellation: a forward
         // over a long packed sequence is minutes, far too coarse for a step-boundary check alone.
         model.set_cancel(&req.cancel);
@@ -2388,7 +2549,7 @@ impl MiniMaxH3 {
         };
         drop(blurred_rows);
         let mut curved = crate::step_curve::StepCurveVelocity::new(&mut model, curved);
-        let rendered = render_latents_with_observer(
+        let rendered = render_latents_with_continuity(
             &mut curved,
             &layout,
             schedule,
@@ -2400,9 +2561,12 @@ impl MiniMaxH3 {
             &mut on_step,
             h3_terminal_telemetry
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
+            held,
+            continuity,
         )?;
         phase.done();
         drop(curved);
+        model.record_protection_execution();
         if let Some(probe) = terminal_probe {
             self.veda_report.borrow_mut().terminal_telemetry =
                 Some(probe.finish(if self.device.is_cuda() {
@@ -2439,15 +2603,16 @@ impl MiniMaxH3 {
                         frames * AUDIO_SAMPLE_RATE as usize / MINIMAX_H3_FPS as usize,
                     )?,
                     geometry,
+                    output_audio_samples,
                 )?,
                 trim,
                 MINIMAX_H3_FPS,
             )?;
-            return Ok(GenerationOutput::Video {
+            return Ok(windows::VideoRender::complete(GenerationOutput::Video {
                 frames,
                 fps: MINIMAX_H3_FPS as u32,
                 audio: Some(audio),
-            });
+            }));
         }
         let phase = PhaseLog::start("video_vae_decode");
         let frames = {
@@ -2492,7 +2657,7 @@ impl MiniMaxH3 {
             track?
         };
         phase.done();
-        let audio = finish_audio(audio, geometry)?;
+        let audio = finish_audio(audio, geometry, output_audio_samples)?;
         if frames.len() != geometry.joint.num_frames {
             return Err(CandleError::Msg(format!(
                 "{MODEL_ID}: decoded {} frames for a {}-frame composed request",
@@ -2503,11 +2668,11 @@ impl MiniMaxH3 {
         // SW-6060: drop the guided overlap the request asked to trim, picture and sound together.
         let (frames, audio) =
             gen_core_h3::h3_task::apply_output_trim(frames, audio, trim, MINIMAX_H3_FPS)?;
-        Ok(GenerationOutput::Video {
+        Ok(windows::VideoRender::complete(GenerationOutput::Video {
             frames,
             fps: MINIMAX_H3_FPS as u32,
             audio: Some(audio),
-        })
+        }))
     }
 
     /// The `ref2va` presentation: the vision tower over every **visual** reference, spliced into
@@ -2778,8 +2943,9 @@ impl MiniMaxH3 {
 fn finish_audio(
     audio: candle_gen::gen_core::AudioTrack,
     geometry: &RequestGeometry,
+    sample_count: usize,
 ) -> Result<candle_gen::gen_core::AudioTrack> {
-    let audio = fit_audio_to_video(audio, geometry)?;
+    let audio = crate::pipeline::fit_audio_to_sample_count(audio, geometry, sample_count)?;
     if audio.sample_rate != AUDIO_SAMPLE_RATE || audio.channels != AUDIO_OUTPUT_CHANNELS {
         return Err(CandleError::Msg(format!(
             "{MODEL_ID}: the decoded soundtrack is {} Hz / {} channels, expected \
@@ -2933,6 +3099,24 @@ fn reference_short_edge_for(req: &GenerationRequest) -> Result<i32> {
     Ok(candle_gen::gen_core::effective_reference_image_short_edge(req) as i32)
 }
 
+fn record_h3_adapter_observations(loaded_adapter_count: usize) {
+    // The job-local DiT folds these adapters, but no byte-bound installation receipt survives.
+    candle_gen::execution::unobserved_adapters(
+        loaded_adapter_count,
+        "candle-gen-minimax-h3/src/model.rs",
+    );
+}
+
+fn uses_continuity(req: &GenerationRequest) -> bool {
+    req.extensions.h3.as_ref().is_some_and(|h3| {
+        h3.continuity.is_some()
+            || h3
+                .protection
+                .as_ref()
+                .is_some_and(|protection| !protection.is_identity())
+    })
+}
+
 /// The negative prompt of an active NAG request (SW-7522), encoded by the same conditioner pass as
 /// the positive caption so a staged render maps the 66 GB conditioner once. It is encoded alone, as
 /// a text caption: the positive caption's vision rows, if any, are shared by both branches
@@ -3007,40 +3191,58 @@ fn negative_text(
         .transpose()
 }
 
-fn capture_h3_execution<G: Generator + ?Sized>(
-    generator: &G,
-    req: &GenerationRequest,
-    on_progress: &mut dyn FnMut(Progress),
-    loaded_adapter_count: usize,
-) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
-    candle_gen::execution::capture_with(generator, req, on_progress, || {
-        // The job-local DiT folds these adapters, but no byte-bound installation receipt survives.
-        candle_gen::execution::unobserved_adapters(
-            loaded_adapter_count,
-            "candle-gen-minimax-h3/src/model.rs",
-        );
-    })
+fn validate_scene_attention_layers(blocks: &[usize], layers: usize) -> gen_core::Result<()> {
+    if blocks.iter().any(|&block| block >= layers) {
+        return Err(gen_core::Error::Unsupported(format!(
+            "{MODEL_ID}: a scene attention block exceeds the selected checkpoint's {layers} layers"
+        )));
+    }
+    Ok(())
 }
 
-impl Generator for MiniMaxH3 {
-    /// The warm set a resident request left on the device, credited per held component at the
-    /// bytes the request that kept it priced it at (a held VAE at its decode half). `None` when
-    /// nothing is held, or while a render holds the set (no credit is the safe answer).
-    fn retained_weight_bytes(&self) -> Option<u64> {
-        let warm = match self.warm.try_lock() {
-            Ok(warm) => warm,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        let held = warm.held_bytes();
-        (held > 0).then_some(held)
+fn commit_continuity(
+    req: &GenerationRequest,
+    publication: Option<gen_core_h3::h3_continuity::H3CarryPublication>,
+) -> gen_core::Result<()> {
+    if let Some(publication) = publication {
+        if req.cancel.is_cancelled() {
+            return Err(gen_core::Error::Canceled);
+        }
+        publication.commit();
+    }
+    Ok(())
+}
+
+impl MiniMaxH3 {
+    fn report_for_output(
+        &self,
+        req: &GenerationRequest,
+        output: GenerationOutput,
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.family_report = Some(gen_core::FamilyExecutionReport::Veda(Box::new(
+            self.veda_report.borrow().clone(),
+        )));
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(req.steps.unwrap_or(DEFAULT_STEPS)));
+        Ok(report)
     }
 
-    fn descriptor(&self) -> &ModelDescriptor {
-        &self.descriptor
+    fn validate_video_request(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<crate::continuity::RenderContinuity>> {
+        self.validate_video_request_mode(req, false)
     }
 
-    fn validate(&self, req: &GenerationRequest) -> candle_gen::gen_core::Result<()> {
+    fn validate_video_request_mode(
+        &self,
+        req: &GenerationRequest,
+        window: bool,
+    ) -> gen_core::Result<Option<crate::continuity::RenderContinuity>> {
         if let Some(veda) = req.extensions.h3.as_ref().and_then(|h3| h3.veda.as_ref()) {
             veda.validate(50, req.steps.unwrap_or(DEFAULT_STEPS) as usize)
                 .map_err(candle_gen::gen_core::Error::Msg)?;
@@ -3049,10 +3251,10 @@ impl Generator for MiniMaxH3 {
             .capabilities
             .validate_request(MODEL_ID, req)?;
         // SW-7522: NAG runs the dense shared attention; Veda's sparse kernels have no NAG branch.
-        gen_core_h3::h3_image_nag::refuse_video_nag_with_veda(
-            MODEL_ID,
-            req,
-            self.descriptor.capabilities.resolve_nag(req)?.is_some(),
+        let active_nag = self.descriptor.capabilities.resolve_nag(req)?.is_some();
+        gen_core_h3::h3_image_nag::refuse_video_nag_with_veda(MODEL_ID, req, active_nag)?;
+        gen_core_h3::h3_image_nag::refuse_video_nag_with_selective_protection(
+            MODEL_ID, req, active_nag,
         )?;
         if req.prompt.trim().is_empty() {
             return Err(candle_gen::gen_core::Error::Msg(format!(
@@ -3072,7 +3274,7 @@ impl Generator for MiniMaxH3 {
         // This is also where the task's OWN checkpoint is required to be present: `ref2va` needs
         // `transformer_ref/`, and this runs before a single weight is read. See
         // [`task_component_dirs`] for why that is not a `load`-time check.
-        let (_, references) = self.resolve_task(req)?;
+        let (task, references, resolution) = self.resolve_task_with_resolution(req)?;
 
         // sc-19571 — the conditioning-strength refusal runs at the request boundary, not deep
         // inside a render that has already mapped the text encoder.
@@ -3142,13 +3344,98 @@ impl Generator for MiniMaxH3 {
             geometry.joint.num_frames,
         )?;
         gen_core_h3::h3_task::output_trim(&guides, geometry.joint.num_frames)?;
-        let _plan = crate::drivers::render_video_plan_for_request_geometry(
+        let build_plan = if window {
+            crate::drivers::render_window_plan_for_request_geometry
+        } else {
+            crate::drivers::render_video_plan_for_request_geometry
+        };
+        let render_plan = build_plan(
             req,
             geometry.width,
             geometry.height,
             geometry.joint.num_frames as u32,
         )?;
-        Ok(())
+        if !uses_continuity(req) {
+            return Ok(None);
+        }
+        let cfg = self.task_dit_config(task)?;
+        if cfg.in_channels != crate::config::LATENT_CHANNELS
+            || cfg.audio_in_channels != crate::audio_config::AUDIO_LATENT_CHANNELS
+        {
+            return Err(gen_core::Error::Unsupported(format!(
+                "{MODEL_ID}: checkpoint video and audio latent widths are incompatible with native continuity"
+            )));
+        }
+        let [pt, ph, pw] = cfg.patch_size;
+        let g = geometry.joint;
+        if pt != 1 || ph == 0 || pw == 0 || g.latent_height % ph != 0 || g.latent_width % pw != 0 {
+            return Err(gen_core::Error::Msg(format!(
+                "{MODEL_ID}: continuity requires a unit temporal patch and a canvas divisible by the selected checkpoint's spatial patch"
+            )));
+        }
+        let carry_geometry = gen_core::h3_continuity::H3CarryGeometry {
+            width: geometry.width,
+            height: geometry.height,
+            frames: g.num_frames,
+            video_rows_per_latent: (g.latent_height / ph) * (g.latent_width / pw),
+            video_features: crate::config::LATENT_CHANNELS * ph * pw,
+            audio_channels: AUDIO_OUTPUT_CHANNELS as usize,
+            audio_features: crate::audio_config::AUDIO_LATENT_CHANNELS,
+        };
+        let mut seal = None;
+        let plan = gen_core_h3::h3_continuity::prepare_with_weights(
+            req,
+            &carry_geometry,
+            resolution.checkpoint,
+            || {
+                let weights = self.continuity_weights_seal(task)?;
+                let digest = weights.digest();
+                seal = Some(weights);
+                Ok(digest)
+            },
+        )?;
+        let device_bytes = render_plan
+            .continuity_memory_allowance()
+            .map_or(0, |memory| memory.device_bytes);
+        let Some(plan) = plan else {
+            return Ok(None);
+        };
+        if let Some(protection) = plan.protection() {
+            validate_scene_attention_layers(protection.attention_blocks(), cfg.num_layers)?;
+        }
+        let weights = seal.ok_or_else(|| {
+            gen_core::Error::Msg(format!(
+                "{MODEL_ID}: continuity state has no verified weight sources"
+            ))
+        })?;
+        Ok(Some(crate::continuity::RenderContinuity::new(
+            plan,
+            weights,
+            device_bytes,
+        )))
+    }
+}
+
+impl Generator for MiniMaxH3 {
+    /// The warm set a resident request left on the device, credited per held component at the
+    /// bytes the request that kept it priced it at (a held VAE at its decode half). `None` when
+    /// nothing is held, or while a render holds the set (no credit is the safe answer).
+    fn retained_weight_bytes(&self) -> Option<u64> {
+        let warm = match self.warm.try_lock() {
+            Ok(warm) => warm,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let held = warm.held_bytes();
+        (held > 0).then_some(held)
+    }
+
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+
+    fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
+        self.validate_video_request(req).map(|_| ())
     }
 
     fn request_workspace_bound(
@@ -3215,12 +3502,54 @@ impl Generator for MiniMaxH3 {
 
     fn prepare_memory_execution(
         &self,
-        _request: &GenerationRequest,
+        request: &GenerationRequest,
         context: &candle_gen::gen_core::MemoryRunContext,
         _plan: Option<&candle_gen::gen_core::RenderPlan>,
     ) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::MemoryRunHandle<'_>>> {
-        candle_gen::request_scope::admit(self.memory_strategy_safety_check(context))?;
-        crate::memory_strategy::prepare_execution(&self.contract, self.device.clone(), context)
+        let mut admitted = context.clone();
+        if uses_continuity(request) {
+            if let Some(carry) = self.validate_video_request(request)? {
+                admitted.predicted_peak_bytes = gen_core::checked_byte_total(
+                    MODEL_ID,
+                    "continuity workspace",
+                    [admitted.predicted_peak_bytes, carry.device_bytes],
+                )?;
+            }
+        }
+        candle_gen::request_scope::admit(self.memory_strategy_safety_check(&admitted))?;
+        crate::memory_strategy::prepare_execution(
+            &self.contract,
+            self.device.clone(),
+            &admitted,
+            Some(request),
+        )
+    }
+
+    fn generate_with_memory_execution(
+        &self,
+        req: &GenerationRequest,
+        execution: Option<&gen_core::PreparedMemoryExecution>,
+        _observer: Option<&mut dyn gen_core::PhaseObserver>,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+        if let Some(execution) = execution {
+            execution.validate_admitted_request(req)?;
+        }
+        self.generate_with_execution_report(req, on_progress)
+    }
+
+    fn supports_video_windows(&self) -> bool {
+        true
+    }
+
+    fn generate_video_windows(
+        &self,
+        request: &GenerationRequest,
+        job: &gen_core::video_windows::VideoWindowRequest,
+        sink: &mut dyn gen_core::video_windows::VideoWindowSink,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::video_windows::VideoWindowRun> {
+        self.render_windows(request, job, sink, on_progress)
     }
 
     fn generate_with_report(
@@ -3228,17 +3557,9 @@ impl Generator for MiniMaxH3 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
-        let output = self.generate(req, on_progress)?;
-        let mut report = candle_gen::gen_core::GenerationReport::from_output(output);
-        report.family_report = Some(candle_gen::gen_core::FamilyExecutionReport::Veda(Box::new(
-            self.veda_report.borrow().clone(),
-        )));
-        // SW-7522: every evaluation of the one-forward-per-step schedule ran guided.
-        report.nag = self
-            .descriptor
-            .capabilities
-            .resolve_nag(req)?
-            .map(|nag| nag.execution_report(req.steps.unwrap_or(DEFAULT_STEPS)));
+        let (output, publication) = self.generate_impl(req, on_progress)?;
+        let report = self.report_for_output(req, output)?;
+        commit_continuity(req, publication)?;
         Ok(report)
     }
 
@@ -3247,7 +3568,20 @@ impl Generator for MiniMaxH3 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        capture_h3_execution(self, req, on_progress, self.adapters.len())
+        let mut publication = None;
+        let completed = candle_gen::execution::capture_generation(
+            self.descriptor(),
+            req,
+            on_progress,
+            |on_progress| {
+                record_h3_adapter_observations(self.adapters.len());
+                let (output, staged) = self.generate_impl(req, on_progress)?;
+                publication = staged;
+                self.report_for_output(req, output)
+            },
+        )?;
+        commit_continuity(req, publication)?;
+        Ok(completed)
     }
 
     fn generate(
@@ -3255,17 +3589,8 @@ impl Generator for MiniMaxH3 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<GenerationOutput> {
-        let output = self.generate_impl(req, on_progress)?;
-        let report = self.veda_report.borrow();
-        candle_gen::execution::policy(
-            "h3_veda_completed",
-            serde_json::json!({
-                "kernel": report.kernel, "predictor": report.predictor, "plan": report.plan,
-                "exact_plan": report.exact_plan, "execution_grid": report.execution_grid,
-                "plan_grid": report.plan_grid, "sparse_calls": report.sparse_calls,
-                "dense_calls": report.dense_calls, "dense_fallback": report.fallback_reason.is_some()
-            }),
-        );
+        let (output, publication) = self.generate_impl(req, on_progress)?;
+        commit_continuity(req, publication)?;
         Ok(output)
     }
 }
@@ -3518,7 +3843,7 @@ mod tests {
         );
         assert_eq!(
             compact
-                .matches("render_latents_with_observer(&mutcurved,")
+                .matches("render_latents_with_continuity(&mutcurved,")
                 .count(),
             2
         );
@@ -3834,12 +4159,18 @@ mod tests {
 
         let fixture = AdapterReportFixture(descriptor());
         let req = GenerationRequest::default();
-        let clean = capture_h3_execution(&fixture, &req, &mut |_| {}, 0).unwrap();
+        let clean = candle_gen::execution::capture_with(&fixture, &req, &mut |_| {}, || {
+            record_h3_adapter_observations(0);
+        })
+        .unwrap();
         assert!(matches!(
             clean.execution,
             ExecutionIdentity::Resolved { .. }
         ));
-        let adapted = capture_h3_execution(&fixture, &req, &mut |_| {}, 2).unwrap();
+        let adapted = candle_gen::execution::capture_with(&fixture, &req, &mut |_| {}, || {
+            record_h3_adapter_observations(2);
+        })
+        .unwrap();
         let ExecutionIdentity::Unavailable { reason } = adapted.execution else {
             panic!("loaded adapters need an applied-stack receipt")
         };
@@ -3903,7 +4234,7 @@ mod tests {
     /// It stages through [`staged_root`] rather than bare `create_dir_all`: sc-19573's
     /// [`require_component`] refuses a component directory carrying no `.safetensors` shard, so a
     /// directory-only root no longer loads at all.
-    fn validator() -> MiniMaxH3 {
+    pub(super) fn validator() -> MiniMaxH3 {
         let tmp = tempfile::tempdir().unwrap();
         let root = staged_root(&tmp);
         let model = MiniMaxH3::load(&LoadSpec::new(WeightsSource::Dir(root))).unwrap();
@@ -5315,7 +5646,7 @@ mod tests {
         let resident = request(1344, 768);
         assert!(crate::warm::keeps_components_warm(&resident));
         assert!(!model
-            .decide_warm(&resident, MiniMaxH3Task::T2va, 50, &mut warm)
+            .decide_warm(&resident, MiniMaxH3Task::T2va, 50, None, &mut warm)
             .unwrap());
         let mut staged = request(1344, 768);
         staged.memory = Some(candle_gen::gen_core::GenerationMemory {
@@ -5323,7 +5654,7 @@ mod tests {
             ..Default::default()
         });
         assert!(!model
-            .decide_warm(&staged, MiniMaxH3Task::T2va, 50, &mut warm)
+            .decide_warm(&staged, MiniMaxH3Task::T2va, 50, None, &mut warm)
             .unwrap());
         assert!(warm.is_empty());
 
@@ -5372,7 +5703,7 @@ mod tests {
     /// Each directory carries a **shard**, because a component dir is only satisfied by one: an
     /// empty directory was accepted until sc-17157's review, which is the same mid-render failure
     /// the load-time check exists to eliminate.
-    fn staged_root(tmp: &tempfile::TempDir) -> PathBuf {
+    pub(super) fn staged_root(tmp: &tempfile::TempDir) -> PathBuf {
         let root = tmp.path().to_path_buf();
         for c in REQUIRED_COMPONENT_DIRS {
             stage_component(&root, c);
@@ -6366,6 +6697,151 @@ mod tests {
         );
     }
 
+    fn write_continuity_fixture_shard(path: &Path, bytes: &[u8]) {
+        let tensor =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![bytes.len()], bytes)
+                .unwrap();
+        safetensors::serialize_to_file([("fixture.weight", tensor)], &None, path).unwrap();
+    }
+
+    #[test]
+    fn carry_publication_checks_cancellation_before_calling_the_sink() {
+        use gen_core::h3_continuity::{H3CarryCapture, H3CarryGeometry, H3CarrySink, H3Continuity};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        for cancel_first in [true, false] {
+            let mut req = request(64, 64);
+            let count = Arc::clone(&calls);
+            let cancel = req.cancel.clone();
+            req.extensions.h3_mut().continuity = Some(H3Continuity {
+                capture: Some(H3CarryCapture {
+                    tail_frames: 1,
+                    head_frames: None,
+                    sink: H3CarrySink::new(move |_| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        cancel.cancel();
+                    }),
+                }),
+                ..Default::default()
+            });
+            let geometry = H3CarryGeometry {
+                width: 64,
+                height: 64,
+                frames: 124,
+                video_rows_per_latent: 1,
+                video_features: 1,
+                audio_channels: 0,
+                audio_features: 0,
+            };
+            let mut plan = gen_core_h3::h3_continuity::prepare(
+                &req,
+                &geometry,
+                gen_core::H3Checkpoint::Base,
+                [0; 32],
+            )
+            .unwrap()
+            .unwrap();
+            plan.record_sampling(7530, 3, 1.0, VIDEO_SIGMA_SHIFT);
+            let publication = plan
+                .build_publication(Some(vec![0.0]), vec![1.0], None, None, None)
+                .unwrap();
+
+            if cancel_first {
+                req.cancel.cancel();
+                assert!(matches!(
+                    commit_continuity(&req, Some(publication)),
+                    Err(gen_core::Error::Canceled)
+                ));
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+            } else {
+                commit_continuity(&req, Some(publication)).unwrap();
+                assert!(
+                    req.cancel.is_cancelled(),
+                    "the sink requested cancellation after publication"
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn split_reference_continuity_binds_the_effective_dit_weights() {
+        let snapshot = tempfile::tempdir().unwrap();
+        let tiers = tempfile::tempdir().unwrap();
+        let root = staged_root(&snapshot);
+        let base = staged_tier_dit(&tiers, "q4", 4);
+        let reference = base.with_file_name(REFERENCE_DIT_PARTITION);
+        stage_component_at(&reference, Some(4));
+        let spec = LoadSpec::new(WeightsSource::Dir(root))
+            .with_quant(Quant::Q4)
+            .with_component(crate::tier::DIT_COMPONENT, WeightsSource::Dir(base.clone()));
+        let provider = MiniMaxH3::load(&spec).unwrap();
+
+        // Load the provider's paths from the existing metadata fixture, then stage tiny,
+        // valid source files for the identity check. These files only represent content
+        // identity, so the constructor need not price them as runnable checkpoint tensors.
+        let shard = "model-00001-of-00001.safetensors";
+        let reference_shard = reference.join(shard);
+        write_continuity_fixture_shard(&base.join(shard), &[1]);
+        write_continuity_fixture_shard(&reference_shard, &[2]);
+        let base_id = provider
+            .continuity_weights_seal(MiniMaxH3Task::T2va)
+            .unwrap()
+            .digest();
+        let reference_seal = provider
+            .continuity_weights_seal(MiniMaxH3Task::Ref2va)
+            .unwrap();
+        let reference_id = reference_seal.digest();
+        assert_ne!(base_id, reference_id);
+        reference_seal.verify_unchanged().unwrap();
+
+        write_continuity_fixture_shard(&reference_shard, &[3, 4]);
+        assert!(
+            reference_seal.verify_unchanged().is_err(),
+            "a reused source seal must reject the changed shard"
+        );
+        assert_ne!(
+            provider
+                .continuity_weights_seal(MiniMaxH3Task::Ref2va)
+                .unwrap()
+                .digest(),
+            reference_id
+        );
+        assert_eq!(
+            provider
+                .continuity_weights_seal(MiniMaxH3Task::T2va)
+                .unwrap()
+                .digest(),
+            base_id
+        );
+    }
+
+    #[test]
+    fn file_source_continuity_binds_the_effective_snapshot_codecs() {
+        let snapshot = tempfile::tempdir().unwrap();
+        let root = staged_root(&snapshot);
+        let primary = root.join("primary.safetensors");
+        write_continuity_fixture_shard(&primary, &[1]);
+        let decoder = root.join("vae").join("model-00001-of-00001.safetensors");
+        write_continuity_fixture_shard(&decoder, &[2]);
+        let provider = MiniMaxH3::load(&LoadSpec::new(WeightsSource::File(primary))).unwrap();
+        let before = provider
+            .continuity_weights_seal(MiniMaxH3Task::T2va)
+            .unwrap()
+            .digest();
+
+        write_continuity_fixture_shard(&decoder, &[3, 4]);
+        assert_ne!(
+            provider
+                .continuity_weights_seal(MiniMaxH3Task::T2va)
+                .unwrap()
+                .digest(),
+            before
+        );
+    }
+
     /// **The DiT, the text encoder and the VAEs may come from THREE DIFFERENT roots.**
     ///
     /// Not a hypothetical: the SceneWorks catalog's off-Mac tier install stages the DiT and the text
@@ -7115,3 +7591,14 @@ mod tests {
         const { assert!(DEFAULT_STEPS < MAX_STEPS) };
     }
 }
+
+#[cfg(test)]
+mod continuity_model_proof;
+
+mod windows;
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+mod windows_model_proof;
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+mod protection_model_proof;

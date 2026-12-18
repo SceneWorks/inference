@@ -51,6 +51,9 @@ mod bounded_attention;
 #[path = "bounded_attention_real.rs"]
 mod bounded_attention_real;
 
+#[path = "continuity_real.rs"]
+mod continuity_real;
+
 #[path = "convrot_int8.rs"]
 mod convrot_int8;
 
@@ -114,6 +117,9 @@ mod nag_render_real_weights;
 #[path = "pipeline.rs"]
 mod pipeline;
 
+#[path = "protection_real.rs"]
+mod protection_real;
+
 #[path = "pruned_adaln.rs"]
 mod pruned_adaln;
 
@@ -176,3 +182,6 @@ mod video_vae_parity;
 
 #[path = "w4a8_compare.rs"]
 mod w4a8_compare;
+
+#[path = "windows_real.rs"]
+mod windows_real;

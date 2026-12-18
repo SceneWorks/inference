@@ -57,7 +57,22 @@ pub fn apply_replacement_mask(frame: &Image, mask: &Image, strength: f32) -> Res
     })
 }
 
+pub(super) type EncodedKeyframe = (Array, Array, i32, f32);
+pub(super) type EncodedClip = (Array, i32, f32);
+
 impl Ltx {
+    /// Materialize request-only VAE conditioning and release its encoder on every exit.
+    pub(super) fn stage_visual_conditioning(
+        &self,
+        req: &GenerationRequest,
+    ) -> Result<(Vec<EncodedKeyframe>, Vec<EncodedClip>)> {
+        let conditioned = (|| Ok((self.build_keyframes(req)?, self.build_clips(req)?)))();
+        if self.vae.release_encoder() {
+            mlx_rs::memory::clear_cache();
+        }
+        conditioned
+    }
+
     /// Extract the single I2V conditioning image + its strength from the request. The per-reference
     /// strength wins over `req.strength`, falling back to [`DEFAULT_IMAGE_STRENGTH`]. LTX I2V
     /// conditions on exactly one image (multi-keyframe / first-last-frame is parity-plus), so more
@@ -90,10 +105,7 @@ impl Ltx {
     /// VAE-encoded at both stage resolutions. [`Conditioning::Keyframe`]'s `frame_idx` is a **latent**
     /// frame index with Python-style negative indexing (`-1` = last latent frame), so first_last_frame
     /// is `[@0, @-1]` without the caller knowing the latent-frame count. Out-of-range indices error.
-    pub(super) fn build_keyframes(
-        &self,
-        req: &GenerationRequest,
-    ) -> Result<Vec<(Array, Array, i32, f32)>> {
+    pub(super) fn build_keyframes(&self, req: &GenerationRequest) -> Result<Vec<EncodedKeyframe>> {
         let lf = Self::latent_dims(req).0 as i32;
         let mut out = Vec::new();
         if let Some((image, strength)) = self.resolve_reference(req)? {
@@ -155,7 +167,7 @@ impl Ltx {
     /// the target latent-frame count `lf` and converted to the output-frame coordinate required by
     /// the appended-token RoPE path. Video conditioning is stage-1 only (reference
     /// `ICLoraPipeline`), so no stage-2 encode.
-    pub(super) fn build_clips(&self, req: &GenerationRequest) -> Result<Vec<(Array, i32, f32)>> {
+    pub(super) fn build_clips(&self, req: &GenerationRequest) -> Result<Vec<EncodedClip>> {
         let lf = Self::latent_dims(req).0 as i32;
         let mut out = Vec::new();
         for clip in req.video_clips() {
