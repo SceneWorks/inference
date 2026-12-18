@@ -342,6 +342,7 @@ fn take_with_metric_origin(
             "video_first_interval_frames":first_interval, "audio_start_latent":audio_start_latent, "scene_anchor_row":observed_anchor,
             "scene_anchor_strength":anchor_event.map(|event| &event["strength"]),
             "unheld_video_sha256": hash_f32(video[video_held * video_plane..].iter().copied()),
+            "unheld_audio_sha256": hash_f32(audio_latent[audio_held * audio_plane..].iter().copied()),
         })
     }).collect();
     let scene_digest = hash_f32(
@@ -1003,7 +1004,12 @@ fn ltx23_native_long_chain_real() {
             assert_eq!(
                 candidate.receipt["stages"][0]["unheld_video_sha256"],
                 replay["stages"][0]["unheld_video_sha256"],
-                "qualification requires deterministic stage 1 on identical inputs"
+                "qualification requires deterministic stage 1 video on identical inputs"
+            );
+            assert_eq!(
+                candidate.receipt["stages"][0]["unheld_audio_sha256"],
+                replay["stages"][0]["unheld_audio_sha256"],
+                "qualification requires deterministic stage 1 audio on identical inputs"
             );
             assert_ne!(
                 candidate.receipt["unheld_video_digest"],

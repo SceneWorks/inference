@@ -103,6 +103,7 @@ def fixture(backend, family):
                         "audio_start_latent": audio_start,
                         "scene_anchor_row": 4 if anchor else None, "scene_anchor_strength": anchor or None,
                         "unheld_video_sha256": digest(take["id"] + "-stage1") if stage == 1 else take["unheld_video_digest"],
+                        "unheld_audio_sha256": digest(f"{take['id']}-audio-stage{stage}"),
                     })
         data["scene_stage_replays"] = []
         for pair, index in enumerate(evidence.SCENE_REPLAY_INDICES):
@@ -249,6 +250,14 @@ class LongChainEvidence(unittest.TestCase):
             broken["scene_stage_replays"][0][field] = wrong
             with self.subTest(field=field), self.assertRaises(ValueError):
                 evidence.verify_receipt(broken, "mlx", "ltx_2_3")
+        broken = deepcopy(data)
+        broken["scene_stage_replays"][0]["stages"][0]["unheld_audio_sha256"] = digest("wrong stage 1 audio")
+        with self.assertRaisesRegex(ValueError, "did not reproduce candidate stage 1 audio"):
+            evidence.verify_receipt(broken, "mlx", "ltx_2_3")
+        broken = deepcopy(data)
+        del broken["protected"][3]["stages"][1]["unheld_audio_sha256"]
+        with self.assertRaisesRegex(ValueError, "lacks unheld audio evidence"):
+            evidence.verify_receipt(broken, "mlx", "ltx_2_3")
         broken = deepcopy(data)
         del broken["protected"][3]["stages"][1]["scene_anchor_strength"]
         with self.assertRaisesRegex(ValueError, "scene_anchor_strength"):

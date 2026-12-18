@@ -160,6 +160,9 @@ def verify_ltx_mlx_take(take: dict, previous: dict | None, strengths: tuple[floa
     name = take["id"]
     ltx.verify_native_stages(take, name, take["start_frame"], linked=previous is not None,
                              scene_strengths=strengths, require_scene_strength=True)
+    for stage in take["stages"]:
+        if not ltx.digest(stage.get("unheld_audio_sha256")):
+            raise ValueError(f"LTX-2.3 {name} stage {stage['stage']} lacks unheld audio evidence")
     ltx.exact(take, {
         "parent_id": previous["id"] if previous else None,
         "reloaded_parent_sha256": take["parent_digest"], "state_sha256": take["state_digest"],
@@ -188,7 +191,9 @@ def verify_scene_stage_replays(receipt: dict, prompts: list[str], fixture: Fixtu
         }, f"both-stage replay {index}")
         verify_ltx_mlx_take(replay, predecessor, (0.25, 0.25))
         if replay["stages"][0]["unheld_video_sha256"] != candidate["stages"][0]["unheld_video_sha256"]:
-            raise ValueError(f"Both-stage replay {index} did not reproduce candidate stage 1")
+            raise ValueError(f"Both-stage replay {index} did not reproduce candidate stage 1 video")
+        if replay["stages"][0]["unheld_audio_sha256"] != candidate["stages"][0]["unheld_audio_sha256"]:
+            raise ValueError(f"Both-stage replay {index} did not reproduce candidate stage 1 audio")
         if (replay["unheld_video_digest"] == candidate["unheld_video_digest"]
                 or replay["state_digest"] == candidate["state_digest"]):
             raise ValueError(f"Both-stage replay {index} did not produce distinct stage 2 video and state")
