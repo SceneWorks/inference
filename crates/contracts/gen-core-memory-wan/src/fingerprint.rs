@@ -45,7 +45,7 @@ pub fn fixture_revision(revision: &str) -> &str {
 ///   which are the registered `MemoryRegistration::contract` for `wan_2_2` on both lanes. Minting a
 ///   second string here would give one manifest cell two production identities.
 /// * The VACE routes are sealed from an artifact *receipt* rather than a tier-suffixed snapshot;
-///   the MLX VACE-Fun route has a calibration coordinate for each supported numeric tier.
+///   VACE-Fun has a calibration coordinate for each supported MLX numeric tier and the dense Candle route.
 ///
 /// The tier this keys on is **proven against the artifact**, not requested: `repository_revision`
 /// refuses a root whose `snapshots/<rev>/<tier>` suffix disagrees with the selected tier (and
