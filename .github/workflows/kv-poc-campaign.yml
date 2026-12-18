@@ -237,6 +237,10 @@ jobs:
       KV_EXPECTED_RUNNER: ${{ needs.probe.outputs.runner_name }}
       KV_HF_HUB_OVERRIDE: ${{ needs.config.outputs.hf_hub_override }}
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
+      # Rust 1.96/LLVM 22 mis-strips macOS proc-macro dylibs (rust-lang/rust#157750): in a fresh build
+      # folder `castaway` then fails E0463 on `rustversion`. Job level, so the build slot is keyed with it.
+      CARGO_PROFILE_RELEASE_STRIP: none
+      CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
@@ -524,6 +528,10 @@ jobs:
       KV_EXPECTED_RUNNER: ${{ needs.probe.outputs.runner_name }}
       KV_HF_HUB_OVERRIDE: ${{ needs.config.outputs.hf_hub_override }}
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
+      # Rust 1.96/LLVM 22 mis-strips macOS proc-macro dylibs (rust-lang/rust#157750): in a fresh build
+      # folder `castaway` then fails E0463 on `rustversion`. Job level, so the build slot is keyed with it.
+      CARGO_PROFILE_RELEASE_STRIP: none
+      CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
