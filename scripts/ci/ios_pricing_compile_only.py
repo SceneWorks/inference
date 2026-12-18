@@ -85,12 +85,12 @@ def prerequisite_probe(manifest, report, deadline):
         except Exception as error:
             checks[name] = {"ok": False, "error": repr(error)}
         return checks[name]
-    home = Path.home()
+    home = Path.home()  # dev-host: allow-path checks the preinstalled rustup toolchain the receipt binds
     check("Python", lambda: {"executable": sys.executable, "version": list(sys.version_info[:3])},
           lambda v: v["version"][:2] == [3, 12])
     check("platform", lambda: [platform.system(), platform.machine()],
           lambda v: v[0] == "Darwin" and v[1] in ("arm64", "aarch64"))
-    for name, path in (("cargo", home / ".cargo/bin/cargo"),
+    for name, path in (("cargo", home / ".cargo/bin/cargo"),  # dev-host: allow-path checks the preinstalled rustup toolchain the receipt binds
                        ("rustc", home / ".rustup/toolchains/1.96.0-aarch64-apple-darwin/bin/rustc")):
         check(name, lambda p=path: {"path": str(p), "present": p.is_file()}, lambda v: v["present"])
     check("disk", lambda: {"free_bytes": shutil.disk_usage(report).free, "required_bytes": 40 * 1024**3},
@@ -250,8 +250,8 @@ def main():
             save()
             return 0 if probe["all_named_prerequisites_ok"] and probe["discovery_complete"] else 1
         inputs()
-        home = Path.home()
-        cargo = home / ".cargo/bin/cargo"
+        home = Path.home()  # dev-host: allow-path compile-only receipt requires the preinstalled rustup toolchain, no downloads
+        cargo = home / ".cargo/bin/cargo"  # dev-host: allow-path compile-only receipt requires the preinstalled rustup toolchain, no downloads
         rustc = home / ".rustup/toolchains/1.96.0-aarch64-apple-darwin/bin/rustc"
         assert cargo.is_file() and rustc.is_file(), "preinstalled Rust1.96 required; no downloads"
         sdk = Path(os.environ.get("SDKROOT", "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk"))
@@ -266,11 +266,11 @@ def main():
         assert "fingerprint=096020673cabac7c1cfda2faee80393c5902a41e6d2f004e7e70f27debe4357c" in (native / "pmetal-mlx-prebuilt.txt").read_text(encoding="utf-8")
         target = report / "cargo-target"
         temporary = report / "tmp"
-        assert not target.exists() and not temporary.exists(), "unique outside-checkout target/TMPDIR required"
+        assert not target.exists() and not temporary.exists(), "unique outside-checkout target and TMPDIR required"
         target.mkdir(); temporary.mkdir()
         env = os.environ.copy()
         env.update(PATH=str(home / ".cargo/bin") + os.pathsep + env.get("PATH", ""),
-                   CARGO_TARGET_DIR=str(target), TMPDIR=str(temporary) + os.sep,
+                   CARGO_TARGET_DIR=str(target), TMPDIR=str(temporary) + os.sep,  # dev-host: allow-path compile-only receipt requires a fresh per-run target and TMPDIR in its report folder
                    CARGO_BUILD_JOBS="4", CARGO_INCREMENTAL="0", RUSTC_WRAPPER="", CARGO_NET_OFFLINE="true",
                    CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0", RUSTFLAGS="-C debuginfo=0",
                    CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG="0", CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG="0",

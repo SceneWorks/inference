@@ -5,17 +5,18 @@ Reproduces the SceneWorks torch `FluxDiffusersAdapter` path (`pipe.load_ip_adapt
 the Rust/MLX IP-Adapter render can be compared against it. Generates a reference image (plain
 FLUX-dev) then a FLUX+XLabs-IP render conditioned on it. Run with the torch venv:
 
-    HF_HUB_OFFLINE=1 ~/mlx-flux-venv/bin/python tools/flux_ip_torch_ab.py /tmp/flux_ab
+    HF_HUB_OFFLINE=1 $REF_PYTHON tools/flux_ip_torch_ab.py "$FLUX_AB_DIR"
 
 Writes <out>/reference.png + <out>/torch_ip.png.
 """
 import os
+from _paths import require_env
 import sys
 
 import torch
 from diffusers import FluxPipeline
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/flux_ab"
+OUT = sys.argv[1] if len(sys.argv) > 1 else require_env("FLUX_AB_DIR", "work folder shared by flux_ip_torch_ab.py and flux_ip_compare.py (or pass it as argv[1])")
 os.makedirs(OUT, exist_ok=True)
 
 DEVICE = "mps"

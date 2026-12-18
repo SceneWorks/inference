@@ -24,7 +24,7 @@ Face hub cache (offline — nothing is downloaded) and writes
 Run with the pinned reference environment (``setup_reference_env.sh``)::
 
     YUE2_HF_HUB=/path/to/huggingface/hub \\
-        ~/.cache/sceneworks-yue2-ref/venv/bin/python scripts/reference/yue2/asset_manifest.py
+        "$YUE2_REF_DIR/venv/bin/python" scripts/reference/yue2/asset_manifest.py
 
 Peak RSS is bounded by the largest single tensor (the 184704x2048 BF16 ``lm_head``, ~0.76 GB)
 twice over plus the mmapped file pages the OS keeps resident; run it under an RSS guard.

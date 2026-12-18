@@ -14,10 +14,11 @@ window buffers are recomputable constants and are dropped (the Rust port recompu
 
 Obtain the source checkpoint from the MIT resemble-perth package, e.g.:
 
-    pip download resemble-perth --no-deps --no-binary :all: -d /tmp/perth-src
-    # or: git clone https://github.com/resemble-ai/perth /tmp/perth
+    PERTH_SRC="$(mktemp -d)"
+    pip download resemble-perth --no-deps --no-binary :all: -d "$PERTH_SRC"
+    # or: git clone https://github.com/resemble-ai/perth "$PERTH_SRC"
     python3 scripts/audio/convert_perth_watermarker.py \
-        /tmp/perth/src/perth/perth_net/pretrained/implicit/perth_net_250000.pth.tar \
+        "$PERTH_SRC/src/perth/perth_net/pretrained/implicit/perth_net_250000.pth.tar" \
         "$CHATTERBOX_PERTH_SNAPSHOT/perth_implicit.safetensors"
 
 `$CHATTERBOX_PERTH_SNAPSHOT` is the dir the real-weight conformance test (`--ignored`) resolves the

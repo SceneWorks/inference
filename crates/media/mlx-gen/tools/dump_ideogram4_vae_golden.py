@@ -6,8 +6,8 @@ the Rust test reuses `mlx-gen-flux2::Flux2Vae` (the proven port) and must match.
 post_quant_conv + decoder (no bn / scaling_factor=1.0); bn de-normalization is the pipeline's job.
 
 Run:
-  ~/mlx-flux-venv/bin/python tools/dump_ideogram4_vae_golden.py \
-      --converted ~/.cache/ideogram4-mlx-convert --out tools/golden/ideogram4_vae.safetensors
+  $REF_PYTHON tools/dump_ideogram4_vae_golden.py \
+      --converted $IDEOGRAM4_MLX_DIR --out tools/golden/ideogram4_vae.safetensors
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from safetensors.torch import load_file
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--converted", type=Path, default=Path.home() / ".cache/ideogram4-mlx-convert")
+    ap.add_argument("--converted", type=Path, required=True)
     ap.add_argument("--out", type=Path, default=Path("tools/golden/ideogram4_vae.safetensors"))
     args = ap.parse_args()
 

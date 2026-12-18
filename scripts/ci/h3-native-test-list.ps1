@@ -57,7 +57,7 @@ function Invoke-InventorySelfTest([scriptblock]$validate) {
     try {
         foreach ($ending in @("`n","`r`n")) {
             $path=Join-Path $root 'inventory.list'
-            $noise=@('   Compiling candle-gen v0.0.0','Running tests\main.rs (target\debug\integration.exe)','Finished test profile')
+            $noise=@('   Compiling candle-gen v0.0.0','Running tests\main.rs (target\debug\integration.exe)','Finished test profile') # dev-host: allow-path not a path: Cargo output lines the parser must ignore
             $valid=@($noise)+@('fixture::b: test','fixture::a: test','2 tests, 0 benchmarks')
             [IO.File]::WriteAllText($path,($valid -join $ending)+$ending,$encoding)
             & $validate $path 2 'fixture::a|fixture::b'

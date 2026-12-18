@@ -26,9 +26,15 @@ import json
 import os
 from pathlib import Path
 
-SNAPSHOT = Path(
-    "~/.cache/huggingface/hub/models--Qwen--Qwen3-VL-8B-Instruct/snapshots/0c351dd01ed87e9c1b53cbc748cba10e6187ff3b"
-).expanduser()
+HF_HUB = Path(
+    os.environ.get("HF_HUB_CACHE")
+    or (
+        os.path.join(os.environ["HF_HOME"], "hub")
+        if os.environ.get("HF_HOME")
+        else os.path.expanduser("~/.cache/huggingface/hub")  # dev-host: allow-path Hugging Face library default when HF_HUB_CACHE/HF_HOME are unset
+    )
+)
+SNAPSHOT = HF_HUB / "models--Qwen--Qwen3-VL-8B-Instruct/snapshots/0c351dd01ed87e9c1b53cbc748cba10e6187ff3b"
 
 
 def build(snapshot):
@@ -105,7 +111,7 @@ def main():
     parser.add_argument("--snapshot", default=os.environ.get("QWEN3VL_SNAPSHOT", str(SNAPSHOT)))
     parser.add_argument("--out", default="src/models/testdata/qwen3vl_video_oracle.json")
     args = parser.parse_args()
-    snapshot = Path(args.snapshot).expanduser()
+    snapshot = Path(args.snapshot).expanduser()  # dev-host: allow-path expands a caller-supplied path
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(build(snapshot), indent=2, sort_keys=True) + "\n")

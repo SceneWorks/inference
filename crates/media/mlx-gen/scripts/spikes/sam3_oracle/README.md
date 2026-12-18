@@ -5,10 +5,11 @@ Torch reference fixtures the `mlx-gen-sam3` port validates against — **no Pyth
 ## Regenerate
 ```bash
 # one-time env (transformers v5 dev required — SAM3 landed in transformers 5.x)
-uv venv --python 3.12 /tmp/sam3ref/.venv
-/tmp/sam3ref/.venv/bin/python -m pip install torch torchvision transformers pillow numpy safetensors
+# (SAM3_VENV: any folder you choose, e.g. under $DEV_HOST_ROOT/hosts/<host>/cache/inference/)
+uv venv --python 3.12 "$SAM3_VENV"
+"$SAM3_VENV/bin/python" -m pip install torch torchvision transformers pillow numpy safetensors
 # run
-/tmp/sam3ref/.venv/bin/python run_oracle.py
+REF_PYTHON="$SAM3_VENV/bin/python" "$SAM3_VENV/bin/python" run_oracle.py
 ```
 
 ## Component dumpers (Phase A–F)

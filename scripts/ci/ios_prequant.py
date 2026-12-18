@@ -411,7 +411,7 @@ def main():
         if free < reserve:
             raise ValueError("insufficient disk for source and new output")
         output_root.mkdir(parents=True)
-        cargo = Path.home() / ".cargo/bin/cargo"
+        cargo = Path.home() / ".cargo/bin/cargo"  # dev-host: allow-path receipt-bound lane requires the preinstalled rustup cargo, no downloads
         if not cargo.is_file():
             raise ValueError("preinstalled Cargo missing")
         if native_mode == "prebuilt":
@@ -425,14 +425,17 @@ def main():
         sdk = Path(os.environ["SDKROOT"])
         if sdk.name != "MacOSX26.5.sdk" or not sdk.is_dir():
             raise ValueError("SDK26.5 required")
-        linker = Path.home() / ".rustup/toolchains/1.96.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"
+        linker = Path.home() / ".rustup/toolchains/1.96.0-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/rust-lld"  # dev-host: allow-path receipt-bound lane requires the preinstalled Rust 1.96 linker
         if not linker.is_file():
             raise ValueError("Rust1.96 native linker required")
         # The workflow's physical-host concurrency serializes dispatches; a source-keyed
-        # target reuses the expensive native build across selected route waves.
+        # target reuses the expensive native build across selected route waves. With
+        # DEV_HOST_ROOT the workflow's dev-host build slot (CARGO_TARGET_DIR) holds the build.
+        if os.environ.get("DEV_HOST_ROOT") and os.environ.get("CARGO_TARGET_DIR"):
+            target = Path(os.environ["CARGO_TARGET_DIR"])
         target.parent.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
-        env.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="4", CARGO_INCREMENTAL="0",
+        env.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="4", CARGO_INCREMENTAL="0",  # dev-host: allow-path the dev-host build slot with DEV_HOST_ROOT, else the source-keyed target beside the model cache
                    CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
                    CARGO_PROFILE_DEV_STRIP="none", CARGO_PROFILE_TEST_STRIP="none",
                    CARGO_NET_OFFLINE="true", RUSTC_WRAPPER="", MACOSX_DEPLOYMENT_TARGET="26.2",

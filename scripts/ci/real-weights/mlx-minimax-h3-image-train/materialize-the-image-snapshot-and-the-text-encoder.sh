@@ -1,9 +1,9 @@
 set -o pipefail
 python3.12 -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes --target "$RUNNER_TEMP/huggingface-hub" -r .github/requirements/real-weights-huggingface-hub-macos-arm64-py312.txt
 export HF_HUB_DISABLE_XET=1
-# The snapshots go to the runner's Hugging Face cache; the task-owned internal root keeps only the
+# The snapshots go to the runner's Hugging Face cache; the task-owned root on the model share keeps only the
 # converted training tiers.
-lane_root="$HOME/sceneworks-rw-weights"
+lane_root="/Volumes/Models/sceneworks-rw-weights" # dev-host: allow-path Tower model share (SW-F366 E2)
 if [[ -L "$lane_root" ]]; then
   echo "task-owned weights root must be an internal directory: $lane_root" >&2; exit 1
 fi

@@ -13,7 +13,7 @@ The Rust `tests/segmenter_parity.rs` (`#[ignore]`, macOS) builds `Sam2Segmenter`
 prompt, and asserts the best low-res mask logits + selected IoU match the reference.
 
 Run (MLX venv + the converted weights, both already present):
-  PYTHONPATH=/tmp/sam2-mlx/src ~/mlx-flux-venv/bin/python \
+  PYTHONPATH="$SAM2_MLX_REPO/src" $REF_PYTHON \
       tools/dump_sam2_segmenter_golden.py --size large
 """
 

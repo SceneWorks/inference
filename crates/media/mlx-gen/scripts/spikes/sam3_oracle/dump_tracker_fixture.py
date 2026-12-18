@@ -15,7 +15,7 @@ single-frame path (`_run_single_frame_inference` for `is_init_cond_frame=True`, 
 Dumps the final best (argmax-IoU) low-res mask + iou + object-score, plus the staged inputs, as the
 parity fixtures the Rust `Sam3Tracker` validates against. No MLX here.
 
-Run:  /tmp/sam3ref/.venv/bin/python dump_tracker_fixture.py
+Run:  $REF_PYTHON dump_tracker_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 
 import hashlib

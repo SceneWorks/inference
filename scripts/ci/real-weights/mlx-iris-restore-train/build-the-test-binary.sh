@@ -3,9 +3,12 @@
 # 1.96 / LLVM 22 on macOS (rust-lang/rust#157750). Proc-macros and build scripts build under the
 # build-override profile, so leaving only THEM unstripped is the narrow form of the workaround (the
 # test binary keeps the release profile's own settings); nothing shared is cleaned.
-target="$RUNNER_TEMP/iris-restore-cargo-target-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-mkdir -p "$target"
-export CARGO_TARGET_DIR="$target"
+# With DEV_HOST_ROOT the workflow's "Use the dev-host build slot" step already set CARGO_TARGET_DIR.
+if [[ -z "${DEV_HOST_ROOT:-}" ]]; then
+  target="$RUNNER_TEMP/iris-restore-cargo-target-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+  mkdir -p "$target"
+  export CARGO_TARGET_DIR="$target" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
+fi
 export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none
 # The plain build prints any compiler error as usual; the JSON pass (no-op once built) names the
 # integration binary the guarded step runs.

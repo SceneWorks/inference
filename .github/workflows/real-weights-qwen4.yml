@@ -28,7 +28,7 @@ permissions:
   contents: read
 
 env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host; macOS fallback without DEV_HOST_ROOT
 
 jobs:
   # `qwen4-cuda` plays the conversations with the Candle provider. `qwen4-reference` records what
@@ -168,6 +168,19 @@ jobs:
           repository: ${{ github.repository }}
           run-id: ${{ steps.plan.outputs.reference_run }}
           github-token: ${{ github.token }}
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        env:
+          # The build step's strip settings, so the slot is keyed with them (SW-F366 E4).
+          CARGO_PROFILE_RELEASE_STRIP: "none"
+          CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: "none"
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Build, play the conversations and check the record
         run: source scripts/ci/real-weights/mlx-qwen4/build-and-run.sh
       - name: Remove a prepared tier a cancelled run left
@@ -290,6 +303,19 @@ jobs:
           github-token: ${{ github.token }}
       - name: Stage the source and compare it with Qwen's release
         run: source scripts/ci/real-weights/mlx-qwen4-tiers/stage-the-source-and-compare-it-with-the-official-release.sh
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        env:
+          # The build step's strip settings, so the slot is keyed with them (SW-F366 E4).
+          CARGO_PROFILE_RELEASE_STRIP: "none"
+          CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: "none"
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Build, check and publish the tiers
         run: source scripts/ci/real-weights/mlx-qwen4-tiers/build-the-tiers.sh
       - name: Remove the scratch directory

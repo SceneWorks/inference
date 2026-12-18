@@ -171,7 +171,8 @@ stage_binaries() {
   [ "$rc" = 0 ] || { echo "::error title=prebuilt MLX unavailable::fetch-prebuilt-mlx.sh exited $rc; the frozen campaign build requires the published Release prebuilt"; return 1; }
   parse_prebuilt_env "$prebuilt" || return 1
   export PMETAL_MLX_PREBUILT_DIR PMETAL_METALLIB_PATH
-  export CARGO_TARGET_DIR="$KV_TARGET"
+  # With DEV_HOST_ROOT the workflow step "Use the dev-host build slot" already set CARGO_TARGET_DIR.
+  [ -n "${DEV_HOST_ROOT:-}" ] || export CARGO_TARGET_DIR="$KV_TARGET" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
   local bin_args=""
   for b in $BINS; do bin_args="$bin_args --bin $b"; done
   # shellcheck disable=SC2086  # deliberate word splitting of the --bin list
@@ -233,7 +234,8 @@ stage_w2_binaries() {
   [ "$rc" = 0 ] || { echo "::error title=prebuilt MLX unavailable::fetch-prebuilt-mlx.sh exited $rc; the frozen campaign build requires the published Release prebuilt"; return 1; }
   parse_prebuilt_env "$prebuilt" || return 1
   export PMETAL_MLX_PREBUILT_DIR PMETAL_METALLIB_PATH
-  export CARGO_TARGET_DIR="$KV_TARGET"
+  # With DEV_HOST_ROOT the workflow step "Use the dev-host build slot" already set CARGO_TARGET_DIR.
+  [ -n "${DEV_HOST_ROOT:-}" ] || export CARGO_TARGET_DIR="$KV_TARGET" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
   (cd "$INF" && rustc --version && cargo --version \
     && cargo build --locked --release -p mlx-gen-wan --example sc20686_wan -p mlx-gen-flux2 --example sc20686_flux2_edit)
   verify_tree "$INF" "$INFERENCE_URL" "$INFERENCE_SHA"

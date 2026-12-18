@@ -19,7 +19,7 @@ The whole file is gitignored (see tools/golden/README.md); it is larger than the
 because it bundles the ~82M-param image_proj weights (so the test needs no separate converted file).
 
 Run from a torch venv (has torch + safetensors):
-    ~/repos/mflux/.venv-0312/bin/python ~/Repos/mlx-gen/tools/dump_instantid_resampler_golden.py
+    $MFLUX_REPO/.venv-0312/bin/python $MLX_GEN_DIR/tools/dump_instantid_resampler_golden.py
 """
 import math
 from pathlib import Path
@@ -27,8 +27,9 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 from safetensors.torch import save_file
+from _paths import hf_hub_cache
 
-HUB = Path.home() / ".cache/huggingface/hub"
+HUB = hf_hub_cache()
 INSTANTID = (
     HUB
     / "models--InstantX--InstantID/snapshots/57b32dfee076092ad2930c71fd6d439c2c3b1820"

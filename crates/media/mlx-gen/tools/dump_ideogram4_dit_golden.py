@@ -7,14 +7,14 @@ same tensors. f32-on-both-sides isolates the forward graph (MRoPE, AdaLN sandwic
 mask, token composition) from bf16 runtime numerics (validated later at the smoke).
 
 The reference package is NOT vendored (Ideogram non-commercial license). Fetch it first:
-  mkdir -p /tmp/ideogram4-ref/ideogram4 && cd /tmp/ideogram4-ref/ideogram4 && touch __init__.py
+  mkdir -p $IDEOGRAM4_REF/ideogram4 && cd $IDEOGRAM4_REF/ideogram4 && touch __init__.py
   for f in modeling_ideogram4 constants; do
     gh api repos/ideogram-oss/ideogram4/contents/src/ideogram4/$f.py --jq .content | base64 -d > $f.py
   done
 
 Run:
-  ~/mlx-flux-venv/bin/python tools/dump_ideogram4_dit_golden.py \
-      --ref-dir /tmp/ideogram4-ref --converted ~/.cache/ideogram4-mlx-convert \
+  $REF_PYTHON tools/dump_ideogram4_dit_golden.py \
+      --ref-dir $IDEOGRAM4_REF --converted $IDEOGRAM4_MLX_DIR \
       --out tools/golden/ideogram4_dit.safetensors
 """
 
@@ -34,8 +34,8 @@ LLM, IMG = 3, 2  # LLM_TOKEN_INDICATOR, OUTPUT_IMAGE_INDICATOR
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ref-dir", type=Path, default=Path("/tmp/ideogram4-ref"))
-    ap.add_argument("--converted", type=Path, default=Path.home() / ".cache/ideogram4-mlx-convert")
+    ap.add_argument("--ref-dir", type=Path, required=True)
+    ap.add_argument("--converted", type=Path, required=True)
     ap.add_argument("--component", default="transformer", choices=["transformer", "unconditional_transformer"])
     ap.add_argument("--out", type=Path, default=Path("tools/golden/ideogram4_dit.safetensors"))
     args = ap.parse_args()

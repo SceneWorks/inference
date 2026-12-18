@@ -19,7 +19,7 @@ Pinned recipe (must match the Rust `encode_parity` test):
   seed = 1234   size = 256x256   input = tanh(randn) ∈ (-1, 1)
 
 Run (from a venv with diffusers + torch; the vendored `_vendor/pid/.venv-pid` has both):
-  SANA_VAE_DIR=~/.cache/huggingface/hub/models--Efficient-Large-Model--Sana_1600M_1024px_diffusers/snapshots/<hash>/vae \
+  SANA_VAE_DIR=$HF_HUB_CACHE/models--Efficient-Large-Model--Sana_1600M_1024px_diffusers/snapshots/<hash>/vae \
   python tools/dump_dcae_encode_golden.py
 """
 
@@ -28,12 +28,16 @@ import os
 import torch
 from diffusers import AutoencoderDC
 from safetensors.torch import save_file
+from _paths import hf_snapshot
 
 SEED = 1234
 SIZE = 256
-DEFAULT_VAE_DIR = os.path.expanduser(
-    "~/.cache/huggingface/hub/models--Efficient-Large-Model--Sana_1600M_1024px_diffusers/"
-    "snapshots/d1b54936033cd7d45410ecadd692c5c502a19a38/vae"
+DEFAULT_VAE_DIR = str(
+    hf_snapshot(
+        "Efficient-Large-Model/Sana_1600M_1024px_diffusers",
+        revision="d1b54936033cd7d45410ecadd692c5c502a19a38",
+    )
+    / "vae"
 )
 OUT = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),

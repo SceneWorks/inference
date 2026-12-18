@@ -171,6 +171,12 @@ def command(argv, timeout, env=None):
         raise
 
 
+def cargo_bin_dir():
+    """rustup's proxies, put first so rust-toolchain.toml picks the toolchain, not another Rust on PATH."""
+    cargo_home = os.environ.get("CARGO_HOME") or Path.home() / ".cargo"  # dev-host: allow-path rustup's default CARGO_HOME when CARGO_HOME is unset
+    return str(Path(cargo_home) / "bin")
+
+
 def catalog(args):
     if args.catalog:
         data = json.loads(args.catalog.read_text(encoding="utf-8"))
@@ -178,7 +184,7 @@ def catalog(args):
         env = dict(os.environ, CARGO_BUILD_JOBS="4")
         if getattr(args, "snapshots", None):
             env["IOS_CAMPAIGN_SNAPSHOTS"] = str(args.snapshots.resolve())
-        env["PATH"] = str(Path.home() / ".cargo/bin") + os.pathsep + env.get("PATH", "")
+        env["PATH"] = cargo_bin_dir() + os.pathsep + env.get("PATH", "")
         result = command(["cargo", "run", "--locked", "--offline", "--manifest-path", "ios-host/smoke/Cargo.toml", "--features", "media", "--example", "campaign_catalog", "-j", "4"], args.timeout_seconds, env)
         if result.returncode:
             raise ValueError("catalog export failed: " + result.stderr)
@@ -384,7 +390,7 @@ def capacity_refusal(row):
 
 def clean_environment():
     env = dict(os.environ)
-    env["PATH"] = str(Path.home() / ".cargo/bin") + os.pathsep + env.get("PATH", "")
+    env["PATH"] = cargo_bin_dir() + os.pathsep + env.get("PATH", "")
     env["CARGO_BUILD_JOBS"] = "4"
     for name in ("IOS_SMOKE_UNADMITTED", "IOS_SMOKE_SANA_CAPTURE", "IOS_CAMPAIGN_CASE", "IOS_CAMPAIGN_LIST", "IOS_CAMPAIGN_DIAGNOSTIC", "IOS_CAMPAIGN_REFUSAL_ONLY"):
         env.pop(name, None)

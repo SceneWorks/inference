@@ -13,8 +13,8 @@ xformers is intentionally absent in pulidenv -> `XFORMERS_IS_AVAILBLE=False` -> 
 explicit-softmax attention path (deterministic), which the MLX SDPA port matches.
 
 Run:
-    cd /Users/michael/Repos/SceneWorks/apps/worker/scene_worker/_vendor/pulid_flux && \
-      PYTHONPATH=. /private/tmp/pulidenv/bin/python \
+    cd $SCENEWORKS_REPO/apps/worker/scene_worker/_vendor/pulid_flux && \
+      PYTHONPATH=. $REF_PYTHON \
       /path/to/mlx-gen/tools/dump_eva_clip_golden.py
 Output: tools/golden/eva_clip_golden.safetensors
 """

@@ -2,7 +2,7 @@
 """Dump a SAM3 vision-encoder fixture for the mlx-gen-sam3 SAM3-A parity test.
 
 Saves the preprocessed input + the 4 FPN feature maps (NCHW) the port must reproduce.
-    /tmp/sam3ref/.venv/bin/python dump_vision_fixture.py
+    $REF_PYTHON dump_vision_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 import os
 import urllib.request

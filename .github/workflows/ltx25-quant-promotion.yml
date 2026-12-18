@@ -69,7 +69,7 @@ jobs:
           if ($env:INFERENCE_REVISION -notmatch '^[0-9a-f]{40}$') {
             throw "inference_revision must be one exact lowercase 40-hex commit"
           }
-          if ($env:PUBLIC_REVISION -notmatch '^[0-9a-f]{40}$') {
+          if (${env:PUBLIC_REVISION} -notmatch '^[0-9a-f]{40}$') {
             throw "public_revision must be one exact lowercase 40-hex revision"
           }
           if ($env:CAMPAIGN_RUN_ID -notmatch '^\d+$' -or $env:CAMPAIGN_RUN_ATTEMPT -notmatch '^\d+$') {

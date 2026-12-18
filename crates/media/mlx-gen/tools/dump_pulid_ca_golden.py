@@ -11,12 +11,13 @@ the CA math AND the double→single ca_idx schedule (double block i→ca[i/2]; s
     after_single(0)  == ca[10]  after_single(36) == ca[19]
 
 Run:
-    cd /Users/michael/Repos/SceneWorks/apps/worker/scene_worker/_vendor/pulid_flux && \
-      PYTHONPATH=. /private/tmp/pulidenv/bin/python \
-      /path/to/mlx-gen/tools/dump_pulid_ca_golden.py
+    cd "$SCENEWORKS_REPO/apps/worker/scene_worker/_vendor/pulid_flux" && \
+      PYTHONPATH=. $REF_PYTHON \
+      $MLX_GEN_DIR/tools/dump_pulid_ca_golden.py
 Output: tools/golden/pulid_ca_golden.safetensors
 """
 import glob
+from _paths import hf_hub_cache
 import os
 
 import numpy as np
@@ -24,9 +25,7 @@ import torch
 
 OUT_DIR = os.path.join(os.path.dirname(__file__), "golden")
 PULID_CKPT = glob.glob(
-    os.path.expanduser(
-        "~/.cache/huggingface/hub/models--guozinan--PuLID/snapshots/*/pulid_flux_v0.9.1.safetensors"
-    )
+    str(hf_hub_cache() / "models--guozinan--PuLID/snapshots/*/pulid_flux_v0.9.1.safetensors")
 )[0]
 # ca module indices exercised (cover both ends of the double + single schedules)
 CA_INDICES = [0, 9, 10, 19]

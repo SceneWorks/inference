@@ -11,10 +11,11 @@ GEMM bug forbids an f16 matmul) then rounds back through f16; this asserts that 
 f16 `(b@a)` bit-for-bit, so the merge is bit-identical without ever running the buggy GEMM.
 
 Run from the mflux venv:
-  /Users/michael/Repos/mflux/.venv/bin/python3 tools/dump_sdxl_lora_golden.py
+  $REF_PYTHON tools/dump_sdxl_lora_golden.py
 """
 
 import os
+from _paths import hf_hub_cache, require_env
 import sys
 
 import mlx.core as mx
@@ -26,10 +27,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _GOLDEN_DIR = os.path.join(_HERE, "golden")
 os.makedirs(_GOLDEN_DIR, exist_ok=True)
 
-VENDOR_PARENT = os.environ.get(
-    "SDXL_VENDOR_PARENT",
-    "/Users/michael/Repos/SceneWorks/apps/worker/scene_worker/_vendor",
-)
+VENDOR_PARENT = require_env("SDXL_VENDOR_PARENT", "the `_vendor` dir of a SceneWorks checkout (apps/worker/scene_worker/_vendor, holds `mlx_sd`)")
 sys.path.insert(0, VENDOR_PARENT)
 from mlx_sd import StableDiffusionXL  # noqa: E402
 from mlx_sd import lora as vlora  # noqa: E402
@@ -48,10 +46,7 @@ if os.environ.get("SDXL_FP16_FILES", "1") == "1":
     _m["vae"] = "vae/diffusion_pytorch_model.fp16.safetensors"
 LORA = os.environ.get(
     "SDXL_LORA",
-    os.path.expanduser(
-        "~/.cache/huggingface/hub/models--latent-consistency--lcm-lora-sdxl/snapshots/"
-        "a18548dd4956b174ec5b0d78d340c8dae0a129cd/pytorch_lora_weights.safetensors"
-    ),
+    str(hf_hub_cache() / "models--latent-consistency--lcm-lora-sdxl/snapshots/" "a18548dd4956b174ec5b0d78d340c8dae0a129cd/pytorch_lora_weights.safetensors"),
 )
 PROMPT = os.environ.get("SDXL_PROMPT", "a red fox in a forest, highly detailed")
 NEGATIVE = os.environ.get("SDXL_NEGATIVE", "blurry, low quality")

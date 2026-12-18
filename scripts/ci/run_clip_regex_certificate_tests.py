@@ -68,7 +68,7 @@ def main() -> None:
         parser.error("--output-dir must be absolute")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ)
-    env["CARGO_TARGET_DIR"] = str(args.output_dir / "target")
+    env["CARGO_TARGET_DIR"] = str(args.output_dir / "target")  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
     env["CARGO_PROFILE_DEV_DEBUG"] = "0"
     env["CARGO_PROFILE_TEST_DEBUG"] = "0"
     binary = args.output_dir / "regex-certificate-tests"

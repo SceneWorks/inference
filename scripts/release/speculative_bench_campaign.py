@@ -1172,7 +1172,7 @@ def build_environment(
     with ``sha_override``, the operator's SHA and its permission."""
     environ = base_environment()
     if target_dir:
-        environ["CARGO_TARGET_DIR"] = target_dir
+        environ["CARGO_TARGET_DIR"] = target_dir  # dev-host: allow-path caller-supplied build folder (--epic-target-dir / --pre-epic-target-dir)
     if sha_override:
         environ[GIT_SHA_ENV] = expected_sha
         environ[ALLOW_SHA_OVERRIDE_ENV] = "1"

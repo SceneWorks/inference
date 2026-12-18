@@ -1,8 +1,8 @@
 """LTX-2.3 AudioVideo DiT golden — reference joint `LTXModel(video, audio)` velocities (sc-2684 S2).
 
 sc-12896: goldens now MUST be dumped on the version-matched **0.32.0 non-NAX** env — mlx 0.32.0
-built from source at MACOSX_DEPLOYMENT_TARGET=15.0 (e.g. ~/Repos/mflux/.venv-0320); the old
-/tmp/mlx312 (0.31.2) instructions below are retained for provenance only.
+built from source at MACOSX_DEPLOYMENT_TARGET=15.0 (e.g. $MFLUX_REPO/.venv-0320); the old
+the 0.31.2 instructions below are retained for provenance only.
 
 Builds the reference **AudioVideo** `LTXModel` (the dual-modality DiT: 48 layers, video dim 4096 +
 audio dim 2048 + bidirectional cross-modal attention), loads the real `ltx_2_3_base_q8`
@@ -19,9 +19,9 @@ chaos-sensitive, so each per-forward must be bit-exact — hence the dedicated g
 0.31.0→0.31.2.
 
 Run (mlx 0.31.2 env + mlx_video source):
-    MLX_VIDEO_SRC=~/.cache/uv/archive-v0/DtG1XO51ABFxUGHg \
-      /tmp/mlx312/bin/python tools/dump_ltx_av_dit_golden.py
-    LTX_BF16=1 MLX_VIDEO_SRC=... /tmp/mlx312/bin/python tools/dump_ltx_av_dit_golden.py
+    MLX_VIDEO_SRC=$UV_CACHE_DIR/archive-v0/DtG1XO51ABFxUGHg \
+      $REF_PYTHON tools/dump_ltx_av_dit_golden.py
+    LTX_BF16=1 MLX_VIDEO_SRC=... $REF_PYTHON tools/dump_ltx_av_dit_golden.py
 Output (committed): mlx-gen-ltx/tests/fixtures/ltx_av_dit_golden{,_bf16}.safetensors
 """
 
@@ -33,15 +33,11 @@ from pathlib import Path
 
 import numpy as np
 
-from _paths import fixture
+from _paths import find_mlx_video_src, fixture, model_dir
 
 
 def _find_mlx_video_src() -> str:
-    if env := os.environ.get("MLX_VIDEO_SRC"):
-        return str(Path(env).expanduser())
-    for cand in sorted(glob.glob(str(Path.home() / ".cache/uv/archive-v0/*/mlx_video"))):
-        return str(Path(cand).parent)
-    raise SystemExit("Set MLX_VIDEO_SRC to the dir containing `mlx_video/`.")
+    return find_mlx_video_src()
 
 
 sys.path.insert(0, _find_mlx_video_src())
@@ -67,7 +63,7 @@ from mlx_video.models.ltx.config import (  # noqa: E402
 from mlx_video.models.ltx.ltx import LTXModel  # noqa: E402
 from mlx_video.models.ltx.transformer import Modality  # noqa: E402
 
-MODEL = Path.home() / "Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8"
+MODEL = model_dir("LTX_MODEL_DIR", "folder holding the ltx_2_3_base_q8 (or _q4) MLX checkpoint (split_model.json, transformer.safetensors, ...)")
 DIM, ADIM, CTX, ACTX = 4096, 2048, 16, 12
 LF, LH, LW = 2, 4, 4  # video: S_v = 32 tokens
 AT = 6  # audio latent frames (S_a)

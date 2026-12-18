@@ -3,7 +3,7 @@
 
 Run from the mflux fork (the main fork now carries the ZImageControl variant; use the 0.31.2 venv
 for the sc-2782 golden):
-    cd ~/repos/mflux && QUANTIZE=8 .venv-0312/bin/python /path/to/mlx-gen/tools/dump_z_image_control_golden.py
+    cd "$MFLUX_REPO" && QUANTIZE=8 .venv-0312/bin/python /path/to/mlx-gen/tools/dump_z_image_control_golden.py
 
 Loads the real `Tongyi-MAI/Z-Image-Turbo` base + the `alibaba-pai/Z-Image-Turbo-Fun-Controlnet-
 Union-2.1` control overlay (the fork's `ZImageControl`), builds the 33ch control context from a

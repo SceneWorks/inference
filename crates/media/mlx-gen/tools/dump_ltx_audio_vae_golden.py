@@ -11,8 +11,8 @@ Loads `audio_vae.safetensors`, upcasts to f32 (the Rust `AudioDecoder` runs f32 
 quality island), and decodes a deterministic synthetic latent `(1, 8, T, 16)` → mel `(1, 2, 4T-3, 64)`.
 
 Run (mlx 0.31.2 env + mlx_video source):
-    MLX_VIDEO_SRC=~/.cache/uv/archive-v0/DtG1XO51ABFxUGHg \
-      /tmp/mlx312/bin/python tools/dump_ltx_audio_vae_golden.py
+    MLX_VIDEO_SRC=$UV_CACHE_DIR/archive-v0/DtG1XO51ABFxUGHg \
+      $REF_PYTHON tools/dump_ltx_audio_vae_golden.py
 Output (committed): mlx-gen-ltx/tests/fixtures/ltx_audio_vae_golden.safetensors
 """
 
@@ -22,15 +22,11 @@ import sys
 import types
 from pathlib import Path
 
-from _paths import fixture
+from _paths import find_mlx_video_src, fixture, model_dir
 
 
 def _find_mlx_video_src() -> str:
-    if env := os.environ.get("MLX_VIDEO_SRC"):
-        return str(Path(env).expanduser())
-    for cand in sorted(glob.glob(str(Path.home() / ".cache/uv/archive-v0/*/mlx_video"))):
-        return str(Path(cand).parent)
-    raise SystemExit("Set MLX_VIDEO_SRC to the dir containing `mlx_video/`.")
+    return find_mlx_video_src()
 
 
 sys.path.insert(0, _find_mlx_video_src())
@@ -46,7 +42,7 @@ from mlx_video.models.ltx.audio_vae import (  # noqa: E402
     NormType,
 )
 
-MODEL = Path.home() / "Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8"
+MODEL = model_dir("LTX_MODEL_DIR", "folder holding the ltx_2_3_base_q8 (or _q4) MLX checkpoint (split_model.json, transformer.safetensors, ...)")
 T = 6  # audio latent frames → mel time = 4T-3 = 21
 
 dec = AudioDecoder(

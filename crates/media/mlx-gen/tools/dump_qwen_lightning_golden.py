@@ -24,11 +24,12 @@ Two tiers, selected by argv:
     torch<->MLX backend gap, NOT 0.00%; interpret against the production base render).
 
 Run from the torch+diffusers venv (NOT the mlx venv):
-  /Users/michael/Repos/mflux/.venv/bin/python tools/dump_qwen_lightning_golden.py
-  /Users/michael/Repos/mflux/.venv/bin/python tools/dump_qwen_lightning_golden.py render 8step
+  $REF_PYTHON tools/dump_qwen_lightning_golden.py
+  $REF_PYTHON tools/dump_qwen_lightning_golden.py render 8step
 """
 
 import math
+from _paths import hf_hub_cache
 import os
 import sys
 
@@ -101,7 +102,7 @@ def dump_scheduler_isolation():
 def _lightning_lora() -> str:
     """The cached lightx2v Qwen-Image-Lightning 8-step LoRA file (diffusers/bf16)."""
     repo = os.path.join(
-        os.path.expanduser("~/.cache/huggingface/hub"),
+        str(hf_hub_cache()),
         "models--lightx2v--Qwen-Image-Lightning",
     )
     snaps = os.path.join(repo, "snapshots")

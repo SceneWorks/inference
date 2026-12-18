@@ -14,7 +14,7 @@ memory frame, `k_rot` length == `q` length, so `repeat_freqs_k` is a no-op (the 
 Captures: the call kwargs (current_vision_features, current_vision_position_embeddings, memory,
 memory_posision_embeddings, num_object_pointer_tokens), the RoPE cos/sin tables, and the output.
 
-Run:  /tmp/sam3ref/.venv/bin/python dump_memattn_fixture.py
+Run:  $REF_PYTHON dump_memattn_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 
 import hashlib

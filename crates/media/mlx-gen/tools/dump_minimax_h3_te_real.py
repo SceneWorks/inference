@@ -22,7 +22,7 @@ process (`.to("cpu")`, `del`, `gc.collect()`, `torch.mps.empty_cache()` all fail
 its own process and the Rust side runs as another. Nothing else large may be resident.
 
     MINIMAX_H3_SNAPSHOT=<snapshot-root> python3 tools/dump_minimax_h3_te_real.py \
-        --out ~/minimax-h3-real-te-reference.safetensors
+        --out <out dir>/minimax-h3-real-te-reference.safetensors
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from pathlib import Path
 import torch
 from safetensors.numpy import save_file
 
-from _paths import hf_hub_cache
+from _paths import hf_hub_cache, user_path
 
 # `components.text_encoder_layer` on `MiniMaxH3ModularPipeline`.
 TEXT_ENCODER_LAYER = 50
@@ -103,7 +103,7 @@ def main() -> None:
         "dtype": "bfloat16",
         "story": "sc-18741",
     }
-    out = Path(args.out).expanduser()
+    out = user_path(args.out)
     save_file(tensors, str(out), metadata=meta)
     print(f"wrote {out} @ {snapshot.name}")
 

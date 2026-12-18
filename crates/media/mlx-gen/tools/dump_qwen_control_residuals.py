@@ -12,7 +12,7 @@ This is a **cross-backend** reference (mlx mixed-precision f32-latents vs torch 
 peak-relative error at the established Qwen floor, not bit-exactness.
 
 Run (diffusers >= 0.35 + the InstantX checkpoint in the HF cache):
-    ~/Repos/mflux/.venv/bin/python tools/dump_qwen_control_residuals.py
+    $REF_PYTHON tools/dump_qwen_control_residuals.py
 Output (gitignored): tools/golden/qwen_control_residuals.safetensors
 """
 

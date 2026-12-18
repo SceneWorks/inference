@@ -9,7 +9,7 @@ Resizes the fork's edit asset to 256² (LANCZOS) and persists it as a lossless P
 and the Rust test consume byte-identical u8 init pixels (the LANCZOS resize is then a no-op).
 
 Gitignored output. Run from the mflux fork venv:
-    cd ~/repos/mflux && .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_img2img_golden.py
+    cd $MFLUX_REPO && .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_img2img_golden.py
 """
 
 import tempfile

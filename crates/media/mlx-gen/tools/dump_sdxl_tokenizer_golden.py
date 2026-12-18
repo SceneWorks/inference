@@ -5,12 +5,13 @@ the Rust `ClipBpeTokenizer` port can be validated to byte-identical ids. The ven
 char-level CLIP BPE with dynamic batch-max padding (no 77-token cap) — see the Rust module docstring.
 
 Run from a venv that has `regex` + `mlx` (e.g. the mflux venv):
-  /Users/michael/Repos/mflux/.venv/bin/python3 tools/dump_sdxl_tokenizer_golden.py
+  $REF_PYTHON tools/dump_sdxl_tokenizer_golden.py
 
 Env overrides: SDXL_SNAPSHOT (snapshot dir), SDXL_VENDOR (vendored mlx_sd dir).
 """
 
 import json
+from _paths import hf_hub_cache, require_env
 import os
 import sys
 
@@ -20,10 +21,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _GOLDEN_DIR = os.path.join(_HERE, "golden")
 os.makedirs(_GOLDEN_DIR, exist_ok=True)
 
-VENDOR = os.environ.get(
-    "SDXL_VENDOR",
-    "/Users/michael/Repos/SceneWorks/apps/worker/scene_worker/_vendor/mlx_sd",
-)
+VENDOR = require_env("SDXL_VENDOR", "the `_vendor/mlx_sd` dir of a SceneWorks checkout")
 sys.path.insert(0, VENDOR)
 from tokenizer import Tokenizer  # noqa: E402  (vendored module, regex-only)
 
@@ -31,9 +29,7 @@ from tokenizer import Tokenizer  # noqa: E402  (vendored module, regex-only)
 def _find_snapshot() -> str:
     if os.environ.get("SDXL_SNAPSHOT"):
         return os.environ["SDXL_SNAPSHOT"]
-    base = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--stabilityai--stable-diffusion-xl-base-1.0/snapshots"
-    )
+    base = str(hf_hub_cache() / "models--stabilityai--stable-diffusion-xl-base-1.0/snapshots")
     for d in sorted(os.listdir(base)):
         p = os.path.join(base, d)
         if os.path.isdir(p):

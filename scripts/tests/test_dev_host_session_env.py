@@ -41,12 +41,12 @@ class SessionEnvTests(unittest.TestCase):
         bin_dir.mkdir()
         self.log = self.dir / "calls"
         fake = bin_dir / "dev-host"
-        fake.write_text(FAKE_DEV_HOST.format(log=self.log))
+        fake.write_text(FAKE_DEV_HOST.format(log=self.log), encoding="utf-8")
         fake.chmod(0o755)
         scratch = self.dir / "tmp"
         scratch.mkdir()
         self.env_file = self.dir / "claude-env"
-        self.env_file.write_text("")
+        self.env_file.write_text("", encoding="utf-8")
         self.base = {
             **os.environ,
             "PATH": f"{bin_dir}:/usr/bin:/bin",
@@ -58,14 +58,14 @@ class SessionEnvTests(unittest.TestCase):
         self.base.pop("CARGO_TARGET_DIR", None)
 
     def run_script(self, *args, stdin="", **env):
-        return subprocess.run([str(SCRIPT), *args], input=stdin, capture_output=True, text=True,
+        return subprocess.run([str(SCRIPT), *args], input=stdin, capture_output=True, text=True, encoding="utf-8",
                               env={**self.base, **env}, timeout=60)
 
     def calls(self):
-        return self.log.read_text().split() if self.log.exists() else []
+        return self.log.read_text(encoding="utf-8").split() if self.log.exists() else []
 
     def exports(self):
-        return self.env_file.read_text()
+        return self.env_file.read_text(encoding="utf-8")
 
     def test_claude_hook_appends_slot_and_session_scratch(self):
         result = self.run_script("claude", stdin='{"session_id": "abc-123", "source": "startup"}')

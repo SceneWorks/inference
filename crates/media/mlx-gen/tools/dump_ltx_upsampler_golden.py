@@ -18,8 +18,8 @@ Small shapes keep the fixture tiny while exercising every path: 2 latent frames 
 kernel) × 8×8 spatial → 16×16 (2× pixel-shuffle), 1024 mid-channels (32-group norm).
 
 Run (mflux venv + mlx_video source):
-    MLX_VIDEO_SRC=~/.cache/uv/archive-v0/DtG1XO51ABFxUGHg \
-      ~/Repos/mflux/.venv/bin/python tools/dump_ltx_upsampler_golden.py
+    MLX_VIDEO_SRC=$UV_CACHE_DIR/archive-v0/DtG1XO51ABFxUGHg \
+      $MFLUX_REPO/.venv/bin/python tools/dump_ltx_upsampler_golden.py
 Output (committed): mlx-gen-ltx/tests/fixtures/ltx_upsampler_golden.safetensors
 """
 
@@ -28,15 +28,11 @@ import os
 import sys
 from pathlib import Path
 
-from _paths import fixture
+from _paths import find_mlx_video_src, fixture, model_dir
 
 
 def _find_mlx_video_src() -> str:
-    if env := os.environ.get("MLX_VIDEO_SRC"):
-        return str(Path(env).expanduser())
-    for cand in sorted(glob.glob(str(Path.home() / ".cache/uv/archive-v0/*/mlx_video"))):
-        return str(Path(cand).parent)
-    raise SystemExit("Set MLX_VIDEO_SRC to the dir containing `mlx_video/`.")
+    return find_mlx_video_src()
 
 
 sys.path.insert(0, _find_mlx_video_src())
@@ -45,7 +41,7 @@ import mlx.core as mx  # noqa: E402
 
 from mlx_video.models.ltx.upsampler import load_upsampler, upsample_latents  # noqa: E402
 
-MODEL = Path.home() / "Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8"
+MODEL = model_dir("LTX_MODEL_DIR", "folder holding the ltx_2_3_base_q8 (or _q4) MLX checkpoint (split_model.json, transformer.safetensors, ...)")
 LF, LH, LW = 2, 8, 8  # latent frames / height / width → upsampled to 2×16×16
 
 upsampler = load_upsampler(str(MODEL / "upsampler.safetensors"))

@@ -12,16 +12,17 @@ fixture exercises: the (x,y) meshgrid order, per-axis NTK theta scaling, unfold/
 pixel-stream compress/expand, and the dual-stream joint attention — all the places a port goes wrong.
 
 Run from the reference's isolated env (torch 2.9.1):
-  /Users/michael/Repos/mlx-gen/_vendor/pid/.venv-pid/bin/python tools/dump_pid_backbone.py
+  $PID_PYTHON tools/dump_pid_backbone.py
 """
 
 import os
+from _paths import require_env
 import sys
 
 import torch
 from safetensors.torch import save_file
 
-PID_ROOT = "/Users/michael/Repos/mlx-gen/_vendor/pid"
+PID_ROOT = require_env("PID_ROOT", "the _vendor/pid dir of an mlx-gen checkout (holds the `pid` package)")
 sys.path.insert(0, PID_ROOT)
 
 from pid._src.networks.pixeldit_official import PixDiT_T2I  # noqa: E402

@@ -45,7 +45,7 @@ set -euo pipefail
 PROBE_F32="steel_gemm_fused_nax_nn_float32_float32_bm64_bn128_bk256"
 PROBE_BF16="steel_gemm_fused_nax_nn_bfloat16_bfloat16_bm64_bn128_bk256"
 
-CACHE_DIR="${HOME}/.cache/pmetal/lib"
+CACHE_DIR="${HOME}/.cache/pmetal/lib" # dev-host: allow-path fixed metallib cache location that pmetal itself reads
 CACHE="${CACHE_DIR}/mlx.metallib"
 
 has_tile() { # path, probe-string -> 0 if present
@@ -84,7 +84,7 @@ fi
 if [[ -z "$SRC" ]]; then
   # Workspace root = dir of this script's parent (tools/ lives at the workspace root).
   ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-  TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
+  TARGET_DIR="${CARGO_TARGET_DIR:-$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')}"
   newest_mtime=0
   while IFS= read -r m; do
     [[ -f "$m" ]] || continue

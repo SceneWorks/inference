@@ -10,7 +10,7 @@ Two fixtures from one zidane + "person" + box-prompt run:
     input_boxes/labels, and the post-processed box-prompted instance masks/scores/boxes, for the
     end-to-end PVS path.
 
-    /tmp/sam3ref/.venv/bin/python dump_geometry_fixture.py
+    $REF_PYTHON dump_geometry_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 import os
 import urllib.request

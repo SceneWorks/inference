@@ -7,18 +7,16 @@ symbols, leading/trailing space, >77-token truncation, emoji) so the Rust tokeni
 byte-equal. Mirrors mflux's `LanguageTokenizer.tokenize` exactly: HF tokenizer with
 `padding="max_length"`, `truncation=True`, `add_special_tokens=True` (CLIP max 77, T5 max 256).
 
-Run with the mflux venv: /Users/michael/Repos/mflux/.venv-0312/bin/python3 tools/dump_flux_tokenizer_battery.py
+Run with the mflux venv: $MFLUX_REPO/.venv-0312/bin/python3 tools/dump_flux_tokenizer_battery.py
 """
 
 import os
 
 import mlx.core as mx
 from transformers import AutoTokenizer, CLIPTokenizer
+from _paths import hf_snapshot
 
-SNAP = os.path.expanduser(
-    "~/.cache/huggingface/hub/models--black-forest-labs--FLUX.1-schnell/"
-    "snapshots/741f7c3ce8b383c54771c7003378a50191e9efe9"
-)
+SNAP = str(hf_snapshot("black-forest-labs/FLUX.1-schnell", revision="741f7c3ce8b383c54771c7003378a50191e9efe9"))
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden", "flux_tokenizer_battery.safetensors")
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 
