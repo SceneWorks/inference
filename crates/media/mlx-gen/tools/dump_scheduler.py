@@ -1,6 +1,6 @@
 """Dump flow-match Euler scheduler parity fixtures from the frozen mflux fork.
 
-Run from the fork:  cd ~/repos/mflux && uv run python tools/dump_scheduler.py
+Run from the fork:  cd "$MFLUX_REPO" && uv run python tools/dump_scheduler.py
 
 Uses the fork's OWN `_compute_empirical_mu` + `_time_shift_exponential_array` as the oracle,
 then reconstructs the sigmas exactly as the scheduler does (linspace(1, 1/n, n) -> time-shift ->

@@ -5,11 +5,12 @@ fp8 weights with torch and asserts the MLX-written bf16 matches exactly, and tha
 converted component actually loads via `mlx.core` (the E1 "loadable by the loaders" gate).
 
 Run:
-  ~/mlx-flux-venv/bin/python tools/verify_ideogram4_convert.py \
-      --converted ~/.cache/ideogram4-mlx-convert
+  $REF_PYTHON tools/verify_ideogram4_convert.py \
+      --converted <converted dir>
 """
 
 from __future__ import annotations
+from _paths import hf_hub_cache
 
 import argparse
 import sys
@@ -31,7 +32,7 @@ SAMPLE_KEYS = (
 
 
 def default_fp8_snapshot() -> Path:
-    base = Path.home() / ".cache/huggingface/hub/models--ideogram-ai--ideogram-4-fp8/snapshots"
+    base = hf_hub_cache() / "models--ideogram-ai--ideogram-4-fp8/snapshots"
     snaps = sorted(p for p in base.glob("*") if p.is_dir())
     if not snaps:
         sys.exit(f"fp8 snapshot not found under {base}")
@@ -49,7 +50,7 @@ def torch_dequant(f, key: str) -> torch.Tensor:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--converted", type=Path, default=Path.home() / ".cache/ideogram4-mlx-convert")
+    ap.add_argument("--converted", type=Path, required=True, help="folder holding the converted MLX ideogram4 checkpoint")
     ap.add_argument("--snapshot", type=Path, default=None)
     args = ap.parse_args()
     snap = args.snapshot or default_fp8_snapshot()

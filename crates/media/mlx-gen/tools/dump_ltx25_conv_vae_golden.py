@@ -9,9 +9,9 @@ Deliberately backend-neutral: the fixture holds only a latent and the reference 
 `candle-gen-ltx` (sc-18767) asserts against the same file without a second dump.
 
 Run:
-    LTX2_SRC=~/src/LTX-2/packages/ltx-core/src \\
+    LTX2_SRC=$LTX2_REPO/packages/ltx-core/src \\
     LTX25_VAE_DIR=/path/to/Lightricks--LTX-2.5/vae \\
-      ~/Repos/mflux/.venv/bin/python tools/dump_ltx25_conv_vae_golden.py
+      $MFLUX_REPO/.venv/bin/python tools/dump_ltx25_conv_vae_golden.py
 Output (committed): mlx-gen-ltx/tests/fixtures/ltx25_conv_vae_golden.safetensors
 """
 

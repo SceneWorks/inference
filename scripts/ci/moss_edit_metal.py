@@ -73,7 +73,7 @@ def paths(create=False):
 
 def child_env(out):
     env = {key: value for key, value in os.environ.items() if not any(word in key.upper() for word in ('TOKEN', 'API_KEY', 'SECRET', 'PASSWORD'))}
-    env.update(CARGO_TARGET_DIR=str(out / 'target'), CARGO_BUILD_JOBS='2', CMAKE_BUILD_PARALLEL_LEVEL='2', RUSTUP_TOOLCHAIN='1.96.0', RUSTC_WRAPPER='', RUSTC_WORKSPACE_WRAPPER='', CARGO_NET_OFFLINE='true', CARGO_INCREMENTAL='0', CARGO_PROFILE_DEV_DEBUG='0', CARGO_PROFILE_TEST_DEBUG='0', CARGO_PROFILE_DEV_STRIP='none', CARGO_PROFILE_TEST_STRIP='none', RUSTFLAGS='-C strip=none', RUST_TEST_THREADS='1', RAYON_NUM_THREADS='1', OMP_NUM_THREADS='1', HF_HOME=str(out / 'hf'), HF_HUB_CACHE=str(out / 'hub'), HUGGINGFACE_HUB_CACHE=str(out / 'hub-legacy'), HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', HF_DATASETS_OFFLINE='1', SCENEWORKS_WHISPER_SMOKE_CACHE=str(out / 'whisper'), SCENEWORKS_WHISPER_SMOKE_FRESH='0', TMPDIR=str(out / 'tmp'), TMP=str(out / 'tmp'), TEMP=str(out / 'tmp'), SCENEWORKS_API_URL='http://127.0.0.1:1', SCENEWORKS_ACCESS_TOKEN='source-fixture-deny', RUSTUP_AUTO_INSTALL='0', PYTHONDONTWRITEBYTECODE='1', VECLIB_MAXIMUM_THREADS='1', CUDA_VISIBLE_DEVICES='', MACOSX_DEPLOYMENT_TARGET='26.2')
+    env.update(CARGO_TARGET_DIR=str(out / 'target'), CARGO_BUILD_JOBS='2', CMAKE_BUILD_PARALLEL_LEVEL='2', RUSTUP_TOOLCHAIN='1.96.0', RUSTC_WRAPPER='', RUSTC_WORKSPACE_WRAPPER='', CARGO_NET_OFFLINE='true', CARGO_INCREMENTAL='0', CARGO_PROFILE_DEV_DEBUG='0', CARGO_PROFILE_TEST_DEBUG='0', CARGO_PROFILE_DEV_STRIP='none', CARGO_PROFILE_TEST_STRIP='none', RUSTFLAGS='-C strip=none', RUST_TEST_THREADS='1', RAYON_NUM_THREADS='1', OMP_NUM_THREADS='1', HF_HOME=str(out / 'hf'), HF_HUB_CACHE=str(out / 'hub'), HUGGINGFACE_HUB_CACHE=str(out / 'hub-legacy'), HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', HF_DATASETS_OFFLINE='1', SCENEWORKS_WHISPER_SMOKE_CACHE=str(out / 'whisper'), SCENEWORKS_WHISPER_SMOKE_FRESH='0', TMPDIR=str(out / 'tmp'), TMP=str(out / 'tmp'), TEMP=str(out / 'tmp'), SCENEWORKS_API_URL='http://127.0.0.1:1', SCENEWORKS_ACCESS_TOKEN='source-fixture-deny', RUSTUP_AUTO_INSTALL='0', PYTHONDONTWRITEBYTECODE='1', VECLIB_MAXIMUM_THREADS='1', CUDA_VISIBLE_DEVICES='', MACOSX_DEPLOYMENT_TARGET='26.2')  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
     return env
 
 def runtime_identity(env, deadline=None):
@@ -191,7 +191,7 @@ def prepare():
         if event.get('reason') == 'compiler-artifact' and event.get('executable'):
             require(event.get('target', {}).get('name') == 'mlx_gen_moss_image' and event['target']['kind'] == ['lib'] and event.get('profile', {}).get('test') is True, 'unexpected executable target')
             binaries.append(Path(event['executable']).resolve(strict=True))
-    require(len(binaries) == 1 and binaries[0].is_relative_to(out / 'target'), 'missing or escaping prepared binary')
+    require(len(binaries) == 1 and binaries[0].is_relative_to(out / 'target'), 'missing or escaping prepared binary')  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
     binary = binaries[0]
     binary_hash = sha(binary)
     for ignored in (False, True):
@@ -216,7 +216,7 @@ def execute():
         require(sha(out / 'source.json') == prepared['sourceInventorySha256'] and sha(out / 'runtime.json') == prepared['runtimeSha256'], 'prepared manifests changed')
         source, runtime = read(out / 'source.json'), read(out / 'runtime.json')
         binary = Path(prepared['binary']).resolve(strict=True)
-        require(binary.is_relative_to(out / 'target') and sha(binary) == prepared['binarySha256'], 'prepared binary changed')
+        require(binary.is_relative_to(out / 'target') and sha(binary) == prepared['binarySha256'], 'prepared binary changed')  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
         env = child_env(out)
         require(inventory() == source and runtime_identity(env) == runtime, 'source/runtime changed before execution')
         env['MOSS_NATIVE_TEST_ADMITTED'] = '1'

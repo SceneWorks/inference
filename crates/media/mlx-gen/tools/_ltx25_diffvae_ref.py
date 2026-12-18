@@ -26,7 +26,7 @@ from pathlib import Path
 
 import torch
 
-from _paths import require_env
+from _paths import require_env, user_path
 
 DIFF_VAE = "ltx-2.5-video-vae-bf16.safetensors"
 CONV_VAE = "ltx-2.5-video-vae-conv-bf16.safetensors"
@@ -40,18 +40,18 @@ def ltx_core_on_path() -> None:
         "LTX2_SRC",
         f"path to packages/ltx-core/src of a Lightricks/LTX-2 checkout at {REFERENCE_COMMIT}",
     )
-    src = str(Path(src).expanduser())
+    src = str(user_path(src))
     if src not in sys.path:
         sys.path.insert(0, src)
 
 
 def vae_dir() -> Path:
-    return Path(
+    return user_path(
         require_env(
             "LTX25_VAE_DIR",
             f"directory holding {DIFF_VAE} / {CONV_VAE} from the gated Lightricks/LTX-2.5 repo",
         )
-    ).expanduser()
+    )
 
 
 def probe(shape: tuple[int, ...], seed: int) -> torch.Tensor:

@@ -7,7 +7,7 @@ seeds so the boundary swap is observable) driven through the reference's `is_dua
 expert select by `t ≥ boundary·num_train`, per-expert text embeds / cross-KV / RoPE / guidance.
 
 Run with the SceneWorks venv:
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_s5_fixtures.py
 
 Writes (committed; small):

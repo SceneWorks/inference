@@ -15,7 +15,7 @@ layout) and loaded directly from ``image_proj.*`` of ``ip-adapter-plus_sdxl_vit-
 a mismatch points at the Rust port, not at a diffusers key remap.
 
 Run from the mflux venv (has torch + transformers + safetensors):
-    ~/repos/mflux/.venv/bin/python ~/Repos/mlx-gen/tools/dump_ip_adapter_golden.py
+    $MFLUX_REPO/.venv/bin/python $MLX_GEN_DIR/tools/dump_ip_adapter_golden.py
 """
 import math
 import os
@@ -25,8 +25,9 @@ import torch
 import torch.nn as nn
 from safetensors.torch import load_file, save_file
 from transformers import CLIPVisionModelWithProjection
+from _paths import hf_hub_cache
 
-HUB = Path.home() / ".cache/huggingface/hub"
+HUB = hf_hub_cache()
 IPA = (
     HUB
     / "models--h94--IP-Adapter/snapshots/018e402774aeeddd60609b4ecdb7e298259dc729"

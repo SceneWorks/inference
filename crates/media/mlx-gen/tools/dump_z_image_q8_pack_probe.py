@@ -5,7 +5,7 @@ bf16 input, and the fork's `mx.quantize`/`mx.quantized_matmul` reference — con
 `mlx-gen-z-image/tests/e2e_real_weights.rs::q8_packing_byte_identical_to_fork`.
 
 Run from the mflux fork venv (single dense load):
-    cd ~/repos/mflux && uv run python /path/to/mlx-gen/tools/dump_z_image_q8_pack_probe.py
+    cd "$MFLUX_REPO" && uv run python /path/to/mlx-gen/tools/dump_z_image_q8_pack_probe.py
 Output (gitignored): tools/golden/zq8_pack_probe.safetensors
 """
 

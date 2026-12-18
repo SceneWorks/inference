@@ -20,7 +20,7 @@ NHWC), `noise` (NHWC), `pos/neg_context`+`pos/neg_pooled`, `step0/step1_latents`
 `image`.
 
 Loads the full pipeline f32 (~35 GB). Run backgrounded:
-    ~/repos/mflux/.venv-0312/bin/python tools/dump_kolors_img2img_golden.py
+    $MFLUX_REPO/.venv-0312/bin/python tools/dump_kolors_img2img_golden.py
 Output (gitignored): tools/golden/kolors_img2img_golden.safetensors
 """
 

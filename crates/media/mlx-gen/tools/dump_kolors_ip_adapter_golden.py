@@ -16,7 +16,7 @@ torch-checkable components so the Rust port can isolate each:
 
 Also bundles `image` (raw u8 reference, f32 [0,1] [H,W,3]) for the Rust preprocess check.
 
-Run: ~/repos/mflux/.venv-0312/bin/python tools/dump_kolors_ip_adapter_golden.py
+Run: $MFLUX_REPO/.venv-0312/bin/python tools/dump_kolors_ip_adapter_golden.py
 Output (gitignored): tools/golden/kolors_ip_adapter_golden.safetensors
 """
 

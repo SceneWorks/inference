@@ -576,7 +576,7 @@ def load_registry(path: Path = REGISTRY_PATH, *, root: Path = ROOT) -> tuple[dic
         if any(not isinstance(row[field], str) for field in ('package', 'target', 'fqn', 'source')):
             raise ValueError('fixed Cargo/source identities must be strings')
         if not NAME.fullmatch(row['package']) or not NAME.fullmatch(row['target']):
-            raise ValueError('invalid fixed Cargo package/target')
+            raise ValueError('invalid fixed Cargo package or target')
         if not FQN.fullmatch(row['fqn']):
             raise ValueError('FQN must be the ACTUAL libtest name, not a package/path guess')
         if not isinstance(row['execution_role'], str) or row['execution_role'] not in ROLES:
@@ -1248,7 +1248,7 @@ def configure_native_darwin_build(env, rustc, *, root, system):
     """Avoid Apple's malformed proc-macro LINKEDIT output; never configure a cross target.
 
     Cargo's encoded flags preserve paths containing spaces and take precedence over
-    plain/target Rust flags. The proof controller builds only its native host target.
+    plain and target Rust flags. The proof controller builds only its native host target.
     Probe SDK/linker compatibility before discovery; native MLX verification stays independent.
     """
     if system != "Darwin":
@@ -1303,7 +1303,7 @@ def verified_toolchain(env: dict[str, str], *, root: Path = ROOT) -> dict:
         raise ValueError('RUSTUP_TOOLCHAIN differs from repository toolchain declaration')
     if os.name == 'nt':
         return verified_windows_toolchain(env, root, raw, channel, override)
-    cargo_home = Path(env.get('CARGO_HOME') or str(Path.home() / '.cargo'))
+    cargo_home = Path(env.get('CARGO_HOME') or str(Path.home() / '.cargo'))  # dev-host: allow-path rustup's default CARGO_HOME when CARGO_HOME is unset
     if not cargo_home.is_absolute():
         raise ValueError('Cargo home must be absolute for verified Rustup selection')
     bin_dir = cargo_home / 'bin'

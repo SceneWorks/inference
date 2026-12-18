@@ -7,8 +7,8 @@ caption (the model's native format), tokenized with the Qwen3-VL chat template (
 end-to-end run from tokenizer wiring.
 
 Run:
-  ~/mlx-flux-venv/bin/python tools/dump_ideogram4_prompt_ids.py \
-      --tokenizer ~/.cache/ideogram4-mlx-convert/tokenizer \
+  $REF_PYTHON tools/dump_ideogram4_prompt_ids.py \
+      --tokenizer $IDEOGRAM4_MLX_DIR/tokenizer \
       --out tools/golden/ideogram4_prompt_ids.safetensors
 """
 
@@ -48,7 +48,7 @@ CAPTION = {
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tokenizer", type=Path, default=Path.home() / ".cache/ideogram4-mlx-convert/tokenizer")
+    ap.add_argument("--tokenizer", type=Path, required=True)
     ap.add_argument("--out", type=Path, default=Path("tools/golden/ideogram4_prompt_ids.safetensors"))
     args = ap.parse_args()
 

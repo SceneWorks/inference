@@ -15,7 +15,7 @@ The Rust `mlx_gen_kolors::chatglm3::ChatGlmModel` (tests/chatglm_parity.rs) load
 shards and must reproduce these.
 
 Loads ~12.5 GB fp16 (cast to f32 ≈ 25 GB) — run backgrounded:
-    ~/repos/mflux/.venv-0312/bin/python tools/dump_kolors_chatglm_golden.py
+    $MFLUX_REPO/.venv-0312/bin/python tools/dump_kolors_chatglm_golden.py
 Output (gitignored, real-weights): tools/golden/kolors_chatglm_golden.safetensors
 """
 

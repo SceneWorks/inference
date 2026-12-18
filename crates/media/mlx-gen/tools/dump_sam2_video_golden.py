@@ -24,7 +24,7 @@ rebuilds the predictor, runs init_state + add box + propagate{,_reverse} on the 
 asserts the per-frame masks agree (cosine + IoU).
 
 Run (MLX venv + the reference checkout, both already present):
-  PYTHONPATH=/tmp/sam2-mlx/src ~/mlx-flux-venv/bin/python \
+  PYTHONPATH="$SAM2_MLX_REPO/src" $REF_PYTHON \
       tools/dump_sam2_video_golden.py --size large [--reverse]
 """
 

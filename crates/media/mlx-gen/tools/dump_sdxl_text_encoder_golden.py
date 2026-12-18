@@ -8,10 +8,11 @@ rounding is absorbed into the e2e px>8 gate later), and dumps the SDXL condition
   pooled       = te2.pooled_output                                                 # [1, 1280]
 
 Run from a venv with mlx + regex (the mflux venv):
-  /Users/michael/Repos/mflux/.venv/bin/python3 tools/dump_sdxl_text_encoder_golden.py
+  $REF_PYTHON tools/dump_sdxl_text_encoder_golden.py
 """
 
 import json
+from _paths import hf_hub_cache, require_env
 import os
 import sys
 
@@ -23,10 +24,7 @@ os.makedirs(_GOLDEN_DIR, exist_ok=True)
 
 # The vendored modules use package-relative imports (`from .config import ...`), so import them as
 # the `mlx_sd` package — add its PARENT (`_vendor/`) to sys.path.
-VENDOR_PARENT = os.environ.get(
-    "SDXL_VENDOR_PARENT",
-    "/Users/michael/Repos/SceneWorks/apps/worker/scene_worker/_vendor",
-)
+VENDOR_PARENT = require_env("SDXL_VENDOR_PARENT", "the `_vendor` dir of a SceneWorks checkout (apps/worker/scene_worker/_vendor, holds `mlx_sd`)")
 sys.path.insert(0, VENDOR_PARENT)
 from mlx_sd.clip import CLIPTextModel  # noqa: E402
 from mlx_sd.config import CLIPTextModelConfig  # noqa: E402
@@ -42,9 +40,7 @@ PROMPT = os.environ.get("SDXL_PROMPT", "a red fox in a forest")
 def _find_snapshot() -> str:
     if os.environ.get("SDXL_SNAPSHOT"):
         return os.environ["SDXL_SNAPSHOT"]
-    base = os.path.expanduser(
-        "~/.cache/huggingface/hub/models--stabilityai--stable-diffusion-xl-base-1.0/snapshots"
-    )
+    base = str(hf_hub_cache() / "models--stabilityai--stable-diffusion-xl-base-1.0/snapshots")
     for d in sorted(os.listdir(base)):
         p = os.path.join(base, d)
         if os.path.isdir(p):

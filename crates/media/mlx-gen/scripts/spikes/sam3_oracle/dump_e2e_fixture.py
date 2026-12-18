@@ -3,7 +3,7 @@
 
 Full zidane + "person" run → the kept instance masks at native 288² (no resize) + the inputs the
 Rust segmenter consumes (pixel_values + input_ids + attention_mask).
-    /tmp/sam3ref/.venv/bin/python dump_e2e_fixture.py
+    $REF_PYTHON dump_e2e_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 import os
 import urllib.request

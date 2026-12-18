@@ -8,9 +8,9 @@ isolating VAE *math* parity from the bf16/disk-loader concerns (the on-disk key 
 the full-model assembly later).
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && uv run python ~/repos/mlx-gen/tools/dump_qwen_vae_golden.py
+    cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/dump_qwen_vae_golden.py
 
-Output (gitignored): ~/repos/mlx-gen/tools/golden/qwen_vae_golden.safetensors
+Output (gitignored): $MLX_GEN_DIR/tools/golden/qwen_vae_golden.safetensors
 """
 
 import os

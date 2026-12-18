@@ -6,7 +6,7 @@ e2e test can run the native face stack (SCRFD detect → ArcFace embed) on it, g
 the output and measure the ArcFace-cosine identity preservation — all in Rust, no torch at test time.
 
 Run from a venv with PIL + safetensors (e.g. the dwpose-spike venv):
-    ~/.dwpose-spike/venv/bin/python ~/Repos/mlx-gen/tools/dump_instantid_e2e_ref.py
+    $REF_PYTHON $MLX_GEN_DIR/tools/dump_instantid_e2e_ref.py
 """
 import os
 from pathlib import Path

@@ -7,7 +7,7 @@ This script dumps only fixed inputs + the fork's f32 outputs (encoder hidden sta
 drop-34 prompt embeds).
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && uv run python ~/repos/mlx-gen/tools/dump_qwen_text_encoder_golden.py
+    cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/dump_qwen_text_encoder_golden.py
 
 Output (gitignored): tools/golden/qwen_text_encoder_golden.safetensors
 """

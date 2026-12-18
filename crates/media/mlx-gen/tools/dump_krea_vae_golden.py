@@ -10,8 +10,8 @@ the model Krea actually ships.
 All-f32 (the Krea `vae/` shards are F32), so this isolates VAE *math* parity (matmul reduced-precision
 only, no dtype skew).
 
-    KREA_TURBO_DIR=~/.cache/huggingface/hub/models--krea--Krea-2-Turbo/snapshots/<rev> \
-      ~/Repos/mflux/.venv/bin/python tools/dump_krea_vae_golden.py
+    KREA_TURBO_DIR=$HF_HUB_CACHE/models--krea--Krea-2-Turbo/snapshots/<rev> \
+      $MFLUX_REPO/.venv/bin/python tools/dump_krea_vae_golden.py
 """
 
 from __future__ import annotations

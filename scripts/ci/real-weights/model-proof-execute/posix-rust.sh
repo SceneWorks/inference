@@ -1,4 +1,4 @@
-RUSTUP_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+RUSTUP_BIN="${CARGO_HOME:-$HOME/.cargo}/bin" # dev-host: allow-path rustup's default CARGO_HOME when CARGO_HOME is unset
 # GitHub-hosted macOS images install rustup with Homebrew (actions/runner-images
 # install-rust.sh), so its proxies live in `brew --prefix rustup`/bin, not ~/.cargo/bin.
 # The proxies still honour rust-toolchain.toml, so the pinned toolchain is unchanged.

@@ -47,7 +47,7 @@ The shipped DiT is 50 layers x 5376 hidden x 56 heads x 128 (~33 B, 62 GB) — u
 Requires ``diffusers`` from ``main`` — ``MiniMaxH3`` landed in PR #14355 (merged 2026-08-05) and is
 in no tagged release, so a released ``pip install diffusers`` has none of these classes.
 
-    ~/.minimax-h3-spike/venv/bin/python tools/dump_minimax_h3_dit.py
+    $REF_PYTHON tools/dump_minimax_h3_dit.py
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
-from _paths import fixture
+from _paths import fixture, uv_cache_dir
 
 # --- the tiny geometry -------------------------------------------------------------------------
 HIDDEN = 64
@@ -112,7 +112,7 @@ def conversion_module():
         root = Path(diffusers.__file__).resolve().parents[1]
         candidates = [root / "scripts" / "convert_minimax_h3_to_diffusers.py"]
         candidates += sorted(
-            (Path.home() / ".cache" / "uv" / "git-v0" / "checkouts").glob(
+            (uv_cache_dir() / "git-v0" / "checkouts").glob(
                 "*/*/scripts/convert_minimax_h3_to_diffusers.py"
             )
         )

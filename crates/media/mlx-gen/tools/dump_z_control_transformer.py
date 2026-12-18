@@ -12,7 +12,7 @@ no-op and hide bugs); this script perturbs them to non-zero so the control path 
 contributes — exactly what the trained Fun-Controlnet checkpoint does.
 
 Run from the mflux fork venv (the sc-2257 branch):
-    cd ~/Repos/mflux-sc2257 && uv run python ~/Repos/mlx-gen/tools/dump_z_control_transformer.py
+    cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/dump_z_control_transformer.py
 """
 
 import os

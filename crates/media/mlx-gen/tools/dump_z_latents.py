@@ -1,6 +1,6 @@
 """Dump Z-Image latent-lifecycle parity fixtures from the frozen mflux fork.
 
-Run from the fork:  cd ~/repos/mflux && uv run python tools/dump_z_latents.py
+Run from the fork:  cd "$MFLUX_REPO" && uv run python tools/dump_z_latents.py
 
 (1) Seeded noise: mx.random.normal([16,1,H/8,W/8], key=mx.random.key(seed)) — the version-drift
     RNG-parity gate (the crate links mlx-rs 0.25's bundled MLX vs the fork's 0.31).

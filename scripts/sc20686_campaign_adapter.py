@@ -284,7 +284,7 @@ def hash_file_arguments(arguments):
         if flag in FILE_ARGUMENT_FLAGS:
             if index + 1 >= len(arguments):
                 raise ValueError(f"file-bearing route flag lacks a value: {flag}")
-            value = Path(os.path.expandvars(arguments[index + 1])).expanduser().resolve()
+            value = Path(os.path.expandvars(arguments[index + 1])).expanduser().resolve()  # dev-host: allow-path expands a caller-supplied path
             if "$" in str(value):
                 raise ValueError(f"file-bearing route argument has unresolved variables: {flag}")
             item_hash, size, kind = path_identity(value)
@@ -308,7 +308,7 @@ def normalize_file_arguments(arguments):
             if index + 1 >= len(normalized):
                 raise ValueError(f"file-bearing route flag lacks a value: {normalized[index]}")
             normalized[index + 1] = str(
-                Path(os.path.expandvars(normalized[index + 1])).expanduser().resolve()
+                Path(os.path.expandvars(normalized[index + 1])).expanduser().resolve()  # dev-host: allow-path expands a caller-supplied path
             )
             index += 2
         else:
@@ -526,8 +526,8 @@ def load_wan_manifest(path, backend="candle-cuda"):
             or not isinstance(entry.get("coordinates"), dict)
         ):
             raise ValueError(f"Wan manifest entry is malformed: {route}")
-        binary = Path(expand_argument(entry["entrypoint"])).expanduser().resolve()
-        snapshot = Path(expand_argument(entry["snapshot"])).expanduser().resolve()
+        binary = Path(expand_argument(entry["entrypoint"])).expanduser().resolve()  # dev-host: allow-path expands a caller-supplied path
+        snapshot = Path(expand_argument(entry["snapshot"])).expanduser().resolve()  # dev-host: allow-path expands a caller-supplied path
         if not binary.is_file() or not os.access(binary, os.X_OK):
             raise ValueError(f"Wan manifest entrypoint is not executable: {route}")
         if binary.stem != lane_entry(backend, route)["entrypoint_stem"]:

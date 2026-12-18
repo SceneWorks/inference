@@ -141,7 +141,7 @@ def verify_execution(row: dict, text: str) -> dict:
                  'target_met': go and not target_ambiguous and candidate <= .75 * (reference - uncertainty),
                  'target_rounding_boundary_ambiguous': target_ambiguous}
     if any(report.get(key) != value or type(report.get(key)) is not type(value) for key, value in decisions.items()):
-        raise ValueError('Krea recovery GO/target decision differs from source-bound measured scalars')
+        raise ValueError('Krea recovery GO or target decision differs from source-bound measured scalars')
     for key, value in {'reference_logged_mean_seconds': reference, 'shared_logged_mean_seconds': shared,
                        'candidate_mean_seconds': candidate,
                        'candidate_reduction_vs_original_logged_mean': 1 - candidate / reference}.items():

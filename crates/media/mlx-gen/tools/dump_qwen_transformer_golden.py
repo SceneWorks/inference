@@ -7,7 +7,7 @@ The transformer is ~20B params (can't dump weights), so this validates the novel
 The full 60-layer real-weight forward is validated end-to-end (slice 4) against the image golden.
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && uv run python ~/repos/mlx-gen/tools/dump_qwen_transformer_golden.py
+    cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/dump_qwen_transformer_golden.py
 Output (gitignored): tools/golden/qwen_transformer_golden.safetensors
 """
 

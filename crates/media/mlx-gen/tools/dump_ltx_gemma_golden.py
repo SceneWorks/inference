@@ -14,8 +14,8 @@ shards and must reproduce these hidden states.
 the output is suffixed `_q{bits}` (read from the snapshot's `config.json` `quantization` block).
 
 Loads ~13–24 GB (the Gemma) — slow; run backgrounded:
-    ~/Repos/mflux/.venv/bin/python tools/dump_ltx_gemma_golden.py                       # bf16
-    LTX_GEMMA_DIR=…/gemma-3-12b-it-8bit ~/Repos/mflux/.venv/bin/python tools/dump_ltx_gemma_golden.py
+    $MFLUX_REPO/.venv/bin/python tools/dump_ltx_gemma_golden.py                       # bf16
+    LTX_GEMMA_DIR=…/gemma-3-12b-it-8bit $MFLUX_REPO/.venv/bin/python tools/dump_ltx_gemma_golden.py
 Output (gitignored, real-weights): tools/golden/ltx_gemma_golden{,_q8,_q4}.safetensors
 """
 
@@ -26,11 +26,11 @@ import sys
 import types
 from pathlib import Path
 
-from _paths import fixture
+from _paths import fixture, hf_hub_cache, user_path, uv_archive
 
-ARC = str(Path.home() / ".cache/uv/archive-v0/DtG1XO51ABFxUGHg")  # mlx_video
-VLM = str(Path.home() / ".cache/uv/archive-v0/69kyKiVsISWokLQN")  # mlx_vlm
-LM = str(Path.home() / ".cache/uv/archive-v0/tKxBd9P9nMT7vnfO")  # mlx_lm
+ARC = uv_archive("DtG1XO51ABFxUGHg")  # mlx_video
+VLM = uv_archive("69kyKiVsISWokLQN")  # mlx_vlm
+LM = uv_archive("tKxBd9P9nMT7vnfO")  # mlx_lm
 for p in (ARC, VLM, LM):
     sys.path.insert(0, p)
 
@@ -57,8 +57,8 @@ from mlx_video.models.ltx.text_encoder import LanguageModel  # noqa: E402
 
 def gemma_path() -> str:
     if env := os.environ.get("LTX_GEMMA_DIR"):
-        return str(Path(env).expanduser())
-    base = Path.home() / ".cache/huggingface/hub/models--mlx-community--gemma-3-12b-it-bf16/snapshots"
+        return str(user_path(env))
+    base = hf_hub_cache() / "models--mlx-community--gemma-3-12b-it-bf16" / "snapshots"
     snaps = sorted(glob.glob(str(base / "*")))
     if not snaps:
         raise SystemExit("gemma-3-12b-it-bf16 snapshot not found in HF cache")
@@ -87,7 +87,7 @@ mx.eval(lm.parameters())
 # the dump needs no `transformers` — letting the **quantized** golden run on the mlx-0.31.2 env (the
 # Rust build), whose `quantized_matmul` differs from 0.31.0. The bf16 default path still tokenizes.
 if reuse := os.environ.get("LTX_REUSE_IDS"):
-    prior = mx.load(str(Path(reuse).expanduser()))
+    prior = mx.load(str(user_path(reuse)))
     input_ids, attention_mask = prior["input_ids"], prior["attention_mask"]
 else:
     from transformers import AutoTokenizer

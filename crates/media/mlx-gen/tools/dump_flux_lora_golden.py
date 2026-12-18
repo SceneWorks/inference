@@ -13,7 +13,7 @@ LoKr adapter file via `LoadSpec.adapters` and asserts LoRA/LoKr px>8 ≤ the bas
 effect vs no-adapter), per sc-2528/sc-2602.
 
 Gitignored output. Run from the fork venv pinned to the Rust MLX version (0.31.2, sc-2787/sc-2781):
-    cd ~/Repos/mflux && .venv-0312/bin/python ~/Repos/mlx-gen/tools/dump_flux_lora_golden.py
+    cd $MFLUX_REPO && .venv-0312/bin/python $MLX_GEN_DIR/tools/dump_flux_lora_golden.py
 
 Env-overridable: FLUX_VARIANT (dev|schnell), FLUX_LORA (path to the LoRA file), FLUX_SEED, FLUX_STEPS,
 FLUX_W, FLUX_H, FLUX_GUIDANCE, FLUX_PROMPT.
@@ -27,14 +27,13 @@ from mflux.models.common.config.config import Config
 from mflux.models.common.config.model_config import ModelConfig
 from mflux.models.flux.flux_initializer import FluxInitializer
 from mflux.models.flux.latent_creator.flux_latent_creator import FluxLatentCreator
+from _paths import model_dir
 
 _GOLDEN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden")
 os.makedirs(_GOLDEN_DIR, exist_ok=True)
 
 VARIANT = os.environ.get("FLUX_VARIANT", "dev")
-LORA_PATH = os.environ.get(
-    "FLUX_LORA", os.path.expanduser("~/repos/test-files/zhibi_flux.safetensors")
-)
+LORA_PATH = str(model_dir("FLUX_LORA", "path to the zhibi_flux.safetensors LoRA"))
 PROMPT = os.environ.get("FLUX_PROMPT", "zhibi, a cute chibi baby red panda, full body")
 SEED = int(os.environ.get("FLUX_SEED", "7"))
 W = int(os.environ.get("FLUX_W", "256"))

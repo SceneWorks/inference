@@ -11,9 +11,9 @@ The committed fixture `tests/fixtures/wan_lora_keys.json` is `{ "<raw stem>": "<
 Run with the SceneWorks venv (which has `mlx_video`), pointing at the converted T2V-A14B dir + a real
 Wan MoE LoRA (for the realistic block/attn/ffn stems):
 
-    WAN_A14B_MODEL_DIR=~/.cache/mlx-gen-models/wan2_2_t2v_a14b_mlx_bf16 \
-    WAN_LORA_FILE="~/Library/Application Support/SceneWorks/data/loras/lauren_high/lauren_wan22_high_epoch_95.safetensors" \
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    WAN_A14B_MODEL_DIR=<dir>/wan2_2_t2v_a14b_mlx_bf16 \
+    WAN_LORA_FILE="<lora dir>/lauren_wan22_high_epoch_95.safetensors" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_lora_fixtures.py
 
 Only the safetensors *headers* are read (`safe_open(...).keys()`), so the 27 GB expert is never
@@ -48,8 +48,8 @@ SYNTHETIC = [
 
 
 def main():
-    model_dir = Path(os.path.expanduser(os.environ["WAN_A14B_MODEL_DIR"]))
-    lora_file = Path(os.path.expanduser(os.environ["WAN_LORA_FILE"]))
+    model_dir = Path(os.path.expanduser(os.environ["WAN_A14B_MODEL_DIR"]))  # dev-host: allow-path expands a caller-supplied path
+    lora_file = Path(os.path.expanduser(os.environ["WAN_LORA_FILE"]))  # dev-host: allow-path expands a caller-supplied path
 
     # Model weight-key set (headers only — no tensor data loaded).
     with safe_open(model_dir / "low_noise_model.safetensors", framework="numpy") as f:

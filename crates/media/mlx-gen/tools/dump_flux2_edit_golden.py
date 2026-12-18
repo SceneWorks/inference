@@ -5,7 +5,7 @@ manually (no KV-cache — that's the 9b-kv variant) to capture the seeded noise,
 and the resized reference pixels.
 
 Gitignored output. Run from the mflux fork venv:
-    cd ~/repos/mflux && .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_edit_golden.py
+    cd $MFLUX_REPO && .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_edit_golden.py
 """
 
 import tempfile

@@ -6,7 +6,7 @@ Runs the tracker single-frame box decode with `multimask_output=False`, which ro
 stability score (IoU between ±0.05-thresholded areas) ≥ 0.98, else fall back to the best-IoU multimask
 candidate. Same image + box as the F1 tracker fixture; dumps the selected single mask + iou.
 
-Run:  /tmp/sam3ref/.venv/bin/python dump_dynmask_fixture.py
+Run:  $REF_PYTHON dump_dynmask_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 
 import hashlib

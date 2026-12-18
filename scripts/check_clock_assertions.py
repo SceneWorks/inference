@@ -79,8 +79,9 @@ and much smaller totals; those older numbers are not reproducible here and must 
 Reproduce the baseline side with the pre-#607 tree — `c3e9eef40^` is main immediately before
 PR #607 merged — exported somewhere outside the repo:
 
-    git archive 'c3e9eef40^' | tar -x -C /tmp/pre607
-    scripts/check_clock_assertions.py --summary /tmp/pre607
+    pre607="$(mktemp -d)"
+    git archive 'c3e9eef40^' | tar -x -C "$pre607"
+    scripts/check_clock_assertions.py --summary "$pre607"
     scripts/check_clock_assertions.py --summary .
 
 | tree | flagged assertions | files | .rs scanned |

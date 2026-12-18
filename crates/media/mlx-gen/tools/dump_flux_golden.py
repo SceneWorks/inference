@@ -1,7 +1,7 @@
 """Real-weights FLUX.1 golden run — the reference for the mlx-gen FLUX e2e parity (sc-2345).
 
 Run with the fork's venv, e.g.:
-  /Users/michael/Repos/mflux/.venv/bin/python tools/dump_flux_golden.py
+  $MFLUX_REPO/.venv/bin/python tools/dump_flux_golden.py
 
 Loads the real black-forest-labs/FLUX.1-{schnell,dev} weights and runs a fixed
 (prompt, seed, steps, size) generation BY HAND — mirroring the fork's

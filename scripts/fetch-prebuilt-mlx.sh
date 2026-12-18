@@ -16,7 +16,9 @@
 #   deployment target defaults to $MACOSX_DEPLOYMENT_TARGET, else the value in .cargo/config.toml
 #   build type defaults to Debug (what `cargo build`/`cargo test` consume; --release is Release)
 #   target defaults to the host triple
-#   dest defaults to ${PMETAL_MLX_PREBUILT_CACHE:-$HOME/.cache/pmetal/prebuilt}/<sha12>/<cell>
+#   dest defaults to <cache>/<sha12>/<cell>, where <cache> is $PMETAL_MLX_PREBUILT_CACHE, else
+#   <DEV_HOST_ROOT>/hosts/<host>/cache/inference/pmetal-prebuilt when DEV_HOST_ROOT is set, else
+#   $HOME/.cache/pmetal/prebuilt
 #   --github-env appends both variables below to $GITHUB_ENV for later CI steps
 #
 # Prints `PMETAL_MLX_PREBUILT_DIR=<dir>` and `PMETAL_METALLIB_PATH=<dir>/mlx.metallib` on success
@@ -50,7 +52,7 @@ while [ $# -gt 0 ]; do
     --target) target="$2"; shift 2 ;;
     --dest) dest="$2"; shift 2 ;;
     --github-env) github_env=1; shift ;;
-    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
     *) echo "fetch-prebuilt-mlx: unknown argument $1" >&2; exit 2 ;;
   esac
 done
@@ -68,7 +70,18 @@ sha12="${rev:0:12}"
 
 cell="${target}-dt${deployment_target}-${build_type}-${FEATURES}"
 asset="pmetal-mlx-${sha12}-${cell}.tar.zst"
-[ -n "$dest" ] || dest="${PMETAL_MLX_PREBUILT_CACHE:-$HOME/.cache/pmetal/prebuilt}/${sha12}/${cell}"
+if [ -z "$dest" ]; then
+  if [ -n "${PMETAL_MLX_PREBUILT_CACHE:-}" ]; then
+    cache="$PMETAL_MLX_PREBUILT_CACHE"
+  elif [ -n "${DEV_HOST_ROOT:-}" ]; then
+    dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+    lock_dir="$("$dev_host" lock-dir)"
+    cache="$(dirname "$lock_dir")/cache/inference/pmetal-prebuilt"
+  else
+    cache="$HOME/.cache/pmetal/prebuilt" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
+  fi
+  dest="$cache/${sha12}/${cell}"
+fi
 manifest="$dest/pmetal-mlx-prebuilt.txt"
 metallib="$dest/mlx.metallib"
 

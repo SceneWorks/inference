@@ -7,16 +7,17 @@ Builds the same tiny PidNet as `dump_pid_lq.py`, then runs a faithful inline rep
 final clamped output. The Rust [`Sampler::run`] is deterministic given (noise, ε) so it parity-checks
 the loop math bit-for-bit (the production RNG path is a separate same-backend concern).
 
-Run: /Users/michael/Repos/mlx-gen/_vendor/pid/.venv-pid/bin/python tools/dump_pid_sampler.py
+Run: $PID_PYTHON tools/dump_pid_sampler.py
 """
 
 import os
+from _paths import require_env
 import sys
 
 import torch
 from safetensors.torch import save_file
 
-PID_ROOT = "/Users/michael/Repos/mlx-gen/_vendor/pid"
+PID_ROOT = require_env("PID_ROOT", "the _vendor/pid dir of an mlx-gen checkout (holds the `pid` package)")
 sys.path.insert(0, PID_ROOT)
 
 from pid._src.networks.pid_net import PidNet  # noqa: E402

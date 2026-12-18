@@ -8,9 +8,10 @@
 #
 # Usage:  scripts/ios/soak.sh [--secs 300] [--device <udid>]
 #
-# Produces:
-#   /tmp/ios-soak-report.txt      the on-device report (throughput per minute, retention, RSS)
-#   /tmp/ios-soak.trace           an Instruments trace, if xctrace could attach
+# Produces, in a fresh `mktemp -d` folder (honors TMPDIR) whose path the run prints:
+#   ios-soak-report.txt      the on-device report (throughput per minute, retention, RSS)
+#   ios-soak.trace           an Instruments trace, if xctrace could attach
+#   xctrace.log              xctrace's own output
 #
 # On energy: Instruments' "Energy Log" template is GUI-only, so this uses the headless
 # `Power Profiler` instrument instead. That gives CPU/GPU power counters rather than the
@@ -47,10 +48,12 @@ fi
 # named once. Changing it gives the app a fresh Documents container, so anything already
 # pushed must be pushed again.
 BUNDLE=${SMOKE_BUNDLE_ID:-com.idkplay.SceneWorksSmoke}
-TRACE=/tmp/ios-soak.trace
-REPORT=/tmp/ios-soak-report.txt
+OUT_DIR="$(mktemp -d)"
+TRACE="$OUT_DIR/ios-soak.trace"
+REPORT="$OUT_DIR/ios-soak-report.txt"
+XCTRACE_LOG="$OUT_DIR/xctrace.log"
 
-say "soaking for ${SECS}s on $DEVICE"
+say "soaking for ${SECS}s on $DEVICE (output in $OUT_DIR)"
 echo "  the device must stay UNLOCKED and plugged in for the whole run"
 
 # The app reads this to decide whether to soak and for how long. Passed through the launch
@@ -64,12 +67,12 @@ rm -f "$REPORT"
 # Xcode/iOS pairing, and a failed capture must not cost the soak measurement itself.
 TRACE_PID=""
 if xcrun xctrace record --template "Power Profiler" --device "$DEVICE" \
-     --output "$TRACE" --time-limit "$((SECS + 60))s" --attach "$BUNDLE" >/tmp/xctrace.log 2>&1 & then
+     --output "$TRACE" --time-limit "$((SECS + 60))s" --attach "$BUNDLE" >"$XCTRACE_LOG" 2>&1 & then
   TRACE_PID=$!
   sleep 3
   if ! kill -0 "$TRACE_PID" 2>/dev/null; then
     TRACE_PID=""
-    say "xctrace did not attach (see /tmp/xctrace.log) -- continuing without a trace"
+    say "xctrace did not attach (see $XCTRACE_LOG) -- continuing without a trace"
   else
     say "xctrace recording to $TRACE"
   fi

@@ -388,8 +388,8 @@ function Lock-Uuid {
     if ($null -ne $script:uuidLock) { return }
     $directory=$script:gpuLockDirectory
     if ([string]::IsNullOrEmpty($directory)) {
-        Require (-not [string]::IsNullOrEmpty($env:PUBLIC)) 'PUBLIC is required for the host-global GPU lock'
-        $directory=Join-Path $env:PUBLIC 'SceneWorks\gpu-locks'
+        Require (-not [string]::IsNullOrEmpty($env:PUBLIC)) 'PUBLIC is required for the host-global GPU lock' # dev-host: allow-path PUBLIC is the documented Windows host-global GPU lock location shared with SceneWorks
+        $directory=Join-Path $env:PUBLIC 'SceneWorks\gpu-locks' # dev-host: allow-path PUBLIC is the documented Windows host-global GPU lock location shared with SceneWorks
     }
     New-Item -ItemType Directory -Force -Path $directory | Out-Null
     $path=Join-Path $directory ($script:control.gpu_uuid+'.lock')
@@ -1084,7 +1084,7 @@ try {
     Product-Revisions ((Native git @('-C',$product,'rev-parse','HEAD')).Trim()) ((Native git @('-C',$product,'rev-parse','origin/feature/sc-26321-moss-image-evaluation')).Trim()) $env:MOSS_SCENEWORKS_REVISION
     Require (@(Native git @('-C',$product,'status','--porcelain')).Count -eq 0) 'Dirty product source'
     Check-Pin $product $c.inference_revision
-    $base='E:\sceneworks-evaluation\moss'
+    $base='E:\sceneworks-evaluation\moss' # dev-host: allow-path Windows CUDA box evaluation drive until SW-F409 moves it to D:\dev-host
     Plain-Path $base
     $persistent=Join-Path $base $c.campaign
     Require (-not (Test-Path -LiteralPath $persistent)) 'Campaign already exists; preserve it and never retry automatically'
@@ -1096,7 +1096,7 @@ try {
         Plain-Path $path
         [Environment]::SetEnvironmentVariable($pair[0],$path,'Process')
     }
-    $env:CARGO_TARGET_DIR=Join-Path $persistent 'target'
+    $env:CARGO_TARGET_DIR=Join-Path $persistent 'target' # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
     $env:MOSS_NATIVE_OUTPUT_DIR=$script:evidence
     # Import only the installed, fixed MSVC environment. No input is inserted into cmd source.
     $vcvars='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'

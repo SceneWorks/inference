@@ -23,7 +23,7 @@ Where the code comes from:
 * YuE-v1 (`multimodal-art-projection/YuE` @ `YuE-v1`, commit
   ``6d4f0b1f8ce6a55fb2392e959394c46e07ee334d``) — `mmtokenizer.py`, `codecmanipulator.py`, the
   `tokenizer.model`, and `infer.py`'s `split_lyrics`, from the shared reference environment
-  (``YUE_REF_DIR``, default ``~/.cache/sceneworks-yue-ref``; see its README). Each file's SHA-256
+  (``YUE_REF_DIR`` or ``--ref-dir``, required; see its README). Each file's SHA-256
   is asserted.
 * The `Stage1Pipeline` prompt methods come from `sgsdxzy/YuE-exllamav2` (the only upstream with the
   smart-context shortening), fetched at a pinned commit with its SHA-256 asserted. The class body is
@@ -34,7 +34,7 @@ Where the code comes from:
 
 Nothing here loads model weights; it runs on CPU in a few seconds::
 
-    ~/.cache/sceneworks-yue-ref/venv/bin/python scripts/reference/yue_prompt_reference.py
+    "$YUE_REF_DIR/venv/bin/python" scripts/reference/yue_prompt_reference.py
 """
 
 from __future__ import annotations
@@ -428,7 +428,8 @@ def main() -> None:
     ap.add_argument(
         "--ref-dir",
         type=Path,
-        default=Path(os.environ.get("YUE_REF_DIR", "~/.cache/sceneworks-yue-ref")).expanduser(),
+        default=os.environ.get("YUE_REF_DIR") or None,
+        help="the shared YuE reference environment (default: $YUE_REF_DIR)",
     )
     ap.add_argument(
         "--exl-source",
@@ -438,6 +439,8 @@ def main() -> None:
         "fetched from GitHub when omitted",
     )
     args = ap.parse_args()
+    if args.ref_dir is None:
+        ap.error("set YUE_REF_DIR or pass --ref-dir")
     output = args.output.resolve()
     exl_src = fetch_exl(args.exl_source)
     tok, CodecManipulator, split_lyrics_v1 = load_reference(args.ref_dir)

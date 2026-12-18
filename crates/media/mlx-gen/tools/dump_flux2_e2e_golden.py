@@ -4,7 +4,7 @@ full pipeline manually so we can capture the seeded noise, the final packed late
 decoded image. Small (256², 4 steps, guidance 1.0) to keep the f32 run feasible.
 
 Gitignored output. Run from the mflux fork venv:
-    cd ~/repos/mflux && .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_e2e_golden.py
+    cd $MFLUX_REPO && .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_e2e_golden.py
 """
 
 import mlx.core as mx

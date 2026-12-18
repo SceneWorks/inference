@@ -34,7 +34,7 @@ and adds nothing the features do not already pin.
 Run:
     LTX2_SRC=<checkout>/packages/ltx-core/src \\
     LTX25_TE_DIR=<HF snapshot root of Lightricks/LTX-2.5> \\
-      ~/Repos/mflux/.venv/bin/python tools/dump_ltx25_te_connector_golden.py
+      $MFLUX_REPO/.venv/bin/python tools/dump_ltx25_te_connector_golden.py
 
 `LTX25_TE_DIR` is the snapshot root holding `text_encoders/` and `diffusion_models/`; override the
 two files directly with `LTX25_TE_FILE` / `LTX25_DIT_FILE`.
@@ -51,7 +51,7 @@ import torch
 from safetensors.torch import save_file
 
 from _ltx25_diffvae_ref import REFERENCE_COMMIT, ltx_core_on_path, report, require_finite
-from _paths import fixture, require_env
+from _paths import fixture, require_env, user_path
 
 torch.manual_seed(0)
 
@@ -73,14 +73,14 @@ def _resolve() -> tuple[Path, Path]:
     te = os.environ.get("LTX25_TE_FILE")
     dit = os.environ.get("LTX25_DIT_FILE")
     if te and dit:
-        return Path(te).expanduser(), Path(dit).expanduser()
-    root = Path(
+        return user_path(te), user_path(dit)
+    root = user_path(
         require_env(
             "LTX25_TE_DIR",
             "the Lightricks/LTX-2.5 snapshot root holding text_encoders/ and diffusion_models/ "
             f"(or set LTX25_TE_FILE + LTX25_DIT_FILE). Needs the UNQUANTIZED {TE_GLOB}.",
         )
-    ).expanduser()
+    )
     return root / "text_encoders" / TE_GLOB, root / "diffusion_models" / DIT_GLOB
 
 

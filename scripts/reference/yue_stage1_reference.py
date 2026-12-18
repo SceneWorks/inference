@@ -51,10 +51,10 @@ Also recorded: the smart-context rule on crafted sequences and the reference ``s
 
 Regenerating (the shared CPU reference environment, see its README)::
 
-    /Users/michael/.cache/sceneworks-yue-ref/venv/bin/python \
+    "$YUE_REF_DIR/venv/bin/python" \
         scripts/reference/yue_stage1_reference.py dump
 
-The reference environment is ``~/.cache/sceneworks-yue-ref`` (torch 2.14.0 CPU, transformers
+The reference environment is ``$YUE_REF_DIR`` (required; torch 2.14.0 CPU, transformers
 5.17.0, the YuE-v1 clone). Everything runs in float32 on the CPU.
 """
 
@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -69,7 +70,6 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
 FIXTURE = REPO / "crates/audio/candle-audio-yue/tests/fixtures/yue_stage1_parity.json"
-YUE_INFERENCE = Path.home() / ".cache/sceneworks-yue-ref/yue/inference"
 
 SOA, EOA, XCODEC_SEP = 32001, 32002, 32016
 CODEC_OFFSET, ALLOW_MAX = 45334, 56721
@@ -354,7 +354,9 @@ def render(model, prompts: list[list[int]], guidance: list[float] | None, decode
 
 def reference_split(ids: list[int], range_begin: int) -> dict:
     """infer.py lines 227-246 (the `save` split), run through the real `CodecManipulator`."""
-    sys.path.insert(0, str(YUE_INFERENCE))
+    if not os.environ.get("YUE_REF_DIR"):
+        sys.exit("set YUE_REF_DIR to the shared YuE reference environment (see its README)")
+    sys.path.insert(0, str(Path(os.environ["YUE_REF_DIR"]) / "yue" / "inference"))
     from codecmanipulator import CodecManipulator
     from einops import rearrange
 

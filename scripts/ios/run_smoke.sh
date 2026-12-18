@@ -16,14 +16,16 @@
 #
 # --memory-entitlement (device only; default on) selects whether the app is signed with
 # com.apple.developer.kernel.increased-memory-limit. The app logs os_proc_available_memory at
-# launch (Documents/launch-memory.txt, also pulled to /tmp/ios-smoke-launch-memory.txt), so one run
+# launch (Documents/launch-memory.txt, also pulled to this run's mktemp folder), so one run
 # with `on` and one with `off` is the per-app cap measurement (sc-16780).
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 ROOT=$(pwd)
+# The caller's build folder, read before the override below; only the DerivedData fallback uses it.
+CALLER_BUILD_DIR="${CARGO_TARGET_DIR:-}"
 # The harness shares the SDK workspace; keep Xcode's existing explicit artifact location.
-export CARGO_TARGET_DIR="$ROOT/ios-host/smoke/target"
+export CARGO_TARGET_DIR="$ROOT/ios-host/smoke/target" # dev-host: allow-path ios-host/project.yml links the staticlib and metallib from this folder
 
 PROFILE=release
 CARGO_PROFILE_FLAG=--release
@@ -91,13 +93,35 @@ if [ -n "${IOS_CAMPAIGN_LIST:-}" ]; then
 fi
 if [ -n "${IOS_CAMPAIGN_CASE:-}" ] && [ "$INSTALL_ONLY" -eq 0 ]; then
   [ -n "$DEVICE" ] || { echo "campaign requires explicit --device" >&2; exit 2; }
-  OUTPUT=${IOS_CAMPAIGN_OUTPUT:-/tmp/ios-campaign-$(date +%s)-$$.jsonl}
+  OUTPUT=${IOS_CAMPAIGN_OUTPUT:-${TMPDIR:-/tmp}/ios-campaign-$(date +%s)-$$.jsonl}
   CAMPAIGN_ARGS=(run --case "$IOS_CAMPAIGN_CASE" --device "$DEVICE" --output "$OUTPUT" --timeout-seconds "${IOS_CAMPAIGN_TIMEOUT_SECONDS:-1800}" --memory-entitlement "$MEMORY_ENTITLEMENT")
   if [ "${IOS_CAMPAIGN_DIAGNOSTIC:-}" = 1 ]; then CAMPAIGN_ARGS+=(--diagnostic); fi
   exec python3 "$ROOT/scripts/ios/campaign.py" "${CAMPAIGN_ARGS[@]}"
 fi
 
 say() { printf '\n=== %s\n' "$1"; }
+
+# Xcode's DerivedData: the host's dev-host cache when DEV_HOST_ROOT is set (SW-F366), else
+# <fallback> under the caller's cargo build folder, as before.
+derived_data_dir() { # <fallback folder name>
+  if [ -n "${DEV_HOST_ROOT:-}" ]; then
+    local dev_host lock_dir
+    dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+    lock_dir="$("$dev_host" lock-dir)" || return 1
+    # One folder per worktree: concurrent builds from different checkouts must not share DerivedData.
+    echo "$(dirname "$lock_dir")/cache/inference/DerivedData/$(printf '%s' "$ROOT" | shasum -a 256 | cut -c1-12)"
+    return 0
+  fi
+  local target_dir="$CALLER_BUILD_DIR"
+  if [ -z "$target_dir" ]; then
+    target_dir="$(env -u CARGO_TARGET_DIR cargo metadata --format-version 1 --no-deps \
+      | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')" || return 1
+  fi
+  echo "$target_dir/$1"
+}
+
+# Pulled reports and breadcrumbs: a fresh folder per run (honors TMPDIR).
+RUN_TMP="$(mktemp -d)"
 
 # The bundle id, for the same reason the team is resolved rather than committed: it belongs to
 # whoever signs. The default is what this repo has always used and needs no action; a developer whose
@@ -166,7 +190,7 @@ if [ "$ON_SIMULATOR" -eq 1 ]; then
   ( cd ios-host && xcodegen generate )
   CONFIG=Release
   [ "$PROFILE" = debug ] && CONFIG=Debug
-  DERIVED="$ROOT/target/ios-derived-sim"
+  DERIVED="$(derived_data_dir ios-derived-sim)"
   # A freshly created simulator may not yet appear in xcodebuild destinations. Package the
   # arm64 simulator app generically; the selected UUID is still required for boot/install.
   xcodebuild \
@@ -219,11 +243,11 @@ if [ "$ON_SIMULATOR" -eq 1 ]; then
     [ -f "$DATA/Documents/sana-progress.txt" ] && sed 's/^/  /' "$DATA/Documents/sana-progress.txt" >&2
     exit 1
   fi
-  REPORT=/tmp/ios-smoke-report.txt
+  REPORT="$RUN_TMP/ios-smoke-report.txt"
   cp "$REPORT_SRC" "$REPORT"
   echo
   cat "$REPORT"
-  ARTIFACT_DIR=${ARTIFACT_DIR:-$HOME/Desktop/sana-ios}
+  ARTIFACT_DIR=${ARTIFACT_DIR:-$HOME/Desktop/sana-ios} # dev-host: allow-path operator-facing render output kept for viewing; override with ARTIFACT_DIR
   mkdir -p "$ARTIFACT_DIR"
   for png in "$DATA"/Documents/*.png; do
     [ -f "$png" ] && cp "$png" "$ARTIFACT_DIR/sim-$(basename "$png")" && echo "  pulled $(basename "$png") -> $ARTIFACT_DIR/sim-$(basename "$png")"
@@ -340,7 +364,7 @@ say "generating and building the app"
 
 CONFIG=Release
 [ "$PROFILE" = debug ] && CONFIG=Debug
-DERIVED="$ROOT/target/ios-derived"
+DERIVED="$(derived_data_dir ios-derived)"
 
 xcodebuild \
   -project ios-host/SceneWorksSmoke.xcodeproj \
@@ -352,7 +376,7 @@ xcodebuild \
   "${ENTITLEMENT_OVERRIDES[@]}" \
   build 2>&1 | tail -20
 
-APP=$(find "$DERIVED/Build/Products" -name "SceneWorksSmoke.app" -print -quit)
+APP=$(find "$DERIVED/Build/Products/$CONFIG-iphoneos" -name "SceneWorksSmoke.app" -print -quit)
 test -n "$APP" || { echo "no .app was produced" >&2; exit 1; }
 
 # The whole point of the packaging step -- assert it landed before installing.
@@ -451,7 +475,7 @@ if [ -n "$CARGO_FEATURES" ]; then POLL_TRIES=${POLL_TRIES_MEDIA:-100}; fi
 # services), so the wall-clock budget is roughly double the naive sleep total. Say so, rather than
 # advertising 600s and running for twenty minutes.
 say "waiting for the on-device report (up to ~$((POLL_TRIES * 6))s)"
-REPORT=/tmp/ios-smoke-report.txt
+REPORT="$RUN_TMP/ios-smoke-report.txt"
 rm -f "$REPORT"
 POLL_END=$((LAUNCHED_AT + ${IOS_CAMPAIGN_TIMEOUT_SECONDS:-$((POLL_TRIES * 6))}))
 while [ "$(date +%s)" -lt "$POLL_END" ]; do
@@ -467,7 +491,7 @@ done
 
 # The launch-time cap reading, pulled separately: it is written before the report runs anything, so
 # it survives a jetsam kill of the report and is the cap measurement even when nothing else is.
-LAUNCH_MEMORY=/tmp/ios-smoke-launch-memory.txt
+LAUNCH_MEMORY="$RUN_TMP/ios-smoke-launch-memory.txt"
 rm -f "$LAUNCH_MEMORY"
 EXPECTED_LIMIT=$( [ "$MEMORY_ENTITLEMENT" = on ] && echo YES || echo NO )
 if xcrun devicectl device copy from --device "$DEVICE" \
@@ -497,7 +521,7 @@ if [ ! -f "$REPORT" ]; then
   # A jetsam kill and a launch failure look identical from here: in both cases nothing was written.
   # The image check leaves a per-configuration breadcrumb precisely so the two can be told apart —
   # if it exists, the app ran and died partway rather than never starting.
-  BREADCRUMB=/tmp/ios-sana-progress.txt
+  BREADCRUMB="$RUN_TMP/ios-sana-progress.txt"
   rm -f "$BREADCRUMB"
   if xcrun devicectl device copy from --device "$DEVICE" \
       --domain-type appDataContainer --domain-identifier "$SMOKE_BUNDLE_ID" \
@@ -525,11 +549,11 @@ fi
 # Pull the renders. A memory number says the model FIT; only the image says it worked, and these are
 # the artifacts worth keeping from a device session. Written to the desktop rather than /tmp so they
 # survive and can actually be looked at.
-ARTIFACT_DIR=${ARTIFACT_DIR:-$HOME/Desktop/sana-ios}
+ARTIFACT_DIR=${ARTIFACT_DIR:-$HOME/Desktop/sana-ios} # dev-host: allow-path operator-facing render output kept for viewing; override with ARTIFACT_DIR
 mkdir -p "$ARTIFACT_DIR"
 # By the harness's own manifest (Documents/renders.txt, one PNG name per line, truncated at launch):
 # the names derive from per-configuration labels, and a hand-copied list here drifted from them.
-RENDERS=/tmp/ios-smoke-renders.txt
+RENDERS="$RUN_TMP/ios-smoke-renders.txt"
 rm -f "$RENDERS"
 if xcrun devicectl device copy from --device "$DEVICE" \
     --domain-type appDataContainer --domain-identifier "$SMOKE_BUNDLE_ID" \

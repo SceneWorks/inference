@@ -37,9 +37,9 @@ from a recorded list of uniforms. Every other line of upstream sampling runs unm
 
 Usage (the shared reference environment, see README.md)::
 
-    ~/.cache/sceneworks-yue2-ref/venv/bin/python scripts/reference/yue2/ar_fixtures.py synthetic
-    HF_HUB_OFFLINE=1 YUE2_HF_HUB=/Volumes/Models/huggingface/hub \\
-        ~/.cache/sceneworks-yue2-ref/venv/bin/python scripts/reference/yue2/ar_fixtures.py real
+    "$YUE2_REF_DIR/venv/bin/python" scripts/reference/yue2/ar_fixtures.py synthetic
+    HF_HUB_OFFLINE=1 YUE2_HF_HUB="$HF_HUB_CACHE" \\
+        "$YUE2_REF_DIR/venv/bin/python" scripts/reference/yue2/ar_fixtures.py real
 """
 from __future__ import annotations
 
@@ -288,8 +288,16 @@ def probe_ids() -> dict[str, list[int]]:
     return {"abc": abc, "semantic": sem}
 
 
+def ref_dir() -> Path:
+    """The shared reference environment ``setup_reference_env.sh`` built (``$YUE2_REF_DIR``)."""
+    value = os.environ.get("YUE2_REF_DIR")
+    if not value:
+        raise SystemExit("set YUE2_REF_DIR to the reference environment setup_reference_env.sh built")
+    return Path(value)
+
+
 def env_record() -> dict:
-    ref = Path(os.environ.get("YUE2_REF_DIR", Path.home() / ".cache/sceneworks-yue2-ref"))
+    ref = ref_dir()
     env = json.loads((ref / "ENVIRONMENT.json").read_text(encoding="utf-8")) if (ref / "ENVIRONMENT.json").exists() else {}
     return {"upstream_commit": UPSTREAM_COMMIT, "yue2_package": getattr(yue2, "__version__", None),
             "torch": torch.__version__, "numpy": np.__version__,
@@ -482,7 +490,7 @@ def real(args) -> None:
     from yue2.tokenization_yue2 import YuE2TextTokenizer
 
     snap = snapshot_dir()
-    upstream = Path(os.environ.get("YUE2_REF_DIR", Path.home() / ".cache/sceneworks-yue2-ref")) / "YuE"
+    upstream = ref_dir() / "YuE"
     song = json.loads((upstream / "examples/song.json").read_text(encoding="utf-8"))
     score = (upstream / "examples/score.abc").read_text(encoding="utf-8")
     melody = (upstream / "examples/melody.abc").read_text(encoding="utf-8")

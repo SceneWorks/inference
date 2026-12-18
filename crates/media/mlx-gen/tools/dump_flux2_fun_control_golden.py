@@ -40,7 +40,7 @@ the norm denominator by ~5e-6, inconsequential under the 1e-2 cross-framework to
 FLUX.2 transformer is already parity-proven at 1e-5). The reference here uses the upstream 1e-6.
 
 Run from a torch venv (the mflux fork's venv works — no diffusers needed):
-    /Users/michael/Repos/mflux/.venv/bin/python tools/dump_flux2_fun_control_golden.py
+    $MFLUX_REPO/.venv/bin/python tools/dump_flux2_fun_control_golden.py
 
 This is a dev-only regeneration step; CI consumes the committed fixture and needs no torch/network.
 """

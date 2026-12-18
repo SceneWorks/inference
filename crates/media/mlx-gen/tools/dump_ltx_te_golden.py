@@ -14,8 +14,8 @@ from stock mlx_video would re-encode the connector bugs the Rust ports just fixe
 `te_parity.rs` would go red against a correct port. Re-dump this golden after sc-21663.
 
 Weights come from a converted BASE model's connector.safetensors (NOT eros). Run:
-    MLX_VIDEO_SRC=~/.cache/uv/archive-v0/DtG1XO51ABFxUGHg \
-      ~/Repos/mflux/.venv/bin/python tools/dump_ltx_te_golden.py
+    MLX_VIDEO_SRC=$UV_CACHE_DIR/archive-v0/DtG1XO51ABFxUGHg \
+      $MFLUX_REPO/.venv/bin/python tools/dump_ltx_te_golden.py
 Output (gitignored): tools/golden/ltx_te_golden.safetensors
 """
 
@@ -25,15 +25,11 @@ import sys
 import types
 from pathlib import Path
 
-from _paths import fixture
+from _paths import find_mlx_video_src, fixture, model_dir
 
 
 def _find_mlx_video_src() -> str:
-    if env := os.environ.get("MLX_VIDEO_SRC"):
-        return str(Path(env).expanduser())
-    for cand in sorted(glob.glob(str(Path.home() / ".cache/uv/archive-v0/*/mlx_video"))):
-        return str(Path(cand).parent)
-    raise SystemExit("Set MLX_VIDEO_SRC to the dir containing `mlx_video/`.")
+    return find_mlx_video_src()
 
 
 sys.path.insert(0, _find_mlx_video_src())
@@ -123,7 +119,7 @@ ConnectorAttention.__call__ = _attn_call_2sigmoid
 Embeddings1DConnector._precompute_freqs_cis = _rope_f32_quantized_indices
 # -----------------------------------------------------------------------------------------------
 
-BASE = Path.home() / "Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8"
+BASE = model_dir("LTX_MODEL_DIR", "folder holding the ltx_2_3_base_q8 (or _q4) MLX checkpoint (split_model.json, transformer.safetensors, ...)")
 HIDDEN, OUT_DIM = 3840, 4096
 # eros/base connector config.
 DIM, HEADS, HEAD_DIM, LAYERS, REGISTERS, MAX_POS = 4096, 32, 128, 8, 128, [4096]
