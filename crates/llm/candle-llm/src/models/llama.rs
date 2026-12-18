@@ -7132,8 +7132,12 @@ pub(crate) mod tests {
 
         // Enter through the actual multimodal step prefill with the same canceled scope.
         // No layer may commit a key/value to a newly owned request cache.
-        let ids = Tensor::new(&[[3u32, 4]], &Device::Cpu).unwrap();
-        let embeds = model.embed(&ids).unwrap();
+        let embeds = Tensor::zeros(
+            (1, 2, model.cfg.hidden_size as usize),
+            model.compute_dtype(),
+            &Device::Cpu,
+        )
+        .unwrap();
         let mut cache = model.new_step_cache();
         assert!(matches!(
             model.step_prefill_from_embeds(&embeds, &mut cache),
