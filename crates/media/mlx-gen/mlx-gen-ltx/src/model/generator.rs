@@ -187,7 +187,11 @@ pub(super) fn validate_request_for(
     } else {
         gen_core_ltx::LtxModelFamily::Ltx23
     };
-    let variant = if model_id == MODEL_25_ID && caps.supports_negative_prompt {
+    // The generic 2.5 descriptor exposes the union of both checkpoints' controls:
+    // negative prompts alone do not identify the Dev-only surface. NAG is unavailable
+    // on Dev, while the generic descriptor defaults to the distilled route in this test helper.
+    let variant = if model_id == MODEL_25_ID && caps.supports_negative_prompt && caps.nag.is_none()
+    {
         TransformerVariant::Dev
     } else {
         TransformerVariant::Distilled

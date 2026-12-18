@@ -37,7 +37,7 @@ use mlx_gen::weights::{join, Weights};
 use mlx_gen::Result;
 
 use crate::config::DitConfig;
-use crate::rope::cosmos_image_rope;
+use crate::rope::CosmosRopeCache;
 
 /// q/k RMSNorm eps in diffusers `Attention` (`qk_norm="rms_norm"`, default `eps=1e-5`).
 const ATTN_QK_NORM_EPS: f32 = 1e-5;
@@ -91,8 +91,7 @@ fn lin(w: &Weights, name: &str) -> Result<AdaptableLinear> {
 
 /// `x[:, :end]` along axis 1.
 fn head_cols(x: &Array, end: i32) -> Result<Array> {
-    let idx: Vec<i32> = (0..end).collect();
-    Ok(x.take_axis(Array::from_slice(&idx, &[end]), 1)?)
+    mlx_gen::attention::slice_axis(x, 1, 0, end)
 }
 
 /// `CosmosEmbedding`: sinusoidal time_proj → `CosmosTimestepEmbedding` (`temb`, 3·hidden) +
@@ -797,6 +796,7 @@ pub struct CosmosDiT {
     norm_out: AdaLayerNorm,
     proj_out: AdaptableLinear, // final_layer.linear
     cfg: DitConfig,
+    rope: CosmosRopeCache,
 }
 
 impl CosmosDiT {
@@ -823,6 +823,7 @@ impl CosmosDiT {
             )?,
             proj_out: lin(w, &join(prefix, "final_layer.linear"))?,
             cfg,
+            rope: CosmosRopeCache::default(),
         })
     }
 
@@ -945,7 +946,9 @@ impl CosmosDiT {
         };
 
         // 2. RoPE for this latent grid (per-axis OOD-guarded).
-        let rope = cosmos_image_rope(&self.cfg, pe_t as usize, pe_h as usize, pe_w as usize)?;
+        let rope = self
+            .rope
+            .tables(&self.cfg, (pe_t as usize, pe_h as usize, pe_w as usize))?;
 
         // 3. patchify + patch-embed -> [B, seq, hidden].
         let hidden = self.patch_embed.forward(&self.patchify(&hidden)?)?;
@@ -1354,7 +1357,9 @@ impl CosmosDiT {
         } else {
             latents
         };
-        let rope = cosmos_image_rope(&self.cfg, pe_t as usize, pe_h as usize, pe_w as usize)?;
+        let rope = self
+            .rope
+            .tables(&self.cfg, (pe_t as usize, pe_h as usize, pe_w as usize))?;
         let mut hidden = self.patch_embed.forward(&self.patchify(&hidden)?)?;
         let (temb, embedded) = self.time_embed.forward(sigma, dtype)?;
 
@@ -1581,7 +1586,9 @@ impl CosmosDiT {
         } else {
             latents
         };
-        let rope = cosmos_image_rope(&self.cfg, pe_t as usize, pe_h as usize, pe_w as usize)?;
+        let rope = self
+            .rope
+            .tables(&self.cfg, (pe_t as usize, pe_h as usize, pe_w as usize))?;
         let hidden0 = self.patch_embed.forward(&self.patchify(&hidden)?)?;
         let (temb, embedded) = self.time_embed.forward(sigma, dtype)?;
         Ok((hidden0, temb, embedded, rope, (pe_t, pe_h, pe_w)))
@@ -2035,6 +2042,7 @@ mod structural {
                 },
                 proj_out: ph_lin(),
                 cfg,
+                rope: CosmosRopeCache::default(),
             }
         }
     }
@@ -2159,6 +2167,7 @@ pub(crate) mod synthetic {
                 },
                 proj_out: r.lin(patch_out, h),
                 cfg,
+                rope: CosmosRopeCache::default(),
             }
         }
     }
