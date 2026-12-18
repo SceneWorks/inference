@@ -5,6 +5,7 @@
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use gen_core_h3::h3_continuity::prepare;
 use gen_core_h3::h3_protection_proof::{summarize_take, write_contact_sheet, write_float_wav};
@@ -16,7 +17,8 @@ use mlx_gen::gen_core::h3_protection::{
     H3Protection, H3ProtectionAttention, H3SceneAnchor, H3SceneFrame, H3SceneSource,
 };
 use mlx_gen::gen_core::{
-    AudioTrack, GenerationOutput, GenerationRequest, Generator, H3Checkpoint, VedaRequest,
+    AudioTrack, GenerationMemory, GenerationOutput, GenerationRequest, Generator, H3Checkpoint,
+    LoadShape, Progress, VedaRequest,
 };
 use mlx_gen::media::Image;
 use serde_json::{json, Value};
@@ -220,7 +222,7 @@ fn render(
     origin: Option<&Image>,
     output: &Path,
 ) -> RenderedTake {
-    render_with_metric_origin(generator, take, origin.into(), output)
+    render_with_metric_origin(generator, take, origin.into(), output, false)
 }
 
 fn render_with_metric_origin(
@@ -228,14 +230,53 @@ fn render_with_metric_origin(
     take: Take<'_>,
     origin: gen_core_testkit::long_chain::MetricOrigin<'_>,
     output: &Path,
+    long_chain: bool,
 ) -> RenderedTake {
     let captured = Arc::new(Mutex::new(None));
-    let req = take.request(&captured);
-    let started = std::time::Instant::now();
+    let mut req = take.request(&captured);
+    if long_chain {
+        // Keep each component resident within its stage to avoid reopening every Q8 block
+        // on the network-mounted model store during each denoising step.
+        req.memory = Some(GenerationMemory {
+            stage_residency: true,
+            ..Default::default()
+        });
+    }
+    let retries_before = long_chain.then(mlx_gen::coherence::retries);
+    let started = Instant::now();
     let completed = generator
-        .generate_with_execution_report(&req, &mut |_| {})
+        .generate_with_execution_report(&req, &mut |progress| {
+            let stage_event = matches!(
+                progress,
+                Progress::Loading(_)
+                    | Progress::PromptEncodingComplete
+                    | Progress::ConditioningComplete
+                    | Progress::Step { .. }
+                    | Progress::Decoding
+            );
+            if let Some(before) = retries_before.filter(|_| stage_event) {
+                eprintln!(
+                    "H3 long-chain {} {progress:?} elapsed={:.1}s coherence_retries={}",
+                    take.name,
+                    started.elapsed().as_secs_f64(),
+                    mlx_gen::coherence::retries().saturating_sub(before),
+                );
+            }
+        })
         .unwrap_or_else(|error| panic!("{} render failed: {error}", take.name));
     let elapsed = started.elapsed().as_secs_f64();
+    if let Some(before) = retries_before {
+        eprintln!(
+            "H3 long-chain {} generation completed elapsed={elapsed:.1}s coherence_retries={}",
+            take.name,
+            mlx_gen::coherence::retries().saturating_sub(before),
+        );
+        for warning in &completed.generation.warnings {
+            if warning.code == mlx_gen_minimax_h3::model::GPU_VISIBILITY_RECOVERED {
+                eprintln!("H3 long-chain {}: {}", take.name, warning.message);
+            }
+        }
+    }
     let observed = take.observed_protection(completed.execution);
     let GenerationOutput::Video { frames, fps, audio } =
         completed.generation.output.expect("video output")
@@ -770,9 +811,16 @@ fn h3_native_long_chain_real() {
         takes_env: "H3_LONG_CHAIN_TAKES",
         full_ablation: true,
     };
-    gen_core_testkit::long_chain::take_count(fixture);
+    let count = gen_core_testkit::long_chain::take_count(fixture);
+    let started = Instant::now();
+    eprintln!("H3 long-chain start: {count} takes per arm; authenticating Q8 inputs");
     let (spec, _) = proof_spec(&output);
+    let spec = spec.with_load_shape(LoadShape::EagerMaterialization);
     let generator = mlx_gen_minimax_h3::load(&spec).expect("load authenticated Q8 MiniMax-H3");
+    eprintln!(
+        "H3 long-chain authenticated and loaded staged Q8 provider elapsed={:.1}s",
+        started.elapsed().as_secs_f64()
+    );
     assert!(matches!(
         mlx_rs::Stream::task_local_or_default()
             .get_device()
@@ -786,6 +834,8 @@ fn h3_native_long_chain_real() {
         &output,
         fixture,
         |link, previous: Option<&RenderedTake>, origin| {
+            let started = Instant::now();
+            eprintln!("H3 long-chain {} take started", link.id);
             let protection = if link.reset {
                 Some(H3Protection {
                     scene: H3SceneSource::Reset,
@@ -816,6 +866,7 @@ fn h3_native_long_chain_real() {
                 },
                 origin,
                 &output,
+                true,
             );
             let mut saved = tempfile::NamedTempFile::new_in(scratch.path()).unwrap();
             completed.state.write_to(saved.as_file_mut()).unwrap();
@@ -834,6 +885,11 @@ fn h3_native_long_chain_real() {
                 .as_array()
                 .map_or_else(|| json!([]), |steps| json!(steps));
             completed.receipt["ltx_scene_strength"] = json!(0.0);
+            eprintln!(
+                "H3 long-chain {} take finished elapsed={:.1}s",
+                link.id,
+                started.elapsed().as_secs_f64()
+            );
             completed
         },
     );
