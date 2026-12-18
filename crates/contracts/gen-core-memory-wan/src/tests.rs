@@ -1622,7 +1622,12 @@ fn context(
             gen_core::MemoryOptimizationAuthority::Resident
         },
         calibration_abi: gen_core::MEMORY_CALIBRATION_ABI,
-        calibration_fingerprint: String::new(),
+        calibration_fingerprint: prepared
+            .contract
+            .calibration
+            .as_ref()
+            .map(|identity| identity.fingerprint.clone())
+            .unwrap_or_default(),
         load_shape: prepared.contract.load_shape,
         mode: gen_core::MemoryMode::Other(
             match request.video_mode.as_deref() {
@@ -1699,6 +1704,8 @@ fn selection_receipt_binds_strategy_and_every_parameter_field() {
     changed.strategy = MemoryStrategy::StagedResidency;
     variants.push(changed);
     let setters: &[fn(&mut MemoryStrategyParameters)] = &[
+        |parameters| parameters.stage_residency = Some(true),
+        |parameters| parameters.stage_residency = Some(false),
         |parameters| parameters.decode_tile_edge = Some(192),
         |parameters| parameters.decode_overlap = Some(64),
         |parameters| parameters.attention_chunk_size = Some(1024),
@@ -1720,6 +1727,49 @@ fn selection_receipt_binds_strategy_and_every_parameter_field() {
         .collect::<BTreeSet<_>>();
     assert_eq!(digests.len(), variants.len());
     assert!(digests.iter().all(|digest| digest != &baseline_digest));
+}
+
+#[test]
+fn independent_staging_round_trips_through_a14b_request_receipts() {
+    for route in [WanI2vRoute::T2v14b, WanI2vRoute::I2v14b] {
+        for backend in [WanI2vBackend::Mlx, WanI2vBackend::Candle] {
+            let (_tmp, spec) = match backend {
+                WanI2vBackend::Mlx => mlx_fixture(route, None),
+                WanI2vBackend::Candle => candle_fixture(route, None),
+            };
+            let spec = spec.with_load_shape(gen_core::LoadShape::DeferredMaterialization);
+            let prepared =
+                PreparedWanI2vMemory::prepare(&spec, backend, route.provider_id()).unwrap();
+            let mut request = request(route);
+            let contract = request_contract(&prepared, &request).unwrap();
+            for strategy in [
+                MemoryStrategy::BoundedDecode,
+                MemoryStrategy::BoundedAttention,
+                MemoryStrategy::BoundedTransformerResidency,
+            ] {
+                let plain = selection(&prepared, strategy);
+                let mut staged = plain;
+                staged.parameters.stage_residency = Some(true);
+                request.memory = contract.generation_memory(&staged);
+                assert!(request.memory.unwrap().stage_residency);
+                assert_eq!(selection_from_request(&prepared, &request).unwrap(), staged);
+                let evidence = request_evidence_revision(&prepared, &request).unwrap();
+                assert_ne!(
+                    evidence,
+                    request_evidence_revision_for_selection(&prepared, &request, &plain).unwrap()
+                );
+                let mut run_context = context(&prepared, &request, staged, evidence.clone());
+                run_context.mode =
+                    gen_core::MemoryMode::Other(a14b_public_mode_key(route).unwrap().to_owned());
+                run_context.has_reference = route == WanI2vRoute::I2v14b;
+                validate_context(&prepared, &run_context).unwrap();
+                assert_eq!(
+                    validate_request_evidence(&prepared, &request, &staged, &evidence).unwrap(),
+                    evidence
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -2288,7 +2338,10 @@ fn the_weights_free_a14b_namespace_is_per_cell_and_disjoint_from_production() {
             }
         }
     }
-    assert_eq!(cells, 12, "two A14B routes x two backends x three tiers");
+    assert_eq!(
+        cells, 13,
+        "two A14B routes x two backends x three tiers plus dense MLX VACE-Fun"
+    );
     assert!(
         production.is_disjoint(&weights_free),
         "the weights-free namespace overlaps production: {:?}",
@@ -2352,7 +2405,7 @@ fn the_weights_free_contract_is_filesystem_free_and_publishes_the_isolated_ident
         }
     }
     // Ti2V-5B and the VACE routes are owned elsewhere and must be refused rather than answered.
-    for route in [WanI2vRoute::Ti2v5b, WanI2vRoute::Vace, WanI2vRoute::VaceFun] {
+    for route in [WanI2vRoute::Ti2v5b, WanI2vRoute::Vace] {
         let spec = LoadSpec::new(WeightsSource::Dir(
             "/__sceneworks_memory_contract_surface__".into(),
         ));
@@ -2361,6 +2414,40 @@ fn the_weights_free_contract_is_filesystem_free_and_publishes_the_isolated_ident
             "{} must not resolve a weights-free contract here",
             route.provider_id()
         );
+    }
+}
+
+#[test]
+fn dense_mlx_vace_fun_calibration_is_source_sealed_and_disjoint() {
+    let route = WanI2vRoute::VaceFun;
+    let backend = WanI2vBackend::Mlx;
+    let (_tmp, spec) = vace_fun_fixture(backend, None);
+    let prepared = PreparedWanI2vMemory::prepare(&spec, backend, route.provider_id()).unwrap();
+    let measured = prepared.contract.calibration.as_ref().unwrap();
+    assert_eq!(
+        measured.fingerprint,
+        "sc-22736-wan2-2-vace-fun-14b-mlx-dense-v1"
+    );
+    let fixture = LoadSpec::new(WeightsSource::Dir(
+        "/__sceneworks_memory_contract_surface__".into(),
+    ));
+    let structural = weights_free_contract(route.provider_id(), backend, &fixture).unwrap();
+    assert_ne!(
+        structural.calibration.as_ref().unwrap().fingerprint,
+        measured.fingerprint
+    );
+    assert!(weights_free_contract(route.provider_id(), WanI2vBackend::Candle, &fixture).is_err());
+    for quant in [Quant::Q4, Quant::Q8] {
+        assert!(weights_free_contract(
+            route.provider_id(),
+            backend,
+            &fixture.clone().with_quant(quant)
+        )
+        .is_err());
+        let (_tmp, packed) = vace_fun_fixture(backend, Some(quant));
+        let prepared =
+            PreparedWanI2vMemory::prepare(&packed, backend, route.provider_id()).unwrap();
+        assert!(prepared.contract.calibration.is_none());
     }
 }
 

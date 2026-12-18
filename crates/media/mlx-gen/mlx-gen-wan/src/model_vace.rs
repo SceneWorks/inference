@@ -1026,13 +1026,19 @@ pub(crate) fn route_vace_fun() -> mlx_gen::gen_core::RouteRecord {
     route.structure.weight_plan.plan = Some(crate::weight_plan::wan_vace_weight_plan(
         "wan2_2_vace_fun_14b_mlx",
     ));
+    route.structure.memory_contract = Some(crate::i2v_memory_strategy::a14b_memory_contract_spec(
+        gen_core_memory_wan::WanI2vRoute::VaceFun,
+    ));
     route.defaults.shift = Some(12.0);
     // VACE-Fun runs the T2V-A14B dual-expert guidance (3 low, 4 high; `into_vace_fun`), so its
     // advertised default is the high-noise expert's, the same on both backends (SW-7522).
     route.defaults.guidance = Some(gen_core_family::wan_nag::WAN_VACE_FUN_DEFAULT_GUIDANCE);
     route.bindings = mlx_gen::gen_core::RouteBindings::generator(descriptor_vace_fun, |spec| {
         load_vace_fun(spec).map_err(Into::into)
-    });
+    })
+    .with_memory_registration(crate::i2v_memory_strategy::vace_fun::MEMORY_REGISTRATION)
+    .with_memory_runtime_facts(crate::i2v_memory_strategy::a14b_runtime_facts)
+    .with_memory_execution_registration(crate::i2v_memory_strategy::vace_fun::MEMORY_EXECUTION);
     route
 }
 
