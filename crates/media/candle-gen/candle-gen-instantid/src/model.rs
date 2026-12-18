@@ -435,6 +435,7 @@ pub struct InstantId {
     /// [`DiscreteModelSampling`] source for the curated unified-sampler path (epic 7114, sc-7297).
     alpha_schedule: AlphaSchedule,
     face: Option<CandleFaceAnalysis>,
+    reference_face_cache: kps::ReferenceFaceCache<DetectedFace>,
     /// Optional PiD super-resolving decoder (epic 7840, sc-8373), attached via [`with_pid`](Self::with_pid).
     /// `Some` ⇒ a `req.use_pid` generation decodes the final SDXL latent through the `sdxl` PiD student
     /// (4× SR) instead of the native VAE. InstantID composes the SDXL VAE, so it loads the SAME `sdxl`
@@ -758,6 +759,7 @@ impl InstantId {
                 SDXL_BETA_END,
             ),
             face: None,
+            reference_face_cache: Default::default(),
             pid: None,
             device,
             reload: InstantIdReload::new(paths),
@@ -791,6 +793,7 @@ impl InstantId {
                 SDXL_BETA_END,
             ),
             face: None,
+            reference_face_cache: Default::default(),
             pid: None,
             device: candle_gen::default_device()?,
             reload: InstantIdReload::new(paths),
@@ -1056,6 +1059,7 @@ impl InstantId {
     /// Like [`with_openpose`](Self::with_openpose), this changes the priced composition and re-prices
     /// the sealed contract's asset facts (and nothing else) over the new [`InstantIdPaths`].
     pub fn with_face(mut self, dir: &Path) -> Result<Self> {
+        self.reference_face_cache = Default::default();
         self.reload.paths.face_dir = Some(dir.to_path_buf());
         self.reprice_sealed_contract()?;
         if !self.staged_residency {
@@ -1110,6 +1114,20 @@ impl InstantId {
         self.prepare_conditioning_phase()?;
         let result = largest_face_from(self.face.as_ref(), image);
         self.release_conditioning_components()?;
+        result
+    }
+
+    // Each generation attempt retains its existing device admission and report. Only the host
+    // reference face may be reused, so a staged face stack need not reload for each angle/pose.
+    fn reference_face(
+        &mut self,
+        reference: &Image,
+        width: u32,
+        height: u32,
+    ) -> Result<DetectedFace> {
+        let mut cache = std::mem::take(&mut self.reference_face_cache);
+        let result = cache.prepare(reference, width, height, |canvas| self.largest_face(canvas));
+        self.reference_face_cache = cache;
         result
     }
 
@@ -1238,8 +1256,7 @@ impl InstantId {
         reference: &Image,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
-        let canvas = kps::letterbox(reference, req.width, req.height)?;
-        let face = self.largest_face(&canvas)?;
+        let face = self.reference_face(reference, req.width, req.height)?;
         let kps: Vec<(f32, f32)> = face.kps.iter().map(|p| (p[0], p[1])).collect();
         self.generate_with(req, &face.embedding, &kps, on_progress)
     }
@@ -1260,8 +1277,7 @@ impl InstantId {
                 "instantid: unknown view angle {view_angle:?} (see VIEW_ANGLE_KPS)"
             ))
         })?;
-        let canvas = kps::letterbox(reference, side, side)?;
-        let face = self.largest_face(&canvas)?;
+        let face = self.reference_face(reference, side, side)?;
         let kps: Vec<(f32, f32)> = view.to_vec();
         let sq = InstantIdRequest {
             width: side,
@@ -1287,8 +1303,7 @@ impl InstantId {
             .iter()
             .map(|(x, y)| (x * side as f32, y * side as f32))
             .collect();
-        let canvas = kps::letterbox(reference, side, side)?;
-        let face = self.largest_face(&canvas)?;
+        let face = self.reference_face(reference, side, side)?;
         let sq = InstantIdRequest {
             width: side,
             height: side,
@@ -1628,8 +1643,7 @@ impl InstantId {
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
         let side = req.width;
-        let canvas = kps::letterbox(reference, side, side)?;
-        let face = self.largest_face(&canvas)?;
+        let face = self.reference_face(reference, side, side)?;
         // Place the reference's 5 face landmarks at the pose's head box (when the head is visible).
         let face_kps = openpose::face_box_from_keypoints(keypoints)
             .map(|(cx, cy, face_h_frac)| place_face_kps(&face, cx, cy, face_h_frac, side));
