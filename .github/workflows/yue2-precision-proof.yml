@@ -406,7 +406,7 @@ jobs:
           test -z "$(git -C ../control status --porcelain --untracked-files=normal)"
           git diff --exit-code && git diff --cached --exit-code
           test -z "$(git status --porcelain --untracked-files=normal)"
-          hub="${HF_HUB_CACHE:-/Volumes/Models/huggingface/hub}" # dev-host: allow-path Tower model share (SW-F366 E2)
+          hub="${HF_HUB_CACHE:-${HF_HOME:+$HF_HOME/hub}}"; hub="${hub:-/Volumes/Models/huggingface/hub}" # dev-host: allow-path Tower model share (SW-F366 E2)
           test -d "$hub"
           test -d "$hub/models--m-a-p--YuE2-3B/snapshots/1a96eca688d6ae5d7f0feb88573fec89920fcd19"
           test -d "$hub/models--m-a-p--YuE2-Vae/snapshots/95535e72a97bc0f09b8ada125d26b4009428c0e8"
@@ -414,9 +414,7 @@ jobs:
           echo "YUE2_HF_HUB=$hub" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/yue2-precision-proof"
           if [ -n "${DEV_HOST_ROOT:-}" ]; then
-            dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
-            lock_dir="$("$dev_host" lock-dir)"
-            listening="$(dirname "$lock_dir")/campaigns/inference/yue2-precision-listening/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            listening="$DEV_HOST_ROOT/campaigns/inference/yue2-precision-listening/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           else
             listening="/Volumes/Models/yue2-precision-listening/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
           fi

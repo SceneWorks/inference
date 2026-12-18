@@ -924,9 +924,7 @@ jobs:
         # the run folder on the model volume.
         run: |
           if [ -n "${DEV_HOST_ROOT:-}" ]; then
-            dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
-            lock_dir="$("$dev_host" lock-dir)"
-            run_dir="$(dirname "$lock_dir")/campaigns/inference/sc-23935/ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            run_dir="$DEV_HOST_ROOT/campaigns/inference/sc-23935/ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           else
             run_dir="/Volumes/Models/Codex-builds/sc-23935/ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
           fi
@@ -4862,6 +4860,16 @@ jobs:
           cache_base="/Volumes/Models/sceneworks-rw-weights" # dev-host: allow-path Tower model share (SW-F366 E2)
           mkdir -p "$cache_base"
           [[ "$cache_base" == /* && -d "$cache_base" && ! -L "$cache_base" ]]
+          # One-time move of the cache this runner kept before SW-7134; its source artifact has
+          # expired, so it cannot be downloaded again. --cache-status re-verifies every hash.
+          legacy="$HOME/sceneworks-rw-weights/qwen21-transfer-cache" # dev-host: allow-path one-time migration source (pre-SW-7134 runner cache)
+          if [[ ! -e "$cache_base/qwen21-transfer-cache" && -d "$legacy" && ! -L "$legacy" ]]; then
+            staging="$cache_base/.qwen21-transfer-cache.migrating-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            rm -rf "$staging"
+            cp -R "$legacy" "$staging"
+            mv "$staging" "$cache_base/qwen21-transfer-cache"
+            echo "Moved the transferred-adapter cache from $legacy to $cache_base"
+          fi
           status="$(python3.12 scripts/ci/qwen21_adapter_imports.py \
             --manifest scripts/ci/qwen21_adapter_imports.json \
             --cache-status --source-cache-root "$cache_base")"
@@ -5898,6 +5906,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'synthetic-w4a8-mlx' || inputs.profile == 'synthetic-w4a8-both')
     runs-on: [self-hosted, macOS, ARM64, rw-llm]
     env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines); the build slot step overrides it
       MACOSX_DEPLOYMENT_TARGET: "26.2"
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5

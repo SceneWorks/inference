@@ -85,9 +85,8 @@ def fetch(target, cache):
 def default_cache():
     """This host's dev-host cache folder when DEV_HOST_ROOT is set, else the per-user cache."""
     if os.environ.get("DEV_HOST_ROOT"):
-        dev_host = os.environ.get("DEV_HOST_BIN") or shutil.which("dev-host")
-        if not dev_host:
-            raise SystemExit("DEV_HOST_ROOT is set but the dev-host CLI is not on PATH (or DEV_HOST_BIN)")
+        dev_host = (os.environ.get("DEV_HOST_BIN") or shutil.which("dev-host")
+                    or str(pathlib.Path.home() / ".local/bin/dev-host"))  # dev-host: allow-path documented installed CLI, independent of launchd PATH
         lock_dir = subprocess.run([dev_host, "lock-dir"], check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()
         return pathlib.Path(lock_dir).parent / "cache" / "inference" / "flash-attn"
     return pathlib.Path.home() / ".cache/sceneworks/flash-attn"  # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)

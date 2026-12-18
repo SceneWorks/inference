@@ -120,8 +120,11 @@ derived_data_dir() { # <fallback folder name>
   echo "$target_dir/$1"
 }
 
-# Pulled reports and breadcrumbs: a fresh folder per run (honors TMPDIR).
-RUN_TMP="$(mktemp -d)"
+# Pulled reports and breadcrumbs: IOS_SMOKE_OUT_DIR when the caller names one (the device runbook
+# does, to collect evidence), else a fresh folder per run (honors TMPDIR).
+RUN_TMP="${IOS_SMOKE_OUT_DIR:-$(mktemp -d)}"
+mkdir -p "$RUN_TMP"
+echo "ios smoke outputs: $RUN_TMP" >&2
 
 # The bundle id, for the same reason the team is resolved rather than committed: it belongs to
 # whoever signs. The default is what this repo has always used and needs no action; a developer whose

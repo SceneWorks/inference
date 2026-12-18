@@ -555,7 +555,7 @@ REVIEWED_STORAGE_CLEANUP = {
 # fixed --github-env mode. A source change requires a fresh model-free review.
 REVIEWED_FLASH_PREBUILT = {
     'scripts/ci/flash_attn_prebuilt.py': 'af1d43aeb03d5664b8910613831a5c37e7b708ae4a858ee2980e6fe34eb8dd3c',
-    'scripts/ci/fetch_flash_attn_prebuilt.py': '0a4c8f52867499c05d930cdab9eb3f2f880496d83fdd2e72c85074c953713dc9',
+    'scripts/ci/fetch_flash_attn_prebuilt.py': '39d74ed03e5aaab85cc6358b5f11d3746264bdbc714567f19cfb2a66d4cc1395',
 }
 
 # SW-6980 (REG-3): these exact hardware-free binaries serialize static RouteRecord descriptors
