@@ -144,7 +144,17 @@ fn take(
     scene: LtxScene,
     origin: Option<&Image>,
 ) -> Take {
-    take_with_metric_origin(model, out, id, prompt, seed, parent, scene, origin.into())
+    take_with_metric_origin(
+        model,
+        out,
+        id,
+        prompt,
+        seed,
+        parent,
+        scene,
+        origin.into(),
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -157,6 +167,7 @@ fn take_with_metric_origin(
     parent: Option<&Take>,
     scene: LtxScene,
     origin: gen_core_testkit::long_chain::MetricOrigin<'_>,
+    stage1_only_scene: bool,
 ) -> Take {
     let saved = parent.map(|parent| reload(&parent.state_path));
     let publication = Arc::new(Mutex::new(None));
@@ -188,9 +199,19 @@ fn take_with_metric_origin(
     assert_metal();
     #[cfg(feature = "model-inference-proof")]
     let started = std::time::Instant::now();
-    let completed = model
-        .generate_with_execution_report(&req, &mut |_| {})
-        .unwrap();
+    let render = || model.generate_with_execution_report(&req, &mut |_| {});
+    #[cfg(feature = "model-inference-proof")]
+    let completed = if stage1_only_scene {
+        mlx_gen_ltx::carry_proof::with_stage1_only_scene(render)
+    } else {
+        render()
+    };
+    #[cfg(not(feature = "model-inference-proof"))]
+    let completed = {
+        assert!(!stage1_only_scene);
+        render()
+    };
+    let completed = completed.unwrap();
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     let elapsed = started.elapsed().as_secs_f64();
@@ -214,7 +235,7 @@ fn take_with_metric_origin(
     );
     assert_eq!(
         scene_anchor.len(),
-        usize::from(plan.scene_anchor().is_some()) * 2
+        usize::from(plan.scene_anchor().is_some()) * if stage1_only_scene { 1 } else { 2 }
     );
     for observed in &scene_anchor {
         assert_eq!(observed["strength"], json!(plan.scene_anchor().unwrap().1));
@@ -307,12 +328,19 @@ fn take_with_metric_origin(
         assert_eq!(first_interval, plan.video_interval_frames(0));
         let steps = schedules[i]["digest"]["count"].as_u64().unwrap() - 1;
         assert_eq!(steps, [8, 3][i]);
-        let observed_anchor = scene_anchor.get(i).and_then(|event| event["row"].as_u64());
-        assert_eq!(observed_anchor, plan.scene_anchor().map(|(row, _)| row as u64));
+        #[cfg(feature = "model-inference-proof")]
+        let anchor_event = scene_anchor.iter().copied().find(|event| event["stage"] == json!(i + 1));
+        #[cfg(not(feature = "model-inference-proof"))]
+        let anchor_event = scene_anchor.get(i).copied();
+        let expected_anchor = plan.scene_anchor().filter(|_| !stage1_only_scene || i == 0);
+        let observed_anchor = anchor_event.and_then(|event| event["row"].as_u64());
+        assert_eq!(observed_anchor, expected_anchor.map(|(row, _)| row as u64));
+        assert_eq!(anchor_event.is_some(), expected_anchor.is_some());
         json!({
             "stage": i + 1, "steps": steps, "video_shape": shapes[i]["video_shape"], "audio_shape": shapes[i]["audio_shape"],
             "video_held_rows":video_held, "audio_held_rows":audio_held, "video_hold_exact":video_exact, "audio_hold_exact":audio_exact,
             "video_first_interval_frames":first_interval, "audio_start_latent":audio_start_latent, "scene_anchor_row":observed_anchor,
+            "scene_anchor_strength":anchor_event.map(|event| &event["strength"]),
             "unheld_video_sha256": hash_f32(video[video_held * video_plane..].iter().copied()),
         })
     }).collect();
@@ -859,7 +887,7 @@ impl gen_core_testkit::long_chain::Take for Take {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn ltx23_native_long_chain_real() {
-    use gen_core_testkit::long_chain::{run, Arm, Fixture};
+    use gen_core_testkit::long_chain::{run, verify_take, Arm, Fixture, Link, Take as _};
 
     const FQN: &str = "ltx23_carry_real::ltx23_native_long_chain_real";
     assert_eq!(
@@ -892,51 +920,123 @@ fn ltx23_native_long_chain_real() {
     gen_core_testkit::long_chain::take_count(fixture);
     let spec = carry_spec();
     let model = mlx_gen_ltx::load(&spec).unwrap();
+    let mut diagnostic_sheet = RgbImage::new(768, 4 * 112);
+    let mut scene_stage_replays = Vec::with_capacity(2);
     let (parent, mut receipt) = run(&out, fixture, |link, predecessor: Option<&Take>, origin| {
         let strength = if link.arm == Arm::Protected && !link.reset {
             0.25
         } else {
             0.0
         };
-        let mut take = take_with_metric_origin(
-            model.as_ref(),
-            scratch.path(),
-            &link.id,
-            link.prompt,
-            link.seed,
-            predecessor,
-            LtxScene {
-                source: if link.reset {
-                    LtxSceneSource::Reset
-                } else {
-                    LtxSceneSource::Inherit
+        let render = |id: &str, stage1_only_scene| {
+            let mut take = take_with_metric_origin(
+                model.as_ref(),
+                scratch.path(),
+                id,
+                link.prompt,
+                link.seed,
+                predecessor,
+                LtxScene {
+                    source: if link.reset {
+                        LtxSceneSource::Reset
+                    } else {
+                        LtxSceneSource::Inherit
+                    },
+                    strength,
                 },
-                strength,
-            },
-            origin,
-        );
-        let metrics = take.long_metrics.clone();
-        let stage = &take.receipt["stages"][1];
-        let stage_video = stage["unheld_video_sha256"].clone();
-        let video_exact = stage["video_hold_exact"].clone();
-        let audio_exact = stage["audio_hold_exact"].clone();
-        take.receipt["state_digest"] = take.receipt["state_sha256"].clone();
-        take.receipt["parent_digest"] = take.receipt["reloaded_parent_sha256"].clone();
-        take.receipt["scene_digest"] = take.receipt["scene_sha256"].clone();
-        take.receipt["unheld_video_digest"] = stage_video;
-        take.receipt["video_hold_exact"] = video_exact;
-        take.receipt["audio_hold_exact"] = audio_exact;
-        take.receipt["ltx_scene_strength"] = take.receipt["scene_strength"].clone();
-        take.receipt["h3_front_steps"] = json!([]);
-        take.receipt
-            .as_object_mut()
-            .unwrap()
-            .remove("mean_origin_histogram_distance");
-        take.receipt["metric_origin_digest"] = json!(take.metric_origin_digest);
-        take.receipt["metrics"] = metrics;
-        take.receipt["elapsed_seconds"] = json!(take.elapsed);
-        take
+                origin,
+                stage1_only_scene,
+            );
+            let metrics = take.long_metrics.clone();
+            let stage = &take.receipt["stages"][1];
+            let stage_video = stage["unheld_video_sha256"].clone();
+            let video_exact = stage["video_hold_exact"].clone();
+            let audio_exact = stage["audio_hold_exact"].clone();
+            take.receipt["state_digest"] = take.receipt["state_sha256"].clone();
+            take.receipt["parent_digest"] = take.receipt["reloaded_parent_sha256"].clone();
+            take.receipt["scene_digest"] = take.receipt["scene_sha256"].clone();
+            take.receipt["unheld_video_digest"] = stage_video;
+            take.receipt["video_hold_exact"] = video_exact;
+            take.receipt["audio_hold_exact"] = audio_exact;
+            take.receipt["ltx_scene_strength"] = take.receipt["scene_strength"].clone();
+            take.receipt["h3_front_steps"] = json!([]);
+            take.receipt
+                .as_object_mut()
+                .unwrap()
+                .remove("mean_origin_histogram_distance");
+            take.receipt["metric_origin_digest"] = json!(take.metric_origin_digest);
+            take.receipt["metrics"] = metrics;
+            take.receipt["elapsed_seconds"] = json!(take.elapsed);
+            take
+        };
+        let replay = if strength > 0.0 && matches!(link.index, 3 | 13) {
+            // Replay the original two-stage reference on the candidate's own predecessor, seed
+            // and prompt. Never advance the chain with, or retain the carry bytes from, a replay.
+            let replay_link = Link {
+                id: format!("both-stages-{:02}", link.index),
+                arm: link.arm,
+                index: link.index,
+                seed: link.seed,
+                prompt: link.prompt,
+                reset: link.reset,
+            };
+            let replay = render(&replay_link.id, false);
+            let row = scene_stage_replays.len() * 2;
+            let mut observed = verify_take(
+                &mut diagnostic_sheet,
+                row + 1,
+                fixture,
+                &replay_link,
+                &replay,
+                predecessor,
+            );
+            observed["candidate_preview_row"] = json!(row);
+            observed["replay_preview_row"] = json!(row + 1);
+            replay.retire();
+            Some(observed)
+        } else {
+            None
+        };
+        let candidate = render(&link.id, strength > 0.0);
+        if let Some(replay) = replay {
+            assert_eq!(candidate.receipt["parent_digest"], replay["parent_digest"]);
+            assert_eq!(
+                candidate.receipt["stages"][0]["unheld_video_sha256"],
+                replay["stages"][0]["unheld_video_sha256"],
+                "qualification requires deterministic stage 1 on identical inputs"
+            );
+            assert_ne!(
+                candidate.receipt["unheld_video_digest"],
+                replay["unheld_video_digest"]
+            );
+            let row = scene_stage_replays.len() * 2;
+            verify_take(
+                &mut diagnostic_sheet,
+                row,
+                fixture,
+                link,
+                &candidate,
+                predecessor,
+            );
+            scene_stage_replays.push(replay);
+        }
+        candidate
     });
+    assert_eq!(scene_stage_replays.len(), 2);
+    for replay in &mut scene_stage_replays {
+        let index = replay["index"].as_u64().unwrap() as usize;
+        let candidate = &receipt["protected"][index];
+        assert_eq!(
+            replay["metric_origin_digest"],
+            candidate["metric_origin_digest"]
+        );
+        replay["metric_origin_index"] = candidate["metric_origin_index"].clone();
+        replay["metric_origin_frame"] = candidate["metric_origin_frame"].clone();
+    }
+    receipt["scene_stage_replays"] = json!(scene_stage_replays);
+    diagnostic_sheet
+        .save(out.join("ltx23_scene_stage_replays.png"))
+        .unwrap();
     let first = &receipt["control"][1];
     let seed = first["seed"].as_u64().unwrap();
     let prompt = first["prompt"].as_str().unwrap();

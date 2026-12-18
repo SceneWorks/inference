@@ -86,6 +86,31 @@ def audio_boundary(frame: int) -> int:
     return lower + int(rest > 12 or (rest == 12 and lower % 2 == 1))
 
 
+def verify_native_stages(take: dict, name: str, start: int, *, linked: bool,
+                         scene_strengths: tuple[float, float], require_scene_strength: bool = False) -> None:
+    stages = take.get("stages")
+    if not isinstance(stages, list) or len(stages) != 2:
+        raise ValueError(f"LTX-2.3 {name} must prove both native stages")
+    audio_start = audio_boundary(start)
+    audio_rows = audio_boundary(start + 65) - audio_start
+    audio_hold = audio_boundary(start + 12) - audio_start if linked else 0
+    for stage, number, steps, height, width, strength in zip(
+            stages, (1, 2), (8, 3), (4, 8), (6, 12), scene_strengths, strict=True):
+        expected = {
+            "stage": number, "steps": steps,
+            "video_shape": [9, 128, height, width], "audio_shape": [audio_rows, 8, 16],
+            "video_held_rows": 3 if linked else 0, "audio_held_rows": audio_hold,
+            "video_hold_exact": True if linked else None, "audio_hold_exact": True if linked else None,
+            "video_first_interval_frames": [start - 7, start + 1] if linked else [0, 1],
+            "audio_start_latent": audio_start, "scene_anchor_row": 4 if strength else None,
+        }
+        if require_scene_strength:
+            expected["scene_anchor_strength"] = strength or None
+        exact(stage, expected, f"{name} stage {number}")
+        if not digest(stage.get("unheld_video_sha256")):
+            raise ValueError(f"LTX-2.3 {name} stage {number} lacks unheld video evidence")
+
+
 def verify_receipt(receipt: dict, backend: str) -> dict:
     exact(receipt, {
         "schema_version": 1, "family": "ltx_2_3", "backend": DEVICE[backend], "width": 384,
@@ -125,23 +150,8 @@ def verify_receipt(receipt: dict, backend: str) -> dict:
                 raise ValueError(f"LTX-2.3 {name} has invalid {key}")
         if take["mean_adjacent_luma_delta"] <= 0:
             raise ValueError(f"LTX-2.3 {name} has no measured motion")
-        stages = take.get("stages")
-        if not isinstance(stages, list) or len(stages) != 2:
-            raise ValueError(f"LTX-2.3 {name} must prove both native stages")
-        audio_start = audio_boundary(start)
-        audio_rows = audio_boundary(start + 65) - audio_start
-        audio_hold = audio_boundary(start + 12) - audio_start if parent else 0
-        for stage, number, steps, height, width in zip(stages, (1, 2), (8, 3), (4, 8), (6, 12), strict=True):
-            exact(stage, {
-                "stage": number, "steps": steps,
-                "video_shape": [9, 128, height, width], "audio_shape": [audio_rows, 8, 16],
-                "video_held_rows": 3 if parent else 0, "audio_held_rows": audio_hold,
-                "video_hold_exact": True if parent else None, "audio_hold_exact": True if parent else None,
-                "video_first_interval_frames": [start - 7, start + 1] if parent else [0, 1],
-                "audio_start_latent": audio_start, "scene_anchor_row": 4 if strength else None,
-            }, f"{name} stage {number}")
-            if not digest(stage.get("unheld_video_sha256")):
-                raise ValueError(f"LTX-2.3 {name} stage {number} lacks unheld video evidence")
+        verify_native_stages(take, name, start, linked=parent is not None,
+                             scene_strengths=(strength, strength))
         by_id[name] = take
 
     comparisons = {}
@@ -216,7 +226,7 @@ def wav_metrics(path: Path) -> dict:
             "parent_prefix_sha256": hashlib.sha256(samples[:JOIN_SAMPLES[0] * block]).hexdigest()}
 
 
-def verify_preview(path: Path, height: int) -> None:
+def verify_preview(path: Path, height: int) -> bytes:
     width = 768
     pixels = decode_rgb_png(path.read_bytes(), width, height, f"LTX-2.3 {path.name}")
     for y in range(0, height, 112):
@@ -226,6 +236,7 @@ def verify_preview(path: Path, height: int) -> None:
             if all(pixels[start + row * width * 3:start + row * width * 3 + 192 * 3] == repeated
                    for row in range(112)):
                 raise ValueError(f"LTX-2.3 {path.name} contains a flat frame preview")
+    return pixels
 
 
 def verify_artifacts(directory: Path, backend: str) -> dict:

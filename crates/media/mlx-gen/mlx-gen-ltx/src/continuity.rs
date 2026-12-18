@@ -94,16 +94,26 @@ pub(crate) fn video_state(
     if let (Some(hold), Some(end)) = (plan.end_video_hold(), plan.end_state()) {
         add_hold(hold, end.video_head(stage))?;
     }
-    if let (Some((row, strength)), Some(scene)) = (plan.scene_anchor(), plan.scene_state()) {
+    let scene_anchor = plan.scene_anchor();
+    #[cfg(feature = "model-inference-proof")]
+    let scene_anchor = scene_anchor.filter(|_| crate::carry_proof::scene_anchor_enabled(stage));
+    if let (Some((row, strength)), Some(scene)) = (scene_anchor, plan.scene_state()) {
         owned.push((
             video_grid(scene.scene(stage), 1, dimensions)?.as_dtype(dt)?,
             row as i32,
             strength,
         ));
-        mlx_gen::video_execution::policy(
-            "ltx_carry_scene_anchor",
-            serde_json::json!({"row":row, "strength":strength}),
-        );
+        let observation = serde_json::json!({"row":row, "strength":strength});
+        #[cfg(feature = "model-inference-proof")]
+        let observation = {
+            let mut observation = observation;
+            observation["stage"] = serde_json::json!(match stage {
+                LtxCarryStage::Stage1 => 1,
+                LtxCarryStage::Stage2 => 2,
+            });
+            observation
+        };
+        mlx_gen::video_execution::policy("ltx_carry_scene_anchor", observation);
     }
     if owned.is_empty() {
         return Ok(None);

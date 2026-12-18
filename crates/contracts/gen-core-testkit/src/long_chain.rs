@@ -319,7 +319,8 @@ fn run_counted<T: Take>(
     (parent, receipt)
 }
 
-fn verify_take<T: Take>(
+/// Verify a rendered link and populate its native media record and preview row.
+pub fn verify_take<T: Take>(
     sheet: &mut RgbImage,
     row: usize,
     fixture: Fixture,

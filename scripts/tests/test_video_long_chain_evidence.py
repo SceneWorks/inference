@@ -74,6 +74,46 @@ def fixture(backend, family):
         **deepcopy(geometry), "control": arm("control"), "protected": arm("protected"),
         "decoded_guide": None if family == "h3" else deepcopy(DECODED_LTX),
     }
+    if family == "ltx_2_3" and backend == "mlx":
+        for name in ("control", "protected"):
+            for take in data[name]:
+                index, start = take["index"], take["start_frame"]
+                strength = take["ltx_scene_strength"]
+                take.update({
+                    "id": f"{name}-{index:02}" if index else "parent",
+                    "arm": name if index else "parent",
+                    "parent_id": data[name][index - 1]["id"] if index else None,
+                    "reloaded_parent_sha256": take["parent_digest"], "state_sha256": take["state_digest"],
+                    "scene_sha256": take["scene_digest"], "scene_strength": strength,
+                    "decoded_video_frames": frames, "audio_sample_rate": rate, "audio_channels": 2,
+                    "audio_sample_frames": take["metrics"]["audio"]["samples_per_channel"],
+                })
+                take["metrics"]["audio"]["pcm_sha256"] = digest(take["id"] + "-pcm")
+                take["stages"] = []
+                for stage, steps, height, width in ((1, 8, 4, 6), (2, 3, 8, 12)):
+                    anchor = strength if stage == 1 else 0
+                    audio_start = ltx.audio_boundary(start)
+                    take["stages"].append({
+                        "stage": stage, "steps": steps, "video_shape": [9, 128, height, width],
+                        "audio_shape": [ltx.audio_boundary(start + frames) - audio_start, 8, 16],
+                        "video_held_rows": 3 if index else 0,
+                        "audio_held_rows": ltx.audio_boundary(start + 12) - audio_start if index else 0,
+                        "video_hold_exact": True if index else None, "audio_hold_exact": True if index else None,
+                        "video_first_interval_frames": [start - 7, start + 1] if index else [0, 1],
+                        "audio_start_latent": audio_start,
+                        "scene_anchor_row": 4 if anchor else None, "scene_anchor_strength": anchor or None,
+                        "unheld_video_sha256": digest(take["id"] + "-stage1") if stage == 1 else take["unheld_video_digest"],
+                    })
+        data["scene_stage_replays"] = []
+        for pair, index in enumerate(evidence.SCENE_REPLAY_INDICES):
+            candidate = data["protected"][index]
+            replay = dict(deepcopy(candidate), id=f"both-stages-{index:02}",
+                          state_digest=digest(f"replay-{index}"), unheld_video_digest=digest(f"replay-video-{index}"),
+                          candidate_preview_row=pair * 2, replay_preview_row=pair * 2 + 1)
+            replay["state_sha256"] = replay["state_digest"]
+            replay["stages"][1].update(scene_anchor_row=4, scene_anchor_strength=0.25,
+                                       unheld_video_sha256=replay["unheld_video_digest"])
+            data["scene_stage_replays"].append(replay)
     if family == "ltx_2_3" or backend == "candle-cuda":
         parent, first = data["control"][:2]
         baseline = deepcopy(DECODED_LTX) if family == "ltx_2_3" else {
@@ -117,6 +157,8 @@ class LongChainEvidence(unittest.TestCase):
                 bound = proof.bind_hub_snapshots((row,), {})
                 expected = {ltx.MODEL, ltx.GEMMA, ltx.ADAPTER} if family == "ltx_2_3" else set()
                 self.assertEqual(set(bound), expected)
+                self.assertEqual(evidence.SCENE_REPLAY_PREVIEW in row["output_artifacts"],
+                                 backend == "mlx" and family == "ltx_2_3")
                 env, count = next(iter(evidence.configuration(selection, backend).items()))
                 self.assertIn(env, row["required_environment"])
                 self.assertEqual(count, "20" if backend == "mlx" else "4")
@@ -176,6 +218,72 @@ class LongChainEvidence(unittest.TestCase):
             data["protected"] = deepcopy(data["control"])
             with self.assertRaises(ValueError):
                 evidence.verify_receipt(data, backend, family)
+
+    def test_mlx_scene_stage_qualification_requires_exact_replays_and_holds(self):
+        data = fixture("mlx", "ltx_2_3")
+        result = evidence.verify_receipt(data, "mlx", "ltx_2_3")
+        self.assertEqual([row["index"] for row in result["scene_stage_replay_deltas"]], [3, 13])
+        for arm, index, stage, field, wrong in (
+            ("protected", 3, 0, "scene_anchor_row", None),
+            ("protected", 3, 0, "scene_anchor_strength", 0.125),
+            ("protected", 3, 1, "scene_anchor_row", 4),
+            ("protected", 3, 1, "scene_anchor_strength", 0.0),
+            ("protected", 10, 0, "scene_anchor_row", 4),
+            ("control", 3, 0, "scene_anchor_strength", 0.25),
+            ("scene_stage_replays", 0, 1, "scene_anchor_row", None),
+            ("scene_stage_replays", 0, 0, "unheld_video_sha256", digest("wrong stage 1")),
+            ("scene_stage_replays", 1, 1, "audio_hold_exact", False),
+            ("scene_stage_replays", 0, 0, "video_hold_exact", False),
+            ("scene_stage_replays", 1, 0, "audio_start_latent", 0),
+        ):
+            broken = deepcopy(data)
+            broken[arm][index]["stages"][stage][field] = wrong
+            with self.subTest(arm=arm, index=index, stage=stage, field=field), self.assertRaises(ValueError):
+                evidence.verify_receipt(broken, "mlx", "ltx_2_3")
+        for field, wrong in (
+            ("parent_digest", data["control"][2]["state_digest"]), ("seed", 0),
+            ("prompt", "unmatched"), ("metric_origin_digest", digest("wrong origin")),
+            ("candidate_preview_row", 1), ("index", 1),
+        ):
+            broken = deepcopy(data)
+            broken["scene_stage_replays"][0][field] = wrong
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                evidence.verify_receipt(broken, "mlx", "ltx_2_3")
+        broken = deepcopy(data)
+        del broken["protected"][3]["stages"][1]["scene_anchor_strength"]
+        with self.assertRaisesRegex(ValueError, "scene_anchor_strength"):
+            evidence.verify_receipt(broken, "mlx", "ltx_2_3")
+        broken = deepcopy(data)
+        replay = broken["scene_stage_replays"][0]
+        replay["unheld_video_digest"] = broken["protected"][3]["unheld_video_digest"]
+        replay["stages"][1]["unheld_video_sha256"] = replay["unheld_video_digest"]
+        with self.assertRaisesRegex(ValueError, "distinct stage 2"):
+            evidence.verify_receipt(broken, "mlx", "ltx_2_3")
+        del data["scene_stage_replays"]
+        with self.assertRaisesRegex(ValueError, "exactly two"):
+            evidence.verify_receipt(data, "mlx", "ltx_2_3")
+
+    def test_scene_replay_sheet_matches_the_candidate_and_predecessor_cells(self):
+        stride = 768 * 3
+        size = stride * 112
+        row = (bytes(range(251)) * (size // 251 + 1))[:size]
+        both_stages = bytearray(row)
+        both_stages[192 * 3] ^= 1
+        main = row * 39
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            diagnostic = directory / evidence.SCENE_REPLAY_PREVIEW
+            diagnostic.write_bytes(png(768, 4 * 112, (row + bytes(both_stages)) * 2))
+            evidence.verify_scene_replay_preview(directory, main)
+            wrong = bytearray(row)
+            wrong[192 * 3] ^= 1
+            diagnostic.write_bytes(png(768, 4 * 112, bytes(wrong) + bytes(both_stages) + row + row))
+            with self.assertRaisesRegex(ValueError, "differs from the protected chain"):
+                evidence.verify_scene_replay_preview(directory, main)
+            both_stages[0] ^= 1
+            diagnostic.write_bytes(png(768, 4 * 112, (row + bytes(both_stages)) * 2))
+            with self.assertRaisesRegex(ValueError, "different predecessor frame"):
+                evidence.verify_scene_replay_preview(directory, main)
 
     def test_schedule_preserves_the_original_cycle_at_the_cut(self):
         schedule = json.loads(evidence.PROMPT_FIXTURE.read_text(encoding="utf-8"))

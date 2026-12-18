@@ -27,6 +27,8 @@ COMMON_OUTPUTS = (
 TAKE_COUNTS = {"mlx": 20, "candle-cuda": 4}
 RESET_INDICES = {"mlx": 10, "candle-cuda": 3}
 MIN_PEAK, MIN_RMS = 1e-3, 1e-4
+SCENE_REPLAY_INDICES = (3, 13)
+SCENE_REPLAY_PREVIEW = "ltx23_scene_stage_replays.png"
 PROMPT_FIXTURE = (Path(__file__).resolve().parents[2]
                   / "crates/contracts/gen-core-testkit/src/long_chain_prompts.json")
 
@@ -153,6 +155,47 @@ def verify_decoded_baseline(baseline: dict | None, control: list[dict], backend:
         ltx.verify_decoded_guide(baseline)
 
 
+def verify_ltx_mlx_take(take: dict, previous: dict | None, strengths: tuple[float, float]) -> None:
+    """Require native observations for both stages, including actual keyframe absence."""
+    name = take["id"]
+    ltx.verify_native_stages(take, name, take["start_frame"], linked=previous is not None,
+                             scene_strengths=strengths, require_scene_strength=True)
+    ltx.exact(take, {
+        "parent_id": previous["id"] if previous else None,
+        "reloaded_parent_sha256": take["parent_digest"], "state_sha256": take["state_digest"],
+        "scene_sha256": take["scene_digest"], "scene_strength": strengths[0],
+        "unheld_video_digest": take["stages"][1]["unheld_video_sha256"],
+        "decoded_video_frames": 65, "audio_sample_rate": 48_000, "audio_channels": 2,
+        "audio_sample_frames": 130_000,
+    }, name)
+    if not ltx.digest(take["metrics"]["audio"].get("pcm_sha256")):
+        raise ValueError(f"LTX-2.3 {name} lacks its measured PCM digest")
+
+
+def verify_scene_stage_replays(receipt: dict, prompts: list[str], fixture: Fixture) -> list[dict]:
+    replays = receipt.get("scene_stage_replays")
+    if not isinstance(replays, list) or len(replays) != len(SCENE_REPLAY_INDICES):
+        raise ValueError("The MLX LTX-2.3 qualification requires exactly two both-stage diagnostic replays")
+    protected = receipt["protected"]
+    deltas = []
+    for pair, (index, replay) in enumerate(zip(SCENE_REPLAY_INDICES, replays, strict=True)):
+        candidate, predecessor = protected[index], protected[index - 1]
+        verify_take(replay, predecessor, index, fixture, prompts[index], reset=False, anchored=True, h3=False)
+        ltx.exact(replay, {
+            "id": f"both-stages-{index:02}", "arm": "protected",
+            "candidate_preview_row": pair * 2, "replay_preview_row": pair * 2 + 1,
+            "metric_origin_digest": candidate["metric_origin_digest"],
+        }, f"both-stage replay {index}")
+        verify_ltx_mlx_take(replay, predecessor, (0.25, 0.25))
+        if replay["stages"][0]["unheld_video_sha256"] != candidate["stages"][0]["unheld_video_sha256"]:
+            raise ValueError(f"Both-stage replay {index} did not reproduce candidate stage 1")
+        if (replay["unheld_video_digest"] == candidate["unheld_video_digest"]
+                or replay["state_digest"] == candidate["state_digest"]):
+            raise ValueError(f"Both-stage replay {index} did not produce distinct stage 2 video and state")
+        deltas.append({"index": index, "candidate_minus_both_stages": protection.delta(replay["metrics"], candidate["metrics"])})
+    return deltas
+
+
 def verify_receipt(receipt: dict, backend: str, family: str) -> dict:
     fixture = FIXTURES[family]
     h3 = family == "h3"
@@ -167,6 +210,7 @@ def verify_receipt(receipt: dict, backend: str, family: str) -> dict:
             or len(protected) != take_count or control[0] != protected[0]):
         raise ValueError("Native long-chain proof requires two complete arms from the same parent")
     prompts = frozen_prompts(backend, family)
+    mlx_ltx = backend == "mlx" and family == "ltx_2_3"
     deltas = []
     for index, (left, right, prompt) in enumerate(zip(control, protected, prompts, strict=True)):
         reset = index == reset_index
@@ -174,6 +218,12 @@ def verify_receipt(receipt: dict, backend: str, family: str) -> dict:
                     reset=reset, anchored=False, h3=h3)
         verify_take(right, protected[index - 1] if index else None, index, fixture, prompt,
                     reset=reset, anchored=index != 0 and not reset, h3=h3)
+        if mlx_ltx:
+            for name, take, arm in (("control", left, control), ("protected", right, protected)):
+                ltx.exact(take, {"id": f"{name}-{index:02}" if index else "parent",
+                                 "arm": name if index else "parent"}, f"{name} take {index}")
+                strength = 0.25 if name == "protected" and index and not reset else 0.0
+                verify_ltx_mlx_take(take, arm[index - 1] if index else None, (strength, 0.0))
         if index and (left["state_digest"] == right["state_digest"]
                       or not reset and left["unheld_video_digest"] == right["unheld_video_digest"]):
             raise ValueError(f"Long-chain take {index} has indistinguishable native arms")
@@ -187,6 +237,10 @@ def verify_receipt(receipt: dict, backend: str, family: str) -> dict:
         "sample_frames_at_end": protection.sample_boundary(end_frame, fixture.sample_rate),
         "reset_take_indices": [reset_index], "per_take_deltas": deltas,
     }
+    if mlx_ltx:
+        summary["scene_stage_replay_deltas"] = verify_scene_stage_replays(receipt, prompts, fixture)
+    elif "scene_stage_replays" in receipt:
+        raise ValueError("Both-stage diagnostic replays are specific to the MLX LTX-2.3 qualification")
     if h3 and backend == "mlx":
         ablation = receipt.get("full_ablation")
         verify_take(ablation, control[0], 1, fixture, prompts[1], reset=False, anchored=True, h3=True)
@@ -218,6 +272,23 @@ def verify_join_audio(path: Path, receipt: dict, name: str, rate: int) -> list[d
             for span, take in zip(spans, takes, strict=True)]
 
 
+def verify_scene_replay_preview(directory: Path, main_pixels: bytes) -> None:
+    diagnostic = ltx.verify_preview(directory / SCENE_REPLAY_PREVIEW, 4 * 112)
+    stride = 768 * 3
+    row_bytes = stride * 112
+    for pair, index in enumerate(SCENE_REPLAY_INDICES):
+        candidate = (index * 2) * row_bytes
+        diagnostic_start = pair * 2 * row_bytes
+        if diagnostic[diagnostic_start:diagnostic_start + row_bytes] != main_pixels[candidate:candidate + row_bytes]:
+            raise ValueError(f"Diagnostic candidate preview at link {index} differs from the protected chain")
+        # Both direct comparisons must show the identical last retained predecessor frame.
+        for y in range(112):
+            start = diagnostic_start + y * stride
+            replay_start = start + row_bytes
+            if diagnostic[start:start + 192 * 3] != diagnostic[replay_start:replay_start + 192 * 3]:
+                raise ValueError(f"Diagnostic replay preview at link {index} has a different predecessor frame")
+
+
 def verify_artifacts(directory: Path, backend: str, family: str) -> dict:
     receipt_path, sheet, control, protected, control_joins, protected_joins = (
         directory / name for name in COMMON_OUTPUTS
@@ -225,13 +296,15 @@ def verify_artifacts(directory: Path, backend: str, family: str) -> dict:
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     summary = verify_receipt(receipt, backend, family)
     rows = 2 * summary["takes"] - 1 + int("full_ablation_delta" in summary)
-    ltx.verify_preview(sheet, rows * 112)
+    sheet_pixels = ltx.verify_preview(sheet, rows * 112)
     if family == "h3":
         protection.verify_q8_projection(directory, include_reference=backend == "mlx")
         if backend == "candle-cuda":
             ltx.verify_preview(directory / "h3_decoded_guide.png", 112)
     else:
         ltx.verify_preview(directory / "ltx23_decoded_guide.png", 112)
+        if backend == "mlx":
+            verify_scene_replay_preview(directory, sheet_pixels)
     rate = FIXTURES[family].sample_rate
     for name, path in (("control", control), ("protected", protected)):
         audio = receipt[name][-1]["metrics"]["audio"]

@@ -1,7 +1,8 @@
-//! Request-local observations for the dedicated LTX-2.3 real-weight proof.
+//! Request-local controls and observations for the dedicated LTX-2.3 real-weight proofs.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
+use mlx_gen::gen_core::ltx_continuity::LtxCarryStage;
 use mlx_gen::{Error, Result};
 use mlx_rs::{Array, Dtype};
 
@@ -18,6 +19,24 @@ pub struct DecodedGuideEvidence {
 
 thread_local! {
     static ACTIVE: RefCell<Option<DecodedGuideEvidence>> = const { RefCell::new(None) };
+    static STAGE1_ONLY_SCENE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// SW-7553 qualification: omit only the inherited scene keyframe at refinement.
+/// Scope this experimental setting to the synchronous proof render on this thread.
+pub fn with_stage1_only_scene<T>(render: impl FnOnce() -> T) -> T {
+    struct Scope(bool);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            STAGE1_ONLY_SCENE.with(|slot| slot.set(self.0));
+        }
+    }
+    let _scope = Scope(STAGE1_ONLY_SCENE.with(|slot| slot.replace(true)));
+    render()
+}
+
+pub(crate) fn scene_anchor_enabled(stage: LtxCarryStage) -> bool {
+    stage == LtxCarryStage::Stage1 || !STAGE1_ONLY_SCENE.with(Cell::get)
 }
 
 /// Observe the ordinary generator while the registered proof renders its decoded guide.
