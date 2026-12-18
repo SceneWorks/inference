@@ -162,7 +162,9 @@ impl Generator for InstantIdGenerator {
             Some((contract, _, identity)) => {
                 crate::memory_strategy::safety_check(contract, identity, context)
             }
-            None if context.selection.strategy == gen_core::MemoryStrategy::Resident => {
+            None if context.selection.strategy == gen_core::MemoryStrategy::Resident
+                && !self.model.borrow().is_staged_residency() =>
+            {
                 gen_core::MemorySafetyDecision::Accept
             }
             None => gen_core::MemorySafetyDecision::Reject {
@@ -178,6 +180,11 @@ impl Generator for InstantIdGenerator {
         _plan: Option<&gen_core::RenderPlan>,
     ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
         let Some((_, _, identity)) = &self.memory else {
+            if self.model.borrow().is_staged_residency() {
+                return Err(gen_core::Error::Unsupported(
+                    "InstantID staged execution requires request-scoped memory admission".into(),
+                ));
+            }
             return Ok(None);
         };
         let req = InstantIdRequest {
@@ -188,7 +195,12 @@ impl Generator for InstantIdGenerator {
         };
         self.model
             .borrow_mut()
-            .prepare_memory_execution(context, identity, &req, identity.route)
+            .prepare_memory_execution(
+                context,
+                identity,
+                &req,
+                crate::memory_strategy::InstantIdRoute::Identity,
+            )
             .map(Some)
             .map_err(gen_core::Error::from)
     }
@@ -393,7 +405,16 @@ fn resolve_instantid_paths(
 
 pub fn load_instantid(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     let (paths, face_dir) = resolve_instantid_paths(spec)?;
-    let mut model = InstantId::load(&paths).map_err(gen_core::Error::from)?;
+    let mut model = if spec.offload_policy.is_sequential() {
+        InstantId::load_staged(&paths)
+    } else if spec.load_shape == gen_core::LoadShape::DeferredMaterialization {
+        return Err(gen_core::Error::Unsupported(
+            "InstantID deferred materialization requires sequential offload".into(),
+        ));
+    } else {
+        InstantId::load(&paths)
+    }
+    .map_err(gen_core::Error::from)?;
     model = model.with_face(&face_dir).map_err(gen_core::Error::from)?;
     if let Some(pid) = &spec.pid {
         model = model.with_pid(pid).map_err(gen_core::Error::from)?;
@@ -405,6 +426,24 @@ pub fn load_instantid(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     }))
 }
 
+fn validate_registered_memory_identity(
+    spec: &LoadSpec,
+    identity: &crate::memory_strategy::InstantIdMemoryIdentity,
+) -> gen_core::Result<()> {
+    if identity.route != crate::memory_strategy::InstantIdRoute::Identity || identity.face_restore {
+        return Err(gen_core::Error::Unsupported(
+            "registered InstantID executes only the identity route without face restoration".into(),
+        ));
+    }
+    if identity.adapter_count != spec.adapters.len() || identity.use_pid != spec.pid.is_some() {
+        return Err(gen_core::Error::Unsupported(
+            "InstantID memory identity must match the registered adapter and decoder composition"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Load the registered wrapper through the same request-scoped admission and
 /// phase execution used by the product's InstantID path.
 pub fn load_instantid_with_memory_context(
@@ -412,6 +451,7 @@ pub fn load_instantid_with_memory_context(
     identity: crate::memory_strategy::InstantIdMemoryIdentity,
     context: gen_core::MemoryRunContext,
 ) -> gen_core::Result<Box<dyn Generator>> {
+    validate_registered_memory_identity(spec, &identity)?;
     let (paths, face_dir) = resolve_instantid_paths(spec)?;
     let tier = context.selection.tier;
     let offload = if context.load_shape == gen_core::LoadShape::DeferredMaterialization
@@ -463,6 +503,61 @@ mod tests {
             );
         }
         spec
+    }
+
+    #[test]
+    fn admitted_loader_rejects_unimplemented_identity_compositions_before_loading() {
+        use crate::memory_strategy::{
+            InstantIdMemoryIdentity, InstantIdRoute, REQUEST_EVIDENCE_REVISION,
+        };
+        use gen_core::{MemoryBehaviorRoute, MemoryMode, MemoryStrategy};
+        let spec = base_spec();
+        let tier = crate::memory_strategy::resolved_numeric_tier();
+        let contract = crate::memory_strategy::provider_contract();
+        for (route, face_restore) in [
+            (InstantIdRoute::Angle, false),
+            (InstantIdRoute::Pose, false),
+            (InstantIdRoute::Identity, true),
+        ] {
+            let identity = InstantIdMemoryIdentity {
+                route,
+                face_restore,
+                adapter_count: 0,
+                use_pid: false,
+                artifact_fingerprint: "test-artifact".into(),
+            };
+            let mut context = gen_core::standard_memory_behavior_context(
+                &contract,
+                MemoryStrategy::Resident,
+                tier,
+                MemoryBehaviorRoute {
+                    mode: MemoryMode::Other("character_image".into()),
+                    reference_count: 1,
+                    use_pid: false,
+                    has_phases: false,
+                    overlay: Some(identity.overlay_key()),
+                },
+            )
+            .unwrap();
+            context.evidence_revision = REQUEST_EVIDENCE_REVISION.into();
+            let error = load_instantid_with_memory_context(&spec, identity, context)
+                .err()
+                .expect("unsupported composition");
+            assert!(
+                error.to_string().contains("only the identity route"),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn registered_sequential_loader_defers_all_weight_reads() {
+        let registry = crate::provider_registry().unwrap();
+        // Missing fixture files distinguish an actual phase-staged load from an eager one.
+        let spec = base_spec().with_offload_policy(gen_core::OffloadPolicy::Sequential);
+        assert!(registry.load("instantid", &spec).is_ok());
+        assert!(registry.load("instantid", &base_spec()).is_err());
     }
 
     #[test]
