@@ -147,6 +147,7 @@ pub struct NeoChatConfig {
     pub patch_size: usize,
 
     // ---- flow-matching image generation ----
+    /// A non-identity checkpoint value overrides the product sampling default.
     pub timestep_shift: f32,
     pub time_schedule: String,
     pub time_shift_type: String,
@@ -236,6 +237,22 @@ ArtifactInput,
         let v: Value = serde_json::from_str(&text)
             .map_err(|e| Error::Msg(format!("sensenova: parsing {}: {e}", path.display())))?;
         Self::from_config_json(&v)
+    }
+
+    /// Resolve sampler precedence: request, checkpoint override, product default.
+    /// An absent config field parses as 1.0, which is also the identity/training
+    /// shift declared by the shipped 8B-MoT checkpoint; both retain the product default.
+    pub(crate) fn inference_timestep_shift(
+        &self,
+        requested: Option<f32>,
+        product_default: f32,
+    ) -> f32 {
+        let default = if self.timestep_shift == 1.0 {
+            product_default
+        } else {
+            self.timestep_shift
+        };
+        requested.unwrap_or(default)
     }
 
     /// Spatial merge factor (`round(1 / downsample_ratio)`).

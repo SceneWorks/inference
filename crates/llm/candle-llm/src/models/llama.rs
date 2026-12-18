@@ -1491,6 +1491,9 @@ impl Stack {
         match self {
             Self::Resident(layers) => {
                 for (i, layer) in layers.iter().enumerate().take(total) {
+                    if let Some(flag) = cancel {
+                        flag.check_or(|| Error::Canceled)?;
+                    }
                     body(i, layer)?;
                 }
                 Ok(())
@@ -1508,6 +1511,9 @@ impl Stack {
                         staged.push(layer.copy_to_device(dev)?);
                     }
                     for (offset, layer) in staged.iter().enumerate() {
+                        if let Some(flag) = cancel {
+                            flag.check_or(|| Error::Canceled)?;
+                        }
                         body(start + offset, layer)?;
                     }
                     drop(staged);
@@ -4978,12 +4984,19 @@ impl CausalLm {
             }
             Ok(())
         };
+        // A canceled prefill owns an unfinished cache and must stop at the next layer.
+        // Ordinary token decode keeps its existing completed-token cancellation semantics.
+        let cancel = if crate::primitives::in_prefill() {
+            crate::decode::cancel::current_cancel()
+        } else {
+            None
+        };
         self.stack.run_range(
             self.loaded_layers(),
             &self.cfg,
             &self.device,
             &self.layer_devices,
-            None,
+            cancel.as_ref(),
             |i, layer| run_one(i, layer),
         )?;
         let tapped = if let Some((tap_layers, _)) = taps {
@@ -7092,6 +7105,44 @@ pub(crate) mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED models::llama::tests::records_report_the_decode_attention_when_device_positions_run_it");
+    }
+
+    #[test]
+    fn prefill_cancellation_stops_between_resident_decoder_layers() {
+        use crate::decode::cancel::{cancel_scope, current_cancel, CancelFlag};
+        let (weights, cfg) = tiny_qwen3(32, false, &Device::Cpu);
+        let model = CausalLm::from_weights(&weights, "", cfg).unwrap();
+        let cancel = CancelFlag::new();
+        let _scope = cancel_scope(&cancel);
+        let mut visited = Vec::new();
+        let result = model.stack.run_range(
+            model.loaded_layers(),
+            &model.cfg,
+            &model.device,
+            &model.layer_devices,
+            current_cancel().as_ref(),
+            |index, _| {
+                visited.push(index);
+                cancel.cancel();
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(Error::Canceled)));
+        assert_eq!(visited, vec![0]);
+
+        // Enter through the actual multimodal step prefill with the same canceled scope.
+        // No layer may commit a key/value to a newly owned request cache.
+        let ids = Tensor::new(&[[3u32, 4]], &Device::Cpu).unwrap();
+        let embeds = model.embed(&ids).unwrap();
+        let mut cache = model.new_step_cache();
+        assert!(matches!(
+            model.step_prefill_from_embeds(&embeds, &mut cache),
+            Err(Error::Canceled)
+        ));
+        assert_eq!(DecodeCache::len(&cache), 0);
+        assert!(cache.layer_kv(0).unwrap().is_none());
+        drop(_scope);
+        assert!(current_cancel().is_none());
     }
 
     /// A tiny `Qwen3ForCausalLM` (the Qwen3-8B block shape: explicit head_dim, per-head q/k
