@@ -674,7 +674,7 @@ def select(rows: tuple[dict, ...], selection: str, backend: str, configuration: 
         and identity(row) not in H3_PROTECTION_PROOFS.values()
         and identity(row) not in H3_WINDOWS_PROOFS.values()
         and identity(row) not in ltx_carry_evidence.NATIVE_PROOFS
-        and identity(row) not in video_long_chain_evidence.H3_BINDINGS.values()
+        and identity(row) not in video_long_chain_evidence.H3_NATIVE_BINDINGS
         and 'SCENEWORKS_QWEN4_LORA_FIXTURE' not in row.get('required_environment', [])))
     if configuration is not None and not any('configurations' in row for row in candidates):
         raise ValueError('selected cases declare no named configurations')
@@ -741,9 +741,9 @@ def request(raw: str, backend: str) -> dict:
             raise ValueError('SenseNova publication selection requires an explicit boolean')
     elif {'sensenova_reference_policy', 'sensenova_publish', 'sensenova_source_sha'} & value.keys():
         raise ValueError('SenseNova reference and publication options require one exact SenseNova proof binding')
-    if backend == 'mlx' and value['selection'] in (H3_CONTINUITY_PROOFS['mlx'], H3_PROTECTION_PROOFS['mlx'],
-                                                    H3_WINDOWS_PROOFS['mlx'],
-                                                    video_long_chain_evidence.H3_BINDINGS['mlx']):
+    if backend == 'mlx' and (value['selection'] in (H3_CONTINUITY_PROOFS['mlx'], H3_PROTECTION_PROOFS['mlx'],
+                                                    H3_WINDOWS_PROOFS['mlx'])
+                             or video_long_chain_evidence.h3_binding_matches(value['selection'], backend)):
         if value.get('runner') != 'nax-cv-validation' or value.get('download_missing') is not True:
             raise ValueError('H3 continuity requires the provisioned nax-cv-validation route and download_missing=true')
     ltx_carry_evidence.check_route(value, backend)
@@ -1711,8 +1711,9 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                     elif long_chain_family is None:
                         result['ltx_carry_comparisons'] = ltx_carry_evidence.verify_artifacts(case_artifact / 'generated', backend)
                 if long_chain_family:
-                    result[video_long_chain_evidence.EVIDENCE_KEY] = video_long_chain_evidence.verify_artifacts(
-                        case_artifact / 'generated', backend, long_chain_family)
+                    key, measurements = video_long_chain_evidence.verify_binding_artifacts(
+                        case_artifact / 'generated', identity(row), backend)
+                    result[key] = measurements
                 if krea_recovery.applies(row) and krea_recovery.validate_binding(row):
                     krea_recovery.verify_metrics(row, json.loads((generated / 'krea_bounded_acceleration/metrics.json').read_text(encoding='utf-8')), result, expected)
                 if krea_paired.validate_binding(row):
@@ -2127,10 +2128,12 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
             if long_chain_family is None and verifier.verify_artifacts(generated, backend) != case.get(key):
                 raise ValueError('LTX-2.3 evidence differs from its verified media receipt')
         if long_chain_family:
-            evidence = video_long_chain_evidence.verify_artifacts(
-                root / f'{index:05d}/generated', backend, long_chain_family)
-            if evidence != case.get(video_long_chain_evidence.EVIDENCE_KEY):
+            key, evidence = video_long_chain_evidence.verify_binding_artifacts(
+                root / f'{index:05d}/generated', identity(approved_rows[index]), backend)
+            if evidence != case.get(key):
                 raise ValueError('Native long-chain proof differs from its verified media receipt')
+            if key == video_long_chain_evidence.STAGE_EVIDENCE_KEY and video_long_chain_evidence.EVIDENCE_KEY in case:
+                raise ValueError('Staged H3 evidence cannot claim a complete paired comparison')
         if assessment['input_grade'] == 'no-input-executed':
             raise ValueError('external-absent: no input executed; cannot accept case evidence')
         if any(case.get(key) != value for key, value in assessment.items()):
@@ -2231,9 +2234,9 @@ def main() -> int:
             from scripts.ci.prepare_mlx_training_proof_assets import exact_bindings as mlx_training_bindings
             if mlx_training_bindings(rows, args.backend, value.get('runner')) is not None:
                 asset_setup = 'mlx-training'
-            if value['selection'] in (H3_CONTINUITY_PROOFS.get(args.backend), H3_PROTECTION_PROOFS.get(args.backend),
-                                      H3_WINDOWS_PROOFS.get(args.backend),
-                                      video_long_chain_evidence.H3_BINDINGS.get(args.backend)):
+            if (value['selection'] in (H3_CONTINUITY_PROOFS.get(args.backend), H3_PROTECTION_PROOFS.get(args.backend),
+                                       H3_WINDOWS_PROOFS.get(args.backend))
+                    or video_long_chain_evidence.h3_binding_matches(value['selection'], args.backend)):
                 asset_setup = 'h3-continuity'
             hub_snapshots = bind_hub_snapshots(rows, value)
             if (value.get('download_missing') and asset_setup not in ('mlx-training', 'h3-continuity')

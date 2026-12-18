@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 from pathlib import Path
 from typing import NamedTuple
@@ -18,12 +19,20 @@ H3_BINDINGS = {
         "model::protection_model_proof::h3_native_long_chain_real"
     ),
 }
+H3_STAGE_BINDINGS = {
+    arm: f"mlx-gen-minimax-h3/integration/protection_real::h3_native_long_chain_{arm}_real"
+    for arm in ("control", "protected")
+}
+H3_NATIVE_BINDINGS = frozenset((*H3_BINDINGS.values(), *H3_STAGE_BINDINGS.values()))
 LTX_BINDINGS = ltx.LONG_CHAIN_BINDINGS
 EVIDENCE_KEY = "video_long_chain_evidence"
+STAGE_EVIDENCE_KEY = "video_long_chain_stage_evidence"
 COMMON_OUTPUTS = (
     "long_chain_receipt.json", "contact_sheet.png", "control.wav", "protected.wav",
     "control_joins.wav", "protected_joins.wav",
 )
+STAGE_OUTPUTS = ("long_chain_receipt.json", "contact_sheet.png", "stage.wav", "stage_joins.wav", "h3-q8-source.json")
+PARENT_HASH_FIELDS = ("parent_rgb_sha256", "parent_pcm_sha256", "parent_carry_sha256")
 TAKE_COUNTS = {"mlx": 20, "candle-cuda": 4}
 RESET_INDICES = {"mlx": 10, "candle-cuda": 3}
 MIN_PEAK, MIN_RMS = 1e-3, 1e-4
@@ -50,11 +59,19 @@ FIXTURES = {
 
 
 def family_for(binding: str) -> str | None:
-    if binding in H3_BINDINGS.values():
+    if binding in H3_NATIVE_BINDINGS:
         return "h3"
     if binding in LTX_BINDINGS.values():
         return "ltx_2_3"
     return None
+
+
+def stage_for(binding: str) -> str | None:
+    return next((arm for arm, exact_binding in H3_STAGE_BINDINGS.items() if binding == exact_binding), None)
+
+
+def h3_binding_matches(binding: str, backend: str) -> bool:
+    return binding == H3_BINDINGS.get(backend) or (backend == "mlx" and stage_for(binding) is not None)
 
 
 def configuration(binding: str, backend: str) -> dict[str, str]:
@@ -68,6 +85,8 @@ def check_route(value: dict, backend: str) -> None:
     family = family_for(value["selection"])
     if family is None:
         return
+    if stage_for(value["selection"]) is not None and backend != "mlx":
+        raise ValueError("Staged H3 long-chain proof requires the MLX backend")
     cap = value["policy"].get("stdoutCapBytes")
     if type(cap) is not int or cap < 16 * 1024**2:
         raise ValueError("Long-chain proof needs a 16 MiB output cap for the bounded contact sheet")
@@ -244,3 +263,110 @@ def verify_artifacts(directory: Path, backend: str, family: str) -> dict:
         for name, path in (("control", control_joins), ("protected", protected_joins))
     }
     return summary
+
+
+def verify_stage_take(take: dict, previous: dict | None, index: int, prompt: str, *,
+                      arm: str, reset: bool) -> None:
+    """Replay the native MLX H3 settings as well as the common take invariants."""
+    anchored = arm == "full_ablation" or (arm == "protected" and not reset)
+    verify_take(take, previous, index, FIXTURES["h3"], prompt, reset=reset, anchored=anchored, h3=True)
+    take_id = arm if arm in ("parent", "full_ablation") else f"{arm}-{index:02}"
+    ltx.exact(take, {"id": take_id, "name": take_id, "arm": arm}, "staged take identity", model="H3")
+    mode = "reset" if reset else {"parent": "parent", "control": "control", "protected": "gentle",
+                                  "full_ablation": "protected"}[arm]
+    protection.verify_settings(take.get("settings"), mode)
+    protection.verify_observed_protection(take, mode)
+
+
+def verify_stage_receipt(receipt: dict, binding: str, backend: str = "mlx") -> dict:
+    """Accept only the single arm named by its separately registered qualification case."""
+    stage = stage_for(binding)
+    if stage is None or backend != "mlx":
+        raise ValueError("Staged H3 proof requires an exact MLX stage binding")
+    fixture = FIXTURES["h3"]
+    geometry = {"schema_version": 1, "family": "h3", "backend": ltx.DEVICE[backend],
+                "sample_rate": fixture.sample_rate, **fixture.geometry, "decoded_guide": None,
+                "stage": stage}
+    ltx.exact(receipt, geometry, "staged long-chain geometry and binding", model="H3")
+    expected_keys = set(geometry) | {stage, "join_audio", *PARENT_HASH_FIELDS}
+    if stage == "control":
+        expected_keys.add("full_ablation")
+    if receipt.keys() != expected_keys:
+        raise ValueError("Staged H3 receipt must contain exactly its own arm and declared ablation")
+    join_audio = receipt["join_audio"]
+    if not isinstance(join_audio, dict) or join_audio.keys() != {stage}:
+        raise ValueError("Staged H3 join audio must contain exactly its own arm")
+    count = TAKE_COUNTS[backend]
+    takes = receipt[stage]
+    if not isinstance(takes, list) or len(takes) != count:
+        raise ValueError("Staged H3 proof requires twenty complete native takes")
+    prompts = frozen_prompts(backend, "h3")
+    reset_index = RESET_INDICES[backend]
+    for index, (take, prompt) in enumerate(zip(takes, prompts, strict=True)):
+        verify_stage_take(take, takes[index - 1] if index else None, index, prompt,
+                          arm=stage if index else "parent", reset=index == reset_index)
+    if (not all(ltx.digest(receipt[key]) for key in PARENT_HASH_FIELDS)
+            or receipt["parent_pcm_sha256"] != takes[0]["metrics"]["audio"].get("pcm_sha256")):
+        raise ValueError("Staged H3 proof lacks the exact full parent RGB, PCM and serialized carry hashes")
+    if stage == "control":
+        ablation = receipt["full_ablation"]
+        verify_stage_take(ablation, takes[0], 1, prompts[1], arm="full_ablation", reset=False)
+        if any(ablation[key] == takes[1][key] for key in ("unheld_video_digest", "state_digest")):
+            raise ValueError("H3 full ablation needs a distinct native control output")
+    end_frame = takes[-1]["start_frame"] + fixture.geometry["frames"]
+    return {"stage": stage, "paired_comparison_complete": False, "takes": count,
+            "end_frame": end_frame, "sample_frames_at_end": protection.sample_boundary(end_frame, fixture.sample_rate),
+            "reset_take_indices": [reset_index], **{key: receipt[key] for key in PARENT_HASH_FIELDS}}
+
+
+def _verified_stage_artifacts(directory: Path, binding: str, backend: str) -> tuple[dict, dict]:
+    if {path.name for path in directory.iterdir()} != set(STAGE_OUTPUTS):
+        raise ValueError("Staged H3 proof requires exactly its registered media and receipt files")
+    receipt = json.loads((directory / "long_chain_receipt.json").read_text(encoding="utf-8"))
+    summary = verify_stage_receipt(receipt, binding, backend)
+    stage = summary["stage"]
+    ltx.verify_preview(directory / "contact_sheet.png", (summary["takes"] + int(stage == "control")) * 112)
+    protection.verify_q8_projection(directory, include_reference=True)
+    rate = FIXTURES["h3"].sample_rate
+    audio = receipt[stage][-1]["metrics"]["audio"]
+    if not ltx.digest(audio.get("pcm_sha256")):
+        raise ValueError("Staged H3 WAV lacks its native PCM digest")
+    verify_float_stereo_wav(directory / "stage.wav", audio, sample_rate=rate,
+                            span_ends=(audio["samples_per_channel"],), min_rms=MIN_RMS)
+    summary["join_audio_spans"] = {stage: verify_join_audio(directory / "stage_joins.wav", receipt, stage, rate)}
+    return receipt, summary
+
+
+def verify_stage_artifacts(directory: Path, binding: str, backend: str = "mlx") -> dict:
+    return _verified_stage_artifacts(directory, binding, backend)[1]
+
+
+def combine_stage_receipts(control_directory: Path, protected_directory: Path) -> dict:
+    """Revalidate both accepted media sets and return the canonical paired receipt.
+
+    The caller must independently establish shared dispatch provenance and verify the reassembled media.
+    The parent was rendered twice, so only the different elapsed measurements may be discarded.
+    """
+    control, _ = _verified_stage_artifacts(control_directory, H3_STAGE_BINDINGS["control"], "mlx")
+    protected, _ = _verified_stage_artifacts(protected_directory, H3_STAGE_BINDINGS["protected"], "mlx")
+    if any(control[key] != protected[key] for key in PARENT_HASH_FIELDS):
+        raise ValueError("Staged H3 proof parent hashes differ across the two stages")
+    left, right = control["control"][0], protected["protected"][0]
+    left_fields = {key: value for key, value in left.items() if key != "elapsed_seconds"}
+    right_fields = {key: value for key, value in right.items() if key != "elapsed_seconds"}
+    if json.dumps(left_fields, sort_keys=True) != json.dumps(right_fields, sort_keys=True):
+        raise ValueError("Staged H3 proof deterministic parent receipt differs across the two stages")
+    receipt = {key: value for key, value in control.items() if key not in {*PARENT_HASH_FIELDS, "stage"}}
+    receipt["protected"] = [deepcopy(left), *protected["protected"][1:]]
+    receipt["join_audio"] = {**control["join_audio"], **protected["join_audio"]}
+    verify_receipt(receipt, "mlx", "h3")
+    return receipt
+
+
+def verify_binding_artifacts(directory: Path, binding: str, backend: str) -> tuple[str, dict]:
+    if stage_for(binding) is not None:
+        return STAGE_EVIDENCE_KEY, verify_stage_artifacts(directory, binding, backend)
+    family = family_for(binding)
+    if family is None:
+        raise ValueError("Unregistered long-chain proof binding")
+    return EVIDENCE_KEY, verify_artifacts(directory, backend, family)
