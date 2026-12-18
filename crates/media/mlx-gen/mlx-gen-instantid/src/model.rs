@@ -302,6 +302,7 @@ pub struct InstantId {
     /// `DiscreteModelSampling` source for the curated unified-sampler path (epic 7114, sc-7297).
     alpha_schedule: AlphaSchedule,
     face: Option<FaceAnalysis>,
+    reference_face_cache: kps::ReferenceFaceCache<Face>,
     /// Optional PiD super-resolving decoder (epic 7840, sc-8370), attached via
     /// [`with_pid`](Self::with_pid). `Some` ⇒ a `req.use_pid` generation decodes the final SDXL latent
     /// through the `sdxl` PiD student (4× SR) instead of the native VAE. InstantID composes the SDXL
@@ -749,6 +750,7 @@ impl InstantId {
                 cfg.beta_end,
             ),
             face: None,
+            reference_face_cache: Default::default(),
             pid: None,
             sdxl_root: root.to_path_buf(),
             reload: InstantIdReload::new(paths),
@@ -785,6 +787,7 @@ impl InstantId {
                 cfg.beta_end,
             ),
             face: None,
+            reference_face_cache: Default::default(),
             pid: None,
             sdxl_root: paths.sdxl_base.clone(),
             reload: InstantIdReload::new(paths),
@@ -1001,6 +1004,7 @@ impl InstantId {
                     .into(),
             ));
         }
+        self.reference_face_cache = Default::default();
         self.face = Some(load_face_analysis(scrfd, arcface)?);
         Ok(self)
     }
@@ -1011,6 +1015,7 @@ impl InstantId {
         scrfd: &std::path::Path,
         arcface: &std::path::Path,
     ) -> Result<Self> {
+        self.reference_face_cache = Default::default();
         self.reload.face_paths = Some((scrfd.to_path_buf(), arcface.to_path_buf()));
         if !self.staged_residency {
             let scrfd_weights = Weights::from_file(scrfd)?;
@@ -1111,6 +1116,21 @@ impl InstantId {
         self.prepare_conditioning_phase()?;
         let result = largest_face_from(self.face.as_ref(), img, h, w);
         self.release_conditioning_components();
+        result
+    }
+
+    // Each generation attempt retains its existing device admission and report. Only the host
+    // reference face may be reused, so a staged face stack need not reload for each angle/pose.
+    fn reference_face(&mut self, reference: &Image, width: u32, height: u32) -> Result<Face> {
+        let mut cache = std::mem::take(&mut self.reference_face_cache);
+        let result = cache.prepare(reference, width, height, |canvas| {
+            self.largest_face(
+                &canvas.pixels,
+                canvas.height as usize,
+                canvas.width as usize,
+            )
+        });
+        self.reference_face_cache = cache;
         result
     }
 
@@ -1242,8 +1262,7 @@ impl InstantId {
         reference: &Image,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Image> {
-        let canvas = kps::letterbox(reference, req.width, req.height)?;
-        let face = self.largest_face(&canvas.pixels, req.height as usize, req.width as usize)?;
+        let face = self.reference_face(reference, req.width, req.height)?;
         let kps: Vec<(f32, f32)> = face.kps.iter().map(|p| (p[0], p[1])).collect();
         self.generate_with(req, &face.embedding, &kps, on_progress)
     }
@@ -1268,8 +1287,7 @@ impl InstantId {
             ))
         })?;
         // Identity from the reference (letterboxed to the square canvas).
-        let canvas = kps::letterbox(reference, side, side)?;
-        let face = self.largest_face(&canvas.pixels, side as usize, side as usize)?;
+        let face = self.reference_face(reference, side, side)?;
         let kps: Vec<(f32, f32)> = view.to_vec();
         let sq = InstantIdRequest {
             width: side,
@@ -1302,8 +1320,7 @@ impl InstantId {
             .map(|(x, y)| (x * side as f32, y * side as f32))
             .collect();
         // Identity from the reference (letterboxed to the square canvas).
-        let canvas = kps::letterbox(reference, side, side)?;
-        let face = self.largest_face(&canvas.pixels, side as usize, side as usize)?;
+        let face = self.reference_face(reference, side, side)?;
         let sq = InstantIdRequest {
             width: side,
             height: side,
@@ -1678,8 +1695,7 @@ impl InstantId {
     ) -> Result<Image> {
         let side = req.width;
         // Identity from the reference (letterboxed to the square canvas).
-        let canvas = kps::letterbox(reference, side, side)?;
-        let face = self.largest_face(&canvas.pixels, side as usize, side as usize)?;
+        let face = self.reference_face(reference, side, side)?;
         // Place the reference's 5 face landmarks at the pose's head position (when the head is
         // visible). `None` ⇒ a back/occluded view: the no-face branch zeroes IdentityNet + IP.
         let face_kps = openpose::face_box_from_keypoints(keypoints)
