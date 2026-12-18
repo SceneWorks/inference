@@ -2339,8 +2339,8 @@ fn the_weights_free_a14b_namespace_is_per_cell_and_disjoint_from_production() {
         }
     }
     assert_eq!(
-        cells, 15,
-        "two A14B routes x two backends x three tiers plus three MLX VACE-Fun tiers"
+        cells, 16,
+        "two A14B routes x two backends x three tiers plus four VACE-Fun cells"
     );
     assert!(
         production.is_disjoint(&weights_free),
