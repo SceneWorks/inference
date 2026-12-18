@@ -690,6 +690,8 @@ mod stage_tests {
         );
     }
 
+    /// Diagnostic only: prints stage-by-stage cosine and relative peak error to localize divergence.
+    /// The quantitative decoder acceptance gate is `tests/vae_parity.rs`.
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn decoder_stage_localize() {

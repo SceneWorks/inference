@@ -106,9 +106,19 @@ impl Wan14b {
         if self.adapters.is_empty() {
             return Ok(());
         }
-        reject_loha_on_packed(self.descriptor.id, &self.adapters)?;
-        let low = apply_wan_adapters_additive(low_dit, &self.adapters, MoeExpert::Low)?;
-        let high = apply_wan_adapters_additive(high_dit, &self.adapters, MoeExpert::High)?;
+        let prepared = prepare_packed_adapters(self.descriptor.id, &self.adapters)?;
+        let low = apply_prepared_wan_adapters_additive(
+            low_dit,
+            &self.adapters,
+            MoeExpert::Low,
+            &prepared,
+        )?;
+        let high = apply_prepared_wan_adapters_additive(
+            high_dit,
+            &self.adapters,
+            MoeExpert::High,
+            &prepared,
+        )?;
         self.finalize_dual_report(low, high)
     }
 
@@ -221,8 +231,9 @@ impl Wan14b {
         // PRE-QUANTIZED (packed Q4/Q8) snapshot: install this expert's adapters as forward-time
         // residuals AFTER building (the bases stay packed) — mirrors `install_adapters_additive`.
         let report = if prequantized && has_adapters {
-            reject_loha_on_packed(self.descriptor.id, &self.adapters)?;
-            let report = apply_wan_adapters_additive(&mut dit, &self.adapters, which)?;
+            let prepared = prepare_packed_adapters(self.descriptor.id, &self.adapters)?;
+            let report =
+                apply_prepared_wan_adapters_additive(&mut dit, &self.adapters, which, &prepared)?;
             cancel.check_or(|| Error::Canceled)?;
             Some(report)
         } else {

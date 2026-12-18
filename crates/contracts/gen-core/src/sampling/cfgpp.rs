@@ -20,7 +20,7 @@
 //! `sample_dpmpp_2m_cfg_pp`. `heun` / `uni_pc` / `lcm` / `dpmpp_sde` / `euler_ancestral` have no
 //! paper-validated CFG++ form and are gated off ([`base_supports_cfgpp`]).
 
-use super::solvers::{SolverEvaluation, SolverObservation};
+use super::solvers::{lambda, SolverEvaluation, SolverObservation};
 use super::unified::{is_terminal, to_d, SolverRunState};
 use super::{LatentOps, Solver};
 use crate::Result;
@@ -71,13 +71,6 @@ pub trait CfgPpSampler<L: LatentOps> {
         span: Range<usize>,
         state: &mut SolverRunState<L>,
     ) -> Result<L::Latent>;
-}
-
-/// `λ(σ) = −ln σ` — the VE half-log-SNR time the DPM multistep solver integrates in (local copy of
-/// the `solvers` helper; gen-core keeps schedule math in host f64).
-#[inline]
-fn lambda(sigma: f32) -> f64 {
-    -(sigma.max(1e-12) as f64).ln()
 }
 
 // =================================================================================================

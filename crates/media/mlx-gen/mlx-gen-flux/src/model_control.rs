@@ -40,7 +40,7 @@ use mlx_gen::{
 use mlx_rs::ops::{add, multiply, subtract};
 use mlx_rs::{Array, Dtype};
 
-use crate::config::{FLUX1_DEV_CONTROL_ID, HYPER_SAMPLER};
+use crate::config::FLUX1_DEV_CONTROL_ID;
 use crate::control_transformer::FluxControlTransformer;
 use crate::loader;
 use crate::model::{load_flux_text, FluxTextOwned, SIZE_MULTIPLE};
@@ -48,7 +48,7 @@ use crate::pipeline::{build_sigmas_with, create_noise, pack_latents, unpack_late
 use crate::transformer::DitImageInjector;
 use mlx_gen_z_image::vae::Vae;
 
-use crate::config::{FluxVariant, DEFAULT_GUIDANCE};
+use crate::config::FluxVariant;
 
 /// Default control-conditioning scale when a `Conditioning::Control` omits / does not override it. The
 /// Shakker recommends ~0.7 for Union-Pro-2.0; the request's per-control `scale` wins when set.
@@ -269,11 +269,9 @@ pub(crate) fn compile_control(
         .sampler
         .as_deref()
         .unwrap_or(crate::config::DEFAULT_SAMPLER);
-    let steps = req.steps.unwrap_or(if sampler == HYPER_SAMPLER {
-        8
-    } else {
-        FluxVariant::Dev.default_steps()
-    }) as usize;
+    let (default_steps, default_guidance) =
+        crate::model::profile_defaults(FluxVariant::Dev, sampler);
+    let steps = req.steps.unwrap_or(default_steps) as usize;
     let sigmas = build_sigmas_with(
         steps,
         req.width,
@@ -297,7 +295,7 @@ pub(crate) fn compile_control(
                 pixel_stride: SIZE_MULTIPLE,
                 token_width: crate::pipeline::PACKED_TOKEN_WIDTH as u32,
                 sampler,
-                guidance: req.guidance.unwrap_or(DEFAULT_GUIDANCE),
+                guidance: req.guidance.unwrap_or(default_guidance),
                 capture_sigma: 0.0,
                 executed_steps,
                 sigmas,

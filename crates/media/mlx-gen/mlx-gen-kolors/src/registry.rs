@@ -41,7 +41,7 @@ use mlx_gen_sdxl::{
 
 use crate::ip_adapter::load_kolors_ip_adapter;
 use crate::model::{KolorsHeavy, KolorsText, DEFAULT_IMG2IMG_STRENGTH, SPATIAL_SCALE};
-use crate::sampler::{KolorsEulerSampler, BETA_END, BETA_START, NUM_TRAIN_TIMESTEPS};
+use crate::sampler::{BETA_END, BETA_START, NUM_TRAIN_TIMESTEPS};
 
 /// `(positive, CFG negative, NAG negative context)`: the NAG negative is the raw ChatGLM3 context
 /// of the NAG negative prompt, present only when NAG is active (CFG is then off).
@@ -64,7 +64,7 @@ const DEFAULT_CONTROLNET_SCALE: f32 = 1.0;
 /// unset — the torch `_run_pose` default 1.0 (at full strength the init only seeds latent
 /// dimensions; identity comes from the IP-Adapter, structure from the ControlNet).
 const POSE_IMG2IMG_STRENGTH: f32 = 1.0;
-/// The single Kolors sampler — diffusers `EulerDiscreteScheduler` (leading), see [`KolorsEulerSampler`].
+/// The single Kolors sampler — diffusers `EulerDiscreteScheduler` (leading), see [`crate::sampler::KolorsEulerSampler`].
 const SAMPLER: &str = "euler_discrete";
 /// Kolors' `/8` VAE feeds an SDXL U-Net with two exact downsample/upsample skip joins, so both image
 /// dims must be multiples of **32**. Exposed as the pinned-engine stride SceneWorks ties each
@@ -1007,7 +1007,7 @@ impl KolorsGenerator {
             None => (req.width, req.height),
         };
         let init = build_init_latents_with_size(request, heavy, &mode, init_w, init_h)?;
-        let vp_plan = resolve_vp_plan(request, heavy, &mode)?;
+        let vp_plan = resolve_vp_plan(request, heavy, &mode, &init, run)?;
         let capture_sigma = vp_plan.map(|p| p.sigma).unwrap_or(0.0);
         let pid_decoder = resolve_pid_decoder_at_sigma(
             heavy_owned.pid.as_ref(),
@@ -1406,57 +1406,35 @@ fn resolve_vp_plan(
     request: &KolorsRequest<'_>,
     heavy: &KolorsHeavy,
     mode: &KolorsBoundMode<'_, '_>,
+    init: &KolorsInit,
+    run: Option<&mlx_gen::gen_core::RenderRun<'_, '_>>,
 ) -> Result<Option<VpCapturePlan>> {
     let req = request.req;
     if !(req.use_pid() && req.pid_capture_sigma().is_some()) {
         return Ok(None);
     }
     let steps = request.steps;
-    let edm_sigmas: Vec<f32> = if request.use_curated {
-        let sched = AlphaSchedule::scaled_linear(NUM_TRAIN_TIMESTEPS, BETA_START, BETA_END);
-        let ms = DiscreteModelSampling::sdxl(&sched);
-        let scheduler = req
-            .scheduler
-            .as_deref()
-            .and_then(Scheduler::from_name)
-            .unwrap_or(Scheduler::Normal);
-        let full_sigmas = schedule_sigmas(scheduler, &ms, steps);
-        // Mirrors the curated init: combined-pose + img2img are strength-sliced; txt2img runs the
-        // full schedule.
-        match mode.curated_init() {
-            Some((_, strength)) if req.features.low_res_start.is_some() => {
-                let start = mlx_gen::gen_core::resolve_img2img_init_time_step(
-                    full_sigmas.len().saturating_sub(1),
-                    Some(strength),
-                )?;
-                full_sigmas[start..].to_vec()
+    let edm_sigmas = match init {
+        KolorsInit::Curated { x0, strength } => match run {
+            Some(run) => run.plan().denoise_sigmas().to_vec(),
+            None => {
+                let sched = AlphaSchedule::scaled_linear(NUM_TRAIN_TIMESTEPS, BETA_START, BETA_END);
+                let ms = DiscreteModelSampling::sdxl(&sched);
+                crate::model::curated_run_sigmas(
+                    &ms,
+                    req.scheduler.as_deref(),
+                    steps,
+                    x0.as_ref().map(|_| *strength),
+                )
             }
-            Some((_, strength)) => mlx_gen_sdxl::stages::curated_strength_tail(
-                &full_sigmas,
-                steps,
-                strength.clamp(0.0, 1.0),
-            ),
-            None => full_sigmas,
-        }
-    } else {
-        let strength = match *mode {
-            // Combined strict-pose tier: img2img at POSE_IMG2IMG_STRENGTH (or `req.strength`).
-            KolorsMode::PoseIp { init_strength, .. } => Some(init_strength),
-            KolorsMode::Img2Img { strength, .. }
-            | KolorsMode::Control {
-                img2img: Some((_, strength)),
-                ..
-            } => Some(strength),
-            KolorsMode::Txt2Img | KolorsMode::Ip { .. } | KolorsMode::Control { .. } => None,
-        };
-        match strength {
-            Some(strength) => KolorsEulerSampler::kolors_img2img(steps, strength, heavy.dtype())?
+        },
+        KolorsInit::Legacy(x0) => {
+            let strength = x0
+                .as_ref()
+                .and_then(|_| mode.curated_init().map(|(_, strength)| strength));
+            crate::model::native_sampler(steps, strength, heavy.dtype())?
                 .edm_sigmas()
-                .to_vec(),
-            // txt2img / controlnet-only / ip-only: the full native leading-Euler schedule.
-            None => KolorsEulerSampler::kolors(steps, heavy.dtype())?
-                .edm_sigmas()
-                .to_vec(),
+                .to_vec()
         }
     };
     Ok(vp_capture_plan(&edm_sigmas, req.pid_capture_sigma()))
