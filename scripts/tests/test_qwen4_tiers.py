@@ -485,6 +485,42 @@ class PublishTests(unittest.TestCase):
             self.assertEqual(publish_hf_tiers.main(), 0)
         return acceptance.read_json(Path(f"{folder}.json"))
 
+    def test_appledouble_metadata_fails_before_publication(self):
+        for name, is_directory in [("unet/._model.safetensors", False),
+                                   (".DS_Store", False), ("__MACOSX", True),
+                                   ("prompt/._prompt.json", False)]:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
+                folder = Path(root)
+                (folder / "model.safetensors").write_bytes(b"weights")
+                forbidden = folder / name
+                forbidden.parent.mkdir(parents=True, exist_ok=True)
+                if is_directory:
+                    forbidden.mkdir()
+                else:
+                    forbidden.write_bytes(b"metadata")
+                with self.assertRaisesRegex(SystemExit, "macOS filesystem metadata"):
+                    publish_hf_tiers.local_files(folder, "q4")
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            clean = folder / "model.safetensors"
+            clean.write_bytes(b"weights")
+            sidecar = folder / "._model.safetensors"
+            sidecar.write_bytes(b"metadata")
+            for mapping in ({"q4/__MACOSX/model": clean}, {"q4/model": sidecar}):
+                with self.assertRaisesRegex(SystemExit, "macOS filesystem metadata"):
+                    publish_hf_tiers.publish(TARGET, mapping, ["q4"], "q4")
+
+    def test_clean_tiers_keep_existing_nonpublished_exclusions(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            weights = folder / "model.safetensors"
+            weights.write_bytes(b"weights")
+            for relative in ("prompt/README.md", ".cache/local.json", ".gitignore"):
+                entry = folder / relative
+                entry.parent.mkdir(parents=True, exist_ok=True)
+                entry.write_bytes(b"excluded")
+            self.assertEqual(publish_hf_tiers.local_files(folder, "q4"), {"q4/model.safetensors": weights})
+
     def test_two_jobs_can_publish_other_folders_of_a_repository_at_the_same_time(self):
         """`minimax-h3-image-publish` does: its MLX and its Candle job write to one repository."""
         hub = FakeHub()
