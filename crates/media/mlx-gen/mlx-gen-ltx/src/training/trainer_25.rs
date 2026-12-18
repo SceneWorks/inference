@@ -161,6 +161,10 @@ impl LtxTrainer {
                 params = loaded;
                 start_step = metadata.step;
                 update_index = metadata.update_idx;
+                on_progress(TrainingProgress::Resuming {
+                    step: start_step,
+                    total: cfg.steps,
+                });
             }
         }
 
@@ -243,11 +247,11 @@ impl LtxTrainer {
                     total_updates,
                     warmup_updates,
                 ));
-                let window = if step % accumulation == 0 {
-                    accumulation
-                } else {
-                    step % accumulation
-                };
+                let window = mlx_gen::gen_core::train::schedule::actual_accumulation_window(
+                    step,
+                    start_step,
+                    accumulation,
+                );
                 let average = average_grads(
                     accumulated.take().expect("update requires gradients"),
                     window,

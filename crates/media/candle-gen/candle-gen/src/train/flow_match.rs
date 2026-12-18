@@ -1178,6 +1178,10 @@ pub fn run_flow_match_training<T: FlowMatchTrainer>(
             validate_resume_step(T::LABEL, restored.step, cfg.steps)?;
             start_step = restored.step;
             update_idx = restored.update_idx;
+            on_progress(TrainingProgress::Resuming {
+                step: start_step,
+                total: cfg.steps,
+            });
         }
     }
 

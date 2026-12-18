@@ -617,6 +617,12 @@ pub fn run_train_loop<F: TrainLoopFamily + ?Sized>(
         start_step,
         mut update_idx,
     } = start;
+    if start_step > 0 {
+        on_progress(TrainingProgress::Resuming {
+            step: start_step,
+            total: cfg.steps,
+        });
+    }
     let accum = cfg.gradient_accumulation.max(1);
     let (total_updates, warmup_updates) = schedule_updates(cfg.steps, accum, cfg.lr_warmup_steps);
     let previews = family.previews_enabled();
@@ -641,11 +647,8 @@ pub fn run_train_loop<F: TrainLoopFamily + ?Sized>(
                 total_updates,
                 warmup_updates,
             ));
-            let window = if step % accum == 0 {
-                accum
-            } else {
-                step % accum
-            };
+            let window =
+                gen_core::train::schedule::actual_accumulation_window(step, start_step, accum);
             let avg = average_grads(
                 accumulated
                     .take()
@@ -958,7 +961,20 @@ mod tests {
         let mut s = start();
         s.start_step = 2;
         s.update_idx = 2;
-        run_train_loop(&mut family, &req, "lora", s, &mut |_| {}, &mut Vec::new()).unwrap();
+        let mut events = Vec::new();
+        run_train_loop(
+            &mut family,
+            &req,
+            "lora",
+            s,
+            &mut |event| events.push(event),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            events.first(),
+            Some(&TrainingProgress::Resuming { step: 2, total: 4 })
+        );
         assert_eq!(family.steps, vec![3, 4]);
         assert_eq!(family.updates, vec![2, 3]);
         assert!(family.previews.is_empty());

@@ -813,10 +813,6 @@ fn resume(
             start.params = loaded;
             start.start_step = meta.step;
             start.update_idx = meta.update_idx;
-            eprintln!(
-                "[sc-10642] anima resuming '{stem}' from step {} (optimizer update {})",
-                start.start_step, start.update_idx
-            );
         }
     }
     Ok((start, legacy_noise))
