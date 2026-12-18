@@ -45,7 +45,7 @@ pub fn fixture_revision(revision: &str) -> &str {
 ///   which are the registered `MemoryRegistration::contract` for `wan_2_2` on both lanes. Minting a
 ///   second string here would give one manifest cell two production identities.
 /// * The VACE routes are sealed from an artifact *receipt* rather than a tier-suffixed snapshot;
-///   only the shipped, dense MLX VACE-Fun route has a calibration coordinate.
+///   the MLX VACE-Fun route has a calibration coordinate for each supported numeric tier.
 ///
 /// The tier this keys on is **proven against the artifact**, not requested: `repository_revision`
 /// refuses a root whose `snapshots/<rev>/<tier>` suffix disagrees with the selected tier (and
@@ -88,9 +88,7 @@ pub(super) fn a14b_cell_tokens(
         WanI2vRoute::T2v14b => "wan2-2-t2v-a14b",
         WanI2vRoute::I2v14b => "wan2-2-i2v-a14b",
         WanI2vRoute::VaceFun
-            if backend == WanI2vBackend::Mlx
-                && tier.precision == Precision::Bf16
-                && tier.quant.is_none() =>
+            if backend == WanI2vBackend::Mlx && tier.precision == Precision::Bf16 =>
         {
             "wan2-2-vace-fun-14b"
         }
@@ -139,7 +137,7 @@ pub fn weights_free_calibration_fingerprint(
 /// no filesystem at all, which is the whole point: weights-free contract derivation runs when weights
 /// are unavailable.
 ///
-/// The two A14B routes and the shipped dense MLX VACE-Fun cell are served. Ti2V-5B's
+/// The two A14B routes and the MLX VACE-Fun cells are served. Ti2V-5B's
 /// weights-free fixture belongs to the per-crate `memory_strategy` modules.
 pub fn weights_free_contract(
     provider_id: &str,

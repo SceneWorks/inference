@@ -2339,8 +2339,8 @@ fn the_weights_free_a14b_namespace_is_per_cell_and_disjoint_from_production() {
         }
     }
     assert_eq!(
-        cells, 13,
-        "two A14B routes x two backends x three tiers plus dense MLX VACE-Fun"
+        cells, 15,
+        "two A14B routes x two backends x three tiers plus three MLX VACE-Fun tiers"
     );
     assert!(
         production.is_disjoint(&weights_free),
@@ -2418,7 +2418,7 @@ fn the_weights_free_contract_is_filesystem_free_and_publishes_the_isolated_ident
 }
 
 #[test]
-fn dense_mlx_vace_fun_calibration_is_source_sealed_and_disjoint() {
+fn mlx_vace_fun_calibration_is_source_sealed_and_disjoint() {
     let route = WanI2vRoute::VaceFun;
     let backend = WanI2vBackend::Mlx;
     let (_tmp, spec) = vace_fun_fixture(backend, None);
@@ -2438,16 +2438,24 @@ fn dense_mlx_vace_fun_calibration_is_source_sealed_and_disjoint() {
     );
     assert!(weights_free_contract(route.provider_id(), WanI2vBackend::Candle, &fixture).is_err());
     for quant in [Quant::Q4, Quant::Q8] {
-        assert!(weights_free_contract(
+        let free = weights_free_contract(
             route.provider_id(),
             backend,
-            &fixture.clone().with_quant(quant)
+            &fixture.clone().with_quant(quant),
         )
-        .is_err());
+        .unwrap();
         let (_tmp, packed) = vace_fun_fixture(backend, Some(quant));
         let prepared =
             PreparedWanI2vMemory::prepare(&packed, backend, route.provider_id()).unwrap();
-        assert!(prepared.contract.calibration.is_none());
+        let measured = prepared.contract.calibration.as_ref().unwrap();
+        assert_ne!(
+            free.calibration.as_ref().unwrap().fingerprint,
+            measured.fingerprint
+        );
+        assert_eq!(
+            measured.fingerprint,
+            production_calibration_fingerprint(route, backend, prepared.tier).unwrap()
+        );
     }
 }
 

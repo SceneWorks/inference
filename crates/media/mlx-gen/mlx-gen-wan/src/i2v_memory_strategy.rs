@@ -515,11 +515,7 @@ pub(crate) fn a14b_memory_contract_spec(
     };
     gen_core::RouteMemoryContractSpec {
         resident_only: false,
-        surface_universe: if route == gen_core_memory_wan::WanI2vRoute::VaceFun {
-            gen_core::RouteMemorySurfaceUniverse::Bf16Only
-        } else {
-            gen_core::RouteMemorySurfaceUniverse::StandardMlx
-        },
+        surface_universe: gen_core::RouteMemorySurfaceUniverse::StandardMlx,
         backend: gen_core::RouteMemoryBackendSpec::MLX_STANDARD,
         staged_residency: gen_core::RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: gen_core::RouteSynchronizedPhaseRelease::Always,
@@ -1025,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn shipped_vace_fun_dense_route_has_a_registered_calibration_contract() {
+    fn shipped_vace_fun_route_has_a_registered_calibration_contract() {
         use gen_core_memory_wan::WanI2vRoute;
         let route = WanI2vRoute::VaceFun;
         let provider = route.provider_id();

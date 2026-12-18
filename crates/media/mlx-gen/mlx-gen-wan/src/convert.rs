@@ -647,19 +647,20 @@ fn place_component(dst: &Path, src: &Path, link: bool) -> Result<()> {
         }
     }
     let src_abs = src.canonicalize()?;
-    if link {
+    if src_abs.is_dir() {
+        materialize_dir_recursive(&src_abs, dst, link)?;
+    } else if link {
         std::os::unix::fs::symlink(&src_abs, dst)?;
-    } else if src_abs.is_dir() {
-        copy_dir_recursive(&src_abs, dst)?;
     } else {
         std::fs::copy(&src_abs, dst)?;
     }
     Ok(())
 }
 
-/// Recursively copy a directory, resolving symlinked entries (e.g. the HF-cache blob links) to real
-/// files so the result is self-contained.
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+/// Materialize real directories with either pinned file links or copied files.
+/// A VACE memory receipt refuses directory symlinks, so linking whole expert
+/// directories would build a product snapshot the sealed inventory cannot read.
+fn materialize_dir_recursive(src: &Path, dst: &Path, link: bool) -> Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -672,7 +673,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         let from = entry.path().canonicalize()?;
         let to = dst.join(entry.file_name());
         if from.is_dir() {
-            copy_dir_recursive(&from, &to)?;
+            materialize_dir_recursive(&from, &to, link)?;
+        } else if link {
+            std::os::unix::fs::symlink(&from, &to)?;
         } else {
             std::fs::copy(&from, &to)?;
         }
@@ -1210,7 +1213,9 @@ mod tests {
         assemble_wan_vace_snapshot(&out, &tf, &base, true).unwrap();
         let out = assemble_wan_vace_snapshot(&out, &tf, &base, true).unwrap();
 
-        assert!(out.join("transformer").is_symlink());
+        assert!(out.join("transformer").is_dir());
+        assert!(!out.join("transformer").is_symlink());
+        assert!(out.join("transformer/config.json").is_symlink());
         // The dir layout `WanVaceConfig::from_model_dir` + `model_vace::load` resolve.
         assert!(out.join("transformer/config.json").is_file());
         assert!(out
@@ -1274,8 +1279,12 @@ mod tests {
         let out = assemble_wan_vace_fun_snapshot(&out, &high, &low, &base, true).unwrap();
 
         // Both experts land in the layout `WanVaceFun`/`load_vace_fun_expert_weights` resolve.
-        assert!(out.join("transformer").is_symlink());
-        assert!(out.join("transformer_2").is_symlink());
+        assert!(out.join("transformer").is_dir());
+        assert!(!out.join("transformer").is_symlink());
+        assert!(out.join("transformer/config.json").is_symlink());
+        assert!(out.join("transformer_2").is_dir());
+        assert!(!out.join("transformer_2").is_symlink());
+        assert!(out.join("transformer_2/config.json").is_symlink());
         assert!(out.join("transformer/config.json").is_file());
         assert!(out.join("transformer_2/config.json").is_file());
         for name in [
