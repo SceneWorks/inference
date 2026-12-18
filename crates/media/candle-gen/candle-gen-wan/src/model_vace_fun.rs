@@ -1045,6 +1045,7 @@ pub(crate) fn route() -> gen_core::RouteRecord {
                 plan: Some(crate::weight_plan::wan_vace_fun_weight_plan()),
                 ..Default::default()
             },
+            memory_contract: Some(crate::i2v_memory_strategy::vace_fun_memory_contract_spec()),
             ..Default::default()
         },
         limits: gen_core::ProductLimits {
@@ -1068,7 +1069,10 @@ pub(crate) fn route() -> gen_core::RouteRecord {
             ..Default::default()
         },
         bindings: gen_core::RouteBindings::generator(descriptor, load)
-            .with_footprint(component_footprint),
+            .with_footprint(component_footprint)
+            .with_snapshot_architecture(crate::i2v_memory_strategy::a14b_snapshot_architecture)
+            .with_memory_load_validation(crate::i2v_memory_strategy::a14b_validate_load)
+            .with_memory_runtime_facts(crate::i2v_memory_strategy::a14b_runtime_facts),
     }
 }
 

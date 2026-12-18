@@ -33,7 +33,7 @@ pub use openpose::{
     draw_bodypose, face_box_from_keypoints, normalize_keypoints, square_fit, BodyPoint,
     NUM_BODY_KEYPOINTS, STICKWIDTH,
 };
-pub use registry::{descriptor, load_instantid};
+pub use registry::{descriptor, load_instantid, load_instantid_with_memory_context};
 pub use restore::{feather_mask, paste_alpha};
 
 /// Add the MLX InstantID generator to an explicit media registry builder (`SW-6982`, `REG-6`).

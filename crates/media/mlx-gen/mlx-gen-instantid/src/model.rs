@@ -762,6 +762,42 @@ impl InstantId {
         })
     }
 
+    pub(crate) fn is_staged_residency(&self) -> bool {
+        self.staged_residency
+    }
+
+    /// Create the reloadable phase-staged model without opening resident components.
+    pub(crate) fn load_staged(paths: &InstantIdPaths) -> Result<Self> {
+        let cfg = DiffusionConfig::sdxl_base();
+        Ok(Self {
+            tokenizer: None,
+            te1: None,
+            te2: None,
+            unet: None,
+            identitynet: None,
+            openpose: None,
+            resampler: None,
+            vae: None,
+            sampler: EulerSampler::new_with_dtype(&cfg, true, DTYPE)?,
+            alpha_schedule: AlphaSchedule::scaled_linear(
+                cfg.num_train_steps,
+                cfg.beta_start,
+                cfg.beta_end,
+            ),
+            face: None,
+            pid: None,
+            sdxl_root: paths.sdxl_base.clone(),
+            reload: InstantIdReload::new(paths),
+            staged_residency: true,
+            memory_contract: None,
+            memory_tier: None,
+            memory_identity: None,
+            active_phase_observer: RefCell::new(None),
+            active_decode_tiling: None,
+            active_stream_window: None,
+        })
+    }
+
     /// Load and retain the exact request-scoped admission identity for the bespoke MLX route.
     pub fn load_with_memory_context(
         paths: &InstantIdPaths,
@@ -792,34 +828,7 @@ impl InstantId {
         let staged_residency =
             contract.engages(context.selection.strategy, MemoryStrategy::StagedResidency);
         let mut model = if staged_residency {
-            let cfg = DiffusionConfig::sdxl_base();
-            Self {
-                tokenizer: None,
-                te1: None,
-                te2: None,
-                unet: None,
-                identitynet: None,
-                openpose: None,
-                resampler: None,
-                vae: None,
-                sampler: EulerSampler::new_with_dtype(&cfg, true, DTYPE)?,
-                alpha_schedule: AlphaSchedule::scaled_linear(
-                    cfg.num_train_steps,
-                    cfg.beta_start,
-                    cfg.beta_end,
-                ),
-                face: None,
-                pid: None,
-                sdxl_root: paths.sdxl_base.clone(),
-                reload: InstantIdReload::new(paths),
-                staged_residency: true,
-                memory_contract: None,
-                memory_tier: None,
-                memory_identity: None,
-                active_phase_observer: RefCell::new(None),
-                active_decode_tiling: None,
-                active_stream_window: None,
-            }
+            Self::load_staged(paths)?
         } else {
             Self::load(paths)?
         };

@@ -503,6 +503,14 @@ pub(crate) fn a14b_memory_contract_spec(
                 "sc-22736-wan2-2-i2v-a14b-mlx-dense-weights-free-conformance-v1",
             )],
         ),
+        gen_core_memory_wan::WanI2vRoute::VaceFun => (
+            "sc-22736-wan2-2-{route}-14b-mlx-{tier}-weights-free-conformance-v1",
+            "vace-fun",
+            &[(
+                "bf16",
+                "sc-22736-wan2-2-vace-fun-14b-mlx-dense-weights-free-conformance-v1",
+            )],
+        ),
         _ => unreachable!("a14b_memory_contract_spec called for non-A14B route"),
     };
     gen_core::RouteMemoryContractSpec {
@@ -598,6 +606,7 @@ fn a14b_route_record(
     match route {
         gen_core_memory_wan::WanI2vRoute::T2v14b => Ok(crate::model::route_t2v_14b()),
         gen_core_memory_wan::WanI2vRoute::I2v14b => Ok(crate::model::route_i2v_14b()),
+        gen_core_memory_wan::WanI2vRoute::VaceFun => Ok(crate::model_vace::route_vace_fun()),
         _ => Err(gen_core::Error::Unsupported(format!(
             "{}: not an A14B route",
             route.provider_id()
@@ -691,7 +700,10 @@ fn a14b_valid_fixtures(
     let tier = a14b_tier(spec, contract, provider_id)?;
     let mode_key =
         gen_core_memory_wan::a14b_public_mode_key(route).expect("a14b_route admitted the route");
-    let reference_count = u32::from(route == gen_core_memory_wan::WanI2vRoute::I2v14b);
+    let reference_count = u32::from(matches!(
+        route,
+        gen_core_memory_wan::WanI2vRoute::I2v14b | gen_core_memory_wan::WanI2vRoute::VaceFun
+    ));
     let mut context = gen_core::standard_memory_behavior_context(
         contract,
         strategy,
@@ -704,7 +716,11 @@ fn a14b_valid_fixtures(
             overlay: None,
         },
     )?;
-    let (width, height, frames) = gen_core_memory_wan::A14B_FIXTURE_GEOMETRY;
+    let (width, height, frames) = if route == gen_core_memory_wan::WanI2vRoute::VaceFun {
+        (832, 480, 45)
+    } else {
+        gen_core_memory_wan::A14B_FIXTURE_GEOMETRY
+    };
     context.geometry.width = width;
     context.geometry.height = height;
     context.geometry.frames = frames;
@@ -731,6 +747,12 @@ fn a14b_valid_fixtures(
     contract.validate_selection(&context.selection)?;
     let mut fixture = gen_core::MemoryBehaviorFixture::new(context);
     fixture.request.prompt = format!("weights-free MLX {provider_id} memory behavior");
+    fixture.request.fps = Some(gen_core_memory_wan::A14B_PUBLIC_FPS);
+    if route == gen_core_memory_wan::WanI2vRoute::VaceFun {
+        gen_core_memory_wan::bind_vace_fun_behavior_fixture(&mut fixture);
+    } else {
+        fixture.request.video_mode = Some(mode_key.into());
+    }
     Ok(vec![fixture])
 }
 
@@ -822,6 +844,7 @@ macro_rules! a14b_registration {
 
 a14b_registration!(t2v_14b, crate::model::MODEL_ID_T2V_14B);
 a14b_registration!(i2v_14b, crate::model::MODEL_ID_I2V_14B);
+a14b_registration!(vace_fun, crate::model_vace::MODEL_ID_VACE_FUN);
 
 pub fn selected_strategy(request: &GenerationRequest) -> MemoryStrategy {
     request.memory.map_or(MemoryStrategy::Resident, |memory| {
@@ -980,6 +1003,54 @@ mod tests {
                  vacuous"
             );
         }
+    }
+
+    #[test]
+    fn shipped_vace_fun_route_has_a_registered_calibration_contract() {
+        use gen_core_memory_wan::WanI2vRoute;
+        let route = WanI2vRoute::VaceFun;
+        let provider = route.provider_id();
+        let record = a14b_route_record(route).unwrap();
+        let fixture_spec = LoadSpec::new(gen_core::WeightsSource::Dir(
+            "/__sceneworks_memory_contract_surface__".into(),
+        ));
+        let free = record.weights_free_memory_contract(&fixture_spec).unwrap();
+        let fixture = a14b_valid_fixtures(
+            &fixture_spec,
+            &free,
+            MemoryStrategy::BoundedAttention,
+            crate::model_vace::MODEL_ID_VACE_FUN,
+        )
+        .unwrap();
+        assert_eq!(fixture[0].context.mode.as_key(), "replace_person");
+        assert!(matches!(
+            a14b_safety_check(
+                &fixture_spec,
+                &free,
+                &fixture[0].context,
+                crate::model_vace::MODEL_ID_VACE_FUN
+            ),
+            MemorySafetyDecision::Accept
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = gen_core_testkit::wan_i2v::write_mlx_snapshot(tmp.path(), route);
+        let prepared = prepare(&spec, provider).unwrap();
+        assert_eq!(
+            gen_core_memory_wan::validate_request(&prepared, &fixture[0].request).unwrap(),
+            gen_core_memory_wan::WanPublicMode::ReplacePerson
+        );
+        let registry = crate::provider_registry().unwrap();
+        let registration = registry
+            .memory_strategy_registrations()
+            .find(|reg| reg.provider_id == provider)
+            .unwrap();
+        let declared = (registration.contract)(&spec).unwrap();
+        let loaded = registry.load(provider, &spec).unwrap();
+        assert_eq!(
+            declared.calibration,
+            loaded.memory_strategy_contract().unwrap().calibration
+        );
+        assert_ne!(free.calibration, declared.calibration);
     }
 
     /// AC (sc-22738): the sealed BoundedDecode pair is REACHED on both A14B routes' decode. The

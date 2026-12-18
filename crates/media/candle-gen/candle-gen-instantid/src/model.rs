@@ -771,6 +771,39 @@ impl InstantId {
         })
     }
 
+    pub(crate) fn is_staged_residency(&self) -> bool {
+        self.staged_residency
+    }
+
+    /// Create the reloadable phase-staged model without opening resident components.
+    pub(crate) fn load_staged(paths: &InstantIdPaths) -> Result<Self> {
+        Ok(Self {
+            conditioner: None,
+            unet: None,
+            identitynet: None,
+            openpose: None,
+            resampler: None,
+            vae: None,
+            sampler: EulerAncestralSampler::sdxl(),
+            alpha_schedule: AlphaSchedule::scaled_linear(
+                SDXL_TRAIN_STEPS,
+                SDXL_BETA_START,
+                SDXL_BETA_END,
+            ),
+            face: None,
+            pid: None,
+            device: candle_gen::default_device()?,
+            reload: InstantIdReload::new(paths),
+            staged_residency: true,
+            memory_contract: None,
+            memory_identity: None,
+            active_memory_observer: RefCell::new(None),
+            active_decode_tiling: None,
+            active_attention_memory: None,
+            active_stream_window: None,
+        })
+    }
+
     /// Load and retain the exact request-scoped admission identity for the bespoke route.
     pub fn load_with_memory_context(
         paths: &InstantIdPaths,
@@ -799,31 +832,7 @@ impl InstantId {
         let staged_residency =
             contract.engages(context.selection.strategy, MemoryStrategy::StagedResidency);
         let mut model = if staged_residency {
-            Self {
-                conditioner: None,
-                unet: None,
-                identitynet: None,
-                openpose: None,
-                resampler: None,
-                vae: None,
-                sampler: EulerAncestralSampler::sdxl(),
-                alpha_schedule: AlphaSchedule::scaled_linear(
-                    SDXL_TRAIN_STEPS,
-                    SDXL_BETA_START,
-                    SDXL_BETA_END,
-                ),
-                face: None,
-                pid: None,
-                device: candle_gen::default_device()?,
-                reload: InstantIdReload::new(paths),
-                staged_residency: true,
-                memory_contract: None,
-                memory_identity: None,
-                active_memory_observer: RefCell::new(None),
-                active_decode_tiling: None,
-                active_attention_memory: None,
-                active_stream_window: None,
-            }
+            Self::load_staged(paths)?
         } else {
             Self::load(paths)?
         };
