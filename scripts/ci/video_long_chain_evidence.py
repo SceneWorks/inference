@@ -89,7 +89,7 @@ def frozen_prompts(backend: str, family: str) -> list[str]:
 
 
 def verify_take(take: dict, previous: dict | None, index: int, fixture: Fixture, prompt: str, *,
-                reset: bool, anchored: bool, h3: bool) -> None:
+                reset: bool, anchored: bool, h3: bool, backend: str) -> None:
     if not isinstance(take, dict):
         raise ValueError(f"Long-chain take {index} is missing")
     if take.get("prompt") != prompt:
@@ -112,8 +112,9 @@ def verify_take(take: dict, previous: dict | None, index: int, fixture: Fixture,
         "parent_digest": previous["state_digest"] if previous else None,
         "h3_front_steps": [2, 3] if h3 and anchored else [],
     }, f"long-chain take {index}", model="H3" if h3 else "LTX-2.3")
+    expected_strength = 0.125 if backend == "mlx" else 0.25
     if (type(take.get("ltx_scene_strength")) not in (int, float)
-            or take["ltx_scene_strength"] != (0.25 if not h3 and anchored else 0)):
+            or take["ltx_scene_strength"] != (expected_strength if not h3 and anchored else 0)):
         raise ValueError(f"Long-chain take {index} lacks the required native LTX scene strength")
     if (any(not ltx.digest(take.get(key))
             for key in ("state_digest", "scene_digest", "unheld_video_digest", "metric_origin_digest"))
@@ -171,9 +172,9 @@ def verify_receipt(receipt: dict, backend: str, family: str) -> dict:
     for index, (left, right, prompt) in enumerate(zip(control, protected, prompts, strict=True)):
         reset = index == reset_index
         verify_take(left, control[index - 1] if index else None, index, fixture, prompt,
-                    reset=reset, anchored=False, h3=h3)
+                    reset=reset, anchored=False, h3=h3, backend=backend)
         verify_take(right, protected[index - 1] if index else None, index, fixture, prompt,
-                    reset=reset, anchored=index != 0 and not reset, h3=h3)
+                    reset=reset, anchored=index != 0 and not reset, h3=h3, backend=backend)
         if index and (left["state_digest"] == right["state_digest"]
                       or not reset and left["unheld_video_digest"] == right["unheld_video_digest"]):
             raise ValueError(f"Long-chain take {index} has indistinguishable native arms")
@@ -189,7 +190,8 @@ def verify_receipt(receipt: dict, backend: str, family: str) -> dict:
     }
     if h3 and backend == "mlx":
         ablation = receipt.get("full_ablation")
-        verify_take(ablation, control[0], 1, fixture, prompts[1], reset=False, anchored=True, h3=True)
+        verify_take(ablation, control[0], 1, fixture, prompts[1],
+                    reset=False, anchored=True, h3=True, backend=backend)
         protection.verify_settings(ablation.get("settings"), "protected")
         protection.verify_observed_protection(ablation, "protected")
         if any(ablation["unheld_video_digest"] == take["unheld_video_digest"]

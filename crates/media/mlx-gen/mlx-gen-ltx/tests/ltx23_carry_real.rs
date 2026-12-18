@@ -894,7 +894,7 @@ fn ltx23_native_long_chain_real() {
     let model = mlx_gen_ltx::load(&spec).unwrap();
     let (parent, mut receipt) = run(&out, fixture, |link, predecessor: Option<&Take>, origin| {
         let strength = if link.arm == Arm::Protected && !link.reset {
-            0.25
+            0.125
         } else {
             0.0
         };

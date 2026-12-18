@@ -33,6 +33,7 @@ def fixture(backend, family):
     geometry = spec.geometry
     frames = geometry["frames"]
     rate = spec.sample_rate
+    ltx_strength = 0.125 if backend == "mlx" else 0.25
 
     def arm(name):
         takes = []
@@ -58,7 +59,7 @@ def fixture(backend, family):
                 "elapsed_seconds": 105.5, "video_hold_exact": True if index else None,
                 "audio_hold_exact": True if index else None,
                 "h3_front_steps": [2, 3] if active and family == "h3" else [],
-                "ltx_scene_strength": 0.25 if active and family == "ltx_2_3" else 0,
+                "ltx_scene_strength": ltx_strength if active and family == "ltx_2_3" else 0,
                 "metrics": {
                     **dict.fromkeys(h3.FEATURES, 0.25), "frame_count": frames,
                     "moving_pairs": 3, "seam_luma_delta": 0.25 if index else None,
@@ -176,6 +177,26 @@ class LongChainEvidence(unittest.TestCase):
             data["protected"] = deepcopy(data["control"])
             with self.assertRaises(ValueError):
                 evidence.verify_receipt(data, backend, family)
+
+    def test_ltx_long_chain_requires_exact_backend_scene_strength(self):
+        for backend, expected, wrong in (("mlx", 0.125, 0.25), ("candle-cuda", 0.25, 0.125)):
+            data = fixture(backend, "ltx_2_3")
+            reset_index = evidence.RESET_INDICES[backend]
+            for index in {1, evidence.TAKE_COUNTS[backend] - 1} - {reset_index}:
+                broken = deepcopy(data)
+                broken["protected"][index]["ltx_scene_strength"] = wrong
+                with self.subTest(backend=backend, index=index), self.assertRaisesRegex(ValueError, "LTX scene strength"):
+                    evidence.verify_receipt(broken, backend, "ltx_2_3")
+            for arm, index in (("control", 1), ("protected", reset_index)):
+                broken = deepcopy(data)
+                broken[arm][index]["ltx_scene_strength"] = expected
+                with self.subTest(backend=backend, arm=arm, index=index), self.assertRaisesRegex(ValueError, "LTX scene strength"):
+                    evidence.verify_receipt(broken, backend, "ltx_2_3")
+            broken = deepcopy(data)
+            for arm in ("control", "protected"):
+                broken[arm][0]["ltx_scene_strength"] = expected
+            with self.subTest(backend=backend, index=0), self.assertRaisesRegex(ValueError, "LTX scene strength"):
+                evidence.verify_receipt(broken, backend, "ltx_2_3")
 
     def test_schedule_preserves_the_original_cycle_at_the_cut(self):
         schedule = json.loads(evidence.PROMPT_FIXTURE.read_text(encoding="utf-8"))
