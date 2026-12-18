@@ -88,7 +88,8 @@ pub fn route_dev_control() -> gen_core::RouteRecord {
         .low_res_start_forbids_reference_conditioning = false;
     route.structure.denoiser = gen_core::ModelBinding::family_model(
         gen_core::FamilyModelSpec::new("flux1_mmdit_control")
-            .with_pag(FluxVariant::Dev.pag_capability()),
+            .with_pag(FluxVariant::Dev.pag_capability())
+            .with_nag(FluxVariant::nag_capability()),
     );
     route.structure.upsamplers.components.clear();
     route.structure.adapters.install_policy = gen_core::AdapterInstallPolicy::BaseDenoiserOnly;
@@ -367,20 +368,35 @@ impl Flux1DevControl {
         // phase open across that handoff so the control-image VAE encode is included without
         // retaining the text weights beside its large packed latent.
         run.begin_conditioning()?;
+        // Active NAG encodes the negative caption with the prompt; only its T5 rows are used.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
         driver.run_two_phase(
             &req.cancel,
             // The control variant has no PiD overlay; `use_pid` is inert for the heavy loader.
             req.use_pid(),
             on_progress,
-            |text: &FluxTextOwned| text.encode_materialized(&req.prompt),
+            |text: &FluxTextOwned| -> Result<(Array, Array, Option<Array>)> {
+                let (prompt_embeds, pooled_prompt_embeds) =
+                    text.encode_materialized(&req.prompt)?;
+                let negative = nag
+                    .map(|nag| {
+                        text.encode_materialized(&nag.negative_prompt)
+                            .map(|(embeds, _)| embeds)
+                    })
+                    .transpose()?;
+                Ok((prompt_embeds, pooled_prompt_embeds, negative))
+            },
             |encoded| {
-                let Some((prompt_embeds, pooled_prompt_embeds)) = encoded else {
+                let Some((prompt_embeds, pooled_prompt_embeds, negative)) = encoded else {
                     return Ok(());
                 };
                 mlx_gen::exec_policy::materialize_all([prompt_embeds, pooled_prompt_embeds])?;
+                if let Some(negative) = negative {
+                    mlx_gen::exec_policy::materialize(negative)?;
+                }
                 Ok(())
             },
-            |heavy, (prompt_embeds, pooled_prompt_embeds), on_progress| {
+            |heavy, (prompt_embeds, pooled_prompt_embeds, negative_embeds), on_progress| {
                 // The control latent is seed-independent (image + dims only), so encode it once here —
                 // after the encoders were dropped and the VAE loaded under `Sequential`.
                 let control_latent =
@@ -396,6 +412,9 @@ impl Flux1DevControl {
                     .capabilities
                     .resolve_pag(FLUX1_DEV_CONTROL_ID, req)?;
                 mlx_gen::image_execution::policy_debug("flux.pag", &pag);
+                let negative_caption = nag
+                    .zip(negative_embeds.as_ref())
+                    .map(|(config, embeds)| crate::transformer::NegativeCaption { embeds, config });
                 let canonical_solver =
                     mlx_gen::gen_core::sampling::canonical_solver_or_euler(Some(sampler_name));
                 let total_steps = sigmas.len().saturating_sub(1);
@@ -440,7 +459,9 @@ impl Flux1DevControl {
                                 let step_pag = pag
                                     .as_ref()
                                     .map_or(0.0, |p| p.step_scale(step_idx, total_steps));
-                                if step_pag > 0.0 {
+                                // The control branch reads the positive caption only; NAG guides
+                                // the base DiT that consumes its residuals.
+                                if step_pag > 0.0 || negative_caption.is_some() {
                                     let residuals = heavy.transformer.compute_residuals(
                                         x_in,
                                         &control_latent,
@@ -463,7 +484,11 @@ impl Flux1DevControl {
                                         injector,
                                         Some((&residuals, control_scale)),
                                         None,
+                                        negative_caption,
                                     )?;
+                                    if step_pag <= 0.0 {
+                                        return Ok(pos);
+                                    }
                                     mlx_gen::exec_policy::materialize(&pos)?;
                                     let layers = pag
                                         .as_ref()
@@ -479,6 +504,7 @@ impl Flux1DevControl {
                                         injector,
                                         Some((&residuals, control_scale)),
                                         Some(layers),
+                                        None,
                                     )?;
                                     Ok(add(
                                         &pos,
@@ -749,8 +775,13 @@ impl Flux1DevControl {
             .capabilities
             .resolve_pag(FLUX1_DEV_CONTROL_ID, req)?
             .map(|p| p.execution_report(plan.denoise_sigmas().len().saturating_sub(1) as u32));
+        let nag_report =
+            self.descriptor.capabilities.resolve_nag(req)?.map(|nag| {
+                nag.execution_report(plan.denoise_sigmas().len().saturating_sub(1) as u32)
+            });
         let mut report = gen_core::GenerationReport::from_output(output);
         report.pag = pag_report;
+        report.nag = nag_report;
         Ok(report)
     }
 

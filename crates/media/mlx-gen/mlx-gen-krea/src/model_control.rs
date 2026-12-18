@@ -1015,15 +1015,22 @@ mod tests {
         );
     }
 
-    /// sc-22738 (coordinator decision): the control `generate_impl` carries the Conditioning fault at
-    /// the conditioning phase EXIT (after the encode) and NO entry-convention Denoise hook — the
-    /// Denoise and Decode faults are phase exits inside `render_control_from` (pipeline.rs).
+    /// sc-22738 (coordinator decision): the control `generate_impl_with_execution` (named
+    /// `generate_impl` before SW-7014) carries the Conditioning fault at the conditioning phase
+    /// EXIT (after the encode) and NO entry-convention Denoise hook — the Denoise and Decode faults
+    /// are phase exits inside `render_control_from` (pipeline.rs).
     #[test]
     fn the_control_generate_impl_faults_only_at_the_conditioning_exit() {
         let source = include_str!("model_control.rs");
-        let body = source
-            .split_once("    fn generate_impl(")
-            .expect("generate_impl")
+        // Search the source ahead of this test module only: the anchor literal below also occurs
+        // in this test, so a renamed production function must fail the `expect`, not match here.
+        let production = source
+            .split_once("\n#[cfg(test)]\nmod tests {\n")
+            .map(|(head, _)| head)
+            .expect("the source ahead of the test module");
+        let body = production
+            .split_once("    fn generate_impl_with_execution(")
+            .expect("generate_impl_with_execution")
             .1
             .split_once("\n    }\n")
             .expect("function end")

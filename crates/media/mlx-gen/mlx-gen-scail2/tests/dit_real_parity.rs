@@ -97,6 +97,7 @@ fn dit_real_parity() {
             context: get("context"),
             t: 500.0,
             replace_flag,
+            nag: None,
         };
         let out = dit.forward(&inputs).unwrap();
         let reference = get("output");

@@ -282,6 +282,7 @@ impl FluxControlTransformer {
             injector,
             Some((&residuals, control_scale)),
             pag_layers,
+            None,
         )
     }
 

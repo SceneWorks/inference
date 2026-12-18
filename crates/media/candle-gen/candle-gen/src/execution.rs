@@ -262,6 +262,51 @@ pub fn unobserved_adapters(selected_count: usize, owner: &str) {
     }
 }
 
+/// Bind persisted native checkpoints to the actual device and numeric policy.
+/// CUDA ordinals can be reassigned by visibility settings, so CUDA uses the current
+/// context's physical UUID and SM along with the precision policy of its GEMMs.
+pub fn checkpoint_device_binding(device: &Device) -> gen_core::Result<String> {
+    #[cfg(feature = "cuda")]
+    if device.is_cuda() {
+        use candle_core::cuda_backend::{
+            gemm_reduced_precision_bf16, gemm_reduced_precision_f16, gemm_reduced_precision_f32,
+        };
+
+        let cuda = device.as_cuda_device().map_err(crate::CandleError::from)?;
+        let stream = cuda.cuda_stream();
+        let context = stream.context();
+        let uuid = context
+            .uuid()
+            .map_err(|error| gen_core::Error::Msg(error.to_string()))?;
+        let (major, minor) = context
+            .compute_capability()
+            .map_err(|error| gen_core::Error::Msg(error.to_string()))?;
+        return Ok(format!(
+            "cuda:{uuid:?}:sm_{major}{minor}:reduced_gemm={:?}",
+            [
+                gemm_reduced_precision_f32(),
+                gemm_reduced_precision_f16(),
+                gemm_reduced_precision_bf16(),
+            ],
+        ));
+    }
+    Ok(format!(
+        "{:?}:{}",
+        device.location(),
+        std::env::consts::ARCH
+    ))
+}
+
+/// Verify that native work still runs under the device and numeric policy used at admission.
+pub fn verify_checkpoint_device_binding(device: &Device, admitted: &str) -> gen_core::Result<()> {
+    if checkpoint_device_binding(device)? != admitted {
+        return Err(gen_core::Error::Unsupported(
+            "native device or CUDA GEMM precision changed during window execution".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Record actual compute storage, not the requested or default device/precision.
 pub fn runtime(device: &Device, dtype: DType) {
     observe(|attempt| {

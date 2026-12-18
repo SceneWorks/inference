@@ -969,3 +969,503 @@ fn apply_keyframes_embedding_marks_only_gated_tokens() {
     assert!((out[2] - 3.0).abs() < 1e-6);
     assert!((out[3] - 4.0).abs() < 1e-6);
 }
+
+// ── SW-7522: Normalized Attention Guidance on the AV DiT's video text cross-attention ──
+
+/// A deterministic host xorshift fill, so the tiny synthetic DiT needs no RNG key.
+fn nag_noise(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..n)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * scale
+        })
+        .collect()
+}
+
+fn nag_array(shape: &[i32], seed: u64, scale: f32) -> Array {
+    let n: i32 = shape.iter().product();
+    Array::from_slice(&nag_noise(n as usize, seed, scale), shape)
+}
+
+/// The tiny synthetic AV DiT config: one gated block, one 12-wide head per stream, the LTX-2.5
+/// keyframe-slot marker on, and the production `8 × 16 = 128`-wide flattened audio latent.
+fn nag_tiny_av_cfg() -> LtxConfig {
+    let mut cfg = LtxConfig::video_only_defaults();
+    cfg.num_attention_heads = 1;
+    cfg.attention_head_dim = 12;
+    cfg.in_channels = 8;
+    cfg.out_channels = 8;
+    cfg.num_layers = 1;
+    cfg.cross_attention_dim = 12;
+    cfg.adaln_embedding_coefficient = 9;
+    cfg.apply_gated_attention = true;
+    cfg.cross_attention_adaln = true;
+    cfg.positional_embedding_max_pos = [20, 64, 64];
+    cfg.audio_num_attention_heads = 1;
+    cfg.audio_attention_head_dim = 12;
+    cfg.audio_cross_attention_dim = 12;
+    cfg.audio_in_channels = 128;
+    cfg.audio_out_channels = 128;
+    cfg.use_keyframes_abs_pos_embedding = true;
+    cfg
+}
+
+/// The synthetic weight map of [`nag_tiny_av_dit`]: `0.08`-scale deterministic fills in the
+/// converted MLX key naming.
+struct NagTinyWeights {
+    map: HashMap<String, Array>,
+    seed: u64,
+}
+
+impl NagTinyWeights {
+    fn put(&mut self, key: String, shape: &[i32]) {
+        self.seed += 1;
+        self.map.insert(key, nag_array(shape, self.seed, 0.08));
+    }
+
+    fn linear(&mut self, key: &str, out: i32, input: i32) {
+        self.put(format!("{key}.weight"), &[out, input]);
+        self.put(format!("{key}.bias"), &[out]);
+    }
+
+    fn adaln(&mut self, key: &str, inner: i32, coeff: i32) {
+        self.linear(&format!("{key}.emb.timestep_embedder.linear1"), inner, 256);
+        self.linear(
+            &format!("{key}.emb.timestep_embedder.linear2"),
+            inner,
+            inner,
+        );
+        self.linear(&format!("{key}.linear"), coeff * inner, inner);
+    }
+
+    fn attention(&mut self, key: &str, inner: i32) {
+        for leaf in ["to_q", "to_k", "to_v", "to_out"] {
+            self.linear(&format!("{key}.{leaf}"), inner, inner);
+        }
+        self.linear(&format!("{key}.to_gate_logits"), 1, inner);
+        self.put(format!("{key}.q_norm.weight"), &[inner]);
+        self.put(format!("{key}.k_norm.weight"), &[inner]);
+    }
+
+    fn ff(&mut self, key: &str, inner: i32) {
+        self.linear(&format!("{key}.proj_in"), 2 * inner, inner);
+        self.linear(&format!("{key}.proj_out"), inner, 2 * inner);
+    }
+}
+
+/// The tiny synthetic AV DiT of the SW-7522 proofs (resident, dense f32).
+fn nag_tiny_av_dit() -> AvDiT {
+    let cfg = nag_tiny_av_cfg();
+    let (vi, ai) = (cfg.inner_dim(), cfg.audio_inner_dim());
+    let mut w = NagTinyWeights {
+        map: HashMap::new(),
+        seed: 0x7522,
+    };
+    w.linear("patchify_proj", vi, cfg.in_channels);
+    w.linear("proj_out", cfg.out_channels, vi);
+    w.linear("audio_patchify_proj", ai, cfg.audio_in_channels);
+    w.linear("audio_proj_out", cfg.audio_out_channels, ai);
+    w.put("scale_shift_table".into(), &[2, vi]);
+    w.put("audio_scale_shift_table".into(), &[2, ai]);
+    w.put("keyframes_abs_pos_embedding".into(), &[1, vi]);
+    for (key, inner, coeff) in [
+        ("adaln_single", vi, 9),
+        ("prompt_adaln_single", vi, 2),
+        ("av_ca_video_scale_shift_adaln_single", vi, 4),
+        ("av_ca_a2v_gate_adaln_single", vi, 1),
+        ("audio_adaln_single", ai, 9),
+        ("audio_prompt_adaln_single", ai, 2),
+        ("av_ca_audio_scale_shift_adaln_single", ai, 4),
+        ("av_ca_v2a_gate_adaln_single", ai, 1),
+    ] {
+        w.adaln(key, inner, coeff);
+    }
+    let p = "transformer_blocks.0";
+    for (leaf, inner) in [
+        ("attn1", vi),
+        ("attn2", vi),
+        ("audio_attn1", ai),
+        ("audio_attn2", ai),
+        ("audio_to_video_attn", cfg.audio_cross_attention_dim),
+        ("video_to_audio_attn", cfg.audio_cross_attention_dim),
+    ] {
+        w.attention(&format!("{p}.{leaf}"), inner);
+    }
+    w.ff(&format!("{p}.ff"), vi);
+    w.ff(&format!("{p}.audio_ff"), ai);
+    for (key, rows, inner) in [
+        ("scale_shift_table", 9, vi),
+        ("prompt_scale_shift_table", 2, vi),
+        ("audio_scale_shift_table", 9, ai),
+        ("audio_prompt_scale_shift_table", 2, ai),
+        ("scale_shift_table_a2v_ca_audio", 5, ai),
+        ("scale_shift_table_a2v_ca_video", 5, vi),
+    ] {
+        w.put(format!("{p}.{key}"), &[rows, inner]);
+    }
+    AvDiT::from_weights(&Weights::from_map(w.map), &cfg, Precision::dense_f32(8, 64)).unwrap()
+}
+
+fn nag_max_abs_diff(a: &Array, b: &Array) -> f32 {
+    a.as_dtype(Dtype::Float32)
+        .unwrap()
+        .subtract(b.as_dtype(Dtype::Float32).unwrap())
+        .unwrap()
+        .abs()
+        .unwrap()
+        .max(None)
+        .unwrap()
+        .item::<f32>()
+}
+
+/// Rows `range` of a `[B, S, ..]` array.
+fn nag_rows(a: &Array, range: std::ops::Range<i32>) -> Array {
+    let idx: Vec<i32> = range.collect();
+    a.take_axis(Array::from_slice(&idx, &[idx.len() as i32]), 1)
+        .unwrap()
+}
+
+/// The linear two-branch NAG regime (tau at its ceiling so no row clamps): guided =
+/// pos + phi*(pos - neg), then the alpha blend.
+fn linear_nag(phi: f32, alpha: f32) -> mlx_gen::gen_core::NagConfig {
+    mlx_gen::gen_core::NagConfig {
+        negative_prompt: "static, blurry".into(),
+        phi,
+        tau: 20.0,
+        alpha,
+    }
+}
+
+/// The 5-row conditioned video token state the NAG proofs share: `[in-place first frame,
+/// generated, generated, appended IC/control clip row, DFR generated-keyframe slot]`.
+fn nag_video_state() -> crate::conditioning::VideoTokenState {
+    let mask = Array::from_slice(&[0f32, 1., 1., 0., 1.], &[1, 5, 1]);
+    crate::conditioning::VideoTokenState {
+        latent: nag_array(&[1, 5, 8], 11, 1.0),
+        clean_latent: nag_array(&[1, 5, 8], 12, 1.0),
+        denoise_mask: mask,
+        positions: Array::from_slice(
+            &[
+                0f32, 1., 1., 2., 1., 2., 0., 1., 2., 3., // time
+                0., 1., 0., 1., 0., 1., 0., 1., 0., 1., // height
+                0., 1., 1., 2., 0., 1., 1., 2., 0., 1., // width
+            ],
+            &[1, 3, 5, 2],
+        ),
+        target_tokens: 3,
+        keyframes_mask: Some(Array::from_slice(&[0f32, 0., 0., 0., 1.], &[1, 5, 1])),
+        generated_keyframe_layout: Some(gen_core_ltx::ltx_dfr::GeneratedKeyframeLayout {
+            pixel_frame_indices: vec![8],
+            tokens_per_keyframe: 1,
+            first_token: 4,
+        }),
+    }
+}
+
+/// SW-7522 AC2 on the MLX LTX AudioVideo DiT, weight-free (tiny synthetic f32 weights):
+///
+/// 1. The video text cross-attention through the shared NAG op guides exactly the target rows
+///    (two-branch oracle, phi 0.5: 1.5*pos - 0.5*neg) and returns the positive-only result on the
+///    shared rows.
+/// 2. In a whole joint forward over a conditioned token state, the generated rows and the DFR
+///    generated-keyframe slot are guided while the in-place first frame and the appended IC/control
+///    row keep the unguided result.
+/// 3. The audio stream is not guided: under modality isolation its output is bit-identical.
+/// 4. The video-only (DFR tile) forward guides the same rows.
+/// 5. phi 0 and alpha 0 are bit-identical to no NAG on every forward.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning() {
+    use mlx_gen::gen_core::nag::NagSpan;
+
+    let dit = nag_tiny_av_dit();
+
+    // 1. The attention call itself.
+    let AvBlocks::Resident(blocks) = &dit.blocks else {
+        panic!("resident tiny AvDiT");
+    };
+    let attn2 = &blocks[0].attn2;
+    let x = nag_array(&[1, 4, 12], 21, 1.0);
+    let positive = nag_array(&[1, 3, 12], 22, 1.0);
+    let negative = nag_array(&[1, 2, 12], 23, 1.0);
+    let rows = [NagSpan::shared(1), NagSpan::target(2), NagSpan::shared(1)];
+    let layout = gen_core_ltx::nag::video_text_nag_layout(&rows, 3, 2).unwrap();
+    let config = linear_nag(0.5, 1.0);
+    let call = VideoTextNag {
+        context: &negative,
+        layout: &layout,
+        config: &config,
+    };
+    let positive_only = attn2
+        .forward(&x, Some(&positive), None, None, None, None)
+        .unwrap();
+    let negative_only = attn2
+        .forward(&x, Some(&negative), None, None, None, None)
+        .unwrap();
+    let guided = attn2
+        .forward_nag(&x, &positive, &negative, &call, None, None)
+        .unwrap();
+    let oracle = multiply(&positive_only, scalar(1.5))
+        .unwrap()
+        .subtract(multiply(&negative_only, scalar(0.5)).unwrap())
+        .unwrap();
+    assert!(
+        nag_max_abs_diff(&nag_rows(&guided, 1..3), &nag_rows(&oracle, 1..3)) < 1e-4,
+        "target rows follow the two-branch oracle"
+    );
+    assert!(nag_max_abs_diff(&nag_rows(&guided, 1..3), &nag_rows(&positive_only, 1..3)) > 1e-3);
+    for shared in [0..1, 3..4] {
+        assert!(
+            nag_max_abs_diff(
+                &nag_rows(&guided, shared.clone()),
+                &nag_rows(&positive_only, shared)
+            ) < 1e-5,
+            "conditioning rows keep the positive-only result"
+        );
+    }
+
+    // 2./3. A whole joint forward over a conditioned token state.
+    let state = nag_video_state();
+    let state_rows = video_nag_rows_for_state(&state).unwrap();
+    assert_eq!(
+        state_rows,
+        vec![
+            NagSpan::shared(1),
+            NagSpan::target(2),
+            NagSpan::shared(1),
+            NagSpan::target(1),
+        ]
+    );
+    let video_ts = multiply(state.denoise_mask.reshape(&[1, 5]).unwrap(), scalar(0.6)).unwrap();
+    let audio = nag_array(&[1, 2, 128], 31, 1.0);
+    let audio_ts = Array::from_slice(&[0.6f32, 0.6], &[1, 2]);
+    let audio_pos = Array::from_slice(&[0f32, 1., 1., 2.], &[1, 1, 2, 2]);
+    let video_ctx = nag_array(&[1, 3, 12], 32, 1.0);
+    let audio_ctx = nag_array(&[1, 3, 12], 33, 1.0);
+    let negative_ctx = nag_array(&[1, 2, 12], 34, 1.0);
+    let joint = |perturbation: AvPerturbation, text: Option<&LtxNagText>| {
+        dit.forward_controlled_with_scales(
+            &state.latent,
+            &video_ts,
+            &video_ctx,
+            None,
+            &state.positions,
+            &audio,
+            &audio_ts,
+            &audio_ctx,
+            None,
+            &audio_pos,
+            state.keyframes_mask.as_ref(),
+            None,
+            perturbation,
+            None,
+            text.map(|text| LtxVideoNag {
+                text,
+                rows: &state_rows,
+            }),
+        )
+        .unwrap()
+    };
+    let on_text = LtxNagText::new(negative_ctx.clone(), linear_nag(4.0, 0.25));
+    let (plain_v, _) = joint(AvPerturbation::NONE, None);
+    let (guided_v, _) = joint(AvPerturbation::NONE, Some(&on_text));
+    for target in [1..3, 4..5] {
+        assert!(
+            nag_max_abs_diff(
+                &nag_rows(&guided_v, target.clone()),
+                &nag_rows(&plain_v, target)
+            ) > 1e-4,
+            "generated rows and the generated-keyframe slot are guided"
+        );
+    }
+    for shared in [0..1, 3..4] {
+        assert!(
+            nag_max_abs_diff(
+                &nag_rows(&guided_v, shared.clone()),
+                &nag_rows(&plain_v, shared)
+            ) < 1e-5,
+            "first-frame and appended control rows are not guided"
+        );
+    }
+    // Audio only hears guided video through V2A; isolated, it is untouched.
+    let isolated = AvPerturbation::modality_isolated();
+    let (_, plain_a) = joint(isolated, None);
+    let (_, isolated_a) = joint(isolated, Some(&on_text));
+    assert!(bit_exact(&isolated_a, &plain_a), "audio is never guided");
+
+    // 4. The video-only (DFR temporal tile) forward.
+    let video_only = |text: Option<&LtxNagText>| {
+        dit.forward_video_only_controlled_with_scales(
+            &state.latent,
+            &video_ts,
+            &video_ctx,
+            None,
+            &state.positions,
+            state.keyframes_mask.as_ref(),
+            None,
+            AvPerturbation::NONE,
+            None,
+            text.map(|text| LtxVideoNag {
+                text,
+                rows: &state_rows,
+            }),
+        )
+        .unwrap()
+    };
+    let plain_tile = video_only(None);
+    let guided_tile = video_only(Some(&on_text));
+    assert!(nag_max_abs_diff(&nag_rows(&guided_tile, 1..3), &nag_rows(&plain_tile, 1..3)) > 1e-4);
+    assert!(nag_max_abs_diff(&nag_rows(&guided_tile, 0..1), &nag_rows(&plain_tile, 0..1)) < 1e-5);
+
+    // 5. The exact bypass: phi 0 and alpha 0 prepare no NAG at all.
+    for bypass in [linear_nag(0.0, 0.25), linear_nag(4.0, 0.0)] {
+        let off = LtxNagText::new(negative_ctx.clone(), bypass);
+        let (off_v, off_a) = joint(AvPerturbation::NONE, Some(&off));
+        let (plain_v, plain_a) = joint(AvPerturbation::NONE, None);
+        assert!(bit_exact(&off_v, &plain_v) && bit_exact(&off_a, &plain_a));
+        assert!(bit_exact(&video_only(Some(&off)), &plain_tile));
+    }
+
+    // The text-to-video and I2V grid samplers declare their rows from the grid and its mask.
+    assert_eq!(
+        video_nag_rows_for_grid(&[1, 8, 2, 1, 2], None).unwrap(),
+        vec![NagSpan::target(4)]
+    );
+    let i2v = crate::conditioning::I2vConditioning {
+        latent: nag_array(&[1, 8, 2, 1, 2], 41, 1.0),
+        clean_latent: nag_array(&[1, 8, 2, 1, 2], 42, 1.0),
+        denoise_mask: Array::from_slice(&[0f32, 1.], &[1, 1, 2, 1, 1]),
+    };
+    assert_eq!(
+        video_nag_rows_for_grid(&[1, 8, 2, 1, 2], Some(&i2v)).unwrap(),
+        vec![NagSpan::shared(2), NagSpan::target(2)]
+    );
+
+    crate::model_inference_device::record_model_inference_device();
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning"
+    );
+}
+
+/// SW-7522 AC2 through the MLX samplers, weight-free: the distilled token Euler (IC-LoRA / DFR
+/// stage one and two) and the RF-ancestral DFR tile loop guide the generated rows, keep every
+/// conditioning row at its clean latent, receipt the guided steps, and phi 0 is bit-identical
+/// with no steps receipted.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn nag_samplers_guide_generated_rows_and_bypass_exactly() {
+    let dit = nag_tiny_av_dit();
+    // [first frame, two generated rows, an appended IC/control clip row] — no DFR slot.
+    let state = crate::conditioning::VideoTokenState {
+        latent: nag_array(&[1, 4, 8], 51, 1.0),
+        clean_latent: nag_array(&[1, 4, 8], 52, 1.0),
+        denoise_mask: Array::from_slice(&[0f32, 1., 1., 0.], &[1, 4, 1]),
+        positions: Array::from_slice(
+            &[
+                0f32, 1., 1., 2., 1., 2., 0., 1., // time
+                0., 1., 0., 1., 0., 1., 0., 1., // height
+                0., 1., 1., 2., 0., 1., 1., 2., // width
+            ],
+            &[1, 3, 4, 2],
+        ),
+        target_tokens: 3,
+        keyframes_mask: None,
+        generated_keyframe_layout: None,
+    };
+    let audio = nag_array(&[1, 8, 2, 16], 53, 1.0);
+    let audio_pos = Array::from_slice(&[0f32, 1., 1., 2.], &[1, 1, 2, 2]);
+    let video_ctx = nag_array(&[1, 3, 12], 54, 1.0);
+    let audio_ctx = nag_array(&[1, 3, 12], 55, 1.0);
+    let negative = nag_array(&[1, 2, 12], 56, 1.0);
+    let sigmas = [1.0f32, 0.6, 0.0];
+    let cancel = CancelFlag::default();
+    let euler = |nag: Option<&LtxNagText>| {
+        crate::pipeline::denoise_av_tokens_with_scales(
+            &dit,
+            &state,
+            &audio,
+            &video_ctx,
+            &audio_ctx,
+            &audio_pos,
+            &sigmas,
+            &cancel,
+            &mut |_| {},
+            None,
+            nag,
+        )
+        .unwrap()
+    };
+    let ancestral = |nag: Option<&LtxNagText>| {
+        crate::pipeline::denoise_tokens_rf_ancestral_with_scales(
+            &dit,
+            &state,
+            &video_ctx,
+            None,
+            &sigmas,
+            1.0,
+            1.0,
+            7,
+            &cancel,
+            &mut |_| {},
+            None,
+            nag,
+        )
+        .unwrap()
+        .0
+        .latent
+    };
+    let config = |phi: f32| mlx_gen::gen_core::NagConfig {
+        negative_prompt: "static, blurry".into(),
+        phi,
+        tau: 2.5,
+        alpha: 0.25,
+    };
+
+    let (plain, plain_audio) = euler(None);
+    let on = LtxNagText::new(negative.clone(), config(4.0));
+    let (guided, guided_audio) = euler(Some(&on));
+    assert!(
+        nag_max_abs_diff(
+            &nag_rows(&guided.latent, 1..3),
+            &nag_rows(&plain.latent, 1..3)
+        ) > 1e-4
+    );
+    for shared in [0..1, 3..4] {
+        assert!(
+            nag_max_abs_diff(
+                &nag_rows(&guided.latent, shared.clone()),
+                &nag_rows(&state.clean_latent, shared)
+            ) < 1e-6,
+            "conditioning rows stay at their clean latent"
+        );
+    }
+    assert_eq!(guided_audio.shape(), plain_audio.shape());
+    assert_eq!(
+        on.guided_steps(),
+        2,
+        "both distilled transitions ran guided"
+    );
+
+    let plain_tile = ancestral(None);
+    let tile_on = LtxNagText::new(negative.clone(), config(4.0));
+    let guided_tile = ancestral(Some(&tile_on));
+    assert!(nag_max_abs_diff(&nag_rows(&guided_tile, 1..3), &nag_rows(&plain_tile, 1..3)) > 1e-4);
+    assert_eq!(tile_on.guided_steps(), 2);
+
+    // phi 0: the exact bypass on both samplers, and nothing receipted.
+    let off = LtxNagText::new(negative, config(0.0));
+    let (off_state, off_audio) = euler(Some(&off));
+    assert!(bit_exact(&off_state.latent, &plain.latent) && bit_exact(&off_audio, &plain_audio));
+    assert!(bit_exact(&ancestral(Some(&off)), &plain_tile));
+    assert_eq!(off.guided_steps(), 0);
+
+    crate::model_inference_device::record_model_inference_device();
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::nag_samplers_guide_generated_rows_and_bypass_exactly"
+    );
+}

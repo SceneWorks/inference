@@ -264,19 +264,8 @@ impl Attention {
             )
         };
         let composable = candle_gen::op_mode::is_composable_mode();
-        // Keep the activation cast before weighting, matching the fused RMS forward's
-        // half-precision rounding. A tracked projection or Composable OpMode must retain its
-        // upstream graph.
-        let normalize = |x: &Tensor, weight: &Tensor| -> Result<Tensor> {
-            if composable || x.track_op() || weight.track_op() {
-                candle_gen::train::profile::cohort_reuse("ltx25:differentiable-QK-RMS");
-                candle_gen::train::norm::rms_norm_cast_before_weight(x, weight, self.eps)
-            } else {
-                rms_norm(&x.contiguous()?, weight, self.eps as f32)
-            }
-        };
-        let q = normalize(&q, &self.q_norm)?;
-        let k = normalize(&k, &self.k_norm)?;
+        let q = self.qk_norm(&q, &self.q_norm, composable)?;
+        let k = self.qk_norm(&k, &self.k_norm, composable)?;
         let mut qh = self.to_heads(&q)?;
         let mut kh = self.to_heads(&k)?;
         let vh = self.to_heads(&v)?;
@@ -320,13 +309,36 @@ impl Attention {
         } else {
             run_sdpa()?
         }; // (b,h,s,d)
+        self.gated_output(&out, x, gate_logits, scales)
+    }
+
+    /// The q/k RMSNorm over the full inner width. Keeps the activation cast before weighting,
+    /// matching the fused RMS forward's half-precision rounding. A tracked projection or Composable
+    /// OpMode must retain its upstream graph.
+    fn qk_norm(&self, x: &Tensor, weight: &Tensor, composable: bool) -> Result<Tensor> {
+        if composable || x.track_op() || weight.track_op() {
+            candle_gen::train::profile::cohort_reuse("ltx25:differentiable-QK-RMS");
+            candle_gen::train::norm::rms_norm_cast_before_weight(x, weight, self.eps)
+        } else {
+            rms_norm(&x.contiguous()?, weight, self.eps as f32)
+        }
+    }
+
+    /// `(b,h,s,d)` attention output → heads merged, per-head gated (`2·sigmoid(logits)`, zero-init
+    /// identity, logits from the query input `x`), output-projected.
+    fn gated_output(
+        &self,
+        out: &Tensor,
+        x: &Tensor,
+        gate_logits: Option<Tensor>,
+        scales: &ScaleContext<'_>,
+    ) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
         let inner = self.heads * self.dim_head;
         let mut out = out
             .transpose(1, 2)?
             .reshape((b, s, inner))?
             .to_dtype(x.dtype())?;
-        // Per-head gate: 2·sigmoid(logits) (zero-init → identity).
         let logits = match gate_logits {
             Some(logits) => logits,
             None => self.gate.forward_with_scales(x, scales)?,
@@ -337,6 +349,59 @@ impl Attention {
             .broadcast_mul(&gates)?
             .reshape((b, s, inner))?;
         self.to_out.forward_with_scales(&out, scales)
+    }
+
+    /// Text cross-attention (no RoPE) of the query rows `x` against the positive `context` and the
+    /// NAG negative `nag.context`, both already prompt-modulated, through the shared NAG op. The
+    /// keys and values are projected from the two contexts concatenated on the row axis; q, the
+    /// gate and the output projection see only `x`. The video rows' roles come from `nag.layout`.
+    fn forward_nag(
+        &self,
+        x: &Tensor,
+        context: &Tensor,
+        nag: &VideoTextNag<'_>,
+        negative: &Tensor,
+        scales: &ScaleContext<'_>,
+    ) -> Result<Tensor> {
+        use candle_gen::attention::{
+            attend_nag, attention_budget_from_usize, AttnInputs, AttnPolicy,
+        };
+        if self.training_packs.active() {
+            return Err(candle_gen::candle_core::Error::Msg(
+                "ltx: NAG runs on the inference projections only, not a training pack".into(),
+            ));
+        }
+        let text = Tensor::cat(&[context, negative], 1)?;
+        let composable = candle_gen::op_mode::is_composable_mode();
+        let q = self.qk_norm(
+            &self.to_q.forward_with_scales(x, scales)?,
+            &self.q_norm,
+            composable,
+        )?;
+        let k = self.qk_norm(
+            &self.to_k.forward_with_scales(&text, scales)?,
+            &self.k_norm,
+            composable,
+        )?;
+        let v = self.to_v.forward_with_scales(&text, scales)?;
+        // Attention in f32, like the unguided call.
+        let qf = self.to_heads(&q)?.to_dtype(DType::F32)?.contiguous()?;
+        let kf = self.to_heads(&k)?.to_dtype(DType::F32)?.contiguous()?;
+        let vf = self.to_heads(&v)?.to_dtype(DType::F32)?.contiguous()?;
+        let mut policy =
+            AttnPolicy::dense().with_budget(attention_budget_from_usize(self.attn_budget));
+        policy.scale = candle_gen::gen_core::attention::AttnScale::Explicit(
+            (1.0 / (self.dim_head as f64).sqrt()) as f32,
+        );
+        let inputs = AttnInputs::new(&qf, &kf, &vf).with_nag(candle_gen::gen_core::nag::AttnNag {
+            layout: nag.layout,
+            config: nag.config,
+        });
+        let out = attend_nag("ltx", inputs, policy).map_err(|err| match err {
+            candle_gen::CandleError::Candle(err) => err,
+            other => candle_gen::candle_core::Error::Msg(other.to_string()),
+        })?;
+        self.gated_output(&out, x, None, scales)
     }
 
     fn base_weight_bytes(&self) -> u64 {
@@ -711,6 +776,127 @@ struct AvStreamArgs<'a> {
     cross_sin: &'a Tensor,
     cross_ss_ts: Option<&'a Tensor>,
     cross_gate_ts: Option<&'a Tensor>,
+    /// NAG of this stream's text cross-attention. Only the video stream ever carries one: audio
+    /// tokens are never guided.
+    nag: Option<VideoTextNag<'a>>,
+}
+
+/// The NAG negative prompt of one LTX render (SW-F405 / SW-7522): its video text context, encoded
+/// by the same Gemma + connector pass as the positive prompt, and the resolved controls. It guides
+/// the video text cross-attention of the generated video rows only (see
+/// [`gen_core_ltx::nag`]). Counts the denoise transitions it guided, for the execution receipt.
+pub struct LtxNagText {
+    video_context: Tensor,
+    config: candle_gen::gen_core::NagConfig,
+    guided_steps: std::sync::atomic::AtomicU32,
+}
+
+impl LtxNagText {
+    /// `video_context` is the negative prompt's `[1, L, 4096]` video connector output.
+    pub fn new(video_context: Tensor, config: candle_gen::gen_core::NagConfig) -> Self {
+        Self {
+            video_context,
+            config,
+            guided_steps: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// The resolved guidance controls.
+    pub fn config(&self) -> &candle_gen::gen_core::NagConfig {
+        &self.config
+    }
+
+    /// Record `steps` completed denoise transitions that ran guided (none under the bypass).
+    pub(crate) fn record_steps(&self, steps: usize) {
+        if !self.config.is_active() {
+            return;
+        }
+        self.guided_steps.fetch_add(
+            u32::try_from(steps).unwrap_or(u32::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Denoise transitions that ran guided so far.
+    pub fn guided_steps(&self) -> u32 {
+        self.guided_steps.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// One evaluation's NAG binding: the render's negative text and the role of every video query row
+/// ([`gen_core_ltx::nag::video_nag_rows`]).
+#[derive(Clone, Copy)]
+pub(crate) struct LtxVideoNag<'a> {
+    pub(crate) text: &'a LtxNagText,
+    pub(crate) rows: &'a [candle_gen::gen_core::nag::NagSpan],
+}
+
+/// The NAG roles of a conditioned video token state's rows: its generated grid rows and
+/// generated-keyframe slots are targets, its in-place and appended conditioning rows are shared
+/// ([`gen_core_ltx::nag::video_nag_rows`]).
+pub(crate) fn video_nag_rows_for_state(
+    state: &crate::conditioning::VideoTokenState,
+) -> Result<Vec<candle_gen::gen_core::nag::NagSpan>> {
+    let batch = state.denoise_mask.dim(0)?;
+    let values = state
+        .denoise_mask
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let slots = state.generated_keyframe_layout.as_ref().map(|layout| {
+        layout.first_token
+            ..layout.first_token + layout.tokens_per_keyframe * layout.pixel_frame_indices.len()
+    });
+    gen_core_ltx::nag::video_nag_rows_batched(&values, batch, state.target_tokens, slots)
+        .map_err(|err| candle_gen::candle_core::Error::Msg(err.to_string()))
+}
+
+/// The per-forward form of an [`LtxVideoNag`] the blocks read: the negative context at the stream
+/// dtype and batch, the packed-row layout and the controls.
+#[derive(Clone, Copy)]
+struct VideoTextNag<'a> {
+    context: &'a Tensor,
+    layout: &'a candle_gen::gen_core::nag::NagLayout,
+    config: &'a candle_gen::gen_core::NagConfig,
+}
+
+/// Bind `nag` to a forward over `video_rows` query rows attending `positive` (`[B, Lp, D]`): the
+/// negative context cast and broadcast to the positive's dtype and batch, and the layout.
+fn prepare_video_nag(
+    nag: Option<LtxVideoNag<'_>>,
+    positive: &Tensor,
+    video_rows: usize,
+) -> Result<Option<(Tensor, candle_gen::gen_core::nag::NagLayout)>> {
+    // phi 0 or alpha 0 is the exact bypass: the unguided call, no negative work.
+    let Some(nag) = nag.filter(|nag| nag.text.config.is_active()) else {
+        return Ok(None);
+    };
+    let (b, positive_rows, width) = positive.dims3()?;
+    let negative = nag.text.video_context.to_dtype(positive.dtype())?;
+    let (nb, negative_rows, nwidth) = negative.dims3()?;
+    if nwidth != width || (nb != b && nb != 1) {
+        return Err(candle_gen::candle_core::Error::Msg(format!(
+            "ltx NAG: negative video context {:?} does not match the positive {:?}",
+            negative.dims(),
+            positive.dims()
+        )));
+    }
+    let negative = if nb == b {
+        negative
+    } else {
+        negative
+            .broadcast_as((b, negative_rows, width))?
+            .contiguous()?
+    };
+    let layout = gen_core_ltx::nag::video_text_nag_layout(nag.rows, positive_rows, negative_rows)
+        .map_err(|err| candle_gen::candle_core::Error::Msg(err.to_string()))?;
+    if layout.query_rows() != video_rows {
+        return Err(candle_gen::candle_core::Error::Msg(format!(
+            "ltx NAG: {} declared video rows for a {video_rows}-row video stream",
+            layout.query_rows()
+        )));
+    }
+    Ok(Some((negative, layout)))
 }
 
 #[cfg(test)]
@@ -2498,6 +2684,264 @@ pub(crate) mod tests {
             "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::ltx_2_3_resident_vs_optimized_s_d_a_t_and_staged_te_parity"
         );
     }
+
+    fn nag_max_abs_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a.to_dtype(DType::F32).unwrap() - b.to_dtype(DType::F32).unwrap())
+            .unwrap()
+            .abs()
+            .unwrap()
+            .max_all()
+            .unwrap()
+            .to_scalar::<f32>()
+            .unwrap()
+    }
+
+    fn nag_rows(t: &Tensor, rows: std::ops::Range<usize>) -> Tensor {
+        t.narrow(1, rows.start, rows.len()).unwrap()
+    }
+
+    /// The linear two-branch NAG regime (alpha 1, tau at its ceiling so no row clamps): guided =
+    /// pos + phi*(pos - neg).
+    fn linear_nag(phi: f32, alpha: f32) -> candle_gen::gen_core::NagConfig {
+        candle_gen::gen_core::NagConfig {
+            negative_prompt: "static, blurry".into(),
+            phi,
+            tau: 20.0,
+            alpha,
+        }
+    }
+
+    /// SW-7522 AC2 on the Candle LTX AudioVideo DiT, weight-free (tiny synthetic f32 weights):
+    ///
+    /// 1. The video text cross-attention through the shared NAG op guides exactly the target video
+    ///    rows (two-branch oracle, phi 0.5: 1.5*pos - 0.5*neg) and returns the positive-only result on the shared conditioning
+    ///    rows.
+    /// 2. In a whole joint forward over a conditioned token state (an in-place first frame, two
+    ///    generated rows, an appended IC/control clip row and a DFR generated-keyframe slot), only
+    ///    the generated rows and the slot move; the conditioning rows keep the unguided velocity.
+    /// 3. Audio is never guided: with the cross-modal attention isolated, the audio velocity is
+    ///    bit-identical with NAG on (it changes otherwise only through V2A reading guided video).
+    /// 4. The video-only (DFR tile / dev video) and uniform-sigma text-to-video forwards guide too.
+    /// 5. phi 0 and alpha 0 are bit-identical to no NAG on every forward.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning() {
+        use crate::conditioning::VideoTokenState;
+        use candle_gen::gen_core::nag::NagSpan;
+
+        let dev = Device::Cpu;
+        let cfg = tiny_cfg_25();
+        let dit = AvDiT::new(
+            VarBuilder::from_tensors(weights(&cfg, &dev), DType::F32, &dev),
+            &cfg,
+        )
+        .unwrap();
+        let scales = ScaleContext::new();
+
+        // 1. The attention call itself.
+        let AvBlocks::Resident(blocks) = &dit.blocks else {
+            panic!("resident tiny AvDiT");
+        };
+        let attn2 = &blocks[0].attn2;
+        let x = Tensor::randn(0f32, 1f32, (1, 4, 12), &dev).unwrap();
+        let positive = Tensor::randn(0f32, 1f32, (1, 3, 12), &dev).unwrap();
+        let negative = Tensor::randn(0f32, 1f32, (1, 2, 12), &dev).unwrap();
+        let rows = [NagSpan::shared(1), NagSpan::target(2), NagSpan::shared(1)];
+        let layout = gen_core_ltx::nag::video_text_nag_layout(&rows, 3, 2).unwrap();
+        let config = linear_nag(0.5, 1.0);
+        let call = VideoTextNag {
+            context: &negative,
+            layout: &layout,
+            config: &config,
+        };
+        let positive_only =
+            __model_proof_output!(attn2.forward(&x, Some(&positive), None, None, &scales)).unwrap();
+        let negative_only = attn2
+            .forward(&x, Some(&negative), None, None, &scales)
+            .unwrap();
+        let guided =
+            __model_proof_output!(attn2.forward_nag(&x, &positive, &call, &negative, &scales))
+                .unwrap();
+        let oracle = ((&positive_only * 1.5).unwrap() - (&negative_only * 0.5).unwrap()).unwrap();
+        assert!(
+            nag_max_abs_diff(&nag_rows(&guided, 1..3), &nag_rows(&oracle, 1..3)) < 1e-4,
+            "target rows follow the two-branch oracle"
+        );
+        assert!(nag_max_abs_diff(&nag_rows(&guided, 1..3), &nag_rows(&positive_only, 1..3)) > 1e-3);
+        for shared in [0..1, 3..4] {
+            assert!(
+                nag_max_abs_diff(
+                    &nag_rows(&guided, shared.clone()),
+                    &nag_rows(&positive_only, shared)
+                ) < 1e-5,
+                "conditioning rows keep the positive-only result"
+            );
+        }
+
+        // 2./3. A whole joint forward over a conditioned token state.
+        let sigma = 0.6f32;
+        let mask = Tensor::from_vec(vec![0f32, 1., 1., 0., 1.], (1, 5, 1), &dev).unwrap();
+        let state = VideoTokenState {
+            latent: Tensor::randn(0f32, 1f32, (1, 5, 8), &dev).unwrap(),
+            clean_latent: Tensor::zeros((1, 5, 8), DType::F32, &dev).unwrap(),
+            denoise_mask: mask.clone(),
+            positions: Tensor::from_vec(
+                vec![
+                    0f32, 1., 1., 2., 1., 2., 0., 1., 2., 3., // time
+                    0., 1., 0., 1., 0., 1., 0., 1., 0., 1., // height
+                    0., 1., 1., 2., 0., 1., 1., 2., 0., 1., // width
+                ],
+                (1, 3, 5, 2),
+                &dev,
+            )
+            .unwrap(),
+            target_tokens: 3,
+            keyframes_mask: Some(
+                Tensor::from_vec(vec![0f32, 0., 0., 0., 1.], (1, 5, 1), &dev).unwrap(),
+            ),
+            generated_keyframe_layout: Some(gen_core_ltx::ltx_dfr::GeneratedKeyframeLayout {
+                pixel_frame_indices: vec![8],
+                tokens_per_keyframe: 1,
+                first_token: 4,
+            }),
+        };
+        let state_rows = video_nag_rows_for_state(&state).unwrap();
+        assert_eq!(
+            state_rows,
+            vec![
+                NagSpan::shared(1),
+                NagSpan::target(2),
+                NagSpan::shared(1),
+                NagSpan::target(1),
+            ]
+        );
+        let video_timesteps = (mask.squeeze(2).unwrap() * sigma as f64).unwrap();
+        let audio = Tensor::randn(0f32, 1f32, (1, 2, 8), &dev).unwrap();
+        let audio_grid = Tensor::from_vec(vec![0f32, 1., 1., 2.], (1, 1, 2, 2), &dev).unwrap();
+        let video_ctx = Tensor::randn(0f32, 1f32, (1, 3, 12), &dev).unwrap();
+        let audio_ctx = Tensor::randn(0f32, 1f32, (1, 3, 12), &dev).unwrap();
+        let negative_ctx = Tensor::randn(0f32, 1f32, (1, 2, 12), &dev).unwrap();
+        let prepared = dit
+            .prepare_rope(&state.latent, &audio, &state.positions, &audio_grid)
+            .unwrap();
+        let joint = |perturbation: &AvPerturbation, text: Option<&LtxNagText>| {
+            dit.forward_conditioned_prepared_controlled(
+                &state.latent,
+                &audio,
+                &video_timesteps,
+                sigma as f64,
+                &video_ctx,
+                &audio_ctx,
+                &state.positions,
+                &audio_grid,
+                state.keyframes_mask.as_ref(),
+                &prepared,
+                perturbation,
+                &scales,
+                text.map(|text| LtxVideoNag {
+                    text,
+                    rows: &state_rows,
+                }),
+            )
+        };
+        let on_text = LtxNagText::new(negative_ctx.clone(), linear_nag(4.0, 0.25));
+        let (plain_v, plain_a) = joint(&AvPerturbation::none(), None).unwrap();
+        let (guided_v, guided_a) = joint(&AvPerturbation::none(), Some(&on_text)).unwrap();
+        for target in [1..3, 4..5] {
+            assert!(
+                nag_max_abs_diff(
+                    &nag_rows(&guided_v, target.clone()),
+                    &nag_rows(&plain_v, target)
+                ) > 1e-4,
+                "generated rows and the generated-keyframe slot are guided"
+            );
+        }
+        for shared in [0..1, 3..4] {
+            assert!(
+                nag_max_abs_diff(
+                    &nag_rows(&guided_v, shared.clone()),
+                    &nag_rows(&plain_v, shared)
+                ) < 1e-5,
+                "first-frame and appended control rows are not guided"
+            );
+        }
+        // Audio only hears guided video through V2A; isolated, it is untouched.
+        assert!(nag_max_abs_diff(&guided_a, &plain_a) > 0.0);
+        let isolated = AvPerturbation::modality_isolated();
+        let (_, iso_plain_a) = joint(&isolated, None).unwrap();
+        let (iso_guided_v, iso_guided_a) = joint(&isolated, Some(&on_text)).unwrap();
+        assert_eq!(
+            nag_max_abs_diff(&iso_guided_a, &iso_plain_a),
+            0.0,
+            "audio tokens are never guided"
+        );
+        assert!(nag_max_abs_diff(&nag_rows(&iso_guided_v, 1..3), &nag_rows(&plain_v, 1..3)) > 0.0);
+
+        // 4. The video-only conditioned forward (DFR tiles, dev video) and uniform t2v.
+        let video_only = |text: Option<&LtxNagText>| {
+            dit.forward_video_only_conditioned_controlled(
+                &state.latent,
+                &video_timesteps,
+                &video_ctx,
+                &state.positions,
+                state.keyframes_mask.as_ref(),
+                &AvPerturbation::none(),
+                &scales,
+                text.map(|text| LtxVideoNag {
+                    text,
+                    rows: &state_rows,
+                }),
+            )
+            .unwrap()
+        };
+        let vo_plain = video_only(None);
+        let vo_guided = video_only(Some(&on_text));
+        assert!(nag_max_abs_diff(&nag_rows(&vo_guided, 1..3), &nag_rows(&vo_plain, 1..3)) > 1e-4);
+        assert!(nag_max_abs_diff(&nag_rows(&vo_guided, 0..1), &nag_rows(&vo_plain, 0..1)) < 1e-5);
+        let t2v_latent = Tensor::randn(0f32, 1f32, (1, 2, 8), &dev).unwrap();
+        let t2v_grid = Tensor::from_vec(
+            vec![0f32, 1., 1., 2., 0., 1., 0., 1., 0., 1., 1., 2.],
+            (1, 3, 2, 2),
+            &dev,
+        )
+        .unwrap();
+        let t2v_rope = dit
+            .prepare_rope(&t2v_latent, &audio, &t2v_grid, &audio_grid)
+            .unwrap();
+        let t2v = |text: Option<&LtxNagText>| {
+            dit.forward_prepared(
+                &t2v_latent,
+                &audio,
+                0.7,
+                &video_ctx,
+                &audio_ctx,
+                &t2v_grid,
+                &audio_grid,
+                &t2v_rope,
+                &scales,
+                text,
+            )
+            .unwrap()
+        };
+        let (t2v_plain, _) = t2v(None);
+        let (t2v_guided, _) = t2v(Some(&on_text));
+        assert!(nag_max_abs_diff(&t2v_guided, &t2v_plain) > 1e-4);
+
+        // 5. The exact bypass.
+        for off in [linear_nag(0.0, 0.25), linear_nag(4.0, 0.0)] {
+            let off = LtxNagText::new(negative_ctx.clone(), off);
+            let (off_v, off_a) = joint(&AvPerturbation::none(), Some(&off)).unwrap();
+            assert_eq!(nag_max_abs_diff(&off_v, &plain_v), 0.0);
+            assert_eq!(nag_max_abs_diff(&off_a, &plain_a), 0.0);
+            assert_eq!(nag_max_abs_diff(&video_only(Some(&off)), &vo_plain), 0.0);
+            assert_eq!(nag_max_abs_diff(&t2v(Some(&off)).0, &t2v_plain), 0.0);
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::video_text_nag_guides_only_generated_video_rows_not_audio_or_conditioning"
+        );
+    }
 }
 
 /// `4·scale-shift + 1·gate` cross-modal adaLN values from the pre-split tables → `(scale_a2v,
@@ -2865,7 +3309,14 @@ impl AvBlock {
 
         let ca = ada_values(sst, a.ts_emb, 6, 9)?;
         let norm_ca = ltx_rms_adaln(&x, self.eps, &ca[1], &ca[0])?;
-        let cross = attn2.forward(&norm_ca, Some(&context), None, None, a.scales)?;
+        let cross = match &a.nag {
+            // The negative context takes the same per-block prompt modulation as the positive.
+            Some(nag) => {
+                let negative = modulate(nag.context, &p[1], &p[0])?;
+                attn2.forward_nag(&norm_ca, &context, nag, &negative, a.scales)?
+            }
+            None => attn2.forward(&norm_ca, Some(&context), None, None, a.scales)?,
+        };
         gated(&x, &cross, &ca[2])
     }
 
@@ -3762,6 +4213,7 @@ impl AvDiT {
             audio_grid,
             &prepared,
             &ScaleContext::new(),
+            None,
         )
     }
 
@@ -3846,6 +4298,7 @@ impl AvDiT {
             &a_ts,
             &AvPerturbation::none(),
             scales,
+            None,
         )
     }
 
@@ -3861,6 +4314,7 @@ impl AvDiT {
         audio_grid: &Tensor,
         prepared: &PreparedAvRope,
         scales: &ScaleContext<'_>,
+        nag: Option<&LtxNagText>,
     ) -> Result<(Tensor, Tensor)> {
         let audio = self.require_audio()?;
         prepared.request.validate(
@@ -3876,6 +4330,10 @@ impl AvDiT {
 
         let v_ts = self.video.ts_embeds(sigma, ts_mult, b, device, scales)?;
         let a_ts = audio.ts_embeds(sigma, ts_mult, b, device, scales)?;
+        // A uniform-sigma forward is unconditioned text-to-video: every video row is generated.
+        let video_rows = [candle_gen::gen_core::nag::NagSpan::target(
+            video_latent.dim(1)?,
+        )];
 
         self.forward_with_ts(
             video_latent,
@@ -3888,6 +4346,10 @@ impl AvDiT {
             &a_ts,
             &AvPerturbation::none(),
             scales,
+            nag.map(|text| LtxVideoNag {
+                text,
+                rows: &video_rows,
+            }),
         )
     }
 
@@ -3917,6 +4379,7 @@ impl AvDiT {
             audio_grid,
             video_keyframes_mask,
             &ScaleContext::new(),
+            None,
         )
     }
 
@@ -3933,6 +4396,7 @@ impl AvDiT {
         audio_grid: &Tensor,
         video_keyframes_mask: Option<&Tensor>,
         scales: &ScaleContext<'_>,
+        nag: Option<LtxVideoNag<'_>>,
     ) -> Result<(Tensor, Tensor)> {
         let prepared = self.prepare_rope(video_latent, audio_latent, video_grid, audio_grid)?;
         self.forward_conditioned_prepared(
@@ -3947,6 +4411,7 @@ impl AvDiT {
             video_keyframes_mask,
             &prepared,
             scales,
+            nag,
         )
     }
 
@@ -3964,6 +4429,7 @@ impl AvDiT {
         video_keyframes_mask: Option<&Tensor>,
         prepared: &PreparedAvRope,
         scales: &ScaleContext<'_>,
+        nag: Option<LtxVideoNag<'_>>,
     ) -> Result<(Tensor, Tensor)> {
         self.forward_conditioned_prepared_controlled(
             video_latent,
@@ -3978,6 +4444,7 @@ impl AvDiT {
             prepared,
             &AvPerturbation::none(),
             scales,
+            nag,
         )
     }
 
@@ -3998,6 +4465,7 @@ impl AvDiT {
         prepared: &PreparedAvRope,
         perturbation: &AvPerturbation,
         scales: &ScaleContext<'_>,
+        nag: Option<LtxVideoNag<'_>>,
     ) -> Result<(Tensor, Tensor)> {
         self.forward_conditioned_prepared_timed(
             video_latent,
@@ -4013,6 +4481,7 @@ impl AvDiT {
             prepared,
             perturbation,
             scales,
+            nag,
         )
     }
 
@@ -4032,6 +4501,7 @@ impl AvDiT {
         prepared: &PreparedAvRope,
         perturbation: &AvPerturbation,
         scales: &ScaleContext<'_>,
+        nag: Option<LtxVideoNag<'_>>,
     ) -> Result<(Tensor, Tensor)> {
         prepared.request.validate(
             self.load_id,
@@ -4076,6 +4546,7 @@ impl AvDiT {
             &a_ts,
             perturbation,
             scales,
+            nag,
         )
     }
 
@@ -4092,6 +4563,7 @@ impl AvDiT {
         a_ts: &AvTs,
         perturbation: &AvPerturbation,
         scales: &ScaleContext<'_>,
+        nag: Option<LtxVideoNag<'_>>,
     ) -> Result<(Tensor, Tensor)> {
         let (v_vel, a_vel, _) = self.forward_with_ts_and_hooks(
             video_latent,
@@ -4104,6 +4576,7 @@ impl AvDiT {
             a_ts,
             perturbation,
             scales,
+            nag,
             None,
             &mut candle_gen::block_stack::NoopBlockHooks,
         )?;
@@ -4131,6 +4604,7 @@ impl AvDiT {
         a_ts: &AvTs,
         perturbation: &AvPerturbation,
         scales: &ScaleContext<'_>,
+        nag: Option<LtxVideoNag<'_>>,
         stack_config: Option<candle_gen::block_stack::BlockStackConfig>,
         hooks: &mut H,
     ) -> Result<(
@@ -4161,6 +4635,7 @@ impl AvDiT {
             .forward_with_scales(&audio_latent.to_dtype(audio.dtype)?, scales)?;
         let v_ctx = video_context.to_dtype(self.video.dtype)?;
         let a_ctx = audio_context.to_dtype(audio.dtype)?;
+        let video_nag = prepare_video_nag(nag, &v_ctx, vx.dim(1)?)?;
 
         let va = AvStreamArgs {
             scales,
@@ -4173,6 +4648,13 @@ impl AvDiT {
             cross_sin: &prepared.vc_sin,
             cross_ss_ts: v_ts.cross_ss_ts.as_ref(),
             cross_gate_ts: v_ts.cross_gate_ts.as_ref(),
+            nag: nag
+                .zip(video_nag.as_ref())
+                .map(|(nag, (context, layout))| VideoTextNag {
+                    context,
+                    layout,
+                    config: &nag.text.config,
+                }),
         };
         let aa = AvStreamArgs {
             scales,
@@ -4185,6 +4667,7 @@ impl AvDiT {
             cross_sin: &prepared.ac_sin,
             cross_ss_ts: a_ts.cross_ss_ts.as_ref(),
             cross_gate_ts: a_ts.cross_gate_ts.as_ref(),
+            nag: None,
         };
 
         let stack = candle_gen::block_stack::CandleBlockStack::new(self.block_stack_layout())
@@ -4313,6 +4796,7 @@ impl AvDiT {
             cross_sin: &ctx.sin,
             cross_ss_ts: None,
             cross_gate_ts: None,
+            nag: None,
         };
         let hidden = block.self_and_text(
             hidden,
@@ -4514,6 +4998,7 @@ impl AvDiT {
             cross_sin: &a_sin,
             cross_ss_ts: a_ts.cross_ss_ts.as_ref(),
             cross_gate_ts: a_ts.cross_gate_ts.as_ref(),
+            nag: None,
         };
         let AvBlocks::Resident(blocks) = &self.blocks else {
             return Err(candle_gen::candle_core::Error::Msg(
@@ -4585,6 +5070,7 @@ impl AvDiT {
             cross_sin: &a_sin,
             cross_ss_ts: a_ts.cross_ss_ts.as_ref(),
             cross_gate_ts: a_ts.cross_gate_ts.as_ref(),
+            nag: None,
         };
         let AvBlocks::Resident(blocks) = &self.blocks else {
             return Err(candle_gen::candle_core::Error::Msg(
@@ -4628,6 +5114,7 @@ impl AvDiT {
             video_keyframes_mask,
             &AvPerturbation::none(),
             &ScaleContext::new(),
+            None,
         )
     }
 
@@ -4644,6 +5131,7 @@ impl AvDiT {
         video_keyframes_mask: Option<&Tensor>,
         perturbation: &AvPerturbation,
         scales: &ScaleContext<'_>,
+        nag: Option<LtxVideoNag<'_>>,
     ) -> Result<Tensor> {
         let b = video_latent.dim(0)?;
         if video_timesteps.dims2()? != (b, video_latent.dim(1)?) {
@@ -4678,6 +5166,7 @@ impl AvDiT {
             video_keyframes_mask,
         )?;
         let v_ctx = video_context.to_dtype(self.video.dtype)?;
+        let video_nag = prepare_video_nag(nag, &v_ctx, vx.dim(1)?)?;
         // The video-only path never consumes the cross-modal fields; reuse the self-RoPE tensors.
         let va = AvStreamArgs {
             scales,
@@ -4690,6 +5179,13 @@ impl AvDiT {
             cross_sin: &v_sin,
             cross_ss_ts: None,
             cross_gate_ts: None,
+            nag: nag
+                .zip(video_nag.as_ref())
+                .map(|(nag, (context, layout))| VideoTextNag {
+                    context,
+                    layout,
+                    config: &nag.text.config,
+                }),
         };
         let stack = candle_gen::block_stack::CandleBlockStack::new(self.block_stack_layout())
             .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;

@@ -15,6 +15,7 @@ use mlx_gen::codecs::kl2d::{
     bounded_vae_attention_plan, unpatchify_nhwc_patch_first, AutoencoderKl2d, Kl2dHooks,
 };
 use mlx_gen::driver::{run_mlx_driver_slices, DriverRunState, SliceSpec, StepHooks};
+use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::gen_core::{self, BoundaryState, FamilyDriverSpec, ModelBinding, PreviewSupport};
 use mlx_gen::tokenizer::TextTokenizer;
 use mlx_gen::{
@@ -59,16 +60,28 @@ pub fn route() -> gen_core::RouteRecord {
         mlx_gen::ConditioningKind::Reference,
         mlx_gen::ConditioningKind::MultiReference,
     ];
-    route.structure.denoiser = ModelBinding::family_driver(FamilyDriverSpec::new(
-        ideogram_euler_driver_support(DRIVER_ID),
-    ));
+    // Dev guidance defaults to 1.0, which is CFG off.
+    route.structure.denoiser = ModelBinding::family_driver(
+        FamilyDriverSpec::new(ideogram_euler_driver_support(DRIVER_ID)).with_nag(
+            crate::config::nag_capability(crate::config::NAG_CFG_OFF_GUIDANCE),
+        ),
+    );
     route.structure.latent_codec.output_latent_space = None;
     route.structure.latent_codec.normalization = Some(gen_core::LatentNormalization::PerChannel(
         gen_core::LatentNormalizationStats::from_vectors(MODEL_ID, &LATENT_SHIFT, &LATENT_SCALE),
     ));
     route.structure.upsamplers = Default::default();
+    // Dev admits plain transformer LoRA only (no LoKr), routed through the same canonical
+    // Ideogram table as the 4.0 routes and the Candle Dev twin: PEFT `transformer.` keys strip to
+    // the native DiT module paths `adapters::dev_adapters` installs onto.
     route.structure.adapters =
-        gen_core::AdapterSurface::lora_only(gen_core::AdapterInstallPolicy::ForwardResidual);
+        gen_core::AdapterSurface::lora_only(gen_core::AdapterInstallPolicy::ForwardResidual)
+            .with_routing(gen_core::CanonicalAdapterRouting::new(
+                "ideogram-mlx",
+                "transformer",
+                gen_core::adapter_routing::families::ideogram_alias_table(),
+                true,
+            ));
     route.structure.residency.lifetime_graph[1].components = vec!["ideogram_4_6_dit", "flux2_ae"];
     route.structure.weight_plan.supported_quants = &[gen_core::Quant::Q4, gen_core::Quant::Q8];
     route.structure.weight_plan.plan = Some(crate::weight_plan::ideogram_46_weight_plan(MODEL_ID));
@@ -328,6 +341,8 @@ impl Ideogram46 {
             attention_plan: memory_strategy::attention_plan(req),
             decode_tiling: tiling.as_ref(),
             block_window: window,
+            // Dev carries its NAG caption through `render`.
+            nag: None,
         };
         let lifetimes = memory_strategy::component_lifetimes(MODEL_ID)?;
         let output = self
@@ -352,24 +367,39 @@ impl Ideogram46 {
                     } else {
                         None
                     };
-                    Ok((conditional, empty))
+                    // NAG (SW-7519): the negative caption is framed like the prompt.
+                    let negative = match req
+                        .negative_conditioning_prompt(false)
+                        .filter(|_| req.active_nag().is_some())
+                    {
+                        Some(negative) => {
+                            let ids = self.tokenizer.encode_ids(
+                                &format_prompt(negative, !plan.references.is_empty()),
+                                false,
+                            )?;
+                            validate_text_tokens(ids.len())?;
+                            Some(encode_prompt(encoder, &ids)?)
+                        }
+                        None => None,
+                    };
+                    Ok((conditional, empty, negative))
                 },
                 |bundle| {
-                    if let Some((conditional, empty)) = bundle {
+                    if let Some((conditional, empty, negative)) = bundle {
                         mlx_gen::exec_policy::materialize(conditional)?;
-                        if let Some(empty) = empty {
-                            mlx_gen::exec_policy::materialize(empty)?;
+                        for extra in [empty, negative].into_iter().flatten() {
+                            mlx_gen::exec_policy::materialize(extra)?;
                         }
                     }
                     Ok(())
                 },
-                |components, (conditional, empty), progress| {
+                |components, (conditional, empty, negative), progress| {
                     render(
                         &components.dit,
                         &components.vae,
                         req,
                         &plan,
-                        (&conditional, empty.as_ref()),
+                        (&conditional, empty.as_ref(), negative.as_ref()),
                         options,
                         progress,
                     )
@@ -387,6 +417,17 @@ impl Generator for Ideogram46 {
 
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
         self.validated(req).map(|_| ()).map_err(Into::into)
+    }
+
+    /// SW-7522: price active NAG at the canvas and packed reference rows `plan_request` renders.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        gen_core_family::ideogram_4_6::ideogram_4_6_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+        )
     }
 
     fn generate(
@@ -455,6 +496,15 @@ impl Generator for Ideogram46 {
         self.generate_with_memory_execution(req, None, None, progress)
     }
 
+    fn generate_with_report(
+        &self,
+        req: &GenerationRequest,
+        progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let output = mlx_gen::image_execution::without_capture(|| self.run(req, None, progress))?;
+        self.report(req, output)
+    }
+
     fn generate_with_memory_execution(
         &self,
         req: &GenerationRequest,
@@ -477,9 +527,26 @@ impl Generator for Ideogram46 {
                 let mut progress =
                     |event| mlx_gen::image_execution::without_capture(|| progress(event));
                 let output = self.run(req, execution, &mut progress)?;
-                Ok(gen_core::GenerationReport::from_output(output))
+                self.report(req, output)
             },
         )
+    }
+}
+
+impl Ideogram46 {
+    /// The report of one render, with the NAG receipt (SW-7519) from the declared capability.
+    fn report(
+        &self,
+        req: &GenerationRequest,
+        output: GenerationOutput,
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = crate::model::nag_report(
+            &self.descriptor,
+            req,
+            req.steps.unwrap_or(DEFAULT_STEPS) as usize,
+        )?;
+        Ok(report)
     }
 }
 
@@ -503,11 +570,13 @@ pub(crate) fn render(
     vae: &AutoencoderKl2d,
     req: &GenerationRequest,
     plan: &Plan<'_>,
-    text: (&Array, Option<&Array>),
+    text: (&Array, Option<&Array>, Option<&Array>),
     options: IdeogramRunOptions<'_>,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<GenerationOutput> {
-    let (text, empty) = text;
+    let (text, empty, negative) = text;
+    // NAG (SW-7519): the negative caption joins the conditional sequence; CFG does not run.
+    let nag = req.active_nag().zip(negative);
     let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let (width, height) = plan.generation_size;
     let (grid_h, grid_w) = (
@@ -515,7 +584,12 @@ pub(crate) fn render(
         (width / OUTPUT_STRIDE) as i32,
     );
     let num_text = text.shape()[1] as usize;
-    let positions = packed_position_ids(plan, num_text, grid_h, grid_w);
+    let mut positions = packed_position_ids(plan, num_text, grid_h, grid_w);
+    if let Some((_, negative)) = nag {
+        // The negative caption restarts at the origin, as it would alone: the output image sits at a
+        // fixed offset. Shared references keep the positive caption's positions. Mirrors Candle.
+        positions.extend((0..negative.shape()[1]).map(|i| [i; 3]));
+    }
     let attention_plan = dit_attention_plan(options.attention_plan, positions.len(), &req.cancel);
     let position_ids = Array::from_slice(positions.as_flattened(), &[1, positions.len() as i32, 3]);
     let mut references = Vec::with_capacity(plan.references.len());
@@ -533,8 +607,27 @@ pub(crate) fn render(
         _ => Some(concatenate_axis(&references.iter().collect::<Vec<_>>(), 1)?),
     };
     let image_tokens = grid_h * grid_w;
-    let prep = dit.prepare_46(text, reference_tokens.as_ref(), &position_ids, image_tokens)?;
+    let prep = dit.prepare_46_guided(
+        text,
+        nag.map(|(_, negative)| negative),
+        reference_tokens.as_ref(),
+        &position_ids,
+        image_tokens,
+    )?;
+    let nag_layout = nag
+        .map(|(_, negative)| {
+            crate::transformer::model::nag_layout(
+                num_text,
+                reference_tokens
+                    .as_ref()
+                    .map_or(0, |tokens| tokens.shape()[1]) as usize,
+                image_tokens as usize,
+                negative.shape()[1] as usize,
+            )
+        })
+        .transpose()?;
     let uncond = empty
+        .filter(|_| nag.is_none())
         .map(|empty| {
             let positions =
                 crate::dev::position_ids(vec![], empty.shape()[1] as usize, grid_h, grid_w);
@@ -546,6 +639,9 @@ pub(crate) fn render(
         dit,
         uncond: uncond.as_ref(),
         prep: &prep,
+        nag: nag
+            .zip(nag_layout.as_ref())
+            .map(|((config, _), layout)| AttnNag { layout, config }),
         options: IdeogramRunOptions {
             attention_plan,
             ..options
@@ -805,6 +901,8 @@ impl Kl2dHooks for VaeAttention<'_> {
 struct DevForward<'a> {
     dit: &'a Ideogram4Transformer,
     prep: &'a PreparedConditioning,
+    /// NAG (SW-7519) over `[caption, references, image, negative caption]`.
+    nag: Option<AttnNag<'a>>,
     uncond: Option<&'a PreparedConditioning>,
     options: IdeogramRunOptions<'a>,
     cancel: &'a gen_core::CancelFlag,
@@ -813,7 +911,7 @@ struct DevForward<'a> {
 impl IdeogramVelocityForward for DevForward<'_> {
     fn predict_cond(&self, z: &Array, t: f32, _step: usize) -> Result<Array> {
         // The unpadded single-prompt sequence has only one attention segment.
-        self.dit.forward_prepared_with_options(
+        self.dit.forward_prepared_guided(
             z,
             &Array::from_slice(&[t], &[1]),
             self.prep,
@@ -822,6 +920,7 @@ impl IdeogramVelocityForward for DevForward<'_> {
             self.options
                 .block_window
                 .map(|window| (window, self.cancel)),
+            self.nag,
         )
     }
 
@@ -993,6 +1092,63 @@ mod tests {
                 assert_eq!(flat[packed], expected);
             }
         });
+    }
+
+    /// SW-7522: the provider prices active NAG through the shared planner, so a 0×0 request costs
+    /// its first reference's snapped canvas and rows rather than one row of each.
+    #[test]
+    fn dev_nag_workspace_prices_the_planned_canvas_and_reference_rows() {
+        let nag_request = |width, height| {
+            let mut req = GenerationRequest {
+                prompt: "Edit the first image".into(),
+                width,
+                height,
+                ..Default::default()
+            };
+            req.conditioning.push(mlx_gen::Conditioning::Reference {
+                image: Image {
+                    width: 1000,
+                    height: 700,
+                    pixels: vec![9; 1000 * 700 * 3],
+                },
+                strength: None,
+            });
+            req.features.nag = Some(gen_core::NagConfig {
+                negative_prompt: "blur".into(),
+                ..Default::default()
+            });
+            req
+        };
+        let capabilities = descriptor().capabilities;
+        let price = |req: &GenerationRequest| {
+            gen_core_family::ideogram_4_6::ideogram_4_6_nag_workspace_bytes(&capabilities, req)
+                .unwrap()
+        };
+        let auto = nag_request(0, 0);
+        let priced = price(&auto).expect("active NAG is priced");
+        assert_eq!(Some(priced), price(&nag_request(992, 672)));
+        assert_eq!(
+            Some(priced),
+            gen_core::nag_request_workspace_bytes(
+                &capabilities,
+                &auto,
+                gen_core::NagRequestShape::of(&auto)
+                    .with_canvas(992, 672)
+                    .with_reference_tokens(31 * 21),
+            )
+            .unwrap()
+        );
+        let default = gen_core::nag_request_workspace_bytes(
+            &capabilities,
+            &auto,
+            gen_core::NagRequestShape::of(&auto),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(priced > default);
+        let mut inactive = auto;
+        inactive.features.nag = None;
+        assert_eq!(price(&inactive), None);
     }
 
     #[test]

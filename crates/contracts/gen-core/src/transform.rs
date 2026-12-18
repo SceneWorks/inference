@@ -79,6 +79,23 @@ pub trait Transform {
     }
 }
 
+/// Model-specific options for Kandinsky ImageSR 2.0 (`kandinsky_imagesr_2`).
+///
+/// Every field is optional; omitted fields resolve to the loaded bundle's calibrated defaults.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KandinskyImageSrOptions {
+    /// Calibrated creativity preset `0..=8` (default `4`). Mutually exclusive with `one_step_t`.
+    pub creativity: Option<u8>,
+    /// Raw flow timestep in `(0.0, 1.0)`. Mutually exclusive with `creativity`.
+    pub one_step_t: Option<f32>,
+    /// Output tile side in pixels (default `1024`; baked checkpoints require `baked_latent_size * 8`).
+    pub tile_size: Option<u32>,
+    /// Low-quality tile overlap fraction in `[0.0, 1.0)` (default `0.25`).
+    pub overlap: Option<f32>,
+    /// Number of tiles evaluated together per model call (default `1`).
+    pub tile_batch_size: Option<u32>,
+}
+
 /// A transform request — `Default`-able like [`GenerationRequest`](crate::generator::GenerationRequest).
 #[derive(Clone, Debug, Default)]
 pub struct TransformRequest {
@@ -102,6 +119,9 @@ pub struct TransformRequest {
     /// Optional request-scoped memory strategy controls (e.g. bounded attention on Iris-3B
     /// restoration, `SW-7439` / OPT-12). `None` keeps the provider's default execution path.
     pub memory: Option<crate::GenerationMemory>,
+    /// Model-specific options for Kandinsky ImageSR 2.0 (`kandinsky_imagesr_2`). `None` uses the
+    /// bundle's calibrated defaults.
+    pub kandinsky_imagesr: Option<KandinskyImageSrOptions>,
     pub cancel: CancelFlag,
 }
 

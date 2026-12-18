@@ -28,6 +28,8 @@ image = { workspace = true, optional = true }
 mlx-gen-perceptual = { path = "../mlx-gen-perceptual", optional = true }
 sceneworks-gen-core-train = { workspace = true }
 sceneworks-gen-core-memory-wan = { workspace = true }
+# Shared tensor-free Wan NAG declarations (SW-7522).
+sceneworks-gen-core-family = { workspace = true }
 
 [features]
 model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-perceptual?/model-inference-proof", "sceneworks-gen-core-train/model-inference-proof"]

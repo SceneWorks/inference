@@ -5,7 +5,7 @@
 //! ```text
 //! SENSENOVA_TIER_DIR=<tier root (flat: model.safetensors, config.json, tokenizer files)> \
 //! SENSENOVA_TIER_ID=sensenova_u1_8b|sensenova_u1_8b_fast SENSENOVA_TIER=q4|q8|bf16 \
-//! [SENSENOVA_TIER_ROUTE=<public route, e.g. sensenova_u1_8b_infographic_v2>] \
+//! [SENSENOVA_TIER_ROUTE=<public route, e.g. sensenova_u1_8b_infographic_v3>] \
 //! SENSENOVA_TIER_OUT=<dir for image + report> \
 //!   cargo run --release --features cuda --example sensenova_tier_render -p candle-gen-sensenova
 //! ```
@@ -107,7 +107,7 @@ fn main() {
     let _runtime = candle_gen::quantization_cache::install_runtime_cache_context();
     let mut probe = candle_gen::testkit::VramProbe::start_rendered();
 
-    // The public route the worker resolved (e.g. `sensenova_u1_8b_infographic_v2`); it rides the
+    // The public route the worker resolved (e.g. `sensenova_u1_8b_infographic_v3`); it rides the
     // registry generator `id` and is bound to the tier path's repository identity.
     let route = env("SENSENOVA_TIER_ROUTE").unwrap_or_else(|| id.clone());
     eprintln!(

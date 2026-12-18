@@ -61,7 +61,10 @@ pub fn route_dev_control() -> gen_core::RouteRecord {
         vec![crate::transformer::flux2_controlnet_module_spec()];
     route.structure.denoiser = gen_core::ModelBinding::family_model(
         gen_core::FamilyModelSpec::new("flux2_dev_mmdit_control")
-            .with_pag(crate::config::Flux2Variant::Dev.pag_capability()),
+            .with_pag(crate::config::Flux2Variant::Dev.pag_capability())
+            .with_nag(gen_core_family::flux_embedded_nag_capability(
+                gen_core_family::FLUX2_DEV_NAG_WORKSPACE,
+            )),
     );
     route.structure.upsamplers.components.clear();
     route.structure.adapters.install_policy = gen_core::AdapterInstallPolicy::BaseDenoiserOnly;
@@ -434,6 +437,9 @@ impl Flux2DevControl {
             .capabilities
             .resolve_pag(FLUX2_DEV_CONTROL_ID, req)?;
         mlx_gen::image_execution::policy_debug("flux2.pag", &pag);
+        // Active NAG (dev's guidance is embedded, so CFG is off) encodes its negative caption with
+        // the prompt; the control branch reads the positive caption only.
+        let nag = self.descriptor.capabilities.resolve_nag(req)?;
         let tokenizer = self
             .tokenizer
             .as_ref()
@@ -506,18 +512,25 @@ impl Flux2DevControl {
             // The control variant has no PiD overlay; `use_pid` is inert for the heavy loader.
             req.use_pid(),
             on_progress,
-            |text: &Flux2TextOwned| {
+            |text: &Flux2TextOwned| -> Result<EncodedCaptions> {
                 run.begin_conditioning()?;
-                Self::encode(tokenizer, text, &req.prompt)
+                let (prompt_embeds, text_ids) = Self::encode(tokenizer, text, &req.prompt)?;
+                let negative = nag
+                    .map(|nag| Self::encode(tokenizer, text, &nag.negative_prompt))
+                    .transpose()?;
+                Ok((prompt_embeds, text_ids, negative))
             },
             |encoded| {
-                let Some((prompt_embeds, _text_ids)) = encoded else {
+                let Some((prompt_embeds, _text_ids, negative)) = encoded else {
                     return Ok(());
                 };
                 materialize(prompt_embeds)?;
+                if let Some((negative_embeds, _)) = negative {
+                    materialize(negative_embeds)?;
+                }
                 Ok(())
             },
-            |heavy, (prompt_embeds, text_ids), on_progress| {
+            |heavy, (prompt_embeds, text_ids, negative), on_progress| {
                 let vae = &heavy.vae;
                 // The control context + the clean img2img init latents are constant across steps + the
                 // batch (they depend only on the image + dims, not the per-seed noise) — encode once.
@@ -598,6 +611,16 @@ impl Flux2DevControl {
                                 attention_plan,
                                 block_window,
                                 None,
+                                negative.as_ref().zip(nag).map(
+                                    |((negative, negative_ids), config)| {
+                                        crate::transformer::Flux2Nag {
+                                            negative,
+                                            negative_ids,
+                                            target_rows: latents.shape()[1],
+                                            config,
+                                        }
+                                    },
+                                ),
                             )?;
                             let step_pag = pag
                                 .as_ref()
@@ -620,6 +643,7 @@ impl Flux2DevControl {
                                     attention_plan,
                                     block_window,
                                     Some(layers),
+                                    None,
                                 )?;
                                 Ok(add(
                                     &pos,
@@ -683,6 +707,7 @@ impl Flux2DevControl {
                 let mut report =
                     gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
                 report.pag = pag.map(|p| p.execution_report(executed_steps));
+                report.nag = nag.map(|nag| nag.execution_report(executed_steps));
                 Ok(report)
             },
         )
@@ -692,6 +717,9 @@ impl Flux2DevControl {
         crate::config::DEFAULT_STEPS_DEV
     }
 }
+
+/// The prompt's embeds + ids, and the active NAG negative caption's.
+type EncodedCaptions = (Array, Array, Option<(Array, Array)>);
 
 /// Compile the weights-free FLUX.2-dev control trajectory for `req`.
 pub fn compile_control_trajectory(

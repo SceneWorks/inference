@@ -284,6 +284,17 @@ impl Flux2Variant {
         }
     }
 
+    /// NAG on this variant's routes, as the shared FLUX declaration: klein's `guidance` is
+    /// classifier-free guidance (off at 1.0), dev's is the distilled embedding.
+    pub const fn nag_capability(self) -> candle_gen::gen_core::NagCapability {
+        match self {
+            Self::Klein9b => gen_core_family::flux2_klein_nag_capability(),
+            Self::Dev => gen_core_family::flux_embedded_nag_capability(
+                gen_core_family::FLUX2_DEV_NAG_WORKSPACE,
+            ),
+        }
+    }
+
     pub fn encoder_contract(self) -> candle_gen::gen_core::EncoderContract {
         if self.is_dev() {
             DEV_ENCODER_CONTRACT

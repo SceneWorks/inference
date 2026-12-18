@@ -94,6 +94,7 @@ impl RouteRecord {
             approximation: s.approximation.clone(),
             pag: s.denoiser.pag().cloned(),
             nag: s.denoiser.nag().copied(),
+            nag_selected_default: s.denoiser.nag_selected_default(),
             supports_phases: s.denoiser.supports_multiphase_denoise(),
             supports_low_res_start,
             pass0_requirement: s.conditioning.pass0_requirement,
@@ -155,6 +156,7 @@ impl RouteRecord {
             && s.conditioning.kinds.contains(&ConditioningKind::Reference);
         let supports_expert_switching = s.denoiser.supports_expert_switching();
         let supports_pag = s.denoiser.pag().is_some();
+        let supports_nag = s.denoiser.nag().is_some();
         let min_size = (self.limits.min_size > 0).then_some(self.limits.min_size);
         let has_bounded_attention_strategy = s
             .residency
@@ -196,6 +198,7 @@ impl RouteRecord {
             supports_produced_reference_multipass,
             supports_expert_switching,
             supports_pag,
+            supports_nag,
             supports_guidance: s.sampling.supports_guidance,
             default_executed_steps,
             pixel_stride,

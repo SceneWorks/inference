@@ -7,11 +7,10 @@
 //!    epic-16624 sixteen-channel constants `mlx-gen-flux` committed.
 //!    [`the_flux1_family_ships_one_learned_vae_in_three_containers`] is the reuse gate, and it has to
 //!    be a *tensor* comparison rather than a hash equality three times over: the fit donor is a
-//!    q4-packed diffusers container, the shipped Chroma/FLUX.1 diffusers container is plain bf16, and
+//!    q4-packed diffusers container, the shipped FLUX.1 diffusers container is plain bf16, and
 //!    the dense candle path loads a **BFL-named f32** file whose keys do not even spell the same
 //!    modules.
-//! 2. **Chroma and PuLID share it.** [`the_chroma_vaes_are_byte_identical_to_the_flux1_one`] is the
-//!    Chroma half — a straight hash equality, because those really are one file. PuLID has no VAE row
+//! 2. **PuLID shares it.** PuLID has no VAE row
 //!    at all *by construction*: it composes this crate's own `FluxRefBackbone`, so it loads whichever
 //!    container the rows here already cover.
 //! 3. **The frames actually develop.** [`flux1_preview_frames_evolve_toward_the_final_image`] drives
@@ -39,7 +38,6 @@
 //! FLUX1_FIT_VAE=...\models--SceneWorks--flux1-dev-mlx\snapshots\<rev>\q4\vae\model.safetensors \
 //! FLUX1_DIFFUSERS_VAE=...\models--black-forest-labs--FLUX.1-dev\snapshots\<rev>\vae\diffusion_pytorch_model.safetensors \
 //! FLUX1_BFL_VAE=...\models--black-forest-labs--FLUX.1-dev\snapshots\<rev>\ae.safetensors \
-//! FLUX1_CHROMA_VAES="<hd vae>;<base vae>;<flash vae>" \
 //! FLUX1_BOOGU_VAE=...\models--Boogu--Boogu-Image-0.1-Turbo\snapshots\<rev>\vae\diffusion_pytorch_model.safetensors \
 //! FLUX1_PREVIEW_ARTIFACT_DIR=E:\out\sc-16956 \
 //!   cargo test -p candle-gen-flux --release --features cuda --test integration preview_real_weights:: \
@@ -82,8 +80,7 @@ const FIT_VAE_SHA256: &str = "e510ed25d48de4a52d5e00189e7ad57f346c16a167ad0388fc
 ///
 /// Published byte-identically by `black-forest-labs/FLUX.1-dev`
 /// @ `3de623fc3c33e44ffbe2bad470d0f45bccf2eb21`, `black-forest-labs/FLUX.1-schnell`
-/// @ `741f7c3ce8b383c54771c7003378a50191e9efe9`, and all three Chroma re-hosts (see
-/// [`the_chroma_vaes_are_byte_identical_to_the_flux1_one`]). Four repos, one file.
+/// @ `741f7c3ce8b383c54771c7003378a50191e9efe9`.
 const DIFFUSERS_VAE_SHA256: &str =
     "f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3";
 
@@ -353,52 +350,6 @@ fn bfl_to_diffusers(key: &str) -> String {
         [side, "norm_out", suffix] => format!("{side}.conv_norm_out.{suffix}"),
         _ => key.to_string(),
     }
-}
-
-/// The Chroma half of the adjudication: all three shipped Chroma re-hosts publish a VAE
-/// **byte-identical** to `black-forest-labs/FLUX.1-dev`'s.
-///
-/// A hash equality is the right instrument here, unlike everywhere else in this file, because these
-/// genuinely are one file republished — and it is the strongest available statement, so weakening it to
-/// a tensor comparison would prove less. `FLUX1_CHROMA_VAES` is a `;`-separated list so a re-host that
-/// stopped matching is a named failure rather than an untested tier.
-#[test]
-#[ignore = "needs FLUX1_CHROMA_VAES + FLUX1_DIFFUSERS_VAE; run with --ignored"]
-fn the_chroma_vaes_are_byte_identical_to_the_flux1_one() {
-    let listed = std::env::var("FLUX1_CHROMA_VAES").unwrap_or_else(|_| {
-        panic!(
-            "FLUX1_CHROMA_VAES must name every shipped Chroma VAE (`;`-separated) — skipping it \
-             would report success while proving nothing"
-        )
-    });
-    let paths: Vec<PathBuf> = listed
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect();
-    assert_eq!(
-        paths.len(),
-        3,
-        "Chroma ships three variants (hd / base / flash); all three must be measured"
-    );
-
-    let reference = sha256_file(&required_path("FLUX1_DIFFUSERS_VAE"));
-    assert_eq!(reference, DIFFUSERS_VAE_SHA256);
-    for path in &paths {
-        let sha = sha256_file(path);
-        eprintln!("  chroma vae: {sha}  {}", path.display());
-        assert_eq!(
-            sha,
-            reference,
-            "{} is not the FLUX.1 VAE — Chroma may not reuse the FLUX.1 fit unless it is",
-            path.display()
-        );
-        assert_eq!(std::fs::metadata(path).expect("stat").len(), 167_666_902);
-    }
-    // That `candle-gen-chroma` reuses THIS crate's constants rather than a copy is pinned in Chroma's
-    // own suite (`the_reused_fit_is_the_sixteen_channel_flux1_one`); asserting it from here would need
-    // a dev-dependency cycle back onto the crate that depends on this one.
 }
 
 /// **The sc-17218 unblock.** Boogu's 16-channel `AutoencoderKL` is this learned autoencoder.

@@ -68,12 +68,13 @@ pub(crate) fn route_supra2() -> gen_core::RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: gen_core::ModelBinding::family_model(gen_core::FamilyModelSpec::new(
-                "supra2_dit",
-            )),
+            denoiser: gen_core::ModelBinding::family_model(
+                gen_core::FamilyModelSpec::new("supra2_dit").with_nag(supra2_nag_capability()),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("sd_vae_ft_mse"),
-                // The SD VAE's 4-channel f8 latent, scaled by 0.18215 — the same space SVD's VAE consumes.
+                // The SD VAE's 4-channel f8 latent, scaled by 0.18215 — the SD-VAE space
+                // `SVD_LATENT_SPACE` names.
                 output_latent_space: Some(&gen_core::SVD_LATENT_SPACE),
                 tiling_law: Some(&gen_core::KL2D_SDXL_TILING_LAW),
                 pixel_stride: Some(8),
@@ -150,6 +151,24 @@ pub(crate) fn route_supra2() -> gen_core::RouteRecord {
             .with_memory_execution_registration(memory_strategy::memory_execution())
             .with_memory_runtime_facts(memory_strategy::runtime_facts),
     }
+}
+
+/// Extra activation geometry of NAG on the Supra2 DiT text cross-attention: the 576-wide trunk
+/// with its 2304-wide MLP, the 128-token, 768-wide Flan-T5 context, and one token per 16 pixels
+/// (VAE ×8, patch 2). Mirrors `candle-gen-supra2`.
+pub const SUPRA2_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 576,
+    intermediate_size: 2304,
+    text_embedding_width: 768,
+    max_text_tokens: s2::MAX_PROMPT_TOKENS,
+    max_edit_text_tokens: s2::MAX_PROMPT_TOKENS,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
+/// NAG on Supra2: classifier-free guidance (default 3.0) must be off (1.0).
+pub fn supra2_nag_capability() -> gen_core::NagCapability {
+    gen_core::NagCapability::new(s2::DEFAULT_GUIDANCE, 1.0).with_workspace(SUPRA2_NAG_WORKSPACE)
 }
 
 /// The weights-free descriptor.
@@ -535,6 +554,25 @@ impl Supra2Image {
         self.stored_unconditional.as_ref()
     }
 
+    /// The NAG negative prompt encoded by the same Flan-T5 pass as the prompt, with its additive
+    /// key mask. `None` without active NAG.
+    fn encode_nag(
+        &self,
+        t5: &T5TextEncoder,
+        nag: Option<&gen_core::NagConfig>,
+    ) -> Result<Option<crate::dit::Supra2Nag>> {
+        let Some(config) = nag else {
+            return Ok(None);
+        };
+        let (text, _) = self.encode_prompt_with(t5, &config.negative_prompt)?;
+        let mask = SupraDit::additive_mask(&text.mask, 1, text.mask.len())?;
+        Ok(Some(crate::dit::Supra2Nag::new(
+            text.context,
+            mask,
+            config.clone(),
+        )))
+    }
+
     fn encode_prompt_with(
         &self,
         t5: &T5TextEncoder,
@@ -609,6 +647,7 @@ impl Supra2Image {
         self.validate_request(request)?;
         let mem_opts = memory_strategy::resolve_request_memory_options(&self.spec, request)?;
         let r = Supra2Resolved::resolve(request)?;
+        let nag = self.descriptor.capabilities.resolve_nag(request)?;
         let cfg = *self.config();
         let n = r.count as usize;
         let per_image = cfg.latent_numel();
@@ -641,7 +680,7 @@ impl Supra2Image {
             self.evict_resident_and_clear_cache()?;
 
             // Phase 1: Conditioning (T5) -> encode -> drop + clear_cache.
-            let (_cond, cond_ctx, cond_mask, uncond, used_stored, tokens) =
+            let (_cond, cond_ctx, cond_mask, uncond, used_stored, tokens, nag_text) =
                 mlx_gen::gen_core::with_prompt_encoding(
                     progress,
                     || -> std::result::Result<_, mlx_gen::Error> {
@@ -657,9 +696,18 @@ impl Supra2Image {
                         } else {
                             (None, false)
                         };
+                        let nag_text = self.encode_nag(&t5, nag)?;
                         drop(t5);
                         mlx_rs::memory::clear_cache();
-                        Ok((cond, cond_ctx, cond_mask, uncond, used_stored, tokens))
+                        Ok((
+                            cond,
+                            cond_ctx,
+                            cond_mask,
+                            uncond,
+                            used_stored,
+                            tokens,
+                            nag_text,
+                        ))
                     },
                 )?;
             check(&request.cancel)?;
@@ -672,7 +720,7 @@ impl Supra2Image {
                 load_denoiser(&sources.bundle)?
             };
             let z = crate::dit::with_attention_budget(mem_opts.attn_budget, || {
-                sampling::denoise(
+                sampling::denoise_nag(
                     &dit,
                     z0,
                     r.steps,
@@ -684,6 +732,7 @@ impl Supra2Image {
                     uncond
                         .as_ref()
                         .map(|(context, mask)| ContextBatch { context, mask }),
+                    nag_text.as_ref(),
                     &request.cancel,
                     progress,
                 )
@@ -768,7 +817,7 @@ impl Supra2Image {
             .as_ref()
             .ok_or_else(|| Error::Msg("supra2: resident components missing".into()))?;
 
-        let (_cond, cond_ctx, cond_mask, uncond, used_stored, tokens) =
+        let (_cond, cond_ctx, cond_mask, uncond, used_stored, tokens, nag_text) =
             mlx_gen::gen_core::with_prompt_encoding(
                 progress,
                 || -> std::result::Result<_, mlx_gen::Error> {
@@ -787,14 +836,23 @@ impl Supra2Image {
                     } else {
                         (None, false)
                     };
-                    Ok((cond, cond_ctx, cond_mask, uncond, used_stored, tokens))
+                    let nag_text = self.encode_nag(&resident.text_encoder, nag)?;
+                    Ok((
+                        cond,
+                        cond_ctx,
+                        cond_mask,
+                        uncond,
+                        used_stored,
+                        tokens,
+                        nag_text,
+                    ))
                 },
             )?;
         check(&request.cancel)?;
 
         let z0 = Array::from_slice(&z0_vec, &[n as i32, cfg.latent_channels as i32, s, s]);
         let z = crate::dit::with_attention_budget(mem_opts.attn_budget, || {
-            sampling::denoise(
+            sampling::denoise_nag(
                 &resident.dit,
                 z0,
                 r.steps,
@@ -806,6 +864,7 @@ impl Supra2Image {
                 uncond
                     .as_ref()
                     .map(|(context, mask)| ContextBatch { context, mask }),
+                nag_text.as_ref(),
                 &request.cancel,
                 progress,
             )
@@ -985,6 +1044,10 @@ impl Supra2Image {
     ) -> gen_core::Result<GenerationReport> {
         let out = self.generate_with(request, None, on_progress)?;
         let mut report = GenerationReport::from_output(GenerationOutput::Images(out.images));
+        report.nag = match self.descriptor.capabilities.resolve_nag(request)? {
+            Some(config) => Some(config.execution_report(Supra2Resolved::resolve(request)?.steps)),
+            None => None,
+        };
         report.warnings.extend(s2::prompt_truncated_warning(
             out.prompt_tokens,
             self.config.ctx_len,
@@ -1062,5 +1125,46 @@ mod cpu_tests {
         }
         want.sort_unstable();
         assert_eq!(keys, want);
+    }
+
+    /// Supra2 guides its DiT text cross-attention with NAG once CFG is off (guidance 1.0); CFG,
+    /// PAG and an inactive setting never reach it. Mirrors `candle-gen-supra2`.
+    #[test]
+    fn supra2_declares_nag_with_cfg_off() {
+        let d = descriptor();
+        assert_eq!(d.capabilities.nag, Some(supra2_nag_capability()));
+        let guided = |guidance: Option<f32>| GenerationRequest {
+            prompt: "a lighthouse".into(),
+            width: s2::IMAGE_SIZE,
+            height: s2::IMAGE_SIZE,
+            guidance,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let on = guided(Some(1.0));
+        d.capabilities.validate_request(PROVIDER_ID, &on).unwrap();
+        assert!(d.capabilities.resolve_nag(&on).unwrap().is_some());
+        assert!(!Supra2Resolved::resolve(&on).unwrap().use_cfg);
+        for cfg_on in [None, Some(3.0)] {
+            assert!(d
+                .capabilities
+                .validate_request(PROVIDER_ID, &guided(cfg_on))
+                .is_err());
+        }
+        let mut pag = guided(Some(1.0));
+        pag.features.pag = Some(gen_core::PagConfig {
+            scale: 1.5,
+            ..Default::default()
+        });
+        assert!(d.capabilities.resolve_nag(&pag).is_err());
+        let mut off = guided(Some(1.0));
+        off.features.nag.as_mut().unwrap().phi = 0.0;
+        assert!(d.capabilities.resolve_nag(&off).unwrap().is_none());
     }
 }

@@ -115,7 +115,6 @@ pub fn run_windows(
             .map(|limit| limit - extra_workspace),
         job.require_resume_after_blend_step.is_some(),
     )?;
-    backend.begin(store.workspace())?;
     let geometry_bytes =
         serde_json::to_vec(&native).map_err(|error| invalid(&error.to_string()))?;
     let schedule = format!("{:?}", plan.schedule);
@@ -145,6 +144,7 @@ pub fn run_windows(
         base,
         store,
         backend,
+        backend_started: false,
         sink,
         cancel,
         run,
@@ -162,6 +162,7 @@ struct Runner<'a> {
     base: [u8; 32],
     store: Store,
     backend: &'a mut dyn H3WindowBackend,
+    backend_started: bool,
     sink: &'a mut dyn VideoWindowSink,
     cancel: &'a CancelFlag,
     run: VideoWindowRun,
@@ -631,6 +632,15 @@ impl Runner<'_> {
         Ok(velocity)
     }
 
+    fn begin_backend(&mut self) -> Result<()> {
+        check_cancel(self.cancel)?;
+        if !self.backend_started {
+            self.backend.begin(self.store.workspace())?;
+            self.backend_started = true;
+        }
+        Ok(())
+    }
+
     fn native_predict(
         &mut self,
         window: &H3Window,
@@ -639,6 +649,7 @@ impl Runner<'_> {
         clean_motion: Option<&H3WindowLatents>,
         front: bool,
     ) -> Result<H3WindowLatents> {
+        self.begin_backend()?;
         let scene = if matches!(
             step.phase,
             H3WindowPhase::Early | H3WindowPhase::Blend | H3WindowPhase::FrontTarget
@@ -723,6 +734,7 @@ impl Runner<'_> {
                 })
                 .transpose()?
         };
+        self.begin_backend()?;
         let decoded = self.backend.decode(window, state)?;
         check_cancel(self.cancel)?;
         if let Some(observed) = first {

@@ -19,11 +19,31 @@ pub fn preprocess_image(
     width: usize,
     device: &Device,
 ) -> Result<(Tensor, [i32; 3])> {
-    let (rows, grids) = candle_llm::image::Qwen35ImageProcessor::default()
+    let (rows, grids) = edit_image_processor()
         .image_patches(pixels_hwc, width, height)
         .map_err(|e| CandleError::Msg(e.to_string()))?;
     let tensor = Tensor::from_vec(rows.values, (rows.rows, rows.features), device)?;
     Ok((tensor, grids[0]))
+}
+
+/// The image processor every edit reference is preprocessed with.
+fn edit_image_processor() -> candle_llm::image::Qwen35ImageProcessor {
+    candle_llm::image::Qwen35ImageProcessor::default()
+}
+
+/// Merged vision tokens (`<|image_pad|>` placeholders) the grounded edit emits for a `width` x
+/// `height` reference, without its pixels: the patch grid of [`preprocess_image`]'s smart-resize,
+/// merged by the tower's `spatial_merge_size` ([`merged_token_count`]).
+pub fn reference_vision_tokens(width: usize, height: usize) -> Result<usize> {
+    let processor = edit_image_processor();
+    let (resized_h, resized_w) = processor
+        .smart_resize(height, width)
+        .map_err(|e| CandleError::Msg(e.to_string()))?;
+    let patch = processor.patch_size;
+    Ok(merged_token_count(
+        [1, (resized_h / patch) as i32, (resized_w / patch) as i32],
+        krea_vision_config().spatial_merge_size,
+    ))
 }
 
 /// Standard Qwen3-VL vision/image token ids (shared across Qwen3-VL checkpoints; confirmed for Krea in
@@ -153,6 +173,27 @@ mod tests {
         // 512² → grid [1, 32, 32] → merged (32/2)·(32/2) = 256.
         assert_eq!(merged_token_count([1, 32, 32], 2), 256);
         assert_eq!(merged_token_count([1, 4, 2], 2), 2);
+    }
+
+    #[test]
+    fn reference_vision_tokens_follow_the_preprocess_grid() {
+        assert_eq!(reference_vision_tokens(2048, 2048).unwrap(), 4096);
+        assert_eq!(reference_vision_tokens(1024, 1024).unwrap(), 1024);
+        assert_eq!(reference_vision_tokens(512, 512).unwrap(), 256);
+        let merge = krea_vision_config().spatial_merge_size;
+        // Off-grid, upscaled and wide sources: the count is the grid the preprocess returns.
+        for (width, height) in [(1000, 700), (96, 64), (3000, 200)] {
+            let pixels = vec![0u8; width * height * 3];
+            let (_, grids) = edit_image_processor()
+                .image_patches(&pixels, width, height)
+                .unwrap();
+            assert_eq!(
+                reference_vision_tokens(width, height).unwrap(),
+                merged_token_count(grids[0], merge),
+                "{width}x{height}"
+            );
+        }
+        assert!(reference_vision_tokens(0, 64).is_err());
     }
 
     #[test]

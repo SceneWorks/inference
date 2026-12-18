@@ -1513,7 +1513,7 @@ pub(crate) fn render_three_stage_with_native_route(
     let pag = resolve_pag_for_id(provider_id, req)?;
     let low_res = LowResPhase::of(Some(plan));
     let prepare_nag = |size| -> Result<Option<PreparedConditioning>> {
-        active_nag(req)
+        req.active_nag()
             .map(|_| Ok(TurboPhaseConditioning::prepare(&dit, &context, req, size)?.positive))
             .transpose()
     };
@@ -1866,7 +1866,7 @@ impl TurboPhaseConditioning {
             .as_ref()
             .map(|negative| dit.prepare_conditioning(negative, width, height))
             .transpose()?;
-        let (positive, negative) = positive.bind_negative(negative, active_nag(req))?;
+        let (positive, negative) = positive.bind_negative(negative, req.active_nag())?;
         Ok(Self { positive, negative })
     }
 }
@@ -2219,19 +2219,6 @@ fn validate_render_nag(
     Ok(())
 }
 
-fn negative_conditioning_prompt(req: &GenerationRequest, cfg: bool) -> Option<&str> {
-    active_nag(req)
-        .map(|nag| nag.negative_prompt.as_str())
-        .or_else(|| cfg.then(|| req.negative_prompt.as_deref().unwrap_or_default()))
-}
-
-fn active_nag(req: &GenerationRequest) -> Option<&gen_core::NagConfig> {
-    req.features
-        .nag
-        .as_ref()
-        .filter(|config| config.is_active())
-}
-
 fn encode_base_contexts(
     text: &KreaText,
     req: &GenerationRequest,
@@ -2239,7 +2226,7 @@ fn encode_base_contexts(
 ) -> Result<(Tensor, Option<Tensor>)> {
     // Positive (conditional) condition encoding (seed-independent): the 12 selected Qwen3-VL hidden
     // layers → the DiT's text_fusion context [1, n_tok, 12, 2560].
-    let negative = negative_conditioning_prompt(req, krea_uses_cfg(guidance));
+    let negative = req.negative_conditioning_prompt(krea_uses_cfg(guidance));
     let context = encode_prompt_context(text, req)?;
     let neg_context = negative
         .map(|prompt| encode_negative_context(text, prompt))
@@ -2281,7 +2268,7 @@ fn render_base_from_contexts(
                 .prepare_conditioning(context, req.width, req.height)
         })
         .transpose()?;
-    let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, active_nag(req))?;
+    let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, req.active_nag())?;
     if let Some(run) = run {
         run.end_conditioning()?;
         run.begin_rendering()?;
@@ -2422,7 +2409,7 @@ pub(crate) fn encode_multiphase_contexts(
     req: &GenerationRequest,
     need_neg: bool,
 ) -> Result<(Tensor, Option<Tensor>)> {
-    let negative = negative_conditioning_prompt(req, need_neg);
+    let negative = req.negative_conditioning_prompt(need_neg);
     let context = encode_prompt_context(text, req)?;
     let neg = negative
         .map(|prompt| encode_negative_context(text, prompt))
@@ -2509,7 +2496,7 @@ fn render_multiphase_driver<T>(
                 // The installed factors stay immutable. Prepare only the active phase's text
                 // fusion and hold it with that phase's alternate factors for its solver evaluations.
                 let positive = dit.prepare_phase_conditioning(context, req.width, req.height, &selection)?;
-                let negative = if args.uses_classifier_free_guidance() || active_nag(req).is_some() {
+                let negative = if args.uses_classifier_free_guidance() || req.active_nag().is_some() {
                     let negative = neg_context.ok_or_else(|| {
                         CandleError::Msg("krea_2 multi-phase: a CFG phase requires the unconditional context, but none was encoded".into())
                     })?;
@@ -2517,7 +2504,7 @@ fn render_multiphase_driver<T>(
                 } else {
                     None
                 };
-                let (positive, negative) = positive.bind_negative(negative, active_nag(req))?;
+                let (positive, negative) = positive.bind_negative(negative, req.active_nag())?;
                 observe(phase.index(), &selection, dit);
                 let mut eval_idx = 0;
                 let start = phase.span().start;
@@ -2719,7 +2706,7 @@ fn render_base_img2img_from_contexts(
                 .prepare_conditioning(context, req.width, req.height)
         })
         .transpose()?;
-    let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, active_nag(req))?;
+    let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, req.active_nag())?;
 
     // Resolution-dynamic Raw sigma schedule (mu from the image-token count), identical to `render_base`.
     let sigmas = base_schedule(steps, req.width, req.height, req.scheduler.as_deref());
@@ -2966,7 +2953,7 @@ pub(crate) fn encode_edit_context(
         .unwrap_or(if distilled { 0.0 } else { RAW_GUIDANCE });
     candle_gen::execution::policy("krea/pipeline/guidance", format!("{guidance:?}").into());
 
-    let negative = negative_conditioning_prompt(req, krea_uses_cfg(guidance));
+    let negative = req.negative_conditioning_prompt(krea_uses_cfg(guidance));
 
     // Wire (b): run the vision tower ONCE per reference (shared across the pos/neg instruction encodings).
     let vision = text.vision()?;
@@ -3049,7 +3036,7 @@ fn render_edit_from_context(
     let prepared_neg = neg_context
         .as_ref()
         .map(|context| {
-            if active_nag(req).is_some() {
+            if req.active_nag().is_some() {
                 // The negative branch shares the positive reference tokens and their RoPE.
                 heavy
                     .dit
@@ -3061,7 +3048,7 @@ fn render_edit_from_context(
             }
         })
         .transpose()?;
-    let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, active_nag(req))?;
+    let (prepared, prepared_neg) = prepared.bind_negative(prepared_neg, req.active_nag())?;
 
     // Turbo edit runs the distilled few-step `turbo_schedule` (fixed mu) the CFG-free student expects;
     // Raw edit runs the resolution-dynamic `base_schedule` (undistilled, like `render_base`).

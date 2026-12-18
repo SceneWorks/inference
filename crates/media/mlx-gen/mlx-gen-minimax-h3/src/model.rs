@@ -357,6 +357,12 @@ impl MiniMaxH3 {
         report.family_report = Some(mlx_gen::gen_core::FamilyExecutionReport::Veda(Box::new(
             self.veda_report.borrow().clone(),
         )));
+        // SW-7522: each completed evaluation of the one-forward-per-step schedule was guided.
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(req.steps.unwrap_or(DEFAULT_STEPS)));
         Ok((report, publication))
     }
 }
@@ -461,6 +467,24 @@ impl Generator for MiniMaxH3 {
         .map(mlx_gen::gen_core::RequestWorkspaceBound::SparseAttention))
     }
 
+    /// SW-7522: the NAG bytes the caller adds, and no more. With native allocation facts the H3 row
+    /// bound every native pricer reads already packs the negative caption and the NAG workspace
+    /// rows, so this is `Some(0)`; without them the whole clip law is reported. See
+    /// [`gen_core_h3::h3_image_nag::video_request_nag_workspace_bytes`].
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        gen_core_h3::h3_image_nag::video_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            req,
+            self.memory_strategy
+                .phase_facts
+                .as_ref()
+                .is_some_and(|facts| facts.native_quant.is_some()),
+        )
+    }
+
     fn memory_strategy_contract(&self) -> Option<&mlx_gen::gen_core::MemoryProviderContract> {
         Some(&self.memory_strategy)
     }
@@ -495,23 +519,28 @@ impl Generator for MiniMaxH3 {
         context: &mlx_gen::gen_core::MemoryRunContext,
         _plan: Option<&mlx_gen::gen_core::RenderPlan>,
     ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
-        if !uses_continuity(request) {
-            return crate::memory_strategy::prepare_execution(
-                &self.memory_strategy,
-                self.memory_tier,
-                context,
-            );
-        }
-        let plan = crate::drivers::render_video_plan_for_request(request)?;
         let mut priced = context.clone();
-        if let Some(carry) = plan.continuity_memory_allowance() {
-            // The calibration context describes the ordinary render. Add the shared incremental
-            // allocation once before the native guard freezes the budget and predicted peak.
-            priced.predicted_peak_bytes = priced
-                .predicted_peak_bytes
-                .saturating_add(carry.combined_bytes());
+        if uses_continuity(request) {
+            let plan = crate::drivers::render_video_plan_for_request(request)?;
+            if let Some(carry) = plan.continuity_memory_allowance() {
+                // The calibration context describes the ordinary render. Add the shared incremental
+                // allocation once before the native guard freezes the budget and predicted peak.
+                priced.predicted_peak_bytes = priced
+                    .predicted_peak_bytes
+                    .saturating_add(carry.combined_bytes());
+            }
         }
-        crate::memory_strategy::prepare_execution(&self.memory_strategy, self.memory_tier, &priced)
+        Ok(crate::memory_strategy::prepare_execution(
+            &self.memory_strategy,
+            self.memory_tier,
+            &priced,
+        )?
+        .map(|mut handle| {
+            handle.execution = handle.execution.with_admitted_request_validator(
+                gen_core_h3::h3_continuity::admitted_request_validator(MODEL_ID, Some(request)),
+            );
+            handle
+        }))
     }
 }
 

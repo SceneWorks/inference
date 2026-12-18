@@ -25,9 +25,12 @@
 //! The forward predicts the flow-match velocity in patchified space and unpatchifies to the
 //! 16-channel latent. C1 builds the FULL Large forward at real shapes; C2 drives it from a pipeline.
 
+use candle_gen::attention::{attend_nag, AttnInputs, AttnPolicy};
 use candle_gen::candle_core::{DType, Device, Module, Result, Tensor, TensorId, D};
 use candle_gen::candle_nn::{self, RmsNorm, VarBuilder};
-use candle_gen::gen_core::Quant;
+use candle_gen::gen_core::attention_budget::AttentionPlan;
+use candle_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use candle_gen::gen_core::{NagConfig, Quant};
 use candle_gen::quant::ComponentFold;
 
 use crate::config::Sd3Config;
@@ -409,6 +412,59 @@ fn attention(
     candle_gen::qkv::merge_heads(&o)
 }
 
+/// Normalized Attention Guidance (SW-7519) for one SD3.5 forward. The text stream carries the
+/// positive context rows followed by the negative context rows; every joint attention packs
+/// `[positive text, image, negative text]` and declares it with [`nag_layout`]. The pooled CLIP
+/// conditioning (AdaLN) stays the positive prompt's: NAG guides attention, not modulation.
+#[derive(Clone, Copy)]
+pub(crate) struct Sd3Nag<'a> {
+    pub(crate) config: &'a NagConfig,
+    /// Rows of the positive context at the head of the text stream.
+    pub(crate) positive_rows: usize,
+}
+
+/// The NAG declaration one joint attention call carries.
+#[derive(Clone, Copy)]
+struct NagCall<'a> {
+    attn: AttnNag<'a>,
+    positive_rows: usize,
+    cancel: &'a candle_gen::gen_core::CancelFlag,
+}
+
+/// The packed joint rows of a NAG forward: positive context, image (the only guided rows), negative
+/// context. SD3.5 has no RoPE, so neither branch needs a position shift.
+pub(crate) fn nag_layout(positive: usize, image: usize, negative: usize) -> Result<NagLayout> {
+    NagLayout::joint([
+        NagSpan::positive(positive),
+        NagSpan::target(image),
+        NagSpan::negative(negative),
+    ])
+    .map_err(|err| candle_gen::candle_core::Error::Msg(err.to_string()))
+}
+
+/// Join the text and image rows of `[B, H, S, D]` in attention order: `[text, image]`, or with NAG
+/// `[positive text, image, negative text]`.
+fn join_rows(text: &Tensor, image: &Tensor, positive: Option<usize>) -> Result<Tensor> {
+    match positive {
+        None => Tensor::cat(&[text, image], 2),
+        Some(p) => {
+            let negative = text.dim(2)? - p;
+            Tensor::cat(
+                &[&text.narrow(2, 0, p)?, image, &text.narrow(2, p, negative)?],
+                2,
+            )
+        }
+    }
+}
+
+/// Keep a Candle op error as it was; anything else becomes a message.
+fn into_candle_core<T>(result: candle_gen::Result<T>) -> Result<T> {
+    result.map_err(|err| match err {
+        candle_gen::CandleError::Candle(err) => err,
+        other => candle_gen::candle_core::Error::Msg(other.to_string()),
+    })
+}
+
 fn project_qkv(
     pack: Option<&FrozenProjectionPack>,
     x: &Tensor,
@@ -600,12 +656,14 @@ impl JointAttention {
     }
 
     /// `norm_img` / `norm_txt`: the modulated, normed streams. Returns `(img_out, Option<txt_out>)`.
+    /// With `nag`, `norm_txt` holds the positive rows followed by the negative rows.
     fn forward(
         &self,
         norm_img: &Tensor,
         norm_txt: &Tensor,
         scores_budget: usize,
-    ) -> Result<(Tensor, Option<Tensor>)> {
+        nag: Option<NagCall<'_>>,
+    ) -> candle_gen::Result<(Tensor, Option<Tensor>)> {
         let (h, hd) = (self.heads, self.head_dim);
         let txt_seq = norm_txt.dim(1)?;
 
@@ -626,14 +684,40 @@ impl JointAttention {
         let tk = to_heads(&text[1], h, hd, self.norm_added_k.as_ref())?;
         let tv = to_heads(&text[2], h, hd, None)?;
 
-        // Concat [txt, img] along the sequence axis (NO RoPE).
-        let q = Tensor::cat(&[&tq, &iq], 2)?;
-        let k = Tensor::cat(&[&tk, &ik], 2)?;
-        let v = Tensor::cat(&[&tv, &iv], 2)?;
+        // Concat [txt, img] along the sequence axis (NO RoPE); with NAG
+        // `[positive text, image, negative text]`.
+        let positive = nag.map(|nag| nag.positive_rows);
+        let q = join_rows(&tq, &iq, positive)?;
+        let k = join_rows(&tk, &ik, positive)?;
+        let v = join_rows(&tv, &iv, positive)?;
 
-        let o = attention(&q, &k, &v, hd, scores_budget)?; // [B, txt_seq+img_seq, inner]
-        let txt_out = o.narrow(1, 0, txt_seq)?.contiguous()?;
-        let img_out = o.narrow(1, txt_seq, o.dim(1)? - txt_seq)?.contiguous()?;
+        let (txt_out, img_out) = match nag {
+            None => {
+                let o = attention(&q, &k, &v, hd, scores_budget)?; // [B, txt_seq+img_seq, inner]
+                let txt_out = o.narrow(1, 0, txt_seq)?.contiguous()?;
+                let img_out = o.narrow(1, txt_seq, o.dim(1)? - txt_seq)?.contiguous()?;
+                (txt_out, img_out)
+            }
+            Some(nag) => {
+                let o = attend_nag(
+                    "sd3",
+                    AttnInputs::new(&q, &k, &v).with_nag(nag.attn),
+                    AttnPolicy::dense().with_plan(
+                        AttentionPlan::budgeted(
+                            candle_gen::attention::attention_budget_from_usize(scores_budget),
+                        )
+                        .with_cancel(nag.cancel),
+                    ),
+                )?;
+                let o = candle_gen::qkv::merge_heads(&o)?;
+                let (p, img_seq) = (nag.positive_rows, iq.dim(2)?);
+                let txt_out = Tensor::cat(
+                    &[&o.narrow(1, 0, p)?, &o.narrow(1, p + img_seq, txt_seq - p)?],
+                    1,
+                )?;
+                (txt_out, o.narrow(1, p, img_seq)?.contiguous()?)
+            }
+        };
 
         let img_out = self.to_out.forward(&img_out)?;
         let txt_out = match &self.to_add_out {
@@ -1102,6 +1186,18 @@ impl JointBlock {
         temb: &Tensor,
         scores_budget: usize,
     ) -> Result<(Tensor, Tensor)> {
+        into_candle_core(self.forward_guided(img, txt, temb, scores_budget, None))
+    }
+
+    /// [`Self::forward`] with optional NAG (SW-7519); `txt` then holds both contexts' rows.
+    fn forward_guided(
+        &self,
+        img: &Tensor,
+        txt: &Tensor,
+        temb: &Tensor,
+        scores_budget: usize,
+        nag: Option<NagCall<'_>>,
+    ) -> candle_gen::Result<(Tensor, Tensor)> {
         // Image AdaLN-Zero: 6 chunks (standard) or 9 (dual / MMDiT-X). The first 6 are always
         // shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp.
         let im = self.norm1.forward(temb)?;
@@ -1114,7 +1210,9 @@ impl JointBlock {
         // Context norm.
         let (norm_txt, cm) = self.context_modulation(txt, temb)?;
 
-        let (img_attn, txt_attn) = self.attn.forward(&norm_img, &norm_txt, scores_budget)?;
+        let (img_attn, txt_attn) = self
+            .attn
+            .forward(&norm_img, &norm_txt, scores_budget, nag)?;
 
         // MMDiT-X dual attention: a second, image-only self-attention. diffusers modulates the SAME
         // LayerNorm output with the (shift_msa2, scale_msa2) chunks, runs `attn2`, gates by
@@ -1555,6 +1653,30 @@ impl Sd3Transformer {
         attn_scores_budget: Option<usize>,
         cancel: &candle_gen::gen_core::CancelFlag,
     ) -> candle_gen::Result<Tensor> {
+        self.forward_guided(
+            latent,
+            context,
+            pooled,
+            timesteps,
+            attn_scores_budget,
+            cancel,
+            None,
+        )
+    }
+
+    /// [`Self::forward_with_memory`] with optional NAG (SW-7519). With `nag`, `context` holds the
+    /// positive context rows followed by the negative ones and `pooled` is the positive prompt's.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_guided(
+        &self,
+        latent: &Tensor,
+        context: &Tensor,
+        pooled: &Tensor,
+        timesteps: &Tensor,
+        attn_scores_budget: Option<usize>,
+        cancel: &candle_gen::gen_core::CancelFlag,
+        nag: Option<Sd3Nag<'_>>,
+    ) -> candle_gen::Result<Tensor> {
         let scores_budget = attn_scores_budget.unwrap_or(candle_gen::ATTN_SCORES_BUDGET);
         let temb = self.time_text_embed.forward(timesteps, pooled)?; // [B, inner]
         let (mut img, h, w) = self.pos_embed.forward(latent)?; // [B, h*w, inner]
@@ -1578,6 +1700,28 @@ impl Sd3Transformer {
             self.context_embedder
                 .forward(&context.to_dtype(img.dtype())?)?
         }; // [B, ctx_seq, inner]
+        let layout = nag
+            .map(|nag| {
+                let negative = txt.dim(1)?.checked_sub(nag.positive_rows).ok_or_else(|| {
+                    candle_gen::CandleError::Msg(
+                        "sd3: NAG positive context rows exceed the text stream".into(),
+                    )
+                })?;
+                Ok::<_, candle_gen::CandleError>(nag_layout(
+                    nag.positive_rows,
+                    img.dim(1)?,
+                    negative,
+                )?)
+            })
+            .transpose()?;
+        let call = nag.zip(layout.as_ref()).map(|(nag, layout)| NagCall {
+            attn: AttnNag {
+                layout,
+                config: nag.config,
+            },
+            positive_rows: nag.positive_rows,
+            cancel,
+        });
 
         if let Some(streamed) = &self.streamed_blocks {
             let vb_device = if streamed.quant.is_some() && !streamed.packed_tier {
@@ -1612,7 +1756,7 @@ impl Sd3Transformer {
                     Ok(block)
                 },
                 |block, (cur_img, cur_txt), _kv, _ctx| {
-                    Ok(block.forward(&cur_img, &cur_txt, &temb, scores_budget)?)
+                    block.forward_guided(&cur_img, &cur_txt, &temb, scores_budget, call)
                 },
             )?;
             img = out_img;
@@ -1622,11 +1766,12 @@ impl Sd3Transformer {
                 img,
                 txt,
                 |cur_img, cur_txt| {
-                    Ok(first_block.forward(&cur_img, &cur_txt, &temb, scores_budget)?)
+                    first_block.forward_guided(&cur_img, &cur_txt, &temb, scores_budget, call)
                 },
                 |mut cur_img, mut cur_txt| {
                     for block in rest_blocks {
-                        let (i, t) = block.forward(&cur_img, &cur_txt, &temb, scores_budget)?;
+                        let (i, t) =
+                            block.forward_guided(&cur_img, &cur_txt, &temb, scores_budget, call)?;
                         cur_img = i;
                         cur_txt = t;
                     }
@@ -2716,5 +2861,205 @@ mod sw6129_adaln_route_tests {
                 Tensor::cat(&[&a, &b], 1).unwrap()
             },
         );
+    }
+}
+
+/// Normalized Attention Guidance (SW-7519): SD3.5 declares its packed rows and calls the shared op.
+#[cfg(test)]
+mod nag_tests {
+    use super::*;
+    use candle_gen::candle_nn::VarMap;
+
+    fn config(phi: f32) -> NagConfig {
+        NagConfig {
+            negative_prompt: "blur".into(),
+            phi,
+            tau: 2.5,
+            alpha: 0.25,
+        }
+    }
+
+    fn values(x: &Tensor) -> Vec<f32> {
+        x.flatten_all().unwrap().to_vec1().unwrap()
+    }
+
+    fn max_diff(a: &Tensor, b: &Tensor) -> f32 {
+        (a - b)
+            .unwrap()
+            .abs()
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .max(0)
+            .unwrap()
+            .to_scalar()
+            .unwrap()
+    }
+
+    #[test]
+    fn nag_layout_guides_only_image_rows() {
+        let layout = nag_layout(4, 9, 4).unwrap();
+        assert_eq!(
+            layout,
+            NagLayout::joint([
+                NagSpan::positive(4),
+                NagSpan::target(9),
+                NagSpan::negative(4),
+            ])
+            .unwrap()
+        );
+        assert_eq!(layout.target_rows(), 9);
+        assert!(nag_layout(4, 9, 0).is_err());
+    }
+
+    #[test]
+    fn joined_rows_put_the_negative_caption_last() {
+        let dev = Device::Cpu;
+        let text = Tensor::arange(0f32, 5.0, &dev)
+            .unwrap()
+            .reshape((1, 1, 5, 1))
+            .unwrap();
+        let image = Tensor::arange(100f32, 102.0, &dev)
+            .unwrap()
+            .reshape((1, 1, 2, 1))
+            .unwrap();
+        assert_eq!(
+            values(&join_rows(&text, &image, Some(3)).unwrap()),
+            [0., 1., 2., 100., 101., 3., 4.]
+        );
+        assert_eq!(
+            values(&join_rows(&text, &image, None).unwrap()),
+            [0., 1., 2., 3., 4., 100., 101.]
+        );
+    }
+
+    fn tiny(dual: bool) -> (Sd3Config, Sd3Transformer) {
+        let cfg = Sd3Config {
+            in_channels: 16,
+            patch_size: 2,
+            pos_embed_max_size: 8,
+            inner_dim: 16,
+            num_heads: 2,
+            head_dim: 8,
+            num_layers: 3,
+            mlp_ratio: 2.0,
+            qk_norm: true,
+            context_pre_only_last: true,
+            pooled_dim: 32,
+            joint_attention_dim: 24,
+            clip_l_dim: 8,
+            clip_g_dim: 8,
+            clip_concat_dim: 16,
+            clip_seq_len: 3,
+            t5_seq_len: 2,
+            t5_dim: 24,
+            timestep_channels: 16,
+            dual_attention_layers: if dual { vec![0] } else { Vec::new() },
+        };
+        let vm = VarMap::new();
+        let vb = VarBuilder::from_varmap(&vm, DType::F32, &Device::Cpu);
+        let model = Sd3Transformer::new(&cfg, vb).unwrap();
+        (cfg, model)
+    }
+
+    /// The learned proof on Large- and Medium-shaped (MMDiT-X, image-only `attn2`) stacks: NAG off is
+    /// the ordinary forward bit for bit; identical captions reproduce it; a real negative caption
+    /// moves only the image rows of a joint block, each caption reading exactly what it reads alone.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_image_rows_of_tiny_sd3_mmdits() {
+        let dev = Device::Cpu;
+        for dual in [false, true] {
+            let (cfg, model) = tiny(dual);
+            let ctx = cfg.context_seq_len();
+            let latent = Tensor::randn(0f32, 0.5, (1, cfg.in_channels, 6, 6), &dev).unwrap();
+            let pos = Tensor::randn(0f32, 0.5, (1, ctx, cfg.joint_attention_dim), &dev).unwrap();
+            let neg = Tensor::randn(0f32, 0.5, (1, ctx, cfg.joint_attention_dim), &dev).unwrap();
+            let pooled = Tensor::randn(0f32, 0.5, (1, cfg.pooled_dim), &dev).unwrap();
+            let t = Tensor::full(500f32, 1, &dev).unwrap();
+            let cancel = candle_gen::gen_core::CancelFlag::default();
+            let on = config(4.0);
+            let nag = Some(Sd3Nag {
+                config: &on,
+                positive_rows: ctx,
+            });
+
+            let ordinary = __model_proof_output!(
+                model.forward_with_memory(&latent, &pos, &pooled, &t, None, &cancel)
+            )
+            .unwrap();
+            let off = model
+                .forward_guided(&latent, &pos, &pooled, &t, None, &cancel, None)
+                .unwrap();
+            assert_eq!(values(&off), values(&ordinary), "NAG off (dual={dual})");
+
+            let same = model
+                .forward_guided(
+                    &latent,
+                    &Tensor::cat(&[&pos, &pos], 1).unwrap(),
+                    &pooled,
+                    &t,
+                    None,
+                    &cancel,
+                    nag,
+                )
+                .unwrap();
+            assert!(
+                max_diff(&same, &ordinary) < 1e-4,
+                "identical captions (dual={dual})"
+            );
+
+            let both = Tensor::cat(&[&pos, &neg], 1).unwrap();
+            let guided = model
+                .forward_guided(&latent, &both, &pooled, &t, None, &cancel, nag)
+                .unwrap();
+            assert!(
+                max_diff(&guided, &ordinary) > 1e-4,
+                "NAG moves the image (dual={dual})"
+            );
+            let bounded = model
+                .forward_guided(&latent, &both, &pooled, &t, Some(19), &cancel, nag)
+                .unwrap();
+            assert!(
+                max_diff(&bounded, &guided) < 1e-5,
+                "bounded NAG (dual={dual})"
+            );
+
+            // Block level: only image rows are guided; each caption reads its own branch.
+            let temb = model.time_text_embed.forward(&t, &pooled).unwrap();
+            let (img, _, _) = model.pos_embed.forward(&latent).unwrap();
+            let p_txt = Tensor::randn(0f32, 0.5, (1, 3, cfg.inner_dim), &dev).unwrap();
+            let n_txt = Tensor::randn(0f32, 0.5, (1, 2, cfg.inner_dim), &dev).unwrap();
+            let layout = nag_layout(3, img.dim(1).unwrap(), 2).unwrap();
+            let call = NagCall {
+                attn: AttnNag {
+                    layout: &layout,
+                    config: &on,
+                },
+                positive_rows: 3,
+                cancel: &cancel,
+            };
+            let block = &model.blocks[0];
+            let (g_img, g_txt) = block
+                .forward_guided(
+                    &img,
+                    &Tensor::cat(&[&p_txt, &n_txt], 1).unwrap(),
+                    &temb,
+                    usize::MAX,
+                    Some(call),
+                )
+                .unwrap();
+            let (p_img, p_out) = block.forward(&img, &p_txt, &temb, usize::MAX).unwrap();
+            let (_, n_out) = block.forward(&img, &n_txt, &temb, usize::MAX).unwrap();
+            assert!(max_diff(&g_txt.narrow(1, 0, 3).unwrap(), &p_out) < 1e-4);
+            assert!(max_diff(&g_txt.narrow(1, 3, 2).unwrap(), &n_out) < 1e-4);
+            assert!(
+                max_diff(&g_img, &p_img) > 1e-4,
+                "image rows are guided (dual={dual})"
+            );
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::nag_tests::nag_guides_only_image_rows_of_tiny_sd3_mmdits");
     }
 }

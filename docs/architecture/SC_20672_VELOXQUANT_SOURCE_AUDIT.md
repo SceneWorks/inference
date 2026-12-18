@@ -62,6 +62,9 @@ Persistent media caches are deliberately not folded into that LLM trait:
 | `mlx-gen-flux2/src/kv_cache.rs::Flux2KvCache::apply` | Extracts and splices reference-image K/V per layer. | Persistent reference-cache seam, separate adapter required. |
 | `mlx-gen-wan/src/pipeline/denoise.rs::build_cache` | Evaluates per-block text cross-K/V once per generate. | Persistent text-cache seam, separate adapter required. |
 
+> SW-F407 retired the Krea Realtime provider (`mlx-gen-krea-realtime`), so its `CausalKvCache` row
+> above is historical; its source mapping was dropped from the sealed provenance manifest.
+
 The current pmetal MLX SDPA wrapper also has a correctness mitigation for
 multi-head power-of-two head dimensions when `q_len > 8`: it chunks prefill
 queries. A replacement dispatch must preserve its causal/additive/sliding mask

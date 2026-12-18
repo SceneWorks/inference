@@ -619,6 +619,60 @@ pub struct ExportedRouteV2 {
     /// Complete computed `Capabilities` surface so every SceneWorks consumer can migrate without
     /// losing any field.
     pub capabilities: ExportedCapabilitiesV2,
+    /// The checkpoint variants this route may load, each with the capability surface its loaded
+    /// provider serves. Absent on a route with one checkpoint identity (and in older exports).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_variants: Option<ExportedCheckpointVariantsV2>,
+}
+
+/// The checkpoint variants of one exported route (`RouteBindings::with_checkpoint_variants`).
+///
+/// A consumer that selects a variant reads that variant's `capabilities` instead of the route-level
+/// surface for every capability the variant changes, for example `capabilities.nag` to refuse
+/// Normalized Attention Guidance on a variant that cannot serve it before enqueue. A consumer that
+/// selects none runs `default`, and reads `variants[default]` for what that load serves: the
+/// route-level `capabilities` is the route's pre-load identity, which a provider may declare as its
+/// default variant's surface or as the union over its variants (the MLX LTX-2.5 route does the
+/// latter), so it is never narrower than any variant but need not equal the default.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExportedCheckpointVariantsV2 {
+    /// Stable snake_case axis the variant is selected on (e.g. `"transformer_variant"`).
+    pub axis: String,
+    /// Variant loaded when the consumer selects none; always a key of `variants`.
+    pub default: String,
+    /// Variant value -> what a provider loaded with that checkpoint serves.
+    pub variants: BTreeMap<String, ExportedCheckpointVariantV2>,
+}
+
+/// What one checkpoint variant serves.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExportedCheckpointVariantV2 {
+    /// The complete capability surface of the loaded variant's descriptor.
+    pub capabilities: ExportedCapabilitiesV2,
+}
+
+impl ExportedCheckpointVariantsV2 {
+    /// Export a route's declared [`crate::RouteCheckpointVariants`].
+    pub fn from_declaration(variants: &crate::RouteCheckpointVariants) -> Self {
+        Self {
+            axis: variants.axis.to_string(),
+            default: variants.default.to_string(),
+            variants: variants
+                .variants
+                .iter()
+                .map(|variant| {
+                    (
+                        variant.id.to_string(),
+                        ExportedCheckpointVariantV2 {
+                            capabilities: ExportedCapabilitiesV2::from_capabilities(
+                                &(variant.descriptor)().capabilities,
+                            ),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
 }
 
 impl ExportedRouteV2 {
@@ -904,6 +958,11 @@ impl ExportedRouteV2 {
                 has_encoder_contract: record.structure.text_encoders.encoder_contract.is_some(),
             },
             capabilities: ExportedCapabilitiesV2::from_capabilities(capabilities),
+            checkpoint_variants: record
+                .bindings
+                .checkpoint_variants
+                .as_ref()
+                .map(ExportedCheckpointVariantsV2::from_declaration),
         }
     }
 
@@ -1139,6 +1198,8 @@ impl ExportedRouteV2 {
                 has_encoder_contract: descriptor.encoder_contract.is_some(),
             },
             capabilities: ExportedCapabilitiesV2::from_capabilities(capabilities),
+            // Checkpoint variants are a `RouteRecord` binding; a bare descriptor declares none.
+            checkpoint_variants: None,
         }
     }
 }
@@ -1886,6 +1947,9 @@ impl ExportedCapabilitiesV2 {
             approximation,
             pag,
             nag,
+            // A per-request resolution of the provider's own sampler defaults, applied by the
+            // engine; the exported `nag` carries the route default.
+            nag_selected_default: _,
             supports_phases,
             supports_low_res_start,
             pass0_requirement,
@@ -3391,6 +3455,186 @@ mod tests {
             .disagreements
             .iter()
             .any(|d| d.kind == ExportDisagreementKind::RouteFeatureApplicabilityMismatch));
+    }
+
+    fn sample_nag_variant_descriptor() -> ModelDescriptor {
+        let mut descriptor = dummy_descriptor();
+        descriptor.capabilities.nag = Some(crate::NagCapability::new(3.5, 1.0).with_workspace(
+            crate::NagWorkspace {
+                hidden_size: 64,
+                intermediate_size: 128,
+                text_embedding_width: 32,
+                max_text_tokens: 16,
+                max_edit_text_tokens: 16,
+                activation_element_bytes: 4,
+                image_patch_edge: 16,
+            },
+        ));
+        descriptor
+    }
+
+    const SAMPLE_CHECKPOINT_VARIANTS: crate::RouteCheckpointVariants =
+        crate::RouteCheckpointVariants {
+            axis: "transformer_variant",
+            default: "guided",
+            variants: &[
+                crate::RouteCheckpointVariant {
+                    id: "guided",
+                    descriptor: sample_nag_variant_descriptor,
+                },
+                crate::RouteCheckpointVariant {
+                    id: "plain",
+                    descriptor: dummy_descriptor,
+                },
+            ],
+        };
+
+    #[test]
+    fn checkpoint_variants_export_each_variant_capability_surface() {
+        // A route with one checkpoint identity keeps its serialized form.
+        let plain = ExportedRouteV2::from_route_record(&sample_low_res_route(), None, false);
+        assert!(plain.checkpoint_variants.is_none());
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("checkpoint_variants").is_none());
+
+        let mut route = sample_low_res_route();
+        route.bindings = route
+            .bindings
+            .with_checkpoint_variants(SAMPLE_CHECKPOINT_VARIANTS);
+        assert!(
+            crate::route_record_conformance_errors(&route).is_empty(),
+            "{:?}",
+            crate::route_record_conformance_errors(&route)
+        );
+        let exported = ExportedRouteV2::from_route_record(&route, None, false);
+        let variants = exported
+            .checkpoint_variants
+            .as_ref()
+            .expect("declared checkpoint variants are exported");
+        assert_eq!(variants.axis, "transformer_variant");
+        assert_eq!(variants.default, "guided");
+        assert_eq!(
+            variants.variants.keys().collect::<Vec<_>>(),
+            ["guided", "plain"]
+        );
+        assert_eq!(
+            variants.variants["guided"].capabilities.nag,
+            sample_nag_variant_descriptor().capabilities.nag
+        );
+        assert_eq!(variants.variants["plain"].capabilities.nag, None);
+        // Every other capability is the variant descriptor's own, not the route's.
+        assert_eq!(
+            variants.variants["plain"].capabilities,
+            ExportedCapabilitiesV2::from_capabilities(&dummy_descriptor().capabilities)
+        );
+
+        // The wire shape a consumer reads, and a lossless canonical round trip.
+        let json = serde_json::to_value(&exported).unwrap();
+        assert_eq!(json["checkpoint_variants"]["axis"], "transformer_variant");
+        assert_eq!(json["checkpoint_variants"]["default"], "guided");
+        assert_eq!(
+            json["checkpoint_variants"]["variants"]["guided"]["capabilities"]["nag"]
+                ["defaultGuidance"],
+            3.5
+        );
+        assert!(
+            json["checkpoint_variants"]["variants"]["plain"]["capabilities"]
+                .get("nag")
+                .is_none()
+        );
+        let export = sample_export(exported.clone());
+        let reparsed =
+            CapabilitiesExportV2::from_json_bytes(&export.to_canonical_json_bytes().unwrap())
+                .unwrap();
+        assert_eq!(reparsed, export);
+
+        // A runtime whose variant surface drifts from the export is a typed disagreement.
+        let mut drifted = export.clone();
+        drifted
+            .routes
+            .get_mut("sample_flux")
+            .unwrap()
+            .checkpoint_variants
+            .as_mut()
+            .unwrap()
+            .variants
+            .get_mut("plain")
+            .unwrap()
+            .capabilities
+            .nag = sample_nag_variant_descriptor().capabilities.nag;
+        let err = verify_runtime_against_export(&drifted, &export).unwrap_err();
+        assert!(err
+            .disagreements
+            .iter()
+            .any(|d| d.kind == ExportDisagreementKind::RouteDefinitionMismatch));
+    }
+
+    #[test]
+    fn checkpoint_variant_declarations_are_tier0_checked() {
+        fn foreign_descriptor() -> ModelDescriptor {
+            let mut descriptor = dummy_descriptor();
+            descriptor.id = "other_route";
+            descriptor
+        }
+        let errors = |variants: crate::RouteCheckpointVariants| {
+            let mut route = sample_low_res_route();
+            route.bindings = route.bindings.with_checkpoint_variants(variants);
+            crate::route_record_conformance_errors(&route)
+        };
+        let has = |errs: &[String], needle: &str| errs.iter().any(|e| e.contains(needle));
+
+        let missing_default = errors(crate::RouteCheckpointVariants {
+            default: "absent",
+            ..SAMPLE_CHECKPOINT_VARIANTS
+        });
+        assert!(has(
+            &missing_default,
+            "default 'absent' is not a declared variant"
+        ));
+
+        let single = errors(crate::RouteCheckpointVariants {
+            variants: SAMPLE_CHECKPOINT_VARIANTS.variants.split_at(1).0,
+            ..SAMPLE_CHECKPOINT_VARIANTS
+        });
+        assert!(has(&single, "at least two variants"));
+
+        const TWICE: &[crate::RouteCheckpointVariant] = &[
+            crate::RouteCheckpointVariant {
+                id: "guided",
+                descriptor: sample_nag_variant_descriptor,
+            },
+            crate::RouteCheckpointVariant {
+                id: "guided",
+                descriptor: dummy_descriptor,
+            },
+        ];
+        let twice = errors(crate::RouteCheckpointVariants {
+            variants: TWICE,
+            ..SAMPLE_CHECKPOINT_VARIANTS
+        });
+        assert!(has(&twice, "'guided' is declared twice"));
+
+        const FOREIGN: &[crate::RouteCheckpointVariant] = &[
+            crate::RouteCheckpointVariant {
+                id: "guided",
+                descriptor: sample_nag_variant_descriptor,
+            },
+            crate::RouteCheckpointVariant {
+                id: "plain",
+                descriptor: foreign_descriptor,
+            },
+        ];
+        let foreign = errors(crate::RouteCheckpointVariants {
+            variants: FOREIGN,
+            ..SAMPLE_CHECKPOINT_VARIANTS
+        });
+        assert!(has(&foreign, "is not a descriptor of this route"));
+
+        let bad_axis = errors(crate::RouteCheckpointVariants {
+            axis: "Transformer Variant",
+            ..SAMPLE_CHECKPOINT_VARIANTS
+        });
+        assert!(has(&bad_axis, "is not a valid registry identifier"));
     }
 
     #[test]

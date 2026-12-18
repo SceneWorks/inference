@@ -541,9 +541,10 @@ pub fn denoise_dfr_tile(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
 ) -> Result<DfrTileResult> {
-    denoise_dfr_tile_with_scales(dit, job, video_ctx, positions, cancel, on_step, None)
+    denoise_dfr_tile_with_scales(dit, job, video_ctx, positions, cancel, on_step, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn denoise_dfr_tile_with_scales(
     dit: &AvDiT,
     job: &DfrTileJob<'_>,
@@ -552,6 +553,7 @@ fn denoise_dfr_tile_with_scales(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
     adapter_scales: Option<&ScaleContext<'_>>,
+    nag: Option<&crate::transformer::LtxNagText>,
 ) -> Result<DfrTileResult> {
     let sh = job.tile_video.shape();
     let (h, w) = (sh[3] as usize, sh[4] as usize);
@@ -665,6 +667,7 @@ fn denoise_dfr_tile_with_scales(
         cancel,
         on_step,
         adapter_scales,
+        nag,
     )?;
 
     let grid_tokens: Vec<i32> = (0..state.target_tokens).collect();
@@ -737,6 +740,9 @@ pub struct DfrComponents<'a> {
     /// evaluation rather than silently borrowing the distilled single-forward loop.
     pub negative_video_ctx: Option<&'a Array>,
     pub negative_audio_ctx: Option<&'a Array>,
+    /// The NAG negative prompt of a distilled render (SW-7522). It guides every distilled DFR
+    /// denoise (stage one, stage two and the temporal tiles); the dev stage one refuses it.
+    pub nag: Option<&'a crate::transformer::LtxNagText>,
     pub variant: crate::dev_sampler::TransformerVariant,
     pub audio_pos: &'a Array,
 }
@@ -860,6 +866,11 @@ pub fn generate_dfr_av_latents(
     let stage_one_scales = ScaleContext::new().with_pass(0);
     let (state, audio_s1) = match parts.variant {
         crate::dev_sampler::TransformerVariant::Dev => {
+            if parts.nag.is_some() {
+                return Err(Error::Unsupported(
+                    gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL.into(),
+                ));
+            }
             let negative_video_ctx = parts.negative_video_ctx.ok_or_else(|| {
                 Error::Msg(
                     "ltx_2_5: dev DFR sampling requires staged negative video conditioning".into(),
@@ -896,6 +907,7 @@ pub fn generate_dfr_av_latents(
             cancel,
             on_step,
             Some(&stage_one_scales),
+            parts.nag,
         )?,
     };
     let stage1_audio_latent = audio_s1.clone();
@@ -1020,6 +1032,7 @@ pub fn generate_dfr_av_latents(
         cancel,
         on_step,
         Some(&stage_two_scales),
+        parts.nag,
     )?;
     let grid_tokens: Vec<i32> = (0..state2.target_tokens).collect();
     let grid2 = state2
@@ -1084,6 +1097,7 @@ pub fn generate_dfr_av_latents(
                 cancel,
                 on_step,
                 Some(&stage_one_scales),
+                parts.nag,
             )
         };
         let out = run_temporal_rounds(

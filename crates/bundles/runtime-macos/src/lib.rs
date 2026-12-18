@@ -21,7 +21,7 @@ pub use mlx_gen_catalog::benchmark_toggle_capabilities;
 #[cfg(feature = "media")]
 pub use mlx_gen_catalog::media;
 #[cfg(feature = "media")]
-pub use mlx_gen_catalog::{vae_tiling, vae_tiling_unmodelled_reason};
+pub use mlx_gen_catalog::vae_tiling;
 pub use mlx_llm as llm;
 pub use mlx_llm::mlx_layers as layers;
 pub use runtime_catalog::{
@@ -394,14 +394,14 @@ mod tests {
     /// only once a snapshot is on disk, and this registry composes no such provider.
     ///
     /// The coverage floors keep the walk from passing vacuously. `mlx_gen_catalog` pins the exact
-    /// shape — 61 memory-strategy registrations and
-    /// `45 * 12 + 6 + 3 + 2 * 3 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2` (592) surfaces — so those
+    /// shape — 59 memory-strategy registrations and
+    /// `49 * 12 + 12 + 4 + 12 + 12 + 2 + 4 + 8 + 4 + 4` (650) surfaces — so those
     /// numbers are asserted here as floors: a provider or a selector silently dropping out of the
     /// macOS composition reds here instead of quietly shrinking what this gate covers.
     #[cfg(feature = "media")]
     #[test]
     fn every_registered_memory_contract_surface_publishes_honest_facts() {
-        const EXPECTED_SURFACES: usize = 45 * 12 + 6 + 3 + 2 * 3 + 12 + 4 + 4 + 6 + 6 + 2 + 1 + 2;
+        const EXPECTED_SURFACES: usize = 49 * 12 + 12 + 4 + 12 + 12 + 2 + 4 + 8 + 4 + 4;
         let registry = super::memory_contract_surface_registry().unwrap();
         let coverage =
             gen_core_testkit::memory_contract_surface_registry_facts_conformance(&registry, None);
@@ -417,8 +417,8 @@ mod tests {
             .map(|registration| registration.provider_id)
             .collect();
         assert!(
-            providers.len() >= 61,
-            "the macOS registry composes only {} memory-strategy providers; mlx-gen-catalog pins 61",
+            providers.len() >= 59,
+            "the macOS registry composes only {} memory-strategy providers; mlx-gen-catalog pins 59",
             providers.len()
         );
     }
@@ -437,30 +437,23 @@ mod tests {
             super::selected_video_decode_memory_profile("unknown", 480, 480, 1, 448, 64).unwrap(),
             None
         );
-        assert!(super::resolved_video_memory_numeric_tier("bernini", &spec).is_err());
     }
 
     #[cfg(feature = "media")]
     #[test]
     fn bundle_exposes_engine_id_vae_geometry() {
         let tiling: super::gen_core::tiling::VaeTiling =
-            super::vae_tiling("bernini").expect("modelled video id");
+            super::vae_tiling("scail2_14b").expect("modelled video id");
         assert_eq!(tiling.full_res_channels, 96);
         assert!(!tiling.causal_temporal);
         assert_eq!(
-            super::conservative_video_decode_memory_profile("bernini", 64, 64, 9).map(|profile| (
-                profile.working_set_bytes(),
-                profile.resident_decoder_bytes_included(),
-            )),
+            super::conservative_video_decode_memory_profile("scail2_14b", 64, 64, 9).map(
+                |profile| (
+                    profile.working_set_bytes(),
+                    profile.resident_decoder_bytes_included(),
+                )
+            ),
             Some((322_633_728, 0))
-        );
-
-        assert_eq!(super::vae_tiling("svd_xt"), None);
-        assert_eq!(
-            super::vae_tiling_unmodelled_reason("svd_xt"),
-            Some(super::providers::svd::VAE_TILING_UNMODELLED_REASON),
-            "the shipped MLX SVD route must remain explicitly unmodelled until its decoder has a \
-             load-bearing spatial planner"
         );
     }
 
@@ -983,8 +976,12 @@ mod tests {
             }
         }
         assert_eq!(media_eligible, 33, "macos-mlx eligible media route count");
+        // 2e4347cc71 registered the MLX `ideogram_4_6_dev` route after these counts were fixed.
+        // Like `ideogram_4` and `ideogram_4_turbo` it registers no pre-load RenderPlan, so the
+        // chain refuses it with `missing_render_plan`: 35 -> 36 ineligible. `kandinsky_imagesr_2`
+        // (SW-7278) is a `Transform` exported under `export.transforms.image`.
         assert_eq!(
-            media_ineligible, 35,
+            media_ineligible, 36,
             "macos-mlx ineligible media route count"
         );
 

@@ -4,7 +4,7 @@
 //! One parametric codec [`WanCausal3d`] behind [`LatentCodec`] and [`LatentDecoder`] covering:
 //! - **Wan 2.1 (`Wan21`)**: z16 causal-3D video VAE (NCTHW, `8×` spatial / `4×` non-causal decode,
 //!   fused `pad(silu(norm(x)))`, per-stage `DeadStageBuffers::Release`, used by `Wan 2.1/2.2-14B`,
-//!   `Bernini`, `SCAIL2`, `Krea-Realtime`, and [`WanSingleFrameDecoder`] override).
+//!   `SCAIL2`, and [`WanSingleFrameDecoder`] override).
 //! - **Wan 2.2 (`Wan22`)**: z48 causal-3D residual video VAE (channels-last NTHWC, `16×` spatial
 //!   with `2×2` patchify + `4×` causal temporal, `DupUp`/`AvgDown` parameter-free shortcuts, f32
 //!   norm island).

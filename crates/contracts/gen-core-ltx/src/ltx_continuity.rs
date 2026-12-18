@@ -56,7 +56,18 @@ pub fn admitted_request_validator(
     let clock = move |req: &GenerationRequest| (req.fps.unwrap_or(default_fps), carries_audio(req));
     let continuity = admitted.and_then(requested_continuity).cloned();
     let admitted_clock = admitted.map(clock);
+    let nag = admitted.and_then(GenerationRequest::active_nag).cloned();
+    let nag_prompt_bound = admitted
+        .filter(|_| nag.is_some())
+        .map(|req| req.prompt.len());
     move |request| {
+        if nag.as_ref() != request.active_nag()
+            || nag_prompt_bound.is_some_and(|bytes| request.prompt.len() > bytes)
+        {
+            return Err(Error::Unsupported(format!(
+                "{provider_id}: request changed its admitted NAG settings"
+            )));
+        }
         match (&continuity, requested_continuity(request)) {
             (None, None) => return Ok(()),
             (Some(saved), Some(current))
@@ -912,6 +923,13 @@ fn invocation_digest(request: &GenerationRequest, options: &LtxContinuity) -> [u
     let mut hash = Sha256::new();
     hash.update(b"sceneworks-ltx23-carry-invocation-v1");
     hash_bytes(&mut hash, request.prompt.as_bytes());
+    if let Some(nag) = request.active_nag() {
+        hash_bytes(&mut hash, b"active_nag");
+        hash_bytes(&mut hash, nag.negative_prompt.as_bytes());
+        for value in [nag.phi, nag.tau, nag.alpha] {
+            hash.update(value.to_le_bytes());
+        }
+    }
     let parameters = (
         &request.negative_prompt,
         &request.video_mode,
@@ -1041,4 +1059,37 @@ fn hash_bytes(hash: &mut Sha256, bytes: &[u8]) {
 
 fn invalid(reason: &str) -> Error {
     Error::Msg(format!("ltx_2_3 continuity: {reason}"))
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn active_nag_changes_native_invocation_and_is_frozen_at_admission() {
+        let plain = GenerationRequest {
+            prompt: "A moving subject".into(),
+            ..Default::default()
+        };
+        let options = LtxContinuity::default();
+        let baseline = invocation_digest(&plain, &options);
+        let mut guided = plain.clone();
+        guided.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 0.0,
+            ..Default::default()
+        });
+        assert_eq!(invocation_digest(&guided, &options), baseline);
+        let ordinary = admitted_request_validator("ltx_2_3", Some(&plain), 24);
+        ordinary(&guided).unwrap();
+        guided.features.nag.as_mut().unwrap().phi = 4.0;
+        assert_ne!(invocation_digest(&guided, &options), baseline);
+        assert!(matches!(ordinary(&guided), Err(Error::Unsupported(_))));
+        let validate = admitted_request_validator("ltx_2_3", Some(&guided), 24);
+        validate(&guided).unwrap();
+        let guided_digest = invocation_digest(&guided, &options);
+        guided.features.nag.as_mut().unwrap().negative_prompt = "low motion".into();
+        assert_ne!(invocation_digest(&guided, &options), guided_digest);
+        assert!(matches!(validate(&guided), Err(Error::Unsupported(_))));
+    }
 }

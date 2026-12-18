@@ -26,9 +26,12 @@
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, Adapter, DiffPatchPart};
 use mlx_gen::array::scalar;
-use mlx_gen::attention::{AttentionBudget, AttentionOp, AttentionPlan, AttnMask, AttnPolicy};
+use mlx_gen::attention::{
+    AttentionBudget, AttentionOp, AttentionPlan, AttnInputs, AttnMask, AttnPolicy, AttnScale,
+};
 use mlx_gen::exec_policy::MlxExecPolicy;
 use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
+use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::nn::silu;
 use mlx_gen::timestep::{timestep_sincos_with_spec, SinusoidSpec};
 use mlx_gen::train::lora::LoraParams;
@@ -735,6 +738,154 @@ impl CrossAttention {
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
         self.o.forward(&out)
     }
+
+    /// [`forward`](Self::forward) with Normalized Attention Guidance: `kv` holds the cached text K/V
+    /// of both prompts on the row axis and `nag` declares their rows (see [`gen_core::nag`]). The
+    /// queries are computed once; the shared [`mlx_gen::nag::attend`] op guides them. Inference
+    /// only, so a checkpointed (training) attention refuses.
+    ///
+    /// [`gen_core::nag`]: mlx_gen::gen_core::nag
+    fn forward_nag(&self, x: &Array, kv: &(Array, Array), nag: AttnNag<'_>) -> Result<Array> {
+        if self.ckpt_sdpa {
+            return Err(Error::Unsupported(
+                "wan: NAG is inference-only and cannot run under SDPA checkpointing".into(),
+            ));
+        }
+        let (n, d) = (self.num_heads as i32, self.head_dim as i32);
+        let b = x.shape()[0];
+        let s = x.shape()[1];
+        let q = rms_norm(&self.q.forward(&bf16(x)?)?, &self.norm_q, self.eps)?
+            .reshape(&[b, s, n, d])?
+            .transpose_axes(&[0, 2, 1, 3])?;
+        let out = mlx_gen::nag::attend(
+            AttnInputs::new(&q, &kv.0, &kv.1).with_nag(nag),
+            AttnPolicy::dense()
+                .with_plan(AttentionPlan::budgeted(self.attn_budget))
+                .with_scale(AttnScale::Explicit(self.scale)),
+        )?;
+        let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, s, n * d])?;
+        self.o.forward(&out)
+    }
+
+    /// [`forward_nag`](Self::forward_nag) for a per-request [`WanCrossNag`] block binding: `kv` is the
+    /// positive text cache alone and the binding's negative K/V is appended on the row axis.
+    fn forward_bound_nag(
+        &self,
+        x: &Array,
+        kv: &(Array, Array),
+        nag: BlockNag<'_>,
+    ) -> Result<Array> {
+        self.forward_nag(x, &nag.pack(kv)?, nag.attn())
+    }
+}
+
+/// Normalized Attention Guidance on the Wan text cross-attention of one request (SW-7522): every
+/// block's negative-prompt K/V (prepared once, like the positive cache, through the transformer that
+/// runs), the declared query rows and the resolved controls. Only the generated video rows are
+/// guided; conditioning rows ([`mlx_gen::gen_core::nag::NagSpan::shared`]) keep the positive result.
+/// Self-attention, the FFN and the time modulation never read the negative prompt.
+pub struct WanCrossNag {
+    negative_kv: Vec<(Array, Array)>,
+    layout: mlx_gen::gen_core::nag::NagLayout,
+    config: mlx_gen::gen_core::NagConfig,
+}
+
+/// One block's NAG operands.
+#[derive(Clone, Copy)]
+pub(crate) struct BlockNag<'a> {
+    kv: &'a (Array, Array),
+    layout: &'a mlx_gen::gen_core::nag::NagLayout,
+    config: &'a mlx_gen::gen_core::NagConfig,
+}
+
+impl WanCrossNag {
+    /// Bind NAG for `transformer`: `negative` is the negative prompt's projected context
+    /// ([`WanTransformer::embed_text`] of the same transformer), `positive_rows` the positive
+    /// caption's rows and `queries` the video token rows.
+    pub fn new(
+        transformer: &WanTransformer,
+        negative: &Array,
+        positive_rows: usize,
+        queries: &[mlx_gen::gen_core::nag::NagSpan],
+        config: mlx_gen::gen_core::NagConfig,
+    ) -> Result<Self> {
+        let layout = gen_core_family::wan_nag::cross_layout(
+            queries,
+            positive_rows,
+            negative.shape()[1] as usize,
+        )?;
+        let negative_kv = transformer.prepare_cross_kv(negative)?;
+        Ok(Self {
+            negative_kv,
+            layout,
+            config,
+        })
+    }
+
+    /// Bind NAG from a negative K/V the caller already prepared per block (one `(K, V)` per block,
+    /// each `[B, heads, rows, head_dim]`), e.g. through a block stream's windowed preparation
+    /// (SW-7522). `positive_rows` and `queries` as in [`Self::new`].
+    pub fn from_prepared(
+        negative_kv: Vec<(Array, Array)>,
+        positive_rows: usize,
+        queries: &[mlx_gen::gen_core::nag::NagSpan],
+        config: mlx_gen::gen_core::NagConfig,
+    ) -> Result<Self> {
+        let negative_rows = negative_kv
+            .first()
+            .map(|(k, _)| k.shape()[2] as usize)
+            .ok_or_else(|| Error::Msg("wan NAG: no prepared negative K/V".into()))?;
+        let layout = gen_core_family::wan_nag::cross_layout(queries, positive_rows, negative_rows)?;
+        Ok(Self {
+            negative_kv,
+            layout,
+            config,
+        })
+    }
+
+    /// Every array this binding holds, for one evaluation with the request caches.
+    pub fn arrays(&self) -> Vec<&Array> {
+        self.negative_kv.iter().flat_map(|(k, v)| [k, v]).collect()
+    }
+
+    /// The resolved controls.
+    pub fn config(&self) -> &mlx_gen::gen_core::NagConfig {
+        &self.config
+    }
+
+    /// The declared rows.
+    pub fn layout(&self) -> &mlx_gen::gen_core::nag::NagLayout {
+        &self.layout
+    }
+
+    pub(crate) fn block(&self, index: usize) -> Result<BlockNag<'_>> {
+        let kv = self
+            .negative_kv
+            .get(index)
+            .ok_or_else(|| Error::Msg(format!("wan NAG: no negative K/V for block {index}")))?;
+        Ok(BlockNag {
+            kv,
+            layout: &self.layout,
+            config: &self.config,
+        })
+    }
+}
+
+impl<'a> BlockNag<'a> {
+    /// The text K/V of both prompts on the row axis, positive first, as the layout declares.
+    fn pack(&self, positive: &(Array, Array)) -> Result<(Array, Array)> {
+        let k = concatenate_axis(&[&positive.0, &self.kv.0.as_dtype(positive.0.dtype())?], 2)?;
+        let v = concatenate_axis(&[&positive.1, &self.kv.1.as_dtype(positive.1.dtype())?], 2)?;
+        Ok((k, v))
+    }
+
+    /// The declaration the shared op reads.
+    fn attn(&self) -> AttnNag<'a> {
+        AttnNag {
+            layout: self.layout,
+            config: self.config,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -852,6 +1003,20 @@ impl Block {
         cos: &Array,
         sin: &Array,
     ) -> Result<Array> {
+        self.forward_nag(x, e, kv, None, cos, sin)
+    }
+
+    /// [`Self::forward`] with the request's NAG on the text cross-attention (SW-7522). `None` is
+    /// exactly [`Self::forward`].
+    pub(crate) fn forward_nag(
+        &self,
+        x: &Array,
+        e: &Array,
+        kv: &(Array, Array),
+        nag: Option<BlockNag<'_>>,
+        cos: &Array,
+        sin: &Array,
+    ) -> Result<Array> {
         // adaLN-6vec modulation, f32 (promotes the residual stream). [1,6,dim] + [1,L_e,6,dim] →
         // [1,L_e,6,dim], split into 6 × [1,L_e,dim] (shift/scale/gate for self-attn, then FFN).
         let dim = self.self_attn.num_heads as i32 * self.self_attn.head_dim as i32;
@@ -869,7 +1034,11 @@ impl Block {
 
         // Cross-attention (affine LayerNorm on context-side query, no modulation).
         let x_cross = layer_norm(&x, Some(&self.norm3_w), Some(&self.norm3_b), self.eps)?;
-        let x = add(&x, &self.cross_attn.forward(&x_cross, kv)?)?;
+        let cross = match nag {
+            None => self.cross_attn.forward(&x_cross, kv)?,
+            Some(nag) => self.cross_attn.forward_bound_nag(&x_cross, kv, nag)?,
+        };
+        let x = add(&x, &cross)?;
 
         // Gated-GELU FFN (bf16 matmuls; the reference's `x.astype(w_dtype)`).
         let x_mod = modulate(&ln(&x, self.eps)?, &e4, &e3)?;
@@ -950,6 +1119,8 @@ impl Block {
     /// [`SelfAttention::forward_causal`] over the persistent KV cache under the block-causal `mask`, with
     /// the caller's **offset** RoPE. Returns `(x_out [B, S, dim], new_k, new_v)` where `new_k`/`new_v`
     /// are this chunk's post-RoPE k / raw v `[B, n, S, d]` for the caller to append to layer `i`'s cache.
+    /// With `nag`, `kv` carries both prompts' text K/V and the text cross-attention is guided
+    /// ([`CrossAttention::forward_nag`]); self-attention and the FFN never read the negative prompt.
     #[allow(clippy::too_many_arguments)]
     fn forward_causal(
         &self,
@@ -962,6 +1133,7 @@ impl Block {
         prev_v: Option<&Array>,
         mask: Option<&Array>,
         packed_attention: Option<(&mut dyn CausalPackedAttention, usize)>,
+        nag: Option<AttnNag<'_>>,
     ) -> Result<(Array, Array, Array)> {
         // adaLN-6vec modulation — identical to `forward`.
         let dim = self.self_attn.num_heads as i32 * self.self_attn.head_dim as i32;
@@ -987,7 +1159,11 @@ impl Block {
 
         // Cross-attention (reused verbatim — text context, position-independent).
         let x_cross = layer_norm(&x, Some(&self.norm3_w), Some(&self.norm3_b), self.eps)?;
-        let x = add(&x, &self.cross_attn.forward(&x_cross, kv)?)?;
+        let y = match nag {
+            Some(nag) => self.cross_attn.forward_nag(&x_cross, kv, nag)?,
+            None => self.cross_attn.forward(&x_cross, kv)?,
+        };
+        let x = add(&x, &y)?;
 
         // Gated-GELU FFN (reused verbatim).
         let x_mod = modulate(&ln(&x, self.eps)?, &e4, &e3)?;
@@ -1078,13 +1254,14 @@ impl AdaptableHost for WanTransformer {
 /// targets. Paired with [`WanTransformer::global_adaptable_mut`], which routes exactly these.
 ///
 /// Deliberately **not** folded into [`AdaptableHost::adaptable_paths`] for [`WanTransformer`]: that
-/// surface is also the LoRA **trainer**'s target enumeration ([`crate::training`]), so widening it would
-/// change what a Wan fine-tune can be pointed at. This is an opt-in *inference* surface a host composes
-/// in — `mlx-gen-krea-realtime` does, so a real Wan-T2V step-distill LoRA (lightx2v / FastWan) installs
-/// instead of hard-erroring as an unmatched target (sc-8446, S13). Those files carry genuine low-rank
-/// factors for **six** of these seven — `patch_embedding` ships only a `.diff_b` bias delta — which is
-/// why a real install reports 406 targets against a 407-wide surface. The list stays seven wide because
-/// it describes the Linears the model HAS, not the ones a given file happens to populate.
+/// surface is also the LoRA **trainer**'s target enumeration ([`crate::training`]), so widening it
+/// would change what a Wan fine-tune can be pointed at. This is an opt-in *inference* surface a
+/// host composes in — `mlx-gen-krea-realtime` did (until its SW-F407 retirement), so a real Wan-T2V
+/// step-distill LoRA (lightx2v / FastWan) installed instead of hard-erroring as an unmatched target
+/// (sc-8446, S13). Those files carry genuine low-rank factors for **six** of these seven —
+/// `patch_embedding` ships only a `.diff_b` bias delta — which is why a real install reports 406
+/// targets against a 407-wide surface. The list stays seven wide because it describes the Linears
+/// the model HAS, not the ones a given file happens to populate.
 pub const WAN_GLOBAL_ADAPTABLE_PATHS: &[&str] = &[
     "patch_embedding_proj",
     "text_embedding_0",
@@ -1114,10 +1291,11 @@ pub const WAN_BLOCK_NORM_DIFF_PATCH_TARGETS: &[(&str, DiffPatchPart)] = &[
 ];
 
 impl WanTransformer {
-    /// Route a diff-patch delta to the dense **norm** parameter at `path` (native converted naming),
-    /// the norm analog of [`global_adaptable_mut`](Self::global_adaptable_mut) (sc-15326). Composed in
-    /// by a host's [`AdaptableHost::diff_patch_param_mut`]; `mlx-gen-krea-realtime` does, so a lightx2v
-    /// step-distill LoRA's 200 `.diff` + 40 `norm3.diff_b` norm deltas land instead of being dropped.
+    /// Route a diff-patch delta to the dense **norm** parameter at `path` (native converted
+    /// naming), the norm analog of [`global_adaptable_mut`](Self::global_adaptable_mut) (sc-15326).
+    /// Composed in by a host's [`AdaptableHost::diff_patch_param_mut`]; `mlx-gen-krea-realtime` did
+    /// (until its SW-F407 retirement), so a lightx2v step-distill LoRA's 200 `.diff` + 40
+    /// `norm3.diff_b` norm deltas landed instead of being dropped.
     ///
     /// Every parameter reachable here is dense on **every** quant tier — the reference
     /// `_quantize_predicate` packs only the per-block attention/FFN Linears — so the fold is
@@ -1315,6 +1493,27 @@ impl WanTransformer {
         plan: &mlx_gen::block_residency::BlockPlan,
         cancel: &mlx_gen::CancelFlag,
     ) -> Result<Array> {
+        self.forward_packed_windowed_nag(tokens, t, cross_kv, None, cos, sin, stream, plan, cancel)
+    }
+
+    /// [`forward_packed_windowed`](Self::forward_packed_windowed) with the request's NAG bound on
+    /// every block as its window materializes it (SW-7522). `nag`'s negative K/V is the full
+    /// per-block cache, prepared like `cross_kv` (e.g.
+    /// [`WanBlockStream::prepare_cross_kv_windowed`](crate::residency::WanBlockStream::prepare_cross_kv_windowed)
+    /// then [`WanCrossNag::from_prepared`]). `nag: None` is exactly the unguided windowed forward.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_packed_windowed_nag(
+        &self,
+        tokens: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        nag: Option<&WanCrossNag>,
+        cos: &Array,
+        sin: &Array,
+        stream: &crate::residency::WanBlockStream,
+        plan: &mlx_gen::block_residency::BlockPlan,
+        cancel: &mlx_gen::CancelFlag,
+    ) -> Result<Array> {
         if plan.n_blocks() != self.num_blocks() || stream.n_blocks() != self.num_blocks() {
             return Err(Error::Msg(format!(
                 "wan: windowed forward plan covers {} blocks and the stream {}, but the transformer \
@@ -1349,7 +1548,10 @@ impl WanTransformer {
                 MlxExecPolicy::new().materialize(x)?;
                 Ok(())
             },
-            |block, x, _kv, ctx| block.forward(&x, &e0, &cross_kv[ctx.local_index], cos, sin),
+            |block, x, _kv, ctx| {
+                let block_nag = nag.map(|nag| nag.block(ctx.local_index)).transpose()?;
+                block.forward_nag(&x, &e0, &cross_kv[ctx.local_index], block_nag, cos, sin)
+            },
         )?;
         self.apply_head(&x, &e)
     }
@@ -1797,7 +1999,18 @@ impl WanTransformer {
         batch: usize,
         trunk: Option<&mut crate::feature_cache::TrunkCache>,
         prune: Option<&crate::token_pruning::TokenPruner>,
+        nag: Option<&WanCrossNag>,
     ) -> Result<Vec<Array>> {
+        if nag.is_some() && (batch != 1 || prune.is_some() || trunk.is_some()) {
+            return Err(Error::Unsupported(
+                "wan: NAG runs CFG off on the exact denoise path (no CFG batch, token pruning or \
+                 feature cache)"
+                    .into(),
+            ));
+        }
+        let block_nag = |index: usize| -> Result<Option<BlockNag<'_>>> {
+            nag.map(|nag| nag.block(index)).transpose()
+        };
         // Patchify + embed once; cast to bf16 to start the block stream (reference casts to w_dtype).
         let (tokens, grid) = patchify(latent, self.cfg.patch_size)?;
         let l = (grid.0 * grid.1 * grid.2) as i32;
@@ -1838,7 +2051,14 @@ impl WanTransformer {
                     |block, state, _kv, ctx| {
                         let kv = &cross_kv[ctx.local_index];
                         match prune {
-                            None => block.forward(&state, e0, kv, cos, sin),
+                            None => block.forward_nag(
+                                &state,
+                                e0,
+                                kv,
+                                block_nag(ctx.local_index)?,
+                                cos,
+                                sin,
+                            ),
                             Some(pruner) => {
                                 let keep = pruner.keep_for_block(ctx.local_index)?;
                                 block.forward_pruned(&state, e0, kv, cos, sin, keep)
@@ -1857,10 +2077,28 @@ impl WanTransformer {
                         x = mlx_gen::step_cache::run_single_stream(
                             self.blocks.len(),
                             x,
-                            |h_in| first_block.forward(&h_in, e0, first_kv, cos, sin),
+                            |h_in| {
+                                first_block.forward_nag(
+                                    &h_in,
+                                    e0,
+                                    first_kv,
+                                    block_nag(0)?,
+                                    cos,
+                                    sin,
+                                )
+                            },
                             |mut h| {
-                                for (block, kv) in rest_blocks.iter().zip(rest_kvs.iter()) {
-                                    h = block.forward(&h, e0, kv, cos, sin)?;
+                                for (index, (block, kv)) in
+                                    rest_blocks.iter().zip(rest_kvs.iter()).enumerate()
+                                {
+                                    h = block.forward_nag(
+                                        &h,
+                                        e0,
+                                        kv,
+                                        block_nag(index + 1)?,
+                                        cos,
+                                        sin,
+                                    )?;
                                 }
                                 Ok(h)
                             },
@@ -2069,8 +2307,61 @@ impl WanTransformer {
         trunk: Option<&mut crate::feature_cache::TrunkCache>,
         prune: Option<&crate::token_pruning::TokenPruner>,
     ) -> Result<Vec<Array>> {
+        self.forward_cached_approx_nag(latent, t, cross_kv, cos, sin, batch, trunk, prune, None)
+    }
+
+    /// [`forward_cached_approx`](Self::forward_cached_approx) with the request's NAG (SW-7522).
+    /// NAG runs only on the exact B=1 path: a feature cache, token pruning or a CFG batch alongside
+    /// it is refused with a typed error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_cached_approx_nag(
+        &self,
+        latent: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        cos: &Array,
+        sin: &Array,
+        batch: usize,
+        trunk: Option<&mut crate::feature_cache::TrunkCache>,
+        prune: Option<&crate::token_pruning::TokenPruner>,
+        nag: Option<&WanCrossNag>,
+    ) -> Result<Vec<Array>> {
         let (e, e0) = self.time_embed(t)?;
-        self.forward_with_modulation(latent, &e, &e0, cross_kv, cos, sin, batch, trunk, prune)
+        self.forward_with_modulation(
+            latent, &e, &e0, cross_kv, cos, sin, batch, trunk, prune, nag,
+        )
+    }
+
+    /// [`forward_cached`](Self::forward_cached) with the request's NAG on every block's text
+    /// cross-attention (SW-7522); `nag: None` is exactly [`forward_cached`](Self::forward_cached).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_cached_nag(
+        &self,
+        latent: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        cos: &Array,
+        sin: &Array,
+        batch: usize,
+        nag: Option<&WanCrossNag>,
+    ) -> Result<Vec<Array>> {
+        self.forward_cached_approx_nag(latent, t, cross_kv, cos, sin, batch, None, None, nag)
+    }
+
+    /// [`forward_tokens_cached`](Self::forward_tokens_cached) with the request's NAG (SW-7522).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_cached_nag(
+        &self,
+        latent: &Array,
+        t_tokens: &Array,
+        cross_kv: &[(Array, Array)],
+        cos: &Array,
+        sin: &Array,
+        batch: usize,
+        nag: Option<&WanCrossNag>,
+    ) -> Result<Vec<Array>> {
+        let (e, e0) = self.time_embed_tokens(t_tokens)?;
+        self.forward_with_modulation(latent, &e, &e0, cross_kv, cos, sin, batch, None, None, nag)
     }
 
     /// Full DiT forward for a single latent (B=1). `latent`: `[C, F, H, W]` (f32). `t`: integer-valued
@@ -2092,10 +2383,11 @@ impl WanTransformer {
     }
 
     /// Patch-embed one latent `[C, F, H, W]` (f32) into the DiT token stream `[1, L, dim]` (bf16) +
-    /// its patch grid `(f, h, w)` — the embedding half of [`Self::forward_cached`] exposed as a seam for the
-    /// Bernini renderer (sc-4706), which patch-embeds the noisy target **and** each conditioning source
-    /// separately (each with its own source-id RoPE) and concatenates them on the token axis before a
-    /// single packed forward. `L = f·h·w`.
+    /// its patch grid `(f, h, w)` — the embedding half of [`Self::forward_cached`] exposed as a
+    /// seam (introduced for the since-retired Bernini renderer, sc-4706) for a caller that
+    /// patch-embeds the noisy target **and** each conditioning source separately (each with its own
+    /// source-id RoPE) and concatenates them on the token axis before a single packed forward. `L =
+    /// f·h·w`.
     pub fn patch_embed_tokens(&self, latent: &Array) -> Result<(Array, (usize, usize, usize))> {
         let (tokens, grid) = patchify(latent, self.cfg.patch_size)?;
         let l = (grid.0 * grid.1 * grid.2) as i32;
@@ -2106,17 +2398,35 @@ impl WanTransformer {
 
     /// Run the block stack + output head over a **pre-embedded, pre-packed** token sequence
     /// `tokens` `[1, L, dim]` (bf16) with caller-supplied RoPE `cos`/`sin` `[L, 1, half_d]` and the
-    /// (scalar-timestep) cross-attention K/V cache — returning the per-token velocity
-    /// `[1, L, out_dim·∏patch]` (f32) **without** unpatchifying. This is [`Self::forward_cached`]'s body
-    /// minus the (single-latent) patchify in / unpatchify out, the seam the Bernini renderer (sc-4706)
-    /// uses: at batch 1 the packed `[sources…, target]` sequence is plain full self-attention (the
-    /// reference's varlen attention with a single `cu_seqlens` segment), so the caller assembles the
-    /// token + RoPE concat, calls this once, then slices the target tokens and unpatchifies them.
+    /// (scalar-timestep) cross-attention K/V cache — returning the per-token velocity `[1, L,
+    /// out_dim·∏patch]` (f32) **without** unpatchifying. This is [`Self::forward_cached`]'s body
+    /// minus the (single-latent) patchify in / unpatchify out (introduced for the since-retired
+    /// Bernini renderer, sc-4706): at batch 1 a packed `[sources…, target]` sequence is plain full
+    /// self-attention (the reference's varlen attention with a single `cu_seqlens` segment), so the
+    /// caller assembles the token + RoPE concat, calls this once, then slices the target tokens and
+    /// unpatchifies them.
     pub fn forward_packed(
         &self,
         tokens: &Array,
         t: f32,
         cross_kv: &[(Array, Array)],
+        cos: &Array,
+        sin: &Array,
+    ) -> Result<Array> {
+        self.forward_packed_nag(tokens, t, cross_kv, None, cos, sin)
+    }
+
+    /// [`forward_packed`](Self::forward_packed) with the request's NAG on every block's text
+    /// cross-attention (SW-7522): `nag` declares which packed rows are guided (the target segment)
+    /// and which stay unguided (the packed conditioning sources). A deferred stack with an attached
+    /// block stream runs [`forward_packed_windowed_nag`](Self::forward_packed_windowed_nag). `nag:
+    /// None` is exactly [`forward_packed`](Self::forward_packed).
+    pub fn forward_packed_nag(
+        &self,
+        tokens: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        nag: Option<&WanCrossNag>,
         cos: &Array,
         sin: &Array,
     ) -> Result<Array> {
@@ -2129,13 +2439,15 @@ impl WanTransformer {
                 )
             })?;
             let plan = mlx_gen::block_residency::BlockPlan::new(self.num_blocks(), *window)?;
-            return self
-                .forward_packed_windowed(tokens, t, cross_kv, cos, sin, stream, &plan, cancel);
+            return self.forward_packed_windowed_nag(
+                tokens, t, cross_kv, nag, cos, sin, stream, &plan, cancel,
+            );
         }
         let (e, e0) = self.time_embed(t)?;
         let mut x = tokens.clone();
-        for (block, kv) in self.blocks.iter().zip(cross_kv.iter()) {
-            x = block.forward(&x, &e0, kv, cos, sin)?;
+        for (index, (block, kv)) in self.blocks.iter().zip(cross_kv.iter()).enumerate() {
+            let block_nag = nag.map(|nag| nag.block(index)).transpose()?;
+            x = block.forward_nag(&x, &e0, kv, block_nag, cos, sin)?;
         }
         self.apply_head(&x, &e)
     }
@@ -2166,6 +2478,26 @@ impl WanTransformer {
         sin: &Array,
         prev_self_kv: &[(Array, Array)],
         mask: Option<&Array>,
+    ) -> Result<(Array, Vec<(Array, Array)>)> {
+        self.forward_causal_chunk_nag(tokens, t, cross_kv, cos, sin, prev_self_kv, mask, None)
+    }
+
+    /// [`forward_causal_chunk`](Self::forward_causal_chunk) with an optional Normalized Attention
+    /// Guidance declaration on every block's text cross-attention. With `Some(nag)`, each
+    /// `cross_kv[i]` holds both prompts' cached text K/V on the row axis as `nag.layout` declares, and
+    /// the chunk's tokens are the guided rows; the self-attention KV cache, the FFN and the time
+    /// modulation never read the negative prompt. `None` is exactly the unguided forward.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_causal_chunk_nag(
+        &self,
+        tokens: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        cos: &Array,
+        sin: &Array,
+        prev_self_kv: &[(Array, Array)],
+        mask: Option<&Array>,
+        nag: Option<AttnNag<'_>>,
     ) -> Result<(Array, Vec<(Array, Array)>)> {
         let n_blocks = self.num_blocks();
         if !prev_self_kv.is_empty() && prev_self_kv.len() != n_blocks {
@@ -2219,6 +2551,7 @@ impl WanTransformer {
                         pv,
                         mask,
                         None,
+                        nag,
                     )?;
                     kv_acc.push((nk, nv));
                     Ok((xo, kv_acc))
@@ -2233,7 +2566,8 @@ impl WanTransformer {
                 Some((k, v)) => (Some(k), Some(v)),
                 None => (None, None),
             };
-            let (xo, nk, nv) = block.forward_causal(&x, &e0, kv, cos, sin, pk, pv, mask, None)?;
+            let (xo, nk, nv) =
+                block.forward_causal(&x, &e0, kv, cos, sin, pk, pv, mask, None, nag)?;
             x = xo;
             new_self_kv.push((nk, nv));
         }
@@ -2256,6 +2590,36 @@ impl WanTransformer {
         prev_self_kv: &[(Array, Array)],
         mask: Option<&Array>,
         backend: &mut dyn CausalPackedAttention,
+    ) -> Result<(Array, Vec<(Array, Array)>)> {
+        self.forward_causal_chunk_with_packed_attention_nag(
+            tokens,
+            t,
+            cross_kv,
+            cos,
+            sin,
+            prev_self_kv,
+            mask,
+            backend,
+            None,
+        )
+    }
+
+    /// [`forward_causal_chunk_with_packed_attention`](Self::forward_causal_chunk_with_packed_attention)
+    /// with the text cross-attention NAG declaration of
+    /// [`forward_causal_chunk_nag`](Self::forward_causal_chunk_nag). The packed backend owns only the
+    /// self-attention read; the guided cross-attention is unchanged by it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_causal_chunk_with_packed_attention_nag(
+        &self,
+        tokens: &Array,
+        t: f32,
+        cross_kv: &[(Array, Array)],
+        cos: &Array,
+        sin: &Array,
+        prev_self_kv: &[(Array, Array)],
+        mask: Option<&Array>,
+        backend: &mut dyn CausalPackedAttention,
+        nag: Option<AttnNag<'_>>,
     ) -> Result<(Array, Vec<(Array, Array)>)> {
         if cross_kv.len() != self.blocks.len() {
             return Err(Error::Msg(format!(
@@ -2289,6 +2653,7 @@ impl WanTransformer {
                 pv,
                 mask,
                 Some((&mut *backend, i)),
+                nag,
             )?;
             x = xo;
             new_self_kv.push((nk, nv));
@@ -2319,7 +2684,7 @@ impl WanTransformer {
         // step, so a residual captured under one blend state is not the same quantity a later step
         // needs. `Wan::generate` refuses a non-exact plan on that route by name rather than silently
         // running it exactly. See `crate::feature_cache`.
-        self.forward_with_modulation(latent, &e, &e0, cross_kv, cos, sin, batch, None, None)
+        self.forward_with_modulation(latent, &e, &e0, cross_kv, cos, sin, batch, None, None, None)
     }
 
     /// B=1 per-token convenience wrapper (builds the caches on the fly + runs [`Self::forward_tokens_cached`]
@@ -2466,3 +2831,7 @@ pub(crate) enum AttentionCasts {
     /// One cast per side — the pruned path, whose query stream is a distinct gathered tensor.
     Separate,
 }
+
+#[cfg(test)]
+#[path = "transformer_nag_tests.rs"]
+pub(crate) mod nag_tests;

@@ -30,7 +30,9 @@ use mlx_rs::{random, Array, Dtype};
 use crate::config::VAE_SCALE_FACTOR;
 use crate::reference::{prepare_references, PreparedReference};
 use crate::text_encoder::{QwenImage21TextEncoder, TextConditioning};
-use crate::transformer::{JointLayout, PrefixKvCache, QwenImage21Transformer, Segment, Trace};
+use crate::transformer::{
+    JointLayout, NagGuide, PrefixKvCache, QwenImage21Transformer, Segment, Trace,
+};
 use crate::vae::QwenImage21Vae;
 
 /// `_pack_latents`: 2.1 consumes latents unpatched, so packing is a plain spatial flatten —
@@ -420,6 +422,7 @@ impl BranchRun<'_> {
         latents: &Array,
         sigma: f32,
         grid: (usize, usize),
+        nag: Option<NagGuide<'_>>,
         attention_plan: AttentionPlan<'_>,
         transformer_window: Option<usize>,
         cancel: &CancelFlag,
@@ -435,6 +438,7 @@ impl BranchRun<'_> {
                         sigma,
                         layout,
                         None,
+                        nag,
                         attention_plan,
                         transformer_window,
                         cancel,
@@ -453,6 +457,7 @@ impl BranchRun<'_> {
                             sigma,
                             &layout,
                             None,
+                            nag,
                             attention_plan,
                             transformer_window,
                             cancel,
@@ -469,6 +474,7 @@ impl BranchRun<'_> {
                 sigma,
                 cache,
                 None,
+                nag,
                 attention_plan,
                 transformer_window,
                 cancel,
@@ -482,6 +488,7 @@ impl BranchRun<'_> {
                     &joint_images(reference_latents, latents),
                     sigma,
                     layout,
+                    nag,
                     attention_plan,
                     transformer_window,
                     cancel,
@@ -492,6 +499,7 @@ impl BranchRun<'_> {
                     &[latents],
                     sigma,
                     &JointLayout::text_to_image(self.text.shape()[1] as usize, h, w),
+                    nag,
                     attention_plan,
                     transformer_window,
                     cancel,
@@ -539,6 +547,7 @@ impl BranchRun<'_> {
                         sigma,
                         layout,
                         Some(perturb_blocks),
+                        None,
                         attention_plan,
                         transformer_window,
                         cancel,
@@ -557,6 +566,7 @@ impl BranchRun<'_> {
                             sigma,
                             &layout,
                             Some(perturb_blocks),
+                            None,
                             attention_plan,
                             transformer_window,
                             cancel,
@@ -579,6 +589,7 @@ impl BranchRun<'_> {
                 sigma,
                 cache,
                 Some(perturb_blocks),
+                None,
                 attention_plan,
                 transformer_window,
                 cancel,
@@ -651,7 +662,29 @@ pub fn denoise_reported_with_pag_and_run(
     denoise_reported_with_pag_run_and_memory(
         inputs,
         pag,
+        None,
         run,
+        AttentionBudget::UNBOUNDED,
+        None,
+        report,
+        on_progress,
+    )
+}
+
+/// [`denoise_reported`] with Normalized Attention Guidance: every positive evaluation's target
+/// rows also attend over `nag`'s negative prefix. NAG replaces CFG and PAG, so a negative branch
+/// ([`DenoiseInputs::negative_embeds`]) is refused.
+pub fn denoise_reported_with_nag(
+    inputs: DenoiseInputs<'_>,
+    nag: NagGuide<'_>,
+    report: &mut DenoiseReport,
+    on_progress: &mut dyn FnMut(Progress),
+) -> Result<Array> {
+    denoise_reported_with_pag_run_and_memory(
+        inputs,
+        None,
+        Some(nag),
+        None,
         AttentionBudget::UNBOUNDED,
         None,
         report,
@@ -665,12 +698,18 @@ pub fn denoise_reported_with_pag_and_run(
 pub(crate) fn denoise_reported_with_pag_run_and_memory(
     inputs: DenoiseInputs<'_>,
     pag: Option<&PagResolved>,
+    nag: Option<NagGuide<'_>>,
     run: Option<&mlx_gen::gen_core::RenderRun<'_, '_>>,
     attention_budget: AttentionBudget,
     transformer_window: Option<usize>,
     report: &mut DenoiseReport,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Array> {
+    if nag.is_some() && (inputs.negative_embeds.is_some() || pag.is_some()) {
+        return Err(Error::Unsupported(
+            "qwen_image_2_1: NAG replaces true CFG and PAG; a render takes one of them".into(),
+        ));
+    }
     let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let attention_plan = AttentionPlan::budgeted(attention_budget).with_cancel(inputs.cancel);
     let cancel = inputs.cancel;
@@ -759,6 +798,7 @@ pub(crate) fn denoise_reported_with_pag_run_and_memory(
             latents,
             sigma,
             step_grid,
+            nag,
             attention_plan,
             transformer_window,
             cancel,
@@ -773,6 +813,7 @@ pub(crate) fn denoise_reported_with_pag_run_and_memory(
                     latents,
                     sigma,
                     step_grid,
+                    None,
                     attention_plan,
                     transformer_window,
                     cancel,

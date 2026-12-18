@@ -80,7 +80,7 @@ pub use convert::convert_and_assemble;
 pub use edit_provider::{Flux2Edit, Flux2EditPaths, Flux2EditRequest};
 pub use single_file::Flux2BflToDiffusersMapping;
 pub use transformer::{
-    Flux2ControlBranch, Flux2ControlTransformer, Flux2Transformer, CONTROL_IN_DIM,
+    Flux2ControlBranch, Flux2ControlTransformer, Flux2Nag, Flux2Transformer, CONTROL_IN_DIM,
 };
 
 /// Content identity for the CUDA resident/staged real-weight calibration harness.
@@ -958,10 +958,11 @@ impl Pipeline {
         Ok(te.prompt_embeds(&input_ids, &attn_mask)?)
     }
 
-    /// Encode the optional classifier-free **negative** prompt for the klein CFG blend: `Some` only on a
-    /// non-embedded-guidance variant with `guidance > 1` (klein runs CFG-free at 1.0; dev is embedded-
-    /// guidance, single-forward, so always `None`). Takes the TE + tokenizer directly so both the
-    /// resident and sequential residency phases share the exact CFG condition.
+    /// Encode the optional **negative** caption: the one of active NAG (which runs with CFG off), or
+    /// the classifier-free negative of the klein CFG blend — `Some` only on a non-embedded-guidance
+    /// variant with `guidance > 1` (klein runs CFG-free at 1.0; dev is embedded-guidance,
+    /// single-forward). Takes the TE + tokenizer directly so both the resident and sequential
+    /// residency phases share the exact CFG condition.
     fn encode_negative(
         &self,
         te: &Flux2PromptEncoder,
@@ -969,7 +970,9 @@ impl Pipeline {
         req: &GenerationRequest,
         guidance: f32,
     ) -> CResult<Option<Tensor>> {
-        if !self.variant.uses_embedded_guidance() && guidance > 1.0 {
+        if let Some(nag) = req.active_nag() {
+            Ok(Some(self.encode(te, tok, &nag.negative_prompt)?))
+        } else if !self.variant.uses_embedded_guidance() && guidance > 1.0 {
             let neg = req.negative_prompt.as_deref().unwrap_or(" ");
             Ok(Some(self.encode(te, tok, neg)?))
         } else {
@@ -1209,6 +1212,21 @@ impl Pipeline {
             "flux2.pag",
             serde_json::to_value(&pag).unwrap_or(serde_json::Value::Null),
         );
+        // Active NAG reads the encoded negative caption inside the positive forward; CFG is off.
+        let nag = descriptor(self.variant).capabilities.resolve_nag(req)?;
+        let (negative, nag_negative) = match (nag, negative) {
+            (Some(config), Some(negative)) => (None, Some((negative, config))),
+            // Never run an advertised NAG request unguided.
+            (Some(_), None) => {
+                return Err(CandleError::Msg(
+                    "flux2: active NAG requires the encoded negative caption".into(),
+                ))
+            }
+            (None, negative) => (negative, None),
+        };
+        let nag_negative_ids = nag_negative
+            .map(|(negative, _)| negative.dim(1).map(pipeline::prepare_text_ids))
+            .transpose()?;
         if let Some(low_res_report) = run
             .plan()
             .low_res_start_execution_report("f32", 4, "base_dit")
@@ -1271,6 +1289,14 @@ impl Pipeline {
                             _ => img_ids.as_slice(),
                         };
                         let step_target_seq = step_img_ids.len();
+                        let step_nag = nag_negative.zip(nag_negative_ids.as_deref()).map(
+                            |((negative, config), negative_ids)| transformer::Flux2Nag {
+                                negative,
+                                negative_ids,
+                                target_rows: step_target_seq,
+                                config,
+                            },
+                        );
                         let out = if embedded_guidance {
                             let pos = transformer.forward_with_memory_pag(
                                 latents,
@@ -1283,6 +1309,7 @@ impl Pipeline {
                                 transformer_window,
                                 &req.cancel,
                                 None,
+                                step_nag,
                             )?;
                             if step_pag > 0.0 {
                                 let pert = transformer.forward_with_memory_pag(
@@ -1296,6 +1323,7 @@ impl Pipeline {
                                     transformer_window,
                                     &req.cancel,
                                     Some((pag_layers, step_target_seq)),
+                                    None,
                                 )?;
                                 (&pos + ((&pos - &pert)? * step_pag as f64)?)?
                             } else {
@@ -1313,6 +1341,7 @@ impl Pipeline {
                                 transformer_window,
                                 &req.cancel,
                                 None,
+                                step_nag,
                             )?;
                             let base = match negative {
                                 Some(neg) => {
@@ -1326,6 +1355,7 @@ impl Pipeline {
                                         attention_plan,
                                         transformer_window,
                                         &req.cancel,
+                                        None,
                                         None,
                                     )?;
                                     (&vn + ((&v - &vn)? * guidance as f64)?)?
@@ -1344,6 +1374,7 @@ impl Pipeline {
                                     transformer_window,
                                     &req.cancel,
                                     Some((pag_layers, step_target_seq)),
+                                    None,
                                 )?;
                                 (&base + ((&v - &v_pert)? * step_pag as f64)?)?
                             } else {
@@ -1489,6 +1520,7 @@ pub(crate) fn complete_bespoke_image(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn complete_bespoke_image_with_pag(
     descriptor: &ModelDescriptor,
     cancel: &gen_core::CancelFlag,
@@ -1496,10 +1528,34 @@ pub(crate) fn complete_bespoke_image_with_pag(
     missing_fact: &'static str,
     run: impl FnOnce() -> CResult<(gen_core::Image, Option<gen_core::PagExecutionReport>)>,
 ) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
+    complete_bespoke_image_with_guidance(descriptor, cancel, route, missing_fact, || {
+        let (image, pag) = run()?;
+        Ok((image, pag, None))
+    })
+}
+
+/// The PAG and NAG execution reports of one bespoke render.
+pub(crate) type GuidanceReports = (
+    Option<gen_core::PagExecutionReport>,
+    Option<gen_core::NagExecutionReport>,
+);
+
+/// [`complete_bespoke_image_with_pag`] that also reports the render's NAG execution.
+pub(crate) fn complete_bespoke_image_with_guidance(
+    descriptor: &ModelDescriptor,
+    cancel: &gen_core::CancelFlag,
+    route: &'static str,
+    missing_fact: &'static str,
+    run: impl FnOnce() -> CResult<(
+        gen_core::Image,
+        Option<gen_core::PagExecutionReport>,
+        Option<gen_core::NagExecutionReport>,
+    )>,
+) -> gen_core::Result<gen_core::generator::CompletedGeneration> {
     let attempt = candle_gen::execution::Attempt::begin();
     candle_gen::execution::policy("direct_route", route.into());
     candle_gen::execution::unavailable(missing_fact);
-    let (image, pag) = run().map_err(gen_core::Error::from)?;
+    let (image, pag, nag) = run().map_err(gen_core::Error::from)?;
     if cancel.is_cancelled() {
         return Err(gen_core::Error::Canceled);
     }
@@ -1507,6 +1563,7 @@ pub(crate) fn complete_bespoke_image_with_pag(
     let execution = attempt.finish_image(descriptor, &output);
     let mut report = gen_core::GenerationReport::from_output(output);
     report.pag = pag;
+    report.nag = nag;
     gen_core::generator::CompletedGeneration::new(report, execution, descriptor)
 }
 
@@ -2093,6 +2150,11 @@ impl Flux2Generator {
             .capabilities
             .resolve_pag(self.descriptor.id, req)?
             .map(|p| p.execution_report(steps));
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(steps));
         report.low_res_start = plan.low_res_start_execution_report("f32", 4, "base_dit")?;
         Ok(report)
     }
@@ -2177,7 +2239,8 @@ pub(crate) fn route_base(variant: Flux2Variant) -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("flux2_mmdit")
                     .with_low_res_start()
-                    .with_pag(variant.pag_capability()),
+                    .with_pag(variant.pag_capability())
+                    .with_nag(variant.nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux2_ae"),

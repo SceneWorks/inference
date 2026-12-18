@@ -3,7 +3,12 @@ use crate::adapters::Lokr;
 use crate::precision::{attention_edit_bf16, attention_fp32, linear_fp32};
 use gen_core_moss_image::moss_image::{moss_time_features, MossImageConfig};
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, Adapter};
-use mlx_gen::attention::{slice_axis, AttentionOp, AttnMask, AttnPolicy};
+use mlx_gen::attention::{
+    slice_axis, AttentionOp, AttnInputs, AttnMask, AttnPerturbation, AttnPolicy, AttnScale,
+};
+use mlx_gen::gen_core::attention::PagSpan;
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan, NagTextShift};
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::weights::Weights;
 use mlx_gen::{CancelFlag, Error, Result};
 use mlx_rs::ops::{add, concatenate_axis, divide, multiply, rsqrt, sigmoid, tanh};
@@ -390,40 +395,146 @@ pub(crate) fn attention(
     // inference fast path below is deliberately unchanged.
     let cpu_bf16 =
         value_dtype == Dtype::Bfloat16 && mlx_rs::Device::try_default()? == mlx_rs::Device::cpu();
-    let sdpa = |query: &Array| -> Result<Array> {
+    let sdpa = |query: &Array, k: &Array, v: &Array| -> Result<Array> {
         if edit {
-            edit_attention(query, &k, &v, g, cancel)
+            edit_attention(query, k, v, g, cancel)
         } else if training || cpu_bf16 {
             // Explicit differentiable SDPA: no evaluation of traced adapter activations.
-            AttentionOp::attend_gemv_fp32_bhsd(query, &k, &v, scale)
+            AttentionOp::attend_gemv_fp32_bhsd(query, k, v, scale)
         } else if v.dtype() == Dtype::Float32 {
-            attention_fp32(query, &k, &v, scale, cancel)
+            attention_fp32(query, k, v, scale, cancel)
         } else {
-            AttentionOp::attend_bhsd(query, &k, &v, scale, AttnMask::None, active_attn_policy())
+            AttentionOp::attend_bhsd(query, k, v, scale, AttnMask::None, active_attn_policy())
         }
     };
-    let out = if let Some(video_len) = perturbed_video_len {
-        let seq_len = shape[1];
-        if video_len < 0 || video_len > seq_len {
-            return Err(Error::Msg(
-                "MOSS PAG video token length out of bounds".into(),
-            ));
-        }
-        let v_video = slice_axis(&v, 2, 0, video_len)?;
-        let text_len = seq_len - video_len;
-        if text_len == 0 {
-            v_video
-        } else {
-            let q_text = slice_axis(&q, 2, video_len, text_len)?;
-            let attn_text = sdpa(&q_text)?;
-            concatenate_axis(&[&v_video, &attn_text], 2)?
-        }
-    } else {
-        sdpa(&q)?
+    // PAG perturbs the leading video rows of `[video, text]` through the shared op: they take
+    // their own values, while the text rows attend over every key with this crate's kernel.
+    let perturbation = match perturbed_video_len {
+        None => AttnPerturbation::None,
+        Some(video_len) => AttnPerturbation::PagSpan(PagSpan::leading(
+            usize::try_from(video_len)
+                .map_err(|_| Error::Msg("MOSS PAG video token length out of bounds".into()))?,
+        )),
     };
+    let out = AttentionOp::attend_with_kernel(
+        AttnInputs::new(&q, &k, &v),
+        active_attn_policy().with_perturbation(perturbation),
+        |rows| sdpa(rows.q, rows.k, rows.v),
+    )?;
     Ok(out
         .transpose_axes(&[0, 2, 1, 3])?
         .reshape(&[shape[0], shape[1], g.dim])?)
+}
+/// Normalized attention guidance over `[B, H, S, W]` heads through the shared op; `nag` maps the
+/// packed query and key rows to their guidance branches.
+pub(crate) fn nag_heads_attention(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    nag: AttnNag<'_>,
+) -> Result<Array> {
+    mlx_gen::nag::attend(
+        AttnInputs::new(q, k, v).with_nag(nag),
+        active_attn_policy().with_scale(AttnScale::Explicit(scale)),
+    )
+}
+/// Joint NAG self-attention on `[B, S, D]` rows `[video, positive text, negative text]`.
+fn nag_attention(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    rope: &Array,
+    g: &Geometry,
+    nag: AttnNag<'_>,
+) -> Result<Array> {
+    let shape = [q.shape()[0], q.shape()[1], g.heads, g.dim / g.heads];
+    let q = rotate(&q.reshape(&shape)?, rope)?
+        .as_dtype(v.dtype())?
+        .transpose_axes(&[0, 2, 1, 3])?;
+    let k = rotate(&k.reshape(&shape)?, rope)?
+        .as_dtype(v.dtype())?
+        .transpose_axes(&[0, 2, 1, 3])?;
+    let v = v.reshape(&shape)?.transpose_axes(&[0, 2, 1, 3])?;
+    let scale = 1.0 / (g.dim as f32 / g.heads as f32).sqrt();
+    Ok(nag_heads_attention(&q, &k, &v, scale, nag)?
+        .as_dtype(v.dtype())?
+        .transpose_axes(&[0, 2, 1, 3])?
+        .reshape(&[shape[0], shape[1], g.dim])?)
+}
+/// One single-stream block's attention: ordinary, video-perturbed (PAG), or NAG-guided.
+#[derive(Clone, Copy)]
+pub(crate) enum BlockAttention<'a> {
+    Ordinary,
+    Pag { video_len: i32 },
+    Nag(AttnNag<'a>),
+}
+impl From<Option<i32>> for BlockAttention<'_> {
+    fn from(perturbed_video_len: Option<i32>) -> Self {
+        perturbed_video_len.map_or(Self::Ordinary, |video_len| Self::Pag { video_len })
+    }
+}
+/// Negative captions that normalized attention guidance steers away from, one per context.
+#[derive(Clone, Copy)]
+pub(crate) struct NagTexts<'a> {
+    /// Negative caption embeds `[1, N, text]`, every row valid, one per positive context.
+    pub negatives: &'a [Array],
+    /// Active, resolved NAG settings.
+    pub config: &'a NagConfig,
+}
+/// Caption rope rows for a text-to-image NAG pair, whose media origin follows the caption length:
+/// both captions move to the later origin ([`NagTextShift::later_origin`]), so the rotated video
+/// rows are one set shared by both branches and every text-to-video offset is kept. `table` is the
+/// [`rope`] table at the longer caption length. Edits use [`nag_edit_negative_ropes`].
+pub(crate) fn nag_caption_ropes(
+    table: &Array,
+    video_len: i32,
+    positive: i32,
+    negative: i32,
+) -> Result<(Array, Array)> {
+    let shift = NagTextShift::later_origin(positive as usize, negative as usize);
+    Ok((
+        slice_axis(table, 1, video_len + shift.positive as i32, positive)?,
+        slice_axis(table, 1, video_len + shift.negative as i32, negative)?,
+    ))
+}
+/// Caption rows of the [`rope`] table at temporal positions `start..start + rows`, built the same
+/// way: the text rows of `rope(h, w, text, head)` are `caption_rope(0, text, head)`. `start` may
+/// be negative.
+pub(crate) fn caption_rope(start: i64, rows: i32, head: i32) -> Result<Array> {
+    if rows < 1 || head % 8 != 0 {
+        return Err(Error::Msg("invalid MOSS caption RoPE geometry".into()));
+    }
+    let bands = head / 8;
+    let mut data = Vec::with_capacity((rows * head) as usize);
+    for row in 0..rows {
+        let coordinates = [0.0, (start + i64::from(row)) as f32, 0.0, 0.0];
+        for sine in [true, false] {
+            for coordinate in coordinates {
+                for band in 0..bands {
+                    let frequency = 1.0 / 10000_f32.powf(band as f32 / bands as f32);
+                    let phase = coordinate * frequency;
+                    data.push(if sine { phase.sin() } else { phase.cos() });
+                }
+            }
+        }
+    }
+    Ok(Array::from_slice(&data, &[1, rows, head]))
+}
+/// Rope rows of an edit's NAG negative caption: `(refiner, joint)`, in float32. The edit
+/// references carry absolute positions, so the video and the positive caption keep their ordinary
+/// table ([`NagTextShift::keep_positive`]) and only the negative caption moves, keeping its own
+/// text-to-video offsets. Its refiner rows are those of the negative caption alone.
+pub(crate) fn nag_edit_negative_ropes(
+    positive: i32,
+    negative: i32,
+    head: i32,
+) -> Result<(Array, Array)> {
+    let shift = NagTextShift::keep_positive(positive as usize, negative as usize);
+    Ok((
+        caption_rope(0, negative, head)?,
+        caption_rope(shift, negative, head)?,
+    ))
 }
 #[derive(Clone)]
 struct TextBlock {
@@ -600,7 +711,15 @@ impl Block {
                 ));
             }
             Ok(vec![block
-                .forward(&arrays[0], &arrays[1], &arrays[2], g, cancel, true, None)
+                .forward(
+                    &arrays[0],
+                    &arrays[1],
+                    &arrays[2],
+                    g,
+                    cancel,
+                    true,
+                    BlockAttention::Ordinary,
+                )
                 .map_err(|e| {
                     mlx_rs::error::Exception::custom(e.to_string())
                 })?])
@@ -622,7 +741,7 @@ impl Block {
         g: &Geometry,
         cancel: &CancelFlag,
         training: bool,
-        perturbed_video_len: Option<i32>,
+        guidance: BlockAttention<'_>,
     ) -> Result<Array> {
         #[cfg(test)]
         if training {
@@ -640,17 +759,24 @@ impl Block {
         let q = qk_norm(&self.projections[0].forward(&y)?, &self.qn, g)?;
         let k = qk_norm(&self.projections[1].forward(&y)?, &self.kn, g)?;
         let v = self.projections[2].forward(&y)?;
-        let a = self.projections[3].forward(&attention(
-            &q,
-            &k,
-            &v,
-            rope,
-            g,
-            cancel,
-            training,
-            false,
-            perturbed_video_len,
-        )?)?;
+        let attended = match guidance {
+            BlockAttention::Nag(nag) => nag_attention(&q, &k, &v, rope, g, nag)?,
+            BlockAttention::Ordinary => {
+                attention(&q, &k, &v, rope, g, cancel, training, false, None)?
+            }
+            BlockAttention::Pag { video_len } => attention(
+                &q,
+                &k,
+                &v,
+                rope,
+                g,
+                cancel,
+                training,
+                false,
+                Some(video_len),
+            )?,
+        };
+        let a = self.projections[3].forward(&attended)?;
         let x = if training {
             add(x, multiply(a, m(2)?)?)?
         } else {
@@ -1174,7 +1300,15 @@ impl Transformer {
         cancel: &CancelFlag,
     ) -> Result<Vec<Array>> {
         block.install_training_adapter(index, adapter, block_params, alpha, rank)?;
-        let out = block.forward(&state[0], rope, modulation, g, cancel, true, None)?;
+        let out = block.forward(
+            &state[0],
+            rope,
+            modulation,
+            g,
+            cancel,
+            true,
+            BlockAttention::Ordinary,
+        )?;
         Ok(vec![out])
     }
     fn projection_mut(&mut self, path: &[&str]) -> Option<&mut Projection> {
@@ -1494,7 +1628,49 @@ impl Transformer {
         pag_layers: &[u32],
         cancel: &CancelFlag,
     ) -> Result<Array> {
+        self.forward_inner(latents, times, contexts, skip, pag_layers, None, cancel)
+    }
+    /// One conditional forward under normalized attention guidance against `nag.negatives`: the
+    /// video rows are guided, both captions are refined and attended in one packed sequence.
+    pub(crate) fn forward_nag(
+        &self,
+        latents: &Array,
+        times: &[f32],
+        contexts: &[Array],
+        nag: NagTexts<'_>,
+        cancel: &CancelFlag,
+    ) -> Result<Array> {
+        self.forward_inner(latents, times, contexts, &[], &[], Some(nag), cancel)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inner(
+        &self,
+        latents: &Array,
+        times: &[f32],
+        contexts: &[Array],
+        skip: &[u32],
+        pag_layers: &[u32],
+        nag: Option<NagTexts<'_>>,
+        cancel: &CancelFlag,
+    ) -> Result<Array> {
         check(cancel)?;
+        if let Some(nag) = nag {
+            if nag.negatives.len() != contexts.len()
+                || nag
+                    .negatives
+                    .iter()
+                    .any(|n| n.ndim() != 3 || n.shape()[0] != 1 || n.shape()[1] == 0)
+            {
+                return Err(Error::Msg(
+                    "MOSS NAG needs one [1, N, text] negative caption per context".into(),
+                ));
+            }
+            if self.training || !skip.is_empty() || !pag_layers.is_empty() {
+                return Err(Error::Unsupported(
+                    "MOSS NAG is inference-only and runs without skip-layer guidance or PAG".into(),
+                ));
+            }
+        }
         let g = &self.g;
         let shape = latents.shape();
         if shape.len() != 4
@@ -1543,18 +1719,60 @@ impl Transformer {
                 .reshape(&[1, video_len, g.channels])?;
             let video = self.video.forward(&video)?;
             let context_len = context.shape()[1];
-            let rope = rope(h, w, context_len, g.dim / g.heads)?.as_dtype(video.dtype())?;
-            let text_rope = slice_axis(&rope, 1, video_len, context_len)?;
-            let mut text = self.text.forward(context)?;
-            for block in &self.text_blocks {
-                check(cancel)?;
-                text = block.forward(&text, &text_rope, g, cancel, self.training)?;
-                if !self.training {
-                    mlx_gen::exec_policy::materialize(&text)?;
+            let negative = nag.map(|n| &n.negatives[index]);
+            let negative_len = negative.map_or(0, |n| n.shape()[1]);
+            let rope = rope(h, w, context_len.max(negative_len), g.dim / g.heads)?
+                .as_dtype(video.dtype())?;
+            // Caption refiners see only their own rows; their rope rows do not depend on the
+            // caption length.
+            let refine = |caption: &Array| -> Result<Array> {
+                let text_rope = slice_axis(&rope, 1, video_len, caption.shape()[1])?;
+                let mut text = self.text.forward(caption)?;
+                for block in &self.text_blocks {
+                    check(cancel)?;
+                    text = block.forward(&text, &text_rope, g, cancel, self.training)?;
+                    if !self.training {
+                        mlx_gen::exec_policy::materialize(&text)?;
+                    }
+                    check(cancel)?;
                 }
-                check(cancel)?;
-            }
-            let mut x = concatenate_axis(&[&video, &text], 1)?;
+                Ok(text)
+            };
+            let text = refine(context)?;
+            let (mut x, rope, layout) = match negative {
+                None => (concatenate_axis(&[&video, &text], 1)?, rope, None),
+                Some(negative) => {
+                    let negative_text = refine(negative)?;
+                    let (positive_rope, negative_rope) =
+                        nag_caption_ropes(&rope, video_len, context_len, negative_len)?;
+                    let rope = concatenate_axis(
+                        &[
+                            &slice_axis(&rope, 1, 0, video_len)?,
+                            &positive_rope,
+                            &negative_rope,
+                        ],
+                        1,
+                    )?;
+                    let layout = NagLayout::joint([
+                        NagSpan::target(video_len as usize),
+                        NagSpan::positive(context_len as usize),
+                        NagSpan::negative(negative_len as usize),
+                    ])?;
+                    (
+                        concatenate_axis(&[&video, &text, &negative_text], 1)?,
+                        rope,
+                        Some(layout),
+                    )
+                }
+            };
+            let guidance = |layer: usize| match (nag, layout.as_ref()) {
+                (Some(nag), Some(layout)) => BlockAttention::Nag(AttnNag {
+                    layout,
+                    config: nag.config,
+                }),
+                _ if pag_layers.contains(&(layer as u32)) => BlockAttention::Pag { video_len },
+                _ => BlockAttention::Ordinary,
+            };
             if let Some(streamed) = &self.streamed {
                 let stack_cfg =
                     mlx_gen::block_stack::BlockStackConfig::windowed(streamed.window_size);
@@ -1580,10 +1798,15 @@ impl Transformer {
                     |block, cur_x, _kv, ctx| {
                         check(cancel)?;
                         if let Some(block) = block {
-                            let perturbed = pag_layers
-                                .contains(&(ctx.local_index as u32))
-                                .then_some(video_len);
-                            block.forward(&cur_x, &rope, &modulation, g, cancel, false, perturbed)
+                            block.forward(
+                                &cur_x,
+                                &rope,
+                                &modulation,
+                                g,
+                                cancel,
+                                false,
+                                guidance(ctx.local_index),
+                            )
                         } else {
                             Ok(cur_x)
                         }
@@ -1594,8 +1817,10 @@ impl Transformer {
                 for (i, block) in self.blocks.iter().enumerate() {
                     check(cancel)?;
                     if !skip.contains(&(i as u32)) {
-                        let perturbed = pag_layers.contains(&(i as u32)).then_some(video_len);
-                        x = if self.training_checkpoint && perturbed.is_none() {
+                        let guidance = guidance(i);
+                        x = if self.training_checkpoint
+                            && matches!(guidance, BlockAttention::Ordinary)
+                        {
                             block.forward_checkpointed(&x, &rope, &modulation, g, cancel)?
                         } else {
                             block.forward(
@@ -1605,7 +1830,7 @@ impl Transformer {
                                 g,
                                 cancel,
                                 self.training,
-                                perturbed,
+                                guidance,
                             )?
                         };
                         if !self.training {
@@ -1673,7 +1898,10 @@ struct EditBodyInput<'a> {
     geometry: &'a Geometry,
     text: i32,
     perturb_video: bool,
+    nag: Option<AttnNag<'a>>,
 }
+/// Edit body self-attention: queries `[text, video]` over keys and values
+/// `[text, reference, video]`, the request's cached reference rows having no queries.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn edit_body_attention(
     q: &Array,
@@ -1682,6 +1910,7 @@ pub(crate) fn edit_body_attention(
     reference: &EditKeyValue,
     text: i32,
     perturb_video: bool,
+    nag: Option<AttnNag<'_>>,
     g: &Geometry,
     cancel: &CancelFlag,
 ) -> Result<Array> {
@@ -1703,16 +1932,24 @@ pub(crate) fn edit_body_attention(
     };
     let k_all = insert(k, &reference.0)?;
     let v_all = insert(v, &reference.1)?;
-    if !perturb_video {
-        return edit_attention(q, &k_all, &v_all, g, cancel);
+    if let Some(nag) = nag {
+        let scale = 1.0 / (g.dim as f32 / g.heads as f32).sqrt();
+        return Ok(nag_heads_attention(q, &k_all, &v_all, scale, nag)?.as_dtype(v.dtype())?);
     }
-    let v_video = slice_axis(v, 2, text, video_len)?;
-    if text == 0 {
-        return Ok(v_video);
-    }
-    let q_text = slice_axis(q, 2, 0, text)?;
-    let attn_text = edit_attention(&q_text, &k_all, &v_all, g, cancel)?;
-    Ok(concatenate_axis(&[&attn_text, &v_video], 2)?)
+    // PAG perturbs the video rows through the shared op: they take their own values, past the
+    // key-only reference rows, while the text rows attend over every key with the edit kernel.
+    let perturbation = if perturb_video {
+        let (text, video_len) = (text as usize, video_len as usize);
+        let references = reference.1.shape()[2].max(0) as usize;
+        AttnPerturbation::PagSpan(PagSpan::new(text, video_len, text + references))
+    } else {
+        AttnPerturbation::None
+    };
+    AttentionOp::attend_with_kernel(
+        AttnInputs::new(q, &k_all, &v_all),
+        AttnPolicy::dense().with_perturbation(perturbation),
+        |rows| edit_attention(rows.q, rows.k, rows.v, g, cancel),
+    )
 }
 impl Block {
     fn edit_qkv(
@@ -1795,10 +2032,12 @@ impl Block {
             geometry: g,
             text,
             perturb_video,
+            nag,
         } = input;
         check(cancel)?;
         let (q, k, v) = self.edit_qkv(x, rope, modulation, g)?;
-        let output = edit_body_attention(&q, &k, &v, reference, text, perturb_video, g, cancel)?;
+        let output =
+            edit_body_attention(&q, &k, &v, reference, text, perturb_video, nag, g, cancel)?;
         let next = self.edit_finish(x, &output, modulation, g)?;
         mlx_gen::exec_policy::materialize(&next)?;
         check(cancel)?;
@@ -2050,6 +2289,38 @@ impl Transformer {
         pag_layers: &[u32],
         cancel: &CancelFlag,
     ) -> Result<Array> {
+        self.forward_edit_inner(latent, time, conditioning, pag_layers, None, cancel)
+    }
+    /// One conditional edit forward under normalized attention guidance against `negative`. The
+    /// body packs `[positive text, video, negative text]`; the reference keys and values are
+    /// context of both branches and the video rows are guided.
+    pub(crate) fn forward_edit_nag(
+        &self,
+        latent: &Array,
+        time: f32,
+        conditioning: EditConditioning<'_>,
+        negative: &Array,
+        config: &NagConfig,
+        cancel: &CancelFlag,
+    ) -> Result<Array> {
+        self.forward_edit_inner(
+            latent,
+            time,
+            conditioning,
+            &[],
+            Some((negative, config)),
+            cancel,
+        )
+    }
+    fn forward_edit_inner(
+        &self,
+        latent: &Array,
+        time: f32,
+        conditioning: EditConditioning<'_>,
+        pag_layers: &[u32],
+        nag: Option<(&Array, &NagConfig)>,
+        cancel: &CancelFlag,
+    ) -> Result<Array> {
         let EditConditioning {
             context,
             references,
@@ -2066,12 +2337,17 @@ impl Transformer {
             || context.shape()[1] < 1
             || context.shape()[2] != g.text
             || pag_layers.iter().any(|i| *i as usize >= self.blocks.len())
+            || nag.is_some_and(|(n, _)| {
+                n.ndim() != 3 || n.shape()[0] != 1 || n.shape()[1] < 1 || n.shape()[2] != g.text
+            })
+            || (nag.is_some() && !pag_layers.is_empty())
         {
             return Err(Error::Unsupported(
                 "MOSS edit latent/context shape mismatch".into(),
             ));
         }
         let (h, w, text_len) = (s[2], s[3], context.shape()[1]);
+        let negative_len = nag.map_or(0, |(n, _)| n.shape()[1]);
         let video = self
             .video
             .forward(
@@ -2080,18 +2356,58 @@ impl Transformer {
                     .reshape(&[1, h * w, g.channels])?,
             )?;
 
+        // The positive caption keeps the ordinary table: the reference rows carry absolute
+        // positions, so moving the video would change the positive branch's video-to-reference
+        // offsets.
         let original = rope(h, w, text_len, g.dim / g.heads)?.as_dtype(video.dtype())?;
+        let refine = |caption: &Array, text_rope: &Array| -> Result<Array> {
+            let mut text = self.text.forward(caption)?;
+            for block in &self.text_blocks {
+                check(cancel)?;
+                text = block.forward(&text, text_rope, g, cancel, false)?;
+                mlx_gen::exec_policy::materialize(&text)?;
+            }
+            Ok(text)
+        };
         let text_rope = slice_axis(&original, 1, h * w, text_len)?;
-        let mut text = self.text.forward(context)?;
-
-        for block in &self.text_blocks {
-            check(cancel)?;
-            text = block.forward(&text, &text_rope, g, cancel, false)?;
-            mlx_gen::exec_policy::materialize(&text)?;
-        }
-        let mut body = concatenate_axis(&[&text, &video], 1)?;
-
-        let body_rope = concatenate_axis(&[&text_rope, &slice_axis(&original, 1, 0, h * w)?], 1)?;
+        let text = refine(context, &text_rope)?;
+        let video_rope = slice_axis(&original, 1, 0, h * w)?;
+        let (mut body, body_rope, layout) = match nag {
+            None => (
+                concatenate_axis(&[&text, &video], 1)?,
+                concatenate_axis(&[&text_rope, &video_rope], 1)?,
+                None,
+            ),
+            Some((negative, _)) => {
+                let (refine_rope, negative_rope) =
+                    nag_edit_negative_ropes(text_len, negative_len, g.dim / g.heads)?;
+                let negative_text = refine(negative, &refine_rope.as_dtype(video.dtype())?)?;
+                let negative_rope = negative_rope.as_dtype(video.dtype())?;
+                let references = match cache {
+                    Some(cache) => cache.keys_values[0].0.shape()[2],
+                    None => references.iter().map(|r| r.shape()[2] * r.shape()[3]).sum(),
+                } as usize;
+                let (text_rows, video_rows) = (text_len as usize, (h * w) as usize);
+                let layout = NagLayout::new(
+                    [
+                        NagSpan::positive(text_rows),
+                        NagSpan::target(video_rows),
+                        NagSpan::negative(negative_len as usize),
+                    ],
+                    [
+                        NagSpan::positive(text_rows),
+                        NagSpan::shared(references),
+                        NagSpan::target(video_rows),
+                        NagSpan::negative(negative_len as usize),
+                    ],
+                )?;
+                (
+                    concatenate_axis(&[&text, &video, &negative_text], 1)?,
+                    concatenate_axis(&[&text_rope, &video_rope, &negative_rope], 1)?,
+                    Some(layout),
+                )
+            }
+        };
         let (modulation, head) = self.edit_time(time)?;
         let mut uncached = if cache.is_none() {
             Some(self.edit_reference_inputs(references)?)
@@ -2123,6 +2439,9 @@ impl Transformer {
                     geometry: g,
                     text: text_len,
                     perturb_video: pag_layers.contains(&(index as u32)),
+                    nag: nag
+                        .zip(layout.as_ref())
+                        .map(|((_, config), layout)| AttnNag { layout, config }),
                 },
                 cancel,
             )?;
@@ -2182,6 +2501,8 @@ mod edit_fixture_tests;
 #[cfg(test)]
 mod oracle_cpu_tests;
 #[cfg(test)]
+mod pag_oracle_tests;
+#[cfg(test)]
 mod review_fix_tests;
 #[cfg(test)]
 mod review_publication_tests;
@@ -2193,3 +2514,71 @@ mod training_bf16_cpu_tests;
 mod training_graph_tests;
 #[cfg(test)]
 mod training_projection_tests;
+
+#[cfg(test)]
+mod nag_rope_tests {
+    use super::*;
+
+    fn values(a: &Array) -> Vec<f32> {
+        crate::pipeline::logical_f32_readback(a).unwrap()
+    }
+
+    fn normal(shape: &[i32], seed: u64) -> Array {
+        mlx_rs::random::normal::<f32>(shape, None, None, Some(&mlx_rs::random::key(seed).unwrap()))
+            .unwrap()
+    }
+
+    /// `[1, S, 1, D]` rows rotated by `rope`, read back one row per position.
+    fn rotated_rows(x: &Array, rope: &Array) -> Vec<Vec<f32>> {
+        let head = x.shape()[3] as usize;
+        values(&rotate(x, rope).unwrap())
+            .chunks_exact(head)
+            .map(<[f32]>::to_vec)
+            .collect()
+    }
+
+    fn dot(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(a, b)| a * b).sum()
+    }
+
+    #[test]
+    fn nag_edit_negative_ropes_keep_the_positive_frame_and_the_negative_offsets() {
+        let (h, w, head) = (2, 3, 16);
+        let video = h * w;
+        // `caption_rope(0, n)` is exactly the text part of the ordinary table.
+        for rows in [1, 4, 9] {
+            let table = rope(h, w, rows, head).unwrap();
+            assert_eq!(
+                values(&caption_rope(0, rows, head).unwrap()),
+                values(&slice_axis(&table, 1, video, rows).unwrap())
+            );
+        }
+        let q = normal(&[1, video, 1, head], 1);
+        for (positive, negative) in [(3, 5), (5, 3), (4, 4)] {
+            // The video keeps the positive caption's ordinary rows, so the reference offsets of the
+            // positive branch are those of an edit without NAG.
+            let positive_table = rope(h, w, positive, head).unwrap();
+            let shared_video = rotated_rows(&q, &slice_axis(&positive_table, 1, 0, video).unwrap());
+            let (refiner, joint) = nag_edit_negative_ropes(positive, negative, head).unwrap();
+            let own = rope(h, w, negative, head).unwrap();
+            assert_eq!(
+                values(&refiner),
+                values(&slice_axis(&own, 1, video, negative).unwrap())
+            );
+            let own_video = rotated_rows(&q, &slice_axis(&own, 1, 0, video).unwrap());
+            let k = normal(&[1, negative, 1, head], 2);
+            let shifted = rotated_rows(&k, &joint);
+            let original = rotated_rows(&k, &slice_axis(&own, 1, video, negative).unwrap());
+            for v in 0..video as usize {
+                for t in 0..negative as usize {
+                    let a = dot(&shared_video[v], &shifted[t]);
+                    let b = dot(&own_video[v], &original[t]);
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "{positive}/{negative} v{v} t{t}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+}

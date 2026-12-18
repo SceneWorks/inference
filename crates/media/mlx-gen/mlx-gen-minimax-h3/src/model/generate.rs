@@ -55,6 +55,7 @@ impl VideoLayout {
 pub(super) struct PreparedVideoConditioning {
     pub(super) layout: VideoLayout,
     pub(super) context: mlx_rs::Array,
+    pub(super) negative: Option<crate::h3_image::dit::NegativeText>,
     pub(super) video: Option<mlx_rs::Array>,
     pub(super) audio: Option<mlx_rs::Array>,
     pub(super) blurred_video: Option<mlx_rs::Array>,
@@ -226,6 +227,9 @@ impl MiniMaxH3 {
             )?,
         };
         model.prepare_protection(carry.as_ref(), &video_rows, &schedule, &req.cancel)?;
+        if let Some((negative, nag)) = prepared.negative.as_ref().zip(req.active_nag()) {
+            model.bind_negative(negative, nag)?;
+        }
         if let Some(request) = req
             .extensions
             .h3
@@ -377,24 +381,39 @@ impl MiniMaxH3 {
 
         // The two stage boundaries this model's residency seam actually has (sc-19120). H3 is a
         // load→use→drop seam through and through, so `Progress::Loading` is the event its phases
-        // were specified for — `mlx-gen-krea-realtime` emits the same pair. Two things depend on
-        // it: a UI that would otherwise sit silent through a multi-GB text-encoder map with no
-        // `Step` to show, and `tests/te_tier_generate_stages.rs`, which resets the MLX peak at each
-        // boundary and so can attribute a high-water to the stage that set it. That attribution is
-        // the whole reason this story exists: for three measurements the conditioning stage's peak
-        // was read as the DiT's.
+        // were specified for — the since-retired `mlx-gen-krea-realtime` emitted the same pair. Two
+        // things depend on it: a UI that would otherwise sit silent through a multi-GB text-encoder
+        // map with no `Step` to show, and `tests/te_tier_generate_stages.rs`, which resets the MLX
+        // peak at each boundary and so can attribute a high-water to the stage that set it. That
+        // attribution is the whole reason this story exists: for three measurements the
+        // conditioning stage's peak was read as the DiT's.
         on_progress(Progress::Loading(mlx_gen::gen_core::LoadPhase::TextEncoder));
-        let (context, text_tags) = if anchors.is_empty() {
-            let context = self.encode_prompt(&req.prompt, window, &req.cancel, on_progress)?;
+        let negative_prompt = req.active_nag().map(|nag| nag.negative_prompt.as_str());
+        let (context, text_tags, negative) = if anchors.is_empty() {
+            let (context, negative) = self.encode_prompt(
+                &req.prompt,
+                negative_prompt,
+                window,
+                &req.cancel,
+                on_progress,
+            )?;
             let tags = vec![crate::denoise::TEXT_TAG; context.shape()[1] as usize];
-            (context, tags)
+            (context, tags, negative)
         } else {
             let refs: Vec<&mlx_gen::media::Image> = fitted.iter().collect();
             in_fl2va_phase(
                 FL2VA_GROUNDED_QWEN3_VL_PHASE,
-                self.encode_prompt_grounded(&req.prompt, &refs, window, &req.cancel, on_progress),
+                self.encode_prompt_grounded(
+                    &req.prompt,
+                    negative_prompt,
+                    &refs,
+                    window,
+                    &req.cancel,
+                    on_progress,
+                ),
             )?
         };
+        let negative = prompt::negative_text(&context, &text_tags, negative)?;
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -447,6 +466,7 @@ impl MiniMaxH3 {
         Ok(PreparedVideoConditioning {
             layout: VideoLayout::Plain { text_tags, anchors },
             context,
+            negative,
             video: condition_rows,
             audio: None,
             blurred_video: blurred_rows,

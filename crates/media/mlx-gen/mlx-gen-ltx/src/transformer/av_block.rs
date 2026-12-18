@@ -62,6 +62,173 @@ pub(super) struct StreamArgs<'a> {
     pub(super) cross_sin: &'a Array,
     pub(super) cross_ss_ts: &'a Array,
     pub(super) cross_gate_ts: &'a Array,
+    /// NAG of this stream's text cross-attention. Only the video stream ever carries one: audio
+    /// tokens are never guided.
+    pub(super) nag: Option<VideoTextNag<'a>>,
+}
+
+/// The NAG negative prompt of one LTX render (SW-F405 / SW-7522): its video text context, encoded
+/// by the same Gemma + connector pass as the positive prompt, and the resolved controls. It guides
+/// the video text cross-attention of the generated video rows only (see [`gen_core_ltx::nag`]).
+/// Counts the denoise transitions it guided, for the execution receipt.
+pub struct LtxNagText {
+    video_context: Array,
+    config: mlx_gen::gen_core::NagConfig,
+    guided_steps: std::sync::atomic::AtomicU32,
+}
+
+impl LtxNagText {
+    /// `video_context` is the negative prompt's `[1, L, 4096]` video connector output.
+    pub fn new(video_context: Array, config: mlx_gen::gen_core::NagConfig) -> Self {
+        Self {
+            video_context,
+            config,
+            guided_steps: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// The resolved guidance controls.
+    pub fn config(&self) -> &mlx_gen::gen_core::NagConfig {
+        &self.config
+    }
+
+    /// Record `steps` completed denoise transitions that ran guided (none under the bypass).
+    pub(crate) fn record_steps(&self, steps: usize) {
+        if !self.config.is_active() {
+            return;
+        }
+        self.guided_steps.fetch_add(
+            u32::try_from(steps).unwrap_or(u32::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Denoise transitions that ran guided so far.
+    pub fn guided_steps(&self) -> u32 {
+        self.guided_steps.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// One evaluation's NAG binding: the render's negative text and the role of every video query row
+/// ([`gen_core_ltx::nag::video_nag_rows`]).
+#[derive(Clone, Copy)]
+pub(crate) struct LtxVideoNag<'a> {
+    pub(crate) text: &'a LtxNagText,
+    pub(crate) rows: &'a [mlx_gen::gen_core::nag::NagSpan],
+}
+
+fn host_mask(mask: &Array) -> Result<Vec<f32>> {
+    let mask = mask.as_dtype(Dtype::Float32)?.reshape(&[-1])?;
+    mlx_gen::exec_policy::materialize(&mask)?;
+    Ok(mask.as_slice::<f32>().to_vec())
+}
+
+fn nag_rows(
+    values: &[f32],
+    batch: usize,
+    target_tokens: usize,
+    slots: Option<std::ops::Range<usize>>,
+) -> Result<Vec<mlx_gen::gen_core::nag::NagSpan>> {
+    gen_core_ltx::nag::video_nag_rows_batched(values, batch, target_tokens, slots)
+        .map_err(|err| Error::Msg(err.to_string()))
+}
+
+/// The NAG roles of a conditioned video token state's rows: its generated grid rows and
+/// generated-keyframe slots are targets, its in-place and appended conditioning rows are shared.
+pub(crate) fn video_nag_rows_for_state(
+    state: &crate::conditioning::VideoTokenState,
+) -> Result<Vec<mlx_gen::gen_core::nag::NagSpan>> {
+    let batch = state.denoise_mask.shape()[0] as usize;
+    let slots = state.generated_keyframe_layout.as_ref().map(|layout| {
+        layout.first_token
+            ..layout.first_token + layout.tokens_per_keyframe * layout.pixel_frame_indices.len()
+    });
+    nag_rows(
+        &host_mask(&state.denoise_mask)?,
+        batch,
+        state.target_tokens as usize,
+        slots,
+    )
+}
+
+/// The NAG roles of a `(B, C, F, H, W)` grid denoise's `F·H·W` video rows: every row is generated
+/// in text-to-video; an in-place keyframe / first frame (its per-frame mask below one) is shared.
+pub(crate) fn video_nag_rows_for_grid(
+    grid_shape: &[i32],
+    i2v: Option<&crate::conditioning::I2vConditioning>,
+) -> Result<Vec<mlx_gen::gen_core::nag::NagSpan>> {
+    let (b, f, h, w) = (grid_shape[0], grid_shape[2], grid_shape[3], grid_shape[4]);
+    let tokens = (f * h * w) as usize;
+    let Some(i2v) = i2v else {
+        return Ok(vec![mlx_gen::gen_core::nag::NagSpan::target(tokens)]);
+    };
+    // `(B, 1, F, 1, 1)` per-frame mask → `(B, F·H·W)` per token, in the patchify `f h w` order.
+    let per_token = mlx_rs::ops::broadcast_to(&i2v.denoise_mask, &[b, 1, f, h, w])?;
+    nag_rows(&host_mask(&per_token)?, b as usize, tokens, None)
+}
+
+/// The per-forward form of an [`LtxVideoNag`] the blocks read: the negative context at the stream
+/// dtype and batch, the packed-row layout and the controls.
+#[derive(Clone, Copy)]
+pub(super) struct VideoTextNag<'a> {
+    pub(super) context: &'a Array,
+    pub(super) layout: &'a mlx_gen::gen_core::nag::NagLayout,
+    pub(super) config: &'a mlx_gen::gen_core::NagConfig,
+}
+
+/// Bind `nag` to a forward over `video_rows` query rows attending `positive` (`[B, Lp, D]`): the
+/// negative context cast and broadcast to the positive's dtype and batch, and the layout. phi 0 or
+/// alpha 0 is the exact bypass: `None`, the unguided call with no negative work.
+pub(super) fn prepare_video_nag(
+    nag: Option<LtxVideoNag<'_>>,
+    positive: &Array,
+    video_rows: i32,
+) -> Result<Option<(Array, mlx_gen::gen_core::nag::NagLayout)>> {
+    let Some(nag) = nag.filter(|nag| nag.text.config.is_active()) else {
+        return Ok(None);
+    };
+    let ps = positive.shape();
+    let (b, positive_rows, width) = (ps[0], ps[1], ps[2]);
+    let negative = nag.text.video_context.as_dtype(positive.dtype())?;
+    let ns = negative.shape().to_vec();
+    if ns.len() != 3 || ns[2] != width || (ns[0] != b && ns[0] != 1) {
+        return Err(Error::Msg(format!(
+            "ltx NAG: negative video context {ns:?} does not match the positive {ps:?}"
+        )));
+    }
+    let negative = if ns[0] == b {
+        negative
+    } else {
+        mlx_rs::ops::broadcast_to(&negative, &[b, ns[1], width])?
+    };
+    let layout =
+        gen_core_ltx::nag::video_text_nag_layout(nag.rows, positive_rows as usize, ns[1] as usize)
+            .map_err(|err| Error::Msg(err.to_string()))?;
+    if layout.query_rows() != video_rows as usize {
+        return Err(Error::Msg(format!(
+            "ltx NAG: {} declared video rows for a {video_rows}-row video stream",
+            layout.query_rows()
+        )));
+    }
+    Ok(Some((negative, layout)))
+}
+
+impl<'a> StreamArgs<'a> {
+    /// Attach a prepared video NAG binding to these (video) stream args.
+    pub(super) fn with_video_nag(
+        mut self,
+        nag: Option<LtxVideoNag<'a>>,
+        prepared: Option<&'a (Array, mlx_gen::gen_core::nag::NagLayout)>,
+    ) -> Self {
+        self.nag = nag
+            .zip(prepared)
+            .map(|(nag, (context, layout))| VideoTextNag {
+                context,
+                layout,
+                config: &nag.text.config,
+            });
+        self
+    }
 }
 
 impl StreamPrep {
@@ -77,6 +244,7 @@ impl StreamPrep {
             cross_sin: &self.cross_sin,
             cross_ss_ts: &self.cross_ss_ts,
             cross_gate_ts: &self.cross_gate_ts,
+            nag: None,
         }
     }
 }
@@ -477,6 +645,13 @@ impl AvBlock {
 
         let ca = ada_values(sst, a.ts_emb, 6, 9)?;
         let norm_ca = modulate(&rms_norm_noweight(&x, self.eps)?, &ca[1], &ca[0])?;
+        if let Some(nag) = &a.nag {
+            // The negative context takes the same per-block prompt modulation as the positive.
+            let negative = modulate(nag.context, &p[1], &p[0])?;
+            let guided =
+                attn2.forward_nag(&norm_ca, &context, &negative, nag, a.mask, adapter_scales)?;
+            return gated(&x, &guided, &ca[2]);
+        }
         let cross = attn2.forward(&norm_ca, Some(&context), a.mask, None, None, adapter_scales)?;
         x = gated(&x, &cross, &ca[2])?;
         Ok(x)

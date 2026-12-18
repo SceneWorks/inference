@@ -54,6 +54,7 @@ pub mod long_chain;
 pub mod memory_strategy;
 pub mod moss_training_fixture;
 pub mod moss_training_probe;
+pub mod nag_render;
 pub mod scail2;
 pub mod trainer;
 pub mod transcriber;

@@ -20,6 +20,13 @@
 //! mode the input carries no ref tokens (`[txt, target]`) and each layer splices the cached ref K/V
 //! onto the **end** of the fresh K/V, so the `[txt, target]` queries attend over the full
 //! `[txt, target, ref]` K/V.
+//!
+//! **Under NAG** the transformer packs the negative caption after the image stream, so the joint
+//! sequence is `[positive txt, target, ref, negative txt]` and the reference span is followed by
+//! `tail` negative rows. [`Flux2KvCache::apply_with_tail`] extracts the `num_ref` rows that end
+//! `tail` rows before the end, and splices the cached rows back at that same place, so a cached
+//! `[positive, target, negative]` step attends over keys in exactly the uncached
+//! `[positive, target, ref, negative]` order. `tail == 0` is the stock path, unchanged.
 
 use std::cell::{Cell, RefCell};
 
@@ -102,11 +109,26 @@ impl Flux2KvCache {
         key: Array,
         value: Array,
     ) -> Result<(Array, Array)> {
+        self.apply_with_tail(stream, layer_idx, key, value, 0)
+    }
+
+    /// [`Self::apply`] for a joint sequence whose reference span is followed by `tail` rows (the
+    /// negative caption under NAG): extract stores the `num_ref` rows that end `tail` rows before the
+    /// end of the sequence, and a cached step splices the stored rows back in front of its last `tail`
+    /// rows. `tail == 0` is [`Self::apply`].
+    pub fn apply_with_tail(
+        &self,
+        stream: Stream,
+        layer_idx: usize,
+        key: Array,
+        value: Array,
+        tail: i32,
+    ) -> Result<(Array, Array)> {
         let num_ref = self.num_ref_tokens.get();
         match self.mode.get() {
             Some(CacheMode::Extract) if num_ref > 0 => {
-                let ref_k = trailing(&key, num_ref)?;
-                let ref_v = trailing(&value, num_ref)?;
+                let ref_k = reference_span(&key, num_ref, tail)?;
+                let ref_v = reference_span(&value, num_ref, tail)?;
                 if mlx_gen::sc20686::active() {
                     // SC-20686 Metal lane: the stored slice is a persistent cache; re-extracting an
                     // occupied slot is recorded as a rebuild.
@@ -129,11 +151,21 @@ impl Flux2KvCache {
                          the step-0 extract pass did not run"
                     ))
                 })?;
-                let key = concatenate_axis(&[&key, cached_k], 2)?;
-                let value = concatenate_axis(&[&value, cached_v], 2)?;
-                Ok((key, value))
+                Ok((
+                    splice_before_tail(&key, cached_k, tail)?,
+                    splice_before_tail(&value, cached_v, tail)?,
+                ))
             }
             _ => Ok((key, value)),
+        }
+    }
+
+    /// Reference rows a [`CacheMode::Cached`] forward splices into each layer's keys (`0` in any
+    /// other mode): the keys of such a forward have this many more rows than its queries.
+    pub fn spliced_rows(&self) -> i32 {
+        match self.mode.get() {
+            Some(CacheMode::Cached) => self.num_ref_tokens.get().max(0),
+            _ => 0,
         }
     }
 
@@ -335,17 +367,43 @@ impl Drop for Flux2KvCache {
 }
 
 /// The trailing `n` tokens of `a` along the sequence axis (axis 2 in `[B, H, S, D]`).
+#[cfg(test)]
 fn trailing(a: &Array, n: i32) -> Result<Array> {
+    reference_span(a, n, 0)
+}
+
+/// The `n` tokens of `a` along the sequence axis (axis 2 in `[B, H, S, D]`) that end `tail` tokens
+/// before its end. `tail == 0` is the trailing `n` tokens.
+fn reference_span(a: &Array, n: i32, tail: i32) -> Result<Array> {
     let s = a.shape()[2];
-    // n>s would make `s - n` negative, producing nonsense take_axis indices (a misconfigured
-    // num_ref_tokens) — surface it instead of silently returning the wrong slice (F-062).
-    if n < 0 || n > s {
+    // n + tail > s would make `s - tail - n` negative, producing nonsense take_axis indices (a
+    // misconfigured num_ref_tokens) — surface it instead of silently returning the wrong slice
+    // (F-062).
+    if n < 0 || tail < 0 || n > s - tail {
         return Err(Error::Msg(format!(
-            "flux2 kv-cache trailing: requested {n} trailing tokens of a {s}-token sequence"
+            "flux2 kv-cache trailing: requested {n} reference tokens before {tail} trailing \
+             tokens of a {s}-token sequence"
         )));
     }
-    let idx = Array::from_slice(&((s - n)..s).collect::<Vec<i32>>(), &[n]);
+    let end = s - tail;
+    let idx = Array::from_slice(&((end - n)..end).collect::<Vec<i32>>(), &[n]);
     Ok(a.take_axis(&idx, 2)?)
+}
+
+/// `fresh` with `cached` inserted along the sequence axis in front of its last `tail` tokens.
+/// `tail == 0` appends `cached` (the stock splice).
+fn splice_before_tail(fresh: &Array, cached: &Array, tail: i32) -> Result<Array> {
+    if tail == 0 {
+        return Ok(concatenate_axis(&[fresh, cached], 2)?);
+    }
+    let s = fresh.shape()[2];
+    if tail < 0 || tail > s {
+        return Err(Error::Msg(format!(
+            "flux2 kv-cache splice: {tail} trailing tokens of a {s}-token sequence"
+        )));
+    }
+    let parts = fresh.split_axis(&[s - tail], 2)?;
+    Ok(concatenate_axis(&[&parts[0], cached, &parts[1]], 2)?)
 }
 
 #[cfg(test)]
@@ -417,6 +475,84 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("slot is empty"), "got: {err}");
+    }
+
+    /// `[B=1, H=1, S, D=1]` whose token `i` is `values[i]`.
+    fn tokens(values: &[f32]) -> Array {
+        Array::from_slice(values, &[1, 1, values.len() as i32, 1])
+    }
+
+    fn token_values(a: &Array) -> Vec<f32> {
+        a.as_slice::<f32>().to_vec()
+    }
+
+    #[test]
+    fn nag_tail_extracts_the_span_before_the_negative_rows_and_splices_it_back_there() {
+        let cache = Flux2KvCache::new(1, 1);
+        // Extract over `[positive 0,1 | target 10,11 | ref 20,21,22 | negative 30,31]`.
+        let full = tokens(&[0., 1., 10., 11., 20., 21., 22., 30., 31.]);
+        cache.configure(CacheMode::Extract, 3);
+        let (k, v) = cache
+            .apply_with_tail(Stream::Double, 0, full.clone(), full.clone(), 2)
+            .unwrap();
+        assert_eq!(token_values(&k), token_values(&full));
+        assert_eq!(token_values(&v), token_values(&full));
+        assert_eq!(
+            cache.spliced_rows(),
+            0,
+            "extract keys carry their own references"
+        );
+        let stored = cache.slots(Stream::Double).borrow()[0].clone().unwrap();
+        assert_eq!(token_values(&stored.0), vec![20., 21., 22.]);
+        assert_eq!(token_values(&stored.1), vec![20., 21., 22.]);
+
+        // A cached step's `[positive | target | negative]` keys get the references back in front of
+        // the negative rows: the uncached key order.
+        cache.configure(CacheMode::Cached, 3);
+        assert_eq!(cache.spliced_rows(), 3);
+        let fresh = tokens(&[0., 1., 10., 11., 30., 31.]);
+        let (k, v) = cache
+            .apply_with_tail(Stream::Double, 0, fresh.clone(), fresh, 2)
+            .unwrap();
+        assert_eq!(token_values(&k), token_values(&full));
+        assert_eq!(token_values(&v), token_values(&full));
+    }
+
+    #[test]
+    fn zero_tail_is_the_stock_trailing_extract_and_end_splice() {
+        let full = arr(5, 100.0);
+        let short = arr(3, 100.0);
+        let stock = Flux2KvCache::new(1, 1);
+        let tailed = Flux2KvCache::new(1, 1);
+        for (mode, input) in [(CacheMode::Extract, &full), (CacheMode::Cached, &short)] {
+            stock.configure(mode, 2);
+            tailed.configure(mode, 2);
+            let (sk, sv) = stock
+                .apply(Stream::Double, 0, input.clone(), input.clone())
+                .unwrap();
+            let (tk, tv) = tailed
+                .apply_with_tail(Stream::Double, 0, input.clone(), input.clone(), 0)
+                .unwrap();
+            for (a, b) in [(&sk, &tk), (&sv, &tv)] {
+                assert_eq!(a.shape(), b.shape());
+                assert!(mlx_rs::ops::array_eq(a, b, false).unwrap().item::<bool>());
+            }
+        }
+    }
+
+    #[test]
+    fn a_tail_longer_than_the_sequence_is_refused() {
+        let cache = Flux2KvCache::new(1, 1);
+        cache.configure(CacheMode::Extract, 2);
+        let err = cache
+            .apply_with_tail(Stream::Double, 0, arr(4, 1.0), arr(4, 2.0), 3)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("reference tokens before 3 trailing"),
+            "got: {err}"
+        );
+        assert!(splice_before_tail(&arr(2, 1.0), &arr(1, 2.0), 3).is_err());
     }
 
     #[test]

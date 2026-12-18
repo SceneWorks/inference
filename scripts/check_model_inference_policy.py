@@ -615,6 +615,7 @@ NEUTRAL_TEST_PACKAGES = {
     'sceneworks-gen-core-family',
     'sceneworks-gen-core-flux3', 'sceneworks-gen-core-h3',
     'sceneworks-gen-core-image', 'sceneworks-gen-core-iris',
+    'sceneworks-gen-core-kandinsky-imagesr',
     'sceneworks-gen-core-ltx', 'sceneworks-gen-core-memory-wan',
     'sceneworks-gen-core-moss-image', 'sceneworks-gen-core-moss-image-policy',
     'sceneworks-gen-core-nag-policy',
@@ -938,7 +939,8 @@ class RunGraph:
             # MLX source format reporting and load-admission controls use only JSON and measured metadata.
             # Includes iOS fake-provider receipt forwarding, source-aware window metadata, and
             # SW-7014 execution_handle safe controls.
-            controls_sha = 'd6c5c1f0aff200483cdbd260c580b0214daa7bb55b50176fe647b09c1fab5748'
+            # SW-7516 adds two darwin/metal raw NAG attention controls on synthetic tensors.
+            controls_sha = '6491d5cacc16d2c2c16a6c45dae12603e5f9ba6a706a38c32ac404dcb033607e'
             command_at = args.index('--') if '--' in args else -1
             command = args[command_at + 1:] if command_at >= 0 else []
             if (hashlib.sha256(path.read_bytes()).hexdigest() != reviewed_sha

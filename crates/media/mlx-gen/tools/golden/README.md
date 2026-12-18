@@ -527,19 +527,6 @@ and the `convert_*`/`*_parity` tests run weight-gated). Dumped from the diffuser
 | `wanvace_real_io.safetensors` | `dump_wanvace_real_golden.py` | `tests/wanvace_real_parity.rs`, `tests/wanvace_lora_real_parity.rs` | real-weight e2e I/O. |
 | `wanvace_lora_real_io.safetensors`, `wanvace_real_lora.safetensors` | `dump_wanvace_lora_real_golden.py` | `tests/wanvace_lora_real_parity.rs` | real-weight LoRA e2e. |
 
-### SVD image-to-video (`mlx-gen-svd`)
-
-Stable-Video-Diffusion goldens, dumped from the diffusers `StableVideoDiffusionPipeline` reference.
-
-| golden | dump script | consumed by | notes |
-|---|---|---|---|
-| `svd_clip_preprocess_golden.safetensors` | `dump_svd_clip_preprocess_golden.py` | `tests/clip_preprocess_parity.rs` | CLIP image preprocess. |
-| `svd_image_encoder_golden.safetensors` | `dump_svd_image_encoder_golden.py` | `tests/image_encoder_parity.rs` | CLIP image encoder (conditioning). |
-| `svd_unet_golden.safetensors` | `dump_svd_unet_golden.py` | `tests/unet_parity.rs` | temporal U-Net forward. |
-| `svd_vae_golden.safetensors` | `dump_svd_vae_golden.py` | `tests/vae_parity.rs` | temporal VAE decode. |
-| `svd_scheduler_golden.safetensors` | `dump_svd_scheduler_golden.py` | `tests/scheduler_parity.rs` | EulerDiscrete (SVD) scheduler math. |
-| `svd_pipeline_golden.safetensors` | `dump_svd_pipeline_golden.py` | `tests/pipeline_parity.rs` | full pipeline integration. |
-
 ### Mochi 1 video (`mlx-gen-mochi` / `candle-gen-mochi`, sc-11984 / epic A1)
 
 Native Mochi 1 (`genmo/mochi-1-preview`, Apache-2.0) parity oracle. Dumped from the diffusers
@@ -580,18 +567,6 @@ inputs, and **real-weight** goldens (`*_realweight_golden.safetensors`) for the 
 | `interleave_realweight_golden.safetensors` | `dump_sensenova_interleave_realweight.py` | `tests/interleave_realweight.rs` | interleave real-weight e2e. |
 | `distill_golden.safetensors` | `dump_sensenova_distill_golden.py` | `tests/distill_parity.rs` | fast 8-step distill-LoRA merge (sc-3192). |
 | `fast_realweight_golden.safetensors` | `dump_sensenova_fast_realweight.py` | `tests/fast_realweight.rs` | fast variant real-weight e2e. |
-
-### Chroma (`mlx-gen-chroma`, epic 3531)
-
-FLUX-derived DiT with a distilled-guidance Approximator; T5-only conditioning. Dumped from the
-diffusers `ChromaPipeline` reference.
-
-| golden | dump script | consumed by | notes |
-|---|---|---|---|
-| `chroma_tiny_io.safetensors`, `chroma_tiny_weights.safetensors` | `dump_chroma_golden.py` | `tests/transformer_parity.rs`, `tests/approximator_parity.rs`, `tests/adapter_routing.rs` | tiny synthetic DiT + Approximator forward (+ LoRA/LoKr routing). |
-| `chroma_text_mask.safetensors` | `dump_chroma_text_mask_golden.py` | `tests/text_mask_parity.rs` | MMDiT text-mask construction. |
-| `chroma_e2e.safetensors` (`_hd`/`_base`/`_flash`) | `dump_chroma_e2e_golden.py {hd,base,flash}` | `tests/e2e_real_weights.rs` | full e2e parity for all three variants. |
-| _(tokenizer build, no golden)_ | `build_chroma_t5_tokenizer.py` | — | materializes the T5 `tokenizer.json` into the snapshot `tokenizer/` dir. |
 
 ### Mage-Flow (`mlx-gen-mage` / `candle-gen-mage`, sc-14036 / epic 14034)
 
@@ -721,7 +696,7 @@ generated are listed.
 
 > **Coverage caveat (F-153):** the committed `CHECKSUMS.txt` was last blessed against the
 > Z-Image / Qwen / FLUX.2 / SDXL families, plus the seven Mage-Flow goldens appended under
-> sc-14036. It still does **not** list the LTX, Wan-VACE, SVD, SenseNova or Chroma goldens
+> sc-14036. It still does **not** list the LTX, Wan-VACE or SenseNova goldens
 > documented in the manifest above. It can only be regenerated on a machine that actually holds
 > the (gitignored, weights-dependent) goldens. **Re-bless from the full directory** so every
 > family is covered, rather than hand-editing a subset:

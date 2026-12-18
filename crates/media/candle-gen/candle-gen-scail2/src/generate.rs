@@ -15,7 +15,8 @@
 use candle_gen::gen_core::render::video::{run_video_steps, VideoDenoisePhase};
 use candle_gen::gen_core::{MemoryGeometry, PhaseObserver};
 
-use gen_core_family::scail2::{resolve_segments, Scail2Segment, SegmentTail};
+use crate::pipeline::SEGMENT_TAIL;
+use gen_core_family::scail2::{resolve_segments, Scail2Segment};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
@@ -76,6 +77,35 @@ pub struct Scail2Job<'a> {
     pub fps: u32,
     pub segment_len: usize,
     pub segment_overlap: usize,
+    /// NAG on the DiT text cross-attention (SW-7522). Requires CFG off (`guidance == 1.0`).
+    pub nag: Option<&'a candle_gen::gen_core::NagConfig>,
+}
+
+/// NAG carries its own negative prompt, so a job may not also run classifier-free guidance.
+fn reject_nag_with_cfg(job: &Scail2Job) -> CResult<()> {
+    if job.nag.is_some() && job.guidance != 1.0 {
+        return Err(CandleError::Unsupported(format!(
+            "scail2: NAG requires classifier-free guidance off (guidance 1.0, got {})",
+            job.guidance
+        )));
+    }
+    Ok(())
+}
+
+/// The NAG operands of one denoise window: the encoded negative prompt and the window's clean
+/// history frames.
+fn window_nag<'a>(
+    job: &Scail2Job<'a>,
+    negative_context: Option<&'a Tensor>,
+    history_frames: usize,
+) -> Option<crate::model::Scail2Nag<'a>> {
+    job.nag
+        .zip(negative_context)
+        .map(|(config, negative_context)| crate::model::Scail2Nag {
+            negative_context,
+            config,
+            history_frames,
+        })
 }
 
 /// Encode every additional character while observing cancellation before, between, and after the
@@ -371,6 +401,7 @@ pub(crate) fn generate_with_observer_and_memory<C: Deref<Target = Components>>(
     // conversion makes it impossible for the public job API to snap before rendering.
     let (tw, th) = validate_job_geometry(job.width, job.height)?;
     let cfg_disabled = job.guidance <= 1.0;
+    reject_nag_with_cfg(job)?;
     candle_gen::execution::policy(
         "scail2_segment_policy",
         serde_json::json!({
@@ -472,6 +503,11 @@ pub(crate) fn generate_with_observer_and_memory<C: Deref<Target = Components>>(
             _ => (None, None),
         };
 
+        let history_frames = match &history_latent {
+            Some(history) => history.dim(1)?.min(lat_t),
+            None => 0,
+        };
+
         // Seeded init noise (per-segment).
         let noise =
             candle_gen_wan::pipeline::create_noise(phase.seed, 16, lat_t, lat_h, lat_w, dev)?
@@ -501,6 +537,7 @@ pub(crate) fn generate_with_observer_and_memory<C: Deref<Target = Components>>(
                         context: &conditioning.context,
                         t,
                         replace_flag: job.replace_flag,
+                        nag: window_nag(job, conditioning.context_nag.as_ref(), history_frames),
                     };
                     let pred_cond = comps
                         .dit
@@ -601,6 +638,7 @@ pub(crate) fn generate_staged_with_observer_and_memory(
     }
     let (tw, th) = validate_job_geometry(job.width, job.height)?;
     let cfg_disabled = job.guidance <= 1.0;
+    reject_nag_with_cfg(job)?;
     candle_gen::execution::policy(
         "scail2_segment_policy",
         serde_json::json!({
@@ -690,6 +728,10 @@ pub(crate) fn generate_staged_with_observer_and_memory(
             _ => (None, None),
         };
 
+        let history_frames = match &history_latent {
+            Some(history) => history.dim(1)?.min(lat_t),
+            None => 0,
+        };
         let noise =
             candle_gen_wan::pipeline::create_noise(phase.seed, 16, lat_t, lat_h, lat_w, dev)?
                 .reshape((16, lat_t, lat_h, lat_w))?;
@@ -721,6 +763,7 @@ pub(crate) fn generate_staged_with_observer_and_memory(
                             context: &conditioning.context,
                             t,
                             replace_flag: job.replace_flag,
+                            nag: window_nag(job, conditioning.context_nag.as_ref(), history_frames),
                         };
                         let pred_cond = dit
                             .forward(&inp)
@@ -796,6 +839,8 @@ struct StagedPrepared {
     additional_ref_masks: Option<Tensor>,
     context: Tensor,
     context_null: Tensor,
+    /// UMT5 embeddings of the NAG negative prompt (NAG only).
+    context_nag: Option<Tensor>,
     clip_fea: Tensor,
     latent_size: (usize, usize),
 }
@@ -825,7 +870,7 @@ fn prepare_staged(
 
     // Stage 1a: UMT5 text encode -> drop TE + sync.
     cancel.check_or(|| CandleError::Canceled)?;
-    let (context, context_null) = {
+    let (context, context_null, context_nag) = {
         let (te, tok) = (loaders.load_text_encoder)()?;
         let pad_id = te_cfg.pad_token_id.max(0) as u32;
         candle_gen::gen_core::with_prompt_encoding(
@@ -837,7 +882,11 @@ fn prepare_staged(
                 } else {
                     encode_text(&te, &tok, job.negative_prompt, pad_id, dev)?
                 };
-                Ok((context, context_null))
+                let context_nag = job
+                    .nag
+                    .map(|nag| encode_text(&te, &tok, &nag.negative_prompt, pad_id, dev))
+                    .transpose()?;
+                Ok((context, context_null, context_nag))
             },
         )?
     };
@@ -915,6 +964,7 @@ fn prepare_staged(
         additional_ref_masks,
         context,
         context_null,
+        context_nag,
         clip_fea,
         latent_size: (lat_h, lat_w),
     })
@@ -929,6 +979,8 @@ struct Prepared {
     additional_ref_masks: Option<Tensor>,
     context: Tensor,
     context_null: Tensor,
+    /// UMT5 embeddings of the NAG negative prompt (NAG only).
+    context_nag: Option<Tensor>,
     clip_fea: Tensor,
     latent_size: (usize, usize),
 }
@@ -990,7 +1042,7 @@ fn prepare(
     // The tokenizer is loaded+parsed once at component load (sc-8991 / F-011) — reuse the cached one.
     let tok = &comps.tok;
     let pad_id = te_cfg.pad_token_id.max(0) as u32;
-    let (context, context_null) = candle_gen::gen_core::with_prompt_encoding(
+    let (context, context_null, context_nag) = candle_gen::gen_core::with_prompt_encoding(
         on_progress,
         || -> std::result::Result<_, candle_gen::CandleError> {
             let context = encode_text(&comps.te, tok, job.prompt, pad_id, dev)?;
@@ -999,7 +1051,11 @@ fn prepare(
             } else {
                 encode_text(&comps.te, tok, job.negative_prompt, pad_id, dev)?
             };
-            Ok((context, context_null))
+            let context_nag = job
+                .nag
+                .map(|nag| encode_text(&comps.te, tok, &nag.negative_prompt, pad_id, dev))
+                .transpose()?;
+            Ok((context, context_null, context_nag))
         },
     )?;
     let clip_fea = {
@@ -1016,6 +1072,7 @@ fn prepare(
         additional_ref_masks,
         context,
         context_null,
+        context_nag,
         clip_fea,
         latent_size: (lat_h, lat_w),
     })
@@ -1045,7 +1102,7 @@ fn denoise_segment(
     Ok(latent)
 }
 
-fn job_segments(job: &Scail2Job) -> candle_gen::gen_core::Result<Vec<Scail2Segment>> {
+pub(crate) fn job_segments(job: &Scail2Job) -> candle_gen::gen_core::Result<Vec<Scail2Segment>> {
     let frames = u32::try_from(job.driving_frames.len()).map_err(|_| {
         candle_gen::gen_core::Error::Unsupported("scail2: too many driving frames".into())
     })?;
@@ -1056,7 +1113,7 @@ fn job_segments(job: &Scail2Job) -> candle_gen::gen_core::Result<Vec<Scail2Segme
             candle_gen::gen_core::Error::Unsupported("scail2: too many character images".into())
         })?;
     resolve_segments(
-        SegmentTail::AlignedRemainder,
+        SEGMENT_TAIL,
         MemoryGeometry {
             width: job.width,
             height: job.height,
@@ -1087,7 +1144,7 @@ mod tests {
         overlap: usize,
     ) -> candle_gen::gen_core::Result<Vec<super::Scail2Segment>> {
         super::resolve_segments(
-            super::SegmentTail::AlignedRemainder,
+            super::SEGMENT_TAIL,
             super::MemoryGeometry {
                 width: 32,
                 height: 32,
@@ -1143,6 +1200,7 @@ mod tests {
             fps: 16,
             segment_len: 13,
             segment_overlap: 5,
+            nag: None,
         };
         let segments = job_segments(&job).unwrap();
         let windows: Vec<_> = segments
@@ -1240,6 +1298,23 @@ mod tests {
         };
         let segments = job_segments(&short_windows).unwrap();
         assert_eq!(segments.len(), 3);
+        // SW-7522: NAG carries its own negative prompt; a job may not also run CFG.
+        let config = candle_gen::gen_core::NagConfig::default();
+        let nag_with_cfg = Scail2Job {
+            nag: Some(&config),
+            guidance: 5.0,
+            ..short_windows
+        };
+        assert!(matches!(
+            super::reject_nag_with_cfg(&nag_with_cfg),
+            Err(CandleError::Unsupported(_))
+        ));
+        let nag_alone = Scail2Job {
+            guidance: 1.0,
+            ..nag_with_cfg
+        };
+        super::reject_nag_with_cfg(&nag_alone).unwrap();
+        let segments = job_segments(&nag_alone).unwrap();
         assert_eq!(segments[1].latent_frames, 2);
         // Poison the clean first frame on every update. The next forward, solver input,
         // and returned segment must see the restored frame while the other frame evolves.
@@ -1661,6 +1736,7 @@ mod tests {
             fps: 16,
             segment_len: 5,
             segment_overlap: 1,
+            nag: None,
         };
         let dev = Device::Cpu;
         let load_te = || -> super::CResult<_> { panic!("text encoder loaded after cancel") };

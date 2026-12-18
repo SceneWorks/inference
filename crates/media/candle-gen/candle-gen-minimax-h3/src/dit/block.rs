@@ -51,6 +51,7 @@
 //! surviving clone to prove the gate is not vacuous.
 
 use candle_gen::candle_core::{DType, Tensor};
+use candle_gen::gen_core::nag::AttnNag;
 use candle_gen::quant::AdaptLinear;
 use candle_gen::{CandleError, Result, Weights};
 
@@ -58,6 +59,17 @@ use crate::dit::config::{MiniMaxH3DitConfig, MODALITY_NUM, MODULATION_PARAMS};
 use crate::dit::layers::{DitAttention, DitFeedForward, LinearNoBias, RmsNorm};
 use crate::dit::rope::{MmRope, MmRopeTables};
 use crate::nn::silu;
+
+/// What a block's attention does besides attending.
+#[derive(Clone, Copy)]
+pub(crate) enum BlockGuidance<'a> {
+    /// Ordinary attention; `Some(prefix_len)` perturbs the rows after `prefix_len` (PAG).
+    Ordinary(Option<usize>),
+    /// The packed rows hold both prompts of a NAG request.
+    Nag(AttnNag<'a>),
+    /// Scene-anchor and carried-motion attention mass redistributed on the original rows.
+    Protected(&'a gen_core_h3::h3_protection::H3ProtectionAttentionLayout),
+}
 
 /// The six modulation vectors of one block, each `[num_timesteps · MODALITY_NUM, hidden_size]`.
 ///
@@ -622,7 +634,7 @@ impl DitBlock {
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
         cancel: Option<&candle_gen::gen_core::CancelFlag>,
     ) -> Result<Tensor> {
-        self.forward_pag(
+        self.forward_guided(
             x,
             modulation,
             adaln_indices,
@@ -630,13 +642,12 @@ impl DitBlock {
             tables,
             veda,
             cancel,
-            None,
-            None,
+            BlockGuidance::Ordinary(None),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_pag(
+    pub(crate) fn forward_guided(
         &self,
         x: &Tensor,
         modulation: &AdaLnModulation,
@@ -645,8 +656,7 @@ impl DitBlock {
         tables: &MmRopeTables,
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
         cancel: Option<&candle_gen::gen_core::CancelFlag>,
-        pag_prefix_len: Option<usize>,
-        protection: Option<&gen_core_h3::h3_protection::H3ProtectionAttentionLayout>,
+        guidance: BlockGuidance<'_>,
     ) -> Result<Tensor> {
         let s = x.dims();
         if s.len() != 3 {
@@ -675,14 +685,9 @@ impl DitBlock {
                 &modulation.shift_msa,
                 &idx,
             )?;
-            let attn = self.attn.forward_pag(
-                &normed,
-                Some((rope, tables)),
-                veda,
-                cancel,
-                pag_prefix_len,
-                protection,
-            )?;
+            let attn =
+                self.attn
+                    .forward_guided(&normed, Some((rope, tables)), veda, cancel, guidance)?;
             let gate = gate_rows(&modulation.gate_msa, &idx, rows, x.dtype())?;
             x.add(&gate.broadcast_mul(&attn)?)?
         };

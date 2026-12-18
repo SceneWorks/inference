@@ -27,7 +27,8 @@ use gen_core_h3::h3_protection::H3ProtectionAttentionLayout;
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{
-    AttentionChunkAxis, AttentionOp, AttnMask, AttnPolicy, AttnSparseMode, BoundedAttention,
+    AttentionChunkAxis, AttentionOp, AttnInputs, AttnMask, AttnPolicy, AttnSparseMode,
+    BoundedAttention,
 };
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -35,6 +36,7 @@ use mlx_gen::{Error, Result};
 use crate::dit::config::MiniMaxH3DitConfig;
 use crate::dit::rope::{MmRope, MmRopeTables};
 use crate::layout::split_gate_value;
+use mlx_gen::gen_core::nag::AttnNag;
 
 /// **The rung-3 reachability probe** (sc-18661): what the last [`DitAttention::forward_bounded`] in
 /// this process actually executed.
@@ -235,6 +237,7 @@ pub(super) struct AttentionEffects<'a> {
     pub(super) veda: Option<(&'a crate::veda::VedaRuntime, usize, usize)>,
     pub(super) protection: Option<&'a H3ProtectionAttentionLayout>,
     pub(super) pag_prefix_len: Option<i32>,
+    pub(super) nag: Option<AttnNag<'a>>,
 }
 
 impl DitAttention {
@@ -333,7 +336,10 @@ impl DitAttention {
 
     /// Native attention with optional request-scoped routing.
     ///
-    /// When `pag_prefix_len` is `Some(prefix_len)`:
+    /// NAG runs the shared Normalized Attention Guidance call over its packed rows.
+    ///
+    /// A prefix length selects Perturbed-Attention Guidance (PAG,
+    /// SW-7175):
     /// - Leading conditioning rows `0..prefix_len` (Qwen3-VL text/vision tokens and any `1..=16`
     ///   `<Picture N>` reference latent rows) attend normally against the full `[K_prefix, K_gen]`
     ///   and `[V_prefix, V_gen]` sequence so conditioning streams stay intact for downstream blocks.
@@ -350,6 +356,7 @@ impl DitAttention {
             veda,
             protection,
             pag_prefix_len,
+            nag,
         } = effects;
         let s = x.shape();
         if s.len() != 3 {
@@ -361,6 +368,11 @@ impl DitAttention {
         let (h, d) = (self.heads, self.head_dim);
         let shape = [b, seq, h, d];
 
+        if nag.is_some() && (veda.is_some() || protection.is_some() || pag_prefix_len.is_some()) {
+            return Err(Error::Unsupported(
+                "minimax-h3 dit attention: NAG requires ordinary dense attention".into(),
+            ));
+        }
         if let Some(prefix_len) = pag_prefix_len {
             if prefix_len < 0 || prefix_len > seq {
                 return Err(Error::Msg(format!(
@@ -438,6 +450,17 @@ impl DitAttention {
         let qh = q.transpose_axes(&[0, 2, 1, 3])?;
         let kh = k.transpose_axes(&[0, 2, 1, 3])?;
         let vh = v.transpose_axes(&[0, 2, 1, 3])?;
+        if let Some(nag) = nag {
+            let out = mlx_gen::nag::attend(
+                AttnInputs::new(&qh, &kh, &vh).with_nag(nag),
+                AttnPolicy::dense()
+                    .with_plan(bounded.plan)
+                    .with_chunk_axis(bounded.axis),
+            )?
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, seq, h * d])?;
+            return self.to_out.forward(&out);
+        }
         let scale = 1.0 / (d as f32).sqrt();
         // Record what this call is about to run BEFORE the kernel, from the shared planner rather
         // than from local arithmetic — a probe that re-derived the boundaries could agree with itself

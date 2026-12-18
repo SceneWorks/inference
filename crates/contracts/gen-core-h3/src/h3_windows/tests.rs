@@ -38,6 +38,23 @@ fn request() -> GenerationRequest {
 }
 
 #[test]
+fn continuous_windows_refuse_active_nag_and_accept_neutral_nag() {
+    let workspace = tempfile::tempdir().unwrap();
+    let job = job(workspace.path());
+    let mut req = request();
+    req.features.nag = Some(gen_core::NagConfig {
+        negative_prompt: "blurry".into(),
+        ..Default::default()
+    });
+    let error = H3WindowPlan::new(&req, &job).unwrap_err();
+    assert!(
+        matches!(error, gen_core::Error::Unsupported(message) if message.contains("disable NAG"))
+    );
+    req.features.nag.as_mut().unwrap().phi = 0.0;
+    assert!(H3WindowPlan::new(&req, &job).is_ok());
+}
+
+#[test]
 fn native_window_rows_cover_482_frames_and_exact_pcm() {
     let path = tempfile::tempdir().unwrap();
     let job = job(path.path());
@@ -187,6 +204,7 @@ impl Mock {
 
 #[derive(Default)]
 struct Backend {
+    starts: usize,
     evaluations: Vec<(usize, usize, H3WindowPhase, H3WindowLatents)>,
     anchor_delay: Option<usize>,
     applied_front: Option<usize>,
@@ -197,6 +215,11 @@ struct Backend {
 }
 
 impl H3WindowBackend for Backend {
+    fn begin(&mut self, _workspace: &Path) -> Result<()> {
+        self.starts += 1;
+        Ok(())
+    }
+
     fn geometry(&self, window: &H3Window) -> Result<H3CarryGeometry> {
         Ok(Mock.shape(window))
     }
@@ -482,6 +505,35 @@ fn edit_and_corruption_fail_strict_recovery_then_recompute_dependencies() {
         .to_string()
         .contains("required recovery checkpoint"));
     assert!(corrupted.events.is_empty());
+}
+
+#[test]
+fn strict_resume_refuses_a_different_checkpoint_identity_before_backend_staging() {
+    let workspace = tempfile::tempdir().unwrap();
+    let req = request();
+    let mut job = job(workspace.path());
+    job.pause_after_blend_step = Some(1);
+    let mut writer = Backend::default();
+    execute(&req, &job, &mut writer, &mut Evidence::default()).unwrap();
+    assert_eq!(writer.starts, 1);
+
+    job.pause_after_blend_step = None;
+    job.require_resume_after_blend_step = Some(1);
+    let plan = H3WindowPlan::new(&req, &job).unwrap();
+    let mut backend = Backend::default();
+    let mut evidence = Evidence::default();
+    let error = run_windows(
+        &plan,
+        &job,
+        [8; 32],
+        &mut backend,
+        &mut evidence,
+        &req.cancel,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("required recovery checkpoint"));
+    assert!(evidence.events.is_empty());
+    assert_eq!(backend.starts, 0);
 }
 
 #[test]

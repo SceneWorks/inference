@@ -871,23 +871,40 @@ mod tests {
         );
     }
 
-    /// A k/v whose head axis disagrees with q would pair each query head with the wrong key head —
-    /// wrong output, not a failure — so it is refused rather than sliced.
+    /// A k/v whose head axis cannot be paired with q's would pair each query head with the wrong
+    /// key head — wrong output, not a failure — so it is refused rather than sliced. Since SW-7011
+    /// (5256307127) the head axis admits grouped-query k/v (`H_kv` dividing `H`, k and v agreeing),
+    /// so the refusals are a k/v head-count disagreement and a non-dividing `H_kv`.
     #[test]
     fn the_head_axis_rejects_a_key_value_with_a_different_head_count() {
         let q = arange(&[1, 4, 8, 4], 0.1, 0.0);
         let wrong = arange(&[1, 2, 8, 4], 0.1, 0.0);
-        for (label, k, v) in [("k", &wrong, &q), ("v", &q, &wrong)] {
+        let non_dividing = arange(&[1, 3, 8, 4], 0.1, 0.0);
+        for (label, k, v, heads) in [
+            ("k", &wrong, &q, "k_heads=2, v_heads=4"),
+            ("v", &q, &wrong, "k_heads=4, v_heads=2"),
+            (
+                "non-dividing",
+                &non_dividing,
+                &non_dividing,
+                "k_heads=3, v_heads=3",
+            ),
+        ] {
             let err = sdpa_head_budgeted_bhsd(&q, k, v, 1.0, None, AttentionPlan::UNBOUNDED)
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("q's 4 heads"), "{label}: {err}");
+            assert!(
+                err.contains(&format!(
+                    "incompatible grouped-query head counts q_heads=4, {heads}"
+                )),
+                "{label}: {err}"
+            );
         }
         let flat3 = arange(&[1, 4, 8], 0.1, 0.0);
         let err = sdpa_head_budgeted_bhsd(&q, &flat3, &q, 1.0, None, AttentionPlan::UNBOUNDED)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("[B, H, Sk, D]"), "{err}");
+        assert!(err.contains("expects k as [B, H_kv, Sk, D]"), "{err}");
     }
 
     /// [`sdpa_bounded_bhsd`] must route to the axis it is handed and to no other. Asserted through

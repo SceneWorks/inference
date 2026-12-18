@@ -54,7 +54,15 @@ pub(super) fn apply_predicted_frames(
 /// additionally pads to the shared DFR segment canvas so each temporal round has its real tile
 /// anchors.  The same plan drives noise allocation and the actual `generate_dfr_av_latents` call.
 pub(super) fn plan_dfr_request(req: &GenerationRequest) -> Result<Option<DfrPlan>> {
-    let requested_frames = req.frames.unwrap_or(1);
+    plan_dfr_geometry(req, req.frames.unwrap_or(1))
+}
+
+/// [`plan_dfr_request`] for an already resolved `requested_frames` (the NAG price resolves the
+/// frames an omitted or `auto_duration` request renders before any text encode).
+pub(super) fn plan_dfr_geometry(
+    req: &GenerationRequest,
+    requested_frames: u32,
+) -> Result<Option<DfrPlan>> {
     let ltx = req.extensions.ltx.as_ref();
     let generated_count = ltx.and_then(|ext| ext.num_generated_keyframes).unwrap_or(0);
     let temporal_upsample_rounds = ltx
@@ -135,6 +143,7 @@ impl Ltx {
         audio_ctx: &Array,
         negative_video_ctx: Option<&Array>,
         negative_audio_ctx: Option<&Array>,
+        nag: Option<&LtxNagText>,
         video_s1: &Array,
         video_s2: &Array,
         audio_s1: &Array,
@@ -180,6 +189,7 @@ impl Ltx {
             audio_ctx,
             negative_video_ctx,
             negative_audio_ctx,
+            nag,
             video_s1,
             video_s2,
             audio_s1,
@@ -204,6 +214,7 @@ impl Ltx {
         audio_ctx: &Array,
         negative_video_ctx: Option<&Array>,
         negative_audio_ctx: Option<&Array>,
+        nag: Option<&LtxNagText>,
         video_s1: &Array,
         video_s2: &Array,
         audio_s1: &Array,
@@ -371,6 +382,7 @@ impl Ltx {
                     audio_ctx,
                     negative_video_ctx,
                     negative_audio_ctx,
+                    nag,
                     variant: self.transformer_variant(),
                     audio_pos: &audio_pos,
                 },
@@ -425,6 +437,7 @@ impl Ltx {
                     &req.cancel,
                     on_step,
                     Some(sampling),
+                    nag,
                 )
                 .map(|(video, audio)| (video, audio, fps as u32))
             } else if !video_clips.is_empty() {
@@ -450,6 +463,7 @@ impl Ltx {
                     fps,
                     &req.cancel,
                     on_step,
+                    nag,
                 )
                 .map(|(video, audio)| (video, audio, fps as u32))
             } else {
@@ -475,6 +489,7 @@ impl Ltx {
                     seed,
                     &req.cancel,
                     on_step,
+                    nag,
                 )
                 .map(|(video, audio)| (video, audio, fps as u32))
             }
@@ -586,7 +601,9 @@ impl Ltx {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
         warnings: &mut Vec<GenerationWarning>,
+        nag_steps: &mut u32,
     ) -> Result<(GenerationOutput, Option<LtxCarryPublication>)> {
+        *nag_steps = 0;
         let clip_adapter = self.validate_for_generate(req)?;
         // sc-10976 staged text phase: build the Gemma TE, run the optional prompt enhancer (sc-2845 —
         // rewrites `req.prompt` before encoding; default off, falls back to the original prompt on any
@@ -693,12 +710,13 @@ impl Ltx {
             seed.wrapping_add(3),
             &[1, AUDIO_LATENT_CHANNELS, af, AUDIO_MEL_BINS],
         )?;
-        self.generate_with_noise(
+        let output = self.generate_with_noise(
             req,
             &conditioning.video,
             &conditioning.audio,
             conditioning.negative_video.as_ref(),
             conditioning.negative_audio.as_ref(),
+            conditioning.nag.as_ref(),
             &video_s1,
             &video_s2,
             &audio_s1,
@@ -706,6 +724,11 @@ impl Ltx {
             carry.as_ref().zip(weights),
             clip_adapter.as_ref(),
             on_progress,
-        )
+        )?;
+        *nag_steps = conditioning
+            .nag
+            .as_ref()
+            .map_or(0, LtxNagText::guided_steps);
+        Ok(output)
     }
 }

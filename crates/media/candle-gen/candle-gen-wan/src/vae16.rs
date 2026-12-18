@@ -1,5 +1,5 @@
 //! The **Wan 2.1 `AutoencoderKLWan`** (z16, stride 4×8×8) — the temporal VAE used by **both** A14B
-//! MoE variants (`wan2_2_t2v_14b` / `wan2_2_i2v_14b`, `wan_vace`, `bernini`, `scail2`). Delegates
+//! MoE variants (`wan2_2_t2v_14b` / `wan2_2_i2v_14b`, `wan_vace`, `scail2`). Delegates
 //! the neural model and causal streaming runtime to the shared [`WanCausal3d`] codec while retaining
 //! the z16 free-aware VRAM budget planner and `BoundedDecode` tile-cap policy.
 

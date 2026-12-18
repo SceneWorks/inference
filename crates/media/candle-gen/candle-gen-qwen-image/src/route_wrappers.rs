@@ -77,6 +77,7 @@ fn build_edit_request(
         cancel: request.cancel.clone(),
         preview: request.preview.clone(),
         pag: request.features.pag.clone(),
+        nag: request.features.nag.clone(),
     }
 }
 
@@ -232,6 +233,7 @@ impl QwenEditGenerator {
         drop(admitted_guard);
         let mut images = Vec::with_capacity(request.count as usize);
         let mut pag = None;
+        let mut nag = None;
         for idx in 0..request.count {
             if let Some(run) = run {
                 run.reset_image_denoise_phases();
@@ -255,6 +257,9 @@ impl QwenEditGenerator {
             if pag.is_none() {
                 pag = report.pag;
             }
+            if nag.is_none() {
+                nag = report.nag;
+            }
             if let Some(GenerationOutput::Images(mut imgs)) = report.output {
                 images.append(&mut imgs);
             }
@@ -264,6 +269,7 @@ impl QwenEditGenerator {
         }
         Ok(gen_core::GenerationReport {
             pag,
+            nag,
             ..gen_core::GenerationReport::from_output(GenerationOutput::Images(images))
         })
     }
@@ -276,6 +282,19 @@ impl Generator for QwenEditGenerator {
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
         self.memory_contract.as_ref()
+    }
+
+    /// Every reference packs at the condition size the dual-latent encode uses, not at the canvas
+    /// the default prices it at, and the negative edit caption carries the first reference's pads.
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        crate::vl_tokenizer::edit_request_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            self.model.processor(),
+            req,
+        )
     }
 
     fn memory_strategy_safety_check(&self, context: &MemoryRunContext) -> MemorySafetyDecision {
@@ -403,28 +422,37 @@ impl Generator for QwenEditGenerator {
         Ok(())
     }
 
-    fn generate(
+    /// The edit report, PAG and NAG receipts included. `generate_with_execution_report` reaches
+    /// this through `capture_with`, so the trait default (a bare report rebuilt from `generate`'s
+    /// output) would drop both receipts from every unplanned edit.
+    fn generate_with_report(
         &self,
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
-        let report = if request.features.chained_denoise_passes.is_some() {
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if request.features.chained_denoise_passes.is_some() {
             if let Some(plan) = crate::compile_edit_render_plan_for(
                 self.descriptor.clone(),
                 self.lightning,
                 &self.loaded_spec,
                 request,
             )? {
-                self.generate_planned_checked(request, &plan, None, None, on_progress)?
-            } else {
-                self.generate_report_inner(request, None, None, on_progress)?
+                return self.generate_planned_checked(request, &plan, None, None, on_progress);
             }
-        } else {
-            self.generate_report_inner(request, None, None, on_progress)?
-        };
-        report.output.ok_or_else(|| {
-            gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
-        })
+        }
+        self.generate_report_inner(request, None, None, on_progress)
+    }
+
+    fn generate(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<GenerationOutput> {
+        self.generate_with_report(request, on_progress)?
+            .output
+            .ok_or_else(|| {
+                gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
+            })
     }
 }
 
@@ -537,7 +565,13 @@ fn route_edit_alias(
     route.structure.conditioning.module_specs =
         vec![crate::transformer::QwenTransformer::edit_ref_concat_module_spec()];
     route.structure.denoiser = gen_core::ModelBinding::family_model(
-        gen_core::FamilyModelSpec::new("qwen_image_mmdit").with_pag(crate::pag_capability()),
+        gen_core::FamilyModelSpec::new("qwen_image_mmdit")
+            .with_pag(crate::pag_capability())
+            .with_nag(crate::nag_capability(if lightning {
+                LIGHTNING_DEFAULT_GUIDANCE
+            } else {
+                DEFAULT_GUIDANCE
+            })),
     );
     route.structure.memory_contract = None;
     if lightning {
@@ -614,7 +648,6 @@ impl QwenFunControlGenerator {
         };
         let run = gen_core::RenderRun::with_phase_observer(plan, &req.cancel, active_observer);
         self.generate_with_optional_run(req, Some(&run), on_progress)
-            .map(gen_core::GenerationReport::from_output)
     }
 
     fn generate_with_optional_run(
@@ -622,7 +655,7 @@ impl QwenFunControlGenerator {
         request: &GenerationRequest,
         run: Option<&gen_core::RenderRun<'_, '_>>,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
+    ) -> gen_core::Result<gen_core::GenerationReport> {
         self.validate(request)?;
         let (control_image, cond_scale) = extract_control_input(request, self.descriptor.id)?;
         let steps = crate::resolve_steps(request.steps);
@@ -640,6 +673,10 @@ impl QwenFunControlGenerator {
             run.begin_rendering()?;
         }
         let mut images = Vec::with_capacity(request.count as usize);
+        // The PAG receipt of the denoise that ran; every image of the request shares it (only the
+        // seed differs). A planned run denoises the plan's spans over the same schedule, so the
+        // model's step count is the plan's. The route declares no NAG.
+        let mut pag = None;
         for idx in 0..request.count {
             if let Some(run) = run {
                 run.reset_image_denoise_phases();
@@ -660,11 +697,14 @@ impl QwenFunControlGenerator {
                 preview: request.preview.clone(),
                 pag: request.features.pag.clone(),
             };
-            images.push(
-                self.model
-                    .generate_with_run(&control_req, control_image, run, on_progress)
-                    .map_err(gen_core::Error::from)?,
-            );
+            let (image, image_pag) = self
+                .model
+                .generate_with_run(&control_req, control_image, run, on_progress)
+                .map_err(gen_core::Error::from)?;
+            images.push(image);
+            if pag.is_none() {
+                pag = image_pag;
+            }
             if let Some(run) = run {
                 run.finish_image_denoise_phases()?;
             }
@@ -672,7 +712,10 @@ impl QwenFunControlGenerator {
         if let Some(run) = run {
             run.finish_rendering();
         }
-        Ok(GenerationOutput::Images(images))
+        Ok(gen_core::GenerationReport {
+            pag,
+            ..gen_core::GenerationReport::from_output(GenerationOutput::Images(images))
+        })
     }
 }
 
@@ -749,25 +792,32 @@ impl Generator for QwenFunControlGenerator {
         Ok(())
     }
 
+    /// The control report, PAG receipt included. `generate_with_execution_report` reaches this
+    /// through `capture_with`, so the trait default (a bare report rebuilt from `generate`'s
+    /// output) would drop the receipt from every unplanned control render.
+    fn generate_with_report(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> gen_core::Result<gen_core::GenerationReport> {
+        if request.features.chained_denoise_passes.is_some() {
+            if let Some(plan) = crate::compile_control_render_plan(&self.loaded_spec, request)? {
+                return self.generate_planned_inner(request, &plan, None, None, on_progress);
+            }
+        }
+        self.generate_with_optional_run(request, None, on_progress)
+    }
+
     fn generate(
         &self,
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<GenerationOutput> {
-        if request.features.chained_denoise_passes.is_some() {
-            if let Some(plan) = crate::compile_control_render_plan(&self.loaded_spec, request)? {
-                return self
-                    .generate_planned_inner(request, &plan, None, None, on_progress)?
-                    .output
-                    .ok_or_else(|| {
-                        gen_core::Error::Msg(format!(
-                            "{}: planned generator returned no output",
-                            self.descriptor.id
-                        ))
-                    });
-            }
-        }
-        self.generate_with_optional_run(request, None, on_progress)
+        self.generate_with_report(request, on_progress)?
+            .output
+            .ok_or_else(|| {
+                gen_core::Error::Msg(format!("{}: produced no output", self.descriptor.id))
+            })
     }
 }
 
@@ -910,6 +960,76 @@ mod tests {
         control_plan
             .check_load(&gen_core::RenderLoadBinding::from_spec(&control_spec))
             .expect("control plan check_load succeeds");
+    }
+
+    /// SW-7522: every registered edit alias reports the condition-size NAG price through
+    /// `Generator::request_nag_workspace_bytes`, loaded weight-free from a deferred fixture.
+    #[test]
+    fn registry_loaded_qwen_edit_prices_nag_at_the_condition_size() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let base = tmp
+            .path()
+            .join(crate::edit::EDIT_2511_REPO_DIR)
+            .join("snapshots")
+            .join(crate::edit::EDIT_2511_REVISION)
+            .join("bf16");
+        std::fs::create_dir_all(&base).expect("create snapshot base");
+        gen_core_testkit::write_multimodal_encoder_contract_fixture(
+            &base.join("text_encoder"),
+            crate::ENCODER_CONTRACT,
+            crate::VISION_ENCODER_CONTRACT,
+        )
+        .expect("write multimodal encoder fixture");
+        let spec = LoadSpec::new(WeightsSource::Dir(base))
+            .with_load_shape(gen_core::LoadShape::DeferredMaterialization)
+            .with_resolved_route(crate::edit::EDIT_2511_BASE_ROUTE);
+        let registry = crate::provider_registry().expect("qwen registry builds");
+        let generator = registry
+            .load("qwen_image_edit_2511", &spec)
+            .expect("registry loads qwen_image_edit_2511 trait object");
+
+        let mut req = GenerationRequest {
+            prompt: "relight portrait".into(),
+            width: 256,
+            height: 256,
+            count: 1,
+            guidance: Some(1.0),
+            conditioning: vec![Conditioning::Reference {
+                image: Image {
+                    width: 64,
+                    height: 64,
+                    pixels: vec![128; 64 * 64 * 3],
+                },
+                strength: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(generator.request_nag_workspace_bytes(&req).unwrap(), None);
+        req.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        });
+        let priced = generator
+            .request_nag_workspace_bytes(&req)
+            .unwrap()
+            .expect("active NAG is priced");
+        // 576 condition rows for the reference; the negative caption's 1024 + 196 pad rows are
+        // capped at the 1058 - 64 = 994 rows the edit encode keeps.
+        assert_eq!(
+            priced,
+            crate::QWEN_IMAGE_NAG_WORKSPACE
+                .incremental_workspace_bytes(256, 256, 1, 2048, 994, 576)
+        );
+        let default = gen_core::nag_request_workspace_bytes(
+            &generator.descriptor().capabilities,
+            &req,
+            gen_core::NagRequestShape::of(&req),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(priced > default);
+        req.features.nag.as_mut().unwrap().phi = 0.0;
+        assert_eq!(generator.request_nag_workspace_bytes(&req).unwrap(), None);
     }
 
     #[test]

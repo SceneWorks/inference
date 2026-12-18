@@ -51,7 +51,7 @@ use crate::{SdxlArtifactSeal, SdxlVaeDecoder, PID_BACKBONE};
 /// The edit compute dtype — fp16, matching the production SDXL path (the f16-stable VAE + UNet).
 const DTYPE: DType = DType::F16;
 
-fn observe_component_compute(component: &str, device: &Device, dtype: DType) {
+pub(crate) fn observe_component_compute(component: &str, device: &Device, dtype: DType) {
     candle_gen::execution::runtime(device, dtype);
     candle_gen::execution::policy(
         &format!("sdxl/edit/{component}_compute"),
@@ -146,6 +146,10 @@ pub struct SdxlEditRequest {
     /// including the mask-pinned region, because the inpaint blend lands in latent space before the
     /// next emission — see [`crate::preview`].
     pub preview: PreviewSink,
+    /// Normalized Attention Guidance on the UNet's text cross-attention (`None` or an inactive
+    /// setting = off, the ordinary edit). NAG replaces classifier-free guidance (`guidance` must be
+    /// 1.0); the source latent and the inpaint blend stay outside the guidance.
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
 }
 
 impl Default for SdxlEditRequest {
@@ -163,6 +167,7 @@ impl Default for SdxlEditRequest {
             cancel: CancelFlag::default(),
             // Inert by default: a caller that never sets a sink gets exactly today's render.
             preview: PreviewSink::default(),
+            nag: None,
         }
     }
 }
@@ -186,6 +191,12 @@ pub struct SdxlEdit {
 }
 
 impl SdxlEdit {
+    /// The request-wide CLIP window count the conditioner encodes `prompt` and `negative` at
+    /// (tokenizers only), for the NAG price (SW-7522).
+    pub(crate) fn common_window_count(&self, prompt: &str, negative: &str) -> Result<usize> {
+        self.conditioner.common_window_count(prompt, negative)
+    }
+
     /// Load the SDXL backbone: UNet (+ `add_embedding`), dual CLIP, the f16 VAE *decode*, and the f16
     /// VAE *encode* (the deterministic moments-encoder for the img2img init). No IP-Adapter K/V install
     /// and no `set_ip_context`, so [`UNet2DConditionModel::forward_instantid`] runs plain SDXL.
@@ -370,11 +381,16 @@ impl SdxlEdit {
         let cfg_on = req.guidance > 1.0;
         candle_gen::execution::policy("sdxl/edit_provider/cfg_on", format!("{cfg_on:?}").into());
 
-        // Text conditioning (uncond-first under CFG) + the SDXL micro-conditioning time_ids.
+        // Text conditioning (uncond-first under CFG, or the prompt row plus the NAG negative text
+        // under NAG) + the SDXL micro-conditioning time_ids.
         observe_component_compute("text_conditioner", &self.device, DTYPE);
-        let (conditioning, pooled) = self
-            .conditioner
-            .encode(&req.prompt, &req.negative, cfg_on)?;
+        let (conditioning, pooled, nag) = self.conditioner.encode_guided(
+            &req.prompt,
+            &req.negative,
+            cfg_on,
+            req.nag.as_ref(),
+            "sdxl_edit",
+        )?;
         let batch = conditioning.dim(0)?;
         let time_ids = text_time_ids(batch, &self.device, DTYPE)?;
 
@@ -398,27 +414,33 @@ impl SdxlEdit {
         };
 
         // The reduced schedule: `round(steps·strength)` ancestral steps from `start_time` down to 0.
-        let eff = (req.steps as f64 * strength).round() as usize;
+        let eff = edit_strength_steps(req.steps, strength);
         let steps = self.sampler.timesteps(eff, start_time);
 
         let mut step_rng = StdRng::seed_from_u64(candle_gen::execution::seed(
             "sdxl/edit_provider",
             req.seed.wrapping_add(STEP_RNG_SALT),
         ));
-        let latents = self.denoise_edit(
+        let latents = denoise_edit(
+            EditDenoise {
+                unet: &self.unet,
+                sampler: &self.sampler,
+                x0: &x0,
+                init_noise: &init_noise,
+                mask: latent_mask.as_ref(),
+                conditioning: &conditioning,
+                pooled: &pooled,
+                time_ids: &time_ids,
+                cfg: req.guidance as f64,
+                steps: &steps,
+                nag: nag.as_ref(),
+            },
             x_t,
-            &x0,
-            &init_noise,
-            latent_mask.as_ref(),
-            &conditioning,
-            &pooled,
-            &time_ids,
-            req.guidance as f64,
-            &steps,
             &mut step_rng,
             &req.cancel,
             on_progress,
             &req.preview,
+            || observe_component_compute("unet", &self.device, DTYPE),
         )?;
         on_progress(Progress::Decoding);
         // Decode the final (mask-blended) latent: native SDXL VAE by default, or the `sdxl` PiD student
@@ -456,65 +478,6 @@ impl SdxlEdit {
         observe_component_compute("vae_encoder", &self.device, DTYPE);
         self.vae_encoder.encode_mean(&nchw)
     }
-
-    /// The edit denoise loop: plain-SDXL `forward_instantid` (IP inert, no controls) + CFG + the
-    /// ancestral step, with an optional per-step inpaint blend. Mirrors
-    /// [`crate::denoise::denoise_ip_multi_control`] minus the ControlNet/IP machinery (the edit path has
-    /// neither), plus the mask compositing.
-    #[allow(clippy::too_many_arguments)]
-    fn denoise_edit(
-        &self,
-        latents: Tensor,
-        x0: &Tensor,
-        init_noise: &Tensor,
-        mask: Option<&Tensor>,
-        conditioning: &Tensor,
-        pooled: &Tensor,
-        time_ids: &Tensor,
-        cfg: f64,
-        steps: &[(f64, f64)],
-        rng: &mut StdRng,
-        cancel: &CancelFlag,
-        on_progress: &mut dyn FnMut(Progress),
-        preview: &PreviewSink,
-    ) -> Result<Tensor> {
-        let denoiser = crate::denoise::Denoiser {
-            unet: &self.unet,
-            sampler: &self.sampler,
-        };
-        crate::denoise::denoise_ancestral_core(
-            &denoiser,
-            latents,
-            conditioning,
-            pooled,
-            time_ids,
-            cfg,
-            steps,
-            rng,
-            cancel,
-            on_progress,
-            preview,
-            &[],
-            conditioning,
-            "sdxl/edit_provider/cfg_on",
-            || observe_component_compute("unet", &self.device, DTYPE),
-            |step_idx, latents| {
-                // Inpaint: pin the kept (mask=0) region to the source re-noised to this step's
-                // `t_prev`, leaving the repaint (mask=1) region freely denoised.
-                if let Some(mask) = mask {
-                    let (_, t_prev) = steps[step_idx];
-                    let init_noised = self.sampler.add_noise(x0, init_noise, t_prev)?;
-                    let keep = init_noised
-                        .broadcast_mul(&mask.affine(-1.0, 1.0).map_err(CandleError::from)?)
-                        .map_err(CandleError::from)?;
-                    let repaint = latents.broadcast_mul(mask).map_err(CandleError::from)?;
-                    Ok((keep + repaint).map_err(CandleError::from)?)
-                } else {
-                    Ok(latents)
-                }
-            },
-        )
-    }
 }
 
 /// Draw a `[1, C, h, w]` unit-normal tensor from the seeded `rng` on CPU (so the draw sequence is
@@ -522,6 +485,90 @@ impl SdxlEdit {
 /// step's noise come from this.
 fn draw_noise(rng: &mut StdRng, c: usize, h: usize, w: usize, device: &Device) -> Result<Tensor> {
     Ok(candle_gen::seeded_noise_nchw(rng, c, h, w, device)?)
+}
+
+/// `round(steps·strength)`: the ancestral steps an edit at `strength` (already clamped to `[0, 1]`)
+/// runs from `start_time = max_time·strength` down to 0.
+pub(crate) fn edit_strength_steps(steps: usize, strength: f64) -> usize {
+    (steps as f64 * strength).round() as usize
+}
+
+/// The step-invariant inputs of one edit denoise.
+pub(crate) struct EditDenoise<'a> {
+    pub(crate) unet: &'a UNet2DConditionModel,
+    pub(crate) sampler: &'a EulerAncestralSampler,
+    /// The clean source latent and the fixed init noise the inpaint blend re-noises every step.
+    pub(crate) x0: &'a Tensor,
+    pub(crate) init_noise: &'a Tensor,
+    /// The latent inpaint mask (white = repaint), if any.
+    pub(crate) mask: Option<&'a Tensor>,
+    pub(crate) conditioning: &'a Tensor,
+    pub(crate) pooled: &'a Tensor,
+    pub(crate) time_ids: &'a Tensor,
+    pub(crate) cfg: f64,
+    pub(crate) steps: &'a [(f64, f64)],
+    /// The NAG negative text bound on the UNet's text cross-attention (CFG off).
+    pub(crate) nag: Option<&'a crate::NagText>,
+}
+
+/// The edit denoise loop: plain-SDXL `forward_instantid` (IP inert, no controls) + CFG or NAG + the
+/// ancestral step, with an optional per-step inpaint blend. Mirrors
+/// [`crate::denoise::denoise_ip_multi_control_nag`] minus the ControlNet/IP machinery (the edit path
+/// has neither), plus the mask compositing, which stays outside the guidance.
+pub(crate) fn denoise_edit(
+    edit: EditDenoise<'_>,
+    latents: Tensor,
+    rng: &mut StdRng,
+    cancel: &CancelFlag,
+    on_progress: &mut dyn FnMut(Progress),
+    preview: &PreviewSink,
+    on_before_unet: impl Fn(),
+) -> Result<Tensor> {
+    let denoiser = crate::denoise::Denoiser {
+        unet: edit.unet,
+        sampler: edit.sampler,
+    };
+    let EditDenoise {
+        sampler,
+        x0,
+        init_noise,
+        mask,
+        steps,
+        ..
+    } = edit;
+    crate::denoise::denoise_ancestral_core(
+        &denoiser,
+        latents,
+        edit.conditioning,
+        edit.pooled,
+        edit.time_ids,
+        edit.cfg,
+        steps,
+        rng,
+        cancel,
+        on_progress,
+        preview,
+        &[],
+        edit.conditioning,
+        "sdxl/edit_provider/cfg_on",
+        edit.nag,
+        on_before_unet,
+        |step_idx, latents| {
+            // Inpaint: pin the kept (mask=0) region to the source re-noised to this step's
+            // `t_prev`, leaving the repaint (mask=1) region freely denoised.
+            if let Some(mask) = mask {
+                let (_, t_prev) = steps[step_idx];
+                let init_noised = sampler.add_noise(x0, init_noise, t_prev)?;
+                let keep = init_noised
+                    .broadcast_mul(&mask.affine(-1.0, 1.0).map_err(CandleError::from)?)
+                    .map_err(CandleError::from)?;
+                let repaint = latents.broadcast_mul(mask).map_err(CandleError::from)?;
+                Ok((keep + repaint).map_err(CandleError::from)?)
+            } else {
+                Ok(latents)
+            }
+        },
+    )
 }
 
 /// Build the latent inpaint mask `[1, 1, h/8, w/8]` (f16, values 0/1): resize the mask to the render

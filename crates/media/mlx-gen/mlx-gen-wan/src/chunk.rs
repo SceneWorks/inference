@@ -1,8 +1,8 @@
 //! Activation-peak control for the shared Wan-family video DiT forward (sc-5681).
 //!
-//! At the high-resolution/duration buckets a 14B Wan video DiT (SCAIL-2, Wan2.2-T2V/I2V, the Bernini
-//! renderer) is **activation-bound**, not weight-bound — even with a pre-quantized Q4 snapshot
-//! (sc-5445). These knobs bound the **DiT-denoise** per-step activation high-water:
+//! At the high-resolution/duration buckets a 14B Wan video DiT (SCAIL-2, Wan2.2-T2V/I2V) is
+//! **activation-bound**, not weight-bound — even with a pre-quantized Q4 snapshot (sc-5445). These
+//! knobs bound the **DiT-denoise** per-step activation high-water:
 //! 1. **Lazy-graph depth.** The whole 40-block forward is one lazy graph evaluated once per denoise
 //!    step, so without intervention the peak is ~the **sum** of every block's transients rather than
 //!    one block's; [`DitMemoryConfig::eval_cadence`] caps it at every *n*-th block.
@@ -17,7 +17,7 @@
 //! IMPORTANT (sc-5681 measurement): for SCAIL-2 the 832×480/5s OOM was **not** the DiT denoise — that
 //! fits. It was the **VAE decode** of the whole segment in one pass (fixed by tiling the decode, the
 //! way the shared wan pipeline already does). These DiT levers are denoise *headroom* + the
-//! generalizable shared-layer "practice" for Wan/Bernini, not the thing that unblocked 832×480.
+//! generalizable shared-layer "practice" for Wan, not the thing that unblocked 832×480.
 //!
 //! **Equivalence.** The evaluation cadence is exactly bit-identical (it only forces
 //! materialization). The
@@ -34,13 +34,12 @@
 //!   for the FFN + the attention query path and eval-to-free in the block loop; `generate.rs` opts
 //!   into the production config. Bit-exactness vs. the un-chunked forward is gated by
 //!   `mlx-gen-scail2/tests/dit_chunk_equiv.rs`.
-//! - **(Prospective)** **Wan2.2-T2V / Bernini** share [`crate::transformer::WanTransformer`] (Bernini via
-//!   `forward_packed`), so they inherit the same levers once wired — the integration points are the
-//!   gated-GELU FFN in `transformer::Block::forward` (wrap in [`map_seq_chunks`]) and a per-block
-//!   `eval` in `forward_with_modulation` / `forward_packed`, gated by a `WanTransformer` memory
-//!   config. That wiring + its own high-resolution validation is the **sibling rollout** (epics 4699
-//!   Bernini / 5594 Wan), deliberately not done here to avoid unvalidated changes to Wan's
-//!   training/inference paths.
+//! - **(Prospective)** **Wan2.2-T2V** shares [`crate::transformer::WanTransformer`], so it inherits
+//!   the same levers once wired — the integration points are the gated-GELU FFN in
+//!   `transformer::Block::forward` (wrap in [`map_seq_chunks`]) and a per-block `eval` in
+//!   `forward_with_modulation` / `forward_packed`, gated by a `WanTransformer` memory config. That
+//!   wiring + its own high-resolution validation is the **sibling rollout** (epic 5594 Wan),
+//!   deliberately not done here to avoid unvalidated changes to Wan's training/inference paths.
 
 use std::num::NonZeroU32;
 

@@ -121,7 +121,7 @@ use quant_eval::{Ltx25GpuGeneration, Ltx25QuantAdmission, Ltx25QuantMode};
 use residency::LtxBlockStream;
 use text_encoder::LtxTextEncoder;
 use tokenizer::{ensure_single_leading_bos_u32, gemma_bos_id, Ltx25Tokenizer};
-use transformer::AvDiT;
+use transformer::{AvDiT, LtxNagText};
 use upsampler::LatentUpsampler;
 use vae::LtxVideoVae;
 /// Provider-facing LTX geometry, derived from the decoder implementation.
@@ -251,6 +251,8 @@ struct Pipeline {
     quant_mode: Ltx25QuantMode,
     use_diffusion_decoder: bool,
     decoded_ic_lora: Option<gen_core::PinnedWeightsFile>,
+    /// Denoise transitions the last render guided with NAG, for the execution receipt.
+    nag_guided_steps: std::sync::atomic::AtomicU32,
 }
 
 fn ltx25_video_component(use_diffusion_decoder: bool) -> LtxComponent {
@@ -282,6 +284,43 @@ pub(crate) fn ltx25_encoder_path(root: &Path, component: LtxComponent, fallback:
 }
 
 impl Pipeline {
+    /// The NAG negative text of `req` when NAG is active: its video context, encoded by `encode`
+    /// (the same Gemma + connector pass as the positive prompt). The dev checkpoint's fixed
+    /// CFG + STG guider cannot run NAG; validation refuses it first, and this refuses again so no
+    /// path can render it unguided.
+    fn encode_nag_text(
+        &self,
+        req: &GenerationRequest,
+        encode: impl FnOnce(&str) -> CResult<Tensor>,
+    ) -> CResult<Option<LtxNagText>> {
+        self.nag_guided_steps
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        let Some(config) = req.active_nag() else {
+            return Ok(None);
+        };
+        if self.transformer_variant.is_dev() {
+            return Err(CandleError::Unsupported(LTX_DEV_NAG_REFUSAL.into()));
+        }
+        Ok(Some(LtxNagText::new(
+            encode(&config.negative_prompt)?,
+            config.clone(),
+        )))
+    }
+
+    /// Publish the guided transitions of a finished denoise for the execution receipt.
+    fn record_nag_receipt(&self, nag: Option<&LtxNagText>) {
+        if let Some(nag) = nag {
+            self.nag_guided_steps
+                .store(nag.guided_steps(), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Denoise transitions the last render guided with NAG.
+    fn nag_guided_steps(&self) -> u32 {
+        self.nag_guided_steps
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn selected_decode_cap(&self, request: &GenerationRequest) -> CResult<Option<(u32, u32)>> {
         if self.split_bundle.is_some() {
             memory_strategy_2_5::selected_decode_cap(request, self.use_diffusion_decoder)
@@ -313,6 +352,7 @@ impl Pipeline {
             quant_mode: Ltx25QuantMode::Bf16,
             use_diffusion_decoder: false,
             decoded_ic_lora: None,
+            nag_guided_steps: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -365,6 +405,7 @@ impl Pipeline {
             quant_mode,
             use_diffusion_decoder,
             decoded_ic_lora: None,
+            nag_guided_steps: std::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -1519,23 +1560,8 @@ impl Pipeline {
         req: &GenerationRequest,
         frames: u32,
     ) -> CResult<(i64, Vec<i64>, pipeline::TwoStageGeometry)> {
-        let (canvas_frames, _, mut keyframe_positions) =
-            gen_core_ltx::ltx_dfr::resolve_canvas(frames as i64, config::TEMPORAL_SCALE as i64)
-                .map_err(|e| CandleError::Msg(e.to_string()))?;
-        if let Some(count) = req
-            .extensions
-            .ltx
-            .as_ref()
-            .and_then(|ltx| ltx.num_generated_keyframes)
-            .filter(|count| *count > 0)
-        {
-            keyframe_positions.extend(gen_core_ltx::ltx_dfr::evenly_spaced_keyframe_positions(
-                count,
-                canvas_frames,
-            ));
-            keyframe_positions.sort_unstable();
-            keyframe_positions.dedup();
-        }
+        let (canvas_frames, keyframe_positions) =
+            dfr_canvas_layout(req, frames).map_err(|e| CandleError::Msg(e.to_string()))?;
         let geometry = pipeline::two_stage_geometry(canvas_frames as u32, req.width, req.height);
         Ok((canvas_frames, keyframe_positions, geometry))
     }
@@ -1558,6 +1584,7 @@ impl Pipeline {
         video_ctx: &Tensor,
         audio_ctx: &Tensor,
         negative_context: Option<(&Tensor, &Tensor)>,
+        nag: Option<&LtxNagText>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<dfr::DfrOutput> {
         let audio_frames = compute_audio_frames(canvas_frames as usize, fps as f64).max(1);
@@ -1574,6 +1601,7 @@ impl Pipeline {
             audio_ctx,
             negative_video_ctx: negative_context.map(|(video, _)| video),
             negative_audio_ctx: negative_context.map(|(_, audio)| audio),
+            nag,
             transformer_variant: self.transformer_variant,
             audio_grid: &audio_grid,
             audio_frames,
@@ -1661,6 +1689,7 @@ impl Pipeline {
         video_ctx: &Tensor,
         audio_ctx: &Tensor,
         negative_context: Option<(&Tensor, &Tensor)>,
+        nag: Option<&LtxNagText>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<(Vec<Image>, u32, Option<AudioTrack>)> {
         let (canvas_frames, keyframe_positions, geometry) = Self::resolve_dfr_canvas(req, frames)?;
@@ -1681,6 +1710,7 @@ impl Pipeline {
             video_ctx,
             audio_ctx,
             negative_context,
+            nag,
             on_progress,
         )?;
         let (images, audio) = self.decode_av_outputs(
@@ -1709,6 +1739,7 @@ impl Pipeline {
         video_ctx: &Tensor,
         audio_ctx: &Tensor,
         negative_context: Option<(&Tensor, &Tensor)>,
+        nag: Option<&LtxNagText>,
         keyframes: &[EncodedKeyframe],
         stage2_keyframes: &[EncodedKeyframe],
         clips: &[EncodedClip],
@@ -1781,6 +1812,9 @@ impl Pipeline {
             }
         };
         let (vlat, alat) = if self.transformer_variant.is_dev() {
+            if nag.is_some() {
+                return Err(CandleError::Unsupported(LTX_DEV_NAG_REFUSAL.into()));
+            }
             let mut state = if keyframes.is_empty() {
                 conditioning::VideoTokenState::base(&vnoise, &video_grid)?
             } else {
@@ -1898,6 +1932,7 @@ impl Pipeline {
                 &req.cancel,
                 &mut stage1_forward,
                 &mut stage1_progress,
+                nag,
             )?;
             let generated = state.latent.narrow(1, 0, state.target_tokens)?;
             (
@@ -1936,6 +1971,7 @@ impl Pipeline {
                         &audio_grid,
                         &stage1_rope,
                         &stage1_scales,
+                        nag,
                     )?;
                     Ok(AvLatents {
                         video: pipeline::unflatten_latent(
@@ -1948,6 +1984,9 @@ impl Pipeline {
                     })
                 },
             )?;
+            if let Some(text) = nag {
+                text.record_steps(STAGE1_SIGMAS.len() - 1);
+            }
             (out.video, out.audio)
         };
 
@@ -2086,6 +2125,7 @@ impl Pipeline {
                             &audio_grid,
                             &stage2_rope,
                             &stage2_scales,
+                            nag,
                         )?;
                         Ok(AvLatents {
                             video: pipeline::unflatten_latent(
@@ -2101,7 +2141,12 @@ impl Pipeline {
                         })
                     })
                 },
-            )?
+            )
+            .inspect(|_| {
+                if let Some(text) = nag {
+                    text.record_steps(STAGE2_SIGMAS.len() - 1);
+                }
+            })?
         } else {
             let borrowed = stage2_keyframes
                 .iter()
@@ -2140,6 +2185,7 @@ impl Pipeline {
                 &req.cancel,
                 &mut stage2_forward,
                 &mut stage2_progress,
+                nag,
             )?;
             let generated = state.latent.narrow(1, 0, state.target_tokens)?;
             AvLatents {
@@ -2190,21 +2236,26 @@ impl Pipeline {
         );
         // Text encode → video (1,256,4096) + audio (1,256,2048) contexts (one Gemma pass).
         let (input_ids, mask01) = self.tokenize(&comps.tokenizer, &req.prompt)?;
-        let (video_ctx, audio_ctx, negative_context) = candle_gen::gen_core::with_prompt_encoding(
-            on_progress,
-            || -> std::result::Result<_, candle_gen::CandleError> {
-                let (video_ctx, audio_ctx) = comps.te.encode_both(&input_ids, &mask01)?;
-                let negative_context = if self.transformer_variant.is_dev() {
-                    let negative_prompt = req.negative_prompt.as_deref().unwrap_or("");
-                    let (negative_ids, negative_mask) =
-                        self.tokenize(&comps.tokenizer, negative_prompt)?;
-                    Some(comps.te.encode_both(&negative_ids, &negative_mask)?)
-                } else {
-                    None
-                };
-                Ok((video_ctx, audio_ctx, negative_context))
-            },
-        )?;
+        let (video_ctx, audio_ctx, negative_context, nag) =
+            candle_gen::gen_core::with_prompt_encoding(
+                on_progress,
+                || -> std::result::Result<_, candle_gen::CandleError> {
+                    let (video_ctx, audio_ctx) = comps.te.encode_both(&input_ids, &mask01)?;
+                    let negative_context = if self.transformer_variant.is_dev() {
+                        let negative_prompt = req.negative_prompt.as_deref().unwrap_or("");
+                        let (negative_ids, negative_mask) =
+                            self.tokenize(&comps.tokenizer, negative_prompt)?;
+                        Some(comps.te.encode_both(&negative_ids, &negative_mask)?)
+                    } else {
+                        None
+                    };
+                    let nag = self.encode_nag_text(req, |prompt| {
+                        let (ids, mask) = self.tokenize(&comps.tokenizer, prompt)?;
+                        Ok(comps.te.encode_both(&ids, &mask)?.0)
+                    })?;
+                    Ok((video_ctx, audio_ctx, negative_context, nag))
+                },
+            )?;
         let mut predict = || -> gen_core::Result<f32> {
             let head = comps.duration_head.as_ref().ok_or_else(|| {
                 gen_core::Error::Unsupported(
@@ -2236,14 +2287,8 @@ impl Pipeline {
             fps as f32,
             comps.temporal_upsampler.is_some(),
         )?;
-        let uses_dfr = ltx
-            .and_then(|ext| ext.num_generated_keyframes)
-            .is_some_and(|count| count > 0)
-            || ltx
-                .and_then(|ext| ext.temporal_upsample_rounds)
-                .is_some_and(|rounds| rounds > 0);
-        if uses_dfr {
-            return self.render_dfr(
+        if request_uses_dfr(req) {
+            let output = self.render_dfr(
                 req,
                 comps,
                 frames,
@@ -2254,8 +2299,11 @@ impl Pipeline {
                 negative_context
                     .as_ref()
                     .map(|(video, audio)| (video, audio)),
+                nag.as_ref(),
                 on_progress,
-            );
+            )?;
+            self.record_nag_receipt(nag.as_ref());
+            return Ok(output);
         }
 
         let geometry = pipeline::two_stage_geometry(frames, req.width, req.height);
@@ -2278,6 +2326,7 @@ impl Pipeline {
             negative_context
                 .as_ref()
                 .map(|(video, audio)| (video, audio)),
+            nag.as_ref(),
             &keyframes,
             &stage2_keyframes,
             &clips,
@@ -2299,6 +2348,7 @@ impl Pipeline {
         } else {
             comps.audio.as_ref().or(tier_audio.as_ref())
         };
+        self.record_nag_receipt(nag.as_ref());
         let (images, audio) = self.decode_av_outputs(
             req,
             seed,
@@ -2333,12 +2383,12 @@ impl Pipeline {
         );
 
         // Phase 1a: Gemma text encoder ONLY -> encode -> explicit drop + sync BEFORE DiT load.
-        let (video_ctx, audio_ctx, negative_context, frames) = {
+        let (video_ctx, audio_ctx, negative_context, nag, frames) = {
             candle_gen::residency::check_cancel(&req.cancel)?;
             let (te, tokenizer, duration_head) = self.load_phase1_text_encoder()?;
             candle_gen::residency::check_cancel(&req.cancel)?;
             let (input_ids, mask01) = self.tokenize(&tokenizer, &req.prompt)?;
-            let (video_ctx, audio_ctx, negative_context) =
+            let (video_ctx, audio_ctx, negative_context, nag) =
                 candle_gen::gen_core::with_prompt_encoding(
                     on_progress,
                     || -> std::result::Result<_, candle_gen::CandleError> {
@@ -2351,7 +2401,11 @@ impl Pipeline {
                         } else {
                             None
                         };
-                        Ok((video_ctx, audio_ctx, negative_context))
+                        let nag = self.encode_nag_text(req, |prompt| {
+                            let (ids, mask) = self.tokenize(&tokenizer, prompt)?;
+                            Ok(te.encode_both(&ids, &mask)?.0)
+                        })?;
+                        Ok((video_ctx, audio_ctx, negative_context, nag))
                     },
                 )?;
             let mut predict = || -> gen_core::Result<f32> {
@@ -2378,7 +2432,7 @@ impl Pipeline {
             drop(te);
             self.sync_device()?;
             STAGED_TEXT_ENCODER_DROPS.fetch_add(1, Ordering::Relaxed);
-            (video_ctx, audio_ctx, negative_context, frames)
+            (video_ctx, audio_ctx, negative_context, nag, frames)
         };
 
         let family = if self.split_bundle.is_some() {
@@ -2394,13 +2448,7 @@ impl Pipeline {
             fps as f32,
             self.split_bundle.is_some(),
         )?;
-        let ltx = req.extensions.ltx.as_ref();
-        let uses_dfr = ltx
-            .and_then(|ext| ext.num_generated_keyframes)
-            .is_some_and(|count| count > 0)
-            || ltx
-                .and_then(|ext| ext.temporal_upsample_rounds)
-                .is_some_and(|rounds| rounds > 0);
+        let uses_dfr = request_uses_dfr(req);
 
         // Phase 1b: optional conditioning VAE encoder ONLY -> encode -> explicit drop + sync.
         let (dfr_canvas, dfr_keyframes, keyframes, stage2_keyframes, clips) = if uses_dfr {
@@ -2479,6 +2527,7 @@ impl Pipeline {
                     negative_context
                         .as_ref()
                         .map(|(video, audio)| (video, audio)),
+                    nag.as_ref(),
                     on_progress,
                 )?;
                 (
@@ -2500,6 +2549,7 @@ impl Pipeline {
                     negative_context
                         .as_ref()
                         .map(|(video, audio)| (video, audio)),
+                    nag.as_ref(),
                     &keyframes,
                     &stage2_keyframes,
                     &clips,
@@ -2508,9 +2558,11 @@ impl Pipeline {
                 )?;
                 (vlat, alat, fps)
             };
+            self.record_nag_receipt(nag.as_ref());
             drop(video_ctx);
             drop(audio_ctx);
             drop(negative_context);
+            drop(nag);
             drop(dfr_keyframes);
             drop(keyframes);
             drop(stage2_keyframes);
@@ -2643,6 +2695,89 @@ fn needs_ltx_vae_encoder(req: &GenerationRequest) -> bool {
     !req.conditioning.is_empty()
 }
 
+/// Whether `req` takes the DFR branch: a generated-keyframe count or a temporal round.
+fn request_uses_dfr(req: &GenerationRequest) -> bool {
+    let ltx = req.extensions.ltx.as_ref();
+    ltx.and_then(|ext| ext.num_generated_keyframes)
+        .is_some_and(|count| count > 0)
+        || ltx
+            .and_then(|ext| ext.temporal_upsample_rounds)
+            .is_some_and(|rounds| rounds > 0)
+}
+
+/// The DFR canvas this provider renders for `frames`: the padded segment canvas and its seam
+/// positions, plus the evenly spaced generated-keyframe slots of a count request, sorted and
+/// deduplicated. The render path and the NAG price both read it.
+fn dfr_canvas_layout(req: &GenerationRequest, frames: u32) -> gen_core::Result<(i64, Vec<i64>)> {
+    let (canvas_frames, _, mut keyframe_positions) =
+        gen_core_ltx::ltx_dfr::resolve_canvas(frames as i64, config::TEMPORAL_SCALE as i64)?;
+    if let Some(count) = req
+        .extensions
+        .ltx
+        .as_ref()
+        .and_then(|ltx| ltx.num_generated_keyframes)
+        .filter(|count| *count > 0)
+    {
+        keyframe_positions.extend(gen_core_ltx::ltx_dfr::evenly_spaced_keyframe_positions(
+            count,
+            canvas_frames,
+        ));
+        keyframe_positions.sort_unstable();
+        keyframe_positions.dedup();
+    }
+    Ok((canvas_frames, keyframe_positions))
+}
+
+/// Extra live bytes `req`'s active NAG adds to this provider's render (SW-7522), from the
+/// geometry its render path runs: the frames it resolves (`DEFAULT_FRAMES` when omitted, the
+/// `auto_duration` bound), the render plan it builds and its own DFR canvas ([`dfr_canvas_layout`]).
+fn ltx_nag_workspace_bytes(
+    capabilities: &Capabilities,
+    family: gen_core_ltx::LtxModelFamily,
+    variant: TransformerVariant,
+    has_temporal_upsampler: bool,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    let route = gen_core_ltx::nag::LtxNagRoute {
+        family,
+        variant: match variant {
+            TransformerVariant::Distilled => gen_core_ltx::LtxVariant::Distilled,
+            TransformerVariant::Dev => gen_core_ltx::LtxVariant::Dev,
+        },
+        domain: gen_core_ltx::MemoryBudgetDomainKey::DeviceVram,
+        fps: req.fps.unwrap_or(DEFAULT_FPS) as f32,
+        omitted_frames: DEFAULT_FRAMES,
+        has_temporal_upsampler,
+    };
+    gen_core_ltx::nag::ltx_request_nag_workspace_bytes(capabilities, route, req, |frames| {
+        if !request_uses_dfr(req) {
+            return Ok(None);
+        }
+        let (canvas_frames, keyframe_positions) = dfr_canvas_layout(req, frames)?;
+        Ok(Some(gen_core_ltx::nag::LtxDfrCanvas {
+            canvas_frames: u32::try_from(canvas_frames).map_err(|_| {
+                gen_core::Error::Msg(format!("ltx dfr: canvas of {canvas_frames} frames"))
+            })?,
+            keyframe_positions,
+        }))
+    })
+}
+
+pub(crate) use gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL;
+
+/// The NAG receipt of a finished LTX render that guided `steps` denoise transitions.
+fn nag_execution_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+    steps: u32,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    Ok(descriptor
+        .capabilities
+        .resolve_nag(req)?
+        .filter(|_| steps > 0)
+        .map(|config| config.execution_report(steps)))
+}
+
 fn validate_ltx_request(
     model_id: &str,
     caps: &Capabilities,
@@ -2661,6 +2796,10 @@ fn validate_ltx_request(
     // descriptor's (defaulted-off) `supports_generated_keyframes` /
     // `max_temporal_upsample_rounds`; going first only preserves the message that names the
     // checkpoint generation which does support them.
+    // The dev guider's refusal names the reason, ahead of the floor's generic capability refusal.
+    if variant.is_dev() && req.active_nag().is_some() {
+        return Err(gen_core::Error::Unsupported(LTX_DEV_NAG_REFUSAL.into()));
+    }
     if family == gen_core_ltx::LtxModelFamily::Ltx23 {
         let ltx = req.extensions.ltx.as_ref();
         if ltx
@@ -2928,6 +3067,19 @@ impl Generator for LtxGenerator {
         self.validate_request(req).map(|_| ())
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        ltx_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx23,
+            TransformerVariant::Distilled,
+            false,
+            req,
+        )
+    }
+
     fn generate_with_report(
         &self,
         req: &GenerationRequest,
@@ -3005,7 +3157,8 @@ impl Generator for LtxGenerator {
         let (result, _) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
             self.generate_inner(req, on_progress)
         });
-        publish_carry(req, result?)
+        let ((output, _), publication) = result?;
+        publish_carry(req, (output, publication))
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -3239,9 +3392,10 @@ impl LtxGenerator {
         let (result, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
             self.generate_inner(req, on_progress)
         });
-        let (output, publication) = result?;
+        let ((output, nag_steps), publication) = result?;
         let mut report = gen_core::GenerationReport::from_output(output);
         report.step_cache = step_cache;
+        report.nag = nag_execution_report(&self.descriptor, req, nag_steps)?;
         Ok((report, publication))
     }
 
@@ -3263,7 +3417,7 @@ impl LtxGenerator {
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<PendingCarry<GenerationOutput>> {
+    ) -> gen_core::Result<PendingCarry<(GenerationOutput, u32)>> {
         let plan = self.validate_request(req)?;
         candle_gen::residency::check_cancel(&req.cancel)?;
         if let Some(plan) = plan.as_ref() {
@@ -3330,7 +3484,13 @@ impl LtxGenerator {
         } else {
             None
         };
-        Ok((GenerationOutput::Video { frames, fps, audio }, publication))
+        Ok((
+            (
+                GenerationOutput::Video { frames, fps, audio },
+                pipe.nag_guided_steps(),
+            ),
+            publication,
+        ))
     }
 }
 
@@ -3402,9 +3562,10 @@ pub(crate) fn route_ltx_2_3() -> gen_core::RouteRecord {
                 requires_sigma_shift: false,
                 supports_h3_image_sampler: false,
             },
-            denoiser: gen_core::ModelBinding::family_driver(gen_core::FamilyDriverSpec::new(
-                drivers::ltx_driver_support("candle_ltx_2_3"),
-            )),
+            denoiser: gen_core::ModelBinding::family_driver(
+                gen_core::FamilyDriverSpec::new(drivers::ltx_driver_support("candle_ltx_2_3"))
+                    .with_nag(gen_core_ltx::nag::ltx_distilled_nag_capability()),
+            ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("ltx_video_vae"),
                 output_latent_space: Some(&candle_gen::gen_core::LTX_VIDEO_LATENT_SPACE),
@@ -3530,9 +3691,15 @@ pub(crate) fn route_ltx_2_5_for_variant(
     route.structure.upsamplers.max_temporal_upsample_rounds = 2;
     route.structure.latent_codec.supports_diffusion_decoder = true;
     route.structure.latent_codec.tiling_law = Some(&candle_gen::codecs::LTX_DIFF_VAE_TILING_LAW);
-    route.structure.denoiser = gen_core::ModelBinding::family_driver(
-        gen_core::FamilyDriverSpec::new(drivers::ltx_driver_support("candle_ltx_2_5")),
-    );
+    let driver = gen_core::FamilyDriverSpec::new(drivers::ltx_driver_support("candle_ltx_2_5"));
+    // The distilled checkpoint has no CFG, so NAG is its only text guidance. The dev checkpoint's
+    // fixed CFG + STG + modality guider cannot be turned off by a request: no NAG capability.
+    route.structure.denoiser = gen_core::ModelBinding::family_driver(match transformer_variant {
+        TransformerVariant::Distilled => {
+            driver.with_nag(gen_core_ltx::nag::ltx_distilled_nag_capability())
+        }
+        TransformerVariant::Dev => driver,
+    });
     route.structure.weight_plan.supported_quants = &[Quant::Q4, Quant::Q8];
     route.structure.weight_plan.plan = Some(crate::weight_plan::ltx_2_5_weight_plan());
     match transformer_variant {
@@ -3553,7 +3720,8 @@ pub(crate) fn route_ltx_2_5_for_variant(
     let mut bindings = gen_core::RouteBindings::generator(descriptor_25, load_25)
         .with_footprint(memory_strategy_2_5::component_footprint)
         .with_snapshot_architecture(memory_strategy_2_5::snapshot_architecture_facts)
-        .with_memory_runtime_facts(memory_strategy_2_5::runtime_facts);
+        .with_memory_runtime_facts(memory_strategy_2_5::runtime_facts)
+        .with_checkpoint_variants(LTX_25_CHECKPOINT_VARIANTS);
     #[cfg(feature = "cuda")]
     {
         bindings = bindings
@@ -3566,6 +3734,26 @@ pub(crate) fn route_ltx_2_5_for_variant(
     route.structure.memory_contract = Some(memory_strategy_2_5::memory_contract_spec());
     route
 }
+
+/// Both split-transformer checkpoints the LTX-2.5 route loads (SW-7523). The loader binds the
+/// variant from the transformer's `variant` identity and returns that variant's descriptor, so the
+/// export carries each one's capability surface: a consumer refuses NAG on `dev` (whose fixed
+/// CFG + STG guider declares no NAG capability) before enqueue, from data rather than a model id.
+const LTX_25_CHECKPOINT_VARIANTS: gen_core::RouteCheckpointVariants =
+    gen_core::RouteCheckpointVariants {
+        axis: gen_core_ltx::LTX_TRANSFORMER_VARIANT_AXIS,
+        default: TransformerVariant::Distilled.id(),
+        variants: &[
+            gen_core::RouteCheckpointVariant {
+                id: TransformerVariant::Distilled.id(),
+                descriptor: descriptor_25,
+            },
+            gen_core::RouteCheckpointVariant {
+                id: TransformerVariant::Dev.id(),
+                descriptor: descriptor_25_dev,
+            },
+        ],
+    };
 
 /// Primary typed route declaration for Candle LTX-2.5 distilled (`SW-6979`, `REG-1`).
 pub(crate) fn route_ltx_2_5() -> gen_core::RouteRecord {
@@ -3587,6 +3775,11 @@ pub fn descriptor_25() -> ModelDescriptor {
 /// identity has been parsed.
 fn descriptor_25_for_variant(transformer_variant: TransformerVariant) -> ModelDescriptor {
     route_ltx_2_5_for_variant(transformer_variant).compute_descriptor()
+}
+
+/// The descriptor of an LTX-2.5 split load whose transformer is the dev checkpoint.
+fn descriptor_25_dev() -> ModelDescriptor {
+    descriptor_25_for_variant(TransformerVariant::Dev)
 }
 
 /// The single full **dense bf16** LTX-2.3 checkpoint in `root` — the 22B model bundling DiT + VAE +
@@ -4147,6 +4340,19 @@ impl Generator for Ltx25Generator {
         Ok(())
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        ltx_nag_workspace_bytes(
+            &self.descriptor.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx25,
+            self.transformer_variant,
+            self.descriptor.capabilities.max_temporal_upsample_rounds > 0,
+            req,
+        )
+    }
+
     fn generate_with_report(
         &self,
         req: &GenerationRequest,
@@ -4155,8 +4361,10 @@ impl Generator for Ltx25Generator {
         let (out, step_cache) = candle_gen::step_cache::with_step_cache(req.step_cache, || {
             self.generate_inner(req, on_progress)
         });
-        let mut report = gen_core::GenerationReport::from_output(out?);
+        let (out, nag_steps) = out?;
+        let mut report = gen_core::GenerationReport::from_output(out);
         report.step_cache = step_cache;
+        report.nag = nag_execution_report(&self.descriptor, req, nag_steps)?;
         Ok(report)
     }
 
@@ -4187,6 +4395,7 @@ impl Generator for Ltx25Generator {
             self.generate_inner(req, on_progress)
         })
         .0
+        .map(|(out, _)| out)
     }
 
     fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
@@ -4237,7 +4446,7 @@ impl Ltx25Generator {
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> gen_core::Result<GenerationOutput> {
+    ) -> gen_core::Result<(GenerationOutput, u32)> {
         self.validate(req)?;
         let pipe = Pipeline::load_split(
             self.bundle.clone(),
@@ -4294,7 +4503,10 @@ impl Ltx25Generator {
             drop(slot);
             pipe.render(req, &components, None, on_progress)?
         };
-        Ok(GenerationOutput::Video { frames, fps, audio })
+        Ok((
+            GenerationOutput::Video { frames, fps, audio },
+            pipe.nag_guided_steps(),
+        ))
     }
 }
 
@@ -4709,6 +4921,314 @@ mod tests {
             memory_strategy: None,
             memory_tier: None,
             components: Mutex::new(None),
+        }
+    }
+
+    #[test]
+    fn distilled_routes_declare_nag_and_the_dev_guider_refuses_it_typed() {
+        let nag_request = |phi: f32| GenerationRequest {
+            prompt: "a quiet moonlit harbor".into(),
+            width: 512,
+            height: 512,
+            frames: Some(17),
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "static, blurry".into(),
+                    phi,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let on = nag_request(4.0);
+        let expected = Some(gen_core_ltx::nag::ltx_distilled_nag_capability());
+        // LTX-2.3 and LTX-2.5 distilled: CFG-free, NAG declared, admitted and receipted.
+        for descriptor in [descriptor(), descriptor_25()] {
+            assert_eq!(descriptor.capabilities.nag, expected);
+            assert!(descriptor.capabilities.resolve_nag(&on).unwrap().is_some());
+            assert_eq!(
+                nag_execution_report(&descriptor, &on, 11)
+                    .unwrap()
+                    .unwrap()
+                    .active_steps,
+                11
+            );
+            // phi 0 is the exact bypass: no receipt; a render that guided nothing has none either.
+            assert!(nag_execution_report(&descriptor, &nag_request(0.0), 11)
+                .unwrap()
+                .is_none());
+            assert!(nag_execution_report(&descriptor, &on, 0).unwrap().is_none());
+            // CFG stays refused (the route reads no guidance), with or without NAG.
+            let cfg = GenerationRequest {
+                guidance: Some(3.0),
+                ..on.clone()
+            };
+            assert!(descriptor
+                .capabilities
+                .validate_request(MODEL_25_ID, &cfg)
+                .is_err());
+            // PAG cannot run alongside NAG.
+            let mut pag = on.clone();
+            pag.features.pag = Some(gen_core::PagConfig {
+                scale: 1.5,
+                ..Default::default()
+            });
+            assert!(descriptor.capabilities.resolve_nag(&pag).is_err());
+        }
+        let distilled = weights_free_ltx25_generator(TransformerVariant::Distilled);
+        distilled.validate(&on).unwrap();
+        distilled.validate(&nag_request(0.0)).unwrap();
+
+        // LTX-2.5 dev: no capability, and a typed refusal naming the fixed guider.
+        let dev = weights_free_ltx25_generator(TransformerVariant::Dev);
+        assert_eq!(dev.descriptor.capabilities.nag, None);
+        let dev_on = GenerationRequest {
+            steps: Some(30),
+            ..on.clone()
+        };
+        match dev.validate(&dev_on) {
+            Err(gen_core::Error::Unsupported(message)) => {
+                assert_eq!(message, LTX_DEV_NAG_REFUSAL)
+            }
+            other => panic!("dev NAG must refuse typed, got {other:?}"),
+        }
+        // A bypassed NAG block is not a NAG request: the dev route still accepts it.
+        dev.validate(&GenerationRequest {
+            steps: Some(30),
+            ..nag_request(0.0)
+        })
+        .unwrap();
+    }
+
+    /// SW-7523: the exported LTX-2.5 route declares, per transformer checkpoint, the capability
+    /// surface the loaded provider serves, so a consumer refuses NAG on `dev` before enqueue.
+    #[test]
+    fn ltx25_export_declares_nag_per_transformer_variant() {
+        let route = route_ltx_2_5();
+        assert!(
+            gen_core::route_record_conformance_errors(&route).is_empty(),
+            "{:?}",
+            gen_core::route_record_conformance_errors(&route)
+        );
+        let exported = gen_core::export::ExportedRouteV2::from_route_record(&route, None, false);
+        let variants = exported
+            .checkpoint_variants
+            .as_ref()
+            .expect("the LTX-2.5 route exports its transformer variants");
+        assert_eq!(variants.axis, gen_core_ltx::LTX_TRANSFORMER_VARIANT_AXIS);
+        assert_eq!(variants.axis, "transformer_variant");
+        assert_eq!(variants.default, "distilled");
+        assert_eq!(
+            variants.variants.keys().collect::<Vec<_>>(),
+            ["dev", "distilled"]
+        );
+        let distilled = &variants.variants["distilled"].capabilities;
+        let dev = &variants.variants["dev"].capabilities;
+        assert_eq!(
+            distilled.nag,
+            Some(gen_core_ltx::nag::ltx_distilled_nag_capability())
+        );
+        assert_eq!(dev.nag, None);
+        // Each variant's surface is exactly what its loaded provider advertises.
+        for variant in [TransformerVariant::Distilled, TransformerVariant::Dev] {
+            assert_eq!(
+                variants.variants[variant.id()].capabilities,
+                gen_core::export::ExportedCapabilitiesV2::from_capabilities(
+                    &weights_free_ltx25_generator(variant)
+                        .descriptor()
+                        .capabilities
+                )
+            );
+        }
+        // The default variant is the route-level surface; LTX-2.3 has one checkpoint identity.
+        assert_eq!(distilled, &exported.capabilities);
+        assert!(gen_core::export::ExportedRouteV2::from_route_record(
+            &route_ltx_2_3(),
+            None,
+            false
+        )
+        .checkpoint_variants
+        .is_none());
+    }
+
+    fn nag_price_request(frames: Option<u32>, phi: f32) -> GenerationRequest {
+        GenerationRequest {
+            prompt: "a quiet moonlit harbor".into(),
+            width: 512,
+            height: 512,
+            frames,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "static, blurry".into(),
+                    phi,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The 2.5 distilled route's NAG price, through the same pure function its override calls.
+    fn nag_price_25(req: &GenerationRequest) -> gen_core::Result<Option<u64>> {
+        let descriptor = descriptor_25();
+        ltx_nag_workspace_bytes(
+            &descriptor.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx25,
+            TransformerVariant::Distilled,
+            descriptor.capabilities.max_temporal_upsample_rounds > 0,
+            req,
+        )
+    }
+
+    #[test]
+    fn nag_price_covers_the_default_clip_and_the_auto_duration_bound() {
+        // Omitted frames render DEFAULT_FRAMES on both routes; the shared default would refuse.
+        let omitted = nag_price_request(None, 4.0);
+        let explicit = nag_price_request(Some(DEFAULT_FRAMES), 4.0);
+        let d23 = descriptor();
+        let price_23 = |req: &GenerationRequest| {
+            ltx_nag_workspace_bytes(
+                &d23.capabilities,
+                gen_core_ltx::LtxModelFamily::Ltx23,
+                TransformerVariant::Distilled,
+                false,
+                req,
+            )
+        };
+        let priced = price_23(&omitted).unwrap().expect("active NAG is priced");
+        assert_eq!(Some(priced), price_23(&explicit).unwrap());
+        assert_eq!(
+            nag_price_25(&omitted).unwrap(),
+            nag_price_25(&explicit).unwrap()
+        );
+        assert!(gen_core::nag_request_workspace_bytes(
+            &d23.capabilities,
+            &omitted,
+            gen_core::NagRequestShape::of(&omitted)
+        )
+        .is_err());
+        // The override is what the trait dispatches to.
+        let generator = weights_free_ltx25_generator(TransformerVariant::Distilled);
+        assert_eq!(
+            Generator::request_nag_workspace_bytes(&generator, &omitted).unwrap(),
+            nag_price_25(&explicit).unwrap()
+        );
+
+        // auto_duration prices the frames of its max_seconds bound.
+        let range = gen_core::duration_head::AutoDurationRange {
+            min_seconds: 1.0,
+            max_seconds: 6.0,
+        };
+        let mut auto = nag_price_request(None, 4.0);
+        auto.extensions.ltx_mut().auto_duration = Some(range);
+        let bound = gen_core_ltx::duration_head::resolve_auto_duration_frames(
+            range.max_seconds,
+            DEFAULT_FPS as f32,
+            range,
+            config::TEMPORAL_SCALE as u32,
+        )
+        .unwrap()
+        .min(gen_core_ltx::LTX_MAX_FRAMES);
+        assert!(bound > DEFAULT_FRAMES);
+        let mut at_bound = auto.clone();
+        at_bound.frames = Some(bound);
+        assert_eq!(
+            nag_price_25(&auto).unwrap(),
+            nag_price_25(&at_bound).unwrap()
+        );
+        assert!(nag_price_25(&auto).unwrap() > nag_price_25(&explicit).unwrap());
+    }
+
+    #[test]
+    fn nag_price_reads_the_dfr_canvas_slots_and_ic_lora_clips_this_provider_runs() {
+        let plain = nag_price_25(&nag_price_request(Some(153), 4.0))
+            .unwrap()
+            .unwrap();
+        // A temporal-round request renders the padded 161-frame canvas, its seam slots and the
+        // round-one tiles.
+        let mut temporal = nag_price_request(Some(153), 4.0);
+        temporal.extensions.ltx_mut().temporal_upsample_rounds = Some(1);
+        let (canvas, positions) = dfr_canvas_layout(&temporal, 153).unwrap();
+        assert_eq!(canvas, 161);
+        assert!(nag_price_25(&temporal).unwrap().unwrap() > plain);
+        // This provider pads the canvas for a count-only request too (the plan keeps 153).
+        let mut keyframes = nag_price_request(Some(153), 4.0);
+        keyframes.extensions.ltx_mut().num_generated_keyframes = Some(1);
+        let (canvas, count_positions) = dfr_canvas_layout(&keyframes, 153).unwrap();
+        assert_eq!(canvas, 161);
+        assert_eq!(count_positions.len(), positions.len() + 1);
+        let forwards = gen_core_ltx::nag::ltx_nag_forwards(
+            &gen_core_ltx::nag::LTX_NAG_WORKSPACE,
+            &keyframes,
+            153,
+            Some(&gen_core_ltx::nag::LtxDfrCanvas {
+                canvas_frames: 161,
+                keyframe_positions: count_positions.clone(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            forwards[1].target_token_frames,
+            21 + count_positions.len() as u64
+        );
+        let keyframe_price = nag_price_25(&keyframes).unwrap().unwrap();
+        assert!(keyframe_price > plain);
+
+        // A replace-person control clip rides stage one at half resolution as shared rows: 8
+        // latent frames beside a 9-frame request's 2 outgrow stage two.
+        let img = Image {
+            width: 32,
+            height: 32,
+            pixels: vec![127; 32 * 32 * 3],
+        };
+        let short = nag_price_request(Some(9), 4.0);
+        let mut control = short.clone();
+        control.conditioning = vec![
+            Conditioning::ControlClip {
+                frames: vec![img.clone(); 57],
+                mask: vec![img.clone(); 57],
+                masking_strength: 1.0,
+                start_frame: 0,
+                mode: gen_core::ReplacementMode::FaceOnly,
+            },
+            Conditioning::MultiReference {
+                images: vec![img.clone()],
+            },
+        ];
+        assert!(nag_price_25(&control).unwrap().unwrap() > nag_price_25(&short).unwrap().unwrap());
+    }
+
+    #[test]
+    fn nag_price_is_none_when_inactive_and_refuses_dev_and_off_grid_frames() {
+        assert_eq!(nag_price_25(&nag_price_request(None, 0.0)).unwrap(), None);
+        assert_eq!(
+            nag_price_25(&GenerationRequest {
+                features: Default::default(),
+                ..nag_price_request(Some(49), 4.0)
+            })
+            .unwrap(),
+            None
+        );
+        let dev = descriptor_25_for_variant(TransformerVariant::Dev);
+        match ltx_nag_workspace_bytes(
+            &dev.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx25,
+            TransformerVariant::Dev,
+            true,
+            &nag_price_request(Some(49), 4.0),
+        ) {
+            Err(gen_core::Error::Unsupported(message)) => {
+                assert_eq!(message, LTX_DEV_NAG_REFUSAL)
+            }
+            other => panic!("dev NAG must refuse typed, got {other:?}"),
+        }
+        match nag_price_25(&nag_price_request(Some(50), 4.0)) {
+            Err(gen_core::Error::Msg(message)) => {
+                assert!(message.contains("frames % 8 == 1"), "{message}")
+            }
+            other => panic!("off-grid frames must return the plan's error, got {other:?}"),
         }
     }
 

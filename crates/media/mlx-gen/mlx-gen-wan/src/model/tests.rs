@@ -1322,3 +1322,114 @@ fn a14b_adapted_load_advertises_non_streamable_and_rejects_block_window() {
         "expected Unsupported when requesting block window on adapted A14B load, got {err:?}"
     );
 }
+
+/// SW-7522 (Codex finding 1): an active NAG request on the dense MLX Wan routes (TI2V-5B, A14B) is
+/// priced at the geometry `video_dimensions` resolves for the render. An omitted `frames` prices
+/// the config's `frame_num` exactly like the explicit value (the shared default law refuses it),
+/// `trim_first_frames = k` prices the explicit clip `frames + 4k` without trim, a canvas the route
+/// aligns down prices like the aligned canvas, a request `duration` changes nothing, and inactive
+/// NAG costs nothing. Pure arithmetic: no weights load.
+#[test]
+fn dense_nag_workspace_prices_the_rendered_geometry() {
+    use mlx_gen::gen_core::{FamilyExtensions, NagConfig, NagRequestShape, WanExtension};
+    for (descriptor, cfg, vae) in [
+        (
+            descriptor(),
+            WanModelConfig::wan22_ti2v_5b(),
+            Ti2vProviderVae::VAE_TILING,
+        ),
+        (
+            descriptor_t2v_14b(),
+            WanModelConfig::wan22_t2v_14b(),
+            A14bProviderVae::VAE_TILING,
+        ),
+    ] {
+        let id = descriptor.id;
+        let request = |width: u32, height: u32, frames: Option<u32>| {
+            let mut request = req(width, height);
+            request.count = 1;
+            request.frames = frames;
+            request.guidance = Some(1.0);
+            request.features.nag = Some(NagConfig {
+                negative_prompt: "blurry, distorted".into(),
+                ..Default::default()
+            });
+            request
+        };
+        let price = |r: &GenerationRequest| dense_nag_workspace_bytes(&descriptor, &cfg, vae, r);
+
+        // 1. An omitted clip is the config default, priced, never refused.
+        assert_eq!(cfg.frame_num, 81, "{id}");
+        let omitted = price(&request(832, 480, None)).expect("an omitted clip is priced");
+        assert!(omitted.is_some_and(|bytes| bytes > 0), "{id}");
+        let explicit = request(832, 480, Some(81));
+        assert_eq!(omitted, price(&explicit).unwrap(), "{id}");
+        let generator: Box<dyn Generator> = if id == MODEL_ID {
+            Box::new(wan_5b())
+        } else {
+            Box::new(wan_t2v_14b())
+        };
+        assert_eq!(
+            generator
+                .request_nag_workspace_bytes(&request(832, 480, None))
+                .unwrap(),
+            omitted,
+            "{id}: the generator's override prices through the route's own resolver"
+        );
+        assert_eq!(
+            omitted,
+            mlx_gen::gen_core::nag_request_workspace_bytes(
+                &descriptor.capabilities,
+                &explicit,
+                NagRequestShape::of(&explicit),
+            )
+            .unwrap(),
+            "{id}: an aligned explicit request prices exactly the shared law"
+        );
+        assert!(
+            mlx_gen::gen_core::nag_request_workspace_bytes(
+                &descriptor.capabilities,
+                &request(832, 480, None),
+                NagRequestShape::of(&request(832, 480, None)),
+            )
+            .is_err(),
+            "{id}: the shared default law refuses the omitted clip the override resolves"
+        );
+
+        // 2. trim_first_frames = k generates and prices 4k more leading frames.
+        let trimmed = GenerationRequest {
+            extensions: FamilyExtensions {
+                wan: Some(WanExtension {
+                    trim_first_frames: Some(2),
+                }),
+                ..Default::default()
+            },
+            ..request(832, 480, Some(17))
+        };
+        assert_eq!(
+            price(&trimmed).unwrap(),
+            price(&request(832, 480, Some(17 + 4 * 2))).unwrap(),
+            "{id}"
+        );
+        assert!(price(&trimmed).unwrap() > price(&request(832, 480, Some(17))).unwrap());
+
+        // 4. A canvas the route aligns down is priced at the aligned canvas.
+        assert_eq!(price(&request(838, 486, None)).unwrap(), omitted, "{id}");
+
+        // 6. Wan never derives frames from a duration.
+        let mut timed = request(832, 480, None);
+        timed.duration = Some(1.0);
+        assert_eq!(price(&timed).unwrap(), omitted, "{id}");
+
+        // 5. Inactive NAG (absent, phi 0, alpha 0) costs nothing.
+        let mut absent = request(832, 480, None);
+        absent.features.nag = None;
+        let mut phi = request(832, 480, None);
+        phi.features.nag.as_mut().unwrap().phi = 0.0;
+        let mut alpha = request(832, 480, None);
+        alpha.features.nag.as_mut().unwrap().alpha = 0.0;
+        for off in [absent, phi, alpha] {
+            assert_eq!(price(&off).unwrap(), None, "{id}");
+        }
+    }
+}

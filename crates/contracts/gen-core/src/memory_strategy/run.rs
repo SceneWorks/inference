@@ -42,7 +42,11 @@ pub struct MemoryRunContext {
     pub budget: MemoryBudget,
     /// Incremental live-allocation demand above `budget.committed_bytes`. The selected evidence owns
     /// an absolute request peak; the caller removes exactly the request-resident portion already
-    /// present in the budget snapshot before building this context.
+    /// present in the budget snapshot before building this context. Evidence is measured without
+    /// request-dependent workspaces, so the caller includes the ones the provider reports
+    /// ([`crate::Generator::request_workspace_bound`],
+    /// [`crate::Generator::request_nag_workspace_bytes`]); a context-checked admission compares
+    /// exactly this number with the budget.
     pub predicted_peak_bytes: u64,
     /// Caller-facing telemetry for cold/warm admission and cache-poisoning regression checks.
     pub cache_state: MemoryCacheState,
@@ -330,7 +334,7 @@ pub struct PreparedMemoryExecution {
     request_validator: Option<AdmittedRequestValidator>,
     /// Optional request-level reference count override verified by [`Self::validate_request`]
     /// while [`PreparedExecutionObserver`] continues validating exact hook geometry against
-    /// [`Self::geometry`] (used when routes like Bernini accept clip references distinct from the
+    /// [`Self::geometry`] (for a route that accepts clip references distinct from the
     /// request-owned conditioning reference count).
     pub request_reference_count: Option<u32>,
     pub load_shape: LoadShape,

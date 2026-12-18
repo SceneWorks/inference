@@ -20,13 +20,13 @@ particular, decoded zero maps to RGB8 `128`, not truncation's `127`.
 The `sc-12534` sweep classified every `Uint8`/`U8` cast and float-to-`u8` host conversion under
 `crates/media/{mlx-gen,candle-gen}`. These decoded-image/video output sites implement this policy:
 
-- Shared MLX: `mlx-gen/src/image.rs` (used by Anima, Boogu, Chroma, FLUX, FLUX.2, Krea, Lens,
+- Shared MLX: `mlx-gen/src/image.rs` (used by Anima, Boogu, FLUX, FLUX.2, Krea, Lens,
   Qwen-Image, SANA, SD3, SeedVR2, Sensenova, and Z-Image).
 - MLX family-local: `mlx-gen-sdxl/src/pipeline.rs`, `mlx-gen-lens/src/pipeline.rs`,
   `mlx-gen-ideogram/src/pipeline.rs`, `mlx-gen-svd/src/model.rs`, `mlx-gen-ltx/src/pipeline.rs`,
   `mlx-gen-mochi/src/pipeline.rs`, `mlx-gen-scail2/src/generate.rs`, and both z16/z48 conversion
   paths in `mlx-gen-wan/src/pipeline.rs`.
-- Candle image families: `candle-gen-anima/src/pipeline.rs`, `candle-gen-chroma/src/pipeline.rs`,
+- Candle image families: `candle-gen-anima/src/pipeline.rs`,
   `candle-gen-flux/src/pipeline.rs`, `candle-gen-flux2/src/lib.rs`,
   `candle-gen-ideogram/src/pipeline.rs`, `candle-gen-kolors/src/common.rs`,
   `candle-gen-qwen-image/src/control_common.rs`, `candle-gen-sana/src/pipeline.rs`,

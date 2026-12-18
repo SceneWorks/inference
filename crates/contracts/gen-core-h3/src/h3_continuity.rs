@@ -14,6 +14,7 @@ pub use gen_core::h3_continuity::{
     H3CarryCapture, H3CarryGeometry, H3CarryInput, H3CarrySink, H3CarryState, H3Continuity,
     H3EndAnchor,
 };
+use gen_core::h3_protection::H3Protection;
 use gen_core::{
     Conditioning, Error, GenerationRequest, H3Checkpoint, LoadSpec, Result, SourceInventory,
     WeightsSource,
@@ -22,6 +23,89 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::h3_protection::{H3ProtectionPlan, H3SceneSource};
+
+fn requested_carry(req: &GenerationRequest) -> Option<&H3Continuity> {
+    req.extensions.h3.as_ref()?.continuity.as_ref()
+}
+
+fn requested_protection(req: &GenerationRequest) -> Option<&H3Protection> {
+    req.extensions
+        .h3
+        .as_ref()?
+        .protection
+        .as_deref()
+        .filter(|options| !options.is_identity())
+}
+
+fn carry_states<'a>(
+    carry: Option<&'a H3Continuity>,
+    protection: Option<&'a H3Protection>,
+) -> [Option<&'a H3CarryState>; 3] {
+    [
+        carry
+            .and_then(|carry| carry.input.as_ref())
+            .map(|input| &input.state),
+        carry
+            .and_then(|carry| carry.end.as_ref())
+            .map(|end| &end.state),
+        protection.and_then(|options| match &options.scene {
+            H3SceneSource::Replace(state) => Some(state),
+            _ => None,
+        }),
+    ]
+}
+
+/// Bind the native carry, scene protection, and their working-set inputs to a prepared execution.
+/// Compare shared allocations as well as content: reloading an equal-sized state while the handle
+/// pins the original otherwise invalidates host admission. Neutral protection and NAG remain off.
+pub fn admitted_request_validator(
+    provider_id: &'static str,
+    admitted: Option<&GenerationRequest>,
+) -> impl Fn(&GenerationRequest) -> Result<()> + Send + Sync + 'static {
+    let clock = |req: &GenerationRequest| {
+        (
+            req.fps.unwrap_or(H3_CONTINUITY_FPS),
+            crate::h3_memory::resolve_request_frames(req.frames, req.duration).ok(),
+            req.steps.unwrap_or(crate::h3_plan::H3_DEFAULT_VIDEO_STEPS),
+            req.video_mode.clone(),
+            req.extensions.h3.as_ref().and_then(|h3| h3.checkpoint),
+        )
+    };
+    let carry = admitted.and_then(requested_carry).cloned();
+    let protection = admitted.and_then(requested_protection).cloned();
+    let admitted_clock = admitted
+        .filter(|_| carry.is_some() || protection.is_some())
+        .map(clock);
+    let nag = admitted.and_then(GenerationRequest::active_nag).cloned();
+    let nag_prompt_bound = admitted
+        .filter(|_| nag.is_some())
+        .map(|req| req.prompt.len());
+    move |request| {
+        let current_carry = requested_carry(request);
+        let current_protection = requested_protection(request);
+        if carry.as_ref() == current_carry
+            && protection.as_ref() == current_protection
+            && admitted_clock
+                .as_ref()
+                .is_none_or(|expected| *expected == clock(request))
+            && nag.as_ref() == request.active_nag()
+            && nag_prompt_bound.is_none_or(|bytes| request.prompt.len() <= bytes)
+            && carry_states(carry.as_ref(), protection.as_ref())
+                .into_iter()
+                .zip(carry_states(current_carry, current_protection))
+                .all(|(saved, current)| match (saved, current) {
+                    (Some(saved), Some(current)) => saved.shares_storage(current),
+                    (None, None) => true,
+                    _ => false,
+                })
+        {
+            return Ok(());
+        }
+        Err(Error::Unsupported(format!(
+            "{provider_id}: request changed its admitted H3 continuity, scene protection, or NAG settings"
+        )))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct H3CarrySpan {
@@ -512,11 +596,8 @@ pub(crate) fn plan_layout(
     geometry: &H3CarryGeometry,
     checkpoint: H3Checkpoint,
 ) -> Result<Option<H3CarryPlan>> {
-    let h3 = req.extensions.h3.as_ref();
-    let protection = h3
-        .and_then(|h3| h3.protection.as_ref())
-        .filter(|p| !p.is_identity());
-    let requested_carry = h3.and_then(|h3| h3.continuity.as_ref());
+    let protection = requested_protection(req);
+    let requested_carry = requested_carry(req);
     let no_carry = H3Continuity::default();
     let options = match requested_carry {
         Some(options) => options,
@@ -1051,6 +1132,13 @@ fn request_digest_with_prompt(
             req.enhance_temperature
         ),
     );
+    if let Some(nag) = req.active_nag() {
+        hash_bytes(&mut hash, b"active_nag");
+        hash_bytes(&mut hash, nag.negative_prompt.as_bytes());
+        for value in [nag.phi, nag.tau, nag.alpha] {
+            hash.update(value.to_le_bytes());
+        }
+    }
     if let Some(h3) = &req.extensions.h3 {
         hash_config(
             &mut hash,
@@ -1286,6 +1374,158 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn prepared_h3_admission_rejects_changes_to_carry_capture_and_protection() {
+        use gen_core::h3_protection::{H3SceneAnchor, H3SceneFrame};
+
+        let state = capture(&mut request(H3Continuity::default()), geometry(192, true));
+        let mut req = request(continue_from(state.clone(), 13));
+        let extension = req.extensions.h3_mut();
+        let carry = extension.continuity.as_mut().unwrap();
+        carry.end = Some(H3EndAnchor {
+            state: state.clone(),
+            frames: 5,
+            audio_hold_frames: 0,
+        });
+        carry.capture = Some(H3CarryCapture {
+            tail_frames: 39,
+            head_frames: Some(5),
+            sink: H3CarrySink::new(|_| {}),
+        });
+        extension.protection = Some(Box::new(H3Protection {
+            scene: H3SceneSource::Replace(state.clone()),
+            front: Some(H3SceneAnchor {
+                frame: H3SceneFrame::Origin,
+                start_step: 2,
+            }),
+            ..Default::default()
+        }));
+        req.frames = Some(192);
+        let validate = admitted_request_validator("minimax_h3", Some(&req));
+        let mut explicit_default = req.clone();
+        explicit_default.fps = Some(24);
+        validate(&explicit_default).unwrap();
+        let changes: [fn(&mut GenerationRequest); 7] = [
+            |req| req.fps = Some(30),
+            |req| req.frames = Some(209),
+            |req| req.video_mode = Some("no_audio".into()),
+            |req| {
+                req.extensions
+                    .h3_mut()
+                    .continuity
+                    .as_mut()
+                    .unwrap()
+                    .input
+                    .as_mut()
+                    .unwrap()
+                    .audio_hold_frames = 0
+            },
+            |req| {
+                req.extensions
+                    .h3_mut()
+                    .continuity
+                    .as_mut()
+                    .unwrap()
+                    .capture
+                    .as_mut()
+                    .unwrap()
+                    .head_frames = None
+            },
+            |req| {
+                req.extensions
+                    .h3_mut()
+                    .continuity
+                    .as_mut()
+                    .unwrap()
+                    .capture
+                    .as_mut()
+                    .unwrap()
+                    .sink = H3CarrySink::new(|_| {})
+            },
+            |req| {
+                req.extensions
+                    .h3_mut()
+                    .protection
+                    .as_mut()
+                    .unwrap()
+                    .trailing = Some(H3SceneAnchor {
+                    frame: H3SceneFrame::Tail,
+                    start_step: 1,
+                })
+            },
+        ];
+        for change in changes {
+            let mut edited = req.clone();
+            change(&mut edited);
+            assert!(matches!(validate(&edited), Err(Error::Unsupported(_))));
+        }
+        let mut saved = Vec::new();
+        state.write_to(&mut saved).unwrap();
+        let equal = H3CarryState::read_from(saved.as_slice()).unwrap();
+        assert_eq!(equal, state);
+        assert!(!equal.shares_storage(&state));
+        for slot in 0..3 {
+            let mut edited = req.clone();
+            let h3 = edited.extensions.h3_mut();
+            match slot {
+                0 => {
+                    h3.continuity
+                        .as_mut()
+                        .unwrap()
+                        .input
+                        .as_mut()
+                        .unwrap()
+                        .state = equal.clone()
+                }
+                1 => h3.continuity.as_mut().unwrap().end.as_mut().unwrap().state = equal.clone(),
+                _ => h3.protection.as_mut().unwrap().scene = H3SceneSource::Replace(equal.clone()),
+            }
+            assert!(matches!(validate(&edited), Err(Error::Unsupported(_))));
+        }
+        assert!(matches!(
+            admitted_request_validator("minimax_h3", None)(&req),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn prepared_h3_admission_binds_active_nag_but_allows_neutral_settings() {
+        let mut request = GenerationRequest {
+            prompt: "a moving dog".into(),
+            ..Default::default()
+        };
+        request.extensions.h3_mut().protection = Some(Box::new(H3Protection::default()));
+        request.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "bokeh".into(),
+            phi: 0.0,
+            ..Default::default()
+        });
+        let mut plain = request.clone();
+        plain.features.nag = None;
+        let options = H3Continuity::default();
+        let digest = |req: &GenerationRequest| request_digest(req, &options, None).unwrap();
+        assert_eq!(digest(&plain), digest(&request));
+        let ordinary = admitted_request_validator("minimax_h3", Some(&request));
+        ordinary(&GenerationRequest::default()).unwrap();
+        request.features.nag.as_mut().unwrap().phi = 4.0;
+        assert!(matches!(ordinary(&request), Err(Error::Unsupported(_))));
+        assert_ne!(digest(&plain), digest(&request));
+        let nag = admitted_request_validator("minimax_h3", Some(&request));
+        nag(&request).unwrap();
+        let mut edited = request.clone();
+        edited.prompt.push_str(" and a moving cat");
+        assert!(matches!(nag(&edited), Err(Error::Unsupported(_))));
+        edited = request;
+        edited
+            .features
+            .nag
+            .as_mut()
+            .unwrap()
+            .negative_prompt
+            .push_str(" and blur");
+        assert!(matches!(nag(&edited), Err(Error::Unsupported(_))));
     }
 
     #[test]

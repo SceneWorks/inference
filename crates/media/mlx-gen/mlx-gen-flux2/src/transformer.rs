@@ -17,7 +17,10 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::loader::BflTarget;
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
-use mlx_gen::attention::{sdpa_budgeted_bhsd, AttentionPlan};
+use mlx_gen::attention::{
+    sdpa_budgeted_bhsd, AttentionChunkAxis, AttentionOp, AttentionPlan, AttnInputs,
+    AttnPerturbation, AttnPolicy, AttnScale,
+};
 use mlx_gen::block_stack::{
     BlockGroupKind, BlockGroupLayout, BlockPerturbationPolicy, BlockStackConfig, BlockStackLayout,
     BranchKind, BranchSet, MlxBlockStack, MlxPostBlockHook, NoopBlockHooks,
@@ -26,6 +29,9 @@ use mlx_gen::conditioning::{
     BoundaryRebuildSupport, ConditioningModuleSpec, ControlNetResidualInjector,
     ControlResidualSchedule, ReferenceConcatMode,
 };
+use mlx_gen::gen_core::attention::PagSpan;
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::nn::silu;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -211,49 +217,162 @@ fn attention(
         .reshape(&[b, -1, q.shape()[1] * head_dim])?)
 }
 
-/// Perturbed-attention guidance over FLUX.2 `[txt, target, ref...]` post-RoPE BHSD tensors:
-/// `Q_txt` (`0..txt_seq`) and `Q_ref` (`txt_seq + target_seq .. q_seq` when present as queries)
-/// run normal SDPA over full `(k, v)` (including spliced `cached_ref` K/V in `CacheMode::Cached`),
-/// while `Q_target` (`txt_seq .. txt_seq + target_seq`) receives `V_target` directly.
-pub(crate) fn pag_joint_attention_bhsd(
+/// How one FLUX.2 joint attention call treats its rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum JointGuidance<'a> {
+    /// Ordinary joint attention.
+    Ordinary,
+    /// Perturbed-attention guidance over `[txt, target, ref...]` rows: text and reference queries keep
+    /// attention (over the spliced `cached_ref` K/V in `CacheMode::Cached` too) while the
+    /// `target_rows` after the `text_rows` take their own `V`, one shared
+    /// [`AttnPerturbation::PagSpan`] call over every query row.
+    Pag { text_rows: i32, target_rows: i32 },
+    /// Normalized attention guidance over the rows the layout declares.
+    Nag(AttnNag<'a>),
+}
+
+/// Joint attention over post-RoPE `[B,H,S,D]` q/k/v, returning `[B, S, H·D]`.
+pub(crate) fn joint_attention(
     q: &Array,
     k: &Array,
     v: &Array,
-    txt_seq: i32,
-    target_seq: i32,
     head_dim: i32,
     plan: AttentionPlan<'_>,
+    guidance: JointGuidance<'_>,
 ) -> Result<Array> {
-    let b = q.shape()[0];
-    let heads = q.shape()[1];
-    let q_seq = q.shape()[2];
     let scale = (head_dim as f32).powf(-0.5);
-    let target_end = txt_seq + target_seq;
-    let q_parts = if q_seq > target_end {
-        q.split_axis(&[txt_seq, target_end], 2)?
-    } else {
-        q.split_axis(&[txt_seq], 2)?
+    let policy = || {
+        AttnPolicy::dense()
+            .with_plan(plan)
+            .with_chunk_axis(AttentionChunkAxis::QueryRows)
+            .with_scale(AttnScale::Explicit(scale))
     };
-    let o_txt = sdpa_budgeted_bhsd(&q_parts[0], k, v, scale, None, plan)?
+    let out = match guidance {
+        JointGuidance::Ordinary => return attention(q, k, v, head_dim, plan),
+        JointGuidance::Pag {
+            text_rows,
+            target_rows,
+        } => {
+            // The target rows (at most every query row after the text) take their own values; the
+            // text and reference rows attend over every key.
+            let rows = |n: i32| usize::try_from(n.max(0)).unwrap_or(0);
+            let text = rows(text_rows);
+            let target = rows(target_rows).min(rows(q.shape()[2]).saturating_sub(text));
+            AttentionOp::attend(
+                AttnInputs::new(q, k, v),
+                policy()
+                    .with_perturbation(AttnPerturbation::PagSpan(PagSpan::new(text, target, text))),
+            )?
+        }
+        JointGuidance::Nag(nag) => {
+            mlx_gen::nag::attend(AttnInputs::new(q, k, v).with_nag(nag), policy())?
+        }
+    };
+    let b = q.shape()[0];
+    Ok(out
         .transpose_axes(&[0, 2, 1, 3])?
-        .reshape(&[b, txt_seq, heads * head_dim])?;
-    let v_parts = if v.shape()[2] > target_end {
-        v.split_axis(&[txt_seq, target_end], 2)?
-    } else {
-        v.split_axis(&[txt_seq], 2)?
-    };
-    let o_target =
-        v_parts[1]
-            .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[b, target_seq, heads * head_dim])?;
-    if q_seq > target_end {
-        let ref_seq = q_seq - target_end;
-        let o_ref = sdpa_budgeted_bhsd(&q_parts[2], k, v, scale, None, plan)?
-            .transpose_axes(&[0, 2, 1, 3])?
-            .reshape(&[b, ref_seq, heads * head_dim])?;
-        Ok(concatenate_axis(&[&o_txt, &o_target, &o_ref], 1)?)
-    } else {
-        Ok(concatenate_axis(&[&o_txt, &o_target], 1)?)
+        .reshape(&[b, -1, q.shape()[1] * head_dim])?)
+}
+
+/// The rows of one joint FLUX.2 sequence: positive text, the image stream (the target, then any
+/// reference tokens), then the negative text NAG appends. Without NAG the negative span is empty and
+/// the order is the stock `[txt, img]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct JointRows {
+    /// Positive caption rows.
+    pub(crate) positive: i32,
+    /// Image-stream rows, target then references.
+    pub(crate) image: i32,
+    /// Negative caption rows (0 without NAG).
+    pub(crate) negative: i32,
+}
+
+impl JointRows {
+    /// The stock `[txt, img]` rows.
+    pub(crate) const fn plain(text: i32, image: i32) -> Self {
+        Self {
+            positive: text,
+            image,
+            negative: 0,
+        }
+    }
+
+    /// The NAG declaration of these rows: only the leading `target` image rows are guided; the
+    /// references after them are context of both branches. On a cached reference K/V step the keys
+    /// carry `spliced` more reference rows than the queries, spliced in after the image rows and
+    /// before the negative caption (`Flux2KvCache::apply_with_tail`); those reference keys are
+    /// context of both branches too. `spliced == 0` is the joint layout.
+    pub(crate) fn nag_layout(self, target: i32, spliced: i32) -> Result<NagLayout> {
+        let target = target.clamp(0, self.image.max(0));
+        let references = (self.image.max(0) - target) as usize;
+        let spans = |references: usize| {
+            [
+                NagSpan::positive(self.positive.max(0) as usize),
+                NagSpan::target(target as usize),
+                NagSpan::shared(references),
+                NagSpan::negative(self.negative.max(0) as usize),
+            ]
+        };
+        Ok(NagLayout::new(
+            spans(references),
+            spans(references + spliced.max(0) as usize),
+        )?)
+    }
+
+    /// `[txt, img]` -> `[positive txt, img, negative txt]` along `axis`; the text stream carries both
+    /// captions as `[positive, negative]`.
+    pub(crate) fn pack(self, text: &Array, image: &Array, axis: i32) -> Result<Array> {
+        if self.negative == 0 {
+            return Ok(concatenate_axis(&[text, image], axis)?);
+        }
+        let parts = text.split_axis(&[self.positive], axis)?;
+        Ok(concatenate_axis(&[&parts[0], image, &parts[1]], axis)?)
+    }
+
+    /// Inverse of [`Self::pack`]: `(text, image)`.
+    pub(crate) fn unpack(self, joint: &Array, axis: i32) -> Result<(Array, Array)> {
+        if self.negative == 0 {
+            let mut parts = joint.split_axis(&[self.positive], axis)?;
+            let image = parts.swap_remove(1);
+            return Ok((parts.swap_remove(0), image));
+        }
+        let parts = joint.split_axis(&[self.positive, self.positive + self.image], axis)?;
+        let text = concatenate_axis(&[&parts[0], &parts[2]], axis)?;
+        Ok((text, parts[1].clone()))
+    }
+}
+
+/// The negative caption of active NAG for one FLUX.2 forward.
+#[derive(Clone, Copy)]
+pub struct Flux2Nag<'a> {
+    /// Raw negative caption embeds `[1 | B, Ln, joint]`, embedded with the positive caption.
+    pub negative: &'a Array,
+    /// Position ids of the negative caption, `[Ln, 4]` (or `[1, Ln, 4]`).
+    pub negative_ids: &'a Array,
+    /// Leading image-stream rows that are generated (the rest are references).
+    pub target_rows: i32,
+    /// The request's NAG settings.
+    pub config: &'a NagConfig,
+}
+
+/// The guided rows of one FLUX.2 forward: the rows, and the NAG declaration when NAG is bound.
+struct BoundRows<'a> {
+    rows: JointRows,
+    nag: Option<(NagLayout, &'a NagConfig)>,
+}
+
+impl BoundRows<'_> {
+    /// The attention of one block: NAG when bound, otherwise PAG over `target_rows` when the stack
+    /// perturbs the block.
+    fn guidance(&self, perturb: Option<i32>) -> JointGuidance<'_> {
+        match (&self.nag, perturb) {
+            (Some((layout, config)), _) => JointGuidance::Nag(AttnNag { layout, config }),
+            (None, Some(target_rows)) => JointGuidance::Pag {
+                text_rows: self.rows.positive,
+                target_rows,
+            },
+            (None, None) => JointGuidance::Ordinary,
+        }
     }
 }
 
@@ -405,7 +524,8 @@ impl DoubleAttention {
         sin: &Array,
         cache: CacheSlot<'_>,
         attention_plan: AttentionPlan<'_>,
-        pag_target_seq: Option<i32>,
+        rows: JointRows,
+        guidance: JointGuidance<'_>,
     ) -> Result<(Array, Array)> {
         let (iq, ik, iv) = process_qkv(
             img,
@@ -427,38 +547,28 @@ impl DoubleAttention {
             self.heads,
             self.head_dim,
         )?;
-        // [txt, img] order along the sequence (axis 2 in BHSD).
-        let q = concatenate_axis(&[&tq, &iq], 2)?;
-        let k = concatenate_axis(&[&tk, &ik], 2)?;
-        let v = concatenate_axis(&[&tv, &iv], 2)?;
+        // [txt, img] order along the sequence (axis 2 in BHSD); `[positive, img, negative]` under NAG.
+        let q = rows.pack(&tq, &iq, 2)?;
+        let k = rows.pack(&tk, &ik, 2)?;
+        let v = rows.pack(&tv, &iv, 2)?;
         let (q, k) = apply_rope(&q, &k, cos, sin)?;
         // KV-cache hook (post-RoPE, pre-SDPA): extract stores the trailing ref K/V; cached splices
         // it back so the `[txt, target]` queries attend over `[txt, target, ref]`.
         // SC-20686: the read window opens on q + the FRESH K/V, so a cached step's splice of the
         // stored reference K/V (the concatenation) is materialized inside the window.
         let sc20686 = sc20686_joint_read(cache, Stream::Double, &q, &k, &v)?;
+        // Under NAG the negative caption rows follow the reference span.
         let (k, v) = match cache {
-            Some((c, idx)) => c.apply(Stream::Double, idx, k, v)?,
+            Some((c, idx)) => c.apply_with_tail(Stream::Double, idx, k, v, rows.negative)?,
             None => (k, v),
         };
-        let txt_seq = txt.shape()[1];
-        let o = match pag_target_seq {
-            Some(target_seq) => pag_joint_attention_bhsd(
-                &q,
-                &k,
-                &v,
-                txt_seq,
-                target_seq,
-                self.head_dim,
-                attention_plan,
-            )?,
-            None => attention(&q, &k, &v, self.head_dim, attention_plan)?,
-        };
+        let o = joint_attention(&q, &k, &v, self.head_dim, attention_plan, guidance)?;
         sc20686_finish_joint_read(sc20686, &o)?;
-        // `[txt ; img]` is a contiguous split at `txt_seq`; split rather than gather two aranges (F-111).
-        let parts = o.split_axis(&[txt_seq], 1)?;
-        let txt_out = self.to_add_out.forward(&parts[0])?;
-        let img_out = self.to_out.forward(&parts[1])?;
+        // `[txt ; img]` is a contiguous split at the text rows; split rather than gather two aranges
+        // (F-111).
+        let (txt_out, img_out) = rows.unpack(&o, 1)?;
+        let txt_out = self.to_add_out.forward(&txt_out)?;
+        let img_out = self.to_out.forward(&img_out)?;
         Ok((img_out, txt_out))
     }
 }
@@ -506,7 +616,8 @@ impl DoubleBlock {
         cache: CacheSlot<'_>,
         ffn_chunk: Option<usize>,
         attention_plan: AttentionPlan<'_>,
-        pag_target_seq: Option<i32>,
+        rows: JointRows,
+        guidance: JointGuidance<'_>,
     ) -> Result<(Array, Array)> {
         let (shift_msa, scale_msa, gate_msa) = &img_mod[0];
         let (shift_mlp, scale_mlp, gate_mlp) = &img_mod[1];
@@ -527,7 +638,8 @@ impl DoubleBlock {
             sin,
             cache,
             attention_plan,
-            pag_target_seq,
+            rows,
+            guidance,
         )?;
         img = gated(&img, gate_msa, &img_attn)?;
         txt = gated(&txt, c_gate_msa, &txt_attn)?;
@@ -586,8 +698,8 @@ impl SingleBlock {
         Ok(())
     }
 
-    /// `mod`: `(shift, scale, gate)`. `cache` (9b-kv edit) stores/splices the trailing reference
-    /// K/V for this single-stream layer post-RoPE.
+    /// `mod`: `(shift, scale, gate)`. `cache` (9b-kv edit) stores/splices the reference K/V for
+    /// this single-stream layer post-RoPE; `rows` is the packing of `hidden`.
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
@@ -597,7 +709,8 @@ impl SingleBlock {
         sin: &Array,
         cache: CacheSlot<'_>,
         attention_plan: AttentionPlan<'_>,
-        pag: Option<(i32, i32)>,
+        rows: JointRows,
+        guidance: JointGuidance<'_>,
     ) -> Result<Array> {
         let (shift, scale, gate) = m;
         let norm = modulate(&layer_norm(hidden, None, None, LN_EPS)?, scale, shift)?;
@@ -624,22 +737,12 @@ impl SingleBlock {
         // SC-20686: the read window opens on q + the FRESH K/V, so a cached step's splice of the
         // stored reference K/V (the concatenation) is materialized inside the window.
         let sc20686 = sc20686_joint_read(cache, Stream::Single, &q, &k, &v)?;
+        // Under NAG the negative caption rows follow the reference span.
         let (k, v) = match cache {
-            Some((c, idx)) => c.apply(Stream::Single, idx, k, v)?,
+            Some((c, idx)) => c.apply_with_tail(Stream::Single, idx, k, v, rows.negative)?,
             None => (k, v),
         };
-        let attn = match pag {
-            Some((txt_seq, target_seq)) => pag_joint_attention_bhsd(
-                &q,
-                &k,
-                &v,
-                txt_seq,
-                target_seq,
-                self.head_dim,
-                attention_plan,
-            )?,
-            None => attention(&q, &k, &v, self.head_dim, attention_plan)?,
-        };
+        let attn = joint_attention(&q, &k, &v, self.head_dim, attention_plan, guidance)?;
         sc20686_finish_joint_read(sc20686, &attn)?;
 
         let mlp = swiglu(&mlp)?;
@@ -1047,6 +1150,7 @@ impl Flux2Transformer {
             AttentionPlan::UNBOUNDED,
             None,
             None,
+            None,
         )
     }
 
@@ -1074,6 +1178,7 @@ impl Flux2Transformer {
             AttentionPlan::UNBOUNDED,
             None,
             None,
+            None,
         )
     }
 
@@ -1089,10 +1194,13 @@ impl Flux2Transformer {
         attention_plan: AttentionPlan<'_>,
         block_window: Option<(usize, &mlx_gen::CancelFlag)>,
     ) -> Result<Array> {
-        self.forward_with_mem_pag(inputs, cache, mem, attention_plan, block_window, None)
+        self.forward_with_mem_pag(inputs, cache, mem, attention_plan, block_window, None, None)
     }
 
-    /// As [`Self::forward_with_mem`] with optional Perturbed-Attention Guidance `(layers, target_seq)`.
+    /// As [`Self::forward_with_mem`] with optional Perturbed-Attention Guidance `(layers, target_seq)`
+    /// or active NAG (which refuses active PAG). NAG composes with the reference K/V cache: the
+    /// cached reference keys are context of both branches.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_with_mem_pag(
         &self,
         inputs: &Flux2ForwardInputs,
@@ -1101,6 +1209,7 @@ impl Flux2Transformer {
         attention_plan: AttentionPlan<'_>,
         block_window: Option<(usize, &mlx_gen::CancelFlag)>,
         pag: Option<(&[u32], i32)>,
+        nag: Option<Flux2Nag<'_>>,
     ) -> Result<Array> {
         self.forward_inner(
             inputs.hidden_states,
@@ -1115,6 +1224,7 @@ impl Flux2Transformer {
             attention_plan,
             block_window,
             pag,
+            nag,
         )
     }
 
@@ -1164,11 +1274,14 @@ impl Flux2Transformer {
             AttentionPlan::UNBOUNDED,
             None,
             pag_layers,
+            None,
         )
     }
 
     /// As [`Self::forward_with_control_mem_pag`] with explicit bounded attention and transformer
-    /// block-window streaming options (OPT-10).
+    /// block-window streaming options (OPT-10), and active NAG (which refuses active PAG). The control
+    /// branch reads the positive caption only.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_with_control_mem_pag_options(
         &self,
         inputs: &Flux2ForwardInputs,
@@ -1177,6 +1290,7 @@ impl Flux2Transformer {
         attention_plan: AttentionPlan<'_>,
         block_window: Option<(usize, &mlx_gen::CancelFlag)>,
         pag_layers: Option<&[u32]>,
+        nag: Option<Flux2Nag<'_>>,
     ) -> Result<Array> {
         let target_seq = inputs.hidden_states.shape()[1];
         self.forward_inner(
@@ -1192,6 +1306,7 @@ impl Flux2Transformer {
             attention_plan,
             block_window,
             pag_layers.map(|layers| (layers, target_seq)),
+            nag,
         )
     }
 
@@ -1214,7 +1329,13 @@ impl Flux2Transformer {
         attention_plan: AttentionPlan<'_>,
         block_window: Option<(usize, &mlx_gen::CancelFlag)>,
         pag: Option<(&[u32], i32)>,
+        nag: Option<Flux2Nag<'_>>,
     ) -> Result<Array> {
+        if nag.is_some() && pag.is_some_and(|(layers, _)| !layers.is_empty()) {
+            return Err(Error::Unsupported(
+                "flux2: NAG cannot be combined with active PAG".to_owned(),
+            ));
+        }
         let temb = self.temb(timestep, guidance)?;
         let img = self
             .x_embedder
@@ -1242,6 +1363,45 @@ impl Flux2Transformer {
         let (txt_cos, txt_sin) = self.pos_embed.forward(&drop_batch(txt_ids)?)?;
         let cos = concatenate_axis(&[&txt_cos, &img_cos], 0)?;
         let sin = concatenate_axis(&[&txt_sin, &img_sin], 0)?;
+        // Active NAG: the negative caption joins the text stream as `[positive, negative]`, its RoPE
+        // rows after the image's. The control branch keeps the positive caption and stock rows.
+        let control_txt = txt.clone();
+        let (control_cos, control_sin) = (cos.clone(), sin.clone());
+        let mut bound = BoundRows {
+            rows: JointRows::plain(txt.shape()[1], img.shape()[1]),
+            nag: None,
+        };
+        let (txt, cos, sin) = match nag {
+            None => (txt, cos, sin),
+            Some(nag) => {
+                let negative = require_f32_input(nag.negative)?;
+                let sh = negative.shape();
+                let negative = if sh[0] == txt.shape()[0] {
+                    negative
+                } else {
+                    mlx_rs::ops::broadcast_to(&negative, &[txt.shape()[0], sh[1], sh[2]])?
+                };
+                let negative = self.context_embedder.forward(&negative)?;
+                let (neg_cos, neg_sin) = self.pos_embed.forward(&drop_batch(nag.negative_ids)?)?;
+                if neg_cos.shape()[0] != negative.shape()[1] {
+                    return Err(Error::Msg(format!(
+                        "flux2: NAG negative caption has {} rows but {} position ids",
+                        negative.shape()[1],
+                        neg_cos.shape()[0]
+                    )));
+                }
+                bound.rows.negative = negative.shape()[1];
+                // A cached reference K/V step splices the stored reference keys in front of the
+                // negative caption; they are context of both branches.
+                let spliced = cache.map_or(0, Flux2KvCache::spliced_rows);
+                bound.nag = Some((bound.rows.nag_layout(nag.target_rows, spliced)?, nag.config));
+                (
+                    concatenate_axis(&[&txt, &negative], 1)?,
+                    concatenate_axis(&[&cos, &neg_cos], 0)?,
+                    concatenate_axis(&[&sin, &neg_sin], 0)?,
+                )
+            }
+        };
 
         let mi = self.mod_img.forward(&temb)?;
         let mt = self.mod_txt.forward(&temb)?;
@@ -1255,12 +1415,12 @@ impl Flux2Transformer {
             Some((branch, cc, scale)) => {
                 let hints = branch.forward_control_with_attention(
                     &img,
-                    &txt,
+                    &control_txt,
                     cc,
                     &img_mod,
                     &txt_mod,
-                    &cos,
-                    &sin,
+                    &control_cos,
+                    &control_sin,
                     attention_plan,
                 )?;
                 ControlNetResidualInjector::new(
@@ -1351,7 +1511,8 @@ impl Flux2Transformer {
                         cache.map(|c| (c, idx)),
                         mem.ffn_chunk_rows(),
                         attention_plan,
-                        ctx.perturbation.is_active().then_some(target_seq),
+                        bound.rows,
+                        bound.guidance(ctx.perturbation.is_active().then_some(target_seq)),
                     )
                 };
                 if !step_cache_active && ctrl_is_inert && mem.eval_cadence.is_none() {
@@ -1408,7 +1569,8 @@ impl Flux2Transformer {
                         cache.map(|c| (c, idx)),
                         mem.ffn_chunk_rows(),
                         attention_plan,
-                        ctx.perturbation.is_active().then_some(target_seq),
+                        bound.rows,
+                        bound.guidance(ctx.perturbation.is_active().then_some(target_seq)),
                     )
                 };
                 if !step_cache_active && ctrl_is_inert {
@@ -1451,7 +1613,7 @@ impl Flux2Transformer {
             img
         } else {
             let txt_seq = txt.shape()[1];
-            let hidden = concatenate_axis(&[&txt, &img], 1)?;
+            let hidden = bound.rows.pack(&txt, &img, 1)?;
             let ms = self.mod_single.forward(&temb)?;
             let hidden = match (effective_window, &stack, single_group) {
                 (_, None, _) | (_, _, None) => hidden,
@@ -1470,9 +1632,8 @@ impl Flux2Transformer {
                             &sin,
                             cache.map(|c| (c, idx)),
                             attention_plan,
-                            ctx.perturbation
-                                .is_active()
-                                .then_some((txt_seq, target_seq)),
+                            bound.rows,
+                            bound.guidance(ctx.perturbation.is_active().then_some(target_seq)),
                         )
                     };
                     if mem.eval_cadence.is_none() {
@@ -1534,9 +1695,8 @@ impl Flux2Transformer {
                                 &sin,
                                 cache.map(|c| (c, idx)),
                                 attention_plan,
-                                ctx.perturbation
-                                    .is_active()
-                                    .then_some((txt_seq, target_seq)),
+                                bound.rows,
+                                bound.guidance(ctx.perturbation.is_active().then_some(target_seq)),
                             )
                         },
                     )?;
@@ -1551,9 +1711,9 @@ impl Flux2Transformer {
                     "flux2: combined sequence length {total_seq} is shorter than the text sequence {txt_seq}"
                 )));
             }
-            // Drop the text prefix: keep the contiguous image tail `[txt_seq, total)` via a split boundary,
-            // not an arange gather (F-111).
-            let img_out = hidden.split_axis(&[txt_seq], 1)?.swap_remove(1);
+            // Drop the text rows: keep the contiguous image run via a split boundary, not an arange
+            // gather (F-111).
+            let (_, img_out) = bound.rows.unpack(&hidden, 1)?;
             step_cache_hooks.capture_final(&img_out)?;
             img_out
         };
@@ -1782,6 +1942,7 @@ impl Flux2ControlBranch {
                 })?;
                 c = add(&bp.forward(&c)?, img_embed)?;
             }
+            let rows = JointRows::plain(txt.shape()[1], c.shape()[1]);
             let (new_txt, new_c) = block.base.forward(
                 c,
                 txt,
@@ -1792,7 +1953,8 @@ impl Flux2ControlBranch {
                 None,
                 None,
                 attention_plan,
-                None,
+                rows,
+                JointGuidance::Ordinary,
             )?;
             hints.push(block.after_proj.forward(&new_c)?);
             c = new_c;
@@ -1925,11 +2087,12 @@ impl Flux2ControlTransformer {
             AttentionPlan::UNBOUNDED,
             None,
             pag_layers,
+            None,
         )
     }
 
     /// As [`Self::forward_with_mem_pag`] with explicit bounded attention and transformer
-    /// block-window streaming options (OPT-10).
+    /// block-window streaming options (OPT-10), and active NAG (which refuses active PAG).
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_mem_pag_options(
         &self,
@@ -1945,6 +2108,7 @@ impl Flux2ControlTransformer {
         attention_plan: AttentionPlan<'_>,
         block_window: Option<(usize, &mlx_gen::CancelFlag)>,
         pag_layers: Option<&[u32]>,
+        nag: Option<Flux2Nag<'_>>,
     ) -> Result<Array> {
         self.base.forward_with_control_mem_pag_options(
             &Flux2ForwardInputs {
@@ -1960,6 +2124,7 @@ impl Flux2ControlTransformer {
             attention_plan,
             block_window,
             pag_layers,
+            nag,
         )
     }
 }
@@ -2166,6 +2331,7 @@ mod tests {
     use super::*;
     use mlx_gen::adapters::loader::LoraRowSlice;
     use mlx_gen::adapters::{install_adapter, Adapter};
+    use mlx_gen::attention::slice_axis;
 
     #[test]
     fn retained_binary_swiglu_matches_oneshot_and_preserves_numeric_contract() {
@@ -3122,91 +3288,391 @@ mod tests {
         assert!(rep.unmatched_paths.is_empty());
     }
 
-    #[test]
-    fn pag_joint_attention_perturbs_only_middle_target_slice() {
-        let (b, h, txt_seq, target_seq, ref_seq, d) = (1i32, 2i32, 3i32, 2i32, 3i32, 4i32);
-        let full_seq = txt_seq + target_seq + ref_seq;
-        let elems = (b * h * full_seq * d) as usize;
-        let q_vals: Vec<f32> = (0..elems).map(|i| (i as f32 * 0.29 + 0.2).sin()).collect();
-        let k_vals: Vec<f32> = (0..elems).map(|i| (i as f32 * 0.19 - 0.1).cos()).collect();
-        let v_vals: Vec<f32> = (0..elems).map(|i| i as f32 * 0.5 + 10.0).collect();
-        let q = Array::from_slice(&q_vals, &[b, h, full_seq, d]);
-        let k = Array::from_slice(&k_vals, &[b, h, full_seq, d]);
-        let v = Array::from_slice(&v_vals, &[b, h, full_seq, d]);
-
-        // 1) Packed edit: Q = [txt, target, ref], K/V = [txt, target, ref].
-        let pag_out =
-            pag_joint_attention_bhsd(&q, &k, &v, txt_seq, target_seq, d, AttentionPlan::UNBOUNDED)
-                .unwrap();
-        let full_out = attention(&q, &k, &v, d, AttentionPlan::UNBOUNDED).unwrap();
-        let pag_parts = pag_out
-            .split_axis(&[txt_seq, txt_seq + target_seq], 1)
-            .unwrap();
-        let full_parts = full_out
-            .split_axis(&[txt_seq, txt_seq + target_seq], 1)
-            .unwrap();
-
-        for (label, got, want) in [
-            ("txt", &pag_parts[0], &full_parts[0]),
-            ("ref", &pag_parts[2], &full_parts[2]),
-        ] {
-            let diff = got
-                .subtract(want)
-                .unwrap()
-                .abs()
-                .unwrap()
-                .max(None)
-                .unwrap()
-                .item::<f32>();
-            assert!(
-                diff < 1e-6,
-                "{label} slice must match full SDPA, diff={diff}"
-            );
-        }
-        let want_target = v
-            .split_axis(&[txt_seq, txt_seq + target_seq], 2)
-            .unwrap()
-            .swap_remove(1)
-            .transpose_axes(&[0, 2, 1, 3])
-            .unwrap()
-            .reshape(&[b, target_seq, h * d])
-            .unwrap();
-        assert!(
-            mlx_rs::ops::array_eq(&pag_parts[1], &want_target, false)
-                .unwrap()
-                .item::<bool>(),
-            "middle target slice must equal V_target exactly"
-        );
-
-        // 2) Cached KV edit: Q = [txt, target] (no ref queries), K/V = [txt, target, cached_ref].
-        let q_cached = q.split_axis(&[txt_seq + target_seq], 2).unwrap().remove(0);
-        let pag_cached = pag_joint_attention_bhsd(
-            &q_cached,
-            &k,
-            &v,
-            txt_seq,
+    /// The private FLUX.2 PAG split this crate carried before SW-7518, kept verbatim as the oracle of
+    /// the shared [`AttnPerturbation::PagPrefix`] composition that replaced it.
+    fn retired_pag_split(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        txt_seq: i32,
+        target_seq: i32,
+        head_dim: i32,
+        plan: AttentionPlan<'_>,
+    ) -> Result<Array> {
+        let b = q.shape()[0];
+        let heads = q.shape()[1];
+        let q_seq = q.shape()[2];
+        let scale = (head_dim as f32).powf(-0.5);
+        let target_end = txt_seq + target_seq;
+        let q_parts = if q_seq > target_end {
+            q.split_axis(&[txt_seq, target_end], 2)?
+        } else {
+            q.split_axis(&[txt_seq], 2)?
+        };
+        let o_txt = sdpa_budgeted_bhsd(&q_parts[0], k, v, scale, None, plan)?
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, txt_seq, heads * head_dim])?;
+        let v_parts = if v.shape()[2] > target_end {
+            v.split_axis(&[txt_seq, target_end], 2)?
+        } else {
+            v.split_axis(&[txt_seq], 2)?
+        };
+        let o_target = v_parts[1].transpose_axes(&[0, 2, 1, 3])?.reshape(&[
+            b,
             target_seq,
-            d,
-            AttentionPlan::UNBOUNDED,
-        )
-        .unwrap();
-        assert_eq!(pag_cached.shape(), &[b, txt_seq + target_seq, h * d]);
-        let cached_parts = pag_cached.split_axis(&[txt_seq], 1).unwrap();
-        let txt_diff = cached_parts[0]
-            .subtract(&full_parts[0])
+            heads * head_dim,
+        ])?;
+        if q_seq > target_end {
+            let ref_seq = q_seq - target_end;
+            let o_ref = sdpa_budgeted_bhsd(&q_parts[2], k, v, scale, None, plan)?
+                .transpose_axes(&[0, 2, 1, 3])?
+                .reshape(&[b, ref_seq, heads * head_dim])?;
+            Ok(concatenate_axis(&[&o_txt, &o_target, &o_ref], 1)?)
+        } else {
+            Ok(concatenate_axis(&[&o_txt, &o_target], 1)?)
+        }
+    }
+
+    /// Deterministic `[1, h, rows, d]` values.
+    fn bhsd_values(h: i32, rows: i32, d: i32, phase: f32) -> Array {
+        let elems = (h * rows * d) as usize;
+        let vals: Vec<f32> = (0..elems)
+            .map(|i| (i as f32 * 0.29 + phase).sin())
+            .collect();
+        Array::from_slice(&vals, &[1, h, rows, d])
+    }
+
+    fn max_diff(a: &Array, b: &Array) -> f32 {
+        a.subtract(b)
             .unwrap()
             .abs()
             .unwrap()
             .max(None)
             .unwrap()
-            .item::<f32>();
-        assert!(
-            txt_diff < 1e-6,
-            "cached Q_txt must match full SDPA over [txt, target, ref]"
+            .item::<f32>()
+    }
+
+    #[test]
+    fn shared_pag_prefix_is_bit_identical_to_the_retired_private_split() {
+        let (h, d) = (2i32, 128i32);
+        // The packed edit (`[txt, target, ref]` queries), the cached KV edit (`[txt, target]`
+        // queries over `[txt, target, cached_ref]` K/V), and t2i.
+        for (txt_seq, target_seq, ref_seq, cached) in [
+            (3i32, 2i32, 3i32, false),
+            (3, 2, 3, true),
+            (4, 5, 0, false),
+            (0, 3, 2, false),
+        ] {
+            let full = txt_seq + target_seq + ref_seq;
+            for dtype in [Dtype::Float32, Dtype::Bfloat16] {
+                let q = bhsd_values(h, full, d, 0.2).as_dtype(dtype).unwrap();
+                let k = bhsd_values(h, full, d, -0.4).as_dtype(dtype).unwrap();
+                let v = bhsd_values(h, full, d, 1.1).as_dtype(dtype).unwrap();
+                let q = if cached {
+                    slice_axis(&q, 2, 0, txt_seq + target_seq).unwrap()
+                } else {
+                    q
+                };
+                for plan in [
+                    AttentionPlan::UNBOUNDED,
+                    AttentionPlan::budgeted(
+                        mlx_gen::attention::AttentionBudget::from_score_elements(11, false),
+                    ),
+                ] {
+                    let retired =
+                        retired_pag_split(&q, &k, &v, txt_seq, target_seq, d, plan).unwrap();
+                    let shared = joint_attention(
+                        &q,
+                        &k,
+                        &v,
+                        d,
+                        plan,
+                        JointGuidance::Pag {
+                            text_rows: txt_seq,
+                            target_rows: target_seq,
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(retired.shape(), shared.shape());
+                    assert_eq!(retired.dtype(), shared.dtype());
+                    assert!(
+                        mlx_rs::ops::array_eq(&retired, &shared, false)
+                            .unwrap()
+                            .item::<bool>(),
+                        "txt {txt_seq} target {target_seq} refs {ref_seq} cached {cached} {dtype:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The SW-7518 FLUX.2 PAG composition this crate carried until SW-F405 (the text and target
+    /// rows through the shared [`AttnPerturbation::PagPrefix`] over a pre-sliced text `q`, the
+    /// reference rows through a second family SDPA call, concatenated), kept verbatim as the oracle
+    /// of the single shared [`PagSpan`] call.
+    fn retired_pag_prefix_composition(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        head_dim: i32,
+        plan: AttentionPlan<'_>,
+        text_rows: i32,
+        target_rows: i32,
+    ) -> Result<Array> {
+        let scale = (head_dim as f32).powf(-0.5);
+        let policy = || {
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_chunk_axis(AttentionChunkAxis::QueryRows)
+                .with_scale(AttnScale::Explicit(scale))
+        };
+        let out = {
+            let q_seq = q.shape()[2];
+            let end = (text_rows + target_rows).min(q_seq);
+            let q_text = slice_axis(q, 2, 0, text_rows)?;
+            // `[attended text ; V of every later row]`, of which the target rows are kept.
+            let prefix = slice_axis(
+                &AttentionOp::attend(
+                    AttnInputs::new(&q_text, k, v),
+                    policy().with_perturbation(AttnPerturbation::PagPrefix {
+                        prefix_len: text_rows.max(0) as usize,
+                    }),
+                )?,
+                2,
+                0,
+                end,
+            )?;
+            if q_seq > end {
+                let q_ref = slice_axis(q, 2, end, q_seq - end)?;
+                let refs = sdpa_budgeted_bhsd(&q_ref, k, v, scale, None, plan)?;
+                concatenate_axis(&[&prefix, &refs], 2)?
+            } else {
+                prefix
+            }
+        };
+        let b = q.shape()[0];
+        Ok(out
+            .transpose_axes(&[0, 2, 1, 3])?
+            .reshape(&[b, -1, q.shape()[1] * head_dim])?)
+    }
+
+    /// The single shared [`PagSpan`] call is bit-identical to the retired two-call composition:
+    /// the packed edit, the cached KV edit (`[txt, target]` queries over `[txt, target,
+    /// cached_ref]` K/V), t2i, no text rows, and a target span past the queries, in F32 and BF16,
+    /// unbounded and query-chunked. MLX twin of the Candle proof of the same name.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition() {
+        let (h, d) = (2i32, 128i32);
+        for (txt_seq, target_seq, ref_seq, cached, declared_target) in [
+            (3i32, 2i32, 3i32, false, 2i32),
+            (3, 2, 3, true, 2),
+            (4, 5, 0, false, 5),
+            (0, 3, 2, false, 3),
+            (4, 5, 0, false, 9),
+        ] {
+            let full = txt_seq + target_seq + ref_seq;
+            for dtype in [Dtype::Float32, Dtype::Bfloat16] {
+                let q = bhsd_values(h, full, d, 0.2).as_dtype(dtype).unwrap();
+                let k = bhsd_values(h, full, d, -0.4).as_dtype(dtype).unwrap();
+                let v = bhsd_values(h, full, d, 1.1).as_dtype(dtype).unwrap();
+                let q = if cached {
+                    slice_axis(&q, 2, 0, txt_seq + target_seq).unwrap()
+                } else {
+                    q
+                };
+                for plan in [
+                    AttentionPlan::UNBOUNDED,
+                    AttentionPlan::budgeted(
+                        mlx_gen::attention::AttentionBudget::from_score_elements(11, false),
+                    ),
+                ] {
+                    let retired = retired_pag_prefix_composition(
+                        &q,
+                        &k,
+                        &v,
+                        d,
+                        plan,
+                        txt_seq,
+                        declared_target,
+                    )
+                    .unwrap();
+                    let shared = joint_attention(
+                        &q,
+                        &k,
+                        &v,
+                        d,
+                        plan,
+                        JointGuidance::Pag {
+                            text_rows: txt_seq,
+                            target_rows: declared_target,
+                        },
+                    )
+                    .unwrap();
+                    let case = format!(
+                        "txt {txt_seq} target {target_seq} refs {ref_seq} cached {cached} {dtype:?}"
+                    );
+                    assert_eq!(retired.shape(), shared.shape(), "{case}");
+                    assert_eq!(retired.dtype(), shared.dtype(), "{case}");
+                    assert!(
+                        mlx_rs::ops::array_eq(&retired, &shared, false)
+                            .unwrap()
+                            .item::<bool>(),
+                        "{case}"
+                    );
+                }
+            }
+        }
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED transformer::tests::shared_pag_span_is_bit_identical_to_the_retired_pag_prefix_composition"
         );
-        assert!(mlx_rs::ops::array_eq(&cached_parts[1], &want_target, false)
+    }
+
+    #[test]
+    fn joint_rows_declare_target_guided_and_references_shared() {
+        let rows = JointRows {
+            positive: 3,
+            image: 7,
+            negative: 2,
+        };
+        let layout = rows.nag_layout(4, 0).unwrap();
+        assert_eq!(layout.target_rows(), 4);
+        // Both branches see the 3 reference rows as keys; reference queries attend in the positive
+        // branch only.
+        assert_eq!(layout.branch_shapes(), [(10, 10), (6, 9)]);
+        let text = Array::from_slice(&[0f32, 1., 2., 3., 4.], &[1, 5, 1]);
+        let image = Array::from_slice(&(10..17).map(|i| i as f32).collect::<Vec<_>>(), &[1, 7, 1]);
+        let joint = rows.pack(&text, &image, 1).unwrap();
+        assert_eq!(
+            joint.as_slice::<f32>(),
+            &[0., 1., 2., 10., 11., 12., 13., 14., 15., 16., 3., 4.]
+        );
+        let (text_back, image_back) = rows.unpack(&joint, 1).unwrap();
+        assert_eq!(max_diff(&text_back, &text), 0.0);
+        assert_eq!(max_diff(&image_back, &image), 0.0);
+        let plain = JointRows::plain(5, 7);
+        let stock = concatenate_axis(&[&text, &image], 1).unwrap();
+        assert_eq!(
+            max_diff(&plain.pack(&text, &image, 1).unwrap(), &stock),
+            0.0
+        );
+    }
+
+    #[test]
+    fn cached_reference_keys_keep_the_uncached_branch_domains() {
+        use mlx_gen::gen_core::nag::NagBranch;
+        // Uncached edit: `[positive 3 | target 4 | ref 3 | negative 2]` as queries and keys.
+        let uncached = JointRows {
+            positive: 3,
+            image: 7,
+            negative: 2,
+        }
+        .nag_layout(4, 0)
+        .unwrap();
+        // Cached step: the queries drop the references, the keys get them spliced back in front of
+        // the negative caption.
+        let rows = JointRows {
+            positive: 3,
+            image: 4,
+            negative: 2,
+        };
+        let cached = rows.nag_layout(4, 3).unwrap();
+        assert_eq!((cached.query_rows(), cached.key_rows()), (9, 12));
+        assert_eq!(cached.target_rows(), 4);
+        for branch in [NagBranch::Positive, NagBranch::Negative] {
+            assert_eq!(cached.key_ranges(branch), uncached.key_ranges(branch));
+        }
+        assert_eq!(cached.query_ranges(NagBranch::Positive), vec![0..7]);
+        assert_eq!(cached.query_ranges(NagBranch::Negative), vec![3..9]);
+        // The guided target rows read the same domains in both: identical guided outputs.
+        assert_eq!(cached.branch_shapes(), [(7, 10), (6, 9)]);
+        // No splice is the joint layout.
+        assert_eq!(
+            rows.nag_layout(4, 0).unwrap(),
+            NagLayout::joint([
+                NagSpan::positive(3),
+                NagSpan::target(4),
+                NagSpan::negative(2)
+            ])
             .unwrap()
-            .item::<bool>());
+        );
+    }
+
+    #[test]
+    fn nag_attention_guides_only_target_rows_and_references_reach_both_branches() {
+        let rows = JointRows {
+            positive: 3,
+            image: 6,
+            negative: 2,
+        };
+        let target = 4;
+        let (h, d) = (2i32, 8i32);
+        let s = rows.positive + rows.image + rows.negative;
+        let q = bhsd_values(h, s, d, 0.3);
+        let k = bhsd_values(h, s, d, -0.9);
+        let v = bhsd_values(h, s, d, 1.7);
+        let plan = AttentionPlan::UNBOUNDED;
+        let layout = rows.nag_layout(target, 0).unwrap();
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            ..Default::default()
+        };
+        let guided = joint_attention(
+            &q,
+            &k,
+            &v,
+            d,
+            plan,
+            JointGuidance::Nag(AttnNag {
+                layout: &layout,
+                config: &config,
+            }),
+        )
+        .unwrap();
+        assert_eq!(guided.shape(), &[1, s, h * d]);
+        let branch = |start: i32, len: i32| {
+            let narrow = |t: &Array| slice_axis(t, 2, start, len).unwrap();
+            joint_attention(
+                &narrow(&q),
+                &narrow(&k),
+                &narrow(&v),
+                d,
+                plan,
+                JointGuidance::Ordinary,
+            )
+            .unwrap()
+        };
+        let positive = branch(0, rows.positive + rows.image);
+        let negative = branch(rows.positive, rows.image + rows.negative);
+        let rows_of = |t: &Array, start: i32, len: i32| slice_axis(t, 1, start, len).unwrap();
+        assert!(
+            max_diff(
+                &rows_of(&guided, 0, rows.positive),
+                &rows_of(&positive, 0, rows.positive)
+            ) < 1e-5
+        );
+        let refs = rows.image - target;
+        assert!(
+            max_diff(
+                &rows_of(&guided, rows.positive + target, refs),
+                &rows_of(&positive, rows.positive + target, refs)
+            ) < 1e-5
+        );
+        assert!(
+            max_diff(
+                &rows_of(&guided, rows.positive + rows.image, rows.negative),
+                &rows_of(&negative, rows.image, rows.negative)
+            ) < 1e-5
+        );
+        assert!(
+            max_diff(
+                &rows_of(&guided, rows.positive, target),
+                &rows_of(&positive, rows.positive, target)
+            ) > 1e-4
+        );
     }
 
     #[test]
@@ -3685,6 +4151,7 @@ mod tests {
                     &MemoryConfig::OFF,
                     attn,
                     win,
+                    None,
                     None,
                 )
                 .unwrap()

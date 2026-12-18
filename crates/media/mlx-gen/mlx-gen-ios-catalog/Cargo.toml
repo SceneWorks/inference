@@ -15,7 +15,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 mlx-gen = { path = ".." }
 # SANA, Anima Turbo, the SDXL family, all Iris inference tasks and Z-Image Turbo only. This is deliberately NOT mlx-gen-catalog: that composes every provider crate including
-# the video families (wan, ltx, mochi, svd), none of it validated on iOS and none of it shaped for
+# the video families (wan, ltx, mochi), none of it validated on iOS and none of it shaped for
 # a device with a hard per-app memory cap. Depending on the whole catalog to obtain one small
 # generator would compile a graph the platform cannot run.
 #

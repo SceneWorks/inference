@@ -154,6 +154,14 @@ impl Ltx {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<StagedTextConditioning> {
+        // NAG (SW-7522) carries its own negative prompt; the dev guider cannot host it. Refused
+        // before the Gemma build, so a refused request never pays for the text encoder.
+        let nag_config = req.active_nag();
+        if nag_config.is_some() && self.transformer_variant().is_dev() {
+            return Err(Error::Unsupported(
+                gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL.into(),
+            ));
+        }
         let te = self.build_text_encoder()?;
         // Prompt enhancement (sc-2845) reuses the just-built Gemma backbone (the censored path); the
         // uncensored path loads its own. Running it here keeps BOTH TE uses inside one staged load.
@@ -164,49 +172,67 @@ impl Ltx {
             // turn an enhancement request into ordinary conditioning.
             StagedTextEncoder::Gemma4(_) => (self.maybe_enhance_gemma4(req)?, None),
         };
-        let (enhanced, enhancer_fallback, video_ctx, audio_ctx, negative_video, negative_audio) =
-            mlx_gen::gen_core::with_prompt_encoding(
-                on_progress,
-                || -> std::result::Result<_, mlx_gen::Error> {
-                    let prompt = enhanced.as_deref().unwrap_or(req.prompt.as_str());
-                    let (video_ctx, audio_ctx) = self.encode_text_context(&te, prompt)?;
-                    let negative = if self.transformer_variant().is_dev() {
-                        let prompt = req
-                            .negative_prompt
-                            .as_deref()
-                            .unwrap_or(DEFAULT_NEGATIVE_PROMPT);
-                        let (video, audio) = self.encode_text_context(&te, prompt)?;
-                        Some((video, audio))
-                    } else {
-                        None
-                    };
-                    // Force the encode to complete before `te` (the ~24 GB Gemma) drops at end of scope — otherwise
-                    // the lazy graph would keep the TE weights alive into the DiT phase, defeating the staging.
-                    match &negative {
-                        Some((negative_video, negative_audio)) => {
-                            mlx_gen::exec_policy::materialize_all([
-                                &video_ctx,
-                                &audio_ctx,
-                                negative_video,
-                                negative_audio,
-                            ])?
-                        }
-                        None => mlx_gen::exec_policy::materialize_all([&video_ctx, &audio_ctx])?,
+        let (
+            enhanced,
+            enhancer_fallback,
+            video_ctx,
+            audio_ctx,
+            negative_video,
+            negative_audio,
+            nag,
+        ) = mlx_gen::gen_core::with_prompt_encoding(
+            on_progress,
+            || -> std::result::Result<_, mlx_gen::Error> {
+                let prompt = enhanced.as_deref().unwrap_or(req.prompt.as_str());
+                let (video_ctx, audio_ctx) = self.encode_text_context(&te, prompt)?;
+                let negative = if self.transformer_variant().is_dev() {
+                    let prompt = req
+                        .negative_prompt
+                        .as_deref()
+                        .unwrap_or(DEFAULT_NEGATIVE_PROMPT);
+                    let (video, audio) = self.encode_text_context(&te, prompt)?;
+                    Some((video, audio))
+                } else {
+                    None
+                };
+                // Only the video context is read: NAG guides the video text cross-attention.
+                let nag = match nag_config {
+                    Some(config) => {
+                        let (video, _audio) =
+                            self.encode_text_context(&te, &config.negative_prompt)?;
+                        mlx_gen::exec_policy::materialize_all([&video])?;
+                        Some(LtxNagText::new(video, config.clone()))
                     }
-                    let (negative_video, negative_audio) = match negative {
-                        Some((video, audio)) => (Some(video), Some(audio)),
-                        None => (None, None),
-                    };
-                    Ok((
-                        enhanced,
-                        enhancer_fallback,
-                        video_ctx,
-                        audio_ctx,
-                        negative_video,
-                        negative_audio,
-                    ))
-                },
-            )?;
+                    None => None,
+                };
+                // Force the encode to complete before `te` (the ~24 GB Gemma) drops at end of scope — otherwise
+                // the lazy graph would keep the TE weights alive into the DiT phase, defeating the staging.
+                match &negative {
+                    Some((negative_video, negative_audio)) => {
+                        mlx_gen::exec_policy::materialize_all([
+                            &video_ctx,
+                            &audio_ctx,
+                            negative_video,
+                            negative_audio,
+                        ])?
+                    }
+                    None => mlx_gen::exec_policy::materialize_all([&video_ctx, &audio_ctx])?,
+                }
+                let (negative_video, negative_audio) = match negative {
+                    Some((video, audio)) => (Some(video), Some(audio)),
+                    None => (None, None),
+                };
+                Ok((
+                    enhanced,
+                    enhancer_fallback,
+                    video_ctx,
+                    audio_ctx,
+                    negative_video,
+                    negative_audio,
+                    nag,
+                ))
+            },
+        )?;
         Ok(StagedTextConditioning {
             enhanced_prompt: enhanced,
             enhancer_fallback,
@@ -214,6 +240,7 @@ impl Ltx {
             audio: audio_ctx,
             negative_video,
             negative_audio,
+            nag,
         })
     }
 

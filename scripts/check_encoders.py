@@ -52,9 +52,7 @@ DELETED_DUPLICATE_FILES = frozenset(
         "crates/media/candle-gen/candle-gen/src/qwen3_vl/mod.rs",
         "crates/media/candle-gen/candle-gen/src/qwen3_vl/preprocess.rs",
         "crates/media/candle-gen/candle-gen/src/qwen3_vl/weights.rs",
-        "crates/media/candle-gen/candle-gen-bernini/src/vision.rs",
         "crates/media/candle-gen/candle-gen-qwen-image/src/vision.rs",
-        "crates/media/mlx-gen/mlx-gen-bernini/src/vision.rs",
         "crates/media/mlx-gen/mlx-gen-flux2/src/text_encoder/attention.rs",
         "crates/media/mlx-gen/mlx-gen-flux2/src/text_encoder/layer.rs",
         "crates/media/mlx-gen/mlx-gen-ideogram/src/text_encoder/layer.rs",
@@ -164,8 +162,6 @@ MIGRATED_DELEGATE_FILES: dict[str, tuple[str, ...]] = {
     # Causal text encoders (L1 `mlx-llm` / `candle-llm`)
     "crates/media/mlx-gen/mlx-gen-anima/src/text_encoder.rs": ("CausalLm",),
     "crates/media/candle-gen/candle-gen-anima/src/text_encoder.rs": ("CausalLm",),
-    "crates/media/mlx-gen/mlx-gen-bernini/src/qwen2_5_vl.rs": ("CausalLm",),
-    "crates/media/candle-gen/candle-gen-bernini/src/qwen2_5_vl.rs": ("CausalLm",),
     "crates/media/mlx-gen/mlx-gen-flux2/src/text_encoder/encoder.rs": ("CausalLm",),
     "crates/media/candle-gen/candle-gen-flux2/src/text_encoder.rs": ("CausalLm",),
     "crates/media/mlx-gen/mlx-gen-flux3/src/text_encoder.rs": ("CausalLm",),
@@ -216,8 +212,6 @@ MIGRATED_DELEGATE_FILES: dict[str, tuple[str, ...]] = {
         "Qwen3VLVisionModel",
     ),
     # Shared L2 T5 / UMT5 delegates
-    "crates/media/mlx-gen/mlx-gen-chroma/src/text.rs": ("towers::t5", "T5TextEncoder"),
-    "crates/media/candle-gen/candle-gen-chroma/src/text.rs": ("towers::t5", "T5Encoder"),
     "crates/media/mlx-gen/mlx-gen-mochi/src/text_encoder.rs": ("towers::t5", "T5TextEncoder"),
     "crates/media/candle-gen/candle-gen-mochi/src/text_encoder.rs": (
         "towers::t5",
@@ -263,14 +257,6 @@ MIGRATED_DELEGATE_FILES: dict[str, tuple[str, ...]] = {
         "ClipVisionTower",
     ),
     "crates/media/candle-gen/candle-gen-sdxl/src/vision_encoder.rs": (
-        "towers::clip_vision",
-        "ClipVisionTower",
-    ),
-    "crates/media/mlx-gen/mlx-gen-svd/src/image_encoder.rs": (
-        "towers::clip_vision",
-        "ClipVisionTower",
-    ),
-    "crates/media/candle-gen/candle-gen-svd/src/image_encoder.rs": (
         "towers::clip_vision",
         "ClipVisionTower",
     ),

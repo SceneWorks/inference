@@ -73,6 +73,9 @@ mod h3_image_train_real;
 #[path = "joint_denoise.rs"]
 mod joint_denoise;
 
+#[path = "nag_render_real_weights.rs"]
+mod nag_render_real_weights;
+
 #[path = "pruned_adaln.rs"]
 mod pruned_adaln;
 

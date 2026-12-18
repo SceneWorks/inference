@@ -205,12 +205,18 @@ impl AttentionMHA {
     /// on MLX comes from `AttentionBudget::eval_per_chunk`, and `eval` is invalid inside an autograd
     /// trace. The two are mutually exclusive by construction rather than by a runtime guard, because
     /// the trainers never build a bounded plan.
+    ///
+    /// `nag` binds Normalized Attention Guidance to a TEXT cross-attention: the keys and values are
+    /// the positive memory followed by the negative text, the query is computed once, and the shared
+    /// [`mlx_gen::nag::attend`] op guides the latent rows. The IP-Adapter branch is added afterwards
+    /// from the same query, unguided. Self-attention always passes `None`.
     fn forward_ip(
         &self,
         x: &Array,
         context: &Array,
         ip: Option<(&Array, f32)>,
         plan: SdxlForwardPlan<'_>,
+        nag: Option<crate::plan::SdxlNag<'_>>,
     ) -> Result<Array> {
         let (b, l) = (x.shape()[0], x.shape()[1]);
         let s = context.shape()[1];
@@ -219,17 +225,35 @@ impl AttentionMHA {
                 .transpose_axes(&[0, 2, 1, 3])?)
         };
         let q = to_heads(self.q.forward(x)?, l)?;
-        // A sequential CFG half projects the text memory at the guided pair's batch and keeps its
-        // own row (sc-26268); self-attention's context is `x` itself, so it never selects.
-        let k = to_heads(plan.select_cfg_row(self.k.forward(context)?, b)?, s)?;
-        let v = to_heads(plan.select_cfg_row(self.v.forward(context)?, b)?, s)?;
-        // 6th arg is `sinks`; `None` = standard attention. sc-4941: optionally checkpoint just the
-        // SDPA so its backward recomputes the decomposed attention (q/k/v threaded as inputs, scale
-        // captured) rather than retaining the seq² probability matrix. Grads stay bit-identical.
-        let mut o = if self.ckpt_sdpa {
-            AttentionOp::attend_checkpointed(&q, &k, &v, self.scale, AttnMask::None, true)?
+        let mut o = if let Some(nag) = nag {
+            if plan.cfg_row.is_some() {
+                return Err(Error::Msg(
+                    "sdxl NAG: the text cross-attention runs with CFG off, never on a CFG half"
+                        .into(),
+                ));
+            }
+            let negative = nag.negative_rows(b)?.as_dtype(context.dtype())?;
+            let n = negative.shape()[1];
+            let text = mlx_rs::ops::concatenate_axis(&[context, &negative], 1)?;
+            let k = to_heads(self.k.forward(&text)?, s + n)?;
+            let v = to_heads(self.v.forward(&text)?, s + n)?;
+            let layout =
+                mlx_gen::gen_core::nag::NagLayout::cross(l as usize, s as usize, n as usize)?;
+            mlx_gen::nag::attend(
+                mlx_gen::attention::AttnInputs::new(&q, &k, &v).with_nag(
+                    mlx_gen::gen_core::nag::AttnNag {
+                        layout: &layout,
+                        config: nag.config,
+                    },
+                ),
+                mlx_gen::attention::AttnPolicy::dense()
+                    .with_plan(plan.attention)
+                    .with_scale(mlx_gen::gen_core::attention::AttnScale::Explicit(
+                        self.scale,
+                    )),
+            )?
         } else {
-            sdpa_budgeted_bhsd(&q, &k, &v, self.scale, None, plan.attention)?
+            self.attend_text(&q, context, plan, &to_heads)?
         };
 
         // IP-Adapter decoupled cross-attention (shares the query `q`).
@@ -249,6 +273,31 @@ impl AttentionMHA {
             o.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, l, self.num_heads * self.head_dim])?;
         self.out.forward(&o)
+    }
+
+    /// The ordinary attention of `q` over the projected `context` (the historical
+    /// [`forward_ip`](Self::forward_ip) body).
+    fn attend_text(
+        &self,
+        q: &Array,
+        context: &Array,
+        plan: SdxlForwardPlan<'_>,
+        to_heads: &dyn Fn(Array, i32) -> Result<Array>,
+    ) -> Result<Array> {
+        let b = q.shape()[0];
+        let s = context.shape()[1];
+        // A sequential CFG half projects the text memory at the guided pair's batch and keeps its
+        // own row (sc-26268); self-attention's context is `x` itself, so it never selects.
+        let k = to_heads(plan.select_cfg_row(self.k.forward(context)?, b)?, s)?;
+        let v = to_heads(plan.select_cfg_row(self.v.forward(context)?, b)?, s)?;
+        // 6th arg is `sinks`; `None` = standard attention. sc-4941: optionally checkpoint just the
+        // SDPA so its backward recomputes the decomposed attention (q/k/v threaded as inputs, scale
+        // captured) rather than retaining the seq² probability matrix. Grads stay bit-identical.
+        if self.ckpt_sdpa {
+            AttentionOp::attend_checkpointed(q, &k, &v, self.scale, AttnMask::None, true)
+        } else {
+            sdpa_budgeted_bhsd(q, &k, &v, self.scale, None, plan.attention)
+        }
     }
 }
 
@@ -614,11 +663,11 @@ impl TransformerBlock {
             Ok(())
         };
         let y = layer_norm(x, Some(&self.norm1_w), Some(&self.norm1_b), LN_EPS)?;
-        let x = add(x, &self.attn1.forward_ip(&y, &y, None, plan)?)?;
+        let x = add(x, &self.attn1.forward_ip(&y, &y, None, plan, None)?)?;
         barrier(&x)?;
         // Cross-attention to the text memory (+ optional IP-Adapter branch).
         let y = layer_norm(&x, Some(&self.norm2_w), Some(&self.norm2_b), LN_EPS)?;
-        let x = add(&x, &self.attn2.forward_ip(&y, memory, ip, plan)?)?;
+        let x = add(&x, &self.attn2.forward_ip(&y, memory, ip, plan, plan.nag)?)?;
         barrier(&x)?;
         // GEGLU FFN.
         let y = layer_norm(&x, Some(&self.norm3_w), Some(&self.norm3_b), LN_EPS)?;
@@ -1034,7 +1083,9 @@ impl Transformer2D {
                 batch: y.shape()[0],
                 context_batch,
                 tokens: y.shape()[1],
-                context_tokens: block.context_tokens(encoder_x, ip),
+                // A NAG cross-attention attends the positive and the negative text rows.
+                context_tokens: block.context_tokens(encoder_x, ip)
+                    + plan.nag.map_or(0, |nag| nag.negative.shape()[1]),
             },
             ip.is_some(),
             y.dtype(),

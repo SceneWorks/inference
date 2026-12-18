@@ -78,66 +78,6 @@ impl LatentOps for CandleLatentOps {
     }
 }
 
-/// Fuse matching image attention outputs [B, heads, tokens, head_dim] over complete feature
-/// channels and return [B, tokens, hidden]. Bounded token strips keep float32 scratch independent
-/// of the image resolution and give cancellable callers a checkpoint between strips.
-pub fn normalized_attention_guidance_bhsd(
-    positive: &Tensor,
-    negative: &Tensor,
-    config: &gen_core::NagConfig,
-    plan: gen_core::attention_budget::AttentionPlan<'_>,
-) -> Result<Tensor> {
-    let (batch, heads, tokens, dim) = positive.dims4()?;
-    if positive.dims() != negative.dims() || tokens == 0 {
-        return Err(CandleError::Msg(
-            "NAG requires matching nonempty attention outputs".into(),
-        ));
-    }
-    let mut strips = Vec::with_capacity(tokens.div_ceil(128));
-    for start in (0..tokens).step_by(128) {
-        if plan.is_cancelled() {
-            return Err(CandleError::Canceled);
-        }
-        let rows = (tokens - start).min(128);
-        let strip = |x: &Tensor| {
-            x.narrow(2, start, rows)?
-                .transpose(1, 2)?
-                .contiguous()?
-                .reshape((batch, rows, heads * dim))
-        };
-        let pos = strip(positive)?;
-        let neg = strip(negative)?;
-        let guided = gen_core::guidance::normalized_attention_guidance(
-            &CandleLatentOps,
-            &pos,
-            &neg,
-            pos.dims(),
-            config,
-        )
-        .map_err(|e| CandleError::Msg(e.to_string()))?;
-        if rows == tokens {
-            return Ok(guided);
-        }
-        strips.push(guided);
-    }
-    Ok(Tensor::cat(&strips, 1)?)
-}
-
-impl gen_core::guidance::NagOps for CandleLatentOps {
-    fn nag_shape_matches(&self, x: &Tensor, shape: &[usize]) -> bool {
-        x.dims() == shape
-    }
-    fn float32(&self, x: &Tensor) -> gen_core::Result<Tensor> {
-        ge(x.to_dtype(candle_core::DType::F32))
-    }
-    fn cast_like(&self, x: &Tensor, like: &Tensor) -> gen_core::Result<Tensor> {
-        ge(x.to_dtype(like.dtype()))
-    }
-    fn channel_l1(&self, x: &Tensor, _: &[usize]) -> gen_core::Result<Tensor> {
-        ge(x.abs().and_then(|x| x.sum_keepdim(candle_core::D::Minus1)))
-    }
-}
-
 /// Normalize gen-core's (possibly negative) reduction `axes` to candle's `usize` dims for `x`.
 fn candle_dims(x: &Tensor, axes: &[i32]) -> Vec<usize> {
     let r = x.rank() as i32;
@@ -358,11 +298,12 @@ fn stochastic_draws_for_step(
 ///
 /// An engine supplies its [`gen_core::sampling::ModelSampling`] (`FlowModelSampling` for the
 /// rectified-flow cohort, `DiscreteModelSampling` for the ε/DDPM cohort — SDXL/Kolors,
-/// `EdmModelSampling` for the v-prediction outliers — SVD), its σ schedule, and its model forward (as
-/// `predict`). The `ModelSampling` recombines the raw model output into a denoised `x0` estimate and
-/// supplies the `c_in` input scaling, so the curated solver (Euler / Heun / DPM++ 2M·SDE / UniPC /
-/// ancestral / LCM / DDIM) never sees the prediction type — it integrates `x0` in k-diffusion sigma
-/// space regardless. This is what lets one solver library serve flow, EPS, and EDM engines alike.
+/// `EdmModelSampling` for the v-prediction outliers, e.g. the SVD preset), its σ schedule, and its
+/// model forward (as `predict`). The `ModelSampling` recombines the raw model output into a
+/// denoised `x0` estimate and supplies the `c_in` input scaling, so the curated solver (Euler /
+/// Heun / DPM++ 2M·SDE / UniPC / ancestral / LCM / DDIM) never sees the prediction type — it
+/// integrates `x0` in k-diffusion sigma space regardless. This is what lets one solver library
+/// serve flow, EPS, and EDM engines alike.
 ///
 /// - `sampler_name`: the canonical curated solver name. Unknown / `None` / a non-solver alias falls
 ///   back to plain Euler (N3 — never hard-fail a generation over a sampling knob).
@@ -3862,8 +3803,8 @@ mod tests {
 
 /// Real-backend (candle `Tensor`, CPU) parity for the gen-core guidance library over
 /// [`CandleLatentOps`] (sc-7440) — the candle twin of mlx-gen's `guidance_ops_tests`. Proves the
-/// trait impl reproduces the bespoke Lens/Bernini combine and `apg @ eta=1/nt=0/no-momentum == cfg`
-/// on real `Tensor`, not just `CpuLatentOps`.
+/// trait impl reproduces the bespoke (since-retired) Lens/Bernini combine and `apg @
+/// eta=1/nt=0/no-momentum == cfg` on real `Tensor`, not just `CpuLatentOps`.
 #[cfg(test)]
 mod guidance_ops_tests {
     use super::*;
@@ -4052,6 +3993,7 @@ mod guidance_ops_tests {
             supports_produced_reference_multipass: true,
             supports_expert_switching: false,
             supports_pag: true,
+            supports_nag: false,
             supports_guidance: true,
             default_executed_steps: Some(4),
             pixel_stride: Some(16),

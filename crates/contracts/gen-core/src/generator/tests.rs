@@ -1382,9 +1382,9 @@ fn supported_steps_is_a_set_not_a_range() {
     );
 }
 
-/// sc-19559 — the ceiling. SVD-XT's `MAX_STEPS = 200` used to live only inside the two SVD
-/// providers' `validate`; the shared floor now enforces the advertised range, and refuses on
-/// BOTH ends of it.
+/// sc-19559 — the ceiling. The (since-retired) SVD-XT providers' `MAX_STEPS = 200` used to live
+/// only inside their `validate`; the shared floor now enforces the advertised range, and refuses
+/// on BOTH ends of it.
 ///
 /// The `200` boundary pair is the load-bearing part: an off-by-one that made the range
 /// exclusive would refuse the model's own top count, and one that never fired would admit
@@ -1397,7 +1397,7 @@ fn an_advertised_step_range_refuses_both_ends_and_admits_the_interior() {
     };
     let at = |steps: Option<u32>| {
         bounded.validate_request(
-            "svd_xt",
+            "bounded_fixture",
             &GenerationRequest {
                 steps,
                 ..base_req()
@@ -1416,7 +1416,9 @@ fn an_advertised_step_range_refuses_both_ends_and_admits_the_interior() {
     for bad in [1, 201, 10_000] {
         let err = at(Some(bad)).unwrap_err().to_string();
         assert!(
-            err.contains("svd_xt") && err.contains(&bad.to_string()) && err.contains("2..=200"),
+            err.contains("bounded_fixture")
+                && err.contains(&bad.to_string())
+                && err.contains("2..=200"),
             "the refusal must name the model, the request and the legal range: {err}"
         );
     }
@@ -2546,6 +2548,186 @@ fn non_finite_guidance_and_true_cfg_are_rejected() {
             }
         )
         .is_ok());
+}
+
+#[test]
+fn nag_default_follows_the_provider_declared_sampler_default() {
+    fn distilled_sampler_default(req: &GenerationRequest) -> Option<f32> {
+        (req.sampler.as_deref() == Some("distilled")).then_some(1.0)
+    }
+    let request = |sampler: Option<&str>, guidance, true_cfg| GenerationRequest {
+        sampler: sampler.map(Into::into),
+        guidance,
+        true_cfg,
+        features: FeatureParams {
+            nag: Some(crate::NagConfig {
+                negative_prompt: "blur".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..base_req()
+    };
+    let route = |selected_default| Capabilities {
+        supports_guidance: true,
+        supports_true_cfg: true,
+        samplers: vec!["euler", "distilled"],
+        nag: Some(crate::NagCapability::new(4.0, 1.0)),
+        nag_selected_default: selected_default,
+        ..caps()
+    };
+    let declared = route(Some(crate::nag::NagSelectedDefault::new(
+        distilled_sampler_default,
+    )));
+    // The selected sampler's own default is CFG off: nothing to supply, at the floor too.
+    let omitted = request(Some("distilled"), None, None);
+    assert!(declared.resolve_nag(&omitted).unwrap().is_some());
+    declared.validate_request("m", &omitted).unwrap();
+    // Explicit CFG on is still refused, through either knob, and so is the unselected default.
+    for req in [
+        request(Some("distilled"), Some(4.0), None),
+        request(Some("distilled"), None, Some(4.0)),
+        request(Some("euler"), None, None),
+        request(None, None, None),
+    ] {
+        assert!(
+            matches!(declared.resolve_nag(&req), Err(Error::Msg(_))),
+            "{:?} {:?} {:?}",
+            req.sampler,
+            req.guidance,
+            req.true_cfg
+        );
+    }
+    // Without the declaration the route default decides, as before.
+    assert!(matches!(
+        route(None).resolve_nag(&omitted),
+        Err(Error::Msg(_))
+    ));
+}
+
+#[test]
+fn nag_resolution_reads_true_cfg_only_where_the_route_does() {
+    let request = |guidance, true_cfg| GenerationRequest {
+        guidance,
+        true_cfg,
+        features: FeatureParams {
+            nag: Some(crate::NagConfig {
+                negative_prompt: "blur".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..base_req()
+    };
+    let route = |nag, supports_true_cfg| Capabilities {
+        supports_guidance: true,
+        supports_true_cfg,
+        nag: Some(nag),
+        ..caps()
+    };
+
+    let distilled = route(
+        crate::NagCapability::new(1.0, 1.0).with_embedded_guidance(),
+        true,
+    );
+    for true_cfg in [None, Some(1.0)] {
+        let req = request(Some(3.5), true_cfg);
+        assert!(distilled.resolve_nag(&req).unwrap().is_some());
+        distilled.validate_request("m", &req).unwrap();
+    }
+    let err = distilled
+        .resolve_nag(&request(Some(3.5), Some(4.0)))
+        .unwrap_err();
+    assert!(matches!(err, Error::Msg(_)), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "NAG requires CFG off throughout the denoise trajectory"
+    );
+
+    // A default of 3.5 is active CFG. An off `true_cfg` hides it only where the route reads it.
+    let cfg = crate::NagCapability::new(3.5, 1.0);
+    let req = request(None, Some(1.0));
+    assert!(route(cfg, true).resolve_nag(&req).unwrap().is_some());
+    assert!(route(cfg, false).resolve_nag(&req).is_err());
+    // An unsupported `true_cfg` keeps its own typed refusal.
+    assert!(matches!(
+        route(cfg, false)
+            .validate_request("m", &request(Some(1.0), Some(4.0)))
+            .unwrap_err(),
+        Error::Unsupported(message) if message.contains("true_cfg is not supported")
+    ));
+}
+
+#[test]
+fn negative_conditioning_prompt_prefers_active_nag() {
+    let request = |phi, negative_prompt: Option<&str>| GenerationRequest {
+        negative_prompt: negative_prompt.map(Into::into),
+        features: FeatureParams {
+            nag: Some(crate::NagConfig {
+                negative_prompt: "blur".into(),
+                phi,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..base_req()
+    };
+    let active = request(4.0, Some("cfg"));
+    assert!(active.active_nag().is_some());
+    for cfg_on in [false, true] {
+        assert_eq!(active.negative_conditioning_prompt(cfg_on), Some("blur"));
+    }
+
+    // Inactive NAG leaves the request exactly as it would be without it.
+    let inactive = request(0.0, Some("cfg"));
+    assert!(inactive.active_nag().is_none());
+    assert_eq!(inactive.negative_conditioning_prompt(false), None);
+    assert_eq!(inactive.negative_conditioning_prompt(true), Some("cfg"));
+    let unset = request(0.0, None);
+    assert_eq!(unset.negative_conditioning_prompt(true), Some(""));
+}
+
+/// SW-F405 E2: `phi = 0` or `alpha = 0` is NAG off for every reader of the request: validation,
+/// resolution and `active_nag` (which admission prices from). The other fields of an inactive config
+/// are not checked, but a non-finite number is still refused.
+#[test]
+fn inactive_nag_is_off_for_validation_resolution_and_active_nag() {
+    let request = |phi, tau, alpha, negative_prompt: &str| GenerationRequest {
+        features: FeatureParams {
+            nag: Some(crate::NagConfig {
+                negative_prompt: negative_prompt.into(),
+                phi,
+                tau,
+                alpha,
+            }),
+            ..Default::default()
+        },
+        ..base_req()
+    };
+    let with_nag = Capabilities {
+        nag: Some(crate::NagCapability::new(1.0, 1.0)),
+        ..caps()
+    };
+    for route in [&with_nag, &caps()] {
+        for req in [
+            request(0.0, 2.5, 0.25, " "),
+            request(4.0, 25.0, 0.0, "blur"),
+        ] {
+            assert!(req.active_nag().is_none());
+            assert_eq!(route.resolve_nag(&req).unwrap(), None);
+            route.validate_request("m", &req).unwrap();
+        }
+        for req in [
+            request(f32::NAN, 2.5, 0.25, "blur"),
+            request(f32::NAN, 2.5, 0.0, "blur"),
+        ] {
+            assert!(route.resolve_nag(&req).is_err());
+            assert!(route.validate_request("m", &req).is_err());
+        }
+    }
+    let active = request(4.0, 2.5, 0.25, " ");
+    assert!(with_nag.resolve_nag(&active).is_err());
+    assert!(with_nag.validate_request("m", &active).is_err());
 }
 
 // ---- Prompted audio editing (sc-12847) -------------------------------------------------

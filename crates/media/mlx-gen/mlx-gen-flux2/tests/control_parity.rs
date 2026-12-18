@@ -16,7 +16,8 @@
 use mlx_gen::testing::max_abs_diff;
 use mlx_gen::weights::Weights;
 use mlx_gen_flux2::{
-    Flux2Config, Flux2ControlBranch, Flux2ControlTransformer, Flux2Transformer, CONTROL_IN_DIM,
+    Flux2Config, Flux2ControlBranch, Flux2ControlTransformer, Flux2ForwardInputs, Flux2Nag,
+    Flux2Transformer, CONTROL_IN_DIM,
 };
 use mlx_rs::ops::{abs, array_eq, max};
 use mlx_rs::Array;
@@ -252,5 +253,109 @@ fn scale_nonzero_injects_and_stays_finite() {
     crate::model_inference_device::record_model_inference_device();
     println!(
         "MODEL_INFERENCE_BODY_COMPLETED control_parity::scale_nonzero_injects_and_stays_finite"
+    );
+}
+
+/// NAG through the whole FLUX.2 DiT (SW-7518), on the edit layout `[target, references]` and the
+/// control route: a negative caption equal to the prompt reproduces the unguided forward, a distinct
+/// one moves it, and NAG with active PAG or the reference K/V cache is refused.
+#[ignore = "model inference; explicit model-proof workflow"]
+#[test]
+fn nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides() {
+    use mlx_gen::attention::AttentionPlan;
+    use mlx_gen::gen_core::NagConfig;
+    use mlx_gen_flux2::chunk::MemoryConfig;
+
+    let f = Fixture::load();
+    let cfg = tiny_config();
+    let config = NagConfig {
+        negative_prompt: "blurry".into(),
+        ..Default::default()
+    };
+    let target_rows = f.hidden.shape()[1];
+    // The edit image stream: the target, then a 2-token reference grid at t = 10.
+    let reference = filled(&[1, 2, cfg.in_channels as i32], 0.8, 2.3);
+    let hidden = mlx_rs::ops::concatenate_axis(&[&f.hidden, &reference], 1).unwrap();
+    let img_ids =
+        mlx_rs::ops::concatenate_axis(&[&f.img_ids, &mlx_gen_flux2::prepare_grid_ids(1, 2, 10)], 1)
+            .unwrap();
+    let negative = filled(&[1, 2, cfg.joint_attention_dim as i32], 0.9, 3.1);
+    let negative_ids = mlx_gen_flux2::prepare_text_ids(2);
+    let inputs = Flux2ForwardInputs {
+        hidden_states: &hidden,
+        encoder_hidden_states: &f.encoder,
+        img_ids: &img_ids,
+        txt_ids: &f.txt_ids,
+        timestep: TS,
+        guidance: None,
+    };
+    let base = |nag: Option<(&Array, &Array)>, pag: Option<(&[u32], i32)>| {
+        f.base.forward_with_mem_pag(
+            &inputs,
+            None,
+            &MemoryConfig::OFF,
+            AttentionPlan::UNBOUNDED,
+            None,
+            pag,
+            nag.map(|(negative, negative_ids)| Flux2Nag {
+                negative,
+                negative_ids,
+                target_rows,
+                config: &config,
+            }),
+        )
+    };
+    let unguided = base(None, None).unwrap();
+    let identical = base(Some((&f.encoder, &f.txt_ids)), None).unwrap();
+    let drift = max_abs_diff(&unguided, &identical);
+    assert!(drift < 1e-4, "identical negative caption drifted {drift}");
+    let guided = base(Some((&negative, &negative_ids)), None).unwrap();
+    assert_eq!(guided.shape(), unguided.shape());
+    let moved = max_abs_diff(&unguided, &guided);
+    assert!(
+        moved > 100.0 * drift.max(f32::EPSILON),
+        "a distinct negative caption must guide: moved {moved}, identical drift {drift}"
+    );
+    assert!(base(Some((&negative, &negative_ids)), Some((&[0], target_rows))).is_err());
+
+    // The control route: the branch reads the positive caption, NAG guides the base DiT.
+    let control = |nag: Option<(&Array, &Array)>| {
+        f.control
+            .forward_with_mem_pag_options(
+                &f.hidden,
+                &f.encoder,
+                &f.img_ids,
+                &f.txt_ids,
+                TS,
+                None,
+                &f.control_context,
+                0.8,
+                &MemoryConfig::OFF,
+                AttentionPlan::UNBOUNDED,
+                None,
+                None,
+                nag.map(|(negative, negative_ids)| Flux2Nag {
+                    negative,
+                    negative_ids,
+                    target_rows,
+                    config: &config,
+                }),
+            )
+            .unwrap()
+    };
+    let control_unguided = control(None);
+    let control_drift = max_abs_diff(&control_unguided, &control(Some((&f.encoder, &f.txt_ids))));
+    assert!(
+        control_drift < 1e-4,
+        "control identical caption drifted {control_drift}"
+    );
+    let control_moved = max_abs_diff(
+        &control_unguided,
+        &control(Some((&negative, &negative_ids))),
+    );
+    assert!(control_moved > 100.0 * control_drift.max(f32::EPSILON));
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED control_parity::nag_identical_caption_reproduces_the_unguided_forward_and_a_distinct_one_guides"
     );
 }

@@ -6,8 +6,10 @@
 //! context; `depth` × [AdaLN-Zero self-attention, **unmodulated** cross-attention masked by the
 //! text attention mask, AdaLN-Zero MLP]; AdaLN final layer; unpatchify.
 
-use gen_backend::{ActivationKind, LayerBackend, NormDtype, PatchOrder};
+use gen_backend::{ActivationKind, AttentionPlan, AttnNag, LayerBackend, NormDtype, PatchOrder};
 use gen_core::error::Error as CoreError;
+use gen_core::nag::NagLayout;
+use gen_core::NagConfig;
 use gen_core_checkpoint::supra2::{timestep_features, Supra2Config};
 
 /// LayerNorm epsilon matching the frozen upstream `SupraDiT` checkpoint.
@@ -39,6 +41,43 @@ pub struct SupraDitParts<B: LayerBackend> {
     pub final_linear: B::Linear,
     pub final_adaln: B::Linear,
 }
+
+/// The NAG negative text of one Supra2 forward: the raw Flan-T5 negative context
+/// `[1 | B, Mn, ctx_dim]`, its additive key mask `[1 | B, 1, 1, Mn]`, the resolved controls, and the
+/// attention plan carrying the request's attention budget. Only the text
+/// cross-attention of every block reads it; self-attention keeps its own SDPA callback and the
+/// timestep/AdaLN path never sees it.
+pub struct SupraNagText<'a, T> {
+    pub context: &'a T,
+    pub mask: &'a T,
+    pub config: &'a NagConfig,
+    pub plan: AttentionPlan<'a>,
+}
+
+impl<T> Clone for SupraNagText<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for SupraNagText<'_, T> {}
+
+/// [`SupraNagText`] after `ctx_proj`, broadcast to the forward's batch: what one block's
+/// cross-attention packs after the positive context.
+pub struct SupraBlockNag<'a, T> {
+    pub context: &'a T,
+    pub mask: &'a T,
+    pub config: &'a NagConfig,
+    pub plan: AttentionPlan<'a>,
+}
+
+impl<T> Clone for SupraBlockNag<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for SupraBlockNag<'_, T> {}
 
 struct Block<B: LayerBackend> {
     qkv: B::Linear,
@@ -74,6 +113,7 @@ impl<B: LayerBackend> Block<B> {
         c: &B::Tensor,
         ctx: &B::Tensor,
         mask: &B::Tensor,
+        nag: Option<SupraBlockNag<'_, B::Tensor>>,
     ) -> Result<B::Tensor, B::Error> {
         run_block_linears_with_sdpa(
             b,
@@ -90,10 +130,12 @@ impl<B: LayerBackend> Block<B> {
             c,
             ctx,
             mask,
+            nag,
             &mut |q, k, v, m| b.sdpa_bhsd(q, k, v, None, m),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_with_sdpa<S>(
         &self,
         b: &B,
@@ -101,6 +143,7 @@ impl<B: LayerBackend> Block<B> {
         c: &B::Tensor,
         ctx: &B::Tensor,
         mask: &B::Tensor,
+        nag: Option<SupraBlockNag<'_, B::Tensor>>,
         sdpa: &mut S,
     ) -> Result<B::Tensor, B::Error>
     where
@@ -126,6 +169,7 @@ impl<B: LayerBackend> Block<B> {
             c,
             ctx,
             mask,
+            nag,
             sdpa,
         )
     }
@@ -147,6 +191,26 @@ pub fn run_block_parts_with_sdpa<B: LayerBackend, S>(
 where
     S: FnMut(&B::Tensor, &B::Tensor, &B::Tensor, Option<&B::Tensor>) -> Result<B::Tensor, B::Error>,
 {
+    run_block_parts_with_sdpa_nag(b, parts, heads, x, c, ctx, mask, None, sdpa)
+}
+
+/// [`run_block_parts_with_sdpa`] with the NAG negative text bound on the block's text
+/// cross-attention (see [`SupraBlockNag`]).
+#[allow(clippy::too_many_arguments)]
+pub fn run_block_parts_with_sdpa_nag<B: LayerBackend, S>(
+    b: &B,
+    parts: &SupraBlockParts<B::Linear>,
+    heads: usize,
+    x: &B::Tensor,
+    c: &B::Tensor,
+    ctx: &B::Tensor,
+    mask: &B::Tensor,
+    nag: Option<SupraBlockNag<'_, B::Tensor>>,
+    sdpa: &mut S,
+) -> Result<B::Tensor, B::Error>
+where
+    S: FnMut(&B::Tensor, &B::Tensor, &B::Tensor, Option<&B::Tensor>) -> Result<B::Tensor, B::Error>,
+{
     run_block_linears_with_sdpa(
         b,
         &parts.qkv,
@@ -162,6 +226,7 @@ where
         c,
         ctx,
         mask,
+        nag,
         sdpa,
     )
 }
@@ -182,6 +247,7 @@ fn run_block_linears_with_sdpa<B: LayerBackend, S>(
     c: &B::Tensor,
     ctx: &B::Tensor,
     mask: &B::Tensor,
+    nag: Option<SupraBlockNag<'_, B::Tensor>>,
     sdpa: &mut S,
 ) -> Result<B::Tensor, B::Error>
 where
@@ -202,8 +268,27 @@ where
     // Cross-attention on the text context: plain LayerNorm, no modulation, no gate.
     let normed = b.layer_norm_no_affine(&x, LN_EPS, NormDtype::Native)?;
     let q = b.split_heads(&b.apply_linear(q_lin, &normed)?, heads)?;
-    let [k, v] = b.split_kv(&b.apply_linear(kv_lin, ctx)?, heads)?;
-    let cross = b.merge_heads(&sdpa(&q, &k, &v, Some(mask))?)?;
+    let cross = match nag {
+        None => {
+            let [k, v] = b.split_kv(&b.apply_linear(kv_lin, ctx)?, heads)?;
+            sdpa(&q, &k, &v, Some(mask))?
+        }
+        // NAG: the keys and values are the positive context followed by the negative context,
+        // the queries are computed once, and the shared op guides the latent rows.
+        Some(nag) => {
+            let text = b.cat(&[ctx, nag.context], 1)?;
+            let [k, v] = b.split_kv(&b.apply_linear(kv_lin, &text)?, heads)?;
+            let keys_mask = b.cat(&[mask, nag.mask], 3)?;
+            let layout =
+                NagLayout::cross(b.dims(&q)?[2], b.dims(ctx)?[1], b.dims(nag.context)?[1])?;
+            let guided = AttnNag {
+                layout: &layout,
+                config: nag.config,
+            };
+            b.sdpa_bhsd_nag(&q, &k, &v, None, Some(&keys_mask), guided, nag.plan)?
+        }
+    };
+    let cross = b.merge_heads(&cross)?;
     let x = b.add(&x, &b.apply_linear(cross_proj, &cross)?)?;
 
     // MLP, AdaLN-Zero gated.
@@ -393,13 +478,32 @@ impl<B: LayerBackend> SupraDit<B> {
         ctx: &B::Tensor,
         mask: &B::Tensor,
     ) -> Result<B::Tensor, B::Error> {
+        self.forward_nag(z, t_features, ctx, mask, None)
+    }
+
+    /// [`Self::forward`] with the NAG negative text bound on every block's text cross-attention.
+    pub fn forward_nag(
+        &self,
+        z: &B::Tensor,
+        t_features: &B::Tensor,
+        ctx: &B::Tensor,
+        mask: &B::Tensor,
+        nag: Option<SupraNagText<'_, B::Tensor>>,
+    ) -> Result<B::Tensor, B::Error> {
         let b = &self.backend;
-        self.forward_with_blocks(z, t_features, ctx, mask, |mut x, cond, ctx, mask| {
-            for block in &self.blocks {
-                x = block.run(b, &x, cond, ctx, mask)?;
-            }
-            Ok(x)
-        })
+        self.forward_with_blocks_nag(
+            z,
+            t_features,
+            ctx,
+            mask,
+            nag,
+            |mut x, cond, ctx, mask, nag| {
+                for block in &self.blocks {
+                    x = block.run(b, &x, cond, ctx, mask, nag)?;
+                }
+                Ok(x)
+            },
+        )
     }
 
     /// Resident forward using a custom SDPA callback (e.g., request-scoped attention chunking).
@@ -409,6 +513,28 @@ impl<B: LayerBackend> SupraDit<B> {
         t_features: &B::Tensor,
         ctx: &B::Tensor,
         mask: &B::Tensor,
+        sdpa: S,
+    ) -> Result<B::Tensor, B::Error>
+    where
+        S: FnMut(
+            &B::Tensor,
+            &B::Tensor,
+            &B::Tensor,
+            Option<&B::Tensor>,
+        ) -> Result<B::Tensor, B::Error>,
+    {
+        self.forward_with_sdpa_nag(z, t_features, ctx, mask, None, sdpa)
+    }
+
+    /// [`Self::forward_with_sdpa`] with the NAG negative text bound on every block's text
+    /// cross-attention; `sdpa` still runs the self-attention.
+    pub fn forward_with_sdpa_nag<S>(
+        &self,
+        z: &B::Tensor,
+        t_features: &B::Tensor,
+        ctx: &B::Tensor,
+        mask: &B::Tensor,
+        nag: Option<SupraNagText<'_, B::Tensor>>,
         mut sdpa: S,
     ) -> Result<B::Tensor, B::Error>
     where
@@ -420,12 +546,19 @@ impl<B: LayerBackend> SupraDit<B> {
         ) -> Result<B::Tensor, B::Error>,
     {
         let b = &self.backend;
-        self.forward_with_blocks(z, t_features, ctx, mask, |mut x, cond, ctx, mask| {
-            for block in &self.blocks {
-                x = block.run_with_sdpa(b, &x, cond, ctx, mask, &mut sdpa)?;
-            }
-            Ok(x)
-        })
+        self.forward_with_blocks_nag(
+            z,
+            t_features,
+            ctx,
+            mask,
+            nag,
+            |mut x, cond, ctx, mask, nag| {
+                for block in &self.blocks {
+                    x = block.run_with_sdpa(b, &x, cond, ctx, mask, nag, &mut sdpa)?;
+                }
+                Ok(x)
+            },
+        )
     }
 
     /// Forward with caller-driven block execution (used by streamed `BlockStack` execution).
@@ -439,6 +572,31 @@ impl<B: LayerBackend> SupraDit<B> {
     ) -> Result<B::Tensor, B::Error>
     where
         F: FnOnce(B::Tensor, &B::Tensor, &B::Tensor, &B::Tensor) -> Result<B::Tensor, B::Error>,
+    {
+        self.forward_with_blocks_nag(z, t_features, ctx, mask, None, |x, cond, ctx, mask, _| {
+            run_blocks(x, cond, ctx, mask)
+        })
+    }
+
+    /// [`Self::forward_with_blocks`] with the NAG negative text: `run_blocks` receives it projected
+    /// by `ctx_proj` and broadcast to the batch, for every block's text cross-attention.
+    pub fn forward_with_blocks_nag<F>(
+        &self,
+        z: &B::Tensor,
+        t_features: &B::Tensor,
+        ctx: &B::Tensor,
+        mask: &B::Tensor,
+        nag: Option<SupraNagText<'_, B::Tensor>>,
+        run_blocks: F,
+    ) -> Result<B::Tensor, B::Error>
+    where
+        F: FnOnce(
+            B::Tensor,
+            &B::Tensor,
+            &B::Tensor,
+            &B::Tensor,
+            Option<SupraBlockNag<'_, B::Tensor>>,
+        ) -> Result<B::Tensor, B::Error>,
     {
         let b = &self.backend;
         let c = &self.config;
@@ -460,7 +618,36 @@ impl<B: LayerBackend> SupraDit<B> {
             &b.silu(&b.apply_linear(&self.t_mlp0, t_features)?)?,
         )?;
         let ctx = b.apply_linear(&self.ctx_proj, ctx)?;
-        let x = run_blocks(x, &cond, &ctx, mask)?;
+        let nag_text = nag
+            .map(|nag| -> Result<_, B::Error> {
+                let batch = dims[0];
+                let context = b.apply_linear(&self.ctx_proj, nag.context)?;
+                let rows = b.dims(&context)?[0];
+                let (context, mask) = if rows == batch {
+                    (context, nag.mask.clone())
+                } else if rows == 1 {
+                    (
+                        b.repeat(&context, &[batch, 1, 1])?,
+                        b.repeat(nag.mask, &[batch, 1, 1, 1])?,
+                    )
+                } else {
+                    return Err(CoreError::Msg(format!(
+                        "supra2 NAG: {rows} negative context rows for a batch of {batch}"
+                    ))
+                    .into());
+                };
+                Ok((context, mask, nag.config, nag.plan))
+            })
+            .transpose()?;
+        let block_nag = nag_text
+            .as_ref()
+            .map(|(context, mask, config, plan)| SupraBlockNag {
+                context,
+                mask,
+                config,
+                plan: *plan,
+            });
+        let x = run_blocks(x, &cond, &ctx, mask, block_nag)?;
         let m = b.modulation_project(&self.final_adaln, &cond, 2)?;
         let normed = b.adaln_layer_no_affine(&x, &m[0], &m[1], LN_EPS, NormDtype::Native)?;
         let x = b.apply_linear(&self.final_linear, &normed)?;

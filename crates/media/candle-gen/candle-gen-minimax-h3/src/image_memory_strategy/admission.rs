@@ -220,6 +220,8 @@ pub struct ImageRequestShape {
     /// Whether a denoising-step curve re-mixes the slots, which holds their blurred rows as well
     /// ([`gen_core_h3::h3_image_refmod::image_step_curve_bytes`]).
     pub step_curve: bool,
+    /// Bound on the tokens of an active NAG request's negative prompt; `None` without NAG.
+    pub nag_prompt_tokens: Option<u32>,
 }
 
 impl ImageRequestShape {
@@ -233,6 +235,7 @@ impl ImageRequestShape {
             references: Vec::new(),
             refmods: Vec::new(),
             step_curve: false,
+            nag_prompt_tokens: None,
         }
     }
 
@@ -270,6 +273,10 @@ impl ImageRequestShape {
                 .collect(),
             refmods: slots.refmod_grids(),
             step_curve: slots.step_curve().is_some(),
+            nag_prompt_tokens: req.active_nag().map(|nag| {
+                // Tokens hold at least one byte each; the same bound SceneWorks prices with.
+                (nag.negative_prompt.len() + 64).min(contract::MAX_PROMPT_TOKENS) as u32
+            }),
         })
     }
 
@@ -290,6 +297,13 @@ pub struct ImageRequestRows {
     pub image_rows: u64,
     /// Text rows: the prompt plus every reference's merged vision block and label.
     pub text_rows: u64,
+    /// Rows of a NAG request's negative caption: an edit's vision blocks and labels, which it shares
+    /// with the positive caption, then its own prompt; `0` without NAG.
+    pub negative_rows: u64,
+    /// Rows the negative caption adds to the packed DiT sequence and runs through the conditioner:
+    /// its prompt alone; `0` without NAG. They are in neither [`Self::text_rows`] nor
+    /// [`Self::sequence_rows`].
+    pub negative_prompt_rows: u64,
     /// DiT token rows of each reference's VAE copy.
     pub reference_rows: Vec<u64>,
     /// DiT token rows of each RefMod slot.
@@ -312,11 +326,12 @@ impl ImageRequestRows {
         let mut reference_rows = Vec::with_capacity(shape.references.len());
         let mut reference_pixels = Vec::with_capacity(shape.references.len());
         let mut vision_patches = Vec::with_capacity(shape.references.len());
-        let mut text_rows = shape
+        let prompt_rows = shape
             .prompt_tokens
             .map_or(contract::MAX_PROMPT_TOKENS as u64, |n| {
                 u64::from(n).min(contract::MAX_PROMPT_TOKENS as u64)
             });
+        let mut vision_rows = 0;
         for &(w, h) in &shape.references {
             let (vw, vh) = contract::reference_vae_size(w, h);
             let (lh, lw) = contract::reference_latent_grid(vw, vh, (2, 2));
@@ -325,13 +340,17 @@ impl ImageRequestRows {
             let (sw, sh) = contract::reference_vision_size(w, h);
             let patches = u64::from(sw / VISION_PATCH) * u64::from(sh / VISION_PATCH);
             vision_patches.push(patches);
-            text_rows += patches / contract::VISION_MERGE_TOKENS as u64 + LABEL_TOKENS_BOUND;
+            vision_rows += patches / contract::VISION_MERGE_TOKENS as u64 + LABEL_TOKENS_BOUND;
         }
         Self {
             canvas,
             output,
             image_rows: tokens(canvas.0, canvas.1),
-            text_rows,
+            text_rows: prompt_rows + vision_rows,
+            negative_rows: shape
+                .nag_prompt_tokens
+                .map_or(0, |n| u64::from(n) + vision_rows),
+            negative_prompt_rows: shape.nag_prompt_tokens.map_or(0, u64::from),
             reference_rows,
             refmod_rows: shape
                 .refmods
@@ -357,6 +376,31 @@ impl ImageRequestRows {
     fn has_references(&self) -> bool {
         !self.reference_rows.is_empty()
     }
+}
+
+/// The Generator's `request_nag_workspace_bytes` (SW-7522): the NAG bytes [`estimate`] adds to its
+/// largest phase, denoise, at the rows `req` renders (the generation canvas, each reference's own
+/// VAE copy, every RefMod slot). The caller's predicted peak is NAG-off — `MemoryGeometry` carries
+/// no negative caption — so the whole increment is reported. `None` for NAG absent, `phi` 0 or
+/// `alpha` 0, before the request's geometry is read.
+pub fn request_nag_workspace_bytes(
+    capabilities: &gen_core::Capabilities,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    let Some(config) = capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    if !config.is_active() {
+        return Ok(None);
+    }
+    let rows = ImageRequestRows::of(&ImageRequestShape::from_request(req)?);
+    Ok(Some(gen_core_h3::h3_image_nag::image_nag_workspace_bytes(
+        rows.canvas,
+        rows.text_rows,
+        rows.negative_rows,
+        rows.negative_prompt_rows,
+        rows.slot_rows(),
+    )))
 }
 
 /// The text encoder's shape, read from its own `config.json`.
@@ -713,8 +757,10 @@ fn estimate_at(
     // --- 2. conditioning --------------------------------------------------------------------------
     let te_weights = facts.te.peak_bytes(streamed.then_some(1));
     let d = facts.te_dims;
+    // A NAG request's two captions run one after the other; the negative prompt runs alone.
+    let caption_rows = rows.text_rows.max(rows.negative_prompt_rows);
     let te_work = block_working_bytes(
-        rows.text_rows,
+        caption_rows,
         d.hidden,
         d.heads,
         d.kv_heads,
@@ -723,14 +769,17 @@ fn estimate_at(
         f32_bytes,
         budget,
     )?;
+    // The finished context of the other NAG caption, which every phase up to the DiT carries too.
+    let negative_context = mul(mul(rows.negative_rows, facts.dit_text_dim)?, f32_bytes)?;
     phases.push(ImagePhaseBytes {
         phase: ImagePhase::Conditioning,
         device_bytes: add_all([
             te_weights,
             te_work,
+            negative_context,
             facts.te_decode,
             grounded,
-            crate::memory_strategy::text_fp8_work(&facts.te_fp8, false, rows.text_rows)?,
+            crate::memory_strategy::text_fp8_work(&facts.te_fp8, false, caption_rows)?,
         ])?,
         // Both routes prepare the host-packed encoder; the streamed one keeps it there.
         host_bytes: add_all([facts.te_prepare_host, reference_pixels_host])?,
@@ -751,6 +800,7 @@ fn estimate_at(
             device_bytes: add_all([
                 tiled_encode_bytes(facts, largest)?,
                 context,
+                negative_context,
                 reference_latents,
             ])?,
             host_bytes: reference_pixels_host,
@@ -813,9 +863,29 @@ fn estimate_at(
     } else {
         0
     };
+    // The packed negative prompt rows and the second attention call, on the canvas that is
+    // rendered.
+    let nag = if rows.negative_prompt_rows > 0 {
+        let workspace = contract::minimax_h3_image_nag_capability()
+            .workspace
+            .expect("the H3-Image NAG capability has a workspace");
+        add_all([
+            negative_context,
+            workspace.incremental_workspace_bytes(
+                rows.canvas.0,
+                rows.canvas.1,
+                1,
+                rows.text_rows,
+                rows.negative_prompt_rows,
+                rows.slot_rows(),
+            ),
+        ])?
+    } else {
+        0
+    };
     phases.push(ImagePhaseBytes {
         phase: ImagePhase::Denoise,
-        device_bytes: add_all([dit, facts.adapter_resident, sampler, step_curve])?,
+        device_bytes: add_all([dit, facts.adapter_resident, sampler, step_curve, nag])?,
         host_bytes: add_all([
             if streamed {
                 facts.dit_prepare_host.max(facts.dit_retained_host)
@@ -1931,6 +2001,86 @@ mod tests {
                 0
             };
             assert_eq!(a.device_bytes, b.device_bytes + added, "{:?}", a.phase);
+        }
+    }
+
+    #[test]
+    fn nag_rows_are_priced_and_an_inactive_config_prices_nothing() {
+        use gen_core::{Image, NagConfig};
+        let request = |references: usize, phi: Option<f32>| {
+            let image = Image {
+                width: 1024,
+                height: 1024,
+                pixels: vec![0; 1024 * 1024 * 3],
+            };
+            let mut req = GenerationRequest {
+                // Rendered on the 2048 x 2048 canvas.
+                width: 1024,
+                height: 1024,
+                conditioning: vec![Conditioning::MultiReference {
+                    images: vec![image; references],
+                }],
+                ..Default::default()
+            };
+            req.features.nag = phi.map(|phi| NagConfig {
+                negative_prompt: "blur".into(),
+                phi,
+                ..Default::default()
+            });
+            req
+        };
+        let shape = |references: usize, phi: Option<f32>| {
+            ImageRequestShape::from_request(&request(references, phi)).unwrap()
+        };
+        let capabilities = gen_core::Capabilities {
+            nag: Some(candle_gen::gen_core::h3_image::minimax_h3_image_nag_capability()),
+            ..Default::default()
+        };
+        let seam = |references: usize, phi: Option<f32>| {
+            request_nag_workspace_bytes(&capabilities, &request(references, phi)).unwrap()
+        };
+        let c = contract(LoadShape::DeferredMaterialization);
+        let facts = shipped_scale_facts(0);
+        let selection = selection(&c, MemoryStrategy::BoundedTransformerResidency);
+        for (references, vision_rows, slot_rows) in [(0, 0, 0), (1, 1024 + 16, 1024)] {
+            assert_eq!(shape(references, Some(0.0)), shape(references, None));
+            let ordinary = shape(references, None);
+            let guided = shape(references, Some(4.0));
+            assert_eq!(guided.nag_prompt_tokens, Some(4 + 64));
+            // The admitted sequence is the ordinary one; the added rows are priced below.
+            assert_eq!(
+                ImageRequestRows::of(&guided).sequence_rows(),
+                ImageRequestRows::of(&ordinary).sequence_rows()
+            );
+            let with = estimate(&c, &facts, &guided, &selection).unwrap();
+            let without = estimate(&c, &facts, &ordinary, &selection).unwrap();
+
+            // The caption shares an edit's vision rows; only its prompt is packed.
+            let rows = ImageRequestRows::of(&guided);
+            let negative = 4 + 64;
+            assert_eq!(
+                (rows.negative_rows, rows.negative_prompt_rows),
+                (negative + vision_rows, negative)
+            );
+            let context = (negative + vision_rows) * 5120 * 4;
+            let packed = (4096 + vision_rows) + slot_rows + 4096 + negative;
+            let workspace = packed * 6 * 7168 * 4
+                + negative * (12 * 7168 + 3 * 14_336 + 5120) * 4
+                + 128 * 7168 * 8 * 4;
+            for (a, b) in with.phases.iter().zip(&without.phases) {
+                let added = match a.phase {
+                    ImagePhase::VisionTower | ImagePhase::Decode => 0,
+                    ImagePhase::Conditioning | ImagePhase::ReferenceEncode => context,
+                    ImagePhase::Denoise => context + workspace,
+                };
+                assert_eq!(a.device_bytes, b.device_bytes + added, "{:?}", a.phase);
+                assert_eq!(a.host_bytes, b.host_bytes, "{:?}", a.phase);
+            }
+            // The Generator seam reports exactly the largest phase increment (denoise), at the
+            // 2048 x 2048 canvas rendered for a 1024 x 1024 request; NAG off reports nothing.
+            assert_eq!(seam(references, Some(4.0)), Some(context + workspace));
+            assert_eq!(seam(references, Some(0.0)), None);
+            assert_eq!(seam(references, None), None);
         }
     }
 }

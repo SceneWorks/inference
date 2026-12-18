@@ -165,7 +165,8 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
                 ..Default::default()
             },
             denoiser: candle_gen::gen_core::ModelBinding::family_model(
-                candle_gen::gen_core::FamilyModelSpec::new("scail2_14b_dit"),
+                candle_gen::gen_core::FamilyModelSpec::new("scail2_14b_dit")
+                    .with_nag(scail2_nag_capability()),
             ),
             latent_codec: candle_gen::gen_core::LatentCodecDeclaration {
                 codec_id: Some("wan_z16_video_vae"),
@@ -868,7 +869,62 @@ fn capture_scail2_execution(
             loaded_adapter_count,
             "candle-gen-scail2/src/pipeline.rs",
         );
-        run(progress).map(gen_core::GenerationReport::from_output)
+        let output = run(progress)?;
+        let mut report = gen_core::GenerationReport::from_output(output);
+        report.nag = scail2_nag_report(descriptor, req)?;
+        Ok(report)
+    })
+}
+
+/// SCAIL-2's NAG on its DiT text cross-attention (SW-7522): the shared route declaration, CFG off
+/// at guidance 1.0, one 14B Wan DiT workspace.
+pub fn scail2_nag_capability() -> gen_core::NagCapability {
+    gen_core_family::wan_nag::scail2_nag_capability()
+}
+
+/// The NAG receipt of a finished render: every denoise step of every window ran NAG.
+fn scail2_nag_report(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<gen_core::NagExecutionReport>> {
+    let Some(config) = descriptor.capabilities.resolve_nag(req)? else {
+        return Ok(None);
+    };
+    let negative = String::new();
+    let job = scail2_job(descriptor, req, &negative).map_err(gen_core::Error::from)?;
+    let windows = crate::generate::job_segments(&job)?.len();
+    let steps = job.steps.saturating_mul(windows);
+    Ok(Some(config.execution_report(
+        u32::try_from(steps).unwrap_or(u32::MAX),
+    )))
+}
+
+/// Map the request conditioning onto a [`Scail2Job`].
+fn scail2_job<'a>(
+    descriptor: &ModelDescriptor,
+    req: &'a GenerationRequest,
+    negative_prompt: &'a str,
+) -> CResult<Scail2Job<'a>> {
+    let (characters, driving, (width, height)) = registered_inputs(descriptor, req)?;
+    Ok(Scail2Job {
+        prompt: &req.prompt,
+        negative_prompt,
+        width,
+        height,
+        reference: characters.primary,
+        additional: characters.additional,
+        driving_frames: driving.frames,
+        driving_masks: driving.mask,
+        replace_flag: replace_flag_for_request(req),
+        seed: req.seed.unwrap_or_else(gen_core::default_seed),
+        steps: req.steps.unwrap_or(DEFAULT_STEPS) as usize,
+        shift: req.scheduler_shift.unwrap_or(DEFAULT_SHIFT) as f64,
+        guidance: req.guidance.unwrap_or(DEFAULT_GUIDANCE) as f64,
+        sampler: Sampler::parse(req.sampler.as_deref()),
+        fps: req.fps.unwrap_or(DEFAULT_FPS),
+        segment_len: SEGMENT_LEN,
+        segment_overlap: SEGMENT_OVERLAP,
+        nag: descriptor.capabilities.resolve_nag(req)?,
     })
 }
 
@@ -908,6 +964,11 @@ pub(crate) fn compile_video_plan(
     registered_layout(req).map(Some)
 }
 
+/// Candle's windowing: full windows plus a shortened causal tail ([`crate::generate::job_segments`]).
+/// The one source of the tail: the price, the plan layout, and the rendered windows all read it.
+pub(crate) const SEGMENT_TAIL: gen_core_family::scail2::SegmentTail =
+    gen_core_family::scail2::SegmentTail::AlignedRemainder;
+
 fn registered_layout(req: &GenerationRequest) -> gen_core::Result<gen_core::VideoPlanLayout> {
     let descriptor = descriptor();
     reject_zero_steps(MODEL_ID, req)?;
@@ -915,11 +976,32 @@ fn registered_layout(req: &GenerationRequest) -> gen_core::Result<gen_core::Vide
     descriptor.capabilities.validate_request(MODEL_ID, req)?;
     let (characters, driving, size) = registered_inputs(&descriptor, req)?;
     gen_core_family::scail2::video_layout(
-        gen_core_family::scail2::SegmentTail::AlignedRemainder,
+        SEGMENT_TAIL,
         candle_gen::default_memory_budget_domain(),
         size,
         1 + characters.additional.len(),
         driving,
+    )
+}
+
+/// SW-7522: the extra bytes an active NAG request adds, priced at the geometry this provider
+/// renders rather than the raw request. The canvas comes from [`registered_inputs`] (a `0x0`
+/// request resolves from the first driving frame onto the 32 lattice), the frames from the driving
+/// clip cut into this backend's windows, and the reference rows from the packed characters and
+/// half-resolution poses the DiT carries beside the target. Inactive NAG costs nothing and
+/// resolves nothing.
+fn scail2_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    gen_core_family::scail2::request_nag_workspace_bytes(
+        &descriptor.capabilities,
+        req,
+        SEGMENT_TAIL,
+        || {
+            let (characters, driving, size) = registered_inputs(descriptor, req)?;
+            Ok((size, 1 + characters.additional.len(), driving))
+        },
     )
 }
 
@@ -1007,10 +1089,17 @@ impl Generator for Scail2 {
         &self.descriptor
     }
 
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> gen_core::Result<Option<u64>> {
+        scail2_nag_workspace_bytes(&self.descriptor, req)
+    }
+
     fn validate(&self, req: &GenerationRequest) -> gen_core::Result<()> {
-        // Gate on `req.memory`, as SVD does. Running the exact Resident envelope for *every*
-        // request hard-rejected the documented `0x0` resolve-from-clip sentinel and the multi-
-        // character Reference/Mask pairs this pipeline still accepts.
+        // Gate on `req.memory`, as the since-retired SVD did. Running the exact Resident envelope
+        // for *every* request hard-rejected the documented `0x0` resolve-from-clip sentinel and the
+        // multi-character Reference/Mask pairs this pipeline still accepts.
         if req.memory.is_some() {
             let memory = self.memory_strategy.as_ref().ok_or_else(|| {
                 gen_core::Error::Unsupported(format!(
@@ -1035,6 +1124,7 @@ impl Generator for Scail2 {
         self.descriptor
             .capabilities
             .validate_request(self.descriptor.id, req)?;
+        self.descriptor.capabilities.resolve_nag(req)?;
         // The shared floor can validate an explicit size but cannot see what the `0×0` sentinel
         // resolves to. Bound that driving-frame geometry here so preflight and render agree.
         resolve_pre_flight_size(req).map_or(Ok(()), |(width, height)| {
@@ -1365,27 +1455,8 @@ impl Scail2 {
         observer: Option<&mut dyn gen_core::PhaseObserver>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> CResult<GenerationOutput> {
-        let (characters, driving, (width, height)) = registered_inputs(&self.descriptor, req)?;
         let neg = req.negative_prompt.clone().unwrap_or_default();
-        let job = Scail2Job {
-            prompt: &req.prompt,
-            negative_prompt: &neg,
-            width,
-            height,
-            reference: characters.primary,
-            additional: characters.additional,
-            driving_frames: driving.frames,
-            driving_masks: driving.mask,
-            replace_flag: replace_flag_for_request(req),
-            seed: req.seed.unwrap_or_else(gen_core::default_seed),
-            steps: req.steps.unwrap_or(DEFAULT_STEPS) as usize,
-            shift: req.scheduler_shift.unwrap_or(DEFAULT_SHIFT) as f64,
-            guidance: req.guidance.unwrap_or(DEFAULT_GUIDANCE) as f64,
-            sampler: Sampler::parse(req.sampler.as_deref()),
-            fps: req.fps.unwrap_or(DEFAULT_FPS),
-            segment_len: SEGMENT_LEN,
-            segment_overlap: SEGMENT_OVERLAP,
-        };
+        let job = scail2_job(&self.descriptor, req, &neg)?;
         let te_cfg = TextEncoderConfig::umt5_xxl();
         let staged = crate::memory_strategy::staged_from_memory(req.memory);
         let block_window = crate::memory_strategy::transformer_window_from_memory(req.memory)?;
@@ -2507,6 +2578,51 @@ mod tests {
         );
     }
 
+    /// SW-7522: SCAIL-2 declares NAG on its DiT with CFG off at guidance 1.0. CFG on (explicitly
+    /// or by the route default) and PAG refuse with a typed error, phi 0 / alpha 0 resolve to no
+    /// guidance, and a job carrying NAG with CFG on is refused before any work.
+    #[test]
+    fn scail2_declares_nag_and_refuses_cfg_and_pag() {
+        let d = descriptor();
+        assert_eq!(d.capabilities.nag, Some(scail2_nag_capability()));
+        assert_eq!(
+            DEFAULT_GUIDANCE,
+            gen_core_family::wan_nag::SCAIL2_DEFAULT_GUIDANCE,
+            "the shared declaration carries this route's default"
+        );
+        let request = |guidance: Option<f32>| GenerationRequest {
+            prompt: "a dancer".into(),
+            guidance,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(d
+            .capabilities
+            .resolve_nag(&request(Some(1.0)))
+            .unwrap()
+            .is_some());
+        assert!(d.capabilities.resolve_nag(&request(Some(5.0))).is_err());
+        assert!(d.capabilities.resolve_nag(&request(None)).is_err());
+        let mut pag = request(Some(1.0));
+        pag.features.pag = Some(gen_core::PagConfig {
+            scale: 1.5,
+            ..Default::default()
+        });
+        assert!(d.capabilities.resolve_nag(&pag).is_err());
+        let mut off = request(Some(1.0));
+        off.features.nag.as_mut().unwrap().phi = 0.0;
+        assert!(d.capabilities.resolve_nag(&off).unwrap().is_none());
+        let mut off = request(Some(1.0));
+        off.features.nag.as_mut().unwrap().alpha = 0.0;
+        assert!(d.capabilities.resolve_nag(&off).unwrap().is_none());
+    }
+
     #[test]
     fn descriptor_surface() {
         let d = descriptor();
@@ -3187,5 +3303,269 @@ mod tests {
             matches!(err, CandleError::Unsupported(_)),
             "expected Unsupported, got {err:?}"
         );
+    }
+
+    // -------------------------------------------------------------------------------------------
+    // SW-7522: active NAG is priced at the geometry this provider renders. Weights-free: the price
+    // is arithmetic over the provider's own resolver and windowing.
+    // -------------------------------------------------------------------------------------------
+
+    /// A `width` x `height` request with active NAG (CFG off), `characters` ordered character
+    /// pairs and a `frames`-frame driving clip whose frames are `clip`. Stub pixels: the resolver
+    /// reads only geometry.
+    fn nag_request(
+        width: u32,
+        height: u32,
+        clip: (u32, u32),
+        frames: usize,
+        characters: usize,
+    ) -> GenerationRequest {
+        let mut conditioning = Vec::new();
+        for _ in 0..characters {
+            conditioning.push(Conditioning::Reference {
+                image: img(64, 64),
+                strength: None,
+            });
+            conditioning.push(Conditioning::Mask { image: img(64, 64) });
+        }
+        conditioning.push(Conditioning::ControlClip {
+            frames: vec![img(clip.0, clip.1); frames],
+            mask: vec![img(clip.0, clip.1); frames],
+            masking_strength: 1.0,
+            start_frame: 0,
+            mode: Default::default(),
+        });
+        GenerationRequest {
+            prompt: "a dancer".into(),
+            width,
+            height,
+            count: 1,
+            guidance: Some(1.0),
+            video_mode: Some("animation".into()),
+            conditioning,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn nag_price(req: &GenerationRequest) -> gen_core::Result<Option<u64>> {
+        let priced = scail2_nag_workspace_bytes(&descriptor(), req);
+        // The trait seam the worker calls is this function.
+        assert_eq!(
+            format!("{priced:?}"),
+            format!("{:?}", unloaded().request_nag_workspace_bytes(req))
+        );
+        priced
+    }
+
+    /// The declared workspace at `size` with `frames` target frames and `reference_rows` beside.
+    fn nag_expected(size: (u32, u32), frames: u32, reference_rows: u64) -> u64 {
+        scail2_nag_capability()
+            .incremental_workspace_bytes(size.0, size.1, Some(frames), 1, 512, 512, reference_rows)
+            .unwrap()
+    }
+
+    /// Half-resolution pose rows of one latent frame at 832x480: (240 / 16) x (416 / 16).
+    const POSE_ROWS_832X480: u64 = 15 * 26;
+
+    #[test]
+    fn nag_prices_the_auto_sized_canvas_resolved_from_the_driving_clip() {
+        let workspace = gen_core_family::wan_nag::WAN_14B_NAG_WORKSPACE;
+        let auto = nag_request(0, 0, (832, 480), 45, 1);
+        let priced = nag_price(&auto).unwrap().expect("active NAG is priced");
+        assert_eq!(
+            nag_price(&nag_request(832, 480, (832, 480), 45, 1)).unwrap(),
+            Some(priced),
+            "0x0 renders the clip's 832x480"
+        );
+        // 12 latent frames of 1,560 target rows; one canvas of character rows plus 12
+        // half-resolution pose frames beside them.
+        assert_eq!(workspace.frame_target_rows(832, 480), 1_560);
+        assert_eq!(
+            workspace.frame_target_rows(416, 240),
+            POSE_ROWS_832X480,
+            "pose rows"
+        );
+        let reference_rows = 1_560 + 12 * POSE_ROWS_832X480;
+        assert_eq!(
+            priced,
+            workspace.incremental_target_workspace_bytes(18_720, 1, 512, 512, reference_rows)
+        );
+        assert_eq!(priced, nag_expected((832, 480), 45, reference_rows));
+        // The trait default priced the 0x0 canvas as one row per latent frame (12 target rows).
+        let mut framed = nag_request(0, 0, (832, 480), 45, 1);
+        framed.frames = Some(45);
+        let default = gen_core::nag_request_workspace_bytes(
+            &descriptor().capabilities,
+            &framed,
+            gen_core::NagRequestShape::of(&framed),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            default,
+            workspace.incremental_target_workspace_bytes(12, 1, 512, 512, 1),
+            "the default priced 12 target rows and one reference row"
+        );
+        assert!(priced > default);
+    }
+
+    #[test]
+    fn nag_prices_the_clip_when_frames_is_unset() {
+        let unset = nag_request(832, 480, (832, 480), 45, 1);
+        assert_eq!(unset.frames, None);
+        let priced = nag_price(&unset)
+            .expect("an unset clip length is the driving clip's, never an error")
+            .expect("active NAG is priced");
+        let mut set = nag_request(832, 480, (832, 480), 45, 1);
+        set.frames = Some(45);
+        assert_eq!(nag_price(&set).unwrap(), Some(priced));
+        assert_eq!(
+            priced,
+            nag_expected((832, 480), 45, 1_560 + 12 * POSE_ROWS_832X480)
+        );
+    }
+
+    #[test]
+    fn nag_prices_one_window_of_a_long_clip() {
+        let window = nag_price(&nag_request(832, 480, (832, 480), SEGMENT_LEN, 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            window,
+            nag_expected((832, 480), 81, 1_560 + 21 * POSE_ROWS_832X480)
+        );
+        for frames in [82usize, 120, 157, 161, 200, 400] {
+            assert_eq!(
+                nag_price(&nag_request(832, 480, (832, 480), frames, 1)).unwrap(),
+                Some(window),
+                "{frames} driving frames run windows of at most {SEGMENT_LEN}"
+            );
+            let segments = gen_core_family::scail2::resolve_segments(
+                SEGMENT_TAIL,
+                gen_core::MemoryGeometry {
+                    width: 832,
+                    height: 480,
+                    frames: frames as u32,
+                    batch: 1,
+                    reference_count: 1,
+                },
+                SEGMENT_LEN,
+                SEGMENT_OVERLAP,
+            )
+            .unwrap();
+            assert!(
+                segments
+                    .iter()
+                    .all(|segment| segment.identity.geometry.frames as usize <= SEGMENT_LEN),
+                "{frames}: the aligned-remainder tail is never larger than the window"
+            );
+            assert_eq!(segments[0].identity.geometry.frames as usize, SEGMENT_LEN);
+        }
+        // 200 frames: two full windows and a shortened 45-frame causal tail.
+        let tail = gen_core_family::scail2::resolve_segments(
+            SEGMENT_TAIL,
+            gen_core::MemoryGeometry {
+                width: 832,
+                height: 480,
+                frames: 200,
+                batch: 1,
+                reference_count: 1,
+            },
+            SEGMENT_LEN,
+            SEGMENT_OVERLAP,
+        )
+        .unwrap();
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail[2].identity.geometry.frames, 45);
+    }
+
+    #[test]
+    fn nag_prices_an_off_lattice_auto_size_at_the_aligned_canvas() {
+        let auto = nag_price(&nag_request(0, 0, (850, 500), 45, 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            nag_price(&nag_request(832, 480, (850, 500), 45, 1)).unwrap(),
+            Some(auto)
+        );
+        assert_eq!(
+            auto,
+            nag_expected((832, 480), 45, 1_560 + 12 * POSE_ROWS_832X480)
+        );
+    }
+
+    #[test]
+    fn nag_prices_every_character_canvas() {
+        let one = nag_price(&nag_request(832, 480, (832, 480), 45, 1))
+            .unwrap()
+            .unwrap();
+        let two = nag_price(&nag_request(832, 480, (832, 480), 45, 2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            two,
+            nag_expected((832, 480), 45, 2 * 1_560 + 12 * POSE_ROWS_832X480),
+            "a second character packs one more canvas of reference rows"
+        );
+        assert!(two > one);
+        // Replacement consumes exactly one character: it prices like animation, and a second
+        // pair is the provider's own refusal.
+        let mut replacement = nag_request(832, 480, (832, 480), 45, 1);
+        replacement.video_mode = Some("replacement".into());
+        assert_eq!(nag_price(&replacement).unwrap(), Some(one));
+        let mut crowded = nag_request(832, 480, (832, 480), 45, 2);
+        crowded.video_mode = Some("replacement".into());
+        let refused = nag_price(&crowded).unwrap_err().to_string();
+        assert!(
+            refused.contains("too many reference/mask pairs"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn inactive_nag_costs_nothing_and_resolves_nothing() {
+        let mut absent = nag_request(0, 0, (832, 480), 45, 1);
+        absent.features.nag = None;
+        absent.guidance = None;
+        let mut phi = nag_request(0, 0, (832, 480), 45, 1);
+        phi.features.nag.as_mut().unwrap().phi = 0.0;
+        let mut alpha = nag_request(0, 0, (832, 480), 45, 1);
+        alpha.features.nag.as_mut().unwrap().alpha = 0.0;
+        for req in [absent, phi, alpha] {
+            assert_eq!(nag_price(&req).unwrap(), None);
+            // No geometry is resolved: the same request without its clip is still free.
+            let mut bare = req.clone();
+            bare.conditioning.pop();
+            assert_eq!(nag_price(&bare).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn a_request_the_provider_refuses_returns_the_nag_provider_error() {
+        let mut no_clip = nag_request(0, 0, (832, 480), 45, 1);
+        no_clip.conditioning.pop();
+        let provider = gen_core::Error::from(
+            registered_inputs(&descriptor(), &no_clip)
+                .map(|_| ())
+                .expect_err("SCAIL-2 needs a driving clip"),
+        )
+        .to_string();
+        assert!(provider.contains("ControlClip"), "{provider}");
+        assert_eq!(nag_price(&no_clip).unwrap_err().to_string(), provider);
+        // An auto size the provider refuses, and NAG the route refuses (CFG on).
+        let over = nag_price(&nag_request(0, 0, (3840, 2160), 45, 1))
+            .unwrap_err()
+            .to_string();
+        assert!(over.contains("advertised size envelope"), "{over}");
+        let mut cfg = nag_request(832, 480, (832, 480), 45, 1);
+        cfg.guidance = Some(5.0);
+        assert!(nag_price(&cfg).is_err());
     }
 }

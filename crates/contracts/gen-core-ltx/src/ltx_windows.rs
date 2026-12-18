@@ -182,6 +182,9 @@ pub struct LtxWindowPlan {
 
 impl LtxWindowPlan {
     pub fn new(req: &GenerationRequest, job: &VideoWindowRequest) -> Result<Self> {
+        if req.active_nag().is_some() {
+            return Err(unsupported("continuous video windows do not support active Normalized Attention Guidance (NAG); disable NAG"));
+        }
         if job.total_frames == 0
             || job.total_frames > MAX_TIMELINE_FRAMES
             || job.overlap_frames >= job.window_frames

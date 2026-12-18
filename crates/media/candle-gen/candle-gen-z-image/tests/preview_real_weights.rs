@@ -765,9 +765,10 @@ fn the_control_routes_preview_their_target_latent() {
     ] {
         // Each mode has TWO lanes, and they are different functions, not a flag on one: a resident model
         // takes `generate_turbo` / `generate_base`, while a request-scoped `stage_residency` load leaves
-        // the transformer absent and routes through `generate_staged` → `denoise_turbo_with` /
-        // `denoise_base_with`. Both are shipped, both are user-reachable from the worker, and each carries
-        // its own emission — so all four are rendered rather than the two default ones.
+        // the transformer absent and routes through `generate_staged`, which loads each phase on its own.
+        // Both lanes then run the shared `denoise_control` loops. Both are shipped and user-reachable from
+        // the worker, with different residency around the denoise, so all four are rendered rather than
+        // the two default ones.
         for staged in [false, true] {
             let label = &format!("{mode}{}", if staged { "-staged" } else { "-resident" });
             eprintln!("── {label}: {}² × {steps} steps", pose.width);

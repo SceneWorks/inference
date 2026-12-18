@@ -126,8 +126,8 @@ pub use model::{
     RENDER_PLAN_REGISTRATION, TURBO_MODEL_ID, TURBO_RENDER_PLAN_REGISTRATION,
 };
 pub use pipeline::{
-    create_noise, decode_rgb, decode_rgba, denoise, denoise_reported, encode_prompt,
-    encode_references, joint_branch, joint_images, joint_layout, pack_latents,
+    create_noise, decode_rgb, decode_rgba, denoise, denoise_reported, denoise_reported_with_nag,
+    encode_prompt, encode_references, joint_branch, joint_images, joint_layout, pack_latents,
     prepare_conditioning_references, rgba_to_rgb_over_white, text_rows, unpack_latents,
     DenoiseInputs, DenoiseReport, EvaluationPath, JointBranch, KvCacheMode, KvCachePath,
     ModelEvaluation, PromptBranch, ReferenceConditioning,
@@ -142,8 +142,8 @@ pub use text_encoder::{
 };
 pub use training::{load_trainer, QwenImage21Trainer, TRAINER_ID};
 pub use transformer::{
-    JointLayout, PrefixKvCache, QwenImage21Transformer, Segment, BLOCK_ADAPTER_TARGETS,
-    GLOBAL_ADAPTER_TARGETS,
+    nag_cached_prefix_layout, JointLayout, NagGuide, NegativePrefix, PrefixKvCache,
+    QwenImage21Transformer, Segment, BLOCK_ADAPTER_TARGETS, GLOBAL_ADAPTER_TARGETS,
 };
 pub use vae::QwenImage21Vae;
 

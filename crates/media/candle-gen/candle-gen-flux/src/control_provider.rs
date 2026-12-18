@@ -84,7 +84,7 @@ fn complete_control_image(
     on_progress: &mut dyn FnMut(Progress),
     run: impl FnOnce(&mut dyn FnMut(Progress)) -> Result<Image>,
 ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-    complete_control_image_with_pag(cancel, route, on_progress, |progress| {
+    complete_control_image_with_pag(cancel, route, None, on_progress, |progress| {
         Ok((run(progress)?, None))
     })
 }
@@ -92,6 +92,7 @@ fn complete_control_image(
 fn complete_control_image_with_pag(
     cancel: &CancelFlag,
     route: &'static str,
+    nag: Option<candle_gen::gen_core::NagExecutionReport>,
     on_progress: &mut dyn FnMut(Progress),
     run: impl FnOnce(
         &mut dyn FnMut(Progress),
@@ -105,6 +106,7 @@ fn complete_control_image_with_pag(
             candle_gen::gen_core::GenerationOutput::Images(vec![image]),
         );
         report.pag = pag;
+        report.nag = nag;
         Ok(report)
     })
 }
@@ -118,13 +120,42 @@ fn resolve_control_pag(
     descriptor.capabilities.resolve_pag(descriptor.id, &pag_req)
 }
 
-fn resolve_control_pag_report(
+/// The guidance features of a control request, as its typed request carries them.
+fn guidance_request(req: &Flux1ControlRequest) -> GenerationRequest {
+    let mut typed = GenerationRequest {
+        guidance: Some(req.guidance),
+        ..Default::default()
+    };
+    typed.features.pag = req.pag.clone();
+    typed.features.nag = req.nag.clone();
+    typed
+}
+
+/// Active NAG of a control request, refused with active PAG like on the base route.
+fn resolve_control_nag(
+    req: &Flux1ControlRequest,
+) -> candle_gen::gen_core::Result<Option<&candle_gen::gen_core::NagConfig>> {
+    control_descriptor()
+        .capabilities
+        .resolve_nag(&guidance_request(req))?;
+    Ok(req.nag.as_ref().filter(|nag| nag.is_active()))
+}
+
+fn resolve_control_reports(
     req: &Flux1ControlRequest,
     plan: &RenderPlan,
-) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::PagExecutionReport>> {
+) -> candle_gen::gen_core::Result<(
+    Option<candle_gen::gen_core::PagExecutionReport>,
+    Option<candle_gen::gen_core::NagExecutionReport>,
+)> {
     let total_steps = u32::try_from(plan.denoise_sigmas().len().saturating_sub(1))
         .map_err(|_| candle_gen::gen_core::Error::Unsupported("step count overflow".into()))?;
-    Ok(resolve_control_pag(req)?.map(|pag| pag.execution_report(total_steps)))
+    let pag = resolve_control_pag(req)?.map(|pag| pag.execution_report(total_steps));
+    let nag = control_descriptor()
+        .capabilities
+        .resolve_nag(&guidance_request(req))?
+        .map(|nag| nag.execution_report(total_steps));
+    Ok((pag, nag))
 }
 
 #[cfg(test)]
@@ -212,6 +243,8 @@ pub struct Flux1ControlRequest {
     pub preview: PreviewSink,
     /// Optional Perturbed-Attention Guidance configuration for control-conditioned FLUX.1-dev.
     pub pag: Option<candle_gen::gen_core::PagConfig>,
+    /// Optional Normalized Attention Guidance against a negative caption.
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
     /// Cooperative cancellation, checked before each denoise step (the engine contract).
     pub cancel: CancelFlag,
 }
@@ -233,6 +266,7 @@ impl Default for Flux1ControlRequest {
             memory: GenerationMemory::default(),
             preview: PreviewSink::default(),
             pag: None,
+            nag: None,
             cancel: CancelFlag::default(),
         }
     }
@@ -389,7 +423,8 @@ pub(crate) fn route_control() -> candle_gen::gen_core::RouteRecord {
         .low_res_start_forbids_reference_conditioning = false;
     route.structure.denoiser = candle_gen::gen_core::ModelBinding::family_model(
         candle_gen::gen_core::FamilyModelSpec::new("flux1_mmdit")
-            .with_pag(Variant::Dev.pag_capability()),
+            .with_pag(Variant::Dev.pag_capability())
+            .with_nag(crate::nag_capability()),
     );
     route.structure.weight_plan.requires_control_overlay = true;
     route.structure.weight_plan.plan = Some(crate::weight_plan::flux1_control_weight_plan());
@@ -484,6 +519,7 @@ impl candle_gen::gen_core::Generator for Flux1DevControlGenerator {
             memory: req.memory.unwrap_or_default(),
             preview: req.preview.clone(),
             pag: req.features.pag.clone(),
+            nag: req.features.nag.clone(),
             cancel: req.cancel.clone(),
         };
         let mut default_observer = if observer.is_none() {
@@ -511,13 +547,23 @@ impl candle_gen::gen_core::Generator for Flux1DevControlGenerator {
         Ok(())
     }
 
+    /// The report the execution path built, PAG and NAG receipts included. The trait default would
+    /// rebuild a bare report from `generate`'s output and drop them.
+    fn generate_with_report(
+        &self,
+        request: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationReport> {
+        self.generate_with_execution_report(request, on_progress)
+            .map(|completed| completed.generation)
+    }
+
     fn generate(
         &self,
         request: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::GenerationOutput> {
-        self.generate_with_execution_report(request, on_progress)?
-            .generation
+        self.generate_with_report(request, on_progress)?
             .output
             .ok_or_else(|| {
                 candle_gen::gen_core::Error::Msg(
@@ -627,6 +673,7 @@ fn typed_control_request(
         preview: req.preview.clone(),
         features: candle_gen::gen_core::FeatureParams {
             pag: req.pag.clone(),
+            nag: req.nag.clone(),
             ..Default::default()
         },
         cancel: req.cancel.clone(),
@@ -787,10 +834,11 @@ impl Flux1DevControl {
                 "FLUX.1 ControlNet admitted model requires a memory context".into(),
             ));
         }
-        let pag = resolve_control_pag_report(req, plan)?;
+        let (pag, nag) = resolve_control_reports(req, plan)?;
         complete_control_image_with_pag(
             &req.cancel,
             "flux/control_provider/generate",
+            nag,
             on_progress,
             |progress| {
                 let image = self.generate_with_injector_planned_scoped(
@@ -816,10 +864,11 @@ impl Flux1DevControl {
         plan: &RenderPlan,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        let pag = resolve_control_pag_report(req, plan)?;
+        let (pag, nag) = resolve_control_reports(req, plan)?;
         complete_control_image_with_pag(
             &req.cancel,
             "flux/control_provider/generate_with_injector",
+            nag,
             on_progress,
             |progress| {
                 let image = self.generate_with_injector_planned(
@@ -844,10 +893,11 @@ impl Flux1DevControl {
         plan: &RenderPlan,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        let pag = resolve_control_pag_report(req, plan)?;
+        let (pag, nag) = resolve_control_reports(req, plan)?;
         complete_control_image_with_pag(
             &req.cancel,
             "flux/control_provider/generate_with_memory_context",
+            nag,
             on_progress,
             |progress| {
                 let image = self.generate_with_injector_memory_context_planned(
@@ -874,10 +924,11 @@ impl Flux1DevControl {
         plan: &RenderPlan,
         on_progress: &mut dyn FnMut(Progress),
     ) -> candle_gen::gen_core::Result<candle_gen::gen_core::generator::CompletedGeneration> {
-        let pag = resolve_control_pag_report(req, plan)?;
+        let (pag, nag) = resolve_control_reports(req, plan)?;
         complete_control_image_with_pag(
             &req.cancel,
             "flux/control_provider/generate_with_injector_memory_context",
+            nag,
             on_progress,
             |progress| {
                 let image = self.generate_with_injector_memory_context_planned(
@@ -1050,6 +1101,7 @@ impl Flux1DevControl {
             return Err(CandleError::Msg("flux1 control: steps must be >= 1".into()));
         }
         resolve_control_pag(req).map_err(|e| CandleError::Msg(e.to_string()))?;
+        let nag = resolve_control_nag(req)?;
         // sc-9024 (F-040): distinguish "absent" from an explicit 0.0. Only an ABSENT scale (`None`) falls
         // back to the Shakker default; an explicit `Some(x)` is honored verbatim — including `Some(0.0)`,
         // which the engine proves is byte-identical to the base forward ("control off"). The old code
@@ -1060,12 +1112,24 @@ impl Flux1DevControl {
         // Conditioning (seed-independent): text (T5 seq + CLIP pooled) + the packed control latent.
         self.backbone
             .validate_native_vae_request(false, &req.cancel)?;
-        let (t5_emb, clip_emb, heavy, control_latent) = run.encode(|| {
+        let (t5_emb, clip_emb, negative_t5, heavy, control_latent) = run.encode(|| {
             let (t5, clip) = self.backbone.encode_text_with_memory_and_progress(
                 &req.prompt,
                 &req.cancel,
                 on_progress,
             )?;
+            // Active NAG: the raw T5 rows of the negative caption; global conditioning stays positive.
+            let negative_t5 = nag
+                .map(|config| {
+                    self.backbone
+                        .encode_text_with_memory_and_progress(
+                            &config.negative_prompt,
+                            &req.cancel,
+                            on_progress,
+                        )
+                        .map(|(t5, _)| t5)
+                })
+                .transpose()?;
             let heavy = self.backbone.load_heavy(&req.cancel)?;
             let control_latent = self.encode_control_latent(
                 heavy.as_ref(),
@@ -1078,7 +1142,7 @@ impl Flux1DevControl {
             candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                 &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
             )?;
-            Ok::<_, CandleError>((t5, clip, heavy, control_latent))
+            Ok::<_, CandleError>((t5, clip, negative_t5, heavy, control_latent))
         })?;
 
         // candle's get_noise geometry: latent is /8 of a multiple-of-16 request. sc-3673 parity:
@@ -1111,6 +1175,7 @@ impl Flux1DevControl {
                 self.denoise(
                     req,
                     &state,
+                    nag.zip(negative_t5.as_ref()),
                     &control_latent,
                     plan,
                     &run,
@@ -1179,6 +1244,7 @@ impl Flux1DevControl {
         &self,
         req: &Flux1ControlRequest,
         state: &State,
+        nag: Option<(&candle_gen::gen_core::NagConfig, &Tensor)>,
         control_latent: &Tensor,
         render_plan: &RenderPlan,
         run: &RenderRun<'_, '_>,
@@ -1202,13 +1268,24 @@ impl Flux1DevControl {
         let mut eval_idx = 0usize;
         let b_sz = state.img.dim(0)?;
         let guidance_t = Tensor::full(render_plan.guidance(), b_sz, &self.device)?;
-        let prepared = self.backbone.prepare_conditioning(
-            heavy,
-            &state.img,
-            &state.img_ids,
-            &state.txt,
-            &state.txt_ids,
-        )?;
+        let nag = nag
+            .map(|(config, negative)| {
+                self.backbone
+                    .bind_nag(heavy, &state.img_ids, &state.txt_ids, negative, config)
+            })
+            .transpose()?;
+        // The control branch reads only the positive conditioning; the bound negative caption joins
+        // the base DiT's attention.
+        let prepared = self
+            .backbone
+            .prepare_conditioning(
+                heavy,
+                &state.img,
+                &state.img_ids,
+                &state.txt,
+                &state.txt_ids,
+            )?
+            .with_nag(nag);
         candle_gen::run_flow_sampler_spans(
             Some(render_plan.sampler()),
             TimestepConvention::Sigma,
@@ -1479,12 +1556,14 @@ mod tests {
             },
         )
         .unwrap();
-        let pag_report = resolve_control_pag_report(&pag_req, &plan)
+        let pag_report = resolve_control_reports(&pag_req, &plan)
             .unwrap()
+            .0
             .expect("active pag report");
         let pag_completed = complete_control_image_with_pag(
             &cancel,
             "flux/control_provider/generate",
+            None,
             &mut |_| {},
             |_| {
                 candle_gen::execution::runtime(&Device::Cpu, DType::F32);

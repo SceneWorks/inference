@@ -16,12 +16,13 @@
 //!   combines `pred = uncond + scale·(cond − uncond)`. The uncond branch conditions on the
 //!   (empty/negative) prompt's triple-TE embedding. `guidance_scale` defaults to 3.5.
 
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::img2img::{add_noise_by_interpolation, init_time_step, preprocess_init_image};
 use mlx_gen::{
-    run_flow_sampler_with_latent_hook, CancelFlag, FlowMatchEuler, Image, PreviewSink, Progress,
-    Result, SamplerRun, TimestepConvention,
+    run_flow_sampler_with_latent_hook, CancelFlag, Error, FlowMatchEuler, Image, PreviewSink,
+    Progress, Result, SamplerRun, TimestepConvention,
 };
-use mlx_rs::ops::{add, multiply, subtract};
+use mlx_rs::ops::{add, concatenate_axis, multiply, subtract};
 use mlx_rs::{random, Array, Dtype};
 
 use mlx_gen_sdxl::tokenizer::ClipBpeTokenizer;
@@ -29,7 +30,7 @@ use mlx_gen_z_image::vae::Vae;
 
 use crate::loader::{Sd3ClipPad, CLIP_MAX_LENGTH};
 use crate::text::{Sd3Conditioning, Sd3TextEncoders};
-use crate::transformer::Sd3Transformer;
+use crate::transformer::{Sd3Nag, Sd3Transformer};
 
 /// SD3.5 latent channel count.
 pub const LATENT_CHANNELS: i32 = 16;
@@ -494,6 +495,7 @@ pub(crate) fn denoise_planned_with_memory(
     cond: &Sd3Conditioning,
     uncond: Option<&Sd3Conditioning>,
     guidance_scale: f32,
+    nag: Option<&NagConfig>,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
     preview: &PreviewSink,
@@ -503,9 +505,37 @@ pub(crate) fn denoise_planned_with_memory(
     let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
     let sigmas = run.plan().denoise_sigmas();
     let spans = run.plan().denoise_spans();
+    // NAG (SW-7519) runs with CFG off: one forward whose text stream carries `[positive ; negative]`
+    // context rows, the negative riding the `uncond` encode.
+    let nag_context = match (nag, uncond) {
+        (Some(config), Some(negative)) => Some((
+            config,
+            concatenate_axis(&[&cond.context, &negative.context], 1)?,
+        )),
+        (Some(_), None) => {
+            return Err(Error::Msg(
+                "sd3: NAG needs the negative conditioning".into(),
+            ))
+        }
+        (None, _) => None,
+    };
     let predict = |x: &Array, timestep: f32| -> Result<Array> {
         let t = Array::from_slice(&[timestep * NUM_TRAIN_TIMESTEPS], &[1]);
         let window = transformer_window.map(|size| (size, cancel));
+        if let Some((config, context)) = &nag_context {
+            return transformer.forward_guided(
+                x,
+                context,
+                &cond.pooled,
+                &t,
+                attention,
+                window,
+                Some(Sd3Nag {
+                    config,
+                    positive_rows: cond.context.shape()[1],
+                }),
+            );
+        }
         let pred_cond =
             transformer.forward_inference(x, &cond.context, &cond.pooled, &t, attention, window)?;
         match uncond {
@@ -569,6 +599,7 @@ pub(crate) fn denoise_img2img_from_clean_planned_with_memory(
     cond: &Sd3Conditioning,
     uncond: Option<&Sd3Conditioning>,
     guidance_scale: f32,
+    nag: Option<&NagConfig>,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
     preview: &PreviewSink,
@@ -587,6 +618,7 @@ pub(crate) fn denoise_img2img_from_clean_planned_with_memory(
         cond,
         uncond,
         guidance_scale,
+        nag,
         cancel,
         on_progress,
         preview,

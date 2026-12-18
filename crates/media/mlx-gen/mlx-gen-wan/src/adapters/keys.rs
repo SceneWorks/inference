@@ -7,8 +7,9 @@ use mlx_gen::gen_core::adapter_routing::{families, AdapterResolution};
 
 /// Normalize a LoRA module path to the Wan checkpoint's naming (`wan_mlx_native_alias_table`).
 ///
-/// Public because `mlx-gen-krea-realtime`, whose DiT reuses [`crate::WanTransformer`] verbatim,
-/// normalizes Wan-family LoRA keys through it before delegating to the inner Wan host (sc-15015).
+/// Public so a Wan-family host whose DiT reuses [`crate::WanTransformer`] verbatim can normalize
+/// LoRA keys through it before delegating to the inner Wan host (Krea Realtime did, sc-15015, until
+/// its SW-F407 retirement).
 pub fn normalize_wan_key(key: &str) -> String {
     let table = families::wan_mlx_native_alias_table();
     match table.resolve_stem(key, &BTreeMap::new()) {

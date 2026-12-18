@@ -42,10 +42,10 @@ use candle_gen_pid::{PidDecoder, PidEngine};
 use candle_gen_sdxl::ip_adapter::{load_ip_kv_pairs, Resampler, ResamplerConfig};
 use candle_gen_sdxl::weights::Weights;
 use candle_gen_sdxl::{
-    denoise_curated, denoise_ip_multi_control, load_instantid_unet,
+    denoise_curated_nag, denoise_ip_multi_control_nag, load_instantid_unet,
     load_instantid_unet_with_adapters, load_sdxl_controlnet, load_sdxl_vae,
     preprocess_control_image, seeded_prior, seeded_sigma_prior, text_time_ids, ControlContext,
-    ControlNet, Denoiser, EulerAncestralSampler, SdxlConditioner, SdxlVaeDecoder,
+    ControlNet, Denoiser, EulerAncestralSampler, NagText, SdxlConditioner, SdxlVaeDecoder,
     UNet2DConditionModel, PID_BACKBONE,
 };
 
@@ -376,7 +376,7 @@ pub struct InstantIdRequest {
     pub openpose_scale: f32,
     /// Curated unified-sampler selection (epic 7114, sc-7297). `None` (or `euler_ancestral`) keeps
     /// InstantID's bespoke ancestral default byte-exact (N1); a curated [`Solver`] name routes the
-    /// dual-conditioning denoise through [`denoise_curated`] over the SDXL [`DiscreteModelSampling`].
+    /// dual-conditioning denoise through [`candle_gen_sdxl::denoise_curated`] over the SDXL [`DiscreteModelSampling`].
     pub sampler: Option<String>,
     /// Curated σ-schedule selection (epic 7114). `None` ⇒ the discrete default; a [`Scheduler`] name
     /// re-shapes σ over the schedule. A non-default scheduler alone also engages the curated path.
@@ -391,6 +391,10 @@ pub struct InstantIdRequest {
     /// Cooperative cancellation, checked before each denoise step + between phases (the engine
     /// contract every provider honors). `Clone` shares the flag so the caller keeps a cancel handle.
     pub cancel: CancelFlag,
+    /// Normalized Attention Guidance on the UNet's text cross-attention (`None` = off). Resolved by
+    /// the route from the request; NAG replaces classifier-free guidance, so `guidance` must be 1.0.
+    /// The face IP tokens and the ControlNets stay unguided.
+    pub nag: Option<candle_gen::gen_core::NagConfig>,
 }
 
 impl Default for InstantIdRequest {
@@ -410,6 +414,7 @@ impl Default for InstantIdRequest {
             seed: 0,
             use_pid: false,
             cancel: CancelFlag::default(),
+            nag: None,
         }
     }
 }
@@ -514,6 +519,19 @@ impl InstantIdReload {
 }
 
 impl InstantId {
+    /// The request-wide CLIP window count the resident conditioner encodes `prompt` and `negative`
+    /// at (tokenizers only), for the NAG price (SW-7522); `None` while the conditioner is released
+    /// between staged phases.
+    pub(crate) fn common_window_count(
+        &self,
+        prompt: &str,
+        negative: &str,
+    ) -> Option<Result<usize>> {
+        self.conditioner
+            .as_ref()
+            .map(|conditioner| conditioner.common_window_count(prompt, negative))
+    }
+
     fn transition_memory_phase(&self, next: Option<MemoryPhase>) -> Result<()> {
         transition_shared_memory_observer(&self.active_memory_observer, next)
     }
@@ -1303,17 +1321,7 @@ impl InstantId {
 
         // Everything that borrows `&self`, computed into owned values BEFORE the `&mut self.unet`
         // `set_ip_context` (so the disjoint-field borrows don't overlap).
-        let (conditioning, pooled) = candle_gen::gen_core::with_prompt_encoding(
-            on_progress,
-            || -> std::result::Result<_, candle_gen::CandleError> {
-                let (conditioning, pooled) = Self::require(
-                    &self.conditioner,
-                    "dual CLIP conditioner",
-                )?
-                .encode(&req.prompt, &req.negative, cfg_on)?;
-                Ok((conditioning, pooled))
-            },
-        )?;
+        let (conditioning, pooled, nag) = self.encode_text(req, cfg_on, on_progress)?;
         let batch = conditioning.dim(0)?;
         let time_ids = text_time_ids(batch, &self.device, DTYPE)?;
         let face_tokens = self.face_tokens(embedding, cfg_on)?;
@@ -1354,6 +1362,7 @@ impl InstantId {
             &pooled,
             &time_ids,
             &face_tokens, // the IdentityNet cross-attn conditioning = the face tokens
+            nag.as_ref(),
             on_progress,
         )?;
         self.synchronize_phase()?;
@@ -1429,7 +1438,7 @@ impl InstantId {
 
     /// Run the InstantID dual-conditioning denoise — the bespoke ancestral default (byte-exact N1) or,
     /// when the request names a curated sampler/scheduler (epic 7114, sc-7297), the additive
-    /// k-diffusion [`denoise_curated`] over the SDXL [`DiscreteModelSampling`]. BOTH carry the SAME dual
+    /// k-diffusion [`candle_gen_sdxl::denoise_curated`] over the SDXL [`DiscreteModelSampling`]. BOTH carry the SAME dual
     /// conditioning: the IdentityNet (+ OpenPose) ControlNet residuals via `controls` + the face IP
     /// tokens already set on the UNet ([`UNet2DConditionModel::set_ip_context`] — the shared
     /// precondition of `denoise_ip_multi_control` and `denoise_curated`). A curated name only swaps the
@@ -1447,6 +1456,7 @@ impl InstantId {
         pooled: &Tensor,
         time_ids: &Tensor,
         controlnet_encoder: &Tensor,
+        nag: Option<&NagText>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Tensor> {
         candle_gen_sdxl::with_attention_memory(self.active_attention_memory, || {
@@ -1459,9 +1469,44 @@ impl InstantId {
                 pooled,
                 time_ids,
                 controlnet_encoder,
+                nag,
                 on_progress,
             )
         })
+    }
+
+    /// Encode the prompt for one render: the `[negative, prompt]` CFG batch, the single positive row
+    /// with CFG off, or — with NAG — the positive row plus the NAG negative prompt bound as the
+    /// UNet's text cross-attention negative ([`NagText`]). NAG replaces CFG and is refused with it.
+    fn encode_text(
+        &self,
+        req: &InstantIdRequest,
+        cfg_on: bool,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<(Tensor, Tensor, Option<NagText>)> {
+        if req.nag.is_some() && cfg_on {
+            return Err(CandleError::Unsupported(
+                "instantid: NAG requires CFG off (guidance 1.0)".into(),
+            ));
+        }
+        candle_gen::gen_core::with_prompt_encoding(
+            on_progress,
+            || -> std::result::Result<_, candle_gen::CandleError> {
+                let conditioner = Self::require(&self.conditioner, "dual CLIP conditioner")?;
+                match &req.nag {
+                    Some(config) => {
+                        let (conditioning, pooled, nag) =
+                            conditioner.encode_nag(&req.prompt, config, "instantid")?;
+                        Ok((conditioning, pooled, Some(nag)))
+                    }
+                    None => {
+                        let (conditioning, pooled) =
+                            conditioner.encode(&req.prompt, &req.negative, cfg_on)?;
+                        Ok((conditioning, pooled, None))
+                    }
+                }
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1475,6 +1520,7 @@ impl InstantId {
         pooled: &Tensor,
         time_ids: &Tensor,
         controlnet_encoder: &Tensor,
+        nag: Option<&NagText>,
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Tensor> {
         let unet = Self::require(&self.unet, "UNet")?;
@@ -1501,7 +1547,7 @@ impl InstantId {
             let sigmas =
                 candle_gen::resolve_schedule(req.scheduler.as_deref(), &ms, req.steps, &native);
             let prior = seeded_sigma_prior(req.seed, width, height, sigmas[0], &self.device)?;
-            denoise_curated(
+            denoise_curated_nag(
                 unet,
                 Some(sampler_name),
                 &ms,
@@ -1525,6 +1571,7 @@ impl InstantId {
                 None,
                 controls,
                 controlnet_encoder,
+                nag,
             )
         } else {
             // Bespoke ancestral default (byte-exact N1): InstantID's production EulerAncestral over the
@@ -1540,7 +1587,7 @@ impl InstantId {
                 "instantid/ancestral_step_noise",
                 req.seed.wrapping_add(STEP_RNG_SALT),
             ));
-            denoise_ip_multi_control(
+            denoise_ip_multi_control_nag(
                 &d,
                 prior,
                 conditioning,
@@ -1555,6 +1602,7 @@ impl InstantId {
                 &candle_gen::gen_core::PreviewSink::default(),
                 controls,
                 controlnet_encoder,
+                nag,
             )
         }
     }
@@ -1633,17 +1681,7 @@ impl InstantId {
         let side = req.width;
         let cfg_on = req.guidance > 1.0;
 
-        let (conditioning, pooled) = candle_gen::gen_core::with_prompt_encoding(
-            on_progress,
-            || -> std::result::Result<_, candle_gen::CandleError> {
-                let (conditioning, pooled) = Self::require(
-                    &self.conditioner,
-                    "dual CLIP conditioner",
-                )?
-                .encode(&req.prompt, &req.negative, cfg_on)?;
-                Ok((conditioning, pooled))
-            },
-        )?;
+        let (conditioning, pooled, nag) = self.encode_text(req, cfg_on, on_progress)?;
         let batch = conditioning.dim(0)?;
         let time_ids = text_time_ids(batch, &self.device, DTYPE)?;
         let face_tokens = self.face_tokens(embedding, cfg_on)?;
@@ -1716,6 +1754,7 @@ impl InstantId {
             &pooled,
             &time_ids,
             &face_tokens, // both branches' cross-attn conditioning = the face tokens
+            nag.as_ref(),
             on_progress,
         )?;
         self.synchronize_phase()?;

@@ -35,34 +35,6 @@ class RealWeightsDispatchInputTests(unittest.TestCase):
             check=False,
         )
 
-    def test_confirmation_steps_execute_the_exact_script_with_untrusted_input(self):
-        for job in ("mlx-chroma-auxiliary", "mlx-chroma-publish"):
-            with self.subTest(job=job), tempfile.TemporaryDirectory() as directory:
-                step = workflow_step(job, "Validate publication authorization")
-                self.assertEqual(workflow_steps(job)[0], step)
-                self.assertEqual(
-                    step["env"]["CHROMA_PUBLISH_CONFIRMATION"],
-                    "${{ inputs.chroma_publish_confirmation }}",
-                )
-                marker = Path(directory) / "injected"
-                for value in (
-                    f"$(touch {marker})",
-                    f'"; touch {marker}; : "',
-                    "--upload-pack=malicious",
-                    "sc-16462 extra",
-                    "",
-                ):
-                    with self.subTest(value=value):
-                        result = self.run_step(
-                            step, environment={"CHROMA_PUBLISH_CONFIRMATION": value}
-                        )
-                        self.assertNotEqual(result.returncode, 0)
-                        self.assertFalse(marker.exists())
-                result = self.run_step(
-                    step, environment={"CHROMA_PUBLISH_CONFIRMATION": "sc-16462"}
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_revision_rejected_before_any_git_side_effect_and_valid_sha_is_preserved(self):
         step = workflow_step(
             "mlx-memory-evidence-v1",

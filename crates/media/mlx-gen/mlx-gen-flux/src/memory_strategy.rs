@@ -99,7 +99,7 @@ fn is_known_provider(provider_id: &str) -> bool {
 /// Pixels per latent unit on each spatial axis of the autoencoder `loader::load_vae` builds: one
 /// halving per upsampling decoder block of `VaeDecoderConfig::default_z_image()` — the very config
 /// handed to `Vae::from_weights` — so three of the four up-blocks give the x8 (SC-22667: this was
-/// a bare `8` beside the loader rather than read off it). Shared with `mlx-gen-chroma`, which
+/// a bare `8` beside the loader rather than read off it). Shared with the retired Chroma crate, which
 /// decodes through the same loader.
 pub fn vae_spatial_scale() -> Option<u32> {
     mlx_gen::architecture_facts::vae_spatial_scale_from_downsamples(
@@ -348,7 +348,7 @@ const CONTROL_COMPONENT_ID: &str = "flux1.control.branch";
 /// * **PiD** — `Resident` passes `load_pid = true`, so the student and its Gemma caption encoder are
 ///   built at load and held; `Sequential` defers to `req.use_pid`, which is a request-scoped
 ///   decision this load-time contract must not charge unconditionally. Priced on the `Resident`
-///   policy only, exactly as mlx-gen-chroma does. `PidEngine::load` prefers Gemma's merged single
+///   policy only, exactly as the retired Chroma crate does. `PidEngine::load` prefers Gemma's merged single
 ///   file and falls back to the shard dir, and neither source is cast.
 /// * **Control** — read only by the `flux1_dev_control` route's own loader
 ///   (`model_control::load_control_transformer_dev`), whose registered footprint is the base

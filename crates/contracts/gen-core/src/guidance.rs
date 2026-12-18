@@ -12,12 +12,13 @@
 //!    reductions take an explicit `(shape, axes)` and return a FULL-shape broadcast result, keeping the
 //!    guidance library itself purely elementwise. gen-core keeps its zero-tensor-dep invariant: the
 //!    reference impl is over `Vec<f32>`; real backends supply MLX/candle impls (sc-7439/7440).
-//! 3. The guidance library — [`cfg()`], [`cfg_rescale`], and the full APG surface ([`MomentumBuffer`],
-//!    [`normalized_guidance`], [`normalized_guidance_chain`], [`apg_delta`]) lifted backend-neutrally
-//!    from Lens (`mlx-gen-lens/src/schedule.rs`) and Bernini (`mlx-gen-bernini/src/guidance.rs`)
-//!    (sc-7438). CFG++ (`cfg_pp`) is realized at the sampler layer ([`crate::sampling::cfgpp`]), not
-//!    here — its "combine" is the plain guided output plus the unconditional estimate forwarded to the
-//!    solver, so it needs none of these reductions.
+//! 3. The guidance library — [`cfg()`], [`cfg_rescale`], and the full APG surface
+//!    ([`MomentumBuffer`], [`normalized_guidance`], [`normalized_guidance_chain`], [`apg_delta`])
+//!    lifted backend-neutrally from Lens and Bernini (sc-7438; both providers have since been
+//!    retired, SW-F384 / SW-F407, and the surface stays here as the shared backend-neutral
+//!    implementation). CFG++ (`cfg_pp`) is realized at the sampler layer
+//!    ([`crate::sampling::cfgpp`]), not here — its "combine" is the plain guided output plus the
+//!    unconditional estimate forwarded to the solver, so it needs none of these reductions.
 
 use serde::{Deserialize, Serialize};
 
@@ -477,7 +478,7 @@ pub fn boogu_guided_negated_velocity<L: LatentOps>(
 }
 
 // =================================================================================================
-// APG — the full Bernini surface (port of mlx-gen-bernini/src/guidance.rs).
+// APG — the full surface originally ported from the (since-retired) Bernini provider.
 // =================================================================================================
 
 /// Persistent momentum accumulator for one APG stream (mirrors upstream `MomentumBuffer`). Allocate
@@ -930,69 +931,6 @@ fn sum_over_broadcast(data: &[f32], shape: &[usize], axes: &[i32]) -> Result<Vec
         .collect())
 }
 
-/// Backend dtype and L1 reductions used by normalized attention guidance.
-pub trait NagOps: GuidanceOps {
-    fn nag_shape_matches(&self, x: &Self::Latent, shape: &[usize]) -> bool;
-    fn float32(&self, x: &Self::Latent) -> Result<Self::Latent>;
-    fn cast_like(&self, x: &Self::Latent, like: &Self::Latent) -> Result<Self::Latent>;
-    fn channel_l1(&self, x: &Self::Latent, shape: &[usize]) -> Result<Self::Latent>;
-}
-
-/// Equations 7–10 of Chen et al. (arXiv:2505.21179). Each row contains the
-/// concatenated attention heads of one target query, before gating or output projection.
-pub fn normalized_attention_guidance<L: NagOps>(
-    ops: &L,
-    positive: &L::Latent,
-    negative: &L::Latent,
-    shape: &[usize],
-    config: &crate::NagConfig,
-) -> Result<L::Latent> {
-    config
-        .validate()
-        .map_err(|e| crate::Error::Msg(e.to_string()))?;
-    if !config.is_active() {
-        return Ok(positive.clone());
-    }
-    if shape.is_empty()
-        || shape.contains(&0)
-        || !ops.nag_shape_matches(positive, shape)
-        || !ops.nag_shape_matches(negative, shape)
-    {
-        return Err(crate::Error::Msg(
-            "NAG requires matching nonempty attention shapes".into(),
-        ));
-    }
-    let pos = ops.float32(positive)?;
-    let delta = ops.sub(&pos, &ops.float32(negative)?)?;
-    let guided = ops.axpy(1.0, &pos, config.phi, &delta)?;
-    drop(delta);
-    let pos_norm = ops.clamp_min(&ops.channel_l1(&pos, shape)?, f32::EPSILON)?;
-    let guided_norm = ops.clamp_min(&ops.channel_l1(&guided, shape)?, f32::EPSILON)?;
-    let ratio = ops.div(&guided_norm, &pos_norm)?;
-    let scale = ops.div(&ops.clamp_max(&ratio, config.tau)?, &ratio)?;
-    let normalized = ops.mul(&guided, &scale)?;
-    let result = ops.axpy(config.alpha, &normalized, 1.0 - config.alpha, &pos)?;
-    ops.cast_like(&result, positive)
-}
-
-impl NagOps for CpuLatentOps {
-    fn nag_shape_matches(&self, x: &Vec<f32>, shape: &[usize]) -> bool {
-        shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) == Some(x.len())
-    }
-    fn float32(&self, x: &Vec<f32>) -> Result<Vec<f32>> {
-        Ok(x.clone())
-    }
-    fn cast_like(&self, x: &Vec<f32>, _: &Vec<f32>) -> Result<Vec<f32>> {
-        Ok(x.clone())
-    }
-    fn channel_l1(&self, x: &Vec<f32>, shape: &[usize]) -> Result<Vec<f32>> {
-        let width = shape[shape.len() - 1];
-        Ok(x.chunks_exact(width)
-            .flat_map(|row| std::iter::repeat_n(row.iter().map(|v| v.abs()).sum::<f32>(), width))
-            .collect())
-    }
-}
-
 impl GuidanceOps for CpuLatentOps {
     fn mul(&self, a: &Vec<f32>, b: &Vec<f32>) -> Result<Vec<f32>> {
         debug_assert_eq!(a.len(), b.len(), "GuidanceOps::mul shape mismatch");
@@ -1093,34 +1031,6 @@ mod tests {
         // Out-of-range axis → typed error, not a panic.
         assert!(sum_over_broadcast(&data, &shape, &[2]).is_err());
         assert!(sum_over_broadcast(&data, &shape, &[-3]).is_err());
-    }
-
-    #[test]
-    fn nag_reduces_concatenated_channels_in_fp32() {
-        let positive = vec![1.0, -2.0, 0.0, 0.0];
-        let negative = vec![0.0, 2.0, 0.0, 0.0];
-        let mut config = crate::NagConfig {
-            negative_prompt: "blur".into(),
-            phi: 2.0,
-            tau: 1.0,
-            alpha: 0.5,
-        };
-        let guided =
-            normalized_attention_guidance(&OPS, &positive, &negative, &[2, 2], &config).unwrap();
-        assert!(guided.iter().all(|v| v.is_finite()));
-        let floor =
-            normalized_attention_guidance(&OPS, &vec![0.0], &vec![1.0], &[1], &config).unwrap();
-        assert_eq!(floor, vec![-0.5 * f32::EPSILON]);
-        assert!(max_abs(&guided, &[0.5 + 4.5 / 13.0, -1.0 - 15.0 / 13.0, 0.0, 0.0]) < 1e-6);
-        assert!(
-            normalized_attention_guidance(&OPS, &positive, &vec![0.0], &[2, 2], &config).is_err()
-        );
-        config.phi = 0.0;
-        let bits = vec![f32::from_bits(0x80000000), 7.0];
-        assert_eq!(
-            normalized_attention_guidance(&OPS, &bits, &vec![], &[], &config).unwrap()[0].to_bits(),
-            bits[0].to_bits()
-        );
     }
 
     #[test]

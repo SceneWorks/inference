@@ -37,7 +37,7 @@ env:
   MODEL_PROOF_SCRIPT: >-
     ${{ inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'scail2-plural-fit' && 'scail2_plural_fit.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'wan-curated-tier1' && 'wan_tier1_comparison.py'
-    || inputs.flux1_pair == 'none' && contains(fromJSON('["mochi-svd-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection) && 'video_tier1_comparison.py'
+    || inputs.flux1_pair == 'none' && contains(fromJSON('["mochi-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection) && 'video_tier1_comparison.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'sga-dec1-pilots' && 'sga_dec1_pilot_comparison.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'sga-terminal-tier2' && 'sga_terminal_comparison.py'
     || inputs.flux1_pair == 'none' && fromJSON(inputs.request).selection == 'sga-adapter-tier1' && 'sga_adapter_comparison.py'
@@ -63,7 +63,7 @@ jobs:
           ref: ${{ github.sha }}
           # Paired video proofs verify their migration base as an ancestor before building; the
           # adapter, terminal and Dec 1 pilot pairs verify their exact ancestor with bounded history.
-          fetch-depth: ${{ (fromJSON(inputs.request).selection == 'wan-curated-tier1' || contains(fromJSON('["mochi-svd-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection)) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
+          fetch-depth: ${{ (fromJSON(inputs.request).selection == 'wan-curated-tier1' || contains(fromJSON('["mochi-tier1","scail2-tier1"]'), fromJSON(inputs.request).selection)) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
           persist-credentials: false
       - name: Install pinned uv on Linux
         if: runner.os == 'Linux'
@@ -93,7 +93,7 @@ jobs:
           from pathlib import Path
           plan = json.loads((Path(os.environ["RUNNER_TEMP"]) / "model-proof-plan.json").read_text())
           setup = plan["asset_setup"]
-          paired = setup in ("wan-curated-tier1", "mochi-svd-tier1", "scail2-tier1")
+          paired = setup in ("wan-curated-tier1", "mochi-tier1", "scail2-tier1")
           fresh_source = paired or plan.get("protocol") == "scail2-plural-fit-v1"
           canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() if fresh_source else b""
           row = {"runner": plan["runner"], "asset_setup": setup, "paired_source": paired, "fresh_source": fresh_source,

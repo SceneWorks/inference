@@ -12,16 +12,16 @@ use super::*;
 pub(crate) const TE_QUANT_BITS: i32 = 8;
 
 /// The effective UMT5 text-encoder quantization for a Wan tier (sc-12831). The DiT is packed on an
-/// MLX-affine tier iff a pre-quantized snapshot manifest is present (`config.quantization`) **or** a
-/// load-time `Q4`/`Q8` `spec.quantize` was requested (`Nvfp4` is candle-only and never reaches the MLX
-/// Wan path — excluded so its `bits()` = 4 is not routed through `mlx quantize`). On such a tier the TE
-/// packs to `TE_QUANT_BITS` (Q8), retiring the residual ~12 GiB f32-TE-encode active peak (sc-12796)
-/// that no further component offload could lower — the epic's binding 5B constraint. On the bf16 tier
-/// this is `None` (the TE stays dense / bit-exact). Shared by the 5B [`Wan`], the A14B [`Wan14b`], and
-/// the VACE paths (`model_vace.rs`) — and, since sc-15203, by `mlx-gen-krea-realtime`, whose Krea
-/// Realtime 14B tiers reuse this same stock-Wan UMT5-XXL encoder and therefore this same Q8 floor.
-/// `pub` for that cross-crate reuse: the floor's rationale (and `TE_QUANT_BITS`) must live in exactly
-/// one place rather than being re-derived per Wan-family provider.
+/// MLX-affine tier iff a pre-quantized snapshot manifest is present (`config.quantization`) **or**
+/// a load-time `Q4`/`Q8` `spec.quantize` was requested (`Nvfp4` is candle-only and never reaches
+/// the MLX Wan path — excluded so its `bits()` = 4 is not routed through `mlx quantize`). On such a
+/// tier the TE packs to `TE_QUANT_BITS` (Q8), retiring the residual ~12 GiB f32-TE-encode active
+/// peak (sc-12796) that no further component offload could lower — the epic's binding 5B
+/// constraint. On the bf16 tier this is `None` (the TE stays dense / bit-exact). Shared by the 5B
+/// [`Wan`], the A14B [`Wan14b`], and the VACE paths (`model_vace.rs`). `pub` for cross-crate reuse
+/// by any Wan-family provider that reuses the stock-Wan UMT5-XXL encoder (Krea Realtime did,
+/// sc-15203, until its SW-F407 retirement): the floor's rationale (and `TE_QUANT_BITS`) must live
+/// in exactly one place rather than being re-derived per Wan-family provider.
 pub fn effective_te_quant(config: &WanModelConfig, load_quant: Option<Quant>) -> Option<WanQuant> {
     let dit_affine_quantized =
         config.quantization.is_some() || matches!(load_quant, Some(Quant::Q4) | Some(Quant::Q8));
@@ -287,6 +287,11 @@ impl Generator for Wan {
         let output = output_res?;
         let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
         report.step_cache = step_cache;
+        report.nag = crate::nag::nag_execution_report(
+            &self.descriptor,
+            req,
+            req.steps.map_or(self.config.sample_steps, |s| s as usize),
+        )?;
         report.adapter_apply_reports = self
             .adapter_reports
             .lock()
@@ -325,6 +330,11 @@ impl Generator for Wan {
             let output = output_res?;
             let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
             report.step_cache = step_cache;
+            report.nag = crate::nag::nag_execution_report(
+                &self.descriptor,
+                req,
+                req.steps.map_or(self.config.sample_steps, |s| s as usize),
+            )?;
             report.adapter_apply_reports = self
                 .adapter_reports
                 .lock()
@@ -340,6 +350,18 @@ impl Generator for Wan {
 
     fn validate(&self, req: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
         self.validate_impl(req).map_err(Into::into)
+    }
+
+    fn request_nag_workspace_bytes(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<u64>> {
+        dense_nag_workspace_bytes(
+            &self.descriptor,
+            &self.config,
+            Ti2vProviderVae::VAE_TILING,
+            req,
+        )
     }
 
     fn generate(

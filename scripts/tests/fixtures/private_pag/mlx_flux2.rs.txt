@@ -1,0 +1,55 @@
+// Verbatim retired private PAG split (SW-F405): crates/media/mlx-gen/mlx-gen-flux2/src/transformer.rs::joint_attention at fcdf5a25a7^.
+/// Joint attention over post-RoPE `[B,H,S,D]` q/k/v, returning `[B, S, H·D]`.
+pub(crate) fn joint_attention(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    head_dim: i32,
+    plan: AttentionPlan<'_>,
+    guidance: JointGuidance<'_>,
+) -> Result<Array> {
+    let scale = (head_dim as f32).powf(-0.5);
+    let policy = || {
+        AttnPolicy::dense()
+            .with_plan(plan)
+            .with_chunk_axis(AttentionChunkAxis::QueryRows)
+            .with_scale(AttnScale::Explicit(scale))
+    };
+    let out = match guidance {
+        JointGuidance::Ordinary => return attention(q, k, v, head_dim, plan),
+        JointGuidance::Pag {
+            text_rows,
+            target_rows,
+        } => {
+            let q_seq = q.shape()[2];
+            let end = (text_rows + target_rows).min(q_seq);
+            let q_text = slice_axis(q, 2, 0, text_rows)?;
+            // `[attended text ; V of every later row]`, of which the target rows are kept.
+            let prefix = slice_axis(
+                &AttentionOp::attend(
+                    AttnInputs::new(&q_text, k, v),
+                    policy().with_perturbation(AttnPerturbation::PagPrefix {
+                        prefix_len: text_rows.max(0) as usize,
+                    }),
+                )?,
+                2,
+                0,
+                end,
+            )?;
+            if q_seq > end {
+                let q_ref = slice_axis(q, 2, end, q_seq - end)?;
+                let refs = sdpa_budgeted_bhsd(&q_ref, k, v, scale, None, plan)?;
+                concatenate_axis(&[&prefix, &refs], 2)?
+            } else {
+                prefix
+            }
+        }
+        JointGuidance::Nag(nag) => {
+            mlx_gen::nag::attend(AttnInputs::new(q, k, v).with_nag(nag), policy())?
+        }
+    };
+    let b = q.shape()[0];
+    Ok(out
+        .transpose_axes(&[0, 2, 1, 3])?
+        .reshape(&[b, -1, q.shape()[1] * head_dim])?)
+}

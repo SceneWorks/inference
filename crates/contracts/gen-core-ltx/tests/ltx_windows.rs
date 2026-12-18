@@ -313,6 +313,23 @@ fn run(
 }
 
 #[test]
+fn continuous_windows_refuse_active_nag_and_accept_neutral_nag() {
+    let workspace = tempfile::tempdir().unwrap();
+    let job = job(workspace.path());
+    let mut req = request();
+    req.features.nag = Some(gen_core::NagConfig {
+        negative_prompt: "blurry".into(),
+        ..Default::default()
+    });
+    let error = LtxWindowPlan::new(&req, &job).unwrap_err();
+    assert!(
+        matches!(error, gen_core::Error::Unsupported(message) if message.contains("disable NAG"))
+    );
+    req.features.nag.as_mut().unwrap().phi = 0.0;
+    assert!(LtxWindowPlan::new(&req, &job).is_ok());
+}
+
+#[test]
 fn absolute_geometry_resolves_partial_final_and_authored_frame() {
     let folder = tempfile::tempdir().unwrap();
     let mut request = request();

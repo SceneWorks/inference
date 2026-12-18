@@ -55,7 +55,8 @@ pub fn generate_with_nag_probe(
         .ok_or_else(|| gen_core::Error::Msg("missing generated image".into()))
 }
 
-fn generate_nag_probe_report(
+/// [`generate_with_nag_probe`] with the whole report, for callers that retain the receipt.
+pub fn generate_nag_probe_report(
     generator: &dyn gen_core::Generator,
     req: &gen_core::GenerationRequest,
     progress: &mut dyn FnMut(gen_core::Progress),

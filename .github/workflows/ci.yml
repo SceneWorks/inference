@@ -310,7 +310,7 @@ jobs:
           -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2
           -p sceneworks-gen-core -p sceneworks-gen-core-testkit
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
-          -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
+          -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris -p sceneworks-gen-core-kandinsky-imagesr
           -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
           --all-targets -- -D warnings
       - name: Test contracts
@@ -320,7 +320,7 @@ jobs:
           -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2
           -p sceneworks-gen-core -p sceneworks-gen-core-testkit
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
-          -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
+          -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris -p sceneworks-gen-core-kandinsky-imagesr
           -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
 
   # The NTFS half of the job above. The testkit's fixture writers size a fixture's tensor payload
@@ -447,7 +447,7 @@ jobs:
           -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2
           -p sceneworks-gen-core -p sceneworks-gen-core-testkit
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
-          -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
+          -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris -p sceneworks-gen-core-kandinsky-imagesr
           -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
           -p candle-llm -p candle-quant-kernels -p candle-checkpoint -p candle-layers -p 'candle-gen*' -p 'candle-audio*'
           -p runtime-cpu -p runtime-catalog
@@ -883,7 +883,7 @@ jobs:
           python3 scripts/ci/run_ci_collection.py -- cargo clippy --locked --keep-going
           -p mlx-llm -p mlx-llm-server -p mlx-layers -p mlx-gen -p 'mlx-gen-*' -p runtime-macos -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2 -p sceneworks-gen-core
           -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry
-          -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris
+          -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris -p sceneworks-gen-core-kandinsky-imagesr
           -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train
           --features runtime-macos/cv --all-targets -- -D warnings
       # sc-27303: the measurement-campaign harness is behind mlx-llm's opt-in `campaign` feature, so
@@ -974,7 +974,7 @@ jobs:
           TEST_SUITE_DEADLINE_SECONDS: 3600
           TEST_SCOPE: ${{ needs.changes.outputs.test_scope }}
         run: |
-          args=$(python3 scripts/ci/test_scope.py select --scope "$TEST_SCOPE" -p mlx-llm -p mlx-llm-server -p mlx-gen -p 'mlx-gen-*' -p runtime-macos -p mlx-layers -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2 -p sceneworks-gen-core -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train)
+          args=$(python3 scripts/ci/test_scope.py select --scope "$TEST_SCOPE" -p mlx-llm -p mlx-llm-server -p mlx-gen -p 'mlx-gen-*' -p runtime-macos -p mlx-layers -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2 -p sceneworks-gen-core -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image -p sceneworks-gen-core-iris -p sceneworks-gen-core-kandinsky-imagesr -p sceneworks-gen-core-ltx -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer -p sceneworks-gen-core-train)
           read -r -a packages <<< "$args"
           if [[ ${#packages[@]} -eq 0 ]]; then
             echo "No package in this step's set is affected by the change; nothing to test."
@@ -1189,6 +1189,19 @@ jobs:
         run: >-
           python3 scripts/ci/run_ci_collection.py -- python3 scripts/ci/test_suites.py audited-safe -- cargo test --locked --no-fail-fast -p candle-gen -p candle-gen-qwen-image-2-1 --features metal
           --test integration
+      # The audited raw NAG attention controls run automatically: both branches take Candle's Metal
+      # SDPA, each with its own keys' mask. Only the controls listed in safe_controls.json execute;
+      # every other candle-layers lib test compiles only. candle-layers maps to macos_metal.
+      - name: Test Candle Metal attention controls
+        if: >-
+          ${{ !cancelled() && steps.mlx_checkout.outcome == 'success'
+          && steps.mlx_versions.outcome == 'success' && steps.mlx_metal.outcome == 'success'
+          && steps.mlx_rust.outcome == 'success' && steps.mlx_prebuilt.outcome == 'success'
+          && steps.mlx_setup.outcome == 'success'
+          && env.CI_COLLECTION_RESOURCE_FAILURE != 'true' && env.CI_COLLECTION_NATIVE_FATAL != 'true' }}
+        run: >-
+          python3 scripts/ci/run_ci_collection.py -- python3 scripts/ci/test_suites.py audited-safe -- cargo test --locked --no-fail-fast -p candle-layers --features metal
+          --lib
       # Epic 16774 E3: the explicit device-harness package now shares the root SDK workspace
       # and Cargo.lock, preserving compiled dependency identity across SDK/capture and relocation.
       # Keep these named package lanes and target directory; --config matches the root profile.

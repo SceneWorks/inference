@@ -121,6 +121,7 @@ origin = mlx_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             context: get("context"),
             t,
             replace_flag,
+            nag: None,
         };
 
         let out = dit.forward(&inputs).unwrap();

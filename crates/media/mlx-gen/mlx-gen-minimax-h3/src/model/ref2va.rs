@@ -92,6 +92,9 @@ impl MiniMaxH3 {
             )?,
         };
         model.prepare_protection(carry, &video_rows, schedule, &req.cancel)?;
+        if let Some((negative, nag)) = prepared.negative.as_ref().zip(req.active_nag()) {
+            model.bind_negative(negative, nag)?;
+        }
         if let Some(request) = req
             .extensions
             .h3
@@ -312,9 +315,13 @@ impl MiniMaxH3 {
         // keyframes are latent-only too (upstream `MiniMaxH3AddGuide` after
         // `MiniMaxH3ReferenceToVideo`); without them the keyframes ground the prompt as in fl2va.
         on_progress(Progress::Loading(mlx_gen::gen_core::LoadPhase::TextEncoder));
-        let (context, text_tags) = match resolution.presentation {
+        // SW-7522: the request's active NAG, `None` when it is off (phi or alpha 0).
+        let resolved_nag = self.descriptor.capabilities.resolve_nag(req)?;
+        let negative_prompt = resolved_nag.map(|nag| nag.negative_prompt.as_str());
+        let (context, text_tags, negative) = match resolution.presentation {
             H3Presentation::References => self.encode_prompt_ref2va(
                 &req.prompt,
+                negative_prompt,
                 &normalized,
                 window,
                 &req.cancel,
@@ -326,6 +333,7 @@ impl MiniMaxH3 {
                     FL2VA_GROUNDED_QWEN3_VL_PHASE,
                     self.encode_prompt_grounded(
                         &req.prompt,
+                        negative_prompt,
                         &refs,
                         window,
                         &req.cancel,
@@ -334,11 +342,18 @@ impl MiniMaxH3 {
                 )?
             }
             H3Presentation::Text => {
-                let context = self.encode_prompt(&req.prompt, window, &req.cancel, on_progress)?;
+                let (context, negative) = self.encode_prompt(
+                    &req.prompt,
+                    negative_prompt,
+                    window,
+                    &req.cancel,
+                    on_progress,
+                )?;
                 let tags = vec![crate::denoise::TEXT_TAG; context.shape()[1] as usize];
-                (context, tags)
+                (context, tags, negative)
             }
         };
+        let negative = prompt::negative_text(&context, &text_tags, negative)?;
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
@@ -612,6 +627,7 @@ impl MiniMaxH3 {
                 audio_channels: reference_audio_channels,
             },
             context,
+            negative,
             video: condition_video,
             audio: condition_audio,
             blurred_video: if blur && !blurred_rows.is_empty() {

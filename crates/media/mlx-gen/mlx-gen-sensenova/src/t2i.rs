@@ -49,7 +49,7 @@ use crate::fm::{
     apply_time_schedule, euler_step, patchify, patchify_channel_first, unpatchify, velocity,
     FmHead, TimestepEmbedder,
 };
-use crate::qwen3::{KvCache, Path, Qwen3Backbone, RopeMask};
+use crate::qwen3::{KvCache, NagGuide, NegativePrefix, Path, Qwen3Backbone, RopeMask};
 use crate::runtime::Sampler;
 use crate::text::{build_neo1_query, image_indexes, text_indexes, tokens, SYSTEM_MESSAGE_FOR_GEN};
 use crate::vision::NeoVisionEmbedder;
@@ -67,7 +67,7 @@ use mlx_llm::primitives::{KvCache as _, SplitMix64};
 ///
 /// The reporter also owns the two **phase boundaries** a consumer segments a run by — the
 /// SceneWorks memory-measurement adapter cuts its conditioning/denoise/decode windows on exactly
-/// these, the same events `mlx-gen-bernini` and `mlx-gen-mage` emit:
+/// these, the same events the other MLX two-stage generators emit:
 ///
 /// * [`Progress::Loading`]`(`[`LoadPhase::Renderer`]`)` opens the **denoise** phase. It is emitted
 ///   by the denoise loops ([`T2iModel::denoise`], [`T2iModel::it2i_denoise`]) after every prefill —
@@ -630,6 +630,7 @@ struct ProductionSenseNovaForward<'a> {
     rm_cond: &'a RopeMask,
     cache_img: Option<(RefCell<&'a mut KvCache>, &'a RopeMask)>,
     cache_uncond: Option<(RefCell<&'a mut KvCache>, &'a RopeMask)>,
+    nag: Option<NagGuide<'a>>,
 }
 
 impl SenseNovaVelocityForward for ProductionSenseNovaForward<'_> {
@@ -640,6 +641,7 @@ impl SenseNovaVelocityForward for ProductionSenseNovaForward<'_> {
 
     fn predict_cond(&self, z: &Array, cond_emb: &Array, t: f32) -> Result<Array> {
         let mut cache = self.cache_cond.borrow_mut();
+        // NAG guides the conditional prediction only; it runs with every CFG branch off.
         self.model.predict_v(
             cond_emb,
             self.rm_cond,
@@ -650,6 +652,7 @@ impl SenseNovaVelocityForward for ProductionSenseNovaForward<'_> {
             self.attention,
             self.transformer_window,
             self.calibration_stream_fault,
+            self.nag,
         )
     }
 
@@ -666,6 +669,7 @@ impl SenseNovaVelocityForward for ProductionSenseNovaForward<'_> {
             self.attention,
             self.transformer_window,
             self.calibration_stream_fault,
+            None,
         )
     }
 
@@ -684,6 +688,7 @@ impl SenseNovaVelocityForward for ProductionSenseNovaForward<'_> {
             self.attention,
             self.transformer_window,
             self.calibration_stream_fault,
+            None,
         )
     }
 
@@ -930,8 +935,9 @@ impl T2iModel {
         attention: AttentionPlan<'_>,
         transformer_window: Option<usize>,
         calibration_stream_fault: bool,
+        nag: Option<NagGuide<'_>>,
     ) -> Result<Array> {
-        let hidden = self.backbone.forward_prepared_memory(
+        let hidden = self.backbone.forward_prepared_guided(
             image_embeds,
             rm,
             Path::Gen,
@@ -940,6 +946,7 @@ impl T2iModel {
             attention,
             transformer_window,
             calibration_stream_fault,
+            nag,
         )?;
         let x_pred = self.fm_head.forward(&hidden)?;
         velocity(&x_pred, z, t, t_eps)
@@ -994,8 +1001,28 @@ impl T2iModel {
         init_noise: Option<&Array>,
         reporter: Option<StepReporter>,
     ) -> Result<T2iOutput> {
-        let (traj, think_text) =
-            self.t2i_run(tokenizer, prompt, width, height, opts, init_noise, reporter)?;
+        self.generate_guided(
+            tokenizer, prompt, width, height, opts, init_noise, reporter, None,
+        )
+    }
+
+    /// [`Self::generate`] with NAG on the conditional prediction: `nag`'s negative prefix comes from
+    /// [`Self::negative_prefix`] for the same prompt, once per render.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_guided(
+        &self,
+        tokenizer: &TextTokenizer,
+        prompt: &str,
+        width: i32,
+        height: i32,
+        opts: &T2iOptions,
+        init_noise: Option<&Array>,
+        reporter: Option<StepReporter>,
+        nag: Option<NagGuide<'_>>,
+    ) -> Result<T2iOutput> {
+        let (traj, think_text) = self.t2i_run(
+            tokenizer, prompt, width, height, opts, init_noise, reporter, nag,
+        )?;
         let image = traj.into_iter().last().expect("at least one step");
         Ok(T2iOutput { image, think_text })
     }
@@ -1015,7 +1042,9 @@ impl T2iModel {
         init_noise: Option<&Array>,
     ) -> Result<Vec<Array>> {
         Ok(self
-            .t2i_run(tokenizer, prompt, width, height, opts, init_noise, None)?
+            .t2i_run(
+                tokenizer, prompt, width, height, opts, init_noise, None, None,
+            )?
             .0)
     }
 
@@ -1032,6 +1061,7 @@ impl T2iModel {
         opts: &T2iOptions,
         init_noise: Option<&Array>,
         reporter: Option<StepReporter>,
+        nag: Option<NagGuide<'_>>,
     ) -> Result<(Vec<Array>, Option<String>)> {
         let cell = self.patch_size * self.merge_size;
         if width % cell != 0 || height % cell != 0 {
@@ -1052,6 +1082,7 @@ impl T2iModel {
             think_sentinel
         );
         let ids_cond = tokenizer.encode_ids(&query_cond, true)?;
+        check_nag(nag, opts, ids_cond.len())?;
         let (mut cache_cond, last_logits, prefix_len) = self.prefill(
             &ids_cond,
             opts,
@@ -1098,7 +1129,7 @@ impl T2iModel {
             None => gaussian(&[1, 3, height, width], opts.seed)?,
         };
         let cond_u = cache_uncond.as_mut().map(|(c, l)| (c, *l));
-        let traj = self.denoise(
+        let traj = self.denoise_guided(
             &mut cache_cond,
             text_len,
             cond_u,
@@ -1107,6 +1138,7 @@ impl T2iModel {
             &base_noise,
             opts,
             reporter,
+            nag,
         )?;
         Ok((traj, think_text))
     }
@@ -1127,12 +1159,39 @@ impl T2iModel {
         &self,
         cache_cond: &mut KvCache,
         text_len: usize,
+        cache_uncond: Option<(&mut KvCache, usize)>,
+        width: i32,
+        height: i32,
+        base_noise: &Array,
+        opts: &T2iOptions,
+        reporter: Option<StepReporter>,
+    ) -> Result<Vec<Array>> {
+        self.denoise_guided(
+            cache_cond,
+            text_len,
+            cache_uncond,
+            width,
+            height,
+            base_noise,
+            opts,
+            reporter,
+            None,
+        )
+    }
+
+    /// [`Self::denoise`] with NAG on the conditional prediction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn denoise_guided(
+        &self,
+        cache_cond: &mut KvCache,
+        text_len: usize,
         mut cache_uncond: Option<(&mut KvCache, usize)>,
         width: i32,
         height: i32,
         base_noise: &Array,
         opts: &T2iOptions,
         mut reporter: Option<StepReporter>,
+        nag: Option<NagGuide<'_>>,
     ) -> Result<Vec<Array>> {
         let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let cell = self.patch_size * self.merge_size;
@@ -1191,6 +1250,7 @@ impl T2iModel {
                 .as_mut()
                 .zip(rm_uncond.as_ref())
                 .map(|((cu, _), rm)| (RefCell::new(&mut **cu), rm)),
+            nag,
         };
         let driver = SenseNovaFmDriver::new(
             "sensenova_t2i_euler",
@@ -1607,6 +1667,67 @@ impl T2iModel {
         )
     }
 
+    /// Preprocess it2i source images into the concatenated understanding patches and their grids.
+    fn it2i_pixels(&self, images: &[Array]) -> Result<(Array, Vec<(i32, i32)>)> {
+        let mut pv_parts = Vec::with_capacity(images.len());
+        let mut grids = Vec::with_capacity(images.len());
+        for img in images {
+            let (p, g) = self.preprocess_image(img)?;
+            pv_parts.push(p);
+            grids.push(g);
+        }
+        let pv_refs: Vec<&Array> = pv_parts.iter().collect();
+        Ok((mlx_rs::ops::concatenate_axis(&pv_refs, 0)?, grids))
+    }
+
+    /// The NAG negative prefix of a render: `negative_prompt` (with the same source `images` for an
+    /// edit) in the no-think condition query, prefilled once into its own cache and laid out
+    /// against the image block of `prompt`'s condition query. Every image and step of the render
+    /// reads it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn negative_prefix(
+        &self,
+        tokenizer: &TextTokenizer,
+        prompt: &str,
+        negative_prompt: &str,
+        images: &[Array],
+        opts: &T2iOptions,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<NegativePrefix> {
+        let attention = attention_plan(opts, cancel);
+        if images.is_empty() {
+            let positive_temporal = tokenizer.encode_ids(&generation_query(prompt), true)?.len();
+            let ids = tokenizer.encode_ids(&generation_query(negative_prompt), true)?;
+            let embeds = self
+                .backbone
+                .embed(&Array::from_slice(&ids, &[1, ids.len() as i32]))?;
+            let (t, h, w) = text_indexes(ids.len());
+            return self.backbone.prefill_negative_prefix(
+                &embeds,
+                &t,
+                &h,
+                &w,
+                positive_temporal,
+                attention,
+            );
+        }
+        let (pixel_values, grids) = self.it2i_pixels(images)?;
+        let positive_query = generation_query(&it2i_question(prompt, images.len()));
+        let positive_ids = self.build_it2i_query_ids(tokenizer, &positive_query, &grids)?;
+        let (positive_t, _, _) = self.get_thw_indexes(&positive_ids, &grids);
+        let query = generation_query(&it2i_question(negative_prompt, images.len()));
+        let ids = self.build_it2i_query_ids(tokenizer, &query, &grids)?;
+        let (embeds, t, h, w) = self.build_it2i_prefix(&ids, Some(&pixel_values), &grids)?;
+        self.backbone.prefill_negative_prefix(
+            &embeds,
+            &t,
+            &h,
+            &w,
+            block_temporal(&positive_t),
+            attention,
+        )
+    }
+
     /// Build the it2i condition prefix from a prompt + source images (replacing `<image>` markers
     /// with `<img><IMG_CONTEXT>×n</img>` per image, auto-prepending markers like `it2i_generate`).
     /// Returns the cache, last logits, image-block temporal index, and the per-image patch grids.
@@ -1642,6 +1763,26 @@ impl T2iModel {
         init_noise: Option<&Array>,
         reporter: Option<StepReporter>,
     ) -> Result<T2iOutput> {
+        self.it2i_generate_guided(
+            tokenizer, prompt, images, width, height, opts, init_noise, reporter, None,
+        )
+    }
+
+    /// [`Self::it2i_generate`] with NAG on the conditional prediction: `nag`'s negative prefix comes
+    /// from [`Self::negative_prefix`] for the same prompt and images, once per render.
+    #[allow(clippy::too_many_arguments)]
+    pub fn it2i_generate_guided(
+        &self,
+        tokenizer: &TextTokenizer,
+        prompt: &str,
+        images: &[Array],
+        width: i32,
+        height: i32,
+        opts: &T2iOptions,
+        init_noise: Option<&Array>,
+        reporter: Option<StepReporter>,
+        nag: Option<NagGuide<'_>>,
+    ) -> Result<T2iOutput> {
         let cell = self.patch_size * self.merge_size;
         if width % cell != 0 || height % cell != 0 {
             return Err(Error::Msg(format!(
@@ -1653,30 +1794,8 @@ impl T2iModel {
         }
 
         // Preprocess source images → concatenated patches + per-image grids.
-        let mut pv_parts = Vec::with_capacity(images.len());
-        let mut grids = Vec::with_capacity(images.len());
-        for img in images {
-            let (p, g) = self.preprocess_image(img)?;
-            pv_parts.push(p);
-            grids.push(g);
-        }
-        let pv_refs: Vec<&Array> = pv_parts.iter().collect();
-        let pixel_values = mlx_rs::ops::concatenate_axis(&pv_refs, 0)?;
-
-        // Auto-prepend `<image>` markers when the prompt has fewer than the image count.
-        let count = prompt.matches("<image>").count();
-        let mut question = prompt.to_string();
-        if images.len() > count {
-            let extra = images.len() - count;
-            let pre = if count == 0 && images.len() > 1 {
-                (0..images.len())
-                    .map(|i| format!("Image-{}:<image>\n", i + 1))
-                    .collect::<String>()
-            } else {
-                "<image>\n".repeat(extra)
-            };
-            question = format!("{pre}{question}");
-        }
+        let (pixel_values, grids) = self.it2i_pixels(images)?;
+        let question = it2i_question(prompt, images.len());
 
         let think_sentinel = if opts.think_mode {
             "<think>\n"
@@ -1699,6 +1818,7 @@ impl T2iModel {
         let cond_ids = self.build_it2i_query_ids(tokenizer, &cond_query, &grids)?;
         let (cond_embeds, ct, ch, cw) =
             self.build_it2i_prefix(&cond_ids, Some(&pixel_values), &grids)?;
+        check_nag(nag, opts, block_temporal(&ct))?;
         let (mut cache_cond, last_logits, mut cond_temporal) = self.prefill_prefix_budgeted(
             &cond_embeds,
             &ct,
@@ -1768,7 +1888,7 @@ impl T2iModel {
         };
         let img_ref = cache_img.as_mut().map(|(c, l)| (c, *l));
         let un_ref = cache_uncond.as_mut().map(|(c, l)| (c, *l));
-        let traj = self.it2i_denoise(
+        let traj = self.it2i_denoise_guided(
             (&mut cache_cond, cond_temporal),
             img_ref,
             un_ref,
@@ -1777,6 +1897,7 @@ impl T2iModel {
             &base_noise,
             opts,
             reporter,
+            nag,
         )?;
         let image = traj.into_iter().last().expect("at least one step");
         Ok(T2iOutput { image, think_text })
@@ -2258,6 +2379,7 @@ impl T2iModel {
         cancel: &CancelFlag,
         driver_state: &mut DriverRunState,
         hooks: &mut StepHooks<'_, Array>,
+        nag: Option<NagGuide<'_>>,
     ) -> Result<Array> {
         let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
         let attention = attention_plan(opts, Some(cancel));
@@ -2284,6 +2406,7 @@ impl T2iModel {
             cache_uncond: cache_uncond
                 .as_mut()
                 .map(|(c, rm)| (RefCell::new(&mut **c), *rm)),
+            nag,
         };
         let driver = SenseNovaFmDriver::new(
             "sensenova_it2i_euler",
@@ -2323,6 +2446,24 @@ impl T2iModel {
     pub fn it2i_denoise(
         &self,
         cond: (&mut KvCache, usize),
+        img: Option<(&mut KvCache, usize)>,
+        uncond: Option<(&mut KvCache, usize)>,
+        width: i32,
+        height: i32,
+        base_noise: &Array,
+        opts: &T2iOptions,
+        reporter: Option<StepReporter>,
+    ) -> Result<Vec<Array>> {
+        self.it2i_denoise_guided(
+            cond, img, uncond, width, height, base_noise, opts, reporter, None,
+        )
+    }
+
+    /// [`Self::it2i_denoise`] with NAG on the conditional prediction.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn it2i_denoise_guided(
+        &self,
+        cond: (&mut KvCache, usize),
         mut img: Option<(&mut KvCache, usize)>,
         mut uncond: Option<(&mut KvCache, usize)>,
         width: i32,
@@ -2330,6 +2471,7 @@ impl T2iModel {
         base_noise: &Array,
         opts: &T2iOptions,
         mut reporter: Option<StepReporter>,
+        nag: Option<NagGuide<'_>>,
     ) -> Result<Vec<Array>> {
         let cell = self.cell();
         let token_h = height / cell;
@@ -2429,6 +2571,7 @@ impl T2iModel {
             cancel,
             &mut state,
             &mut hooks,
+            nag,
         )?;
         // F-036: keep only the final evaluated frame (1-element Vec preserves signature).
         let traj = vec![image.clone()];
@@ -3385,6 +3528,7 @@ impl SenseNovaInterleaveOps for ProductionInterleaveOps<'_> {
             cancel,
             &mut state.driver_state,
             &mut hooks,
+            None,
         )?;
         Ok(())
     }
@@ -3486,6 +3630,58 @@ fn it2i_cache_requirements(cfg_scale: f32, img_cfg_scale: f32) -> (bool, bool) {
     let needs_img = needs_cfg && (img_cfg_scale == 1.0 || cfg_scale != img_cfg_scale);
     let needs_uncond = needs_cfg && img_cfg_scale != 1.0;
     (needs_img, needs_uncond)
+}
+
+/// The it2i question for `prompt` over `count` source images: missing `<image>` markers are
+/// prepended (`Image-N:` labels for several unmarked images).
+fn it2i_question(prompt: &str, count: usize) -> String {
+    let marked = prompt.matches("<image>").count();
+    if count <= marked {
+        return prompt.to_string();
+    }
+    let pre = if marked == 0 && count > 1 {
+        (0..count)
+            .map(|i| format!("Image-{}:<image>\n", i + 1))
+            .collect::<String>()
+    } else {
+        "<image>\n".repeat(count - marked)
+    };
+    format!("{pre}{prompt}")
+}
+
+/// The no-think generation query for `question` (the sentinel, then the image-block opener).
+fn generation_query(question: &str) -> String {
+    format!(
+        "{}<think>\n\n</think>\n\n<img>",
+        build_neo1_query(question, SYSTEM_MESSAGE_FOR_GEN)
+    )
+}
+
+/// The image block's temporal index after a prefix with temporal rows `temporal` (`max(t) + 1`).
+fn block_temporal(temporal: &[i32]) -> usize {
+    temporal.iter().max().map_or(0, |max| *max as usize + 1)
+}
+
+/// NAG is the only guidance of its render: text and image CFG and think mode must be off, and the
+/// negative prefix must be laid out against this render's image block.
+fn check_nag(nag: Option<NagGuide<'_>>, opts: &T2iOptions, positive_temporal: usize) -> Result<()> {
+    let Some(nag) = nag else {
+        return Ok(());
+    };
+    if opts.cfg_scale != 1.0 || opts.img_cfg_scale != 1.0 || opts.think_mode {
+        return Err(Error::Unsupported(format!(
+            "sensenova NAG requires text and image CFG off (1.0) and think mode off, got {} / {} / {}",
+            opts.cfg_scale, opts.img_cfg_scale, opts.think_mode
+        )));
+    }
+    if nag.prefix.positive_temporal() != positive_temporal {
+        return Err(Error::Msg(format!(
+            "sensenova NAG: negative prefix is laid out against image block {}, this render's is {}",
+            nag.prefix.positive_temporal(),
+            positive_temporal
+        )));
+    }
+    Ok(())
 }
 
 fn img_cache_err() -> Error {
@@ -3639,34 +3835,9 @@ fn optimized_scale(v_cond: &Array, v_uncond: &Array) -> Result<f32> {
     Ok(dot / (nrm + 1e-8))
 }
 
-/// `smart_resize` (Qwen2.5-VL, the vendored `utils.smart_resize`): round `height`/`width` to
-/// multiples of `factor` (use `patch·merge = 32`) with total pixels held in `[min_pixels,
-/// max_pixels]`. Returns `(height, width)`.
-pub fn smart_resize(
-    height: i32,
-    width: i32,
-    factor: i32,
-    min_pixels: i64,
-    max_pixels: i64,
-) -> (i32, i32) {
-    let round_by = |n: f64| ((n / factor as f64).round() as i32) * factor;
-    let floor_by = |n: f64| ((n / factor as f64).floor() as i32) * factor;
-    let ceil_by = |n: f64| ((n / factor as f64).ceil() as i32) * factor;
-    let (hf, wf) = (height as f64, width as f64);
-    let mut h_bar = factor.max(round_by(hf));
-    let mut w_bar = factor.max(round_by(wf));
-    let area = (h_bar as i64) * (w_bar as i64);
-    if area > max_pixels {
-        let beta = ((hf * wf) / max_pixels as f64).sqrt();
-        h_bar = factor.max(floor_by(hf / beta));
-        w_bar = factor.max(floor_by(wf / beta));
-    } else if area < min_pixels {
-        let beta = (min_pixels as f64 / (hf * wf)).sqrt();
-        h_bar = ceil_by(hf * beta);
-        w_bar = ceil_by(wf * beta);
-    }
-    (h_bar, w_bar)
-}
+/// `smart_resize` (Qwen2.5-VL, the vendored `utils.smart_resize`), shared with the Candle provider
+/// and the NAG pricing in `gen_core_family::sensenova_u1`, so the encode and the price read one law.
+pub use gen_core_family::sensenova_u1::smart_resize;
 
 /// Standard-normal `[shape]` via Box–Muller over a SplitMix64 stream (deterministic per `seed`).
 fn gaussian(shape: &[i32], seed: u64) -> Result<Array> {
@@ -3699,6 +3870,18 @@ mod tests {
     fn slice(a: &Array) -> Vec<f32> {
         let n = a.shape().iter().product::<i32>();
         a.reshape(&[n]).unwrap().as_slice::<f32>().to_vec()
+    }
+
+    /// The NAG price reads the generation query's template through
+    /// [`gen_core_family::sensenova_u1::QUERY_TEMPLATE_TOKENS`], measured (on the snapshot
+    /// tokenizer, by `candle-gen-sensenova`) on a template of `QUERY_TEMPLATE_BYTES` bytes. A
+    /// template edit fails here until the tokens are re-measured.
+    #[test]
+    fn generation_query_template_is_the_priced_one() {
+        use gen_core_family::sensenova_u1::QUERY_TEMPLATE_BYTES;
+        assert_eq!(generation_query("").len(), QUERY_TEMPLATE_BYTES);
+        let query = generation_query("a cat");
+        assert!(query.contains("<|im_start|>user\na cat<|im_end|>"));
     }
 
     #[test]

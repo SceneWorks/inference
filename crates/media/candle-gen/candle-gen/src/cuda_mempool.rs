@@ -316,7 +316,7 @@ pub fn mem_info() -> Option<(u64, u64)> {
 /// the reset landed.
 ///
 /// Retained at its original signature for the provider real-weight harnesses that already drive it
-/// (`candle-gen-wan`'s `vram_probe` / `vae16_decode_sweep`, `candle-gen-svd`'s `real_weights_smoke`).
+/// (`candle-gen-wan`'s `vram_probe` / `vae16_decode_sweep`).
 /// New code wanting RESERVED, the release threshold, or a non-default pool should use [`MemPool`].
 pub fn reset_cuda_mempool_high_water(ordinal: i32) -> bool {
     MemPool::device_default(ordinal)

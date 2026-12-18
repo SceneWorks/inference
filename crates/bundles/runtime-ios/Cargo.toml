@@ -18,7 +18,7 @@ mlx-rs = { workspace = true }
 libc = { workspace = true }
 
 # The iOS image lane. NOT `mlx-gen-catalog`: that composes every provider crate including the video
-# families (wan, ltx, mochi, svd), none validated on iOS and none shaped for a device with a hard
+# families (wan, ltx, mochi), none validated on iOS and none shaped for a device with a hard
 # per-app memory cap — depending on it to obtain one small generator would compile a graph the
 # platform cannot run. `mlx-gen-ios-catalog` is the narrow, reviewable subset instead.
 mlx-gen-ios-catalog = { workspace = true, optional = true }

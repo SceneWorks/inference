@@ -45,6 +45,8 @@ use mlx_rs::{Array, Dtype};
 
 use crate::config::Scail2Config;
 use crate::rope::ScailRope;
+use mlx_gen::gen_core::nag::NagSpan;
+use mlx_gen::gen_core::NagConfig;
 
 /// `nn.LayerNorm` default eps (the `img_emb` MLPProj LayerNorms). The DiT's own `WanLayerNorm` uses
 /// `cfg.eps` (1e-6) instead.
@@ -328,12 +330,15 @@ impl CrossAttnI2V {
     /// `x`: `[1, L, dim]` (f32). `text_ctx`: `[1, L_text, dim]`. `img_ctx`: `[1, L_img, dim]`.
     /// `q_chunk` (sc-5681) optionally runs the query path in row-blocks — the text/image K/V are
     /// small and projected once; only the query projection + the two SDPAs are chunked
-    /// (bit-identical; no RoPE on the cross-attention query).
+    /// (bit-identical; no RoPE on the cross-attention query). With `nag` the text term is guided by
+    /// the shared NAG op over the positive then negative caption keys on the generated video rows
+    /// of each query block (SW-7522); the image term stays unguided.
     fn forward(
         &self,
         x: &Array,
         text_ctx: &Array,
         img_ctx: &Array,
+        nag: Option<&CrossNag<'_>>,
         cdt: Dtype,
         q_chunk: Option<usize>,
     ) -> Result<Array> {
@@ -352,21 +357,56 @@ impl CrossAttnI2V {
             self.eps,
         )?)?;
         let v_img = heads(&self.v_img.forward(&ic)?)?;
-        let attn = map_seq_chunks(&x.as_dtype(cdt)?, q_chunk, |xq, _start| {
+        // NAG: the packed `[positive; negative]` caption keys, projected once like the positive ones.
+        let nag_kv = match nag {
+            Some(nag) => {
+                let nc = nag.negative.as_dtype(cdt)?;
+                let k_neg = heads(&rms_norm(&self.k.forward(&nc)?, &self.norm_k, self.eps)?)?;
+                let v_neg = heads(&self.v.forward(&nc)?)?;
+                let layout = gen_core_family::wan_nag::cross_layout(
+                    &nag.queries,
+                    k.shape()[2] as usize,
+                    k_neg.shape()[2] as usize,
+                )?;
+                Some((
+                    nag,
+                    concatenate_axis(&[&k, &k_neg], 2)?,
+                    concatenate_axis(&[&v, &v_neg], 2)?,
+                    layout,
+                ))
+            }
+            None => None,
+        };
+        let attn = map_seq_chunks(&x.as_dtype(cdt)?, q_chunk, |xq, start| {
             let len = xq.shape()[1];
             let q = heads(&rms_norm(&self.q.forward(xq)?, &self.norm_q, self.eps)?)?;
             let flat = |o: Array| -> Result<Array> {
                 Ok(o.transpose_axes(&[0, 2, 1, 3])?.reshape(&[b, len, n * d])?)
             };
             let policy = AttnPolicy::dense().with_plan(AttentionPlan::budgeted(self.attn_budget));
-            let x_txt = flat(AttentionOp::attend_bhsd(
-                &q,
-                &k,
-                &v,
-                self.scale,
-                AttnMask::None,
-                policy,
-            )?)?;
+            let x_txt = match &nag_kv {
+                // Each query block is one window of the declared layout; the shared op gives a
+                // block without a generated video row the positive result.
+                Some((nag, k_nag, v_nag, layout)) => flat(mlx_gen::nag::attend(
+                    mlx_gen::attention::AttnInputs::new(&q, k_nag, v_nag).with_nag(
+                        mlx_gen::gen_core::nag::AttnNag {
+                            layout: &layout.query_window(start as usize, len as usize)?,
+                            config: nag.config,
+                        },
+                    ),
+                    policy.with_scale(mlx_gen::gen_core::attention::AttnScale::Explicit(
+                        self.scale,
+                    )),
+                )?)?,
+                None => flat(AttentionOp::attend_bhsd(
+                    &q,
+                    &k,
+                    &v,
+                    self.scale,
+                    AttnMask::None,
+                    policy,
+                )?)?,
+            };
             let x_img = flat(AttentionOp::attend_bhsd(
                 &q,
                 &k_img,
@@ -379,6 +419,28 @@ impl CrossAttnI2V {
         })?;
         self.o.forward(&attn)
     }
+}
+
+/// The NAG operands of one SCAIL-2 forward (SW-7522): the embedded negative caption, the declared
+/// query rows over the packed `[extra references | reference | video | pose]` tokens, and the
+/// resolved controls.
+struct CrossNag<'a> {
+    negative: Array,
+    queries: Vec<NagSpan>,
+    config: &'a NagConfig,
+}
+
+/// NAG on one SCAIL-2 denoise forward (SW-7522). Only the generated video tokens are guided: the
+/// reference-character, extra-character and driving-pose tokens and the `history_frames` clean
+/// history frames of a continuation window keep the positive result.
+#[derive(Clone, Copy)]
+pub struct Scail2Nag<'a> {
+    /// Raw UMT5 embeddings of the NAG negative prompt `[L_text, 4096]`.
+    pub negative_context: &'a Array,
+    /// The resolved controls.
+    pub config: &'a NagConfig,
+    /// Leading clean-history latent frames of this window.
+    pub history_frames: usize,
 }
 
 /// One Wan attention block: adaLN-6vec modulation → self-attn (gated residual) → affine-LN +
@@ -449,6 +511,7 @@ impl Block {
         e0: &Array,
         text_ctx: &Array,
         img_ctx: &Array,
+        nag: Option<&CrossNag<'_>>,
         cos: &Array,
         sin: &Array,
         cdt: Dtype,
@@ -466,7 +529,7 @@ impl Block {
         let x_cross = layer_norm(&x, Some(&self.norm3_w), Some(&self.norm3_b), self.eps)?;
         let cx = self
             .cross
-            .forward(&x_cross, text_ctx, img_ctx, cdt, mem.attn_query_chunk)?;
+            .forward(&x_cross, text_ctx, img_ctx, nag, cdt, mem.attn_query_chunk)?;
         let x = add(&x, &to_f32(&cx)?)?;
         // feed-forward (the `[L, ffn_dim]` intermediate is the single biggest transient → chunk it).
         let x_mod = modulate(&ln(&x, self.eps)?, &p[4], &p[3])?.as_dtype(cdt)?;
@@ -581,6 +644,8 @@ pub struct Scail2Inputs<'a> {
     pub t: f32,
     /// `true` = cross-identity replacement (ref H-shift 120), `false` = animation (H-shift 0).
     pub replace_flag: bool,
+    /// NAG on the text cross-attention (SW-7522); `None` is the ordinary forward.
+    pub nag: Option<Scail2Nag<'a>>,
 }
 
 impl Scail2Dit {
@@ -942,6 +1007,23 @@ impl Scail2Dit {
         let (e, e0) = self.time_embed(inp.t)?;
         let text_ctx = self.embed_text(inp.context)?;
         let img_ctx = self.embed_img(inp.clip_fea)?;
+        let nag = match inp.nag {
+            Some(nag) => {
+                let reference_rows = addref_count * ref_length + ref_length;
+                Some(CrossNag {
+                    negative: self.embed_text(nag.negative_context)?,
+                    queries: gen_core_family::wan_nag::scail2_query_spans(
+                        reference_rows,
+                        rope_t,
+                        rope_h * rope_w,
+                        nag.history_frames.min(rope_t),
+                        l_total as usize - reference_rows - seq_length,
+                    ),
+                    config: nag.config,
+                })
+            }
+            None => None,
+        };
 
         // --- transformer blocks (f32 activations) ---
         // sc-5681: on the configured evaluation cadence, force-evaluate a block's output before the
@@ -966,8 +1048,17 @@ impl Scail2Dit {
                 |w, idx| stream.load_block(w, idx),
                 |state| MlxExecPolicy::new().materialize(state),
                 |block, state, _kv, ctx| {
-                    let next = block
-                        .forward(&state, &e0, &text_ctx, &img_ctx, &cos, &sin, cdt, &self.mem)?;
+                    let next = block.forward(
+                        &state,
+                        &e0,
+                        &text_ctx,
+                        &img_ctx,
+                        nag.as_ref(),
+                        &cos,
+                        &sin,
+                        cdt,
+                        &self.mem,
+                    )?;
                     if self.mem.evaluates_after_block(ctx.local_index) {
                         MlxExecPolicy::new().materialize(&next)?;
                     }
@@ -978,7 +1069,17 @@ impl Scail2Dit {
         } else {
             let mut x = to_f32(&tokens)?;
             for (index, block) in self.blocks.iter().enumerate() {
-                x = block.forward(&x, &e0, &text_ctx, &img_ctx, &cos, &sin, cdt, &self.mem)?;
+                x = block.forward(
+                    &x,
+                    &e0,
+                    &text_ctx,
+                    &img_ctx,
+                    nag.as_ref(),
+                    &cos,
+                    &sin,
+                    cdt,
+                    &self.mem,
+                )?;
                 if self.mem.evaluates_after_block(index) {
                     MlxExecPolicy::new().materialize(&x)?;
                 }
@@ -1132,12 +1233,8 @@ mod tests {
         assert_eq!(flat.len(), n, "kohya-flattened path collision");
     }
 
-    /// SW-7440 (OPT-13 AC2): resident `Scail2Dit::from_weights` vs S+D+A+T optimized
-    /// `Scail2Dit::from_weights_deferred` + `Scail2BlockStream(window=1)` + chunked 3D attention
-    /// must match on multi-frame synthetic video latents.
-    #[test]
-    #[ignore = "model inference; explicit model-proof workflow"]
-    fn resident_and_sdat_deferred_chunked_video_forward_match() {
+    /// The tiny synthetic SCAIL-2 DiT config (64-wide, two blocks, 20-channel I2V input).
+    fn tiny_cfg() -> Scail2Config {
         let mut cfg = Scail2Config::scail2_14b();
         cfg.wan.dim = 64;
         cfg.wan.num_heads = 2;
@@ -1150,16 +1247,17 @@ mod tests {
         cfg.wan.vae_z_dim = 16;
         cfg.wan.patch_size = (1, 2, 2);
         cfg.wan.quantization = None;
-        let dim = cfg.wan.dim as i32;
-        let ffn = cfg.wan.ffn_dim as i32;
-        let (pt, ph, pw) = (1_i32, 2_i32, 2_i32);
-        let patch_vol = pt * ph * pw;
+        cfg
+    }
 
-        let seed = std::cell::Cell::new(1_u64);
-        let det = |shape: &[i32], scale: f32| -> Array {
+    /// Seeded uniform draws shared by the synthetic weights and inputs of one test.
+    struct Det(std::cell::Cell<u64>);
+
+    impl Det {
+        fn draw(&self, shape: &[i32], scale: f32) -> Array {
             let n: usize = shape.iter().map(|&d| d as usize).product();
             let mut data = Vec::with_capacity(n);
-            let mut s = seed.get();
+            let mut s = self.0.get();
             for _ in 0..n {
                 s = s
                     .wrapping_mul(6364136223846793005)
@@ -1167,9 +1265,18 @@ mod tests {
                 let u = ((s >> 11) as f64 / (1_u64 << 53) as f64) as f32 - 0.5;
                 data.push(u * scale);
             }
-            seed.set(s);
+            self.0.set(s);
             Array::from_slice(&data, shape)
-        };
+        }
+    }
+
+    /// Write a random synthetic SCAIL-2 DiT for `cfg` (raw `SCAIL2Model` names) to a temp file.
+    fn synthetic_dit(cfg: &Scail2Config, d: &Det) -> (tempfile::TempDir, std::path::PathBuf) {
+        let det = |shape: &[i32], scale: f32| d.draw(shape, scale);
+        let dim = cfg.wan.dim as i32;
+        let ffn = cfg.wan.ffn_dim as i32;
+        let (pt, ph, pw) = (1_i32, 2_i32, 2_i32);
+        let patch_vol = pt * ph * pw;
 
         let mut map: std::collections::HashMap<String, Array> = std::collections::HashMap::new();
         let put_lin = |map: &mut std::collections::HashMap<String, Array>,
@@ -1235,6 +1342,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("dit.safetensors");
         Array::save_safetensors(map, None, &path).expect("save synthetic dit");
+        (dir, path)
+    }
+
+    /// SW-7440 (OPT-13 AC2): resident `Scail2Dit::from_weights` vs S+D+A+T optimized
+    /// `Scail2Dit::from_weights_deferred` + `Scail2BlockStream(window=1)` + chunked 3D attention
+    /// must match on multi-frame synthetic video latents.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn resident_and_sdat_deferred_chunked_video_forward_match() {
+        let cfg = tiny_cfg();
+        let d = Det(std::cell::Cell::new(1_u64));
+        let det = |shape: &[i32], scale: f32| d.draw(shape, scale);
+        let (_dir, path) = synthetic_dit(&cfg, &d);
 
         let weights = Weights::from_file(&path).expect("open dit");
         let resident = Scail2Dit::from_weights(&weights, &cfg).expect("resident");
@@ -1264,6 +1384,7 @@ mod tests {
             context: &context,
             t: 500.0,
             replace_flag: false,
+            nag: None,
         };
         let res_out = resident.forward(&inputs).expect("resident forward");
         let deferred_unbounded = optimized
@@ -1283,6 +1404,202 @@ mod tests {
         );
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED model::tests::resident_and_sdat_deferred_chunked_video_forward_match");
+    }
+
+    /// SW-7522: NAG on the SCAIL-2 DiT. At one block's I2V cross-attention the guided text term
+    /// follows the two-branch oracle `(1 + phi) * positive - phi * negative` (alpha 1, a tau that
+    /// never clips) on the generated video rows, with the unguided CLIP image term added after it;
+    /// the reference-character, clean-history and driving-pose rows keep the positive result, and
+    /// the row-blocked query path declares the same rows per block. Through the whole DiT the
+    /// resident and streamed stacks agree under NAG, a negative prompt equal to the positive one
+    /// reproduces the unguided forward, and a request whose NAG resolves off (phi 0 / alpha 0) is
+    /// the ordinary forward bit for bit.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention() {
+        use mlx_gen::gen_core::GenerationRequest;
+        use mlx_gen::testing::max_abs_diff;
+        use mlx_rs::ops::indexing::IndexOp;
+        use mlx_rs::ops::subtract;
+
+        // Captions pad to `text_len` rows before the text embedding. At the 14B default (512) the
+        // 2-row positive and 3-row negative captions below would share 509 identical padding rows,
+        // and the near-uniform attention of the synthetic weights would average their difference
+        // away, so the DiT-level move would measure the padding, not NAG. Four rows, as the Candle
+        // twin's tiny config, keeps the captions dominant.
+        let mut cfg = tiny_cfg();
+        cfg.wan.text_len = 4;
+        let d = Det(std::cell::Cell::new(7_u64));
+        let det = |shape: &[i32], scale: f32| d.draw(shape, scale);
+        let (_dir, path) = synthetic_dit(&cfg, &d);
+        let weights = Weights::from_file(&path).expect("open dit");
+        let dim = cfg.wan.dim as i32;
+        let config = NagConfig {
+            negative_prompt: "static, blurry".into(),
+            phi: 0.5,
+            tau: 20.0,
+            alpha: 1.0,
+        };
+        let rows = |x: &Array, lo: i32, hi: i32| x.index((.., lo..hi, ..));
+
+        // --- one block's I2V cross-attention ---
+        // [4 reference | 8 clean history | 8 generated | 4 pose] query rows.
+        let cross = CrossAttnI2V::load(&weights, "blocks.0.cross_attn", &cfg).expect("cross");
+        let x = det(&[1, 24, dim], 1.0);
+        let text = det(&[1, 6, dim], 1.0);
+        let negative = det(&[1, 5, dim], 1.0);
+        let img = det(&[1, 3, dim], 1.0);
+        let f32_ = Dtype::Float32;
+        let positive = cross
+            .forward(&x, &text, &img, None, f32_, None)
+            .expect("positive");
+        let negative_out = cross
+            .forward(&x, &negative, &img, None, f32_, None)
+            .expect("negative");
+        let nag = CrossNag {
+            negative: negative.clone(),
+            queries: gen_core_family::wan_nag::scail2_query_spans(4, 2, 8, 1, 4),
+            config: &config,
+        };
+        let guided = cross
+            .forward(&x, &text, &img, Some(&nag), f32_, None)
+            .expect("guided");
+        // The output projection is affine and the oracle's weights sum to one, so the guided
+        // block output is the same combination of the two branch outputs.
+        let oracle = subtract(
+            positive.multiply(Array::from_f32(1.5)).unwrap(),
+            negative_out.multiply(Array::from_f32(0.5)).unwrap(),
+        )
+        .unwrap();
+        let target = max_abs_diff(&rows(&guided, 12, 20), &rows(&oracle, 12, 20));
+        assert!(target < 1e-4, "guided video rows vs oracle {target}");
+        for (lo, hi) in [(0, 12), (20, 24)] {
+            let shared = max_abs_diff(&rows(&guided, lo, hi), &rows(&positive, lo, hi));
+            assert!(shared < 1e-5, "unguided rows {lo}..{hi} moved {shared}");
+        }
+        let moved = max_abs_diff(&rows(&guided, 12, 20), &rows(&positive, 12, 20));
+        assert!(moved > 1e-3, "NAG must move the generated rows ({moved})");
+        // Row blocks of 5 cut every span; each block declares its own rows.
+        let blocked = cross
+            .forward(&x, &text, &img, Some(&nag), f32_, Some(5))
+            .expect("row-blocked guided");
+        let blocked_diff = max_abs_diff(&blocked, &guided);
+        assert!(blocked_diff < 1e-5, "row-blocked NAG {blocked_diff}");
+
+        // --- the whole DiT ---
+        let resident = Scail2Dit::from_weights(&weights, &cfg).expect("resident");
+        let mut streamed = Scail2Dit::from_weights_deferred(&weights, &cfg).expect("deferred");
+        streamed
+            .attach_block_stream(
+                Scail2BlockStream::new(WeightsSource::File(path.clone()), cfg.clone()),
+                1,
+                CancelFlag::new(),
+            )
+            .expect("attach block stream");
+        let latent = det(&[16, 2, 4, 4], 1.0);
+        let reference = det(&[16, 1, 4, 4], 1.0);
+        let ref_masks = det(&[28, 3, 4, 4], 1.0);
+        let pose = det(&[16, 2, 2, 2], 1.0);
+        let driving_masks = det(&[28, 2, 2, 2], 1.0);
+        let clip_fea = det(&[1, 1, 1280], 1.0);
+        let context = det(&[2, cfg.wan.text_dim as i32], 1.0);
+        let negative_context = det(&[3, cfg.wan.text_dim as i32], 1.0);
+        // A continuation window: the first latent frame is clean history.
+        let history_mask = mlx_rs::ops::concatenate_axis(
+            &[
+                &Array::ones::<f32>(&[4, 1, 4, 4]).unwrap(),
+                &Array::zeros::<f32>(&[4, 1, 4, 4]).unwrap(),
+            ],
+            1,
+        )
+        .unwrap();
+        let inputs = |nag: Option<Scail2Nag<'_>>| -> Array {
+            let inp = Scail2Inputs {
+                x: &latent,
+                ref_latent: &reference,
+                ref_masks: &ref_masks,
+                pose_latent: &pose,
+                driving_masks: &driving_masks,
+                history_mask: Some(&history_mask),
+                additional_ref_latent: None,
+                additional_ref_masks: None,
+                clip_fea: &clip_fea,
+                context: &context,
+                t: 500.0,
+                replace_flag: false,
+                nag,
+            };
+            resident.forward(&inp).expect("resident forward")
+        };
+        fn window<'a>(negative_context: &'a Array, config: &'a NagConfig) -> Scail2Nag<'a> {
+            Scail2Nag {
+                negative_context,
+                config,
+                history_frames: 1,
+            }
+        }
+        let plain = inputs(None);
+        let guided = inputs(Some(window(&negative_context, &config)));
+        assert_eq!(guided.shape(), plain.shape());
+        let moved = max_abs_diff(&guided, &plain);
+        assert!(moved > 1e-4, "NAG must move the DiT prediction ({moved})");
+        let echo = max_abs_diff(&inputs(Some(window(&context, &config))), &plain);
+        assert!(
+            echo < 1e-4,
+            "negative == positive must reproduce the forward ({echo})"
+        );
+        let streamed_out = streamed
+            .forward(&Scail2Inputs {
+                x: &latent,
+                ref_latent: &reference,
+                ref_masks: &ref_masks,
+                pose_latent: &pose,
+                driving_masks: &driving_masks,
+                history_mask: Some(&history_mask),
+                additional_ref_latent: None,
+                additional_ref_masks: None,
+                clip_fea: &clip_fea,
+                context: &context,
+                t: 500.0,
+                replace_flag: false,
+                nag: Some(window(&negative_context, &config)),
+            })
+            .expect("streamed forward");
+        let stream_diff = max_abs_diff(&streamed_out, &guided);
+        assert!(stream_diff < 1e-5, "streamed vs resident NAG {stream_diff}");
+
+        // --- NAG off is an exact bypass: the route resolves phi 0 / alpha 0 to no NAG ---
+        let descriptor = crate::pipeline::descriptor();
+        for off in [
+            NagConfig {
+                phi: 0.0,
+                ..config.clone()
+            },
+            NagConfig {
+                alpha: 0.0,
+                ..config.clone()
+            },
+        ] {
+            let req = GenerationRequest {
+                prompt: "a dancer".into(),
+                guidance: Some(1.0),
+                features: mlx_gen::gen_core::FeatureParams {
+                    nag: Some(off),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let resolved = descriptor.capabilities.resolve_nag(&req).expect("resolve");
+            assert!(resolved.is_none());
+            let off_out = inputs(resolved.map(|config| window(&negative_context, config)));
+            assert_eq!(
+                max_abs_diff(&off_out, &plain),
+                0.0,
+                "NAG off must be bit-identical"
+            );
+        }
+        crate::model_inference_device::record_model_inference_device();
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention");
     }
 
     #[test]

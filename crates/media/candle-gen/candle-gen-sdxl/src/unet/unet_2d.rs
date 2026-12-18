@@ -2,7 +2,7 @@
 //!
 //! The 2D Unet models take as input a noisy sample and the current diffusion
 //! timestep and return a denoised version of the input.
-use super::attention::CrossAttention;
+use super::attention::{CrossAttention, NagText};
 use super::conv::{conv2d, Conv2d};
 use super::embeddings::{TimestepEmbedding, Timesteps};
 use super::unet_2d_blocks::*;
@@ -435,6 +435,7 @@ impl UNet2DConditionModel {
             encoder_hidden_states,
             down_block_additional_residuals,
             mid_block_additional_residual,
+            None,
         )
     }
 
@@ -450,6 +451,7 @@ impl UNet2DConditionModel {
         encoder_hidden_states: &Tensor,
         down_block_additional_residuals: Option<&[Tensor]>,
         mid_block_additional_residual: Option<&Tensor>,
+        nag: Option<&NagText>,
     ) -> Result<Tensor> {
         let (_bsize, _channels, height, width) = xs.dims4()?;
         let n_blocks = self.config.blocks.len();
@@ -472,7 +474,7 @@ impl UNet2DConditionModel {
             let (_xs, res_xs) = match down_block {
                 UNetDownBlock::Basic(b) => b.forward(&xs, Some(emb))?,
                 UNetDownBlock::CrossAttn(b) => {
-                    b.forward(&xs, Some(emb), Some(encoder_hidden_states))?
+                    b.forward_nag(&xs, Some(emb), Some(encoder_hidden_states), nag)?
                 }
             };
             down_block_res_xs.extend(res_xs);
@@ -496,7 +498,7 @@ impl UNet2DConditionModel {
         // 4. mid
         let xs = self
             .mid_block
-            .forward(&xs, Some(emb), Some(encoder_hidden_states))?;
+            .forward_nag(&xs, Some(emb), Some(encoder_hidden_states), nag)?;
         let xs = match mid_block_additional_residual {
             None => xs,
             Some(m) => (m + xs)?,
@@ -516,12 +518,13 @@ impl UNet2DConditionModel {
             }
             xs = match up_block {
                 UNetUpBlock::Basic(b) => b.forward(&xs, &res_xs, Some(emb), upsample_size)?,
-                UNetUpBlock::CrossAttn(b) => b.forward(
+                UNetUpBlock::CrossAttn(b) => b.forward_nag(
                     &xs,
                     &res_xs,
                     Some(emb),
                     upsample_size,
                     Some(encoder_hidden_states),
+                    nag,
                 )?,
             };
         }
@@ -1070,6 +1073,33 @@ impl UNet2DConditionModel {
         down_block_additional_residuals: Option<&[Tensor]>,
         mid_block_additional_residual: Option<&Tensor>,
     ) -> Result<Tensor> {
+        self.forward_instantid_nag(
+            xs,
+            timestep,
+            encoder_hidden_states,
+            text_emb,
+            time_ids,
+            down_block_additional_residuals,
+            mid_block_additional_residual,
+            None,
+        )
+    }
+
+    /// [`forward_instantid`](Self::forward_instantid) with the NAG negative text bound on every text
+    /// cross-attention. `encoder_hidden_states`, `text_emb` and `time_ids` stay the positive
+    /// conditioning; with `nag = None` this is exactly `forward_instantid`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_instantid_nag(
+        &self,
+        xs: &Tensor,
+        timestep: f64,
+        encoder_hidden_states: &Tensor,
+        text_emb: &Tensor,
+        time_ids: &Tensor,
+        down_block_additional_residuals: Option<&[Tensor]>,
+        mid_block_additional_residual: Option<&Tensor>,
+        nag: Option<&NagText>,
+    ) -> Result<Tensor> {
         let _enter = self.span.enter();
         let emb = self.instantid_temb(timestep, text_emb, time_ids, xs)?;
         self.run_blocks(
@@ -1078,6 +1108,7 @@ impl UNet2DConditionModel {
             encoder_hidden_states,
             down_block_additional_residuals,
             mid_block_additional_residual,
+            nag,
         )
     }
 

@@ -90,10 +90,10 @@ pub struct Capabilities {
     /// inspection rather than by dispatching a job and reading the failure — the same
     /// discoverability argument [`size_floor`](Self::size_floor) makes for the size axis.
     ///
-    /// The same argument carries the ceiling (sc-19559): SVD-XT refuses `steps > 200` in both
-    /// lanes' `validate`, but nothing said so on the advertised surface, so the only way to learn
-    /// the bound was to dispatch a job. A [`StepSupport::Range`] declaration makes the shared
-    /// floor the enforcing site and the descriptor the discoverable one.
+    /// The same argument carries the ceiling (sc-19559): the since-retired SVD-XT providers refused
+    /// `steps > 200` in both lanes' `validate`, but nothing said so on the advertised surface, so
+    /// the only way to learn the bound was to dispatch a job. A [`StepSupport::Range`] declaration
+    /// makes the shared floor the enforcing site and the descriptor the discoverable one.
     ///
     /// # Conformance coupling
     ///
@@ -455,6 +455,9 @@ pub struct Capabilities {
     pub pag: Option<crate::PagCapability>,
     /// Support and effective CFG policy for normalized attention guidance.
     pub nag: Option<crate::NagCapability>,
+    /// The provider's per-request default guidance for a sampler or variant whose default differs
+    /// from [`Self::nag`]'s route default. [`Self::resolve_nag`] applies it.
+    pub nag_selected_default: Option<crate::nag::NagSelectedDefault>,
     /// Whether this model route honours [`crate::FeatureParams::phases`] multi-phase denoise
     /// (SW-6938). `Default` is `false`, and the shared floor refuses any `Some` `phases` on a
     /// non-supporting route with [`Error::Unsupported`] rather than letting a provider silently
@@ -777,10 +780,21 @@ impl Capabilities {
             .map(|phase| phase.guidance)
             .collect();
         let pag_active = req.effective_pag()?.is_some_and(|pag| pag.scale > 0.0);
-        crate::resolve_nag(
-            self.nag.as_ref(),
+        // A sampler or variant with its own default (a distilled few-step recipe) replaces the
+        // route default, from the provider's own resolution.
+        let capability = self.nag.map(|capability| {
+            capability.with_selected_default(
+                self.nag_selected_default
+                    .and_then(|selected| selected.resolve(req)),
+            )
+        });
+        crate::resolve_nag_guided(
+            capability.as_ref(),
             Some(config),
             req.guidance,
+            // The support gate refuses a `true_cfg` the route does not read. Until then it must not
+            // count as CFG off.
+            req.true_cfg.filter(|_| self.supports_true_cfg),
             &phases,
             pag_active,
         )
@@ -1111,7 +1125,7 @@ impl Capabilities {
                     }
                     // The advertised RANGE (sc-19559). Distinct from the shared sanity cap above:
                     // that one is a footgun guard every model shares, this is the model's own
-                    // engine bound — SVD-XT's 200, Kolors' 1100 train timesteps — which used to
+                    // engine bound — ACE-Step's 200, Kolors' 1100 train timesteps — which used to
                     // live only inside a provider `validate` and so was undiscoverable
                     // weights-free.
                     StepSupport::Range { min, max } => format!(

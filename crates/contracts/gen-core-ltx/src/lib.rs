@@ -15,6 +15,7 @@ pub mod ltx_continuity;
 pub mod ltx_dfr;
 pub mod ltx_plan;
 pub mod ltx_windows;
+pub mod nag;
 pub mod training_clip;
 
 pub use ltx_plan::{
@@ -25,7 +26,7 @@ pub use ltx_plan::{
     LTX_MAX_FRAMES, LTX_NATIVE_DISTILLED_STEPS, LTX_SIZE_MULTIPLE, LTX_SPATIAL_SCALE,
     LTX_SPATIAL_UPSAMPLER_COMPONENT_NAME, LTX_STAGE1_SIGMAS, LTX_STAGE2_SIGMAS, LTX_STAGE2_STEPS,
     LTX_TEMPORAL_SCALE, LTX_TEMPORAL_SIGMAS, LTX_TEMPORAL_UPSAMPLER_COMPONENT_NAME,
-    LTX_UPSAMPLER_NORMALIZATION,
+    LTX_TRANSFORMER_VARIANT_AXIS, LTX_UPSAMPLER_NORMALIZATION,
 };
 
 pub use ltx_checkpoint::{

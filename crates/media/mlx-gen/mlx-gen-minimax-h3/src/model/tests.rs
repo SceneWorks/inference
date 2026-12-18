@@ -2590,6 +2590,13 @@ fn native_memory_prepare_prices_the_unified_carry_allowance_once() {
         ..Default::default()
     };
     let baseline = context.predicted_peak_bytes;
+    let mut plain = req.clone();
+    let mut ordinary = model
+        .prepare_memory_execution(&plain, &context, None)
+        .unwrap()
+        .unwrap();
+    ordinary.apply_to_request(&mut plain).unwrap();
+    ordinary.validate_admitted_request(&plain).unwrap();
     req.extensions.h3_mut().continuity = Some(H3Continuity {
         capture: Some(H3CarryCapture {
             tail_frames: 39,
@@ -2604,6 +2611,20 @@ fn native_memory_prepare_prices_the_unified_carry_allowance_once() {
         .unwrap()
         .combined_bytes();
     assert!(allowance > 0);
+    let assert_continuity_refusal = |error: mlx_gen::gen_core::Error| {
+        assert!(error.to_string().contains("admitted"), "{error}");
+    };
+    assert_continuity_refusal(ordinary.apply_to_request(&mut req).unwrap_err());
+    let mut added = req.clone();
+    added.memory = plain.memory;
+    assert_continuity_refusal(ordinary.validate_admitted_request(&added).unwrap_err());
+    assert_continuity_refusal(
+        ordinary
+            .execution()
+            .validate_admitted_request(&added)
+            .unwrap_err(),
+    );
+    drop(ordinary);
     context.budget.total_bytes = baseline + allowance - 1;
     let refusal = model
         .prepare_memory_execution(&req, &context, None)
@@ -2614,7 +2635,7 @@ fn native_memory_prepare_prices_the_unified_carry_allowance_once() {
         "{refusal}"
     );
     context.budget.total_bytes += 1;
-    let admitted = model
+    let mut admitted = model
         .prepare_memory_execution(&req, &context, None)
         .unwrap()
         .unwrap();
@@ -2622,4 +2643,255 @@ fn native_memory_prepare_prices_the_unified_carry_allowance_once() {
         admitted.execution().predicted_peak_bytes,
         baseline + allowance
     );
+    admitted.apply_to_request(&mut req).unwrap();
+    admitted.validate_admitted_request(&req).unwrap();
+    admitted
+        .execution()
+        .validate_admitted_request(&req.clone())
+        .unwrap();
+    req.extensions
+        .h3_mut()
+        .continuity
+        .as_mut()
+        .unwrap()
+        .capture
+        .as_mut()
+        .unwrap()
+        .tail_frames = 56;
+    assert_continuity_refusal(admitted.apply_to_request(&mut req).unwrap_err());
+    assert_continuity_refusal(admitted.validate_admitted_request(&req).unwrap_err());
+    assert_continuity_refusal(
+        admitted
+            .execution()
+            .validate_admitted_request(&req)
+            .unwrap_err(),
+    );
+}
+
+/// SW-7522: the video routes declare the one H3 NAG capability, resolve and report an active
+/// request on text-to-video, keyframe and reference routes, treat phi or alpha 0 as no NAG, and
+/// refuse CFG, a CFG negative prompt, PAG, a blank NAG prompt and NAG beside Veda sparse attention
+/// — typed, before any weight is read. No forward runs.
+#[test]
+fn video_nag_capability_resolves_reports_and_refuses_cfg_pag_and_veda() {
+    use mlx_gen::gen_core::{NagConfig, NagExecutionReport, PagConfig, VedaRequest};
+    let caps = descriptor().capabilities;
+    let capability = gen_core_h3::h3_image_nag::minimax_h3_video_nag_capability();
+    assert_eq!(caps.nag, Some(capability));
+    let dit = crate::dit::MiniMaxH3DitConfig::default();
+    let workspace = capability.workspace.unwrap();
+    assert_eq!(
+        [
+            workspace.hidden_size,
+            workspace.intermediate_size,
+            workspace.text_embedding_width,
+            workspace.image_patch_edge,
+        ],
+        [
+            dit.num_attention_heads * dit.attention_head_dim,
+            dit.ffn_dim,
+            dit.text_dim,
+            // One DiT row per 32 x 32 pixels of a frame: the VAE's 16x stride by the 2x2 patch.
+            SPATIAL_STRIDE as i32,
+        ]
+        .map(|n| n as u32)
+    );
+
+    let guided = |conditioning: Vec<Conditioning>| {
+        let mut req = with(conditioning);
+        req.features.nag = Some(NagConfig {
+            negative_prompt: "blurry, distorted".into(),
+            ..Default::default()
+        });
+        req
+    };
+    let keyframe = Conditioning::Keyframe {
+        image: image(576, 320),
+        frame_idx: 0,
+        strength: 1.0,
+    };
+    let routes = [vec![], vec![keyframe], vec![image_ref()]];
+    for conditioning in &routes {
+        let req = guided(conditioning.clone());
+        validate_request(&caps, &req).unwrap();
+        let nag = caps.resolve_nag(&req).unwrap().unwrap();
+        assert_eq!(
+            nag.execution_report(DEFAULT_STEPS),
+            NagExecutionReport {
+                phi: 4.0,
+                tau: 2.5,
+                alpha: 0.25,
+                active_steps: DEFAULT_STEPS,
+            }
+        );
+    }
+    for (phi, alpha) in [(0.0, 0.25), (4.0, 0.0)] {
+        let mut off = guided(vec![]);
+        let nag = off.features.nag.as_mut().unwrap();
+        (nag.phi, nag.alpha) = (phi, alpha);
+        validate_request(&caps, &off).unwrap();
+        assert!(caps.resolve_nag(&off).unwrap().is_none());
+    }
+
+    type Change = fn(&mut GenerationRequest);
+    let refused: [(&str, Change); 4] = [
+        ("CFG", |r| r.guidance = Some(4.0)),
+        ("a CFG negative prompt", |r| {
+            r.negative_prompt = Some("low quality".into())
+        }),
+        ("PAG", |r| {
+            r.features.pag = Some(PagConfig {
+                scale: 1.2,
+                ..Default::default()
+            })
+        }),
+        ("a blank NAG prompt", |r| {
+            r.features.nag.as_mut().unwrap().negative_prompt = " ".into()
+        }),
+    ];
+    for (what, change) in refused {
+        let mut req = guided(vec![]);
+        change(&mut req);
+        assert!(validate_request(&caps, &req).is_err(), "{what}");
+    }
+    let veda = |mut req: GenerationRequest| {
+        req.extensions.h3_mut().veda = Some(VedaRequest {
+            enabled: true,
+            ..Default::default()
+        });
+        req
+    };
+    for conditioning in &routes {
+        assert!(matches!(
+            validate_request(&caps, &veda(guided(conditioning.clone()))),
+            Err(Error::Unsupported(message)) if message.contains("Veda")
+        ));
+    }
+    // Veda alone, and Veda beside NAG off, still validate.
+    let mut off = veda(guided(vec![]));
+    off.features.nag.as_mut().unwrap().phi = 0.0;
+    validate_request(&caps, &off).unwrap();
+    let mut plain = off;
+    plain.features.nag = None;
+    validate_request(&caps, &plain).unwrap();
+}
+
+/// SW-7522 AC2 through the **real provider render**: on the text-to-video arm, first/last
+/// keyframes beside a RefMod (vision-grounded caption, anchor rows) and native references
+/// (vision-grounded caption, reference clip with its soundtrack, standalone audio), NAG off
+/// (phi or alpha 0) renders bit-identically to a request without NAG and reports nothing; an
+/// active NAG binds the negative caption, changes the render and reports every step guided.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route() {
+    use mlx_gen::gen_core::{Conditioning, GenerationOutput, NagConfig, NagExecutionReport};
+    use sw6060::*;
+    let (_root, generator) = fixture_generator();
+    let keyframes = vec![
+        Conditioning::Keyframe {
+            image: picture(256, 256, 1),
+            frame_idx: 0,
+            strength: 1.0,
+        },
+        Conditioning::Keyframe {
+            image: picture(256, 256, 10),
+            frame_idx: -1,
+            strength: 1.0,
+        },
+        refmod(2, 0.0),
+    ];
+    let references = vec![
+        Conditioning::Reference {
+            image: picture(128, 96, 3),
+            strength: None,
+        },
+        Conditioning::ReferenceVideo {
+            frames: (0..24).map(|i| picture(96, 64, i)).collect(),
+            fps: 24.0,
+            audio: Some(soundtrack(1.0, 0.3)),
+        },
+        Conditioning::ReferenceAudio {
+            audio: soundtrack(0.5, 1.1),
+            strength: None,
+        },
+    ];
+    let with_nag = |req: &GenerationRequest, phi: f32, alpha: f32| {
+        let mut req = req.clone();
+        req.features.nag = Some(NagConfig {
+            negative_prompt: "blurry, distorted".into(),
+            phi,
+            tau: 2.5,
+            alpha,
+        });
+        req
+    };
+    let report = |req: &GenerationRequest| {
+        let report = generator.generate_with_report(req, &mut |_| {}).unwrap();
+        let Some(GenerationOutput::Video {
+            frames,
+            audio: Some(audio),
+            ..
+        }) = report.output
+        else {
+            panic!("a video render with audio")
+        };
+        let pixels: Vec<Vec<u8>> = frames.into_iter().map(|f| f.pixels).collect();
+        (pixels, audio.samples, report.nag)
+    };
+    for (route, conditioning) in [
+        ("t2va", vec![]),
+        ("fl2va", keyframes),
+        ("ref2va", references),
+    ] {
+        let plain = request(conditioning);
+        let (_, resolution) = MiniMaxH3Task::resolve_request(&plain).unwrap();
+        assert_eq!(resolution.is_composed(), route != "t2va", "{route}");
+        assert_eq!(
+            resolution.presentation,
+            match route {
+                "t2va" => gen_core_h3::h3_task::H3Presentation::Text,
+                "fl2va" => gen_core_h3::h3_task::H3Presentation::GroundedKeyframes,
+                _ => gen_core_h3::h3_task::H3Presentation::References,
+            },
+            "{route}"
+        );
+        let (frames, audio, nag) = report(&plain);
+        assert_eq!(nag, None, "{route}");
+        let off: &[(f32, f32)] = if route == "t2va" {
+            &[(0.0, 0.25), (4.0, 0.0)]
+        } else {
+            &[(0.0, 0.25)]
+        };
+        for &(phi, alpha) in off {
+            let (off_frames, off_audio, off_nag) = report(&with_nag(&plain, phi, alpha));
+            assert_eq!(off_nag, None, "{route}: NAG off reports nothing");
+            assert!(
+                off_frames == frames,
+                "{route}: NAG off is bit-identical video"
+            );
+            assert!(
+                off_audio == audio,
+                "{route}: NAG off is bit-identical audio"
+            );
+        }
+        let (guided, _, guided_nag) = report(&with_nag(&plain, 4.0, 0.25));
+        assert_eq!(
+            guided_nag,
+            Some(NagExecutionReport {
+                phi: 4.0,
+                tau: 2.5,
+                alpha: 0.25,
+                active_steps: 3,
+            }),
+            "{route}"
+        );
+        assert_eq!(guided.len(), frames.len(), "{route}");
+        assert!(
+            guided != frames,
+            "{route}: the negative prompt reaches the render"
+        );
+    }
+
+    crate::model_inference_device::record_model_inference_device();
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::video_nag_through_the_provider_is_bit_identical_off_and_guides_every_route");
 }

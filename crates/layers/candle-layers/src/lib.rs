@@ -25,6 +25,7 @@ pub mod exec_policy;
 pub mod fused;
 pub mod llm_projection;
 pub mod mlp;
+mod nag;
 pub mod norm;
 pub mod nvfp4_kitchen;
 pub mod nvfp4_path;

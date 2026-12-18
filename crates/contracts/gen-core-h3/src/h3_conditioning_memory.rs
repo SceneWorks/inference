@@ -790,6 +790,7 @@ mod tests {
             refmods: None,
             checkpoint: None,
             trailing_scene: false,
+            nag_negative_prompt: None,
         }
     }
     /// SW-6059: a step curve prices its blurred rows, mixed prefix and re-assembled video rows

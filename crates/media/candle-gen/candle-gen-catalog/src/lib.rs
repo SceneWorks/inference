@@ -15,8 +15,6 @@ pub mod licenses;
 /// `sam3` are intentionally bespoke utilities consumed through provider-specific APIs.
 pub mod providers {
     pub use candle_gen_anima as anima;
-    pub use candle_gen_bernini as bernini;
-    pub use candle_gen_chroma as chroma;
     pub use candle_gen_clip as clip;
     pub use candle_gen_depth as depth;
     pub use candle_gen_face as face;
@@ -27,6 +25,7 @@ pub mod providers {
     pub use candle_gen_instantid as instantid;
     pub use candle_gen_iris as iris;
     pub use candle_gen_joycaption as joycaption;
+    pub use candle_gen_kandinsky_imagesr as kandinsky_imagesr;
     pub use candle_gen_kolors as kolors;
     pub use candle_gen_krea as krea;
     pub use candle_gen_ltx as ltx;
@@ -45,7 +44,6 @@ pub mod providers {
     pub use candle_gen_seedvr2 as seedvr2;
     pub use candle_gen_sensenova as sensenova;
     pub use candle_gen_supra2 as supra2;
-    pub use candle_gen_svd as svd;
     pub use candle_gen_wan as wan;
     pub use candle_gen_z_image as z_image;
 }
@@ -157,14 +155,8 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
         ("anima_base", ALL),
         ("anima_aesthetic", ALL),
         ("anima_turbo", ALL),
-        // Bernini renders with Wan's `WanTransformer`.
-        ("bernini_renderer", ALL),
-        ("bernini", ALL),
         // 120-wide heads: zero-padded to 128 for both kernels.
-        // Chroma, FLUX.2, FLUX.3, LTX, SCAIL2 and SVD attend at f32: run at bf16 by the dispatch.
-        ("chroma1_hd", ALL),
-        ("chroma1_base", ALL),
-        ("chroma1_flash", ALL),
+        // FLUX.2, FLUX.3, LTX and SCAIL2 attend at f32: run at bf16 by the dispatch.
         ("flux1_schnell", ALL),
         ("flux1_dev", ALL),
         // FLUX.1 ControlNet: the control blocks' joint attention is the DiT's `sdpa_planned_flat`.
@@ -256,7 +248,6 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
         ),
         // Supra-2's DiT has its own materialized `sdpa`.
         ("supra2_img", BESPOKE),
-        ("svd_xt", ALL),
         ("wan2_2_ti2v_5b", ALL),
         ("wan2_2_t2v_14b", ALL),
         ("wan2_2_i2v_14b", ALL),
@@ -268,6 +259,7 @@ pub const SHARED_ATTENTION_ROUTING: &[(&str, SharedAttentionRouting)] = {
         ("z_image_control", ALL),
         ("z_image_turbo_control", ALL),
         ("iris_3b_restore", ALL),
+        ("kandinsky_imagesr_2", ALL),
         // The identity routes denoise with FLUX.1 / the vendored SDXL UNet.
         (candle_gen_pulid::memory_strategy::PROVIDER_ID, ALL),
         (candle_gen_instantid::memory_strategy::PROVIDER_ID, ALL),
@@ -360,8 +352,6 @@ fn register_providers_with_flux3_mode(
     // for the same reason the engine table is — so exactly one place composes the codec set.
     let registry = registry.register_checkpoint_codec(candle_gen::gen_core::GGUF_CONTAINER_CODEC);
     let registry = candle_gen_anima::register_providers(registry);
-    let registry = candle_gen_bernini::register_providers(registry);
-    let registry = candle_gen_chroma::register_providers(registry);
     let registry = candle_gen_clip::register_providers(registry);
     let registry = candle_gen_flux::register_providers(registry);
     let registry = candle_gen_flux2::register_providers(registry);
@@ -374,6 +364,7 @@ fn register_providers_with_flux3_mode(
     let registry = candle_gen_instantid::register_providers(registry);
     let registry = candle_gen_iris::register_providers(registry);
     let registry = candle_gen_joycaption::register_providers(registry);
+    let registry = candle_gen_kandinsky_imagesr::register_providers(registry);
     let registry = candle_gen_kolors::register_providers(registry);
     let registry = candle_gen_krea::register_providers(registry);
     let registry = candle_gen_ltx::register_providers(registry);
@@ -394,7 +385,6 @@ fn register_providers_with_flux3_mode(
     let registry = candle_gen_sensenova::register_providers(registry);
     // sc-24214: Supra2-IMG under the same engine id as its MLX twin (`supra2_img`).
     let registry = candle_gen_supra2::register_providers(registry);
-    let registry = candle_gen_svd::register_providers(registry);
     let registry = candle_gen_wan::register_providers(registry);
     candle_gen_z_image::register_providers(registry)
 }
@@ -425,7 +415,6 @@ pub fn register_cuda_descriptor_providers(
         let registry = candle_gen_pulid::register_memory_contract_surfaces(registry);
         let registry = candle_gen_qwen_image::register_memory_contract_surfaces(registry);
         let registry = candle_gen_z_image::register_memory_contract_surfaces(registry);
-        let registry = candle_gen_bernini::register_memory_contract_surfaces(registry);
         let registry = candle_gen_scail2::register_memory_contract_surfaces(registry);
         candle_gen_wan::register_memory_contract_surfaces(registry)
     };
@@ -470,8 +459,6 @@ pub fn memory_contract_surface_registry() -> candle_gen::gen_core::Result<Provid
     #[cfg(not(feature = "cuda"))]
     let registry = candle_gen_z_image::register_memory_contract_surfaces(registry);
     #[cfg(not(feature = "cuda"))]
-    let registry = candle_gen_bernini::register_memory_contract_surfaces(registry);
-    #[cfg(not(feature = "cuda"))]
     let registry = candle_gen_scail2::register_memory_contract_surfaces(registry);
     registry.build()
 }
@@ -483,9 +470,7 @@ pub fn memory_contract_surface_registry() -> candle_gen::gen_core::Result<Provid
 pub fn vae_tiling(provider_id: &str) -> Option<media::gen_core::tiling::VaeTiling> {
     candle_gen_ltx::vae_tiling(provider_id)
         .or_else(|| candle_gen_wan::vae_tiling(provider_id))
-        .or_else(|| candle_gen_bernini::vae_tiling(provider_id))
         .or_else(|| candle_gen_scail2::vae_tiling(provider_id))
-        .or_else(|| candle_gen_svd::vae_tiling(provider_id))
 }
 
 /// Resolve a provider-owned conservative single-pass VAE decode memory profile.
@@ -497,11 +482,7 @@ pub fn vae_tiling(provider_id: &str) -> Option<media::gen_core::tiling::VaeTilin
 /// [`media::VideoDecodeMemoryProfile::checked_composed_peak`] for checked composition and any declared
 /// substitution. With LTX's zero attribution the whole mixed floor is deliberately preserved, even
 /// though that may conservatively overlap a contract decoder charge. Unsupported ids, zero
-/// dimensions, and arithmetic overflow return `None`. SVD currently exports its exact tiling
-/// geometry but not a profile here: its actual peak depends on both the request's decode-chunk size
-/// and its live-free-VRAM tile selection. SceneWorks' 8-frame product chunk is below the 14-frame
-/// write cap at both shipped SVD geometries, while the provider library's 25-frame default is over
-/// it; publishing one budget-independent scalar would conflate those regimes.
+/// dimensions, and arithmetic overflow return `None`.
 pub fn conservative_video_decode_memory_profile(
     provider_id: &str,
     width: u32,
@@ -511,14 +492,6 @@ pub fn conservative_video_decode_memory_profile(
     candle_gen_ltx::conservative_video_decode_memory_profile(provider_id, width, height, frames)
         .or_else(|| {
             candle_gen_wan::conservative_video_decode_memory_profile(
-                provider_id,
-                width,
-                height,
-                frames,
-            )
-        })
-        .or_else(|| {
-            candle_gen_bernini::conservative_video_decode_memory_profile(
                 provider_id,
                 width,
                 height,

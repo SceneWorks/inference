@@ -67,6 +67,14 @@ impl QwenImageProcessor {
         )
     }
 
+    /// `<|image_pad|>` tokens an image of `height` x `width` expands to: `prod(grid_thw) / merge²` of
+    /// the grid [`Self::preprocess`] returns (`grid_t == 1`), without touching pixels.
+    pub fn image_pad_tokens(&self, height: usize, width: usize) -> usize {
+        let (rh, rw) = self.smart_resize(height, width);
+        let patch = self.patch_size.max(1);
+        (rh / patch) * (rw / patch) / (self.merge_size * self.merge_size).max(1)
+    }
+
     pub fn preprocess(&self, image: ImageInput) -> Result<ProcessedImage> {
         // The pub re-exported processor indexes `data` as `h*w*3` below; reject a mismatched buffer
         // up front (the registered edit path validates upstream, a direct caller does not) (F-020/L-A).

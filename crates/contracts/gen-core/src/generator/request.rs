@@ -224,6 +224,20 @@ impl GenerationRequest {
         self.features.pid.and_then(|pid| pid.capture_sigma)
     }
 
+    /// NAG settings that change the output. For requests that already passed
+    /// [`Capabilities::resolve_nag`](crate::Capabilities::resolve_nag).
+    pub fn active_nag(&self) -> Option<&crate::NagConfig> {
+        self.features.nag.as_ref().filter(|nag| nag.is_active())
+    }
+
+    /// Negative text to encode: the one of active NAG, otherwise the CFG one when `cfg_on`. `None`
+    /// means that no pass reads negative conditioning.
+    pub fn negative_conditioning_prompt(&self, cfg_on: bool) -> Option<&str> {
+        self.active_nag()
+            .map(|nag| nag.negative_prompt.as_str())
+            .or_else(|| cfg_on.then(|| self.negative_prompt.as_deref().unwrap_or_default()))
+    }
+
     /// Number of image-conditioning inputs represented by this request for memory-evidence
     /// geometry. Multi-image carriers contribute their flattened image count; reference (opaque
     /// **or** transparent), control/depth/mask carriers each contribute one. A keyframe is a

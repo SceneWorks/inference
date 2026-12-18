@@ -332,6 +332,23 @@ fn verify_clean_motion_rows(
     Ok(())
 }
 
+fn checkpoint_identity(
+    weights: [u8; 32],
+    device: &str,
+    dtype: DType,
+    tier: Option<crate::tier::Tier>,
+    memory: Option<gen_core::GenerationMemory>,
+    checkpoint: gen_core::H3Checkpoint,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"MiniMax-H3 Candle continuous windows v2");
+    hash.update(weights);
+    hash.update(format!(
+        "{device}|{dtype:?}|{tier:?}|{memory:?}|{checkpoint:?}"
+    ));
+    hash.finalize().into()
+}
+
 struct Blender<'a> {
     provider: &'a MiniMaxH3,
     request: &'a GenerationRequest,
@@ -342,6 +359,7 @@ struct Blender<'a> {
     schedule: TimestepSchedule,
     patch: [usize; 3],
     seal: &'a H3CarryWeightSeal,
+    device_binding: String,
     workspace: Option<PathBuf>,
     workspace_bytes: u64,
     progress: &'a mut dyn FnMut(Progress),
@@ -444,13 +462,13 @@ impl Blender<'_> {
     }
 
     fn begin_prediction(&mut self) -> Result<()> {
+        self.verify_unchanged()?;
         if self.conditions.is_none() {
-            self.seal.verify_unchanged()?;
             self.begin_staged_native()?;
             self.conditions = Some(self.condition()?);
         }
         if self.prepared.is_none() {
-            self.seal.verify_unchanged()?;
+            self.verify_unchanged()?;
             self.residency = Some(crate::residency::RequestGuard::enter(
                 self.request,
                 self.provider.load_shape,
@@ -616,12 +634,13 @@ impl Blender<'_> {
     ) -> Result<H3WindowDecoded> {
         // Keep the staged decode peak independent of whether denoising was resumed.
         self.release_prediction()?;
-        self.seal.verify_unchanged()?;
+        self.verify_unchanged()?;
         self.begin_staged_native()?;
         (self.progress)(Progress::Decoding);
         if self.request.cancel.is_cancelled() {
             return Err(CandleError::Canceled);
         }
+        self.verify_unchanged()?;
         let geometry = self.geometry_for(window)?;
         let g = geometry.joint;
         let device = &self.provider.device;
@@ -681,7 +700,7 @@ impl Blender<'_> {
             &geometry,
             window.decoder_audio_samples(AUDIO_SAMPLE_RATE)?,
         )?;
-        self.seal.verify_unchanged()?;
+        self.verify_unchanged()?;
         Ok(H3WindowDecoded {
             frames,
             audio: track,
@@ -710,6 +729,10 @@ impl H3WindowBackend for Blender<'_> {
     }
 
     fn verify_unchanged(&self) -> gen_core::Result<()> {
+        candle_gen::execution::verify_checkpoint_device_binding(
+            &self.provider.device,
+            &self.device_binding,
+        )?;
         self.seal.verify_unchanged()
     }
 
@@ -853,6 +876,11 @@ impl MiniMaxH3 {
             return Err(gen_core::Error::Unsupported(format!(
                 "{MODEL_ID}: continuous windows require exact dense attention, disable Veda"
             )));
+        }
+        if req.active_nag().is_some() {
+            return Err(gen_core::Error::Unsupported(
+                "minimax-h3: synchronized windows do not support active NAG".into(),
+            ));
         }
         let plan = H3WindowPlan::new(req, job)?;
         let local = physical_request(req, &plan, &plan.windows()[0])?;
@@ -1005,17 +1033,15 @@ impl MiniMaxH3 {
             "minimax-h3: bounded continuous-window allowance"
         );
         let seal = self.continuity_weights_seal(task)?;
-        let mut identity = Sha256::new();
-        identity.update(b"MiniMax-H3 Candle continuous windows v1");
-        identity.update(seal.digest());
-        identity.update(format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}",
-            self.device.location(),
+        let device_binding = candle_gen::execution::checkpoint_device_binding(&self.device)?;
+        let identity = checkpoint_identity(
+            seal.digest(),
+            &device_binding,
             self.dtype,
             self.tier,
             local.memory,
             resolution.checkpoint,
-        ));
+        );
         let mut native = Blender {
             provider: self,
             request: req,
@@ -1026,6 +1052,7 @@ impl MiniMaxH3 {
             schedule: crate::denoise::adaln_schedule(plan.schedule())?,
             patch,
             seal: &seal,
+            device_binding,
             workspace: None,
             workspace_bytes,
             progress: on_progress,
@@ -1037,20 +1064,56 @@ impl MiniMaxH3 {
             clean_motion_applied: (0, 0),
             conditioning_observation: None,
         };
-        run_windows(
-            &plan,
-            job,
-            identity.finalize().into(),
-            &mut native,
-            sink,
-            &req.cancel,
-        )
+        run_windows(&plan, job, identity, &mut native, sink, &req.cancel)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn h3_window_checkpoint_rejects_changed_device_or_gemm_policy() {
+        use gen_core::window_checkpoint::WindowCheckpointStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let slot = "blended-0-2.bin";
+        let counts = [2, 1];
+        let key = |binding| {
+            checkpoint_identity(
+                [7; 32],
+                binding,
+                DType::BF16,
+                None,
+                None,
+                gen_core::H3Checkpoint::Base,
+            )
+        };
+        let original = "cuda:uuid-1:sm_120:reduced_gemm=[false, false, false]";
+        let mut store = WindowCheckpointStore::open(
+            root.path(),
+            "h3-device-binding-test",
+            *b"H3WJOIN\x01",
+            |name| (name == slot).then_some(Some(counts)),
+            None,
+            true,
+        )
+        .unwrap();
+        store
+            .write(slot, key(original), counts, [&[1.0, 2.0], &[3.0]])
+            .unwrap();
+        assert!(store.lookup(slot, key(original), counts).unwrap().is_some());
+        for changed in [
+            "cuda:uuid-2:sm_120:reduced_gemm=[false, false, false]",
+            "cuda:uuid-1:sm_100:reduced_gemm=[false, false, false]",
+            "cuda:uuid-1:sm_120:reduced_gemm=[true, false, false]",
+        ] {
+            assert!(
+                store.lookup(slot, key(changed), counts).unwrap().is_none(),
+                "{changed}"
+            );
+        }
+    }
 
     #[test]
     fn candle_h3_advertises_continuous_windows_without_weights() {
@@ -1206,6 +1269,8 @@ mod tests {
             schedule: crate::denoise::adaln_schedule(plan.schedule()).unwrap(),
             patch: [1, 2, 2],
             seal: &seal,
+            device_binding: candle_gen::execution::checkpoint_device_binding(&provider.device)
+                .unwrap(),
             workspace: None,
             workspace_bytes: 0,
             progress: &mut progress,

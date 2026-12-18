@@ -1,0 +1,43 @@
+// Verbatim retired private PAG split (SW-F405): crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit.rs::edit_body_attention at eb29a7004d^.
+pub(crate) fn edit_body_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    reference: &(Tensor, Tensor),
+    text: usize,
+    perturb_video: bool,
+    nag: Option<AttnNag<'_>>,
+) -> Result<Tensor> {
+    let seq_len = v.dim(2)?;
+    if text > seq_len {
+        return Err(CandleError::Msg(
+            "MOSS edit body text length exceeds sequence length".into(),
+        ));
+    }
+    let video_len = seq_len - text;
+    let insert = |body: &Tensor, ref_part: &Tensor| -> Result<Tensor> {
+        Ok(Tensor::cat(
+            &[
+                &body.narrow(2, 0, text)?,
+                ref_part,
+                &body.narrow(2, text, body.dim(2)? - text)?,
+            ],
+            2,
+        )?)
+    };
+    let k_all = insert(k, &reference.0)?;
+    let v_all = insert(v, &reference.1)?;
+    if let Some(nag) = nag {
+        return nag_heads_attention(q, &k_all, &v_all, nag);
+    }
+    if !perturb_video {
+        return attention(q, &k_all, &v_all);
+    }
+    let v_video = v.narrow(2, text, video_len)?;
+    if text == 0 {
+        return Ok(v_video.contiguous()?);
+    }
+    let q_text = q.narrow(2, 0, text)?;
+    let attn_text = attention(&q_text, &k_all, &v_all)?;
+    Ok(Tensor::cat(&[&attn_text, &v_video], 2)?)
+}

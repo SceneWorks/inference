@@ -41,6 +41,7 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::BoundedAttention;
+use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::nn::silu;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
@@ -49,6 +50,15 @@ use crate::dit::config::{MiniMaxH3DitConfig, MODALITY_NUM, MODULATION_PARAMS};
 use crate::dit::layers::{AttentionEffects, DitAttention, DitFeedForward, RmsNorm};
 use crate::dit::rope::{MmRope, MmRopeTables};
 use crate::tensor::slice_axis;
+
+/// The attention guidance of one block call. The two kinds cannot be combined.
+#[derive(Clone, Copy)]
+pub(crate) enum BlockGuidance<'a> {
+    /// Ordinary attention. `Some(prefix_len)` is the PAG perturbation of the rows after the prefix.
+    Ordinary(Option<i32>),
+    /// Normalized Attention Guidance over the packed rows its layout declares.
+    Nag(AttnNag<'a>),
+}
 
 /// The six modulation vectors of one block, each `[num_timesteps · MODALITY_NUM, hidden_size]`.
 ///
@@ -468,7 +478,7 @@ impl DitBlock {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_bounded_pag(
+    pub(crate) fn forward_bounded_guided(
         &self,
         x: &Array,
         modulation: &AdaLnModulation,
@@ -477,8 +487,12 @@ impl DitBlock {
         tables: &MmRopeTables,
         bounded: BoundedAttention<'_>,
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
-        pag_prefix_len: Option<i32>,
+        guidance: BlockGuidance<'_>,
     ) -> Result<Array> {
+        let (pag_prefix_len, nag) = match guidance {
+            BlockGuidance::Ordinary(prefix) => (prefix, None),
+            BlockGuidance::Nag(nag) => (None, Some(nag)),
+        };
         self.forward_effects(
             x,
             modulation,
@@ -489,6 +503,7 @@ impl DitBlock {
             AttentionEffects {
                 veda,
                 pag_prefix_len,
+                nag,
                 ..Default::default()
             },
         )

@@ -49,6 +49,113 @@ fn ltx25_split_audio_pipeline_loads_the_vocoder_component() {
     assert!(!wiring.contains("LtxVocoder::from_weights(&audio_w"));
 }
 
+/// SW-7523: the exported LTX-2.5 route declares, per transformer checkpoint, the capability
+/// surface the loaded provider serves, so a consumer refuses NAG on `dev` before enqueue. Same
+/// axis, values and default as the Candle route.
+#[test]
+fn ltx25_export_declares_nag_per_transformer_variant() {
+    let record = route_25();
+    assert!(
+        mlx_gen::gen_core::route_record_conformance_errors(&record).is_empty(),
+        "{:?}",
+        mlx_gen::gen_core::route_record_conformance_errors(&record)
+    );
+    let exported =
+        mlx_gen::gen_core::export::ExportedRouteV2::from_route_record(&record, None, false);
+    let variants = exported
+        .checkpoint_variants
+        .as_ref()
+        .expect("the LTX-2.5 route exports its transformer variants");
+    assert_eq!(variants.axis, gen_core_ltx::LTX_TRANSFORMER_VARIANT_AXIS);
+    assert_eq!(variants.axis, "transformer_variant");
+    assert_eq!(variants.default, "distilled");
+    assert_eq!(
+        variants.variants.keys().collect::<Vec<_>>(),
+        ["dev", "distilled"]
+    );
+    assert_eq!(
+        variants.variants["distilled"].capabilities.nag,
+        Some(gen_core_ltx::nag::ltx_distilled_nag_capability())
+    );
+    assert_eq!(variants.variants["dev"].capabilities.nag, None);
+    // Each variant's surface is exactly what its loaded provider advertises.
+    for variant in [TransformerVariant::Distilled, TransformerVariant::Dev] {
+        assert_eq!(
+            variants.variants[variant.id()].capabilities,
+            mlx_gen::gen_core::export::ExportedCapabilitiesV2::from_capabilities(
+                &weights_free_ltx25(variant).descriptor().capabilities
+            )
+        );
+    }
+    // LTX-2.3 has one checkpoint identity.
+    assert!(
+        mlx_gen::gen_core::export::ExportedRouteV2::from_route_record(&route(), None, false)
+            .checkpoint_variants
+            .is_none()
+    );
+}
+
+/// SW-7523 review: unlike the Candle route (whose route level IS the default `distilled`
+/// surface), the MLX LTX-2.5 route-level surface is the UNION over its checkpoint variants (see
+/// `route_25`). Pin that documented relation so the two exports cannot drift silently: the route
+/// level admits whatever any loaded variant serves, the default variant's NAG is the route's, and
+/// a consumer that needs exactly what the default variant serves reads `variants[default]`.
+#[test]
+fn ltx25_route_level_surface_is_the_union_of_its_checkpoint_variants() {
+    let route_caps = descriptor_25().capabilities;
+    let exported =
+        mlx_gen::gen_core::export::ExportedRouteV2::from_route_record(&route_25(), None, false);
+    assert_eq!(
+        exported.capabilities,
+        mlx_gen::gen_core::export::ExportedCapabilitiesV2::from_capabilities(&route_caps)
+    );
+    let variants = exported
+        .checkpoint_variants
+        .as_ref()
+        .expect("the LTX-2.5 route exports its transformer variants");
+    assert_eq!(variants.default, TransformerVariant::Distilled.id());
+    // NAG at the route level is the default variant's, so a consumer selecting nothing reads it.
+    assert_eq!(
+        route_caps.nag,
+        descriptor_25_for_variant(TransformerVariant::Distilled)
+            .capabilities
+            .nag
+    );
+    let mut any_negative_prompt = false;
+    for variant in [TransformerVariant::Distilled, TransformerVariant::Dev] {
+        let caps = descriptor_25_for_variant(variant).capabilities;
+        any_negative_prompt |= caps.supports_negative_prompt;
+        assert!(
+            !caps.supports_negative_prompt || route_caps.supports_negative_prompt,
+            "{variant:?}: the route level must admit the variant's negative prompt"
+        );
+        match &caps.supported_steps {
+            StepSupport::Exact(steps) => assert!(
+                steps
+                    .iter()
+                    .all(|&step| route_caps.supported_steps.admits(step)),
+                "{variant:?}: the route level must admit every step count the variant runs"
+            ),
+            other => {
+                panic!("{variant:?}: LTX-2.5 variants declare exact step menus, got {other:?}")
+            }
+        }
+        assert!(
+            caps.samplers
+                .iter()
+                .all(|sampler| route_caps.samplers.contains(sampler)),
+            "{variant:?}: the route level must list every sampler the variant serves"
+        );
+    }
+    // The union is exactly as wide as its variants: no surface beyond what one of them serves.
+    assert_eq!(route_caps.supports_negative_prompt, any_negative_prompt);
+    // ...and it is wider than the default here, which is why the export documents the relation.
+    assert_ne!(
+        variants.variants[variants.default.as_str()].capabilities,
+        exported.capabilities
+    );
+}
+
 #[test]
 fn ltx25_loaded_variant_narrows_steps_and_negative_conditioning() {
     let distilled = descriptor_25_for_variant(TransformerVariant::Distilled);
@@ -1648,4 +1755,300 @@ fn validate_refuses_invalid_render_plan_combinations_without_loading_weights() {
         }
     )
     .is_err());
+}
+
+/// SW-7522: both distilled routes declare the shared LTX NAG capability (CFG-free, so NAG is always
+/// admissible), receipt only guided steps, keep CFG and PAG refused alongside it, and the LTX-2.5
+/// dev checkpoint declares none and refuses NAG with the typed reason naming its fixed guider.
+/// Metadata only: no model or attention computation.
+#[test]
+fn distilled_routes_declare_nag_and_the_dev_guider_refuses_it_typed() {
+    let nag_request = |phi: f32| GenerationRequest {
+        features: mlx_gen::gen_core::FeatureParams {
+            nag: Some(mlx_gen::gen_core::NagConfig {
+                negative_prompt: "static, blurry".into(),
+                phi,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..ltx25_request("a quiet moonlit harbor")
+    };
+    let on = nag_request(4.0);
+    let expected = Some(gen_core_ltx::nag::ltx_distilled_nag_capability());
+    for (id, descriptor) in [
+        (MODEL_ID, descriptor()),
+        (MODEL_25_ID, descriptor_25()),
+        (
+            MODEL_25_ID,
+            descriptor_25_for_variant(TransformerVariant::Distilled),
+        ),
+    ] {
+        assert_eq!(descriptor.capabilities.nag, expected, "{id}");
+        assert!(descriptor.capabilities.resolve_nag(&on).unwrap().is_some());
+        assert!(validate_request_for(id, &descriptor.capabilities, &on).is_ok());
+        assert_eq!(
+            nag_execution_report(&descriptor, &on, TOTAL_STEPS)
+                .unwrap()
+                .unwrap()
+                .active_steps,
+            TOTAL_STEPS
+        );
+        // phi 0 is the exact bypass: no receipt; a render that guided nothing has none either.
+        assert!(
+            nag_execution_report(&descriptor, &nag_request(0.0), TOTAL_STEPS)
+                .unwrap()
+                .is_none()
+        );
+        assert!(nag_execution_report(&descriptor, &on, 0).unwrap().is_none());
+        // CFG stays refused (the route reads no guidance) and PAG cannot run alongside NAG.
+        let cfg = GenerationRequest {
+            guidance: Some(3.0),
+            ..on.clone()
+        };
+        assert!(validate_request_for(id, &descriptor.capabilities, &cfg).is_err());
+        let mut pag = on.clone();
+        pag.features.pag = Some(mlx_gen::gen_core::PagConfig {
+            scale: 1.5,
+            ..Default::default()
+        });
+        assert!(descriptor.capabilities.resolve_nag(&pag).is_err());
+    }
+    weights_free_ltx25(TransformerVariant::Distilled)
+        .validate(&on)
+        .unwrap();
+
+    let dev = weights_free_ltx25(TransformerVariant::Dev);
+    assert_eq!(dev.descriptor.capabilities.nag, None);
+    let dev_on = GenerationRequest {
+        steps: Some(30),
+        ..on.clone()
+    };
+    match dev.validate(&dev_on) {
+        Err(mlx_gen::gen_core::Error::Unsupported(message)) => {
+            assert_eq!(message, gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL)
+        }
+        other => panic!("dev NAG must refuse typed, got {other:?}"),
+    }
+    // A bypassed NAG block is not a NAG request: the dev route still accepts it.
+    dev.validate(&GenerationRequest {
+        steps: Some(30),
+        ..nag_request(0.0)
+    })
+    .unwrap();
+}
+
+/// SW-7522: the staged text phase encodes the NAG negative prompt and hands it to every distilled
+/// sampler route (plain / keyframes, IC-LoRA clips, DFR); the dev route refuses it before any
+/// encode. Source witness only.
+#[test]
+fn nag_negative_text_reaches_every_distilled_route() {
+    let start = GENERATE_SRC
+        .find("pub(crate) fn generate_av_from_embeddings(")
+        .expect("model/generate.rs must define the ordinary A/V provider route");
+    let body = &GENERATE_SRC[start..];
+    let dfr_start = body.find("&DfrComponents {").expect("DFR components");
+    let dfr_end = dfr_start + body[dfr_start..].find("&DfrRequest").expect("DFR request");
+    assert!(body[dfr_start..dfr_end].contains("nag,"));
+    for call in [
+        "generate_av_latents_iclora(",
+        "generate_av_latents_for_variant(",
+    ] {
+        let call_start = body.find(call).expect(call);
+        let call_end = call_start
+            + body[call_start..]
+                .find(".map(|(video, audio)|")
+                .expect("call returns into the provider output mapping");
+        assert!(
+            body[call_start..call_end].contains("nag,"),
+            "{call} no longer receives the NAG text"
+        );
+    }
+    let staging = include_str!("staging.rs");
+    let refusal = staging
+        .find("gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL")
+        .expect("the staged text phase refuses dev NAG");
+    let encode = staging
+        .find("config.negative_prompt")
+        .expect("the staged text phase encodes the NAG negative prompt");
+    assert!(refusal < encode, "the dev refusal precedes any NAG encode");
+}
+
+fn nag_price_request(frames: Option<u32>, phi: f32) -> GenerationRequest {
+    GenerationRequest {
+        frames,
+        features: mlx_gen::gen_core::FeatureParams {
+            nag: Some(mlx_gen::gen_core::NagConfig {
+                negative_prompt: "static, blurry".into(),
+                phi,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..ltx25_request("a quiet moonlit harbor")
+    }
+}
+
+/// The 2.5 distilled route's NAG price, through the same pure function its override calls.
+fn nag_price_25(req: &GenerationRequest) -> mlx_gen::gen_core::Result<Option<u64>> {
+    let descriptor = descriptor_25_for_variant(TransformerVariant::Distilled);
+    ltx_nag_workspace_bytes(
+        &descriptor.capabilities,
+        gen_core_ltx::LtxModelFamily::Ltx25,
+        TransformerVariant::Distilled,
+        descriptor.capabilities.max_temporal_upsample_rounds > 0,
+        req,
+    )
+}
+
+/// SW-7522: the NAG price reads the clip this provider renders: one frame when `frames` is omitted
+/// (where the shared default refuses), and the `auto_duration` max-duration bound validation plans.
+/// Pure arithmetic: no model or attention computation.
+#[test]
+fn nag_price_covers_the_default_clip_and_the_auto_duration_bound() {
+    let omitted = nag_price_request(None, 4.0);
+    let one = nag_price_request(Some(1), 4.0);
+    let d23 = descriptor();
+    let price_23 = |req: &GenerationRequest| {
+        ltx_nag_workspace_bytes(
+            &d23.capabilities,
+            gen_core_ltx::LtxModelFamily::Ltx23,
+            TransformerVariant::Distilled,
+            false,
+            req,
+        )
+    };
+    let priced = price_23(&omitted).unwrap().expect("active NAG is priced");
+    assert_eq!(Some(priced), price_23(&one).unwrap());
+    assert_eq!(nag_price_25(&omitted).unwrap(), nag_price_25(&one).unwrap());
+    assert!(mlx_gen::gen_core::nag_request_workspace_bytes(
+        &d23.capabilities,
+        &omitted,
+        mlx_gen::gen_core::NagRequestShape::of(&omitted)
+    )
+    .is_err());
+    // The override is what the trait dispatches to.
+    assert_eq!(
+        Generator::request_nag_workspace_bytes(
+            &weights_free_ltx25(TransformerVariant::Distilled),
+            &omitted
+        )
+        .unwrap(),
+        nag_price_25(&one).unwrap()
+    );
+
+    let range = mlx_gen::gen_core::duration_head::AutoDurationRange {
+        min_seconds: 1.0,
+        max_seconds: 6.0,
+    };
+    let mut auto = nag_price_request(None, 4.0);
+    auto.extensions.ltx_mut().auto_duration = Some(range);
+    let bound = gen_core_ltx::duration_head::resolve_auto_duration_frames(
+        range.max_seconds,
+        Ltx::fps(&auto),
+        range,
+        TEMPORAL_SCALE,
+    )
+    .unwrap()
+    .min(MAX_FRAMES);
+    assert!(bound > 49);
+    let mut at_bound = auto.clone();
+    at_bound.frames = Some(bound);
+    assert_eq!(
+        nag_price_25(&auto).unwrap(),
+        nag_price_25(&at_bound).unwrap()
+    );
+    assert!(
+        nag_price_25(&auto).unwrap() > nag_price_25(&nag_price_request(Some(49), 4.0)).unwrap()
+    );
+}
+
+/// SW-7522: the NAG price reads this provider's own DFR plan (a temporal request's padded canvas,
+/// a count request's evenly spaced slots) and its stage-one IC-LoRA clip rows. Pure arithmetic.
+#[test]
+fn nag_price_reads_the_dfr_plan_slots_and_ic_lora_clips_this_provider_runs() {
+    let plain = nag_price_25(&nag_price_request(Some(153), 4.0))
+        .unwrap()
+        .unwrap();
+    let mut temporal = nag_price_request(Some(153), 4.0);
+    temporal.extensions.ltx_mut().temporal_upsample_rounds = Some(1);
+    let plan = plan_dfr_geometry(&temporal, 153).unwrap().unwrap();
+    assert_eq!(plan.canvas_frames, 161);
+    assert!(nag_price_25(&temporal).unwrap().unwrap() > plain);
+
+    // A count-only request keeps the requested canvas here and appends exactly its slots.
+    let base = nag_price_request(Some(49), 4.0);
+    let mut keyframes = base.clone();
+    keyframes.extensions.ltx_mut().num_generated_keyframes = Some(2);
+    let plan = plan_dfr_geometry(&keyframes, 49).unwrap().unwrap();
+    assert_eq!(plan.canvas_frames, 49);
+    let forwards = gen_core_ltx::nag::ltx_nag_forwards(
+        &gen_core_ltx::nag::LTX_NAG_WORKSPACE,
+        &keyframes,
+        49,
+        Some(&gen_core_ltx::nag::LtxDfrCanvas {
+            canvas_frames: plan.canvas_frames,
+            keyframe_positions: plan.keyframe_positions.clone(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(forwards[1].target_token_frames, 7 + 2);
+    assert!(nag_price_25(&keyframes).unwrap() > nag_price_25(&base).unwrap());
+
+    // A replace-person control clip rides stage one at half resolution as shared rows: 8 latent
+    // frames beside a 9-frame request's 2 outgrow stage two.
+    let img = Image {
+        width: 32,
+        height: 32,
+        pixels: vec![127; 32 * 32 * 3],
+    };
+    let short = nag_price_request(Some(9), 4.0);
+    let mut control = short.clone();
+    control.conditioning = vec![
+        Conditioning::ControlClip {
+            frames: vec![img.clone(); 57],
+            mask: vec![img.clone(); 57],
+            masking_strength: 1.0,
+            start_frame: 0,
+            mode: mlx_gen::ReplacementMode::FaceOnly,
+        },
+        Conditioning::MultiReference {
+            images: vec![img.clone()],
+        },
+    ];
+    assert!(nag_price_25(&control).unwrap() > nag_price_25(&short).unwrap());
+}
+
+/// SW-7522: inactive NAG costs nothing, the dev guider refuses typed, and off-grid frames return
+/// the render plan's error. Pure arithmetic.
+#[test]
+fn nag_price_is_none_when_inactive_and_refuses_dev_and_off_grid_frames() {
+    assert_eq!(nag_price_25(&nag_price_request(None, 0.0)).unwrap(), None);
+    assert_eq!(
+        nag_price_25(&GenerationRequest {
+            features: Default::default(),
+            ..nag_price_request(Some(49), 4.0)
+        })
+        .unwrap(),
+        None
+    );
+    let dev = descriptor_25_for_variant(TransformerVariant::Dev);
+    match ltx_nag_workspace_bytes(
+        &dev.capabilities,
+        gen_core_ltx::LtxModelFamily::Ltx25,
+        TransformerVariant::Dev,
+        true,
+        &nag_price_request(Some(49), 4.0),
+    ) {
+        Err(mlx_gen::gen_core::Error::Unsupported(message)) => {
+            assert_eq!(message, gen_core_ltx::nag::LTX_DEV_NAG_REFUSAL)
+        }
+        other => panic!("dev NAG must refuse typed, got {other:?}"),
+    }
+    match nag_price_25(&nag_price_request(Some(50), 4.0)) {
+        Err(mlx_gen::gen_core::Error::Msg(message)) => {
+            assert!(message.contains("frames % 8 == 1"), "{message}")
+        }
+        other => panic!("off-grid frames must return the plan's error, got {other:?}"),
+    }
 }

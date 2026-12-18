@@ -11,7 +11,7 @@ autotests = false
 
 [dependencies]
 candle-gen = { path = "../candle-gen" }
-# Fixed-algorithm CPU RNG for deterministic, launch-portable one-step noise (matches the svd/wan
+# Fixed-algorithm CPU RNG for deterministic, launch-portable one-step noise (matches the wan
 # convention) — NOT candle's CUDA set_seed. `StdRng` (ChaCha) is reproducible across launches.
 rand = { workspace = true }
 rand_distr = { workspace = true }

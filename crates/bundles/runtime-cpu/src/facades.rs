@@ -39,9 +39,6 @@ pub mod converters {
     pub mod anima {
         pub use candle_gen_catalog::providers::anima::loader;
     }
-    pub mod bernini {
-        pub use candle_gen_catalog::providers::bernini::convert;
-    }
     pub mod flux2 {
         pub use candle_gen_catalog::providers::flux2::{
             convert, convert_and_assemble, load_from_comfyui_dit,
@@ -93,7 +90,6 @@ pub mod memory_helpers {
     /// the linked Candle provider crates, never restated as literals).
     pub mod image_strides {
         pub use candle_gen_catalog::providers::anima::RES_MULTIPLE as ANIMA;
-        pub use candle_gen_catalog::providers::chroma::SIZE_MULTIPLE as CHROMA;
         pub use candle_gen_catalog::providers::flux::SIZE_MULTIPLE as FLUX;
         pub use candle_gen_catalog::providers::flux2::SIZE_MULTIPLE as FLUX2;
         pub use candle_gen_catalog::providers::ideogram::SIZE_MULTIPLE as IDEOGRAM;
@@ -111,9 +107,6 @@ pub mod memory_helpers {
 
     pub mod anima {
         pub use candle_gen_catalog::providers::anima::memory_strategy;
-    }
-    pub mod bernini {
-        pub use candle_gen_catalog::providers::bernini::{memory_strategy, vae_tiling};
     }
     pub mod flux {
         pub use candle_gen_catalog::providers::flux::memory_strategy;
@@ -255,8 +248,8 @@ pub mod calibration {
         };
     }
     pub use crate::memory_helpers::{
-        anima, bernini, flux3, ltx, minimax_h3, moss_image, qwen_image_2_1, sana, scail2, sd3,
-        sensenova, supra2, wan,
+        anima, flux3, ltx, minimax_h3, moss_image, qwen_image_2_1, sana, scail2, sd3, sensenova,
+        supra2, wan,
     };
 }
 

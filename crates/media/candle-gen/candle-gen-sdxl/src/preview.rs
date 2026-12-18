@@ -376,6 +376,17 @@ mod tests {
     const SHARED_DENOISE_ARITY: usize = 16;
     const SHARED_DENOISE_PREVIEW_AT: usize = 13;
 
+    /// The same helper with the NAG negative text appended as its last argument; the plain helper
+    /// forwards to it, so the preview argument sits at the same position.
+    const SHARED_DENOISE_NAG: &str = "denoise_curated_nag";
+    const SHARED_DENOISE_NAG_ARITY: usize = SHARED_DENOISE_ARITY + 1;
+
+    /// Both spellings of the shared curated denoise, with their argument counts.
+    const SHARED_DENOISE_HELPERS: [(&str, usize); 2] = [
+        (SHARED_DENOISE, SHARED_DENOISE_ARITY),
+        (SHARED_DENOISE_NAG, SHARED_DENOISE_NAG_ARITY),
+    ];
+
     /// Every module this crate ships, so a caller added anywhere is seen.
     ///
     /// `ip_validate.rs` and `edit_validate.rs` are the only `src` files left out: `lib.rs` declares
@@ -557,9 +568,9 @@ mod tests {
     /// The declaration (`fn denoise_curated(`) and `Pipeline`'s same-named *method*
     /// (`self.denoise_curated(`) are both skipped by their prefix — the method builds its own hook in
     /// its own body and is therefore already visible to the catalog's inventory.
-    fn shared_denoise_calls(file: &str, source: &str) -> Vec<Vec<String>> {
+    fn shared_denoise_calls(helper: &str, file: &str, source: &str) -> Vec<Vec<String>> {
         let code = code_only(file, source);
-        let call = format!("{SHARED_DENOISE}(");
+        let call = format!("{helper}(");
         let mut sites = Vec::new();
         let mut cursor = 0usize;
         while let Some(offset) = code[cursor..].find(&call) {
@@ -567,7 +578,7 @@ mod tests {
             let args_start = at + call.len();
             let before = &code[..at];
             if !before.ends_with('.') && !before.trim_end().ends_with("fn") {
-                let site = format!("{file}: {SHARED_DENOISE} call #{}", sites.len());
+                let site = format!("{file}: {helper} call #{}", sites.len());
                 sites.push(call_arguments(&site, &code[args_start..]));
             }
             cursor = args_start;
@@ -581,24 +592,22 @@ mod tests {
     #[test]
     fn the_shared_curated_denoise_signature_pins_the_preview_argument_position() {
         let code = code_only("denoise.rs", include_str!("denoise.rs"));
-        let declaration = format!("pub fn {SHARED_DENOISE}(");
-        let at = code
-            .find(&declaration)
-            .expect("denoise.rs must declare the shared curated denoise helper");
-        let parameters = call_arguments(
-            "denoise.rs: the denoise_curated declaration",
-            &code[at + declaration.len()..],
-        );
-        assert_eq!(
-            parameters.len(),
-            SHARED_DENOISE_ARITY,
-            "parsed {parameters:?}"
-        );
-        assert_eq!(
-            parameters[SHARED_DENOISE_PREVIEW_AT],
-            "preview: Option<&candle_gen::preview::PreviewHook<'_>>",
-            "parsed {parameters:?}"
-        );
+        for (helper, arity) in SHARED_DENOISE_HELPERS {
+            let declaration = format!("pub fn {helper}(");
+            let at = code
+                .find(&declaration)
+                .expect("denoise.rs must declare the shared curated denoise helper");
+            let parameters = call_arguments(
+                &format!("denoise.rs: the {helper} declaration"),
+                &code[at + declaration.len()..],
+            );
+            assert_eq!(parameters.len(), arity, "parsed {parameters:?}");
+            assert_eq!(
+                parameters[SHARED_DENOISE_PREVIEW_AT],
+                "preview: Option<&candle_gen::preview::PreviewHook<'_>>",
+                "parsed {parameters:?}"
+            );
+        }
     }
 
     /// Every caller of `denoise::denoise_curated` in this crate, classified by the argument it passes
@@ -612,14 +621,16 @@ mod tests {
     fn every_shipped_caller_of_the_shared_curated_denoise_passes_a_hook() {
         let mut inventory: Vec<(&str, String)> = Vec::new();
         for (file, source) in MODULES {
-            for args in shared_denoise_calls(file, source) {
-                assert_eq!(
-                    args.len(),
-                    SHARED_DENOISE_ARITY,
-                    "{file}: expected {SHARED_DENOISE_ARITY} arguments with the preview argument at \
-                     position {SHARED_DENOISE_PREVIEW_AT}, parsed {args:?}"
-                );
-                inventory.push((file, args[SHARED_DENOISE_PREVIEW_AT].clone()));
+            for (helper, arity) in SHARED_DENOISE_HELPERS {
+                for args in shared_denoise_calls(helper, file, source) {
+                    assert_eq!(
+                        args.len(),
+                        arity,
+                        "{file}: expected {arity} arguments to {helper} with the preview argument \
+                         at position {SHARED_DENOISE_PREVIEW_AT}, parsed {args:?}"
+                    );
+                    inventory.push((file, args[SHARED_DENOISE_PREVIEW_AT].clone()));
+                }
             }
         }
         let inventory: Vec<(&str, &str)> = inventory
@@ -632,6 +643,8 @@ mod tests {
                 // `denoise.rs`'s own structural rows: no request, no sink, nothing to emit into.
                 ("denoise.rs", "None"),
                 ("denoise.rs", "None"),
+                // `denoise_curated` forwarding its own preview argument to `denoise_curated_nag`.
+                ("denoise.rs", "preview"),
                 // The one SHIPPED caller — the IP-adapter provider's curated lane. `None` here is a
                 // dark render route that no other guard in this repo can see.
                 ("ip_provider.rs", "Some(&preview)"),

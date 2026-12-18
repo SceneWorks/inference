@@ -89,14 +89,9 @@ const STATIC_BEHAVIOR_CALIBRATION: &str = "sensenova-static-registry-behavior-v2
 /// `reject_unknown_components` allow-list and this module's contract gate cannot drift apart.
 pub(crate) const DISTILL_LORA_COMPONENT: &str = "distill_lora";
 
-pub const QUALITY_PUBLIC_ROUTES: &[&str] = &[
-    "sensenova_u1_8b",
-    "sensenova_u1_8b_infographic_v2",
-    "sensenova_u1_8b_infographic_v3",
-];
+pub const QUALITY_PUBLIC_ROUTES: &[&str] = &["sensenova_u1_8b", "sensenova_u1_8b_infographic_v3"];
 pub const FAST_PUBLIC_ROUTES: &[&str] = &[
     "sensenova_u1_8b_fast",
-    "sensenova_u1_8b_infographic_v2_fast",
     "sensenova_u1_8b_infographic_v3_fast",
 ];
 
@@ -535,11 +530,11 @@ pub fn verified_artifact_identity(spec: &LoadSpec) -> Option<String> {
     verified_artifact(spec).map(|artifact| artifact.digest)
 }
 
-/// The route slug the calibration identity strings carry, for each of the **six** public catalog
+/// The route slug the calibration identity strings carry, for each of the **four** public catalog
 /// routes the two SenseNova providers serve (sc-22734, epic sc-22723 E1/E4).
 ///
 /// Before sc-22734 the identity was published only when `spec.resolved_route == provider_id`, so
-/// the four infographic aliases published nothing at all and could never be anchored. They are
+/// the infographic aliases published nothing at all and could never be anchored. They are
 /// independently resolved checkpoints with their own repositories
 /// (`validate_resolved_artifact_binding`), so each gets its own slug rather than borrowing a
 /// sibling's evidence — which is exactly what the old veto was protecting against, now expressed as
@@ -549,8 +544,6 @@ pub fn route_label(route: &str) -> Option<&'static str> {
     match route {
         "sensenova_u1_8b" => Some("quality"),
         "sensenova_u1_8b_fast" => Some("fast"),
-        "sensenova_u1_8b_infographic_v2" => Some("infographic2"),
-        "sensenova_u1_8b_infographic_v2_fast" => Some("infographic2-fast"),
         "sensenova_u1_8b_infographic_v3" => Some("infographic3"),
         "sensenova_u1_8b_infographic_v3_fast" => Some("infographic3-fast"),
         _ => None,
@@ -558,7 +551,7 @@ pub fn route_label(route: &str) -> Option<&'static str> {
 }
 
 /// The catalog route a spec loads: its explicit `resolved_route` when the worker set one, else the
-/// provider's own base route id (which is itself one of the six).
+/// provider's own base route id (which is itself one of the four).
 fn spec_route<'a>(provider_id: &'a str, spec: &'a LoadSpec) -> &'a str {
     spec.resolved_route.as_deref().unwrap_or(provider_id)
 }
@@ -708,10 +701,10 @@ pub fn requested_tier(spec: &LoadSpec) -> Option<Quant> {
 }
 
 /// Production calibration identity table of the MLX SenseNova cells, keyed on **(route, tier)** —
-/// sc-22734, epic sc-22723 E1/E4. Six public catalog routes x three shipped tiers = 18 cells.
+/// sc-22734, epic sc-22723 E1/E4. Four public catalog routes x three shipped tiers = 12 cells.
 ///
 /// Before sc-22734 this published a string only for `(provider base route, q8, exact recorded
-/// artifact digest)`: 16 of the 18 cells published nothing at all and could never be anchored.
+/// artifact digest)`: 10 of the 12 cells published nothing at all and could never be anchored.
 ///
 /// **`offload_policy` is deliberately NOT in the key**, unlike the SANA table (sc-22731). SANA's
 /// rung 4 is declared per offload policy, so its two policies are genuinely different ladders.
@@ -1530,9 +1523,9 @@ mod tests {
         );
     }
 
-    /// The exact geometries `config/manifests/builtin.models.jsonc` advertises for all six shipped
-    /// SenseNova ids (`sensenova_u1_8b`, `_fast`, `_infographic_v2`, `_v2_fast`, `_v3`, `_v3_fast` —
-    /// six product ids over these two engine ids). None of them is the measured 1024x1024 cell; the
+    /// The exact geometries `config/manifests/builtin.models.jsonc` advertises for all four shipped
+    /// SenseNova ids (`sensenova_u1_8b`, `_fast`, `_infographic_v3`, `_v3_fast` —
+    /// four product ids over these two engine ids). None of them is the measured 1024x1024 cell; the
     /// smallest side offered anywhere is 1152.
     const MANIFEST_RESOLUTIONS: [(u32, u32); 7] = [
         (2048, 2048),
@@ -1686,7 +1679,7 @@ mod tests {
         spec
     }
 
-    /// The six public catalog routes, paired with the provider that serves each.
+    /// The four public catalog routes, paired with the provider that serves each.
     fn every_route() -> Vec<(&'static str, &'static str)> {
         QUALITY_PUBLIC_ROUTES
             .iter()
@@ -1706,14 +1699,14 @@ mod tests {
         (Some(8), Some(Quant::Q8)),
     ];
 
-    /// **All eighteen shipped MLX cells publish a distinct production identity, and the set is
-    /// exactly the eighteen the SceneWorks anchor plan binds** (sc-22734). Six public catalog
+    /// **All twelve shipped MLX cells publish a distinct production identity, and the set is
+    /// exactly the twelve the SceneWorks anchor plan binds** (sc-22734). Four public catalog
     /// routes x three tiers; the `(quality, q8)` and `(fast, q8)` coordinates keep their measured
     /// `2026-08-03` literals byte-for-byte.
     ///
-    /// Mutation that fails this: restoring the `resolved_route != provider_id` veto (the four
+    /// Mutation that fails this: restoring the `resolved_route != provider_id` veto (the two
     /// infographic routes publish nothing) or the `quantize != Some(Q8)` veto (q4 and bf16 publish
-    /// nothing) — sixteen of the eighteen cells go unanchorable, which is the sc-22734 defect.
+    /// nothing) — ten of the twelve cells go unanchorable, which is the sc-22734 defect.
     #[test]
     fn every_shipped_mlx_cell_publishes_its_own_production_identity() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3499,17 +3492,12 @@ mod tests {
     fn public_route_identities_are_exact_and_provider_partitioned() {
         assert_eq!(
             public_routes(crate::MODEL_ID).unwrap(),
-            [
-                "sensenova_u1_8b",
-                "sensenova_u1_8b_infographic_v2",
-                "sensenova_u1_8b_infographic_v3",
-            ]
+            ["sensenova_u1_8b", "sensenova_u1_8b_infographic_v3",]
         );
         assert_eq!(
             public_routes(crate::MODEL_ID_FAST).unwrap(),
             [
                 "sensenova_u1_8b_fast",
-                "sensenova_u1_8b_infographic_v2_fast",
                 "sensenova_u1_8b_infographic_v3_fast",
             ]
         );
@@ -4157,8 +4145,6 @@ mod fingerprint_pin_tests {
         let routes = [
             ("sensenova_u1_8b", "quality"),
             ("sensenova_u1_8b_fast", "fast"),
-            ("sensenova_u1_8b_infographic_v2", "infographic2"),
-            ("sensenova_u1_8b_infographic_v2_fast", "infographic2-fast"),
             ("sensenova_u1_8b_infographic_v3", "infographic3"),
             ("sensenova_u1_8b_infographic_v3_fast", "infographic3-fast"),
         ];

@@ -203,6 +203,17 @@ impl Attention {
                 AttnPolicy::dense().with_plan(AttentionPlan::budgeted(self.attn_budget)),
             )?
         };
+        self.gated_output(&out, x, adapter_scales)
+    }
+
+    /// `(B, H, S, D)` attention output → heads merged, per-head gated (`2·sigmoid(logits)` from the
+    /// query input `x`, zero-init identity), output-projected.
+    fn gated_output(
+        &self,
+        out: &Array,
+        x: &Array,
+        adapter_scales: Option<&ScaleContext<'_>>,
+    ) -> Result<Array> {
         let sh = x.shape();
         let (b, s) = (sh[0], sh[1]);
         let inner = self.heads * self.dim_head;
@@ -217,6 +228,72 @@ impl Attention {
                 .reshape(&[b, s, inner])?;
         }
         self.to_out.forward_with_scales(&out, adapter_scales)
+    }
+
+    /// Text cross-attention (no RoPE) of the query rows `x` against the positive `context` and the
+    /// NAG `negative` context, both already prompt-modulated, through the shared NAG op
+    /// ([`mlx_gen::nag::attend`]). k/v are projected from the two contexts concatenated on the row
+    /// axis; q, the gate and the output projection see only `x`. The roles of the query rows come
+    /// from `nag.layout`.
+    pub(super) fn forward_nag(
+        &self,
+        x: &Array,
+        context: &Array,
+        negative: &Array,
+        nag: &VideoTextNag<'_>,
+        mask: Option<&Array>,
+        adapter_scales: Option<&ScaleContext<'_>>,
+    ) -> Result<Array> {
+        if self.ckpt_sdpa {
+            return Err(Error::Msg(
+                "ltx: NAG runs on the inference attention only, not under SDPA checkpointing"
+                    .into(),
+            ));
+        }
+        if mask.is_some() {
+            return Err(Error::Unsupported(
+                "ltx: NAG has no masked video text cross-attention; the video context is unpadded"
+                    .into(),
+            ));
+        }
+        let text =
+            mlx_rs::ops::concatenate_axis(&[context, &negative.as_dtype(context.dtype())?], 1)?;
+        let spec = AttnPrepSpec::new(self.heads, self.dim_head)
+            .with_qk_norm(QkNormSpec::full_dim_pre_split(
+                &self.q_norm,
+                &self.k_norm,
+                self.eps,
+            ))
+            .with_rope(RopeSpec::default())
+            .with_rotation_axes(RotationAxes::HeadMajor);
+        let heads = qkv::prepare(
+            QkvSource::Separate {
+                q: &self.to_q.forward_with_scales(x, adapter_scales)?,
+                k: &self.to_k.forward_with_scales(&text, adapter_scales)?,
+                v: &self.to_v.forward_with_scales(&text, adapter_scales)?,
+            },
+            &spec,
+        )?;
+        let f32 = Dtype::Float32;
+        let (qf, kf, vf) = (
+            heads.q.as_dtype(f32)?,
+            heads.k.as_dtype(f32)?,
+            heads.v.as_dtype(f32)?,
+        );
+        let scale = (1.0f64 / (self.dim_head as f64).sqrt()) as f32;
+        let inputs = mlx_gen::attention::AttnInputs::new(&qf, &kf, &vf).with_nag(
+            mlx_gen::gen_core::nag::AttnNag {
+                layout: nag.layout,
+                config: nag.config,
+            },
+        );
+        let out = mlx_gen::nag::attend(
+            inputs,
+            AttnPolicy::dense()
+                .with_plan(AttentionPlan::budgeted(self.attn_budget))
+                .with_scale(mlx_gen::gen_core::attention::AttnScale::Explicit(scale)),
+        )?;
+        self.gated_output(&out.as_dtype(x.dtype())?, x, adapter_scales)
     }
 
     /// LoRA key→module map (diffusers/peft naming, post LTX normalization). `to_out.0`→`to_out`

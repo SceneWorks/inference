@@ -1,0 +1,129 @@
+// Verbatim retired private PAG split (SW-F405): crates/media/candle-gen/candle-gen-moss-image/src/transformer.rs::attention_with_pag at eb29a7004d^.
+pub(crate) fn attention_with_pag(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    r: &Tensor,
+    heads: usize,
+    perturbed_video_len: Option<usize>,
+) -> Result<Tensor> {
+    let (b, s, d) = q.dims3()?;
+    let output_dtype = v.dtype();
+    if let Some(video_len) = perturbed_video_len {
+        if video_len > s {
+            return Err(CandleError::Msg(
+                "MOSS PAG video token length out of bounds".into(),
+            ));
+        }
+        let v_video = v.narrow(1, 0, video_len)?;
+        let text_len = s - video_len;
+        if text_len == 0 {
+            return Ok(v_video.contiguous()?);
+        }
+        let (qh, kh) = (
+            rotated_heads(q, output_dtype, r, heads)?,
+            rotated_heads(k, output_dtype, r, heads)?,
+        );
+        if let Some(attn_text) = fused_inference_attention(
+            &qh.narrow(2, video_len, text_len)?,
+            &kh,
+            &v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?,
+        )? {
+            let attn_text = attn_text.transpose(1, 2)?.reshape((b, text_len, d))?;
+            return Ok(Tensor::cat(&[&v_video, &attn_text], 1)?);
+        }
+        let (qh, kt) = pack_qk_operands(&qh, &kh)?;
+        let vh = attention_value_operand(v, heads)?;
+        let qh_text = qh.narrow(2, video_len, text_len)?.contiguous()?;
+        let kh = kt.transpose(2, 3)?;
+        let scale = 1.0 / ((d / heads) as f64).sqrt();
+        let attn_text =
+            candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted_materialized(
+                &qh_text,
+                &kh,
+                &vh,
+                scale,
+                None,
+                |scores| {
+                    if scores.track_op() {
+                        candle_nn::ops::softmax(scores, candle_gen::candle_core::D::Minus1)
+                    } else {
+                        candle_nn::ops::softmax_last_dim(scores)
+                    }
+                },
+                active_attn_scores_budget(),
+            )?
+            .to_dtype(output_dtype)?
+            .transpose(1, 2)?
+            .reshape((b, text_len, d))?;
+        return Ok(Tensor::cat(&[&v_video, &attn_text], 1)?);
+    }
+    let (qh, kh) = (
+        rotated_heads(q, output_dtype, r, heads)?,
+        rotated_heads(k, output_dtype, r, heads)?,
+    );
+    if let Some(out) = fused_inference_attention(
+        &qh,
+        &kh,
+        &v.reshape((b, s, heads, d / heads))?.transpose(1, 2)?,
+    )? {
+        return Ok(out.transpose(1, 2)?.reshape((b, s, d))?);
+    }
+    // Explicit FP32 score and value accumulation, then round to the activation dtype.
+    let (qh, kt) = pack_qk_operands(&qh, &kh)?;
+    let vh = attention_value_operand(v, heads)?;
+    let kh = kt.transpose(2, 3)?;
+    let scale = 1.0 / ((d / heads) as f64).sqrt();
+    if qh.track_op()
+        || kh.track_op()
+        || vh.track_op()
+        || candle_gen::fused_attention::in_materialized_attention_scope()
+    {
+        let out = candle_gen::fused_attention::training_sdpa_standard_bhsd(
+            &qh,
+            &kh,
+            &vh,
+            scale,
+            None,
+            candle_gen::attention::AttentionPlan::budgeted(
+                candle_gen::attention::attention_budget_from_usize(active_attn_scores_budget()),
+            ),
+        )?;
+        return Ok(out
+            .to_dtype(output_dtype)?
+            .transpose(1, 2)?
+            .reshape((b, s, d))?);
+    }
+    if let Some(out) =
+        candle_gen::fused_attention::try_training_sdpa_bhsd(&qh, &kh, &vh, scale, None)?
+    {
+        return Ok(out
+            .to_dtype(output_dtype)?
+            .transpose(1, 2)?
+            .reshape((b, s, d))?);
+    }
+    if candle_gen::train::comparison::active_stage().is_some() {
+        candle_gen::train::profile::cohort_reuse("moss:preexisting-composable-reference-attention");
+    }
+    // The optimized inference kernel uses apply_op1_no_bwd and severs every Q/K adapter
+    // gradient. Recorded training/recomputation graphs must use differentiable FP32 softmax.
+    let out = candle_gen::candle_layers::attention::AttentionOp::attend_bhsd_budgeted_materialized(
+        &qh,
+        &kh,
+        &vh,
+        scale,
+        None,
+        |scores| {
+            if scores.track_op() {
+                candle_nn::ops::softmax(scores, candle_gen::candle_core::D::Minus1)
+            } else {
+                candle_nn::ops::softmax_last_dim(scores)
+            }
+        },
+        active_attn_scores_budget(),
+    )?;
+    Ok(out
+        .to_dtype(output_dtype)?
+        .transpose(1, 2)?
+        .reshape((b, s, d))?)
+}

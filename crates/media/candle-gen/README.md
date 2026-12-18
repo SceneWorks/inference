@@ -26,13 +26,11 @@ backend is underneath.
 > | FLUX.2 | `flux2_klein_9b`, `flux2_dev`, `flux2_dev_edit`, `flux2_dev_control` | from-scratch MMDiT; txt2img + Edit + Fun-Controlnet-Union |
 > | Qwen-Image | `qwen_image` | 60-layer dual-stream MMDiT; txt2img + Edit + Fun-Controlnet-Union (VACE) + Lightning + LoRA/LoKr + MLX-packed quant |
 > | Anima | `anima_base`, `anima_aesthetic`, `anima_turbo` | Cosmos-Predict2 DiT anime T2I (ER-SDE-3 sampler) |
-> | Chroma | `chroma1_hd`, `chroma1_base`, `chroma1_flash` | FLUX-schnell-derived MMDiT |
 > | Kolors | `kolors` | SDXL UNet + ChatGLM3-6B encoder |
 > | SenseNova-U1 | `sensenova_u1_8b` | NEO-Unify dual-path Qwen3 MoT + flow head; + distilled fast tier |
 > | Ideogram 4 | `ideogram_4` | + Turbo + edit |
 > | Krea 2 | `krea_2_turbo`, `krea_2_raw`, `krea_2_edit`, `krea_2_control`, `krea_2_turbo_edit` | 12B DiT; Turbo/Raw/Edit/Control + CFG-free Turbo-edit; LoRA/LoKr trainer |
 > | SD3.5 | `sd3_5_large`, `sd3_5_large_turbo`, `sd3_5_medium` | MMDiT + triple text-encoder aggregator + 16-ch VAE |
-> | Bernini | `bernini`, `bernini_renderer` | ByteDance Wan2.2-T2V-A14B dual-expert renderer (planner + renderer) |
 > | Iris-3B | `iris_3b` | pixel-space hybrid dual/single-stream DiT + PiT pixel head (no VAE); Qwen3-VL-4B 12-layer conditioning; FlowDPM-Solver++ |
 >
 > Identity-preserving stacks compose the above rather than registering standalone engines:
@@ -46,7 +44,6 @@ backend is underneath.
 > |--------|-------------------------|----------------------|
 > | Wan2.2 | `wan2_2_ti2v_5b`, `wan2_2_t2v_14b`, `wan2_2_i2v_14b`, `wan_vace` | UMT5-XXL + WanTransformer3D (from-scratch conv3d); TI2V/I2V, dual-expert 14B, VACE, LoRA, quant, tiling |
 > | LTX-2.3 | `ltx_2_3_distilled` | distilled 22B; Gemma-3-12B TE + connector + AVTransformer3D + CausalVideoAutoencoder |
-> | SVD | `svd_xt` | Stable Video Diffusion img2vid-xt |
 > | SCAIL-2 | `scail2_14b` | Wan2.1-14B I2V character animation / cross-identity replacement |
 > | SeedVR2 | `seedvr2` | one-step DiT + 3D causal video VAE super-resolution upscaler (image **and** video) |
 >
@@ -83,20 +80,17 @@ candle-gen/                 # workspace root
   candle-gen-flux2/         # FLUX.2 klein-9B + dev + dev-edit + dev-control (from-scratch MMDiT + Qwen3)
   candle-gen-qwen-image/    # Qwen-Image: txt2img + Edit + Fun-Controlnet-Union + Lightning + LoRA + packed quant
   candle-gen-anima/         # Anima (Cosmos-Predict2 DiT) anime T2I — base/aesthetic/turbo
-  candle-gen-chroma/        # Chroma (chroma1_hd/base/flash) FLUX-schnell-derived MMDiT
   candle-gen-kolors/        # Kolors (SDXL UNet + ChatGLM3-6B encoder)
   candle-gen-sensenova/     # SenseNova-U1 (NEO-Unify Qwen3 MoT + flow head) + distilled fast tier
   candle-gen-ideogram/      # Ideogram 4 (+ Turbo, edit)
   candle-gen-krea/          # Krea 2 — turbo/raw/edit/control/turbo-edit + LoRA/LoKr trainer
   candle-gen-sd3/           # Stable Diffusion 3.5 Large/Large-Turbo/Medium (MMDiT + triple TE + 16-ch VAE)
-  candle-gen-bernini/       # Bernini (ByteDance Wan2.2-T2V-A14B dual-expert renderer)
   candle-gen-iris/          # Iris-3B (pixel-space DiT + PiT head, Qwen3-VL-4B conditioning, FlowDPM-Solver++)
   candle-gen-instantid/     # InstantID identity-preserving SDXL (IP-Adapter/ControlNet + FaceEmbedder)
   candle-gen-pulid/         # PuLID-FLUX identity injection (EVA02-CLIP + IDFormer into FLUX.1-dev)
   # --- video generators ---
   candle-gen-wan/           # Wan2.2 TI2V-5B + T2V/I2V-14B + VACE (from-scratch conv3d); LoRA, quant, tiling
   candle-gen-ltx/           # LTX-2.3 (distilled 22B) txt2video (Gemma-3-12B TE + connector + AVTransformer3D)
-  candle-gen-svd/           # Stable Video Diffusion (img2vid-xt)
   candle-gen-scail2/        # SCAIL-2 (Wan2.1-14B I2V character animation / identity replacement)
   candle-gen-seedvr2/       # SeedVR2 one-step DiT super-resolution upscaler (image + video)
   # --- captioner / embedders / conditioning utilities ---
@@ -397,7 +391,7 @@ cosine → ~2 sparse outliers 0.984 → 8 → 0.966 → dense → 0.000). So the
 * **Scope.** `contains("proj_out")` over-fires. The 438× measurement is SANA's single **top-level**
   head, but the bare substring also matches per-block layers that are the spike's explicitly *benign*
   W4A4 class — `candle-gen-ltx` remaps `ff.net.2` → `ff.proj_out` (the FF output of all 48 blocks), and
-  `candle-gen-flux`/`candle-gen-chroma` name `single_transformer_blocks.{i}.proj_out` (the fused
+  `candle-gen-flux` names `single_transformer_blocks.{i}.proj_out` (the fused
   attn+MLP output `[5·hidden → hidden]`, the largest GEMM in each of 38 single blocks). Firing there
   would pull the compute bulk out of the FP4 lane. The final head is therefore **stated by the
   provider** (`LayerRole::final_proj()`, the same seam as `is_edge_block`), with a conservative

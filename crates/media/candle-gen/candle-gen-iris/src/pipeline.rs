@@ -9,7 +9,7 @@ use candle_gen::{CandleError as Error, Result};
 use gen_core_iris::{FlowConfig, GenerationParams};
 use rand::SeedableRng;
 
-use crate::dit::{IrisDiT, TextBatch};
+use crate::dit::{IrisDiT, NagText, TextBatch};
 use crate::solver::{cfg_combine, sample};
 use crate::text_encoder::{IrisTextEncoder, TextConditioning};
 
@@ -19,6 +19,8 @@ pub struct Conditioning {
     pub cond: Vec<TextConditioning>,
     /// The negative prompt's conditioning, shared by every row of the batch.
     pub uncond: Option<TextConditioning>,
+    /// The NAG negative caption (SW-7519), shared by every row of the batch; only with active NAG.
+    pub nag: Option<TextConditioning>,
     /// Caption-overflow warnings raised while encoding (`caption_overflow = warn`), in order.
     pub warnings: Vec<String>,
 }
@@ -42,9 +44,19 @@ pub fn encode(te: &IrisTextEncoder, params: &GenerationParams) -> Result<Conditi
     } else {
         None
     };
+    let nag = match &params.nag {
+        Some(nag) => {
+            let (n, warning) =
+                te.encode_with_policy(&nag.negative_prompt, params.caption_overflow)?;
+            warnings.extend(warning);
+            Some(n)
+        }
+        None => None,
+    };
     Ok(Conditioning {
         cond,
         uncond,
+        nag,
         warnings,
     })
 }
@@ -64,6 +76,7 @@ pub fn to_device(conditioning: Conditioning, device: &Device) -> Result<Conditio
             .map(move_one)
             .collect::<Result<_>>()?,
         uncond: conditioning.uncond.map(move_one).transpose()?,
+        nag: conditioning.nag.map(move_one).transpose()?,
         warnings: conditioning.warnings,
     })
 }
@@ -161,6 +174,27 @@ pub fn denoise(
         }
         None => None,
     };
+    // NAG (SW-7519): the negative caption expanded over the batch; CFG is off under NAG.
+    let nag_states;
+    let nag_mask;
+    let nag_text = match (&params.nag, &conditioning.nag) {
+        (Some(_), _) if params.uses_cfg() => {
+            return Err(Error::Unsupported(
+                "iris: NAG runs with classifier-free guidance off (guidance 1.0)".into(),
+            ))
+        }
+        (Some(config), Some(negative)) => {
+            nag_states = Tensor::cat(&vec![&negative.states; rows], 0)?;
+            nag_mask = vec![negative.mask.clone(); rows];
+            Some((config, &nag_states, &nag_mask))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(Error::Msg(
+                "iris: the NAG negative caption does not match the resolved controls".into(),
+            ))
+        }
+    };
     let num_timesteps = flow.num_train_timesteps;
     let counter = PreviewCounter::with_steps(plan.len());
     let patch = dit.config().patch_size;
@@ -178,7 +212,15 @@ pub fn denoise(
                     let out = dit.forward(&xb, &tb, batch)?;
                     cfg_combine(&out.i(0..rows)?, &out.i(rows..2 * rows)?, params.cfg_scale)
                 }
-                _ => dit.forward(x, &Tensor::new(vec![t; rows], device)?, &cond_text),
+                _ => dit.forward_nag(
+                    x,
+                    &Tensor::new(vec![t; rows], device)?,
+                    &cond_text,
+                    nag_text.map(|(config, states, mask)| NagText {
+                        text: TextBatch { states, mask },
+                        config,
+                    }),
+                ),
             }
         },
         |i, x0| {

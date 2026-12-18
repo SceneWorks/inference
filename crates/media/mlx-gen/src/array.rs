@@ -34,8 +34,8 @@ pub fn scalar(v: f32) -> Array {
 }
 
 /// Multiply `a` by a host `f64` rounded to f32 — the reference's `python_float * mx.array(f32)`,
-/// where the weak scalar adopts the array's dtype. The Wan and Krea-Realtime flow schedulers each
-/// carried this as a private `fscale` (sc-27448).
+/// where the weak scalar adopts the array's dtype. The Wan and (since-retired) Krea-Realtime flow
+/// schedulers each carried this as a private `fscale` (sc-27448).
 pub fn fscale(a: &Array, c: f64) -> Result<Array> {
     Ok(mlx_rs::ops::multiply(a, Array::from_f32(c as f32))?)
 }

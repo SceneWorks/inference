@@ -94,6 +94,9 @@ impl Generator for ReceiptGenerator {
     ) -> Result<Option<RequestWorkspaceBound>> {
         self.inner.request_workspace_bound(req)
     }
+    fn request_nag_workspace_bytes(&self, req: &GenerationRequest) -> Result<Option<u64>> {
+        self.inner.request_nag_workspace_bytes(req)
+    }
     fn memory_strategy_safety_check(&self, context: &MemoryRunContext) -> MemorySafetyDecision {
         self.inner.memory_strategy_safety_check(context)
     }

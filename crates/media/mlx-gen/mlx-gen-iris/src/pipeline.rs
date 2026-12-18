@@ -8,7 +8,7 @@ use mlx_gen::{CancelFlag, Error, Image, PreviewSink, Result};
 use mlx_rs::ops::{clip, concatenate_axis};
 use mlx_rs::{random, Array};
 
-use crate::dit::{IrisDiT, TextBatch};
+use crate::dit::{IrisDiT, NagText, TextBatch};
 use crate::solver::{cfg_combine, sample};
 use crate::text_encoder::{IrisTextEncoder, TextConditioning};
 
@@ -18,6 +18,8 @@ pub struct Conditioning {
     pub cond: Vec<TextConditioning>,
     /// The negative prompt's conditioning, shared by every row of the batch.
     pub uncond: Option<TextConditioning>,
+    /// The NAG negative caption (SW-7519), shared by every row of the batch; only with active NAG.
+    pub nag: Option<TextConditioning>,
     /// Caption-overflow warnings raised while encoding (`caption_overflow = warn`), in order.
     pub warnings: Vec<String>,
 }
@@ -56,9 +58,23 @@ pub fn encode_in(
     } else {
         None
     };
+    let nag = match &params.nag {
+        Some(nag) => {
+            let (n, warning) = te.encode_with_policy_in(
+                &nag.negative_prompt,
+                params.caption_overflow,
+                layer_window,
+                cancel,
+            )?;
+            warnings.extend(warning);
+            Some(n)
+        }
+        None => None,
+    };
     Ok(Conditioning {
         cond,
         uncond,
+        nag,
         warnings,
     })
 }
@@ -227,6 +243,27 @@ pub(crate) fn denoise_in_with_seeds(
         }
         None => None,
     };
+    // NAG (SW-7519): the negative caption expanded over the batch; CFG is off under NAG.
+    let nag_states;
+    let nag_mask;
+    let nag_text = match (&params.nag, &conditioning.nag) {
+        (Some(_), _) if params.uses_cfg() => {
+            return Err(Error::Unsupported(
+                "iris: NAG runs with classifier-free guidance off (guidance 1.0)".into(),
+            ))
+        }
+        (Some(config), Some(negative)) => {
+            nag_states = concatenate_axis(&vec![&negative.states; rows], 0)?;
+            nag_mask = vec![negative.mask.clone(); rows];
+            Some((config, &nag_states, &nag_mask))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(Error::Msg(
+                "iris: the NAG negative caption does not match the resolved controls".into(),
+            ))
+        }
+    };
     let num_timesteps = flow.num_train_timesteps;
     let sigmas: Vec<f32> = plan
         .iter()
@@ -286,7 +323,7 @@ pub(crate) fn denoise_in_with_seeds(
                             ("input_f32", u64::from(x.dtype() == mlx_rs::Dtype::Float32)),
                         ],
                     );
-                    dit.forward_exec(
+                    dit.forward_nag(
                         x,
                         &Array::from_slice(&vec![t; rows], &[rows as i32]),
                         &cond_text,
@@ -295,6 +332,10 @@ pub(crate) fn denoise_in_with_seeds(
                             window,
                             pixel_rows,
                         },
+                        nag_text.map(|(config, states, mask)| NagText {
+                            text: TextBatch { states, mask },
+                            config,
+                        }),
                     )
                 }
             }

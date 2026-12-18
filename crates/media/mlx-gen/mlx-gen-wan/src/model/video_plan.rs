@@ -40,6 +40,33 @@ pub(super) fn video_dimensions(
     })
 }
 
+/// Extra live bytes an active NAG request adds to a dense Wan render (TI2V-5B, A14B) (SW-7522),
+/// priced at the geometry [`video_dimensions`] resolves for the render: the canvas aligned down to
+/// the model grid, and the clip length (the config's `frame_num` when `frames` is unset) plus the
+/// leading frames `trim_first_frames` generates and discards. `Ok(None)` without active NAG, before
+/// any geometry is resolved. The generate-time fit gates price the same `video_dimensions`.
+pub(super) fn dense_nag_workspace_bytes(
+    descriptor: &ModelDescriptor,
+    cfg: &WanModelConfig,
+    vae: VaeTiling,
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<u64>> {
+    if descriptor.capabilities.resolve_nag(req)?.is_none() {
+        return Ok(None);
+    }
+    let VideoDimensions {
+        frames,
+        trim_out,
+        width,
+        height,
+        ..
+    } = video_dimensions(req, cfg, vae)?;
+    let generated_frames = frames
+        .checked_add(trim_out)
+        .ok_or_else(|| gen_core::Error::Unsupported("Wan temporal extent overflows".into()))?;
+    crate::nag::wan_nag_workspace_bytes(descriptor, req, width, height, generated_frames)
+}
+
 pub(super) fn video_layout(
     desc: &ModelDescriptor,
     cfg: &WanModelConfig,

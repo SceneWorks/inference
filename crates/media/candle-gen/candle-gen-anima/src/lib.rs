@@ -64,7 +64,7 @@ pub use config::{ConditionerConfig, DitConfig, Qwen3Config, Variant, RES_MULTIPL
 pub use loader::{detect_dit_prefix, AnimaComponents};
 pub use pipeline::{anima_sigmas, AnimaPipeline, GenOptions, DEFAULT_SAMPLER};
 pub use text_encoder::AnimaQwen3;
-pub use transformer::CosmosDiT;
+pub use transformer::{AnimaNag, CosmosDiT};
 pub use vae::{load_vae, QwenVae};
 
 use std::sync::Arc;
@@ -85,6 +85,25 @@ const RES_MIN: u32 = 512;
 /// such a request rather than clamping. The shipped ceiling is 1536² (post-patch 96 < the 120-position
 /// max_size), so the guard is unreachable via the normal path. See [`crate::rope`].
 pub(crate) const RES_MAX: u32 = 1536;
+
+/// Extra activation geometry of NAG on the Cosmos-Predict2 DiT text cross-attention: the 2048-wide
+/// trunk with its 8192-wide MLP, the 512-token, 1024-wide conditioner output, and one token per 16
+/// pixels (VAE ×8, patch 2). Mirrors `mlx-gen-anima`.
+pub const ANIMA_NAG_WORKSPACE: gen_core::NagWorkspace = gen_core::NagWorkspace {
+    hidden_size: 2048,
+    intermediate_size: 8192,
+    text_embedding_width: 1024,
+    max_text_tokens: 512,
+    max_edit_text_tokens: 512,
+    activation_element_bytes: 4,
+    image_patch_edge: 16,
+};
+
+/// NAG on an Anima variant: classifier-free guidance (the variant's default) must be off (1.0).
+pub fn anima_nag_capability(variant: Variant) -> gen_core::NagCapability {
+    gen_core::NagCapability::new(variant.default_guidance(), 1.0)
+        .with_workspace(ANIMA_NAG_WORKSPACE)
+}
 
 /// Primary typed route declaration for a Candle Anima variant (`SW-6979`, `REG-1`).
 pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
@@ -154,7 +173,9 @@ pub(crate) fn route_for(variant: Variant) -> gen_core::RouteRecord {
                 supports_h3_image_sampler: false,
             },
             denoiser: gen_core::ModelBinding::family_model(
-                gen_core::FamilyModelSpec::new("cosmos_predict2_dit").with_low_res_start(),
+                gen_core::FamilyModelSpec::new("cosmos_predict2_dit")
+                    .with_low_res_start()
+                    .with_nag(anima_nag_capability(variant)),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("qwen_vae"),
@@ -555,7 +576,10 @@ impl Anima {
         validate_request(&self.descriptor, req)?;
         let guidance = plan.guidance();
         candle_gen::execution::policy("anima/lib/guidance", format!("{guidance:?}").into());
-        let cfg_on = self.variant.uses_cfg() || guidance != 1.0;
+        let nag = self.descriptor.capabilities.resolve_nag(req)?.cloned();
+        // NAG replaces classifier-free guidance: its capability admits only guidance 1.0, where the
+        // CFG blend is the conditional prediction, so the unconditional forward is not run.
+        let cfg_on = nag.is_none() && (self.variant.uses_cfg() || guidance != 1.0);
         candle_gen::execution::policy("anima/lib/cfg_on", format!("{cfg_on:?}").into());
         let negative = req.negative_prompt.clone().unwrap_or_default();
 
@@ -623,7 +647,16 @@ impl Anima {
                         let uncond = cfg_on
                             .then(|| pipeline.encode_prompt(&negative))
                             .transpose()?;
-                        Ok((cond, uncond))
+                        let nag = nag
+                            .as_ref()
+                            .map(|config| {
+                                Ok::<_, candle_gen::CandleError>(AnimaNag::new(
+                                    pipeline.encode_prompt(&config.negative_prompt)?,
+                                    config.clone(),
+                                ))
+                            })
+                            .transpose()?;
+                        Ok((cond, uncond, nag))
                     }
                     AnimaTextPhase::Staged(components) => {
                         let cond =
@@ -633,7 +666,20 @@ impl Anima {
                                 AnimaPipeline::encode_staged(components, &self.device, &negative)
                             })
                             .transpose()?;
-                        Ok((cond, uncond))
+                        let nag = nag
+                            .as_ref()
+                            .map(|config| {
+                                Ok::<_, candle_gen::CandleError>(AnimaNag::new(
+                                    AnimaPipeline::encode_staged(
+                                        components,
+                                        &self.device,
+                                        &config.negative_prompt,
+                                    )?,
+                                    config.clone(),
+                                ))
+                            })
+                            .transpose()?;
+                        Ok((cond, uncond, nag))
                     }
                 }
             },
@@ -642,7 +688,7 @@ impl Anima {
                     &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
                 )
             },
-            |heavy, (cond, uncond), progress| {
+            |heavy, (cond, uncond, nag_text), progress| {
                 run.end_conditioning()
                     .map_err(candle_gen::CandleError::from)?;
                 match heavy {
@@ -652,6 +698,7 @@ impl Anima {
                         &run,
                         &cond,
                         uncond.as_ref(),
+                        nag_text.as_ref(),
                         resolved_memory.decode_tiling.as_ref(),
                         resolved_memory.attn_scores_budget,
                         &req.preview,
@@ -664,6 +711,7 @@ impl Anima {
                         &run,
                         &cond,
                         uncond.as_ref(),
+                        nag_text.as_ref(),
                         resolved_memory.decode_tiling.as_ref(),
                         resolved_memory.attn_scores_budget,
                         &req.preview,
@@ -680,6 +728,9 @@ impl Anima {
         };
         report.low_res_start =
             plan.low_res_start_execution_report(dt_label, dt_bytes, "base_dit")?;
+        report.nag = nag
+            .filter(|_| plan.executed_steps() > 0)
+            .map(|config| config.execution_report(plan.executed_steps() as u32));
         Ok(report)
     }
 }
@@ -1411,6 +1462,56 @@ mod tests {
             assert_eq!(plan.denoise_spans(), vec![0..3, 3..6]);
             assert_eq!(plan.phase_output_size(0), (512, 512));
             assert_eq!(plan.phase_output_size(1), (1024, 1024));
+        }
+    }
+
+    /// Every Anima variant guides its DiT text cross-attention with NAG once CFG is off (guidance
+    /// 1.0, Turbo's default); CFG, PAG and an inactive setting never reach the NAG path.
+    #[test]
+    fn anima_variants_declare_nag_with_cfg_off() {
+        let guided = |guidance: Option<f32>| GenerationRequest {
+            guidance,
+            features: gen_core::FeatureParams {
+                nag: Some(gen_core::NagConfig {
+                    negative_prompt: "blurry".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..req(1024, 1024)
+        };
+        for (variant, descriptor) in [
+            (Variant::Base, descriptor_base()),
+            (Variant::Aesthetic, descriptor_aesthetic()),
+            (Variant::Turbo, descriptor_turbo()),
+        ] {
+            assert_eq!(
+                descriptor.capabilities.nag,
+                Some(anima_nag_capability(variant))
+            );
+            let on = guided(Some(1.0));
+            validate_request(&descriptor, &on).unwrap();
+            assert!(descriptor.capabilities.resolve_nag(&on).unwrap().is_some());
+            assert!(validate_request(&descriptor, &guided(Some(4.5))).is_err());
+            let default_guidance = guided(None);
+            assert_eq!(
+                descriptor
+                    .capabilities
+                    .resolve_nag(&default_guidance)
+                    .is_ok(),
+                variant == Variant::Turbo,
+                "{}",
+                descriptor.id
+            );
+            let mut pag = guided(Some(1.0));
+            pag.features.pag = Some(gen_core::PagConfig {
+                scale: 1.5,
+                ..Default::default()
+            });
+            assert!(descriptor.capabilities.resolve_nag(&pag).is_err());
+            let mut off = guided(Some(1.0));
+            off.features.nag.as_mut().unwrap().alpha = 0.0;
+            assert!(descriptor.capabilities.resolve_nag(&off).unwrap().is_none());
         }
     }
 }

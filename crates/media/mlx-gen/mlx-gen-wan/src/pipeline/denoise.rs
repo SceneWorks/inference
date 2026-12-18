@@ -1,6 +1,21 @@
 //! The dense, approximate, curated and TI2V denoise loops and their per-step cache.
 
 use super::*;
+use crate::transformer::WanCrossNag;
+use mlx_gen::gen_core::NagConfig;
+
+/// The request's Normalized Attention Guidance for one Wan denoise loop (SW-7522), resolved from the
+/// route's declared NAG capability. `negative` is the raw UMT5 context of the NAG negative prompt:
+/// each transformer that runs (the dense model, or each A14B expert for its own steps) projects it
+/// through its own text embedder when its per-loop cache is built. `shared_frames` are the patched
+/// grid frames that carry conditioning rather than generated content (the TI2V pinned first frame);
+/// their rows attend the positive caption only and are never guided. NAG runs with CFG off.
+#[derive(Clone, Copy)]
+pub struct WanNagRequest<'a> {
+    pub negative: &'a Array,
+    pub config: &'a NagConfig,
+    pub shared_frames: &'a [usize],
+}
 
 /// Per-generate caches for one transformer/expert, constant across every denoise step: the bf16 RoPE
 /// `(cos, sin)` for the (fixed) grid + each block's cross-attention K/V for the (CFG-batched) context.
@@ -12,6 +27,8 @@ pub(super) struct StepCache {
     pub(super) sin: Array,
     /// Forward batch width: 2 when CFG is on (cond+uncond stacked), else 1.
     pub(super) batch: usize,
+    /// The request's NAG bound for this transformer (SW-7522); `None` without NAG.
+    pub(super) nag: Option<WanCrossNag>,
     /// SC-20686 Metal-lane ownership of `cross_kv` (`None` unless a campaign is armed). Declared
     /// last so the K/V arrays are freed before the post-release allocator remnant is sampled.
     pub(super) _sc20686: Option<mlx_gen::sc20686::CacheSetGuard>,
@@ -26,12 +43,48 @@ pub(crate) const SC20686_CROSS_KV_RELEASE: &str = "StepCache::drop";
 /// is on (`ctx_uncond = Some`) the cond/uncond contexts are stacked on the batch axis so the cross-K/V
 /// is `B=2`; otherwise `B=1`. The caches are evaluated once here (the reference's `mx.eval(cross_kv,
 /// rope_cos_sin)`) so each per-step graph reuses them instead of recomputing.
+#[cfg(test)]
 pub(super) fn build_cache(
     transformer: &WanTransformer,
     ctx_cond: &Array,
     ctx_uncond: Option<&Array>,
     grid: (usize, usize, usize),
 ) -> Result<StepCache> {
+    build_cache_nag(transformer, ctx_cond, ctx_uncond, grid, None)
+}
+
+/// [`build_cache`] with the request's NAG bound for `transformer` (SW-7522): the negative prompt is
+/// projected by this transformer's own text embedder and its per-block K/V is evaluated with the
+/// positive cache. NAG carries its own negative prompt, so a CFG batch alongside it is refused.
+pub(super) fn build_cache_nag(
+    transformer: &WanTransformer,
+    ctx_cond: &Array,
+    ctx_uncond: Option<&Array>,
+    grid: (usize, usize, usize),
+    nag: Option<WanNagRequest<'_>>,
+) -> Result<StepCache> {
+    let nag = match nag {
+        Some(_) if ctx_uncond.is_some() => {
+            return Err(Error::Unsupported(
+                "wan: NAG runs with CFG off; it carries its own negative prompt".into(),
+            ))
+        }
+        Some(request) => {
+            let negative = transformer.embed_text(request.negative)?;
+            let queries =
+                gen_core_family::wan_nag::video_query_spans(grid.0, grid.1 * grid.2, |frame| {
+                    request.shared_frames.contains(&frame)
+                });
+            Some(WanCrossNag::new(
+                transformer,
+                &negative,
+                ctx_cond.shape()[1] as usize,
+                &queries,
+                request.config.clone(),
+            )?)
+        }
+        None => None,
+    };
     let (context_batch, batch) = match ctx_uncond {
         Some(uncond) => (concatenate_axis(&[ctx_cond, uncond], 0)?, 2),
         None => (ctx_cond.clone(), 1),
@@ -43,6 +96,9 @@ pub(super) fn build_cache(
     for (k, v) in &cross_kv {
         to_eval.push(k);
         to_eval.push(v);
+    }
+    if let Some(nag) = &nag {
+        to_eval.extend(nag.arrays());
     }
     {
         use mlx_gen::gen_core::exec_policy::ExecPolicy as _;
@@ -61,6 +117,7 @@ pub(super) fn build_cache(
         cos,
         sin,
         batch,
+        nag,
         _sc20686: sc20686,
     })
 }
@@ -101,7 +158,7 @@ pub(super) fn predict_approx(
         Some(y) => concatenate_axis(&[latents, y], 0)?,
         None => latents.clone(),
     };
-    let preds = transformer.forward_cached_approx(
+    let preds = transformer.forward_cached_approx_nag(
         &x,
         t,
         &cache.cross_kv,
@@ -110,6 +167,7 @@ pub(super) fn predict_approx(
         cache.batch,
         trunk,
         prune,
+        cache.nag.as_ref(),
     )?;
     if cache.batch == 2 {
         // preds[0] = cond (context row 0), preds[1] = uncond (row 1) (`PIPE-8`).
@@ -224,8 +282,45 @@ pub fn denoise_approx(
     init_noise: &Array,
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
+    trunk: Option<&mut crate::feature_cache::TrunkCache>,
+    prune: Option<&mut crate::token_pruning::TokenPruner>,
+) -> Result<Array> {
+    denoise_approx_nag(
+        transformer,
+        kind,
+        num_train_timesteps,
+        steps,
+        shift,
+        guidance,
+        ctx_cond,
+        ctx_uncond,
+        init_noise,
+        cancel,
+        on_step,
+        trunk,
+        prune,
+        None,
+    )
+}
+
+/// [`denoise_approx`] with the request's NAG on the text cross-attention (SW-7522); `nag: None` is
+/// exactly [`denoise_approx`].
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_approx_nag(
+    transformer: &WanTransformer,
+    kind: SolverKind,
+    num_train_timesteps: usize,
+    steps: usize,
+    shift: f32,
+    guidance: f32,
+    ctx_cond: &Array,
+    ctx_uncond: Option<&Array>,
+    init_noise: &Array,
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
     mut trunk: Option<&mut crate::feature_cache::TrunkCache>,
     mut prune: Option<&mut crate::token_pruning::TokenPruner>,
+    nag: Option<WanNagRequest<'_>>,
 ) -> Result<Array> {
     // sc-2957: run the DiT's fusable elementwise glue (adaLN affine, gated residual, gated-GELU FFN,
     // RoPE rotation) through `mx.compile` — bit-exact (proven `max|Δ|=0` real + tiny, perf.rs /
@@ -235,7 +330,7 @@ pub fn denoise_approx(
 
     // Precompute the RoPE + cross-K/V caches once (grid + context are constant across steps).
     let grid = transformer.patch_grid(init_noise);
-    let cache = build_cache(transformer, ctx_cond, ctx_uncond, grid)?;
+    let cache = build_cache_nag(transformer, ctx_cond, ctx_uncond, grid, nag)?;
 
     mlx_gen::step_cache::reset_cache();
     let forward = WanMutForward::new(|latents: &Array, i: usize, t: f32| {
@@ -416,6 +511,7 @@ pub fn denoise_curated(
         init_noise,
         cancel,
         on_progress,
+        None,
     )
 }
 
@@ -431,10 +527,11 @@ pub(crate) fn denoise_curated_prepared(
     init_noise: &Array,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
+    nag: Option<WanNagRequest<'_>>,
 ) -> Result<Array> {
     let _compile_glue = crate::transformer::CompileGlueGuard::enable();
     let grid = transformer.patch_grid(init_noise);
-    let cache = build_cache(transformer, ctx_cond, ctx_uncond, grid)?;
+    let cache = build_cache_nag(transformer, ctx_cond, ctx_uncond, grid, nag)?;
     mlx_gen::video_execution::curated_sampling(
         "wan_curated",
         sampler_name,
@@ -468,13 +565,14 @@ pub(super) fn predict_tokens(
     cache: &StepCache,
     guidance: f32,
 ) -> Result<Array> {
-    let preds = transformer.forward_tokens_cached(
+    let preds = transformer.forward_tokens_cached_nag(
         latents,
         t_tokens,
         &cache.cross_kv,
         &cache.cos,
         &cache.sin,
         cache.batch,
+        cache.nag.as_ref(),
     )?;
     if cache.batch == 2 {
         Ok(mlx_gen::gen_core::guidance::cfg(
@@ -519,6 +617,46 @@ pub fn denoise_ti2v(
     cancel: &CancelFlag,
     on_step: &mut dyn FnMut(usize),
 ) -> Result<Array> {
+    denoise_ti2v_nag(
+        transformer,
+        kind,
+        num_train_timesteps,
+        steps,
+        shift,
+        guidance,
+        ctx_cond,
+        ctx_uncond,
+        init_latents,
+        z_img,
+        mask,
+        mask_tokens,
+        cancel,
+        on_step,
+        None,
+    )
+}
+
+/// [`denoise_ti2v`] with the request's NAG (SW-7522): the pinned conditioning frame is declared in
+/// `nag.shared_frames`, so only the generated frames are guided. `nag: None` is exactly
+/// [`denoise_ti2v`].
+#[allow(clippy::too_many_arguments)]
+pub fn denoise_ti2v_nag(
+    transformer: &WanTransformer,
+    kind: SolverKind,
+    num_train_timesteps: usize,
+    steps: usize,
+    shift: f32,
+    guidance: f32,
+    ctx_cond: &Array,
+    ctx_uncond: Option<&Array>,
+    init_latents: &Array,
+    z_img: &Array,
+    mask: &Array,
+    mask_tokens: &Array,
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    nag: Option<WanNagRequest<'_>>,
+) -> Result<Array> {
     // sc-2957: compile the DiT's fusable elementwise glue (bit-exact, ~14% faster/step). The per-token
     // modulation shapes differ from T2V's, so `mx.compile` simply re-traces them once. Scoped +
     // restored on drop by the RAII guard (F-006/F-007) instead of leaking into later work.
@@ -528,7 +666,7 @@ pub fn denoise_ti2v(
     // [`denoise`]. The per-token timesteps change each step (the only per-step DiT input besides the
     // latent), so the time embedding is recomputed inside `forward_tokens_cached`.
     let grid = transformer.patch_grid(init_latents);
-    let cache = build_cache(transformer, ctx_cond, ctx_uncond, grid)?;
+    let cache = build_cache_nag(transformer, ctx_cond, ctx_uncond, grid, nag)?;
 
     // `(1−mask)·z_img` — the frozen first-frame content (z_img broadcasts over F); precomputed once.
     let one_minus_mask = subtract(scalar(1.0), mask)?;

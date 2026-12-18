@@ -855,7 +855,7 @@ impl LtxWindowBackend for WindowBackend<'_> {
                     audit.observe((video, timestep), audio, &conditioning)?;
                 }
                 let (video, audio) =
-                    conditioning.predict(dit, (video, timestep), audio, Some(&scales))?;
+                    conditioning.predict(dit, (video, timestep), audio, Some(&scales), None)?;
                 Ok((video, Some(audio)))
             },
         )

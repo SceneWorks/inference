@@ -153,7 +153,12 @@ fn registered_execution(
     context: &MemoryRunContext,
     _tier: MemoryNumericTier,
 ) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::MemoryRunHandle<'static>>> {
-    super::execution::prepare_execution(contract, candle_gen::candle_core::Device::Cpu, context)
+    super::execution::prepare_execution(
+        contract,
+        candle_gen::candle_core::Device::Cpu,
+        context,
+        None,
+    )
 }
 
 pub(crate) const fn memory_execution() -> candle_gen::gen_core::MemoryExecutionRegistration {
@@ -176,6 +181,87 @@ pub(crate) const fn memory_execution() -> candle_gen::gen_core::MemoryExecutionR
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn immutable_h3_execution_rejects_changed_continuity_after_handle_application() {
+        use candle_gen::candle_core::Device;
+        use candle_gen::gen_core::h3_continuity::{H3CarryCapture, H3CarrySink, H3Continuity};
+
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))
+            .with_load_shape(LoadShape::DeferredMaterialization);
+        let contract = super::super::weights_free_contract(&spec).unwrap();
+        let fixtures = registered_fixture(
+            &spec,
+            &contract,
+            MemoryStrategy::BoundedTransformerResidency,
+        )
+        .unwrap();
+        let context = &fixtures[0].context;
+        let apply = |request: &mut candle_gen::gen_core::GenerationRequest| {
+            let mut handle = super::super::execution::prepare_execution(
+                &contract,
+                Device::Cpu,
+                context,
+                Some(request),
+            )
+            .unwrap()
+            .unwrap();
+            handle.apply_to_request(request).unwrap();
+            let execution = handle.execution().clone();
+            drop(handle);
+            execution
+        };
+        let mut ordinary = candle_gen::gen_core::GenerationRequest {
+            width: 1344,
+            height: 768,
+            frames: Some(124),
+            ..Default::default()
+        };
+        let admitted_ordinary = apply(&mut ordinary);
+        admitted_ordinary
+            .validate_admitted_request(&ordinary)
+            .unwrap();
+
+        let mut carry = ordinary.clone();
+        carry.extensions.h3_mut().continuity = Some(H3Continuity {
+            capture: Some(H3CarryCapture {
+                tail_frames: 39,
+                head_frames: None,
+                sink: H3CarrySink::new(|_| panic!("admission cannot publish")),
+            }),
+            ..Default::default()
+        });
+        let assert_refused = |error: candle_gen::gen_core::Error| {
+            assert!(matches!(error, candle_gen::gen_core::Error::Unsupported(_)));
+        };
+        assert_refused(
+            admitted_ordinary
+                .validate_admitted_request(&carry)
+                .unwrap_err(),
+        );
+        let admitted_carry = apply(&mut carry);
+        admitted_carry
+            .validate_admitted_request(&carry.clone())
+            .unwrap();
+        let mut resized = carry.clone();
+        resized
+            .extensions
+            .h3_mut()
+            .continuity
+            .as_mut()
+            .unwrap()
+            .capture
+            .as_mut()
+            .unwrap()
+            .tail_frames = 56;
+        for changed in [ordinary, resized] {
+            assert_refused(
+                admitted_carry
+                    .validate_admitted_request(&changed)
+                    .unwrap_err(),
+            );
+        }
+    }
+
     #[test]
     fn execution_handle_applies_parameters_and_cleans_up_on_failure() {
         let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()))

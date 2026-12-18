@@ -140,6 +140,13 @@ pub(crate) fn route_id(provider_id: &str) -> CoreResult<&'static str> {
 /// FP8R/NVFP4 artifacts as shipped. Every other format (and FP8R/NVFP4 off CUDA) is a typed
 /// refusal naming `id`, never a dequantized or dense substitute.
 pub fn selected_storage(id: &str, quant: Option<Quant>) -> CoreResult<NativeDitStorage> {
+    storage_for(id, quant, "LoadSpec::quantize")
+}
+
+/// [`selected_storage`] with the refusal naming where the format came from (`origin`): the
+/// caller's `LoadSpec::quantize`, or a publisher package's own quantization marker when the
+/// caller selected nothing (see [`resolved_package_storage`]).
+fn storage_for(id: &str, quant: Option<Quant>, origin: &str) -> CoreResult<NativeDitStorage> {
     Ok(match quant {
         None => NativeDitStorage::Publisher(DitFormat::Dense),
         Some(Quant::Q4) => NativeDitStorage::GgmlQ4_1,
@@ -154,7 +161,7 @@ pub fn selected_storage(id: &str, quant: Option<Quant>) -> CoreResult<NativeDitS
         #[cfg_attr(feature = "cuda", allow(unreachable_patterns))]
         Some(other) => {
             return Err(CoreError::Unsupported(format!(
-                "{id}: LoadSpec::quantize {} has no Candle FLUX3 kernel on this build; the \
+                "{id}: {origin} {} has no Candle FLUX3 kernel on this build; the \
                  native Candle tiers are q4 (GGML Q4_1) and q8 (GGML Q8_0) converted from the \
                  original dense package",
                 other.key()
@@ -599,7 +606,15 @@ fn resolved_package_storage(
 ) -> CoreResult<NativeDitStorage> {
     let actual = NativeDitStorage::from_package(path)?;
     let selection = actual.source_selection(spec.quantize);
-    let selected = selected_storage(id, selection)?;
+    // With no `LoadSpec::quantize`, a publisher FP8R/NVFP4 package selects its own format
+    // (d4b0d0642e), so a build without that kernel refuses the package's marker — name it as
+    // such rather than blaming a `LoadSpec::quantize` the caller never set.
+    let origin = if spec.quantize.is_some() {
+        "LoadSpec::quantize"
+    } else {
+        "the package quantization marker"
+    };
+    let selected = storage_for(id, selection, origin)?;
     if actual != selected {
         return Err(CoreError::Unsupported(format!(
             "{id}: selected {} but the package quantization marker is {}; install the exact requested native tier",

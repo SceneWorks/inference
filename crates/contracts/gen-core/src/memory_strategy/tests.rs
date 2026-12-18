@@ -4186,7 +4186,7 @@ fn mem3_concurrent_streams_exceed_budget_together_even_when_each_fits_alone_acro
 #[test]
 fn prepared_memory_execution_separates_request_reference_count_from_exact_hook_geometry() {
     let mut contract = MemoryProviderContract::compatibility_default(
-        "bernini",
+        "clip_reference_fixture",
         crate::MemoryBackendRealization::MlxMetal {
             bounded_wired_residency: true,
             lazy_or_mmap_materialization: true,
@@ -4230,7 +4230,7 @@ fn prepared_memory_execution_separates_request_reference_count_from_exact_hook_g
         },
         predicted_peak_bytes: 1024 * 1024 * 1024,
         cache_state: MemoryCacheState::Cold,
-        evidence_revision: "bernini-test".into(),
+        evidence_revision: "clip-reference-test".into(),
         low_res_start: None,
     };
     context.calibration_fingerprint = contract

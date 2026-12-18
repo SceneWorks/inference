@@ -4,10 +4,10 @@
 #
 # WHY THIS EXISTS (sc-19556). Three of that lane's steps compile `--features cuda`, and a large
 # amount of test code is gated behind it — whole files open with `#![cfg(feature = "cuda")]`
-# (`candle-gen-svd/tests/real_weights_smoke.rs`, `candle-gen/tests/nvfp4_w4a4_ondevice_gpu.rs`,
-# `candle-gen-sana/tests/depthwise_conv_gpu.rs`, and others). A local `cargo clippy` on macOS
-# cannot pass `--features cuda`, so every one of those files is INVISIBLE to it: an edit there
-# can be "verified" locally, look completely clean, and still fail the Windows lane.
+# (`candle-gen/tests/nvfp4_w4a4_ondevice_gpu.rs`, `candle-gen-sana/tests/depthwise_conv_gpu.rs`,
+# and others). A local `cargo clippy` on macOS cannot pass `--features cuda`, so every one of
+# those files is INVISIBLE to it: an edit there can be "verified" locally, look completely clean,
+# and still fail the Windows lane.
 #
 # That is not hypothetical. It has now happened at least twice:
 #   * sc-12379 — a `print_literal` in candle-gen-krea's cuda-gated `nvfp4_krea_dit_gpu.rs` sat red

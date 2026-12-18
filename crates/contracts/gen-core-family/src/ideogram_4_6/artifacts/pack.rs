@@ -835,9 +835,9 @@ mod tests {
                 runtime_error(bind_runtime_pack(&spec, &dit, &second.join(text_dir), tier))
                     .contains("canonical pack tier")
             );
-            assert!(
-                runtime_error(bind_runtime_pack(&spec, &dit, &text, tier)).contains(LICENSE_FILE)
-            );
+            // The refusal names the bound file by its native path.
+            assert!(runtime_error(bind_runtime_pack(&spec, &dit, &text, tier))
+                .contains(&LICENSE_FILE.replace('/', std::path::MAIN_SEPARATOR_STR)));
 
             let mut reject_shard = |path: &Path| {
                 if path.extension().is_some_and(|ext| ext == "safetensors") {

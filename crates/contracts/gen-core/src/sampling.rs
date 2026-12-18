@@ -478,115 +478,6 @@ pub fn anima_sigmas(steps: usize) -> Vec<f32> {
     sigmas
 }
 
-/// Chroma1-Base's `use_beta_sigmas=true` schedule (`FlowMatchEulerDiscreteScheduler`,
-/// `beta_alpha = 0.6`, `beta_beta = 0.6`, `shift = 1.0`).
-///
-/// Mirrors diffusers' `_convert_to_beta`:
-/// `sigma_i = sigma_min + betappf(1 - i/(N-1), 0.6, 0.6) * (sigma_max - sigma_min)`
-/// with `sigma_max = 1.0`, `sigma_min = 1.0 / N`, plus a trailing `0.0`.
-pub fn chroma_base_sigmas(steps: usize) -> Vec<f32> {
-    let n = steps.max(1);
-    let smin = 1.0 / n as f64;
-    let smax = 1.0;
-    let mut out = Vec::with_capacity(n + 1);
-    for i in 0..n {
-        let lin = if n == 1 {
-            0.0
-        } else {
-            i as f64 / (n - 1) as f64
-        };
-        let ppf = chroma_beta_ppf(1.0 - lin);
-        out.push((smin + ppf * (smax - smin)) as f32);
-    }
-    out.push(0.0);
-    out
-}
-
-/// `lgamma(α+β) − lgamma(α) − lgamma(β)` for α=β=0.6 (the `I_x` prefactor exponent constant).
-const CHROMA_LGAMMA_AB: f64 = -0.8818418061417858;
-const CHROMA_BETA_A: f64 = 0.6;
-
-fn chroma_betacf(x: f64) -> f64 {
-    let (a, b) = (CHROMA_BETA_A, CHROMA_BETA_A);
-    let qab = a + b;
-    let qap = a + 1.0;
-    let qam = a - 1.0;
-    let tiny = 1e-30;
-    let mut c = 1.0;
-    let mut d = 1.0 - qab * x / qap;
-    if d.abs() < tiny {
-        d = tiny;
-    }
-    d = 1.0 / d;
-    let mut h = d;
-    for m in 1..300 {
-        let m = m as f64;
-        let m2 = 2.0 * m;
-        let mut aa = m * (b - m) * x / ((qam + m2) * (a + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < tiny {
-            d = tiny;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < tiny {
-            c = tiny;
-        }
-        d = 1.0 / d;
-        h *= d * c;
-        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2));
-        d = 1.0 + aa * d;
-        if d.abs() < tiny {
-            d = tiny;
-        }
-        c = 1.0 + aa / c;
-        if c.abs() < tiny {
-            c = tiny;
-        }
-        d = 1.0 / d;
-        let del = d * c;
-        h *= del;
-        if (del - 1.0).abs() < 1e-13 {
-            break;
-        }
-    }
-    h
-}
-
-fn chroma_beta_cdf(x: f64) -> f64 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    if x >= 1.0 {
-        return 1.0;
-    }
-    let bt = (CHROMA_LGAMMA_AB + CHROMA_BETA_A * x.ln() + CHROMA_BETA_A * (1.0 - x).ln()).exp();
-    if x < (CHROMA_BETA_A + 1.0) / (2.0 * CHROMA_BETA_A + 2.0) {
-        bt * chroma_betacf(x) / CHROMA_BETA_A
-    } else {
-        1.0 - bt * chroma_betacf(1.0 - x) / CHROMA_BETA_A
-    }
-}
-
-/// Inverse regularized incomplete beta `I_p⁻¹(0.6, 0.6)` via bisection (monotone CDF).
-pub fn chroma_beta_ppf(p: f64) -> f64 {
-    if p <= 0.0 {
-        return 0.0;
-    }
-    if p >= 1.0 {
-        return 1.0;
-    }
-    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
-    for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
-        if chroma_beta_cdf(mid) < p {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
-}
-
 /// FLUX.1 resolution-dependent shift `mu(seq_len)` = linear interpolation between
 /// `(256, base_shift)` and `(4096, max_shift)` (`calculate_shift` in diffusers `FluxPipeline`).
 pub fn flux1_flow_mu(seq_len: usize, base_shift: f64, max_shift: f64) -> f32 {
@@ -2293,16 +2184,6 @@ mod tests {
         assert_eq!(anima[0], 1.0);
         assert_eq!(anima[4], 0.0);
         assert!((anima[3] - 0.5).abs() < 1e-6);
-
-        // Chroma Base beta schedule
-        let chroma = chroma_base_sigmas(8);
-        let want8 = [
-            1.0, 0.937751, 0.810255, 0.648749, 0.476251, 0.314745, 0.187249, 0.125, 0.0,
-        ];
-        assert_eq!(chroma.len(), 9);
-        for (g, w) in chroma.iter().zip(want8) {
-            assert!((g - w).abs() < 1e-4, "chroma N=8: {g} vs {w}");
-        }
 
         // Qwen production & lightning schedules
         let q_prod = qwen_sigmas(8, 1024, 1024);

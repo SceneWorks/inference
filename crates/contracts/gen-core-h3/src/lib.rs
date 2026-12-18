@@ -13,6 +13,7 @@ pub mod h3_audio_config;
 pub mod h3_chunking;
 pub mod h3_conditioning_memory;
 pub mod h3_continuity;
+pub mod h3_image_nag;
 pub mod h3_image_refmod;
 pub mod h3_image_tier;
 pub mod h3_keyframe;

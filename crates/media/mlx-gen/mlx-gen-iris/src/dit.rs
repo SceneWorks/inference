@@ -13,6 +13,8 @@ use std::sync::Mutex;
 use gen_core_iris as iris;
 use gen_core_iris::ModelConfig;
 use mlx_gen::exec_policy::{materialize, materialize_all};
+use mlx_gen::gen_core::nag::{AttnNag, NagLayout, NagSpan};
+use mlx_gen::gen_core::NagConfig;
 use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 use mlx_rs::nn::{gelu, silu};
@@ -22,8 +24,8 @@ use crate::retention::{Attention, Kind, LinearShape, NormInput, Retention};
 use crate::stream::{BlockRead, CastPolicy};
 
 use crate::nn::{
-    attention_at_site, barrier, cat, chunk_last, key_padding_mask, modulate, AdaptedLinears,
-    BackboneQuant, Linear, Loader, RmsNorm, Rope,
+    attention_at_site, attention_nag, barrier, cat, chunk_last, key_padding_mask, modulate,
+    AdaptedLinears, BackboneQuant, Linear, Loader, RmsNorm, Rope,
 };
 
 /// `SwiGLU`: `w2(silu(w1 x) · w3 x)`, bias-free.
@@ -885,6 +887,104 @@ pub struct TextBatch<'a> {
     pub states: &'a Array,
     /// `B` rows of `T` 0/1 flags.
     pub mask: &'a [Vec<i32>],
+}
+
+/// The negative caption of a NAG forward (SW-7519): one row per prompt of the batch, encoded with
+/// the prompt's template. Twin of `candle_gen_iris::dit::NagText`.
+pub struct NagText<'a> {
+    pub text: TextBatch<'a>,
+    pub config: &'a NagConfig,
+}
+
+/// NAG over the trunk's joint rows `[caption, image, negative caption]` (SW-7519): the image is the
+/// guided target and each caption is visible only to its own branch.
+#[derive(Clone)]
+pub struct TrunkNag {
+    layout: NagLayout,
+    config: NagConfig,
+    /// Rows of the positive caption; the text stream carries `[caption, negative caption]`.
+    text_rows: i32,
+}
+
+impl TrunkNag {
+    fn new(text_rows: i32, image_rows: i32, negative_rows: i32, config: NagConfig) -> Result<Self> {
+        Ok(Self {
+            layout: nag_layout(
+                text_rows as usize,
+                image_rows as usize,
+                negative_rows as usize,
+            )
+            .map_err(|e| Error::Msg(e.to_string()))?,
+            config,
+            text_rows,
+        })
+    }
+
+    fn attn(&self) -> AttnNag<'_> {
+        AttnNag {
+            layout: &self.layout,
+            config: &self.config,
+        }
+    }
+}
+
+/// The NAG layout of the trunk's joint rows `[caption, image, negative caption]`: negative text last,
+/// so each branch is one contiguous run.
+pub(crate) fn nag_layout(
+    text_rows: usize,
+    image_rows: usize,
+    negative_rows: usize,
+) -> mlx_gen::gen_core::Result<NagLayout> {
+    NagLayout::joint([
+        NagSpan::positive(text_rows),
+        NagSpan::target(image_rows),
+        NagSpan::negative(negative_rows),
+    ])
+}
+
+/// `x[.., :at, ..]` and `x[.., at:, ..]` along the row axis.
+fn split_rows_at(x: &Array, at: i32) -> Result<(Array, Array)> {
+    let mut parts = x.split_axis(&[at], 1)?;
+    let tail = parts.swap_remove(1);
+    Ok((parts.swap_remove(0), tail))
+}
+
+/// RoPE of a text stream; under NAG it carries `[caption, negative caption]`, each from the origin.
+fn rope_text(rope: &Rope, y: &Array, nag: Option<&TrunkNag>) -> Result<Array> {
+    match nag {
+        None => rope.apply(y),
+        Some(nag) => {
+            let (positive, negative) = split_rows_at(y, nag.text_rows)?;
+            cat(&[&rope.apply(&positive)?, &rope.apply(&negative)?], 1)
+        }
+    }
+}
+
+/// Joint rows of a text and an image stream: `[text, image]`, or under NAG
+/// `[caption, image, negative caption]`.
+fn join_rows(text: &Array, image: &Array, nag: Option<&TrunkNag>) -> Result<Array> {
+    match nag {
+        None => cat(&[text, image], 1),
+        Some(nag) => {
+            let (positive, negative) = split_rows_at(text, nag.text_rows)?;
+            cat(&[&positive, image, &negative], 1)
+        }
+    }
+}
+
+/// The inverse of [`join_rows`] for `text_rows` text rows: `(text, image)`.
+fn split_rows(joint: &Array, text_rows: i32, nag: Option<&TrunkNag>) -> Result<(Array, Array)> {
+    match nag {
+        None => split_rows_at(joint, text_rows),
+        Some(nag) => {
+            let image_rows = joint.shape()[1] - text_rows;
+            let mut parts = joint.split_axis(&[nag.text_rows, nag.text_rows + image_rows], 1)?;
+            let negative = parts.swap_remove(2);
+            let image = parts.swap_remove(1);
+            let positive = parts.swap_remove(0);
+            Ok((cat(&[&positive, &negative], 1)?, image))
+        }
+    }
 }
 
 /// One SwiGLU MLP request: `rows` tokens of width `d` through hidden `ff` (down-projection input
@@ -2792,6 +2892,7 @@ impl IrisDiT {
             text,
             Some(hooks),
             Execution::resident(mlx_gen::AttentionPlan::UNBOUNDED),
+            None,
         )
     }
 
@@ -2826,7 +2927,21 @@ impl IrisDiT {
         text: &TextBatch,
         exec: Execution<'_>,
     ) -> Result<Array> {
-        self.forward_impl(x, t, text, None, exec)
+        self.forward_impl(x, t, text, None, exec, None)
+    }
+
+    /// [`Self::forward_exec`] under NAG (SW-7519): the negative caption joins the trunk's text stream
+    /// and every trunk attention runs the shared NAG op, guiding only the image rows. `None` is
+    /// exactly [`Self::forward_exec`].
+    pub fn forward_nag(
+        &self,
+        x: &Array,
+        t: &Array,
+        text: &TextBatch,
+        exec: Execution<'_>,
+        nag: Option<NagText<'_>>,
+    ) -> Result<Array> {
+        self.forward_impl(x, t, text, None, exec, nag)
     }
 
     /// Body of the patch/timestep embedding and both modulation cores over `x` `[B, C, H, W]`
@@ -2897,6 +3012,7 @@ impl IrisDiT {
             rope_txt,
             heads: cfg.num_heads as i32,
             kv_heads: cfg.num_kv_heads.unwrap_or(cfg.num_heads) as i32,
+            nag: None,
         }
     }
 
@@ -3011,6 +3127,7 @@ impl IrisDiT {
         text: &TextBatch,
         mut hooks: Option<&mut dyn ForwardHooks>,
         exec: Execution<'_>,
+        nag: Option<NagText<'_>>,
     ) -> Result<Array> {
         #[cfg(all(test, target_os = "macos"))]
         crate::anchor_tests::observe_generation_forward(x, text.states);
@@ -3066,6 +3183,38 @@ impl IrisDiT {
 
         let text_base = self.text_adapter_exec(text, &exec)?;
         let n_txt = text_base.shape()[1];
+        // NAG (SW-7519): the negative caption follows the caption in the text stream; every trunk
+        // quantum is priced over both captions plus the declared NAG workspace.
+        let negative_base = nag
+            .as_ref()
+            .map(|nag| self.text_adapter_exec(&nag.text, &exec))
+            .transpose()?;
+        if let Some(negative) = &negative_base {
+            if negative.shape() != text_base.shape() {
+                return Err(Error::Msg(format!(
+                    "iris: NAG negative caption {:?} does not match the caption {:?}",
+                    negative.shape(),
+                    text_base.shape()
+                )));
+            }
+        }
+        let text_rows = if negative_base.is_some() {
+            2 * n_txt
+        } else {
+            n_txt
+        };
+        let nag_workspace = if negative_base.is_some() {
+            gen_core_iris::NAG_WORKSPACE.incremental_workspace_bytes(
+                w as u32,
+                h as u32,
+                b as u32,
+                n_txt as u64,
+                n_txt as u64,
+                0,
+            )
+        } else {
+            0
+        };
         // RoPE uses from_slice: it allocates during construction, not at the later block barrier.
         mlx_gen::ios_quantum::diagnostic_metadata(
             crate::model::MODEL_ID,
@@ -3078,10 +3227,17 @@ impl IrisDiT {
         );
         mlx_gen::ios_quantum::before(
             quanta::TRUNK_POSITIONS,
-            self.trunk_entry_allowance(b, n_patches, n_txt),
+            self.trunk_entry_allowance(b, n_patches, text_rows),
         )?;
         let y = self.text_positions(&text_base)?;
-        let ctx = self.trunk_ctx(hp, wp, n_txt, plan);
+        let mut ctx = self.trunk_ctx(hp, wp, n_txt, plan);
+        let y = match (negative_base, nag) {
+            (Some(negative), Some(nag)) => {
+                ctx.nag = Some(TrunkNag::new(n_txt, n_patches, n_txt, nag.config.clone())?);
+                cat(&[&y, &self.text_positions(&negative)?], 1)?
+            }
+            _ => y,
+        };
         mlx_gen::ios_quantum::finish(
             quanta::TRUNK_POSITIONS,
             &[
@@ -3110,7 +3266,9 @@ impl IrisDiT {
                 let BlockRef::Trunk(blk) = block else {
                     unreachable!("the trunk holds trunk blocks")
                 };
-                let scratch = self.trunk_block_scratch_of(blk, i, b, n_patches, n_txt, plan);
+                let scratch = self
+                    .trunk_block_scratch_of(blk, i, b, n_patches, text_rows, plan)
+                    .saturating_add(nag_workspace);
                 mlx_gen::ios_quantum::before(quanta::TRUNK_BLOCK, scratch)?;
                 let (s, y) = match hooks.as_deref_mut() {
                     Some(hooks) => {
@@ -3269,6 +3427,7 @@ impl IrisDiT {
         heads: i32,
         kv_heads: i32,
         plan: mlx_gen::AttentionPlan<'_>,
+        nag: Option<&TrunkNag>,
     ) -> Result<(Array, Array)> {
         let mx = blk.mod_img.chunks(core_img)?;
         let my = blk.mod_txt.chunks(core_txt)?;
@@ -3278,17 +3437,18 @@ impl IrisDiT {
         let (qy, ky, vy) = blk.qkv_y.project(&hy, heads, kv_heads)?;
         let qx = rope_img.apply(&blk.q_norm_x.forward(&qx)?)?;
         let kx = rope_img.apply(&blk.k_norm_x.forward(&kx)?)?;
-        let qy = rope_txt.apply(&blk.q_norm_y.forward(&qy)?)?;
-        let ky = rope_txt.apply(&blk.k_norm_y.forward(&ky)?)?;
-        let q = cat(&[&qy, &qx], 1)?;
-        let k = cat(&[&ky, &kx], 1)?;
-        let v = cat(&[&vy, &vx], 1)?;
+        let qy = rope_text(rope_txt, &blk.q_norm_y.forward(&qy)?, nag)?;
+        let ky = rope_text(rope_txt, &blk.k_norm_y.forward(&ky)?, nag)?;
+        let q = join_rows(&qy, &qx, nag)?;
+        let k = join_rows(&ky, &kx, nag)?;
+        let v = join_rows(&vy, &vx, nag)?;
         barrier(&[&q, &k, &v])?;
-        let out = attention_at_site(&q, &k, &v, compute, None, plan, "dual")?;
+        let out = match nag {
+            None => attention_at_site(&q, &k, &v, compute, None, plan, "dual")?,
+            Some(nag) => attention_nag(&q, &k, &v, compute, plan, nag.attn())?,
+        };
         let n_txt = y.shape()[1];
-        let mut halves = out.split_axis(&[n_txt], 1)?;
-        let out_x = halves.swap_remove(1);
-        let out_y = halves.swap_remove(0);
+        let (out_y, out_x) = split_rows(&out, n_txt, nag)?;
 
         let out_x = mlx_gen::nn::sigmoid_gate(&out_x, &blk.gate_x.forward(&hx)?)?;
         let attn_x = blk.proj_x.forward(&out_x)?;
@@ -3329,26 +3489,28 @@ impl IrisDiT {
         heads: i32,
         kv_heads: i32,
         plan: mlx_gen::AttentionPlan<'_>,
+        nag: Option<&TrunkNag>,
     ) -> Result<(Array, Array)> {
         let m = blk.modulation.chunks(core)?;
         let n_txt = y.shape()[1];
-        let tokens = cat(&[y, x], 1)?;
+        let tokens = join_rows(y, x, nag)?;
         let h = modulate(&blk.norm1.forward(&tokens)?, &m[0], &m[1])?;
         let (q, k, v) = blk.qkv.project(&h, heads, kv_heads)?;
         let q = blk.q_norm.forward(&q)?;
         let k = blk.k_norm.forward(&k)?;
-        let mut qs = q.split_axis(&[n_txt], 1)?;
-        let mut ks = k.split_axis(&[n_txt], 1)?;
-        let (qx, qy) = (qs.swap_remove(1), qs.swap_remove(0));
-        let (kx, ky) = (ks.swap_remove(1), ks.swap_remove(0));
-        let q = cat(&[&rope_txt.apply(&qy)?, &rope_img.apply(&qx)?], 1)?;
-        let k = cat(&[&rope_txt.apply(&ky)?, &rope_img.apply(&kx)?], 1)?;
+        let (qy, qx) = split_rows(&q, n_txt, nag)?;
+        let (ky, kx) = split_rows(&k, n_txt, nag)?;
+        let q = join_rows(&rope_text(rope_txt, &qy, nag)?, &rope_img.apply(&qx)?, nag)?;
+        let k = join_rows(&rope_text(rope_txt, &ky, nag)?, &rope_img.apply(&kx)?, nag)?;
         barrier(&[&q, &k, &v])?;
-        let mut attn = attention_at_site(&q, &k, &v, compute, None, plan, "single")?;
+        let mut attn = match nag {
+            None => attention_at_site(&q, &k, &v, compute, None, plan, "single")?,
+            Some(nag) => attention_nag(&q, &k, &v, compute, plan, nag.attn())?,
+        };
         let (mut h, mut tokens) = (h, tokens);
         if !blk.text_out {
-            attn = attn.split_axis(&[n_txt], 1)?.swap_remove(1);
-            h = h.split_axis(&[n_txt], 1)?.swap_remove(1);
+            attn = split_rows(&attn, n_txt, nag)?.1;
+            h = split_rows(&h, n_txt, nag)?.1;
             tokens = x.clone();
         }
         let attn = mlx_gen::nn::sigmoid_gate(&attn, &blk.attn_gate.forward(&h)?)?;
@@ -3362,9 +3524,7 @@ impl IrisDiT {
         if !blk.text_out {
             return Ok((tokens, y.clone()));
         }
-        let mut parts = tokens.split_axis(&[n_txt], 1)?;
-        let x = parts.swap_remove(1);
-        let y = parts.swap_remove(0);
+        let (y, x) = split_rows(&tokens, n_txt, nag)?;
         Ok((x, y))
     }
 
@@ -3422,6 +3582,8 @@ pub struct TrunkCtx<'a> {
     rope_txt: Rope,
     heads: i32,
     kv_heads: i32,
+    /// NAG over the joint rows (SW-7519); `None` on every training forward.
+    nag: Option<TrunkNag>,
 }
 
 /// What a PiT block reads besides its own weights in one forward.
@@ -3535,6 +3697,7 @@ impl IrisDiT {
                 ctx.heads,
                 ctx.kv_heads,
                 ctx.plan,
+                ctx.nag.as_ref(),
             ),
             Block::Single(blk) => Self::single(
                 ctx.compute,
@@ -3547,6 +3710,7 @@ impl IrisDiT {
                 ctx.heads,
                 ctx.kv_heads,
                 ctx.plan,
+                ctx.nag.as_ref(),
             ),
         }
     }
@@ -3662,5 +3826,276 @@ impl PixelBlock {
             ctx.n_patches,
             ctx.plan,
         )
+    }
+}
+
+/// NAG (SW-7519). Kept equal to `candle_gen_iris::dit::tests`' NAG cases.
+#[cfg(test)]
+mod nag_tests {
+    use super::*;
+    use mlx_gen::testing::max_abs_diff;
+
+    fn nag_config() -> NagConfig {
+        NagConfig {
+            negative_prompt: "blur".into(),
+            phi: 4.0,
+            tau: 2.5,
+            alpha: 0.25,
+        }
+    }
+
+    fn draw(shape: &[i32], seed: u64) -> Array {
+        let key = mlx_rs::random::key(seed).unwrap();
+        mlx_rs::random::normal::<f32>(shape, None, None, Some(&key)).unwrap()
+    }
+
+    fn values(a: &Array) -> Vec<f32> {
+        a.flatten(None, None).unwrap().as_slice::<f32>().to_vec()
+    }
+
+    #[test]
+    fn nag_layout_keeps_each_caption_in_its_own_branch() {
+        use mlx_gen::gen_core::nag::NagBranch;
+        let layout = nag_layout(3, 4, 3).unwrap();
+        assert_eq!(layout.target_rows(), 4);
+        assert_eq!(layout.query_ranges(NagBranch::Positive), vec![0..7]);
+        assert_eq!(layout.key_ranges(NagBranch::Positive), vec![0..7]);
+        assert_eq!(layout.query_ranges(NagBranch::Negative), vec![3..10]);
+        assert_eq!(layout.key_ranges(NagBranch::Negative), vec![3..10]);
+        assert!(nag_layout(3, 4, 0).is_err());
+    }
+
+    #[test]
+    fn joint_rows_put_the_negative_caption_last_and_split_back() {
+        let text = Array::from_slice(&[0f32, 1., 2., 3., 4.], &[1, 5, 1]);
+        let image = Array::from_slice(&[10f32, 11., 12.], &[1, 3, 1]);
+        let nag = TrunkNag::new(3, 3, 2, nag_config()).unwrap();
+        let joint = join_rows(&text, &image, Some(&nag)).unwrap();
+        assert_eq!(values(&joint), [0., 1., 2., 10., 11., 12., 3., 4.]);
+        let (t, i) = split_rows(&joint, 5, Some(&nag)).unwrap();
+        assert_eq!(values(&t), values(&text));
+        assert_eq!(values(&i), values(&image));
+        let plain = join_rows(&text, &image, None).unwrap();
+        assert_eq!(values(&plain), [0., 1., 2., 3., 4., 10., 11., 12.]);
+    }
+
+    #[test]
+    fn negative_caption_rope_restarts_at_the_origin() {
+        let rope = Rope::line_1d(8, 3, 10_000.0);
+        let caption = draw(&[1, 3, 2, 8], 1);
+        let negative = draw(&[1, 3, 2, 8], 2);
+        let nag = TrunkNag::new(3, 4, 3, nag_config()).unwrap();
+        let both = cat(&[&caption, &negative], 1).unwrap();
+        let (p, n) = split_rows_at(&rope_text(&rope, &both, Some(&nag)).unwrap(), 3).unwrap();
+        assert_eq!(max_abs_diff(&p, &rope.apply(&caption).unwrap()), 0.0);
+        assert_eq!(max_abs_diff(&n, &rope.apply(&negative).unwrap()), 0.0);
+    }
+
+    /// The trunk's grouped-query attention under NAG with the caption as its own negative is the
+    /// ordinary attention over `[caption, image]`.
+    #[test]
+    fn nag_attention_with_equal_captions_is_ordinary_attention() {
+        let (text, image, heads, kv, d) = (3, 5, 4, 2, 8);
+        let mut seed = 10;
+        let mut next = |rows, h| {
+            seed += 1;
+            draw(&[1, rows, h, d], seed)
+        };
+        let (qt, kt, vt) = (next(text, heads), next(text, kv), next(text, kv));
+        let (qi, ki, vi) = (next(image, heads), next(image, kv), next(image, kv));
+        let plan = mlx_gen::AttentionPlan::UNBOUNDED;
+        let ordinary = crate::nn::attention_budgeted(
+            &cat(&[&qt, &qi], 1).unwrap(),
+            &cat(&[&kt, &ki], 1).unwrap(),
+            &cat(&[&vt, &vi], 1).unwrap(),
+            Dtype::Float32,
+            None,
+            plan,
+        )
+        .unwrap();
+        let nag = TrunkNag::new(text, image, text, nag_config()).unwrap();
+        let joint = |t: &Array, i: &Array| cat(&[t, i, t], 1).unwrap();
+        let guided = attention_nag(
+            &joint(&qt, &qi),
+            &joint(&kt, &ki),
+            &joint(&vt, &vi),
+            Dtype::Float32,
+            plan,
+            nag.attn(),
+        )
+        .unwrap();
+        assert_eq!(guided.shape(), [1, 2 * text + image, heads * d]);
+        let (head, tail) = split_rows_at(&guided, text + image).unwrap();
+        let d = max_abs_diff(&head, &ordinary);
+        assert!(d < 1e-5, "{d}");
+        let d = max_abs_diff(&tail, &split_rows_at(&ordinary, text).unwrap().0);
+        assert!(d < 1e-5, "{d}");
+    }
+
+    /// Compares each NAG trunk block with the ordinary block of each caption alone: caption rows
+    /// match their own prompt, the image rows are guided.
+    struct BlockRows {
+        checked: usize,
+        guided: bool,
+    }
+
+    impl ForwardHooks for BlockRows {
+        fn trunk_block(
+            &mut self,
+            dit: &IrisDiT,
+            i: usize,
+            ctx: &TrunkCtx,
+            s: &Array,
+            y: &Array,
+            core_img: &Array,
+            core_txt: Option<&Array>,
+        ) -> Result<(Array, Array)> {
+            let out = dit.run_trunk_block(i, ctx, s, y, core_img, core_txt)?;
+            let nag = ctx.nag.as_ref().expect("a NAG forward");
+            let plain = TrunkCtx {
+                nag: None,
+                ..ctx.clone()
+            };
+            let (y_pos, y_neg) = split_rows_at(y, nag.text_rows)?;
+            let (s_pos, out_pos) = dit.run_trunk_block(i, &plain, s, &y_pos, core_img, core_txt)?;
+            let (_, out_neg) = dit.run_trunk_block(i, &plain, s, &y_neg, core_img, core_txt)?;
+            let (got_pos, got_neg) = split_rows_at(&out.1, nag.text_rows)?;
+            let (dp, dn) = (
+                max_abs_diff(&got_pos, &out_pos),
+                max_abs_diff(&got_neg, &out_neg),
+            );
+            assert!(dp < 1e-4 && dn < 1e-4, "block {i} caption rows: {dp} {dn}");
+            self.guided |= max_abs_diff(&out.0, &s_pos) > 1e-4;
+            self.checked += 1;
+            Ok(out)
+        }
+    }
+
+    /// The learned proof (SW-7519) on the tiny Iris fixture: NAG off is the ordinary forward bit for
+    /// bit; the caption as its own negative reproduces it; a real negative caption moves the image
+    /// while every block's caption rows equal their own prompt's ordinary block, with the final
+    /// block keeping or dropping its text; and the bounded and block-streamed forwards agree with the
+    /// resident one. Twin of the Candle proof.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nag_guides_only_image_rows_of_the_tiny_iris_dit() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/tiny-snapshot/iris");
+        let config = gen_core_iris::IrisConfig::from_dir(&dir).unwrap();
+        let dit = crate::model::load_backbone(&dir, &config, Dtype::Float32).unwrap();
+        let nag_cfg = nag_config();
+        let model = &config.model;
+
+        let side = (model.patch_size * 2) as i32;
+        let x = draw(&[1, model.in_channels as i32, side, side], 3);
+        let t = Array::from_slice(&[0.5f32], &[1]);
+        let text_len = model.text_len as i32;
+        let layers = config.text_encoder.hidden_layers.len() as i32;
+        let caption = draw(&[1, text_len, layers, model.text_dim as i32], 4);
+        let negative = draw(&[1, text_len, layers, model.text_dim as i32], 5);
+        let mut mask = vec![1i32; text_len as usize];
+        mask[text_len as usize - 2..].fill(0);
+        let mask = vec![mask];
+        let text = |states| TextBatch {
+            states,
+            mask: &mask,
+        };
+        let nag = |states| {
+            Some(NagText {
+                text: text(states),
+                config: &nag_cfg,
+            })
+        };
+        let resident = Execution::resident(mlx_gen::AttentionPlan::UNBOUNDED);
+
+        let ordinary = dit.forward(&x, &t, &text(&caption)).unwrap();
+        assert_eq!(
+            max_abs_diff(
+                &dit.forward_nag(&x, &t, &text(&caption), resident, None)
+                    .unwrap(),
+                &ordinary
+            ),
+            0.0,
+            "NAG off is the ordinary forward"
+        );
+        let same = dit
+            .forward_nag(&x, &t, &text(&caption), resident, nag(&caption))
+            .unwrap();
+        let d = max_abs_diff(&same, &ordinary);
+        assert!(d < 1e-4, "identical captions: {d}");
+        let guided = dit
+            .forward_nag(&x, &t, &text(&caption), resident, nag(&negative))
+            .unwrap();
+        assert!(
+            max_abs_diff(&guided, &ordinary) > 1e-4,
+            "NAG must move the image"
+        );
+
+        let rows_of = |dit: &IrisDiT| {
+            let mut rows = BlockRows {
+                checked: 0,
+                guided: false,
+            };
+            dit.forward_impl(
+                &x,
+                &t,
+                &text(&caption),
+                Some(&mut rows),
+                resident,
+                nag(&negative),
+            )
+            .unwrap();
+            rows
+        };
+        let rows = rows_of(&dit);
+        assert_eq!(rows.checked, model.depth);
+        assert!(rows.guided, "the image rows are guided");
+
+        // A final block that drops its text output.
+        let mut dropped = config.clone();
+        dropped.model.final_block_text = "drop".into();
+        let dit_drop = crate::model::load_backbone(&dir, &dropped, Dtype::Float32).unwrap();
+        assert_eq!(rows_of(&dit_drop).checked, model.depth);
+        let d = max_abs_diff(
+            &dit_drop
+                .forward_nag(&x, &t, &text(&caption), resident, nag(&caption))
+                .unwrap(),
+            &dit_drop.forward(&x, &t, &text(&caption)).unwrap(),
+        );
+        assert!(d < 1e-4, "identical captions, dropped final text: {d}");
+
+        let cancel = mlx_gen::CancelFlag::default();
+        let bounded = dit
+            .forward_nag(
+                &x,
+                &t,
+                &text(&caption),
+                Execution::resident(
+                    mlx_gen::AttentionPlan::budgeted(
+                        mlx_gen::AttentionBudget::from_score_elements(16, true),
+                    )
+                    .with_cancel(&cancel),
+                ),
+                nag(&negative),
+            )
+            .unwrap();
+        let d = max_abs_diff(&bounded, &guided);
+        assert!(d < 1e-5, "bounded NAG: {d}");
+        let streamed =
+            crate::model::load_backbone_streamed(&dir, &config, Dtype::Float32, None, Some(1))
+                .unwrap();
+        let d = max_abs_diff(
+            &streamed
+                .forward_nag(&x, &t, &text(&caption), resident, nag(&negative))
+                .unwrap(),
+            &guided,
+        );
+        assert!(d < 1e-5, "streamed NAG: {d}");
+
+        crate::model_inference_device::record_model_inference_device();
+        #[cfg(feature = "model-inference-proof")]
+        println!(
+            "\nMODEL_INFERENCE_BODY_COMPLETED dit::nag_tests::nag_guides_only_image_rows_of_the_tiny_iris_dit"
+        );
     }
 }

@@ -189,6 +189,26 @@ pub trait Generator {
         Ok(None)
     }
 
+    /// Extra live bytes an active NAG request adds above this route's NAG-off peak (SW-7522).
+    ///
+    /// Memory evidence and every registered memory profile are NAG-off, and a context-checked
+    /// admission compares the caller's `predicted_peak_bytes` with the budget, so the caller adds
+    /// this to the peak it admits and reserves, as it adds [`Self::request_workspace_bound`].
+    /// `Ok(None)` when NAG is absent, `phi` 0 or `alpha` 0, or the route declares no workspace; a
+    /// request the route's NAG policy refuses returns that typed error.
+    ///
+    /// The default prices the route's declared [`crate::NagWorkspace`] at the request's canvas and
+    /// `frames`, with the request's references bounded from its conditioning; a video route's
+    /// request without `frames` is refused, since only the provider knows its default clip. A route
+    /// whose packed rows or default clip differ overrides it.
+    fn request_nag_workspace_bytes(&self, req: &GenerationRequest) -> Result<Option<u64>> {
+        crate::nag_request_workspace_bytes(
+            &self.descriptor().capabilities,
+            req,
+            crate::NagRequestShape::of(req),
+        )
+    }
+
     /// Provider safety defense in depth. This can reject a shared worker selection but cannot
     /// replace its strategy, parameters, or numeric tier. Non-adopting providers accept only the
     /// resident baseline.

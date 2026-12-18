@@ -283,6 +283,9 @@ pub struct H3WindowPlan {
 
 impl H3WindowPlan {
     pub fn new(req: &GenerationRequest, job: &VideoWindowRequest) -> Result<Self> {
+        if req.active_nag().is_some() {
+            return Err(Error::Unsupported("minimax-h3: continuous video windows do not support active Normalized Attention Guidance (NAG); disable NAG".into()));
+        }
         if job.total_frames == 0 || job.total_frames > MAX_TIMELINE_FRAMES {
             return Err(invalid("duration exceeds the exact H3 rotary timeline"));
         }

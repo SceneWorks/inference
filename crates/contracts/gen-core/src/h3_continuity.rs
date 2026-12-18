@@ -438,6 +438,11 @@ impl H3CarryState {
         self.0.digest
     }
 
+    /// True when both handles share the same immutable host allocation.
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn scene_origin(&self) -> &[f32] {
         &self.0.origin
     }

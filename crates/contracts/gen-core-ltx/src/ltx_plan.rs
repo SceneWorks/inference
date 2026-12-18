@@ -105,6 +105,12 @@ pub enum LtxVariant {
     Dev,
 }
 
+/// The checkpoint-variant axis both LTX-2.5 providers declare with
+/// `gen_core::RouteBindings::with_checkpoint_variants`: its values are the split transformer's
+/// `variant` identity (`"distilled"`, `"dev"`), and the exported route carries each variant's
+/// capability surface under `checkpoint_variants`.
+pub const LTX_TRANSFORMER_VARIANT_AXIS: &str = "transformer_variant";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LtxOrchestrationRoute {

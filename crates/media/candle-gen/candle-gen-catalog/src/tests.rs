@@ -383,24 +383,9 @@ fn modelled_video_provider_ids_have_typed_vae_assignments() {
             Some(265_830_400),
         ),
         (
-            candle_gen_bernini::MODEL_ID,
-            candle_gen_bernini::VAE_TILING,
-            Some(265_830_400),
-        ),
-        (
-            candle_gen_bernini::bernini::MODEL_ID,
-            candle_gen_bernini::VAE_TILING,
-            Some(265_830_400),
-        ),
-        (
             candle_gen_scail2::MODEL_ID,
             candle_gen_scail2::VAE_TILING,
             Some(265_830_400),
-        ),
-        (
-            candle_gen_svd::config::MODEL_ID,
-            candle_gen_svd::VAE_TILING,
-            None,
         ),
     ];
 
@@ -423,15 +408,8 @@ fn modelled_video_provider_ids_have_typed_vae_assignments() {
     }
     assert_eq!(super::vae_tiling("ltx_2_3"), None);
     assert_eq!(super::vae_tiling(candle_gen_mochi::MODEL_ID), None);
-    assert_eq!(super::vae_tiling("krea_realtime_14b"), None);
     assert_eq!(super::vae_tiling("not_a_provider"), None);
-    for provider_id in [
-        "ltx_2_3",
-        candle_gen_svd::config::MODEL_ID,
-        candle_gen_mochi::MODEL_ID,
-        "krea_realtime_14b",
-        "not_a_provider",
-    ] {
+    for provider_id in ["ltx_2_3", candle_gen_mochi::MODEL_ID, "not_a_provider"] {
         assert_eq!(
             super::conservative_video_decode_memory_profile(provider_id, 64, 64, 9),
             None
@@ -499,7 +477,7 @@ fn every_registered_generator_advertises_its_exact_latent_space() {
             // Qwen-Image 2.1's 64-channel RGBA autoencoder is its own lineage (sc-24109).
             "qwen-image-2-1" => Some(&QWEN_IMAGE_2_1_Z64_LATENT_SPACE),
             "wan" if descriptor.id == "wan2_2_ti2v_5b" => Some(&WAN_Z48_LATENT_SPACE),
-            "bernini" | "scail2" | "wan" => Some(&WAN_Z16_VIDEO_LATENT_SPACE),
+            "scail2" | "wan" => Some(&WAN_Z16_VIDEO_LATENT_SPACE),
             "flux" | "chroma" | "z-image" | "pulid" => Some(&FLUX1_LATENT_SPACE),
             "stable-diffusion-3" => Some(&SD3_LATENT_SPACE),
             "sdxl" | "kolors" | "instantid" => Some(&SDXL_LATENT_SPACE),
@@ -514,8 +492,8 @@ fn every_registered_generator_advertises_its_exact_latent_space() {
             "sana" => Some(&SANA_LATENT_SPACE),
             "seedvr2" => Some(&SEEDVR2_VIDEO_LATENT_SPACE),
             // Supra2-IMG decodes with stabilityai/sd-vae-ft-mse: SD's 4-channel f8 latent at
-            // scale 0.18215, the same space SVD's VAE consumes (sc-24214, as on MLX).
-            "svd" | "supra2" => Some(&SVD_LATENT_SPACE),
+            // scale 0.18215, the SD-VAE space `SVD_LATENT_SPACE` names (sc-24214, as on MLX).
+            "supra2" => Some(&SVD_LATENT_SPACE),
             // SenseNova's flow head emits RGB patches directly; there is no latent decoder seam.
             "sensenova-u1" => None,
             // Iris-3B generates RGB pixels directly (patch DiT + PiT pixel head, no VAE).
@@ -592,8 +570,8 @@ fn every_registered_contract_surface_publishes_honest_facts() {
 /// resolved catalog route (chroma, sd3, sdxl, qwen-image-edit), an exact immutable turnkey
 /// repo/revision (boogu, sana, ideogram, kolors' base tier), a specific tier subdirectory or
 /// component file on disk (scail2's `dit.safetensors`, ltx-2.5's video VAE, anima's
-/// `diffusion_models/`, sensenova's shards, svd's unquantized surface, ltx-2.3's plain split q4
-/// tier), or a whole snapshot layout to walk (krea, bernini, qwen-image). Standing those up is
+/// `diffusion_models/`, sensenova's shards, ltx-2.3's plain split q4
+/// tier), or a whole snapshot layout to walk (krea, qwen-image). Standing those up is
 /// building each provider's own load fixture — which is exactly what each crate's own
 /// `architecture_facts_*` test does, and which `every_memory_route_crate_reaches_the_catalog`
 /// proves every memory-route crate has.
@@ -1142,7 +1120,7 @@ fn complete_catalog_has_stable_conforming_surface() {
         .transforms()
         .map(|r| (r.descriptor)().id.to_string())
         .collect();
-    assert_eq!(transforms, ["iris_3b_restore"]);
+    assert_eq!(transforms, ["iris_3b_restore", "kandinsky_imagesr_2"]);
     assert!(registry
         .transforms()
         .all(|r| (r.descriptor)().backend == "candle"));
@@ -1162,11 +1140,6 @@ fn complete_catalog_has_stable_conforming_surface() {
             "anima_base",
             "anima_aesthetic",
             "anima_turbo",
-            "bernini_renderer",
-            "bernini",
-            "chroma1_hd",
-            "chroma1_base",
-            "chroma1_flash",
             "flux1_schnell",
             "flux1_dev",
             "flux1_dev_control",
@@ -1225,7 +1198,6 @@ fn complete_catalog_has_stable_conforming_surface() {
             "sensenova_u1_8b",
             "sensenova_u1_8b_fast",
             "supra2_img",
-            "svd_xt",
             "wan2_2_ti2v_5b",
             "wan2_2_t2v_14b",
             "wan2_2_i2v_14b",
@@ -1242,6 +1214,7 @@ fn complete_catalog_has_stable_conforming_surface() {
         [
             "anima_base",
             "flux3_klein_base",
+            "ideogram_4_6_dev",
             "iris_3b",
             "iris_3b_depth",
             "iris_3b_restore",
@@ -1286,7 +1259,8 @@ fn complete_catalog_has_stable_conforming_surface() {
     // `flux3_klein_base` trainer reuses that generator's id and row and adds no id; sc-24214
     // adds `supra2_img`, a generator with its own complete row: 70 / 60 with the MOSS pair;
     // `krea_2_turbo_control` and SW-7091's `minimax_h3_image` each add a generator id with its own
-    // row: 72 / 62).
+    // row: 72 / 62; SW-F407 retires Bernini, Krea Realtime and SVD: 81 / 77 component rows;
+    // SW-7547 retires the three Chroma generators: 78 / 74).
     //
     // Registration is never conditioned on the mapping: 55 < 65 because ten ids load nothing
     // the shared checkpoint table covers, and they ship exactly as before. That gap is a hole in
@@ -1300,8 +1274,8 @@ fn complete_catalog_has_stable_conforming_surface() {
         .chain(&text_embedders)
         .chain(&transforms)
         .collect();
-    assert_eq!(distinct.len(), 83);
-    assert_eq!(super::provider_components().len(), 79);
+    assert_eq!(distinct.len(), 78);
+    assert_eq!(super::provider_components().len(), 74);
 }
 
 /// The manifest emitter runs on **this** catalog's three slices, and its output is
@@ -1495,7 +1469,6 @@ fn catalog_attention_routing_covers_every_provider() {
         // f32 attention runs at bf16 in the shared dispatch: both kernels.
         ("ltx_2_3_distilled", Some((true, true))),
         ("flux2_dev", Some((true, true))),
-        ("svd_xt", Some((true, true))),
         // 64 / 120-wide heads are zero-padded to the kernels' widths: both kernels.
         ("sdxl", Some((true, true))),
         ("instantid", Some((true, true))),
@@ -1607,7 +1580,6 @@ fn lossy_attention_admission_is_typed() {
         for id in [
             "flux2_dev",
             "ltx_2_3_distilled",
-            "svd_xt",
             "sdxl",
             "instantid",
             "kolors",
@@ -2187,7 +2159,6 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
     }
 
     let expected_cuda_gated: BTreeSet<String> = [
-        "candle-gen-bernini",
         "candle-gen-flux",
         "candle-gen-flux2",
         "candle-gen-krea",
@@ -2215,14 +2186,13 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
         "cuda_descriptor_provider_registry must invoke register_memory_contract_surfaces for every CUDA-gated crate"
     );
     assert!(
-        cuda_execution_crates.len() >= 11,
-        "expected at least 11 CUDA-gated crates with memory executions, got {cuda_execution_crates:?}"
+        cuda_execution_crates.len() >= 10,
+        "expected at least 10 CUDA-gated crates with memory executions, got {cuda_execution_crates:?}"
     );
 
     // Runtime parity check: cuda_descriptor_provider_registry() must register MemoryExecutionRegistration
-    // for every route in the 11 CUDA-gated execution-bearing crates (all 20 generator routes across
-    // flux, flux2, krea, lens, mage, qwen-image, z-image plus bernini, ltx, minimax-h3, wan, and
-    // the 3 composed edit/control routes).
+    // for every route in the CUDA-gated execution-bearing crates (flux, flux2, krea, ltx,
+    // minimax-h3, pulid, qwen-image, scail2, wan, z-image, and the composed edit/control routes).
     let cuda_descriptor_registry = super::cuda_descriptor_provider_registry()
         .expect("cuda_descriptor_provider_registry must compose cleanly");
     let registered_executions: BTreeSet<&str> = cuda_descriptor_registry
@@ -2267,8 +2237,6 @@ fn cuda_feature_forwarding_covers_every_cuda_gated_catalog_registration() {
         "z_image_turbo",
         "z_image_control",
         "z_image_turbo_control",
-        "bernini",
-        "bernini_renderer",
         "ltx_2_3_distilled",
         "ltx_2_5_distilled",
         "minimax_h3",
@@ -2543,9 +2511,6 @@ fn slice_c_migrated_routes_derive_memory_contracts_without_legacy_fixtures() {
 
     let migrated_routes = [
         // Resident-only routes
-        "chroma1_hd",
-        "chroma1_base",
-        "chroma1_flash",
         "kolors",
         "sdxl",
         "sd3_5_large",
@@ -2558,8 +2523,6 @@ fn slice_c_migrated_routes_derive_memory_contracts_without_legacy_fixtures() {
         "anima_base",
         "anima_aesthetic",
         "anima_turbo",
-        "bernini_renderer",
-        "bernini",
         "flux1_schnell",
         "flux1_dev",
         "flux2_klein_9b",
@@ -2572,6 +2535,7 @@ fn slice_c_migrated_routes_derive_memory_contracts_without_legacy_fixtures() {
         "iris_3b",
         "iris_3b_depth",
         "iris_3b_restore",
+        "kandinsky_imagesr_2",
         "krea_2_raw",
         "krea_2_edit",
         "krea_2_turbo",
@@ -2591,7 +2555,6 @@ fn slice_c_migrated_routes_derive_memory_contracts_without_legacy_fixtures() {
         "scail2_14b",
         "sensenova_u1_8b",
         "sensenova_u1_8b_fast",
-        "svd_xt",
         "wan2_2_t2v_14b",
         "wan2_2_i2v_14b",
         "wan2_2_ti2v_5b",

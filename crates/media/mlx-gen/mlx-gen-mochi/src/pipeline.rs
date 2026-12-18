@@ -13,10 +13,12 @@
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::{Array, Dtype};
 
+use mlx_gen::gen_core::{GenerationRequest, NagConfig};
 use mlx_gen::{CancelFlag, Error, Image, Progress, Result};
 
 use crate::scheduler::{advance, cfg_combine};
-use crate::transformer::MochiTransformer3DModel;
+use crate::text_encoder::MochiTextConditioning;
+use crate::transformer::{MochiNagText, MochiTransformer3DModel};
 use crate::vae::{MochiVaeDecoder, DEFAULT_DECODE_CHUNK_FRAMES};
 use gen_core_family::mochi::{inverted_sigmas, MochiEuler};
 
@@ -45,11 +47,91 @@ pub fn denoise(
         enc,
         enc_mask,
         &sigmas,
-        guidance,
+        StepGuidance::Cfg(guidance),
         shift,
         cancel,
         on_progress,
     )
+}
+
+/// The encoded text of one render: the `[neg, pos]` CFG batch, or under active NAG the positive
+/// caption alone plus the negative caption the joint attention guides with.
+pub(crate) struct Conditioning {
+    /// `[2, L, 4096]` (CFG, `[neg, pos]`) or `[1, L, 4096]` (NAG, positive) raw T5 embeddings.
+    pub(crate) enc: Array,
+    /// The 0/1 key masks of `enc`.
+    pub(crate) enc_mask: Array,
+    /// NAG only: the negative caption's `[1, Ln, 4096]` embeddings and `[1, Ln]` mask.
+    pub(crate) nag_negative: Option<(Array, Array)>,
+}
+
+impl Conditioning {
+    /// How every denoise step uses this conditioning: true CFG at `guidance`, or NAG with `nag`.
+    pub(crate) fn step_guidance<'a>(
+        &'a self,
+        guidance: f32,
+        nag: Option<&'a NagConfig>,
+    ) -> Result<StepGuidance<'a>> {
+        match (nag, &self.nag_negative) {
+            (None, None) => Ok(StepGuidance::Cfg(guidance)),
+            (Some(config), Some((embeds, mask))) => Ok(StepGuidance::Nag(MochiNagText {
+                embeds,
+                mask,
+                config,
+            })),
+            _ => Err(Error::Msg(
+                "mochi: NAG conditioning does not match the resolved NAG request".into(),
+            )),
+        }
+    }
+
+    /// Every array, for one materialization before the text encoder is dropped.
+    pub(crate) fn arrays(&self) -> Vec<&Array> {
+        let mut arrays = vec![&self.enc, &self.enc_mask];
+        if let Some((embeds, mask)) = &self.nag_negative {
+            arrays.extend([embeds, mask]);
+        }
+        arrays
+    }
+}
+
+/// T5-encode the conditioning of `req` with `encode`. Without NAG: the positive prompt and the CFG
+/// negative prompt as the `[neg, pos]` batch. With an active NAG (`nag`, from
+/// `Capabilities::resolve_nag`, which already holds CFG off): the positive prompt and the NAG
+/// negative prompt, never the CFG one.
+pub(crate) fn conditioning_from(
+    req: &GenerationRequest,
+    nag: Option<&NagConfig>,
+    mut encode: impl FnMut(&str) -> Result<MochiTextConditioning>,
+) -> Result<Conditioning> {
+    let pos = encode(&req.prompt)?;
+    if let Some(nag) = nag {
+        let neg = encode(&nag.negative_prompt)?;
+        return Ok(Conditioning {
+            enc: pos.prompt_embeds,
+            enc_mask: pos.prompt_attention_mask,
+            nag_negative: Some((neg.prompt_embeds, neg.prompt_attention_mask)),
+        });
+    }
+    let neg_prompt = req.negative_prompt.as_deref().unwrap_or("");
+    let neg = encode(neg_prompt)?;
+    // CFG batch order [neg, pos] — matches `scheduler::cfg_combine` (uncond = half 0, cond = half 1).
+    Ok(Conditioning {
+        enc: concatenate_axis(&[&neg.prompt_embeds, &pos.prompt_embeds], 0)?,
+        enc_mask: concatenate_axis(&[&neg.prompt_attention_mask, &pos.prompt_attention_mask], 0)?,
+        nag_negative: None,
+    })
+}
+
+/// How each denoise step turns AsymmDiT predictions into a velocity.
+#[derive(Clone, Copy)]
+pub(crate) enum StepGuidance<'a> {
+    /// True classifier-free guidance at this scale over the `[neg, pos]` batch: two branches per
+    /// step, recombined by [`cfg_combine`].
+    Cfg(f32),
+    /// Normalized Attention Guidance: one positive pass per step, the negative caption guiding the
+    /// video tokens inside every joint attention. CFG is off.
+    Nag(MochiNagText<'a>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -59,18 +141,23 @@ pub(crate) fn denoise_schedule(
     enc: &Array,
     enc_mask: &Array,
     sigmas: &[f32],
-    guidance: f32,
+    guidance: StepGuidance<'_>,
     shift: f32,
     cancel: &CancelFlag,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<Array> {
     let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
-    mlx_gen::video_execution::sampling(
-        "mochi",
-        "flow_euler",
-        "velocity",
-        serde_json::json!({"guidance_bits":guidance.to_bits(),"shift_bits":shift.to_bits()}),
-    );
+    let sampling = match guidance {
+        StepGuidance::Cfg(guidance) => {
+            serde_json::json!({"guidance_bits":guidance.to_bits(),"shift_bits":shift.to_bits()})
+        }
+        StepGuidance::Nag(_) => serde_json::json!({
+            "guidance_bits": 1.0f32.to_bits(),
+            "shift_bits": shift.to_bits(),
+            "nag": true
+        }),
+    };
+    mlx_gen::video_execution::sampling("mochi", "flow_euler", "velocity", sampling);
     mlx_gen::video_execution::schedule("mochi", sigmas);
 
     let mut latents = init_latents.clone();
@@ -80,15 +167,32 @@ pub(crate) fn denoise_schedule(
         cancel,
         |step, t| -> Result<()> {
             mlx_gen::step_cache::begin_step(step.index, total_steps);
-            // latent_model_input = cat([latents, latents]) → [2, C, F, H, W] (the two CFG branches).
-            let lmi = concatenate_axis(&[&latents, &latents], 0)?;
-            // Same model timestep for both branches (`t.expand(batch)`).
-            let timestep = Array::from_slice(&[t, t], &[2]);
-            // AsymmDiT velocity for [neg, pos]; CFG recombine runs in f32 (matches the reference).
-            let noise_pred = transformer
-                .forward_cancellable(&lmi, enc, &timestep, enc_mask, cancel)?
-                .as_dtype(Dtype::Float32)?;
-            let velocity = cfg_combine(&noise_pred, guidance)?; // [1, C, F, H, W]
+            let velocity = match guidance {
+                StepGuidance::Cfg(guidance) => {
+                    // latent_model_input = cat([latents, latents]) → [2, C, F, H, W] (the two CFG
+                    // branches).
+                    let lmi = concatenate_axis(&[&latents, &latents], 0)?;
+                    // Same model timestep for both branches (`t.expand(batch)`).
+                    let timestep = Array::from_slice(&[t, t], &[2]);
+                    // AsymmDiT velocity for [neg, pos]; CFG recombine runs in f32 (matches the
+                    // reference).
+                    let noise_pred = transformer
+                        .forward_cancellable(&lmi, enc, &timestep, enc_mask, cancel)?
+                        .as_dtype(Dtype::Float32)?;
+                    cfg_combine(&noise_pred, guidance)? // [1, C, F, H, W]
+                }
+                // One positive pass: NAG guides inside the joint attention, CFG is off.
+                StepGuidance::Nag(negative) => transformer
+                    .forward_guided(
+                        &latents,
+                        enc,
+                        &Array::from_slice(&[t], &[1]),
+                        enc_mask,
+                        Some(negative),
+                        cancel,
+                    )?
+                    .as_dtype(Dtype::Float32)?,
+            };
             latents = advance(step, &velocity, &latents)?;
             // Force per-step materialization so the next cancel check is meaningful and progress is real.
             mlx_gen::exec_policy::materialize(&latents)?;
@@ -160,6 +264,72 @@ pub fn frames_to_images(frames: &Array) -> Result<Vec<Image>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SW-7522: the negative caption is encoded only for an active NAG, and then it is the NAG
+    /// negative prompt, never the CFG one; phi or alpha 0 encodes exactly what NAG off encodes.
+    #[test]
+    fn conditioning_encodes_the_nag_negative_only_when_active() {
+        let caps = crate::descriptor().capabilities;
+        let request = |nag: Option<(f32, f32)>| GenerationRequest {
+            prompt: "kitten".into(),
+            negative_prompt: Some("cfg negative".into()),
+            guidance: Some(1.0),
+            features: mlx_gen::gen_core::FeatureParams {
+                nag: nag.map(|(phi, alpha)| NagConfig {
+                    negative_prompt: "nag negative".into(),
+                    phi,
+                    tau: 2.5,
+                    alpha,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let fake = || -> Result<MochiTextConditioning> {
+            Ok(MochiTextConditioning {
+                prompt_embeds: Array::zeros::<f32>(&[1, 3, 4])?,
+                prompt_attention_mask: Array::ones::<f32>(&[1, 3])?,
+            })
+        };
+        let encode = |req: &GenerationRequest| {
+            let nag = caps.resolve_nag(req).unwrap();
+            let mut prompts = Vec::new();
+            let conditioning = conditioning_from(req, nag, |prompt| {
+                prompts.push(prompt.to_owned());
+                fake()
+            })
+            .unwrap();
+            let pass = match conditioning.step_guidance(1.0, nag).unwrap() {
+                StepGuidance::Cfg(_) => "cfg",
+                StepGuidance::Nag(_) => "nag",
+            };
+            (prompts, conditioning.enc.shape().to_vec(), pass)
+        };
+        let plain = encode(&request(None));
+        assert_eq!(
+            plain,
+            (
+                vec!["kitten".to_owned(), "cfg negative".to_owned()],
+                vec![2, 3, 4],
+                "cfg"
+            )
+        );
+        for bypass in [(0.0, 0.25), (4.0, 0.0)] {
+            assert_eq!(encode(&request(Some(bypass))), plain, "{bypass:?}");
+        }
+        assert_eq!(
+            encode(&request(Some((4.0, 0.25)))),
+            (
+                vec!["kitten".to_owned(), "nag negative".to_owned()],
+                vec![1, 3, 4],
+                "nag"
+            )
+        );
+        // A conditioning that disagrees with the resolved request is refused.
+        let nag = NagConfig::default();
+        let cfg_only = conditioning_from(&request(None), None, |_| fake()).unwrap();
+        assert!(cfg_only.step_guidance(1.0, Some(&nag)).is_err());
+    }
 
     /// `to_uint8_frames` clips to [0, 255] and lays frames out row-major `(F, H, W, 3)`.
     #[test]

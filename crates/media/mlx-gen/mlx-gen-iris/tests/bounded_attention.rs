@@ -627,6 +627,7 @@ fn default_path_cases(
                         .uncond
                         .as_ref()
                         .map(|_| from_golden(golden, &format!("{name}_uncond"))),
+                    nag: None,
                     warnings: Vec::new(),
                 };
                 let noise = golden.require(&format!("{name}_noise")).unwrap();

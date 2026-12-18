@@ -75,18 +75,20 @@ impl MiniMaxH3 {
         if let Some(protection) = protection {
             native_req.extensions.h3_mut().protection = Some(protection);
         }
+        let device = mlx_rs::Stream::task_local_or_default()
+            .get_device()
+            .map_err(Error::from)?;
+        let device_identity = mlx_gen::memory::checkpoint_device_identity(&device)?;
         let selected = self.task_dit_dir(task);
         let seal = seal_weights_with_sources(&self.load_spec, &[("selected_dit", &selected)])?;
-        let memory = native_req.memory.unwrap_or_default();
-        // The saved solver state belongs to the effective backend, dtype, checkpoint partition
-        // and memory route. Conditioning and sigma schedule are identified by the shared plan.
-        let mut identity = Sha256::new();
-        identity.update(b"sceneworks-h3-windows-mlx-v1");
-        identity.update(seal.digest());
-        identity.update(format!(
-            "{:?}:{:?}:{memory:?}:{transformer_window:?}",
-            task, self.dtype
-        ));
+        let identity = window_checkpoint_identity(
+            &device_identity,
+            seal.digest(),
+            task,
+            self.dtype,
+            native_req.memory.unwrap_or_default(),
+            transformer_window,
+        )?;
 
         let schedule = plan.schedule().clone();
         let adaln = crate::denoise::adaln_schedule(&schedule)?;
@@ -96,6 +98,7 @@ impl MiniMaxH3 {
             source_req: req,
             plan: &plan,
             seal: &seal,
+            device,
             task,
             patch: cfg.patch_size,
             text_features: cfg.text_dim as u64,
@@ -116,14 +119,7 @@ impl MiniMaxH3 {
             last_clean_motion: (0, 0),
             on_progress,
         };
-        run_windows(
-            &plan,
-            job,
-            identity.finalize().into(),
-            &mut backend,
-            sink,
-            &req.cancel,
-        )
+        run_windows(&plan, job, identity, &mut backend, sink, &req.cancel)
     }
 
     fn native_window_peak(
@@ -244,6 +240,27 @@ fn apply_window_request(
     Ok(())
 }
 
+fn window_checkpoint_identity(
+    device: &serde_json::Value,
+    weight_digest: [u8; 32],
+    task: MiniMaxH3Task,
+    dtype: Dtype,
+    memory: mlx_gen::gen_core::GenerationMemory,
+    transformer_window: Option<u32>,
+) -> GenResult<[u8; 32]> {
+    // The checkpoint stores a numeric solver trajectory, so strict recovery must use the same
+    // execution device, layout and memory route as the producer.
+    let mut identity = Sha256::new();
+    identity.update(b"sceneworks-h3-windows-mlx-v2");
+    identity
+        .update(serde_json::to_vec(device).map_err(|error| admission_error(&error.to_string()))?);
+    identity.update(weight_digest);
+    identity.update(format!(
+        "{task:?}:{dtype:?}:{memory:?}:{transformer_window:?}"
+    ));
+    Ok(identity.finalize().into())
+}
+
 fn admission_error(message: &str) -> GenError {
     GenError::Unsupported(format!("{MODEL_ID} windows: {message}"))
 }
@@ -311,6 +328,7 @@ struct WindowBackend<'a> {
     source_req: &'a GenerationRequest,
     plan: &'a H3WindowPlan,
     seal: &'a H3CarryWeightSeal,
+    device: mlx_rs::Device,
     task: MiniMaxH3Task,
     patch: [i32; 3],
     text_features: u64,
@@ -340,6 +358,19 @@ impl Drop for WindowBackend<'_> {
 }
 
 impl WindowBackend<'_> {
+    fn verify_device(&self) -> GenResult<()> {
+        if mlx_rs::Stream::task_local_or_default()
+            .get_device()
+            .map_err(Error::from)?
+            != self.device
+        {
+            return Err(admission_error(
+                "the selected MLX device changed during native window execution",
+            ));
+        }
+        Ok(())
+    }
+
     fn scratch_file(&self, index: usize) -> PathBuf {
         self.scratch
             .as_ref()
@@ -566,7 +597,9 @@ impl H3WindowBackend for WindowBackend<'_> {
     ) -> GenResult<H3WindowLatents> {
         self.decoding = false;
         self.last_clean_motion = (0, 0);
+        self.verify_device()?;
         self.bind(window)?;
+        self.verify_device()?;
         let targets = self.upload_targets(window, latents)?;
         let conditioning = self.active.as_ref().expect("the current window is bound");
         let mut layout = Cow::Borrowed(&conditioning.layout);
@@ -771,6 +804,7 @@ impl H3WindowBackend for WindowBackend<'_> {
     }
 
     fn verify_unchanged(&self) -> GenResult<()> {
+        self.verify_device()?;
         self.seal.verify_unchanged()
     }
 
@@ -784,6 +818,7 @@ impl H3WindowBackend for WindowBackend<'_> {
             (self.on_progress)(Progress::Decoding);
             self.decoding = true;
         }
+        self.verify_device()?;
         let av = self.upload_targets(window, latents)?;
         let geometry = self.native_geometry(window)?;
         self.req.frames = Some(window.frames as u32);
@@ -920,6 +955,33 @@ mod tests {
             stage_calls += usize::from(new_stage);
         }
         assert_eq!(stage_calls, 3);
+    }
+
+    #[test]
+    fn checkpoint_identity_changes_with_mlx_device_facts() {
+        let identity = |device: &serde_json::Value| {
+            window_checkpoint_identity(
+                device,
+                [7; 32],
+                MiniMaxH3Task::T2va,
+                Dtype::Bfloat16,
+                Default::default(),
+                Some(4),
+            )
+            .unwrap()
+        };
+        let metal =
+            serde_json::json!({"device_type": "Gpu", "device_index": 0, "hardware": ["M5"]});
+        let mut other = metal.clone();
+        other["device_type"] = serde_json::json!("Cpu");
+        assert_ne!(identity(&metal), identity(&other));
+        other = metal.clone();
+        other["device_index"] = serde_json::json!(1);
+        assert_ne!(identity(&metal), identity(&other));
+        other = metal.clone();
+        other["hardware"] = serde_json::json!(["M4"]);
+        assert_ne!(identity(&metal), identity(&other));
+        assert_eq!(identity(&metal), identity(&metal.clone()));
     }
 
     #[test]

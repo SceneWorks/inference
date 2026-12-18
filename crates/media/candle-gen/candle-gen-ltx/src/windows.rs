@@ -65,38 +65,6 @@ struct NativeWindows<'a> {
     conditioning: Option<VideoWindowConditioningObservation>,
 }
 
-fn device_binding(device: &Device) -> gen_core::Result<String> {
-    #[cfg(feature = "cuda")]
-    if device.is_cuda() {
-        use candle_gen::candle_core::cuda_backend::{
-            gemm_reduced_precision_bf16, gemm_reduced_precision_f16, gemm_reduced_precision_f32,
-        };
-
-        let cuda = device.as_cuda_device().map_err(CandleError::from)?;
-        let stream = cuda.cuda_stream();
-        let context = stream.context();
-        let uuid = context
-            .uuid()
-            .map_err(|error| gen_core::Error::Msg(error.to_string()))?;
-        let (major, minor) = context
-            .compute_capability()
-            .map_err(|error| gen_core::Error::Msg(error.to_string()))?;
-        return Ok(format!(
-            "cuda:{uuid:?}:sm_{major}{minor}:reduced_gemm={:?}",
-            [
-                gemm_reduced_precision_f32(),
-                gemm_reduced_precision_f16(),
-                gemm_reduced_precision_bf16(),
-            ],
-        ));
-    }
-    Ok(format!(
-        "{:?}:{}",
-        device.location(),
-        std::env::consts::ARCH
-    ))
-}
-
 fn checkpoint_identity(
     weights: [u8; 32],
     device: &str,
@@ -667,6 +635,7 @@ impl NativeWindows<'_> {
             &rope,
             &transformer::AvPerturbation::none(),
             scales,
+            None,
         )?;
         let estimate = mask.video_denoised(&video.latent, &v, step.sigma)?;
         let video = pipeline::unflatten_latent(
@@ -705,11 +674,10 @@ impl LtxWindowBackend for NativeWindows<'_> {
     }
 
     fn verify_unchanged(&self) -> gen_core::Result<()> {
-        if device_binding(&self.pipe.device)? != self.device_binding {
-            return Err(gen_core::Error::Unsupported(
-                "ltx: native device or CUDA GEMM precision changed during window execution".into(),
-            ));
-        }
+        candle_gen::execution::verify_checkpoint_device_binding(
+            &self.pipe.device,
+            &self.device_binding,
+        )?;
         self.seal.verify_unchanged()
     }
 
@@ -861,6 +829,11 @@ impl LtxGenerator {
         on_progress: &mut dyn FnMut(Progress),
     ) -> gen_core::Result<VideoWindowRun> {
         candle_gen::residency::check_cancel(&req.cancel)?;
+        if req.active_nag().is_some() {
+            return Err(gen_core::Error::Unsupported(
+                "ltx: synchronized windows do not support active NAG".into(),
+            ));
+        }
         let mut plan = LtxWindowPlan::new(req, job)?;
         let conditioning_count = job
             .pause_after_window
@@ -914,7 +887,7 @@ impl LtxGenerator {
             carry::check_live(demand, &self.device)?;
         }
         candle_gen::residency::check_cancel(&req.cancel)?;
-        let device_binding = device_binding(&self.device)?;
+        let device_binding = candle_gen::execution::checkpoint_device_binding(&self.device)?;
         plan.bind_conditioning(req)?;
         pipe.decoded_ic_lora = gen_core_ltx::clip_adapter::seal_clip_adapter_with_spec(
             req,

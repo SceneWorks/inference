@@ -67,6 +67,14 @@ impl QwenImageProcessor {
         )
     }
 
+    /// `<|image_pad|>` tokens an image of `height` x `width` expands to: `prod(grid) / merge²` of the
+    /// grid [`Self::preprocess`] returns (`grid_t == 1`), without touching pixels.
+    pub fn image_pad_tokens(&self, height: usize, width: usize) -> usize {
+        let (rh, rw) = self.smart_resize(height, width);
+        let patch = self.patch_size.max(1);
+        (rh / patch) * (rw / patch) / (self.merge_size * self.merge_size).max(1)
+    }
+
     /// `smart_resize` → BICUBIC resize → CLIP-normalize → temporal-repeat → patchify, returning
     /// `pixel_values [N, 1176]` (on `device`) + the `[grid_t, grid_h, grid_w]` grid (`grid_t == 1`).
     pub fn preprocess(&self, image: ImageInput, device: &Device) -> Result<ProcessedImage> {

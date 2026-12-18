@@ -40,7 +40,7 @@ pub mod memory_strategy;
 
 // Per-step latent previews (epic 16948, sc-16956) — the 16-channel FLUX.1 fit reused verbatim from
 // epic 16624's `mlx-gen-flux`, plus the packed-token → native-latent recovery every route projects
-// through. `candle-gen-chroma` and `candle-gen-pulid` share this latent space and reach it here rather
+// through. `candle-gen-pulid` shares this latent space and reach it here rather
 // than restating the constants; see the module docs for the tensor-byte provenance.
 pub mod preview;
 
@@ -100,7 +100,7 @@ pub use control_provider::{
 // provider (`candle-gen-pulid`, sc-5492), which composes the FLUX backbone with the EVA-CLIP tower +
 // IDFormer + the 20 PerceiverAttentionCA modules driven through [`DitImageInjector`]. `Config` is the
 // candle-transformers FLUX config the fork reuses (so it cannot drift on hyperparameters).
-pub use transformer::{Config as FluxConfig, DitImageInjector, FluxDit};
+pub use transformer::{Config as FluxConfig, DitImageInjector, FluxDit, PreparedNag};
 // Compatibility name for callers constructing the native BFL layout.
 pub use transformer::FluxDit as IpFlux;
 // FLUX backbone helpers shared with the PuLID provider so the two never drift on the parity-critical
@@ -443,12 +443,12 @@ impl FluxGenerator {
             |text| {
                 if req.use_pid() || req.source_image.is_some() {
                     run.begin_conditioning()?;
-                    self.pipe.encode_residency(text, &req.prompt)
+                    self.pipe.encode_residency_with_negative(text, req)
                 } else {
                     // Synchronize before Conditioning closes so the queued T5/CLIP kernels (and
                     // any failure they raise) stay inside it.
                     run.encode(|| {
-                        let encoded = self.pipe.encode_residency(text, &req.prompt)?;
+                        let encoded = self.pipe.encode_residency_with_negative(text, req)?;
                         candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
                             &candle_gen::exec_policy::CandleExecPolicy::new(
                                 self.pipe.device().clone(),
@@ -473,14 +473,21 @@ impl FluxGenerator {
         *candle_gen::lock_recover(&self.bounded_host_decode) = false;
         *candle_gen::lock_recover(&self.stream_cancel) = gen_core::CancelFlag::default();
         let images = result?;
+        let executed_steps = plan.denoise_sigmas().len().saturating_sub(1) as u32;
         let pag_report = self
             .descriptor
             .capabilities
             .resolve_pag(self.variant.model_id(), req)?
-            .map(|p| p.execution_report(plan.denoise_sigmas().len().saturating_sub(1) as u32));
+            .map(|p| p.execution_report(executed_steps));
+        let nag_report = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(executed_steps));
         let low_res_report = plan.low_res_start_execution_report("bf16", 2, "base_dit")?;
         let mut report = GenerationReport::from_output(GenerationOutput::Images(images));
         report.pag = pag_report;
+        report.nag = nag_report;
         report.low_res_start = low_res_report;
         Ok(report)
     }
@@ -663,6 +670,12 @@ fn validate_preload_pid(
 }
 
 /// Primary typed route declaration for a Candle FLUX.1 base variant (`REG-1`, `AP5`).
+/// NAG on every FLUX.1 route: schnell reads no guidance and dev's is the distilled embedding, so
+/// neither runs classifier-free guidance.
+pub const fn nag_capability() -> gen_core::NagCapability {
+    gen_core_family::flux_embedded_nag_capability(gen_core_family::FLUX1_NAG_WORKSPACE)
+}
+
 pub(crate) fn route_base(variant: Variant) -> gen_core::RouteRecord {
     #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut bindings = match variant {
@@ -724,7 +737,8 @@ pub(crate) fn route_base(variant: Variant) -> gen_core::RouteRecord {
             denoiser: gen_core::ModelBinding::family_model(
                 gen_core::FamilyModelSpec::new("flux1_mmdit")
                     .with_low_res_start()
-                    .with_pag(variant.pag_capability()),
+                    .with_pag(variant.pag_capability())
+                    .with_nag(nag_capability()),
             ),
             latent_codec: gen_core::LatentCodecDeclaration {
                 codec_id: Some("flux1_ae"),
@@ -1673,8 +1687,16 @@ mod tests {
         let k = Tensor::randn(0f32, 1f32, (b, h, total, d), &cpu).unwrap();
         let v = Tensor::randn(0f32, 1f32, (b, h, total, d), &cpu).unwrap();
         let plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(u64::MAX, false));
-        let (o_txt, o_img) =
-            crate::transformer::pag_joint_attention_post_rope(&q, &k, &v, txt_seq, plan).unwrap();
+        let joint = crate::transformer::joint_attention_post_rope(
+            &q,
+            &k,
+            &v,
+            plan,
+            crate::transformer::JointGuidance::Pag { text_rows: txt_seq },
+        )
+        .unwrap();
+        let o_txt = joint.narrow(1, 0, txt_seq).unwrap();
+        let o_img = joint.narrow(1, txt_seq, img_seq).unwrap();
         let full = crate::transformer::scaled_dot_product_attention_planned(&q, &k, &v, plan)
             .unwrap()
             .transpose(1, 2)

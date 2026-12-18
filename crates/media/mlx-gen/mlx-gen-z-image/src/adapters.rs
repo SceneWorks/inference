@@ -3,21 +3,48 @@
 //! in `transformer.rs`); everything else — per-file LoKr/LoRA dispatch, LoRA-prefix detection,
 //! stacking + mixed, and the strict no-silent-drop policy — is the shared core seam (sc-2534).
 
-use mlx_gen::adapters::loader::{apply_adapters_with_policy, ApplyReport};
+use mlx_gen::adapters::loader::{
+    apply_adapters_with_policy, has_diff_patch_key_names, ApplyReport,
+};
 use mlx_gen::adapters::AdaptableHost;
 use mlx_gen::runtime::AdapterSpec;
-use mlx_gen::Result;
+use mlx_gen::{Error, Result};
 
 /// Apply every adapter in `specs` onto a Z-Image transformer `host` (stacked, mixed LoRA/LoKr/DoRA/BoRA),
 /// enforcing the Z-Image route's [`mlx_gen::gen_core::AdapterSurface`] install policy and deterministic
 /// ordered fold (`WGT-3`, `DEC-13`).
+///
+/// A ComfyUI diff-patch (`.diff` / `.diff_b`) file is refused before anything is installed: the
+/// shared policy applier (since SW-6994) folds such deltas straight into the dense base without
+/// recording them, so a `ZImageBlockStream` that re-materializes a block from the snapshot (rung 4)
+/// could not replay them and every streamed block would silently diverge from its resident twin.
 pub fn apply_z_image_adapters(
     host: &mut impl AdaptableHost,
     specs: &[AdapterSpec],
 ) -> Result<ApplyReport> {
+    refuse_diff_patch_adapters(specs)?;
     let surface = crate::model::route_turbo().structure.adapters;
     let (_plan, report) = apply_adapters_with_policy(host, &surface, "z_image", specs, false)?;
     Ok(report)
+}
+
+/// Refuse any adapter file carrying diff-patch (`.diff` / `.diff_b`) keys, read from its safetensors
+/// header only. The Z-Image adapter surface is LoRA / LoKr / LoHa / DoRA / BoRA: forward-time
+/// residuals and recorded ordered folds, both of which the block stream captures and replays.
+fn refuse_diff_patch_adapters(specs: &[AdapterSpec]) -> Result<()> {
+    use mlx_gen::gen_core::weightsmeta as wmeta;
+    for spec in specs {
+        let headers = wmeta::safetensors_path_tensor_headers(&spec.path).map_err(Error::from)?;
+        if has_diff_patch_key_names(headers.iter().map(|h| h.name.as_str())) {
+            return Err(Error::Unsupported(format!(
+                "z_image: adapter {} is a ComfyUI diff-patch (`.diff`/`.diff_b`) file; a diff patch \
+                 folds into the dense base, which a streamed (re-materialized) block cannot replay, \
+                 so the Z-Image adapter surface is low-rank and ordered-fold adapters only",
+                spec.path.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Base-provider wrapper. Global dispatch across both Z-Image providers must call the explicit

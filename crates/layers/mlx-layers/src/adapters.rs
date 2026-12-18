@@ -1341,12 +1341,13 @@ impl AdaptableLinear {
     /// doesn't have.
     ///
     /// **Tier-independent in *coverage*, unlike [`merge_dense_delta`](Self::merge_dense_delta)
-    /// (sc-15326).** A quantized base packs only its *weight*: `QuantizedLinear` keeps the bias as a
-    /// plain dense vector and its forward is `quantized_matmul(x, wq, …) + b`, so `b += δ_b` is exactly
-    /// as correct over a Q4/Q8 base as over a bf16 one. That is what lets Krea Realtime apply a
-    /// lightx2v step-distill LoRA's 407 `.diff_b` bias deltas on **every** tier instead of only on the
-    /// dense one. Quant tier is a *creative* choice in this product, so an adapter result that varied
-    /// with it would be a real defect.
+    /// (sc-15326).** A quantized base packs only its *weight*: `QuantizedLinear` keeps the bias as
+    /// a plain dense vector and its forward is `quantized_matmul(x, wq, …) + b`, so `b += δ_b` is
+    /// exactly as correct over a Q4/Q8 base as over a bf16 one. That is what let the
+    /// (since-retired, SW-F407) Krea Realtime provider apply a lightx2v step-distill LoRA's 407
+    /// `.diff_b` bias deltas on **every** tier instead of only on the dense one, and it holds for
+    /// any Wan-family host. Quant tier is a *creative* choice in this product, so an adapter result
+    /// that varied with it would be a real defect.
     ///
     /// *Coverage*, not bit-for-bit: every `.diff_b` lands on every tier, but the fold dtype can still
     /// differ, because [`quantize`](Self::quantize) casts the bias to bf16 along with the weight

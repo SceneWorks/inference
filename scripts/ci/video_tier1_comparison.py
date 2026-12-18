@@ -165,9 +165,7 @@ def plan(backend, value, head, allowed=tuple(cohorts.CASES)):
     files = {name: tracked(head, f"scripts/ci/{directory}/{name}") for name in ("headers.json", "fixture.py")}
     if selection != SELECTION:
         dependencies = ["flux1_pair/fixture.py", "wan_pair/fixture.py"]
-        if selection == cohorts.MOCHI_SVD:
-            dependencies.append("ms_pair/aux_shapes.json")
-        else:
+        if selection == cohorts.SCAIL:
             dependencies.append("scail_pair/overlay.py")
         files.update({path: tracked(head, "scripts/ci/" + path) for path in dependencies})
     inputs = {name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()}
@@ -994,7 +992,7 @@ def verify(args, contract):
                     raise ValueError("unverified paired conclusion")
 
 
-def main(allowed=(cohorts.MOCHI_SVD, cohorts.SCAIL)):
+def main(allowed=(cohorts.MOCHI, cohorts.SCAIL)):
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--plan", action="store_true")

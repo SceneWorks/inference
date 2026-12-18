@@ -82,7 +82,7 @@ pub use scm::ScmScheduler;
 pub use text_encoder::{
     Gemma2, Gemma2Config, SanaTextEncoder, MAX_SEQUENCE_LENGTH, SANA_CHI_PROMPT,
 };
-pub use transformer::SanaTransformer;
+pub use transformer::{SanaNagCaption, SanaTransformer};
 
 /// sc-16209 Apple-Silicon warm sweep: Sana Sprint q8 peaked below 13.04 GiB at 1024².
 pub const SPRINT_ACTIVATION_MEMORY_REGISTRATION: mlx_gen::gen_core::ActivationMemoryRegistration =

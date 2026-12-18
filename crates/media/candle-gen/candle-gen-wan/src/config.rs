@@ -215,7 +215,7 @@ pub const I2V_14B_BOUNDARY: f64 = 0.900;
 pub const I2V_14B_FLOW_SHIFT: f64 = 5.0;
 pub const I2V_14B_GUIDANCE_LOW: f32 = 3.5;
 pub const I2V_14B_GUIDANCE_HIGH: f32 = 3.5;
-/// Resolution envelope for the **14B family** (A14B T2V + I2V, Wan2.1-VACE-14B, SCAIL-2, Bernini):
+/// Resolution envelope for the **14B family** (A14B T2V + I2V, Wan2.1-VACE-14B, SCAIL-2):
 /// `width × height` must not exceed `1280·720` (921 600 px). Enforced in [`crate::wan14b`]'s
 /// `validate` — a request past the cap is rejected with an actionable message.
 ///

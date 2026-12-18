@@ -56,8 +56,8 @@ def report(phase: str, root: Path, dirs: list[Path]) -> None:
         present.append(base)
         for path in ([base] if base.is_file() else sorted(base.rglob("*.json"))):
             name = path.name
-            # receipt.json: W1 rows and the SC-20684 bundle; campaign.json: the SC-20686 bundle.
-            # Unaccepted: `<row>.unaccepted.json` (W1, SC-20684) or `failed/*/unaccepted.json` (SC-20686).
+            # receipt.json: W1 rows (and the retired SC-20684 bundle); campaign.json: the SC-20686 bundle.
+            # Unaccepted: `<row>.unaccepted.json` (W1) or `failed/*/unaccepted.json` (SC-20686).
             if name in ("receipt.json", "campaign.json"):
                 receipts.append(path)
             elif name.endswith(".unaccepted.json") or name == "unaccepted.json":
