@@ -223,8 +223,8 @@ pub mod calibration {
     }
     pub mod instantid {
         pub use mlx_gen_catalog::providers::instantid::{
-            memory_strategy, InstantId, InstantIdPaths, InstantIdRequest, DEFAULT_CONTROLNET_SCALE,
-            DEFAULT_IP_SCALE, DEFAULT_OPENPOSE_SCALE,
+            load_instantid_with_memory_context, memory_strategy, InstantId, InstantIdPaths,
+            InstantIdRequest, DEFAULT_CONTROLNET_SCALE, DEFAULT_IP_SCALE, DEFAULT_OPENPOSE_SCALE,
         };
     }
     pub mod iris {

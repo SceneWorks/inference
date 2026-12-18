@@ -197,10 +197,10 @@ pub mod memory_helpers {
 pub mod calibration {
     pub mod instantid {
         pub use candle_gen_catalog::providers::instantid::{
-            memory_strategy, InstantId, InstantIdPaths, InstantIdRequest, SdxlComponents,
-            COMPONENT_TOKENIZER_CLIP_BIGG, COMPONENT_TOKENIZER_CLIP_L, COMPONENT_VAE_FP16_FIX,
-            DEFAULT_CONTROLNET_SCALE, DEFAULT_IP_SCALE, DEFAULT_OPENPOSE_SCALE,
-            REQUIRED_COMPONENTS,
+            load_instantid_with_memory_context, memory_strategy, InstantId, InstantIdPaths,
+            InstantIdRequest, SdxlComponents, COMPONENT_TOKENIZER_CLIP_BIGG,
+            COMPONENT_TOKENIZER_CLIP_L, COMPONENT_VAE_FP16_FIX, DEFAULT_CONTROLNET_SCALE,
+            DEFAULT_IP_SCALE, DEFAULT_OPENPOSE_SCALE, REQUIRED_COMPONENTS,
         };
     }
     pub mod iris {
