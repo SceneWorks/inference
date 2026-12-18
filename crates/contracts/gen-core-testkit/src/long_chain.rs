@@ -98,6 +98,16 @@ pub fn metric_origin_digest(frame: &Image) -> String {
     format!("{:x}", Sha256::digest(&frame.pixels))
 }
 
+/// Hash every decoded RGB8 byte, in frame order and before any preview resizing.
+pub fn hash_rgb_frames(frames: &[Image]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for frame in frames {
+        hash.update(&frame.pixels);
+    }
+    format!("{:x}", hash.finalize())
+}
+
 struct ReferenceFrame {
     frame: Image,
     take: usize,
@@ -146,19 +156,37 @@ pub fn run<T: Take>(
     fixture: Fixture,
     render: impl FnMut(&Link<'_>, Option<&T>, MetricOrigin<'_>) -> T,
 ) -> (T, Value) {
-    run_counted(out, fixture, take_count(fixture), render)
+    run_counted(out, fixture, take_count(fixture), None, render)
+}
+
+/// Render a fresh parent and one complete native arm without importing any predecessor.
+pub fn run_stage<T: Take>(
+    out: &Path,
+    fixture: Fixture,
+    stage: Arm,
+    render: impl FnMut(&Link<'_>, Option<&T>, MetricOrigin<'_>) -> T,
+) -> (T, Value) {
+    run_counted(out, fixture, take_count(fixture), Some(stage), render)
 }
 
 fn run_counted<T: Take>(
     out: &Path,
     fixture: Fixture,
     count: usize,
+    stage: Option<Arm>,
     mut render: impl FnMut(&Link<'_>, Option<&T>, MetricOrigin<'_>) -> T,
 ) -> (T, Value) {
+    let active_arms: &[Arm] = match stage {
+        None => &[Arm::Control, Arm::Protected],
+        Some(Arm::Control) => &[Arm::Control],
+        Some(Arm::Protected) => &[Arm::Protected],
+        _ => panic!("a long-chain stage must select a continuation arm"),
+    };
+    let include_ablation = fixture.full_ablation && stage != Some(Arm::Protected);
     let reset_index = if count == 20 { 10 } else { count - 1 };
     let mut sheet = RgbImage::new(
         768,
-        (1 + 2 * (count - 1) + usize::from(fixture.full_ablation)) as u32 * 112,
+        (1 + active_arms.len() * (count - 1) + usize::from(include_ablation)) as u32 * 112,
     );
     let parent_link = Link {
         id: "parent".into(),
@@ -213,7 +241,7 @@ fn run_counted<T: Take>(
         } else {
             &subjects[(index - 1) % subjects.len()]
         };
-        for (branch, arm) in [Arm::Control, Arm::Protected].into_iter().enumerate() {
+        for (branch, &arm) in active_arms.iter().enumerate() {
             let previous = predecessors[branch].as_ref().unwrap_or(&parent);
             let link = Link {
                 id: format!("{}-{index:02}", arm.name()),
@@ -260,13 +288,14 @@ fn run_counted<T: Take>(
                 json!(hash_rows(&review[branch][segment_start..]));
             arms[branch].push(observed);
             if index == count - 1 {
-                write_wav(&out.join(format!("{}.wav", arm.name())), take.audio());
+                let filename = stage.map_or(arm.name(), |_| "stage");
+                write_wav(&out.join(format!("{filename}.wav")), take.audio());
             }
             if let Some(previous) = predecessors[branch].replace(take) {
                 previous.retire();
             }
         }
-        if !reset {
+        if !reset && stage.is_none() {
             assert_ne!(
                 arms[0][index]["unheld_video_digest"],
                 arms[1][index]["unheld_video_digest"]
@@ -276,7 +305,7 @@ fn run_counted<T: Take>(
     for take in predecessors.iter().flatten() {
         take.retire();
     }
-    let full_ablation = fixture.full_ablation.then(|| {
+    let full_ablation = include_ablation.then(|| {
         let arm = Arm::FullAblation;
         let link = Link {
             id: arm.name().into(),
@@ -293,11 +322,12 @@ fn run_counted<T: Take>(
         observed
     });
     sheet.save(out.join("contact_sheet.png")).unwrap();
-    let join_audio = [Arm::Control, Arm::Protected]
-        .into_iter()
+    let join_audio = active_arms
+        .iter()
         .zip(review)
         .map(|(arm, samples)| {
-            let path = out.join(format!("{}_joins.wav", arm.name()));
+            let filename = stage.map_or(arm.name(), |_| "stage");
+            let path = out.join(format!("{filename}_joins.wav"));
             write_float_wav(&path, fixture.sample_rate, 2, &samples);
             (
                 arm.name().to_owned(),
@@ -310,9 +340,16 @@ fn run_counted<T: Take>(
         "width": fixture.width, "height": fixture.height, "frames": fixture.frames, "fps": 24,
         "overlap_frames": fixture.overlap, "regenerate_frames": fixture.regenerate,
         "audio_hold_frames": fixture.audio_hold, "sample_rate": fixture.sample_rate,
-        "stage_steps": fixture.steps, "control": arms[0], "protected": arms[1],
+        "stage_steps": fixture.steps,
         "decoded_guide": null, "join_audio": join_audio,
     });
+    for (arm, records) in active_arms.iter().zip(arms) {
+        receipt[arm.name()] = json!(records);
+    }
+    if let Some(arm) = stage {
+        receipt["stage"] = json!(arm.name());
+        receipt["parent_pcm_sha256"] = json!(hash_rows(&parent.audio().samples));
+    }
     if let Some(ablation) = full_ablation {
         receipt["full_ablation"] = ablation;
     }
@@ -587,6 +624,32 @@ mod tests {
     }
 
     #[test]
+    fn long_chain_rgb_digest_covers_all_frames_in_order() {
+        use sha2::{Digest, Sha256};
+        let frames = [
+            Image {
+                width: 1,
+                height: 1,
+                pixels: vec![1, 2, 3],
+            },
+            Image {
+                width: 1,
+                height: 1,
+                pixels: vec![4, 5, 6],
+            },
+        ];
+        assert_eq!(
+            hash_rgb_frames(&frames),
+            format!("{:x}", Sha256::digest([1, 2, 3, 4, 5, 6]))
+        );
+        assert_ne!(hash_rgb_frames(&frames), hash_rgb_frames(&frames[..1]));
+        assert_ne!(
+            hash_rgb_frames(&frames),
+            hash_rgb_frames(&[frames[1].clone(), frames[0].clone()])
+        );
+    }
+
+    #[test]
     fn long_chain_metrics_keep_each_arms_new_origin_after_reset() {
         struct MockTake {
             frames: Vec<Image>,
@@ -625,44 +688,46 @@ mod tests {
             height: 1,
             pixels: vec![value; 3],
         };
-        let (_, receipt) = run_counted(
-            directory.path(),
-            fixture,
-            20,
-            |link, prior: Option<&MockTake>, reference| {
-                let scene = if link.index < 10 {
-                    2
-                } else if link.arm == Arm::Control {
-                    90
-                } else {
-                    170
-                };
-                let mut frames = vec![frame(scene); fixture.frames];
-                if link.reset {
-                    frames[..6].fill(frame(2));
-                }
-                let metric_origin = reference.frame(&frames);
-                let evidence = json!({
-                    "seed": link.seed, "prompt": link.prompt,
-                    "start_frame": link.index * (fixture.frames - fixture.overlap),
-                    "state_digest": link.id, "parent_digest": prior.map(|take| &take.evidence["state_digest"]),
-                    "scene_digest": scene, "unheld_video_digest": link.id,
-                    "metric_origin_digest": metric_origin_digest(metric_origin),
-                    "metrics": video_metrics(&frames, metric_origin, None).unwrap(),
-                });
-                let audio = AudioTrack {
-                    samples: vec![0.25; 2 * fixture.frames],
-                    sample_rate: fixture.sample_rate,
-                    channels: 2,
-                    stems: Vec::new(),
-                };
-                MockTake {
-                    frames,
-                    audio,
-                    evidence,
-                }
-            },
-        );
+        let render = |link: &Link<'_>, prior: Option<&MockTake>, reference: MetricOrigin<'_>| {
+            let scene = if link.index < 10 {
+                2
+            } else if link.arm == Arm::Control {
+                90
+            } else {
+                170
+            };
+            let mut frames = vec![frame(scene); fixture.frames];
+            if link.reset {
+                frames[..6].fill(frame(2));
+            }
+            let metric_origin = reference.frame(&frames);
+            let evidence = json!({
+                "seed": link.seed, "prompt": link.prompt,
+                "start_frame": link.index * (fixture.frames - fixture.overlap),
+                "state_digest": link.id, "parent_digest": prior.map(|take| &take.evidence["state_digest"]),
+                "scene_digest": scene, "unheld_video_digest": link.id,
+                "metric_origin_digest": metric_origin_digest(metric_origin),
+                "metrics": video_metrics(&frames, metric_origin, None).unwrap(),
+            });
+            let sample = match link.arm {
+                Arm::Parent => 0.1,
+                Arm::Control => 0.2,
+                Arm::Protected => 0.4,
+                Arm::FullAblation => 0.6,
+            } + link.index as f32 * 0.01;
+            let audio = AudioTrack {
+                samples: vec![sample; 2 * fixture.frames],
+                sample_rate: fixture.sample_rate,
+                channels: 2,
+                stems: Vec::new(),
+            };
+            MockTake {
+                frames,
+                audio,
+                evidence,
+            }
+        };
+        let (_, receipt) = run_counted(directory.path(), fixture, 20, None, render);
         for (arm, reset_color) in [("control", 90), ("protected", 170)] {
             let records = receipt[arm].as_array().unwrap();
             assert_eq!(records[9]["metric_origin_index"], 0);
@@ -687,5 +752,84 @@ mod tests {
             ablation["metric_origin_digest"],
             metric_origin_digest(&frame(2))
         );
+
+        // The staged runners must reproduce their own complete prefix, including the reset,
+        // and publish only their own media. A control stage also owns the full ablation.
+        let full_sheet = image::open(directory.path().join("contact_sheet.png"))
+            .unwrap()
+            .to_rgb8();
+        for stage in [Arm::Control, Arm::Protected] {
+            let directory_stage = tempfile::tempdir().unwrap();
+            let out = directory_stage.path();
+            let mut rendered = Vec::new();
+            let (_, staged) = run_counted(out, fixture, 20, Some(stage), |link, prior, origin| {
+                rendered.push(link.arm);
+                render(link, prior, origin)
+            });
+            let arm = stage.name();
+            let absent = if stage == Arm::Control {
+                "protected"
+            } else {
+                "control"
+            };
+            assert_eq!(staged["stage"], arm);
+            assert_eq!(staged[arm], receipt[arm]);
+            assert_eq!(staged["join_audio"][arm], receipt["join_audio"][arm]);
+            assert_eq!(
+                staged["parent_pcm_sha256"],
+                staged[arm][0]["metrics"]["audio"]["pcm_sha256"]
+            );
+            assert!(staged.get(absent).is_none());
+            assert!(staged["join_audio"].get(absent).is_none());
+            assert_eq!(rendered[0], Arm::Parent);
+            assert_eq!(&rendered[1..20], &[stage; 19]);
+            let include_ablation = stage == Arm::Control;
+            if include_ablation {
+                assert_eq!(staged["full_ablation"], receipt["full_ablation"]);
+                assert_eq!(rendered[20], Arm::FullAblation);
+            } else {
+                assert!(staged.get("full_ablation").is_none());
+            }
+            assert_eq!(rendered.len(), 20 + usize::from(include_ablation));
+            let stage_sheet = image::open(out.join("contact_sheet.png"))
+                .unwrap()
+                .to_rgb8();
+            assert_eq!(
+                stage_sheet.dimensions(),
+                (768, (20 + u32::from(include_ablation)) * 112)
+            );
+            let row_bytes = 768 * 112 * 3;
+            let full_rows = full_sheet
+                .as_raw()
+                .chunks_exact(row_bytes)
+                .collect::<Vec<_>>();
+            let stage_rows = stage_sheet
+                .as_raw()
+                .chunks_exact(row_bytes)
+                .collect::<Vec<_>>();
+            assert_eq!(stage_rows[0], full_rows[0]);
+            for (index, row) in stage_rows.iter().enumerate().take(20).skip(1) {
+                let full_row = 2 * index - usize::from(stage == Arm::Control);
+                assert_eq!(*row, full_rows[full_row]);
+            }
+            if include_ablation {
+                assert_eq!(stage_rows[20], full_rows[39]);
+            }
+            for suffix in [".wav", "_joins.wav"] {
+                assert_eq!(
+                    std::fs::read(out.join(format!("stage{suffix}"))).unwrap(),
+                    std::fs::read(directory.path().join(format!("{arm}{suffix}"))).unwrap()
+                );
+            }
+            let mut outputs = std::fs::read_dir(out)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            outputs.sort();
+            assert_eq!(
+                outputs,
+                ["contact_sheet.png", "stage.wav", "stage_joins.wav"]
+            );
+        }
     }
 }

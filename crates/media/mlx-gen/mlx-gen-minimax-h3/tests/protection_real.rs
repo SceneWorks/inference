@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use gen_core_h3::h3_continuity::prepare;
 use gen_core_h3::h3_protection_proof::{summarize_take, write_contact_sheet, write_float_wav};
+use gen_core_testkit::long_chain::Arm;
 use mlx_gen::gen_core::generator::{ExecutionFact, ExecutionIdentity};
 use mlx_gen::gen_core::h3_continuity::{
     clock_boundary, H3CarryInput, H3CarryState, H3Continuity, H3EndAnchor,
@@ -46,6 +47,7 @@ struct RenderedTake {
     preview: Vec<Image>,
     receipt: Value,
     metric_origin_digest: String,
+    parent_rgb_sha256: Option<String>,
 }
 
 fn protection(context_noise: f32, attention: bool) -> H3Protection {
@@ -343,6 +345,8 @@ fn render_with_metric_origin(
         preview,
         receipt,
         metric_origin_digest: gen_core_testkit::long_chain::metric_origin_digest(origin),
+        parent_rgb_sha256: (long_chain && take.from.is_none())
+            .then(|| gen_core_testkit::long_chain::hash_rgb_frames(&frames)),
     }
 }
 
@@ -781,13 +785,45 @@ impl gen_core_testkit::long_chain::Take for RenderedTake {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn h3_native_long_chain_real() {
-    use gen_core_testkit::long_chain::{hash_rows, run, Arm, Fixture};
-
     const FQN: &str = "protection_real::h3_native_long_chain_real";
     assert_eq!(
         std::env::var("MODEL_INFERENCE_CASE_FQN").as_deref(),
         Ok(FQN)
     );
+    run_h3_native_long_chain(None);
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED protection_real::h3_native_long_chain_real");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn h3_native_long_chain_control_real() {
+    const FQN: &str = "protection_real::h3_native_long_chain_control_real";
+    assert_eq!(
+        std::env::var("MODEL_INFERENCE_CASE_FQN").as_deref(),
+        Ok(FQN)
+    );
+    run_h3_native_long_chain(Some(Arm::Control));
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED protection_real::h3_native_long_chain_control_real");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn h3_native_long_chain_protected_real() {
+    const FQN: &str = "protection_real::h3_native_long_chain_protected_real";
+    assert_eq!(
+        std::env::var("MODEL_INFERENCE_CASE_FQN").as_deref(),
+        Ok(FQN)
+    );
+    run_h3_native_long_chain(Some(Arm::Protected));
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED protection_real::h3_native_long_chain_protected_real"
+    );
+}
+
+fn run_h3_native_long_chain(stage: Option<Arm>) {
+    use gen_core_testkit::long_chain::{hash_rows, run, run_stage, Fixture, Link, MetricOrigin};
+    use sha2::{Digest, Sha256};
+
     let output = required_path("MODEL_PROOF_OUTPUT_DIR");
     std::fs::create_dir_all(&output).unwrap();
     let configured_scratch =
@@ -830,69 +866,81 @@ fn h3_native_long_chain_real() {
         mlx_rs::DeviceType::Gpu
     ));
     crate::model_inference_device::record_model_inference_device();
-    let (_, receipt) = run(
-        &output,
-        fixture,
-        |link, previous: Option<&RenderedTake>, origin| {
-            let started = Instant::now();
-            eprintln!("H3 long-chain {} take started", link.id);
-            let protection = if link.reset {
-                Some(H3Protection {
-                    scene: H3SceneSource::Reset,
-                    ..Default::default()
-                })
-            } else {
-                match link.arm {
-                    Arm::Protected => Some(H3Protection {
-                        front: Some(H3SceneAnchor {
-                            frame: H3SceneFrame::Origin,
-                            start_step: 2,
-                        }),
-                        ..Default::default()
+    let mut parent_carry_sha256 = None;
+    let render = |link: &Link<'_>, previous: Option<&RenderedTake>, origin: MetricOrigin<'_>| {
+        let started = Instant::now();
+        eprintln!("H3 long-chain {} take started", link.id);
+        let protection = if link.reset {
+            Some(H3Protection {
+                scene: H3SceneSource::Reset,
+                ..Default::default()
+            })
+        } else {
+            match link.arm {
+                Arm::Protected => Some(H3Protection {
+                    front: Some(H3SceneAnchor {
+                        frame: H3SceneFrame::Origin,
+                        start_step: 2,
                     }),
-                    Arm::FullAblation => Some(protection(0.15, true)),
-                    Arm::Parent | Arm::Control => None,
-                }
-            };
-            let mut completed = render_with_metric_origin(
-                generator.as_ref(),
-                Take {
-                    name: &link.id,
-                    seed: link.seed,
-                    prompt: link.prompt,
-                    from: previous,
-                    end: None,
-                    protection,
-                },
-                origin,
-                &output,
-                true,
-            );
-            let mut saved = tempfile::NamedTempFile::new_in(scratch.path()).unwrap();
-            completed.state.write_to(saved.as_file_mut()).unwrap();
-            let reopened =
-                H3CarryState::read_from(std::io::BufReader::new(saved.reopen().unwrap())).unwrap();
-            assert_eq!(reopened.digest(), completed.state.digest());
-            completed.state = reopened;
-            completed.receipt["metric_origin_digest"] = json!(completed.metric_origin_digest);
-            completed.receipt["scene_digest"] = json!(hash_rows(completed.state.scene_origin()));
-            completed.receipt["unheld_video_digest"] =
-                json!(hash_rows(completed.state.video_tail()));
-            completed.receipt["video_hold_exact"] = json!(previous.map(|_| true));
-            completed.receipt["audio_hold_exact"] = json!(previous.map(|_| true));
-            completed.receipt["h3_front_steps"] = completed.receipt["observed_protection"]
-                ["front_steps"]
-                .as_array()
-                .map_or_else(|| json!([]), |steps| json!(steps));
-            completed.receipt["ltx_scene_strength"] = json!(0.0);
-            eprintln!(
-                "H3 long-chain {} take finished elapsed={:.1}s",
-                link.id,
-                started.elapsed().as_secs_f64()
-            );
-            completed
-        },
-    );
+                    ..Default::default()
+                }),
+                Arm::FullAblation => Some(protection(0.15, true)),
+                Arm::Parent | Arm::Control => None,
+            }
+        };
+        let mut completed = render_with_metric_origin(
+            generator.as_ref(),
+            Take {
+                name: &link.id,
+                seed: link.seed,
+                prompt: link.prompt,
+                from: previous,
+                end: None,
+                protection,
+            },
+            origin,
+            &output,
+            true,
+        );
+        let mut saved = tempfile::NamedTempFile::new_in(scratch.path()).unwrap();
+        completed.state.write_to(saved.as_file_mut()).unwrap();
+        let reopened =
+            H3CarryState::read_from(std::io::BufReader::new(saved.reopen().unwrap())).unwrap();
+        assert_eq!(reopened.digest(), completed.state.digest());
+        if stage.is_some() && link.arm == Arm::Parent {
+            // Hash the complete checked private file, including its embedded checksum.
+            let mut hash = Sha256::new();
+            std::io::copy(&mut saved.reopen().unwrap(), &mut hash).unwrap();
+            parent_carry_sha256 = Some(format!("{:x}", hash.finalize()));
+        }
+        completed.state = reopened;
+        completed.receipt["metric_origin_digest"] = json!(completed.metric_origin_digest);
+        completed.receipt["scene_digest"] = json!(hash_rows(completed.state.scene_origin()));
+        completed.receipt["unheld_video_digest"] = json!(hash_rows(completed.state.video_tail()));
+        completed.receipt["video_hold_exact"] = json!(previous.map(|_| true));
+        completed.receipt["audio_hold_exact"] = json!(previous.map(|_| true));
+        completed.receipt["h3_front_steps"] = completed.receipt["observed_protection"]
+            ["front_steps"]
+            .as_array()
+            .map_or_else(|| json!([]), |steps| json!(steps));
+        completed.receipt["ltx_scene_strength"] = json!(0.0);
+        eprintln!(
+            "H3 long-chain {} take finished elapsed={:.1}s",
+            link.id,
+            started.elapsed().as_secs_f64()
+        );
+        completed
+    };
+    let (parent, mut receipt) = match stage {
+        Some(arm) => run_stage(&output, fixture, arm, render),
+        None => run(&output, fixture, render),
+    };
+    if stage.is_some() {
+        receipt["parent_rgb_sha256"] =
+            json!(parent.parent_rgb_sha256.expect("hash decoded parent"));
+        receipt["parent_carry_sha256"] =
+            json!(parent_carry_sha256.expect("hash serialized parent"));
+    }
     std::fs::write(
         output.join("long_chain_receipt.json"),
         serde_json::to_vec_pretty(&receipt).unwrap(),
@@ -902,5 +950,4 @@ fn h3_native_long_chain_real() {
         .expect("pinned proof inputs")
         .verify_unchanged()
         .expect("Q8 fixture changed during the long-chain proof");
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED protection_real::h3_native_long_chain_real");
 }
