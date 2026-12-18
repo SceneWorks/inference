@@ -2108,6 +2108,8 @@ pub fn register_memory_contract_surfaces(
         .register_memory_execution(i2v_memory_strategy::t2v_14b::memory_execution())
         .register_memory_strategy(i2v_memory_strategy::i2v_14b::MEMORY_REGISTRATION)
         .register_memory_execution(i2v_memory_strategy::i2v_14b::memory_execution())
+        .register_memory_strategy(i2v_memory_strategy::vace_fun::MEMORY_REGISTRATION)
+        .register_memory_execution(i2v_memory_strategy::vace_fun::memory_execution())
 }
 
 /// Build the complete explicit Candle Wan provider catalog.
