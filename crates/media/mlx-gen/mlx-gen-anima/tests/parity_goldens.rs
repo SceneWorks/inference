@@ -11,7 +11,7 @@
 //!     protection for the transformer forward (the real-weights DiT stages are `#[ignore]`d).
 //!   * **Trap** — 17-channel patch-embed input (`concat_padding_mask`).
 //!   * **Trap** — per-axis RoPE OOD reject (never index OOB).
-//!   * **Trap** — prompt weighting is **not yet implemented** (documented finding → follow-up story).
+//!   * **Trap** — prompt emphasis scales the T5 conditioner output; Qwen token weights remain 1.0.
 //!
 //! The real-weights stages (2 Qwen3, 3 conditioner, 4 DiT, 7 e2e) live in `tests/parity_real_weights.rs`
 //! and `tests/real_weights.rs`, all `#[ignore]`d + weights-gated (they never run in CI).
