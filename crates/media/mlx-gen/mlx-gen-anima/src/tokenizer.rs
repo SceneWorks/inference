@@ -1,7 +1,7 @@
 //! Anima tokenizes each prompt **twice**: the Qwen2 BPE tokenizer feeds the Qwen3 text encoder
 //! (`source_hidden_states`), and the T5 SentencePiece tokenizer's token ids are the conditioner's
 //! learned query tokens (`target_input_ids`). Both are vendored `tokenizer.json` fast-tokenizers
-//! (`assets/`) loaded through the shared `mlx_gen::tokenizer::TextTokenizer`.
+//! from the shared `mlx_gen::tokenizer::vendored` module, loaded through `TextTokenizer`.
 //!
 //! **Qwen2 settings are load-bearing** (Anima reference `Qwen2Tokenizer(padding="longest")`): **no
 //! BOS, no EOS**, pad token **151643**. We encode with `add_special_tokens=false` and, batch-1, build
@@ -10,6 +10,7 @@
 
 use mlx_rs::Array;
 
+use mlx_gen::tokenizer::vendored::{QWEN_TOKENIZER_JSON, T5_TOKENIZER_JSON};
 use mlx_gen::tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig};
 use mlx_gen::Result;
 
@@ -18,11 +19,6 @@ use crate::prompt_weight::parse_prompt_weights;
 
 /// Anima's `max_sequence_length` (reference default 512; also the DiT's fixed text length).
 pub(crate) const MAX_LEN: usize = 512;
-
-/// The vendored Qwen3/Qwen2 BPE tokenizer (Qwen3 lineage; text BPE identical across Qwen2.5/3).
-const QWEN_TOKENIZER_JSON: &str = include_str!("../assets/qwen_tokenizer.json");
-/// The vendored T5 SentencePiece tokenizer (google-t5, vocab 32128; shared with the retired Chroma crate).
-const T5_TOKENIZER_JSON: &str = include_str!("../assets/t5_tokenizer.json");
 
 /// Both tokenizers for the Anima prompt pipeline.
 pub struct AnimaTokenizers {

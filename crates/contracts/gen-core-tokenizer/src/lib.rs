@@ -8,6 +8,8 @@
 //! one deterministic line (verified against the fork) — `minijinja` only earns its place if a
 //! future model needs multi-turn/tools rendering (non-speculative).
 
+pub mod vendored;
+
 use std::path::Path;
 
 use tokenizers::models::bpe::BPE;
