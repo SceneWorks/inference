@@ -616,7 +616,8 @@ impl Ltx {
         let mut carry = carry_plan(req)?;
         let mut weights = None;
         if let Some(plan) = carry.as_ref() {
-            continuity::check_live_headroom(plan)?;
+            let nag_bytes = self.request_nag_workspace_bytes(req)?.unwrap_or(0);
+            continuity::check_live_headroom(plan, nag_bytes, continuity::live_unified_budget()?)?;
             let digest = self
                 .carry_weights
                 .as_ref()

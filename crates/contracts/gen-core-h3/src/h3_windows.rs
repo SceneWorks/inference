@@ -277,6 +277,7 @@ pub struct H3WindowPlan {
     attachments: Vec<FrameAttachment>,
     attachment_keys: Vec<[u8; 32]>,
     conditioning_count: usize,
+    prompt_storage_bytes: u128,
     preview_on_pause: bool,
     canvas: (u32, u32),
 }
@@ -368,6 +369,14 @@ impl H3WindowPlan {
             }
         }
         let global_prompt: Arc<str> = Arc::from(req.prompt.as_str());
+        // Global text is shared by Arc; only the actual overrides allocate another prompt.
+        let prompt_bytes = |prompt: &str| (prompt.len() + 3 * std::mem::size_of::<usize>()) as u128;
+        let prompt_storage_bytes = overrides
+            .values()
+            .filter_map(|entry| entry.prompt.as_deref())
+            .fold(prompt_bytes(&global_prompt), |sum, prompt| {
+                sum + prompt_bytes(prompt)
+            });
         let mut windows = Vec::new();
         windows
             .try_reserve_exact(count)
@@ -485,6 +494,7 @@ impl H3WindowPlan {
             attachments,
             attachment_keys,
             conditioning_count: req.conditioning.len(),
+            prompt_storage_bytes,
             preview_on_pause: job.preview_on_pause,
             canvas,
         };
@@ -756,13 +766,20 @@ impl H3WindowPlan {
             * finish_evaluations
             + repair_evaluations;
         let planned = self.windows.len() as u128;
+        // Physical-window descriptors, retained geometry, both checkpoint-layout count arrays,
+        // frame-attachment digests and the three simultaneous late-sweep checkpoint indices.
+        // Keep the compact plan metadata separate from the fixed-window payload and media.
         let index_bytes = planned
             * (std::mem::size_of::<H3Window>()
                 + std::mem::size_of::<H3CarryGeometry>()
+                + 2 * std::mem::size_of::<[usize; 2]>()
+                + std::mem::size_of::<[u8; 32]>()
                 + 3 * std::mem::size_of::<store::Checkpoint>()) as u128
             + (self.handoff_step + 1) as u128
                 * 2
-                * std::mem::size_of::<store::Checkpoint>() as u128;
+                * std::mem::size_of::<store::Checkpoint>() as u128
+            + self.attachments.capacity() as u128 * std::mem::size_of::<FrameAttachment>() as u128
+            + self.prompt_storage_bytes;
         let protection = self.protection.as_ref().map_or(0, |settings| {
             let plane = geometry.video_rows_per_latent as u128;
             let values = units[0] as u128;

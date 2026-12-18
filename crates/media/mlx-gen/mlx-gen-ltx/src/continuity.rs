@@ -381,12 +381,26 @@ pub(crate) fn live_unified_budget() -> Result<mlx_gen::gen_core::MemoryBudget> {
     Ok(budget)
 }
 
-pub(crate) fn check_live_headroom(plan: &LtxCarryPlan) -> Result<()> {
-    let needed = plan.memory()?.unified_bytes();
-    let budget = live_unified_budget()?;
+/// The NAG workspace is live alongside carry during denoising. This is a physical-availability
+/// check, independent of the caller's prepared memory budget.
+pub(crate) fn check_live_headroom(
+    plan: &LtxCarryPlan,
+    nag_bytes: u64,
+    budget: mlx_gen::gen_core::MemoryBudget,
+) -> Result<()> {
+    let needed = plan
+        .memory()?
+        .unified_bytes()
+        .checked_add(nag_bytes)
+        .ok_or_else(|| Error::Unsupported("LTX-2.3 carry and NAG memory size overflows".into()))?;
     if !budget.fits(needed) {
+        let route = if nag_bytes == 0 {
+            "LTX-2.3 carry requires"
+        } else {
+            "LTX-2.3 carry and NAG require"
+        };
         return Err(Error::Unsupported(format!(
-            "LTX-2.3 carry requires {needed} extra unified-memory bytes; {} are available",
+            "{route} {needed} extra unified-memory bytes; {} are available",
             budget.effective_bytes()
         )));
     }

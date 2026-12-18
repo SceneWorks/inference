@@ -89,8 +89,21 @@ fn job(path: &Path) -> VideoWindowRequest {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ActiveWork {
+    model_values: usize,
+    context_values: usize,
+    scene_values: usize,
+    upscale_values: usize,
+    decode_values: usize,
+    decoded_frames: usize,
+    decoded_pcm_values: usize,
+}
+
 #[derive(Default)]
 struct Markers {
+    peak: ActiveWork,
+    decode_calls: usize,
     calls: usize,
     scene: bool,
     motion: (usize, usize),
@@ -130,6 +143,19 @@ impl LtxWindowBackend for Markers {
     ) -> Result<LtxWindowLatents> {
         assert!(!self.forbid_calls, "verified resume reached the backend");
         self.calls += 1;
+        self.peak.model_values = self
+            .peak
+            .model_values
+            .max(latents.video.len() + latents.audio.len());
+        if let Some(motion) = motion {
+            self.peak.context_values = self
+                .peak
+                .context_values
+                .max(motion.video.len() + motion.audio.len());
+        }
+        if let Some(scene) = scene {
+            self.peak.scene_values = self.peak.scene_values.max(scene.video.len());
+        }
         let width = if step.stage == LtxCarryStage::Stage1 {
             128
         } else {
@@ -176,6 +202,7 @@ impl LtxWindowBackend for Markers {
             "verified resume replayed spatial upsampling"
         );
         assert_eq!(clean_video.len(), window.video_latents.len() * 128);
+        self.peak.upscale_values = self.peak.upscale_values.max(clean_video.len());
         Ok(clean_video.iter().flat_map(|&marker| [marker; 4]).collect())
     }
 
@@ -185,6 +212,12 @@ impl LtxWindowBackend for Markers {
         latents: &LtxWindowLatents,
     ) -> Result<LtxWindowDecoded> {
         assert!(!self.forbid_calls, "paused attempt decoded committed media");
+        self.decode_calls += 1;
+        self.peak.decode_values = self
+            .peak
+            .decode_values
+            .max(latents.video.len() + latents.audio.len());
+        self.peak.decoded_frames = self.peak.decoded_frames.max(window.frames);
         assert_eq!(latents.video.len(), window.video_latents.len() * 512);
         let frames = (0..window.frames)
             .map(|frame| {
@@ -198,6 +231,7 @@ impl LtxWindowBackend for Markers {
             })
             .collect();
         let raw_samples = window.audio_latents.len() * 1920 - 1440;
+        self.peak.decoded_pcm_values = self.peak.decoded_pcm_values.max(raw_samples * 2);
         let audio_samples = (0..raw_samples)
             .flat_map(|sample| {
                 let row = (sample / 1920).min(window.audio_latents.len() - 1) * 128;
@@ -226,6 +260,8 @@ impl LtxWindowBackend for Markers {
 
 #[derive(Default)]
 struct Capture {
+    peak_chunk_frames: usize,
+    peak_chunk_pcm_values: usize,
     frames: usize,
     samples: usize,
     video: Sha256,
@@ -249,6 +285,8 @@ impl VideoWindowSink for Capture {
         assert_eq!(chunk.frame_start, self.frames as u64);
         assert_eq!(chunk.sample_start, self.samples as u64);
         assert_eq!((chunk.sample_rate, chunk.channels), (48_000, 2));
+        self.peak_chunk_frames = self.peak_chunk_frames.max(chunk.frames.len());
+        self.peak_chunk_pcm_values = self.peak_chunk_pcm_values.max(chunk.audio.len());
         self.frames += chunk.frames.len();
         self.samples += chunk.audio.len() / 2;
         for frame in chunk.frames {
@@ -374,6 +412,97 @@ fn absolute_geometry_resolves_partial_final_and_authored_frame() {
     assert_eq!(plan.scene_anchor_row(&windows[1]), None);
     assert_eq!(plan.scene_anchor_row(&windows[2]), Some(2));
     assert!(plan.memory_allowance().unwrap().checkpoint_bytes > 0);
+}
+
+#[test]
+fn fixed_physical_window_keeps_scheduler_work_bounded_as_ltx_duration_grows() {
+    let render = |count: usize| {
+        let directory = tempfile::tempdir().unwrap();
+        let mut job = job(directory.path());
+        job.window_frames = 129;
+        job.overlap_frames = 33;
+        job.total_frames =
+            job.window_frames + (count - 1) * (job.window_frames - job.overlap_frames);
+        let req = guide_request();
+        let mut plan = LtxWindowPlan::new(&req, &job).unwrap();
+        assert_eq!(plan.windows().len(), count);
+        assert!(plan
+            .windows()
+            .iter()
+            .all(|window| window.frames == job.window_frames));
+        assert_eq!(
+            plan.conditioning_for(&req, &plan.windows()[0])
+                .unwrap()
+                .conditioning
+                .len(),
+            1
+        );
+        let allowance = plan.memory_allowance().unwrap();
+        job.checkpoint_byte_limit = Some(allowance.checkpoint_bytes);
+        plan.check_workspace(&job, 0).unwrap();
+        plan.bind_conditioning(&req).unwrap();
+        let mut backend = Markers::default();
+        let mut evidence = Capture::default();
+        let report = run_windows(
+            &plan,
+            &job,
+            CHECKPOINT,
+            &mut backend,
+            &mut evidence,
+            &CancelFlag::default(),
+        )
+        .unwrap();
+        assert_eq!(report.status, VideoWindowStatus::Complete);
+        assert!(evidence.complete);
+        assert_eq!(backend.decode_calls, count);
+        assert_eq!(report.frames, job.total_frames as u64);
+        assert_eq!(report.sample_frames, report.frames * 2_000);
+        assert_eq!(backend.peak.decoded_frames, job.window_frames);
+        assert_eq!(
+            allowance.output_bytes,
+            report.frames * 64 * 64 * 3 + report.sample_frames * 2 * 4
+        );
+        let checkpoint_bytes = std::fs::read_dir(directory.path().join("ltx-checkpoints-v1"))
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum::<u64>();
+        assert!(checkpoint_bytes <= allowance.checkpoint_bytes);
+        (
+            allowance,
+            backend.peak,
+            (evidence.peak_chunk_frames, evidence.peak_chunk_pcm_values),
+            checkpoint_bytes,
+            report.written_checkpoints,
+        )
+    };
+    // Both cases have whole 129-frame windows at a 96-frame stride, keeping the native audio
+    // clock phase and the spatial upsampler's input shape fixed. 1089 frames exceed the clip cap.
+    let (short, short_peak, short_chunk, short_disk, short_slots) = render(2);
+    let (long, long_peak, long_chunk, long_disk, long_slots) = render(11);
+    assert!(
+        short_peak.context_values > 0
+            && short_peak.scene_values > 0
+            && short_peak.upscale_values > 0
+    );
+    assert_eq!(long_peak, short_peak);
+    assert_eq!(long_chunk, short_chunk);
+    assert_eq!(long.device_bytes, short.device_bytes);
+    // Four checkpoint indices coexist during Stage2 fusion, in addition to the immutable plan.
+    // Their per-window metadata must be reserved explicitly even though the active tensors agree.
+    let minimum_metadata = std::mem::size_of::<LtxWindow>()
+        + 4 * std::mem::size_of::<gen_core::window_checkpoint::WindowCheckpoint>();
+    let host_growth = long.host_bytes - short.host_bytes;
+    assert!(host_growth >= (9 * minimum_metadata) as u64);
+    assert!(
+        host_growth < short.device_bytes,
+        "host growth should be small plan metadata, not more windows of active tensors"
+    );
+    assert!(
+        long.checkpoint_bytes > short.checkpoint_bytes
+            && long_disk > short_disk
+            && long_slots > short_slots
+    );
+    assert!(long.output_bytes > short.output_bytes);
 }
 
 #[test]

@@ -178,6 +178,7 @@ pub struct LtxWindowPlan {
     job_identity: [u8; 32],
     scene_rows: Vec<Option<usize>>,
     conditioning_bytes: u64,
+    prompt_storage_bytes: u64,
 }
 
 impl LtxWindowPlan {
@@ -273,6 +274,17 @@ impl LtxWindowPlan {
             }
         }
         let global_prompt = Arc::<str>::from(req.prompt.as_str());
+        // One shared allocation for the global prompt and one for each overridden prompt.
+        // Include Arc counters and alignment without charging the same global text per window.
+        let prompt_bytes = |prompt: &str| {
+            (prompt.len() as u64).saturating_add(3 * std::mem::size_of::<usize>() as u64)
+        };
+        let prompt_storage_bytes = overrides
+            .values()
+            .filter_map(|entry| entry.prompt.as_deref())
+            .fold(prompt_bytes(&global_prompt), |sum, prompt| {
+                sum.saturating_add(prompt_bytes(prompt))
+            });
         let total = job.total_frames as u64;
         let mut windows = Vec::new();
         windows
@@ -387,6 +399,7 @@ impl LtxWindowPlan {
             job_identity: job_identity(job),
             scene_rows,
             conditioning_bytes,
+            prompt_storage_bytes,
         })
     }
 
@@ -515,6 +528,41 @@ impl LtxWindowPlan {
         Ok(bound)
     }
 
+    fn metadata_bytes(&self) -> u64 {
+        use gen_core::window_checkpoint::WindowCheckpoint;
+        use std::mem::size_of;
+
+        let windows = self.windows.len() as u64;
+        // A plan retains its window descriptors, attachment vectors, key hashes and per-window
+        // scene row selection. Attachment backing allocations are separately counted. The key
+        // vector is charged before binding even when conditioning is present and keys are None.
+        let per_window = (size_of::<LtxWindow>()
+            + size_of::<Vec<Attachment>>()
+            + size_of::<[u8; 32]>()
+            + size_of::<Option<usize>>()) as u64;
+        let attachments = self.attachments.iter().fold(0u64, |sum, entries| {
+            // Each source condition must appear in at least one window. This also bounds
+            // the temporary array of original condition digests used during key binding.
+            sum.saturating_add(
+                (entries.capacity() as u64).saturating_mul(size_of::<Attachment>() as u64),
+            )
+            .saturating_add((entries.len() as u64).saturating_mul(size_of::<[u8; 32]>() as u64))
+        });
+        // While Stage2 blends, Stage1's clean checkpoints coexist with the current, prediction
+        // and next arrays. A checkpoint owns its formatted slot name; 64 bytes covers that name's
+        // supported window/step indices and String capacity growth. Reserve the two early chains
+        // (including their Vec growth) and a few boundary handles as well.
+        let checkpoint_handles =
+            4 * windows + 4 * (self.handoff.iter().copied().max().unwrap_or(0) as u64 + 1) + 4;
+        let checkpoint_metadata =
+            checkpoint_handles.saturating_mul((size_of::<WindowCheckpoint>() + 64) as u64);
+        windows
+            .saturating_mul(per_window)
+            .saturating_add(attachments)
+            .saturating_add(self.prompt_storage_bytes)
+            .saturating_add(checkpoint_metadata)
+    }
+
     pub fn memory_allowance(&self) -> Result<LtxWindowAllowance> {
         use gen_core::window_checkpoint::file_bytes;
 
@@ -558,7 +606,8 @@ impl LtxWindowPlan {
                 .saturating_mul(10)
                 .saturating_add(rgb.saturating_mul(largest))
                 .saturating_add(decoded_audio)
-                .saturating_add(self.conditioning_bytes.saturating_mul(2)),
+                .saturating_add(self.conditioning_bytes.saturating_mul(2))
+                .saturating_add(self.metadata_bytes()),
             device_bytes: peak.saturating_mul(5),
             checkpoint_bytes: disk.saturating_add(peak),
             output_bytes: rgb.saturating_mul(self.total_frames).saturating_add(audio),

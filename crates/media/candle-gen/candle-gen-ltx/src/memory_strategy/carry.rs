@@ -344,6 +344,21 @@ pub(crate) fn price_phases(
     }
     let render = LtxRenderPlan::build(baseline)?;
     let ordinary = render.memory;
+    // LtxRenderPlan prices the ordinary joint denoiser. The extra live branch
+    // workspace belongs to that phase, even for direct callers without an
+    // externally priced memory execution.
+    let nag_workspace = if req.active_nag().is_some() {
+        crate::ltx_nag_workspace_bytes(
+            &crate::descriptor().capabilities,
+            LtxModelFamily::Ltx23,
+            crate::dev_sampler::TransformerVariant::Distilled,
+            false,
+            req,
+        )?
+        .unwrap_or(0)
+    } else {
+        0
+    };
     let pixels = u64::from(g.width) * u64::from(g.height);
     let rgb = pixels * g.frames as u64 * 3;
     let audio_samples = phase.audio_samples.unwrap_or(0);
@@ -387,6 +402,7 @@ pub(crate) fn price_phases(
         .saturating_add(decoded_work);
     let denoise = ordinary
         .primary_request_peak_bytes
+        .saturating_add(nag_workspace)
         .saturating_add(phase.extra_device_bytes)
         .saturating_add(2 * config::LATENT_CHANNELS as u64 * 4);
     let device_peak = if staged {
@@ -415,7 +431,8 @@ pub(crate) fn price_phases(
     Ok(CarryDemand {
         device_peak,
         host_peak,
-        // The existing packed calibrated route never loaded a soundtrack chain.
+        // The caller's ordinary peak already includes NAG. Add only carry and
+        // the soundtrack chain absent from the existing packed calibrated route.
         device_increment: phase.extra_device_bytes.saturating_add(if assets.packed {
             assets.audio_codecs.saturating_add(audio_work)
         } else {
@@ -451,8 +468,7 @@ mod tests {
         assert!(demand.check(20, budget(93), 0).is_err());
     }
 
-    #[test]
-    fn packed_soundtrack_codecs_are_priced_only_for_audible_carry() {
+    fn packed_phase_fixture() -> (tempfile::TempDir, Pipeline) {
         let root = tempfile::tempdir().unwrap();
         let tier = root.path().join("q4");
         let gemma = root.path().join("gemma");
@@ -475,6 +491,12 @@ mod tests {
                 .unwrap();
         }
         let pipe = Pipeline::load(&tier, &Device::Cpu, Some(gemma), None);
+        (root, pipe)
+    }
+
+    #[test]
+    fn packed_soundtrack_codecs_are_priced_only_for_audible_carry() {
+        let (_root, pipe) = packed_phase_fixture();
         let muted = phase_assets(&pipe, false, false, TransformerExecution::default()).unwrap();
         let audible = phase_assets(&pipe, true, true, TransformerExecution::default()).unwrap();
         assert_eq!(muted.audio_codecs, 0);
@@ -485,5 +507,108 @@ mod tests {
         );
         assert_eq!(audible.video_encoder, 32);
         assert_eq!(muted.video_encoder, 0);
+    }
+
+    #[test]
+    fn carry_native_peak_prices_active_nag_without_charging_ordinary_admission_twice() {
+        use gen_core::ltx_continuity::{LtxCarryCapture, LtxCarrySink, LtxContinuity};
+
+        let (_root, pipe) = packed_phase_fixture();
+        let geometry = LtxCarryGeometry {
+            width: 384,
+            height: 256,
+            frames: 65,
+            fps: 24,
+        };
+        let mut request = GenerationRequest {
+            prompt: "A boat at dawn".into(),
+            width: geometry.width,
+            height: geometry.height,
+            frames: Some(geometry.frames as u32),
+            fps: Some(geometry.fps),
+            ..Default::default()
+        };
+        request.extensions.ltx_mut().continuity = Some(LtxContinuity {
+            capture: Some(LtxCarryCapture {
+                tail_frames: 17,
+                head_frames: None,
+                sink: LtxCarrySink::new(|_| panic!("admission cannot publish")),
+            }),
+            ..Default::default()
+        });
+        let estimate = |request: &GenerationRequest, staged: bool| {
+            let plan = LtxCarryPlan::build(
+                request,
+                LtxModelFamily::Ltx23,
+                LtxVariant::Distilled,
+                geometry,
+            )
+            .unwrap()
+            .unwrap();
+            price(
+                &pipe,
+                request,
+                &plan,
+                TransformerExecution::default(),
+                staged,
+                None,
+                &[],
+            )
+            .unwrap()
+        };
+
+        let mut off = request.clone();
+        off.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: "blur".into(),
+            phi: 0.0,
+            tau: 2.5,
+            alpha: 0.25,
+        });
+        let mut guided = off.clone();
+        guided.features.nag.as_mut().unwrap().phi = 4.0;
+        let nag = crate::ltx_nag_workspace_bytes(
+            &crate::descriptor().capabilities,
+            LtxModelFamily::Ltx23,
+            crate::dev_sampler::TransformerVariant::Distilled,
+            false,
+            &guided,
+        )
+        .unwrap()
+        .expect("active NAG has a workspace");
+        assert!(nag > 0);
+
+        for staged in [false, true] {
+            let before = estimate(&request, staged);
+            assert_eq!(estimate(&off, staged), before);
+            let active = estimate(&guided, staged);
+            assert_eq!(active.host_peak, before.host_peak);
+            assert_eq!(active.device_increment, before.device_increment);
+            if staged {
+                // A disjoint text or decode phase may still dominate the live peak.
+                assert!(
+                    (before.device_peak..=before.device_peak + nag).contains(&active.device_peak)
+                );
+            } else {
+                assert_eq!(active.device_peak, before.device_peak + nag);
+                assert!(before
+                    .check(u64::MAX, budget(before.device_peak), 0)
+                    .is_ok());
+                assert!(active
+                    .check(u64::MAX, budget(before.device_peak), 0)
+                    .is_err());
+
+                // An ordinary admission that already includes NAG pays the carry
+                // increment exactly once, even when its estimate is the higher bound.
+                let caller_peak = before.device_peak - before.device_increment + nag + 1;
+                let exact = caller_peak + active.device_increment;
+                assert_eq!(
+                    active.check(u64::MAX, budget(exact), caller_peak).unwrap(),
+                    exact
+                );
+                assert!(active
+                    .check(u64::MAX, budget(exact - 1), caller_peak)
+                    .is_err());
+            }
+        }
     }
 }

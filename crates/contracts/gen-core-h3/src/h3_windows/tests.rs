@@ -202,8 +202,21 @@ impl Mock {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ActiveWork {
+    model_values: usize,
+    context_values: usize,
+    scene_values: usize,
+    decode_values: usize,
+    decoded_frames: usize,
+    decoded_pcm_values: usize,
+}
+
 #[derive(Default)]
 struct Backend {
+    resource_only: bool,
+    peak: ActiveWork,
+    decode_calls: usize,
     starts: usize,
     evaluations: Vec<(usize, usize, H3WindowPhase, H3WindowLatents)>,
     anchor_delay: Option<usize>,
@@ -237,16 +250,34 @@ impl H3WindowBackend for Backend {
             && self.anchor_delay.is_some_and(|delay| step.index >= delay);
         self.applied_front = applied.then_some(step.index);
         self.actual_motion = (0, 0);
+        self.peak.model_values = self
+            .peak
+            .model_values
+            .max(latents.video.len() + latents.audio.len());
+        if let Some(scene) = scene {
+            self.peak.scene_values = self
+                .peak
+                .scene_values
+                .max(scene.origin.len() + scene.tail.len());
+        }
         if let Some(clean_motion) = clean_motion {
             assert_eq!(step.phase, H3WindowPhase::Early);
             assert_eq!(clean_motion.video.len(), step.held_video_latents);
             assert_eq!(clean_motion.audio.len(), 2 * step.held_audio_latents);
             self.actual_motion = (step.held_video_latents, step.held_audio_latents);
-            self.motion
-                .push((window.index, step.index, clean_motion.clone()));
+            self.peak.context_values = self
+                .peak
+                .context_values
+                .max(clean_motion.video.len() + clean_motion.audio.len());
+            if !self.resource_only {
+                self.motion
+                    .push((window.index, step.index, clean_motion.clone()));
+            }
         }
-        self.evaluations
-            .push((window.index, step.index, step.phase, latents.clone()));
+        if !self.resource_only {
+            self.evaluations
+                .push((window.index, step.index, step.phase, latents.clone()));
+        }
         let per_prompt = if window.prompt.contains("turns") {
             0.125
         } else {
@@ -277,7 +308,15 @@ impl H3WindowBackend for Backend {
     }
 
     fn decode(&mut self, window: &H3Window, latents: &H3WindowLatents) -> Result<H3WindowDecoded> {
-        self.decoded.push(latents.clone());
+        self.decode_calls += 1;
+        self.peak.decode_values = self
+            .peak
+            .decode_values
+            .max(latents.video.len() + latents.audio.len());
+        self.peak.decoded_frames = self.peak.decoded_frames.max(window.frames);
+        if !self.resource_only {
+            self.decoded.push(latents.clone());
+        }
         let color = (latents.video[0] * 24.0 + 96.0).round() as u8;
         let frames = vec![
             Image {
@@ -288,6 +327,7 @@ impl H3WindowBackend for Backend {
             window.frames
         ];
         let sample_frames = window.decoder_audio_samples(32000)?;
+        self.peak.decoded_pcm_values = self.peak.decoded_pcm_values.max(sample_frames * 2);
         let samples = (0..sample_frames)
             .flat_map(|i| {
                 let index = i * window.audio_latents.len() / sample_frames;
@@ -311,6 +351,8 @@ impl H3WindowBackend for Backend {
 
 #[derive(Default)]
 struct Evidence {
+    peak_chunk_frames: usize,
+    peak_chunk_pcm_values: usize,
     frames: u64,
     samples: u64,
     digest: Sha256,
@@ -326,6 +368,8 @@ impl VideoWindowSink for Evidence {
     fn push(&mut self, chunk: VideoWindowChunk<'_>) -> Result<()> {
         assert_eq!(chunk.frame_start, self.frames);
         assert_eq!(chunk.sample_start, self.samples);
+        self.peak_chunk_frames = self.peak_chunk_frames.max(chunk.frames.len());
+        self.peak_chunk_pcm_values = self.peak_chunk_pcm_values.max(chunk.audio.len());
         self.frames += chunk.frames.len() as u64;
         self.samples += (chunk.audio.len() / usize::from(chunk.channels)) as u64;
         for image in chunk.frames {
@@ -379,6 +423,102 @@ fn execute(
 ) -> Result<VideoWindowRun> {
     let plan = H3WindowPlan::new(req, job)?;
     run_windows(&plan, job, [7; 32], backend, evidence, &req.cancel)
+}
+
+#[test]
+fn fixed_physical_window_keeps_scheduler_work_bounded_as_h3_duration_grows() {
+    use gen_core::h3_protection::{H3SceneAnchor, H3SceneFrame};
+
+    let render = |count: usize| {
+        let directory = tempfile::tempdir().unwrap();
+        let mut job = job(directory.path());
+        job.total_frames =
+            job.window_frames + (count - 1) * (job.window_frames - job.overlap_frames);
+        let mut req = request();
+        req.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            front: Some(H3SceneAnchor {
+                frame: H3SceneFrame::Origin,
+                start_step: 2,
+            }),
+            ..Default::default()
+        }));
+        let plan = H3WindowPlan::new(&req, &job).unwrap();
+        assert_eq!(plan.windows().len(), count);
+        assert!(plan
+            .windows()
+            .iter()
+            .all(|window| window.frames == job.window_frames));
+        let allowance = plan
+            .memory_allowance(Mock.shape(&plan.windows()[0]))
+            .unwrap();
+        job.checkpoint_byte_limit = Some(allowance.checkpoint_bytes);
+        let mut backend = Backend {
+            resource_only: true,
+            anchor_delay: Some(2),
+            ..Default::default()
+        };
+        let mut evidence = Evidence::default();
+        let report = run_windows(
+            &plan,
+            &job,
+            [7; 32],
+            &mut backend,
+            &mut evidence,
+            &req.cancel,
+        )
+        .unwrap();
+        assert_eq!(report.status, VideoWindowStatus::Complete);
+        assert_eq!(backend.decode_calls, count);
+        assert_eq!(evidence.complete, 1);
+        assert_eq!(report.frames, job.total_frames as u64);
+        assert_eq!(backend.peak.decoded_frames, job.window_frames);
+        assert_eq!(
+            report.sample_frames,
+            sample_span(0, job.total_frames as u64, 32_000).unwrap()
+        );
+        assert_eq!(
+            allowance.output_bytes,
+            report.frames * 32 * 32 * 3 + report.sample_frames * 2 * 4
+        );
+        let checkpoint_bytes = std::fs::read_dir(directory.path().join("h3-checkpoints-v1"))
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum::<u64>();
+        assert!(checkpoint_bytes <= allowance.checkpoint_bytes);
+        (
+            allowance,
+            backend.peak,
+            (evidence.peak_chunk_frames, evidence.peak_chunk_pcm_values),
+            checkpoint_bytes,
+            report.written_checkpoints,
+        )
+    };
+    // Both cases use whole 192-frame physical windows with the same 153-frame stride.
+    // That stride preserves phase on the native audio clock. The latter timeline exceeds 481 frames.
+    let (short, short_peak, short_chunk, short_disk, short_slots) = render(2);
+    let (long, long_peak, long_chunk, long_disk, long_slots) = render(5);
+    assert!(short_peak.context_values > 0 && short_peak.scene_values > 0);
+    assert_eq!(long_peak, short_peak);
+    assert_eq!(long_chunk, short_chunk);
+    assert_eq!(long.device_bytes, short.device_bytes);
+    let per_window_metadata = std::mem::size_of::<H3Window>()
+        + std::mem::size_of::<H3CarryGeometry>()
+        + 2 * std::mem::size_of::<[usize; 2]>()
+        + std::mem::size_of::<[u8; 32]>()
+        + 3 * std::mem::size_of::<store::Checkpoint>();
+    assert_eq!(
+        long.host_bytes - short.host_bytes,
+        (3 * per_window_metadata) as u64
+    );
+    assert!(
+        long.checkpoint_bytes > short.checkpoint_bytes
+            && long_disk > short_disk
+            && long_slots > short_slots
+    );
+    assert!(
+        long.output_bytes > short.output_bytes
+            && long.auxiliary_evaluations > short.auxiliary_evaluations
+    );
 }
 
 #[test]
