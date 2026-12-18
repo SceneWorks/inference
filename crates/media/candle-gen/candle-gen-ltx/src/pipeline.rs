@@ -67,6 +67,31 @@ pub(crate) fn stage2_video_upsample_transition(
     .map_err(Into::into)
 }
 
+pub(crate) fn upsample_stage2_video(
+    video: Tensor,
+    stats: &crate::vae::LtxVideoVae,
+    upsampler: &crate::upsampler::LatentUpsampler,
+) -> candle_gen::Result<Tensor> {
+    let transition = stage2_video_upsample_transition(384 * 1024 * 1024)?;
+    let BoundaryState::CleanEstimate { latent, .. } =
+        crate::drivers::apply_candle_stream_transition(
+            StreamId::Video,
+            &transition,
+            BoundaryState::CleanEstimate {
+                latent: video,
+                source: candle_gen::gen_core::EstimateSource::EndpointEvaluation,
+            },
+            |clean| {
+                Ok(stats
+                    .normalize_latents(&upsampler.forward(&stats.denormalize_latents(&clean)?)?)?)
+            },
+        )?
+    else {
+        unreachable!("the learned spatial transition returns a clean estimate");
+    };
+    Ok(latent)
+}
+
 pub(crate) fn stage2_stream_renoise_transition(
     stream: StreamId,
     label: &str,
@@ -419,6 +444,7 @@ pub fn denoise_av_conditioned(
         audio_grid,
         sigmas,
         &BASE_DENOISE_SCALES,
+        None,
         cancel,
         on_model_forward,
         on_progress,
@@ -440,6 +466,7 @@ pub(crate) fn denoise_av_conditioned_with_scales(
     audio_grid: &Tensor,
     sigmas: &[f32],
     scales: &ScaleContext<'_>,
+    carry: Option<&crate::continuity::NativeCarryStage>,
     cancel: &candle_gen::gen_core::CancelFlag,
     on_model_forward: &mut dyn FnMut() -> Result<()>,
     on_progress: &mut dyn FnMut(Progress),
@@ -471,28 +498,58 @@ pub(crate) fn denoise_av_conditioned_with_scales(
         audio_frames,
         |vtok, timesteps, aflat, sigma, _kind| {
             (forward_cell.borrow_mut())()?;
-            Ok(dit.forward_conditioned_prepared(
+            let audio_timesteps = carry
+                .map(|carry| carry.audio_timesteps(sigma))
+                .transpose()?
+                .flatten();
+            Ok(dit.forward_conditioned_prepared_timed(
                 vtok,
                 aflat,
                 timesteps,
                 sigma as f64,
+                audio_timesteps.as_ref(),
                 video_ctx,
                 audio_ctx,
                 &video.positions,
                 audio_grid,
                 video.keyframes_mask.as_ref(),
                 &prepared_rope,
+                &crate::transformer::AvPerturbation::none(),
                 scales,
                 video_nag,
             )?)
         },
     );
     let mut run_state = DriverRunState::new();
+    let carry = carry.filter(|carry| carry.immobilized());
+    let mut pin = |_: &candle_gen::gen_core::DriverStepInfo,
+                   state: CandleAvState|
+     -> candle_gen::gen_core::Result<CandleAvState> {
+        let carry = carry.expect("installed only when rows are held");
+        Ok(CandleAvState::av(
+            carry
+                .pin_video_tokens(&state.video)
+                .map_err(candle_gen::CandleError::from)?,
+            carry
+                .pin_audio(&state.audio.expect("active audio"))
+                .map_err(candle_gen::CandleError::from)?,
+        ))
+    };
     let mut hooks = StepHooks::new(on_progress);
+    if carry.is_some() {
+        hooks.on_post_step = Some(&mut pin);
+    }
+    let (initial_video, initial_audio) = match carry {
+        Some(carry) => (
+            carry.pin_video_tokens(&video.latent)?,
+            carry.pin_audio(audio)?,
+        ),
+        None => (video.latent.clone(), audio.clone()),
+    };
     let out = candle_gen::run_candle_driver_slices(
         &driver,
         [SliceSpec::full(total_steps)],
-        BoundaryState::XSigma(CandleAvState::av(video.latent.clone(), audio.clone())),
+        BoundaryState::XSigma(CandleAvState::av(initial_video, initial_audio)),
         total_steps,
         0,
         cancel,
@@ -993,6 +1050,7 @@ mod tests {
                 &audio_grid,
                 &sigmas,
                 &BASE_DENOISE_SCALES,
+                None,
                 &cancel,
                 &mut || Ok(()),
                 &mut |_| {},

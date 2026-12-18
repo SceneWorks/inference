@@ -15,7 +15,7 @@ pub type CoreRequest = GenerationRequest;
 /// round-trip losslessly with canonical string names.
 ///
 /// A single `Default`-able struct (no builder): `GenerationRequest { prompt, ..Default::default() }`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct GenerationRequest {
     // --- Core ---
     pub prompt: String,
@@ -152,7 +152,62 @@ impl Default for GenerationRequest {
     }
 }
 
+impl Clone for GenerationRequest {
+    fn clone(&self) -> Self {
+        self.clone_with_conditioning(self.conditioning.clone())
+    }
+}
+
 impl GenerationRequest {
+    /// Clone the request controls and replace its conditioning with already resolved inputs.
+    /// Physical window callers use this to avoid copying decoded media they won't use.
+    pub fn clone_with_conditioning(&self, conditioning: Vec<Conditioning>) -> Self {
+        Self {
+            prompt: self.prompt.clone(),
+            negative_prompt: self.negative_prompt.clone(),
+            width: self.width,
+            height: self.height,
+            count: self.count,
+            seed: self.seed,
+            steps: self.steps,
+            guidance: self.guidance,
+            true_cfg: self.true_cfg,
+            sampler: self.sampler.clone(),
+            scheduler: self.scheduler.clone(),
+            scheduler_shift: self.scheduler_shift,
+            guidance_method: self.guidance_method.clone(),
+            guidance_eta: self.guidance_eta,
+            guidance_momentum: self.guidance_momentum,
+            guidance_norm_threshold: self.guidance_norm_threshold,
+            cfg_interval: self.cfg_interval,
+            prompt_batch: self.prompt_batch.clone(),
+            caption_overflow: self.caption_overflow,
+            conditioning,
+            source_image: self.source_image.clone(),
+            strength: self.strength,
+            control_scale: self.control_scale,
+            image_guidance: self.image_guidance,
+            frames: self.frames,
+            fps: self.fps,
+            duration: self.duration,
+            video_mode: self.video_mode.clone(),
+            enhance_prompt: self.enhance_prompt,
+            enhance_max_tokens: self.enhance_max_tokens,
+            enhance_temperature: self.enhance_temperature,
+            prompt_enhancement: self.prompt_enhancement.clone(),
+            memory: self.memory,
+            approximation: self.approximation.clone(),
+            step_cache: self.step_cache,
+            audio: self.audio.clone(),
+            features: self.features.clone(),
+            extensions: self.extensions.clone(),
+            cancel: self.cancel.clone(),
+            preview: self.preview.clone(),
+            hdr: self.hdr.clone(),
+            output_channels: self.output_channels,
+        }
+    }
+
     /// Attach a typed [`FamilyExtension`] block to this request.
     pub fn with_extension(mut self, extension: FamilyExtension) -> Self {
         self.extensions.set(extension);

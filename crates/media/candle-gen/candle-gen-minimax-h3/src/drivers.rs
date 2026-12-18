@@ -166,6 +166,22 @@ pub fn render_video_plan_for_request_geometry(
     )
 }
 
+pub(crate) fn render_window_plan_for_request_geometry(
+    req: &candle_gen::gen_core::GenerationRequest,
+    width: u32,
+    height: u32,
+    frames: u32,
+) -> candle_gen::gen_core::Result<H3RenderPlan> {
+    H3RenderPlan::from_window_video_request_with_geometry(
+        req,
+        width,
+        height,
+        frames,
+        H3BudgetDomainKey::DeviceVram,
+        H3EnvelopeSpec::m5_24gib(),
+    )
+}
+
 /// Build and validate a pre-load image [`H3RenderPlan`] under [`H3BudgetDomainKey::DeviceVram`]
 /// with resolved output `(width, height)` before reading any weights (`DEC-3`, `E2 / AC1`).
 pub fn render_image_plan_for_request_size(

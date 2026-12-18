@@ -1,10 +1,128 @@
 //! Request validation and resolution: keyframe anchors and images, Ref2VA references and the
 //! render geometry.
 
+use gen_core_h3::h3_continuity::{H3CarryPlan, H3CarryWeightSeal};
+use gen_core_h3::h3_plan::H3RenderPlan;
+
 use super::*;
 
+pub(super) fn uses_continuity(req: &GenerationRequest) -> bool {
+    req.extensions.h3.as_ref().is_some_and(|options| {
+        options.continuity.is_some()
+            || options
+                .protection
+                .as_ref()
+                .is_some_and(|p| !p.is_identity())
+    })
+}
+
+impl MiniMaxH3 {
+    pub(super) fn prepare_continuity(
+        &self,
+        req: &GenerationRequest,
+        geometry: &RequestGeometry,
+        cfg: &crate::dit::config::MiniMaxH3DitConfig,
+        task: MiniMaxH3Task,
+        checkpoint: mlx_gen::gen_core::H3Checkpoint,
+    ) -> Result<Option<(H3CarryPlan, H3CarryWeightSeal)>> {
+        use gen_core_h3::h3_continuity::{prepare_with_weights, seal_weights_with_sources};
+
+        if !uses_continuity(req) {
+            return Ok(None);
+        }
+        validate_protection_blocks(req, cfg)?;
+        let geometry = carry_geometry(geometry, cfg)?;
+        let mut seal = None;
+        let plan = prepare_with_weights(req, &geometry, checkpoint, || {
+            // A split installation's reference DiT is a sibling of the configured base
+            // component and may not be covered by the LoadSpec's declared inventory.
+            let selected = self.task_dit_dir(task);
+            let weights =
+                seal_weights_with_sources(&self.load_spec, &[("selected_dit", &selected)])?;
+            let digest = weights.digest();
+            seal = Some(weights);
+            Ok(digest)
+        })?;
+        Ok(plan.zip(seal))
+    }
+}
+
+pub(super) fn validate_protection_blocks(
+    req: &GenerationRequest,
+    cfg: &crate::dit::config::MiniMaxH3DitConfig,
+) -> Result<()> {
+    if req
+        .extensions
+        .h3
+        .as_ref()
+        .and_then(|h3| h3.protection.as_ref())
+        .and_then(|protection| protection.attention.as_ref())
+        .filter(|attention| attention.balance != 1.0)
+        .is_some_and(|attention| {
+            attention
+                .blocks
+                .iter()
+                .any(|&layer| layer >= cfg.num_layers as usize)
+        })
+    {
+        return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: selective scene attention names a block outside the selected checkpoint's {} layers",
+                cfg.num_layers,
+            )));
+    }
+    Ok(())
+}
+
+pub(super) fn carry_geometry(
+    geometry: &RequestGeometry,
+    cfg: &crate::dit::config::MiniMaxH3DitConfig,
+) -> Result<mlx_gen::gen_core::h3_continuity::H3CarryGeometry> {
+    use mlx_gen::gen_core::h3_continuity::H3CarryGeometry;
+    let [pt, ph, pw] = cfg.patch_size;
+    let g = &geometry.joint;
+    if pt != 1
+        || ph <= 0
+        || pw <= 0
+        || g.latent_height % ph != 0
+        || g.latent_width % pw != 0
+        || cfg.in_channels != crate::config::LATENT_CHANNELS as i32
+        || cfg.audio_in_channels != crate::audio_config::AUDIO_LATENT_CHANNELS as i32
+    {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: the selected checkpoint cannot use continuity for this latent geometry"
+        )));
+    }
+    Ok(H3CarryGeometry {
+        width: geometry.width,
+        height: geometry.height,
+        frames: g.num_frames as usize,
+        video_rows_per_latent: ((g.latent_height / ph) * (g.latent_width / pw)) as usize,
+        video_features: cfg.video_patch_dim() as usize,
+        audio_channels: AUDIO_OUTPUT_CHANNELS.into(),
+        audio_features: cfg.audio_in_channels as usize,
+    })
+}
+
 /// Reject a request this model cannot serve, before any weight is read.
-pub(crate) fn validate_request(caps: &Capabilities, req: &GenerationRequest) -> Result<()> {
+pub(crate) fn validate_request(
+    caps: &Capabilities,
+    req: &GenerationRequest,
+) -> Result<H3RenderPlan> {
+    validate_video_request(caps, req, false)
+}
+
+pub(super) fn validate_window_request(
+    caps: &Capabilities,
+    req: &GenerationRequest,
+) -> Result<H3RenderPlan> {
+    validate_video_request(caps, req, true)
+}
+
+fn validate_video_request(
+    caps: &Capabilities,
+    req: &GenerationRequest,
+    timeline: bool,
+) -> Result<H3RenderPlan> {
     if let Some(veda) = req.extensions.h3.as_ref().and_then(|h3| h3.veda.as_ref()) {
         veda.validate(50, req.steps.unwrap_or(DEFAULT_STEPS) as usize)
             .map_err(Error::Msg)?;
@@ -14,10 +132,10 @@ pub(crate) fn validate_request(caps: &Capabilities, req: &GenerationRequest) -> 
     }
     caps.validate_request(MODEL_ID, req)?;
     // SW-7522: NAG runs the dense shared attention; Veda's sparse kernels have no NAG branch.
-    gen_core_h3::h3_image_nag::refuse_video_nag_with_veda(
-        MODEL_ID,
-        req,
-        caps.resolve_nag(req)?.is_some(),
+    let active_nag = caps.resolve_nag(req)?.is_some();
+    gen_core_h3::h3_image_nag::refuse_video_nag_with_veda(MODEL_ID, req, active_nag)?;
+    gen_core_h3::h3_image_nag::refuse_video_nag_with_selective_protection(
+        MODEL_ID, req, active_nag,
     )?;
     if let Some(steps) = req.steps {
         if steps == 0 || steps > MAX_STEPS {
@@ -89,13 +207,23 @@ pub(crate) fn validate_request(caps: &Capabilities, req: &GenerationRequest) -> 
         geometry.joint.num_frames.max(0) as usize,
     )?;
     gen_core_h3::h3_task::output_trim(&guides, geometry.joint.num_frames.max(0) as usize)?;
-    let _plan = crate::drivers::render_video_plan_for_request_geometry(
+    if timeline {
+        return H3RenderPlan::from_window_video_request_with_geometry(
+            req,
+            geometry.width,
+            geometry.height,
+            geometry.joint.num_frames as u32,
+            gen_core_h3::h3_plan::H3BudgetDomainKey::UnifiedMemory,
+            gen_core_h3::h3_plan::H3EnvelopeSpec::m5_24gib(),
+        )
+        .map_err(Into::into);
+    }
+    crate::drivers::render_video_plan_for_request_geometry(
         req,
         geometry.width,
         geometry.height,
         geometry.joint.num_frames.max(0) as u32,
-    )?;
-    Ok(())
+    )
 }
 
 /// Map a request's keyframes onto MiniMax-H3's two anchor slots, in packed order.

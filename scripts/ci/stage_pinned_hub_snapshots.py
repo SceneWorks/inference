@@ -43,8 +43,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.ci.file_lock import exclusive_file_lock, try_lock_handle, unlock_handle  # noqa: E402
 from scripts.ci.flux1_conditional_asset_inventory import confined, publish_download  # noqa: E402
+from scripts.ci import ltx_carry_evidence  # noqa: E402
 from scripts.ci.model_inference_proofs import unlinked_path  # noqa: E402
-from scripts.ci.pinned_hub_source import pinned_file_identity, pinned_manifest, verify_pinned_hub_files  # noqa: E402
+from scripts.ci.pinned_hub_source import (  # noqa: E402
+    pinned_file_identity, pinned_manifest, snapshot_file_version, verify_pinned_hub_files,
+)
 
 GIB = 1024**3
 # Free space a staging run must leave on the model root's volume.
@@ -330,16 +333,13 @@ def hub_root(env: dict[str, str], plan: dict | None = None) -> Path:
 
 
 def snapshot_versions(snapshot: Path, files) -> tuple:
-    """Cheap file-version identity for reusing authentication within this staging batch only."""
-    versions = []
-    for file in sorted(files):
-        info = (snapshot / file).stat()
-        versions.append((file, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-    return tuple(versions)
+    """File identities used to reuse authentication and carry its version across a proof."""
+    return tuple((file, snapshot_file_version(snapshot / file)) for file in sorted(files))
 
 
 def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fetch=None,
-          verify=verify_pinned_hub_files, free_bytes=None, native_home=None, gated_token=None) -> dict:
+          verify=verify_pinned_hub_files, free_bytes=None, native_home=None, gated_token=None,
+          seal_slots=frozenset()) -> dict:
     """Fetch every absent pinned file, then authenticate every pinned file; return the receipt."""
     if fetch is None:
         from scripts.ci.flux1_conditional_asset_inventory import fetch_pinned as fetch
@@ -446,6 +446,8 @@ def stage(snapshots: dict[str, dict], hub: Path, *, manifest=pinned_manifest, fe
                          "kept_existing": sorted(set(files) - set(fetched)),
                          "placed_by_another_job": placed_by_another_job,
                          "manifest_sha256": verified["manifest_sha256"], "files": verified["files"]}
+        if name in seal_slots:
+            receipt[name]["file_versions"] = dict(before)
     return receipt
 
 
@@ -466,7 +468,10 @@ def main() -> int:
     token = None
     if plan.get("request", {}).get("download_missing") is True:
         token = env.get("MODEL_PROOF_HF_TOKEN") or env.get("HF_TOKEN")
-    receipt = {"hub_root": str(hub), "snapshots": stage(snapshots, hub, native_home=home, gated_token=token)}
+    options = {"native_home": home, "gated_token": token}
+    if plan.get("request", {}).get("selection") in ltx_carry_evidence.NATIVE_PROOFS:
+        options["seal_slots"] = frozenset(snapshots)
+    receipt = {"hub_root": str(hub), "snapshots": stage(snapshots, hub, **options)}
     receipt_path = Path(temporary) / "model-proof-hub-snapshots.json"
     receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     with open(github_env, "a", encoding="utf-8") as out:

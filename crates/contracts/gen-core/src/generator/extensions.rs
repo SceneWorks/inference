@@ -173,12 +173,16 @@ pub enum FamilyExtensionKind {
     H3Veda,
     /// MiniMax-H3 reference sizing / terminal telemetry controls (`H3Extension`).
     H3Reference,
+    /// MiniMax-H3 native video and audio latent continuity.
+    H3Continuity,
     /// MiniMax-H3 RefMod composition (`H3Extension::refmods`, SW-6059): retention, signed axes,
     /// scramble seed and the denoising-step curve. Honoured by the H3 video routes and by
     /// MiniMax-H3-Image.
     H3RefMods,
     /// LTX-2.3 / LTX-2.5 DFR / duration-head / uncensored-enhancer controls (`LtxExtension`).
     Ltx,
+    /// LTX-2.3 native, stage-specific video and audio latent continuation.
+    LtxContinuity,
     /// SVD-XT micro-conditioning controls (`SvdExtension`).
     Svd,
     /// PuLID-FLUX CFG start-step scheduling (`PulidExtension`).
@@ -320,6 +324,10 @@ pub struct H3Extension {
     /// The video DiT checkpoint the caller intends (SW-6060). `None` derives it from the
     /// conditioning; `Some` is honoured or refused, never silently replaced.
     pub checkpoint: Option<H3Checkpoint>,
+    /// Opt-in native H3 carry input, end anchor and capture.
+    pub continuity: Option<crate::h3_continuity::H3Continuity>,
+    /// Opt-in scene reference, delayed anchors, tapered carry noise and attention balance.
+    pub protection: Option<Box<crate::h3_protection::H3Protection>>,
 }
 
 impl H3Extension {
@@ -331,6 +339,11 @@ impl H3Extension {
             && self.reference_image_resize_mode.is_none()
             && self.refmods.is_none()
             && self.checkpoint.is_none()
+            && self.continuity.is_none()
+            && self
+                .protection
+                .as_ref()
+                .is_none_or(|protection| protection.is_identity())
     }
 
     pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
@@ -342,10 +355,13 @@ impl H3Extension {
             reference_image_resize_mode: _,
             refmods,
             checkpoint: _,
+            continuity: _,
+            protection,
         } = self;
         image_sampler
             .and_then(|v| v.first_nonfinite_float())
             .or_else(|| refmods.as_ref().and_then(|c| c.first_nonfinite_float()))
+            .or_else(|| protection.as_ref().and_then(|p| p.first_nonfinite_float()))
     }
 }
 
@@ -360,6 +376,8 @@ pub struct LtxExtension {
     pub auto_duration: Option<crate::duration_head::AutoDurationRange>,
     /// Use the separate uncensored 4-bit Gemma enhancer instead of the loaded text encoder.
     pub use_uncensored_enhancer: bool,
+    /// Reload or capture the two native LTX-2.3 latent stages.
+    pub continuity: Option<crate::ltx_continuity::LtxContinuity>,
 }
 
 impl LtxExtension {
@@ -368,6 +386,10 @@ impl LtxExtension {
             && self.temporal_upsample_rounds.is_none()
             && self.auto_duration.is_none()
             && !self.use_uncensored_enhancer
+            && self
+                .continuity
+                .as_ref()
+                .is_none_or(crate::ltx_continuity::LtxContinuity::is_empty)
     }
 
     pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
@@ -376,8 +398,12 @@ impl LtxExtension {
             temporal_upsample_rounds: _,
             auto_duration: _,
             use_uncensored_enhancer: _,
+            continuity,
         } = self;
-        None
+        continuity.as_ref().and_then(|value| {
+            let strength = value.scene.strength;
+            (!strength.is_finite()).then_some(("ltx.continuity.scene.strength", strength))
+        })
     }
 }
 

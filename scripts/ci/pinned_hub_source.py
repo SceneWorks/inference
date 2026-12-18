@@ -14,6 +14,14 @@ MAX_MANIFEST_BYTES = 16 * MIB
 MAX_FILE_BYTES = 64 * 1024**3
 
 
+def snapshot_file_version(path: Path) -> list[list[int]]:
+    """Record both the directory entry and the file its loader would open."""
+    return [
+        [info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        for info in (path.lstat(), path.stat())
+    ]
+
+
 def file_inventory_seal(files: list[dict]) -> str:
     return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -113,6 +121,16 @@ def pinned_file_identity(relative: str, sibling: dict | None) -> dict:
     return {"path": relative, "bytes": size, "kind": kind, "digest": digest}
 
 
+def verify_pinned_file(path: Path, expected: dict) -> None:
+    """Recheck a file against an already authenticated Hub inventory entry."""
+    size = expected["bytes"]
+    if not path.is_file() or path.stat().st_size != size:
+        raise ValueError(f"Hub pinned inventory size/path mismatch: {expected['path']}")
+    algorithm = "sha256" if expected["kind"] == "lfs_sha256" else "sha1"
+    if _digest(path, algorithm, size) != expected["digest"]:
+        raise ValueError(f"Hub pinned content mismatch: {expected['path']}")
+
+
 def verify_pinned_hub_files(repository: str, revision: str, snapshot: Path,
                             relative_files: tuple[str, ...], *, gated: bool = False) -> dict:
     """Return upstream-manifest and byte receipts; download no model payload."""
@@ -127,12 +145,7 @@ def verify_pinned_hub_files(repository: str, revision: str, snapshot: Path,
             raise ValueError("required snapshot file path is unsafe")
         file = snapshot / relative
         expected = pinned_file_identity(relative, inventory.get(relative))
-        size = expected["bytes"]
-        if not file.is_file() or file.stat().st_size != size:
-            raise ValueError(f"Hub pinned inventory size/path mismatch: {relative}")
-        algorithm = "sha256" if expected["kind"] == "lfs_sha256" else "sha1"
-        if _digest(file, algorithm, size) != expected["digest"]:
-            raise ValueError(f"Hub pinned content mismatch: {relative}")
+        verify_pinned_file(file, expected)
         verified.append(expected)
     return {"status": "hub_content_verified", "repository": repository, "revision": revision,
             "readback_url": url, "manifest_sha256": hashlib.sha256(raw).hexdigest(), "files": verified}

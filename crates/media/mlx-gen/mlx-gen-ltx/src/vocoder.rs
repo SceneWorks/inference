@@ -27,11 +27,18 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::array::scalar;
 use mlx_gen::weights::{to_dtype, Weights};
-use mlx_gen::{Error, Result};
+use mlx_gen::{CancelFlag, Error, Result};
 
 use crate::config::{VocoderConfig, VocoderGenConfig};
 
 const LRELU_SLOPE: f32 = 0.1;
+
+fn materialize_window_stage(x: &Array, cancel: &CancelFlag) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(Error::Canceled);
+    }
+    mlx_gen::exec_policy::materialize(x)
+}
 
 fn f32(w: &Weights, key: &str) -> Result<Array> {
     to_dtype(w.require(key)?, Dtype::Float32)
@@ -526,7 +533,7 @@ impl Generator {
     /// The upsampling loop, shared by `forward` and `forward_stages` so the diagnostic can't drift
     /// from production (F-056): per stage, optional leaky pre-act → transposed-conv upsample → mean
     /// of the `num_kernels` AMP/res-block outputs.
-    fn up_loop(&self, mut x: Array) -> Result<Array> {
+    fn up_loop(&self, mut x: Array, cancel: Option<&CancelFlag>) -> Result<Array> {
         for i in 0..self.ups.len() {
             if !self.bigvgan {
                 x = leaky(&x, LRELU_SLOPE)?;
@@ -534,10 +541,23 @@ impl Generator {
             x = self.ups[i].forward(&x)?;
             let start = i * self.num_kernels;
             let outs: Vec<Array> = (start..start + self.num_kernels)
-                .map(|idx| self.resblocks[idx].forward(&x))
+                .map(|idx| {
+                    let out = self.resblocks[idx].forward(&x)?;
+                    if let Some(cancel) = cancel {
+                        // Each kernel uses the same input. Finish it before staging the next
+                        // branch so their anti-aliasing and convolution temporaries do not overlap.
+                        materialize_window_stage(&out, cancel)?;
+                    }
+                    Ok(out)
+                })
                 .collect::<Result<Vec<_>>>()?;
             let refs: Vec<&Array> = outs.iter().collect();
             x = mean_axes(&stack_axis(&refs, 0)?, &[0], false)?;
+            if let Some(cancel) = cancel {
+                materialize_window_stage(&x, cancel)?;
+                drop(outs);
+                mlx_rs::memory::clear_cache();
+            }
         }
         Ok(x)
     }
@@ -547,7 +567,7 @@ impl Generator {
     pub fn forward_stages(&self, x: &Array) -> Result<(Array, Array, Array)> {
         let x = self.pre(x)?;
         let after_conv_pre = x.clone();
-        let x = self.up_loop(x)?;
+        let x = self.up_loop(x, None)?;
         let after_up_loop = x.clone();
         let after_act_post = if self.bigvgan {
             self.act_post.as_ref().unwrap().forward(&x)?
@@ -559,8 +579,12 @@ impl Generator {
 
     /// `x` is the mel/feature input `(B, C, T, F)` (stereo `C=2`). Returns the waveform `(B, C_out, T)`.
     pub fn forward(&self, x: &Array) -> Result<Array> {
+        self.forward_with_boundaries(x, None)
+    }
+
+    fn forward_with_boundaries(&self, x: &Array, cancel: Option<&CancelFlag>) -> Result<Array> {
         let x = self.pre(x)?;
-        let mut x = self.up_loop(x)?;
+        let mut x = self.up_loop(x, cancel)?;
 
         if self.bigvgan {
             // F-113: `bigvgan` implies `act_post` was loaded; guard the invariant with a typed error
@@ -785,10 +809,28 @@ impl VocoderWithBwe {
 
     /// `(B, C, T_low)` low → mel → BWE residual + linear-interp skip, summed and clipped.
     pub fn forward(&self, mel_spec: &Array) -> Result<Array> {
-        let low = self.vocoder.forward(mel_spec)?; // (B, C, T_low)
+        self.forward_with_boundaries(mel_spec, None)
+    }
+
+    fn forward_with_boundaries(
+        &self,
+        mel_spec: &Array,
+        cancel: Option<&CancelFlag>,
+    ) -> Result<Array> {
+        let low = self.vocoder.forward_with_boundaries(mel_spec, cancel)?; // (B, C, T_low)
+        if let Some(cancel) = cancel {
+            materialize_window_stage(&low, cancel)?;
+            mlx_rs::memory::clear_cache();
+        }
         let mel_from_low = self.compute_mel(&low)?; // (B, C, n_mels, T_frames)
         let mel_for_bwe = mel_from_low.transpose_axes(&[0, 1, 3, 2])?; // (B, C, T, n_mels)
-        let residual = self.bwe_generator.forward(&mel_for_bwe)?; // (B, C, T_high)
+        if let Some(cancel) = cancel {
+            materialize_window_stage(&mel_for_bwe, cancel)?;
+            mlx_rs::memory::clear_cache();
+        }
+        let residual = self
+            .bwe_generator
+            .forward_with_boundaries(&mel_for_bwe, cancel)?; // (B, C, T_high)
         let skip = self.upsample_skip(&low)?;
         let target = residual.shape()[2].min(skip.shape()[2]);
         let residual = residual.take_axis(range_idx(0, target), 2)?;
@@ -840,6 +882,14 @@ impl LtxVocoder {
         match self {
             LtxVocoder::Plain(g) => g.forward(mel_spec),
             LtxVocoder::Bwe(v) => v.forward(mel_spec),
+        }
+    }
+
+    /// Continuous windows keep the exact waveform path, materializing one branch/stage at a time.
+    pub(crate) fn forward_window(&self, mel_spec: &Array, cancel: &CancelFlag) -> Result<Array> {
+        match self {
+            LtxVocoder::Plain(g) => g.forward_with_boundaries(mel_spec, Some(cancel)),
+            LtxVocoder::Bwe(v) => v.forward_with_boundaries(mel_spec, Some(cancel)),
         }
     }
 }

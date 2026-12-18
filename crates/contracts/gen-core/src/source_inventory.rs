@@ -527,6 +527,16 @@ impl SourceInventory {
     }
 
     pub fn capture(spec: &LoadSpec) -> Result<Self> {
+        Self::capture_with_check(spec, || Ok(()))
+    }
+
+    /// Acquire the standard inventory while checking cancellation during content
+    /// hashing and between source inspections.
+    pub fn capture_with_check(
+        spec: &LoadSpec,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        check()?;
         spec.validate_prepared_file_pins()?;
         let mut roots = spec
             .file_source_paths()
@@ -538,6 +548,7 @@ impl SourceInventory {
         roots.dedup();
         let (mut entries, mut files) = (Vec::new(), Vec::new());
         for root in &roots {
+            check()?;
             collect(root, &mut entries, &mut files)?;
         }
         entries.sort();
@@ -548,9 +559,12 @@ impl SourceInventory {
         // guarded deferred reads only verify replacement-sensitive identities, never rehash weights.
         let pins = files
             .iter()
-            .map(|path| match spec.prepared_file_pins().get(path) {
-                Some(pin) => Ok(pin.clone()),
-                None => PinnedWeightsFile::pin(path),
+            .map(|path| {
+                check()?;
+                match spec.prepared_file_pins().get(path) {
+                    Some(pin) => Ok(pin.clone()),
+                    None => PinnedWeightsFile::pin_with_check(path, &mut check),
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         let guard = Self {
@@ -559,6 +573,7 @@ impl SourceInventory {
             pins,
         };
         guard.verify_unchanged()?;
+        check()?;
         Ok(guard)
     }
 
@@ -653,6 +668,40 @@ impl SourceInventory {
             .pins
             .iter()
             .find(|pin| pin.loader_path() == absolute.as_path()))
+    }
+
+    /// Digest a retained source or descendant and its relative member names using the retained
+    /// seals. Consumers verify the inventory against their load spec before deriving receipts.
+    pub fn source_digest(&self, path: &Path) -> Result<Option<[u8; 32]>> {
+        use sha2::{Digest, Sha256};
+
+        let path = std::path::absolute(path)?;
+        if self.entries.binary_search(&path).is_err() {
+            return Ok(None);
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"sceneworks-source-inventory-v1");
+        let mut found = false;
+        for pin in &self.pins {
+            if let Ok(relative) = pin.loader_path().strip_prefix(&path) {
+                let components = relative.components();
+                hash.update((components.clone().count() as u64).to_le_bytes());
+                for component in components {
+                    let name = component.as_os_str().as_encoded_bytes();
+                    hash.update((name.len() as u64).to_le_bytes());
+                    hash.update(name);
+                }
+                hash.update([u8::from(pin.is_identity_attested())]);
+                hash.update(pin.content_or_identity_digest());
+                found = true;
+            }
+        }
+        if !found {
+            return Err(Error::Unsupported(
+                "configured source contains no retained files".into(),
+            ));
+        }
+        Ok(Some(hash.finalize().into()))
     }
 
     pub fn verify_for(&self, spec: &LoadSpec) -> Result<()> {

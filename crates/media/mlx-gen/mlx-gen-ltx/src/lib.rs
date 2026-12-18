@@ -39,9 +39,13 @@ pub(crate) fn contiguous(x: &mlx_rs::Array) -> mlx_gen::Result<mlx_rs::Array> {
 pub mod adapters;
 pub mod audio_vae;
 pub mod bundle;
+#[cfg(feature = "model-inference-proof")]
+#[doc(hidden)]
+pub mod carry_proof;
 pub mod conditioning;
 pub mod config;
 pub mod connector;
+mod continuity;
 pub mod convert;
 pub mod dev_sampler;
 pub mod dfr;
@@ -596,5 +600,5 @@ mod compile_glue_guard_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "model-inference-proof"))]
 pub(crate) mod model_inference_device;

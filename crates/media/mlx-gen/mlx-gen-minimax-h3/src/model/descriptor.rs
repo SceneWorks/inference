@@ -117,6 +117,7 @@ pub fn route() -> RouteRecord {
                 mlx_gen::gen_core::FamilyExtensionKind::H3Veda,
                 mlx_gen::gen_core::FamilyExtensionKind::H3Reference,
                 mlx_gen::gen_core::FamilyExtensionKind::H3RefMods,
+                mlx_gen::gen_core::FamilyExtensionKind::H3Continuity,
             ],
             memory_contract: Some(crate::memory_strategy::video_memory_contract_spec()),
             ..Default::default()

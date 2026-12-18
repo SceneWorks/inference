@@ -47,7 +47,7 @@ use mlx_gen::weights::Weights;
 use mlx_gen::{Error, Result};
 
 use crate::dit::config::{MiniMaxH3DitConfig, MODALITY_NUM, MODULATION_PARAMS};
-use crate::dit::layers::{DitAttention, DitFeedForward, RmsNorm};
+use crate::dit::layers::{AttentionEffects, DitAttention, DitFeedForward, RmsNorm};
 use crate::dit::rope::{MmRope, MmRopeTables};
 use crate::tensor::slice_axis;
 
@@ -466,29 +466,14 @@ impl DitBlock {
         tables: &MmRopeTables,
         bounded: BoundedAttention<'_>,
     ) -> Result<Array> {
-        self.forward_bounded_veda(x, modulation, adaln_indices, rope, tables, bounded, None)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_bounded_veda(
-        &self,
-        x: &Array,
-        modulation: &AdaLnModulation,
-        adaln_indices: &Array,
-        rope: &MmRope,
-        tables: &MmRopeTables,
-        bounded: BoundedAttention<'_>,
-        veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
-    ) -> Result<Array> {
-        self.forward_bounded_guided(
+        self.forward_effects(
             x,
             modulation,
             adaln_indices,
             rope,
             tables,
             bounded,
-            veda,
-            BlockGuidance::Ordinary(None),
+            AttentionEffects::default(),
         )
     }
 
@@ -503,6 +488,37 @@ impl DitBlock {
         bounded: BoundedAttention<'_>,
         veda: Option<(&crate::veda::VedaRuntime, usize, usize)>,
         guidance: BlockGuidance<'_>,
+    ) -> Result<Array> {
+        let (pag_prefix_len, nag) = match guidance {
+            BlockGuidance::Ordinary(prefix) => (prefix, None),
+            BlockGuidance::Nag(nag) => (None, Some(nag)),
+        };
+        self.forward_effects(
+            x,
+            modulation,
+            adaln_indices,
+            rope,
+            tables,
+            bounded,
+            AttentionEffects {
+                veda,
+                pag_prefix_len,
+                nag,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn forward_effects(
+        &self,
+        x: &Array,
+        modulation: &AdaLnModulation,
+        adaln_indices: &Array,
+        rope: &MmRope,
+        tables: &MmRopeTables,
+        bounded: BoundedAttention<'_>,
+        effects: AttentionEffects<'_>,
     ) -> Result<Array> {
         let s = x.shape();
         if s.len() != 3 {
@@ -525,13 +541,9 @@ impl DitBlock {
             &modulation.shift_msa,
             adaln_indices,
         )?;
-        let attn = self.attn.forward_bounded_guided(
-            &normed,
-            Some((rope, tables)),
-            bounded,
-            veda,
-            guidance,
-        )?;
+        let attn = self
+            .attn
+            .forward_effects(&normed, Some((rope, tables)), bounded, effects)?;
         let gate = gate_rows(&modulation.gate_msa, adaln_indices, x.dtype())?;
         let x = add(x, &multiply(&gate, &attn)?)?;
 

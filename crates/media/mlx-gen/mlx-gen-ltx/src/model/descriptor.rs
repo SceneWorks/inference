@@ -117,6 +117,9 @@ pub fn route() -> RouteRecord {
                 supports_auto_duration: false,
                 supports_generated_keyframes: false,
             },
+            supported_family_extensions: vec![
+                mlx_gen::gen_core::FamilyExtensionKind::LtxContinuity,
+            ],
             memory_contract: Some(crate::memory_strategy::ltx_2_3_memory_contract_spec()),
             ..Default::default()
         },
@@ -162,6 +165,7 @@ pub fn route() -> RouteRecord {
 pub fn route_25() -> RouteRecord {
     let mut out = route();
     out.route_id = MODEL_25_ID;
+    out.structure.supported_family_extensions.clear();
     out.structure.text_encoders.encoders = vec![TextEncoderDeclaration::new(
         "gemma4_text_encoder",
         Some(1024),

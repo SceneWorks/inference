@@ -665,6 +665,14 @@ fn layout_envelope_with_patch(req: Request<'_>, patch: [usize; 3]) -> Result<Lay
             .div_ceil(24)
             .saturating_mul(crate::h3_memory::AUDIO_OUTPUT_CHANNELS as usize),
     );
+    if req.trailing_scene {
+        let scene_rows = grid[1]
+            .checked_mul(grid[2])
+            .ok_or_else(|| bad("trailing scene grid overflows"))?;
+        globals = globals
+            .checked_add(scene_rows)
+            .ok_or_else(|| bad("trailing scene rows overflow"))?;
+    }
     let image_grid = |w: u32, h: u32| -> Result<[usize; 3]> {
         if w == 0 || h == 0 {
             return Err(bad("empty reference image"));
@@ -977,6 +985,51 @@ mod tests {
             assert_eq!(Request::from(&guided).nag_negative_prompt, None);
             assert_eq!(h3_row_bound((&guided).into()).unwrap(), base);
         }
+    }
+
+    #[test]
+    fn trailing_scene_is_shared_context_in_the_packed_nag_price() {
+        use gen_core::h3_protection::{H3Protection, H3SceneAnchor, H3SceneFrame};
+
+        let mut plain = req();
+        plain.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            trailing: Some(H3SceneAnchor {
+                frame: H3SceneFrame::Tail,
+                start_step: 0,
+            }),
+            ..Default::default()
+        }));
+        let base = h3_row_bound((&plain).into()).unwrap();
+        let (target, _) = h3_visual_grids((&plain).into()).unwrap();
+        let mut no_scene = plain.clone();
+        no_scene.extensions.h3_mut().protection = None;
+        let without_scene = h3_row_bound((&no_scene).into()).unwrap();
+        let trailing_rows = target[1] * target[2];
+        assert_eq!(
+            base,
+            (
+                without_scene.0 + trailing_rows,
+                without_scene.1 + trailing_rows
+            )
+        );
+
+        let prompt = "blurry";
+        plain.features.nag = Some(gen_core::NagConfig {
+            negative_prompt: prompt.into(),
+            ..Default::default()
+        });
+        let negative_rows = crate::h3_image_nag::video_negative_rows_bound(prompt) as u64;
+        let expected = base.0
+            + negative_rows
+            + crate::h3_image_nag::video_nag_workspace_rows(
+                base.0 + negative_rows,
+                target.iter().product(),
+                negative_rows,
+            );
+        assert_eq!(
+            h3_row_bound((&plain).into()).unwrap(),
+            (expected, base.1 + negative_rows)
+        );
     }
 
     /// sc-26691: a duration-only request is priced at the frame count the engine resolves from

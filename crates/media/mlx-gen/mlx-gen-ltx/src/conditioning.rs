@@ -426,6 +426,29 @@ pub(crate) fn keyframe_append_position_data(
     spatial_scale: i64,
     fps: f32,
 ) -> Vec<f32> {
+    keyframe_append_position_data_at(
+        cf,
+        h,
+        w,
+        frame_offset,
+        temporal_scale,
+        spatial_scale,
+        fps,
+        0,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keyframe_append_position_data_at(
+    cf: usize,
+    h: usize,
+    w: usize,
+    frame_offset: i32,
+    temporal_scale: i64,
+    spatial_scale: i64,
+    fps: f32,
+    start_frame: u64,
+) -> Vec<f32> {
     let hw = h * w;
     let num = cf * hw;
     let causal = frame_offset == 0;
@@ -442,7 +465,11 @@ pub(crate) fn keyframe_append_position_data(
                 frame_pix = (frame_pix + 1 - temporal_scale).max(0);
             }
             frame_pix += frame_offset as i64;
-            let frame_f = frame_pix as f32 / fps;
+            let frame_f = if start_frame == 0 {
+                frame_pix as f32 / fps
+            } else {
+                (i128::from(start_frame) + i128::from(frame_pix)) as f32 / fps
+            };
             let height_f = ((hh + e) * spatial_scale) as f32;
             let width_f = ((ww + e) * spatial_scale) as f32;
             let base = p * 2 + e as usize;
@@ -468,6 +495,30 @@ pub fn append_keyframe_clip(
     spatial_scale: i64,
     fps: f32,
 ) -> Result<VideoTokenState> {
+    append_keyframe_clip_at(
+        state,
+        clip_latent,
+        frame_offset,
+        strength,
+        temporal_scale,
+        spatial_scale,
+        fps,
+        0,
+    )
+}
+
+/// Translate the decoded guide's own causal grid to the carry window's absolute clock.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_keyframe_clip_at(
+    state: &VideoTokenState,
+    clip_latent: &Array,
+    frame_offset: i32,
+    strength: f32,
+    temporal_scale: i64,
+    spatial_scale: i64,
+    fps: f32,
+    start_frame: u64,
+) -> Result<VideoTokenState> {
     let dt = state.latent.dtype();
     let cs = clip_latent.shape(); // (B, C, cf, h, w)
     let (b, cf, h, w) = (cs[0], cs[2] as usize, cs[3] as usize, cs[4] as usize);
@@ -477,8 +528,19 @@ pub fn append_keyframe_clip(
         &scalar(1.0 - strength, dt)?.reshape(&[1, 1, 1])?,
         &[b, n, 1],
     )?;
-    let positions =
-        keyframe_append_positions(cf, h, w, frame_offset, temporal_scale, spatial_scale, fps);
+    let positions = Array::from_slice(
+        &keyframe_append_position_data_at(
+            cf,
+            h,
+            w,
+            frame_offset,
+            temporal_scale,
+            spatial_scale,
+            fps,
+            start_frame,
+        ),
+        &[1, 3, n, 2],
+    );
     let positions = if b > 1 {
         broadcast_to(&positions, &[b, 3, n, 2])?
     } else {
@@ -1031,6 +1093,16 @@ mod tests {
         assert!((append_start - (target_tail_end - 1.0 / 24.0)).abs() < 1e-7);
         assert!((append_start - 48.0 / 24.0).abs() < 1e-7);
         assert!((append_start - 6.0 / 24.0).abs() > 1.0);
+    }
+
+    #[test]
+    fn appended_guide_retains_its_local_causal_interval_on_a_carried_clock() {
+        let data = keyframe_append_position_data_at(2, 1, 1, 0, 8, 32, 24.0, 40);
+        assert_eq!(
+            &data[..4],
+            &[40.0 / 24.0, 41.0 / 24.0, 41.0 / 24.0, 49.0 / 24.0]
+        );
+        assert_eq!(&data[4..], &[0.0, 32.0, 0.0, 32.0, 0.0, 32.0, 0.0, 32.0]);
     }
 
     #[test]

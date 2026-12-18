@@ -37,6 +37,7 @@ use gen_core::{
     Result, TransformerComponent, VedaRequest,
 };
 
+use crate::h3_continuity::H3CarryMemoryAllowance;
 use crate::h3_image_refmod::{native_reference_tokens, request_image_slots};
 use crate::h3_keyframe::{resolve_keyframe_canvas, resolve_keyframe_slots};
 use crate::h3_memory::{
@@ -394,6 +395,20 @@ impl H3MemoryFootprintSpec {
     }
 }
 
+impl H3CarryMemoryAllowance {
+    fn add_to(self, footprint: &mut H3MemoryFootprintSpec) {
+        footprint.host_staging_bytes = footprint.host_staging_bytes.saturating_add(self.host_bytes);
+        let device = if footprint.domain == H3BudgetDomainKey::UnifiedMemory {
+            self.combined_bytes()
+        } else {
+            self.device_bytes
+        };
+        footprint.joint_attention_workspace_bytes = footprint
+            .joint_attention_workspace_bytes
+            .saturating_add(device);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct H3DomainMemorySummary {
     pub domain: H3BudgetDomainKey,
@@ -548,6 +563,8 @@ pub struct H3RenderPlan {
     pub streamed_window: H3StreamedWindowPolicy,
     pub envelope: H3EnvelopeSpec,
     pub memory: H3DomainMemorySummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continuity_memory: Option<H3CarryMemoryAllowance>,
     #[serde(skip)]
     cached_footprint: Option<H3MemoryFootprintSpec>,
 }
@@ -624,6 +641,35 @@ impl H3RenderPlan {
         domain: H3BudgetDomainKey,
         envelope: H3EnvelopeSpec,
     ) -> Result<Self> {
+        Self::from_video_request_with_keyframe_policy(
+            req, width, height, frames, domain, envelope, false,
+        )
+    }
+
+    /// Price and validate a physical continuous window whose attached keyframes have already
+    /// been resolved to local frame positions by the logical timeline.
+    pub fn from_window_video_request_with_geometry(
+        req: &GenerationRequest,
+        width: u32,
+        height: u32,
+        frames: u32,
+        domain: H3BudgetDomainKey,
+        envelope: H3EnvelopeSpec,
+    ) -> Result<Self> {
+        Self::from_video_request_with_keyframe_policy(
+            req, width, height, frames, domain, envelope, true,
+        )
+    }
+
+    fn from_video_request_with_keyframe_policy(
+        req: &GenerationRequest,
+        width: u32,
+        height: u32,
+        frames: u32,
+        domain: H3BudgetDomainKey,
+        envelope: H3EnvelopeSpec,
+        interior_keyframes: bool,
+    ) -> Result<Self> {
         if req.prompt.trim().is_empty() {
             return Err(Error::Msg("minimax_h3: prompt must not be empty".into()));
         }
@@ -677,7 +723,12 @@ impl H3RenderPlan {
                 )));
             }
         }
-        if !keyframes.is_empty() {
+        if interior_keyframes {
+            crate::h3_windows::resolve_window_keyframes(
+                keyframes.iter().map(|kf| kf.frame_idx),
+                frames as usize,
+            )?;
+        } else if !keyframes.is_empty() {
             resolve_keyframe_slots(keyframes.iter().map(|kf| kf.frame_idx), frames as usize)?;
         }
 
@@ -831,9 +882,65 @@ impl H3RenderPlan {
         let streamed_window = H3StreamedWindowPolicy::from_request_memory(req)?;
         let veda = req.extensions.h3.as_ref().and_then(|h3| h3.veda.clone());
         let veda_enabled = veda.as_ref().is_some_and(|v| v.enabled);
-        let footprint = H3MemoryFootprintSpec::streamed_default(domain, &envelope, veda_enabled);
+        let mut footprint =
+            H3MemoryFootprintSpec::streamed_default(domain, &envelope, veda_enabled);
+        let standard_carry_geometry = gen_core::h3_continuity::H3CarryGeometry {
+            width,
+            height,
+            frames: frames as usize,
+            video_rows_per_latent: grid,
+            video_features: VIDEO_ROW_FEATURE_DIM,
+            audio_channels: usize::from(AUDIO_OUTPUT_CHANNELS),
+            audio_features: usize::from(H3_AUDIO_LATENT_CHANNELS),
+        };
+        let h3 = req.extensions.h3.as_ref();
+        let source_geometry = h3
+            .and_then(|h3| h3.continuity.as_ref())
+            .and_then(|options| {
+                options
+                    .input
+                    .as_ref()
+                    .map(|input| input.state.metadata().geometry)
+                    .or_else(|| {
+                        options
+                            .end
+                            .as_ref()
+                            .map(|end| end.state.metadata().geometry)
+                    })
+            })
+            .or_else(|| {
+                let selected = h3.and_then(|h3| h3.protection.as_ref())?;
+                match &selected.scene {
+                    crate::h3_protection::H3SceneSource::Replace(state) => {
+                        Some(state.metadata().geometry)
+                    }
+                    _ => None,
+                }
+            })
+            .unwrap_or(standard_carry_geometry);
+        // A silent source can carry video into the native stereo render. Price the output's
+        // soundtrack even when the selected source has no audio rows to copy.
+        let carry_geometry = gen_core::h3_continuity::H3CarryGeometry {
+            video_rows_per_latent: source_geometry.video_rows_per_latent,
+            video_features: source_geometry.video_features,
+            ..standard_carry_geometry
+        };
+        let continuity_memory = if let Some(carry) =
+            crate::h3_continuity::plan_layout(req, &carry_geometry, task.checkpoint)?
+        {
+            // Source-verified providers check the exact patch layout at preparation. The
+            // generic conditioning count above is in canonical 2x2 patch units.
+            let condition_video_rows = condition_video_tokens
+                .saturating_mul(VIDEO_ROW_FEATURE_DIM)
+                .div_ceil(carry_geometry.video_features);
+            let memory = carry.memory_allowance(condition_video_rows, condition_audio_rows)?;
+            memory.add_to(&mut footprint);
+            Some(memory)
+        } else {
+            None
+        };
 
-        Self::build(H3RenderPlanInput {
+        let mut plan = Self::build(H3RenderPlanInput {
             route,
             domain,
             width,
@@ -855,7 +962,9 @@ impl H3RenderPlan {
             streamed_window,
             envelope,
             footprint,
-        })
+        })?;
+        plan.continuity_memory = continuity_memory;
+        Ok(plan)
     }
 
     /// Build and validate a pre-load image plan from [`GenerationRequest`] and resolved output size.
@@ -1119,6 +1228,7 @@ impl H3RenderPlan {
                     streamed_window: input.streamed_window,
                     envelope: input.envelope,
                     memory,
+                    continuity_memory: None,
                     cached_footprint: Some(input.footprint),
                 })
             }
@@ -1230,6 +1340,7 @@ impl H3RenderPlan {
                     streamed_window: input.streamed_window,
                     envelope: input.envelope,
                     memory,
+                    continuity_memory: None,
                     cached_footprint: Some(input.footprint),
                 })
             }
@@ -1274,14 +1385,23 @@ impl H3RenderPlan {
         Ok(())
     }
 
+    /// Additional working-set bytes to include in the backend's budget and warm fit.
+    pub fn continuity_memory_allowance(&self) -> Option<H3CarryMemoryAllowance> {
+        self.continuity_memory
+    }
+
     /// Reconstruct the complete `MEM-3` [`RequestLiveSetPlan`] for domain inspection.
     pub fn live_set_plan(&self) -> Result<RequestLiveSetPlan> {
         let footprint = self.cached_footprint.clone().unwrap_or_else(|| {
-            H3MemoryFootprintSpec::streamed_default(
+            let mut footprint = H3MemoryFootprintSpec::streamed_default(
                 self.memory.domain,
                 &self.envelope,
                 self.veda_policy.is_veda_enabled(),
-            )
+            );
+            if let Some(memory) = self.continuity_memory {
+                memory.add_to(&mut footprint);
+            }
+            footprint
         });
         build_h3_live_set_plan(&self.bundle, self.condition_audio_rows, &footprint)
     }
@@ -1303,7 +1423,12 @@ impl H3RenderPlan {
             tile_rows: 16,
             workspace_bytes: self.envelope.cublas_workspace_bytes,
         };
-        let dense = profile.bounded_cuda_denoise_peak_bytes(task, backend, rows, window_size)?;
+        let carry = self
+            .continuity_memory
+            .map_or(0, |memory| memory.device_bytes);
+        let dense = profile
+            .bounded_cuda_denoise_peak_bytes(task, backend, rows, window_size)?
+            .saturating_add(carry);
         let (with_veda, sparse_dev, fallback_dev) = match veda_bound {
             Some(bound) => {
                 if !self.veda_policy.is_veda_enabled() {
@@ -1319,7 +1444,7 @@ impl H3RenderPlan {
                     bound,
                 )?;
                 (
-                    Some(combined),
+                    Some(combined.saturating_add(carry)),
                     Some(bound.lifetimes.sparse.device),
                     Some(bound.lifetimes.dense_fallback.device),
                 )
@@ -1530,6 +1655,57 @@ mod tests {
     use gen_core::h3_memory::NativeTaskSelection;
     use gen_core::veda::workspace::Backend;
     use gen_core::{GenerationMemory, PagConfig, VedaBudget};
+
+    #[test]
+    fn native_carry_capture_prices_host_state_and_packed_decoder_overlap() {
+        use gen_core::h3_continuity::{H3CarryCapture, H3CarrySink, H3Continuity};
+
+        let mut req = GenerationRequest {
+            prompt: "a lighthouse".into(),
+            width: 384,
+            height: 256,
+            frames: Some(124),
+            ..Default::default()
+        };
+        let summary = |request: &GenerationRequest, domain| {
+            H3RenderPlan::from_video_generation_request(request, domain, H3EnvelopeSpec::m5_24gib())
+                .unwrap()
+                .memory
+        };
+        let normal = summary(&req, H3BudgetDomainKey::DeviceVram);
+        req.extensions.h3_mut().continuity = Some(H3Continuity {
+            capture: Some(H3CarryCapture {
+                tail_frames: 39,
+                head_frames: None,
+                sink: H3CarrySink::new(|_| panic!("pricing must never publish")),
+            }),
+            ..Default::default()
+        });
+        let device_plan = H3RenderPlan::from_video_generation_request(
+            &req,
+            H3BudgetDomainKey::DeviceVram,
+            H3EnvelopeSpec::m5_24gib(),
+        )
+        .unwrap();
+        let round_trip = H3RenderPlan::from_json(&device_plan.to_json().unwrap()).unwrap();
+        assert_eq!(
+            round_trip.live_set_plan().unwrap(),
+            device_plan.live_set_plan().unwrap()
+        );
+        let device = device_plan.memory;
+        let unified = summary(&req, H3BudgetDomainKey::UnifiedMemory);
+        let host_extra = device.host_ram_peak_bytes - normal.host_ram_peak_bytes;
+        assert!(host_extra > 0);
+        assert!(device.joint_workspace_bytes > normal.joint_workspace_bytes);
+        assert_eq!(
+            unified.joint_workspace_bytes - device.joint_workspace_bytes,
+            host_extra
+        );
+        assert_eq!(
+            device.video_stream_activation_bytes,
+            normal.video_stream_activation_bytes
+        );
+    }
 
     #[test]
     fn h3_plan_round_trips_json_and_preserves_paired_va_shifts() {

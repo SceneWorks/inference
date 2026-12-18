@@ -16,6 +16,7 @@ adding it here and to one manual route; adding an executable H3 step to an ordin
 job reds ``test_ordinary_jobs_never_execute_h3_model_tests``.
 """
 
+import json
 import re
 import tempfile
 import unittest
@@ -495,6 +496,39 @@ REAL_WEIGHT_MODULES = {
 }
 
 
+# Dedicated continuity proofs are matched by complete Rust test name, not by module.
+CONTINUITY_PROOF_ROUTES = {
+    ("mlx", "continuity_real", "h3_native_continuity_real"): (
+        MLX_TESTS / "continuity_real.rs", "mlx-gen-minimax-h3", "integration", "test", "mlx",
+    ),
+    ("mlx", "protection_real", "h3_native_protection_real"): (
+        MLX_TESTS / "protection_real.rs", "mlx-gen-minimax-h3", "integration", "test", "mlx",
+    ),
+    ("candle", "model::protection_model_proof", "h3_candle_protection_real"): (
+        CANDLE_SRC / "model/protection_model_proof.rs",
+        "candle-gen-minimax-h3", "candle_gen_minimax_h3", "lib", "candle-cuda",
+    ),
+    ("mlx", "protection_real", "h3_native_long_chain_real"): (
+        MLX_TESTS / "protection_real.rs", "mlx-gen-minimax-h3", "integration", "test", "mlx",
+    ),
+    ("candle", "model::protection_model_proof", "h3_native_long_chain_real"): (
+        CANDLE_SRC / "model/protection_model_proof.rs",
+        "candle-gen-minimax-h3", "candle_gen_minimax_h3", "lib", "candle-cuda",
+    ),
+    ("mlx", "windows_real", "h3_native_windows_real"): (
+        MLX_TESTS / "windows_real.rs", "mlx-gen-minimax-h3", "integration", "test", "mlx",
+    ),
+    ("candle", "model::windows_model_proof", "h3_candle_windows_real"): (
+        CANDLE_SRC / "model/windows_model_proof.rs",
+        "candle-gen-minimax-h3", "candle_gen_minimax_h3", "lib", "candle-cuda",
+    ),
+    ("candle", "model::continuity_model_proof", "h3_candle_paired_latent_continuity_real"): (
+        CANDLE_SRC / "model/continuity_model_proof.rs",
+        "candle-gen-minimax-h3", "candle_gen_minimax_h3", "lib", "candle-cuda",
+    ),
+}
+
+
 def _strip_rust(text: str) -> str:
     """Blank comments and string/char literal contents, preserving byte offsets."""
     out: list[str] = []
@@ -835,12 +869,31 @@ class H3OrdinaryExecutionPolicyTest(unittest.TestCase):
                     module = path.stem if path.parent.name == "tests" else path.relative_to(
                         MLX_SRC if backend == "mlx" else CANDLE_SRC
                     ).as_posix().removesuffix(".rs").replace("/", "::")
+                    if (backend, module, name) in CONTINUITY_PROOF_ROUTES:
+                        continue
                     self.assertIn(
                         (backend, module),
                         REAL_WEIGHT_MODULES,
                         f"{path.relative_to(ROOT)}::{name} is an ignored {kind} model body "
                         "with no synthetic route and is not a recorded real-weight module",
                     )
+
+    def test_continuity_cases_have_exact_dedicated_registrations(self) -> None:
+        registry = ROOT / "scripts" / "ci" / "model-inference-proofs.json"
+        rows = json.loads(registry.read_text(encoding="utf-8"))
+        for (_, module, name), route in CONTINUITY_PROOF_ROUTES.items():
+            path, package, target, target_kind, backend = route
+            fqn = f"{module}::{name}"
+            with self.subTest(fqn=fqn):
+                self.assertTrue(rust_tests(path).get(name), "the dedicated test must be ignored")
+                matches = [row for row in rows if row["package"] == package and row["fqn"] == fqn]
+                self.assertEqual(len(matches), 1, "expected one exact model-proof registration")
+                row = matches[0]
+                self.assertEqual(row["source"], path.relative_to(ROOT).as_posix())
+                self.assertEqual(row["target"], target)
+                self.assertEqual(row["target_kind"], target_kind)
+                self.assertEqual(row["backend"], backend)
+                self.assertEqual(row["execution_role"], "direct")
 
     def test_real_weight_module_discovery_keeps_exact_names_and_ignores(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

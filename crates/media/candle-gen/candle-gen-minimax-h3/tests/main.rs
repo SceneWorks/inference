@@ -49,6 +49,9 @@ mod dit_io;
 #[path = "dit_parity.rs"]
 mod dit_parity;
 
+#[path = "foreign_carry.rs"]
+mod foreign_carry;
+
 #[path = "h3_image_acceptance_real.rs"]
 mod h3_image_acceptance_real;
 

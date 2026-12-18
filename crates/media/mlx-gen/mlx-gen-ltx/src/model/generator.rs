@@ -1,6 +1,7 @@
 //! The `Generator` surfaces of both models and the shared request validation.
 
 use super::*;
+use gen_core_ltx::ltx_continuity::LtxCarryPublication;
 
 impl Ltx25 {
     fn generate_execution_attempt(
@@ -502,14 +503,91 @@ pub(super) fn validate_request_with_route(
 // Hand-written rather than `impl_generator!`: SC-19109 makes the memory contract a property of the
 // loaded provider, not only a static registry row. The ordinary descriptor/validate/generate arms
 // are the same delegation the macro emitted.
+fn publish_carry(
+    request: &GenerationRequest,
+    publication: Option<LtxCarryPublication>,
+) -> mlx_gen::gen_core::Result<()> {
+    if let Some(publication) = publication {
+        if request.cancel.is_cancelled() {
+            return Err(mlx_gen::gen_core::Error::Canceled);
+        }
+        mlx_gen::video_execution::without_capture(|| publication.commit());
+    }
+    Ok(())
+}
+
 impl Ltx {
+    pub(super) fn validate_request_shape(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<()> {
+        let (family, has_temporal_upsampler) = match &self.execution {
+            LtxExecution::Ltx23 => (gen_core_ltx::LtxModelFamily::Ltx23, false),
+            LtxExecution::Ltx25(_) => (gen_core_ltx::LtxModelFamily::Ltx25, true),
+        };
+        validate_request_with_route(
+            self.descriptor.id,
+            &self.descriptor.capabilities,
+            family,
+            self.transformer_variant(),
+            has_temporal_upsampler,
+            req,
+        )
+        .map_err(mlx_gen::gen_core::Error::from)?;
+        if let (Some(contract), Some(memory)) = (self.memory_strategy.as_ref(), req.memory.as_ref())
+        {
+            crate::memory_strategy_2_5::validate_request_memory(contract, memory)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_for_generate(
+        &self,
+        req: &GenerationRequest,
+    ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::PinnedWeightsFile>> {
+        self.validate_request_shape(req)?;
+        if let Some(weights) = self.carry_weights.as_ref() {
+            gen_core_ltx::clip_adapter::seal_clip_adapter_with_spec(
+                req,
+                &self.adapters,
+                weights.load_spec(),
+            )
+        } else {
+            Ok(None)
+        }
+    }
+
     fn generate_execution_attempt(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
-        self.generate_impl(req, on_progress, &mut Vec::new(), &mut 0)
-            .map_err(Into::into)
+        let (output, publication) =
+            self.generate_impl(req, on_progress, &mut Vec::new(), &mut 0)?;
+        publish_carry(req, publication)?;
+        Ok(output)
+    }
+
+    fn generate_report_pending(
+        &self,
+        req: &GenerationRequest,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<(GenerationReport, Option<LtxCarryPublication>)> {
+        let mut warnings = Vec::new();
+        let mut nag_steps = 0;
+        let (output_res, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
+            self.generate_impl(req, on_progress, &mut warnings, &mut nag_steps)
+        });
+        let (output, publication) = output_res?;
+        Ok((
+            GenerationReport {
+                warnings,
+                step_cache,
+                nag: nag_execution_report(&self.descriptor, req, nag_steps)?,
+                ..GenerationReport::from_output(output)
+            },
+            publication,
+        ))
     }
 }
 
@@ -532,10 +610,38 @@ impl Generator for Ltx {
         if let Some(exec) = execution {
             exec.validate_admitted_request(req)?;
         }
-        mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
-            self.generate_with_report(req, &mut |event| {
+        let mut publication = None;
+        let completed = mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
+            let (report, pending) = self.generate_report_pending(req, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
+            })?;
+            publication = pending;
+            Ok(report)
+        })?;
+        publish_carry(req, publication)?;
+        Ok(completed)
+    }
+
+    fn supports_video_windows(&self) -> bool {
+        self.descriptor.id == MODEL_ID
+    }
+
+    fn generate_video_windows(
+        &self,
+        req: &GenerationRequest,
+        job: &mlx_gen::gen_core::video_windows::VideoWindowRequest,
+        sink: &mut dyn mlx_gen::gen_core::video_windows::VideoWindowSink,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::video_windows::VideoWindowRun> {
+        // A callback on an ordinary render can start a window job on the same thread.
+        // Keep the enclosing render's step cache and attempt observations away from this solver.
+        let disabled = mlx_gen::step_cache::is_active()
+            .then_some(mlx_gen::gen_core::StepCacheConfig::default());
+        mlx_gen::video_execution::without_capture(|| {
+            mlx_gen::step_cache::with_step_cache(disabled, || {
+                self.generate_windows(req, job, sink, on_progress)
             })
+            .0
         })
     }
 
@@ -544,24 +650,7 @@ impl Generator for Ltx {
     }
 
     fn validate(&self, req: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
-        let (family, has_temporal_upsampler) = match &self.execution {
-            LtxExecution::Ltx23 => (gen_core_ltx::LtxModelFamily::Ltx23, false),
-            LtxExecution::Ltx25(_) => (gen_core_ltx::LtxModelFamily::Ltx25, true),
-        };
-        validate_request_with_route(
-            self.descriptor.id,
-            &self.descriptor.capabilities,
-            family,
-            self.transformer_variant(),
-            has_temporal_upsampler,
-            req,
-        )
-        .map_err(mlx_gen::gen_core::Error::from)?;
-        if let (Some(contract), Some(memory)) = (self.memory_strategy.as_ref(), req.memory.as_ref())
-        {
-            crate::memory_strategy_2_5::validate_request_memory(contract, memory)?;
-        }
-        Ok(())
+        self.validate_for_generate(req).map(drop)
     }
 
     fn request_nag_workspace_bytes(
@@ -602,18 +691,9 @@ impl Generator for Ltx {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationReport> {
-        let mut warnings = Vec::new();
-        let mut nag_steps = 0;
-        let (output_res, step_cache) = mlx_gen::step_cache::with_step_cache(req.step_cache, || {
-            self.generate_impl(req, on_progress, &mut warnings, &mut nag_steps)
-        });
-        let output = output_res?;
-        Ok(GenerationReport {
-            warnings,
-            step_cache,
-            nag: nag_execution_report(&self.descriptor, req, nag_steps)?,
-            ..GenerationReport::from_output(output)
-        })
+        let (report, publication) = self.generate_report_pending(req, on_progress)?;
+        publish_carry(req, publication)?;
+        Ok(report)
     }
 
     fn memory_strategy_contract(&self) -> Option<&mlx_gen::gen_core::MemoryProviderContract> {
@@ -644,7 +724,7 @@ impl Generator for Ltx {
 
     fn prepare_memory_execution(
         &self,
-        _request: &GenerationRequest,
+        request: &GenerationRequest,
         context: &mlx_gen::gen_core::MemoryRunContext,
         _plan: Option<&mlx_gen::gen_core::RenderPlan>,
     ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
@@ -654,12 +734,29 @@ impl Generator for Ltx {
         if self.descriptor.id == MODEL_25_ID {
             return crate::memory_strategy_2_5::prepare_execution(contract, tier, context);
         }
+        let mut priced = context.clone();
+        if gen_core_ltx::ltx_continuity::requested_continuity(request).is_some() {
+            let plan = crate::drivers::render_plan_for_request(
+                gen_core_ltx::LtxModelFamily::Ltx23,
+                self.transformer_variant(),
+                request,
+                request.frames.unwrap_or(1),
+                Self::fps(request),
+                false,
+            )?;
+            if let Some(carry) = plan.carry_memory {
+                priced.predicted_peak_bytes = priced
+                    .predicted_peak_bytes
+                    .saturating_add(carry.unified_bytes());
+            }
+        }
         crate::memory_strategy::prepare_execution(
             contract,
             tier,
             self.memory_overlay.as_deref(),
             self.config.num_layers as usize,
-            context,
+            &priced,
+            request,
         )
     }
 }

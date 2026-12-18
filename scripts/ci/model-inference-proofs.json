@@ -70175,6 +70175,257 @@
   },
   {
     "package": "candle-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ltx23_windows_real::ltx23_native_windows_real",
+    "source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_windows_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Stock pinned LTX-2.3 Distilled Q4 and dense Gemma. Three native 361-frame A/V windows with variable prompts, persistent clean scene context, and exact staged replay across both trained resolutions.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_windows_real.rs::ltx23_windows_real::ltx23_native_windows_real",
+    "required_environment": [
+      "LTX_CARRY_MODEL_DIR",
+      "LTX_CARRY_GEMMA_DIR"
+    ],
+    "output_contract": "Validate actual two-stage early clean A/V exchange, joint late prediction fusion, stable scene and equal decoded outputs after verified checkpoint replay across both joins. Stream 1027 video frames and 2054000 samples per channel and verify all pinned native readers and guarded devices.",
+    "output_artifacts": [
+      "ltx23_windows_receipt.json",
+      "ltx23_windows_contact_sheet.png",
+      "ltx23_windows_continuous.wav"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "LTX_CARRY_MODEL_DIR",
+        "pin": "SceneWorks/ltx-2.3-candle@b308ef3423d6320f325a2ef52333e7c2f7fc6591/q4"
+      },
+      {
+        "environment": "LTX_CARRY_GEMMA_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/gemma"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_windows_real.rs::ltx23_windows_real::ltx23_native_windows_real",
+      "requirements": [
+        {
+          "slot": "gemma-tokenizer",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "candle-gen-ltx::Pipeline::load_phase1_text_encoder/tier_tokenizer",
+            "candle-gen-ltx::Pipeline::load_components_tier/tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "gemma-shards",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 5,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "candle-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ltx23_carry_real::ltx23_native_carry_real",
+    "source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_carry_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Pinned stock LTX-2.3 Distilled Q4, dense Gemma, and separately pinned Union Control IC-LoRA. A seeded A/V chain with matched scene-protected and control links, prompt change, and reset.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_carry_real",
+    "required_environment": [
+      "LTX_CARRY_MODEL_DIR",
+      "LTX_CARRY_GEMMA_DIR",
+      "LTX_CARRY_IC_LORA"
+    ],
+    "output_contract": "Native two-stage held video/audio equality after persistent reload, absolute overlap and audio clocks, matched scene comparison and reset, exact learned device set, and decoded clip controls. Verify native media and actual readers of the sealed snapshot paths. Review appearance and motion separately.",
+    "output_artifacts": [
+      "ltx23_carry_receipt.json",
+      "ltx23_carry_contact_sheet.png",
+      "control.wav",
+      "protected.wav",
+      "ltx23_decoded_guide.png"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "LTX_CARRY_MODEL_DIR",
+        "pin": "SceneWorks/ltx-2.3-candle@b308ef3423d6320f325a2ef52333e7c2f7fc6591/q4"
+      },
+      {
+        "environment": "LTX_CARRY_GEMMA_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/gemma"
+      },
+      {
+        "environment": "LTX_CARRY_IC_LORA",
+        "pin": "Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control@b4d1c4d8c9e544e9bbbd6811bb4363708b6093ff/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_carry_real",
+      "requirements": [
+        {
+          "slot": "gemma-tokenizer",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "candle-gen-ltx::Pipeline::load_phase1_text_encoder/tier_tokenizer",
+            "candle-gen-ltx::Pipeline::load_components_tier/tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "gemma-shards",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 5,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "candle-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ltx23_carry_real::ltx23_native_long_chain_real",
+    "source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_carry_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Pinned stock LTX-2.3 Distilled Q4, dense Gemma, and separately pinned Union Control IC-LoRA",
+    "configuration_source": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_long_chain_real",
+    "required_environment": [
+      "LTX_CARRY_MODEL_DIR",
+      "LTX_CARRY_GEMMA_DIR",
+      "LTX_CARRY_IC_LORA",
+      "LTX23_LONG_CHAIN_TAKES"
+    ],
+    "output_contract": "Require a shared parent, matched deterministic native carry arms, measured scene controls and deliberate reset, verified reopened parent state, exact held rows and audio clocks, native readers, learned device set, and one late BODY. Archive bounded decoded previews, listening samples, metrics and source provenance.",
+    "output_artifacts": [
+      "long_chain_receipt.json",
+      "contact_sheet.png",
+      "control.wav",
+      "protected.wav",
+      "control_joins.wav",
+      "protected_joins.wav",
+      "ltx23_decoded_guide.png"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "LTX_CARRY_MODEL_DIR",
+        "pin": "SceneWorks/ltx-2.3-candle@b308ef3423d6320f325a2ef52333e7c2f7fc6591/q4"
+      },
+      {
+        "environment": "LTX_CARRY_GEMMA_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/gemma"
+      },
+      {
+        "environment": "LTX_CARRY_IC_LORA",
+        "pin": "Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control@b4d1c4d8c9e544e9bbbd6811bb4363708b6093ff/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_long_chain_real",
+      "requirements": [
+        {
+          "slot": "gemma-tokenizer",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "candle-gen-ltx::Pipeline::load_phase1_text_encoder/tier_tokenizer",
+            "candle-gen-ltx::Pipeline::load_components_tier/tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "gemma-shards",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 5,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "candle-gen-ltx",
     "target": "candle_gen_ltx",
     "target_kind": "lib",
     "fqn": "adapters::tests::peft_lokr_routes_to_structured_residual_and_moves_forward",
@@ -82975,6 +83226,422 @@
       "source_identity": "crates/media/candle-gen/candle-gen-ltx/src/pipeline.rs::pipeline::tests::nag_samplers_guide_generated_rows_and_bypass_exactly",
       "requirements": []
     }
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::continuity_model_proof::h3_candle_paired_latent_continuity_real",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/continuity_model_proof.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Official MiniMax-H3 codec and tokenizer at 939557dc and content-authenticated Q8 base DiT and text encoder at 137ce668. Seeded base paired renders with a generated stereo guide, independent prefix audio hold and no trailing audio hold.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/continuity_model_proof.rs::model::continuity_model_proof::h3_candle_paired_latent_continuity_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE"
+    ],
+    "output_contract": "Exactly one successful libtest summary and one late static BODY after the source validates two rendered takes, saved-state reload, held rows, replacement and end anchor. Exact in-scope DEVICE kind set and declared JSON and seam media files. Include the frozen Q8 source projection and matching native inventory seals.",
+    "output_artifacts": [
+      "continuity_receipt.json",
+      "parent_tail.png",
+      "child_head.png",
+      "h3-q8-source.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/continuity_model_proof.rs::model::continuity_model_proof::h3_candle_paired_latent_continuity_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-pair",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/tokenizer-pair"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-text-encoder-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3TeConfig::from_component_dir/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files_filtered"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::model::MiniMaxH3::audio_vae_config/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 3,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "required_cuda_physical_index": 0,
+    "device_witness": "Successful learned tensor boundaries on the registered CUDA card. The pinned affine Q8 token table selects packed bytes on the host, then dequantizes and gathers the output rows on the CUDA index device."
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::protection_model_proof::h3_candle_protection_real",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/protection_model_proof.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Pinned Q8 base DiT and text encoder, official H3 codecs and tokenizer, matched native protection study with a fixed generated guide.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/protection_model_proof.rs::model::protection_model_proof::h3_candle_protection_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE"
+    ],
+    "output_contract": "Six matched native takes, one scene reset, and three takes for the matched front-only comparison. Verify exact applied step and block identities, held-row restoration, scene lineage, source seals, decoded previews and native PCM before acceptance. Require the exact learned device set and one late BODY.",
+    "output_artifacts": [
+      "protection_receipt.json",
+      "h3-q8-source.json",
+      "protection_contact_sheet.png",
+      "control.wav",
+      "protected.wav"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/protection_model_proof.rs::model::protection_model_proof::h3_candle_protection_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-pair",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/tokenizer-pair"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-text-encoder-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3TeConfig::from_component_dir/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files_filtered"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::model::MiniMaxH3::audio_vae_config/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 3,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "required_cuda_physical_index": 0,
+    "device_witness": "Successful learned tensor boundaries on the registered CUDA card. The pinned affine Q8 token table selects packed bytes on the host, then dequantizes and gathers the output rows on the CUDA index device."
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::protection_model_proof::h3_native_long_chain_real",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/protection_model_proof.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Pinned Q8 base DiT and text encoder, official H3 codecs and tokenizer, and matched native carry from a fixed shared parent.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/protection_model_proof.rs::model::protection_model_proof::h3_native_long_chain_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE",
+      "H3_LONG_CHAIN_TAKES"
+    ],
+    "output_contract": "Require a shared parent, matched deterministic native carry arms, measured scene controls and deliberate reset, verified reopened parent state, exact held rows and audio clocks, native readers, learned device set, and one late BODY. Archive bounded decoded previews, listening samples, metrics and source provenance.",
+    "output_artifacts": [
+      "long_chain_receipt.json",
+      "contact_sheet.png",
+      "control.wav",
+      "protected.wav",
+      "control_joins.wav",
+      "protected_joins.wav",
+      "h3-q8-source.json",
+      "h3_decoded_guide.png"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/protection_model_proof.rs::model::protection_model_proof::h3_native_long_chain_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-pair",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/tokenizer-pair"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-text-encoder-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3TeConfig::from_component_dir/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files_filtered"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::model::MiniMaxH3::audio_vae_config/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 3,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_witness": "Successful learned tensor boundaries on the registered CUDA card. The pinned affine Q8 token table selects packed bytes on the host, then dequantizes and gathers the output rows on the CUDA index device."
+  },
+  {
+    "package": "candle-gen-minimax-h3",
+    "target": "candle_gen_minimax_h3",
+    "target_kind": "lib",
+    "fqn": "model::windows_model_proof::h3_candle_windows_real",
+    "source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/windows_model_proof.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_minimax_h3",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Official H3 codecs/tokenizer plus immutable 137ce668 Q8 Base DiT and text encoder. Both providers resolve Base t2va with text-only conditioning. Three native 192-frame windows with independently observed early handoffs and late fusion. Exact 482-frame media clock and checkpoint replay.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/windows_model_proof.rs::model::windows_model_proof::h3_candle_windows_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE"
+    ],
+    "output_contract": "Verify the exact window plan, the clean bootstrap first plane, applied delayed front anchors, clean AV predecessor contexts, early and late evaluations, normalized fusion with substituted velocities excluded, checkpoint refusals, bit-identical replay, and per-span PCM and RGB motion readback. Require the exact learned device set and one late BODY.",
+    "output_artifacts": [
+      "windows_receipt.json",
+      "h3-q8-source.json",
+      "windows_contact_sheet.png",
+      "continuous.wav"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-minimax-h3/src/model/windows_model_proof.rs::model::windows_model_proof::h3_candle_windows_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-pair",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/tokenizer-pair"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-text-encoder-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::text_encoder::MiniMaxH3TeConfig::from_component_dir/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files_filtered"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "candle-gen-minimax-h3::model::MiniMaxH3::audio_vae_config/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 3,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-audio-codec-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "candle-gen::Weights::from_files"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_witness": "Successful learned tensor boundaries on the registered CUDA card. The pinned affine Q8 token table selects packed bytes on the host, then dequantizes and gathers the output rows on the CUDA index device."
   },
   {
     "package": "candle-gen-minimax-h3",
@@ -213246,6 +213913,251 @@
     "package": "mlx-gen-ltx",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "ltx23_windows_real::ltx23_native_windows_real",
+    "source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_windows_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Stock pinned LTX-2.3 Distilled Q4 and dense Gemma. Three native 361-frame A/V windows with variable prompts, persistent clean scene context, and exact staged replay across both trained resolutions.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_windows_real.rs::ltx23_windows_real::ltx23_native_windows_real",
+    "required_environment": [
+      "LTX_CARRY_MODEL_DIR",
+      "LTX_CARRY_GEMMA_DIR"
+    ],
+    "output_contract": "Validate actual two-stage early clean A/V exchange, joint late prediction fusion, stable scene and equal decoded outputs after verified checkpoint replay across both joins. Stream 1027 video frames and 2054000 samples per channel and verify all pinned native readers and guarded devices.",
+    "output_artifacts": [
+      "ltx23_windows_receipt.json",
+      "ltx23_windows_contact_sheet.png",
+      "ltx23_windows_continuous.wav"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "LTX_CARRY_MODEL_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/q4"
+      },
+      {
+        "environment": "LTX_CARRY_GEMMA_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/gemma"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_windows_real.rs::ltx23_windows_real::ltx23_native_windows_real",
+      "requirements": [
+        {
+          "slot": "gemma-tokenizer",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "gemma-shards",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 5,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "mlx-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ltx23_carry_real::ltx23_native_carry_real",
+    "source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_carry_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Pinned stock LTX-2.3 Distilled Q4, dense Gemma, and separately pinned Union Control IC-LoRA. A seeded A/V chain with matched scene-protected and control links, prompt change, and reset.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_carry_real",
+    "required_environment": [
+      "LTX_CARRY_MODEL_DIR",
+      "LTX_CARRY_GEMMA_DIR",
+      "LTX_CARRY_IC_LORA"
+    ],
+    "output_contract": "Native two-stage held video/audio equality after persistent reload, absolute overlap and audio clocks, matched scene comparison and reset, exact learned device set, and decoded clip controls. Verify native media and actual readers of the sealed snapshot paths. Review appearance and motion separately.",
+    "output_artifacts": [
+      "ltx23_carry_receipt.json",
+      "ltx23_carry_contact_sheet.png",
+      "control.wav",
+      "protected.wav",
+      "ltx23_decoded_guide.png"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "LTX_CARRY_MODEL_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/q4"
+      },
+      {
+        "environment": "LTX_CARRY_GEMMA_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/gemma"
+      },
+      {
+        "environment": "LTX_CARRY_IC_LORA",
+        "pin": "Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control@b4d1c4d8c9e544e9bbbd6811bb4363708b6093ff/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_carry_real",
+      "requirements": [
+        {
+          "slot": "gemma-tokenizer",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "gemma-shards",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 5,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "mlx-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "ltx23_carry_real::ltx23_native_long_chain_real",
+    "source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_carry_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Pinned stock LTX-2.3 Distilled Q4, dense Gemma, and separately pinned Union Control IC-LoRA",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_long_chain_real",
+    "required_environment": [
+      "LTX_CARRY_MODEL_DIR",
+      "LTX_CARRY_GEMMA_DIR",
+      "LTX_CARRY_IC_LORA",
+      "LTX23_LONG_CHAIN_TAKES"
+    ],
+    "output_contract": "Require a shared parent, matched deterministic native carry arms, measured scene controls and deliberate reset, verified reopened parent state, exact held rows and audio clocks, native readers, learned device set, and one late BODY. Archive bounded decoded previews, listening samples, metrics and source provenance.",
+    "output_artifacts": [
+      "long_chain_receipt.json",
+      "contact_sheet.png",
+      "control.wav",
+      "protected.wav",
+      "control_joins.wav",
+      "protected_joins.wav",
+      "ltx23_decoded_guide.png"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "LTX_CARRY_MODEL_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/q4"
+      },
+      {
+        "environment": "LTX_CARRY_GEMMA_DIR",
+        "pin": "SceneWorks/ltx-2.3-mlx@01df27d308466533aa09d251e3aebdcc627d07eb/gemma"
+      },
+      {
+        "environment": "LTX_CARRY_IC_LORA",
+        "pin": "Lightricks/LTX-2.3-22b-IC-LoRA-Union-Control@b4d1c4d8c9e544e9bbbd6811bb4363708b6093ff/ltx-2.3-22b-ic-lora-union-control-ref0.5.safetensors"
+      }
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/tests/ltx23_carry_real.rs::ltx23_carry_real::ltx23_native_long_chain_real",
+      "requirements": [
+        {
+          "slot": "gemma-tokenizer",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "gemma-shards",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 5,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "mlx-gen-ltx",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "audio_vae_parity::audio_vae_decode_matches_reference",
     "execution_role": "direct",
     "backend": "mlx",
@@ -222608,6 +223520,329 @@
       "requirements": [],
       "source_identity": "crates/media/mlx-gen/mlx-gen-ltx/src/transformer/tests.rs::transformer::tests::nag_samplers_guide_generated_rows_and_bypass_exactly"
     }
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "continuity_real::h3_native_continuity_real",
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/continuity_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Official MiniMax-H3 codec and tokenizer at 939557dc and content-authenticated Q8 reference DiT and text encoder at 137ce668. Seeded paired renders with a synthetic visual reference, video carry and independent audio hold.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/continuity_real.rs::continuity_real::h3_native_continuity_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE"
+    ],
+    "output_contract": "Exactly one successful libtest summary and one late static BODY after the source validates two rendered takes, saved-state reload, held rows, replacement and end anchor. Exact in-scope DEVICE kind set and declared JSON and seam media files. Include the frozen Q8 source projection and matching native inventory seals.",
+    "output_artifacts": [
+      "continuity_receipt.json",
+      "parent_tail.png",
+      "child_head.png",
+      "parent.wav",
+      "child.wav",
+      "h3-q8-source.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/continuity_real.rs::continuity_real::h3_native_continuity_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-json",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_files/tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "tokenizer-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "protection_real::h3_native_protection_real",
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/protection_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Pinned Q8 reference DiT and text encoder, official H3 codecs and tokenizer, matched native protection study with a fixed reference plate.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/protection_real.rs::protection_real::h3_native_protection_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE"
+    ],
+    "output_contract": "Six matched native takes, one scene reset, and three takes for the matched front-only comparison. Verify exact applied step and block identities, held-row restoration, scene lineage, source seals, decoded previews and native PCM before acceptance. Require the exact learned device set and one late BODY.",
+    "output_artifacts": [
+      "protection_receipt.json",
+      "h3-q8-source.json",
+      "protection_contact_sheet.png",
+      "control.wav",
+      "protected.wav"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/protection_real.rs::protection_real::h3_native_protection_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-json",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_files/tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "tokenizer-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "protection_real::h3_native_long_chain_real",
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/protection_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Pinned Q8 reference DiT and text encoder, official H3 codecs and tokenizer, and matched native carry from a fixed shared parent.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/protection_real.rs::protection_real::h3_native_long_chain_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE",
+      "H3_LONG_CHAIN_TAKES"
+    ],
+    "output_contract": "Require a shared parent, matched deterministic native carry arms, measured scene controls and deliberate reset, verified reopened parent state, exact held rows and audio clocks, native readers, learned device set, and one late BODY. Archive bounded decoded previews, listening samples, metrics and source provenance.",
+    "output_artifacts": [
+      "long_chain_receipt.json",
+      "contact_sheet.png",
+      "control.wav",
+      "protected.wav",
+      "control_joins.wav",
+      "protected_joins.wav",
+      "h3-q8-source.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/protection_real.rs::protection_real::h3_native_long_chain_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-json",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_files/tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "tokenizer-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "mlx-gen-minimax-h3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "windows_real::h3_native_windows_real",
+    "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/windows_real.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Official H3 codecs/tokenizer plus immutable 137ce668 Q8 Base DiT and text encoder. Both providers resolve Base t2va with text-only conditioning. Three native 192-frame windows with independently observed early handoffs and late fusion. Exact 482-frame media clock and checkpoint replay.",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/windows_real.rs::windows_real::h3_native_windows_real",
+    "required_environment": [
+      "MINIMAX_H3_SNAPSHOT",
+      "MINIMAX_H3_REFMOD_DIT",
+      "MINIMAX_H3_REFMOD_TE"
+    ],
+    "output_contract": "Verify the exact window plan, the clean bootstrap first plane, applied delayed front anchors, clean AV predecessor contexts, early and late evaluations, normalized fusion with substituted velocities excluded, checkpoint refusals, bit-identical replay, and per-span PCM and RGB motion readback. Require the exact learned device set and one late BODY.",
+    "output_artifacts": [
+      "windows_receipt.json",
+      "h3-q8-source.json",
+      "windows_contact_sheet.png",
+      "continuous.wav"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/windows_real.rs::windows_real::h3_native_windows_real",
+      "requirements": [
+        {
+          "slot": "actual-tokenizer-json",
+          "role": "tokenizer",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_files/tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "tokenizer-configuration",
+          "role": "configuration",
+          "scope": "case",
+          "readers": [
+            "mlx-gen-minimax-h3::text_encoder::MiniMaxH3Tokenizer::from_snapshot/configuration"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        },
+        {
+          "slot": "loaded-model-weights",
+          "role": "model-weights",
+          "scope": "case",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
   },
   {
     "package": "mlx-gen-minimax-h3",

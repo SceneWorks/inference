@@ -20,6 +20,7 @@
 //! weights-free factory exists only for registry conformance and deliberately injects zero asset
 //! facts; production registry resolution never consults it.
 
+use gen_core_ltx::ltx_continuity::admitted_request_validator;
 use mlx_gen::asset_facts::{projected_safetensors_bytes, ResidentProjection};
 use mlx_gen::gen_core::{
     self, AdapterKind, AdapterResidencyMode, ComponentLifetimes, LoadSpec, MemoryAssetFacts,
@@ -410,6 +411,137 @@ fn production_asset_declaration(
         },
         resident_components,
     })
+}
+
+/// Resolve window admission for direct loads without a calibrated public strategy, using
+/// the same source roles as the loaded-provider contract.
+pub(crate) fn window_asset_facts(spec: &LoadSpec) -> Result<MemoryAssetFacts> {
+    let gemma = crate::model::resolve_gemma_dir(spec.text_encoder.as_ref())?;
+    Ok(production_asset_declaration(spec, &gemma)?.facts)
+}
+
+pub(crate) fn window_transformer_weight_bound(
+    file: &std::path::Path,
+    original_transformer_and_upsampler: u64,
+    window: Option<u32>,
+    activation_width: u64,
+) -> Result<u64> {
+    use mlx_gen::asset_facts::{indexed_block_key, streamed_weight_facts, ResidentTensorBytes};
+    let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(file)?;
+    let stored = checked_sum(
+        "stored continuous transformer payload",
+        headers.iter().map(|header| header.data_bytes),
+    )?;
+    let mut tensors = Vec::with_capacity(headers.len());
+    for header in headers {
+        let projected = if header.is_float() && activation_width > 2 {
+            header.materialized_bytes(activation_width)?
+        } else {
+            header.data_bytes
+        };
+        tensors.push(ResidentTensorBytes {
+            name: header.name,
+            resident_bytes: if projected > header.data_bytes {
+                // Widening materializes the destination while the mapped source is still live.
+                checked_sum("widened transformer tensor", [projected, header.data_bytes])?
+            } else {
+                header.data_bytes
+            },
+        });
+    }
+    let total = match window {
+        Some(width) => streamed_weight_facts(&tensors, |name| {
+            indexed_block_key(name, "transformer_blocks.")
+        })?
+        .ok_or_else(|| {
+            mlx_gen::Error::Unsupported("LTX-2.3 continuous block storage is unpriced".into())
+        })?
+        .peak_bytes(Some(width)),
+        None => checked_sum(
+            "resident continuous transformer",
+            tensors.iter().map(|tensor| tensor.resident_bytes),
+        )?,
+    };
+    checked_sum(
+        "continuous transformer + upsampler",
+        [
+            total,
+            original_transformer_and_upsampler.saturating_sub(stored),
+        ],
+    )
+}
+
+pub(crate) fn window_adapter_bound(spec: &LoadSpec, stored: u64) -> Result<u64> {
+    let dense_overlays = spec
+        .adapters
+        .iter()
+        .try_fold(0u64, |total, spec| -> Result<u64> {
+            let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(&spec.path)?;
+            let keys = || headers.iter().map(|header| header.name.as_str());
+            let extra = if gen_core::weightsmeta::keys_contain_lokr(keys()) {
+                let facts = gen_core::memory_strategy::upcast_adapter_file_residency(
+                    &spec.path,
+                    4,
+                    gen_core::memory_strategy::UpcastLoraCopy::PerForward,
+                )
+                .ok_or_else(|| {
+                    mlx_gen::Error::Unsupported(
+                        "LTX-2.3 continuous LoKr projection size is unavailable".into(),
+                    )
+                })?;
+                facts
+                    .lokr
+                    .into_iter()
+                    .fold(facts.lokr_read_scratch_bytes, |total, dims| {
+                        // The MLX LTX loader reconstructs a dense [out,in] BF16 delta; keep
+                        // simultaneous F32 Kronecker and materialization temporaries in the bound.
+                        total.saturating_add(
+                            dims.a
+                                .saturating_mul(dims.b)
+                                .saturating_mul(dims.c)
+                                .saturating_mul(dims.d)
+                                .saturating_mul(12),
+                        )
+                    })
+            } else if gen_core::weightsmeta::keys_contain_loha(keys()) {
+                let factors: std::collections::BTreeMap<_, _> = headers
+                    .iter()
+                    .map(|header| (header.name.as_str(), header))
+                    .collect();
+                let mut bytes = 0u64;
+                for header in &headers {
+                    let name = header.name.strip_suffix(".hada_w1_a");
+                    let Some(name) = name else {
+                        continue;
+                    };
+                    let peer = format!("{name}.hada_w1_b");
+                    let (Some(&out), Some(&input)) = (
+                        header.shape.first(),
+                        factors
+                            .get(peer.as_str())
+                            .and_then(|header| header.shape.get(1)),
+                    ) else {
+                        return Err(mlx_gen::Error::Unsupported(
+                            "LTX-2.3 continuous LoHa projection size is unavailable".into(),
+                        ));
+                    };
+                    // Both Hadamard legs and their product may coexist before the BF16 residual.
+                    bytes = bytes.saturating_add(
+                        (out as u64).saturating_mul(input as u64).saturating_mul(16),
+                    );
+                }
+                if bytes == 0 {
+                    return Err(mlx_gen::Error::Unsupported(
+                        "LTX-2.3 continuous LoHa has no priceable linear projections".into(),
+                    ));
+                }
+                bytes
+            } else {
+                0
+            };
+            Ok(total.saturating_add(extra))
+        })?;
+    checked_sum("continuous overlay residency", [stored, dense_overlays])
 }
 
 fn quant_from_split(split: &SplitModel) -> Result<Option<Quant>> {
@@ -1730,6 +1862,7 @@ fn prepare_execution_with_cleanup(
     expected_overlay: Option<&str>,
     transformer_blocks: usize,
     context: &MemoryRunContext,
+    request: Option<&GenerationRequest>,
     cleanup: mlx_gen::request_scope::MlxScopeCleanup,
 ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     let lifetimes = ltx_component_lifetimes(crate::MODEL_ID)?;
@@ -1745,10 +1878,18 @@ fn prepare_execution_with_cleanup(
         contract,
         context,
         move |plan| {
-            Ok(plan
+            let mut plan = plan
                 .with_component_lifetimes(Some(lifetimes))
                 .with_transformer_blocks(transformer_blocks)?
-                .with_request_validator(validator))
+                .with_request_validator(validator);
+            plan.execution =
+                plan.execution
+                    .with_admitted_request_validator(admitted_request_validator(
+                        crate::MODEL_ID,
+                        request,
+                        crate::positions::DEFAULT_FPS as u32,
+                    ));
+            Ok(plan)
         },
     )
 }
@@ -1759,6 +1900,7 @@ pub(crate) fn prepare_execution(
     expected_overlay: Option<&str>,
     transformer_blocks: usize,
     context: &MemoryRunContext,
+    request: &GenerationRequest,
 ) -> gen_core::Result<Option<MemoryRunHandle<'static>>> {
     prepare_execution_with_cleanup(
         contract,
@@ -1766,6 +1908,7 @@ pub(crate) fn prepare_execution(
         expected_overlay,
         transformer_blocks,
         context,
+        Some(request),
         mlx_gen::request_scope::MlxScopeCleanup::Device,
     )
 }
@@ -1782,26 +1925,34 @@ pub(crate) fn registered_prepare_execution(
         route_overlay(spec).as_deref(),
         LtxConfig::video_only_defaults().num_layers as usize,
         context,
+        None,
         mlx_gen::request_scope::MlxScopeCleanup::None,
     )
 }
 
-pub(crate) fn decode_tiling(request: &GenerationRequest) -> Result<Option<TilingConfig>> {
+pub(crate) fn requested_decode_spatial(
+    request: &GenerationRequest,
+) -> Result<Option<mlx_gen::tiling::SpatialTiling>> {
     let edges = decode_tile_edges();
-    let Some(selected) = mlx_gen::request_scope::explicit_decode_tiling_with_law(
+    let selected = mlx_gen::request_scope::explicit_decode_tiling_with_law(
         "ltx_2_3",
         &gen_core::LTX_TILING_LAW,
         request.memory,
         &edges,
         &[DECODE_OVERLAP],
         |_, _| Ok(()),
-    )?
-    else {
+    )?;
+    Ok(selected.map(|config| {
+        config
+            .spatial
+            .expect("explicit decode selection includes spatial tiling")
+    }))
+}
+
+pub(crate) fn decode_tiling(request: &GenerationRequest) -> Result<Option<TilingConfig>> {
+    let Some(spatial) = requested_decode_spatial(request)? else {
         return Ok(None);
     };
-    let spatial = selected
-        .spatial
-        .expect("explicit_decode_tiling_with_law returns spatial tiling");
     crate::pipeline::selected_tiling_budgeted_ltx(
         request.height as i32,
         request.width as i32,
@@ -2166,6 +2317,102 @@ mod tests {
             .unwrap()
             .unwrap();
         (handle, fixture.request)
+    }
+
+    #[test]
+    fn prepared_execution_binds_ltx_continuity_before_apply_and_generation() {
+        use gen_core::ltx_continuity::{LtxCarryCapture, LtxCarrySink, LtxContinuity};
+
+        let spec = fixture_spec();
+        let contract = weights_free_memory_strategy_contract(&spec).unwrap();
+        let fixture = registered_valid_fixtures(&spec, &contract, MemoryStrategy::StagedResidency)
+            .unwrap()
+            .into_iter()
+            .find(|fixture| fixture.context.mode.as_key() == "text_to_video")
+            .unwrap();
+        let prepare = |request: &GenerationRequest| {
+            prepare_execution_with_cleanup(
+                &contract,
+                registered_tier(&spec, &contract).unwrap(),
+                route_overlay(&spec).as_deref(),
+                LtxConfig::video_only_defaults().num_layers as usize,
+                &fixture.context,
+                Some(request),
+                mlx_gen::request_scope::MlxScopeCleanup::None,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let assert_continuity_refusal = |error: gen_core::Error| {
+            assert!(
+                error
+                    .to_string()
+                    .contains("changed its admitted continuity"),
+                "{error}"
+            );
+        };
+
+        let mut request = fixture.request;
+        let mut ordinary = prepare(&request);
+        let mut capture = request.clone();
+        capture.extensions.ltx.get_or_insert_default().continuity = Some(LtxContinuity {
+            capture: Some(LtxCarryCapture {
+                tail_frames: 17,
+                head_frames: None,
+                sink: LtxCarrySink::new(|_| {}),
+            }),
+            ..Default::default()
+        });
+        assert_continuity_refusal(ordinary.apply_to_request(&mut capture).unwrap_err());
+        assert!(capture.memory.is_none());
+        ordinary.apply_to_request(&mut request).unwrap();
+        ordinary.validate_admitted_request(&request).unwrap();
+        capture.memory = request.memory;
+        assert_continuity_refusal(ordinary.validate_admitted_request(&capture).unwrap_err());
+        assert_continuity_refusal(
+            ordinary
+                .execution()
+                .clone()
+                .validate_admitted_request(&capture)
+                .unwrap_err(),
+        );
+
+        let mut carry = prepare(&capture);
+        carry.apply_to_request(&mut capture).unwrap();
+        carry.validate_admitted_request(&capture).unwrap();
+        let prepared = carry.execution().clone();
+        prepared
+            .validate_admitted_request(&capture.clone())
+            .unwrap();
+        let mut enlarged = capture.clone();
+        enlarged
+            .extensions
+            .ltx
+            .as_mut()
+            .unwrap()
+            .continuity
+            .as_mut()
+            .unwrap()
+            .capture
+            .as_mut()
+            .unwrap()
+            .tail_frames = 25;
+        assert_continuity_refusal(carry.apply_to_request(&mut enlarged).unwrap_err());
+        assert_continuity_refusal(carry.validate_admitted_request(&enlarged).unwrap_err());
+        for changed in [
+            enlarged,
+            request,
+            GenerationRequest {
+                fps: Some(24),
+                ..capture.clone()
+            },
+            GenerationRequest {
+                video_mode: Some("no_audio".into()),
+                ..capture
+            },
+        ] {
+            assert_continuity_refusal(prepared.validate_admitted_request(&changed).unwrap_err());
+        }
     }
 
     #[test]

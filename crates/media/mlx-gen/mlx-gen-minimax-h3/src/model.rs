@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 
 use mlx_rs::Dtype;
 
+use gen_core_h3::h3_continuity::H3CarryPublication;
+
 use crate::text_encoder::load_vision_tower_from_weights;
 use mlx_gen::gen_core::{
     effective_reference_image_short_edge, reject_unknown_components,
@@ -49,9 +51,10 @@ use crate::denoise::{JointSchedule, AUDIO_SIGMA_SHIFT, MIN_INFERENCE_STEPS, VIDE
 use crate::dit::adaln::AdaLnResidency;
 use crate::dit::model::{JointDit, MiniMaxH3Dit};
 use crate::pipeline::{
-    fit_audio_to_video, fl2va_layout, frames_to_images, initial_latents, prepend_condition_rows,
-    render_latents_with_observer, resolve_geometry, revert_pixel_normalization, t2va_layout,
-    RequestGeometry, MAX_CANVAS_EDGE, MAX_DURATION_SECONDS, MIN_DURATION_SECONDS, SPATIAL_STRIDE,
+    fit_audio_to_continuity, fl2va_layout, frames_to_images, initial_latents,
+    prepend_condition_rows, render_latents_with_carry, resolve_geometry,
+    revert_pixel_normalization, t2va_layout, RequestGeometry, MAX_CANVAS_EDGE,
+    MAX_DURATION_SECONDS, MIN_DURATION_SECONDS, SPATIAL_STRIDE,
 };
 use crate::reference::{Ref2VaReference, Ref2VaReferences, VideoReference};
 use crate::text_encoder::{
@@ -68,6 +71,7 @@ mod load;
 mod prompt;
 mod ref2va;
 mod request;
+mod windows;
 pub use descriptor::*;
 pub use load::*;
 pub(crate) use request::*;
@@ -198,6 +202,7 @@ pub struct MiniMaxH3 {
     pub(crate) veda_component: Option<PathBuf>,
     veda_report: crate::veda::ReportSink,
     descriptor: ModelDescriptor,
+    reference_enabled: bool,
     root: PathBuf,
     /// The directory holding the DiT's `config.json` and shards — `root.join("transformer")` in the
     /// **flat** upstream layout, or the staged [`DIT_COMPONENT`] directory in the **split** layout
@@ -209,6 +214,8 @@ pub struct MiniMaxH3 {
     /// installed (sc-19120). See [`resolve_text_encoder_dir`].
     text_encoder_dir: PathBuf,
     dtype: Dtype,
+    /// Source binding for opt-in durable continuation.
+    load_spec: LoadSpec,
     /// Adapter files to fold into whichever DiT partition a render maps (sc-18724). Held as specs,
     /// not as loaded factors: `t2va`/`fl2va` and `ref2va` run different checkpoints, and the DiT is
     /// mapped and released per render, so the install belongs beside the load rather than here.
@@ -309,13 +316,54 @@ const _: () = {
 /// encoder's GPU view of its weights needed re-reads before it verified (sc-23053, sc-27451).
 pub const GPU_VISIBILITY_RECOVERED: &str = "gpu_visibility_recovered";
 
+type PendingGeneration<T> = (T, Option<H3CarryPublication>);
+
+/// The final cancellation check is the commit point. A sink may cancel as a side effect
+/// for later work, but cannot turn the already committed render into a canceled attempt.
+fn finish_generation<T>(
+    pending: PendingGeneration<T>,
+    used_continuity: bool,
+    cancel: &mlx_gen::CancelFlag,
+) -> mlx_gen::gen_core::Result<T> {
+    if used_continuity && cancel.is_cancelled() {
+        return Err(mlx_gen::gen_core::Error::Canceled);
+    }
+    let (output, publication) = pending;
+    if let Some(publication) = publication {
+        mlx_gen::video_execution::without_capture(|| publication.commit());
+    }
+    Ok(output)
+}
+
 impl MiniMaxH3 {
-    fn generate_execution_attempt(
+    fn generate_report_pending(
         &self,
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
-    ) -> mlx_gen::gen_core::Result<GenerationOutput> {
-        self.generate_impl(req, on_progress).map_err(Into::into)
+    ) -> mlx_gen::gen_core::Result<PendingGeneration<mlx_gen::gen_core::GenerationReport>> {
+        let before = mlx_gen::coherence::retries();
+        let (output, publication) = self.generate_impl(req, on_progress)?;
+        let retries = mlx_gen::coherence::retries().saturating_sub(before);
+        let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
+        if retries != 0 {
+            report.warnings.push(mlx_gen::gen_core::GenerationWarning {
+                code: GPU_VISIBILITY_RECOVERED.to_owned(),
+                message: format!(
+                    "GPU weight visibility recovered after {retries} verification retries; \
+                     generation was not retried"
+                ),
+            });
+        }
+        report.family_report = Some(mlx_gen::gen_core::FamilyExecutionReport::Veda(Box::new(
+            self.veda_report.borrow().clone(),
+        )));
+        // SW-7522: each completed evaluation of the one-forward-per-step schedule was guided.
+        report.nag = self
+            .descriptor
+            .capabilities
+            .resolve_nag(req)?
+            .map(|nag| nag.execution_report(req.steps.unwrap_or(DEFAULT_STEPS)));
+        Ok((report, publication))
     }
 }
 
@@ -338,11 +386,29 @@ impl Generator for MiniMaxH3 {
         if let Some(exec) = execution {
             exec.validate_admitted_request(req)?;
         }
-        mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
-            self.generate_with_report(req, &mut |event| {
+        let mut publication = None;
+        let completed = mlx_gen::video_execution::complete(self.descriptor(), &req.cancel, || {
+            let (report, pending) = self.generate_report_pending(req, &mut |event| {
                 mlx_gen::video_execution::without_capture(|| on_progress(event));
-            })
-        })
+            })?;
+            publication = pending;
+            Ok(report)
+        })?;
+        finish_generation((completed, publication), uses_continuity(req), &req.cancel)
+    }
+
+    fn supports_video_windows(&self) -> bool {
+        true
+    }
+
+    fn generate_video_windows(
+        &self,
+        req: &GenerationRequest,
+        job: &mlx_gen::gen_core::video_windows::VideoWindowRequest,
+        sink: &mut dyn mlx_gen::gen_core::video_windows::VideoWindowSink,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::video_windows::VideoWindowRun> {
+        self.generate_windows(req, job, sink, on_progress)
     }
 
     fn descriptor(&self) -> &ModelDescriptor {
@@ -350,7 +416,19 @@ impl Generator for MiniMaxH3 {
     }
 
     fn validate(&self, req: &GenerationRequest) -> mlx_gen::gen_core::Result<()> {
-        validate_request(&self.descriptor.capabilities, req).map_err(Into::into)
+        validate_request(&self.descriptor.capabilities, req)?;
+        let carrying = uses_continuity(req);
+        if !self.reference_enabled || carrying {
+            let (task, resolution) = MiniMaxH3Task::resolve_request(req)?;
+            self.validate_task_scope(task)?;
+            if !carrying {
+                return Ok(());
+            }
+            let geometry = request_geometry(req)?;
+            let cfg = self.task_dit_config(task)?;
+            self.prepare_continuity(req, &geometry, &cfg, task, resolution.checkpoint)?;
+        }
+        Ok(())
     }
 
     fn generate(
@@ -359,7 +437,8 @@ impl Generator for MiniMaxH3 {
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<GenerationOutput> {
         mlx_gen::video_execution::without_capture(|| {
-            self.generate_execution_attempt(req, on_progress)
+            let pending = self.generate_impl(req, on_progress)?;
+            finish_generation(pending, uses_continuity(req), &req.cancel)
         })
     }
 
@@ -372,29 +451,8 @@ impl Generator for MiniMaxH3 {
         req: &GenerationRequest,
         on_progress: &mut dyn FnMut(Progress),
     ) -> mlx_gen::gen_core::Result<mlx_gen::gen_core::GenerationReport> {
-        let before = mlx_gen::coherence::retries();
-        let output = self.generate_impl(req, on_progress)?;
-        let retries = mlx_gen::coherence::retries().saturating_sub(before);
-        let mut report = mlx_gen::gen_core::GenerationReport::from_output(output);
-        if retries != 0 {
-            report.warnings.push(mlx_gen::gen_core::GenerationWarning {
-                code: GPU_VISIBILITY_RECOVERED.to_owned(),
-                message: format!(
-                    "GPU weight visibility recovered after {retries} verification retries; \
-                     generation was not retried"
-                ),
-            });
-        }
-        report.family_report = Some(mlx_gen::gen_core::FamilyExecutionReport::Veda(Box::new(
-            self.veda_report.borrow().clone(),
-        )));
-        // SW-7522: every evaluation of the one-forward-per-step schedule ran guided.
-        report.nag = self
-            .descriptor
-            .capabilities
-            .resolve_nag(req)?
-            .map(|nag| nag.execution_report(req.steps.unwrap_or(DEFAULT_STEPS)));
-        Ok(report)
+        let pending = self.generate_report_pending(req, on_progress)?;
+        finish_generation(pending, uses_continuity(req), &req.cancel)
     }
 
     fn request_workspace_bound(
@@ -457,11 +515,32 @@ impl Generator for MiniMaxH3 {
     /// first so a caller that skipped it cannot open a handle over a refused selection.
     fn prepare_memory_execution(
         &self,
-        _request: &GenerationRequest,
+        request: &GenerationRequest,
         context: &mlx_gen::gen_core::MemoryRunContext,
         _plan: Option<&mlx_gen::gen_core::RenderPlan>,
     ) -> mlx_gen::gen_core::Result<Option<mlx_gen::gen_core::MemoryRunHandle<'_>>> {
-        crate::memory_strategy::prepare_execution(&self.memory_strategy, self.memory_tier, context)
+        let mut priced = context.clone();
+        if uses_continuity(request) {
+            let plan = crate::drivers::render_video_plan_for_request(request)?;
+            if let Some(carry) = plan.continuity_memory_allowance() {
+                // The calibration context describes the ordinary render. Add the shared incremental
+                // allocation once before the native guard freezes the budget and predicted peak.
+                priced.predicted_peak_bytes = priced
+                    .predicted_peak_bytes
+                    .saturating_add(carry.combined_bytes());
+            }
+        }
+        Ok(crate::memory_strategy::prepare_execution(
+            &self.memory_strategy,
+            self.memory_tier,
+            &priced,
+        )?
+        .map(|mut handle| {
+            handle.execution = handle.execution.with_admitted_request_validator(
+                gen_core_h3::h3_continuity::admitted_request_validator(MODEL_ID, Some(request)),
+            );
+            handle
+        }))
     }
 }
 

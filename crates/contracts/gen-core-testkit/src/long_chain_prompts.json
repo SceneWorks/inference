@@ -1,0 +1,22 @@
+{
+  "parent": {
+    "h3": "A person in a red coat walks toward the right as the camera tracks them. Natural indoor light. They speak calmly.",
+    "ltx_2_3": "A yellow toy robot with a blue visor walks left to right across a red workbench. Its metal footsteps make a clear rhythmic clank."
+  },
+  "subject": {
+    "h3": "A person in a red coat keeps speaking calmly while moving.",
+    "ltx_2_3": "The yellow toy robot with a blue visor makes rhythmic metallic footstep sounds."
+  },
+  "beats": [
+    "Keep moving right and make the recurring sound. Turn to look over one shoulder as the camera follows.",
+    "Turn forward and approach the doorway. Keep the audible cue going as the camera pulls back.",
+    "Move behind a narrow column, briefly disappearing, and reappear still moving. Keep the audible cue steady.",
+    "Walk into blue side light while the camera moves to a lower angle. Pause the audible cue and then resume it.",
+    "Pass through the backlit doorway into warm sunlight. Keep the subject and the recurring sound recognizable.",
+    "Move back toward the camera against a busier background. Keep the sound audible over the background noise.",
+    "Stop, turn toward the camera, and resume moving in the opposite direction. The same sound follows the movement.",
+    "Move through a shadow toward a bright window. Hold the directional change as the camera tracks laterally.",
+    "Move to the right again while the camera pushes in, with the same audible cue in close perspective."
+  ],
+  "reset_beat": "Cut to a different location: an open courtyard under white daylight. The subject changes direction and makes the same recurring sound again."
+}

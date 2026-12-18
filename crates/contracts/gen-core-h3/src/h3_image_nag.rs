@@ -203,6 +203,28 @@ pub fn refuse_video_nag_with_veda(
     Ok(())
 }
 
+/// Refuse combining NAG's two branch reductions with selective scene/motion probability
+/// reweighting. Ordinary protection, including the appended trailing scene, can use NAG.
+pub fn refuse_video_nag_with_selective_protection(
+    model_id: &str,
+    req: &gen_core::GenerationRequest,
+    nag_active: bool,
+) -> Result<()> {
+    let selective = req
+        .extensions
+        .h3
+        .as_ref()
+        .and_then(|h3| h3.protection.as_deref())
+        .and_then(|protection| protection.attention.as_ref())
+        .is_some_and(|attention| attention.balance != 1.0);
+    if nag_active && selective {
+        return Err(Error::Unsupported(format!(
+            "{model_id}: Normalized Attention Guidance (NAG) cannot be combined with selective scene attention balance; disable NAG or set scene attention balance to 1"
+        )));
+    }
+    Ok(())
+}
+
 /// The NAG layout of an audio+video request: [`negative_rows`] with every row between the caption
 /// and the generated video (anchors, references, RefMods, every soundtrack and the target audio) as
 /// shared context and the generated video as the only target.
@@ -285,6 +307,34 @@ pub fn negative_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_active_nag_and_selective_scene_attention_conflict() {
+        use gen_core::h3_protection::{H3Protection, H3ProtectionAttention};
+
+        let mut request = gen_core::GenerationRequest::default();
+        request.extensions.h3_mut().protection = Some(Box::new(H3Protection {
+            attention: Some(H3ProtectionAttention::lighting(10.0)),
+            ..Default::default()
+        }));
+        refuse_video_nag_with_selective_protection("h3", &request, false).unwrap();
+        assert!(matches!(
+            refuse_video_nag_with_selective_protection("h3", &request, true),
+            Err(Error::Unsupported(_))
+        ));
+        request
+            .extensions
+            .h3_mut()
+            .protection
+            .as_mut()
+            .unwrap()
+            .attention
+            .as_mut()
+            .unwrap()
+            .balance = 1.0;
+        refuse_video_nag_with_selective_protection("h3", &request, true).unwrap();
+    }
+
     use gen_core::nag::NagBranch;
 
     /// The media start right after the caption (`t = caption rows`), so a row keeps its offset when

@@ -450,6 +450,27 @@ pub fn frames_to_images(video: &Array) -> Result<Vec<Image>> {
 /// `the_pad_join_is_faded_rather_than_stepped`, which measures the largest single-sample jump in the
 /// delivered track and is red at 1.0 without it.
 pub fn fit_audio_to_video(track: AudioTrack, geometry: &RequestGeometry) -> Result<AudioTrack> {
+    fit_audio_to_continuity(track, geometry, None)
+}
+
+/// Use the absolute window clock when H3 continues a captured scene.
+pub(crate) fn fit_audio_to_continuity(
+    track: AudioTrack,
+    geometry: &RequestGeometry,
+    carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
+) -> Result<AudioTrack> {
+    let want = match carry {
+        Some(plan) => plan.output_audio_samples(track.sample_rate)?,
+        None => geometry.delivered_audio_samples(),
+    };
+    fit_audio_to_sample_count(track, geometry, want)
+}
+
+pub(crate) fn fit_audio_to_sample_count(
+    track: AudioTrack,
+    geometry: &RequestGeometry,
+    want: usize,
+) -> Result<AudioTrack> {
     let channels = usize::from(track.channels);
     if channels == 0 {
         return Err(Error::Msg(
@@ -464,7 +485,6 @@ pub fn fit_audio_to_video(track: AudioTrack, geometry: &RequestGeometry) -> Resu
         )));
     }
     let have = track.samples.len() / channels;
-    let want = geometry.delivered_audio_samples();
     let drift = (have as f64 - want as f64) / f64::from(track.sample_rate.max(1));
     if drift.abs() > MAX_AV_DRIFT_SECONDS + 1e-6 {
         return Err(Error::Msg(format!(
@@ -620,9 +640,43 @@ pub fn render_latents_with_observer(
     on_step: &mut dyn FnMut(usize),
     on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
 ) -> Result<RenderedLatents> {
+    let (rendered, _) = render_latents_with_carry(
+        model,
+        layout,
+        schedule,
+        video_rows,
+        audio_rows,
+        patch,
+        cancel,
+        on_step,
+        on_observed_step,
+        None,
+        None,
+    )?;
+    Ok(rendered)
+}
+
+/// Apply continuity only to generated rows and retain the packed result for any capture.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_latents_with_carry<'a>(
+    model: &mut dyn JointVelocity,
+    layout: &PackedLayout,
+    schedule: &JointSchedule,
+    video_rows: &Array,
+    audio_rows: &Array,
+    patch: [i32; 3],
+    cancel: &CancelFlag,
+    on_step: &mut dyn FnMut(usize),
+    on_observed_step: Option<&mut dyn FnMut(usize, std::time::Duration)>,
+    carry: Option<&'a gen_core_h3::h3_continuity::H3CarryPlan>,
+    holds: Option<&crate::continuity::CarryRows>,
+) -> Result<(
+    RenderedLatents,
+    Option<crate::continuity::PendingCapture<'a>>,
+)> {
     let g = *layout.geometry();
     let adaln = adaln_schedule(schedule)?;
-    let (video, audio) = crate::denoise::denoise_av_with_observer(
+    let (video, audio) = crate::denoise::denoise_av_with_holds(
         model,
         layout,
         schedule,
@@ -632,6 +686,7 @@ pub fn render_latents_with_observer(
         cancel,
         on_step,
         on_observed_step,
+        holds,
     )?;
 
     if cancel.is_cancelled() {
@@ -650,9 +705,28 @@ pub fn render_latents_with_observer(
         layout.num_condition_audio_rows(),
         audio.shape()[1],
     )?;
+    let out = unpack_generated_latents(&g, patch, &generated_video, &generated_audio)?;
+    let capture = carry.and_then(|plan| plan.capture_layout()).map(|layout| {
+        crate::continuity::PendingCapture {
+            layout,
+            geometry: g,
+            video: generated_video,
+            audio: generated_audio,
+        }
+    });
+    Ok((out, capture))
+}
+
+/// Reuse the ordinary native codec input layout for streamed window decoding.
+pub(crate) fn unpack_generated_latents(
+    g: &JointGeometry,
+    patch: [i32; 3],
+    video: &Array,
+    audio: &Array,
+) -> Result<RenderedLatents> {
     let out = RenderedLatents {
         video: unpatchify_video_rows(
-            &generated_video,
+            video,
             LATENT_CHANNELS as i32,
             g.num_latent_frames,
             g.latent_height,
@@ -660,7 +734,7 @@ pub fn render_latents_with_observer(
             patch,
         )?,
         audio: unpack_audio_rows(
-            &generated_audio,
+            audio,
             g.num_audio_latents,
             i32::from(AUDIO_OUTPUT_CHANNELS),
             crate::audio_config::AUDIO_LATENT_CHANNELS as i32,

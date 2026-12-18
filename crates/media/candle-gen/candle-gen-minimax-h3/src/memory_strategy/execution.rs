@@ -62,6 +62,7 @@ pub(crate) fn prepare_execution(
     contract: &MemoryProviderContract,
     device: Device,
     context: &MemoryRunContext,
+    request: Option<&candle_gen::gen_core::GenerationRequest>,
 ) -> candle_gen::gen_core::Result<Option<MemoryRunHandle<'static>>> {
     candle_gen::request_scope::admit(super::safety_check_loaded(contract, context))?;
     let sync_device = device.clone();
@@ -71,7 +72,10 @@ pub(crate) fn prepare_execution(
     plan.execution = plan
         .execution
         .with_attention_chunk_size(context.selection.parameters.attention_chunk_size)
-        .with_transformer_window(context.selection.parameters.transformer_window_size);
+        .with_transformer_window(context.selection.parameters.transformer_window_size)
+        .with_admitted_request_validator(gen_core_h3::h3_continuity::admitted_request_validator(
+            MODEL_ID, request,
+        ));
     Ok(Some(activate_execution(
         MODEL_ID,
         sync_device,
