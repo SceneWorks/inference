@@ -749,22 +749,7 @@ fn a14b_valid_fixtures(
     fixture.request.prompt = format!("weights-free MLX {provider_id} memory behavior");
     fixture.request.fps = Some(gen_core_memory_wan::A14B_PUBLIC_FPS);
     if route == gen_core_memory_wan::WanI2vRoute::VaceFun {
-        fixture.request.video_mode = Some(format!("replace_person@{}", "a".repeat(64)).into());
-        let pixel = gen_core::Image {
-            width: 1,
-            height: 1,
-            pixels: vec![0, 0, 0],
-        };
-        fixture
-            .request
-            .conditioning
-            .push(gen_core::Conditioning::ControlClip {
-                frames: vec![pixel.clone(); frames as usize],
-                mask: vec![pixel; frames as usize],
-                masking_strength: 1.0,
-                start_frame: 0,
-                mode: gen_core::ReplacementMode::FaceOnly,
-            });
+        gen_core_memory_wan::bind_vace_fun_behavior_fixture(&mut fixture);
     } else {
         fixture.request.video_mode = Some(mode_key.into());
     }
@@ -1049,6 +1034,11 @@ mod tests {
         ));
         let tmp = tempfile::tempdir().unwrap();
         let spec = gen_core_testkit::wan_i2v::write_mlx_snapshot(tmp.path(), route);
+        let prepared = prepare(&spec, provider).unwrap();
+        assert_eq!(
+            gen_core_memory_wan::validate_request(&prepared, &fixture[0].request).unwrap(),
+            gen_core_memory_wan::WanPublicMode::ReplacePerson
+        );
         let registry = crate::provider_registry().unwrap();
         let registration = registry
             .memory_strategy_registrations()
