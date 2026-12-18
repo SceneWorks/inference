@@ -245,7 +245,13 @@ stage_w2_binaries() {
   cp "$PMETAL_METALLIB_PATH" "$F2/mlx.metallib"
   cp "$KV_DIR/policies/$W2_POLICY" "$F2/policies/"
   while IFS= read -r entry; do
-    path="${entry%%:*}"; sha="${entry##*:}"
+    paths="${entry%%:*}"; sha="${entry##*:}"
+    # The first of the `|`-separated paths the frozen tree has (images move between revisions).
+    path=""
+    for candidate in ${paths//|/ }; do
+      if [ -f "$INF/$candidate" ]; then path="$candidate"; break; fi
+    done
+    [ -n "$path" ] || { echo "::error title=reference image missing::none of $paths exists at $INFERENCE_SHA"; return 1; }
     cp "$INF/$path" "$F2/inputs/"
     [ "$(shasum -a 256 "$F2/inputs/$(basename "$path")" | cut -d' ' -f1)" = "$sha" ] \
       || { echo "::error title=reference image drift::$path is not sha256 $sha at $INFERENCE_SHA"; return 1; }

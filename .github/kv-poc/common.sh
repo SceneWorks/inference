@@ -97,8 +97,10 @@ W2_VACE_FUN="$W2_INPUTS/assembled/wan_vace_fun"
 W2_FIXTURES="$W2_INPUTS/fixtures/sc20686"
 W2_POLICY=media-64.json
 # The two reference images the SC-20686 coordinates read (FLUX --reference/--reference2, Wan I2V
-# --image, VACE --reference), copied from the frozen inference tree into $F2/inputs: path:sha256.
-W2_REFERENCES="tests/fixtures/iris/dog.jpg:164d8dfe707fb854e288ad2eea65c2db87e90af11f689c85502860eeaf3f4794
+# --image, VACE --reference), copied from the frozen inference tree into $F2/inputs: path:sha256,
+# where path may list `|`-separated alternatives, the first present in the frozen tree winning
+# (dog.jpg sat under the vendored Mage-Flow assets until SW-7301 moved it on 2026-11-28).
+W2_REFERENCES="tests/fixtures/iris/dog.jpg|crates/media/mlx-gen/_vendor/mage_flow/assets/dog.jpg:164d8dfe707fb854e288ad2eea65c2db87e90af11f689c85502860eeaf3f4794
 docs/migration/evidence/sc-16956/pulid-reference.png:3995f2e856346748588e76a5557516d0218f44f5663701c5a50139d50c86a7be"
 
 KV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
