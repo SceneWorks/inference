@@ -77,9 +77,7 @@ pub fn configured_overlay_semantic_facts(
     use mlx_gen::gen_core::weightsmeta as wm;
     crate::model::validate_load_precision(spec, crate::config::Variant::Turbo.id())?;
     let root = crate::loader::resolve_split_files(&spec.weights)?;
-    let file = root
-        .join("diffusion_models")
-        .join(crate::config::Variant::Turbo.dit_filename());
+    let file = crate::loader::dit_path_for(&spec.weights, &root, crate::config::Variant::Turbo);
     let headers = wm::safetensors_path_tensor_headers(&file).map_err(mlx_gen::Error::from)?;
     for header in &headers {
         native_header_dtype(header.dtype)?;

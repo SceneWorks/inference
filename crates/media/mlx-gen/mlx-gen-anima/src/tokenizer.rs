@@ -88,9 +88,9 @@ impl AnimaTokenizers {
         while ids.len() > 1 && ids.last() == Some(&0) {
             ids.pop();
         }
-        ids.truncate(MAX_LEN);
-        if ids.is_empty() {
-            // T5 EOS is id 1 (</s>); a truly empty encode shouldn't happen with add_special_tokens.
+        // Preserve the tokenizer's terminal EOS even when the prompt fills its entire context.
+        if ids.last() != Some(&1) || ids.len() > MAX_LEN {
+            ids.truncate(MAX_LEN - 1);
             ids.push(1);
         }
         let n = ids.len() as i32;
@@ -122,7 +122,7 @@ impl AnimaTokenizers {
                 span_ids.pop();
             }
             for id in span_ids {
-                if ids.len() >= MAX_LEN {
+                if ids.len() >= MAX_LEN - 1 {
                     break;
                 }
                 ids.push(id);
@@ -130,12 +130,32 @@ impl AnimaTokenizers {
             }
         }
         // Append the T5 EOS (id 1, weight 1.0), matching `T5TokenizerFast(add_special_tokens=True)`.
-        if ids.len() < MAX_LEN {
-            ids.push(1);
-            weights.push(1.0);
-        }
+        ids.push(1);
+        weights.push(1.0);
         // Empty prompt → the single EOS fallback (ids=[1], weight=[1.0]), consistent with `encode_t5`.
         let n = ids.len() as i32;
         Ok((Array::from_slice(&ids, &[1, n]), weights))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t5_weighted_and_unweighted_preserve_eos_at_the_context_limit() {
+        let tokenizer = AnimaTokenizers::load().unwrap();
+        let plain = "cat ".repeat(600);
+        let unweighted = tokenizer.encode_t5(&plain).unwrap();
+        let (weighted, weights) = tokenizer.encode_t5_weighted(&plain).unwrap();
+        assert_eq!(unweighted.as_slice::<i32>(), weighted.as_slice::<i32>());
+        assert_eq!(weighted.as_slice::<i32>().len(), MAX_LEN);
+        assert_eq!(weighted.as_slice::<i32>().last(), Some(&1));
+        assert!(weights.iter().all(|&v| v == 1.0));
+        let (weighted, weights) = tokenizer
+            .encode_t5_weighted(&format!("({plain}:1.5)"))
+            .unwrap();
+        assert_eq!(weighted.as_slice::<i32>().last(), Some(&1));
+        assert_eq!(weights.last(), Some(&1.0));
     }
 }

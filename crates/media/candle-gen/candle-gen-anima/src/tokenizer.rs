@@ -82,11 +82,26 @@ impl AnimaTokenizers {
         while ids.len() > 1 && ids.last() == Some(&0) {
             ids.pop();
         }
-        ids.truncate(MAX_LEN);
-        if ids.is_empty() {
-            // T5 EOS is id 1 (</s>); a truly empty encode shouldn't happen with add_special_tokens.
+        // Preserve the tokenizer's terminal EOS even when the prompt fills its entire context.
+        if ids.last() != Some(&1) || ids.len() > MAX_LEN {
+            ids.truncate(MAX_LEN - 1);
             ids.push(1);
         }
         Ok(ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t5_preserves_eos_at_the_context_limit() {
+        let ids = AnimaTokenizers::load()
+            .unwrap()
+            .encode_t5(&"cat ".repeat(600))
+            .unwrap();
+        assert_eq!(ids.len(), MAX_LEN);
+        assert_eq!(ids.last(), Some(&1));
     }
 }

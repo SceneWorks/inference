@@ -689,7 +689,7 @@ pub fn run_train_loop<F: TrainLoopFamily + ?Sized>(
         family.end_step();
     }
 
-    if steps_run == 0 {
+    if steps_run == 0 || (steps_run == start_step && req.cancel.is_cancelled()) {
         return Err(Error::Canceled);
     }
     // Keep the terminal optimizer/factors as well as the inference export. A completed
@@ -977,6 +977,31 @@ mod tests {
             &req,
             "lora",
             start(),
+            &mut |_| {},
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Canceled));
+        assert!(family.steps.is_empty());
+        assert_eq!(family.finals, 0);
+    }
+
+    #[test]
+    fn loop_cancelled_before_a_resumed_step_writes_nothing() {
+        let req = request(TrainingConfig {
+            steps: 4,
+            ..Default::default()
+        });
+        req.cancel.cancel();
+        let mut start = start();
+        start.start_step = 2;
+        start.update_idx = 2;
+        let mut family = Recorder::default();
+        let err = run_train_loop(
+            &mut family,
+            &req,
+            "lora",
+            start,
             &mut |_| {},
             &mut Vec::new(),
         )

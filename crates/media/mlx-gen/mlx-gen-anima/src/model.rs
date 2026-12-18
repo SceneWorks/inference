@@ -538,12 +538,11 @@ impl Anima {
                 ("requested_steps", steps as u64),
             ],
         );
-        let variant = self.variant;
         let guidance = plan.guidance();
         let nag = self.descriptor.capabilities.resolve_nag(req)?.cloned();
         // NAG replaces classifier-free guidance: its capability admits only guidance 1.0, where the
         // CFG blend is the conditional prediction, so the unconditional forward is not run.
-        let cfg_on = nag.is_none() && (variant.uses_cfg() || guidance != 1.0);
+        let cfg_on = nag.is_none() && guidance != 1.0;
         let negative = req.negative_prompt.clone().unwrap_or_default();
 
         // Resolve the whole ladder up front so an unimplementable request fails BEFORE any component
@@ -605,8 +604,7 @@ impl Anima {
             None::<fn() -> Result<()>>,
             |_| Ok(()),
             // ── Phase A: encode the conditioner INPUTS (Qwen3 forward + mask-multiply). Seed-independent
-            // (no RNG). `uncond` is encoded iff the variant uses CFG (NOT gated on the guidance value —
-            // preserving the pre-seam behavior of running the uncond forward even at guidance 1.0). When
+            // (no RNG). `uncond` is encoded only when CFG is active. When
             // staged, the shared seam materializes these + DROPS the Qwen3 TE before the heavy load.
             |text: &AnimaText, ()| {
                 run.encode(|| {
@@ -821,7 +819,7 @@ pub(crate) fn resolved_sampling(
 ) -> Result<(mlx_gen::Solver, Vec<f32>)> {
     let steps = req.steps.unwrap_or(variant.default_steps()).max(1) as usize;
     let guidance = req.guidance.unwrap_or(variant.default_guidance());
-    let cfg_on = variant.uses_cfg() || guidance != 1.0;
+    let cfg_on = guidance != 1.0;
     let sampler = req
         .sampler
         .as_deref()

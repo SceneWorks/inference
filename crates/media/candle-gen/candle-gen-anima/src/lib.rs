@@ -579,7 +579,7 @@ impl Anima {
         let nag = self.descriptor.capabilities.resolve_nag(req)?.cloned();
         // NAG replaces classifier-free guidance: its capability admits only guidance 1.0, where the
         // CFG blend is the conditional prediction, so the unconditional forward is not run.
-        let cfg_on = nag.is_none() && (self.variant.uses_cfg() || guidance != 1.0);
+        let cfg_on = nag.is_none() && guidance != 1.0;
         candle_gen::execution::policy("anima/lib/cfg_on", format!("{cfg_on:?}").into());
         let negative = req.negative_prompt.clone().unwrap_or_default();
 

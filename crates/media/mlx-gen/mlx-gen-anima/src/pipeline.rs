@@ -213,7 +213,7 @@ impl AnimaPipeline {
         on_progress: &mut dyn FnMut(Progress),
     ) -> Result<Array> {
         let cond = self.encode_prompt(prompt)?;
-        let uncond = if variant.uses_cfg() {
+        let uncond = if variant.uses_cfg() && guidance != 1.0 {
             Some(self.encode_prompt(negative)?)
         } else {
             None
@@ -324,7 +324,7 @@ impl AnimaPipeline {
         let cancel = CancelFlag::default();
         let mut prog = |_p: Progress| {};
         let cond = self.encode_prompt(prompt)?;
-        let uncond = if variant.uses_cfg() {
+        let uncond = if variant.uses_cfg() && guidance != 1.0 {
             Some(self.encode_prompt(negative)?)
         } else {
             None

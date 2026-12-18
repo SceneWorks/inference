@@ -71,6 +71,7 @@ use mlx_gen::train::trainer_loop::{
     TrainLoopFamily, SAMPLE_PROMPT_CAP,
 };
 use mlx_gen::train::vocab::{clamp_unit_timestep, sample_unit_timestep, validate_common_request};
+use mlx_gen::weights::Weights;
 use mlx_gen::{
     LoadSpec, Modality, NetworkType, Precision, Result, TrainOptimizer, Trainer, TrainerDescriptor,
     TrainingConfig, TrainingOutput, TrainingProgress, TrainingReport, TrainingRequest,
@@ -202,6 +203,15 @@ fn assert_resume_surface_matches(restored: &LoraParams, expected: &LoraParams) -
     let restored_keys: BTreeSet<&str> = restored.keys().map(|k| k.as_ref()).collect();
     let expected_keys: BTreeSet<&str> = expected.keys().map(|k| k.as_ref()).collect();
     if restored_keys == expected_keys {
+        for (key, value) in expected {
+            let restored_value = restored.get(key).expect("key sets match");
+            if restored_value.shape() != value.shape() {
+                return Err(mlx_gen::Error::Msg(format!(
+                    "anima resume: factor {key} shape {:?} does not match expected {:?}; resume with the matching rank",
+                    restored_value.shape(), value.shape()
+                )));
+            }
+        }
         return Ok(());
     }
     let (rd, rc) = split_target_surface(restored);
@@ -344,12 +354,8 @@ fn load_variant_trainer(spec: &LoadSpec, variant: Variant) -> Result<Box<dyn Tra
 /// The weight load behind [`load_variant_trainer`], run by [`LazyTrainer`](mlx_gen::train::lazy::LazyTrainer) on first need.
 fn load_weights(spec: &LoadSpec, variant: Variant) -> Result<AnimaTrainer> {
     let components = AnimaComponents::load(&spec.weights, variant)?;
-    let dit_path = match &spec.weights {
-        mlx_gen::WeightsSource::Dir(root) => {
-            Some(root.join("diffusion_models").join(variant.dit_filename()))
-        }
-        mlx_gen::WeightsSource::File(file) => Some(file.clone()),
-    };
+    let root = crate::loader::resolve_split_files(&spec.weights)?;
+    let dit_path = Some(crate::loader::dit_path_for(&spec.weights, &root, variant));
     Ok(AnimaTrainer {
         descriptor: trainer_descriptor_for(variant),
         variant,
@@ -537,7 +543,7 @@ impl AnimaTrainer {
             None
         };
         let stem = adapter_stem(&req.file_name, "adapter");
-        let start = resume(req, &stem, adapter_optimizer(cfg)?, params)?;
+        let (start, legacy_noise) = resume(req, &stem, adapter_optimizer(cfg)?, params)?;
 
         // --- train loop ---
         // sc-2127: which cached (item, bucket) latent each step trains on (round-robin over items
@@ -565,6 +571,7 @@ impl AnimaTrainer {
             aux_driver,
             checkpoint_blocks: use_checkpoint.then_some(block_local_targets.as_slice()),
             stream_source: stream_source.as_ref(),
+            legacy_noise,
             mae: mae_loss(&cfg.loss_type, LossTypeFold::Normalized),
             compute_dtype,
             previews_on,
@@ -790,8 +797,9 @@ fn resume(
     stem: &str,
     opt: TrainOptimizer,
     params: LoraParams,
-) -> Result<LoopStart> {
+) -> Result<(LoopStart, bool)> {
     let mut start = LoopStart::fresh(opt, params);
+    let mut legacy_noise = false;
     if req.config.resume {
         if let Some((snapshot, _)) = checkpoint::find_latest_resume(&req.output_dir, stem) {
             let (loaded, meta) = checkpoint::load_resume(&snapshot, &mut start.opt)?;
@@ -800,6 +808,8 @@ fn resume(
             // surface BEFORE swapping the factors in — a typed error, not a silent inert-conditioner
             // resume.
             assert_resume_surface_matches(&loaded, &start.params)?;
+            let metadata = mlx_gen::gen_core::weightsmeta::safetensors_file_metadata(&snapshot)?;
+            legacy_noise = validate_anima_resume_metadata(req, meta.step, &loaded, &metadata)?;
             start.params = loaded;
             start.start_step = meta.step;
             start.update_idx = meta.update_idx;
@@ -809,7 +819,93 @@ fn resume(
             );
         }
     }
-    Ok(start)
+    Ok((start, legacy_noise))
+}
+
+const RESUME_RANK: &str = "anima_rank";
+const RESUME_ALPHA: &str = "anima_alpha";
+const RESUME_NOISE_SCHEME: &str = "anima_noise_seed_version";
+
+fn validate_anima_resume_metadata(
+    req: &TrainingRequest,
+    step: u32,
+    restored: &LoraParams,
+    metadata: &std::collections::BTreeMap<String, String>,
+) -> Result<bool> {
+    let cfg = &req.config;
+    let incompatible = || {
+        mlx_gen::Error::Msg("anima resume: saved rank or alpha does not match this run; resume with the original adapter configuration".into())
+    };
+    match (
+        metadata.get(RESUME_RANK),
+        metadata.get(RESUME_ALPHA),
+        metadata.get(RESUME_NOISE_SCHEME),
+    ) {
+        (Some(rank), Some(alpha), Some(scheme)) => {
+            if rank.parse::<u32>().ok() != Some(cfg.rank)
+                || alpha.parse::<f32>().ok() != Some(cfg.alpha)
+            {
+                return Err(incompatible());
+            }
+            return match scheme.as_str() {
+                "1" => Ok(true),
+                "2" => Ok(false),
+                _ => Err(mlx_gen::Error::Msg(
+                    "anima resume: unsupported training-noise seed version".into(),
+                )),
+            };
+        }
+        (None, None, None) => {}
+        _ => return Err(incompatible()),
+    }
+    // Older Anima checkpoints do not contain alpha. Verify the same-step inference export instead:
+    // LoKr has explicit rank/alpha; LoRA stores alpha/rank baked into the BF16 B factors.
+    let companion = req
+        .output_dir
+        .join(intermediate_filename(&req.file_name, step));
+    let companion_metadata = mlx_gen::gen_core::weightsmeta::safetensors_file_metadata(&companion)
+        .map_err(|error| {
+            mlx_gen::Error::Msg(format!(
+                "anima resume: cannot verify legacy adapter scale from {}: {error}",
+                companion.display()
+            ))
+        })?;
+    if let (Some(rank), Some(alpha)) = (
+        companion_metadata.get("rank"),
+        companion_metadata.get("alpha"),
+    ) {
+        if rank.parse::<f32>().ok() != Some(cfg.rank as f32)
+            || alpha.parse::<f32>().ok() != Some(cfg.alpha)
+        {
+            return Err(incompatible());
+        }
+        return Ok(true);
+    }
+    let exported = Weights::from_file(&companion)?;
+    let scale = Array::from_slice(&[cfg.alpha / cfg.rank as f32], &[1]);
+    let mut checked = false;
+    for (key, value) in restored {
+        if let Some(path) = key.strip_suffix(".lora_b") {
+            let stored = exported.require(&format!("{KEY_PREFIX}{path}.lora_B.weight"))?;
+            let expected = multiply(value, &scale)?.as_dtype(SAVE_DTYPE)?;
+            if stored.shape() != expected.shape()
+                || !mlx_rs::ops::eq(stored, &expected)?
+                    .all(None)?
+                    .item::<bool>()
+            {
+                return Err(incompatible());
+            }
+            checked |= !mlx_rs::ops::eq(value, Array::from_slice(&[0.0f32], &[1]))?
+                .all(None)?
+                .item::<bool>();
+        }
+    }
+    if !checked {
+        return Err(mlx_gen::Error::Msg(
+            "anima resume: no saved legacy LoRA scale evidence".into(),
+        ));
+    }
+    Ok(true)
 }
 
 /// The Anima family's side of the shared trainer loop ([`run_train_loop`]): its micro-step
@@ -828,6 +924,7 @@ struct AnimaLoop<'a> {
     aux_driver: Option<AuxDriver>,
     checkpoint_blocks: Option<&'a [Vec<String>]>,
     stream_source: Option<&'a mlx_gen::train::block_swap::LazyBlockWeights>,
+    legacy_noise: bool,
     mae: bool,
     compute_dtype: Dtype,
     previews_on: bool,
@@ -855,9 +952,14 @@ impl TrainLoopFamily for AnimaLoop<'_> {
             x0.shape(),
             None,
             None,
-            Some(&random::key(
-                cfg.seed.wrapping_add(step as u64).wrapping_mul(2) + 1,
-            )?),
+            Some(&random::key(if self.legacy_noise {
+                cfg.seed
+                    .wrapping_add(step as u64)
+                    .wrapping_mul(2)
+                    .wrapping_add(1)
+            } else {
+                gen_core_train::anima_noise_seed(cfg.seed, step)
+            })?),
         )?;
         // Epic 2123 E8: plan the step's loss terms; an aux-only step trains at the (shifted) σ
         // remapped into the loss window.
@@ -935,13 +1037,21 @@ impl TrainLoopFamily for AnimaLoop<'_> {
         // sc-10642 — alongside the user-facing adapter checkpoint, write the resume bundle
         // (optimizer state + raw trainable factors + `{step, update_idx, optimizer}`), so an
         // interrupted run can continue from here with `cfg.resume` rather than restarting at 0.
-        checkpoint::save_resume(
+        checkpoint::save_resume_with_metadata(
             at.output_dir,
             at.stem,
             at.step,
             at.update_idx,
             at.opt,
             at.params,
+            std::collections::HashMap::from([
+                (RESUME_RANK.to_string(), cfg.rank.to_string()),
+                (RESUME_ALPHA.to_string(), cfg.alpha.to_string()),
+                (
+                    RESUME_NOISE_SCHEME.to_string(),
+                    if self.legacy_noise { "1" } else { "2" }.to_string(),
+                ),
+            ]),
         )
     }
 
@@ -965,20 +1075,33 @@ impl TrainLoopFamily for AnimaLoop<'_> {
     ) -> Result<()> {
         let cfg = &self.req.config;
         let lora_dtype = (self.compute_dtype != Dtype::Float32).then_some(self.compute_dtype);
-        if let Some(src) = self.stream_source {
-            self.dit.restore_blocks_from_source(src)?;
+        let prepared = (|| -> Result<()> {
+            if let Some(src) = self.stream_source {
+                self.dit.restore_blocks_from_source(src)?;
+            }
+            self.adapter.install_as(
+                &mut AnimaAdapterHost {
+                    dit: &mut *self.dit,
+                    conditioner: &mut *self.conditioner,
+                },
+                params,
+                cfg.alpha,
+                cfg.rank as f32,
+                lora_dtype,
+                LOKR_DTYPE,
+            )?;
+            Ok(())
+        })();
+        if let Err(error) = prepared {
+            if !matches!(error, mlx_gen::Error::Canceled) {
+                eprintln!("[sc-10641] anima preview preparation failed at step {step}: {error} — training continues");
+                sink.warnings
+                    .push(mlx_gen::gen_core::train::preview_sample_failed(
+                        step, 1, &error,
+                    ));
+            }
+            return Ok(());
         }
-        self.adapter.install_as(
-            &mut AnimaAdapterHost {
-                dit: &mut *self.dit,
-                conditioner: &mut *self.conditioner,
-            },
-            params,
-            cfg.alpha,
-            cfg.rank as f32,
-            lora_dtype,
-            LOKR_DTYPE,
-        )?;
         let guidance = if self.variant.uses_cfg() {
             cfg.sample_guidance_scale
         } else {
@@ -3082,6 +3205,86 @@ mod tests {
     /// live model's, and ERRORS (failure-capable) when the checkpoint dropped the conditioner
     /// (`llm_adapter.*`) targets — the trap where the DiT keeps training and every structural check
     /// passes while the conditioner is silently inert — or dropped any single factor.
+    #[test]
+    fn resume_rejects_factor_shape_and_recorded_rank_alpha_mismatches() {
+        let factor = std::rc::Rc::<str>::from("blocks.0.attn.lora_a");
+        let expected: LoraParams = [(factor.clone(), Array::from_slice(&[0f32, 0.], &[1, 2]))]
+            .into_iter()
+            .collect();
+        let changed: LoraParams = [(factor, Array::from_slice(&[0f32, 0.], &[2, 1]))]
+            .into_iter()
+            .collect();
+        assert!(assert_resume_surface_matches(&changed, &expected).is_err());
+        let req = request(1, 2, 4);
+        let mut meta = std::collections::BTreeMap::from([
+            (RESUME_RANK.into(), req.config.rank.to_string()),
+            (RESUME_ALPHA.into(), req.config.alpha.to_string()),
+            (RESUME_NOISE_SCHEME.into(), "2".into()),
+        ]);
+        assert!(!validate_anima_resume_metadata(&req, 1, &expected, &meta).unwrap());
+        meta.insert(RESUME_ALPHA.into(), (req.config.alpha + 1.0).to_string());
+        assert!(validate_anima_resume_metadata(&req, 1, &expected, &meta).is_err());
+    }
+
+    #[test]
+    fn legacy_resume_checks_the_same_step_exported_lora_scale() {
+        let mut req = request(1, 2, 2);
+        let temp = tempfile::tempdir().unwrap();
+        req.output_dir = temp.path().to_path_buf();
+        req.config.alpha = 4.0;
+        let params: LoraParams = [
+            (
+                std::rc::Rc::<str>::from("blocks.0.attn.lora_a"),
+                Array::from_slice(&[1.0f32; 4], &[2, 2]),
+            ),
+            (
+                std::rc::Rc::<str>::from("blocks.0.attn.lora_b"),
+                Array::from_slice(&[0.5f32; 4], &[2, 2]),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let companion = req
+            .output_dir
+            .join(intermediate_filename(&req.file_name, 1));
+        save_anima_lora(&params, &["blocks.0.attn".into()], 4.0, 2.0, &companion).unwrap();
+        assert!(validate_anima_resume_metadata(
+            &req,
+            1,
+            &params,
+            &std::collections::BTreeMap::new()
+        )
+        .unwrap());
+        req.config.alpha = 2.0;
+        assert!(validate_anima_resume_metadata(
+            &req,
+            1,
+            &params,
+            &std::collections::BTreeMap::new()
+        )
+        .is_err());
+        let mut zero_factors = params.clone();
+        zero_factors.insert(
+            std::rc::Rc::<str>::from("blocks.0.attn.lora_b"),
+            Array::zeros::<f32>(&[2, 2]).unwrap(),
+        );
+        save_anima_lora(
+            &zero_factors,
+            &["blocks.0.attn".into()],
+            2.0,
+            2.0,
+            &companion,
+        )
+        .unwrap();
+        assert!(validate_anima_resume_metadata(
+            &req,
+            1,
+            &zero_factors,
+            &std::collections::BTreeMap::new()
+        )
+        .is_err());
+    }
+
     #[test]
     fn resume_restore_asserts_full_target_surface() {
         let (_dit, _cond, params, _adapter, _tp, _blocks) = tiny_model_and_adapter();
