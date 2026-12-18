@@ -2053,6 +2053,10 @@ pub fn register_providers(
             .bindings
             .with_memory_registration(i2v_memory_strategy::i2v_14b::MEMORY_REGISTRATION)
             .with_memory_execution_registration(i2v_memory_strategy::i2v_14b::memory_execution());
+        vace_fun.bindings = vace_fun
+            .bindings
+            .with_memory_registration(i2v_memory_strategy::vace_fun::MEMORY_REGISTRATION)
+            .with_memory_execution_registration(i2v_memory_strategy::vace_fun::memory_execution());
     }
     registry
         .register_route(ti2v)

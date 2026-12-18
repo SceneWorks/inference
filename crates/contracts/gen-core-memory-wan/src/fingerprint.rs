@@ -88,7 +88,8 @@ pub(super) fn a14b_cell_tokens(
         WanI2vRoute::T2v14b => "wan2-2-t2v-a14b",
         WanI2vRoute::I2v14b => "wan2-2-i2v-a14b",
         WanI2vRoute::VaceFun
-            if backend == WanI2vBackend::Mlx && tier.precision == Precision::Bf16 =>
+            if tier.precision == Precision::Bf16
+                && (backend == WanI2vBackend::Mlx || tier.quant.is_none()) =>
         {
             "wan2-2-vace-fun-14b"
         }
@@ -137,7 +138,7 @@ pub fn weights_free_calibration_fingerprint(
 /// no filesystem at all, which is the whole point: weights-free contract derivation runs when weights
 /// are unavailable.
 ///
-/// The two A14B routes and the MLX VACE-Fun cells are served. Ti2V-5B's
+/// The two A14B routes and supported VACE-Fun cells are served. Ti2V-5B's
 /// weights-free fixture belongs to the per-crate `memory_strategy` modules.
 pub fn weights_free_contract(
     provider_id: &str,

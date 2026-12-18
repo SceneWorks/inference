@@ -2436,7 +2436,26 @@ fn mlx_vace_fun_calibration_is_source_sealed_and_disjoint() {
         structural.calibration.as_ref().unwrap().fingerprint,
         measured.fingerprint
     );
-    assert!(weights_free_contract(route.provider_id(), WanI2vBackend::Candle, &fixture).is_err());
+    let candle = WanI2vBackend::Candle;
+    let (_tmp, candle_spec) = vace_fun_fixture(candle, None);
+    let candle_prepared =
+        PreparedWanI2vMemory::prepare(&candle_spec, candle, route.provider_id()).unwrap();
+    assert_eq!(
+        candle_prepared
+            .contract
+            .calibration
+            .as_ref()
+            .unwrap()
+            .fingerprint,
+        "sc-22736-wan2-2-vace-fun-14b-candle-dense-v1"
+    );
+    assert!(weights_free_contract(route.provider_id(), candle, &fixture).is_ok());
+    assert!(weights_free_contract(
+        route.provider_id(),
+        candle,
+        &fixture.clone().with_quant(Quant::Q4)
+    )
+    .is_err());
     for quant in [Quant::Q4, Quant::Q8] {
         let free = weights_free_contract(
             route.provider_id(),
