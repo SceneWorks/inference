@@ -90,34 +90,7 @@ mod tests {
     /// (LSB-first nibbles). Returns `(wq [out, in/8] u32, scales [out, in/G], biases [out, in/G], affine
     /// grid [out, in])` — the exact packed-parts fixture the loaders consume plus the grid they reproduce.
     fn q4_packed(out_dim: usize, in_dim: usize) -> (Tensor, Tensor, Tensor, Vec<f32>) {
-        let dev = Device::Cpu;
-        let g = GROUP_SIZE;
-        let codes: Vec<u8> = (0..out_dim * in_dim)
-            .map(|i| ((i * 7 + i / 13) % 16) as u8)
-            .collect();
-        let groups = out_dim * in_dim / g;
-        let scales: Vec<f32> = (0..groups).map(|k| 0.0625 * (k as f32 + 1.0)).collect();
-        let biases: Vec<f32> = (0..groups).map(|k| -0.5 - 0.25 * k as f32).collect();
-        let gpr = in_dim / g;
-        let grid: Vec<f32> = (0..out_dim * in_dim)
-            .map(|i| {
-                let (row, col) = (i / in_dim, i % in_dim);
-                let k = row * gpr + col / g;
-                scales[k] * codes[i] as f32 + biases[k]
-            })
-            .collect();
-        let words: Vec<u32> = codes
-            .chunks_exact(8)
-            .map(|c| {
-                c.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (i, &q)| acc | ((q as u32 & 0xF) << (4 * i)))
-            })
-            .collect();
-        let wq = Tensor::from_vec(words, (out_dim, in_dim / 8), &dev).unwrap();
-        let s = Tensor::from_vec(scales, (out_dim, gpr), &dev).unwrap();
-        let b = Tensor::from_vec(biases, (out_dim, gpr), &dev).unwrap();
-        (wq, s, b, grid)
+        candle_gen::testkit::q4_packed(out_dim, in_dim, GROUP_SIZE)
     }
 
     /// `linear_detect` fires the **packed** path on the real Wan DiT `attn1.to_out.0` key layout (the
