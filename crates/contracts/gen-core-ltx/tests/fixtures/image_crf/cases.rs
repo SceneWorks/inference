@@ -1,6 +1,7 @@
 // Shared source-defined image cases and captured upstream outputs, used by both backend tests.
 #[derive(Clone, Copy)]
 pub struct Case {
+    pub reference_name: &'static str,
     pub width: u32,
     pub height: u32,
     pub crf: u8,
@@ -33,6 +34,7 @@ impl Case {
 
 pub const CASES: [Case; 4] = [
     Case {
+        reference_name: "odd_chroma_crf18.rgb",
         width: 65,
         height: 49,
         crf: 18,
@@ -40,6 +42,7 @@ pub const CASES: [Case; 4] = [
         golden: include_bytes!("odd_chroma_crf18.rgb"),
     },
     Case {
+        reference_name: "odd_chroma_crf33.rgb",
         width: 65,
         height: 49,
         crf: 33,
@@ -47,6 +50,7 @@ pub const CASES: [Case; 4] = [
         golden: include_bytes!("odd_chroma_crf33.rgb"),
     },
     Case {
+        reference_name: "even_detail_crf18.rgb",
         width: 72,
         height: 56,
         crf: 18,
@@ -54,6 +58,7 @@ pub const CASES: [Case; 4] = [
         golden: include_bytes!("even_detail_crf18.rgb"),
     },
     Case {
+        reference_name: "even_detail_crf33.rgb",
         width: 72,
         height: 56,
         crf: 33,
