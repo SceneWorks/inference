@@ -40,6 +40,9 @@ def fixture_receipt():
                       "reference_rgb_sha256": portrait["rgb_sha256"], "checkpoint": "reference",
                       "start_frame": start, "end_frame": start + 124,
                       "pcm_start": protection.sample_boundary(start), "pcm_end": protection.sample_boundary(start+124),
+                      "pcm_decoder_origin": 113600 if index else 0,
+                      "pcm_alignment_prefix": 267 if index else 0,
+                      "stage_residency": True, "stream_transformer_blocks": False,
                       "sampling": {"seed": 7546 if index else 7545, "steps": 50, "guidance": 1.0, "shift": 12.0},
                       "preview_indices": [0, 22, 46, 110] if index else [14, 48, 82, 106],
                       "state_digest": state, "reopened_digest": state, "parent_digest": "0" * 64 if index else None,
@@ -61,7 +64,8 @@ def fixture_receipt():
                                   "audio": {"sample_rate": 32_000, "channels": 2,
                                             "samples_per_channel": protection.sample_boundary(start+124)-protection.sample_boundary(start),
                                             "peak_abs": 0.5, "rms": math.sqrt((0.25+0.015625)/2)}}})
-    return {"schema_version": 1, "backend": "mlx", "quant": "q8", "checkpoint": "reference", **evidence.GEOMETRY,
+    return {"schema_version": 1, "backend": "mlx", "quant": "q8", "checkpoint": "reference",
+            "load_shape": "EagerMaterialization", **evidence.GEOMETRY,
             "reference": portrait, "takes": takes, "contact_sheet_sha256": "b" * 64}
 
 
@@ -83,6 +87,7 @@ class DialogueEvidence(unittest.TestCase):
         changes = [("completed_steps", list(range(1, 5))), ("parent_digest", "c" * 64),
                    ("reopened_digest", "c" * 64), ("prompt", "substitute"),
                    ("reference_rgb_sha256", "c" * 64), ("pcm_end", 278666),
+                   ("pcm_alignment_prefix", 0), ("pcm_decoder_origin", 113333),
                    ("adapter_digest", "f" * 64), ("observed_protection", None)]
         for key, value in changes:
             with self.subTest(key=key):
@@ -125,9 +130,11 @@ class DialogueEvidence(unittest.TestCase):
                 take["reference_rgb_sha256"] = data["reference"]["rgb_sha256"]
                 frames = take["metrics"]["audio"]["samples_per_channel"]
                 size = frames * 8
+                prefix = take["pcm_alignment_prefix"]
+                take["metrics"]["audio"]["rms"] = math.sqrt((0.25 + 0.015625) / 2 * (frames-prefix) / frames)
                 wav = (struct.pack("<4sI8sIHHIIHHH4sII4sI", b"RIFF", 50 + size, b"WAVEfmt ", 18, 3, 2, 32_000,
                                    256_000, 8, 32, 0, b"fact", 4, frames, b"data", size)
-                       + struct.pack("<ff", 0.5, -0.125) * frames)
+                       + bytes(prefix * 8) + struct.pack("<ff", 0.5, -0.125) * (frames-prefix))
                 (directory / f'{take["name"]}.wav').write_bytes(wav)
                 take["wav_sha256"] = evidence.digest(wav)
             receipt = directory / "dialogue_receipt.json"
@@ -140,6 +147,22 @@ class DialogueEvidence(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "whole WAV differs"):
                     evidence.verify_artifacts(directory, "mlx")
                 path.write_bytes(exact)
+            for take in data["takes"][1:]:
+                path = directory / f'{take["name"]}.wav'
+                aligned = path.read_bytes()
+                old_rms = take["metrics"]["audio"]["rms"]
+                stale = (aligned[:evidence.FLOAT_STEREO_WAV_HEADER]
+                         + struct.pack("<ff", 0.5, -0.125) * take["metrics"]["audio"]["samples_per_channel"])
+                path.write_bytes(stale)
+                take["wav_sha256"] = evidence.digest(stale)
+                take["metrics"]["audio"]["rms"] = math.sqrt((0.25+0.015625)/2)
+                receipt.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, "267-frame phase-alignment silence"):
+                    evidence.verify_artifacts(directory, "mlx")
+                path.write_bytes(aligned)
+                take["wav_sha256"] = evidence.digest(aligned)
+                take["metrics"]["audio"]["rms"] = old_rms
+                receipt.write_text(json.dumps(data))
             (directory / "dialogue_contact_sheet.png").write_bytes(sheet[:-1])
             with self.assertRaisesRegex(ValueError, "contact sheet differs"):
                 evidence.verify_artifacts(directory, "mlx")

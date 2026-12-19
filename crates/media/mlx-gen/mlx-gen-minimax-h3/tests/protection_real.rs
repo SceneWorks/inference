@@ -1055,6 +1055,20 @@ fn render_dialogue(
     let pcm_end = clock_boundary(start + u64::from(FRAMES), 32_000).unwrap();
     assert_eq!((audio.sample_rate, audio.channels), (32_000, 2));
     assert_eq!(audio.samples.len(), (pcm_end - pcm_start) as usize * 2);
+    // The child begins at frame 85, whose nearest 40 Hz audio latent is 142. The
+    // decoder starts at sample 113600 while the untrimmed frame interval starts at 113333.
+    // The corrected absolute-clock delivery must therefore prefix exactly 267 sample frames
+    // of alignment silence, without changing the full window's absolute sample count.
+    let decoder_origin = clock_boundary(start, 40).unwrap() * (32_000 / 40);
+    let alignment_prefix = (decoder_origin - pcm_start) as usize;
+    assert_eq!(alignment_prefix, if parent.is_some() { 267 } else { 0 });
+    assert!(
+        audio.samples[..alignment_prefix * 2]
+            .iter()
+            .all(|sample| sample.to_bits() == 0),
+        "{} is missing native phase-alignment silence",
+        take.name
+    );
     let origin = parent.map_or(&frames[0], |previous| &previous.origin);
     let incoming = OVERLAP - REGENERATE;
     let previous = parent.map(|previous| (&previous.last_retained, incoming));
@@ -1084,6 +1098,9 @@ fn render_dialogue(
         "reference_rgb_sha256": digest_bytes(&reference.pixels),
         "elapsed_seconds": started.elapsed().as_secs_f64(), "start_frame": start,
         "end_frame": start + u64::from(FRAMES), "pcm_start": pcm_start, "pcm_end": pcm_end,
+        "pcm_decoder_origin": decoder_origin, "pcm_alignment_prefix": alignment_prefix,
+        "stage_residency": req.memory.as_ref().unwrap().stage_residency,
+        "stream_transformer_blocks": req.memory.as_ref().unwrap().stream_transformer_blocks,
         "state_digest": hex(original_digest), "reopened_digest": hex(state.digest()),
         "parent_digest": state.metadata().parent.map(hex), "weights_digest": hex(state.metadata().weights),
         "checkpoint": state.metadata().checkpoint, "sampling": sampling,
@@ -1124,6 +1141,9 @@ fn h3_native_dialogue_real() {
         pixels: resized.into_raw(),
     };
     let (spec, _) = proof_spec(&output);
+    // The accepted staged-resident long-chain run uses eager materialization of each
+    // stage's owners, rather than the deferred shape used by block-window proofs.
+    let spec = spec.with_load_shape(mlx_gen::gen_core::LoadShape::EagerMaterialization);
     let generator = mlx_gen_minimax_h3::load(&spec).expect("load authenticated Q8 MiniMax-H3");
     assert!(matches!(
         mlx_rs::Stream::task_local_or_default()
@@ -1190,6 +1210,7 @@ fn h3_native_dialogue_real() {
     .unwrap();
     let receipt = json!({
         "schema_version": 1, "backend": "mlx", "quant": "q8", "checkpoint": "reference",
+        "load_shape": format!("{:?}", spec.load_shape),
         "width": WIDTH, "height": HEIGHT, "frames": FRAMES, "fps": 24, "steps": DIALOGUE_STEPS,
         "overlap_frames": OVERLAP, "regenerate_frames": REGENERATE, "audio_hold_frames": AUDIO_HOLD,
         "video_join_frame": FRAMES as usize - REGENERATE, "audio_join_frame": FRAMES as usize - OVERLAP + AUDIO_HOLD,

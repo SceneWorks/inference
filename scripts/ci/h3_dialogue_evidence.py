@@ -18,6 +18,8 @@ GEOMETRY = {"width": 384, "height": 224, "frames": 124, "fps": 24, "steps": 50,
             "overlap_frames": 39, "regenerate_frames": 17, "audio_hold_frames": 13,
             "video_join_frame": 107, "audio_join_frame": 98, "audio_join_sample": 130667}
 TAKES = ("parent", "control", "protected")
+CHILD_ALIGNMENT_PREFIX = 267
+FLOAT_STEREO_WAV_HEADER = 58
 
 
 def digest(data: bytes) -> str:
@@ -96,7 +98,8 @@ def verify_execution(take: dict, name: str) -> None:
 
 
 def verify_receipt(receipt: dict, backend: str) -> dict:
-    expected = {"schema_version": 1, "backend": "mlx", "quant": "q8", "checkpoint": "reference", **GEOMETRY}
+    expected = {"schema_version": 1, "backend": "mlx", "quant": "q8", "checkpoint": "reference",
+                "load_shape": "EagerMaterialization", **GEOMETRY}
     if backend != "mlx" or not isinstance(receipt, dict) or any(receipt.get(k) != v for k, v in expected.items()):
         raise ValueError("H3 dialogue receipt does not match registered Q8 Reference geometry and clocks")
     reference = receipt.get("reference")
@@ -117,6 +120,9 @@ def verify_receipt(receipt: dict, backend: str) -> dict:
                     "reference_rgb_sha256": reference["rgb_sha256"], "checkpoint": "reference",
                     "start_frame": start, "end_frame": end, "pcm_start": protection.sample_boundary(start),
                     "pcm_end": protection.sample_boundary(end),
+                    "pcm_decoder_origin": 113600 if index else 0,
+                    "pcm_alignment_prefix": CHILD_ALIGNMENT_PREFIX if index else 0,
+                    "stage_residency": True, "stream_transformer_blocks": False,
                     "sampling": {"seed": 7545 if index == 0 else 7546, "steps": 50, "guidance": 1.0, "shift": 12.0},
                     "preview_indices": [14, 48, 82, 106] if index == 0 else [0, 22, 46, 110]}
         if (not isinstance(take, dict) or any(take.get(k) != v for k, v in expected.items())
@@ -157,7 +163,16 @@ def verify_artifacts(directory: Path, backend: str) -> dict:
     decode_rgb_png(sheet, 768, 336, "H3 dialogue contact sheet")
     for take in receipt["takes"]:
         wav = directory / f'{take["name"]}.wav'
-        if digest(wav.read_bytes()) != take["wav_sha256"]:
+        raw = wav.read_bytes()
+        if digest(raw) != take["wav_sha256"]:
             raise ValueError("H3 dialogue whole WAV differs from the take receipt")
+        # The exact second-window audio origin is 267 sample frames later than its nominal
+        # video boundary. The corrected native delivery inserts positive-zero float PCM for
+        # that interval in both channels. Check the bytes separately from the overall digest
+        # and waveform metrics so a stale unaligned render with the same count cannot pass.
+        if take["name"] != "parent":
+            prefix_end = FLOAT_STEREO_WAV_HEADER + CHILD_ALIGNMENT_PREFIX * 8
+            if raw[FLOAT_STEREO_WAV_HEADER:prefix_end] != bytes(CHILD_ALIGNMENT_PREFIX * 8):
+                raise ValueError("H3 dialogue whole child WAV lacks the 267-frame phase-alignment silence")
         protection.verify_wav(wav, take["metrics"]["audio"])
     return evidence
