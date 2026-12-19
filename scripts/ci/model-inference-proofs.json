@@ -43566,12 +43566,12 @@
         },
         {
           "slot": "instantid-face-analysis-models",
-          "role": "tensor-input",
+          "role": "model-weights",
           "readers": [
-            "candle-core::safetensors::load"
+            "candle-gen-face::load_on/weights"
           ],
           "minimum_collections": 1,
-          "minimum_items": 1,
+          "minimum_items": 2,
           "required_grade": "reader-binding",
           "scope": "case"
         },
@@ -43760,12 +43760,12 @@
         },
         {
           "slot": "instantid-face-analysis-models",
-          "role": "tensor-input",
+          "role": "model-weights",
           "readers": [
-            "candle-core::safetensors::load"
+            "candle-gen-face::load_on/weights"
           ],
           "minimum_collections": 1,
-          "minimum_items": 1,
+          "minimum_items": 2,
           "required_grade": "reader-binding",
           "scope": "case"
         },
