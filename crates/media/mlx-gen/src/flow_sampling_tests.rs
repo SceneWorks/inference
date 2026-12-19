@@ -202,10 +202,11 @@ fn actual_factories_match_epoch_cadence_including_er_history_and_zero_windows() 
             &[0.0][..],
             &[0.0, 0.0][..],
             &[1.0, 1.0, 0.0][..],
+            &[0.0, 1.0, 1.0, 0.5, 0.0][..],
         ] {
             let expected = solver.logical_epochs(sigmas).unwrap();
             let mut seen = Vec::new();
-            solver
+            let output = solver
                 .boxed::<CpuLatentOps>()
                 .sample(
                     &CpuLatentOps,
@@ -219,6 +220,11 @@ fn actual_factories_match_epoch_cadence_including_er_history_and_zero_windows() 
                     0,
                 )
                 .unwrap();
+            assert!(
+                output.iter().all(|v| v.is_finite()),
+                "{} {sigmas:?}: {output:?}",
+                solver.name()
+            );
             assert_eq!(
                 seen,
                 expected.iter().map(|e| e.sigma).collect::<Vec<_>>(),

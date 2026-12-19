@@ -53,9 +53,8 @@ impl Wan14b {
     ) -> Result<()> {
         if low.applied + high.applied == 0 {
             return Err(Error::Msg(format!(
-                "{}: {} LoRA file(s) matched no module across either expert — check the format \
-                 (expected PEFT `lora_A/B` or kohya `lora_down/up`, `diffusion_model.`-prefixed Wan \
-                 module names)",
+                "{}: {} adapter file(s) matched no module across either expert — check the format \
+                 (PEFT `lora_A/B` or kohya `lora_down/up`, `diffusion_model.`-prefixed Wan module names)",
                 self.descriptor.id,
                 self.adapters.len()
             )));

@@ -2094,6 +2094,7 @@ impl<'r> SdxlMode<'r> {
         mask: Option<&'r Image>,
         control_count: usize,
         is_accel: bool,
+        req_strength: Option<f32>,
     ) -> Self {
         if let Some((image, strength)) = reference {
             if uses_ip_reference(
@@ -2109,6 +2110,7 @@ impl<'r> SdxlMode<'r> {
                 };
             }
             if !is_accel {
+                let strength = strength.or(req_strength);
                 return match mask {
                     Some(mask) => Self::Inpaint {
                         image,
@@ -2216,6 +2218,7 @@ fn prepare_conditioning<'r, 'h>(
         request.mask,
         request.control_reqs.len(),
         request.sampling.route().is_acceleration(),
+        req.strength,
     );
     let guidance = match mode {
         SdxlMode::Ip { image, scale } => SdxlGuidance::Ip {
@@ -2723,9 +2726,8 @@ fn decode_phase(
 }
 
 impl Sdxl {
-    /// Extract the single img2img init image + its strength from the request's conditioning (the
-    /// per-reference strength wins over `req.strength`). SDXL img2img conditions on exactly one init
-    /// image, so more than one `Reference` is an error.
+    /// Extract the single reference and its per-image strength. The resolved mode determines
+    /// whether request-level strength is an img2img fallback or the per-image IP scale applies.
     fn resolve_reference<'a>(
         &self,
         req: &'a GenerationRequest,
@@ -2839,7 +2841,7 @@ pub(crate) fn validate_low_res_start_request(
     let reference = reference_inputs(req)?;
     let run_sigmas = match reference {
         Some((_, strength_opt)) => {
-            let raw_strength = strength_opt.unwrap_or(DEFAULT_STRENGTH);
+            let raw_strength = strength_opt.or(req.strength).unwrap_or(DEFAULT_STRENGTH);
             let start = mlx_gen::gen_core::resolve_img2img_init_time_step(
                 full_sigmas.len().saturating_sub(1),
                 Some(raw_strength),
@@ -2941,7 +2943,7 @@ fn compile_sdxl_for_mode(
     let true_init_strength = if is_ip {
         None
     } else {
-        reference.map(|(_, strength)| strength)
+        reference.map(|(_, strength)| strength.or(req.strength))
     };
 
     let (run_sigmas, executed_steps, capture_sigma, sampler_name): (
@@ -3311,41 +3313,49 @@ mod tests {
         let mask = Image::default();
         let reference = Some((&image, Some(0.4)));
         assert!(matches!(
-            SdxlMode::resolve(true, None, None, 0, false),
+            SdxlMode::resolve(true, None, None, 0, false, None),
             SdxlMode::Txt2Img
         ));
         assert!(matches!(
-            SdxlMode::resolve(false, None, None, 2, true),
+            SdxlMode::resolve(false, None, None, 2, true, None),
             SdxlMode::Control { init: None }
         ));
         // Loaded IP weights + a bare Reference: the image prompt, its strength the IP scale.
         assert!(matches!(
-            SdxlMode::resolve(true, reference, None, 0, false),
+            SdxlMode::resolve(true, reference, None, 0, false, None),
             SdxlMode::Ip { scale, .. } if scale == 0.4
         ));
         assert!(matches!(
-            SdxlMode::resolve(true, Some((&image, None)), None, 0, false),
+            SdxlMode::resolve(true, Some((&image, None)), None, 0, false, None),
             SdxlMode::Ip { scale, .. } if scale == IP_DEFAULT_SCALE
+        ));
+        assert!(matches!(
+            SdxlMode::resolve(true, Some((&image, None)), None, 0, false, Some(0.9)),
+            SdxlMode::Ip { scale, .. } if scale == IP_DEFAULT_SCALE
+        ));
+        assert!(matches!(
+            SdxlMode::resolve(false, Some((&image, None)), None, 0, false, Some(0.9)),
+            SdxlMode::Img2Img { strength: Some(s), .. } if s == 0.9
         ));
         // Without IP weights the Reference is the init.
         assert!(matches!(
-            SdxlMode::resolve(false, reference, None, 0, false),
+            SdxlMode::resolve(false, reference, None, 0, false, None),
             SdxlMode::Img2Img { strength: Some(s), .. } if s == 0.4
         ));
         // A mask or a control owns the request even with IP weights loaded.
         assert!(matches!(
-            SdxlMode::resolve(true, reference, Some(&mask), 0, false),
+            SdxlMode::resolve(true, reference, Some(&mask), 0, false, None),
             SdxlMode::Inpaint { strength: Some(s), .. } if s == 0.4
         ));
         assert!(matches!(
-            SdxlMode::resolve(true, reference, None, 1, false),
+            SdxlMode::resolve(true, reference, None, 1, false, None),
             SdxlMode::Control { init: Some(_) }
         ));
         // Acceleration is txt2img-only: its Reference is refused by `validate_image_roles` and is
         // never an init here.
         assert!(validate_image_roles("lightning", true, false, true, false).is_err());
         assert!(matches!(
-            SdxlMode::resolve(false, reference, None, 0, true),
+            SdxlMode::resolve(false, reference, None, 0, true, None),
             SdxlMode::Txt2Img
         ));
         // A Mask needs its Reference, and never combines with Control.
@@ -4424,7 +4434,7 @@ pub(crate) fn reference_inputs(req: &GenerationRequest) -> Result<Option<(&Image
                         .into(),
                 ));
             }
-            reference = Some((image, strength.or(req.strength)));
+            reference = Some((image, *strength));
         }
     }
     if reference.is_none() && req.conditioning.is_empty() {

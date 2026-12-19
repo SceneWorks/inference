@@ -247,9 +247,9 @@ impl AlphaSchedule {
             let t = if n <= 1 {
                 0.0
             } else {
-                i as f32 / (n - 1) as f32
+                i as f64 / (n - 1) as f64
             };
-            let v = a + (b - a) * t as f64;
+            let v = a + (b - a) * t;
             let beta = (v * v) as f32;
             acc *= 1.0 - beta;
             alphas_cumprod.push(acc);

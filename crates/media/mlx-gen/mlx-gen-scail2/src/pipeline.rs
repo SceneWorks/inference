@@ -72,7 +72,7 @@ pub(crate) fn route_scail2() -> gen_core::RouteRecord {
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {
-                samplers: vec!["unipc", "dpm++"],
+                samplers: vec!["uni_pc", "dpmpp_2m", "unipc", "dpm++"],
                 schedulers: Vec::new(),
                 guidance_methods: Vec::new(),
                 supports_guidance: true,
@@ -172,7 +172,7 @@ pub(crate) fn route_scail2() -> gen_core::RouteRecord {
         defaults: gen_core::RouteDefaults {
             steps: Some(DEFAULT_STEPS),
             guidance: Some(DEFAULT_GUIDANCE),
-            sampler: Some("unipc"),
+            sampler: Some("uni_pc"),
             schedule: None,
             shift: Some(DEFAULT_SHIFT),
             strength: None,
@@ -891,7 +891,7 @@ fn scail2_job<'a>(
         steps: req.steps.unwrap_or(DEFAULT_STEPS) as usize,
         shift: req.scheduler_shift.unwrap_or(DEFAULT_SHIFT),
         guidance: req.guidance.unwrap_or(DEFAULT_GUIDANCE),
-        sampler: SolverKind::from_name(req.sampler.as_deref().unwrap_or("unipc")),
+        sampler: SolverKind::from_name(req.sampler.as_deref().unwrap_or("uni_pc")),
         fps: req.fps.unwrap_or(DEFAULT_FPS),
         segment_len: SEGMENT_LEN,
         segment_overlap: SEGMENT_OVERLAP,
@@ -1141,7 +1141,7 @@ mod tests {
             "expected a count-range rejection, got: {err}"
         );
 
-        // Unadvertised sampler (scail2 advertises only `unipc` / `dpm++`); count == 1 so the sampler is
+        // Unadvertised sampler (scail2 advertises two curated samplers and their legacy spellings); count == 1 so the sampler is
         // the failing check.
         let bad_sampler = GenerationRequest {
             width: 0,

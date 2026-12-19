@@ -1560,7 +1560,7 @@ impl T2iModel {
         let last_hidden = hidden.take_axis(Array::from_slice(&[s - 1], &[1]), 1)?;
         let logits = self.backbone.lm_head(&last_hidden)?;
         let vocab = logits.shape()[2];
-        let last = logits.reshape(&[vocab])?;
+        let last = logits.reshape(&[vocab])?.as_dtype(Dtype::Float32)?;
         let img_temporal = (*t.iter().max().unwrap_or(&0) + 1) as usize;
         Ok((cache, last, img_temporal))
     }
@@ -2112,7 +2112,11 @@ impl T2iModel {
         let last_hidden = hs.take_axis(Array::from_slice(&[n_img], &[1]), 1)?;
         let logits = self.backbone.lm_head(&last_hidden)?;
         let vocab = logits.shape()[2];
-        let last = logits.reshape(&[vocab])?.as_slice::<f32>().to_vec();
+        let last = logits
+            .reshape(&[vocab])?
+            .as_dtype(Dtype::Float32)?
+            .as_slice::<f32>()
+            .to_vec();
         Ok((last, t_idx + 2))
     }
 

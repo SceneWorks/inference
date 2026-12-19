@@ -22,8 +22,6 @@ use crate::array::host_i32;
 use crate::attention::{AttentionOp, AttnMask, AttnPolicy};
 use crate::exec_policy::MlxExecPolicy;
 use crate::nn::{gelu_exact, gelu_quick, TokenEmbedding};
-use crate::quant::DEFAULT_GROUP_SIZE;
-use crate::towers::t5::quantize_token_embedding;
 use crate::weights::{join, Weights};
 use crate::{Error, Result};
 use gen_core::exec_policy::ExecPolicy as _;
@@ -478,8 +476,8 @@ impl ClipTextTower {
     /// Quantize every projection (and optionally token/position embeddings, as FLUX does).
     pub fn quantize(&mut self, bits: i32, quantize_embeddings: bool) -> Result<()> {
         if quantize_embeddings {
-            quantize_token_embedding(&mut self.token_embedding, bits, DEFAULT_GROUP_SIZE)?;
-            quantize_token_embedding(&mut self.position_embedding, bits, DEFAULT_GROUP_SIZE)?;
+            self.token_embedding.quantize(bits, true)?;
+            self.position_embedding.quantize(bits, true)?;
         }
         for layer in &mut self.layers {
             for proj in layer.projections_mut() {
