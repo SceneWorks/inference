@@ -423,6 +423,7 @@ name = "candle-audio-yue"
 version = "0.0.0"
 dependencies = [
  "candle-audio",
+ "candle-layers",
  "candle-llm",
  "candle-nn",
  "regex",
