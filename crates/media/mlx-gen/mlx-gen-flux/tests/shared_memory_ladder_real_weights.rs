@@ -1,7 +1,8 @@
 //! SC-15514 serial real-Metal evidence runner for the exact cached FLUX.1-dev MLX Q4 artifact.
 //!
-//! This test never downloads weights and runs exactly one independently selected arm per process.
-//! Run the Resident arm first so later arms can compare against its persisted RGB output:
+//! This test never downloads weights and measures one independently selected arm per process,
+//! after a discarded windowed request on a separate generator. The measured generator is fresh;
+//! its allocator process is warmed. Run the Resident arm first so later arms can compare against its persisted RGB output:
 //!
 //! ```text
 //! FLUX1_LADDER_ROOT=/path/to/snapshots/323fd12d79f78ad444e882e8d8e871914584f2b9/q4 \
@@ -632,6 +633,13 @@ fn exact_q4_shared_memory_ladder_arm() {
         )
         .expect("optimized arm remains bound to the exact calibrated key");
     }
+    // Every independently dispatched arm receives the same allocator warmup on a fresh
+    // deferred generator. The following selected generator is a fresh load in a warmed process.
+    {
+        let (warmup, _) = load_measured(&spec(&root, Arm::Rung4));
+        let _ = run_success(warmup.as_ref(), Arm::Rung4);
+    }
+    clear_cache();
     let (generator, load) = load_measured(&arm_spec);
 
     if arm.is_terminal() {

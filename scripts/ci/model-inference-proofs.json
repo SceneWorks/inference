@@ -189386,7 +189386,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::deferred_true_v2_executes_resident_requests@6f3a12714bbbdc18595eccf101ed3c949ba20ac0b6d629375e882ba36c9c1351",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::deferred_true_v2_executes_resident_requests@110df80b94d08953ceeee129347ff80d0cc40717ee07ddfb42fd6c1eec868677",
       "requirements": [
         {
           "slot": "external-model-directory-collections",
@@ -189481,7 +189481,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_ladder_composes_with_the_pid_decode_domain@6f3a12714bbbdc18595eccf101ed3c949ba20ac0b6d629375e882ba36c9c1351",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_ladder_composes_with_the_pid_decode_domain@110df80b94d08953ceeee129347ff80d0cc40717ee07ddfb42fd6c1eec868677",
       "requirements": [
         {
           "slot": "external-model-directory-collections",
@@ -189618,7 +189618,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_ladder_covers_single_and_multi_edit_routes@6f3a12714bbbdc18595eccf101ed3c949ba20ac0b6d629375e882ba36c9c1351",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_ladder_covers_single_and_multi_edit_routes@110df80b94d08953ceeee129347ff80d0cc40717ee07ddfb42fd6c1eec868677",
       "requirements": [
         {
           "slot": "external-model-directory-collections",
@@ -189710,7 +189710,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_ladder_runs_the_exact_true_v2_family_artifact@6f3a12714bbbdc18595eccf101ed3c949ba20ac0b6d629375e882ba36c9c1351",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_ladder_runs_the_exact_true_v2_family_artifact@110df80b94d08953ceeee129347ff80d0cc40717ee07ddfb42fd6c1eec868677",
       "requirements": [
         {
           "slot": "external-model-directory-collections",
@@ -189802,7 +189802,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_shared_ladder_reduces_request_peak_and_preserves_output@6f3a12714bbbdc18595eccf101ed3c949ba20ac0b6d629375e882ba36c9c1351",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-flux2/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_shared_ladder_reduces_request_peak_and_preserves_output@110df80b94d08953ceeee129347ff80d0cc40717ee07ddfb42fd6c1eec868677",
       "requirements": [
         {
           "slot": "external-model-directory-collections",
@@ -236455,7 +236455,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-pulid/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::ladder_preserves_identity_quality_and_reduces_request_peak@2f1b958a12079f16e8511f446e8a3050d30003afca6e8246317cc714309c2226"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-pulid/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::ladder_preserves_identity_quality_and_reduces_request_peak@b9540d4be07b76e9903e7ad1ebc65dbcf4f90fdf84041e8ef3b52255fd379691"
     }
   },
   {
@@ -261678,7 +261678,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_ladder_executes_single_reference_img2img@b51cef4359d29979dd093f8aab03cce54dc841833c99709c02b00459ee083c50"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_ladder_executes_single_reference_img2img@e1c40ee2107d978c6fa3c395ed0e08845f7e67d0781fea5efcfec4f0b5ab8571"
     }
   },
   {
@@ -261828,7 +261828,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_shared_ladder_reduces_peak_and_preserves_output@b51cef4359d29979dd093f8aab03cce54dc841833c99709c02b00459ee083c50"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::full_shared_ladder_reduces_peak_and_preserves_output@e1c40ee2107d978c6fa3c395ed0e08845f7e67d0781fea5efcfec4f0b5ab8571"
     }
   },
   {
@@ -261981,7 +261981,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::structurally_admitted_variants_reduce_peak_and_preserve_output@b51cef4359d29979dd093f8aab03cce54dc841833c99709c02b00459ee083c50"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::structurally_admitted_variants_reduce_peak_and_preserve_output@e1c40ee2107d978c6fa3c395ed0e08845f7e67d0781fea5efcfec4f0b5ab8571"
     }
   },
   {
@@ -266315,7 +266315,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::attention_chunking_is_measured_against_the_rung_two_top@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::attention_chunking_is_measured_against_the_rung_two_top@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -266410,7 +266410,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::attention_chunking_is_measured_at_the_unet_seam@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::attention_chunking_is_measured_at_the_unet_seam@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "unet-weights",
@@ -266458,7 +266458,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::decode_tile_mechanism_sweep@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::decode_tile_mechanism_sweep@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -266553,7 +266553,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::every_catalog_entry_loads_and_publishes_the_ladder@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::every_catalog_entry_loads_and_publishes_the_ladder@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -266648,7 +266648,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::identical_requests_reproduce_once_the_allocator_has_settled@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::identical_requests_reproduce_once_the_allocator_has_settled@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -266743,7 +266743,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::layerwise_decode_clears_the_bar_across_the_advertised_output_range@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::layerwise_decode_clears_the_bar_across_the_advertised_output_range@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -266838,7 +266838,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::layerwise_decode_is_priced_at_the_request_level@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::layerwise_decode_is_priced_at_the_request_level@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -266933,7 +266933,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::rung_four_preconditions_fail_closed_on_real_weights@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::rung_four_preconditions_fail_closed_on_real_weights@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -267028,7 +267028,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::staged_residency_bounds_the_request_peak_and_preserves_output@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::staged_residency_bounds_the_request_peak_and_preserves_output@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -267123,7 +267123,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_end_to_end_reassembly_reproduces_the_real_generate_peak@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_end_to_end_reassembly_reproduces_the_real_generate_peak@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -267218,7 +267218,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_full_ladder_renders_under_a_memory_cap@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_full_ladder_renders_under_a_memory_cap@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -267313,7 +267313,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_published_window_domain_is_enforced_and_reachable_on_the_production_path@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_published_window_domain_is_enforced_and_reachable_on_the_production_path@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -267408,7 +267408,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_rejected_rungs_are_refused_by_the_production_path@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_rejected_rungs_are_refused_by_the_production_path@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -267503,7 +267503,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_unet_has_eleven_windowable_sub_stacks_at_two_depths@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_unet_has_eleven_windowable_sub_stacks_at_two_depths@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "unet-weights",
@@ -267551,7 +267551,7 @@
     },
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::transformer_window_sweep_and_streamed_output_identity@60e578809402d4a6fc8206b247e2232ae1826632661d4c9167b21807b5d59d3f",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::transformer_window_sweep_and_streamed_output_identity@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
       "requirements": [
         {
           "slot": "sdxl-bpe-tokenizer-assets",
@@ -278467,7 +278467,7 @@
               "slot": "actually-consumed-base-no-runtime-merge"
             }
           ],
-          "source_identity": "crates/media/mlx-gen/mlx-gen-sensenova/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::serial_resident_attention_and_rung4@730c8904c08dc90b2ad546fd6fb1ecb94a5fd878b91d890ada839929edf0d6d2/captured-no-runtime-merge"
+          "source_identity": "crates/media/mlx-gen/mlx-gen-sensenova/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::serial_resident_attention_and_rung4@e867ceeb810b73bc933e8edfc5393c43be852e3f9a9b729fd7cd98cf6c20e64a/captured-no-runtime-merge"
         },
         {
           "additional_observed_readers": [
@@ -278505,7 +278505,7 @@
               "slot": "actually-consumed-runtime-distill-lora"
             }
           ],
-          "source_identity": "crates/media/mlx-gen/mlx-gen-sensenova/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::serial_resident_attention_and_rung4@730c8904c08dc90b2ad546fd6fb1ecb94a5fd878b91d890ada839929edf0d6d2/captured-runtime-merge-planned"
+          "source_identity": "crates/media/mlx-gen/mlx-gen-sensenova/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::serial_resident_attention_and_rung4@e867ceeb810b73bc933e8edfc5393c43be852e3f9a9b729fd7cd98cf6c20e64a/captured-runtime-merge-planned"
         }
       ],
       "requirements": [
@@ -278544,7 +278544,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sensenova/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::serial_resident_attention_and_rung4@730c8904c08dc90b2ad546fd6fb1ecb94a5fd878b91d890ada839929edf0d6d2"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sensenova/tests/shared_memory_ladder_real_weights.rs::shared_memory_ladder_real_weights::serial_resident_attention_and_rung4@e867ceeb810b73bc933e8edfc5393c43be852e3f9a9b729fd7cd98cf6c20e64a"
     }
   },
   {
@@ -319642,5 +319642,405 @@
       "source_identity": "crates/llm/mlx-llm/src/provider/tests.rs::provider::tests::sequence_logits_streams_long_text_rows_without_materializing_full_vocab_matrix",
       "requirements": []
     }
+  },
+  {
+    "package": "mlx-gen-sdxl",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "memory_ladder_real_weights::allocator_position_windowed_small",
+    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
+    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
+    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_windowed_small@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
+      "requirements": [
+        {
+          "slot": "sdxl-bpe-tokenizer-assets",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-1-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-2-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "unet-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "vae-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ],
+      "reader_roles": {
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
+        "mlx-gen::Weights::from_file": "model-weights"
+      }
+    },
+    "required_environment": [
+      "SDXL_ALLOCATOR_Q8"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "SDXL_ALLOCATOR_Q8",
+        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sdxl",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "memory_ladder_real_weights::allocator_position_unwindowed_small",
+    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
+    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
+    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_unwindowed_small@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
+      "requirements": [
+        {
+          "slot": "sdxl-bpe-tokenizer-assets",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-1-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-2-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "unet-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "vae-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ],
+      "reader_roles": {
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
+        "mlx-gen::Weights::from_file": "model-weights"
+      }
+    },
+    "required_environment": [
+      "SDXL_ALLOCATOR_Q8"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "SDXL_ALLOCATOR_Q8",
+        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sdxl",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "memory_ladder_real_weights::allocator_position_windowed_control",
+    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
+    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
+    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_windowed_control@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
+      "requirements": [
+        {
+          "slot": "sdxl-bpe-tokenizer-assets",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-1-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-2-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "unet-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "vae-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ],
+      "reader_roles": {
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
+        "mlx-gen::Weights::from_file": "model-weights"
+      }
+    },
+    "required_environment": [
+      "SDXL_ALLOCATOR_Q8"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "SDXL_ALLOCATOR_Q8",
+        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sdxl",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "memory_ladder_real_weights::allocator_position_unwindowed_control",
+    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
+    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
+    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_unwindowed_control@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
+      "requirements": [
+        {
+          "slot": "sdxl-bpe-tokenizer-assets",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-1-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-2-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "unet-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "vae-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ],
+      "reader_roles": {
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
+        "mlx-gen::Weights::from_file": "model-weights"
+      }
+    },
+    "required_environment": [
+      "SDXL_ALLOCATOR_Q8"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "SDXL_ALLOCATOR_Q8",
+        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
+      }
+    ]
   }
 ]
