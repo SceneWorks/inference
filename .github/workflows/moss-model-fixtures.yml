@@ -68,7 +68,7 @@ jobs:
           fi
       - name: Cache Cargo and pinned native dependencies
         id: cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: moss-cpu-fixture-${{ matrix.backend }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -120,7 +120,7 @@ jobs:
           fi
       - name: Cache Cargo and pinned native dependencies
         id: cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: moss-metal-fixture
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -183,7 +183,7 @@ jobs:
             exit "$rc"
           fi
       - name: Cache Cargo and pinned native dependencies
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: llm-decoder-fixture-${{ matrix.backend }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -258,7 +258,7 @@ jobs:
       # No `save-if: main`, for the reason given on `windows-cuda`; cache-bin is off for the same
       # persistent-runner rustup.exe reason.
       - name: Cache Cargo and CUDA objects
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           cache-bin: "false"
       - name: Compile the MOSS lib test binary (no GPU execution)
