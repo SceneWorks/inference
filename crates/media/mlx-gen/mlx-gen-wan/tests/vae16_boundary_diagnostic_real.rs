@@ -16,7 +16,7 @@ const REVISION: &str = "991eb255c544bbb2e1f1e07da4355c2f0a5337b7";
 #[test]
 #[ignore = "SW-4724 fixed BF16 Wan z16 VAE write-bound diagnosis on MLX"]
 fn wan_z16_write_bound_diagnostic() {
-    let root = std::env::var_os("MLX_GEN_MODELS_ROOT").expect("provisioned model cache root");
+    let root = std::env::var_os("MODEL_PROOF_HUB_ROOT").expect("provisioned model cache root");
     let path = PathBuf::from(root)
         .join("models--SceneWorks--wan2.2-t2v-a14b-mlx/snapshots")
         .join(REVISION)

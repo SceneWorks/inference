@@ -282357,8 +282357,11 @@
           "slot": "wan-direct-weight-collections"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/tests/vae16_boundary_diagnostic_real.rs::vae16_boundary_diagnostic_real::wan_z16_write_bound_diagnostic@2fab4897955a124ee1d096f2c8a80bb53b3c908c023443c2283e7d39f4ae942a"
-    }
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/tests/vae16_boundary_diagnostic_real.rs::vae16_boundary_diagnostic_real::wan_z16_write_bound_diagnostic@3a6b16f239841e94e1866a745cfc5f4fe3cad6773cd9b67686517c4d90a97e38"
+    },
+    "required_environment": [
+      "MODEL_PROOF_HUB_ROOT"
+    ]
   },
   {
     "package": "mlx-gen-wan",
