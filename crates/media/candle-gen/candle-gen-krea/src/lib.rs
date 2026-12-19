@@ -1096,12 +1096,12 @@ impl KreaGenerator {
             (KREA_2_TURBO_ID, false, true) | (KREA_2_RAW_ID, true, false) => {
                 plan.check_load_spec(&self.file_pin_spec)?;
             }
-            (KREA_2_RAW_ID, false, true) if plan.chained_denoise_passes().is_some() => {
+            (KREA_2_RAW_ID, false, true) if raw_single_phase_plan_required(req) => {
                 plan.check_load_spec(&self.file_pin_spec)?;
             }
             _ => {
                 return Err(gen_core::Error::Unsupported(
-                    "Candle Krea planned execution supports ordinary Turbo and multi-phase Raw"
+                    "Candle Krea planned execution supports ordinary Turbo and ordinary or multi-phase Raw"
                         .into(),
                 ));
             }
@@ -9258,6 +9258,45 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             },
             ..request
         }));
+    }
+
+    #[test]
+    fn ordinary_raw_optimized_plan_reaches_native_planned_execution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = valid_directory_spec(tmp.path());
+        let registry = provider_registry().unwrap();
+        let generator = registry.load(KREA_2_RAW_ID, &spec).unwrap();
+        let request = GenerationRequest {
+            prompt: "a courtyard".into(),
+            width: 1024,
+            height: 1024,
+            steps: Some(4),
+            memory: Some(gen_core::GenerationMemory {
+                chunk_attention: true,
+                attention_chunk_size: Some(SUPPORTED_ATTENTION_CHUNK_SIZES[0]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plan = registry
+            .compile_render_plan(KREA_2_RAW_ID, &spec, &request)
+            .unwrap()
+            .unwrap();
+        request.cancel.cancel();
+        assert!(matches!(
+            generator.generate_planned_with_memory_execution(
+                &request,
+                &plan,
+                None,
+                None,
+                &mut |_| {}
+            ),
+            Err(gen_core::Error::Canceled)
+        ));
+        assert!(matches!(
+            generator.generate_planned_with_execution(&request, &plan, None, None, &mut |_| {}),
+            Err(gen_core::Error::Canceled)
+        ));
     }
 
     #[test]
