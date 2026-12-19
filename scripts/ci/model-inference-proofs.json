@@ -263011,7 +263011,7 @@
       "fixture_kind": "mixed",
       "requirements": [
         {
-          "minimum_collections": 3,
+          "minimum_collections": 2,
           "minimum_items": 1,
           "readers": [
             "mlx-gen::Weights::from_file"
@@ -263019,7 +263019,7 @@
           "required_grade": "reader-binding",
           "role": "model-weights",
           "scope": "case",
-          "slot": "clip-l-clip-g-and-all-index-selected-t5-shards"
+          "slot": "clip-l-and-clip-g-file-collections"
         },
         {
           "minimum_collections": 2,
@@ -263031,6 +263031,17 @@
           "role": "model-weights",
           "scope": "case",
           "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
         },
         {
           "minimum_collections": 1,
@@ -263166,7 +263177,7 @@
       "fixture_kind": "mixed",
       "requirements": [
         {
-          "minimum_collections": 3,
+          "minimum_collections": 2,
           "minimum_items": 1,
           "readers": [
             "mlx-gen::Weights::from_file"
@@ -263174,7 +263185,7 @@
           "required_grade": "reader-binding",
           "role": "model-weights",
           "scope": "case",
-          "slot": "clip-l-clip-g-and-all-index-selected-t5-shards"
+          "slot": "clip-l-and-clip-g-file-collections"
         },
         {
           "minimum_collections": 2,
@@ -263186,6 +263197,17 @@
           "role": "model-weights",
           "scope": "case",
           "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
         },
         {
           "minimum_collections": 1,
@@ -263321,7 +263343,7 @@
       "fixture_kind": "mixed",
       "requirements": [
         {
-          "minimum_collections": 3,
+          "minimum_collections": 2,
           "minimum_items": 1,
           "readers": [
             "mlx-gen::Weights::from_file"
@@ -263329,7 +263351,7 @@
           "required_grade": "reader-binding",
           "role": "model-weights",
           "scope": "case",
-          "slot": "clip-l-clip-g-and-all-index-selected-t5-shards"
+          "slot": "clip-l-and-clip-g-file-collections"
         },
         {
           "minimum_collections": 2,
@@ -263341,6 +263363,17 @@
           "role": "model-weights",
           "scope": "case",
           "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
         },
         {
           "minimum_collections": 1,
@@ -263476,7 +263509,7 @@
       "fixture_kind": "mixed",
       "requirements": [
         {
-          "minimum_collections": 3,
+          "minimum_collections": 2,
           "minimum_items": 1,
           "readers": [
             "mlx-gen::Weights::from_file"
@@ -263484,7 +263517,7 @@
           "required_grade": "reader-binding",
           "role": "model-weights",
           "scope": "case",
-          "slot": "clip-l-clip-g-and-all-index-selected-t5-shards"
+          "slot": "clip-l-and-clip-g-file-collections"
         },
         {
           "minimum_collections": 2,
@@ -263496,6 +263529,17 @@
           "role": "model-weights",
           "scope": "case",
           "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
         },
         {
           "minimum_collections": 1,
@@ -263631,7 +263675,7 @@
       "fixture_kind": "mixed",
       "requirements": [
         {
-          "minimum_collections": 3,
+          "minimum_collections": 2,
           "minimum_items": 1,
           "readers": [
             "mlx-gen::Weights::from_file"
@@ -263639,7 +263683,7 @@
           "required_grade": "reader-binding",
           "role": "model-weights",
           "scope": "case",
-          "slot": "clip-l-clip-g-and-all-index-selected-t5-shards"
+          "slot": "clip-l-and-clip-g-file-collections"
         },
         {
           "minimum_collections": 2,
@@ -263651,6 +263695,17 @@
           "role": "model-weights",
           "scope": "case",
           "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
         },
         {
           "minimum_collections": 1,
@@ -263786,7 +263841,7 @@
       "fixture_kind": "mixed",
       "requirements": [
         {
-          "minimum_collections": 3,
+          "minimum_collections": 2,
           "minimum_items": 1,
           "readers": [
             "mlx-gen::Weights::from_file"
@@ -263794,7 +263849,7 @@
           "required_grade": "reader-binding",
           "role": "model-weights",
           "scope": "case",
-          "slot": "clip-l-clip-g-and-all-index-selected-t5-shards"
+          "slot": "clip-l-and-clip-g-file-collections"
         },
         {
           "minimum_collections": 2,
@@ -263806,6 +263861,17 @@
           "role": "model-weights",
           "scope": "case",
           "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
         },
         {
           "minimum_collections": 1,
