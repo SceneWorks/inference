@@ -848,3 +848,364 @@ fn h3_native_long_chain_real() {
         .expect("Q8 fixture changed during the long-chain proof");
     println!("\nMODEL_INFERENCE_BODY_COMPLETED protection_real::h3_native_long_chain_real");
 }
+
+// SW-7567: compare speech with ordinary Studio sampling and a photographic reference.
+const DIALOGUE_STEPS: u32 = 50;
+const DIALOGUE_FRONT_STEP: usize = 25;
+const DIALOGUE_PARENT_PROMPT: &str = include_str!("fixtures/dialogue/parent.txt");
+const DIALOGUE_CHILD_PROMPT: &str = include_str!("fixtures/dialogue/child.txt");
+const DIALOGUE_REFERENCE: &[u8] =
+    include_bytes!("../../../../../docs/migration/evidence/sc-16956/pulid-reference.png");
+
+fn digest_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+struct DialogueTake {
+    state: H3CarryState,
+    origin: Image,
+    last_retained: Image,
+    preview: Vec<Image>,
+    receipt: Value,
+}
+
+fn dialogue_hold_receipt(
+    req: &GenerationRequest,
+    parent: &H3CarryState,
+    child: &H3CarryState,
+) -> Value {
+    use gen_core_testkit::long_chain::hash_rows;
+
+    // Compare rows after both states have gone through native persistence and reopening.
+    assert_restored(req, parent, child);
+    let geometry = child.metadata().geometry;
+    let plan = prepare(
+        req,
+        &geometry,
+        H3Checkpoint::Reference,
+        parent.metadata().weights,
+    )
+    .unwrap()
+    .unwrap();
+    let video = &plan.video_holds()[0];
+    let stride = geometry.video_features * geometry.video_rows_per_latent;
+    let audio = plan.audio_hold().unwrap();
+    let join = plan.join().expect("native continuation join");
+    let retained_parent_pcm = join.previous_audio_samples(32_000).unwrap();
+    let retained_child_pcm = join.incoming_audio_samples(32_000).unwrap();
+    let hash_audio = |state: &H3CarryState, head: bool| {
+        let (rows, count, span) = if head {
+            (
+                state.audio_head().unwrap(),
+                state.audio_head_latents(),
+                &audio.target,
+            )
+        } else {
+            (
+                state.audio_tail().unwrap(),
+                state.audio_tail_latents(),
+                &audio.source,
+            )
+        };
+        [0, 1].map(|channel| hash_rows(packed_audio(rows, count, channel, span)))
+    };
+    json!({
+        "video_source_range": [video.source.start, video.source.end],
+        "video_target_range": [video.target.start, video.target.end],
+        "video_source_sha256": hash_rows(&parent.video_tail()[video.source.start * stride..video.source.end * stride]),
+        "video_target_sha256": hash_rows(&child.video_head().unwrap()[video.target.start * stride..video.target.end * stride]),
+        "audio_source_range": [audio.source.start, audio.source.end],
+        "audio_target_range": [audio.target.start, audio.target.end],
+        "audio_source_sha256": hash_audio(parent, false),
+        "audio_target_sha256": hash_audio(child, true),
+        "scene_source_sha256": hash_rows(parent.scene_origin()),
+        "scene_target_sha256": hash_rows(child.scene_origin()),
+        "join": {
+            "start_frame": join.start_frame, "video_join_frame": join.video_join_frame,
+            "audio_join_frame": join.audio_join_frame,
+            "drop_previous_frames": join.drop_previous_frames,
+            "drop_incoming_frames": join.drop_incoming_frames,
+            "retained_parent_pcm": [retained_parent_pcm.start, retained_parent_pcm.end],
+            "retained_child_pcm": [retained_child_pcm.start, retained_child_pcm.end],
+        },
+    })
+}
+
+fn render_dialogue(
+    generator: &dyn Generator,
+    take: Take<'_>,
+    parent: Option<&DialogueTake>,
+    reference: &Image,
+    output: &Path,
+) -> DialogueTake {
+    use mlx_gen::gen_core::{Conditioning, GenerationMemory, Progress};
+    let captured = Arc::new(Mutex::new(None));
+    let mut req = request(
+        take.prompt,
+        take.seed,
+        H3Continuity {
+            input: parent.map(|previous| H3CarryInput {
+                state: previous.state.clone(),
+                overlap_frames: OVERLAP,
+                regenerate_frames: REGENERATE,
+                audio_hold_frames: AUDIO_HOLD,
+            }),
+            end: None,
+            capture: Some(capture(OVERLAP, OVERLAP, &captured)),
+        },
+    );
+    req.steps = Some(DIALOGUE_STEPS);
+    req.scheduler_shift = Some(12.0);
+    req.conditioning = vec![Conditioning::Reference {
+        image: reference.clone(),
+        strength: None,
+    }];
+    // Same staged-resident Q8 loading strategy as the long-chain proof. Each component is
+    // resident within its stage, avoiding the block-by-block reload from the network store.
+    req.memory = Some(GenerationMemory {
+        stage_residency: true,
+        ..Default::default()
+    });
+    req.extensions.h3_mut().protection = take.protection.clone().map(Box::new);
+    let mut completed_steps = Vec::new();
+    let started = std::time::Instant::now();
+    let completed = generator
+        .generate_with_execution_report(&req, &mut |progress| {
+            if let Progress::Step { current, total } = progress {
+                assert_eq!(total, DIALOGUE_STEPS);
+                completed_steps.push(current);
+            }
+            eprintln!(
+                "H3 dialogue {} {progress:?} elapsed={:.1}s",
+                take.name,
+                started.elapsed().as_secs_f64()
+            );
+        })
+        .unwrap_or_else(|error| panic!("{} render failed: {error}", take.name));
+    assert_eq!(completed_steps, (1..=DIALOGUE_STEPS).collect::<Vec<_>>());
+    let ExecutionIdentity::Resolved { identity } = completed.execution else {
+        panic!("{} must report observed execution identity", take.name);
+    };
+    let ExecutionFact::Resolved { value: policy } = &identity.quality_policy else {
+        panic!("{} must report observed quality policy", take.name);
+    };
+    let rows = policy.as_array().unwrap();
+    let observed = rows
+        .iter()
+        .find(|row| row["stage"] == "h3_scene_protection")
+        .map(|row| row["value"].clone());
+    if take.protection.is_some() {
+        let observed = observed.as_ref().expect("Front reached the provider");
+        assert_eq!(
+            observed["front_steps"],
+            json!((DIALOGUE_FRONT_STEP..DIALOGUE_STEPS as usize).collect::<Vec<_>>())
+        );
+        assert_eq!(observed["front_evaluations"], 25);
+        for key in [
+            "trailing_evaluations",
+            "noised_evaluations",
+            "balanced_blocks",
+        ] {
+            assert_eq!(observed[key], 0);
+        }
+    } else {
+        assert!(observed.is_none());
+    }
+    let residency = rows
+        .iter()
+        .find(|row| row["stage"] == "h3_residency")
+        .unwrap();
+    assert_eq!(residency["value"]["transformer_window"], Value::Null);
+    assert!(identity.adapter_digest.is_none());
+    let GenerationOutput::Video { frames, fps, audio } = completed.generation.output.unwrap()
+    else {
+        panic!("{} returned a different modality", take.name);
+    };
+    assert_eq!(fps, 24);
+    assert_eq!(frames.len(), FRAMES as usize);
+    assert!(frames
+        .iter()
+        .all(|frame| (frame.width, frame.height) == (WIDTH, HEIGHT)));
+    let audio = audio.expect("joint H3 soundtrack");
+    let state = captured
+        .lock()
+        .unwrap()
+        .take()
+        .expect("completed native carry");
+    let original_digest = state.digest();
+    let mut saved = tempfile::NamedTempFile::new_in(output.parent().unwrap()).unwrap();
+    state.write_to(saved.as_file_mut()).unwrap();
+    drop(state);
+    let state = H3CarryState::read_from(std::io::BufReader::new(saved.reopen().unwrap())).unwrap();
+    assert_eq!(state.digest(), original_digest);
+    let start = parent.map_or(0, |_| (FRAMES as usize - OVERLAP) as u64);
+    assert_eq!(state.metadata().start_frame, start);
+    assert_eq!(
+        state.metadata().parent,
+        parent.map(|previous| previous.state.digest())
+    );
+    assert_eq!(state.metadata().checkpoint, H3Checkpoint::Reference);
+    let sampling = state.metadata().sampling;
+    assert_eq!(sampling.seed, take.seed);
+    assert_eq!(sampling.steps, DIALOGUE_STEPS as usize);
+    assert_eq!(sampling.shift, 12.0);
+    assert_eq!(sampling.guidance, 1.0);
+    let pcm_start = clock_boundary(start, 32_000).unwrap();
+    let pcm_end = clock_boundary(start + u64::from(FRAMES), 32_000).unwrap();
+    assert_eq!((audio.sample_rate, audio.channels), (32_000, 2));
+    assert_eq!(audio.samples.len(), (pcm_end - pcm_start) as usize * 2);
+    let origin = parent.map_or(&frames[0], |previous| &previous.origin);
+    let incoming = OVERLAP - REGENERATE;
+    let previous = parent.map(|previous| (&previous.last_retained, incoming));
+    let metrics = summarize_take(&frames, Some(&audio), origin, previous).unwrap();
+    assert!(metrics["moving_pairs"].as_u64().unwrap() > 0);
+    let holds = parent.map(|previous| dialogue_hold_receipt(&req, &previous.state, &state));
+    let wav_path = output.join(format!("{}.wav", take.name));
+    write_float_wav(&wav_path, &audio).unwrap();
+    let outgoing = FRAMES as usize - REGENERATE - 1;
+    // Include the first spoken phrase, exit toward the window, and last retained parent frame;
+    // both children use identical preview indices, including the first retained child frame.
+    let indices = if parent.is_none() {
+        [14, 48, 82, outgoing]
+    } else {
+        [0, incoming, 46, 110]
+    };
+    let preview = indices.map(|index| frames[index].clone()).to_vec();
+    let mut settings = take.settings();
+    settings["front_frame"] = json!(take
+        .protection
+        .as_ref()
+        .and_then(|p| p.front)
+        .map(|a| format!("{:?}", a.frame)));
+    settings["scene_source"] = json!(take.protection.as_ref().map(|p| format!("{:?}", p.scene)));
+    let receipt = json!({
+        "name": take.name, "prompt": take.prompt, "prompt_sha256": digest_bytes(take.prompt.as_bytes()),
+        "reference_rgb_sha256": digest_bytes(&reference.pixels),
+        "elapsed_seconds": started.elapsed().as_secs_f64(), "start_frame": start,
+        "end_frame": start + u64::from(FRAMES), "pcm_start": pcm_start, "pcm_end": pcm_end,
+        "state_digest": hex(original_digest), "reopened_digest": hex(state.digest()),
+        "parent_digest": state.metadata().parent.map(hex), "weights_digest": hex(state.metadata().weights),
+        "checkpoint": state.metadata().checkpoint, "sampling": sampling,
+        "settings": settings, "observed_protection": observed,
+        "quality_policy": policy, "execution_sampling": identity.sampling, "execution_schedule": identity.schedule,
+        "adapter_digest": identity.adapter_digest, "completed_steps": completed_steps,
+        "held_rows": holds, "metrics": metrics, "preview_indices": indices,
+        "wav_sha256": digest_bytes(&fs::read(&wav_path).unwrap()),
+    });
+    DialogueTake {
+        state,
+        origin: origin.clone(),
+        last_retained: frames[outgoing].clone(),
+        preview,
+        receipt,
+    }
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn h3_native_dialogue_real() {
+    const FQN: &str = "protection_real::h3_native_dialogue_real";
+    assert_eq!(
+        std::env::var("MODEL_INFERENCE_CASE_FQN").as_deref(),
+        Ok(FQN)
+    );
+    let output = required_path("MODEL_PROOF_OUTPUT_DIR");
+    fs::create_dir_all(&output).unwrap();
+    let resized = image::load_from_memory(DIALOGUE_REFERENCE)
+        .unwrap()
+        .resize(256, 256, image::imageops::FilterType::Triangle)
+        .to_rgb8();
+    let (width, height) = resized.dimensions();
+    resized.save(output.join("dialogue_reference.png")).unwrap();
+    let reference = Image {
+        width,
+        height,
+        pixels: resized.into_raw(),
+    };
+    let (spec, _) = proof_spec(&output);
+    let generator = mlx_gen_minimax_h3::load(&spec).expect("load authenticated Q8 MiniMax-H3");
+    assert!(matches!(
+        mlx_rs::Stream::task_local_or_default()
+            .get_device()
+            .unwrap()
+            .get_type()
+            .unwrap(),
+        mlx_rs::DeviceType::Gpu
+    ));
+    crate::model_inference_device::record_model_inference_device();
+    let parent = render_dialogue(
+        generator.as_ref(),
+        Take {
+            name: "parent",
+            seed: 7545,
+            prompt: DIALOGUE_PARENT_PROMPT,
+            from: None,
+            end: None,
+            protection: None,
+        },
+        None,
+        &reference,
+        &output,
+    );
+    let control = render_dialogue(
+        generator.as_ref(),
+        Take {
+            name: "control",
+            seed: 7546,
+            prompt: DIALOGUE_CHILD_PROMPT,
+            from: None,
+            end: None,
+            protection: None,
+        },
+        Some(&parent),
+        &reference,
+        &output,
+    );
+    let protected = render_dialogue(
+        generator.as_ref(),
+        Take {
+            name: "protected",
+            seed: 7546,
+            prompt: DIALOGUE_CHILD_PROMPT,
+            from: None,
+            end: None,
+            protection: Some(H3Protection {
+                front: Some(H3SceneAnchor {
+                    frame: H3SceneFrame::Origin,
+                    start_step: DIALOGUE_FRONT_STEP,
+                }),
+                ..Default::default()
+            }),
+        },
+        Some(&parent),
+        &reference,
+        &output,
+    );
+    assert_ne!(control.state.digest(), protected.state.digest());
+    gen_core_h3::h3_protection_proof::write_window_contact_sheet(
+        &output.join("dialogue_contact_sheet.png"),
+        &[parent.preview, control.preview, protected.preview],
+    )
+    .unwrap();
+    let receipt = json!({
+        "schema_version": 1, "backend": "mlx", "quant": "q8", "checkpoint": "reference",
+        "width": WIDTH, "height": HEIGHT, "frames": FRAMES, "fps": 24, "steps": DIALOGUE_STEPS,
+        "overlap_frames": OVERLAP, "regenerate_frames": REGENERATE, "audio_hold_frames": AUDIO_HOLD,
+        "video_join_frame": FRAMES as usize - REGENERATE, "audio_join_frame": FRAMES as usize - OVERLAP + AUDIO_HOLD,
+        "audio_join_sample": clock_boundary((FRAMES as usize - OVERLAP + AUDIO_HOLD) as u64, 32_000).unwrap(),
+        "reference": {"source_path": "docs/migration/evidence/sc-16956/pulid-reference.png", "source_sha256": digest_bytes(DIALOGUE_REFERENCE), "width": width, "height": height, "rgb_sha256": digest_bytes(&reference.pixels)},
+        "takes": [parent.receipt, control.receipt, protected.receipt],
+        "contact_sheet_sha256": digest_bytes(&fs::read(output.join("dialogue_contact_sheet.png")).unwrap()),
+    });
+    fs::write(
+        output.join("dialogue_receipt.json"),
+        serde_json::to_vec_pretty(&receipt).unwrap(),
+    )
+    .unwrap();
+    spec.source_inventory()
+        .expect("pinned proof inputs")
+        .verify_unchanged()
+        .expect("Q8 fixture changed during the dialogue proof");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED {FQN}");
+}

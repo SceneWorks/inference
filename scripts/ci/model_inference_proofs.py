@@ -27,7 +27,7 @@ from scripts.ci.model_proof_resources import validate_child_visibility
 from scripts.ci.model_proof_inputs import assess_inputs, receipt_claims, validate_contract
 from scripts.ci import model_proof_multi_cuda as multi_cuda
 from scripts.ci import (
-    h3_protection_evidence, h3_windows_evidence, krea_recovery, krea_paired, ltx_carry_evidence,
+    h3_dialogue_evidence, h3_protection_evidence, h3_windows_evidence, krea_recovery, krea_paired, ltx_carry_evidence,
     ltx_windows_evidence, training_comparison, video_long_chain_evidence,
 )
 from scripts.ci.native_darwin_sdk import select_sdk as select_native_darwin_sdk
@@ -672,6 +672,7 @@ def select(rows: tuple[dict, ...], selection: str, backend: str, configuration: 
         identity(row) not in SENSENOVA_PROOFS.values()
         and identity(row) not in H3_CONTINUITY_PROOFS.values()
         and identity(row) not in H3_PROTECTION_PROOFS.values()
+        and identity(row) != h3_dialogue_evidence.BINDING
         and identity(row) not in H3_WINDOWS_PROOFS.values()
         and identity(row) not in ltx_carry_evidence.NATIVE_PROOFS
         and identity(row) not in video_long_chain_evidence.H3_BINDINGS.values()
@@ -742,7 +743,7 @@ def request(raw: str, backend: str) -> dict:
     elif {'sensenova_reference_policy', 'sensenova_publish', 'sensenova_source_sha'} & value.keys():
         raise ValueError('SenseNova reference and publication options require one exact SenseNova proof binding')
     if backend == 'mlx' and value['selection'] in (H3_CONTINUITY_PROOFS['mlx'], H3_PROTECTION_PROOFS['mlx'],
-                                                    H3_WINDOWS_PROOFS['mlx'],
+                                                    H3_WINDOWS_PROOFS['mlx'], h3_dialogue_evidence.BINDING,
                                                     video_long_chain_evidence.H3_BINDINGS['mlx']):
         if value.get('runner') != 'nax-cv-validation' or value.get('download_missing') is not True:
             raise ValueError('H3 continuity requires the provisioned nax-cv-validation route and download_missing=true')
@@ -1694,6 +1695,9 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
                 if identity(row) in H3_PROTECTION_PROOFS.values():
                     result['h3_protection_comparisons'] = h3_protection_evidence.verify_artifacts(
                         case_artifact / 'generated', backend)
+                if identity(row) == h3_dialogue_evidence.BINDING:
+                    result[h3_dialogue_evidence.EVIDENCE_KEY] = h3_dialogue_evidence.verify_artifacts(
+                        case_artifact / 'generated', backend)
                 if identity(row) in H3_WINDOWS_PROOFS.values():
                     result['h3_windows_evidence'] = h3_windows_evidence.verify_artifacts(
                         case_artifact / 'generated', backend)
@@ -2077,6 +2081,10 @@ def verify_artifacts(output: Path, temporary: Path, value: dict, expected: str,
             comparisons = h3_protection_evidence.verify_artifacts(root / f'{index:05d}/generated', backend)
             if comparisons != case.get('h3_protection_comparisons'):
                 raise ValueError('H3 protection comparison differs from its verified media receipt')
+        if identity(approved_rows[index]) == h3_dialogue_evidence.BINDING:
+            evidence = h3_dialogue_evidence.verify_artifacts(root / f'{index:05d}/generated', backend)
+            if evidence != case.get(h3_dialogue_evidence.EVIDENCE_KEY):
+                raise ValueError('H3 dialogue proof differs from its verified media receipt')
         if identity(approved_rows[index]) in H3_WINDOWS_PROOFS.values():
             evidence = h3_windows_evidence.verify_artifacts(root / f'{index:05d}/generated', backend)
             if evidence != case.get('h3_windows_evidence'):
@@ -2232,7 +2240,7 @@ def main() -> int:
             if mlx_training_bindings(rows, args.backend, value.get('runner')) is not None:
                 asset_setup = 'mlx-training'
             if value['selection'] in (H3_CONTINUITY_PROOFS.get(args.backend), H3_PROTECTION_PROOFS.get(args.backend),
-                                      H3_WINDOWS_PROOFS.get(args.backend),
+                                      H3_WINDOWS_PROOFS.get(args.backend), h3_dialogue_evidence.BINDING,
                                       video_long_chain_evidence.H3_BINDINGS.get(args.backend)):
                 asset_setup = 'h3-continuity'
             hub_snapshots = bind_hub_snapshots(rows, value)

@@ -1,0 +1,24 @@
+subject_definitions:
+
+<Subject 1> is the adult woman in <Picture 1>, wearing a cream embroidered blouse and pearl stud earrings. She has wavy brown hair and green eyes.
+
+summary:
+
+[reference generation] In one continuous shot, <Subject 1> looks up from the table to speak to the camera.
+
+retention_analysis:
+
+<Subject 1> (appears in [Shot 1]): fully_preserved - Her face, hair, earrings and blouse match <Picture 1> throughout the shot.
+
+detailed_description:
+
+Natural live-action footage in a softly lit room. Warm daylight from the left illuminates her face against a dark green wall.
+[Shot 1] At 00:00.000 the eye-level camera frames <Subject 1> from the chest up. A loose strand of hair rests against her cheek. She glances down at a small brass key on the table and raises her eyes to the viewer. At 00:00.600, <Subject 1> (S1) says in a clear, calm adult female voice at a conversational pace, <d>[English] I found the key beside the window.</d> Her lips and jaw move naturally with each word. At 00:03.400 she closes her mouth and turns her eyes toward the window on the left. She draws a quiet breath and begins to turn her head toward the light. The camera stays level as her earrings catch the light. The shot ends at 00:05.167.
+
+overall_soundscape:
+
+Quiet indoor room tone throughout. One clear voice in the foreground, then a soft breath.
+
+non_diegetic_music:
+
+N/A

@@ -1,0 +1,24 @@
+subject_definitions:
+
+<Subject 1> is the adult woman in <Picture 1>, wearing a cream embroidered blouse and pearl stud earrings. She has wavy brown hair and green eyes.
+
+summary:
+
+[reference generation] In the same continuous shot, <Subject 1> turns from the window toward the viewer and speaks.
+
+retention_analysis:
+
+<Subject 1> (appears in [Shot 1]): fully_preserved - Her face, hair, earrings and blouse match <Picture 1> throughout the shot.
+
+detailed_description:
+
+Natural live-action footage in a softly lit room. Warm daylight from the left illuminates her face against a dark green wall.
+[Shot 1] At 00:00.000 the eye-level camera continues to frame <Subject 1> from the chest up as she looks toward the window on the left. She draws a quiet breath. At 00:01.500 she turns back toward the camera. Her hair moves across the shoulder of her cream blouse as her eyes meet the viewer. At 00:01.900, <Subject 1> (S1) says in the same clear, calm adult female voice at a conversational pace, <d>[English] It opens the small blue door.</d> Her lips and jaw move naturally with each word. At 00:04.600 she closes her mouth and gives a small nod. The camera remains steady as the shot ends at 00:05.167.
+
+overall_soundscape:
+
+Quiet indoor room tone throughout. A soft breath, a faint rustle of cloth, then one clear voice in the foreground.
+
+non_diegetic_music:
+
+N/A
