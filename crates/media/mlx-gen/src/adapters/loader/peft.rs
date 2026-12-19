@@ -105,15 +105,14 @@ pub(super) fn install_lora_groups(
                 // Effective scaling. Precedence: per-target `.alpha` tensor (kohya / SceneWorks
                 // trainer / BFL) → the PEFT/diffusers `lora_adapter_metadata` blob's
                 // `alpha_pattern`/`lora_alpha` (sc-5513 — that format ships NO `.alpha` tensor) → no
-                // fold (the pre-existing `alpha == rank ⇒ scale 1.0` default). The denominator honors
-                // the blob `r`/`rank_pattern` when given (always `> 0`), else the factor's stored
-                // leading dim (which equals it for a well-formed PEFT file).
+                // fold (the pre-existing `alpha == rank ⇒ scale 1.0` default). The stored
+                // factor rank is authoritative; the metadata is a cross-check only.
                 let (cfg_alpha, cfg_rank) = meta.map_or((None, None), |m| m.effective(&path));
+                let factor_rank = a_raw.shape()[0];
+                validate_peft_factor_rank(&path, factor_rank, cfg_rank)?;
                 if let Some(alpha) = parts.alpha.or(cfg_alpha) {
-                    let factor_rank = a.shape()[1] as f32; // r
-                    validate_lora_alpha_rank(&path, a.shape()[1])?;
-                    let rank = cfg_rank.unwrap_or(factor_rank);
-                    b = b.multiply(Array::from_slice(&[alpha / rank], &[1]))?;
+                    validate_lora_alpha_rank(&path, factor_rank)?;
+                    b = b.multiply(Array::from_slice(&[alpha / factor_rank as f32], &[1]))?;
                 }
                 lin.push(Adapter::Lora { a, b, scale });
                 report.applied += 1;

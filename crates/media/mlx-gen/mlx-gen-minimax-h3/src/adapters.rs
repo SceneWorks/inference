@@ -94,11 +94,9 @@
 //! `_validate_lora_state_dict` derives it — never from a metadata string. **Both** declared spellings
 //! are cross-checks only, never sources: a `__metadata__["rank"]` string *and* a PEFT
 //! `lora_adapter_metadata` `r` / `rank_pattern` that disagrees with the shapes is a hard error, not
-//! a silent pick. That is a deliberate divergence from the shared loader, which takes
-//! `cfg_rank.unwrap_or(factor_rank)` and so lets a blob `{"r": 8}` over rank-128 factors fold at
-//! `8/8 = 1.0` instead of `8/128 = 0.0625` — the same 16× class as the alpha trap below, and just as
-//! silent. PEFT writes `r` equal to the factor rank, so rejecting a disagreement rejects nothing
-//! legitimate; no published turbo file carries a blob at all.
+//! a silent pick. The shared MLX loader enforces the same blob-rank validation via
+//! [`mlx_gen::adapters::loader::validate_peft_factor_rank`]. PEFT writes `r` equal to the factor
+//! rank; no published turbo file carries a blob at all.
 //!
 //! ## The precedence chain, in one place
 //!
@@ -122,7 +120,8 @@ use mlx_rs::ops::concatenate_axis;
 use mlx_rs::Array;
 
 use mlx_gen::adapters::loader::{
-    apply_lokr, apply_lokr_thirdparty, is_lokr, is_lokr_keys, ApplyReport,
+    apply_lokr, apply_lokr_thirdparty, is_lokr, is_lokr_keys, validate_peft_factor_rank,
+    ApplyReport,
 };
 use mlx_gen::adapters::{AdaptableHost, Adapter};
 use mlx_gen::array::scalar;
@@ -1186,25 +1185,7 @@ fn apply_one_lora(
         };
         let (blob_alpha, blob_rank) = blob.as_ref().map_or((None, None), |c| c.effective(&path));
         let rank = resolve_rank(&path, &down, meta_rank)?;
-        // A PEFT blob's `r`/`rank_pattern` goes through the SAME disagreement check as
-        // `__metadata__["rank"]`, and for the same reason: the shapes are authoritative. PEFT itself
-        // writes `r` equal to the factor rank, so a consistent blob is accepted and an inconsistent
-        // one is a malformed file — never a silent override. Honouring it (what the shared loader
-        // does at `loader.rs`'s `cfg_rank.unwrap_or(factor_rank)`) would let `{"r": 8}` over rank-128
-        // factors fold at `8/8 = 1.0` instead of `8/128 = 0.0625`: exactly the 16x class this module
-        // exists to close, with no error. `!=` also covers the F-141 non-finite class without a
-        // second guard: `LoraAdapterMeta::from_metadata` already drops a `≤ 0` or NaN `r`, and an
-        // INFINITE one — which it keeps — cannot equal the finite, positive shape rank, so it is
-        // rejected here instead of folding a non-finite `alpha/rank` into the residual.
-        if let Some(declared) = blob_rank {
-            if declared != rank {
-                return Err(Error::Msg(format!(
-                    "minimax_h3 adapter '{path}': lora_adapter_metadata declares rank {declared} \
-                     but the lora_A factor is rank {rank}; the shapes are authoritative, so this \
-                     file is inconsistent rather than merely under-specified"
-                )));
-            }
-        }
+        validate_peft_factor_rank(&path, down.shape()[0], blob_rank)?;
         // Precedence: per-target `.alpha` tensor → the PEFT blob → the file's top-level
         // `__metadata__["alpha"]` → the family's `absent` fallback. Only the last two differ from the
         // shared loader: H3 video falls back to `DEFAULT_LORA_ALPHA`, never to `rank`; H3-Image
@@ -1385,15 +1366,8 @@ fn apply_one_lokr(
 
 /// Install every adapter in `specs` onto a MiniMax-H3 DiT, stacking in order.
 ///
-/// **Strict, like every other family's install:** an unmatched target path, or **any single file**
-/// that matched nothing, is an error, never a silent partial fold. The zero-match check is
-/// **per-spec** and deliberately not an aggregate over the whole list: an aggregate
-/// `report.applied == 0` lets `[good.safetensors, junk.safetensors]` return `Ok`, silently ignoring
-/// the junk file. Most wrong-model files are caught anyway — their `.lora_A.weight` keys resolve to
-/// no module and trip the unmatched guard below — but a file with **no recognized LoRA suffix at
-/// all** (a merged LoRA, a base checkpoint, a textual inversion) contributes neither an `applied`
-/// nor an `unmatched_path`, so only a per-spec check can see it. Downstream, the aggregate form
-/// reaches a user as "my second LoRA did nothing, and there was no error".
+/// Every file must match a target, as in the shared MLX strict loader. H3 additionally
+/// classifies unmatched targets against its whole-DiT surface before deciding whether to refuse.
 ///
 /// A zero-match file that DID collect unmatched targets is refused with the **classified**
 /// topology error (`unmatched_targets_error`) over THAT file's targets, before the generic
