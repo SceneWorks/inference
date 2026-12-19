@@ -1,6 +1,7 @@
 //! Denoise residency facts the memory strategies and the pre-flight guard share.
 
 use super::*;
+use std::path::Path;
 
 /// Estimated resident transformer bytes for the sc-4986 [`preflight_denoise_memory_guard`]: the
 /// on-disk weight file size(s) scaled by the load-time quantization. A dense bf16 snapshot shrinks to
@@ -60,11 +61,6 @@ pub(crate) fn dense_denoise_facts(
     };
     let cfg = WanModelConfig::from_model_dir(root)?;
     let quant = resolve_load_time_quant(route, &cfg, spec.quantize)?;
-    let adapter_mode = if cfg.quantization.is_some() {
-        AdapterResidencyMode::Additive
-    } else {
-        AdapterResidencyMode::Folded
-    };
     let frames = req.frames.map(|f| f as usize).unwrap_or(cfg.frame_num);
     let trim = req
         .extensions
@@ -72,11 +68,6 @@ pub(crate) fn dense_denoise_facts(
         .as_ref()
         .and_then(|w| w.trim_first_frames)
         .unwrap_or(0) as usize;
-    let unsized_adapters = || {
-        Error::Msg(format!(
-            "{route}: cannot size every additive adapter for the estimate"
-        ))
-    };
     let dense = |file: &str| {
         if quant.is_some() {
             dit_resident_bytes(&[root.join(file)], None)
@@ -91,8 +82,12 @@ pub(crate) fn dense_denoise_facts(
     };
     let (vae, resident_bytes, cfg_batched, load_transient_bytes) = match route {
         MODEL_ID => {
-            let adapters = adapter_stack_resident_bytes(&spec.adapters, adapter_mode)
-                .ok_or_else(unsized_adapters)?;
+            let adapters = wan_5b_adapter_resident_bytes(
+                root,
+                &spec.adapters,
+                cfg.quantization.is_some(),
+                route,
+            )?;
             let guidance = cfg.sample_guide_scale.resolve_single(req.guidance);
             (
                 Ti2vProviderVae::VAE_TILING,
@@ -105,9 +100,12 @@ pub(crate) fn dense_denoise_facts(
         MODEL_ID_T2V_14B | MODEL_ID_I2V_14B => {
             let low = dit_resident_bytes(&[root.join("low_noise_model.safetensors")], quant);
             let high = dit_resident_bytes(&[root.join("high_noise_model.safetensors")], quant);
-            let (low_adapters, high_adapters) =
-                wan14b_adapter_bytes_per_expert(&spec.adapters, adapter_mode)
-                    .ok_or_else(unsized_adapters)?;
+            let (low_adapters, high_adapters) = wan14b_adapter_resident_bytes(
+                root,
+                &spec.adapters,
+                cfg.quantization.is_some(),
+                route,
+            )?;
             (
                 A14bProviderVae::VAE_TILING,
                 wan14b_denoise_resident_bytes(
@@ -274,6 +272,48 @@ pub(super) fn wan14b_denoise_resident_bytes(
     } else {
         low_bytes.saturating_add(high_bytes)
     }
+}
+
+/// Shared admission/actual fit-gate adapter residency. The affine-packed loader retains
+/// factor residuals; source-native encoded projections instead retain reconstructed deltas.
+pub(crate) fn wan_5b_adapter_resident_bytes(
+    root: &Path,
+    specs: &[AdapterSpec],
+    affine_packed: bool,
+    route: &str,
+) -> Result<u64> {
+    if affine_packed {
+        return adapter_stack_resident_bytes(specs, AdapterResidencyMode::Additive)
+            .ok_or_else(|| Error::Msg(format!("{route}: cannot size every additive adapter")));
+    }
+    crate::adapters::retained_native_adapter_bytes(
+        &root.join("model.safetensors"),
+        specs,
+        MoeExpert::High,
+    )
+}
+
+pub(crate) fn wan14b_adapter_resident_bytes(
+    root: &Path,
+    specs: &[AdapterSpec],
+    affine_packed: bool,
+    route: &str,
+) -> Result<(u64, u64)> {
+    if affine_packed {
+        return wan14b_adapter_bytes_per_expert(specs, AdapterResidencyMode::Additive)
+            .ok_or_else(|| Error::Msg(format!("{route}: cannot size every additive adapter")));
+    }
+    let low = crate::adapters::retained_native_adapter_bytes(
+        &root.join("low_noise_model.safetensors"),
+        specs,
+        MoeExpert::Low,
+    )?;
+    let high = crate::adapters::retained_native_adapter_bytes(
+        &root.join("high_noise_model.safetensors"),
+        specs,
+        MoeExpert::High,
+    )?;
+    Ok((low, high))
 }
 
 /// Load-exact adapter residency for each Wan A14B expert. Packed Q4/Q8 snapshots retain additive
