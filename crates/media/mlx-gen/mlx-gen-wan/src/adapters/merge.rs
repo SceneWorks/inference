@@ -41,20 +41,18 @@ fn retained_native_file_bytes(
 
     let headers = wm::safetensors_path_tensor_headers(&spec.path)?;
     let metadata = wm::safetensors_file_metadata(&spec.path)?;
-    let peft_lokr = spec.kind == AdapterKind::Lokr
-        || wm::is_lokr_network_type(metadata.get("networkType").map(String::as_str));
-    let thirdparty_lokr =
-        !peft_lokr && wm::keys_contain_lokr(headers.iter().map(|h| h.name.as_str()));
-    let thirdparty_loha = !peft_lokr
-        && !thirdparty_lokr
-        && wm::keys_contain_loha(headers.iter().map(|h| h.name.as_str()));
+    let (family, peft_lokr) = classify_wan_adapter(
+        spec.kind,
+        metadata.get("networkType").map(String::as_str),
+        || headers.iter().map(|h| h.name.as_str()),
+    );
 
-    if peft_lokr || thirdparty_lokr || thirdparty_loha {
+    if family != WanAdapterFamily::Lora {
         // The merge constructors reconstruct each raw group separately at F32. Two raw
         // aliases resolving to one native weight therefore retain two distinct deltas.
         let suffixes: &[&str] = if peft_lokr {
             &wm::LOKR_SUFFIXES
-        } else if thirdparty_lokr {
+        } else if family == WanAdapterFamily::Lokr {
             &wm::LOKR_TP_SUFFIXES
         } else {
             &wm::LOHA_TP_SUFFIXES
@@ -78,10 +76,7 @@ fn retained_native_file_bytes(
     // no retained delta. A conflicting alias cannot make the estimate smaller.
     let mut groups: BTreeMap<String, (Option<Dtype>, Option<Dtype>)> = BTreeMap::new();
     for header in &headers {
-        let Some((stem, role)) = SUFFIXES
-            .iter()
-            .find_map(|(suffix, role)| header.name.strip_suffix(suffix).map(|stem| (stem, *role)))
-        else {
+        let Some((stem, role)) = lora_factor_key(&header.name) else {
             continue;
         };
         let path = normalize_wan_key(stem);
