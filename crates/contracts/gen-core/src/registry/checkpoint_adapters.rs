@@ -562,7 +562,7 @@ pub const MOSS_IMAGE_CHECKPOINT_ADAPTER: CheckpointAdapterRegistration =
         capabilities: &[CheckpointAdapterCapabilityRegistration {
             operation: ImportedModelOperation::Generate,
             inherit_provider_capabilities: true,
-            supports_adapter_inheritance: false,
+            supports_adapter_inheritance: true,
         }],
     };
 
