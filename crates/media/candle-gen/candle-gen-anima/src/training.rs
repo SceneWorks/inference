@@ -546,6 +546,7 @@ impl AnimaTrainer {
             vae,
             tokenizers,
             dtype,
+            ..
         } = components;
         drop(vae);
         let root = resolve_split_files(&self.source)?;
