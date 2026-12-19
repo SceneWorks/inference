@@ -116,8 +116,12 @@ def verify_receipt(receipt: dict, backend: str) -> dict:
             raise ValueError(f"LTX-2.3 {name} has the wrong scene lineage")
         if not isinstance(take.get("prompt"), str) or not take["prompt"].strip():
             raise ValueError(f"LTX-2.3 {name} is missing its prompt")
+        audio_start = audio_boundary(start)
         adjustment = take.get("pcm_adjustment_samples")
-        if type(adjustment) is not int or abs(adjustment) > 7 * SAMPLE_RATE // 100 + 1:
+        # The receipt records the net length change. Remove the signed head
+        # adjustment to validate the codec's endpoint on its own clock.
+        head_adjustment = audio_start * (SAMPLE_RATE // 25) - start * (SAMPLE_RATE // 24)
+        if type(adjustment) is not int or abs(adjustment - head_adjustment) > 7 * SAMPLE_RATE // 100 + 1:
             raise ValueError(f"LTX-2.3 {name} exceeds causal codec endpoint rounding")
         for key in METRICS:
             value = take.get(key)
@@ -128,7 +132,6 @@ def verify_receipt(receipt: dict, backend: str) -> dict:
         stages = take.get("stages")
         if not isinstance(stages, list) or len(stages) != 2:
             raise ValueError(f"LTX-2.3 {name} must prove both native stages")
-        audio_start = audio_boundary(start)
         audio_rows = audio_boundary(start + 65) - audio_start
         audio_hold = audio_boundary(start + 12) - audio_start if parent else 0
         for stage, number, steps, height, width in zip(stages, (1, 2), (8, 3), (4, 8), (6, 12), strict=True):

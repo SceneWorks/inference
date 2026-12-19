@@ -110,6 +110,7 @@ struct Markers {
     forbid_calls: bool,
     forbid_source_access: bool,
     workspace_bytes: u64,
+    indexed_pcm: bool,
 }
 
 impl LtxWindowBackend for Markers {
@@ -234,8 +235,13 @@ impl LtxWindowBackend for Markers {
         self.peak.decoded_pcm_values = self.peak.decoded_pcm_values.max(raw_samples * 2);
         let audio_samples = (0..raw_samples)
             .flat_map(|sample| {
-                let row = (sample / 1920).min(window.audio_latents.len() - 1) * 128;
-                [latents.audio[row], latents.audio[row + 1]]
+                if self.indexed_pcm {
+                    let marker = (window.audio_latents.start * 1920 + sample + 1) as f32;
+                    [marker, -marker]
+                } else {
+                    let row = (sample / 1920).min(window.audio_latents.len() - 1) * 128;
+                    [latents.audio[row], latents.audio[row + 1]]
+                }
             })
             .collect();
         Ok(LtxWindowDecoded {
@@ -271,6 +277,7 @@ struct Capture {
     origin: Option<VideoWindowCleanOrigin>,
     complete: bool,
     previews: usize,
+    captured_pcm: Option<Vec<f32>>,
 }
 
 impl Capture {
@@ -289,6 +296,9 @@ impl VideoWindowSink for Capture {
         self.peak_chunk_pcm_values = self.peak_chunk_pcm_values.max(chunk.audio.len());
         self.frames += chunk.frames.len();
         self.samples += chunk.audio.len() / 2;
+        if let Some(pcm) = self.captured_pcm.as_mut() {
+            pcm.extend_from_slice(chunk.audio);
+        }
         for frame in chunk.frames {
             self.video.update(&frame.pixels);
         }
@@ -503,6 +513,52 @@ fn fixed_physical_window_keeps_scheduler_work_bounded_as_ltx_duration_grows() {
             && long_slots > short_slots
     );
     assert!(long.output_bytes > short.output_bytes);
+}
+
+#[test]
+fn continuous_pcm_keeps_absolute_sample_indices_across_owned_window_cuts() {
+    let workspace = tempfile::tempdir().unwrap();
+    let mut job = job(workspace.path());
+    job.total_frames = 145;
+    job.window_frames = 65;
+    job.overlap_frames = 25;
+    let mut backend = Markers {
+        indexed_pcm: true,
+        ..Default::default()
+    };
+    let mut capture = Capture {
+        captured_pcm: Some(Vec::new()),
+        ..Default::default()
+    };
+    let request = request();
+    let plan = LtxWindowPlan::new(&request, &job).unwrap();
+    assert_eq!(
+        plan.windows()
+            .iter()
+            .map(|window| window.audio_latents.start)
+            .collect::<Vec<_>>(),
+        [0, 42, 83]
+    );
+    assert_eq!(
+        plan.windows()
+            .iter()
+            .map(|window| window.output_frames.start)
+            .collect::<Vec<_>>(),
+        [0, 52, 92]
+    );
+    let report = run(&request, &job, &mut backend, &mut capture).unwrap();
+    assert_eq!(report.sample_frames, 290_000);
+    let pcm = capture.captured_pcm.unwrap();
+    assert_eq!(pcm.len(), 290_000 * 2);
+    // Check every sample through both cuts (104000 and 184000), up to the
+    // final window's causal endpoint fade of 48 samples. The final decoded
+    // clip starts at 159360 and contains 129120 samples/channel.
+    for (index, channels) in pcm.chunks_exact(2).take(288_432).enumerate() {
+        let marker = (index + 1) as f32;
+        assert_eq!(channels, [marker, -marker]);
+    }
+    assert_eq!(pcm[288_432 * 2], 288_433.0);
+    assert!(pcm[(288_480 - 1) * 2..].iter().all(|&value| value == 0.0));
 }
 
 #[test]

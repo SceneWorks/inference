@@ -127,6 +127,29 @@ class LtxCarryEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unmatched prompts"):
             evidence.verify_receipt(receipt, "mlx")
 
+    def test_pcm_receipt_guards_the_tail_adjustment_on_the_native_clock(self):
+        receipt = fixture_receipt()
+        for index, head, raw_samples in ((0, 0, 129120), (1, 640, 127200), (3, -640, 129120)):
+            with self.subTest(index=index):
+                # Native VAE length is 4L-3 mel rows at 100Hz and the BWE
+                # vocoder produces 480 samples per mel row at 48kHz.
+                rows = receipt["takes"][index]["stages"][0]["audio_shape"][0]
+                self.assertEqual(raw_samples, (4 * rows - 3) * 480)
+                self.assertEqual(receipt["takes"][index]["pcm_adjustment_samples"], 130000 - raw_samples)
+                for tail in (-3361, 3361):
+                    valid = copy.deepcopy(receipt)
+                    valid["takes"][index]["pcm_adjustment_samples"] = head + tail
+                    evidence.verify_receipt(valid, "mlx")
+                for tail in (-3362, 3362):
+                    invalid = copy.deepcopy(receipt)
+                    invalid["takes"][index]["pcm_adjustment_samples"] = head + tail
+                    with self.assertRaisesRegex(ValueError, "causal codec endpoint rounding"):
+                        evidence.verify_receipt(invalid, "mlx")
+        invalid = copy.deepcopy(receipt)
+        invalid["takes"][0]["pcm_adjustment_samples"] = True
+        with self.assertRaisesRegex(ValueError, "causal codec endpoint rounding"):
+            evidence.verify_receipt(invalid, "mlx")
+
     def test_decoded_clip_requires_actual_tokens_and_applied_adapter(self):
         for field, invalid in (
             ("decoded_video_frames", 64), ("appended_video_tokens", 0),
