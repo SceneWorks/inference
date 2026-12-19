@@ -803,26 +803,13 @@ impl Runner<'_> {
                 return Err(invalid("native audio must be finite stereo at 48 kHz"));
             }
             let frame_origin = pcm_boundary(window.start_frame, self.plan.fps, AUDIO_RATE)?;
-            let end = pcm_boundary(
-                window.start_frame + window.frames as u64,
+            crate::ltx_continuity::fit_window_pcm(
+                track,
+                window.start_frame,
+                window.frames,
                 self.plan.fps,
-                AUDIO_RATE,
+                window.audio_latents.start as u64,
             )?;
-            let latent_origin = window.audio_latents.start as u64 * u64::from(AUDIO_RATE / 25);
-            let decoded_count = end
-                .checked_sub(latent_origin)
-                .ok_or_else(|| invalid("audio decoder origin is outside the physical window"))?;
-            crate::ltx_continuity::fit_pcm(track, decoded_count)?;
-            if latent_origin < frame_origin {
-                let drop = checked_index((frame_origin - latent_origin) * 2)?;
-                track.samples.drain(..drop);
-            } else if latent_origin > frame_origin {
-                let prefix = checked_index((latent_origin - frame_origin) * 2)?;
-                let have = track.samples.len();
-                track.samples.resize(have + prefix, 0.0);
-                track.samples.copy_within(0..have, prefix);
-                track.samples[..prefix].fill(0.0);
-            }
             let left = checked_index((samples.start - frame_origin) * 2)?;
             let right = checked_index((samples.end - frame_origin) * 2)?;
             pcm = &track.samples[left..right];

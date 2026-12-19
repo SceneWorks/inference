@@ -8,7 +8,7 @@ use gen_core::ltx_continuity::{
     audio_boundary, audio_rows, checked_frame, pcm_boundary, video_rows, LtxCarryEndSettings,
     LtxCarryGeometry, LtxCarryMetadata, LtxCarryOverlapSettings, LtxCarryRows, LtxCarrySampling,
     LtxCarrySink, LtxCarryStage, LtxCarryStageBuffers, LtxCarryState, LtxContinuity,
-    LtxSceneSource, LTX_CARRY_TEMPORAL_SCALE,
+    LtxSceneSource, LTX_CARRY_AUDIO_HZ, LTX_CARRY_TEMPORAL_SCALE,
 };
 use gen_core::{
     AudioTrack, CancelFlag, Conditioning, Error, GenerationRequest, Image, LoadSpec, Result,
@@ -656,12 +656,17 @@ impl LtxCarryPlan {
             - pcm_boundary(self.start_frame, self.geometry.fps, sample_rate)?)
     }
 
-    /// Reconcile only the causal codec endpoint and latent rounding. Keep the
-    /// full PCM timeline exact and return added (positive) or trimmed samples
-    /// per channel for the execution receipt.
+    /// Align the decoded audio to the absolute video-frame clock and reconcile
+    /// the causal codec endpoint. Return the net added (positive) or trimmed
+    /// samples per channel for the execution receipt.
     pub fn fit_output_audio(&self, audio: &mut AudioTrack) -> Result<i64> {
-        let expected = self.output_audio_samples(audio.sample_rate)?;
-        fit_pcm(audio, expected)
+        fit_window_pcm(
+            audio,
+            self.start_frame,
+            self.geometry.frames,
+            self.geometry.fps,
+            self.audio_start_latent(),
+        )
     }
 
     pub fn memory(&self) -> Result<LtxCarryMemory> {
@@ -723,7 +728,45 @@ pub(crate) fn audio_position(index: u64) -> [f32; 2] {
     })
 }
 
-pub(crate) fn fit_pcm(audio: &mut AudioTrack, expected: u64) -> Result<i64> {
+/// Decoded PCM starts at the rounded audio latent, which may precede or
+/// follow the requested frame origin. Fit the codec's endpoint on its own
+/// clock before trimming or padding the start to match the video timeline.
+pub(crate) fn fit_window_pcm(
+    audio: &mut AudioTrack,
+    start_frame: u64,
+    frames: usize,
+    fps: u32,
+    audio_start_latent: u64,
+) -> Result<i64> {
+    let frame_origin = pcm_boundary(start_frame, fps, audio.sample_rate)?;
+    let end = pcm_boundary(checked_frame(start_frame, frames)?, fps, audio.sample_rate)?;
+    let latent_origin = pcm_boundary(audio_start_latent, LTX_CARRY_AUDIO_HZ, audio.sample_rate)?;
+    let decoded_count = end
+        .checked_sub(latent_origin)
+        .ok_or_else(|| invalid("audio decoder origin is outside the physical window"))?;
+    let len = stereo_pcm_values(end - frame_origin)?;
+    let raw_count = audio.samples.len() / 2;
+    fit_pcm(audio, decoded_count)?;
+    let decoded_len = audio.samples.len();
+    if decoded_len > len {
+        audio.samples.drain(..decoded_len - len);
+    } else if decoded_len < len {
+        let prefix = len - decoded_len;
+        audio.samples.resize(len, 0.0);
+        audio.samples.copy_within(0..decoded_len, prefix);
+        audio.samples[..prefix].fill(0.0);
+    }
+    Ok((len / 2) as i64 - raw_count as i64)
+}
+
+fn stereo_pcm_values(frames: u64) -> Result<usize> {
+    usize::try_from(frames)
+        .ok()
+        .and_then(|frames| frames.checked_mul(2))
+        .ok_or_else(|| invalid("PCM window exceeds platform limits"))
+}
+
+fn fit_pcm(audio: &mut AudioTrack, expected: u64) -> Result<()> {
     let channels = usize::from(audio.channels);
     if channels != 2
         || audio.sample_rate == 0
@@ -744,10 +787,7 @@ pub(crate) fn fit_pcm(audio: &mut AudioTrack, expected: u64) -> Result<i64> {
             "decoded PCM lies outside the native audio clock tolerance",
         ));
     }
-    let len = usize::try_from(expected)
-        .ok()
-        .and_then(|frames| frames.checked_mul(channels))
-        .ok_or_else(|| invalid("PCM window exceeds platform limits"))?;
+    let len = stereo_pcm_values(expected)?;
     if actual < expected {
         let fade = ((u64::from(audio.sample_rate) + 500) / 1000)
             .max(1)
@@ -769,7 +809,7 @@ pub(crate) fn fit_pcm(audio: &mut AudioTrack, expected: u64) -> Result<i64> {
         }
     }
     audio.samples.resize(len, 0.0);
-    Ok(expected as i64 - actual as i64)
+    Ok(())
 }
 
 fn validate_geometry(source: LtxCarryGeometry, target: LtxCarryGeometry) -> Result<()> {

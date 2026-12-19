@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use gen_core::h3_protection::{H3SceneFrame, H3SceneSource};
 use gen_core::video_windows::{
     VideoWindowChunk, VideoWindowCleanOrigin, VideoWindowEvaluation, VideoWindowFusion,
@@ -8,6 +6,8 @@ use gen_core::video_windows::{
 use gen_core::window_fusion::WindowAccumulator;
 use gen_core::{CancelFlag, Error, Result};
 use sha2::{Digest, Sha256};
+
+use crate::h3_audio_pcm::aligned_pcm;
 
 use super::store::{Checkpoint, Slot, Store, StoreLayout};
 use super::{
@@ -901,38 +901,6 @@ fn euler(values: &mut [f32], velocity: &[f32], (sigma, ratio): (f32, f32)) -> Re
         }
     }
     Ok(())
-}
-
-pub(super) fn aligned_pcm(
-    samples: &[f32],
-    channels: usize,
-    origin: u64,
-    absolute: Range<u64>,
-) -> Result<Cow<'_, [f32]>> {
-    let values = |frames: u64| {
-        usize::try_from(frames)
-            .ok()
-            .and_then(|frames| frames.checked_mul(channels))
-            .ok_or_else(|| invalid("absolute PCM interval exceeds local limits"))
-    };
-    let desired = absolute
-        .end
-        .checked_sub(absolute.start)
-        .ok_or_else(|| invalid("absolute PCM interval is reversed"))?;
-    let start = values(absolute.start.saturating_sub(origin))?;
-    let end = values(absolute.end.saturating_sub(origin))?;
-    let present = samples
-        .get(start..end)
-        .ok_or_else(|| invalid("decoded PCM falls short of the absolute window end"))?;
-    let missing = values(desired)? - present.len();
-    if missing == 0 {
-        Ok(Cow::Borrowed(present))
-    } else {
-        let mut aligned = Vec::with_capacity(missing + present.len());
-        aligned.resize(missing, 0.0);
-        aligned.extend_from_slice(present);
-        Ok(Cow::Owned(aligned))
-    }
 }
 
 fn counts(window: &H3Window, geometry: H3CarryGeometry) -> Result<[usize; 2]> {
