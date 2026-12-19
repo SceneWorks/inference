@@ -121,15 +121,18 @@ pub const ATTENTION_CHUNK_SIZES_REJECTED: &[u32] = &[67_108_864];
 /// *windowed* denoise phase holds only ≈1.28 GiB (93.59 MiB trunk + 24.8 MiB non-block +
 /// 1191.1 MiB dense-f32 DC-AE) — but the measurement is what settles it.
 ///
-/// SC-15969's own survey noted that a TextEncoder-scoped window is structurally available for this
-/// family; that scope, not the DiT one, is what would move SANA's peak — tracked as **sc-17859**,
-/// its own story because the encoder lives in `mlx-gen-pid` and is shared with PiD and LTX, so
-/// windowing it is a change to a component three families load.
+/// SC-15969's survey identified the separate TextEncoder scope. SW-5375 measured it on current
+/// Q4 product snapshots using four alternating same-seed staged/windowed renders. Caption peaks
+/// fell from 2,431,473,054 to 1,334,120,266 bytes (Base) and from 2,429,126,094 to
+/// 1,331,774,954 bytes (Sprint). At 1024² the full request peak stayed 3,405,292,944 bytes for
+/// all arms of both entries; at 512² Base likewise stayed at 3,143,799,180 bytes. The output
+/// pixels were byte-identical. Direct phase attribution places the current peak in image decode.
 ///
 /// The DiT implementation remains covered by its structural tests. SW-5375 qualifies the separate
-/// Gemma-2 text-encoder scope through the shared native LLM layer stream; the DiT scope remains
-/// outside the selected request domain.
-pub const TRANSFORMER_WINDOW_WITHHELD: bool = false;
+/// Gemma-2 text-encoder scope through the shared native LLM layer stream. Both scopes remain
+/// withheld from normal product requests. The explicitly selected proof build reopens the
+/// caption candidate for repeatable measurement using the same generation path.
+pub const TRANSFORMER_WINDOW_WITHHELD: bool = !cfg!(feature = "caption-window-measurement-proof");
 
 /// Shared decoder-layer cadences for the 26-layer Gemma-2 caption encoder.
 pub const TRANSFORMER_WINDOW_SIZES: &[u32] = &[1, 2, 4, 5, 10];
@@ -429,7 +432,7 @@ const SANA_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
 const SANA_DECODER_CHANNELS: &[u32] = &[1024, 1024, 512, 512, 256, 128];
 const SANA_DECODER_INPUT_CHANNELS: &[u32] = &[32, 1024, 1024, 512, 512, 256];
 const SANA_DECODER_SPATIAL_DIVISORS: &[u32] = &[32, 16, 8, 4, 2, 1];
-const SANA_WITHHELD_REASON: &str = "bounded transformer residency is implemented and measured, and WITHHELD because it does not move the request peak on this family (-1.74% inside a 4.92% positional cycle)";
+const SANA_WITHHELD_REASON: &str = "bounded transformer residency is WITHHELD: the measured caption window reduces its conditioning phase by about 45.1% but leaves image-decode and full-request peaks unchanged; the historical DiT delta was inside measurement noise";
 
 fn route_for_provider(provider_id: &str) -> CoreResult<RouteRecord> {
     match provider_id {
@@ -710,9 +713,7 @@ pub(crate) fn validate_request_memory(
     if memory.stream_transformer_blocks {
         if TRANSFORMER_WINDOW_WITHHELD {
             return Err(CoreError::Unsupported(format!(
-                "{provider_id}: bounded transformer residency is implemented and measured, and \
-                 WITHHELD because it does not move the request peak on this family (-1.74% inside \
-                 a 4.92% positional cycle); see TRANSFORMER_WINDOW_WITHHELD for the numbers"
+                "{provider_id}: {SANA_WITHHELD_REASON}"
             )));
         }
         if !is_streamable(spec) || spec.offload_policy != OffloadPolicy::Sequential {

@@ -319706,7 +319706,8 @@
       "SANA_WINDOW_BASE_Q4"
     ],
     "cargo_features": [
-      "model-inference-proof"
+      "model-inference-proof",
+      "caption-window-measurement-proof"
     ],
     "input_contract": {
       "fixture_kind": "mixed",
@@ -319817,7 +319818,8 @@
       "SANA_WINDOW_SPRINT_Q4"
     ],
     "cargo_features": [
-      "model-inference-proof"
+      "model-inference-proof",
+      "caption-window-measurement-proof"
     ],
     "input_contract": {
       "fixture_kind": "mixed",
@@ -319928,7 +319930,8 @@
       "SANA_WINDOW_BASE_Q4"
     ],
     "cargo_features": [
-      "model-inference-proof"
+      "model-inference-proof",
+      "caption-window-measurement-proof"
     ],
     "input_contract": {
       "fixture_kind": "mixed",
@@ -320039,7 +320042,8 @@
       "SANA_WINDOW_SPRINT_Q4"
     ],
     "cargo_features": [
-      "model-inference-proof"
+      "model-inference-proof",
+      "caption-window-measurement-proof"
     ],
     "input_contract": {
       "fixture_kind": "mixed",
