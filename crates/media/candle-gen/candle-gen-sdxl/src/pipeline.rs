@@ -1399,7 +1399,7 @@ impl Pipeline {
             .collect()
     }
 
-    fn load_vae_encoder(&self) -> Result<crate::unet::VaeMomentsEncoder> {
+    pub(crate) fn load_vae_encoder(&self) -> Result<crate::unet::VaeMomentsEncoder> {
         if let Some(ldm) = &self.ldm {
             let vs = ldm.builder(SdxlComponent::Vae, DType::F32, &self.device);
             crate::unet::VaeMomentsEncoder::new(vs, VAE_SCALE)

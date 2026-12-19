@@ -24,7 +24,8 @@
 //! matching the InstantID/IP-Adapter ports and the candle txt2img convention. `generate` takes `&self`
 //! (no per-call UNet mutation — there is no IP context to set), so one loaded model serves many edits.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use candle_core::{DType, Device, Tensor};
 use candle_gen::gen_core::imageops::{resize_lanczos_u8, resize_nearest_u8};
@@ -44,6 +45,7 @@ use rand::SeedableRng;
 use crate::conditioning::SdxlConditioner;
 use crate::denoise::{decode_image_with_tiling, text_time_ids, SPATIAL_SCALE};
 use crate::loaders::{load_instantid_unet_with_adapters, load_sdxl_vae, load_sdxl_vae_encoder};
+use crate::pipeline::{Pipeline, SdxlComponents, SdxlUnet};
 use crate::sampler::EulerAncestralSampler;
 use crate::unet::{UNet2DConditionModel, VaeMomentsEncoder};
 use crate::{SdxlArtifactSeal, SdxlVaeDecoder, PID_BACKBONE};
@@ -59,7 +61,7 @@ pub(crate) fn observe_component_compute(component: &str, device: &Device, dtype:
     );
 }
 
-fn observe_decode_compute(device: &Device, pid_selected: bool) {
+fn observe_decode_compute(device: &Device, pid_selected: bool, vae_dtype: DType) {
     if pid_selected {
         observe_component_compute(
             "pid_caption_encoder",
@@ -68,7 +70,7 @@ fn observe_decode_compute(device: &Device, pid_selected: bool) {
         );
         observe_component_compute("pid_decoder", device, candle_gen_pid::engine::LOAD_DTYPE);
     } else {
-        observe_component_compute("vae_decoder", device, DTYPE);
+        observe_component_compute("vae_decoder", device, vae_dtype);
     }
 }
 
@@ -178,15 +180,17 @@ impl Default for SdxlEditRequest {
 pub struct SdxlEdit {
     unobserved_adapter_count: usize,
     conditioner: SdxlConditioner,
-    unet: UNet2DConditionModel,
-    vae: SdxlVaeDecoder,
+    unet: Arc<UNet2DConditionModel>,
+    vae: Arc<SdxlVaeDecoder>,
+    vae_dtype: DType,
     vae_encoder: VaeMomentsEncoder,
     sampler: EulerAncestralSampler,
     /// Optional PiD super-resolving decoder (epic 7840, sc-8044), attached via [`with_pid`](Self::with_pid).
     /// SDXL edit composes the SDXL VAE, so it loads the SAME `sdxl` student ([`PID_BACKBONE`]) as the
     /// registered SDXL provider — no edit-specific PiD checkpoint.
-    pid: Option<PidEngine>,
+    pid: Option<Arc<PidEngine>>,
     device: Device,
+    _ldm_source_pin: Option<candle_gen::gen_core::PinnedWeightsFile>,
     memory_admission: Option<(SdxlArtifactSeal, MemoryRunContext)>,
 }
 
@@ -216,12 +220,89 @@ impl SdxlEdit {
         Ok(Self {
             unobserved_adapter_count: paths.adapters.len(),
             conditioner,
-            unet,
-            vae,
+            unet: Arc::new(unet),
+            vae: Arc::new(vae),
+            vae_dtype: DTYPE,
             vae_encoder,
             sampler: EulerAncestralSampler::sdxl(),
             pid: None,
             device,
+            _ldm_source_pin: None,
+            memory_admission: None,
+        })
+    }
+
+    /// An imported LDM checkpoint supplies all four weight components, including its own VAE.
+    /// Use the registered SDXL pipeline's source-aware builders for every component.
+    pub(crate) fn load_fused(
+        spec: &LoadSpec,
+        components: &SdxlComponents,
+    ) -> candle_gen::gen_core::Result<Self> {
+        let WeightsSource::File(file) = &spec.weights else {
+            return Err(candle_gen::gen_core::Error::Unsupported(
+                "sdxl_edit requires a fused checkpoint file".into(),
+            ));
+        };
+        if components.vae_fp16_fix.is_some() {
+            return Err(candle_gen::gen_core::Error::Unsupported(
+                "sdxl_edit: a fused checkpoint supplies its own VAE".into(),
+            ));
+        }
+        if !matches!(
+            spec.quantize,
+            None | Some(candle_gen::gen_core::Quant::Q4 | candle_gen::gen_core::Quant::Q8)
+        ) {
+            return Err(candle_gen::gen_core::Error::Unsupported(
+                "sdxl_edit: fused checkpoints support dense, Q4 or Q8 affine tiers".into(),
+            ));
+        }
+        let device = candle_gen::default_device()?;
+        let pin = spec
+            .weights_file_pin()?
+            .expect("file weights must resolve to a pin");
+        let ldm = pin.read_unchanged(|path| crate::ldm::split_ldm_checkpoint(path, &device))?;
+        let root = file.parent().unwrap_or_else(|| Path::new("."));
+        // Only geometry-independent component builders are used; render geometry is request-driven.
+        let pipeline = Pipeline::load(
+            root,
+            &device,
+            DTYPE,
+            512,
+            512,
+            &spec.adapters,
+            spec.pid.clone(),
+            None,
+            Some(Arc::new(ldm)),
+            spec.quantize,
+        )?;
+        let (conditioner, unet, vae, pid, vae_encoder) =
+            spec.read_prepared_files_unchanged(|| {
+                pin.read_unchanged(|_| {
+                    let conditioner = SdxlConditioner::load_with_towers(
+                        &device,
+                        &components.tokenizer_clip_l,
+                        &components.tokenizer_clip_bigg,
+                        || pipeline.load_text_models(),
+                    )?;
+                    let (vae, pid) = pipeline.load_decoders()?;
+                    let vae_encoder = pipeline.load_vae_encoder()?;
+                    let unet = match pipeline.load_unet()? {
+                        SdxlUnet::Vendored(model) | SdxlUnet::Packed(model) => model,
+                    };
+                    Ok::<_, CandleError>((conditioner, unet, vae, pid, vae_encoder))
+                })
+            })?;
+        Ok(Self {
+            unobserved_adapter_count: spec.adapters.len(),
+            conditioner,
+            unet,
+            vae,
+            vae_dtype: DType::F32,
+            vae_encoder,
+            pid,
+            sampler: EulerAncestralSampler::sdxl(),
+            device,
+            _ldm_source_pin: Some(pin),
             memory_admission: None,
         })
     }
@@ -249,7 +330,11 @@ impl SdxlEdit {
     /// `use_pid = true` decodes through the student (4× SR → 2K/4K) instead of the native VAE; without it,
     /// `use_pid` errors loudly (never a silent VAE fallback). Call after [`load`](Self::load).
     pub fn with_pid(mut self, pid: &PidWeights) -> Result<Self> {
-        self.pid = Some(PidEngine::from_spec(pid, PID_BACKBONE, &self.device)?);
+        self.pid = Some(Arc::new(PidEngine::from_spec(
+            pid,
+            PID_BACKBONE,
+            &self.device,
+        )?));
         Ok(self)
     }
 
@@ -263,7 +348,7 @@ impl SdxlEdit {
         // (F-013 sc-9095) and spatially tiled (sc-10087). The edit denoise runs to the clean σ=0
         // latent; single image.
         candle_gen_pid::resolve_pid_decoder_for_fields(
-            self.pid.as_ref(),
+            self.pid.as_deref(),
             req.use_pid,
             &req.prompt,
             1,
@@ -447,7 +532,7 @@ impl SdxlEdit {
         // (4× SR) when this generation opted in (`req.use_pid`) and `with_pid` loaded one (sc-8044).
         let pid_decoder = self.pid_decoder_for(req)?;
         let pid_ref = pid_decoder.as_ref().map(|d| d as &dyn LatentDecoder);
-        observe_decode_compute(&self.device, pid_ref.is_some());
+        observe_decode_compute(&self.device, pid_ref.is_some(), self.vae_dtype);
         let tiling = crate::denoise::decode_tiling(memory)?;
         decode_image_with_tiling(&self.vae, &latents, pid_ref, Some(&req.cancel), tiling)
     }
@@ -474,9 +559,9 @@ impl SdxlEdit {
             .permute((2, 0, 1))?
             .unsqueeze(0)?
             .contiguous()?
-            .to_dtype(DTYPE)?;
-        observe_component_compute("vae_encoder", &self.device, DTYPE);
-        self.vae_encoder.encode_mean(&nchw)
+            .to_dtype(self.vae_dtype)?;
+        observe_component_compute("vae_encoder", &self.device, self.vae_dtype);
+        Ok(self.vae_encoder.encode_mean(&nchw)?.to_dtype(DTYPE)?)
     }
 }
 
@@ -619,7 +704,7 @@ mod tests {
         for component in ["text_conditioner", "vae_encoder", "unet"] {
             observe_component_compute(component, &Device::Cpu, DTYPE);
         }
-        observe_decode_compute(&Device::Cpu, false);
+        observe_decode_compute(&Device::Cpu, false, DTYPE);
         let output = candle_gen::gen_core::GenerationOutput::Images(vec![Image {
             width: 1,
             height: 1,
@@ -653,7 +738,7 @@ mod tests {
         candle_gen::execution::draw("initial_noise", 3, 0);
         candle_gen::execution::schedule("euler_ancestral", &[1.0, 0.0], "epsilon");
         candle_gen::execution::runtime(&Device::Cpu, DType::F32);
-        observe_decode_compute(&Device::Cpu, true);
+        observe_decode_compute(&Device::Cpu, true, DTYPE);
         let output = candle_gen::gen_core::GenerationOutput::Images(vec![Image {
             width: 1,
             height: 1,

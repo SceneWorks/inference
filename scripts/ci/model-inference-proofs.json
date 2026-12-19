@@ -133220,6 +133220,267 @@
     }
   },
   {
+    "package": "candle-gen-sdxl",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "fused_edit_real_weights::fused_sdxl_edit_dense",
+    "source": "crates/media/candle-gen/candle-gen-sdxl/tests/fused_edit_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Pinned original SDXL fused checkpoint and both actual shared CLIP tokenizers, fixed dense route, source-defined 512-square RGB image and masks",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sdxl/tests/fused_edit_real_weights.rs::fused_edit_real_weights::fused_sdxl_edit_dense plus check_imported_edit",
+    "required_environment": [
+      "SDXL_FUSED_EDIT_CHECKPOINT",
+      "SDXL_FUSED_EDIT_CLIP_L",
+      "SDXL_FUSED_EDIT_CLIP_BIGG"
+    ],
+    "device_witness": "Successful learned CUDA output in the actual registered edit provider, before host readback",
+    "output_contract": "Seeded repeat equality, all-black keep versus zero-strength source, all-white repaint equality, mixed mask changes both baselines and repeats; exact late body marker and actual CUDA device",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/candle-gen/candle-gen-sdxl/tests/fused_edit_real_weights.rs::fused_edit_real_weights::fused_sdxl_edit_dense@4ecafad241afd67893b8ecdb13cac14bc46a6de0ddfd35cbd41558d1ed3d7a31",
+      "requirements": [
+        {
+          "slot": "sdxl-fused-ldm-checkpoint",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::remap_file_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "sdxl-edit-clip-l",
+          "role": "tokenizer",
+          "readers": [
+            "crates/media/candle-gen/candle-gen-sdxl/src/conditioning.rs::load::Tokenizer::from_file@7400"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "sdxl-edit-clip-bigg",
+          "role": "tokenizer",
+          "readers": [
+            "crates/media/candle-gen/candle-gen-sdxl/src/conditioning.rs::load::Tokenizer::from_file@7631"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SDXL_FUSED_EDIT_CHECKPOINT",
+        "pin": "stabilityai/stable-diffusion-xl-base-1.0@462165984030d82259a11f4367a4eed129e94a7b/sd_xl_base_1.0.safetensors"
+      },
+      {
+        "environment": "SDXL_FUSED_EDIT_CLIP_L",
+        "pin": "openai/clip-vit-large-patch14@32bd64288804d66eefd0ccbe215aa642df71cc41/tokenizer.json"
+      },
+      {
+        "environment": "SDXL_FUSED_EDIT_CLIP_BIGG",
+        "pin": "laion/CLIP-ViT-bigG-14-laion2B-39B-b160k@743c27bd53dfe508a0ade0f50698f99b39d03bec/tokenizer.json"
+      }
+    ]
+  },
+  {
+    "package": "candle-gen-sdxl",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "fused_edit_real_weights::fused_sdxl_edit_q4",
+    "source": "crates/media/candle-gen/candle-gen-sdxl/tests/fused_edit_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Pinned original SDXL fused checkpoint and both actual shared CLIP tokenizers, fixed q4 route, source-defined 512-square RGB image and masks",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sdxl/tests/fused_edit_real_weights.rs::fused_edit_real_weights::fused_sdxl_edit_q4 plus check_imported_edit",
+    "required_environment": [
+      "SDXL_FUSED_EDIT_CHECKPOINT",
+      "SDXL_FUSED_EDIT_CLIP_L",
+      "SDXL_FUSED_EDIT_CLIP_BIGG"
+    ],
+    "device_witness": "Successful learned CUDA output in the actual registered edit provider, before host readback",
+    "output_contract": "Seeded repeat equality, all-black keep versus zero-strength source, all-white repaint equality, mixed mask changes both baselines and repeats; exact late body marker and actual CUDA device",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/candle-gen/candle-gen-sdxl/tests/fused_edit_real_weights.rs::fused_edit_real_weights::fused_sdxl_edit_q4@4ecafad241afd67893b8ecdb13cac14bc46a6de0ddfd35cbd41558d1ed3d7a31",
+      "requirements": [
+        {
+          "slot": "sdxl-fused-ldm-checkpoint",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::remap_file_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "sdxl-edit-clip-l",
+          "role": "tokenizer",
+          "readers": [
+            "crates/media/candle-gen/candle-gen-sdxl/src/conditioning.rs::load::Tokenizer::from_file@7400"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "sdxl-edit-clip-bigg",
+          "role": "tokenizer",
+          "readers": [
+            "crates/media/candle-gen/candle-gen-sdxl/src/conditioning.rs::load::Tokenizer::from_file@7631"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SDXL_FUSED_EDIT_CHECKPOINT",
+        "pin": "stabilityai/stable-diffusion-xl-base-1.0@462165984030d82259a11f4367a4eed129e94a7b/sd_xl_base_1.0.safetensors"
+      },
+      {
+        "environment": "SDXL_FUSED_EDIT_CLIP_L",
+        "pin": "openai/clip-vit-large-patch14@32bd64288804d66eefd0ccbe215aa642df71cc41/tokenizer.json"
+      },
+      {
+        "environment": "SDXL_FUSED_EDIT_CLIP_BIGG",
+        "pin": "laion/CLIP-ViT-bigG-14-laion2B-39B-b160k@743c27bd53dfe508a0ade0f50698f99b39d03bec/tokenizer.json"
+      }
+    ]
+  },
+  {
+    "package": "candle-gen-sdxl",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "fused_edit_real_weights::fused_sdxl_edit_q8",
+    "source": "crates/media/candle-gen/candle-gen-sdxl/tests/fused_edit_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Pinned original SDXL fused checkpoint and both actual shared CLIP tokenizers, fixed q8 route, source-defined 512-square RGB image and masks",
+    "configuration_source": "crates/media/candle-gen/candle-gen-sdxl/tests/fused_edit_real_weights.rs::fused_edit_real_weights::fused_sdxl_edit_q8 plus check_imported_edit",
+    "required_environment": [
+      "SDXL_FUSED_EDIT_CHECKPOINT",
+      "SDXL_FUSED_EDIT_CLIP_L",
+      "SDXL_FUSED_EDIT_CLIP_BIGG"
+    ],
+    "device_witness": "Successful learned CUDA output in the actual registered edit provider, before host readback",
+    "output_contract": "Seeded repeat equality, all-black keep versus zero-strength source, all-white repaint equality, mixed mask changes both baselines and repeats; exact late body marker and actual CUDA device",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/candle-gen/candle-gen-sdxl/tests/fused_edit_real_weights.rs::fused_edit_real_weights::fused_sdxl_edit_q8@4ecafad241afd67893b8ecdb13cac14bc46a6de0ddfd35cbd41558d1ed3d7a31",
+      "requirements": [
+        {
+          "slot": "sdxl-fused-ldm-checkpoint",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::remap_file_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "sdxl-edit-clip-l",
+          "role": "tokenizer",
+          "readers": [
+            "crates/media/candle-gen/candle-gen-sdxl/src/conditioning.rs::load::Tokenizer::from_file@7400"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "sdxl-edit-clip-bigg",
+          "role": "tokenizer",
+          "readers": [
+            "crates/media/candle-gen/candle-gen-sdxl/src/conditioning.rs::load::Tokenizer::from_file@7631"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SDXL_FUSED_EDIT_CHECKPOINT",
+        "pin": "stabilityai/stable-diffusion-xl-base-1.0@462165984030d82259a11f4367a4eed129e94a7b/sd_xl_base_1.0.safetensors"
+      },
+      {
+        "environment": "SDXL_FUSED_EDIT_CLIP_L",
+        "pin": "openai/clip-vit-large-patch14@32bd64288804d66eefd0ccbe215aa642df71cc41/tokenizer.json"
+      },
+      {
+        "environment": "SDXL_FUSED_EDIT_CLIP_BIGG",
+        "pin": "laion/CLIP-ViT-bigG-14-laion2B-39B-b160k@743c27bd53dfe508a0ade0f50698f99b39d03bec/tokenizer.json"
+      }
+    ]
+  },
+  {
     "package": "candle-gen-seedvr2",
     "target": "candle_gen_seedvr2",
     "target_kind": "lib",
