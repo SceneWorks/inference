@@ -448,48 +448,6 @@ impl Iris3b {
         let flow = self.config.flow.clone();
         let device = self.device.clone();
         let attention_budget = attention_budget_for(req);
-        if let Some(memory) = req.memory {
-            if !memory.chunk_attention && memory.attention_chunk_size.is_some() {
-                return Err(Error::Unsupported(format!(
-                    "{MODEL_ID}: attention_chunk_size was provided with chunk_attention=false"
-                )));
-            }
-            if !memory.stream_transformer_blocks
-                && (memory.transformer_window_size.is_some()
-                    || memory.transformer_window_component.is_some())
-            {
-                return Err(Error::Unsupported(format!(
-                    "{MODEL_ID}: transformer window parameters were provided with stream_transformer_blocks=false"
-                )));
-            }
-            if memory.stream_transformer_blocks {
-                if !self.spec.adapters.is_empty() {
-                    return Err(Error::Unsupported(format!(
-                        "{MODEL_ID}: bounded transformer residency is unavailable when runtime adapters are attached"
-                    )));
-                }
-                if self.spec.load_shape != gen_core::LoadShape::DeferredMaterialization {
-                    return Err(Error::Unsupported(format!(
-                        "{MODEL_ID}: bounded transformer residency requires LoadShape::DeferredMaterialization"
-                    )));
-                }
-                if let Some(size) = memory.transformer_window_size {
-                    if !crate::memory_strategy::TRANSFORMER_WINDOW_SIZES.contains(&size) {
-                        return Err(Error::Unsupported(format!(
-                            "{MODEL_ID}: transformer_window_size={size} is outside {:?}",
-                            crate::memory_strategy::TRANSFORMER_WINDOW_SIZES
-                        )));
-                    }
-                }
-                if let Some(comp) = memory.transformer_window_component {
-                    if comp != gen_core::TransformerComponent::Dit {
-                        return Err(Error::Unsupported(format!(
-                            "{MODEL_ID}: transformer_window_component={comp:?} is unsupported (expected Dit)"
-                        )));
-                    }
-                }
-            }
-        }
         candle_gen::execution::policy(
             "iris/model/attention_budget",
             format!("{attention_budget:?}").into(),
@@ -594,24 +552,20 @@ impl Iris3b {
             .capabilities
             .validate_request(MODEL_ID, req)?;
         validate_generation_request(MODEL_ID, req, &self.config)?;
-        refuse_unhonored_memory(req)?;
+        validate_generation_memory(&self.spec, req)?;
         Ok(())
     }
 }
 
-/// Refuse the memory-ladder controls this route has no mechanism for, so none is accepted and
-/// ignored: there is no decoder to tile (pixel space) and no block-streaming loader. Staged
-/// residency and bounded attention are honoured ([`stage_residency_for`], [`attention_budget_for`]).
-fn refuse_unhonored_memory(req: &GenerationRequest) -> Result<()> {
+/// Validate the generation route's actual memory controls before execution. Iris has no VAE
+/// decoder to tile; staged residency, bounded attention and the deferred streamed backbone are
+/// supported by the generation loader.
+fn validate_generation_memory(spec: &gen_core::LoadSpec, req: &GenerationRequest) -> Result<()> {
     let Some(memory) = req.memory else {
         return Ok(());
     };
     let refusals = [
         ("tile_vae_decode", memory.tile_vae_decode),
-        (
-            "stream_transformer_blocks",
-            memory.stream_transformer_blocks,
-        ),
         (
             "chunk_attention without an attention_chunk_size",
             memory.chunk_attention && memory.attention_chunk_size.is_none(),
@@ -621,8 +575,48 @@ fn refuse_unhonored_memory(req: &GenerationRequest) -> Result<()> {
         if set {
             return Err(Error::Unsupported(format!(
                 "{MODEL_ID}: GenerationMemory::{control} is not a memory strategy of the Iris-3B \
-                 generation route (it stages residency and bounds attention)"
+                 generation route (it stages residency, bounds attention and streams transformer blocks)"
             )));
+        }
+    }
+    if !memory.chunk_attention && memory.attention_chunk_size.is_some() {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: attention_chunk_size was provided with chunk_attention=false"
+        )));
+    }
+    if !memory.stream_transformer_blocks
+        && (memory.transformer_window_size.is_some()
+            || memory.transformer_window_component.is_some())
+    {
+        return Err(Error::Unsupported(format!(
+            "{MODEL_ID}: transformer window parameters were provided with stream_transformer_blocks=false"
+        )));
+    }
+    if memory.stream_transformer_blocks {
+        if !spec.adapters.is_empty() {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: bounded transformer residency is unavailable when runtime adapters are attached"
+            )));
+        }
+        if spec.load_shape != gen_core::LoadShape::DeferredMaterialization {
+            return Err(Error::Unsupported(format!(
+                "{MODEL_ID}: bounded transformer residency requires LoadShape::DeferredMaterialization"
+            )));
+        }
+        if let Some(size) = memory.transformer_window_size {
+            if !crate::memory_strategy::TRANSFORMER_WINDOW_SIZES.contains(&size) {
+                return Err(Error::Unsupported(format!(
+                    "{MODEL_ID}: transformer_window_size={size} is outside {:?}",
+                    crate::memory_strategy::TRANSFORMER_WINDOW_SIZES
+                )));
+            }
+        }
+        if let Some(comp) = memory.transformer_window_component {
+            if comp != gen_core::TransformerComponent::Dit {
+                return Err(Error::Unsupported(format!(
+                    "{MODEL_ID}: transformer_window_component={comp:?} is unsupported (expected Dit)"
+                )));
+            }
         }
     }
     Ok(())
@@ -708,6 +702,60 @@ impl Generator for Iris3b {
 mod tests {
     use super::*;
     use candle_gen::gen_core::{generator::ExecutionIdentity, Image, WeightsSource};
+
+    #[test]
+    fn generation_request_admits_only_supported_transformer_streaming() {
+        let deferred = gen_core::LoadSpec::new(WeightsSource::Dir("fixture".into()))
+            .with_load_shape(gen_core::LoadShape::DeferredMaterialization);
+        let valid = gen_core::GenerationMemory {
+            stream_transformer_blocks: true,
+            transformer_window_size: Some(1),
+            transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+            chunk_attention: true,
+            attention_chunk_size: Some(crate::memory_strategy::ATTENTION_CHUNK_SIZE),
+            ..Default::default()
+        };
+        let request = |memory| GenerationRequest {
+            memory: Some(memory),
+            ..Default::default()
+        };
+        assert!(validate_generation_memory(&deferred, &request(valid)).is_ok());
+        let eager = deferred
+            .clone()
+            .with_load_shape(gen_core::LoadShape::EagerMaterialization);
+        assert!(validate_generation_memory(&eager, &request(valid)).is_err());
+        let mut adapted = deferred.clone();
+        adapted.adapters.push(gen_core::AdapterSpec::new(
+            "adapter.safetensors".into(),
+            1.0,
+            gen_core::AdapterKind::Lora,
+        ));
+        assert!(validate_generation_memory(&adapted, &request(valid)).is_err());
+        for invalid in [
+            gen_core::GenerationMemory {
+                transformer_window_size: Some(2),
+                ..valid
+            },
+            gen_core::GenerationMemory {
+                transformer_window_component: Some(gen_core::TransformerComponent::TextEncoder),
+                ..valid
+            },
+            gen_core::GenerationMemory {
+                stream_transformer_blocks: false,
+                ..valid
+            },
+            gen_core::GenerationMemory {
+                tile_vae_decode: true,
+                ..valid
+            },
+            gen_core::GenerationMemory {
+                attention_chunk_size: None,
+                ..valid
+            },
+        ] {
+            assert!(validate_generation_memory(&deferred, &request(invalid)).is_err());
+        }
+    }
 
     struct RuntimeReportFixture(ModelDescriptor);
 
