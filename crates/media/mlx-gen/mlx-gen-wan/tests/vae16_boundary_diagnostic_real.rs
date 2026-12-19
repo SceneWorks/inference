@@ -1,0 +1,113 @@
+//! SW-4724: isolate the z16 full-resolution write-bound observation with the same latent
+//! for each single-pass and tiled pair. The tiled path preserves global middle attention
+//! and bounds the upsampling tail, so its reference has no over-cap full-resolution write.
+use std::path::PathBuf;
+
+use mlx_gen::array::contiguous;
+use mlx_gen::tiling::{TemporalTiling, TilingConfig, VaeTiling};
+use mlx_gen::weights::Weights;
+use mlx_gen_wan::WanVae;
+use mlx_rs::{memory, random, transforms::eval};
+
+const WIDTH: i32 = 832;
+const HEIGHT: i32 = 480;
+const REVISION: &str = "991eb255c544bbb2e1f1e07da4355c2f0a5337b7";
+
+#[test]
+#[ignore = "SW-4724 fixed BF16 Wan z16 VAE write-bound diagnosis on MLX"]
+fn wan_z16_write_bound_diagnostic() {
+    let root = std::env::var_os("MLX_GEN_MODELS_ROOT").expect("provisioned model cache root");
+    let path = PathBuf::from(root)
+        .join("models--SceneWorks--wan2.2-t2v-a14b-mlx/snapshots")
+        .join(REVISION)
+        .join("bf16/vae.safetensors");
+    assert!(
+        path.is_file(),
+        "exact BF16 VAE asset missing: {}",
+        path.display()
+    );
+    let weights = Weights::from_file(&path).expect("read the pinned BF16 VAE");
+    let vae = WanVae::from_weights(&weights).expect("construct the z16 VAE");
+    let cap = VaeTiling::WAN.writable_frame_cap(HEIGHT, WIDTH);
+    assert_eq!(cap, 56);
+    let config = TilingConfig {
+        spatial: None,
+        temporal: Some(TemporalTiling {
+            tile_frames: 16,
+            overlap_frames: 8,
+        }),
+    };
+    assert!(16 < cap);
+    for frames in [36, 52, 56, 60, 84] {
+        memory::clear_cache();
+        let key = random::key(0).unwrap();
+        let latent = random::normal::<f32>(
+            &[1, 16, frames / 4, HEIGHT / 8, WIDTH / 8],
+            None,
+            None,
+            Some(&key),
+        )
+        .unwrap();
+        assert!(config.needs_tiling(VaeTiling::WAN, frames / 4, HEIGHT / 8, WIDTH / 8));
+        let tiled = vae
+            .decode_tiled(&latent, &config, None)
+            .expect("bounded reference decode");
+        let tiled = contiguous(&tiled).expect("contiguous tiled output");
+        eval([&tiled]).expect("evaluate tiled reference");
+        let shape = [1, 3, frames, HEIGHT, WIDTH];
+        assert_eq!(tiled.shape(), shape);
+        let reference = tiled.as_slice::<f32>();
+        assert!(reference.iter().all(|value| value.is_finite()));
+        memory::clear_cache();
+        memory::reset_peak_memory();
+        let single = match vae.decode(&latent) {
+            Ok(single) => single,
+            Err(error) => {
+                println!("SW4724 frames={frames} cap={cap} single-pass error={error}");
+                assert!(i64::from(frames) > cap, "within-bound decode failed");
+                continue;
+            }
+        };
+        if let Err(error) = eval([&single]) {
+            println!("SW4724 frames={frames} cap={cap} single-pass evaluation error={error}");
+            assert!(i64::from(frames) > cap, "within-bound decode failed");
+            continue;
+        }
+        assert_eq!(single.shape(), shape);
+        let actual = single.as_slice::<f32>();
+        let pixels = (HEIGHT * WIDTH) as usize;
+        let frame_count = frames as usize;
+        let mut total_error = 0.0;
+        let mut first_error = 0.0;
+        let mut non_finite = 0;
+        for (index, (&a, &b)) in actual.iter().zip(reference).enumerate() {
+            if !a.is_finite() {
+                non_finite += 1;
+                continue;
+            }
+            let delta = f64::from((a - b).abs());
+            total_error += delta;
+            if (index / pixels).is_multiple_of(frame_count) {
+                first_error += delta;
+            }
+        }
+        let mean = total_error / actual.len() as f64;
+        let first = first_error / (3 * pixels) as f64;
+        println!(
+            "SW4724 frames={frames} cap={cap} mean_absolute={mean:.6} first_frame_absolute={first:.6} non_finite={non_finite} single_peak_bytes={}",
+            memory::get_peak_memory()
+        );
+        if i64::from(frames) <= cap {
+            assert_eq!(
+                non_finite, 0,
+                "within-bound decode emitted nonfinite pixels"
+            );
+            assert!(
+                mean < 0.1,
+                "within-bound blend error {mean} exceeds prior tolerance"
+            );
+        }
+    }
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED vae16_boundary_diagnostic_real::wan_z16_write_bound_diagnostic");
+}

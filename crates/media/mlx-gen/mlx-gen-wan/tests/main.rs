@@ -111,6 +111,9 @@ mod trainer_e2e;
 #[path = "trim.rs"]
 mod trim;
 
+#[path = "vae16_boundary_diagnostic_real.rs"]
+mod vae16_boundary_diagnostic_real;
+
 #[path = "vae16_decode_sweep.rs"]
 mod vae16_decode_sweep;
 
