@@ -87,7 +87,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-gemma4\record-the-transformers-reference.cmd
       - name: Keep the transformers reference
         if: inputs.profile == 'gemma4-reference'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gemma4-reference
           path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}/reference
@@ -123,7 +123,7 @@ jobs:
         run: if exist "%GEMMA4_SCRATCH%" rmdir /s /q "%GEMMA4_SCRATCH%"
       - name: Keep the Gemma 4 acceptance record
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}
@@ -174,7 +174,7 @@ jobs:
         run: rm -rf "${GEMMA4_SCRATCH:-}"
       - name: Keep the Gemma 4 acceptance record
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gemma4-mlx-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}
@@ -247,7 +247,7 @@ jobs:
         run: if exist "%GEMMA4_SCRATCH%" rmdir /s /q "%GEMMA4_SCRATCH%"
       - name: Keep the tiers' report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}
@@ -297,7 +297,7 @@ jobs:
         run: rm -rf "${GEMMA4_SCRATCH:-}"
       - name: Keep the tiers' report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}
@@ -355,7 +355,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-gemma4-verify-tiers\build-and-verify-the-tiers.cmd
       - name: Keep the verification report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}
@@ -392,7 +392,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-gemma4-verify-tiers/build-and-verify-the-tiers.sh
       - name: Keep the verification report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.profile }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/gemma4-${{ github.run_id }}-${{ github.run_attempt }}

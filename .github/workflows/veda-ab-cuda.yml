@@ -147,7 +147,7 @@ jobs:
       # dispatch did not use matches nothing and is skipped.
       - name: Upload the run summary and GPU admission record
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: veda-ab-cuda-summary-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -157,7 +157,7 @@ jobs:
           retention-days: 30
       - name: Upload cell 0
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: veda-ab-cuda-cell00-${{ github.run_id }}-${{ github.run_attempt }}
           path: veda-ab-out/cell00-*/
@@ -165,7 +165,7 @@ jobs:
           retention-days: 30
       - name: Upload cell 1
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: veda-ab-cuda-cell01-${{ github.run_id }}-${{ github.run_attempt }}
           path: veda-ab-out/cell01-*/
@@ -173,7 +173,7 @@ jobs:
           retention-days: 30
       - name: Upload cell 2
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: veda-ab-cuda-cell02-${{ github.run_id }}-${{ github.run_attempt }}
           path: veda-ab-out/cell02-*/
@@ -181,7 +181,7 @@ jobs:
           retention-days: 30
       - name: Upload cell 3
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: veda-ab-cuda-cell03-${{ github.run_id }}-${{ github.run_attempt }}
           path: veda-ab-out/cell03-*/
@@ -189,7 +189,7 @@ jobs:
           retention-days: 30
       - name: Upload cell 4
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: veda-ab-cuda-cell04-${{ github.run_id }}-${{ github.run_attempt }}
           path: veda-ab-out/cell04-*/
@@ -197,7 +197,7 @@ jobs:
           retention-days: 30
       - name: Upload cell 5
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: veda-ab-cuda-cell05-${{ github.run_id }}-${{ github.run_attempt }}
           path: veda-ab-out/cell05-*/
@@ -205,7 +205,7 @@ jobs:
           retention-days: 30
       - name: Upload cell 6
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: veda-ab-cuda-cell06-${{ github.run_id }}-${{ github.run_attempt }}
           path: veda-ab-out/cell06-*/
@@ -213,7 +213,7 @@ jobs:
           retention-days: 30
       - name: Upload cell 7
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: veda-ab-cuda-cell07-${{ github.run_id }}-${{ github.run_attempt }}
           path: veda-ab-out/cell07-*/
