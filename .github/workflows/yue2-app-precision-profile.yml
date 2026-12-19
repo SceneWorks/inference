@@ -109,7 +109,7 @@ jobs:
           persist-credentials: false
       - name: Download exact reviewed desktop-context receipt when requested
         if: inputs.idle_cuda_context_run_id != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yue2-cuda-diagnostic-engine-4127a675fc8575555e029e01b7f6867488880a8f-control-e538120368ac279cc42176c44f9d88fa5af9c9b4-37145909196-1
           run-id: ${{ inputs.idle_cuda_context_run_id }}
