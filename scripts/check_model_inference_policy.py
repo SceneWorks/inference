@@ -723,7 +723,10 @@ class RunGraph:
             return
         words = list(words)
         while words and (re.match(r'^\w+=', words[0]) or words[0] in ('env', 'exec', 'nohup')):
-            words.pop(0)
+            if words.pop(0) == 'env':
+                # env's own options (dev-host slot steps run `env -u CARGO_TARGET_DIR <cmd>`).
+                while words and words[0].startswith('-') and words[0] != '--':
+                    if words.pop(0) in ('-u', '--unset') and words: words.pop(0)
         while words and words[0] == '--':
             words.pop(0)
         if not words:
@@ -862,6 +865,10 @@ class RunGraph:
             return
         if leaf == 'cp' and len(args) >= 2 and args[-2] in self.test_artifacts:
             self.test_artifacts[args[-1]] = self.test_artifacts[args[-2]]
+        if leaf == 'dev-host' and args[:1] in (['env'], ['check'], ['lock-dir']):
+            # The installed dev-host CLI only reports build/temp folders and lock paths (SW-F366).
+            self.finding('ordinary', chain, 'dev-host folder lookup: ' + args[0])
+            return
         if leaf == 'eval':
             self.finding('unknown', chain, 'dynamic eval execution')
         elif leaf in self.SYSTEM:
