@@ -514,7 +514,7 @@ fn adaptive_resizes_depth_switches_proposers_and_hands_off_to_pipelined_plain() 
         vec![0..75, 155..215],
     );
 
-    let run = with_decode_clock(Some(clock), || {
+    let run = with_decode_clock(Some(clock.clone()), || {
         generate_speculative(
             &target,
             &mut proposer,
@@ -592,7 +592,78 @@ fn adaptive_resizes_depth_switches_proposers_and_hands_off_to_pipelined_plain() 
     assert!(cost.proposal_ns > 0);
     assert!(cost.verify_ns > 0);
     assert!(cost.total_ns > 0);
+    assert_eq!(
+        cost.committed_tokens,
+        (seq.len() - 1) as u64,
+        "cost must include every measured decode token after prefill, including the pipelined tail"
+    );
+    assert_eq!(
+        cost.total_ns,
+        clock.now().as_nanos() as u64,
+        "all fake-clock decode work must be charged once"
+    );
     assert!(cost.ms_per_committed_token().is_some_and(|ms| ms > 0.0));
+}
+
+#[test]
+fn initial_off_pipelining_measures_every_plain_step_and_drains_discarded_work() {
+    let prompt = [1, 2, 3, 4];
+    let seq: Vec<i32> = (10..30).collect();
+    for stop in [None, Some(18)] {
+        let clock = Rc::new(FakeClock::default());
+        let target = ScriptedTarget::new(64, prompt.len(), seq.clone(), clock.clone());
+        let mut config = greedy_config(seq.len());
+        config.stop_tokens.extend(stop);
+        let run = with_decode_clock(Some(clock.clone()), || {
+            generate_speculative(
+                &target,
+                &mut NoProposer,
+                SpeculativePrompt::Tokens(&prompt),
+                &config,
+                0,
+                &CancelFlag::new(),
+                &mut |_| {},
+                EngineOptions {
+                    pipelining: Pipelining::Auto,
+                    speculative_mode: Speculative::Off,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        assert!(run.stats.pipelined > 0);
+        let report = run.report.adaptive_speculative.as_ref().unwrap();
+        assert_eq!(report.final_proposer, ProposerKind::None);
+        let cost = report
+            .cost
+            .as_ref()
+            .expect("plain pipelined decode has timed cost");
+        let committed = match stop {
+            None => {
+                assert_eq!(run.output.tokens, seq);
+                assert_eq!(run.stats.discarded, 0);
+                seq.len() - 1
+            }
+            Some(stop) => {
+                let stop_index = seq.iter().position(|&token| token == stop).unwrap();
+                assert_eq!(run.output.tokens, seq[..stop_index]);
+                assert_eq!(run.stats.discarded, 1);
+                // The examined stop token counts as committed work in the ordinary step
+                // accounting. The speculative look-ahead after it adds no committed token.
+                stop_index
+            }
+        };
+        let forwards = committed + run.stats.discarded;
+        assert_eq!(cost.committed_tokens, committed as u64);
+        assert_eq!(cost.verify_ns, (forwards as u64) * 10_000_000);
+        assert_eq!(cost.total_ns, clock.now().as_nanos() as u64);
+        assert_eq!(cost.total_ns, cost.verify_ns);
+        assert_eq!(cost.host_syncs, forwards as u64);
+        assert_eq!(
+            cost.ms_per_committed_token().unwrap(),
+            10.0 * forwards as f64 / committed as f64
+        );
+    }
 }
 
 #[test]
