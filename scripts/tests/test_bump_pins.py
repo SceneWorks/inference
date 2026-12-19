@@ -22,8 +22,8 @@ B = "b" * 40  # stand-in "current Candle" SHA
 C = "c" * 40  # stand-in "new" SHA
 
 MANIFEST = f"""[workspace.dependencies]
-mlx-rs = {{ package = "pmetal-mlx-rs", git = "https://github.com/michaeltrefry/mlx-rs", rev = "{A}" }}
-mlx-sys = {{ package = "pmetal-mlx-sys", git = "https://github.com/michaeltrefry/mlx-rs", rev = "{A}" }}
+mlx-rs = {{ package = "pmetal-mlx-rs", git = "https://github.com/SceneWorks/mlx-rs", rev = "{A}" }}
+mlx-sys = {{ package = "pmetal-mlx-sys", git = "https://github.com/SceneWorks/mlx-rs", rev = "{A}" }}
 
 candle-core = {{ git = "https://github.com/huggingface/candle", rev = "{B}" }}
 candle-nn = {{ git = "https://github.com/huggingface/candle", rev = "{B}" }}

@@ -338,7 +338,9 @@ pub const SCENEWORKS_REPOSITORY: &str = "github.com/SceneWorks/SceneWorks";
 
 pub const INFERENCE_REPOSITORY: &str = "github.com/SceneWorks/inference";
 
-pub const PMETAL_MLX_REPOSITORY: &str = "https://github.com/michaeltrefry/mlx-rs";
+pub const PMETAL_MLX_REPOSITORY: &str = "https://github.com/SceneWorks/mlx-rs";
+/// Previously sealed campaign receipts retain the exact original Git source.
+pub(super) const HISTORICAL_PMETAL_MLX_REPOSITORY: &str = "https://github.com/michaeltrefry/mlx-rs";
 
 pub const SC20671_MIN_NATIVE_CONTEXT_TOKENS: u64 = 32 * 1024;
 
