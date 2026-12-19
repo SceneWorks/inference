@@ -289,10 +289,7 @@ pub fn load_flux_ip_adapter(dir: &Path) -> Result<(FluxIpImageEncoder, FluxIpAda
     Ok((encoder, adapter))
 }
 
-/// Remap the raw VAE keys and build the Z-Image-config [`Vae`] (decoder + encoder). The shared body
-/// of [`load_vae`] / [`load_vae_from_source`], which differ only in how the `Weights` are sourced
-/// (sharded dir vs single file) (6941).
-/// Build the shared FLUX/Z-Image VAE from an already-opened weight map. Providers that enforce
+/// Remap raw VAE keys and build the shared FLUX/Z-Image [`Vae`] (decoder + encoder) from an already-opened weight map. Providers that enforce
 /// stricter artifact provenance can validate the map first without reopening the component and
 /// creating a second residency transient.
 pub fn load_vae_from_weights(mut w: Weights) -> Result<Vae> {
@@ -313,13 +310,6 @@ pub fn load_vae(root: &Path) -> Result<Vae> {
 
 pub(crate) fn load_vae_from_file(path: &Path) -> Result<Vae> {
     load_vae_component_source(&WeightsSource::File(path.to_path_buf()))
-}
-
-pub fn load_vae_from_source(source: &WeightsSource) -> Result<Vae> {
-    match source {
-        WeightsSource::Dir(root) => load_vae(root),
-        WeightsSource::File(path) => load_vae_from_file(path),
-    }
 }
 
 fn load_vae_component_source(source: &WeightsSource) -> Result<Vae> {

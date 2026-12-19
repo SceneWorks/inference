@@ -21,7 +21,7 @@ use std::ops::Range;
 
 /// `λ(σ) = −ln σ` — the VE half-log-SNR "time" the DPM/UniPC multistep solvers integrate in.
 #[inline]
-fn lambda(sigma: f32) -> f64 {
+pub(super) fn lambda(sigma: f32) -> f64 {
     -(sigma.max(1e-12) as f64).ln()
 }
 

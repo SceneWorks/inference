@@ -4211,6 +4211,35 @@ mod tests {
         assert_eq!(ts.last(), Some(&1.0));
     }
 
+    #[test]
+    fn checkpoint_shift_precedence_reaches_the_step_schedule() {
+        use crate::config::MOT_8B_CONFIG;
+        let mut json: serde_json::Value = serde_json::from_str(MOT_8B_CONFIG).unwrap();
+        let shift = |json: &serde_json::Value, requested| {
+            NeoChatConfig::from_config_json(json)
+                .unwrap()
+                .inference_timestep_shift(requested, 3.0)
+        };
+        assert_eq!(shift(&json, None), 3.0);
+        json.as_object_mut().unwrap().remove("timestep_shift");
+        assert_eq!(shift(&json, None), 3.0);
+        json["timestep_shift"] = serde_json::json!(5.0);
+        assert_eq!(shift(&json, None), 5.0);
+        assert_eq!(shift(&json, Some(1.0)), 1.0);
+        let lin = Array::from_slice(&[0.0f32, 0.25, 0.5, 0.75, 1.0], &[5]);
+        for (requested, expected) in [(None, 5.0), (Some(2.0), 2.0)] {
+            let options = T2iOptions {
+                num_steps: 4,
+                timestep_shift: shift(&json, requested),
+                ..Default::default()
+            };
+            assert_eq!(
+                step_schedule(&options).unwrap(),
+                slice(&apply_time_schedule(&lin, expected).unwrap())
+            );
+        }
+    }
+
     /// F-136 (sc-11133): a folded `StepReporter` per image produces one monotone, non-restarting bar
     /// across the interleave loop — `current` offset by prior steps, `total` pinned to the grand total.
     #[test]

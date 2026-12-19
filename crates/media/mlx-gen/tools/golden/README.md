@@ -683,6 +683,13 @@ written up with `file:line` citations in `../../_vendor/MAGE_FLOW_GAPS.md`.
 
 ## `CHECKSUMS.txt`
 
+The current model-proof workflow records the selected source files, input readers, source and
+artifact digests, and validated execution receipts for individual cases. See
+[`scripts/ci/model_inference_proofs.py`](../../../../../scripts/ci/model_inference_proofs.py)
+from the inference workspace. Use those receipts for new model qualification; the checksum list
+below preserves a historical dump baseline and is refreshed only with a complete deliberate
+reference dump. A fresh checkout has none of those gitignored weight-derived outputs.
+
 SHA-256 of the goldens the **currently committed tests were last validated against**, as a
 regression tripwire: after regenerating, `shasum -a 256 -c CHECKSUMS.txt` flags an unexpected
 change. Caveats — re-bless (regenerate the file) deliberately when:

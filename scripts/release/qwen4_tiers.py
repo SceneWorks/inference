@@ -410,6 +410,8 @@ def build(output: Path, backend: str, preparer: Path, scratch: Path) -> None:
             files["LICENSE"] = snapshot / "LICENSE"
         documents(folder, tier, backend, source)
         files |= {name: folder / name for name in DOCUMENTS}
+        if document["publish"]:
+            publish_hf_tiers.clean_tree(folder)
         check_tier(tier, backend, files, snapshot, source_tensors)
         digests = {}
         for name, path in files.items():
