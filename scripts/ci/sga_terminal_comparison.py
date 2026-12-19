@@ -43,6 +43,7 @@ WAN_MEMORY_DIAGNOSTIC = "windows-wan-memory"
 WAN_MEMORY_GPU = "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
 Z_TURBO_TIMING_DIAGNOSTIC = "windows-z-image-turbo-step-timing"
 Z_TURBO_TIMING_GPU = "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
+Z_TURBO_TIMING_GPU_CAP_GIB = 64
 PROFILES = {("candle-cuda", "ltx25"): "ltx25_tier2_fixture",
             ("mlx", "ltx25"): "ltx25_tier2_mlx",
             ("candle-cuda", "z-image"): "z_image_tier2_fixture",
@@ -159,6 +160,11 @@ def plan(backend, request, head):
         del policy["cudaDeviceUuid"]
     if WINDOWS_DEV_PROCESS_CAP_REQUEST in request:
         policy["childFootprintCapBytes"] = WINDOWS_DEV_PROCESS_CAP_GIB * 1024**3
+    if request.get("diagnostic") == Z_TURBO_TIMING_DIAGNOSTIC:
+        # The timing diagnostic reached 39,730,544,640 bytes of WDDM global-used growth
+        # on the named 95.6 GiB device before the previous 34 GiB test cap interrupted it.
+        # Keep the existing free-memory reserve and all process-attribution checks.
+        policy["childGpuCapBytes"] = Z_TURBO_TIMING_GPU_CAP_GIB * 1024**3
     with TemporaryDirectory(prefix="sga-terminal-policy-") as directory:
         checked_policy = Path(directory) / "policy.json"
         proof.write_json(checked_policy, planned_card_policy(policy))

@@ -64,6 +64,18 @@ class TerminalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "opposite-order pairs"):
             summary(dict(reversed(list(observations.items()))), None)
 
+    def test_z_turbo_timing_diagnostic_changes_only_the_gpu_test_limit(self):
+        ordinary = {key: value for key, value in Z_TURBO_DIAGNOSTIC.items() if key != "diagnostic"}
+        revision = "1" * 40
+        with (patch.object(comparison.proof, "repository_identity", return_value={"revision": revision}),
+              patch.object(comparison.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+              patch.object(comparison.paired, "git", return_value="2" * 40),
+              patch.object(comparison, "terminal_overlay", return_value=(lambda *_: {}, {}))):
+            normal = comparison.plan("candle-cuda", ordinary, revision)
+            diagnostic = comparison.plan("candle-cuda", Z_TURBO_DIAGNOSTIC, revision)
+        self.assertEqual(normal["policy"]["childGpuCapBytes"], 34 * 1024**3)
+        self.assertEqual(diagnostic["policy"], {**normal["policy"], "childGpuCapBytes": 64 * 1024**3})
+
     def test_z_turbo_overlay_keeps_the_two_original_sampler_barriers(self):
         make_overlay, metadata = comparison.terminal_overlay(z_image, "candle-cuda", Z_TURBO_DIAGNOSTIC, "")
         self.assertEqual(metadata, {})
