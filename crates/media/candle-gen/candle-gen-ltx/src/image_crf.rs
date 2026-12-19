@@ -99,7 +99,10 @@ mod tests {
             let max = deltas.iter().copied().fold(0.0, f32::max);
             let mean = deltas.iter().sum::<f32>() / deltas.len() as f32;
             let (max_allowed, mean_allowed) = cases::tolerances();
-            println!("LTX_CRF_GOLDEN backend=candle crf={} input={}x{} max_rgb={max:.5} mean_rgb={mean:.5}",case.crf, case.width,case.height);
+            println!(
+                "LTX_CRF_GOLDEN backend=candle reference={} crf={} input={}x{} max_rgb={max:.5} mean_rgb={mean:.5}",
+                case.reference_name, case.crf, case.width, case.height
+            );
             assert!(max <= max_allowed + 0.0001 && mean <= mean_allowed + 0.0001);
         }
     }
