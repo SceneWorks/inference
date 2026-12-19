@@ -25,7 +25,7 @@ import argparse
 import hashlib
 import json
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 EXCLUDED_TOP_LEVEL = {"prompt"}
@@ -46,11 +46,26 @@ def file_digests(path: Path) -> tuple[int, str, str]:
     return size, sha256.hexdigest(), blob.hexdigest()
 
 
-def local_files(root: Path, prefix: str) -> dict[str, Path]:
+def reject_macos_metadata(parts: tuple[str, ...], path: str) -> None:
+    """Do not publish macOS filesystem metadata as model artifacts."""
+    if any(part.startswith("._") or part in {".DS_Store", "__MACOSX"} for part in parts):
+        raise SystemExit(f"macOS filesystem metadata in publication staging: {path}; clean or restage on a native xattr volume")
+
+
+def clean_tree(root: Path) -> list[Path]:
+    """Inspect each staged entry, including directories and entries later excluded from upload."""
     if not root.is_dir():
         raise SystemExit(f"tier directory {root} does not exist")
+    paths = sorted(root.rglob("*"))
+    for path in paths:
+        reject_macos_metadata(path.relative_to(root).parts, str(path))
+    return paths
+
+
+def local_files(root: Path, prefix: str) -> dict[str, Path]:
+    reject_macos_metadata(PurePosixPath(prefix).parts, prefix)
     files: dict[str, Path] = {}
-    for path in sorted(root.rglob("*")):
+    for path in clean_tree(root):
         if not path.is_file():
             continue
         rel = path.relative_to(root)
@@ -104,6 +119,12 @@ def publish(repo: str, local: dict[str, Path], prefixes: list[str], message: str
     The commit is made on the revision it was compared with. If someone else commits meanwhile, it is
     compared with the new one, because other tiers of a repository may be published at the same time.
     `head` is the `repository_head` that `local` was made for; then that is an error instead."""
+    # Some release paths call publish directly with an explicitly assembled mapping.
+    # Reject both destination names and source metadata before authenticating or uploading.
+    for remote_path, source in local.items():
+        reject_macos_metadata(PurePosixPath(remote_path).parts, remote_path)
+        reject_macos_metadata(source.parts, str(source))
+
     from huggingface_hub import CommitOperationAdd, CommitOperationCopy, CommitOperationDelete, HfApi
     from huggingface_hub.errors import FileDuplicationError, HfHubHTTPError
 

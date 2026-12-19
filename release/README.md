@@ -28,6 +28,16 @@ The bundle contains:
   provider→component mapping with each provider's derived term union;
 - `SHA256SUMS` covering the source archive, manifest, SBOM, and model-licenses manifest.
 
+## Model tier publication
+
+Hugging Face model tiers use `scripts/ci/publish_hf_tiers.py` for upload and verification.
+Stage converted artifacts on a filesystem with native extended attributes (such as APFS on
+macOS). When macOS writes to exFAT/FAT or some network volumes it can create AppleDouble
+`._*` companions. Before publication the shared tier publisher rejects those entries,
+`.DS_Store` and `__MACOSX` in the staged tree or mapped upload paths. Restage on a compatible
+volume and rerun the publication; do not weaken this boundary check even if the loader or
+converter already ignores them.
+
 ## Model-weight licences (`release/model-weight-licenses.json`)
 
 The SPDX SBOM covers the licence of every Cargo crate (the *source* axis). Model **weights** are a
