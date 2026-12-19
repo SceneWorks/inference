@@ -61,6 +61,16 @@ class TerminalTests(unittest.TestCase):
         observations = {name: sample for name, _ in schedule}
         summary = comparison.PAIRED_DIAGNOSTICS[comparison.Z_TURBO_TIMING_DIAGNOSTIC]
         self.assertEqual(set(summary(observations, None)), {"fidelity", "samples"})
+        mismatched = {name: {**row, "identity": {"rgb_sha256": arm}}
+                      for (name, arm), row in zip(schedule, observations.values())}
+        result = summary(mismatched, None)
+        self.assertTrue(result["fidelity"]["same_arm_rgb_match"])
+        self.assertFalse(result["fidelity"]["cross_arm_rgb_match"])
+        with self.assertRaisesRegex(ValueError, "terminal output"):
+            comparison.paired_reference(mismatched, None)
+        mismatched["pair-1-head"] = sample
+        with self.assertRaisesRegex(ValueError, "same-binary"):
+            summary(mismatched, None)
         with self.assertRaisesRegex(ValueError, "opposite-order pairs"):
             summary(dict(reversed(list(observations.items()))), None)
 
@@ -75,6 +85,29 @@ class TerminalTests(unittest.TestCase):
             diagnostic = comparison.plan("candle-cuda", Z_TURBO_DIAGNOSTIC, revision)
         self.assertEqual(normal["policy"]["childGpuCapBytes"], 34 * 1024**3)
         self.assertEqual(diagnostic["policy"], {**normal["policy"], "childGpuCapBytes": 64 * 1024**3})
+
+    def test_z_base_phase_diagnostic_preserves_unscored_route_and_reports_source_drift(self):
+        base = dict(Z_TURBO_DIAGNOSTIC, variant="base", diagnostic=comparison.Z_BASE_TIMING_DIAGNOSTIC)
+        self.assertIs(comparison.profile_for("candle-cuda", base), z_image)
+        with self.assertRaises(ValueError):
+            comparison.profile_for("candle-cuda", dict(base, variant="turbo"))
+        schedule = comparison.sample_schedule(base)
+        self.assertEqual(schedule, comparison.OPPOSITE_ORDER_SAMPLES)
+        revision = "1" * 40
+        with (patch.object(comparison.proof, "repository_identity", return_value={"revision": revision}),
+              patch.object(comparison.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+              patch.object(comparison.paired, "git", return_value="2" * 40),
+              patch.object(comparison, "terminal_overlay", return_value=(lambda *_: {}, {}))):
+            plan = comparison.plan("candle-cuda", base, revision)
+        self.assertEqual(plan["policy"]["childGpuCapBytes"], 64 * 1024**3)
+        self.assertNotIn("comparison", plan)
+        sample = {"timing": {"e2e_ns": 1000, "render_before_denoise": 700},
+                  "peaks": {"host_process_bytes": 600}}
+        observations = {name: {**sample, "identity": {"rgb_sha256": arm}}
+                        for name, arm in schedule}
+        result = comparison.summarize_z_timing(observations, None)
+        self.assertFalse(result["fidelity"]["cross_arm_rgb_match"])
+        self.assertEqual(result["samples"]["pair-2-base"]["timing"]["render_before_denoise"], 700)
 
     def test_z_turbo_overlay_keeps_the_two_original_sampler_barriers(self):
         make_overlay, metadata = comparison.terminal_overlay(z_image, "candle-cuda", Z_TURBO_DIAGNOSTIC, "")

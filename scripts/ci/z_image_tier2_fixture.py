@@ -299,7 +299,7 @@ def read_artifact_pixels(image, size):
     return b"".join(rows[offset + 1:offset + stride] for offset in range(0, len(rows), stride))
 
 
-def observe(stdout, result, _uuid, variant, *, step_timing=False):
+def observe(stdout, result, _uuid, variant, *, step_timing=False, phase_timing=False):
     if stdout.splitlines().count("SGA_Z_IMAGE_TIER2_BODY " + variant) != 1:
         raise ValueError("missing completed resident Z-Image generation")
     if not step_timing and turbo_step_timing_markers(stdout):
@@ -331,6 +331,8 @@ def observe(stdout, result, _uuid, variant, *, step_timing=False):
     observation = {"identity": {"plan": plan, "sample": sample, "progress": row["progress"],
                                 "rgb_sha256": hashlib.sha256(image).hexdigest()},
                    "timing": {"e2e_ns": end_to_end, "denoise_per_step_ns": denoise // STEPS[variant]}}
+    if phase_timing:
+        observation["timing"].update(phases, denoise_ns=denoise)
     if step_timing:
         if variant != "turbo":
             raise ValueError("step timing requires the frozen dense Z-Image Turbo route")
