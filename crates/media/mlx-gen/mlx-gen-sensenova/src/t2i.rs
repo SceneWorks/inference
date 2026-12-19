@@ -157,6 +157,24 @@ impl<'a> StepReporter<'a> {
         }
     }
 
+    /// One image in an ordinary fixed-count generation request.
+    pub(crate) fn for_request_image(
+        cancel: &'a CancelFlag,
+        on_progress: &'a mut dyn FnMut(Progress),
+        index: u32,
+        count: u32,
+        steps: u32,
+    ) -> Self {
+        let (opens_denoise, opens_decode) = request_phase_bounds(index, count);
+        Self::new_folded(
+            cancel,
+            on_progress,
+            index as usize * steps as usize,
+            count as usize * steps as usize,
+        )
+        .with_phase_bounds(opens_denoise, opens_decode)
+    }
+
     /// Abort with a typed error if the request was cancelled (checked before each denoise step).
     #[cfg(test)]
     fn check_cancel(&self) -> Result<()> {
@@ -4044,6 +4062,29 @@ mod tests {
             assert_eq!(opened.iter().filter(|(d, _)| *d).count(), 1, "{count}");
             assert_eq!(opened.iter().filter(|(_, d)| *d).count(), 1, "{count}");
         }
+    }
+
+    #[test]
+    fn ordinary_multi_image_request_folds_steps_into_one_bar() {
+        let cancel = CancelFlag::new();
+        let mut events = Vec::new();
+        for index in 0..3 {
+            let mut sink = |event| events.push(event);
+            let mut reporter = StepReporter::for_request_image(&cancel, &mut sink, index, 3, 2);
+            reporter.open_denoise_phase();
+            reporter.step(1, 2);
+            reporter.step(2, 2);
+            reporter.open_decode_phase();
+        }
+        gen_core_testkit::check_progress_events("sensenova-count", &events).unwrap();
+        let steps = events
+            .iter()
+            .filter_map(|event| match event {
+                Progress::Step { current, total } => Some((*current, *total)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(steps, (1..=6).map(|step| (step, 6)).collect::<Vec<_>>());
     }
 
     /// sc-22738: the interleave loop's per-image reporters open the denoise phase on the first
