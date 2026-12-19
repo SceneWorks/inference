@@ -365,6 +365,15 @@ impl H3Extension {
     }
 }
 
+/// Codec selection for LTX's lossy single-frame conditioning preprocessing. The executable is
+/// provided by the host; it is not a path taken from a model or prompt. The legacy mode exists
+/// for hosts without external codec execution (iOS) or explicit compatibility requests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LtxImageRecompression {
+    Ffmpeg { program: std::path::PathBuf },
+    LegacyJpeg,
+}
+
 /// LTX-2.3 / LTX-2.5 family extension (`REG-4`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LtxExtension {
@@ -378,6 +387,9 @@ pub struct LtxExtension {
     pub use_uncensored_enhancer: bool,
     /// Reload or capture the two native LTX-2.3 latent stages.
     pub continuity: Option<crate::ltx_continuity::LtxContinuity>,
+    /// Caller-provided codec executable or explicit compatibility mode; desktop defaults to
+    /// libx264-capable ffmpeg on PATH when no host executable is supplied.
+    pub image_recompression: Option<LtxImageRecompression>,
 }
 
 impl LtxExtension {
@@ -386,6 +398,7 @@ impl LtxExtension {
             && self.temporal_upsample_rounds.is_none()
             && self.auto_duration.is_none()
             && !self.use_uncensored_enhancer
+            && self.image_recompression.is_none()
             && self
                 .continuity
                 .as_ref()
@@ -399,6 +412,7 @@ impl LtxExtension {
             auto_duration: _,
             use_uncensored_enhancer: _,
             continuity,
+            image_recompression: _,
         } = self;
         continuity.as_ref().and_then(|value| {
             let strength = value.scene.strength;

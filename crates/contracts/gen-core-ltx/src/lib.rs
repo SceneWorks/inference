@@ -10,6 +10,7 @@
 pub mod clip_adapter;
 pub mod duration_head;
 pub mod gemma_assets;
+pub mod image_crf;
 pub mod ltx_checkpoint;
 pub mod ltx_continuity;
 pub mod ltx_dfr;

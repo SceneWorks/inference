@@ -1,0 +1,129 @@
+{
+  "upstream_commit": "d151147788a9284cca791edc6ce898007e727fe6",
+  "upstream_decode_sha256": "4c760f1de3c00bd6b65788c2610844e8ef2abeb8eaad9d3d0354270ea2e13650",
+  "pyav": "16.0.1",
+  "lib_versions": {
+    "libavutil": [
+      60,
+      8,
+      100
+    ],
+    "libavcodec": [
+      62,
+      11,
+      100
+    ],
+    "libavformat": [
+      62,
+      3,
+      100
+    ],
+    "libavdevice": [
+      62,
+      1,
+      100
+    ],
+    "libavfilter": [
+      11,
+      4,
+      100
+    ],
+    "libswscale": [
+      9,
+      1,
+      100
+    ],
+    "libswresample": [
+      6,
+      1,
+      100
+    ]
+  },
+  "numpy": "2.2.6",
+  "records": [
+    {
+      "fixture": "odd_chroma",
+      "input": [
+        65,
+        49
+      ],
+      "output": [
+        64,
+        48
+      ],
+      "crf": 18,
+      "golden_sha256": "608e0a47db94bab93365d2a30c8cd085c69684430117467360de54a81b5ade83",
+      "bundled_ffmpeg_bilinear_mean_abs": 0.0,
+      "bundled_ffmpeg_bilinear_max_abs": 0,
+      "system_ffmpeg_bilinear_mean_abs": 1.1443142361111112,
+      "system_ffmpeg_bilinear_max_abs": 3,
+      "initial_system_default_bicubic_mean_abs": 4.372395833333333,
+      "initial_system_default_bicubic_max_abs": 25
+    },
+    {
+      "fixture": "odd_chroma",
+      "input": [
+        65,
+        49
+      ],
+      "output": [
+        64,
+        48
+      ],
+      "crf": 33,
+      "golden_sha256": "942cf4b6b0b30b73cdbf594df3b4e8e8901b2b9920b44a4861f425f874f0ccab",
+      "bundled_ffmpeg_bilinear_mean_abs": 0.0,
+      "bundled_ffmpeg_bilinear_max_abs": 0,
+      "system_ffmpeg_bilinear_mean_abs": 1.1639539930555556,
+      "system_ffmpeg_bilinear_max_abs": 3,
+      "initial_system_default_bicubic_mean_abs": 7.548394097222222,
+      "initial_system_default_bicubic_max_abs": 55
+    },
+    {
+      "fixture": "even_detail",
+      "input": [
+        72,
+        56
+      ],
+      "output": [
+        72,
+        56
+      ],
+      "crf": 18,
+      "golden_sha256": "a77bfb30a4dec6212215b9b13a974dbfb6e6e31cb55b5156d558cf3fdd0cb4e3",
+      "bundled_ffmpeg_bilinear_mean_abs": 0.0,
+      "bundled_ffmpeg_bilinear_max_abs": 0,
+      "system_ffmpeg_bilinear_mean_abs": 0.0,
+      "system_ffmpeg_bilinear_max_abs": 0,
+      "initial_system_default_bicubic_mean_abs": 3.880621693121693,
+      "initial_system_default_bicubic_max_abs": 25
+    },
+    {
+      "fixture": "even_detail",
+      "input": [
+        72,
+        56
+      ],
+      "output": [
+        72,
+        56
+      ],
+      "crf": 33,
+      "golden_sha256": "2f15ad97f9e8863fb83557caf9da25c314920e43ec0b64f7dd5b5717ae90225a",
+      "bundled_ffmpeg_bilinear_mean_abs": 0.0,
+      "bundled_ffmpeg_bilinear_max_abs": 0,
+      "system_ffmpeg_bilinear_mean_abs": 0.0,
+      "system_ffmpeg_bilinear_max_abs": 0,
+      "initial_system_default_bicubic_mean_abs": 7.860532407407407,
+      "initial_system_default_bicubic_max_abs": 59
+    }
+  ],
+  "bundled_ffmpeg": {
+    "version": "ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers",
+    "binary_sha256": "6d175a4743ca50256e89a8cdd731100f9cee33bd79aeea46894d209410dc6617"
+  },
+  "system_ffmpeg": {
+    "version": "ffmpeg version 9.0.1 Copyright (c) 2000-2026 the FFmpeg developers",
+    "binary_sha256": null
+  }
+}
