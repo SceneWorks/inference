@@ -319861,7 +319861,7 @@
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED sliding_attention::gemma2_alternating_window_matches_transformers",
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::gemma2_alternating_window_matches_transformers@445c9f233c625a3336222821642c579e3e9e68863f6373d76be04c16c76a2c0f",
+      "source_identity": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::gemma2_alternating_window_matches_transformers@0e43cad45ef8a6523f0455c0b7af3246322c19c9657364a52a6fcc79706118ec",
       "requirements": [
         {
           "slot": "committed-transformers-synthetic-reference-weights",
@@ -319909,7 +319909,7 @@
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED sliding_attention::mistral_window_matches_transformers",
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::mistral_window_matches_transformers@445c9f233c625a3336222821642c579e3e9e68863f6373d76be04c16c76a2c0f",
+      "source_identity": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::mistral_window_matches_transformers@0e43cad45ef8a6523f0455c0b7af3246322c19c9657364a52a6fcc79706118ec",
       "requirements": [
         {
           "slot": "committed-transformers-synthetic-reference-weights",
@@ -319933,9 +319933,9 @@
     "fqn": "sliding_attention::mistral_packed_window_matches_transformers",
     "execution_role": "direct",
     "backend": "mlx",
-    "fixture_identity": "Transformers 5.14.1 / Torch 2.12.0 deterministic Mistral with packed-reader-compatible head dimension 64, 4-token window, 12-token prompt, three cached decode steps, source fixture weights sha256=fd762f5db708a316243d13ac480df71728cd42564a9307543c023bdf31841bdf",
+    "fixture_identity": "Transformers 5.14.1 / Torch 2.12.0 deterministic Mistral with packed-reader-compatible head dimension 64, 4-token window, 33-token prompt crossing a compressed 32-token group, three cached decode steps, source fixture weights sha256=184638f314063d18d48a2924713711ae3bcbce1e4ea56ededfa7af1ed7699fe2",
     "configuration_source": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::mistral_packed_window_matches_transformers",
-    "output_contract": "actual native packed B8 attention for every layer and prompt/decode step, no full cache dequantization or failed dispatch, logits match independent windowed Transformers oracle",
+    "output_contract": "actual B8 packed Mistral attention for every layer and prompt/decode step with resident codes and no full dequantization or failed dispatch; independent windowed versus full-attention Transformer logits, unchanged dense BF16 bound; B2/B4/B8 actual packed kernel parity against the independent fp32 oracle on dequantized K/V crossing the window and group boundaries",
     "cargo_features": [
       "model-inference-proof"
     ],
@@ -319957,7 +319957,7 @@
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED sliding_attention::mistral_packed_window_matches_transformers",
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::mistral_packed_window_matches_transformers@445c9f233c625a3336222821642c579e3e9e68863f6373d76be04c16c76a2c0f",
+      "source_identity": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::mistral_packed_window_matches_transformers@0e43cad45ef8a6523f0455c0b7af3246322c19c9657364a52a6fcc79706118ec",
       "requirements": [
         {
           "slot": "committed-transformers-synthetic-reference-weights",

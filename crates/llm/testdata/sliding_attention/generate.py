@@ -3,8 +3,9 @@
 
 Generate with torch 2.12.0 and transformers 5.14.1 (eager attention, CPU, f32).
 The same fixed weights drive the windowed oracle, a full-attention negative control,
-and both native engines. Prompt length 12 and three cached decode tokens exceed
-both the local attention window and the prefilling boundary.
+and both native engines. The original 12-token prompts and three cached decode
+tokens exceed the local window. The packed-reader fixture uses 33 prompt tokens
+to cross the retained affine cache's 32-token quantization group.
 """
 from copy import deepcopy
 import hashlib
@@ -25,20 +26,20 @@ COMMON = dict(vocab_size=32, hidden_size=32, intermediate_size=64,
               tie_word_embeddings=False, pad_token_id=0, bos_token_id=1, eos_token_id=2)
 
 
-def logits(model):
+def logits(model, prompt=PROMPT, decode_steps=STEPS):
     with torch.no_grad():
-        out = model(torch.tensor([PROMPT]), use_cache=True)
+        out = model(torch.tensor([prompt]), use_cache=True)
         prompt = out.logits.flatten().tolist()
         cache = out.past_key_values
         steps = []
-        for token in STEPS:
+        for token in decode_steps:
             out = model(torch.tensor([[token]]), past_key_values=cache, use_cache=True)
             steps.append(out.logits.flatten().tolist())
             cache = out.past_key_values
     return prompt, steps
 
 
-def generate(name, model_class, config, seed):
+def generate(name, model_class, config, seed, prompt=PROMPT, decode_steps=STEPS, weight_std=0.17):
     config._attn_implementation = 'eager'
     torch.manual_seed(seed)
     model = model_class(config).eval()
@@ -47,12 +48,12 @@ def generate(name, model_class, config, seed):
             if 'norm.weight' in key or 'layernorm.weight' in key:
                 param.normal_(0.0 if name == 'gemma2' else 1.0, 0.05)
             else:
-                param.normal_(0.0, 0.17)
+                param.normal_(0.0, weight_std)
     if name == 'gemma2':
         assert config.layer_types == ['sliding_attention', 'full_attention'] * 2
     else:
         assert config.sliding_window == 4
-    prompt, steps = logits(model)
+    prompt_logits, steps = logits(model, prompt, decode_steps)
     full_config = deepcopy(config)
     if name == 'gemma2':
         full_config.layer_types = ['full_attention'] * config.num_hidden_layers
@@ -60,8 +61,8 @@ def generate(name, model_class, config, seed):
         full_config.sliding_window = None
     full = model_class(full_config).eval()
     full.load_state_dict(model.state_dict())
-    full_prompt, full_steps = logits(full)
-    mutation = max(abs(a - b) for a, b in zip(prompt + sum(steps, []), full_prompt + sum(full_steps, [])))
+    full_prompt, full_steps = logits(full, prompt, decode_steps)
+    mutation = max(abs(a - b) for a, b in zip(prompt_logits + sum(steps, []), full_prompt + sum(full_steps, [])))
     assert mutation > 0.05, (name, mutation)
     path = ROOT / name
     path.mkdir(exist_ok=True)
@@ -70,9 +71,13 @@ def generate(name, model_class, config, seed):
     weights = {key: tensor.detach().cpu().contiguous() for key, tensor in model.state_dict().items()}
     save_file(weights, path / 'model.safetensors')
     reference = dict(torch=torch.__version__, transformers=transformers.__version__, seed=seed,
-                     prompt=PROMPT, decode_steps=STEPS, prompt_logits=prompt, decode_logits=steps,
+                     prompt=prompt, decode_steps=decode_steps, prompt_logits=prompt_logits, decode_logits=steps,
                      full_attention_mutation_max_error=mutation,
                      weights_sha256=hashlib.sha256((path / 'model.safetensors').read_bytes()).hexdigest())
+    if name == 'mistral_packed':
+        reference['weight_std'] = weight_std
+        reference['full_prompt_logits'] = full_prompt
+        reference['full_decode_logits'] = full_steps
     (path / 'reference.json').write_text(json.dumps(reference, indent=2) + '\n')
     print(name, getattr(config, 'layer_types', 'uniform sliding'), mutation, reference['weights_sha256'])
 
@@ -88,4 +93,5 @@ if __name__ == '__main__':
     # independently computed four-token reference now exercises its actual cache route.
     packed = {**COMMON, "hidden_size": 64, "intermediate_size": 128,
               "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 64}
-    generate('mistral_packed', MistralForCausalLM, MistralConfig(**packed, rms_norm_eps=1e-6), 72073)
+    generate('mistral_packed', MistralForCausalLM, MistralConfig(**packed, rms_norm_eps=1e-6), 72073,
+             (PROMPT * 3)[:33], STEPS, weight_std=0.10)
