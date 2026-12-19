@@ -440,7 +440,8 @@ impl KreaRawTrainer {
             matches!(adapter, TrainAdapter::Lora { .. }) && cfg.gradient_checkpointing;
         // SDPA-segment checkpointing is ALWAYS on in training. When whole-block checkpointing is on, the
         // per-block SDPA flag goes OFF (the block recompute already covers attention).
-        self.transformer.set_sdpa_checkpoint(!use_checkpoint);
+        self.transformer
+            .configure_training_execution(!use_checkpoint);
 
         let opt = adapter_optimizer(cfg)?;
         let accum = cfg.gradient_accumulation.max(1);
@@ -1006,28 +1007,6 @@ fn encode_caption(
     encoder.forward(&ids, &attn)
 }
 
-/// MLX's memory limit controls graph scheduler backpressure: it waits for in-flight GPU work
-/// when active allocations exceed the limit, then continues even if live tensors still exceed
-/// it. Use the existing dense projection as a scheduling target after admission, restoring any
-/// operator-supplied limit at the end of the microstep.
-struct DenseStepBackpressure {
-    previous: usize,
-}
-
-impl DenseStepBackpressure {
-    fn enter(projected_bytes: usize) -> Self {
-        let previous = mlx_rs::memory::get_memory_limit();
-        mlx_rs::memory::set_memory_limit(previous.min(projected_bytes));
-        Self { previous }
-    }
-}
-
-impl Drop for DenseStepBackpressure {
-    fn drop(&mut self) {
-        mlx_rs::memory::set_memory_limit(self.previous);
-    }
-}
-
 /// One forward+backward over the trainable adapter factors: inject `params` (LoRA or LoKr), run the
 /// Krea DiT, regress the **raw** `forward()` velocity onto `noise − x0`, return `(loss, grads)`. The DiT
 /// timestep is `t` (the noise fraction) directly. `dtype` is the training compute dtype; the LoRA
@@ -1111,14 +1090,6 @@ fn compute_step_loss_grads(
     let x_t = x_t.as_dtype(dtype)?; // no-op in f32 mode
     let timestep = Array::from_slice(&[t], &[1]);
     let context = context.clone();
-    let _backpressure = checkpoint_blocks.is_none().then(|| {
-        let shape = x_t.shape();
-        let image_tokens = f64::from(shape[2] / 2) * f64::from(shape[3] / 2);
-        let tokens = image_tokens + f64::from(context.shape()[1]);
-        let projected_bytes = (projected_dense_peak_gb(tokens, dtype == Dtype::Bfloat16)
-            * (1024.0 * 1024.0 * 1024.0)) as usize;
-        DenseStepBackpressure::enter(projected_bytes)
-    });
     // As in the streamed training path, a block-only adapter never differentiates the frozen
     // caption/image projection and timestep preamble. Evaluate that preamble before the traced
     // dense forward so the gradient graph starts at materialized joint inputs. Explicit global
@@ -1163,6 +1134,8 @@ fn compute_step_loss_grads(
                 .forward(&x_t, &timestep, &context, None)
                 .map_err(|e| Exception::custom(e.to_string()))?,
         };
+        #[cfg(test)]
+        real_weight_repro::trace_dense_prediction_dtype(v.dtype(), dtype);
         let diffusion = if diffusion_on {
             let diff = subtract(&v, &target)?;
             // MSE / MAE, subject-mask weighted when on (sc-24828) — reduces to a 0-d scalar (grad
@@ -2207,6 +2180,20 @@ mod real_weight_repro {
         }
     }
 
+    pub(super) fn set_trace_dense_phases(enabled: bool) {
+        TRACE_DENSE_PHASES.with(|trace| trace.set(enabled));
+    }
+
+    pub(super) fn trace_dense_prediction_dtype(actual: Dtype, expected: Dtype) {
+        if TRACE_DENSE_PHASES.with(std::cell::Cell::get) {
+            eprintln!("KREA_DENSE_PREDICTION_DTYPE actual={actual:?} expected={expected:?}");
+            assert_eq!(
+                actual, expected,
+                "native Krea training must preserve compute dtype"
+            );
+        }
+    }
+
     /// Reproduce a training geometry (plus 64 caption
     /// tokens). Use the production BF16 dense DiT, adapter and step math with a seeded latent and
     /// detached caption feature batch, matching the train loop after its encoder is dropped.
@@ -2255,7 +2242,7 @@ mod real_weight_repro {
         .unwrap();
         eval([&x0, &noise, &context]).unwrap();
         eval(params.values()).unwrap();
-        dit.set_sdpa_checkpoint(true);
+        dit.configure_training_execution(true);
         mlx_rs::memory::clear_cache();
         mlx_rs::memory::reset_peak_memory();
         TRACE_DENSE_PHASES.with(|enabled| enabled.set(true));
@@ -2496,7 +2483,7 @@ mod real_weight_repro {
         )
         .unwrap();
 
-        dit.set_sdpa_checkpoint(true); // dense production path (SDPA-ckpt on)
+        dit.configure_training_execution(true); // dense production path (SDPA-ckpt on)
         let (_l, g_dense) = compute_loss_grads(
             &mut dit,
             &params,
@@ -2516,7 +2503,7 @@ mod real_weight_repro {
         .unwrap();
         eval(g_dense.values()).unwrap();
 
-        dit.set_sdpa_checkpoint(false); // block-checkpointed path (block recompute covers attention)
+        dit.configure_training_execution(false); // block-checkpointed path (block recompute covers attention)
         let (_l, g_ckpt) = compute_loss_grads(
             &mut dit,
             &params,
@@ -2676,7 +2663,7 @@ mod depth_anchoring_tests {
         ckpt: bool,
         aux: Option<AuxStep<'_>>,
     ) -> (StepLosses, LoraParams) {
-        f.dit.set_sdpa_checkpoint(!ckpt);
+        f.dit.configure_training_execution(!ckpt);
         let (l, g) = compute_step_loss_grads(
             &mut f.dit,
             &f.params,
@@ -2707,6 +2694,59 @@ mod depth_anchoring_tests {
 
     fn bits(a: &Array) -> Vec<u32> {
         a.as_slice::<f32>().iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// Exercise the native bf16 trainable DiT with both choices of the block checkpoint option;
+    /// the proof trace checks the prediction dtype inside the differentiated production step.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn bf16_training_preserves_dtype_with_and_without_block_checkpointing() {
+        let mut f = fixture();
+        f.dit.cast_weights(Dtype::Bfloat16).unwrap();
+        real_weight_repro::set_trace_dense_phases(true);
+        for checkpoint in [false, true] {
+            f.dit.configure_training_execution(!checkpoint);
+            let (loss, grads) = compute_step_loss_grads(
+                &mut f.dit,
+                &f.params,
+                &f.adapter,
+                4.0,
+                4.0,
+                &f.x0,
+                &f.context,
+                0.5,
+                &f.noise,
+                false,
+                None,
+                Dtype::Bfloat16,
+                Some(Dtype::Bfloat16),
+                checkpoint.then_some(f.locals.as_slice()),
+                None,
+            )
+            .unwrap();
+            eval(grads.values()).unwrap();
+            assert!(loss.total.is_finite());
+            let b_gradient: f32 = grads
+                .iter()
+                .filter(|(name, _)| name.ends_with(".lora_b"))
+                .map(|(_, grad)| {
+                    grad.as_dtype(Dtype::Float32)
+                        .unwrap()
+                        .abs()
+                        .unwrap()
+                        .sum(None)
+                        .unwrap()
+                        .item::<f32>()
+                })
+                .sum();
+            assert!(
+                b_gradient.is_finite() && b_gradient > 0.0,
+                "checkpoint={checkpoint}"
+            );
+        }
+        real_weight_repro::set_trace_dense_phases(false);
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::depth_anchoring_tests::bf16_training_preserves_dtype_with_and_without_block_checkpointing");
     }
 
     /// AC (a)+(b), dense and block-checkpointed: a depth step (key 2) computes no diffusion term,
@@ -2788,7 +2828,7 @@ mod depth_anchoring_tests {
         let context = f.context.clone();
         let dit = &mut f.dit;
         let adapter = &f.adapter;
-        dit.set_sdpa_checkpoint(true);
+        dit.configure_training_execution(true);
         let legacy = move |p: LoraParams, _: i32| -> MlxResult<Vec<Array>> {
             adapter.install_as(dit, &p, 4.0, 4.0, None, LOKR_DTYPE)?;
             let v = dit

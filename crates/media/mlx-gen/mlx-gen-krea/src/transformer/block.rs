@@ -552,6 +552,7 @@ impl AdaptableHost for TextFusionBlock {
 #[derive(Clone)]
 pub struct SingleStreamBlock {
     scale_shift_table: Array, // [1, 1, 6·hidden]
+    native_training_modulation: bool,
     prenorm: RmsScale,
     postnorm: RmsScale,
     attn: GatedAttention,
@@ -609,6 +610,7 @@ impl SingleStreamBlock {
             .reshape(&[1, 1, 6 * hidden])?;
         Ok(Self {
             scale_shift_table: sst,
+            native_training_modulation: false,
             prenorm: RmsScale::from_weights(w, &join(prefix, "norm1.weight"), eps)?,
             postnorm: RmsScale::from_weights(w, &join(prefix, "norm2.weight"), eps)?,
             attn: GatedAttention::from_weights(
@@ -692,7 +694,12 @@ impl SingleStreamBlock {
         let (prescale, preshift, pregate) = (&m[0], &m[1], &m[2]);
         let (postscale, postshift, postgate) = (&m[3], &m[4], &m[5]);
 
-        let pre = mlx_gen::nn::modulate(&self.prenorm.forward(x)?, prescale, preshift, false)?;
+        let pre = mlx_gen::nn::modulate(
+            &self.prenorm.forward(x)?,
+            prescale,
+            preshift,
+            self.native_training_modulation,
+        )?;
         let attn = self.attn.forward_guided(
             &pre,
             Some((cos, sin)),
@@ -703,7 +710,12 @@ impl SingleStreamBlock {
         )?;
         let x = mlx_gen::nn::gated(x, pregate, &attn)?;
 
-        let post = mlx_gen::nn::modulate(&self.postnorm.forward(&x)?, postscale, postshift, false)?;
+        let post = mlx_gen::nn::modulate(
+            &self.postnorm.forward(&x)?,
+            postscale,
+            postshift,
+            self.native_training_modulation,
+        )?;
         let mlp = self.mlp.forward_with_phase(&post, adapters)?;
         mlx_gen::nn::gated(&x, postgate, &mlp)
     }
@@ -723,6 +735,12 @@ impl SingleStreamBlock {
 
     pub fn set_sdpa_checkpoint(&mut self, on: bool) {
         self.attn.set_sdpa_checkpoint(on);
+    }
+
+    /// Match Krea's reference Python scalar promotion for the explicit training compute dtype.
+    /// A strong f32 tensor literal would promote every bf16 block activation and matmul.
+    pub(crate) fn set_native_training_modulation(&mut self, on: bool) {
+        self.native_training_modulation = on;
     }
 
     pub fn cast_weights(&mut self, dtype: Dtype) -> Result<()> {
@@ -918,6 +936,49 @@ impl AdaptableHost for TextFusionTransformer {
 mod tests {
     use super::*;
     use mlx_rs::ops::concatenate_axis;
+
+    #[test]
+    fn bf16_modulation_does_not_require_fp32_activation_promotion() {
+        use mlx_gen::OpModeGuard;
+        let _mode = OpModeGuard::enter(mlx_gen::OpMode::Composable);
+        let x = Array::from_slice(&[0.5f32, -0.75], &[1, 1, 2])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let scale = Array::from_slice(&[0.25f32, -0.125], &[1, 1, 2])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let shift = Array::from_slice(&[0.125f32, 0.25], &[1, 1, 2])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let legacy = mlx_gen::nn::modulate(&x, &scale, &shift, false).unwrap();
+        let native = mlx_gen::nn::modulate(&x, &scale, &shift, true).unwrap();
+        assert_eq!(legacy.dtype(), Dtype::Float32);
+        assert_eq!(native.dtype(), Dtype::Bfloat16);
+        let weight = Array::from_slice(&[1.0f32, 0.0, 0.0, 1.0], &[2, 2])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        assert_eq!(
+            mlx_rs::ops::matmul(&legacy, &weight).unwrap().dtype(),
+            Dtype::Float32
+        );
+        assert_eq!(
+            mlx_rs::ops::matmul(&native, &weight).unwrap().dtype(),
+            Dtype::Bfloat16
+        );
+        let expected = Array::from_slice(&[0.75f32, -0.40625], &[1, 1, 2]);
+        let actual = native.as_dtype(Dtype::Float32).unwrap();
+        assert_eq!(
+            actual
+                .subtract(&expected)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(None)
+                .unwrap()
+                .item::<f32>(),
+            0.0
+        );
+    }
 
     #[test]
     fn dense_training_attention_head_chunks_preserve_values_and_gradients() {

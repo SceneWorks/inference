@@ -94,6 +94,7 @@ fn krea_perturb_after_prefix(action: BlockPerturbationAction) -> Result<Option<i
 pub struct Krea2Transformer {
     cfg: Krea2Config,
     dtype: Dtype,
+    native_training_modulation: bool,
     img_in: AdaptableLinear,
     time_embed_l1: AdaptableLinear,
     time_embed_l2: AdaptableLinear,
@@ -195,6 +196,7 @@ impl Krea2Transformer {
         Ok(Self {
             cfg: cfg.clone(),
             dtype,
+            native_training_modulation: false,
             img_in,
             time_embed_l1: lin(w, "time_embed.linear_1", true)?,
             time_embed_l2: lin(w, "time_embed.linear_2", true)?,
@@ -1947,6 +1949,7 @@ impl Krea2Transformer {
                 block.quantize(bits)?;
             }
             block.cast_weights(self.dtype)?;
+            block.set_native_training_modulation(self.native_training_modulation);
             view.materialize_accessed()?;
             view.remove_accessed();
             return Ok(block);
@@ -1958,6 +1961,7 @@ impl Krea2Transformer {
                 block.quantize(bits)?;
             }
             block.cast_weights(self.dtype)?;
+            block.set_native_training_modulation(self.native_training_modulation);
             return Ok(block);
         }
         self.blocks.get(index).cloned().ok_or_else(|| {
@@ -2110,6 +2114,18 @@ impl Krea2Transformer {
         self.text_fusion.set_sdpa_checkpoint(on);
     }
 
+    /// Configure the explicit training path. The published Krea reference uses Python integer
+    /// `1` in its modulation, which preserves the floating tensor dtype; the legacy inference
+    /// affine uses a strong f32 literal. Keep training at the selected compute dtype without
+    /// changing existing inference numerics. The attention checkpoint setting is independent.
+    pub(crate) fn configure_training_execution(&mut self, checkpoint_attention: bool) {
+        self.set_sdpa_checkpoint(checkpoint_attention);
+        self.native_training_modulation = true;
+        for block in &mut self.blocks {
+            block.set_native_training_modulation(true);
+        }
+    }
+
     /// The DiT's current compute dtype (probed from `img_in.bias`, set at load from the snapshot).
     pub fn compute_dtype(&self) -> Dtype {
         self.dtype
@@ -2182,9 +2198,12 @@ impl Krea2Transformer {
         let m = mlx_rs::ops::add(t, &self.final_sstable)?; // [b, 2, hidden] (t broadcasts 1→2)
         let parts = split(&m, 2, 1)?;
         let (scale, shift) = (&parts[0], &parts[1]); // each [b, 1, hidden]
-                                                     // Strong-f32 `1`: the shared eager `nn::modulate_eager` (SW-6140), the same three-op chain
-                                                     // as the inline affine it replaced.
-        let normed = mlx_gen::nn::modulate(&self.final_norm.forward(x)?, scale, shift, false)?;
+        let normed = mlx_gen::nn::modulate(
+            &self.final_norm.forward(x)?,
+            scale,
+            shift,
+            self.native_training_modulation,
+        )?;
         self.final_linear.forward_with_phase(&normed, adapters)
     }
 
