@@ -26,12 +26,12 @@ The output is a few MB and is deliberately **not** committed: point the Rust tes
 
     MINIMAX_H3_SNAPSHOT=<snapshot-root> \
         python3 tools/dump_minimax_h3_video_vae_encode_real.py \
-        --out ~/minimax-h3-real-vae-encode-reference.safetensors
+        --out <out dir>/minimax-h3-real-vae-encode-reference.safetensors
 
 Then:
 
     MINIMAX_H3_SNAPSHOT=... \
-    MINIMAX_H3_VIDEO_VAE_ENCODE_REFERENCE=~/minimax-h3-real-vae-encode-reference.safetensors \
+    MINIMAX_H3_VIDEO_VAE_ENCODE_REFERENCE=<out dir>/minimax-h3-real-vae-encode-reference.safetensors \
         cargo test -p candle-gen-minimax-h3 --test integration -- real_weights:: --ignored --nocapture
 
 Memory: the whole ``vae/`` at float32 is ~9.7 GiB / 10.4 GB resident -- the component ships F32
@@ -48,7 +48,7 @@ from pathlib import Path
 import torch
 from safetensors.numpy import save_file
 
-from _paths import hf_hub_cache
+from _paths import hf_hub_cache, user_path
 
 SEED = 19008
 
@@ -201,7 +201,7 @@ def main() -> None:
         "temporal_compression_ratio": str(ratio_t),
         "story": "sc-19008",
     }
-    out = Path(args.out).expanduser()
+    out = user_path(args.out)
     save_file(tensors, str(out), metadata=meta)
     print(f"wrote {out} from {meta['reference']} {meta['reference_version']} @ {snapshot.name}")
 

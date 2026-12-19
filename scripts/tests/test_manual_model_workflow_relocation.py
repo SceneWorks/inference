@@ -66,6 +66,10 @@ SC26691_STEP_DIGESTS = {
 # route: `three_layouts_install_on_every_tier_with_their_own_scales` (PEFT/kohya/ComfyUI
 # adapters installed on dense, q8 and q4 targets). The route now pins 3 names instead of 2;
 # no snapshot reader, dispatch condition, cleanup or controller changed.
+# SW-7134 adds exactly one "Use the dev-host build slot" step to the macOS self-hosted
+# synthetic-w4a8-mlx job (SW-F366 E4); with it removed every reviewed receipt still holds.
+SW7134_SLOT_STEP = 'Use the dev-host build slot'
+SW7134_SLOT_JOBS = {'synthetic-w4a8-mlx'}
 SW7096_STEP_DIGESTS = {
     'synthetic-w4a8-cuda': '400dd184c3b84ae920831355200f189d7a04aaef52c931ef149f82cf7e479f45',
 }
@@ -91,7 +95,22 @@ def receipt_upload_pin(steps):
     return steps
 
 
+# SW-7134 appends `dev-host: allow-path <reason>` comments to machine-path lines (SW-F366 E1).
+# A comment changes no command, so the receipts compare the steps with those comments removed.
+DEV_HOST_MARKER = re.compile(r'[ \t]+# dev-host: allow-path [^\n]*')
+
+
+def receipt_markers(steps):
+    """Copy of `steps` with SW-7134 path-guard comments removed from every run script."""
+    steps = copy.deepcopy(steps)
+    for step in steps:
+        if isinstance(step.get('run'), str):
+            step['run'] = DEV_HOST_MARKER.sub('', step['run'])
+    return steps
+
+
 def receipt_steps(name, steps):
+    steps = receipt_markers(steps)
     return receipt_upload_pin(steps) if name in REPINNED_UPLOAD_ARTIFACT else steps
 
 def digest(value):
@@ -140,6 +159,9 @@ class ManualModelWorkflowRelocationTests(unittest.TestCase):
     def test_relocated_jobs_keep_the_original_complete_steps(self):
         for name in MOVED:
             steps = copy.deepcopy(self.manual['jobs'][name]['steps'])
+            slot = [step for step in steps if step.get('name') == SW7134_SLOT_STEP]
+            self.assertEqual(len(slot), 1 if name in SW7134_SLOT_JOBS else 0, name)
+            steps = [step for step in steps if step.get('name') != SW7134_SLOT_STEP]
             if name == 'moss-edit-metal':
                 # Same reviewed interpreter convention as every macOS real-weight job.
                 for step in steps:

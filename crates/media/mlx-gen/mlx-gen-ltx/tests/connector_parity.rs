@@ -61,12 +61,9 @@ const GOLDEN: &str = concat!(
 );
 
 fn eros_dir() -> std::path::PathBuf {
-    if let Ok(d) = std::env::var("LTX_EROS_DIR") {
-        return d.into();
-    }
-    let home = std::env::var("HOME").unwrap();
-    std::path::PathBuf::from(home)
-        .join("Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_eros")
+    std::env::var("LTX_EROS_DIR")
+        .expect("set LTX_EROS_DIR to the converted ltx_2_3_eros model folder")
+        .into()
 }
 
 /// [`peak_rel`] over token rows `[lo, hi)`, denominator taken over the same slice — so the audio

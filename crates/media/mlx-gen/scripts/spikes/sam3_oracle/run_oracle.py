@@ -8,7 +8,7 @@ raw detector outputs, and the post-processed instances. No MLX here — this is 
 torch oracle the Rust port validates against (no Python at validation, like sc-3635).
 
 Run with the spike venv:
-    /tmp/sam3ref/.venv/bin/python run_oracle.py
+    $REF_PYTHON run_oracle.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 
 import hashlib

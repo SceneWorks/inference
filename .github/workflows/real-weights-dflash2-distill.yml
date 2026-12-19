@@ -30,7 +30,7 @@ permissions:
   contents: read
 
 env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
 
 jobs:
   candle-dflash2-distill:

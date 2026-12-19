@@ -13,8 +13,8 @@ Dense (default): `ModelConfig.precision = float32`, dumps `image_latents` / `v0`
 coherence-floor render gate.
 
 Gitignored output. Run from the mflux fork venv:
-    cd ~/repos/mflux && .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_edit_multi_golden.py
-    cd ~/repos/mflux && BITS=8 .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_edit_multi_golden.py
+    cd $MFLUX_REPO && .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_edit_multi_golden.py
+    cd $MFLUX_REPO && BITS=8 .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_edit_multi_golden.py
 """
 
 import os
@@ -35,13 +35,13 @@ from mflux.models.common.config.config import Config  # noqa: E402
 from mflux.models.flux2.variants import Flux2KleinEdit  # noqa: E402
 from mflux.models.flux2.variants.edit.flux2_klein_edit_helpers import _Flux2KleinEditHelpers  # noqa: E402
 
-from _paths import fixture  # noqa: E402
+from _paths import fixture, mflux_asset  # noqa: E402
 
 PROMPT = "blend the two scenes into a single dreamlike landscape"
 SEED, STEPS, SIZE, GUIDANCE = 0, 4, 256, 1.0
 ASSETS = [
-    "/Users/michael/repos/mflux/src/mflux/assets/flux2_klein_edit.jpg",
-    "/Users/michael/repos/mflux/src/mflux/assets/flux2_klein.jpg",
+    mflux_asset("flux2_klein_edit.jpg"),
+    mflux_asset("flux2_klein.jpg"),
 ]
 
 # Resize each ref to 256² (LANCZOS) → lossless PNG so the fork and Rust see byte-identical pixels.

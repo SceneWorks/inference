@@ -14,10 +14,10 @@ the same %px>8 tolerance as the base e2e), not bit-exactness.
 
 Requires a torch venv with diffusers (>= 0.35) + the InstantX checkpoint and base Qwen-Image in the
 HF cache, and a DWPose skeleton PNG:
-    python -m venv /tmp/diffusers-venv && /tmp/diffusers-venv/bin/pip install \
+    python -m venv "$(dirname "$REF_PYTHON")/.." && "$(dirname "$REF_PYTHON")/pip" install \
         "diffusers>=0.35" transformers accelerate safetensors torch pillow
-    CONTROL_IMAGE=~/dwpose_skeleton.png \
-        /tmp/diffusers-venv/bin/python tools/dump_qwen_control_golden.py
+    CONTROL_IMAGE=<path to dwpose_skeleton.png> \
+        $REF_PYTHON tools/dump_qwen_control_golden.py
 
 Env:
     CONTROL_IMAGE  path to the DWPose skeleton PNG (required for a faithful golden; a synthetic

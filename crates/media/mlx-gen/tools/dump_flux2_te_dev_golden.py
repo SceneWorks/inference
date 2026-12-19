@@ -15,7 +15,7 @@ already-proven klein Qwen3 path:
 Random weights, f32 throughout (the Rust port runs f32 activations). Run from any venv with
 transformers + torch:
 
-    ~/repos/mflux/.venv/bin/python ~/Repos/mlx-gen/tools/dump_flux2_te_dev_golden.py
+    $MFLUX_REPO/.venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_te_dev_golden.py
 """
 
 import numpy as np

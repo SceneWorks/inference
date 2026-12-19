@@ -9,9 +9,9 @@ the velocity + inputs. The Rust `#[ignore]` test loads the SAME real weights thr
 Context is random (the real Qwen3-VL conditioning lands in sc-7569); the DiT forward is agnostic to
 whether its context is real, so this validates the DiT math at full scale/weights.
 
-    KREA_TURBO_DIR=~/.cache/huggingface/hub/models--krea--Krea-2-Turbo/snapshots/<rev> \
+    KREA_TURBO_DIR=$HF_HUB_CACHE/models--krea--Krea-2-Turbo/snapshots/<rev> \
     KREA_DEVICE=mps KREA_DTYPE=bf16 \
-      ~/Repos/mflux/.venv/bin/python tools/dump_krea_dit_real_golden.py
+      $MFLUX_REPO/.venv/bin/python tools/dump_krea_dit_real_golden.py
 """
 
 from __future__ import annotations

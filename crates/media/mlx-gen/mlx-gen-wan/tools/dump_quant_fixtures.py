@@ -10,7 +10,7 @@ must reproduce these bit-for-bit (the group scales are byte-identical because bo
 bf16 weights with the same MLX op).
 
 Run with the SceneWorks venv:
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_quant_fixtures.py
 
 Writes (committed; small — output is [48,1,16,16] f32 per bits):
@@ -33,12 +33,16 @@ from mlx_video.convert_wan import (
 from mlx_video.models.wan.config import WanModelConfig
 from mlx_video.models.wan.model import WanModel
 
-HOME = os.path.expanduser("~")
-HF = os.path.join(HOME, ".cache/huggingface/hub")
-OUT_DIR = os.environ.get(
-    "WAN_5B_DIR",
-    os.path.join(HOME, "Library/Application Support/SceneWorks/data/models/mlx/wan_2_2_ti2v_5b"),
+def raise_missing(name, hint):
+    raise SystemExit(f"{name} is required: {hint}")
+
+
+HF = os.environ.get("HF_HUB_CACHE") or (
+    os.path.join(os.environ["HF_HOME"], "hub")
+    if os.environ.get("HF_HOME")
+    else os.path.expanduser("~/.cache/huggingface/hub")  # dev-host: allow-path Hugging Face library default when HF_HUB_CACHE/HF_HOME are unset
 )
+OUT_DIR = os.environ.get("WAN_5B_DIR") or raise_missing("WAN_5B_DIR", "directory that holds (or receives) the converted wan_2_2_ti2v_5b model")
 GROUP_SIZE = 64  # the reference + mflux default
 
 # Same small grid as dump_s3_fixtures.py (t_lat=1, h_lat=16, w_lat=16 → grid (1,8,8) → L=64).

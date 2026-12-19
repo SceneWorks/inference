@@ -5,7 +5,7 @@ bf16 — the production precision), tokenizes a sample prompt EXACTLY as the dev
 input_ids/attention_mask + the `[10,20,30]` hidden-state concat (`prompt_embeds`, width 15360).
 
 Heavy (~48 GB bf16 to load the language tower); gitignored, regenerable output. Run on the Mac:
-    ~/mlx-flux-venv/bin/python ~/Repos/mlx-gen/tools/dump_flux2_te_dev_real_golden.py
+    $REF_PYTHON $MLX_GEN_DIR/tools/dump_flux2_te_dev_real_golden.py
 
 Set FLUX2_TE_DEV_F32=1 to cast the encoder to f32 (the Rust port's precision) for a tight gate —
 but that ~doubles memory; default is the native bf16 with a generous mean-relative bound.

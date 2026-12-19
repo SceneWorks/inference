@@ -9,11 +9,12 @@ Micro-gated, mirroring sc-2348. This file grows one gate at a time:
   can be verified byte-exact with zero model download.
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && uv run python ~/repos/mlx-gen/tools/dump_qwen_vision_golden.py
+    cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/dump_qwen_vision_golden.py
 Output (gitignored): tools/golden/qwen_vision_golden.safetensors
 """
 
 import os
+from _paths import hf_hub_cache
 
 import mlx.core as mx
 from mlx.utils import tree_flatten, tree_map
@@ -101,9 +102,7 @@ import glob
 
 from mlx.utils import tree_unflatten
 
-EDIT_SNAP_GLOB = os.path.expanduser(
-    "~/.cache/huggingface/hub/models--Qwen--Qwen-Image-Edit-2511/snapshots/*"
-)
+EDIT_SNAP_GLOB = str(hf_hub_cache() / "models--Qwen--Qwen-Image-Edit-2511/snapshots/*")
 snap = sorted(p for p in glob.glob(EDIT_SNAP_GLOB) if os.path.isdir(p))[0]
 shards = sorted(glob.glob(os.path.join(snap, "text_encoder", "*.safetensors")))
 

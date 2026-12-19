@@ -8,17 +8,15 @@ the loader can load it explicitly (`include_str!`) and never silently fall back 
 Truncation is enabled (max_length=77, the fork's `truncation=True`) so over-length prompts truncate
 HF-style keeping the EOS; padding is left OFF here — the Rust `tokenize_preformatted` pads to 77 with
 the CLIP pad id (49407) and builds the attention mask. Run with the mflux venv (transformers):
-  /Users/michael/Repos/mflux/.venv-0312/bin/python3 tools/build_flux_clip_tokenizer.py
+  $MFLUX_REPO/.venv-0312/bin/python3 tools/build_flux_clip_tokenizer.py
 """
 
 import os
 
 from transformers import CLIPTokenizerFast
+from _paths import hf_snapshot
 
-SNAP = os.path.expanduser(
-    "~/.cache/huggingface/hub/models--black-forest-labs--FLUX.1-schnell/"
-    "snapshots/741f7c3ce8b383c54771c7003378a50191e9efe9/tokenizer"
-)
+SNAP = str(hf_snapshot("black-forest-labs/FLUX.1-schnell", revision="741f7c3ce8b383c54771c7003378a50191e9efe9") / "tokenizer")
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "mlx-gen-flux", "assets", "clip_tokenizer.json")
 os.makedirs(os.path.dirname(OUT), exist_ok=True)
 

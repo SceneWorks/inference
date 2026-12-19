@@ -545,7 +545,7 @@ def automatic_jobs(workflow: dict, event: str, extra_context: dict | None = None
 # rather than treating arbitrary Node programs or JavaScript actions as ordinary CI commands.
 REVIEWED_STORAGE_CLEANUP = {
     '.github/actions/cleanup-runner-storage/action.yml': '73e986d79f742e89a0502281514d06af1e90c8b265118d865b8d83d1376df410',
-    '.github/actions/cleanup-runner-storage/index.mjs': 'd598ea3f27e8a98e8aaeeb248f24b400043964f54317e6cc4c86f3a820a733bc',
+    '.github/actions/cleanup-runner-storage/index.mjs': '5b497d05785f03c2989770703d04e50e7e730d8a78745e5bf4bbe94f77a45002',
     '.github/actions/cleanup-runner-storage/storage.ps1': '39c6aaa0a6371caa45c6e2b22ae66e5caadfb28cc1d61ea9dd5492652da626c4',
     'scripts/runner-storage-cleanup.test.mjs': '03a00409b9e6b017893e9927045f2adee53a8a9d6e4a827455db84b7567c5b99',
 }
@@ -555,7 +555,7 @@ REVIEWED_STORAGE_CLEANUP = {
 # fixed --github-env mode. A source change requires a fresh model-free review.
 REVIEWED_FLASH_PREBUILT = {
     'scripts/ci/flash_attn_prebuilt.py': 'af1d43aeb03d5664b8910613831a5c37e7b708ae4a858ee2980e6fe34eb8dd3c',
-    'scripts/ci/fetch_flash_attn_prebuilt.py': 'a62d338af735b551b6a02f5249b9003e857a867466957e89fdd2b81565a79bdb',
+    'scripts/ci/fetch_flash_attn_prebuilt.py': '39d74ed03e5aaab85cc6358b5f11d3746264bdbc714567f19cfb2a66d4cc1395',
 }
 
 # SW-6980 (REG-3): these exact hardware-free binaries serialize static RouteRecord descriptors
@@ -723,7 +723,10 @@ class RunGraph:
             return
         words = list(words)
         while words and (re.match(r'^\w+=', words[0]) or words[0] in ('env', 'exec', 'nohup')):
-            words.pop(0)
+            if words.pop(0) == 'env':
+                # env's own options (dev-host slot steps run `env -u CARGO_TARGET_DIR <cmd>`).
+                while words and words[0].startswith('-') and words[0] != '--':
+                    if words.pop(0) in ('-u', '--unset') and words: words.pop(0)
         while words and words[0] == '--':
             words.pop(0)
         if not words:
@@ -862,12 +865,16 @@ class RunGraph:
             return
         if leaf == 'cp' and len(args) >= 2 and args[-2] in self.test_artifacts:
             self.test_artifacts[args[-1]] = self.test_artifacts[args[-2]]
+        if leaf == 'dev-host' and args[:1] in (['env'], ['check'], ['lock-dir']):
+            # The installed dev-host CLI only reports build/temp folders and lock paths (SW-F366).
+            self.finding('ordinary', chain, 'dev-host folder lookup: ' + args[0])
+            return
         if leaf == 'eval':
             self.finding('unknown', chain, 'dynamic eval execution')
         elif leaf in self.SYSTEM:
             self.finding('ordinary', chain, 'source-resolved tool operation: ' + ' '.join([head, *args]))
             return
-        elif normalized.startswith(('target/', './target/')) or '/target/' in normalized:
+        elif normalized.startswith(('target/', './target/')) or '/target/' in normalized:  # dev-host: allow-path policy scanner classifies build-output executables named in scanned commands
             self.finding('model', chain, 'native driver: ' + head)
         elif '$' in head or '%' in head or head == UNKNOWN:
             self.finding('unknown', chain, 'dynamic executable: ' + head)

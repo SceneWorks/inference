@@ -81,7 +81,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
 
 jobs:
   # `timeout-minutes: 180` is a runaway guard for a lane that has never executed: a cold

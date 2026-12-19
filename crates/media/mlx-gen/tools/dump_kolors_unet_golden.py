@@ -12,7 +12,7 @@ This isolates the **U-Net wiring** (encoder_hid_proj + 5632 add_embedding); the 
 itself is gated separately by sc-3091. Latents/eps stored **NHWC** (the mlx U-Net layout).
 
 Loads the ChatGLM3 TE (~25 GB f32) + the U-Net (~10 GB f32). Run:
-    ~/repos/mflux/.venv-0312/bin/python tools/dump_kolors_unet_golden.py
+    $MFLUX_REPO/.venv-0312/bin/python tools/dump_kolors_unet_golden.py
 Output (gitignored): tools/golden/kolors_unet_golden.safetensors
 """
 

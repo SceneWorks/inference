@@ -9,8 +9,8 @@ for v in MLX_GEN_MODELS_ROOT MLX_GEN_QWEN_IMAGE_2_1_SNAPSHOT MLX_GEN_QWEN_IMAGE_
   fi
 done
 # The snapshots stay at their resolved paths in the runner's Hugging Face cache. The task-owned
-# internal root holds only the transferred-adapter cache the later steps verify and stage.
-lane_root="$HOME/sceneworks-rw-weights"
+# root on the model share holds only the transferred-adapter cache the later steps verify and stage.
+lane_root="/Volumes/Models/sceneworks-rw-weights" # dev-host: allow-path Tower model share (SW-F366 E2)
 if [[ -L "$lane_root" ]]; then
   echo "task-owned weights root must be an internal directory: $lane_root" >&2; exit 1
 fi

@@ -2,11 +2,12 @@
 synthetic edit reference, to compare against the Rust `tokenize_edit`. Light (tokenizer + image
 processor only, no model). sc-2465 slice 7a debugging.
 
-Run: cd ~/repos/mflux && uv run python /path/to/mlx-gen/tools/dump_qwen_edit_tokenize_debug.py
+Run: cd "$MFLUX_REPO" && uv run python /path/to/mlx-gen/tools/dump_qwen_edit_tokenize_debug.py
 Output (gitignored): tools/golden/qwen_edit_tokenize_debug.safetensors
 """
 
 import glob
+from _paths import hf_hub_cache, scratch_dir
 import os
 
 import mlx.core as mx
@@ -22,13 +23,14 @@ PROMPT = "make it autumn"
 W0, H0 = 512, 512
 base = np.add.outer(np.arange(H0), np.arange(W0)).astype(np.int64) % 256
 rgb = np.stack([base, (base * 2) % 256, (base * 3) % 256], axis=-1).astype(np.uint8)
-ref_path = "/tmp/qwen_edit_ref.png"
+_SCRATCH = scratch_dir("qwen-edit-ref")
+ref_path = str(_SCRATCH / "qwen_edit_ref.png")
 Image.fromarray(rgb).save(ref_path)
 
 snap = sorted(
     p
     for p in glob.glob(
-        os.path.expanduser("~/.cache/huggingface/hub/models--Qwen--Qwen-Image-Edit-2511/snapshots/*")
+        str(hf_hub_cache() / "models--Qwen--Qwen-Image-Edit-2511/snapshots/*")
     )
     if os.path.isdir(p)
 )[0]

@@ -158,7 +158,7 @@ jobs:
         shell: bash
         timeout-minutes: 120
         env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target # dev-host: allow-path GitHub-hosted runner without DEV_HOST_ROOT
         run: |
           set -o pipefail
           exec > >(tee "$RUNNER_TEMP/model-test-evidence/profiles.log") 2>&1

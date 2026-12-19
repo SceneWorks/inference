@@ -1,12 +1,15 @@
 # A run-scoped Cargo target with the release profile unstripped (rust-lang/rust#157750); nothing
 # shared is cleaned. The converters build into the same target.
-target="$RUNNER_TEMP/minimax-pe-mlx-cargo-target-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-mkdir -p "$target"
-export CARGO_TARGET_DIR="$target"
+# With DEV_HOST_ROOT the workflow's "Use the dev-host build slot" step already set CARGO_TARGET_DIR.
+if [[ -z "${DEV_HOST_ROOT:-}" ]]; then
+  target="$RUNNER_TEMP/minimax-pe-mlx-cargo-target-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+  mkdir -p "$target"
+  export CARGO_TARGET_DIR="$target" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
+  echo "CARGO_TARGET_DIR=$target" >> "$GITHUB_ENV" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
+fi
 export CARGO_PROFILE_RELEASE_STRIP=none
 export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none
 {
-  echo "CARGO_TARGET_DIR=$target"
   echo "CARGO_PROFILE_RELEASE_STRIP=none"
   echo "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none"
 } >> "$GITHUB_ENV"

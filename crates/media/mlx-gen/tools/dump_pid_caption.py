@@ -6,16 +6,17 @@ in f32 for a tight gate): tokenize `chi_prompt + caption`, run the gemma decoder
 `[0]+range(-299,0)` → `[1,300,2304]`. Dumps the padded input_ids (discrete tokenizer gate) + the
 caption_embs (numeric gate) + num_chi_tokens to a gitignored golden.
 
-Run: /Users/michael/Repos/mlx-gen/_vendor/pid/.venv-pid/bin/python tools/dump_pid_caption.py
+Run: $PID_PYTHON tools/dump_pid_caption.py
 """
 
 import os
+from _paths import fixture, require_env
 import sys
 
 import torch
 from safetensors.torch import save_file
 
-PID_ROOT = "/Users/michael/Repos/mlx-gen/_vendor/pid"
+PID_ROOT = require_env("PID_ROOT", "the _vendor/pid dir of an mlx-gen checkout (holds the `pid` package)")
 sys.path.insert(0, PID_ROOT)
 
 from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: E402
@@ -24,7 +25,7 @@ from pid._src.configs.pid.experiment.shared_config import _CHI_PROMPT  # noqa: E
 MODEL_ID = "Efficient-Large-Model/gemma-2-2b-it"
 MODEL_MAX_LENGTH = 300
 CAPTION = "a mountain valley landscape at golden hour with a winding river and pine forest"
-OUT = "/Users/michael/Repos/mlx-gen/.claude/worktrees/dazzling-gauss-61cef9/tools/golden/pid/caption_landscape.safetensors"
+OUT = fixture("tools/golden/pid/caption_landscape.safetensors")
 
 
 def main():

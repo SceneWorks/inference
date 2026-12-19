@@ -173,7 +173,7 @@ def build(work, sources, arm, backend, tier, env):
     changes = subprocess.check_output(["git", "diff", "--binary", "HEAD"], cwd=root)
     tc = proof.verified_toolchain(env, root=root)
     target = work / (arm + "-target")
-    env["CARGO_TARGET_DIR"] = str(target)
+    env["CARGO_TARGET_DIR"] = str(target)  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
     if tier == ENG4B_REAL:
         cmd, profile = list(performance.BUILD), "release"
     else:

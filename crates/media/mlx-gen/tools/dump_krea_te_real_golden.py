@@ -8,9 +8,9 @@ plus the `input_ids` the Rust `#[ignore]` test feeds verbatim (and checks its ow
 Text-only → standard RoPE (the interleaved MRoPE sections all index the same sequential text position
 with no image tokens), so the standalone text tower reproduces the full model's text conditioning.
 
-    KREA_TURBO_DIR=~/.cache/huggingface/hub/models--krea--Krea-2-Turbo/snapshots/<rev> \
+    KREA_TURBO_DIR=$HF_HUB_CACHE/models--krea--Krea-2-Turbo/snapshots/<rev> \
     KREA_DEVICE=cpu KREA_DTYPE=f32 \
-      ~/Repos/mflux/.venv/bin/python tools/dump_krea_te_real_golden.py
+      $MFLUX_REPO/.venv/bin/python tools/dump_krea_te_real_golden.py
 """
 
 from __future__ import annotations

@@ -1,6 +1,6 @@
 """Generate the committed Z-Image-block parity fixture for the Rust port (sc-2344).
 
-Mirrors the sc-2338 spike harness (~/repos/mlx-rs-spike/dump_zblock.py) but at TINY
+Mirrors the sc-2338 spike harness (the sc-2338 spike dump_zblock.py) but at TINY
 dimensions so the fixture commits cleanly (~a few hundred KB vs the spike's 725 MB at
 real dims). The block forward is dimension-agnostic, so small dims prove the *function*
 just as well — and reduced reduction lengths make Metal fp32 matmul agree more tightly,
@@ -8,7 +8,7 @@ not less. Randomized norm weights + adaLN bias exercise every weight-multiply pa
 (default RMSNorm weight is all-ones, adaLN bias all-zeros, which would hide a bug).
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && uv run python ~/repos/mlx-gen/tools/dump_zblock_small.py
+    cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/dump_zblock_small.py
 """
 
 import mlx.core as mx

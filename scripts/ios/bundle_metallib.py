@@ -8,9 +8,10 @@ chain are reachable:
 1. ``$PMETAL_METALLIB_PATH`` -- an explicit override the host sets before first use;
 2. ``load_colocated_library`` -- ``mlx.metallib`` sitting next to the executable.
 
-Everything else is host-only: ``~/.cache/pmetal/lib`` is not readable in the sandbox, and the
-compiled-in ``METAL_PATH`` points into the cargo target directory, which is not shipped. So an
-iOS app that does not carry the metallib fails at first Metal use, with no build-time warning.
+Everything else is host-only: the user's pmetal cache (``.cache/pmetal/lib`` under the home
+folder) is not readable in the sandbox, and the compiled-in ``METAL_PATH`` points into the cargo
+target directory, which is not shipped. So an iOS app that does not carry the metallib fails at
+first Metal use, with no build-time warning.
 
 This copies it into the app bundle so link 2 resolves. Run it as an Xcode "Run Script" build
 phase after the Rust staticlib is built, or from a packaging script.
@@ -20,8 +21,8 @@ Usage
     # explicit source and destination
     bundle_metallib.py --metallib <path/to/mlx.metallib> --dest "$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH"
 
-    # discover the metallib under a cargo target directory (default: ./target)
-    bundle_metallib.py --target-dir target --profile debug --triple aarch64-apple-ios \
+    # discover the metallib under a cargo target directory (default: `cargo metadata`'s target_directory)
+    bundle_metallib.py --profile debug --triple aarch64-apple-ios \
         --dest "$TARGET_BUILD_DIR/$EXECUTABLE_FOLDER_PATH"
 
 The preferred source is the ``DEP_MLX_METALLIB`` value published by ``pmetal-mlx-sys``'s build
@@ -34,6 +35,7 @@ Exits non-zero on any failure -- a silently skipped copy would ship a broken app
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 import sys
@@ -87,6 +89,19 @@ def platform_of(metallib: Path) -> str | None:
     return None
 
 
+def cargo_target_dir() -> Path:
+    """The workspace build folder as cargo reports it (honors CARGO_TARGET_DIR)."""
+    result = subprocess.run(
+        ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    if result.returncode != 0:
+        fail(f"cargo metadata failed: {result.stderr.strip()}")
+    return Path(json.loads(result.stdout)["target_directory"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     source = parser.add_mutually_exclusive_group()
@@ -94,8 +109,9 @@ def main() -> int:
     source.add_argument(
         "--target-dir",
         type=Path,
-        default=Path("target"),
-        help="cargo target directory to discover the metallib under (default: target)",
+        default=None,
+        help="cargo target directory to discover the metallib under "
+        "(default: the target_directory `cargo metadata` reports, which honors CARGO_TARGET_DIR)",
     )
     parser.add_argument("--triple", default="aarch64-apple-ios", help="target triple for discovery")
     parser.add_argument("--profile", default="debug", help="cargo profile for discovery")
@@ -116,7 +132,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    metallib = args.metallib or discover(args.target_dir, args.triple, args.profile)
+    metallib = args.metallib or discover(args.target_dir or cargo_target_dir(), args.triple, args.profile)
     if not metallib.is_file():
         fail(f"{metallib} does not exist")
 

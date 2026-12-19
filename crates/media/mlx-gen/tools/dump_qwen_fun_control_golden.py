@@ -26,7 +26,7 @@ Dumps (committed, tiny) → `mlx-gen-qwen-image/tests/fixtures/qwen_fun_control.
     132-ch context — the Rust test byte-confirms the production channel-order/fill + 2×2 pack.
 
 Run from a torch venv with diffusers (the mflux fork's venv works):
-    /Users/michael/Repos/mflux/.venv/bin/python tools/dump_qwen_fun_control_golden.py
+    $REF_PYTHON tools/dump_qwen_fun_control_golden.py
 
 This is a dev-only regeneration step; CI consumes the committed fixture and needs no torch/network.
 """

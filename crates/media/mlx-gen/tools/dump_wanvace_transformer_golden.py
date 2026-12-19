@@ -7,7 +7,7 @@ f32 before the real VACE checkpoint is provisioned.
 Saves the full (diffusers-named) state_dict + the inputs + the output so the Rust parity test loads
 the same random weights, runs `forward_vace`, and compares.
 
-Run: /Users/michael/repos/mflux/.venv-0312/bin/python tools/dump_wanvace_transformer_golden.py
+Run: $MFLUX_REPO/.venv-0312/bin/python tools/dump_wanvace_transformer_golden.py
 Writes `mlx-gen-wan/tests/fixtures/wanvace_transformer_golden.safetensors`.
 """
 

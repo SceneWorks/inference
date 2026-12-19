@@ -17,7 +17,7 @@ The committed fixture `tests/fixtures/wanvace_lora_keys.json` is `{ "<raw stem>"
 Run with the diffusers venv (which has diffusers + torch); the checkpoint headers (the real key set)
 are read from the HF cache by default:
 
-    "$HOME/mlx-flux-venv/bin/python" mlx-gen-wan/tools/dump_wanvace_lora_keys.py
+    "$REF_PYTHON" mlx-gen-wan/tools/dump_wanvace_lora_keys.py
     # or point at a snapshot holding transformer/:  WANVACE_DIR=<dir> ... dump_wanvace_lora_keys.py
 
 Only safetensors *headers* / the shard index are read — the 7 GB weights are never materialized.
@@ -42,12 +42,14 @@ def host_keys() -> set[str]:
     """The real diffusers VACE checkpoint weight-key set (headers / shard index only)."""
     snap = os.environ.get("WANVACE_DIR")
     if snap:
-        root = Path(os.path.expanduser(snap))
+        root = Path(os.path.expanduser(snap))  # dev-host: allow-path expands a caller-supplied path
     else:
-        base = Path.home() / (
-            ".cache/huggingface/hub/"
-            "models--Wan-AI--Wan2.1-VACE-1.3B-diffusers/snapshots"
+        hub = os.environ.get("HF_HUB_CACHE") or (
+            os.path.join(os.environ["HF_HOME"], "hub")
+            if os.environ.get("HF_HOME")
+            else os.path.expanduser("~/.cache/huggingface/hub")  # dev-host: allow-path Hugging Face library default when HF_HUB_CACHE/HF_HOME are unset
         )
+        base = Path(hub) / "models--Wan-AI--Wan2.1-VACE-1.3B-diffusers" / "snapshots"
         root = next(p for p in base.iterdir() if (p / "transformer").is_dir())
     tdir = root / "transformer"
     index = tdir / "diffusion_pytorch_model.safetensors.index.json"

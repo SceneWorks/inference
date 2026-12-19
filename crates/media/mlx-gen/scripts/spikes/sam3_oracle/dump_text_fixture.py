@@ -3,7 +3,7 @@
 
 Saves, per concept, the tokenized ids/mask + the CLIP last_hidden_state [1,32,1024] + the
 SAM3-projected text features [1,32,256].
-    /tmp/sam3ref/.venv/bin/python dump_text_fixture.py
+    $REF_PYTHON dump_text_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 import json
 import os

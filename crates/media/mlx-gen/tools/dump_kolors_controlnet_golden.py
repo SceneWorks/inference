@@ -14,7 +14,7 @@ dump doesn't reload the 12.5 GB ChatGLM3 encoder — only the ~2.5 GB ControlNet
 single-forward down (9) + mid residuals at `conditioning_scale=1.0` (the tight component gate), plus
 the fixed `latents` / `control_image` / `context` / `pooled` / `time_ids` the Rust test replays.
 
-Run: ~/repos/mflux/.venv-0312/bin/python tools/dump_kolors_controlnet_golden.py
+Run: $MFLUX_REPO/.venv-0312/bin/python tools/dump_kolors_controlnet_golden.py
 Output (gitignored): tools/golden/kolors_controlnet_golden.safetensors
 """
 

@@ -6,7 +6,7 @@ weightless RopeEmbedder uses the REAL config (axes_dims=[32,48,48], theta=256). 
 weights / biases are randomized so every weight path is exercised. fp32.
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && uv run python ~/repos/mlx-gen/tools/dump_z_submodules.py
+    cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/dump_z_submodules.py
 """
 
 import mlx.core as mx

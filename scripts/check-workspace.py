@@ -2712,7 +2712,7 @@ def check_snapshot_path_derivation(root: Path) -> None:
     What this enforces, precisely, and no more: a ``$HOME`` read in a function that **also** joins a
     store-shaped literal (``SNAPSHOT_STORE_LITERAL``) and reads **no** other env var. All three
     conditions are needed. Dropping the store-literal one re-flags every bare ``fn home()`` accessor
-    and every ``~/``-expander; dropping the env-read one re-flags every legitimate
+    and every home-relative (tilde) path expander; dropping the env-read one re-flags every legitimate
     ``env::var(NAME).unwrap_or_else(|_| home.join(…))``.
 
     Two residual gaps, named rather than implied away:

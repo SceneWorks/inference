@@ -21,7 +21,7 @@
 
 .PARAMETER BinaryPath
   Path to the CUDA-built .exe to package (e.g. the SceneWorks worker, or this repo's txt2img example
-  at target\release\examples\sdxl-txt2img.exe).
+  at release\examples\sdxl-txt2img.exe under the cargo target directory, which `cargo metadata` reports).
 
 .PARAMETER OutDir
   Output directory for the bundle. Created if absent; existing contents are NOT cleared. Default: dist
@@ -30,7 +30,8 @@
   CUDA Toolkit root holding bin\*.dll. Default: $env:CUDA_PATH, else the v12.9 default install path.
 
 .EXAMPLE
-  pwsh scripts/package-cuda.ps1 -BinaryPath target\release\examples\sdxl-txt2img.exe
+  $targetDir = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
+  pwsh scripts/package-cuda.ps1 -BinaryPath (Join-Path $targetDir "release\examples\sdxl-txt2img.exe")
 #>
 [CmdletBinding()]
 param(

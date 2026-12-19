@@ -5,7 +5,7 @@ Emits a fixed, deterministic normalized pixel tensor + the torch `.image_embeds`
 MLX `FluxIpImageEncoder` can be checked against the exact HF output (bypassing preprocessing — both
 sides consume the SAME normalized pixels). Run with the torch venv:
 
-    ~/mlx-flux-venv/bin/python tools/clip_vit_l_parity_ref.py /tmp/clip_l
+    $REF_PYTHON tools/clip_vit_l_parity_ref.py <out>
 
 writes <out>.pixels (NHWC [1,224,224,3] f32 LE) and <out>.embeds ([768] f32 LE).
 """
@@ -13,8 +13,9 @@ import sys
 import numpy as np
 import torch
 from transformers import CLIPVisionModelWithProjection
+from _paths import scratch_dir
 
-out = sys.argv[1] if len(sys.argv) > 1 else "/tmp/clip_l"
+out = sys.argv[1] if len(sys.argv) > 1 else str(scratch_dir("clip_l") / "clip_l")
 
 # Deterministic normalized-image-range pixels [1,3,224,224] (no RNG → portable).
 H = W = 224

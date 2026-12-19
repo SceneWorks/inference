@@ -34,15 +34,12 @@ fn converted_root() -> PathBuf {
 }
 
 fn golden_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("WAN_TI2V_5B_DIR") {
-        return PathBuf::from(d);
-    }
-    // Deliberately `$HOME` and NOT `converted_root()`: the goldens live in the SceneWorks app
-    // support tree, a different store from the `.cache/mlx-gen-models` one the conversions write to.
-    // `WAN_TI2V_5B_DIR` above is this path's override, so it is already the fallback shape.
-    let home = std::env::var("HOME").unwrap();
-    PathBuf::from(home)
-        .join("Library/Application Support/SceneWorks/data/models/mlx/wan_2_2_ti2v_5b")
+    // Deliberately NOT `converted_root()`: the goldens are a different store from the
+    // `.cache/mlx-gen-models` one the conversions write to, so the caller names them.
+    PathBuf::from(
+        std::env::var("WAN_TI2V_5B_DIR")
+            .expect("set WAN_TI2V_5B_DIR to the converted wan_2_2_ti2v_5b model folder"),
+    )
 }
 
 fn checkpoint_dir() -> PathBuf {

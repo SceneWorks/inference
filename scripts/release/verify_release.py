@@ -158,7 +158,7 @@ def smoke_source_archive(bundle: Path, manifest: dict, offline: bool) -> None:
         if offline:
             command.append("--offline")
         environment = os.environ.copy()
-        environment["CARGO_TARGET_DIR"] = str(temp / "target")
+        environment["CARGO_TARGET_DIR"] = str(temp / "target")  # dev-host: allow-path throwaway build of the extracted release archive inside its own TMPDIR temp folder
         subprocess.run(command, check=True, env=environment)
 
 

@@ -10,7 +10,7 @@ reference's exact CFG denoise loop (Euler) + VAE decode. The Rust `pipeline::den
 CFG combine, scheduler stepping, and the DiT↔VAE hand-off end-to-end.
 
 Run with the SceneWorks venv:
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_s4_fixtures.py
 
 Writes (committed; small):

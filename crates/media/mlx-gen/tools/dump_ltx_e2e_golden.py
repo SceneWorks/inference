@@ -1,8 +1,8 @@
 """LTX-2.3 e2e golden — PHASE B: the 2-stage pipeline → frames (sc-2679 S6).
 
 sc-12896: goldens now MUST be dumped on the version-matched **0.32.0 non-NAX** env — mlx 0.32.0
-built from source at MACOSX_DEPLOYMENT_TARGET=15.0 (e.g. ~/Repos/mflux/.venv-0320); the old
-/tmp/mlx312 (0.31.2) instructions below are retained for provenance only.
+built from source at MACOSX_DEPLOYMENT_TARGET=15.0 (e.g. $MFLUX_REPO/.venv-0320); the old
+the 0.31.2 instructions below are retained for provenance only.
 
 Consumes PHASE A's `tools/golden/ltx_e2e_te.safetensors` (reference `input_ids` + `video_embeddings`)
 and runs the real `ltx_2_3_base_q8` transformer (Q8) + upsampler + VAE through the 2-stage distilled
@@ -14,13 +14,13 @@ the port's correctness isolated from bf16 rounding, mirroring the S3b/S5 gates. 
 (`tests/e2e_parity.rs`, `Precision::F32Q8`) reproduces it.
 
 **MUST run with mlx 0.31.2** (`quantized_matmul` changed 0.31.0→0.31.2). Run PHASE A first:
-    MLX_VIDEO_SRC=~/.cache/uv/archive-v0/DtG1XO51ABFxUGHg ~/Repos/mflux/.venv/bin/python tools/dump_ltx_e2e_te.py
-    MLX_VIDEO_SRC=~/.cache/uv/archive-v0/DtG1XO51ABFxUGHg /tmp/mlx312/bin/python tools/dump_ltx_e2e_golden.py
+    MLX_VIDEO_SRC=$UV_CACHE_DIR/archive-v0/DtG1XO51ABFxUGHg $MFLUX_REPO/.venv/bin/python tools/dump_ltx_e2e_te.py
+    MLX_VIDEO_SRC=$UV_CACHE_DIR/archive-v0/DtG1XO51ABFxUGHg $REF_PYTHON tools/dump_ltx_e2e_golden.py
 
 `LTX_MODEL_DIR` selects the checkpoint; the quant bits/group ride on its `split_model.json` (sc-2686).
 Default = `ltx_2_3_base_q8` (writes the un-suffixed Q8 goldens). For the **Q4** acceptance goldens:
-    LTX_MODEL_DIR=…/ltx_2_3_base_q4 MLX_VIDEO_SRC=… /tmp/mlx312/bin/python tools/dump_ltx_e2e_golden.py
-    LTX_BF16=1 LTX_MODEL_DIR=…/ltx_2_3_base_q4 MLX_VIDEO_SRC=… /tmp/mlx312/bin/python tools/dump_ltx_e2e_golden.py
+    LTX_MODEL_DIR=…/ltx_2_3_base_q4 MLX_VIDEO_SRC=… $REF_PYTHON tools/dump_ltx_e2e_golden.py
+    LTX_BF16=1 LTX_MODEL_DIR=…/ltx_2_3_base_q4 MLX_VIDEO_SRC=… $REF_PYTHON tools/dump_ltx_e2e_golden.py
 → `ltx_e2e_golden_q4.safetensors` (f32) + `ltx_e2e_golden_q4_bf16.safetensors` (bf16).
 """
 
@@ -31,15 +31,11 @@ import sys
 import types
 from pathlib import Path
 
-from _paths import fixture
+from _paths import find_mlx_video_src, fixture, model_dir
 
 
 def _find_mlx_video_src() -> str:
-    if env := os.environ.get("MLX_VIDEO_SRC"):
-        return str(Path(env).expanduser())
-    for cand in sorted(glob.glob(str(Path.home() / ".cache/uv/archive-v0/*/mlx_video"))):
-        return str(Path(cand).parent)
-    raise SystemExit("Set MLX_VIDEO_SRC to the dir containing `mlx_video/`.")
+    return find_mlx_video_src()
 
 
 sys.path.insert(0, _find_mlx_video_src())
@@ -67,12 +63,7 @@ from mlx_video.utils import to_denoised  # noqa: E402
 # `LTX_MODEL_DIR` selects the quantized checkpoint (default base_q8). The quant geometry rides on the
 # dir's `split_model.json` (sc-2686): base_q8 ⇒ bits 8, base_q4 ⇒ bits 4, group 64. The Q4 golden
 # (`_q4` suffix) is the sc-2686 acceptance target; the un-suffixed names stay the legacy Q8 goldens.
-MODEL = Path(
-    os.environ.get(
-        "LTX_MODEL_DIR",
-        str(Path.home() / "Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8"),
-    )
-)
+MODEL = model_dir("LTX_MODEL_DIR", "folder holding the ltx_2_3_base_q8 (or _q4) MLX checkpoint (split_model.json, transformer.safetensors, ...)")
 _split = json.loads((MODEL / "split_model.json").read_text())
 Q_BITS = int(_split.get("quantization_bits", 4))
 Q_GROUP = int(_split.get("quantization_group_size", 64))

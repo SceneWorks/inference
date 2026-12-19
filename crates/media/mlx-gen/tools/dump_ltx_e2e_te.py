@@ -1,6 +1,6 @@
 """LTX-2.3 e2e golden — PHASE A: reference text encoder (sc-2679 S6).
 
-sc-12896: the blessed `ltx_e2e_te.safetensors` was re-dumped with `~/Repos/mflux/.venv-0320`
+sc-12896: the blessed `ltx_e2e_te.safetensors` was re-dumped with `$MFLUX_REPO/.venv-0320`
 (mlx 0.32.0 built from source at MACOSX_DEPLOYMENT_TARGET=15.0, non-NAX + transformers 5.10.1) —
 use that env for any future re-dump so PHASE A and PHASE B stay version-matched. (The original
 0.31.x recipe ran PHASE A in the mflux 0.31.0 venv because only it had `transformers`; .venv-0320
@@ -14,19 +14,19 @@ Writes the intermediate `tools/golden/ltx_e2e_te.safetensors` (input_ids + video
 by `dump_ltx_e2e_golden.py` (PHASE B).
 
 Run:
-    MLX_VIDEO_SRC=~/.cache/uv/archive-v0/DtG1XO51ABFxUGHg \
-      ~/Repos/mflux/.venv/bin/python tools/dump_ltx_e2e_te.py
+    MLX_VIDEO_SRC=$UV_CACHE_DIR/archive-v0/DtG1XO51ABFxUGHg \
+      $MFLUX_REPO/.venv/bin/python tools/dump_ltx_e2e_te.py
 """
 
 import sys
 import types
 from pathlib import Path
 
-from _paths import fixture
+from _paths import fixture, hf_hub_cache, model_dir, uv_archive
 
-ARC = str(Path.home() / ".cache/uv/archive-v0/DtG1XO51ABFxUGHg")  # mlx_video
-VLM = str(Path.home() / ".cache/uv/archive-v0/69kyKiVsISWokLQN")  # mlx_vlm
-LM = str(Path.home() / ".cache/uv/archive-v0/tKxBd9P9nMT7vnfO")  # mlx_lm
+ARC = uv_archive("DtG1XO51ABFxUGHg")  # mlx_video
+VLM = uv_archive("69kyKiVsISWokLQN")  # mlx_vlm
+LM = uv_archive("tKxBd9P9nMT7vnfO")  # mlx_lm
 for p in (ARC, VLM, LM):
     sys.path.insert(0, p)
 
@@ -53,7 +53,7 @@ from mlx_video.models.ltx.text_encoder import (  # noqa: E402
     rescale_norm,
 )
 
-BASE = Path.home() / "Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8"
+BASE = model_dir("LTX_MODEL_DIR", "folder holding the ltx_2_3_base_q8 (or _q4) MLX checkpoint (split_model.json, transformer.safetensors, ...)")
 HIDDEN, OUT_DIM = 3840, 4096
 DIM, HEADS, HEAD_DIM, LAYERS, REGISTERS, MAX_POS = 4096, 32, 128, 8, 128, [4096]
 # Must be a multiple of the connector's 128 learnable registers (it tiles registers over seq_len).
@@ -62,7 +62,7 @@ PROMPT = "A cat playing a grand piano on a city rooftop at sunset."
 
 
 def gemma_path() -> str:
-    base = Path.home() / ".cache/huggingface/hub/models--mlx-community--gemma-3-12b-it-bf16/snapshots"
+    base = hf_hub_cache() / "models--mlx-community--gemma-3-12b-it-bf16" / "snapshots"
     snaps = sorted(glob.glob(str(base / "*")))
     if not snaps:
         raise SystemExit("gemma-3-12b-it-bf16 snapshot not found in HF cache")

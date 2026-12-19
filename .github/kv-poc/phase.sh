@@ -174,7 +174,7 @@ fi
 lms_idle || problems="$problems; LM Studio is not idle: $LMS_STATE"
 echo "LM Studio: $LMS_STATE"
 busy="$(busy_processes)"
-[ -z "$busy" ] || problems="$problems; other MLX/cargo processes are running: $(printf '%s' "$busy" | tr '\n' ' ')"
+[ -z "$busy" ] || problems="$problems; other MLX or cargo processes are running: $(printf '%s' "$busy" | tr '\n' ' ')"
 verify_tree "$INF" "$INFERENCE_URL" "$INFERENCE_SHA" || problems="$problems; inference tree is not clean at $INFERENCE_SHA"
 if [ "$W2" = 1 ]; then
   # The W2 parents read the inference checkout (source identity, git HEAD), never SceneWorks.

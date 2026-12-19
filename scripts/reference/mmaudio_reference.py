@@ -38,14 +38,15 @@ Two halves, deliberately split so ordinary CI can verify the cheap one:
 
 Regenerating (dev box with the three snapshots materialized)::
 
-    python3.12 -m venv /tmp/mmaudio-reference
-    /tmp/mmaudio-reference/bin/python -m pip install --require-hashes \
+    MMAUDIO_REF_VENV="$(mktemp -d)/mmaudio-reference"
+    python3.12 -m venv "$MMAUDIO_REF_VENV"
+    "$MMAUDIO_REF_VENV/bin/python" -m pip install --require-hashes \
       -r crates/audio/candle-audio-mmaudio/_vendor/requirements-oracles.txt
 
     export MMAUDIO_MMAUDIO_SNAPSHOT=/path/to/models--hkchengrex--MMAudio/snapshots/<rev>
     export MMAUDIO_CLIP_SNAPSHOT=/path/to/models--apple--DFN5B-CLIP-ViT-H-14-378/snapshots/<rev>
     export MMAUDIO_BIGVGAN_V2_SNAPSHOT=/path/to/models--nvidia--bigvgan_v2_.../snapshots/<rev>
-    /tmp/mmaudio-reference/bin/python scripts/reference/mmaudio_reference.py dump
+    "$MMAUDIO_REF_VENV/bin/python" scripts/reference/mmaudio_reference.py dump
 
 The producer stack is **pinned**, not merely reported: `mmaudio_reference_environment.py` restates
 the lock's direct pins and `dump` refuses to run in an environment that does not match, because

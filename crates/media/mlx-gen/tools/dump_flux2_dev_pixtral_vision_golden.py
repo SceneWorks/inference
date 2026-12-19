@@ -13,7 +13,7 @@ config keeps the committed fixture small and CI fast while exercising every path
 Random weights, f32 throughout (the Rust port runs f32 activations). Run from a venv with
 transformers + torch:
 
-    ~/mlx-flux-venv/bin/python ~/Repos/mlx-gen/tools/dump_flux2_dev_pixtral_vision_golden.py
+    $REF_PYTHON $MLX_GEN_DIR/tools/dump_flux2_dev_pixtral_vision_golden.py
 """
 
 import numpy as np

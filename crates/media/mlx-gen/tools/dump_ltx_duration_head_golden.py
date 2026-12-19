@@ -24,7 +24,7 @@ head is a "quality island" utility, not part of the hot denoise loop — see the
 so this is a correctness check, not a rounding check.
 
 Run:
-    LTX25_DURATION_HEAD_FILE=/Volumes/Models/huggingface/hub/models--Lightricks--LTX-2.5/snapshots/<rev>/model_patches/ltx-2.5-duration-head-bf16.safetensors \\
+    LTX25_DURATION_HEAD_FILE=$HF_HUB_CACHE/models--Lightricks--LTX-2.5/snapshots/<rev>/model_patches/ltx-2.5-duration-head-bf16.safetensors \\
       python3 tools/dump_ltx_duration_head_golden.py
 Output (committed, copied to BOTH backends):
     mlx-gen-ltx/tests/fixtures/ltx_duration_head_golden.safetensors
@@ -42,7 +42,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch import nn
 
-from _paths import fixture
+from _paths import fixture, model_dir
 
 REFERENCE_COMMIT = "d151147788a9284cca791edc6ce898007e727fe6"
 POOLER_HIDDEN_DIM = 256
@@ -142,12 +142,10 @@ def probe(shape: tuple[int, ...], seed: int) -> torch.Tensor:
 def duration_head_file() -> Path:
     if path := os.environ.get("LTX25_DURATION_HEAD_FILE"):
         return Path(path)
-    default = (
-        Path.home()
-        / "Library/Application Support/SceneWorks/data/models/mlx/ltx_2_5"
-        / "model_patches/ltx-2.5-duration-head-bf16.safetensors"
+    return model_dir(
+        "LTX25_DURATION_HEAD_FILE",
+        "path to model_patches/ltx-2.5-duration-head-bf16.safetensors in the Lightricks/LTX-2.5 snapshot",
     )
-    return default
 
 
 def load_reference_head(path: Path) -> DurationHead:
