@@ -132,7 +132,10 @@ fn clean(spec: &LoadSpec) -> bool {
 pub(crate) fn structurally_streamable(spec: &LoadSpec) -> bool {
     spec.offload_policy == OffloadPolicy::Sequential
         && spec.load_shape == LoadShape::DeferredMaterialization
-        && spec.quantize.is_none()
+        && matches!(
+            spec.quantize,
+            None | Some(mlx_gen::Quant::Q4 | mlx_gen::Quant::Q8)
+        )
         && clean(spec)
         && matches!(spec.weights, mlx_gen::WeightsSource::Dir(_))
 }
@@ -195,7 +198,9 @@ pub(crate) fn memory_contract_spec(variant: Sd3Variant) -> gen_core::RouteMemory
             require_streamable_weight_plan: false,
             overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowAllOverlays,
             withheld_reason: None,
-            dense_only: true,
+            // The product Q4/Q8 artifacts already contain packed blocks. Production admission
+            // independently verifies the requested packing against the on-disk tensor headers.
+            dense_only: false,
         },
         additional_prerequisites: SD3_ADDITIONAL_PREREQUISITES,
         default_engagement_exclusions: &[],
@@ -855,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn rung_four_is_declared_only_on_the_sequential_deferred_dense_selector() {
+    fn rung_four_is_declared_only_on_the_sequential_deferred_tier_selectors() {
         for provider in PROVIDERS {
             for offload_policy in [OffloadPolicy::Resident, OffloadPolicy::Sequential] {
                 for load_shape in [
@@ -868,11 +873,10 @@ mod tests {
                             .with_load_shape(load_shape);
                         spec.quantize = quant;
                         let contract = weights_free_contract(provider, &spec).unwrap();
-                        // Block windows materialize dense on-disk tensors; SD3.5 has no packed
-                        // per-block path, so a Q4/Q8 load can never stream.
+                        // The structural registry surface includes shipped packed tiers, while
+                        // production admission additionally verifies the exact artifact packing.
                         let expected = offload_policy == OffloadPolicy::Sequential
-                            && load_shape == LoadShape::DeferredMaterialization
-                            && quant.is_none();
+                            && load_shape == LoadShape::DeferredMaterialization;
                         assert_eq!(
                             contract
                                 .capability(MemoryStrategy::BoundedTransformerResidency)
@@ -968,9 +972,8 @@ mod tests {
         }
     }
 
-    /// A header-valid safetensors file with no weight body: `safetensors_header_shapes` reads the
-    /// header alone, so the tensor names are all a tier proof needs. Each tensor is zero-element so
-    /// the shared parser's offset/size validation holds without a payload.
+    /// Dense header fixture with zero-element tensors and no payload. The packed fixture below
+    /// contains actual tiny affine-code and scale shapes for the shared header validator.
     fn write_header_only_safetensors(path: &std::path::Path, names: &[&str]) {
         let mut header = serde_json::Map::new();
         for name in names {
@@ -982,6 +985,21 @@ mod tests {
         let encoded = serde_json::to_vec(&header).unwrap();
         let mut bytes = (encoded.len() as u64).to_le_bytes().to_vec();
         bytes.extend(encoded);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn write_packed_safetensors(path: &std::path::Path, bits: usize) {
+        let columns = 64 * bits / 32;
+        let code_bytes = columns * 4;
+        let header = serde_json::json!({
+            "blocks.0.proj.weight": {"dtype":"U32", "shape":[1,columns], "data_offsets":[0,code_bytes]},
+            "blocks.0.proj.scales": {"dtype":"BF16", "shape":[1,1], "data_offsets":[code_bytes,code_bytes+2]},
+            "blocks.0.proj.biases": {"dtype":"BF16", "shape":[1,1], "data_offsets":[code_bytes+2,code_bytes+4]},
+        });
+        let encoded = serde_json::to_vec(&header).unwrap();
+        let mut bytes = (encoded.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(encoded);
+        bytes.resize(bytes.len() + code_bytes + 4, 0);
         std::fs::write(path, bytes).unwrap();
     }
 
@@ -1009,19 +1027,12 @@ mod tests {
             std::fs::create_dir_all(root.join(component)).unwrap();
         }
         let packed = matches!(tier, "q4" | "q8");
-        let names: &[&str] = if packed {
-            &[
-                "blocks.0.proj.weight",
-                "blocks.0.proj.scales",
-                "blocks.0.proj.biases",
-            ]
+        let transformer = root.join("transformer/diffusion_pytorch_model.safetensors");
+        if packed {
+            write_packed_safetensors(&transformer, if tier == "q4" { 4 } else { 8 });
         } else {
-            &["blocks.0.proj.weight"]
-        };
-        write_header_only_safetensors(
-            &root.join("transformer/diffusion_pytorch_model.safetensors"),
-            names,
-        );
+            write_header_only_safetensors(&transformer, &["blocks.0.proj.weight"]);
+        }
         let config = if packed {
             serde_json::json!({ "quantization": { "bits": if tier == "q4" { 4 } else { 8 }, "group_size": 64 } })
         } else {
@@ -1045,6 +1056,46 @@ mod tests {
             spec = spec.with_quant(quant);
         }
         spec
+    }
+
+    #[test]
+    fn prepacked_window_admission_matches_the_requested_quantized_artifact() {
+        for provider in PROVIDERS {
+            for (tier, quant, wrong) in [
+                ("q4", mlx_gen::Quant::Q4, mlx_gen::Quant::Q8),
+                ("q8", mlx_gen::Quant::Q8, mlx_gen::Quant::Q4),
+            ] {
+                let (_temp, root) = turnkey_fixture(provider, tier);
+                let matching = streamable_spec(&root).with_quant(quant);
+                assert!(
+                    crate::artifact_inventory::stream_inventory(provider, &matching)
+                        .unwrap()
+                        .is_some()
+                );
+                assert_eq!(
+                    contract_for(provider, &matching)
+                        .unwrap()
+                        .capability(MemoryStrategy::BoundedTransformerResidency)
+                        .unwrap()
+                        .support,
+                    MemoryStrategySupport::Implemented
+                );
+                let crossed = streamable_spec(&root).with_quant(wrong);
+                assert!(
+                    crate::artifact_inventory::stream_inventory(provider, &crossed)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    contract_for(provider, &crossed)
+                        .unwrap()
+                        .capability(MemoryStrategy::BoundedTransformerResidency)
+                        .unwrap()
+                        .support,
+                    MemoryStrategySupport::Missing
+                );
+            }
+        }
     }
 
     /// sc-22730 (epic sc-22723, E1 measurable / E4 production loader): every shipped SD3.5 turnkey
@@ -1201,6 +1252,12 @@ mod tests {
             &disagreeing.join("transformer/diffusion_pytorch_model.safetensors"),
             &["blocks.0.proj.weight"],
         );
+        // Both are packed but the declared Q4 would otherwise admit a real Q8 tensor layout.
+        let (_crossed_temp, crossed) = turnkey_fixture(crate::MODEL_ID, "q4");
+        write_packed_safetensors(
+            &crossed.join("transformer/diffusion_pytorch_model.safetensors"),
+            8,
+        );
         // The marker itself does not parse.
         let (_unparseable_temp, unparseable) = turnkey_fixture(crate::TURBO_MODEL_ID, "q8");
         std::fs::write(unparseable.join("transformer/config.json"), b"{ not json").unwrap();
@@ -1210,6 +1267,12 @@ mod tests {
                 "dense tensors under a q4 path",
                 crate::MODEL_ID,
                 &disagreeing,
+                mlx_gen::Quant::Q4,
+            ),
+            (
+                "Q8 tensor headers under a Q4 manifest",
+                crate::MODEL_ID,
+                &crossed,
                 mlx_gen::Quant::Q4,
             ),
             (
@@ -1229,6 +1292,12 @@ mod tests {
             assert!(
                 contract.calibration.is_none(),
                 "{label} must publish no calibration identity"
+            );
+            assert!(
+                crate::artifact_inventory::stream_inventory(provider, &spec)
+                    .unwrap()
+                    .is_none(),
+                "{label} must not attach a packed window"
             );
             assert!(contract.conformance_errors().is_empty(), "{label}");
         }
@@ -1316,7 +1385,7 @@ mod tests {
                 streamable_spec(snapshot.path()).with_load_shape(LoadShape::EagerMaterialization),
             ),
             (
-                "quantized load",
+                "requested runtime quantization on an unproven dense source",
                 streamable_spec(snapshot.path()).with_quant(mlx_gen::Quant::Q4),
             ),
         ];
@@ -1369,7 +1438,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let arch = variant.arch();
-            let stream = crate::residency::Sd3BlockStream::new(inventory, arch);
+            let stream = crate::residency::Sd3BlockStream::new(inventory, arch, None);
             assert_eq!(stream.blocks(), blocks, "{}", variant.id());
             assert_eq!(arch.num_heads, heads, "{}", variant.id());
             assert_eq!(

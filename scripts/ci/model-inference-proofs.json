@@ -263064,6 +263064,1002 @@
     }
   },
   {
+    "package": "mlx-gen-sd3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "packed_window_real_weights::large_q4",
+    "source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Exact current SceneWorks large q4 turnkey source; fixed staged and windowed 512-square one-step render",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::large_q4",
+    "required_environment": [
+      "SD3_PACKED_WINDOW_ROOT"
+    ],
+    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "clip-l-and-clip-g-file-collections"
+        },
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-vocab-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-merges-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "t5-tokenizer"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/artifact_inventory.rs::packed_transformer_tier::std::fs::read_to_string@4826"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "mandatory-transformer-packed-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@3925"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-configs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@4607"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-vocabs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/master"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "mandatory-t5-authoritative-master-index"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/fp16"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "conditional-fp16-index-consistency-check",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::large_q4@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SD3_PACKED_WINDOW_ROOT",
+        "pin": "SceneWorks/sd3.5-large-mlx@0cf819d00d30d296cee58e02c59b0daa5b8ede89/q4"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sd3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "packed_window_real_weights::large_q8",
+    "source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Exact current SceneWorks large q8 turnkey source; fixed staged and windowed 512-square one-step render",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::large_q8",
+    "required_environment": [
+      "SD3_PACKED_WINDOW_ROOT"
+    ],
+    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "clip-l-and-clip-g-file-collections"
+        },
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-vocab-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-merges-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "t5-tokenizer"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/artifact_inventory.rs::packed_transformer_tier::std::fs::read_to_string@4826"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "mandatory-transformer-packed-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@3925"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-configs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@4607"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-vocabs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/master"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "mandatory-t5-authoritative-master-index"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/fp16"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "conditional-fp16-index-consistency-check",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::large_q8@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SD3_PACKED_WINDOW_ROOT",
+        "pin": "SceneWorks/sd3.5-large-mlx@0cf819d00d30d296cee58e02c59b0daa5b8ede89/q8"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sd3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "packed_window_real_weights::turbo_q4",
+    "source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Exact current SceneWorks turbo q4 turnkey source; fixed staged and windowed 512-square one-step render",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::turbo_q4",
+    "required_environment": [
+      "SD3_PACKED_WINDOW_ROOT"
+    ],
+    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "clip-l-and-clip-g-file-collections"
+        },
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-vocab-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-merges-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "t5-tokenizer"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/artifact_inventory.rs::packed_transformer_tier::std::fs::read_to_string@4826"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "mandatory-transformer-packed-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@3925"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-configs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@4607"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-vocabs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/master"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "mandatory-t5-authoritative-master-index"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/fp16"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "conditional-fp16-index-consistency-check",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::turbo_q4@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SD3_PACKED_WINDOW_ROOT",
+        "pin": "SceneWorks/sd3.5-large-turbo-mlx@e9166f4632ec64f74d560be3ac778d346f89a364/q4"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sd3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "packed_window_real_weights::turbo_q8",
+    "source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Exact current SceneWorks turbo q8 turnkey source; fixed staged and windowed 512-square one-step render",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::turbo_q8",
+    "required_environment": [
+      "SD3_PACKED_WINDOW_ROOT"
+    ],
+    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "clip-l-and-clip-g-file-collections"
+        },
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-vocab-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-merges-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "t5-tokenizer"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/artifact_inventory.rs::packed_transformer_tier::std::fs::read_to_string@4826"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "mandatory-transformer-packed-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@3925"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-configs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@4607"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-vocabs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/master"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "mandatory-t5-authoritative-master-index"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/fp16"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "conditional-fp16-index-consistency-check",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::turbo_q8@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SD3_PACKED_WINDOW_ROOT",
+        "pin": "SceneWorks/sd3.5-large-turbo-mlx@e9166f4632ec64f74d560be3ac778d346f89a364/q8"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sd3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "packed_window_real_weights::medium_q4",
+    "source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Exact current SceneWorks medium q4 turnkey source; fixed staged and windowed 512-square one-step render",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::medium_q4",
+    "required_environment": [
+      "SD3_PACKED_WINDOW_ROOT"
+    ],
+    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "clip-l-and-clip-g-file-collections"
+        },
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-vocab-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-merges-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "t5-tokenizer"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/artifact_inventory.rs::packed_transformer_tier::std::fs::read_to_string@4826"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "mandatory-transformer-packed-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@3925"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-configs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@4607"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-vocabs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/master"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "mandatory-t5-authoritative-master-index"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/fp16"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "conditional-fp16-index-consistency-check",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::medium_q4@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SD3_PACKED_WINDOW_ROOT",
+        "pin": "SceneWorks/sd3.5-medium-mlx@5413e962bb326db248be2026a93b147c323392b6/q4"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sd3",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "packed_window_real_weights::medium_q8",
+    "source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "mlx",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Exact current SceneWorks medium q8 turnkey source; fixed staged and windowed 512-square one-step render",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::medium_q8",
+    "required_environment": [
+      "SD3_PACKED_WINDOW_ROOT"
+    ],
+    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "clip-l-and-clip-g-file-collections"
+        },
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "mmdit-and-vae-directory-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 2,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "authoritative-two-shard-t5-collection"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-vocab-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "clip-merges-original-bpe-arm"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "t5-tokenizer"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/artifact_inventory.rs::packed_transformer_tier::std::fs::read_to_string@4826"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "mandatory-transformer-packed-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@3925"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-configs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sd3/src/loader.rs::resolve_clip_pad_id::std::fs::read_to_string@4607"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "optional-clip-pad-vocabs",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/master"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "mandatory-t5-authoritative-master-index"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::sd3_encoder_artifacts::indexed_shard_names/fp16"
+          ],
+          "required_grade": "reader-binding",
+          "role": "configuration",
+          "scope": "case",
+          "slot": "conditional-fp16-index-consistency-check",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::medium_q8@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SD3_PACKED_WINDOW_ROOT",
+        "pin": "SceneWorks/sd3.5-medium-mlx@5413e962bb326db248be2026a93b147c323392b6/q8"
+      }
+    ]
+  },
+  {
     "package": "mlx-gen-sdxl",
     "target": "integration",
     "target_kind": "test",
