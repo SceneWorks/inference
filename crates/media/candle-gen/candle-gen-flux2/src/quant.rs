@@ -23,7 +23,7 @@
 //! [`QLinear::quantize_onto`] is a **no-op** on an already-packed projection (idempotent), so a loader
 //! can packed-detect *and* keep the unconditional post-load `quantize` pass — the two compose. The small
 //! dense leaves that stay full precision (RMSNorms, the token embedding) are moved to the GPU alongside
-//! via [`rms_norm_to`] / [`Tensor::to_device`].
+//! via [`rms_norm_to`] / `Tensor::to_device`.
 //!
 //! **The quantized matmul runs in f32.** candle's CPU `QMatMul` and the CUDA dmmv fallback need an
 //! f32 activation; FLUX.2 already flows f32, so the cast is a no-op here. The bias (when present) is
