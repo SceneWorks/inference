@@ -112,6 +112,8 @@ fn compare(
             bits,
         )
         .unwrap();
+        // This test owns its Metal reader on one thread; the cache handle retains it via Arc.
+        #[allow(clippy::arc_with_non_send_sync)]
         let reader = CompiledKernelHandle::new(std::sync::Arc::new(reader));
         let selection = model.select_cache_with_packed_reader(reader, 1, prompt.len(), false);
         assert_eq!(
@@ -223,6 +225,8 @@ fn mistral_packed_window_matches_transformers() {
             bits,
         )
         .unwrap();
+        // The same thread creates, uses and drops the retained Metal kernel.
+        #[allow(clippy::arc_with_non_send_sync)]
         let handle = CompiledKernelHandle::new(std::sync::Arc::new(kernel));
         let max_error = group_affine_kernel_fp32_parity_errors_at(&handle, 64)
             .unwrap()
