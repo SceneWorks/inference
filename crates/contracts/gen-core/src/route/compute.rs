@@ -11,8 +11,8 @@ use crate::generator::{
 use crate::runtime::Quant;
 
 use super::memory_derive::{
-    RouteBlockStackMemorySpec, RouteMemoryDerivationMode, RouteStagedResidencyMode,
-    RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
+    RouteBlockStackMemorySpec, RouteMemoryDerivationMode, RouteWindowOverlayPolicy,
+    RouteWindowSequentialOffload,
 };
 use super::types::{RenderPlanScope, RouteRecord};
 
@@ -153,19 +153,6 @@ impl RouteRecord {
             && s.conditioning.kinds.contains(&ConditioningKind::Reference)
             && !s.conditioning.low_res_start_forbids_reference_conditioning;
         let mut supported_family_extensions = s.supported_family_extensions.clone();
-        let unconditional_staging = s.memory_contract.as_ref().map_or(
-            s.residency.unconditionally_engages_staged_residency,
-            |memory| {
-                !memory.resident_only
-                    && match memory.staged_residency {
-                        RouteStagedResidencyMode::Unconditional => true,
-                        RouteStagedResidencyMode::FromResidencySurface => {
-                            s.residency.unconditionally_engages_staged_residency
-                        }
-                        _ => false,
-                    }
-            },
-        );
         if s.sampling.supports_h3_image_sampler
             && !supported_family_extensions.contains(&FamilyExtensionKind::H3ImageSampler)
         {
@@ -227,7 +214,9 @@ impl RouteRecord {
             supports_kv_cache: s.residency.supports_kv_cache,
             requires_sigma_shift: s.sampling.requires_sigma_shift,
             supports_sequential_offload: s.residency.supports_sequential_offload,
-            unconditionally_engages_staged_residency: unconditional_staging,
+            unconditionally_engages_staged_residency: s
+                .residency
+                .unconditionally_engages_staged_residency,
             execution: s.execution.clone(),
             approximation: s.approximation.clone(),
             pag: s.denoiser.pag().cloned(),

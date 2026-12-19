@@ -1071,6 +1071,14 @@ fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
             .support,
         MemoryStrategySupport::Implemented
     );
+    // Attaching an executable contract in the catalog must not change the underlying
+    // generator descriptor, which may have been computed before the attachment.
+    let mut descriptor_route = named.clone();
+    descriptor_route.structure.memory_contract = None;
+    assert_eq!(
+        named.compute_descriptor(),
+        descriptor_route.compute_descriptor()
+    );
     let exported = crate::export::ExportedRouteV2::from_route_record(&named, None, false);
     let r4 = exported
         .features
