@@ -58,7 +58,7 @@ const AUDIO_CHANNELS: usize = AUDIO_OUTPUT_CHANNELS as usize;
 use crate::config::{LATENT_CHANNELS, VAE_RATIO};
 use crate::denoise::{
     adaln_schedule, JointGeometry, JointSchedule, JointVelocity, PackedLayout, LEGAL_FRAME_COUNTS,
-    MAX_AV_DRIFT_SECONDS, MINIMAX_H3_FPS, TEXT_TAG,
+    MINIMAX_H3_FPS, TEXT_TAG,
 };
 use crate::dit::positions::{KeyframeAnchor, ReferenceLatentGeometry};
 
@@ -363,12 +363,12 @@ pub fn decoded_frames_to_images(video: &Tensor) -> Result<Vec<Image>> {
     Ok(out)
 }
 
-/// How the delivered soundtrack is reconciled with the delivered picture.
+/// How the ordinary standalone soundtrack is reconciled with the delivered picture.
 ///
 /// # The decision: **the audio is fitted to the picture** — trimmed or silence-padded at the tail.
 ///
 /// The two tracks are the same length at only 5 of the 14 legal durations. The residual is bounded
-/// at [`MAX_AV_DRIFT_SECONDS`] and in practice ±8.33 ms or 0, cycling with period 3.
+/// at [`crate::denoise::MAX_AV_DRIFT_SECONDS`] and in practice ±8.33 ms or 0, cycling with period 3.
 ///
 /// Four things decide it:
 ///
@@ -386,12 +386,23 @@ pub fn decoded_frames_to_images(video: &Tensor) -> Result<Vec<Image>> {
 /// 4. **The alternative — pad or trim the picture — is worse.** Adding or dropping a frame moves
 ///    `num_frames` off `17n + 5`, and it changes the creative payload rather than an inaudible tail.
 ///
-/// Enforced rather than documented: this is the only path from decoded PCM to the delivered
+/// For standalone clips, this function converts decoded PCM to the delivered
 /// [`AudioTrack`], it computes the target from `num_frames` and `fps` alone, and it **errors** if
-/// the correction it would apply exceeds [`MAX_AV_DRIFT_SECONDS`] — a correction that large means
+/// the correction it would apply exceeds [`crate::denoise::MAX_AV_DRIFT_SECONDS`] — a correction that large means
 /// the geometry is wrong, not that the mux policy has work to do.
 pub fn fit_audio_to_video(track: AudioTrack, geometry: &RequestGeometry) -> Result<AudioTrack> {
-    fit_audio_to_sample_count(track, geometry, geometry.delivered_audio_samples())
+    fit_audio_to_continuity(track, geometry, None)
+}
+
+pub(crate) fn fit_audio_to_continuity(
+    track: AudioTrack,
+    geometry: &RequestGeometry,
+    carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
+) -> Result<AudioTrack> {
+    match carry {
+        Some(plan) => Ok(plan.fit_audio_to_output(track, 0.0)?),
+        None => fit_audio_to_sample_count(track, geometry, geometry.delivered_audio_samples()),
+    }
 }
 
 pub(crate) fn fit_audio_to_sample_count(
@@ -399,45 +410,12 @@ pub(crate) fn fit_audio_to_sample_count(
     geometry: &RequestGeometry,
     want: usize,
 ) -> Result<AudioTrack> {
-    let channels = usize::from(track.channels);
-    if channels == 0 {
-        return Err(CandleError::Msg(
-            "minimax_h3 mux: the decoded soundtrack declares zero channels".into(),
-        ));
-    }
-    if !track.samples.len().is_multiple_of(channels) {
-        return Err(CandleError::Msg(format!(
-            "minimax_h3 mux: {} interleaved samples is not a whole number of {channels}-channel \
-             frames",
-            track.samples.len()
-        )));
-    }
-    let have = track.samples.len() / channels;
-    let drift = (have as f64 - want as f64) / f64::from(track.sample_rate.max(1));
-    if drift.abs() > MAX_AV_DRIFT_SECONDS + 1e-6 {
-        return Err(CandleError::Msg(format!(
-            "minimax_h3 mux: the decoded soundtrack is {have} samples against the {want} that {} \
-             frames at {MINIMAX_H3_FPS} fps implies — {drift:+.4} s, beyond the \
-             {MAX_AV_DRIFT_SECONDS} s the audio-latent rounding can produce. That is a geometry \
-             error, not a mux one",
-            geometry.joint.num_frames
-        )));
-    }
-
-    let mut out = track;
-    fit_len(&mut out.samples, want * channels);
-    for stem in &mut out.stems {
-        fit_len(&mut stem.samples, want * channels);
-    }
-    Ok(out)
-}
-
-fn fit_len(samples: &mut Vec<f32>, want: usize) {
-    match samples.len().cmp(&want) {
-        std::cmp::Ordering::Greater => samples.truncate(want),
-        std::cmp::Ordering::Less => samples.resize(want, 0.0),
-        std::cmp::Ordering::Equal => {}
-    }
+    Ok(gen_core_h3::h3_audio_pcm::fit_decoder_audio_tail(
+        track,
+        geometry.joint.num_frames,
+        want,
+        0.0,
+    )?)
 }
 
 /// The two latent blocks a request starts from, drawn from one seed.

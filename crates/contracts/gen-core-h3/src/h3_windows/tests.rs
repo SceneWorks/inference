@@ -171,12 +171,36 @@ fn fractional_window_pcm_uses_absolute_latent_origins() {
             nominal
         );
         assert_eq!(window.decoder_audio_origin(AUDIO_RATE).unwrap(), origin);
-        let pcm = (origin..origin + window.decoder_audio_samples(AUDIO_RATE).unwrap() as u64)
-            .map(|sample| sample as f32)
-            .collect::<Vec<_>>();
-        let look = super::runtime::aligned_pcm(&pcm, 1, origin, 60_000..60_004).unwrap();
+        // Model decoders emit the local row count, independent of the window's phase. Fit
+        // through the absolute endpoint (which can require more than half a latent tick).
+        let native_samples = window.audio_latents.len() * 800;
+        let pcm = AudioTrack {
+            samples: (origin..origin + native_samples as u64)
+                .map(|sample| sample as f32)
+                .collect(),
+            channels: 1,
+            sample_rate: AUDIO_RATE,
+            ..Default::default()
+        };
+        let target = window.decoder_audio_samples(AUDIO_RATE).unwrap();
+        assert!(crate::h3_audio_pcm::fit_decoder_audio_tail(
+            pcm.clone(),
+            window.frames,
+            usize::MAX,
+            0.0
+        )
+        .is_err());
+        let pcm = crate::h3_audio_pcm::fit_decoder_audio_tail(pcm, window.frames, target, 0.0)
+            .unwrap()
+            .samples;
+        assert_eq!(pcm.len(), target);
+        if origin > nominal {
+            assert_eq!(native_samples - target, 533);
+        }
+        let look = crate::h3_audio_pcm::aligned_pcm(&pcm, 1, origin, 60_000..60_004).unwrap();
         assert_eq!(&*look, &[60_000.0, 60_001.0, 60_002.0, 60_003.0]);
-        let prefix = super::runtime::aligned_pcm(&pcm, 1, origin, nominal..nominal + 268).unwrap();
+        let prefix =
+            crate::h3_audio_pcm::aligned_pcm(&pcm, 1, origin, nominal..nominal + 268).unwrap();
         if origin > nominal {
             assert!(prefix[..267].iter().all(|value| *value == 0.0));
             assert_eq!(prefix[267], origin as f32);
