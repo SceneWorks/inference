@@ -39,20 +39,13 @@ const AV_GOLDEN_BF16: &str = concat!(
     "/tests/fixtures/ltx_av_dit_golden_bf16.safetensors"
 );
 
-/// Production model dirs to A/B over: `(label, env_override, default_subdir)`.
+/// Model dirs to A/B over, each from its env var: `(label, env_var)`. A tier whose variable is
+/// unset is skipped; nothing defaults to the SceneWorks app data folder.
 fn model_dirs() -> Vec<(&'static str, PathBuf)> {
-    let prod = std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join("Library/Application Support/SceneWorks/data/models/mlx"));
-    let resolve = |env: &str, sub: &str| -> Option<PathBuf> {
-        if let Ok(p) = std::env::var(env) {
-            return Some(PathBuf::from(p));
-        }
-        prod.as_ref().map(|p| p.join(sub))
-    };
+    let resolve = |env: &str| -> Option<PathBuf> { std::env::var(env).ok().map(PathBuf::from) };
     [
-        ("Q8", resolve("LTX_BASE_DIR", "ltx_2_3_base_q8")),
-        ("Q4", resolve("LTX_BASE_Q4_DIR", "ltx_2_3_base_q4")),
+        ("Q8", resolve("LTX_BASE_DIR")),
+        ("Q4", resolve("LTX_BASE_Q4_DIR")),
     ]
     .into_iter()
     .filter_map(|(l, p)| {
@@ -82,7 +75,7 @@ fn ltx_video_per_step_compiled_vs_eager() {
     let dirs = model_dirs();
     if dirs.is_empty() {
         eprintln!(
-            "skip: set LTX_BASE_DIR (and/or LTX_BASE_Q4_DIR) or install the prod LTX model dirs"
+            "skip: set LTX_BASE_DIR (and/or LTX_BASE_Q4_DIR) to the converted LTX model folders"
         );
         crate::model_inference_device::record_model_inference_prerequisite_missing("required work unavailable in ltx_video_per_step_compiled_vs_eager; see preceding skip diagnostic");
         return;

@@ -22,15 +22,14 @@
 
 use std::path::PathBuf;
 
-use mlx_gen::testing::env_path_or_home;
 use mlx_gen::weights::Weights;
 use mlx_gen_wan::config::WanModelConfig;
 use mlx_gen_wan::WanTransformer;
 
 fn snapshot_dir() -> PathBuf {
-    env_path_or_home(
-        "WAN_5B_DIR",
-        "Library/Application Support/SceneWorks/data/models/mlx/wan_2_2_ti2v_5b",
+    PathBuf::from(
+        std::env::var("WAN_5B_DIR")
+            .expect("set WAN_5B_DIR to the converted wan_2_2_ti2v_5b model folder"),
     )
 }
 
