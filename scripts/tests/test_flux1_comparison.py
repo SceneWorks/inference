@@ -22,6 +22,16 @@ from scripts.media_campaign_supervisor import RunResult
 
 
 class FluxPairTests(unittest.TestCase):
+    def test_frozen_planned_executor_uses_the_historical_resident_api(self):
+        invocation = "generator.generate_planned_with_memory_execution(&request, &plan, None, None, &mut progress)?;"
+        probe = "\n".join([invocation] * 3)
+        old = overlay.bind_planned_executor(probe, "fn generate_planned(")
+        self.assertEqual(old.count("generator.generate_planned(&request, &plan, None, &mut progress)"), 3)
+        self.assertNotIn("generate_planned_with_memory_execution", old)
+        self.assertEqual(overlay.bind_planned_executor(probe, "fn generate_planned_with_memory_execution("), probe)
+        with self.assertRaisesRegex(ValueError, "compatible planned executor"):
+            overlay.bind_planned_executor(probe, "")
+
     def test_private_checkout_does_not_clone_missing_promisor_history(self):
         with TemporaryDirectory() as directory:
             root = Path(directory).resolve()
