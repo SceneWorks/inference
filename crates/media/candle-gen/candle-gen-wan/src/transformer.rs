@@ -132,6 +132,7 @@ fn wan_self_attn_budget() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&b| b > 0)
+            .inspect(|&b| candle_gen::gen_core::report_env_override("WAN_ATTN_SCORES_BUDGET", b))
             .unwrap_or(WAN_SELF_ATTN_SCORES_BUDGET)
     })
 }

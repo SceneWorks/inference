@@ -6,7 +6,7 @@
 //!
 //! Application is **interleaved** (GPT-J style): lanes `2i` / `2i+1` of each head are the real /
 //! imaginary parts rotated together by `(cos[i], sin[i])` — `out0 = r·cos − i·sin`,
-//! `out1 = i·cos + r·cos`. The apply is the shared [`candle_gen::rope::apply_interleaved_rope`]
+//! `out1 = i·cos + r·sin`. The apply is the shared [`candle_gen::rope::apply_interleaved_rope`]
 //! (SW-6129): the fused strided RoPE kernel on CUDA, bit-identical on CPU to the candle `rope_i`
 //! (f32 copy, rotate, cast back) this module used to call.
 

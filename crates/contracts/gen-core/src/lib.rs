@@ -313,7 +313,7 @@ pub use encoder_contract::{
     TextEncoderPlanningFacts, TextEncoderSourceLayout, ValidatedEncoderSource,
     ValidatedTokenizerSource,
 };
-pub use env_flag::env_flag;
+pub use env_flag::{env_flag, report_env_override};
 pub use error::{
     run_with_cleanup_policy, run_with_cleanup_policy_with_outcome, CleanupPolicyOutcome, Error,
     ErrorClass, Result,
