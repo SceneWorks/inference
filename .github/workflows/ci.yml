@@ -361,6 +361,19 @@ jobs:
       # a removed or replaced table file fails a read by name (SW-7389).
       - name: Test Qwen4 lookup table reads on NTFS
         run: python3 -I scripts/ci/check_compiled_model_ignores.py -- cargo test --locked -p core-llm --lib qwen4
+      # Windows uses a separately built PATH FFmpeg. Compare it with the pinned
+      # PyAV reference implementation on the same architecture.
+      - name: Test LTX RGB conditioning with FFmpeg on Windows
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check imageio-ffmpeg==0.6.0 av==16.0.1 numpy==2.2.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LTX_CODEC_TEST_FFMPEG = python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LTX_CODEC_TEST_REFERENCE_DIR = Join-Path $env:RUNNER_TEMP 'ltx-crf-reference'
+          python crates/contracts/gen-core-ltx/tests/fixtures/image_crf/generate_reference.py $env:LTX_CODEC_TEST_REFERENCE_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p sceneworks-gen-core-ltx --test image_crf_golden -- --nocapture
 
   # THE LINUX CPU LANE, SPLIT ACROSS FOUR RUNNERS. This was one `candle-cpu` job running every step
   # in sequence at a ~40-minute median. Nothing was dropped: the four jobs below carry the same
