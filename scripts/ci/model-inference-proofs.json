@@ -235592,16 +235592,16 @@
     "execution_role": "direct",
     "backend": "mlx",
     "device_binding": "runtime-stream",
-    "fixture_identity": "synthetic in-code arrays",
+    "fixture_identity": "exact pinned PiD v1.5 Flux converted checkpoint plus checked-in CPU PyTorch original-EMA golden",
     "configuration_source": "body-local construction (preserved verbatim)",
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "cargo_features": [
       "model-inference-proof"
     ],
     "route_metadata": {
-      "ignore_reason": "needs PID_V1PT5_CKPT + PID_V1PT5_REF_DUMP (reference forward dump)",
+      "ignore_reason": "needs the pinned converted PiD v1.5 flux checkpoint (PID_V1PT5_CKPT)",
       "env_gates": [
-        "PID_V1PT5_REF_DUMP"
+        "PID_V1PT5_BACKBONE"
       ],
       "route": "preexisting #[ignore] manual workflow (env-gated); run with --ignored --nocapture per the crate's documented command"
     },
@@ -235616,10 +235616,10 @@
     },
     "source": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs",
     "input_contract": {
-      "fixture_kind": "external",
+      "fixture_kind": "mixed",
       "requirements": [
         {
-          "minimum_collections": 1,
+          "minimum_collections": 2,
           "minimum_items": 1,
           "readers": [
             "mlx-gen::Weights::from_file"
@@ -235630,7 +235630,7 @@
           "slot": "source-observable-2357d61eb933600ee3a29c3c4e9ee536a03f00ff01a27e786135b43e3539d7ad"
         },
         {
-          "minimum_collections": 1,
+          "minimum_collections": 2,
           "minimum_items": 1,
           "readers": [
             "crates/media/mlx-gen/src/weights.rs::from_file::Array::load_safetensors_with_metadata@1543"
@@ -235641,8 +235641,17 @@
           "slot": "source-observable-57550e7f0e6f09570e76fa9a0f547946e1caea4d77d330ce3f1e2196c77c2802"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_forward_matches_reference@e5cfe97a9706d3feb3f2a3689823051a5ee7757af7cc7c5e08337a4c912b9bbd"
-    }
+      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_forward_matches_reference@2cfd72974e5836a29ae11e5182acaa5f628c7601d01e02fb97b9aaf65d478cc9"
+    },
+    "required_environment": [
+      "PID_V1PT5_CKPT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "PID_V1PT5_CKPT",
+        "pin": "SceneWorks/pid-flux@6d5c1f1049e863f1757f68fd81c6bc850a95609d/pid_flux_2kto4k_v1pt5.safetensors"
+      }
+    ]
   },
   {
     "package": "mlx-gen-pid",
@@ -235652,7 +235661,7 @@
     "execution_role": "direct",
     "backend": "mlx",
     "device_binding": "runtime-stream",
-    "fixture_identity": "env-gated: PID_V1PT5_REF_DUMP",
+    "fixture_identity": "exact pinned PiD v1.5 Flux converted checkpoint and source-defined structural inputs",
     "configuration_source": "body-local construction (preserved verbatim)",
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "cargo_features": [
@@ -235701,8 +235710,17 @@
           "slot": "source-observable-57550e7f0e6f09570e76fa9a0f547946e1caea4d77d330ce3f1e2196c77c2802"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_loads_and_forwards@e5cfe97a9706d3feb3f2a3689823051a5ee7757af7cc7c5e08337a4c912b9bbd"
-    }
+      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_loads_and_forwards@2cfd72974e5836a29ae11e5182acaa5f628c7601d01e02fb97b9aaf65d478cc9"
+    },
+    "required_environment": [
+      "PID_V1PT5_CKPT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "PID_V1PT5_CKPT",
+        "pin": "SceneWorks/pid-flux@6d5c1f1049e863f1757f68fd81c6bc850a95609d/pid_flux_2kto4k_v1pt5.safetensors"
+      }
+    ]
   },
   {
     "package": "mlx-gen-pid",

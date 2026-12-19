@@ -1210,6 +1210,19 @@ environment = ["PID_FLUX_SNAPSHOT", "PID_FLUX_SAFETENSORS"]
 expected_files = ["pid_flux_2kto4k.safetensors"]
 
 [[models]]
+# Exact v1.5 Flux 2k-to-4k student used by the two explicit numerical/structural proofs.
+key = "pid-flux-v1pt5"
+repository = "SceneWorks/pid-flux"
+revision = "6d5c1f1049e863f1757f68fd81c6bc850a95609d"
+license = "NVIDIA License"
+size_class = "medium"
+profiles = ["pid-v1pt5-reference"]
+environment = ["PID_V1PT5_CKPT"]
+unwired_reason = "explicit model-inference-proofs registry stages the exact file only for the two selected proof cases; no ordinary scheduled media lane"
+download_files = ["pid_flux_2kto4k_v1pt5.safetensors"]
+expected_files = ["pid_flux_2kto4k_v1pt5.safetensors"]
+
+[[models]]
 # The lightx2v 8-step Lightning distillation LoRAs for T2I and Edit-2511. Only the one file each
 # suite loads is fetched (~0.85 GB apiece), not the repos' full variant matrices.
 #
