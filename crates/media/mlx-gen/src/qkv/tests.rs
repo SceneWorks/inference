@@ -1276,9 +1276,10 @@ fn the_fusion_safety_predicate_refuses_every_unsafe_shape() {
 /// cannot degrade into a bare name.
 #[test]
 fn every_structural_exemption_carries_a_specific_justification() {
+    // SW-7542 retired SVD and its exemption, leaving ten supported paths.
     assert!(
-        EXEMPTIONS.len() >= 11,
-        "the survey found 11 structural exemptions, the table lists {}",
+        EXEMPTIONS.len() >= 10,
+        "the supported survey has ten structural exemptions, the table lists {}",
         EXEMPTIONS.len()
     );
     for e in EXEMPTIONS {

@@ -407,6 +407,37 @@ impl KolorsText {
     }
 }
 
+/// Shared untruncated curated schedule for initialization and VP capture.
+pub(crate) fn curated_run_sigmas(
+    ms: &DiscreteModelSampling,
+    scheduler_name: Option<&str>,
+    steps: usize,
+    strength: Option<f32>,
+) -> Vec<f32> {
+    let scheduler = scheduler_name
+        .and_then(Scheduler::from_name)
+        .unwrap_or(Scheduler::Normal);
+    let full = schedule_sigmas(scheduler, ms, steps);
+    match strength {
+        Some(strength) => {
+            mlx_gen_sdxl::stages::curated_strength_tail(&full, steps, strength.clamp(0.0, 1.0))
+        }
+        None => full,
+    }
+}
+
+/// Build the exact native sampler used by both render and its VP-capture planner.
+pub(crate) fn native_sampler(
+    steps: usize,
+    strength: Option<f32>,
+    dtype: Dtype,
+) -> Result<KolorsEulerSampler> {
+    match strength {
+        Some(strength) => KolorsEulerSampler::kolors_img2img(steps, strength, dtype),
+        None => KolorsEulerSampler::kolors(steps, dtype),
+    }
+}
+
 impl KolorsHeavy {
     /// Load the phase-B SDXL-family U-Net + VAE from the `Kwai-Kolors/Kolors-diffusers` snapshot at
     /// `dtype`. The VAE always runs f32 (`sdxl-vae-fp16-fix`). Held after the ChatGLM3 encoder is
@@ -937,27 +968,21 @@ impl KolorsHeavy {
         // discrete `ModelSampling` the curated solvers integrate over (ε-prediction, σ_data = 1).
         let sched = AlphaSchedule::scaled_linear(NUM_TRAIN_TIMESTEPS, BETA_START, BETA_END);
         let ms = DiscreteModelSampling::sdxl(&sched);
-        let scheduler = scheduler_name
-            .and_then(Scheduler::from_name)
-            .unwrap_or(Scheduler::Normal);
-        let full_sigmas = schedule_sigmas(scheduler, &ms, num_steps);
+        let run_sigmas = curated_run_sigmas(
+            &ms,
+            scheduler_name,
+            num_steps,
+            init_latents.map(|_| strength),
+        );
         let noise = noise.as_dtype(Dtype::Float32)?;
-        let (run_sigmas, init) = if let Some(x0) = init_latents {
-            let strength = strength.clamp(0.0, 1.0);
-            mlx_gen::image_execution::scalar("kolors.strength", strength);
-            let eff = (num_steps as f32 * strength) as usize;
-            let run_start = full_sigmas.len().saturating_sub(1).saturating_sub(eff);
-            let rs = full_sigmas[run_start..].to_vec();
-            let init = add(
+        let init = if let Some(x0) = init_latents {
+            mlx_gen::image_execution::scalar("kolors.strength", strength.clamp(0.0, 1.0));
+            add(
                 &x0.as_dtype(Dtype::Float32)?,
-                &multiply(&noise, scalar(rs[0]))?,
-            )?;
-            (rs, init)
+                &multiply(&noise, scalar(run_sigmas[0]))?,
+            )?
         } else {
-            (
-                full_sigmas.clone(),
-                multiply(&noise, scalar(full_sigmas[0]))?,
-            )
+            multiply(&noise, scalar(run_sigmas[0]))?
         };
         // PiD from_ldm early-stop (sc-8049): truncate the curated k-diffusion schedule to the VP-capture
         // `keep = run_steps + 1` nodes so the solver stops at the achieved degrade σ; `None` runs the full
@@ -1383,10 +1408,7 @@ impl KolorsHeavy {
         cfg_batching: CfgBatching,
     ) -> Result<Array> {
         let _compile_glue = mlx_gen::nn::CompileGlueGuard::enable();
-        let sampler = match (init_latents, strength) {
-            (Some(_), Some(s)) => KolorsEulerSampler::kolors_img2img(num_steps, s, self.dtype)?,
-            _ => KolorsEulerSampler::kolors(num_steps, self.dtype)?,
-        };
+        let sampler = native_sampler(num_steps, init_latents.and(strength), self.dtype)?;
         let sampler = match run_steps {
             Some(rs) => sampler.truncate_to(rs),
             None => sampler,
@@ -1977,6 +1999,22 @@ impl Kolors {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_curated_schedule_keeps_the_native_strength_tail() {
+        let alpha = AlphaSchedule::scaled_linear(NUM_TRAIN_TIMESTEPS, BETA_START, BETA_END);
+        let model = DiscreteModelSampling::sdxl(&alpha);
+        let steps = 10;
+        let full = schedule_sigmas(Scheduler::Normal, &model, steps);
+        assert_eq!(curated_run_sigmas(&model, None, steps, None), full);
+        for strength in [0.0_f32, 0.36, 0.8, 1.0] {
+            let len = (steps as f32 * strength) as usize;
+            assert_eq!(
+                curated_run_sigmas(&model, None, steps, Some(strength)),
+                full[full.len().saturating_sub(1 + len)..]
+            );
+        }
+    }
+
     use super::*;
     use mlx_rs::ops::indexing::IndexOp;
 

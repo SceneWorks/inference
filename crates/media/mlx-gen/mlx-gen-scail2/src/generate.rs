@@ -905,8 +905,9 @@ fn denoise_segment(
     let steps = phase.sigmas.len() - 1;
     let mut latent = apply_clean_history(noise, history)?;
     run_video_steps(&phase.sigmas, cancel, |step| -> Result<()> {
-        let x = apply_clean_history(&latent, history)?;
-        latent = advance(step.index, &x, &latent)?;
+        // Initial and post-step latents already carry the clean history. Reusing this
+        // exact array avoids rebuilding the same pinned prefix before the next forward.
+        latent = advance(step.index, &latent, &latent)?;
         latent = apply_clean_history(&latent, history)?;
         MlxExecPolicy::new().materialize(&latent)?;
         let current = (segment * steps + step.index + 1) as u32;

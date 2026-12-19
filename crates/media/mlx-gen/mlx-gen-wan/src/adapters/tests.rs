@@ -1568,11 +1568,21 @@ fn reject_loha_on_packed_passes_plain_lora_and_lokr() {
         4,
         0.4,
     );
-    reject_loha_on_packed(
-        "wan2_2_t2v_14b",
-        &[spec(l1, 1.0, None), spec(l2, 1.0, Some(MoeExpert::High))],
-    )
-    .expect("plain LoRA files must pass the packed guard");
+    let specs = [spec(l1, 1.0, None), spec(l2, 1.0, Some(MoeExpert::High))];
+    let prepared = prepare_packed_adapters("wan2_2_t2v_14b", &specs)
+        .expect("plain LoRA files must pass the packed guard");
+    let mut low = TinyWanHost::from_synthetic(&tmp);
+    let mut high = TinyWanHost::from_synthetic(&tmp);
+    let low_report =
+        apply_prepared_wan_adapters_additive(&mut low, &specs, MoeExpert::Low, &prepared).unwrap();
+    let high_report =
+        apply_prepared_wan_adapters_additive(&mut high, &specs, MoeExpert::High, &prepared)
+            .unwrap();
+    assert_eq!(low_report.applied, 1, "shared adapter on low expert");
+    assert_eq!(
+        high_report.applied, 2,
+        "shared and tagged adapters on high expert"
+    );
     // A peft LoKr file (networkType=lokr stamp) now ALSO passes — it installs via the structured
     // vec-trick (sc-10050), no longer rejected.
     let lokr = write_lokr(&tmp, "packroute_lokr.safetensors", 8.0, 4.0);

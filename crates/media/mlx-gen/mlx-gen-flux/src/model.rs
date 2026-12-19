@@ -1948,7 +1948,7 @@ fn decode_latents_via_seam(
 /// steps at guidance 3.5 — paired with the ByteDance Hyper-FLUX 8-step LoRA loaded at `scale≈0.125`
 /// (the documented `lora_scale`) via `spec.adapters`. `hyper` is dev-only (it is a FLUX.1-dev LoRA)
 /// and schnell never advertises it, so it never reaches here for schnell.
-fn profile_defaults(variant: FluxVariant, sampler: &str) -> (u32, f32) {
+pub(crate) fn profile_defaults(variant: FluxVariant, sampler: &str) -> (u32, f32) {
     match sampler {
         HYPER_SAMPLER => (8, crate::config::DEFAULT_GUIDANCE),
         _ => (variant.default_steps(), crate::config::DEFAULT_GUIDANCE),
@@ -2648,19 +2648,22 @@ mod tests {
         };
         let model = code(include_str!("model.rs"));
         let control = code(include_str!("model_control.rs"));
-        for (file, source, routes) in [("model.rs", &model, 4), ("model_control.rs", &control, 1)] {
+        // ControlNet encodes the positive prompt and, when NAG is active, the negative
+        // prompt through the same materializing conditioning closure.
+        for (file, source, encodes) in [("model.rs", &model, 4), ("model_control.rs", &control, 2)]
+        {
             assert!(
                 !source.contains("text.encode("),
                 "{file}: a route encodes text lazily; use encode_materialized inside Conditioning"
             );
             assert_eq!(
                 source.matches("text.encode_materialized(").count(),
-                routes,
-                "{file}: every residency encode closure must materialize its embeddings"
+                encodes,
+                "{file}: every residency encode must materialize its embeddings"
             );
         }
         // The non-started routes open and close Conditioning around the materializing encode.
-        assert!(model.contains("run.encode(|| text.encode_materialized(&req.prompt))"));
+        assert!(model.contains("run.encode(|| encode_text(text))"));
         assert!(model.contains("run.encode(encode_text)"));
         let helper = &model[model.find("fn encode_materialized(").unwrap()..];
         let helper = &helper[..helper.find("\n    }").unwrap()];

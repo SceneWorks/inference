@@ -22,7 +22,7 @@ use mlx_rs::{Array, Dtype};
 use mlx_gen::{CancelFlag, Error, Result};
 
 use crate::config::Sam3VisionConfig;
-use crate::tracker::TrackerFrameOutput;
+use crate::tracker::{TrackerFrameOutput, NUM_MASKMEM};
 use crate::vision::Backbone;
 use crate::{Sam3ImageSegmenter, Sam3Tracker};
 
@@ -36,7 +36,6 @@ const ASSOC_IOU_THRESH: f32 = 0.1;
 const TRK_ASSOC_IOU_THRESH: f32 = 0.5;
 const HIGH_CONF_THRESH: f32 = 0.8;
 const HIGH_IOU_THRESH: f32 = 0.8;
-const NUM_MASKMEM: i32 = 7;
 const MAX_COND_FRAME_NUM: i32 = 4;
 const MAX_OBJ_PTRS: i32 = 16; // max_object_pointers_in_encoder
 const RECONDITION_EVERY: i32 = 16;
@@ -493,16 +492,15 @@ impl Sam3VideoModel {
         }
         // detections: new if score >= new_det_thresh and no track IoU >= assoc_iou.
         for i in 0..n {
-            let matches_any = (0..m).any(|j| iou[i][j] >= ASSOC_IOU_THRESH);
-            if det.dets[i].score >= NEW_DET_THRESH && !matches_any {
-                a.new_det_inds.push(i);
-            }
             let matched: Vec<i32> = (0..m)
                 .filter(|&j| iou[i][j] >= ASSOC_IOU_THRESH)
                 .map(|j| self.obj_ids[j])
                 .collect();
+            let is_new = det.dets[i].score >= NEW_DET_THRESH && matched.is_empty();
+            if is_new {
+                a.new_det_inds.push(i);
+            }
             // det → max-IoU track for high-conf/high-iou recondition candidates.
-            let is_new = det.dets[i].score >= NEW_DET_THRESH && !matches_any;
             let (best_j, best_iou) = (0..m).fold((0usize, -1f32), |(bj, bi), j| {
                 if iou[i][j] > bi {
                     (j, iou[i][j])
@@ -510,11 +508,7 @@ impl Sam3VideoModel {
                     (bj, bi)
                 }
             });
-            if det.dets[i].score >= HIGH_CONF_THRESH
-                && !is_new
-                && best_iou >= HIGH_IOU_THRESH
-                && m > 0
-            {
+            if det.dets[i].score >= HIGH_CONF_THRESH && !is_new && best_iou >= HIGH_IOU_THRESH {
                 a.trk_id_to_max_iou_high_conf_det
                     .insert(self.obj_ids[best_j], i);
             }

@@ -1,21 +1,13 @@
 //! # mlx-gen-flux2
 //!
-//! The **FLUX.2-klein** provider crate for [`mlx-gen`](mlx_gen). FLUX.2 shares no crate-local
-//! code with the FLUX.1 family (`mlx-gen-flux`): its text encoder is a **Qwen3** dense LLM
-//! (not T5+CLIP), its VAE is the 32-channel `AutoencoderKL-Flux2` with 2×2 patchify +
-//! BatchNorm-stats normalization (not the 16-ch BFL VAE), and its MMDiT uses fused parallel
-//! single blocks with a 4-axis RoPE. Everything shared lives in the core `mlx-gen` crate
-//! (nn primitives, the `FlowMatchEuler` scheduler, adapters, quant, the `Generator` contract,
-//! the registry), so this is a clean sibling crate, decoupled from FLUX.1.
+//! Native **FLUX.2** generation and editing providers for [`mlx-gen`](mlx_gen). The shared
+//! FLUX.2 pipeline uses Qwen3 for Klein and Mistral for Dev text conditioning, the FLUX.2 VAE
+//! with 32-channel latents and 2×2 patchify plus BatchNorm-statistics normalization, and a
+//! transformer with fused parallel single blocks and 4-axis RoPE.
 //!
-//! Ported from the frozen Python mflux fork (`~/repos/mflux/src/mflux/models/flux2/`) and
-//! parity-gated against it. Target: **FLUX.2-klein-9b** (txt2img + edit); the config is
-//! dimension-parametric so the 4b variant is a near-free follow-on.
-//!
-//! Slice status: **S0** — scaffold, registry ids, dimension-parametric config, the flow-match
-//! schedule (reused from core), 2×2 latent pack/unpack/patchify, the 4-axis RoPE table, and the
-//! latent/text id builders. `load()`/`generate()` are guarded with a clear error until the
-//! text-encoder (S1), VAE (S2), and transformer (S3) modules land.
+//! [`register_providers`] exposes the supported Klein and Dev text-to-image, editing,
+//! KV-cache editing and control variants through explicit registrations. Provider descriptors
+//! own the exact capabilities, load plans and validation for each variant.
 
 pub mod adapters;
 pub mod admission_estimate;
