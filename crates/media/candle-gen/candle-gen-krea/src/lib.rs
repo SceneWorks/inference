@@ -5348,13 +5348,15 @@ mod explicit_registry_tests {
                 control_contract.calibration.as_ref().unwrap().fingerprint,
                 "sc-16013-krea-control-direct-1024-v1"
             );
-            assert!(matches!(
+            // The registered Control route implements its native block window,
+            // as checked independently by the executable-surface regression.
+            assert_eq!(
                 control_contract
                     .capability(candle_gen::gen_core::MemoryStrategy::BoundedTransformerResidency)
                     .unwrap()
                     .support,
-                candle_gen::gen_core::MemoryStrategySupport::StructurallyNotApplicable { .. }
-            ));
+                candle_gen::gen_core::MemoryStrategySupport::Implemented
+            );
             gen_core_testkit::check_memory_strategy_contract(&control_contract).unwrap();
 
             for provider_id in [
