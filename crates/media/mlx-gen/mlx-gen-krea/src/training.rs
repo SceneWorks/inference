@@ -859,18 +859,14 @@ fn perceptual_footprint_gb(cfg: &TrainingConfig, edge: u32, entries: usize) -> f
 /// sequence is `img_len + cap_len`, and `img_len = (edge/16)²` dominates).
 const PREFLIGHT_TXT_TOKENS: f64 = 64.0;
 
-/// Projected DENSE (non-block-checkpointed) first-step peak memory, in GB, as a function of the unified
-/// token count `s = img_len + cap_len`, for the 12B Krea DiT. The structure follows the z-image/Lens
-/// `weights + linear·s + quad·s²` decomposition: the constant is the resident DiT base (bf16 ~24 GB /
-/// f32 ~48 GB; the 4B encoder is freed before the train loop), the linear term is the per-token
-/// activations across the 28 single-stream blocks, and the quadratic term is the seq² attention
-/// transient — demoted to a single block's backward transient by the always-on SDPA-segment
-/// checkpointing.
+/// Projected dense (non-block-checkpointed) first-step peak active memory, in GiB, for the unified
+/// token count `s = img_len + cap_len`. The resident DiT base, per-token activations across the
+/// 28 single-stream blocks, and attention backward transient use the existing
+/// `weights + linear·s + quad·s²` decomposition. The encoder is released before the train loop.
 ///
-/// **These constants are a CONSERVATIVE INITIAL ESTIMATE** (the DiT is larger per-layer than Lens, so
-/// its curve is not reused) — they err toward refusing borderline runs (recommending Gradient
-/// Checkpointing) rather than allowing a SIGKILL, and are to be refit from the real-weight
-/// `first_step_sweep` harness in `tests/`. `projection_is_monotonic_and_conservative` pins the shape.
+/// SW-7191 measured the shipped BF16 DiT at square 512, 768, and 1024, rank 16, batch one, and
+/// 64 caption tokens after restoring native BF16 activations. F32 and other training settings
+/// remain estimates. The existing budget margin covers allocator/process overhead separately.
 fn projected_dense_peak_gb(s: f64, bf16: bool) -> f64 {
     if bf16 {
         PREFLIGHT_BF16.0 + PREFLIGHT_BF16.1 * s + PREFLIGHT_BF16.2 * s * s
@@ -879,10 +875,13 @@ fn projected_dense_peak_gb(s: f64, bf16: bool) -> f64 {
     }
 }
 
-/// `(weights, linear, quad)` conservative initial constants for [`projected_dense_peak_gb`]. Refit both
-/// tuples from the real-weight `first_step_sweep` once measured (see `tests/`).
+/// Initial F32 estimate; SW-7191 measured BF16 only.
 const PREFLIGHT_F32: (f64, f64, f64) = (48.0, 1.20e-2, 3.0e-7);
-const PREFLIGHT_BF16: (f64, f64, f64) = (24.0, 6.0e-3, 1.5e-7);
+/// BF16 active allocations peaked at 32.60, 41.23, and 55.22 GiB (512/768/1024; real proofs
+/// 50505631514, 50505633827, 50501864711). Round the measured loaded base (24.55 GiB) to 25,
+/// retain the existing attention term, and round the maximum measured remaining per-token
+/// coefficient (0.0068193 GiB) up to 0.0069. The projections are 32.68, 42.18, and 56.30 GiB.
+const PREFLIGHT_BF16: (f64, f64, f64) = (25.0, 6.9e-3, 1.5e-7);
 
 /// Refuse a run whose dense first step would exceed this machine's memory budget (and thus get
 /// SIGKILLed), returning a catchable, actionable error instead. The budget is MLX's own reported memory
@@ -1795,6 +1794,24 @@ mod tests {
         assert!(projected_dense_peak_gb(0.0, true) >= 20.0);
     }
 
+    #[test]
+    fn bf16_projection_covers_measured_dense_training_steps() {
+        // Exact MLX active peaks from the registered square rank-16 proofs, including the actual
+        // public trainer at 1024. The existing budget margin stays independent of this estimate.
+        for (edge, peak_bytes) in [
+            (512, 35_000_633_318u64),
+            (768, 44_274_847_156u64),
+            (1024, 59_288_086_702u64),
+        ] {
+            let side = (edge as f64 / 16.0).ceil();
+            let measured = peak_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let projected = projected_dense_peak_gb(side * side + PREFLIGHT_TXT_TOKENS, true);
+            assert!(projected >= measured && projected - measured <= 1.2);
+        }
+        let reference_limit = 130_567_005_798f64 / (1024.0 * 1024.0 * 1024.0);
+        assert!(check_preflight_budget(1024, true, reference_limit).is_ok());
+    }
+
     /// sc-24828: the subject-mask weight reaches BOTH backward paths (dense + block-checkpointed) of
     /// [`compute_loss_grads`] on the checked-in tiny `dit_golden` fixture DiT (no real weights). An
     /// all-ones map equals the unweighted loss; an all-zero map gives loss exactly 0 and all-zero
@@ -2369,7 +2386,7 @@ mod real_weight_repro {
 
     /// SW-7191: use the public lazy trainer with the real shipped BF16 weights and the same
     /// 1024-square, rank-16, batch-one, uncheckpointed settings as the production CUDA runs.
-    /// Complete a training step and write a loadable adapter.
+    /// Complete three training steps and write a loadable adapter.
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn dense_1024_rank16_public_trainer_step() {
@@ -2401,7 +2418,7 @@ mod real_weight_repro {
                 rank: 16,
                 alpha: 16.0,
                 resolution: 1024,
-                steps: 1,
+                steps: 3,
                 batch_size: 1,
                 gradient_accumulation: 1,
                 train_dtype: "bf16".into(),
@@ -2431,10 +2448,16 @@ mod real_weight_repro {
                 _ => {}
             })
             .expect("dense training must complete on the reference Mac");
-        assert_eq!(output.steps, 1);
-        assert_eq!(last_step, 1);
+        assert_eq!(output.steps, 3);
+        assert_eq!(last_step, 3);
         assert!(output.final_loss.is_finite());
         trace_dense_phase("after_public_train");
+        let calibrated_peak = projected_dense_peak_gb(4160.0, true);
+        let actual_peak = mlx_rs::memory::get_peak_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+        assert!(
+            actual_peak <= calibrated_peak,
+            "actual MLX peak {actual_peak:.2} GiB exceeded calibrated forecast {calibrated_peak:.2} GiB"
+        );
         let mut file = std::fs::File::open(&output.adapter_path).unwrap();
         let bytes = file.metadata().unwrap().len();
         let (header, _) =

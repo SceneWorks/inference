@@ -3618,7 +3618,7 @@ expected_files = [
 
 [[models]]
 # The shipped SceneWorks BF16 Krea Raw tier supplies the current dense-training memory
-# diagnostics and the production trainer's preflight refusal proof.
+# diagnostics and the production trainer's successful dense training proof.
 key = "krea-2-raw-mlx-dense-memory-proof"
 repository = "SceneWorks/krea-2-raw-mlx"
 revision = "b88090c79762ba34b1de23a892da239eb76962e4"

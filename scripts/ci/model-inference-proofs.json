@@ -213707,7 +213707,7 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::bf16_training_preserves_dtype_with_and_without_block_checkpointing@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::bf16_training_preserves_dtype_with_and_without_block_checkpointing@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {
@@ -213737,7 +213737,7 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::depth_off_is_bit_identical_to_the_legacy_step@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::depth_off_is_bit_identical_to_the_legacy_step@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {
@@ -213767,7 +213767,7 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::depth_step_trains_the_lora_through_depth_only_on_both_paths@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::depth_step_trains_the_lora_through_depth_only_on_both_paths@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {
@@ -213797,7 +213797,7 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::two_buckets_interleave_with_per_entry_references@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::two_buckets_interleave_with_per_entry_references@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {
@@ -213867,7 +213867,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::checkpointed_grads_match_dense@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::checkpointed_grads_match_dense@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {
@@ -213939,7 +213939,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_forward_only@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_forward_only@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_forward_only",
     "hub_snapshots": [
@@ -214021,7 +214021,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_memory_phases@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_memory_phases@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_memory_phases",
     "hub_snapshots": [
@@ -214103,7 +214103,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_512_rank16_memory_phases@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_512_rank16_memory_phases@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_512_rank16_memory_phases",
     "hub_snapshots": [
@@ -214185,7 +214185,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_768_rank16_memory_phases@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_768_rank16_memory_phases@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_768_rank16_memory_phases",
     "hub_snapshots": [
@@ -214267,7 +214267,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_1024_rank16_memory_phases@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_1024_rank16_memory_phases@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_1024_rank16_memory_phases",
     "hub_snapshots": [
@@ -214290,7 +214290,7 @@
     "device_binding": "runtime-stream",
     "fixture_identity": "128 GiB reference Mac, exact shipped SceneWorks Krea Raw BF16 tier, public lazy Trainer::train, 1024x1024 synthetic square image, rank16, batch1, BF16, no gradient checkpointing",
     "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_1024_rank16_public_trainer_step",
-    "output_contract": "One real uncheckpointed BF16 dense trainer step, finite loss, PEFT adapter header verified, active/peak allocator phases, end-only completion marker and actual device",
+    "output_contract": "Three real uncheckpointed BF16 dense trainer steps, finite losses, PEFT adapter header verified, measured active peak within calibrated forecast, end-only completion marker and actual device",
     "cargo_features": [
       "model-inference-proof"
     ],
@@ -214371,7 +214371,7 @@
           "slot": "krea-finalized-retained-tokenizer"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_1024_rank16_public_trainer_step@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_1024_rank16_public_trainer_step@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_1024_rank16_public_trainer_step",
     "hub_snapshots": [
@@ -214411,7 +214411,7 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {
@@ -214441,7 +214441,7 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::tests::subject_mask_weight_reaches_both_backward_paths@02d1a09e0bfc883316f695f493e83d032ce1ffe6d556e2e9c886add6d2b2aa58"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::tests::subject_mask_weight_reaches_both_backward_paths@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {
