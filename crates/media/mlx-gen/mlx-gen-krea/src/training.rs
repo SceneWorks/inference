@@ -2296,6 +2296,22 @@ mod real_weight_repro {
 
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_512_rank16_memory_phases() {
+        measured_dense_step(64, 64, 16);
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_512_rank16_memory_phases");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_768_rank16_memory_phases() {
+        measured_dense_step(96, 96, 16);
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_768_rank16_memory_phases");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
     fn dense_1024_rank16_memory_phases() {
         measured_dense_step(128, 128, 16);
         crate::model_inference_device::record_model_inference_device();
