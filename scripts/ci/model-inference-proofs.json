@@ -214100,7 +214100,7 @@
       "LTX_CARRY_IC_LORA",
       "LTX23_LONG_CHAIN_TAKES"
     ],
-    "output_contract": "Require a shared parent, matched deterministic native carry arms, measured scene controls and deliberate reset, verified reopened parent state, exact held rows and audio clocks, native readers, learned device set, and one late BODY. For SW-7553 compare stage-one-only scene anchoring and two matched original both-stage diagnostic replays. Archive bounded decoded previews, listening samples, metrics and source provenance.",
+    "output_contract": "Require a shared parent, matched deterministic native carry arms, measured scene controls and deliberate reset, verified reopened parent state, exact held rows and audio clocks, native readers, learned device set, and one late BODY. For SW-7553 qualify scene-conditioned stage-one initialization followed by the ordinary denoising mask and clean conditioning. Archive bounded decoded previews, listening samples, metrics and source provenance.",
     "output_artifacts": [
       "long_chain_receipt.json",
       "contact_sheet.png",
@@ -214108,8 +214108,7 @@
       "protected.wav",
       "control_joins.wav",
       "protected_joins.wav",
-      "ltx23_decoded_guide.png",
-      "ltx23_scene_stage_replays.png"
+      "ltx23_decoded_guide.png"
     ],
     "hub_snapshots": [
       {

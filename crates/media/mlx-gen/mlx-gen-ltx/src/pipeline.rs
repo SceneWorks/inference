@@ -2120,7 +2120,13 @@ pub(crate) fn generate_av_latents_with_carry(
     let needs_exact_video =
         plan.is_some_and(|plan| plan.video_hold().is_some() || plan.end_video_hold().is_some());
     let video_state = |base: &Array, stage| match plan {
-        Some(plan) => continuity::video_state(base, video_keyframes, plan, stage),
+        Some(plan) => {
+            let scene_anchor = plan.scene_anchor();
+            #[cfg(feature = "model-inference-proof")]
+            let scene_anchor =
+                scene_anchor.filter(|_| crate::carry_proof::scene_anchor_enabled(stage));
+            continuity::video_state(base, video_keyframes, plan, stage, scene_anchor)
+        }
         None => stage_keyframe_state(base, video_keyframes, stage == LtxCarryStage::Stage1),
     };
     let audio_hold = |base: &Array, noise: &Array, sigma, stage| match plan {
@@ -2145,6 +2151,15 @@ pub(crate) fn generate_av_latents_with_carry(
         match video_state(&zeros, LtxCarryStage::Stage1)? {
             Some(st) => {
                 let st = st.noised(video_s1_noise, stage1_sigmas[0])?;
+                #[cfg(feature = "model-inference-proof")]
+                let st = crate::carry_proof::release_initial_scene(
+                    st,
+                    plan,
+                    video_keyframes,
+                    &zeros,
+                    video_s1_noise,
+                    stage1_sigmas[0],
+                )?;
                 (st.latent.clone(), Some(st))
             }
             None => (video_s1_noise.clone(), None),

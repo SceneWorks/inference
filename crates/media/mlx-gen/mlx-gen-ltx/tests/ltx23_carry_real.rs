@@ -167,7 +167,7 @@ fn take_with_metric_origin(
     parent: Option<&Take>,
     scene: LtxScene,
     origin: gen_core_testkit::long_chain::MetricOrigin<'_>,
-    stage1_only_scene: bool,
+    initial_scene_only: bool,
 ) -> Take {
     let saved = parent.map(|parent| reload(&parent.state_path));
     let publication = Arc::new(Mutex::new(None));
@@ -201,14 +201,14 @@ fn take_with_metric_origin(
     let started = std::time::Instant::now();
     let render = || model.generate_with_execution_report(&req, &mut |_| {});
     #[cfg(feature = "model-inference-proof")]
-    let completed = if stage1_only_scene {
-        mlx_gen_ltx::carry_proof::with_stage1_only_scene(render)
+    let completed = if initial_scene_only {
+        mlx_gen_ltx::carry_proof::with_initial_scene_only(render)
     } else {
         render()
     };
     #[cfg(not(feature = "model-inference-proof"))]
     let completed = {
-        assert!(!stage1_only_scene);
+        assert!(!initial_scene_only);
         render()
     };
     let completed = completed.unwrap();
@@ -224,6 +224,27 @@ fn take_with_metric_origin(
     let video_pos = policies(policy, "ltx_carry_video_positions");
     let audio_pos = policies(policy, "ltx_carry_audio_positions");
     let scene_anchor = policies(policy, "ltx_carry_scene_anchor");
+    let initial_scene = policies(policy, "ltx_carry_initial_scene");
+    let expect_initial_scene = initial_scene_only && plan.scene_anchor().is_some();
+    assert_eq!(initial_scene.len(), usize::from(expect_initial_scene));
+    if let Some(observed) = initial_scene.first() {
+        assert_eq!(observed["row"], json!(4));
+        assert_eq!(
+            observed["initial_mask"],
+            json!([0.0, 0.0, 0.0, 1.0, 0.75, 1.0, 1.0, 1.0, 1.0])
+        );
+        assert_eq!(
+            observed["released_mask"],
+            json!([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+        );
+        assert_eq!(observed["other_noised_rows_exact"], json!(true));
+        assert_eq!(observed["other_clean_rows_exact"], json!(true));
+        assert_eq!(observed["released_scene_clean_zero"], json!(true));
+        assert_ne!(
+            observed["initial_scene_sha256"],
+            observed["ordinary_scene_sha256"]
+        );
+    }
     assert_eq!(
         (
             shapes.len(),
@@ -235,7 +256,7 @@ fn take_with_metric_origin(
     );
     assert_eq!(
         scene_anchor.len(),
-        usize::from(plan.scene_anchor().is_some()) * if stage1_only_scene { 1 } else { 2 }
+        usize::from(plan.scene_anchor().is_some()) * if initial_scene_only { 1 } else { 2 }
     );
     for observed in &scene_anchor {
         assert_eq!(observed["strength"], json!(plan.scene_anchor().unwrap().1));
@@ -332,7 +353,7 @@ fn take_with_metric_origin(
         let anchor_event = scene_anchor.iter().copied().find(|event| event["stage"] == json!(i + 1));
         #[cfg(not(feature = "model-inference-proof"))]
         let anchor_event = scene_anchor.get(i).copied();
-        let expected_anchor = plan.scene_anchor().filter(|_| !stage1_only_scene || i == 0);
+        let expected_anchor = plan.scene_anchor().filter(|_| !initial_scene_only || i == 0);
         let observed_anchor = anchor_event.and_then(|event| event["row"].as_u64());
         assert_eq!(observed_anchor, expected_anchor.map(|(row, _)| row as u64));
         assert_eq!(anchor_event.is_some(), expected_anchor.is_some());
@@ -377,7 +398,7 @@ fn take_with_metric_origin(
         .sum::<f64>()
         / (net_new.len() - 1) as f64;
     assert!(motion > 0.0 && appearance.is_finite());
-    let receipt = json!({
+    let mut receipt = json!({
         "id":id, "parent_id":parent.map(|parent| parent.id.as_str()), "seed":metadata.sampling.seed, "prompt":prompt,
         "start_frame":metadata.start_frame, "state_sha256":digest(state.digest()),
         "reloaded_parent_sha256":saved.as_ref().map(|state| digest(state.digest())), "scene_sha256":scene_digest,
@@ -386,6 +407,9 @@ fn take_with_metric_origin(
         "audio_sample_frames":audio.samples.len() / usize::from(audio.channels), "pcm_adjustment_samples":adjustment,
         "mean_origin_histogram_distance":appearance, "mean_adjacent_luma_delta":motion, "stages":stages,
     });
+    if let Some(observed) = initial_scene.first() {
+        receipt["stage1_scene_initialization"] = (*observed).clone();
+    }
     #[cfg(feature = "model-inference-proof")]
     let long_metrics = gen_core_testkit::long_chain::video_metrics(
         &frames,
@@ -888,7 +912,7 @@ impl gen_core_testkit::long_chain::Take for Take {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn ltx23_native_long_chain_real() {
-    use gen_core_testkit::long_chain::{run, verify_take, Arm, Fixture, Link, Take as _};
+    use gen_core_testkit::long_chain::{run, Arm, Fixture};
 
     const FQN: &str = "ltx23_carry_real::ltx23_native_long_chain_real";
     assert_eq!(
@@ -921,128 +945,52 @@ fn ltx23_native_long_chain_real() {
     gen_core_testkit::long_chain::take_count(fixture);
     let spec = carry_spec();
     let model = mlx_gen_ltx::load(&spec).unwrap();
-    let mut diagnostic_sheet = RgbImage::new(768, 4 * 112);
-    let mut scene_stage_replays = Vec::with_capacity(2);
     let (parent, mut receipt) = run(&out, fixture, |link, predecessor: Option<&Take>, origin| {
         let strength = if link.arm == Arm::Protected && !link.reset {
             0.25
         } else {
             0.0
         };
-        let render = |id: &str, stage1_only_scene| {
-            let mut take = take_with_metric_origin(
-                model.as_ref(),
-                scratch.path(),
-                id,
-                link.prompt,
-                link.seed,
-                predecessor,
-                LtxScene {
-                    source: if link.reset {
-                        LtxSceneSource::Reset
-                    } else {
-                        LtxSceneSource::Inherit
-                    },
-                    strength,
+        let mut take = take_with_metric_origin(
+            model.as_ref(),
+            scratch.path(),
+            &link.id,
+            link.prompt,
+            link.seed,
+            predecessor,
+            LtxScene {
+                source: if link.reset {
+                    LtxSceneSource::Reset
+                } else {
+                    LtxSceneSource::Inherit
                 },
-                origin,
-                stage1_only_scene,
-            );
-            let metrics = take.long_metrics.clone();
-            let stage = &take.receipt["stages"][1];
-            let stage_video = stage["unheld_video_sha256"].clone();
-            let video_exact = stage["video_hold_exact"].clone();
-            let audio_exact = stage["audio_hold_exact"].clone();
-            take.receipt["state_digest"] = take.receipt["state_sha256"].clone();
-            take.receipt["parent_digest"] = take.receipt["reloaded_parent_sha256"].clone();
-            take.receipt["scene_digest"] = take.receipt["scene_sha256"].clone();
-            take.receipt["unheld_video_digest"] = stage_video;
-            take.receipt["video_hold_exact"] = video_exact;
-            take.receipt["audio_hold_exact"] = audio_exact;
-            take.receipt["ltx_scene_strength"] = take.receipt["scene_strength"].clone();
-            take.receipt["h3_front_steps"] = json!([]);
-            take.receipt
-                .as_object_mut()
-                .unwrap()
-                .remove("mean_origin_histogram_distance");
-            take.receipt["metric_origin_digest"] = json!(take.metric_origin_digest);
-            take.receipt["metrics"] = metrics;
-            take.receipt["elapsed_seconds"] = json!(take.elapsed);
-            take
-        };
-        let replay = if strength > 0.0 && matches!(link.index, 3 | 13) {
-            // Replay the original two-stage reference on the candidate's own predecessor, seed
-            // and prompt. Never advance the chain with, or retain the carry bytes from, a replay.
-            let replay_link = Link {
-                id: format!("both-stages-{:02}", link.index),
-                arm: link.arm,
-                index: link.index,
-                seed: link.seed,
-                prompt: link.prompt,
-                reset: link.reset,
-            };
-            let replay = render(&replay_link.id, false);
-            let row = scene_stage_replays.len() * 2;
-            let mut observed = verify_take(
-                &mut diagnostic_sheet,
-                row + 1,
-                fixture,
-                &replay_link,
-                &replay,
-                predecessor,
-            );
-            observed["candidate_preview_row"] = json!(row);
-            observed["replay_preview_row"] = json!(row + 1);
-            replay.retire();
-            Some(observed)
-        } else {
-            None
-        };
-        let candidate = render(&link.id, strength > 0.0);
-        if let Some(replay) = replay {
-            assert_eq!(candidate.receipt["parent_digest"], replay["parent_digest"]);
-            assert_eq!(
-                candidate.receipt["stages"][0]["unheld_video_sha256"],
-                replay["stages"][0]["unheld_video_sha256"],
-                "qualification requires deterministic stage 1 video on identical inputs"
-            );
-            assert_eq!(
-                candidate.receipt["stages"][0]["unheld_audio_sha256"],
-                replay["stages"][0]["unheld_audio_sha256"],
-                "qualification requires deterministic stage 1 audio on identical inputs"
-            );
-            assert_ne!(
-                candidate.receipt["unheld_video_digest"],
-                replay["unheld_video_digest"]
-            );
-            let row = scene_stage_replays.len() * 2;
-            verify_take(
-                &mut diagnostic_sheet,
-                row,
-                fixture,
-                link,
-                &candidate,
-                predecessor,
-            );
-            scene_stage_replays.push(replay);
-        }
-        candidate
-    });
-    assert_eq!(scene_stage_replays.len(), 2);
-    for replay in &mut scene_stage_replays {
-        let index = replay["index"].as_u64().unwrap() as usize;
-        let candidate = &receipt["protected"][index];
-        assert_eq!(
-            replay["metric_origin_digest"],
-            candidate["metric_origin_digest"]
+                strength,
+            },
+            origin,
+            strength > 0.0,
         );
-        replay["metric_origin_index"] = candidate["metric_origin_index"].clone();
-        replay["metric_origin_frame"] = candidate["metric_origin_frame"].clone();
-    }
-    receipt["scene_stage_replays"] = json!(scene_stage_replays);
-    diagnostic_sheet
-        .save(out.join("ltx23_scene_stage_replays.png"))
-        .unwrap();
+        let metrics = take.long_metrics.clone();
+        let stage = &take.receipt["stages"][1];
+        let stage_video = stage["unheld_video_sha256"].clone();
+        let video_exact = stage["video_hold_exact"].clone();
+        let audio_exact = stage["audio_hold_exact"].clone();
+        take.receipt["state_digest"] = take.receipt["state_sha256"].clone();
+        take.receipt["parent_digest"] = take.receipt["reloaded_parent_sha256"].clone();
+        take.receipt["scene_digest"] = take.receipt["scene_sha256"].clone();
+        take.receipt["unheld_video_digest"] = stage_video;
+        take.receipt["video_hold_exact"] = video_exact;
+        take.receipt["audio_hold_exact"] = audio_exact;
+        take.receipt["ltx_scene_strength"] = take.receipt["scene_strength"].clone();
+        take.receipt["h3_front_steps"] = json!([]);
+        take.receipt
+            .as_object_mut()
+            .unwrap()
+            .remove("mean_origin_histogram_distance");
+        take.receipt["metric_origin_digest"] = json!(take.metric_origin_digest);
+        take.receipt["metrics"] = metrics;
+        take.receipt["elapsed_seconds"] = json!(take.elapsed);
+        take
+    });
     let first = &receipt["control"][1];
     let seed = first["seed"].as_u64().unwrap();
     let prompt = first["prompt"].as_str().unwrap();

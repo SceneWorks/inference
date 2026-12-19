@@ -226,7 +226,7 @@ def wav_metrics(path: Path) -> dict:
             "parent_prefix_sha256": hashlib.sha256(samples[:JOIN_SAMPLES[0] * block]).hexdigest()}
 
 
-def verify_preview(path: Path, height: int) -> bytes:
+def verify_preview(path: Path, height: int) -> None:
     width = 768
     pixels = decode_rgb_png(path.read_bytes(), width, height, f"LTX-2.3 {path.name}")
     for y in range(0, height, 112):
@@ -236,7 +236,6 @@ def verify_preview(path: Path, height: int) -> bytes:
             if all(pixels[start + row * width * 3:start + row * width * 3 + 192 * 3] == repeated
                    for row in range(112)):
                 raise ValueError(f"LTX-2.3 {path.name} contains a flat frame preview")
-    return pixels
 
 
 def verify_artifacts(directory: Path, backend: str) -> dict:

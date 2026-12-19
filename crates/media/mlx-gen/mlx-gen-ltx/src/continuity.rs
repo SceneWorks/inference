@@ -61,6 +61,7 @@ pub(crate) fn video_state(
     keyframes: &[StageKeyframe<'_>],
     plan: &LtxCarryPlan,
     stage: LtxCarryStage,
+    scene_anchor: Option<(usize, f32)>,
 ) -> Result<Option<I2vConditioning>> {
     let dimensions = plan.geometry().video_plane_shape(stage);
     let plane = plan.geometry().video_plane_values(stage)?;
@@ -94,9 +95,6 @@ pub(crate) fn video_state(
     if let (Some(hold), Some(end)) = (plan.end_video_hold(), plan.end_state()) {
         add_hold(hold, end.video_head(stage))?;
     }
-    let scene_anchor = plan.scene_anchor();
-    #[cfg(feature = "model-inference-proof")]
-    let scene_anchor = scene_anchor.filter(|_| crate::carry_proof::scene_anchor_enabled(stage));
     if let (Some((row, strength)), Some(scene)) = (scene_anchor, plan.scene_state()) {
         owned.push((
             video_grid(scene.scene(stage), 1, dimensions)?.as_dtype(dt)?,
