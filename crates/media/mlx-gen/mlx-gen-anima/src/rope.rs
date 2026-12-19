@@ -11,6 +11,8 @@
 //! is rejected. (Unreachable via the normal path — `RES_MAX=1536` caps the post-patch extent at 96 < 120
 //! — but kept as defense against a future max-size change.)
 
+use std::cell::RefCell;
+
 use mlx_rs::Array;
 
 use mlx_gen::{Error, Result};
@@ -19,9 +21,48 @@ use crate::config::DitConfig;
 
 /// Precomputed RoPE tables for a specific latent grid: `cos`/`sin` are `[1, seq_len, head_dim]`,
 /// ready for `mlx_gen::nn::apply_text_rope` (broadcast over heads).
+#[derive(Clone)]
 pub struct CosmosRope {
     pub cos: Array,
     pub sin: Array,
+}
+
+/// The transformer config is immutable; retain only the most recently used grid's tables.
+/// This covers denoise steps, CFG branches and repeated training geometry without keeping
+/// an unbounded history of resolutions resident.
+type RopeGrid = (usize, usize, usize);
+
+#[derive(Default)]
+pub(crate) struct CosmosRopeCache {
+    latest: RefCell<Option<(RopeGrid, CosmosRope)>>,
+}
+
+impl CosmosRopeCache {
+    pub(crate) fn tables(
+        &self,
+        cfg: &DitConfig,
+        grid: (usize, usize, usize),
+    ) -> Result<CosmosRope> {
+        let mut latest = self.latest.borrow_mut();
+        if let Some((key, tables)) = latest.as_ref() {
+            if *key == grid {
+                mlx_gen::diagnostics::record_cache(
+                    "anima::cosmos_rope",
+                    mlx_gen::diagnostics::CacheDisposition::Hit,
+                );
+                return Ok(tables.clone());
+            }
+        }
+        mlx_gen::diagnostics::record_cache(
+            "anima::cosmos_rope",
+            mlx_gen::diagnostics::CacheDisposition::Miss,
+        );
+        // Release the stale cached buffers before allocating a new geometry.
+        *latest = None;
+        let tables = cosmos_image_rope(cfg, grid.0, grid.1, grid.2)?;
+        *latest = Some((grid, tables.clone()));
+        Ok(tables)
+    }
 }
 
 /// Build the Cosmos image RoPE for a `(pe_t, pe_h, pe_w)` post-patch grid. `pe_*` are the latent
@@ -70,31 +111,37 @@ pub fn cosmos_image_rope(
     let mut cos = vec![0f32; seq_len * head_dim];
     let mut sin = vec![0f32; seq_len * head_dim];
 
+    // Each axis position has the same angles at every Cartesian grid position that
+    // shares it. Compute its sine and cosine once, keeping f64 angles and f32 output.
+    let axis_tables = |extent: usize, freqs: &[f64]| {
+        (0..extent)
+            .map(|position| {
+                freqs
+                    .iter()
+                    .map(|&frequency| {
+                        let angle = position as f64 * frequency;
+                        (angle.cos() as f32, angle.sin() as f32)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let t_tables = axis_tables(pe_t, &t_freqs);
+    let h_tables = axis_tables(pe_h, &h_freqs);
+    let w_tables = axis_tables(pe_w, &w_freqs);
+
     // Flatten order matches patchify (t slowest, w fastest → index = (t*pe_h + h)*pe_w + w).
-    for t in 0..pe_t {
-        for h in 0..pe_h {
-            for w in 0..pe_w {
-                let p = (t * pe_h + h) * pe_w + w;
-                // The 128-vector = [emb_t, emb_h, emb_w, emb_t, emb_h, emb_w].
-                let row = &mut cos[p * head_dim..(p + 1) * head_dim];
-                let srow = &mut sin[p * head_dim..(p + 1) * head_dim];
-                let mut fill = |off: &mut usize, angles: &[f64]| {
-                    for &a in angles {
-                        row[*off] = a.cos() as f32;
-                        srow[*off] = a.sin() as f32;
-                        *off += 1;
+    let mut offset = 0;
+    for t in &t_tables {
+        for h in &h_tables {
+            for w in &w_tables {
+                for axis in [t, h, w, t, h, w] {
+                    for &(c, s) in axis {
+                        cos[offset] = c;
+                        sin[offset] = s;
+                        offset += 1;
                     }
-                };
-                let emb_t: Vec<f64> = t_freqs.iter().map(|&f| t as f64 * f).collect();
-                let emb_h: Vec<f64> = h_freqs.iter().map(|&f| h as f64 * f).collect();
-                let emb_w: Vec<f64> = w_freqs.iter().map(|&f| w as f64 * f).collect();
-                let mut off = 0usize;
-                fill(&mut off, &emb_t);
-                fill(&mut off, &emb_h);
-                fill(&mut off, &emb_w);
-                fill(&mut off, &emb_t);
-                fill(&mut off, &emb_h);
-                fill(&mut off, &emb_w);
+                }
             }
         }
     }
@@ -129,6 +176,51 @@ mod tests {
             assert!((cos[d] - 1.0).abs() < 1e-6, "cos[0,{d}]");
             assert!(sin[d].abs() < 1e-6, "sin[0,{d}]");
         }
+    }
+
+    #[test]
+    fn cached_axis_tables_match_the_original_cartesian_formula() {
+        let cfg = DitConfig::anima();
+        let cache = CosmosRopeCache::default();
+        let grid = (2, 3, 4);
+        let tables = cache.tables(&cfg, grid).unwrap();
+        let cos = tables.cos.as_slice::<f32>();
+        let sin = tables.sin.as_slice::<f32>();
+        let dim_h = cfg.attention_head_dim / 6 * 2;
+        let dim_w = dim_h;
+        let dim_t = cfg.attention_head_dim - dim_h - dim_w;
+        for t in 0..grid.0 {
+            for h in 0..grid.1 {
+                for w in 0..grid.2 {
+                    let mut offset = ((t * grid.1 + h) * grid.2 + w) * cfg.attention_head_dim;
+                    for _ in 0..2 {
+                        for (position, dim, scale) in [
+                            (t, dim_t, cfg.rope_scale.0),
+                            (h, dim_h, cfg.rope_scale.1),
+                            (w, dim_w, cfg.rope_scale.2),
+                        ] {
+                            let theta =
+                                10000.0 * (scale as f64).powf(dim as f64 / (dim as f64 - 2.0));
+                            for k in 0..dim / 2 {
+                                let frequency = 1.0 / theta.powf(2.0 * k as f64 / dim as f64);
+                                let angle = position as f64 * frequency;
+                                assert_eq!(cos[offset], angle.cos() as f32);
+                                assert_eq!(sin[offset], angle.sin() as f32);
+                                offset += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let repeat = cache.tables(&cfg, grid).unwrap();
+        assert_eq!(repeat.cos.as_slice::<f32>(), cos);
+        assert_eq!(repeat.sin.as_slice::<f32>(), sin);
+        let other = cache.tables(&cfg, (1, 2, 5)).unwrap();
+        assert_eq!(other.cos.shape(), &[1, 10, 128]);
+        assert_eq!(cache.latest.borrow().as_ref().unwrap().0, (1, 2, 5));
+        assert!(cache.tables(&cfg, (1, 121, 1)).is_err());
+        assert!(cache.latest.borrow().is_none());
     }
 
     #[test]

@@ -2427,10 +2427,7 @@ pub(crate) fn append_iclora_clips(
 fn generated_grid(state: &VideoTokenState, grid: &Array) -> Result<Array> {
     let [_, channels, frames, height, width] =
         <[i32; 5]>::try_from(grid.shape()).expect("video grid");
-    let indices: Vec<i32> = (0..state.target_tokens).collect();
-    let generated = state
-        .latent
-        .take_axis(Array::from_slice(&indices, &[state.target_tokens]), 1)?;
+    let generated = mlx_gen::attention::slice_axis(&state.latent, 1, 0, state.target_tokens)?;
     unpatchify_grid(&generated, channels, frames, height, width)
 }
 
@@ -2535,10 +2532,7 @@ pub fn generate_av_latents_iclora(
         )?,
     };
     // Read back the generated grid (the first `target_tokens` tokens) → (B, 128, f, h1, w1).
-    let tgt_idx: Vec<i32> = (0..vstate.target_tokens).collect();
-    let gen_tokens = vstate
-        .latent
-        .take_axis(Array::from_slice(&tgt_idx, &[vstate.target_tokens]), 1)?;
+    let gen_tokens = mlx_gen::attention::slice_axis(&vstate.latent, 1, 0, vstate.target_tokens)?;
     let v = unpatchify_grid(&gen_tokens, c, f, h1, w1)?;
 
     // Stage 2: plain grid denoise through stream-targeted transitions (no clips; audio renoises only).

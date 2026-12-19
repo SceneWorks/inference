@@ -1786,7 +1786,8 @@ fn distilled_routes_declare_nag_and_the_dev_guider_refuses_it_typed() {
     ] {
         assert_eq!(descriptor.capabilities.nag, expected, "{id}");
         assert!(descriptor.capabilities.resolve_nag(&on).unwrap().is_some());
-        assert!(validate_request_for(id, &descriptor.capabilities, &on).is_ok());
+        let validation = validate_request_for(id, &descriptor.capabilities, &on);
+        assert!(validation.is_ok(), "{id}: {validation:?}");
         assert_eq!(
             nag_execution_report(&descriptor, &on, TOTAL_STEPS)
                 .unwrap()

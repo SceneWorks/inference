@@ -1905,10 +1905,8 @@ impl Flux2Render<'_> {
         )?;
         match ref_plan {
             Some(plan) => ReferenceTokenConcatenator::slice_target_tokens(&out, &plan),
-            None => {
-                let idx = Array::from_slice(&(0..target_seq).collect::<Vec<i32>>(), &[target_seq]);
-                Ok(out.take_axis(&idx, 1)?)
-            }
+            None if out.shape()[1] == target_seq => Ok(out),
+            None => mlx_gen::attention::slice_axis(&out, 1, 0, target_seq),
         }
     }
 
