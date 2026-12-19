@@ -41,7 +41,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde = { workspace = true, features = ["derive"] }
 sha2 = { workspace = true }
 # half-precision scalar helpers for host-side dtype handling.
-half = "2"
+half = { workspace = true }
 memmap2 = "0.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -11,16 +11,8 @@ autotests = false
 
 [dependencies]
 candle-gen = { path = "../candle-gen" }
-# Wan has NO candle-transformers reference: the WanTransformer3DModel DiT, the causal-Conv3d
-# AutoencoderKLWan temporal VAE, the UMT5-XXL text encoder, and the UniPC flow-match scheduler are
-# all written here on candle-core/candle-nn (candle ships no conv3d — see `conv3d`).
-tokenizers = { workspace = true }
 # Deterministic CPU-seeded initial noise (sc-3673 parity).
 rand = { workspace = true }
-rand_distr = { workspace = true }
-# Read a trained adapter `.safetensors`' `__metadata__` (the LoKr `networkType`/`rank`/`alpha`), which
-# candle's own `safetensors::load` drops — the inference-side adapter merge (sc-5167, `adapters`).
-safetensors = "0.7"
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Only the SC-20686 campaign observer hashes, so it is optional behind `campaign-observer` (sc-27296).
@@ -50,6 +42,8 @@ flash-attn = ["cuda", "candle-gen/flash-attn"]
 campaign-observer = ["dep:sha2"]
 
 [dev-dependencies]
+# Synthetic checkpoint/adapter fixtures use the native Candle safetensors version.
+safetensors = "0.7"
 # The real SC-20686 observer also compiles into this crate's own unit-test build (sc-27296).
 sha2 = { workspace = true }
 image = { workspace = true }
