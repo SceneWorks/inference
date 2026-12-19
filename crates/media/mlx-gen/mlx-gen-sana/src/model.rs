@@ -464,10 +464,20 @@ pub(crate) fn build_residency(
     // re-openable stream only for a load that can actually execute one. The same predicate decides
     // the contract's declaration, so "declared" and "constructed" cannot drift.
     let streamable = crate::memory_strategy::is_streamable(spec);
-    Residency::from_policy(
+    Residency::request_scoped_from_policy(
         spec.offload_policy,
-        move || load_text_encoder_component(load_components(&spec_text, id)?),
-        move |needs_encoder| {
+        move |stream_text| {
+            let root = load_components(&spec_text, id)?;
+            if stream_text {
+                load_text_encoder_component_with_window(
+                    root,
+                    Some(crate::memory_strategy::TRANSFORMER_WINDOW_SIZE as usize),
+                )
+            } else {
+                load_text_encoder_component(root)
+            }
+        },
+        move |needs_encoder, _| {
             load_heavy(
                 load_components(&spec_heavy, id)?,
                 sprint,
@@ -481,11 +491,18 @@ pub(crate) fn build_residency(
 /// Load the Gemma-2 CHI text encoder (`text_encoder/`) — the phase-A component dropped first under
 /// `Sequential`. Bundles the gemma weights + `tokenizer.json` (the un-gated mirror, epic 7840).
 pub(crate) fn load_text_encoder_component(root: &Path) -> Result<SanaTextEncoder> {
+    load_text_encoder_component_with_window(root, None)
+}
+
+fn load_text_encoder_component_with_window(
+    root: &Path,
+    window: Option<usize>,
+) -> Result<SanaTextEncoder> {
     mlx_gen::ios_quantum::before_load(
         crate::quantum::labels::TEXT_LOAD,
         &[root.join("text_encoder")],
     )?;
-    SanaTextEncoder::from_snapshot(root.join("text_encoder"))
+    SanaTextEncoder::from_snapshot_with_window(root.join("text_encoder"), window)
 }
 
 /// Load the heavy render-phase components — the Linear-DiT trunk (base or Sprint config) + the DC-AE
@@ -1099,11 +1116,12 @@ impl Sana {
             None => guidance_scale.unwrap_or(DEFAULT_GUIDANCE),
         };
         let lifetimes = crate::memory_strategy::component_lifetimes(self.descriptor.id)?;
+        let text_window = crate::memory_strategy::text_encoder_window(req.memory);
         let driver = self.residency.stage_driver(
             execution,
             lifetimes,
             self.residency.is_sequential(),
-            false,
+            text_window.is_some(),
         )?;
         let stage_residency = driver.stage_residency();
         let tiling = crate::pipeline::resolve_decode_tiling(req.memory, stage_residency);
@@ -1122,6 +1140,9 @@ impl Sana {
         // NAG: the negative prompt guides the caption cross-attention instead of an uncond forward.
         let nag = self.descriptor.capabilities.resolve_nag(req)?;
         let encode = |text_encoder: &SanaTextEncoder| {
+            if let Some(window) = text_window {
+                text_encoder.set_stream_window_size(window)?;
+            }
             let encode_fn = || {
                 crate::pipeline::encode_conditioning_with_nag(
                     text_encoder,
@@ -1130,12 +1151,23 @@ impl Sana {
                     req.negative_prompt.as_deref(),
                     guidance,
                     nag,
+                    Some(&req.cancel),
                 )
             };
-            match run {
+            let encoded = match run {
                 Some(run) => run.encode(encode_fn),
                 None => encode_fn(),
+            }?;
+            if let Some(window) = text_window {
+                let passes =
+                    1 + usize::from(encoded.uncond.is_some()) + usize::from(encoded.nag.is_some());
+                let observed = text_encoder.verify_streamed_layers(passes)?;
+                mlx_gen::image_execution::policy_debug(
+                    "text_encoder_streamed_layers",
+                    &(window, observed),
+                );
             }
+            Ok(encoded)
         };
         // Materialize the CHI embedding + pad mask (and their uncond twins) while the encoder is
         // still alive (Sequential only) — MLX is lazy, so an un-evaluated output keeps the Gemma
@@ -1241,7 +1273,12 @@ impl Sana {
                 run_staged_img2img(
                     &req.cancel,
                     on_progress,
-                    || load_text_encoder_component(load_components(spec, id)?),
+                    || {
+                        load_text_encoder_component_with_window(
+                            load_components(spec, id)?,
+                            text_window,
+                        )
+                    },
                     encode,
                     |cond| materialize_encoded(Some(cond)),
                     || load_reference_encoder(load_components(spec, id)?),
