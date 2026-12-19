@@ -26,6 +26,16 @@ fn wan_z16_write_bound_diagnostic() {
         "exact BF16 VAE asset missing: {}",
         path.display()
     );
+    // Bound inactive allocation reuse between the large decoder operations. This changes cache
+    // residency, not the convolution shapes (the subject of this diagnostic) or arithmetic.
+    struct RestoreCache(usize);
+    impl Drop for RestoreCache {
+        fn drop(&mut self) {
+            memory::set_cache_limit(self.0);
+            memory::clear_cache();
+        }
+    }
+    let _cache = RestoreCache(memory::set_cache_limit(1 << 30));
     let weights = Weights::from_file(&path).expect("read the pinned BF16 VAE");
     let vae = WanVae::from_weights(&weights).expect("construct the z16 VAE");
     let cap = VaeTiling::WAN.writable_frame_cap(HEIGHT, WIDTH);
@@ -49,6 +59,9 @@ fn wan_z16_write_bound_diagnostic() {
         )
         .unwrap();
         assert!(config.needs_tiling(VaeTiling::WAN, frames / 4, HEIGHT / 8, WIDTH / 8));
+        eval([&latent]).expect("materialize identical latent before either path");
+        memory::reset_peak_memory();
+        println!("SW4724 frames={frames} cap={cap} starting bounded reference");
         let tiled = vae
             .decode_tiled(&latent, &config, None)
             .expect("bounded reference decode");
@@ -56,10 +69,16 @@ fn wan_z16_write_bound_diagnostic() {
         eval([&tiled]).expect("evaluate tiled reference");
         let shape = [1, 3, frames, HEIGHT, WIDTH];
         assert_eq!(tiled.shape(), shape);
-        let reference = tiled.as_slice::<f32>();
+        let reference = tiled.as_slice::<f32>().to_vec();
         assert!(reference.iter().all(|value| value.is_finite()));
+        println!(
+            "SW4724 frames={frames} tiled_peak_bytes={}",
+            memory::get_peak_memory()
+        );
+        drop(tiled);
         memory::clear_cache();
         memory::reset_peak_memory();
+        println!("SW4724 frames={frames} cap={cap} starting single pass");
         let single = match vae.decode(&latent) {
             Ok(single) => single,
             Err(error) => {
@@ -80,7 +99,7 @@ fn wan_z16_write_bound_diagnostic() {
         let mut total_error = 0.0;
         let mut first_error = 0.0;
         let mut non_finite = 0;
-        for (index, (&a, &b)) in actual.iter().zip(reference).enumerate() {
+        for (index, (&a, &b)) in actual.iter().zip(&reference).enumerate() {
             if !a.is_finite() {
                 non_finite += 1;
                 continue;
