@@ -29,8 +29,8 @@
 //!
 //! ## Packed E2M1 nibbles ([`Nvfp4Tensor::packed`])
 //!
-//! Row-major `[rows, cols_padded / 2]` bytes. `cols_padded = round_up(cols, 16)` — K is padded up to a
-//! multiple of the 16-element block (cuBLASLt requires K a multiple of the block size; see *Padding*).
+//! Row-major `[rows, cols_padded / 2]` bytes. The dense packer pads K to a multiple of 32, the
+//! verified cuBLASLt alignment, which is two 16-element quantization blocks.
 //! Two E2M1 codes per byte, **little-endian nibble order**: logical column `2j` is the **low** nibble
 //! of byte `j`, column `2j+1` the **high** nibble (`packed[j] = (code[2j+1] << 4) | code[2j]`). This
 //! matches the vendored MXFP4 kernel unpack convention (`mmq_common.cuh`: `byte & 0x0f` is element 0,
@@ -48,15 +48,13 @@
 //! - **Intra-atom** offset for a row `mr ∈ [0,128)`, block-col `kc ∈ [0,4)` (the CUTLASS SF atom
 //!   `((32,4),4):((16,4),1)`): `intra = (mr % 32) * 16 + (mr / 32) * 4 + kc`  — a bijection onto
 //!   `[0,512)`.
-//! - **Atom tiling** over the `(sf_rows/128, sf_cols/4)` atom grid is **column-major** (m-atom
-//!   fastest, matching CuTe `blocked_product` default `LayoutLeft`): `atom_index = m_atom + (sf_rows /
-//!   128) * k_atom`, and the byte lands at `atom_index * 512 + intra`.
+//! - **Atom tiling** over the `(sf_rows/128, sf_cols/4)` atom grid is **row-major** (k-atom
+//!   fastest): `atom_index = k_atom + (sf_cols / 4) * m_atom`, and the byte lands at
+//!   `atom_index * 512 + intra`.
 //! - See [`Nvfp4Tensor::scale_offset`]. Padded rows/blocks (rows ≥ `rows`, block-cols ≥ `n_blocks`)
 //!   hold E4M3 `0x00` and are never read for a valid output.
 //!
-//! sc-11039 note: the intra-atom swizzle is the fixed, load-bearing part; the **atom-tiling order**
-//! (column-major here) is the one degree of freedom — confirm it against the live cuBLASLt matrix-scale
-//! descriptor and flip [`Nvfp4Tensor::scale_offset`] if the runtime wants row-major atom order.
+//! Both the intra-atom swizzle and row-major atom order match the live cuBLASLt matrix-scale layout.
 //!
 //! ## FP32 per-tensor scale ([`Nvfp4Tensor::global_scale`])
 //!
@@ -65,8 +63,8 @@
 //!
 //! # Padding policy
 //!
-//! - **K not a multiple of 16** (`cols % 16 != 0`): K is padded up to `cols_padded = round_up(cols,
-//!   16)`. Padded columns hold E2M1 `0` and do not participate in any block's amax (they are pure
+//! - **K not a multiple of 32**: dense K is padded up to `cols_padded = round_up(cols, 32)`.
+//!   Padded columns hold E2M1 `0` and do not participate in any block's amax (they are pure
 //!   zeros), so they contribute nothing to the dequantized real columns. [`Nvfp4Tensor::dequantize`]
 //!   returns the **logical** `[rows, cols]` (padding dropped).
 //! - **Scale-tensor 128×4 padding**: rows padded to 128 and block-cols to 4 as above; padded scale
@@ -145,25 +143,28 @@ pub fn e4m3_to_f32(b: u8) -> f32 {
 }
 
 /// Encode a **non-negative** scale to the nearest OCP FP8 E4M3 code (round-to-nearest, ties-to-even),
-/// clamped to `[0, 448]`. Non-positive / NaN inputs map to `0x00`. Scans the 127 positive finite codes
-/// (`0x00..=0x7E`, skipping the `0x7F` NaN) — the packer is offline, one call per 16-element block.
+/// clamped to `[0, 448]`. Non-positive / NaN inputs map to `0x00`. Subnormals use the exact
+/// E4M3 grid spacing of 2^-9. For normal values, retain three mantissa bits and round the
+/// discarded bits to nearest-even, with carries naturally advancing the exponent.
 pub fn e4m3_from_f32(v: f32) -> u8 {
     if v.is_nan() || v <= 0.0 {
         return 0;
     }
-    let v = v.min(E4M3_MAX);
-    let (mut best, mut best_d) = (0u8, f32::INFINITY);
-    for code in 0u8..=0x7E {
-        let rv = e4m3_to_f32(code);
-        let d = (rv - v).abs();
-        // `<` keeps the first (smaller) code on a tie; codes are monotonic in value for the positive
-        // range, so the two tie candidates are adjacent and the even-code (even mantissa LSB) wins.
-        if d < best_d || (d == best_d && code.is_multiple_of(2)) {
-            best_d = d;
-            best = code;
-        }
+    if v >= E4M3_MAX {
+        return 0x7e;
     }
-    best
+    if v < 1.0 / 64.0 {
+        return (v * 512.0).round_ties_even() as u8;
+    }
+    let bits = v.to_bits();
+    let exponent = ((bits >> 23) & 0xff) - 120; // Bias 127 -> bias 7.
+    let mut code = (exponent << 3) | ((bits >> 20) & 7);
+    let remainder = bits & ((1 << 20) - 1);
+    let halfway = 1 << 19;
+    if remainder > halfway || (remainder == halfway && code & 1 != 0) {
+        code += 1;
+    }
+    code.min(0x7e) as u8
 }
 
 /// Encode a signed value to the nearest E2M1 (FP4) code (round-to-nearest-even over the 8 magnitudes,
@@ -192,9 +193,10 @@ pub fn e2m1_from_f32(v: f32) -> u8 {
 pub struct Nvfp4Tensor {
     /// Logical row count (`out_features`).
     pub rows: usize,
-    /// Logical column count (`in_features`), **before** the K→multiple-of-16 padding.
+    /// Logical column count (`in_features`), before any dense-packer K alignment.
     pub cols: usize,
-    /// `cols` padded up to a multiple of [`NVFP4_BLOCK`] (16).
+    /// Physical contraction width. The dense packer aligns to 32, external imports retain their
+    /// stored whole-block width.
     pub cols_padded: usize,
     /// Row-major `[rows, cols_padded / 2]` E2M1 nibble bytes (two codes/byte, low = even column).
     pub packed: Vec<u8>,
@@ -214,9 +216,8 @@ impl Nvfp4Tensor {
     ///
     /// This is what a fused-QKV checkpoint needs: one stored `[3·d, d]` NVFP4 matrix becomes three
     /// `[d, d]` operands, each still packed. The nibble payload is row-major, so its slice is a
-    /// contiguous byte range; the block scales are **re-emitted** through
-    /// [`Self::scale_offset_for`] against the slice's own `sf_rows` rather than copied, because the
-    /// 128×4 swizzle interleaves rows within an atom and the destination has a different atom grid.
+    /// contiguous byte range. The row-major scale-factor atom order also gives aligned row slices
+    /// a contiguous scale range.
     ///
     /// `start` and `len` must both be multiples of [`SF_ATOM_ROWS`]. That is not a convenience
     /// restriction: a slice that cut a scale-factor atom in half would leave the source's scale
@@ -242,15 +243,9 @@ impl Nvfp4Tensor {
         }
         let row_bytes = self.cols_padded / 2;
         let packed = self.packed[start * row_bytes..(start + len) * row_bytes].to_vec();
-        let blocks = self.blocks_per_row();
         let sf_rows = round_up(len, SF_ATOM_ROWS);
-        let mut scales = vec![0u8; sf_rows * self.sf_cols];
-        for row in 0..len {
-            for blk in 0..blocks {
-                scales[Self::scale_offset_for(row, blk, sf_rows)] =
-                    self.scales[self.scale_offset(start + row, blk)];
-            }
-        }
+        let scale_start = start * self.sf_cols;
+        let scales = self.scales[scale_start..scale_start + sf_rows * self.sf_cols].to_vec();
         Ok(Self {
             rows: len,
             cols: self.cols,
@@ -271,21 +266,20 @@ impl Nvfp4Tensor {
 
     /// Byte offset of the UE4M3 scale for logical row `r` and 16-block `blk` within [`Self::scales`],
     /// per the CUTLASS `Sm1xxBlockScaledConfig` 128×4 atom (intra-atom `((32,4),4):((16,4),1)`,
-    /// column-major atom tiling). See the module docs.
+    /// row-major atom tiling). See the module docs.
     #[inline]
     pub fn scale_offset(&self, r: usize, blk: usize) -> usize {
-        Self::scale_offset_for(r, blk, self.sf_rows)
+        Self::scale_offset_for(r, blk, self.sf_cols)
     }
 
     /// [`Self::scale_offset`] without needing an instance (used by the packer before the struct
-    /// exists). `sf_rows` must be the padded row count (`round_up(rows, 128)`).
+    /// exists). `sf_cols` must be the padded block-column count.
     #[inline]
-    pub fn scale_offset_for(r: usize, blk: usize, sf_rows: usize) -> usize {
+    pub fn scale_offset_for(r: usize, blk: usize, sf_cols: usize) -> usize {
         let m_atom = r / SF_ATOM_ROWS;
         let k_atom = blk / SF_ATOM_COLS;
-        let num_m_atoms = sf_rows / SF_ATOM_ROWS;
-        // Column-major over the atom grid (m-atom fastest — CuTe `blocked_product` LayoutLeft).
-        let atom_index = m_atom + num_m_atoms * k_atom;
+        let num_k_atoms = sf_cols / SF_ATOM_COLS;
+        let atom_index = k_atom + num_k_atoms * m_atom;
         let mr = r % SF_ATOM_ROWS;
         let kc = blk % SF_ATOM_COLS;
         let intra = (mr % 32) * 16 + (mr / 32) * 4 + kc;
@@ -366,7 +360,7 @@ impl Nvfp4Tensor {
         let mut scales = vec![0u8; sf_rows * sf_cols];
         for r in 0..rows {
             for blk in 0..blocks {
-                scales[Self::scale_offset_for(r, blk, sf_rows)] = linear_scales[r * blocks + blk];
+                scales[Self::scale_offset_for(r, blk, sf_cols)] = linear_scales[r * blocks + blk];
             }
         }
         Ok(Self {
@@ -414,7 +408,7 @@ impl Nvfp4Tensor {
                 data[i],
             )));
         }
-        let cols_padded = round_up(cols, NVFP4_BLOCK);
+        let cols_padded = round_up(cols, crate::cublaslt::NVFP4_K_ALIGN);
         let n_blocks = cols_padded / NVFP4_BLOCK;
         let sf_rows = round_up(rows, SF_ATOM_ROWS);
         let sf_cols = round_up(n_blocks, SF_ATOM_COLS);
@@ -451,7 +445,7 @@ impl Nvfp4Tensor {
                     0.0
                 };
                 let sf_byte = e4m3_from_f32(sf_real);
-                scales[Self::scale_offset_for(r, blk, sf_rows)] = sf_byte;
+                scales[Self::scale_offset_for(r, blk, sf_cols)] = sf_byte;
 
                 // Effective per-element dequant scale for this block.
                 let elem_scale = e4m3_to_f32(sf_byte) * global_scale;
@@ -572,6 +566,59 @@ mod tests {
     }
 
     #[test]
+    fn constant_time_e4m3_matches_the_previous_nearest_grid_scan() {
+        fn scan(value: f32) -> u8 {
+            if value.is_nan() || value <= 0.0 {
+                return 0;
+            }
+            let value = value.min(E4M3_MAX);
+            let (mut best, mut distance) = (0u8, f32::INFINITY);
+            for code in 0..=0x7e {
+                let delta = (e4m3_to_f32(code) - value).abs();
+                if delta < distance || (delta == distance && code.is_multiple_of(2)) {
+                    best = code;
+                    distance = delta;
+                }
+            }
+            best
+        }
+        let verify = |value| {
+            assert_eq!(e4m3_from_f32(value), scan(value), "value {value:?}");
+        };
+        for code in 0..0x7e {
+            let midpoint = (e4m3_to_f32(code) + e4m3_to_f32(code + 1)) / 2.0;
+            for value in [
+                midpoint.next_down(),
+                midpoint,
+                midpoint.next_up(),
+                e4m3_to_f32(code),
+            ] {
+                verify(value);
+            }
+        }
+        for value in [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            448.0,
+            449.0,
+            f32::INFINITY,
+        ] {
+            verify(value);
+        }
+        let mut bits = 0x37ad_b219u32;
+        for _ in 0..4096 {
+            bits ^= bits << 13;
+            bits ^= bits >> 17;
+            bits ^= bits << 5;
+            verify(f32::from_bits(bits));
+        }
+    }
+
+    #[test]
     fn e2m1_grid_and_ties() {
         // Every grid magnitude encodes to itself.
         for (i, &m) in E2M1_MAGS.iter().enumerate() {
@@ -592,13 +639,8 @@ mod tests {
     /// source's rather than duplicating it. A boundary that cut a scale-factor atom would break
     /// that partition, so it refuses.
     ///
-    /// `cols = 128` on purpose (sc-21547 review): that is `n_blocks = 8` → `sf_cols = 8` → **two**
-    /// k-atom columns, so [`Nvfp4Tensor::scale_offset_for`]'s `atom_index = m_atom + num_m_atoms *
-    /// k_atom` genuinely changes when `num_m_atoms` shrinks from the source's to the slice's, and
-    /// the scale bytes must be re-emitted rather than memcpy'd. At one k-atom column (`cols <= 64`)
-    /// the remap is the identity and a naive `to_vec()` of the byte range would pass this test
-    /// without ever exercising the permutation. The 384-row case adds a **middle** slice, whose
-    /// source `m_atom` is neither 0 nor the last.
+    /// The fixture spans several row and column atoms. A tile-aligned row slice must keep its
+    /// logical scales and the exact contiguous bytes for those rows.
     #[test]
     fn a_row_slice_is_lossless_and_refuses_a_boundary_that_cuts_a_scale_atom() -> Result<()> {
         let values = |rows: usize, cols: usize| -> Vec<f32> {
@@ -611,8 +653,7 @@ mod tests {
         let tensor = Nvfp4Tensor::pack_from_slice(&data, rows, cols)?;
         assert_eq!(
             tensor.sf_cols, 8,
-            "the fixture must span more than one k-atom column, or the atom-index remap below is \
-             the identity and a memcpy would pass"
+            "the fixture must span more than one k-atom column"
         );
         let whole = tensor.dequantize_to_vec();
 
@@ -634,17 +675,16 @@ mod tests {
         assert_eq!(top.dequantize_to_vec(), whole[..128 * cols]);
         assert_eq!(bottom.dequantize_to_vec(), whole[128 * cols..]);
 
-        // The atom-index remap, stated as bytes: the source has two m-atoms, each slice one, so the
-        // second k-atom column moves from source atom 2/3 to slice atom 1. A memcpy of the byte
-        // range `[m_atom * 512 .. )` would put those bytes at the wrong offset.
+        assert_eq!(top.scales, tensor.scales[..top.scales.len()]);
+        assert_eq!(bottom.scales, tensor.scales[top.scales.len()..]);
         for (slice, source_start) in [(&top, 0_usize), (&bottom, 128_usize)] {
             for row in [0_usize, 1, 33, 127] {
                 for blk in [0_usize, 3, 4, 7] {
                     assert_eq!(
-                        slice.scales[Nvfp4Tensor::scale_offset_for(row, blk, 128)],
+                        slice.scales[Nvfp4Tensor::scale_offset_for(row, blk, tensor.sf_cols)],
                         tensor.scales[tensor.scale_offset(source_start + row, blk)],
                         "slice from row {source_start}: scale for (row {row}, block {blk}) must be \
-                         re-emitted at the SLICE's atom index, not copied at the source's"
+                         preserved at the slice's atom index"
                     );
                 }
             }
@@ -665,9 +705,9 @@ mod tests {
         for row in [0_usize, 1, 33, 127] {
             for blk in [0_usize, 3, 4, 7] {
                 assert_eq!(
-                    middle.scales[Nvfp4Tensor::scale_offset_for(row, blk, 128)],
+                    middle.scales[Nvfp4Tensor::scale_offset_for(row, blk, mid_tensor.sf_cols)],
                     mid_tensor.scales[mid_tensor.scale_offset(128 + row, blk)],
-                    "middle slice: scale for (row {row}, block {blk}) must be re-emitted at the \
+                    "middle slice: scale for (row {row}, block {blk}) must be preserved at the \
                      slice's atom index"
                 );
             }
@@ -768,18 +808,24 @@ mod tests {
         Ok(())
     }
 
-    // ---- padding policy: non-multiple-of-16 K -------------------------------------------------
+    // ---- padding policy: non-multiple-of-32 K -------------------------------------------------
 
     #[test]
-    fn non_multiple_of_16_k_padding() {
-        let (rows, cols) = (32, 40); // 40 is not a multiple of 16 → pad to 48
+    fn non_multiple_of_32_k_padding() {
+        let (rows, cols) = (32, 40); // 40 pads to a legal K=64
         let mut seed = 0x5EED_5EEDu64;
         let data: Vec<f32> = (0..rows * cols).map(|_| prng(&mut seed)).collect();
         let t = Nvfp4Tensor::pack_from_slice(&data, rows, cols).unwrap();
 
-        assert_eq!(t.cols_padded, 48);
-        assert_eq!(t.blocks_per_row(), 3);
-        assert_eq!(t.packed.len(), rows * 48 / 2);
+        assert_eq!(t.cols_padded, 64);
+        assert_eq!(t.blocks_per_row(), 4);
+        assert_eq!(t.packed.len(), rows * 64 / 2);
+        for row in 0..rows {
+            assert_eq!(t.scales[t.scale_offset(row, 3)], 0);
+            assert!(t.packed[row * 32 + 20..(row + 1) * 32]
+                .iter()
+                .all(|&byte| byte == 0));
+        }
 
         // Dequant returns the logical [32, 40] and round-trips the real columns.
         let back = t.dequantize_to_vec();
@@ -808,7 +854,7 @@ mod tests {
         let mut seen = vec![false; 512];
         for r in 0..t.sf_rows {
             for blk in 0..t.sf_cols {
-                let off = Nvfp4Tensor::scale_offset_for(r, blk, t.sf_rows);
+                let off = Nvfp4Tensor::scale_offset_for(r, blk, t.sf_cols);
                 assert!(off < 512, "offset {off} out of atom");
                 assert!(
                     !seen[off],
@@ -822,12 +868,18 @@ mod tests {
         // Padded scale bytes (rows >= 64, or block-cols >= 2) are untouched zeros.
         for r in 64..128 {
             for blk in 0..4 {
-                assert_eq!(t.scales[Nvfp4Tensor::scale_offset_for(r, blk, 128)], 0);
+                assert_eq!(
+                    t.scales[Nvfp4Tensor::scale_offset_for(r, blk, t.sf_cols)],
+                    0
+                );
             }
         }
         for r in 0..64 {
             for blk in 2..4 {
-                assert_eq!(t.scales[Nvfp4Tensor::scale_offset_for(r, blk, 128)], 0);
+                assert_eq!(
+                    t.scales[Nvfp4Tensor::scale_offset_for(r, blk, t.sf_cols)],
+                    0
+                );
             }
         }
 

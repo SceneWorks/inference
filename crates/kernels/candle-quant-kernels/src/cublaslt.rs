@@ -250,9 +250,8 @@ pub fn compute_cap_meets_nvfp4_floor(cap: (i32, i32)) -> bool {
 /// GPU-confirmed on the RTX PRO 6000). The `nvfp4_k_alignment_probe` swept K on live hardware:
 /// K∈{32,64,128} are ACCEPTED (bit-accurate), K∈{16,48} return `CUBLAS_STATUS_NOT_SUPPORTED` — so
 /// cuBLASLt's FP4 block-scaled path requires **K a multiple of 32** (two NVFP4 blocks), *not* the
-/// single 16-element block and *not* the 64-element 4-block scale atom. The sc-11040 packer pads
-/// `cols_padded` only to a multiple of 16, so an `in_features` in e.g. `[33,47]` packs to K=48 and
-/// is rejected by `check_nvfp4_alignment` with a clear message.
+/// single 16-element block or the 64-element 4-block scale atom. The dense packer pads to this
+/// same multiple.
 ///
 /// Lives outside `cuda_impl` (sc-20641) so the plan-time layout predicate — which must answer
 /// "would this layer's stored geometry be accepted?" on every build, including the Metal and CPU
@@ -329,8 +328,7 @@ mod cuda_impl {
         /// Cached device-resident **gather index** (`U32`) for the on-device NVFP4 activation
         /// quantizer (sc-11044), keyed by `(rows, n_blocks)`. For each byte offset in cuBLASLt's
         /// row-major scale-factor-atom layout it holds the source index into the row-major
-        /// `(row, 16-block)` scales — the inverse of the permutation `cublaslt_scale_layout` applies on
-        /// the host for a staged weight. Built once per activation shape (a small host loop) and reused so
+        /// `(row, 16-block)` scales — the shared offset in `Nvfp4Tensor::scale_offset_for`. Built once per activation shape (a small host loop) and reused so
         /// the per-forward activation quantize is pure on-device tensor math + one cached gather
         /// (`index_select`), never a host round-trip or an atomic scatter (sc-12207).
         nvfp4_act_scale_gather_idx:
@@ -853,7 +851,7 @@ mod cuda_impl {
         /// activation block scales into cuBLASLt's row-major scale-factor-atom layout, i.e.
         /// `out[dst] = sf_byte_padded[idx[dst]]`. `sf_byte_padded` is the logical `(row, 16-block)` scale
         /// in `row*n_blocks + blk` source order with a single zero appended at index `rows*n_blocks`.
-        /// This is the **inverse** of the host-side [`cublaslt_scale_layout`] swizzle (intra-atom
+        /// This uses the same host-side [`Nvfp4Tensor::scale_offset_for`] swizzle (intra-atom
         /// `((32,4),4):((16,4),1)`, **row-major** atom tiling `atom = k_atom + num_k_atoms · m_atom`);
         /// padding atoms (rows ≥ M or blocks ≥ n_blocks) index the appended zero so they decode to 0,
         /// matching the packer's zeroed padding. A gather over this permutation replaces the former
@@ -874,19 +872,12 @@ mod cuda_impl {
             let sf_rows = round_up_usize(rows, SF_ATOM_ROWS);
             let sf_cols = round_up_usize(n_blocks, SF_ATOM_COLS);
             let scales_len = sf_rows * sf_cols;
-            let num_k_atoms = sf_cols / SF_ATOM_COLS;
             // Padding atoms gather the appended zero at source index `rows*n_blocks`.
             let sentinel = (rows * n_blocks) as u32;
             let mut idx = vec![sentinel; scales_len];
             for r in 0..rows {
-                let m_atom = r / SF_ATOM_ROWS;
-                let mr = r % SF_ATOM_ROWS;
                 for blk in 0..n_blocks {
-                    let k_atom = blk / SF_ATOM_COLS;
-                    let kc = blk % SF_ATOM_COLS;
-                    let atom_index = k_atom + num_k_atoms * m_atom;
-                    let intra = (mr % 32) * 16 + (mr / 32) * 4 + kc;
-                    let dst = atom_index * (SF_ATOM_ROWS * SF_ATOM_COLS) + intra;
+                    let dst = Nvfp4Tensor::scale_offset_for(r, blk, sf_cols);
                     idx[dst] = (r * n_blocks + blk) as u32;
                 }
             }
@@ -2250,8 +2241,8 @@ mod cuda_impl {
         ///
         /// `sa_ptr` / `sb_ptr` are the A/B UE4M3 block-scale tensors in the CUTLASS
         /// `Sm1xxBlockScaledConfig` 128×4 swizzle the sc-11040 packer emits — cuBLASLt's `VEC16`
-        /// UE4M3 mode consumes them directly (handoff item (a): the packer's column-major atom tiling
-        /// is what this descriptor expects; validated on the live GPU by the round-trip test).
+        /// UE4M3 mode consumes them directly in row-major atom order, the layout previously
+        /// validated by the native round-trip test.
         #[allow(clippy::too_many_arguments)]
         unsafe fn run_nvfp4(
             &self,
@@ -2523,13 +2514,13 @@ mod cuda_impl {
         }
 
         /// The device UE4M3 block-scale buffer, in cuBLASLt's row-major scale-factor-atom layout
-        /// (see `cublaslt_scale_layout`), for kernels in this crate (sc-24136).
+        /// (see `Nvfp4Tensor::scale_offset_for`), for kernels in this crate (sc-24136).
         pub(crate) fn scales_slice(&self) -> &cudarc::driver::CudaSlice<u8> {
             &self.scales
         }
 
         /// Copy the staged **UE4M3 block-scale bytes** back to the host — the swizzled buffer exactly as
-        /// cuBLASLt reads it (see `cublaslt_scale_layout`, private to this module, for the offset of a
+        /// cuBLASLt reads it (see `Nvfp4Tensor::scale_offset_for` for the offset of a
         /// logical `(row, block)`).
         ///
         /// Byte-level test/debug support, deliberately not on any hot path. It exists because an
@@ -2564,16 +2555,7 @@ mod cuda_impl {
                 );
             }
             let packed = lt.stream.clone_htod(&t.packed).map_err(drv_err)?;
-            // Re-tile the UE4M3 block scales into the **row-major scale-factor-atom** order cuBLASLt's
-            // matrix-scale descriptor expects (sc-11039 handoff item (a), GPU-confirmed). The sc-11040
-            // packer emits the scales in *column-major* atom order (m-atom fastest); the two coincide
-            // when the operand has a single 128-row atom, but for >128 rows cuBLASLt reads the wrong
-            // atoms (round-trip rel-RMS jumps ~0.002 → ~0.082). We rebuild the buffer here by reading
-            // each logical `(row, block)` scale through the packer's own `scale_offset` (so this stays
-            // correct even if sc-11040 later flips its internal swizzle) and writing it at the
-            // row-major-atom offset. Follow-up (sc-11040): emit row-major natively and drop this shim.
-            let scales_dev = cublaslt_scale_layout(t);
-            let scales = lt.stream.clone_htod(&scales_dev).map_err(drv_err)?;
+            let scales = lt.stream.clone_htod(&t.scales).map_err(drv_err)?;
             Ok(Self {
                 packed,
                 scales,
@@ -2582,30 +2564,6 @@ mod cuda_impl {
                 global_scale: t.global_scale,
             })
         }
-    }
-
-    /// Rebuild a packed [`Nvfp4Tensor`]'s UE4M3 block scales into the **row-major scale-factor-atom**
-    /// layout cuBLASLt's `VEC16_UE4M3` block-scale mode consumes (sc-11039 handoff (a)). The intra-atom
-    /// swizzle `((32,4),4):((16,4),1)` (CUTLASS `Sm1xxBlockScaledConfig` SF atom) is unchanged — only
-    /// the tiling **across** atoms flips from the packer's column-major (m-atom fastest) to row-major
-    /// (k-atom fastest: `atom_index = k_atom + num_k_atoms * m_atom`). Reads logical scales through
-    /// [`Nvfp4Tensor::scale_offset`] so it is agnostic to the packer's internal order.
-    fn cublaslt_scale_layout(t: &Nvfp4Tensor) -> Vec<u8> {
-        let mut out = vec![0u8; t.scales.len()];
-        let num_k_atoms = t.sf_cols / SF_ATOM_COLS;
-        for r in 0..t.sf_rows {
-            for blk in 0..t.sf_cols {
-                let v = t.scales[t.scale_offset(r, blk)];
-                let m_atom = r / SF_ATOM_ROWS;
-                let k_atom = blk / SF_ATOM_COLS;
-                let atom_index = k_atom + num_k_atoms * m_atom;
-                let mr = r % SF_ATOM_ROWS;
-                let kc = blk % SF_ATOM_COLS;
-                let intra = (mr % 32) * 16 + (mr / 32) * 4 + kc;
-                out[atom_index * (SF_ATOM_ROWS * SF_ATOM_COLS) + intra] = v;
-            }
-        }
-        out
     }
 
     // ---- on-device NVFP4 activation-quantize primitives (sc-11044) ------------------------------
