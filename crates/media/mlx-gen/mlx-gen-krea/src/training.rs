@@ -1134,13 +1134,19 @@ fn compute_step_loss_grads(
             combine_step_loss(diffusion, aux_term).map_err(|e| Exception::custom(e.to_string()))?;
         Ok(vec![total, d_out, a_out])
     };
+    #[cfg(test)]
+    real_weight_repro::trace_dense_phase("before_value_and_grad");
     let mut vg = keyed_value_and_grad(loss_fn);
     let (val, grads) = vg(params.clone(), 0)?;
+    #[cfg(test)]
+    real_weight_repro::trace_dense_phase("after_value_and_grad");
     let losses = StepLosses {
         total: val[0].item::<f32>(),
         diffusion: diffusion_on.then(|| val[1].item::<f32>()),
         aux: aux_on.then(|| val[2].item::<f32>()),
     };
+    #[cfg(test)]
+    real_weight_repro::trace_dense_phase("after_scalar_loss");
     Ok((losses, grads))
 }
 
@@ -2113,6 +2119,135 @@ mod real_weight_repro {
             max_rel = max_rel.max(num.item::<f32>() / den);
         }
         max_rel
+    }
+
+    std::thread_local! {
+        static TRACE_DENSE_PHASES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Nominal train-loop boundaries. No extra synchronization or forward evaluation is inserted
+    /// into the traced function; the proof records MLX's active and peak counters at existing boundaries.
+    pub(super) fn trace_dense_phase(phase: &str) {
+        if TRACE_DENSE_PHASES.with(std::cell::Cell::get) {
+            eprintln!(
+                "KREA_DENSE_PHASE phase={phase} active_bytes={} peak_bytes={} limit_bytes={} recommended_bytes={:?}",
+                mlx_rs::memory::get_active_memory(),
+                mlx_rs::memory::get_peak_memory(),
+                mlx_rs::memory::get_memory_limit(),
+                mlx_gen::memory::recommended_working_set_bytes(),
+            );
+        }
+    }
+
+    /// Reproduce the original 256 x 384 portrait geometry (384 image tokens plus 64 caption
+    /// tokens). Use the production BF16 dense DiT, adapter and step math with a seeded latent and
+    /// detached caption feature batch, matching the train loop after its encoder is dropped.
+    fn dense_memory_fixture() -> (
+        Krea2Transformer,
+        TrainAdapter,
+        LoraParams,
+        Array,
+        Array,
+        Array,
+    ) {
+        let root = snapshot().expect("set KREA_RAW_DIR to the krea/Krea-2-Raw snapshot root");
+        let mut dit = load_transformer(&root).unwrap();
+        if dit.compute_dtype() != Dtype::Bfloat16 {
+            dit.cast_weights(Dtype::Bfloat16).unwrap();
+        }
+        assert!(!dit.is_quantized());
+        let cfg = TrainingConfig {
+            rank: 4,
+            ..Default::default()
+        };
+        let target_paths = resolve_target_paths(&dit, &cfg);
+        let (targets, params) = build_lora_targets(&mut dit, &target_paths, 4, 7).unwrap();
+        let x0 =
+            random::normal::<f32>(&[1, 16, 48, 32], None, None, Some(&random::key(1).unwrap()))
+                .unwrap();
+        let noise =
+            random::normal::<f32>(x0.shape(), None, None, Some(&random::key(2).unwrap())).unwrap();
+        let context = random::normal::<f32>(
+            &[1, 64, 12, 2560],
+            None,
+            None,
+            Some(&random::key(3).unwrap()),
+        )
+        .unwrap();
+        eval([&x0, &noise, &context]).unwrap();
+        eval(params.values()).unwrap();
+        dit.set_sdpa_checkpoint(true);
+        mlx_rs::memory::clear_cache();
+        mlx_rs::memory::reset_peak_memory();
+        TRACE_DENSE_PHASES.with(|enabled| enabled.set(true));
+        trace_dense_phase("loaded");
+        (
+            dit,
+            TrainAdapter::Lora { targets },
+            params,
+            x0,
+            context,
+            noise,
+        )
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_first_step_forward_only() {
+        let (mut dit, adapter, params, x0, context, noise) = dense_memory_fixture();
+        let (x_t, target) = flow_velocity_batch(&x0, &noise, 0.5).unwrap();
+        let x_t = x_t.as_dtype(Dtype::Bfloat16).unwrap();
+        adapter
+            .install_as(
+                &mut dit,
+                &params,
+                4.0,
+                4.0,
+                Some(Dtype::Bfloat16),
+                LOKR_DTYPE,
+            )
+            .unwrap();
+        let v = dit
+            .forward(&x_t, &Array::from_slice(&[0.5f32], &[1]), &context, None)
+            .unwrap();
+        trace_dense_phase("before_forward_loss");
+        let loss = reduce_loss(&subtract(&v, &target).unwrap(), None, false)
+            .unwrap()
+            .item::<f32>();
+        assert!(loss.is_finite());
+        trace_dense_phase("after_forward_loss");
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_forward_only");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_first_step_memory_phases() {
+        let (mut dit, adapter, params, x0, context, noise) = dense_memory_fixture();
+        let (loss, grads) = compute_loss_grads(
+            &mut dit,
+            &params,
+            &adapter,
+            4.0,
+            4.0,
+            &x0,
+            &context,
+            0.5,
+            &noise,
+            false,
+            None,
+            Dtype::Bfloat16,
+            Some(Dtype::Bfloat16),
+            None,
+        )
+        .unwrap();
+        assert!(loss.is_finite());
+        trace_dense_phase("before_gradient_evaluation");
+        eval(grads.values()).unwrap();
+        trace_dense_phase("after_gradient_evaluation");
+        assert!(!grads.is_empty());
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_memory_phases");
     }
 
     /// The real DiT's default target surface resolves to the single-stream block attention only:
