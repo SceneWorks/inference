@@ -1671,6 +1671,8 @@ pub struct ExportedFeatureApplicabilityV2 {
     pub hook_points: Vec<String>,
     pub memory_effect: ExportedFeatureMemoryEffectV2,
     pub reasons: Vec<ExportedFeatureRefusalV2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub conditioned_routes: BTreeMap<String, ExportedFeatureApplicabilityV2>,
 }
@@ -1735,6 +1737,7 @@ impl ExportedFeatureApplicabilityV2 {
                     message: r.message.clone(),
                 })
                 .collect(),
+            conditions: app.conditions.clone(),
             conditioned_routes: app
                 .conditioned_routes
                 .iter()

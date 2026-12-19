@@ -2340,6 +2340,9 @@ pub enum FeatureParameterDomain {
         max: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         default: Option<u32>,
+        /// The route's exact allowed values when its contract has a discrete domain.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        allowed_values: Option<&'static [u32]>,
     },
     /// Ordered list of denoise phases over one shared schedule.
     PhaseList {
@@ -2420,7 +2423,12 @@ impl FeatureParameterSchema {
                     }
                     obj
                 }
-                FeatureParameterDomain::IntegerRange { min, max, default } => {
+                FeatureParameterDomain::IntegerRange {
+                    min,
+                    max,
+                    default,
+                    allowed_values,
+                } => {
                     let mut obj = serde_json::json!({
                         "type": "integer_range",
                         "required": param.required,
@@ -2429,6 +2437,9 @@ impl FeatureParameterSchema {
                     });
                     if let Some(default) = default {
                         obj["default"] = serde_json::json!(default);
+                    }
+                    if let Some(values) = allowed_values {
+                        obj["allowed_values"] = serde_json::json!(values);
                     }
                     obj
                 }
@@ -2612,10 +2623,15 @@ pub struct FeatureRouteStructure {
     /// Whether this route structurally executes attention through the shared `AttentionOp`
     /// (R3 `bounded_attention` applicability precondition; `HOOK-4` / `BACK-2`).
     pub supports_bounded_attention: bool,
-    /// Largest streamable indexed block group count declared in `WeightPlan.blocks`
-    /// (`BlockLayout::IndexedBlocks { streamable: true, count, .. }`), or `None` when the route
-    /// declares no streamable block stack (R4 `block_residency` precondition; `HOOK-4` / `MEM-1`).
+    /// Largest window declared by the executable route memory contract, or the indexed
+    /// WeightPlan count for legacy routes without a memory contract.
     pub streamable_block_count: Option<u32>,
+    /// Exact window domain when a route-owned memory contract declares one.
+    pub block_residency_windows: Option<&'static [u32]>,
+    /// Structural reason a declarative route does not implement block residency.
+    pub block_residency_unavailable_reason: Option<&'static str>,
+    /// Load and checkpoint prerequisites attached to the route-owned block residency declaration.
+    pub block_residency_conditions: Vec<String>,
 }
 
 impl FeatureRouteStructure {
@@ -2910,6 +2926,9 @@ impl FeatureRouteStructure {
             tiling_law: None,
             supports_bounded_attention,
             streamable_block_count: None,
+            block_residency_windows: None,
+            block_residency_unavailable_reason: None,
+            block_residency_conditions: Vec::new(),
         }
     }
 }
@@ -3049,6 +3068,8 @@ pub struct FeatureApplicability {
     pub hook_points: Vec<HookPoint>,
     pub memory_effect: FeatureMemoryEffect,
     pub reasons: Vec<FeatureInapplicabilityReason>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub conditioned_routes: BTreeMap<String, FeatureApplicability>,
 }
@@ -3096,6 +3117,9 @@ impl FeatureApplicability {
                 .map(|(route_id, app)| (route_id.clone(), app.to_json()))
                 .collect();
             obj["conditioned_routes"] = serde_json::Value::Object(subroutes);
+        }
+        if !self.conditions.is_empty() {
+            obj["conditions"] = serde_json::json!(self.conditions);
         }
         obj
     }
@@ -3820,6 +3844,7 @@ pub trait FeatureSpec: Send + Sync {
             hook_points,
             memory_effect: self.memory_effect(),
             reasons,
+            conditions: self.applicability_conditions(route),
             conditioned_routes: BTreeMap::new(),
         }
     }
@@ -3829,6 +3854,11 @@ pub trait FeatureSpec: Send + Sync {
         &self,
         route: &FeatureRouteStructure,
     ) -> Vec<FeatureInapplicabilityReason>;
+
+    /// Additional load or artifact prerequisites for otherwise applicable structural features.
+    fn applicability_conditions(&self, _route: &FeatureRouteStructure) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Validate parameters and rewrite `plan` in place during deterministic composition (HOOK-3).
     fn rewrite_plan(
@@ -4660,6 +4690,7 @@ impl FeatureSpec for HiresFixFeature {
                         min: 1,
                         max: 1000,
                         default: Some(12),
+                        allowed_values: None,
                     },
                     description: "Pass-1 executed denoise steps",
                 },
@@ -5792,6 +5823,7 @@ impl FeatureSpec for BoundedDecodeFeature {
                         min: min_edge,
                         max: max_edge,
                         default: Some(default_edge),
+                        allowed_values: None,
                     },
                     description:
                         "Output-pixel spatial tile edge aligned to TilingLaw::tile_step_px",
@@ -5803,6 +5835,7 @@ impl FeatureSpec for BoundedDecodeFeature {
                         min: min_overlap,
                         max: max_edge.saturating_sub(1),
                         default: Some(default_overlap),
+                        allowed_values: None,
                     },
                     description: "Output-pixel tile overlap bounded by TilingLaw::overlap_px",
                 },
@@ -5947,6 +5980,7 @@ impl FeatureSpec for BoundedAttentionFeature {
                     min: 1,
                     max: u32::MAX,
                     default: Some(CONSTRAINED_ATTN_SCORES_BUDGET as u32),
+                    allowed_values: None,
                 },
                 description:
                     "Maximum attention score elements per AttentionOp chunk (e.g. 64 Mi elements)",
@@ -6045,7 +6079,7 @@ impl FeatureSpec for BoundedAttentionFeature {
 
 /// `"block_residency"` (`FeatureClass::Equivalent`, version 1):
 /// Quality-preserving R4 bounded transformer block-window residency owned by `BlockStack` and
-/// declared via `WeightPlan.blocks` (`SW-7009` / `MEM-1` / `MEM-4` / `HOOK-4`).
+/// declared by the route memory contract (`SW-7009` / `MEM-1` / `MEM-4` / `HOOK-4`).
 /// Guaranteed equivalent to fully resident execution; never alters quantization tiers or recipes.
 pub struct BlockResidencyFeature;
 
@@ -6067,7 +6101,15 @@ impl FeatureSpec for BlockResidencyFeature {
         FeatureClass::Equivalent
     }
 
+    fn applicability_conditions(&self, route: &FeatureRouteStructure) -> Vec<String> {
+        route.block_residency_conditions.clone()
+    }
+
     fn parameter_schema(&self, route: Option<&FeatureRouteStructure>) -> FeatureParameterSchema {
+        let allowed_values = route.and_then(|r| r.block_residency_windows);
+        let min_window = allowed_values
+            .and_then(|values| values.iter().copied().min())
+            .unwrap_or(1);
         let max_window = route
             .and_then(|r| r.streamable_block_count)
             .unwrap_or(64)
@@ -6078,9 +6120,10 @@ impl FeatureSpec for BlockResidencyFeature {
                 name: "window_size",
                 required: true,
                 domain: FeatureParameterDomain::IntegerRange {
-                    min: 1,
+                    min: min_window,
                     max: max_window,
-                    default: Some(1),
+                    default: Some(min_window),
+                    allowed_values,
                 },
                 description:
                     "Consecutive transformer blocks materialized per BlockStack residency window",
@@ -6138,8 +6181,11 @@ impl FeatureSpec for BlockResidencyFeature {
             reasons.push(FeatureInapplicabilityReason {
                 code: FeatureInapplicabilityCode::MissingStreamableBlockLayout,
                 message: format!(
-                    "route '{}' does not declare a streamable indexed block layout in WeightPlan.blocks",
-                    route.route_id
+                    "route '{}': {}",
+                    route.route_id,
+                    route
+                        .block_residency_unavailable_reason
+                        .unwrap_or("route does not declare a streamable block layout"),
                 ),
             });
         }
@@ -6159,7 +6205,7 @@ impl FeatureSpec for BlockResidencyFeature {
         };
         let max_blocks = route.streamable_block_count.ok_or_else(|| {
             Error::Unsupported(format!(
-                "{}: block_residency requires a streamable indexed block layout",
+                "{}: block_residency requires a streamable block layout",
                 route.route_id
             ))
         })?;
@@ -6168,6 +6214,14 @@ impl FeatureSpec for BlockResidencyFeature {
                 "{}: block_residency window_size {} outside legal range 1..={max_blocks}",
                 route.route_id, window_size
             )));
+        }
+        if let Some(windows) = route.block_residency_windows {
+            if !windows.contains(window_size) {
+                return Err(Error::Unsupported(format!(
+                    "{}: block_residency window_size {} is not in the declared domain {:?}",
+                    route.route_id, window_size, windows
+                )));
+            }
         }
         for pass in &mut plan.passes {
             pass.block_residency = Some(ComposedBlockResidencyConfig {
@@ -6222,6 +6276,7 @@ impl FeatureSpec for HeadChunkedAttentionFeature {
                     min: 1,
                     max: 256,
                     default: Some(Self::DEFAULT_HEAD_CHUNK_SIZE),
+                    allowed_values: None,
                 },
                 description: "Complete attention heads evaluated per AttentionOp chunk (reduces peak score/workspace memory by ~1 / head_chunks)",
             }],
@@ -6922,6 +6977,9 @@ mod tests {
             tiling_law: Some(crate::latent_codec::KL2D_16CH_TILING_LAW),
             supports_bounded_attention: true,
             streamable_block_count: Some(50),
+            block_residency_windows: None,
+            block_residency_unavailable_reason: None,
+            block_residency_conditions: Vec::new(),
         }
     }
 
