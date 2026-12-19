@@ -132,7 +132,10 @@ fn clean(spec: &LoadSpec) -> bool {
 pub(crate) fn structurally_streamable(spec: &LoadSpec) -> bool {
     spec.offload_policy == OffloadPolicy::Sequential
         && spec.load_shape == LoadShape::DeferredMaterialization
-        && spec.quantize.is_none()
+        && matches!(
+            spec.quantize,
+            None | Some(mlx_gen::Quant::Q4 | mlx_gen::Quant::Q8)
+        )
         && clean(spec)
         && matches!(spec.weights, mlx_gen::WeightsSource::Dir(_))
 }
@@ -195,7 +198,9 @@ pub(crate) fn memory_contract_spec(variant: Sd3Variant) -> gen_core::RouteMemory
             require_streamable_weight_plan: false,
             overlay_policy: gen_core::RouteWindowOverlayPolicy::DisallowAllOverlays,
             withheld_reason: None,
-            dense_only: true,
+            // The product Q4/Q8 artifacts already contain packed blocks. Production admission
+            // independently verifies the requested packing against the on-disk tensor headers.
+            dense_only: false,
         },
         additional_prerequisites: SD3_ADDITIONAL_PREREQUISITES,
         default_engagement_exclusions: &[],
@@ -855,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn rung_four_is_declared_only_on_the_sequential_deferred_dense_selector() {
+    fn rung_four_is_declared_only_on_the_sequential_deferred_tier_selectors() {
         for provider in PROVIDERS {
             for offload_policy in [OffloadPolicy::Resident, OffloadPolicy::Sequential] {
                 for load_shape in [
@@ -868,11 +873,10 @@ mod tests {
                             .with_load_shape(load_shape);
                         spec.quantize = quant;
                         let contract = weights_free_contract(provider, &spec).unwrap();
-                        // Block windows materialize dense on-disk tensors; SD3.5 has no packed
-                        // per-block path, so a Q4/Q8 load can never stream.
+                        // The structural registry surface includes shipped packed tiers, while
+                        // production admission additionally verifies the exact artifact packing.
                         let expected = offload_policy == OffloadPolicy::Sequential
-                            && load_shape == LoadShape::DeferredMaterialization
-                            && quant.is_none();
+                            && load_shape == LoadShape::DeferredMaterialization;
                         assert_eq!(
                             contract
                                 .capability(MemoryStrategy::BoundedTransformerResidency)
@@ -1045,6 +1049,46 @@ mod tests {
             spec = spec.with_quant(quant);
         }
         spec
+    }
+
+    #[test]
+    fn prepacked_window_admission_matches_the_requested_quantized_artifact() {
+        for provider in PROVIDERS {
+            for (tier, quant, wrong) in [
+                ("q4", mlx_gen::Quant::Q4, mlx_gen::Quant::Q8),
+                ("q8", mlx_gen::Quant::Q8, mlx_gen::Quant::Q4),
+            ] {
+                let (_temp, root) = turnkey_fixture(provider, tier);
+                let matching = streamable_spec(&root).with_quant(quant);
+                assert!(
+                    crate::artifact_inventory::stream_inventory(provider, &matching)
+                        .unwrap()
+                        .is_some()
+                );
+                assert_eq!(
+                    contract_for(provider, &matching)
+                        .unwrap()
+                        .capability(MemoryStrategy::BoundedTransformerResidency)
+                        .unwrap()
+                        .support,
+                    MemoryStrategySupport::Implemented
+                );
+                let crossed = streamable_spec(&root).with_quant(wrong);
+                assert!(
+                    crate::artifact_inventory::stream_inventory(provider, &crossed)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    contract_for(provider, &crossed)
+                        .unwrap()
+                        .capability(MemoryStrategy::BoundedTransformerResidency)
+                        .unwrap()
+                        .support,
+                    MemoryStrategySupport::Missing
+                );
+            }
+        }
     }
 
     /// sc-22730 (epic sc-22723, E1 measurable / E4 production loader): every shipped SD3.5 turnkey
@@ -1316,7 +1360,7 @@ mod tests {
                 streamable_spec(snapshot.path()).with_load_shape(LoadShape::EagerMaterialization),
             ),
             (
-                "quantized load",
+                "requested runtime quantization on an unproven dense source",
                 streamable_spec(snapshot.path()).with_quant(mlx_gen::Quant::Q4),
             ),
         ];
@@ -1369,7 +1413,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let arch = variant.arch();
-            let stream = crate::residency::Sd3BlockStream::new(inventory, arch);
+            let stream = crate::residency::Sd3BlockStream::new(inventory, arch, None);
             assert_eq!(stream.blocks(), blocks, "{}", variant.id());
             assert_eq!(arch.num_heads, heads, "{}", variant.id());
             assert_eq!(

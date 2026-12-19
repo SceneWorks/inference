@@ -584,6 +584,17 @@ pub(crate) fn stream_inventory(
     if !crate::memory_strategy::structurally_streamable(spec) {
         return Ok(None);
     }
+    // `Some(Q4/Q8)` may mean load-time quantization or the selected prepacked tier. Only the
+    // actual matching on-disk tier guarantees a bounded packed load; a dense/crossed/malformed
+    // source retains the historical non-streamed load instead of promising a window it cannot price.
+    if let Some(requested) = spec.quantize {
+        let WeightsSource::Dir(root) = &spec.weights else {
+            return Ok(None);
+        };
+        if !matches!(packed_transformer_tier(root), Ok(Some(on_disk)) if on_disk == requested) {
+            return Ok(None);
+        }
+    }
     if let Some(exact) = calibrated_inventory(provider_id, spec)? {
         return Ok(Some(exact));
     }

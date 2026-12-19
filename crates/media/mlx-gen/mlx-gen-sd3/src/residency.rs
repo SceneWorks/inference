@@ -1,7 +1,7 @@
 //! Reopenable one-block windows for the SD3.5 MMDiT.
 
 use mlx_gen::weights::Weights;
-use mlx_gen::{Error, Result};
+use mlx_gen::{Error, Quant, Result};
 
 use crate::config::Sd3Arch;
 use crate::transformer::JointBlock;
@@ -10,14 +10,20 @@ use crate::transformer::JointBlock;
 pub(crate) struct Sd3BlockStream {
     inventory: crate::artifact_inventory::Sd3ArtifactInventory,
     arch: Sd3Arch,
+    quantize: Option<Quant>,
 }
 
 impl Sd3BlockStream {
     pub(crate) fn new(
         inventory: crate::artifact_inventory::Sd3ArtifactInventory,
         arch: Sd3Arch,
+        quantize: Option<Quant>,
     ) -> Self {
-        Self { inventory, arch }
+        Self {
+            inventory,
+            arch,
+            quantize,
+        }
     }
 
     pub(crate) fn blocks(&self) -> usize {
@@ -42,7 +48,7 @@ impl Sd3BlockStream {
                 self.blocks()
             )));
         }
-        let block = JointBlock::from_weights(
+        let mut block = JointBlock::from_weights(
             weights,
             index,
             index + 1 == self.blocks(),
@@ -50,6 +56,11 @@ impl Sd3BlockStream {
             self.arch.num_heads as i32,
             self.arch.head_dim as i32,
         )?;
+        // Same additive quantization policy as the resident loader: already-packed linears are
+        // left untouched and any eligible dense members are converted within the one-block window.
+        if let Some(quant) = self.quantize {
+            block.quantize(quant.bits())?;
+        }
         weights.remove_accessed();
         Ok(block)
     }
