@@ -854,22 +854,24 @@ fn perceptual_footprint_gb(cfg: &TrainingConfig, edge: u32, entries: usize) -> f
     )
 }
 
-/// Number of caption tokens assumed by the pre-flight projection (a representative length; the unified
-/// sequence is `img_len + cap_len`, and `img_len = (edge/16)²` dominates).
-const PREFLIGHT_TXT_TOKENS: f64 = 64.0;
+/// Bound the caption block by the same maximum the tokenizer admits. A long valid caption
+/// must not be priced as the 64-token caption used in the diagnostic.
+const PREFLIGHT_TXT_TOKENS: f64 = crate::text_encoder::tokenizer::MAX_TEXT_TOKENS as f64;
 
-/// Projected DENSE (non-block-checkpointed) first-step peak memory, in GB, as a function of the unified
+/// Projected DENSE (non-block-checkpointed) first-step peak memory, in GiB, as a function of the unified
 /// token count `s = img_len + cap_len`, for the 12B Krea DiT. The structure follows the z-image/Lens
-/// `weights + linear·s + quad·s²` decomposition: the constant is the resident DiT base (bf16 ~24 GB /
-/// f32 ~48 GB; the 4B encoder is freed before the train loop), the linear term is the per-token
-/// activations across the 28 single-stream blocks, and the quadratic term is the seq² attention
-/// transient — demoted to a single block's backward transient by the always-on SDPA-segment
+/// `fixed + linear·s + quad·s²` decomposition: the constant includes the resident DiT and the
+/// observed dense first-step working set that the former weights-only baseline omitted. The linear
+/// term is the per-token activations across the 28 single-stream blocks, and the quadratic term
+/// is the seq² attention transient — demoted to a single block's backward transient by the always-on SDPA-segment
 /// checkpointing.
 ///
-/// **These constants are a CONSERVATIVE INITIAL ESTIMATE** (the DiT is larger per-layer than Lens, so
-/// its curve is not reused) — they err toward refusing borderline runs (recommending Gradient
-/// Checkpointing) rather than allowing a SIGKILL, and are to be refit from the real-weight
-/// `first_step_sweep` harness in `tests/`. `projection_is_monotonic_and_conservative` pins the shape.
+/// SW-7191: actual dense BF16 runs stopped at footprint samples up to 74.46 GiB on a 128 GiB
+/// Mac (44307090811); the current shipped tier crossed 66.75 GiB while materializing the scalar
+/// loss (50461486067). Neither observed a complete step. Reserve a further resident DiT's worth
+/// of memory for the unobserved tail, then retain the existing increasing activation terms.
+/// This is a conservative admission estimate, not a measured terminal peak. A full dense sweep
+/// can refine it without changing the checkpointed resident baseline.
 fn projected_dense_peak_gb(s: f64, bf16: bool) -> f64 {
     if bf16 {
         PREFLIGHT_BF16.0 + PREFLIGHT_BF16.1 * s + PREFLIGHT_BF16.2 * s * s
@@ -878,14 +880,15 @@ fn projected_dense_peak_gb(s: f64, bf16: bool) -> f64 {
     }
 }
 
-/// `(weights, linear, quad)` conservative initial constants for [`projected_dense_peak_gb`]. Refit both
-/// tuples from the real-weight `first_step_sweep` once measured (see `tests/`).
-const PREFLIGHT_F32: (f64, f64, f64) = (48.0, 1.20e-2, 3.0e-7);
-const PREFLIGHT_BF16: (f64, f64, f64) = (24.0, 6.0e-3, 1.5e-7);
+/// `(fixed, linear, quad)` admission estimates in GiB. The BF16 fixed term rounds the
+/// observed 74.46 GiB lower bound plus ~24.98 GiB resident pre-step allocation upward; F32
+/// conservatively doubles the BF16 estimate as previously assumed for dtype scaling.
+const PREFLIGHT_BF16: (f64, f64, f64) = (100.0, 6.0e-3, 1.5e-7);
+const PREFLIGHT_F32: (f64, f64, f64) = (200.0, 1.20e-2, 3.0e-7);
 
 /// Refuse a run whose dense first step would exceed this machine's memory budget (and thus get
-/// SIGKILLed), returning a catchable, actionable error instead. The budget is MLX's own reported memory
-/// limit (≈ the device's recommended working set). Only consulted when gradient checkpointing is OFF.
+/// SIGKILLed), returning a catchable, actionable error instead. Dense admission uses the smaller
+/// of MLX's allocator limit and Metal's recommended working set when available.
 ///
 /// Epic 2123 E7 (sc-24830): `extra_gb` is the training-time auxiliary models' footprint
 /// ([`perceptual_footprint_gb`]); with it the guard also runs with gradient checkpointing on
@@ -897,15 +900,26 @@ fn preflight_memory_guard(
     extra_gb: f64,
     checkpointed: bool,
 ) -> Result<()> {
-    let budget_gb = get_memory_limit() as f64 / (1024.0 * 1024.0 * 1024.0);
+    let limit = get_memory_limit() as u64;
+    // The MLX allocator can allow more than Metal's recommended working set on unified memory.
+    // Dense admission must respect both. Preserve the checkpointed aux-only guard's prior budget.
+    let budget = if checkpointed {
+        limit
+    } else {
+        mlx_gen::memory::recommended_working_set_bytes().map_or(limit, |bytes| limit.min(bytes))
+    };
+    let budget_gb = budget as f64 / (1024.0 * 1024.0 * 1024.0);
     check_preflight_budget_with(cfg, edge, bf16, budget_gb, extra_gb, checkpointed)
 }
 
-/// The checkpointed DiT baseline the auxiliary-model guard stacks on: the resident-base term of
-/// [`projected_dense_peak_gb`] (block checkpointing removes most of the activation terms; the
-/// base weights stay). A lower bound.
+/// The checkpointed DiT baseline the auxiliary-model guard stacks on: the resident weights-only
+/// estimate. The dense admission estimate includes a separate first-step working-set allowance.
 fn checkpointed_baseline_gb(bf16: bool) -> f64 {
-    projected_dense_peak_gb(0.0, bf16)
+    if bf16 {
+        24.0
+    } else {
+        48.0
+    }
 }
 
 /// The preflight verdict with the auxiliary models' `extra_gb` on top of the DiT projection
@@ -938,7 +952,7 @@ fn check_preflight_budget_with(
 
 /// The pure guard logic (no MLX global state, so it is unit-testable): refuse if the projected dense
 /// first-step peak exceeds `budget_gb × 0.85`. `edge` is the bucketed training edge; the unified token
-/// count is `(edge/16)²` (latent /8, patch 2) plus a representative caption block.
+/// count is `(edge/16)²` (latent /8, patch 2) plus the maximum caption block.
 #[cfg(test)]
 fn check_preflight_budget(edge: u32, bf16: bool, budget_gb: f64) -> Result<()> {
     check_preflight_budget_extra(edge, bf16, budget_gb, 0.0)
@@ -957,12 +971,11 @@ fn check_preflight_budget_extra(
     let safe = budget_gb * 0.85;
     if projected > safe {
         return Err(format!(
-            "krea trainer: a dense first training step at resolution {edge} needs ~{projected:.0} GB \
-             (the forward working set materializes in one allocation), exceeding this machine's \
-             ~{safe:.0} GB safe budget ({budget_gb:.0} GB MLX limit × 0.85). Without mitigation the OS \
-             would hard-kill the worker (SIGKILL) at the first step with no recoverable error. Enable \
-             Gradient Checkpointing (recomputes block activations in the backward) or reduce the \
-             training resolution."
+            "krea trainer: a dense first training step at resolution {edge} requires a conservative \
+             admission estimate of {projected:.0} GiB, exceeding this machine's {safe:.0} GiB safe \
+             budget ({budget_gb:.0} GiB device limit × 0.85). Dense loss/gradient materialization \
+             can exhaust unified memory. Enable Gradient Checkpointing for LoRA (recomputes block activations \
+             in the backward), or use a device with enough memory for the selected resolution."
         )
         .into());
     }
@@ -1694,9 +1707,17 @@ mod tests {
             err.contains("512"),
             "error should name the resolution: {err}"
         );
-        // A 128 GB-class budget (safe ≈ 108 GB) comfortably fits dense 512 in both dtypes.
-        assert!(check_preflight_budget(512, true, 128.0).is_ok());
-        assert!(check_preflight_budget(512, false, 128.0).is_ok());
+        // The actual 128 GiB reference Mac reported a 115,448,725,504-byte Metal recommended
+        // working set. Even the original 256 edge must now refuse the unqualified dense path.
+        let reference_budget = 115_448_725_504.0 / (1024.0 * 1024.0 * 1024.0);
+        for bf16 in [false, true] {
+            let err = check_preflight_budget(256, bf16, reference_budget)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Gradient Checkpointing"), "{err}");
+        }
+        assert!(check_preflight_budget(512, true, 192.0).is_ok());
+        assert!(check_preflight_budget(512, false, 320.0).is_ok());
     }
 
     #[test]
@@ -1722,10 +1743,10 @@ mod tests {
         let edges = bucket_edges(&cfg);
         assert_eq!(edges, vec![512, 1024]);
         assert_eq!(largest_edge(&edges), 1024);
-        // A 48 GB-class budget (safe ≈ 40.8 GB): dense bf16 fits 512 (~31 GB) but not 1024 (~52 GB) —
-        // so the bucketed run is refused even though `resolution` alone would pass.
-        assert!(check_preflight_budget(512, true, 48.0).is_ok());
-        assert!(check_preflight_budget(largest_edge(&edges), true, 48.0).is_err());
+        // A synthetic 144 GiB device budget (safe 122.4 GiB): the refitted dense estimate admits
+        // 512 but refuses 1024, so the largest bucket still determines the guard's decision.
+        assert!(check_preflight_budget(512, true, 144.0).is_ok());
+        assert!(check_preflight_budget(largest_edge(&edges), true, 144.0).is_err());
     }
 
     #[test]
@@ -1744,15 +1765,23 @@ mod tests {
     #[test]
     fn projection_is_monotonic_and_conservative() {
         // Monotonic increasing in token count, in both dtypes; bf16 below f32 (half the weights +
-        // activations). s for edge 512/768/1024 = (edge/16)² + 64.
+        // activations). s for edge 512/768/1024 = (edge/16)² + maximum caption length.
         for bf16 in [false, true] {
-            let (s512, s768, s1024) = (1088.0, 2368.0, 4160.0);
+            let (s512, s768, s1024) = (
+                1024.0 + PREFLIGHT_TXT_TOKENS,
+                2304.0 + PREFLIGHT_TXT_TOKENS,
+                4096.0 + PREFLIGHT_TXT_TOKENS,
+            );
             assert!(projected_dense_peak_gb(s512, bf16) < projected_dense_peak_gb(s768, bf16));
             assert!(projected_dense_peak_gb(s768, bf16) < projected_dense_peak_gb(s1024, bf16));
         }
-        assert!(projected_dense_peak_gb(4160.0, true) < projected_dense_peak_gb(4160.0, false));
-        // The bf16 base (no tokens) is ~the resident DiT weights (≥ 20 GB) — the floor the guard adds to.
-        assert!(projected_dense_peak_gb(0.0, true) >= 20.0);
+        let tokens = 4096.0 + PREFLIGHT_TXT_TOKENS;
+        assert!(projected_dense_peak_gb(tokens, true) < projected_dense_peak_gb(tokens, false));
+        // A sampled dense run exceeded 74 GiB without reaching the terminal peak; the admission
+        // estimate holds the additional resident allowance while checkpointed pricing stays separate.
+        assert_eq!(projected_dense_peak_gb(0.0, true), 100.0);
+        assert_eq!(checkpointed_baseline_gb(true), 24.0);
+        assert_eq!(checkpointed_baseline_gb(false), 48.0);
     }
 
     /// sc-24828: the subject-mask weight reaches BOTH backward paths (dense + block-checkpointed) of
@@ -2251,6 +2280,71 @@ mod real_weight_repro {
         assert!(!grads.is_empty());
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_memory_phases");
+    }
+
+    /// SW-7191: use the public lazy trainer, real shipped BF16 weights, and the original portrait
+    /// request on the 128 GiB reference class. The production preflight must refuse before caching
+    /// the dataset or entering the dense step, with no adapter output.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_first_step_refused_before_caching() {
+        let root = PathBuf::from(
+            std::env::var_os("KREA_DENSE_MEMORY_DIR")
+                .expect("set KREA_DENSE_MEMORY_DIR to the shipped Krea Raw BF16 tier"),
+        );
+        let recommended = mlx_gen::memory::recommended_working_set_bytes()
+            .expect("real reference Metal working set");
+        assert!((100 * 1024 * 1024 * 1024..=128 * 1024 * 1024 * 1024).contains(&recommended));
+        let tmp = tempfile::tempdir().unwrap();
+        let image_path = tmp.path().join("portrait.png");
+        image::RgbImage::from_fn(256, 384, |_, y| {
+            image::Rgb([[40, 80, 200], [235, 225, 200], [40, 160, 70]][(y / 128) as usize])
+        })
+        .save(&image_path)
+        .unwrap();
+        let mut trainer = load_trainer(&LoadSpec::new(WeightsSource::Dir(root))).unwrap();
+        let req = TrainingRequest {
+            items: vec![mlx_gen::TrainingItem {
+                image_path,
+                caption: "a blue, cream and green banded swatch".into(),
+                control_image_path: None,
+                model_options: Default::default(),
+                reference_image_paths: Vec::new(),
+                subject_mask_path: None,
+            }],
+            config: TrainingConfig {
+                rank: 4,
+                alpha: 4.0,
+                resolution: 256,
+                steps: 1,
+                network_type: NetworkType::Lora,
+                gradient_checkpointing: false,
+                ..Default::default()
+            },
+            output_dir: tmp.path().to_path_buf(),
+            file_name: "krea_dense_must_refuse.safetensors".into(),
+            trigger_words: vec!["swatch".into()],
+            cancel: mlx_gen::CancelFlag::new(),
+        };
+        let mut saw_preparing = false;
+        let mut saw_loading_or_training = false;
+        let error = trainer
+            .train(&req, &mut |progress| match progress {
+                TrainingProgress::Preparing => saw_preparing = true,
+                TrainingProgress::LoadingModel | TrainingProgress::Training { .. } => {
+                    saw_loading_or_training = true;
+                }
+                _ => {}
+            })
+            .expect_err("dense preflight must refuse on the reference Mac")
+            .to_string();
+        assert!(error.contains("dense first training step"), "{error}");
+        assert!(error.contains("Gradient Checkpointing"), "{error}");
+        assert!(saw_preparing && !saw_loading_or_training);
+        assert!(!tmp.path().join(&req.file_name).exists());
+        eprintln!("KREA_DENSE_PREFLIGHT refused recommended_bytes={recommended} error={error}");
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_refused_before_caching");
     }
 
     /// The real DiT's default target surface resolves to the single-stream block attention only:
