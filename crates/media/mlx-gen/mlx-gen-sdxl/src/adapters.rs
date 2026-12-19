@@ -1725,6 +1725,96 @@ pub(crate) fn apply_sdxl_adapters_in_key_order_for_test(
     apply_sdxl_adapters_with_impl(unet, specs, coverage, Some(orders))
 }
 
+/// Bind the shared ordered loader to SDXL's selected adapter surface. Diffusers names the two
+/// GEGLU inputs as one fused projection; the actual U-Net stores those linears separately.
+struct SdxlOrderedHost<'a> {
+    unet: &'a mut UNet2DConditionModel,
+    paths: std::collections::BTreeSet<String>,
+}
+
+impl AdaptableHost for SdxlOrderedHost<'_> {
+    fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear> {
+        if !self.paths.contains(&path.join(".")) {
+            return None;
+        }
+        self.unet.adaptable_mut(path)
+    }
+
+    fn adaptable_conv_mut(
+        &mut self,
+        path: &[&str],
+    ) -> Option<&mut mlx_gen::adapters::AdaptableConv2d> {
+        if !self.paths.contains(&path.join(".")) {
+            return None;
+        }
+        self.unet.adaptable_conv_mut(path)
+    }
+
+    fn adaptable_paths(&self) -> Vec<String> {
+        self.paths.iter().cloned().collect()
+    }
+}
+
+fn apply_sdxl_ordered_adapters(
+    unet: &mut UNet2DConditionModel,
+    specs: &[AdapterSpec],
+    coverage: LoraCoverage,
+    mut surface: mlx_gen::gen_core::AdapterSurface,
+) -> Result<SdxlLoraReport> {
+    use mlx_gen::gen_core::adapter_routing::{
+        AdapterAliasRule, AdapterRowSlice, FusedAdapterOutput,
+    };
+
+    let paths = match coverage {
+        LoraCoverage::Vendored => unet.lora_target_paths(),
+        LoraCoverage::Complete => {
+            let mut paths = unet.lora_target_paths_complete();
+            paths.extend(unet.conv_target_paths());
+            paths
+        }
+    };
+    let aliases = &mut surface
+        .routing
+        .as_mut()
+        .ok_or_else(|| Error::Msg("SDXL ordered adapter route has no aliases".into()))?
+        .alias_table
+        .rules;
+    let mut host_paths: std::collections::BTreeSet<_> = paths.iter().cloned().collect();
+    for path in paths {
+        let outputs = if let Some(prefix) = path.strip_suffix(".ff.net.0.proj") {
+            (0..2)
+                .map(|index| {
+                    FusedAdapterOutput::sliced(
+                        format!("{prefix}.ff.linear{}", index + 1),
+                        AdapterRowSlice::EqualChunk { count: 2, index },
+                        None,
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else if let Some(prefix) = path.strip_suffix(".ff.net.2") {
+            vec![FusedAdapterOutput::rename(format!("{prefix}.ff.linear3"))]
+        } else {
+            continue;
+        };
+        host_paths.extend(outputs.iter().map(|output| output.target_module.clone()));
+        aliases.push(AdapterAliasRule::FusedRowSplit {
+            source_stem: path,
+            outputs,
+        });
+    }
+    let mut host = SdxlOrderedHost {
+        unet,
+        paths: host_paths,
+    };
+    let (_, report) = mlx_gen::adapters::loader::apply_adapters_with_policy(
+        &mut host, &surface, "sdxl", specs, false,
+    )?;
+    Ok(SdxlLoraReport {
+        merged: report.applied,
+        skipped_keys: report.unmatched_paths.len() + report.diff_patch_unapplied.len(),
+    })
+}
+
 fn apply_sdxl_adapters_with_impl(
     unet: &mut UNet2DConditionModel,
     specs: &[AdapterSpec],
@@ -1735,8 +1825,11 @@ fn apply_sdxl_adapters_with_impl(
         return Ok(SdxlLoraReport::default());
     }
     let surface = crate::model::route_sdxl().structure.adapters;
-    let _plan =
+    let plan =
         mlx_gen::adapters::loader::enforce_adapter_install_policy(&surface, "sdxl", specs, false)?;
+    if plan.ordered_fold.requires_strict_order {
+        return apply_sdxl_ordered_adapters(unet, specs, coverage, surface);
+    }
     // LoKr is always merged against the vendored-equivalent surface; LoRA uses the coverage table.
     // The complete LoRA table also carries the conv-layer stems (sc-2919) so kohya conv keys
     // (`lora_unet_..._conv1`, `..._downsamplers_0_conv`, `conv_in`, …) resolve to a dotted path and
@@ -3412,6 +3505,86 @@ fn factor_semantic_facts(factors: &HeaderFactors<'_>) -> Result<serde_json::Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_sdxl_dora_updates_dense_attention_and_fused_geglu_halves() {
+        use crate::test_support::{tiny_unet_config, tiny_unet_weights};
+
+        let cfg = tiny_unet_config();
+        let weights = tiny_unet_weights(42).unwrap();
+        let mut unet = UNet2DConditionModel::from_weights(&weights, &cfg).unwrap();
+        let q = "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q";
+        let ff = "down_blocks.1.attentions.0.transformer_blocks.0.ff";
+        let ff1 = format!("{ff}.linear1");
+        let ff2 = format!("{ff}.linear2");
+        let mut populate_base = |path: &str| {
+            let linear = unet
+                .adaptable_mut(&path.split('.').collect::<Vec<_>>())
+                .unwrap();
+            let shape = linear.base_shape();
+            let values = vec![1.0f32; (shape[0] * shape[1]) as usize];
+            *linear = AdaptableLinear::dense(Array::from_slice(&values, &shape), None);
+            shape
+        };
+        let q_shape = populate_base(q);
+        let ff_shape = populate_base(&ff1);
+        assert_eq!(ff_shape, populate_base(&ff2));
+        let down_q = mlx_rs::ops::zeros::<f32>(&[1, q_shape[1]]).unwrap();
+        let up_q = mlx_rs::ops::zeros::<f32>(&[q_shape[0], 1]).unwrap();
+        let magnitude_q = Array::from_slice(
+            &vec![2.0 * (q_shape[1] as f32).sqrt(); q_shape[0] as usize],
+            &[q_shape[0]],
+        );
+        let down_ff = mlx_rs::ops::zeros::<f32>(&[1, ff_shape[1]]).unwrap();
+        let up_ff = mlx_rs::ops::zeros::<f32>(&[2 * ff_shape[0], 1]).unwrap();
+        let norm_ff = (ff_shape[1] as f32).sqrt();
+        let mut magnitude = vec![3.0 * norm_ff; ff_shape[0] as usize];
+        magnitude.extend(vec![4.0 * norm_ff; ff_shape[0] as usize]);
+        let magnitude_ff = Array::from_slice(&magnitude, &[2 * ff_shape[0]]);
+        let q_key = format!("base_model.model.unet.{q}");
+        let ff_key = format!("lora_unet_{}_net_0_proj", ff.replace('.', "_"));
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sdxl_dora.safetensors");
+        let entries = [
+            (format!("{q_key}.lora_A.weight"), &down_q),
+            (format!("{q_key}.lora_B.weight"), &up_q),
+            (format!("{q_key}.lora_magnitude_vector"), &magnitude_q),
+            (format!("{ff_key}.lora_down.weight"), &down_ff),
+            (format!("{ff_key}.lora_up.weight"), &up_ff),
+            (format!("{ff_key}.lora_magnitude_vector"), &magnitude_ff),
+        ];
+        Array::save_safetensors(
+            entries
+                .iter()
+                .map(|(key, tensor)| (key.as_str(), *tensor))
+                .collect::<Vec<_>>(),
+            None,
+            &path,
+        )
+        .unwrap();
+        let report = apply_sdxl_adapters_with(
+            &mut unet,
+            &[AdapterSpec::new(path, 1.0, AdapterKind::Lora)],
+            LoraCoverage::Complete,
+        )
+        .unwrap();
+        assert_eq!(report.merged, 3);
+        assert_eq!(report.skipped_keys, 0);
+        for (path, expected) in [(q, 2.0f32), (&ff1, 3.0), (&ff2, 4.0)] {
+            let linear = unet
+                .adaptable_mut(&path.split('.').collect::<Vec<_>>())
+                .unwrap();
+            let (weight, _) = linear.dense_weight().unwrap();
+            let values =
+                mlx_rs::ops::full::<f32>(weight.shape(), mlx_gen::array::scalar(expected)).unwrap();
+            assert!(
+                mlx_rs::ops::all_close(weight, &values, 1e-5, 1e-5, false)
+                    .unwrap()
+                    .item::<bool>(),
+                "magnitude-only DoRA did not reach {path}"
+            );
+        }
+    }
     use mlx_rs::ops::all_close;
 
     #[test]
