@@ -17,7 +17,7 @@ class FallbackRecoveryTests(unittest.TestCase):
     def test_second_reclaimer_cannot_remove_first_reclaimers_inode(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock = Path(tmp) / 'shared.lock'
-            lock.write_text('0\n')
+            lock.write_text('0\n', encoding='utf-8')
             holder = '''
 import os, sys, time
 from pathlib import Path
@@ -47,19 +47,19 @@ path = Path(sys.argv[1])
 print(file_lock._reclaim_if_dead_owner(path, path.open('r+b'), time.time()))
 '''
             with subprocess.Popen([sys.executable, '-c', holder, str(lock)], stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first:
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8') as first:
                 try:
                     self.assertEqual(first.stdout.readline().strip(), 'RECOVERING')
                     rival = subprocess.run([sys.executable, '-c', second, str(lock)], capture_output=True,
-                                           text=True, check=True, timeout=10)
+                                           text=True, encoding='utf-8', check=True, timeout=10)
                     self.assertEqual(rival.stdout.strip(), 'False')
-                    self.assertEqual(lock.read_text(), '0\n')
+                    self.assertEqual(lock.read_text(encoding='utf-8'), '0\n')
                     first.stdin.write('go\n'); first.stdin.flush()
                     self.assertEqual(first.stdout.readline().strip(), 'REPLACED')
                     rival = subprocess.run([sys.executable, '-c', second, str(lock)], capture_output=True,
-                                           text=True, check=True, timeout=10)
+                                           text=True, encoding='utf-8', check=True, timeout=10)
                     self.assertEqual(rival.stdout.strip(), 'False')
-                    self.assertEqual(lock.read_text(), f'{first.pid}\n')
+                    self.assertEqual(lock.read_text(encoding='utf-8'), f'{first.pid}\n')
                 finally:
                     if first.poll() is None:
                         first.kill()
@@ -68,21 +68,21 @@ print(file_lock._reclaim_if_dead_owner(path, path.open('r+b'), time.time()))
     def test_recovery_without_record_lock_preserves_stale_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock = Path(tmp) / 'shared.lock'
-            lock.write_text('0\n')
+            lock.write_text('0\n', encoding='utf-8')
             with patch('fcntl.lockf', side_effect=OSError(errno.ENOTSUP, 'unsupported')):
                 with self.assertRaisesRegex(OSError, 'cannot safely reclaim'):
                     file_lock._reclaim_if_dead_owner(lock, lock.open('r+b'), time.time())
-            self.assertEqual(lock.read_text(), '0\n')
+            self.assertEqual(lock.read_text(encoding='utf-8'), '0\n')
 
     def test_recovery_never_unlinks_a_replaced_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock = Path(tmp) / 'shared.lock'
-            lock.write_text('0\n')
+            lock.write_text('0\n', encoding='utf-8')
             original = lock.open('r+b')
             lock.unlink()
-            lock.write_text(f'{os.getpid()}\n')
+            lock.write_text(f'{os.getpid()}\n', encoding='utf-8')
             self.assertTrue(file_lock._reclaim_if_dead_owner(lock, original, time.time()))
-            self.assertEqual(lock.read_text(), f'{os.getpid()}\n')
+            self.assertEqual(lock.read_text(encoding='utf-8'), f'{os.getpid()}\n')
 
 
 if __name__ == '__main__':
