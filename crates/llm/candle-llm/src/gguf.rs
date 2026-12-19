@@ -459,6 +459,14 @@ fn reconstruct_config(
     cfg.insert("rms_norm_eps".into(), json!(rms_eps));
     cfg.insert("rope_theta".into(), json!(rope_theta));
     cfg.insert("tie_word_embeddings".into(), json!(tied));
+    // GGUF labels Mistral as llama; carry its explicit window into the shared parser.
+    if arch == "llama" {
+        if let Some(window) =
+            meta_u64(meta, &key("attention.sliding_window")).filter(|window| *window > 0)
+        {
+            cfg.insert("sliding_window".into(), json!(window));
+        }
+    }
     if context > 0 {
         cfg.insert("max_position_embeddings".into(), json!(context));
     }
@@ -613,6 +621,28 @@ mod tests {
         assert!(GEMMA4_GGUF_REFUSAL.contains("safetensors"));
         assert!(GEMMA4_GGUF_REFUSAL.contains("layer_scalar"));
         assert!(GEMMA4_GGUF_REFUSAL.contains("post_attention_layernorm"));
+    }
+
+    #[test]
+    fn llama_labelled_mistral_retains_window_metadata() {
+        let mut meta = HashMap::from([
+            ("llama.embedding_length".into(), Value::U32(32)),
+            ("llama.block_count".into(), Value::U32(2)),
+            ("llama.feed_forward_length".into(), Value::U32(64)),
+            ("llama.attention.sliding_window".into(), Value::U32(4)),
+        ]);
+        let (config, json) = reconstruct_config(&meta, "llama", 4, 2, 32, true).unwrap();
+        assert_eq!(json["sliding_window"], 4);
+        assert_eq!(
+            [
+                config.layer_sliding_window(0),
+                config.layer_sliding_window(1)
+            ],
+            [Some(4); 2]
+        );
+        meta.insert("llama.attention.sliding_window".into(), Value::U32(0));
+        let (config, _) = reconstruct_config(&meta, "llama", 4, 2, 32, true).unwrap();
+        assert_eq!(config.layer_sliding_window(0), None);
     }
 
     #[test]

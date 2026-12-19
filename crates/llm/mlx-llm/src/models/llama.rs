@@ -2507,9 +2507,21 @@ impl CausalLm {
     /// on its branch, and its KV-sharing tail layers read another layer's whole cache — neither
     /// keeps ancestor-only visibility exact.
     pub fn tree_unsupported(&self) -> Option<&'static str> {
-        self.cfg.gemma4.is_some().then_some(
-            "Gemma 4's sliding-window and KV-sharing layers cannot verify a tree exactly",
-        )
+        if self
+            .cfg
+            .gemma4
+            .as_deref()
+            .is_some_and(|g| g.num_kv_shared_layers > 0)
+        {
+            return Some("KV-sharing layers cannot verify a tree exactly");
+        }
+        if (0..self.cfg.num_layers).any(|i| self.cfg.layer_sliding_window(i).is_some()) {
+            return Some("sliding-window attention layers cannot verify a tree exactly");
+        }
+        self.cfg
+            .gemma4
+            .is_some()
+            .then_some("per-layer attention tables cannot verify a tree exactly")
     }
 
     /// Batched forward over a **left-padded** `[batch, seq]` step with **per-sequence** RoPE positions

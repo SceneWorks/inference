@@ -78,6 +78,7 @@ fn synthetic_llama_with(
         mla: None,
         yarn: None,
         mrope_section,
+        uniform_sliding: None,
         gemma4: None,
         activation_role: Default::default(),
     };

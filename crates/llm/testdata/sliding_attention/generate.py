@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Reference logits for Gemma 2 and Mistral with a four-token window.
+
+Generate with torch 2.12.0 and transformers 5.14.1 (eager attention, CPU, f32).
+The same fixed weights drive the windowed oracle, a full-attention negative control,
+and both native engines. Prompt length 12 and three cached decode tokens exceed
+both the local attention window and the prefilling boundary.
+"""
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+
+import torch
+import transformers
+from safetensors.torch import save_file
+from transformers import Gemma2Config, Gemma2ForCausalLM, MistralConfig, MistralForCausalLM
+
+ROOT = Path(__file__).parent
+PROMPT = [1, 7, 4, 9, 5, 2, 12, 6, 13, 8, 15, 3]
+STEPS = [11, 10, 14]
+COMMON = dict(vocab_size=32, hidden_size=32, intermediate_size=64,
+              num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2,
+              head_dim=8, max_position_embeddings=128, sliding_window=4,
+              tie_word_embeddings=False, pad_token_id=0, bos_token_id=1, eos_token_id=2)
+
+
+def logits(model):
+    with torch.no_grad():
+        out = model(torch.tensor([PROMPT]), use_cache=True)
+        prompt = out.logits.flatten().tolist()
+        cache = out.past_key_values
+        steps = []
+        for token in STEPS:
+            out = model(torch.tensor([[token]]), past_key_values=cache, use_cache=True)
+            steps.append(out.logits.flatten().tolist())
+            cache = out.past_key_values
+    return prompt, steps
+
+
+def generate(name, model_class, config, seed):
+    config._attn_implementation = 'eager'
+    torch.manual_seed(seed)
+    model = model_class(config).eval()
+    with torch.no_grad():
+        for key, param in model.named_parameters():
+            if 'norm.weight' in key or 'layernorm.weight' in key:
+                param.normal_(0.0 if name == 'gemma2' else 1.0, 0.05)
+            else:
+                param.normal_(0.0, 0.17)
+    if name == 'gemma2':
+        assert config.layer_types == ['sliding_attention', 'full_attention'] * 2
+    else:
+        assert config.sliding_window == 4
+    prompt, steps = logits(model)
+    full_config = deepcopy(config)
+    if name == 'gemma2':
+        full_config.layer_types = ['full_attention'] * config.num_hidden_layers
+    else:
+        full_config.sliding_window = None
+    full = model_class(full_config).eval()
+    full.load_state_dict(model.state_dict())
+    full_prompt, full_steps = logits(full)
+    mutation = max(abs(a - b) for a, b in zip(prompt + sum(steps, []), full_prompt + sum(full_steps, [])))
+    assert mutation > 0.05, (name, mutation)
+    path = ROOT / name
+    path.mkdir(exist_ok=True)
+    config.architectures = [model_class.__name__]
+    config.to_json_file(path / 'config.json')
+    weights = {key: tensor.detach().cpu().contiguous() for key, tensor in model.state_dict().items()}
+    save_file(weights, path / 'model.safetensors')
+    reference = dict(torch=torch.__version__, transformers=transformers.__version__, seed=seed,
+                     prompt=PROMPT, decode_steps=STEPS, prompt_logits=prompt, decode_logits=steps,
+                     full_attention_mutation_max_error=mutation,
+                     weights_sha256=hashlib.sha256((path / 'model.safetensors').read_bytes()).hexdigest())
+    (path / 'reference.json').write_text(json.dumps(reference, indent=2) + '\n')
+    print(name, getattr(config, 'layer_types', 'uniform sliding'), mutation, reference['weights_sha256'])
+
+
+if __name__ == '__main__':
+    torch.set_num_threads(1)
+    generate('gemma2', Gemma2ForCausalLM,
+             Gemma2Config(**COMMON, query_pre_attn_scalar=8,
+                          attn_logit_softcapping=50.0, final_logit_softcapping=30.0,
+                          rms_norm_eps=1e-6), 72071)
+    generate('mistral', MistralForCausalLM, MistralConfig(**COMMON, rms_norm_eps=1e-6), 72072)
