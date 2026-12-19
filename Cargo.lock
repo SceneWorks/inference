@@ -886,6 +886,7 @@ dependencies = [
  "image",
  "rand",
  "sceneworks-gen-core-family",
+ "sceneworks-gen-core-tokenizer",
  "serde_json",
  "tempfile",
  "tokenizers 0.22.2",

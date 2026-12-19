@@ -1,20 +1,15 @@
 //! Mochi's T5-XXL tokenizer. The snapshot's `tokenizer/` ships only the sentencepiece `spiece.model`
-//! (no `tokenizer.json` the Rust core [`TextTokenizer`] can load), so — exactly like Chroma — we
-//! vendor the prebuilt fast-tokenizer JSON (`assets/t5_tokenizer.json`) and load it from memory. It is
-//! the **same** google t5-v1.1-xxl tokenizer FLUX/Chroma use, so the file is copied verbatim from the
-//! Chroma crate (materialized by `tools/build_chroma_t5_tokenizer.py`).
+//! (no `tokenizer.json` the Rust core [`TextTokenizer`] can load). Load the prebuilt, shared
+//! Google T5 fast-tokenizer JSON from memory (`mlx_gen::tokenizer::vendored`).
 //!
 //! Mochi's `_get_t5_prompt_embeds` tokenizes with `padding="max_length"`, `max_length=256`,
 //! `truncation=True`, `add_special_tokens=True` — [`MochiTokenizer`] reproduces that policy locally,
 //! including reserving the final context slot for EOS on overflow. The EOS `</s>` (id 1) is appended
 //! by the vendored tokenizer's post-processor.
 
+use mlx_gen::tokenizer::vendored::T5_TOKENIZER_JSON;
 use mlx_gen::tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig, TokenizerOutput};
 use mlx_gen::Result;
-
-/// The vendored T5-XXL tokenizer (google t5-v1.1-xxl) — byte-identical to Chroma's, since it is the
-/// same tokenizer Mochi conditions on.
-const T5_TOKENIZER_JSON: &str = include_str!("../assets/t5_tokenizer.json");
 
 /// Mochi's `max_sequence_length` (`_get_t5_prompt_embeds` default).
 pub use gen_core_family::mochi::MAX_SEQUENCE_LENGTH;

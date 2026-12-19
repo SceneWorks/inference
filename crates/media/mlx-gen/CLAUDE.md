@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `mlx-gen` is a Rust workspace for **on-device inference of generative image/video models on Apple MLX**, built on the `mlx-rs` crate. It is a from-scratch Rust reimplementation of the (now frozen) SceneWorks Python **mflux fork** — that fork is the **reference spec**, not an upstream; we diverge permanently and never merge back. The goal is a single statically-linked component with no Python sidecar.
 
-Read `ARCHITECTURE.md` (design stance) and `docs/MODEL_ARCHITECTURE.md` (the `Generator`/`Transform` contract + provider/registry model) before non-trivial work. `tools/golden/README.md` explains the parity-golden convention.
+Read `ARCHITECTURE.md` (design stance) and `docs/MODEL_ARCHITECTURE.md` (the `Generator`/`Transform` contract + provider/registry model) before non-trivial work. `tools/golden/README.md` explains the parity-golden convention. Anima’s weights-free golden generator scripts live with their small JSON outputs in `mlx-gen-anima/tests/fixtures/`; keep those scripts and fixtures together.
 
 ## Workspace layout
 
