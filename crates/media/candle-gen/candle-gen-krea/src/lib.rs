@@ -937,9 +937,7 @@ impl Generator for KreaGenerator {
             )?)
         } else if self.descriptor.id == KREA_2_TURBO_ID {
             Some(pipeline::compile_turbo_plan(&self.descriptor, req, None)?)
-        } else if self.descriptor.id == KREA_2_RAW_ID
-            && req.features.chained_denoise_passes.is_some()
-        {
+        } else if self.descriptor.id == KREA_2_RAW_ID && raw_single_phase_plan_required(req) {
             Some(pipeline::compile_raw_single_phase_plan(
                 &self.descriptor,
                 req,
@@ -1098,12 +1096,12 @@ impl KreaGenerator {
             (KREA_2_TURBO_ID, false, true) | (KREA_2_RAW_ID, true, false) => {
                 plan.check_load_spec(&self.file_pin_spec)?;
             }
-            (KREA_2_RAW_ID, false, true) if plan.chained_denoise_passes().is_some() => {
+            (KREA_2_RAW_ID, false, true) if raw_single_phase_plan_required(req) => {
                 plan.check_load_spec(&self.file_pin_spec)?;
             }
             _ => {
                 return Err(gen_core::Error::Unsupported(
-                    "Candle Krea planned execution supports ordinary Turbo and multi-phase Raw"
+                    "Candle Krea planned execution supports ordinary Turbo and ordinary or multi-phase Raw"
                         .into(),
                 ));
             }
@@ -1379,9 +1377,12 @@ impl KreaGenerator {
                     )));
                 }
             }
-            let run = turbo
-                .or(raw_single)
-                .expect("ordinary Turbo/Raw single-phase requests have a compiled plan");
+            let run = turbo.or(raw_single).ok_or_else(|| {
+                gen_core::Error::Unsupported(format!(
+                    "{}: optimized single-phase generation requires its compiled render plan",
+                    self.descriptor.id
+                ))
+            })?;
             // Keep Krea's established text → DiT → VAE phase bodies disjoint. The shared owner
             // contributes the request-scoped warm-cache transition; this pipeline retains the
             // three-stage execution needed by every cumulative memory rung.
@@ -4687,6 +4688,14 @@ fn compile_turbo_render_plan(
     pipeline::compile_turbo_plan(&descriptor, req, Some(spec)).map(Some)
 }
 
+// Both direct generation and registry planning must compile the ordinary native-VAE
+// text-to-image trajectory before the memory selector engages higher rungs. Preserve the
+// existing optional chained denoise path and legacy unplanned img2img/PiD forms.
+fn raw_single_phase_plan_required(req: &GenerationRequest) -> bool {
+    req.features.chained_denoise_passes.is_some()
+        || (img2img_reference(req).is_none() && !req.use_pid())
+}
+
 fn compile_raw_render_plan(
     spec: &LoadSpec,
     req: &GenerationRequest,
@@ -4700,7 +4709,7 @@ fn compile_raw_render_plan(
         )));
     }
     if req.features.phases.is_none() {
-        if req.features.chained_denoise_passes.is_some() {
+        if raw_single_phase_plan_required(req) {
             let descriptor = raw_descriptor();
             validate_krea_request(&descriptor, req)?;
             return pipeline::compile_raw_single_phase_plan(&descriptor, req, Some(spec)).map(Some);
@@ -9223,6 +9232,74 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     }
 
     #[test]
+    fn ordinary_raw_text_to_image_compiles_native_single_phase_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(tmp.path().into()));
+        let request = GenerationRequest {
+            prompt: "a courtyard".into(),
+            width: 1024,
+            height: 1024,
+            steps: Some(4),
+            ..Default::default()
+        };
+        let registry = provider_registry().unwrap();
+        assert!(raw_single_phase_plan_required(&request));
+        let plan = registry
+            .compile_render_plan(KREA_2_RAW_ID, &spec, &request)
+            .unwrap()
+            .unwrap();
+        assert!(plan.adapter_phases().is_empty());
+        assert_eq!(plan.executed_steps(), 4);
+        assert_eq!(plan.sigmas().len(), 5);
+        assert!(!raw_single_phase_plan_required(&GenerationRequest {
+            features: gen_core::FeatureParams {
+                pid: Some(gen_core::PidParams::enabled()),
+                ..Default::default()
+            },
+            ..request
+        }));
+    }
+
+    #[test]
+    fn ordinary_raw_optimized_plan_reaches_native_planned_execution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = valid_directory_spec(tmp.path());
+        let registry = provider_registry().unwrap();
+        let generator = registry.load(KREA_2_RAW_ID, &spec).unwrap();
+        let request = GenerationRequest {
+            prompt: "a courtyard".into(),
+            width: 1024,
+            height: 1024,
+            steps: Some(4),
+            memory: Some(gen_core::GenerationMemory {
+                chunk_attention: true,
+                attention_chunk_size: Some(SUPPORTED_ATTENTION_CHUNK_SIZES[0]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let plan = registry
+            .compile_render_plan(KREA_2_RAW_ID, &spec, &request)
+            .unwrap()
+            .unwrap();
+        request.cancel.cancel();
+        assert!(matches!(
+            generator.generate_planned_with_memory_execution(
+                &request,
+                &plan,
+                None,
+                None,
+                &mut |_| {}
+            ),
+            Err(gen_core::Error::Canceled)
+        ));
+        assert!(matches!(
+            generator.generate_planned_with_execution(&request, &plan, None, None, &mut |_| {}),
+            Err(gen_core::Error::Canceled)
+        ));
+    }
+
+    #[test]
     fn multiphase_registry_compiles_raw_plan_and_refuses_folded_patch_before_loading() {
         let tmp = tempfile::tempdir().unwrap();
         let request = phase_req(vec![phase(2, Some(3.5)), phase(1, Some(0.0))]);
@@ -9775,7 +9852,13 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             Err(gen_core::Error::Unsupported(message)) if message.contains("krea_2_raw")
         ));
         request.features.phases = None;
-        for id in [KREA_2_RAW_ID, KREA_2_EDIT_ID, KREA_2_TURBO_EDIT_ID] {
+        let raw_plan = registry
+            .compile_render_plan(KREA_2_RAW_ID, &spec, &request)
+            .unwrap()
+            .expect("ordinary Raw uses its compiled trajectory for memory adaptation");
+        assert!(raw_plan.adapter_phases().is_empty());
+        assert_eq!(raw_plan.executed_steps(), pipeline::RAW_STEPS);
+        for id in [KREA_2_EDIT_ID, KREA_2_TURBO_EDIT_ID] {
             assert!(registry
                 .compile_render_plan(id, &spec, &request)
                 .unwrap()
