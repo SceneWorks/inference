@@ -57,12 +57,7 @@ impl H3Window {
 
     /// Absolute sample corresponding to this window's first packed audio latent.
     pub fn decoder_audio_origin(&self, rate: u32) -> Result<u64> {
-        if rate == 0 {
-            return Err(invalid("audio sample rate must be positive"));
-        }
-        let hz = u128::from(H3_CONTINUITY_AUDIO_HZ);
-        u64::try_from((self.audio_latents.start as u128 * u128::from(rate) + hz / 2) / hz)
-            .map_err(|_| invalid("audio latent sample origin overflows"))
+        crate::h3_audio_pcm::decoder_audio_origin(self.audio_latents.start as u64, rate)
     }
 
     /// Fit decoded PCM from the latent origin through the physical window's absolute end.

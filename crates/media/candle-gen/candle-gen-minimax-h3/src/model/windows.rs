@@ -695,11 +695,11 @@ impl Blender<'_> {
         let track = vae.decode_audio_track(&audio)?;
         drop((vae, audio));
         crate::dit::release_device_memory(device)?;
-        let track = finish_audio(
+        let track = validate_audio_format(crate::pipeline::fit_audio_to_sample_count(
             track,
             &geometry,
             window.decoder_audio_samples(AUDIO_SAMPLE_RATE)?,
-        )?;
+        )?)?;
         self.verify_unchanged()?;
         Ok(H3WindowDecoded {
             frames,

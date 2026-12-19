@@ -10,6 +10,7 @@
 
 pub mod h3_adapter_memory;
 pub mod h3_audio_config;
+pub mod h3_audio_pcm;
 pub mod h3_chunking;
 pub mod h3_conditioning_memory;
 pub mod h3_continuity;
