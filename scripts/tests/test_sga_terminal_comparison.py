@@ -33,6 +33,31 @@ Z_TURBO_DIAGNOSTIC = dict(REQUEST, profile="z-image", variant="turbo",
 
 
 class TerminalTests(unittest.TestCase):
+    def test_current_ltx_stage_diagnostic_preserves_controls_and_output_identity(self):
+        for variant, gpu in comparison.LTX_CURRENT_STAGE_GPUS.items():
+            request = dict(REQUEST, variant=variant, cuda_device_uuid=gpu,
+                           diagnostic=comparison.LTX_CURRENT_STAGE_DIAGNOSTIC)
+            self.assertIs(comparison.profile_for("candle-cuda", request), ltx)
+            with self.assertRaises(ValueError):
+                comparison.profile_for("candle-cuda", dict(request, cuda_device_uuid=UUID))
+            self.assertEqual(comparison.sample_schedule(request), comparison.SAMPLES)
+        samples = {name: {"identity": {"video": "same", "audio": "same"},
+                          "timing": {"e2e_ns": 100}, "peaks": {"device": 1000}}
+                   for name, _ in comparison.SAMPLES}
+        compare = comparison.summarize_ltx_current_stage
+        self.assertTrue(compare(samples, {})["fidelity"]["cross_arm_exact"])
+        for name, arm in comparison.SAMPLES:
+            if arm == "head":
+                samples[name]["identity"] = {"video": "different", "audio": "same"}
+        self.assertFalse(compare(samples, {})["fidelity"]["cross_arm_exact"])
+        samples["pair-1-head"]["identity"] = {"video": "unstable", "audio": "same"}
+        with self.assertRaisesRegex(ValueError, "same-binary"):
+            compare(samples, {})
+        with self.assertRaisesRegex(ValueError, "unreviewed current LTX"):
+            ltx.overlay(lambda path: b"\nfn terminal_generation_request(" if path.endswith("quant_measurement.rs") else b"changed",
+                        "head", "candle-cuda", "test",
+                        current_candidate=True)
+
     def test_candle_cuda_terminal_hub_root_resolves_through_the_real_staging_resolver(self):
         # No mock: the SGA terminal route calls the shared staging hub_root without a staging
         # plan, so it must take the configured model root and never the SCAIL-2 native cache.
