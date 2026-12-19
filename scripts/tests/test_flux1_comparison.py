@@ -211,6 +211,27 @@ class FluxPairTests(unittest.TestCase):
         self.assertEqual(phases[-1], "measure-schnell-6-base")
         self.assertLess(contract["cuda_claim_budget_seconds"], 200 * 60)
 
+    def test_current_schnell_control_plan_reuses_exact_head_and_only_schnell(self):
+        policy = json.loads((comparison.ROOT / "docs/evidence/sga-eng-1a/cuda-route-plan.json")
+                            .read_text(encoding="utf-8"))["request"]["policy"]
+        policy["deadlineSeconds"] = 360
+        head = "f" * 40
+        request = {"selection": "flux1-eng4b-pair", "policy": policy,
+                   "same_binary_schnell_control": True}
+        with patch.object(comparison.proof, "repository_identity",
+                          return_value={"revision": head, "tree": "a" * 40}):
+            contract = comparison.plan("candle-cuda", request, head, fixture.ENG4B_REAL)
+            with self.assertRaises(ValueError):
+                comparison.plan("candle-cuda", dict(request, same_binary_schnell_control=False),
+                                head, fixture.ENG4B_REAL)
+            with self.assertRaises(ValueError):
+                comparison.plan("candle-cuda", request, head, fixture.ENG4B)
+        self.assertEqual(contract["base"], contract["head"])
+        self.assertEqual(contract["base_tree"], contract["head_tree"])
+        self.assertEqual(set(contract["pinned_fixtures"]), {"schnell"})
+        self.assertEqual(len(comparison.phase_names(fixture.ENG4B_REAL, True)), 16)
+        self.assertTrue(contract["same_binary_schnell_control"])
+
     def test_terminal_staging_binds_only_exact_fixture_paths_and_transfer_seals(self):
         provenance = json.loads((fixture.HERE / "headers.json").read_text(encoding="utf-8"))
         fixtures = {(row["repo"], row["snapshot"]): row["q4_files"]
@@ -371,9 +392,10 @@ class FluxPairTests(unittest.TestCase):
     def test_partial_and_complete_comparisons_retain_logs_under_one_aggregate_claim(self):
         scenarios = [(tier, failure) for tier in ("tier1", *fixture.ENG4B_TIERS)
                      for failure in (None, "child", "cleanup")]
-        scenarios.append((fixture.ENG4B_REAL, "noise"))
+        scenarios.extend(((fixture.ENG4B_REAL, "noise"), (fixture.ENG4B_REAL, "control-noise")))
         for tier, failure in scenarios:
             fail = failure == "child"
+            control = failure == "control-noise"
             with self.subTest(tier=tier, failure=failure), TemporaryDirectory() as tmp, ExitStack() as mocks:
                 root = Path(tmp).resolve()
                 policy = json.loads((comparison.ROOT / "docs/evidence/sga-eng-1a/cuda-route-plan.json")
@@ -386,7 +408,11 @@ class FluxPairTests(unittest.TestCase):
                     baseline, baseline_tree = overlay.eng4b_baseline(tier)
                     contract.update(base=baseline, base_tree=baseline_tree,
                                     head="a" * 40, head_tree="b" * 40)
-                profiles = comparison.variants(tier)
+                if control:
+                    contract.update(base=contract["head"], base_tree=contract["head_tree"],
+                                    same_binary_schnell_control=True)
+                    contract["request"]["same_binary_schnell_control"] = True
+                profiles = comparison.variants(tier, control)
                 shapes = {v: {} for v in profiles}
                 if tier == fixture.ENG4B:
                     shapes["dev"] = {"tier": tier, "variant": "dev", "depths": [1, 1],
@@ -397,13 +423,14 @@ class FluxPairTests(unittest.TestCase):
                 args = SimpleNamespace(backend="candle-cuda", output=root / "artifact")
                 clock = [1000.]
                 phase_order = []
+                build_order = []
 
                 @contextmanager
                 def claim(backend, claim_policy, claim_dir, env, *, original_deadline_monotonic=None):
                     self.assertEqual(backend, "candle-cuda")
                     if not fail:
                         self.assertGreater(claim_policy.deadline_seconds,
-                                           len(comparison.phase_names(tier)) * policy["deadlineSeconds"])
+                                           len(comparison.phase_names(tier, control)) * policy["deadlineSeconds"])
                         self.assertEqual(original_deadline_monotonic, clock[0] + claim_policy.deadline_seconds)
                     self.assertEqual(claim_policy.cuda_device_uuid, policy["cudaDeviceUuid"])
                     yield {"post_execution_verified": True}
@@ -431,7 +458,7 @@ class FluxPairTests(unittest.TestCase):
                     else:
                         lines = []
                         if "--measure" in argv:
-                            duration = 1100 if failure == "noise" and out.name == "measure-dev-2-head" else 1000
+                            duration = 1100 if (failure == "noise" and out.name == "measure-dev-2-head") or (control and out.name == "measure-schnell-2-head") else 1000
                             lines.extend(("FLUX1_PAIR_DENOISE 900 BF16 candle-cuda",
                                           "FLUX1_PAIR_DENOISE 600 BF16 candle-cuda",
                                           f"FLUX1_PAIR_PHASES {duration - 600} 0 0",
@@ -462,6 +489,7 @@ class FluxPairTests(unittest.TestCase):
                     return contract.get("base", comparison.BASE)
 
                 def build(work, sources, arm, backend, selected_tier, env):
+                    build_order.append(arm)
                     self.assertEqual(selected_tier, tier)
                     identity = ({"revision": contract[arm], "tree": contract[arm + "_tree"],
                                  "overlay_sha256": "a" * 64, "binary_sha256": "b" * 64} if eng4b else {})
@@ -492,21 +520,22 @@ class FluxPairTests(unittest.TestCase):
                         comparison.execute(args, contract)
                 else:
                     comparison.execute(args, contract)
-                    self.assertEqual(len(phase_order), len(comparison.phase_names(tier)))
+                    self.assertEqual(len(phase_order), len(comparison.phase_names(tier, control)))
                     if eng4b:
-                        self.assertEqual(tuple(phase_order), comparison.phase_names(tier))
+                        self.assertEqual(tuple(phase_order), comparison.phase_names(tier, control))
                     self.assertGreater(clock[0] - 1000., policy["deadlineSeconds"])
                 comparison.verify(args, contract)
                 receipt = json.loads((args.output / "receipt.json").read_text(encoding="utf-8"))
-                self.assertEqual(receipt["accepted"], failure is None)
+                self.assertEqual(receipt["accepted"], failure is None or control)
+                self.assertEqual(build_order, ["head"] if control else ["base", "head"])
                 self.assertEqual((root / "f1p-7-1").exists(), failure == "cleanup")
                 if failure == "cleanup":
                     self.assertEqual(receipt["cleanup_failure"], "pack in use")
                 if measured and not fail:
                     self.assertEqual(receipt["performance"]["status"],
-                                     "inconclusive" if failure == "noise" else "pass")
-                    self.assertEqual(len(receipt["performance_samples"]), 24)
-                    self.assertEqual(tuple(phase_order), comparison.phase_names(tier))
+                                     "inconclusive" if failure in ("noise", "control-noise") else "pass")
+                    self.assertEqual(len(receipt["performance_samples"]), 12 if control else 24)
+                    self.assertEqual(tuple(phase_order), comparison.phase_names(tier, control))
                 self.assertIn("logs", receipt)
                 for phase in phase_order:
                     for suffix in ("stdout.log", "stderr.log", "guard.jsonl", "supervisor.json"):
@@ -519,7 +548,7 @@ class FluxPairTests(unittest.TestCase):
                     result = json.loads((args.output / "base-dev.supervisor.json").read_text(encoding="utf-8"))
                     self.assertEqual(result["reason"], "child-exit")
                     self.assertIn("probe failed", receipt["failure"])
-                (args.output / "base-dev.stdout.log").write_bytes(b"tampered")
+                (args.output / ("base-schnell.stdout.log" if control else "base-dev.stdout.log")).write_bytes(b"tampered")
                 with self.assertRaisesRegex(ValueError, "invalid comparison log"):
                     comparison.verify(args, contract)
 
