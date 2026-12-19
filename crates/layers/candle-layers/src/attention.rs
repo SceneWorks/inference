@@ -2280,8 +2280,7 @@ impl AttentionOp {
         if matches!(
             policy.chunk_axis,
             AttnChunkAxis::Heads | AttnChunkAxis::HeadsRecomputed
-        ) && matches!(inputs.mask, AttnMask::None | AttnMask::Additive(_))
-            && policy.kernel != AttnKernelPreference::Bf16RoundedEager
+        ) && policy.kernel != AttnKernelPreference::Bf16RoundedEager
         {
             let (b, h, sq, _d) = inputs.q.dims4()?;
             let sk = inputs.k.dim(2)?;
@@ -2289,14 +2288,17 @@ impl AttentionOp {
                 policy.effective_head_chunks(b as u64, h as u64, sq as u64, sk as u64);
             if chunks_heads
                 && !launches_heads_whole(policy, || {
-                    takes_metal_sdpa(inputs, policy)
-                        || route_attention_kernel(
-                            inputs.q,
-                            inputs.k,
-                            inputs.v,
-                            inputs.mask.as_additive(),
-                        )
-                        .is_fused()
+                    // The generic fused-kernel probe does not describe implicit-mask LLM
+                    // dispatch. Keep the requested head bound for those masks.
+                    matches!(inputs.mask, AttnMask::None | AttnMask::Additive(_))
+                        && (takes_metal_sdpa(inputs, policy)
+                            || route_attention_kernel(
+                                inputs.q,
+                                inputs.k,
+                                inputs.v,
+                                inputs.mask.as_additive(),
+                            )
+                            .is_fused())
                 })
             {
                 return Self::attend_head_chunked(inputs, policy, (per_chunk as usize).max(1));
@@ -2453,14 +2455,27 @@ impl AttentionOp {
                 }
                 AttnMask::Causal
                 | AttnMask::SlidingCausal { .. }
-                | AttnMask::AdditiveSliding { .. } => Self::attend_llm(
-                    inputs.q,
-                    inputs.k,
-                    inputs.v,
-                    scale as f32,
-                    None,
-                    inputs.mask,
-                ),
+                | AttnMask::AdditiveSliding { .. } => {
+                    let (b, h, sq, _) = inputs.q.dims4()?;
+                    let sk = inputs.k.dim(2)?;
+                    let rows_per_query = (b as u64)
+                        .saturating_mul(h as u64)
+                        .saturating_mul(sk as u64);
+                    let planned_rows = policy
+                        .plan
+                        .budget
+                        .query_block_rows(rows_per_query, sq as u64);
+                    let query_chunk = EAGER_ATTN_QUERY_CHUNK_SIZE.min(planned_rows as usize);
+                    Self::attend_llm_with_query_chunk(
+                        inputs.q,
+                        inputs.k,
+                        inputs.v,
+                        scale as f32,
+                        None,
+                        inputs.mask,
+                        query_chunk,
+                    )
+                }
             },
         }
     }
@@ -2617,7 +2632,14 @@ impl AttentionOp {
         per_chunk: usize,
     ) -> Result<Tensor> {
         let (h, h_kv) = validate_gqa_head_counts(inputs.q, inputs.k, inputs.v)?;
-        let mask_head_axis = mask_head_axis_for_chunk(inputs.mask.as_additive(), h)?;
+        let additive = match inputs.mask {
+            AttnMask::Additive(tensor)
+            | AttnMask::AdditiveSliding {
+                additive: tensor, ..
+            } => Some(tensor),
+            _ => None,
+        };
+        let mask_head_axis = mask_head_axis_for_chunk(additive, h)?;
         let inner_policy = policy
             .with_chunk_axis(AttnChunkAxis::QueryRows)
             .with_head_chunked_r3(0);
@@ -2632,17 +2654,20 @@ impl AttentionOp {
             let q_chunk = inputs.q.narrow(1, start, len)?;
             let (k_chunk, v_chunk) =
                 slice_kv_for_head_chunk(inputs.k, inputs.v, h, h_kv, start, len)?;
-            let chunk_mask_tensor = match (inputs.mask.as_additive(), mask_head_axis) {
+            let chunk_mask_tensor = match (additive, mask_head_axis) {
                 (Some(m), Some(axis)) => Some(m.narrow(axis, start, len)?),
                 (Some(m), None) => Some(m.clone()),
                 (None, _) => None,
             };
-            let chunk_inputs = match chunk_mask_tensor.as_ref() {
-                Some(m) => {
-                    AttnInputs::new(&q_chunk, &k_chunk, &v_chunk).with_mask(AttnMask::Additive(m))
-                }
-                None => AttnInputs::new(&q_chunk, &k_chunk, &v_chunk),
+            let mask = match (inputs.mask, chunk_mask_tensor.as_ref()) {
+                (AttnMask::Additive(_), Some(m)) => AttnMask::Additive(m),
+                (AttnMask::AdditiveSliding { window, .. }, Some(m)) => AttnMask::AdditiveSliding {
+                    additive: m,
+                    window,
+                },
+                (mask, _) => mask,
             };
+            let chunk_inputs = AttnInputs::new(&q_chunk, &k_chunk, &v_chunk).with_mask(mask);
             outs.push(Self::attend(chunk_inputs, inner_policy)?);
             start += len;
         }
@@ -3331,6 +3356,26 @@ impl AttentionOp {
         softcap: Option<f32>,
         mask: AttnMask<'_>,
     ) -> Result<Tensor> {
+        Self::attend_llm_with_query_chunk(
+            queries,
+            keys,
+            values,
+            scale,
+            softcap,
+            mask,
+            EAGER_ATTN_QUERY_CHUNK_SIZE,
+        )
+    }
+
+    fn attend_llm_with_query_chunk(
+        queries: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        scale: f32,
+        softcap: Option<f32>,
+        mask: AttnMask<'_>,
+        query_chunk_size: usize,
+    ) -> Result<Tensor> {
         if let Some(out) = Self::attend_llm_flash(queries, keys, values, scale, softcap, mask)? {
             return Ok(out);
         }
@@ -3341,7 +3386,7 @@ impl AttentionOp {
             scale,
             softcap,
             mask,
-            EAGER_ATTN_QUERY_CHUNK_SIZE,
+            query_chunk_size,
             None,
         )
     }
@@ -4342,6 +4387,80 @@ mod gqa_fallback_tests {
             AttnPolicy::dense().with_head_chunked_r3(3),
         )
         .is_err());
+    }
+
+    #[test]
+    fn implicit_causal_and_sliding_masks_honor_priced_head_cap() {
+        use gen_core::attention::{
+            price_head_chunked_r3_attention, price_r3_attention, R3AttentionShape,
+        };
+        let dev = Device::Cpu;
+        let (b, h, sq, sk, d) = (1usize, 8usize, 4usize, 7usize, 16usize);
+        let make = |shape: (usize, usize, usize, usize), multiplier: usize| {
+            let (b, h, s, d) = shape;
+            Tensor::from_vec(
+                (0..b * h * s * d)
+                    .map(|i| (((i * multiplier) % 29) as f32 - 14.0) / 13.0)
+                    .collect::<Vec<_>>(),
+                shape,
+                &dev,
+            )
+            .unwrap()
+        };
+        let q = make((b, h, sq, d), 7);
+        let k = make((b, h, sk, d), 11);
+        let v = make((b, h, sk, d), 13);
+        let additive = make((b, h, sq, sk), 5);
+        let shape = R3AttentionShape {
+            batch: b as u64,
+            heads: h as u64,
+            q_len: sq as u64,
+            k_len: sk as u64,
+            head_dim: d as u64,
+            element_bytes: 4,
+        };
+        for kernel in [
+            AttnKernelPreference::Materialized,
+            AttnKernelPreference::Auto,
+        ] {
+            let base = AttnPolicy::dense().with_kernel(kernel);
+            let capped = base.with_head_chunked_r3(3);
+            let pricing = price_head_chunked_r3_attention(shape, Some(3), base, None, 0).unwrap();
+            let direct = price_r3_attention(shape, capped, None, 0).unwrap();
+            assert_eq!(pricing.active_heads, 3);
+            assert_eq!(pricing.active_query_rows, sq as u64);
+            assert_eq!(pricing.num_chunks, 3);
+            assert_eq!(pricing.active_score_elements, direct.active_score_elements);
+            for mask in [
+                AttnMask::Causal,
+                AttnMask::SlidingCausal { window: 3 },
+                AttnMask::AdditiveSliding {
+                    additive: &additive,
+                    window: 3,
+                },
+            ] {
+                let inputs = AttnInputs::new(&q, &k, &v).with_mask(mask);
+                let dense = AttentionOp::attend(inputs, base).unwrap();
+                chunk_probe::reset();
+                let chunked = AttentionOp::attend(inputs, capped).unwrap();
+                assert_eq!(
+                    chunk_probe::last_head_chunk_count() as u64,
+                    pricing.num_chunks,
+                    "{mask:?} {kernel:?}"
+                );
+                let diff = (&dense - &chunked)
+                    .unwrap()
+                    .abs()
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .max(0)
+                    .unwrap()
+                    .to_scalar::<f32>()
+                    .unwrap();
+                assert!(diff <= 1e-5, "{mask:?} {kernel:?} changed output by {diff}");
+            }
+        }
     }
 
     #[test]
