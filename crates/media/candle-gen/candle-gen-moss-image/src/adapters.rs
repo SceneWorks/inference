@@ -1,14 +1,16 @@
-//! Portable adapters, native or external. The native format validates its full stamp set; an
-//! unstamped external PEFT LoRA (maltrainer / ComfyUI convention) is admitted on tensor evidence,
-//! with `diffusion_model.`-prefixed keys stripped and bf16/f16 factors upcast by the F32-coercing
-//! reader. Base- and SFT-trained adapters load on either checkpoint (2026-10-29). Raw FP32
-//! factors serve training, recomputation and generation; no projection-sized Kronecker delta is
-//! ever constructed.
+//! Portable adapters, native or external. The native format validates its full stamp set. Any other
+//! MOSS LoRA or LoKr is placed by `gen_core_moss_image::external_adapter` from its tensor names and
+//! shapes, and its BF16/FP16 factors are upcast by the FP32-coercing reader. Base- and SFT-trained
+//! adapters load on either checkpoint (2026-10-29). Raw FP32 factors serve training, recomputation
+//! and generation; no projection-sized Kronecker delta is ever constructed.
 use crate::{loader::tensor_f32, transformer::Transformer};
 use candle_gen::candle_core::{DType, Tensor};
 use candle_gen::candle_nn::{Linear, Module};
 use candle_gen::gen_core::{self, moss_image::MossImageVariant};
 use candle_gen::{CandleError, Result};
+use gen_core_moss_image::external_adapter::{
+    external_adapter_plan, ExternalFactors, ExternalResidual,
+};
 use gen_core_moss_image::moss_image_training as contract;
 use std::collections::BTreeMap;
 
@@ -117,9 +119,64 @@ pub(crate) enum Residual {
         first: Factor,
         second: Factor,
         scale: f64,
+        /// First output row and row count that belong to this projection, when the factors cover
+        /// more than it.
+        output_rows: Option<(usize, usize)>,
     },
 }
 impl Residual {
+    /// One target of an external adapter, read from its file under the file's own keys.
+    fn from_external(
+        target: &ExternalResidual,
+        weights: &candle_gen::weights::Weights,
+        (output, input): (usize, usize),
+        scale: f64,
+    ) -> Result<Self> {
+        match &target.factors {
+            ExternalFactors::Lora {
+                down, up, up_rows, ..
+            } => {
+                let mut up = weights.require(up)?;
+                if let Some((start, rows)) = *up_rows {
+                    up = up.narrow(0, start, rows)?;
+                }
+                let group = BTreeMap::from([
+                    ("lora_A.weight".to_owned(), weights.require(down)?),
+                    ("lora_B.weight".to_owned(), up),
+                ]);
+                Self::from_group(&group, output, input, false, scale)
+            }
+            ExternalFactors::Lokr {
+                factors,
+                first_rows,
+                output_rows,
+                ..
+            } => {
+                let mut group = BTreeMap::new();
+                for (factor, key) in factors {
+                    let mut tensor = weights.require(key)?;
+                    // The first factor's rows live in `w1_a` when it is stored decomposed.
+                    if matches!(factor.as_str(), "lokr_w1" | "lokr_w1_a") {
+                        if let Some((start, rows)) = *first_rows {
+                            tensor = tensor.narrow(0, start, rows)?;
+                        }
+                    }
+                    group.insert(factor.clone(), tensor);
+                }
+                let covered = Factor::from_group(&group, "lokr_w1")?.shape().0
+                    * Factor::from_group(&group, "lokr_w2")?.shape().0;
+                let mut residual = Self::from_group(&group, covered, input, true, scale)?;
+                if let Self::Lokr {
+                    output_rows: window,
+                    ..
+                } = &mut residual
+                {
+                    *window = *output_rows;
+                }
+                Ok(residual)
+            }
+        }
+    }
     pub(crate) fn detached(&self) -> Self {
         match self {
             Self::Lora { down, up, scale } => Self::Lora {
@@ -131,10 +188,12 @@ impl Residual {
                 first,
                 second,
                 scale,
+                output_rows,
             } => Self::Lokr {
                 first: first.detached(),
                 second: second.detached(),
                 scale: *scale,
+                output_rows: *output_rows,
             },
         }
     }
@@ -161,6 +220,7 @@ impl Residual {
                 first: Factor::from_group(group, "lokr_w1")?,
                 second: Factor::from_group(group, "lokr_w2")?,
                 scale,
+                output_rows: None,
             }
         } else {
             if group
@@ -243,6 +303,7 @@ impl Residual {
                 first,
                 second,
                 scale,
+                ..
             } => first.effective_max()? * second.effective_max()? * scale.abs(),
         };
         if !envelope.is_finite() || envelope > f32::MAX as f64 {
@@ -271,7 +332,12 @@ impl Residual {
                 }
                 Linear::new(up.clone(), None).forward(&rank)?
             }
-            Self::Lokr { first, second, .. } => {
+            Self::Lokr {
+                first,
+                second,
+                output_rows,
+                ..
+            } => {
                 let (a, c) = first.shape();
                 let (b, d) = second.shape();
                 let mut shape = x.dims().to_vec();
@@ -289,7 +355,13 @@ impl Residual {
                     second.forward(&first.forward(&x.transpose(1, 2)?)?.transpose(1, 2)?)?
                 };
                 shape.push(a * b);
-                y.contiguous()?.reshape(shape)?
+                let y = y.contiguous()?.reshape(shape)?;
+                match *output_rows {
+                    Some((start, rows)) => y
+                        .narrow(candle_gen::candle_core::D::Minus1, start, rows)?
+                        .contiguous()?,
+                    None => y,
+                }
             }
         };
         Ok(Some(if scale == 1.0 {
@@ -298,6 +370,49 @@ impl Residual {
             (value * scale)?
         }))
     }
+}
+
+fn scalar(weights: &candle_gen::weights::Weights, key: &str) -> Result<f32> {
+    match tensor_f32(&weights.require(key)?)?[..] {
+        [value] => Ok(value),
+        _ => Err(invalid("invalid alpha scalar")),
+    }
+}
+/// The residuals of an external adapter. Its tensors decide between LoRA and LoKr; the caller's
+/// declared kind and the file's stamps are free-form outside the native format.
+fn external(
+    spec: &gen_core::AdapterSpec,
+    meta: &BTreeMap<String, String>,
+    shapes: &BTreeMap<String, (usize, usize)>,
+    device: &candle_gen::candle_core::Device,
+) -> Result<Vec<(String, Residual)>> {
+    use gen_core::weightsmeta::Dtype;
+    let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(&spec.path)?;
+    if let Some(header) = headers
+        .iter()
+        .find(|h| !matches!(h.dtype, Dtype::F32 | Dtype::BF16 | Dtype::F16))
+    {
+        return Err(invalid(format!(
+            "{} must be FP32, BF16 or F16",
+            header.name
+        )));
+    }
+    let tensors: Vec<_> = headers.into_iter().map(|h| (h.name, h.shape)).collect();
+    let plan = external_adapter_plan(&tensors, shapes)?;
+    let global_alpha = contract::external_global_alpha(meta)?;
+    let weights = candle_gen::weights::Weights::from_file(&spec.path, device, DType::F32)?;
+    plan.into_iter()
+        .map(|target| {
+            let alpha = target
+                .alpha
+                .as_deref()
+                .map(|key| scalar(&weights, key))
+                .transpose()?;
+            let scale = f64::from(target.scale(alpha, global_alpha)? * spec.scale);
+            let residual = Residual::from_external(&target, &weights, shapes[&target.path], scale)?;
+            Ok((target.path, residual))
+        })
+        .collect()
 }
 
 /// Validate the entire supplied stack before installing anything. Metadata and header validation
@@ -323,36 +438,20 @@ pub(crate) fn apply(
             ));
         }
         let meta = gen_core::weightsmeta::safetensors_file_metadata(&spec.path)?;
-        let native = contract::is_native_format(&meta)?;
-        let lokr = if native {
-            // Loading accepts either Base/SFT parent; the stamps only have to be consistent.
-            contract::validate_metadata(&meta)?;
-            match (&spec.kind, meta.get("networkType").map(String::as_str)) {
-                (gen_core::AdapterKind::Lora, Some("lora")) => false,
-                (gen_core::AdapterKind::Lokr, Some("lokr")) => true,
-                _ => return Err(invalid("kind disagrees with networkType")),
-            }
-        } else {
-            // External adapters are PEFT LoRA only; an unstamped networkType means LoRA.
-            if !matches!(spec.kind, gen_core::AdapterKind::Lora)
-                || meta.get("networkType").is_some_and(|v| v != "lora")
-            {
-                return Err(invalid(
-                    "external adapters load as PEFT LoRA only; LoKr needs the native \
-                     moss_transformer_adapter_v1 format",
-                ));
-            }
-            false
+        if !contract::is_native_format(&meta)? {
+            let projections = external(spec, &meta, &shapes, host.device())?;
+            pin.verify_unchanged()?;
+            pending.push((spec.path.clone(), projections));
+            continue;
+        }
+        // Loading accepts either Base/SFT parent; the stamps only have to be consistent.
+        contract::validate_metadata(&meta)?;
+        let lokr = match (&spec.kind, meta.get("networkType").map(String::as_str)) {
+            (gen_core::AdapterKind::Lora, Some("lora")) => false,
+            (gen_core::AdapterKind::Lokr, Some("lokr")) => true,
+            _ => return Err(invalid("kind disagrees with networkType")),
         };
-        // Native files stamp a global rank/alpha; external PEFT files carry per-target alpha
-        // scalars (with `alpha`/`ss_network_alpha` as the file-level fallback) and their rank is
-        // whatever each target's factors say — SVD-resized external adapters legitimately vary it.
-        let (metadata_rank, fallback_alpha) = if native {
-            let (rank, alpha) = contract::lokr_scaling(&meta)?;
-            (Some(rank), Some(alpha))
-        } else {
-            (None, contract::external_global_alpha(&meta)?)
-        };
+        let (metadata_rank, global_alpha) = contract::lokr_scaling(&meta)?;
         let suffixes: &[&str] = if lokr {
             &gen_core::weightsmeta::LOKR_SUFFIXES
         } else {
@@ -363,48 +462,14 @@ pub(crate) fn apply(
             return Err(invalid("empty adapter"));
         }
         let mut groups = BTreeMap::<String, BTreeMap<String, Vec<usize>>>::new();
-        // Logical `{path}.{factor}` → the file's own key, so external `diffusion_model.`-prefixed
-        // tensors are read back under the exact name they were validated by.
-        let mut stored_keys = BTreeMap::<String, String>::new();
         for header in headers {
-            // The native format is FP32 by contract; external trainers ship bf16/f16, which the
-            // F32-coercing weight reader upcasts losslessly into the same FP32 residual stack.
-            if header.dtype != gen_core::weightsmeta::Dtype::F32
-                && (native
-                    || !matches!(
-                        header.dtype,
-                        gen_core::weightsmeta::Dtype::BF16 | gen_core::weightsmeta::Dtype::F16
-                    ))
-            {
-                return Err(invalid(format!(
-                    "{} must be FP32{}",
-                    header.name,
-                    if native { "" } else { ", BF16 or F16" }
-                )));
+            if header.dtype != gen_core::weightsmeta::Dtype::F32 {
+                return Err(invalid(format!("{} must be FP32", header.name)));
             }
-            let logical = if native {
-                header.name.as_str()
-            } else {
-                header
-                    .name
-                    .strip_prefix(contract::EXTERNAL_KEY_PREFIX)
-                    .unwrap_or(&header.name)
-            };
-            let (path, factor) = gen_core::weightsmeta::split_factor_key(logical, suffixes)
+            let (path, factor) = gen_core::weightsmeta::split_factor_key(&header.name, suffixes)
                 .ok_or_else(|| invalid(format!("unknown tensor {}", header.name)))?;
             if !shapes.contains_key(path) {
                 return Err(invalid(format!("unknown transformer projection {path}")));
-            }
-            // Two spellings of one logical factor (prefixed and unprefixed) must not silently
-            // shadow each other: the maps key by the logical name, so an unchecked insert would
-            // drop one supplied tensor and still report successful application.
-            if let Some(previous) =
-                stored_keys.insert(format!("{path}.{factor}"), header.name.clone())
-            {
-                return Err(invalid(format!(
-                    "tensors {previous} and {} name the same factor {path}.{factor}",
-                    header.name
-                )));
             }
             groups
                 .entry(path.into())
@@ -440,35 +505,18 @@ pub(crate) fn apply(
         for (path, group) in groups {
             let tensors = group
                 .keys()
-                .map(|key| {
-                    let logical = format!("{path}.{key}");
-                    let stored = stored_keys
-                        .get(&logical)
-                        .map(String::as_str)
-                        .unwrap_or(&logical);
-                    Ok((key.clone(), weights.require(stored)?))
-                })
+                .map(|key| Ok((key.clone(), weights.require(&format!("{path}.{key}"))?)))
                 .collect::<Result<BTreeMap<_, _>>>()?;
             let (output, input) = shapes[&path];
             let scale = if lokr {
-                let (Some(rank), Some(alpha)) = (metadata_rank, fallback_alpha) else {
-                    unreachable!("LoKr is native-only, which always carries rank/alpha stamps");
-                };
-                f64::from((alpha / rank) * spec.scale)
+                f64::from((global_alpha / metadata_rank) * spec.scale)
             } else {
-                // Explicit alpha wins; external PEFT exports without alpha use alpha = rank.
                 let rank = tensors["lora_A.weight"].dim(0)? as f32;
-                let tensor_alpha = if let Some(t) = tensors.get("alpha") {
-                    let v = tensor_f32(t)?;
-                    if v.len() != 1 {
-                        return Err(invalid("invalid alpha scalar"));
-                    }
-                    Some(v[0])
-                } else {
-                    None
+                let alpha = match tensors.contains_key("alpha") {
+                    true => scalar(&weights, &format!("{path}.alpha"))?,
+                    false => global_alpha,
                 };
-                let alpha = contract::external_lora_alpha(tensor_alpha, fallback_alpha, rank)?;
-                if !alpha.is_finite() || metadata_rank.is_some_and(|m| rank != m) {
+                if !alpha.is_finite() || rank != metadata_rank {
                     return Err(invalid(
                         "LoRA alpha must be finite and tensor rank must match native metadata",
                     ));

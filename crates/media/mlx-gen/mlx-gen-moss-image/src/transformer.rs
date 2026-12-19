@@ -1,7 +1,9 @@
 //! Frozen MOSS graph. No FLUX DiT/scheduler or ordinary cast-down adapter abstraction is used.
 use crate::adapters::Lokr;
 use crate::precision::{attention_edit_bf16, attention_fp32, linear_fp32};
-use gen_core_moss_image::moss_image::{moss_time_features, MossImageConfig};
+use gen_core_moss_image::moss_image::{
+    moss_time_features, MossImageConfig, DMD2_TRUNK_MODULES, PEFT_KEY_PREFIX,
+};
 use mlx_gen::adapters::{AdaptableHost, AdaptableLinear, Adapter};
 use mlx_gen::attention::{
     slice_axis, AttentionOp, AttnInputs, AttnMask, AttnPerturbation, AttnPolicy, AttnScale,
@@ -129,6 +131,9 @@ pub(crate) struct Projection {
     // Adapter routing only; its shared base handle is never used or mutated by this graph.
     custom: AdaptableLinear,
     lokr: Vec<Lokr>,
+    /// Round adapter residuals to the base dtype. Set outside the blocks, where an FP32 sum would
+    /// widen the time modulation and with it the arithmetic of every block.
+    residuals_in_base_dtype: bool,
     /// Round the low-rank delta to the base dtype and add it there, as the published edit and
     /// four-step loaders do. Distillation modes choose through
     /// `MossImageAcceleration::rounds_lora_residual`; otherwise the sum is promoted to FP32.
@@ -149,6 +154,7 @@ impl Projection {
             },
             adapter: None,
             lokr: Vec::new(),
+            residuals_in_base_dtype: !p.starts_with("layers."),
             custom: native.unwrap_or_else(|| AdaptableLinear::dense(weight, None)),
             low_rank_in_base_dtype: false,
             edit_fused_bias: false,
@@ -214,6 +220,7 @@ impl Projection {
                 )?;
             }
         }
+        let base_dtype = base.dtype();
         for adapter in self.custom.adapters() {
             if adapter.is_disabled() {
                 continue;
@@ -240,6 +247,9 @@ impl Projection {
             if let Some(residual) = adapter.residual(x)? {
                 base = add(base.as_dtype(Dtype::Float32)?, residual)?;
             }
+        }
+        if self.residuals_in_base_dtype {
+            base = base.as_dtype(base_dtype)?;
         }
         Ok(base)
     }
@@ -278,6 +288,23 @@ impl Projection {
             .map(|b| b.as_dtype(Dtype::Float32))
             .transpose()?;
         self.sync_routing_base();
+        Ok(())
+    }
+    /// Install one target of a PEFT-format LoRA whose alpha equals its rank, widened to FP32.
+    fn install_peft(&mut self, w: &Weights, p: &str) -> Result<()> {
+        let factor = |name: &str| -> Result<Array> {
+            Ok(w.require(&format!("{PEFT_KEY_PREFIX}{p}.{name}.weight"))?
+                .as_dtype(Dtype::Float32)?)
+        };
+        let (down, up) = (factor("lora_A")?, factor("lora_B")?);
+        let (output, input) = (self.weight.shape()[0], self.weight.shape()[1]);
+        let rank = down.shape().first().copied().unwrap_or(0);
+        if rank == 0 || down.shape() != [rank, input] || up.shape() != [output, rank] {
+            return Err(Error::Unsupported(format!(
+                "invalid MOSS PEFT low-rank projection {p}"
+            )));
+        }
+        self.adapter = Some((down, up, 1.0));
         Ok(())
     }
     fn install(&mut self, w: &Weights, p: &str, rank: i32) -> Result<()> {
@@ -1320,8 +1347,26 @@ impl Transformer {
                     .position(|n| n == name)?;
                 self.blocks.get_mut(index)?.projections.get_mut(projection)
             }
+            ["time_embedding", "0"] => Some(&mut self.time1),
+            ["time_embedding", "2"] => Some(&mut self.time2),
+            ["shared_block_modulation"] => Some(&mut self.modulation),
+            ["video_head_modulation"] => Some(&mut self.head),
+            ["final_linear_video"] => Some(&mut self.output),
             _ => None,
         }
+    }
+    /// Every projection an adapter may target: those of the blocks, then those outside them.
+    fn adaptable_projections(&self) -> impl Iterator<Item = &Projection> {
+        self.blocks
+            .iter()
+            .flat_map(|block| &block.projections)
+            .chain([
+                &self.time1,
+                &self.time2,
+                &self.modulation,
+                &self.head,
+                &self.output,
+            ])
     }
     pub(crate) fn push_lokr(&mut self, path: &str, lokr: Lokr) -> Result<()> {
         let parts: Vec<_> = path.split('.').collect();
@@ -1375,8 +1420,9 @@ impl Transformer {
         Ok(())
     }
     pub(crate) fn clear_custom_adapters(&mut self) {
-        for block in &mut self.blocks {
-            for projection in &mut block.projections {
+        for path in self.adaptable_paths() {
+            let parts: Vec<_> = path.split('.').collect();
+            if let Some(projection) = self.projection_mut(&parts) {
                 projection.custom.set_adapters(Vec::new());
                 projection.lokr.clear();
             }
@@ -1387,24 +1433,22 @@ impl Transformer {
 
     pub(crate) fn materialize_custom(&mut self) -> Result<()> {
         let mut bytes = 0u64;
-        for block in &self.blocks {
-            for projection in &block.projections {
-                projection.custom.materialize_adapters()?;
-                for adapter in projection.custom.adapters() {
-                    crate::adapters::validate_lora(adapter)?;
-                    if let Adapter::Lora { a, b, .. } = adapter {
-                        bytes = bytes
-                            .checked_add((a.nbytes() + b.nbytes()) as u64)
-                            .ok_or_else(|| Error::Msg("MOSS adapter residency overflow".into()))?;
-                    }
+        for projection in self.adaptable_projections() {
+            projection.custom.materialize_adapters()?;
+            for adapter in projection.custom.adapters() {
+                crate::adapters::validate_lora(adapter)?;
+                if let Adapter::Lora { a, b, .. } = adapter {
+                    bytes = bytes
+                        .checked_add((a.nbytes() + b.nbytes()) as u64)
+                        .ok_or_else(|| Error::Msg("MOSS adapter residency overflow".into()))?;
                 }
-                for lokr in &projection.lokr {
-                    lokr.materialize_and_validate()?;
-                    for array in lokr.arrays() {
-                        bytes = bytes
-                            .checked_add(array.nbytes() as u64)
-                            .ok_or_else(|| Error::Msg("MOSS adapter residency overflow".into()))?;
-                    }
+            }
+            for lokr in &projection.lokr {
+                lokr.materialize_and_validate()?;
+                for array in lokr.arrays() {
+                    bytes = bytes
+                        .checked_add(array.nbytes() as u64)
+                        .ok_or_else(|| Error::Msg("MOSS adapter residency overflow".into()))?;
                 }
             }
         }
@@ -1413,9 +1457,7 @@ impl Transformer {
     }
     #[cfg(test)]
     fn raw_lokr_bytes(&self) -> usize {
-        self.blocks
-            .iter()
-            .flat_map(|b| &b.projections)
+        self.adaptable_projections()
             .flat_map(|p| &p.lokr)
             .flat_map(|l| l.arrays())
             .map(|a| a.nbytes())
@@ -1606,6 +1648,21 @@ impl Transformer {
                 projection.install(lora, &format!("layers.{index}.proj.{name}"), rank)?;
                 projection.low_rank_in_base_dtype = in_base_dtype;
             }
+        }
+        Ok(())
+    }
+    /// Install the PEFT-format DMD2 LoRA over every block projection and `trunk`.
+    pub(crate) fn install_peft_lora(&mut self, lora: &Weights, trunk: &[&str]) -> Result<()> {
+        for path in self.adaptable_paths() {
+            if !path.starts_with("layers.") && !trunk.contains(&path.as_str()) {
+                continue;
+            }
+            let parts: Vec<_> = path.split('.').collect();
+            let projection = self
+                .projection_mut(&parts)
+                .ok_or_else(|| Error::Msg(format!("MOSS projection {path} disappeared")))?;
+            projection.install_peft(lora, &path)?;
+            projection.low_rank_in_base_dtype = true;
         }
         Ok(())
     }
@@ -1875,6 +1932,8 @@ impl AdaptableHost for Transformer {
                     .into_iter()
                     .map(move |name| format!("layers.{i}.proj.{name}"))
             })
+            .chain(DMD2_TRUNK_MODULES.map(str::to_owned))
+            .chain(["final_linear_video".to_owned()])
             .collect()
     }
     fn lycoris_dtype(&self) -> Dtype {

@@ -792,8 +792,8 @@ fn dmd_header_validation_checks_finite_values_coverage_dtype_and_mutation() {
         relative: "tiny.safetensors".into(),
     };
     let expected = [("test".into(), vec![2])].into_iter().collect();
-    loader::validate_fp32_bytes(&std::fs::read(&p).unwrap(), &expected).unwrap();
-    assert!(loader::validate_fp32_bytes(
+    loader::validate_frozen_bytes(&std::fs::read(&p).unwrap(), &expected).unwrap();
+    assert!(loader::validate_frozen_bytes(
         &std::fs::read(&p).unwrap(),
         &[("extra".into(), vec![2])].into_iter().collect()
     )
@@ -802,7 +802,7 @@ fn dmd_header_validation_checks_finite_values_coverage_dtype_and_mutation() {
     assert!(a.pin.verify_unchanged().is_err());
     a.pin = PinnedWeightsFile::pin(&p).unwrap();
     assert!(
-        loader::validate_fp32_bytes(&std::fs::read(&p).unwrap(), &expected)
+        loader::validate_frozen_bytes(&std::fs::read(&p).unwrap(), &expected)
             .unwrap_err()
             .to_string()
             .contains("nonfinite")
@@ -889,7 +889,7 @@ fn lora_renderer(
     down: f32,
 ) -> pipeline::Renderer {
     let mut transformer = base.transformer;
-    if mode.unmerged_lora().is_some() {
+    if mode.applies_unmerged_lora() {
         let lora = published_lora(&transformer, down);
         transformer.attach_low_rank(&lora).unwrap();
     }
@@ -918,8 +918,10 @@ fn a_mode_switch_keeps_an_equal_base_and_frees_its_lora_before_conditioning() {
     let factors: u64 = base
         .transformer
         .projection_shapes()
-        .values()
-        .map(|(output, input)| 2 * 4 * (output + input) as u64)
+        .iter()
+        // The published eight- and four-step LoRAs adapt block projections only.
+        .filter(|(path, _)| path.starts_with("layers."))
+        .map(|(_, (output, input))| 2 * 4 * (output + input) as u64)
         .sum();
     let mut generator = synthetic_generator();
     generator.state.get_mut().unwrap().renderer = Some(lora_renderer(turbo8, base, 0.1));
@@ -2458,6 +2460,7 @@ fn turbo_nag_defaults_to_the_turbo_cfg_off_and_still_refuses_explicit_cfg() {
         MossImageAcceleration::Turbo4Bf16,
         MossImageAcceleration::Turbo8Bf16,
         MossImageAcceleration::Turbo8Fp32,
+        MossImageAcceleration::Dmd2Bf16,
     ] {
         // The turbo flow's own default is CFG off, so NAG needs no `guidance`.
         let omitted = request(turbo, None);

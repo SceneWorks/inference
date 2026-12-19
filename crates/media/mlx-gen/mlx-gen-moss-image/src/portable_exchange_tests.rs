@@ -765,8 +765,8 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
             outputs[0], outputs[1],
             "ss_network_alpha fallback must scale exactly like a per-target alpha scalar"
         );
-        // Refusals stay actionable: external LoKr, missing alpha provenance, unknown targets,
-        // and a native-stamped file with non-FP32 tensors.
+        // Refusals stay actionable: unknown targets and a native-stamped file with non-FP32
+        // tensors.
         let refusal = |path: std::path::PathBuf, kind: AdapterKind, needle: &str| {
             let mut host = Transformer::load(&weights, g.clone()).unwrap();
             let result = crate::adapters::apply(
@@ -780,7 +780,6 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
             );
             assert_eq!(forward(&host), baseline, "refusal must install nothing");
         };
-        refusal(external_path.clone(), AdapterKind::Lokr, "PEFT LoRA only");
         let mut no_alpha_meta = kohya.clone();
         no_alpha_meta.remove("ss_network_alpha");
         let no_alpha: Vec<(&str, Array)> = external
@@ -842,7 +841,7 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
         refusal(
             save("stray.safetensors", &stray, &kohya),
             AdapterKind::Lora,
-            "not a transformer projection",
+            "unknown transformer projection",
         );
         // Prefixed and unprefixed spellings of ONE factor collapse to the same logical key
         // after normalization; silently shadowing one would apply half the supplied tensors.

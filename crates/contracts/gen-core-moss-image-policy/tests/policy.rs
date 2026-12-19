@@ -76,7 +76,12 @@ fn dmd_defaults_and_refusals() {
         let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
         assert_eq!((resolved.steps, resolved.guidance), (8, 0.0));
         assert!(resolved.uncond_skip_layers.is_empty());
-        assert!(MossImageResolved::resolve(MossImageVariant::Base, &request).is_err());
+        assert_eq!(
+            MossImageResolved::resolve(MossImageVariant::Base, &request)
+                .unwrap()
+                .steps,
+            8
+        );
         for changed in [
             MossPolicyRequest {
                 steps: Some(9),

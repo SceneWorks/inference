@@ -8,6 +8,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             BASE_REPO => "MOSS_BASE_SNAPSHOT",
             SFT_REPO => "MOSS_SHARED_SNAPSHOT",
             DMD_REPO => "MOSS_DMD_SNAPSHOT",
+            BASE_DMD_REPO => "MOSS_BASE_DMD_SNAPSHOT",
+            DMD2_REPO => "MOSS_DMD2_SNAPSHOT",
             _ => return Err("unknown frozen repository".into()),
         };
         let root = PathBuf::from(std::env::var_os(variable).ok_or(variable)?);
