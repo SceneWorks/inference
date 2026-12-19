@@ -78,12 +78,12 @@
 # taller/wider than the output no longer writes rows past the output buffer (heap corruption →
 # run-to-run drift of CPU-stream conv gradients, or a segfault). Metal untouched; in-bounds CPU
 # results unchanged, so no parity re-baseline is implied.
-mlx-rs = { package = "pmetal-mlx-rs", git = "https://github.com/michaeltrefry/mlx-rs", rev = "fe22998bf73e5e785d7659beb2f24d624b785bda" }
+mlx-rs = { package = "pmetal-mlx-rs", git = "https://github.com/SceneWorks/mlx-rs", rev = "fe22998bf73e5e785d7659beb2f24d624b785bda" }
 # The mlx-sys C-binding layer (pmetal-mlx-sys), same git rev as mlx-rs's path dep so cargo unifies on
 # ONE build (two distinct sources would yield two `mlx_sys` crates → link/symbol drift). Added as a
 # direct core dep so core can query MLX device properties not surfaced through mlx-rs (sc-8135: the
 # Metal per-single-buffer cap `maxBufferLength`, via the `device_info` C API).
-mlx-sys = { package = "pmetal-mlx-sys", git = "https://github.com/michaeltrefry/mlx-rs", rev = "fe22998bf73e5e785d7659beb2f24d624b785bda" }
+mlx-sys = { package = "pmetal-mlx-sys", git = "https://github.com/SceneWorks/mlx-rs", rev = "fe22998bf73e5e785d7659beb2f24d624b785bda" }
 # Backend-neutral contract layer (epic 3720). Workspace member; mlx-gen re-exports it so the old
 # `mlx_gen::…` paths keep resolving. Family crates depend on it for `gen_core::Result` at the
 # contract boundary.
