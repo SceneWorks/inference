@@ -221,6 +221,7 @@ impl SiglipVisionTower {
         let mut hidden_states = Vec::with_capacity(self.layers.len() + 1);
         hidden_states.push(hidden.clone());
         for layer in &self.layers {
+            crate::decode::cancel::check_prefill()?;
             hidden = layer.forward_within(&hidden, attention_scores)?;
             if attention_scores.is_some() {
                 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -229,6 +230,7 @@ impl SiglipVisionTower {
             }
             hidden_states.push(hidden.clone());
         }
+        crate::decode::cancel::check_prefill()?;
         let last_hidden_state = layer_norm(
             &hidden,
             Some(&self.post_ln_w),
