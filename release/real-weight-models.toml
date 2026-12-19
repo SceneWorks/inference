@@ -3618,7 +3618,7 @@ expected_files = [
 
 [[models]]
 # The shipped SceneWorks BF16 Krea Raw tier supplies the current dense-training memory
-# diagnostic, using the same production transformer loader as the original upstream proof.
+# diagnostics and the production trainer's preflight refusal proof.
 key = "krea-2-raw-mlx-dense-memory-proof"
 repository = "SceneWorks/krea-2-raw-mlx"
 revision = "b88090c79762ba34b1de23a892da239eb76962e4"
@@ -3626,21 +3626,38 @@ license = "Krea 2 Community License"
 size_class = "very-large"
 profiles = ["model-inference-proofs"]
 environment = ["KREA_DENSE_MEMORY_DIR"]
+environment_subfolder = "bf16"
 download_files = [
     "bf16/model_index.json",
+    "bf16/scheduler/scheduler_config.json",
+    "bf16/text_encoder/config.json",
+    "bf16/text_encoder/model.safetensors",
+    "bf16/tokenizer/chat_template.jinja",
+    "bf16/tokenizer/tokenizer.json",
+    "bf16/tokenizer/tokenizer_config.json",
     "bf16/transformer/config.json",
     "bf16/transformer/diffusion_pytorch_model.safetensors.index.json",
     "bf16/transformer/diffusion_pytorch_model-00001-of-00003.safetensors",
     "bf16/transformer/diffusion_pytorch_model-00002-of-00003.safetensors",
     "bf16/transformer/diffusion_pytorch_model-00003-of-00003.safetensors",
+    "bf16/vae/config.json",
+    "bf16/vae/diffusion_pytorch_model.safetensors",
 ]
 expected_files = [
     "bf16/model_index.json",
+    "bf16/scheduler/scheduler_config.json",
+    "bf16/text_encoder/config.json",
+    "bf16/text_encoder/model.safetensors",
+    "bf16/tokenizer/chat_template.jinja",
+    "bf16/tokenizer/tokenizer.json",
+    "bf16/tokenizer/tokenizer_config.json",
     "bf16/transformer/config.json",
     "bf16/transformer/diffusion_pytorch_model.safetensors.index.json",
     "bf16/transformer/diffusion_pytorch_model-00001-of-00003.safetensors",
     "bf16/transformer/diffusion_pytorch_model-00002-of-00003.safetensors",
     "bf16/transformer/diffusion_pytorch_model-00003-of-00003.safetensors",
+    "bf16/vae/config.json",
+    "bf16/vae/diffusion_pytorch_model.safetensors",
 ]
 
 [[models]]
