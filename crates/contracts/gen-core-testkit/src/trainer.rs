@@ -633,6 +633,7 @@ fn refuse_at_train(
         if matches!(
             p,
             TrainingProgress::Caching { .. }
+                | TrainingProgress::Resuming { .. }
                 | TrainingProgress::Training { .. }
                 | TrainingProgress::Saving
         ) {

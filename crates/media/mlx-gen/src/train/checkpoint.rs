@@ -79,7 +79,7 @@ pub fn save_resume(
     opt: &TrainOptimizer,
     params: &LoraParams,
 ) -> Result<()> {
-    save_resume_inner(dir, stem, step, update_idx, opt, params, None)
+    save_resume_inner(dir, stem, step, update_idx, opt, params, HashMap::new())
 }
 
 /// What a fingerprinted resume bundle records about the run that wrote it, and what
@@ -103,7 +103,31 @@ pub fn save_resume_with_identity(
     params: &LoraParams,
     identity: ResumeIdentity<'_>,
 ) -> Result<()> {
-    save_resume_inner(dir, stem, step, update_idx, opt, params, Some(identity))
+    let metadata = HashMap::from([
+        (
+            TRAINING_CONFIG_KEY.to_string(),
+            training_config_fingerprint(identity.config),
+        ),
+        (
+            REQUEST_FINGERPRINT_KEY.to_string(),
+            identity.request_fingerprint.to_string(),
+        ),
+    ]);
+    save_resume_inner(dir, stem, step, update_idx, opt, params, metadata)
+}
+
+/// Save a resume bundle with additional family-owned metadata. Core step/optimizer fields always
+/// come from the actual snapshot, even if a caller supplies those keys.
+pub fn save_resume_with_metadata(
+    dir: &Path,
+    stem: &str,
+    step: u32,
+    update_idx: u32,
+    opt: &TrainOptimizer,
+    params: &LoraParams,
+    metadata: HashMap<String, String>,
+) -> Result<()> {
+    save_resume_inner(dir, stem, step, update_idx, opt, params, metadata)
 }
 
 fn save_resume_inner(
@@ -113,25 +137,14 @@ fn save_resume_inner(
     update_idx: u32,
     opt: &TrainOptimizer,
     params: &LoraParams,
-    identity: Option<ResumeIdentity<'_>>,
+    mut meta: HashMap<String, String>,
 ) -> Result<()> {
     opt.save_state(dir.join(optimizer_state_filename(stem, step)))?;
 
     let entries: Vec<(String, &Array)> = params.iter().map(|(k, v)| (k.to_string(), v)).collect();
-    let mut meta: HashMap<String, String> = HashMap::new();
     meta.insert("step".to_string(), step.to_string());
     meta.insert("update_idx".to_string(), update_idx.to_string());
     meta.insert("optimizer".to_string(), opt.kind_tag().to_string());
-    if let Some(identity) = identity {
-        meta.insert(
-            TRAINING_CONFIG_KEY.to_string(),
-            training_config_fingerprint(identity.config),
-        );
-        meta.insert(
-            REQUEST_FINGERPRINT_KEY.to_string(),
-            identity.request_fingerprint.to_string(),
-        );
-    }
     Array::save_safetensors(
         entries,
         Some(&meta),

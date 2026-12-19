@@ -617,6 +617,12 @@ pub fn run_train_loop<F: TrainLoopFamily + ?Sized>(
         start_step,
         mut update_idx,
     } = start;
+    if start_step > 0 {
+        on_progress(TrainingProgress::Resuming {
+            step: start_step,
+            total: cfg.steps,
+        });
+    }
     let accum = cfg.gradient_accumulation.max(1);
     let (total_updates, warmup_updates) = schedule_updates(cfg.steps, accum, cfg.lr_warmup_steps);
     let previews = family.previews_enabled();
@@ -641,11 +647,8 @@ pub fn run_train_loop<F: TrainLoopFamily + ?Sized>(
                 total_updates,
                 warmup_updates,
             ));
-            let window = if step % accum == 0 {
-                accum
-            } else {
-                step % accum
-            };
+            let window =
+                gen_core::train::schedule::actual_accumulation_window(step, start_step, accum);
             let avg = average_grads(
                 accumulated
                     .take()
@@ -689,7 +692,7 @@ pub fn run_train_loop<F: TrainLoopFamily + ?Sized>(
         family.end_step();
     }
 
-    if steps_run == 0 {
+    if steps_run == 0 || (steps_run == start_step && req.cancel.is_cancelled()) {
         return Err(Error::Canceled);
     }
     // Keep the terminal optimizer/factors as well as the inference export. A completed
@@ -958,7 +961,20 @@ mod tests {
         let mut s = start();
         s.start_step = 2;
         s.update_idx = 2;
-        run_train_loop(&mut family, &req, "lora", s, &mut |_| {}, &mut Vec::new()).unwrap();
+        let mut events = Vec::new();
+        run_train_loop(
+            &mut family,
+            &req,
+            "lora",
+            s,
+            &mut |event| events.push(event),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            events.first(),
+            Some(&TrainingProgress::Resuming { step: 2, total: 4 })
+        );
         assert_eq!(family.steps, vec![3, 4]);
         assert_eq!(family.updates, vec![2, 3]);
         assert!(family.previews.is_empty());
@@ -977,6 +993,31 @@ mod tests {
             &req,
             "lora",
             start(),
+            &mut |_| {},
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Canceled));
+        assert!(family.steps.is_empty());
+        assert_eq!(family.finals, 0);
+    }
+
+    #[test]
+    fn loop_cancelled_before_a_resumed_step_writes_nothing() {
+        let req = request(TrainingConfig {
+            steps: 4,
+            ..Default::default()
+        });
+        req.cancel.cancel();
+        let mut start = start();
+        start.start_step = 2;
+        start.update_idx = 2;
+        let mut family = Recorder::default();
+        let err = run_train_loop(
+            &mut family,
+            &req,
+            "lora",
+            start,
             &mut |_| {},
             &mut Vec::new(),
         )

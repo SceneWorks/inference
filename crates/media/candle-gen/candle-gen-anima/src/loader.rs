@@ -67,7 +67,7 @@ pub fn detect_dit_prefix(dit_path: &Path) -> Result<String> {
 /// `LoadSpec`. No tensor data is materialized.
 pub fn dit_quant_tier(source: &WeightsSource, variant: Variant) -> Result<Option<Quant>> {
     let root = resolve_split_files(source)?;
-    let dit_path = root.join("diffusion_models").join(variant.dit_filename());
+    let dit_path = dit_path_for(source, &root, variant);
     if !dit_path.is_file() {
         return Err(CandleError::Msg(format!(
             "anima: DiT file not found: {}",
@@ -367,6 +367,15 @@ pub(crate) fn resolve_split_files(source: &WeightsSource) -> Result<PathBuf> {
     }
 }
 
+/// Resolve the exact DiT checkpoint named by a File source; directory sources select the variant's
+/// canonical checkpoint. Sibling text and VAE files still come from `split_files`.
+pub(crate) fn dit_path_for(source: &WeightsSource, root: &Path, variant: Variant) -> PathBuf {
+    match source {
+        WeightsSource::File(file) => file.clone(),
+        WeightsSource::Dir(_) => root.join("diffusion_models").join(variant.dit_filename()),
+    }
+}
+
 /// Load every tensor of the Anima DiT single-file checkpoint into a CPU key→`Tensor` map (native
 /// dtype) for the adapter-merge path — the fold runs on CPU in f32, then the merged map is cast to the
 /// compute dtype + moved to the device. Only taken when adapters are present (it gives up the mmap the
@@ -414,7 +423,7 @@ impl AnimaComponents {
         adapters: &[AdapterSpec],
     ) -> Result<Self> {
         let root = resolve_split_files(source)?;
-        let dit_path = root.join("diffusion_models").join(variant.dit_filename());
+        let dit_path = dit_path_for(source, &root, variant);
         if !dit_path.is_file() {
             return Err(CandleError::Msg(format!(
                 "anima: DiT file not found: {}",
@@ -534,7 +543,7 @@ impl AnimaConditioningComponents {
     /// both this conditioner and the DiT, and splitting it would otherwise risk a partial overlay.
     pub fn load(source: &WeightsSource, variant: Variant, device: &Device) -> Result<Self> {
         let root = resolve_split_files(source)?;
-        let dit_path = root.join("diffusion_models").join(variant.dit_filename());
+        let dit_path = dit_path_for(source, &root, variant);
         if !dit_path.is_file() {
             return Err(CandleError::Msg(format!(
                 "anima: DiT file not found: {}",
@@ -598,7 +607,7 @@ impl AnimaRenderComponents {
     /// remain resident because their exact load-time overlay spans the split boundary.
     pub fn load(source: &WeightsSource, variant: Variant, device: &Device) -> Result<Self> {
         let root = resolve_split_files(source)?;
-        let dit_path = root.join("diffusion_models").join(variant.dit_filename());
+        let dit_path = dit_path_for(source, &root, variant);
         if !dit_path.is_file() {
             return Err(CandleError::Msg(format!(
                 "anima: DiT file not found: {}",
@@ -641,7 +650,7 @@ impl AnimaRenderComponents {
         window_size: usize,
     ) -> Result<Self> {
         let root = resolve_split_files(source)?;
-        let dit_path = root.join("diffusion_models").join(variant.dit_filename());
+        let dit_path = dit_path_for(source, &root, variant);
         if !dit_path.is_file() {
             return Err(CandleError::Msg(format!(
                 "anima: DiT file not found: {}",
@@ -667,6 +676,21 @@ impl AnimaRenderComponents {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_dit_file_is_preserved() {
+        let root = std::path::PathBuf::from("split_files");
+        let custom = root.join("diffusion_models/custom-finetune.safetensors");
+        assert_eq!(
+            dit_path_for(&WeightsSource::File(custom.clone()), &root, Variant::Base),
+            custom
+        );
+        assert_eq!(
+            dit_path_for(&WeightsSource::Dir(root.clone()), &root, Variant::Base),
+            root.join("diffusion_models")
+                .join(Variant::Base.dit_filename())
+        );
+    }
+
     use super::*;
     use candle_gen::candle_core::Tensor;
     use std::collections::HashMap;

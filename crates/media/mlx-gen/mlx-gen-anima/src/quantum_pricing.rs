@@ -299,7 +299,7 @@ pub(crate) fn snapshot_facts(spec: &LoadSpec, variant: Variant) -> Result<AnimaP
         };
         Ok((headers, plan))
     };
-    let (dit, d) = component(root.join("diffusion_models").join(variant.dit_filename()))?;
+    let (dit, d) = component(crate::loader::dit_path_for(&spec.weights, &root, variant))?;
     let (text_encoder, t) = component(root.join(crate::loader::TEXT_ENCODER_FILE))?;
     let (vae, v) = component(root.join(crate::loader::VAE_FILE))?;
     Ok(AnimaPricingFacts {

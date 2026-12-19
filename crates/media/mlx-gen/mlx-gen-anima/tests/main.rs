@@ -13,6 +13,9 @@
 
 mod common;
 
+#[path = "conformance.rs"]
+mod conformance;
+
 #[path = "encode_dtype.rs"]
 mod encode_dtype;
 
