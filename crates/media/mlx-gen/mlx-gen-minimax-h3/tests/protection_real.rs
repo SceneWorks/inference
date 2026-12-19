@@ -1228,5 +1228,5 @@ fn h3_native_dialogue_real() {
         .expect("pinned proof inputs")
         .verify_unchanged()
         .expect("Q8 fixture changed during the dialogue proof");
-    println!("\nMODEL_INFERENCE_BODY_COMPLETED {FQN}");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED protection_real::h3_native_dialogue_real");
 }
