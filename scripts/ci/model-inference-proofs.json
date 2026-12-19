@@ -214100,7 +214100,7 @@
       "LTX_CARRY_IC_LORA",
       "LTX23_LONG_CHAIN_TAKES"
     ],
-    "output_contract": "Require a shared parent, matched deterministic native carry arms, measured scene controls and deliberate reset, verified reopened parent state, exact held rows and audio clocks, native readers, learned device set, and one late BODY. Archive bounded decoded previews, listening samples, metrics and source provenance.",
+    "output_contract": "Require a shared parent, matched deterministic native carry arms, measured scene controls and deliberate reset, verified reopened parent state, exact held rows and audio clocks, native readers, learned device set, and one late BODY. For SW-7553 qualify one frozen native history plane before the output clock in stage one only, with explicit token admission and no in-place scene anchoring. Archive bounded decoded previews, listening samples, metrics and source provenance.",
     "output_artifacts": [
       "long_chain_receipt.json",
       "contact_sheet.png",

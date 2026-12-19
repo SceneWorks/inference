@@ -59,6 +59,8 @@ struct Take {
     long_metrics: Value,
     #[cfg(feature = "model-inference-proof")]
     metric_origin_digest: String,
+    #[cfg(feature = "model-inference-proof")]
+    stage1_scene_digest: String,
 }
 
 fn env_path(name: &str) -> PathBuf {
@@ -144,7 +146,17 @@ fn take(
     scene: LtxScene,
     origin: Option<&Image>,
 ) -> Take {
-    take_with_metric_origin(model, out, id, prompt, seed, parent, scene, origin.into())
+    take_with_metric_origin(
+        model,
+        out,
+        id,
+        prompt,
+        seed,
+        parent,
+        scene,
+        origin.into(),
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -157,6 +169,7 @@ fn take_with_metric_origin(
     parent: Option<&Take>,
     scene: LtxScene,
     origin: gen_core_testkit::long_chain::MetricOrigin<'_>,
+    native_history: bool,
 ) -> Take {
     let saved = parent.map(|parent| reload(&parent.state_path));
     let publication = Arc::new(Mutex::new(None));
@@ -188,9 +201,19 @@ fn take_with_metric_origin(
     assert_metal();
     #[cfg(feature = "model-inference-proof")]
     let started = std::time::Instant::now();
-    let completed = model
-        .generate_with_execution_report(&req, &mut |_| {})
-        .unwrap();
+    let render = || model.generate_with_execution_report(&req, &mut |_| {});
+    #[cfg(feature = "model-inference-proof")]
+    let completed = if native_history {
+        mlx_gen_ltx::carry_proof::with_native_history(render)
+    } else {
+        render()
+    };
+    #[cfg(not(feature = "model-inference-proof"))]
+    let completed = {
+        assert!(!native_history);
+        render()
+    };
+    let completed = completed.unwrap();
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     let elapsed = started.elapsed().as_secs_f64();
@@ -203,6 +226,21 @@ fn take_with_metric_origin(
     let video_pos = policies(policy, "ltx_carry_video_positions");
     let audio_pos = policies(policy, "ltx_carry_audio_positions");
     let scene_anchor = policies(policy, "ltx_carry_scene_anchor");
+    let history_admission = policies(policy, "ltx_carry_history_admission");
+    let history_input = policies(policy, "ltx_carry_history_input");
+    let history_output = policies(policy, "ltx_carry_history_output");
+    for events in [&history_admission, &history_input, &history_output] {
+        assert_eq!(events.len(), usize::from(native_history));
+    }
+    if native_history {
+        assert!(plan.scene_anchor().is_none() && scene_anchor.is_empty());
+        assert_eq!(history_admission[0]["appended_tokens"], 24);
+        assert_eq!(history_input[0]["appended_tokens"], 24);
+        assert_eq!(history_input[0]["stage"], 1);
+        assert_eq!(history_output[0]["stage"], 1);
+        assert_eq!(history_output[0]["solver_tokens"], 240);
+        assert_eq!(history_output[0]["generated_tokens"], 216);
+    }
     assert_eq!(
         (
             shapes.len(),
@@ -307,10 +345,11 @@ fn take_with_metric_origin(
         assert_eq!(first_interval, plan.video_interval_frames(0));
         let steps = schedules[i]["digest"]["count"].as_u64().unwrap() - 1;
         assert_eq!(steps, [8, 3][i]);
+        assert_eq!(schedules[i]["stage"], if native_history && i == 0 { "ltx_denoise_av_tokens" } else { "ltx_denoise_av" });
         let observed_anchor = scene_anchor.get(i).and_then(|event| event["row"].as_u64());
         assert_eq!(observed_anchor, plan.scene_anchor().map(|(row, _)| row as u64));
         json!({
-            "stage": i + 1, "steps": steps, "video_shape": shapes[i]["video_shape"], "audio_shape": shapes[i]["audio_shape"],
+            "stage": i + 1, "steps": steps, "sampler_route": schedules[i]["stage"], "video_shape": shapes[i]["video_shape"], "audio_shape": shapes[i]["audio_shape"],
             "video_held_rows":video_held, "audio_held_rows":audio_held, "video_hold_exact":video_exact, "audio_hold_exact":audio_exact,
             "video_first_interval_frames":first_interval, "audio_start_latent":audio_start_latent, "scene_anchor_row":observed_anchor,
             "unheld_video_sha256": hash_f32(video[video_held * video_plane..].iter().copied()),
@@ -348,7 +387,7 @@ fn take_with_metric_origin(
         .sum::<f64>()
         / (net_new.len() - 1) as f64;
     assert!(motion > 0.0 && appearance.is_finite());
-    let receipt = json!({
+    let mut receipt = json!({
         "id":id, "parent_id":parent.map(|parent| parent.id.as_str()), "seed":metadata.sampling.seed, "prompt":prompt,
         "start_frame":metadata.start_frame, "state_sha256":digest(state.digest()),
         "reloaded_parent_sha256":saved.as_ref().map(|state| digest(state.digest())), "scene_sha256":scene_digest,
@@ -357,6 +396,25 @@ fn take_with_metric_origin(
         "audio_sample_frames":audio.samples.len() / usize::from(audio.channels), "pcm_adjustment_samples":adjustment,
         "mean_origin_histogram_distance":appearance, "mean_adjacent_luma_delta":motion, "stages":stages,
     });
+    if native_history {
+        let source = hash_f32(
+            saved
+                .as_ref()
+                .unwrap()
+                .scene(LtxCarryStage::Stage1)
+                .iter()
+                .copied(),
+        );
+        assert_eq!(history_input[0]["native_scene_sha256"], source);
+        assert_eq!(history_output[0]["final_history_sha256"], source);
+        assert_eq!(
+            hash_f32(state.scene(LtxCarryStage::Stage1).iter().copied()),
+            source
+        );
+        receipt["native_history"] = json!({
+            "admission": history_admission[0], "input": history_input[0], "output": history_output[0]
+        });
+    }
     #[cfg(feature = "model-inference-proof")]
     let long_metrics = gen_core_testkit::long_chain::video_metrics(
         &frames,
@@ -393,6 +451,8 @@ fn take_with_metric_origin(
         long_metrics,
         #[cfg(feature = "model-inference-proof")]
         metric_origin_digest: gen_core_testkit::long_chain::metric_origin_digest(origin),
+        #[cfg(feature = "model-inference-proof")]
+        stage1_scene_digest: hash_f32(state.scene(LtxCarryStage::Stage1).iter().copied()),
     }
 }
 
@@ -893,11 +953,7 @@ fn ltx23_native_long_chain_real() {
     let spec = carry_spec();
     let model = mlx_gen_ltx::load(&spec).unwrap();
     let (parent, mut receipt) = run(&out, fixture, |link, predecessor: Option<&Take>, origin| {
-        let strength = if link.arm == Arm::Protected && !link.reset {
-            0.25
-        } else {
-            0.0
-        };
+        let native_history = link.arm == Arm::Protected && !link.reset;
         let mut take = take_with_metric_origin(
             model.as_ref(),
             scratch.path(),
@@ -911,9 +967,10 @@ fn ltx23_native_long_chain_real() {
                 } else {
                     LtxSceneSource::Inherit
                 },
-                strength,
+                strength: 0.0,
             },
             origin,
+            native_history,
         );
         let metrics = take.long_metrics.clone();
         let stage = &take.receipt["stages"][1];
@@ -927,6 +984,7 @@ fn ltx23_native_long_chain_real() {
         take.receipt["video_hold_exact"] = video_exact;
         take.receipt["audio_hold_exact"] = audio_exact;
         take.receipt["ltx_scene_strength"] = take.receipt["scene_strength"].clone();
+        take.receipt["stage1_scene_sha256"] = json!(take.stage1_scene_digest);
         take.receipt["h3_front_steps"] = json!([]);
         take.receipt
             .as_object_mut()

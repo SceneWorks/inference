@@ -614,10 +614,30 @@ impl Ltx {
             return Err(Error::Canceled);
         }
         let mut carry = carry_plan(req)?;
+        #[cfg(feature = "model-inference-proof")]
+        if crate::carry_proof::native_history_active()
+            && (carry.is_none() || clip_adapter.is_some() || !self.adapters.is_empty())
+        {
+            return Err(Error::Unsupported(
+                "native history qualification requires adapter-free native carry".into(),
+            ));
+        }
         let mut weights = None;
         if let Some(plan) = carry.as_ref() {
             let nag_bytes = self.request_nag_workspace_bytes(req)?.unwrap_or(0);
-            continuity::check_live_headroom(plan, nag_bytes, continuity::live_unified_budget()?)?;
+            let budget = continuity::live_unified_budget()?;
+            continuity::check_live_headroom(plan, nag_bytes, budget)?;
+            #[cfg(feature = "model-inference-proof")]
+            if crate::carry_proof::native_history_active() {
+                crate::carry_proof::admit_native_history(
+                    req,
+                    plan,
+                    &self.config,
+                    MAX_PROMPT_TOKENS,
+                    nag_bytes,
+                    budget,
+                )?;
+            }
             let digest = self
                 .carry_weights
                 .as_ref()

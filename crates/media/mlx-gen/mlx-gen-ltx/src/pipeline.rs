@@ -2157,6 +2157,10 @@ pub(crate) fn generate_av_latents_with_carry(
     // Curated only reaches here for pure T2V (`vstate = None`) — the keyframe/I2V per-token-σ path is
     // rejected upstream and falls to the native arm here too as a belt-and-suspenders.
     let clips = carry.as_ref().map_or(&[][..], |carry| carry.clips);
+    #[cfg(feature = "model-inference-proof")]
+    let native_history = crate::carry_proof::native_history_active();
+    #[cfg(not(feature = "model-inference-proof"))]
+    let native_history = false;
     let (v, a) = match variant {
         crate::dev_sampler::TransformerVariant::Dev => {
             if nag.is_some() {
@@ -2198,12 +2202,22 @@ pub(crate) fn generate_av_latents_with_carry(
                 Some(&stage_one_scales),
             )?
         }
-        crate::dev_sampler::TransformerVariant::Distilled if !clips.is_empty() => {
-            let plan = plan.expect("clips enter this path only for native carry");
+        crate::dev_sampler::TransformerVariant::Distilled
+            if !clips.is_empty() || native_history =>
+        {
+            let plan = plan.expect("appended conditioning enters this path only for native carry");
             let base = match vstate1.as_ref() {
                 Some(state) => VideoTokenState::from_i2v(state, video_pos1)?,
                 None => VideoTokenState::base(&vlat1, video_pos1)?,
             };
+            #[cfg(feature = "model-inference-proof")]
+            let tokens = if native_history {
+                assert!(clips.is_empty());
+                crate::carry_proof::append_native_history(base, plan)?
+            } else {
+                append_iclora_clips(base, clips, plan.geometry().fps as f32, plan.start_frame())?
+            };
+            #[cfg(not(feature = "model-inference-proof"))]
             let tokens =
                 append_iclora_clips(base, clips, plan.geometry().fps as f32, plan.start_frame())?;
             let (output, audio) = denoise_av_tokens_with_carry(
@@ -2222,6 +2236,10 @@ pub(crate) fn generate_av_latents_with_carry(
                 nag,
             )?;
             let video = generated_grid(&output, &vlat1)?;
+            #[cfg(feature = "model-inference-proof")]
+            if native_history {
+                crate::carry_proof::observe_native_history_output(&output, &video, plan)?;
+            }
             (video, audio)
         }
         crate::dev_sampler::TransformerVariant::Distilled => match (sampler, vstate1.as_ref()) {

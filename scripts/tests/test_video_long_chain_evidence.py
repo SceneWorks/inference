@@ -58,7 +58,7 @@ def fixture(backend, family):
                 "elapsed_seconds": 105.5, "video_hold_exact": True if index else None,
                 "audio_hold_exact": True if index else None,
                 "h3_front_steps": [2, 3] if active and family == "h3" else [],
-                "ltx_scene_strength": 0.25 if active and family == "ltx_2_3" else 0,
+                "ltx_scene_strength": 0.25 if active and family == "ltx_2_3" and backend != "mlx" else 0,
                 "metrics": {
                     **dict.fromkeys(h3.FEATURES, 0.25), "frame_count": frames,
                     "moving_pairs": 3, "seam_luma_delta": 0.25 if index else None,
@@ -74,6 +74,50 @@ def fixture(backend, family):
         **deepcopy(geometry), "control": arm("control"), "protected": arm("protected"),
         "decoded_guide": None if family == "h3" else deepcopy(DECODED_LTX),
     }
+    if family == "ltx_2_3" and backend == "mlx":
+        for name in ("control", "protected"):
+            for take in data[name]:
+                index, start = take["index"], take["start_frame"]
+                previous = data[name][index - 1] if index else None
+                active = name == "protected" and index != 0 and index != reset_index
+                scene = digest(take["scene_digest"] + "-stage1")
+                take.update({
+                    "id": f"{name}-{index:02}" if index else "parent", "arm": name if index else "parent",
+                    "parent_id": previous["id"] if previous else None,
+                    "reloaded_parent_sha256": take["parent_digest"], "state_sha256": take["state_digest"],
+                    "scene_sha256": take["scene_digest"], "scene_strength": 0.0, "stage1_scene_sha256": scene,
+                    "decoded_video_frames": frames, "audio_sample_rate": rate, "audio_channels": 2,
+                    "audio_sample_frames": take["metrics"]["audio"]["samples_per_channel"],
+                })
+                audio_start = ltx.audio_boundary(start)
+                audio_rows = ltx.audio_boundary(start + frames) - audio_start
+                take["stages"] = [{
+                    "stage": stage, "steps": steps, "video_shape": [9, 128, height, width],
+                    "sampler_route": "ltx_denoise_av_tokens" if active and stage == 1 else "ltx_denoise_av",
+                    "audio_shape": [audio_rows, 8, 16], "video_held_rows": 3 if index else 0,
+                    "audio_held_rows": ltx.audio_boundary(start + 12) - audio_start if index else 0,
+                    "video_hold_exact": True if index else None, "audio_hold_exact": True if index else None,
+                    "video_first_interval_frames": [start - 7, start + 1] if index else [0, 1],
+                    "audio_start_latent": audio_start, "scene_anchor_row": None,
+                    "unheld_video_sha256": digest(take["id"] + "-stage1") if stage == 1 else take["unheld_video_digest"],
+                } for stage, steps, height, width in ((1, 8, 4, 6), (2, 3, 8, 12))]
+                if active:
+                    plain = 216 + audio_rows + 1024
+                    extra = ((plain + 24)**2 - plain**2) * 32 * 8 + 24 * 4096 * 64 + 240 * (128 * 8 + 7) * 4
+                    take["native_history"] = {
+                        "admission": {"target_tokens": 216, "appended_tokens": 24, "audio_tokens": audio_rows,
+                                      "prompt_token_bound": 1024, "heads": 32, "features": 4096,
+                                      "extra_workspace_bytes": extra, "carry_bytes": 100_000_000,
+                                      "total_extra_bytes": 100_000_000 + extra, "available_bytes": 200_000_000},
+                        "input": {"stage": 1, "strength": 1.0, "target_tokens": 216, "appended_tokens": 24,
+                                  "held_target_tokens": 72, "target_prefix_exact": True, "history_mask_zero": True,
+                                  "history_interval_frames": [start - 15, start - 7],
+                                  "first_held_interval_frames": [start - 7, start + 1],
+                                  "spatial_positions_exact": True, "native_scene_sha256": scene},
+                        "output": {"stage": 1, "solver_tokens": 240, "generated_tokens": 216,
+                                   "generated_shape": [1, 128, 9, 4, 6], "target_grid_exact": True,
+                                   "final_history_sha256": scene},
+                    }
     if family == "ltx_2_3" or backend == "candle-cuda":
         parent, first = data["control"][:2]
         baseline = deepcopy(DECODED_LTX) if family == "ltx_2_3" else {
@@ -162,7 +206,7 @@ class LongChainEvidence(unittest.TestCase):
                 ("protected", evidence.RESET_INDICES[backend], "scene_digest",
                  data["protected"][evidence.RESET_INDICES[backend] - 1]["scene_digest"]),
                 ("protected", 1, "h3_front_steps" if family == "h3" else "ltx_scene_strength",
-                 [] if family == "h3" else 0.0),
+                 [] if family == "h3" else (0.25 if backend == "mlx" else 0.0)),
             ):
                 broken = deepcopy(data)
                 broken[arm][index][key] = value
@@ -176,6 +220,47 @@ class LongChainEvidence(unittest.TestCase):
             data["protected"] = deepcopy(data["control"])
             with self.assertRaises(ValueError):
                 evidence.verify_receipt(data, backend, family)
+
+    def test_mlx_native_history_requires_past_tokens_frozen_source_and_admission(self):
+        data = fixture("mlx", "ltx_2_3")
+        evidence.verify_receipt(data, "mlx", "ltx_2_3")
+        for section, field, wrong in (
+            ("admission", "appended_tokens", 0), ("admission", "extra_workspace_bytes", 0),
+            ("admission", "available_bytes", 0), ("admission", "total_extra_bytes", 1),
+            ("input", "stage", 2), ("input", "strength", 0.25), ("input", "held_target_tokens", 0),
+            ("input", "target_prefix_exact", False), ("input", "history_mask_zero", False),
+            ("input", "history_interval_frames", [113, 121]), ("input", "spatial_positions_exact", False),
+            ("input", "native_scene_sha256", digest("other native plane")),
+            ("output", "solver_tokens", 216), ("output", "generated_tokens", 240),
+            ("output", "generated_shape", [1, 128, 10, 4, 6]), ("output", "target_grid_exact", False),
+            ("output", "final_history_sha256", digest("changed history")),
+        ):
+            invalid = deepcopy(data)
+            invalid["protected"][3]["native_history"][section][field] = wrong
+            with self.subTest(section=section, field=field), self.assertRaises(ValueError):
+                evidence.verify_receipt(invalid, "mlx", "ltx_2_3")
+        for stage, field, wrong in (
+            (0, "scene_anchor_row", 4), (1, "scene_anchor_row", 4),
+            (0, "sampler_route", "ltx_denoise_av"), (1, "sampler_route", "ltx_denoise_av_tokens"),
+            (0, "video_hold_exact", False), (1, "audio_hold_exact", False),
+            (1, "video_first_interval_frames", [0, 1]),
+        ):
+            invalid = deepcopy(data)
+            invalid["protected"][3]["stages"][stage][field] = wrong
+            with self.subTest(stage=stage, field=field), self.assertRaises(ValueError):
+                evidence.verify_receipt(invalid, "mlx", "ltx_2_3")
+        for arm, index in (("control", 3), ("protected", 10)):
+            invalid = deepcopy(data)
+            invalid[arm][index]["native_history"] = deepcopy(data["protected"][3]["native_history"])
+            with self.subTest(arm=arm, index=index), self.assertRaises(ValueError):
+                evidence.verify_receipt(invalid, "mlx", "ltx_2_3")
+        invalid = deepcopy(data)
+        invalid["protected"][3]["stage1_scene_sha256"] = digest("unexpected reset")
+        with self.assertRaisesRegex(ValueError, "scene lineage"):
+            evidence.verify_receipt(invalid, "mlx", "ltx_2_3")
+        del data["protected"][3]["native_history"]
+        with self.assertRaisesRegex(ValueError, "lacks stage-one native history"):
+            evidence.verify_receipt(data, "mlx", "ltx_2_3")
 
     def test_schedule_preserves_the_original_cycle_at_the_cut(self):
         schedule = json.loads(evidence.PROMPT_FIXTURE.read_text(encoding="utf-8"))

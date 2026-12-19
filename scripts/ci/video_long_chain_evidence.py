@@ -153,9 +153,60 @@ def verify_decoded_baseline(baseline: dict | None, control: list[dict], backend:
         ltx.verify_decoded_guide(baseline)
 
 
+def verify_native_history(take: dict, previous: dict | None, *, active: bool, reset: bool, name: str) -> None:
+    start = take["start_frame"]
+    ltx.verify_native_stages(take, name, start, linked=previous is not None, strength=0.0)
+    stage1, stage2 = take["stages"]
+    ltx.exact(stage1, {"sampler_route": "ltx_denoise_av_tokens" if active else "ltx_denoise_av"}, name)
+    ltx.exact(stage2, {"sampler_route": "ltx_denoise_av"}, name)
+    ltx.exact(take, {
+        "parent_id": previous["id"] if previous else None,
+        "reloaded_parent_sha256": take["parent_digest"], "state_sha256": take["state_digest"],
+        "scene_sha256": take["scene_digest"], "scene_strength": 0.0,
+        "unheld_video_digest": stage2["unheld_video_sha256"],
+        "decoded_video_frames": 65, "audio_sample_rate": 48_000, "audio_channels": 2,
+        "audio_sample_frames": 130_000,
+    }, name)
+    scene = take.get("stage1_scene_sha256")
+    if not ltx.digest(scene) or (previous and (scene != previous["stage1_scene_sha256"]) is not reset):
+        raise ValueError(f"{name} lacks its verified native stage-one scene lineage")
+    if not active:
+        if "native_history" in take:
+            raise ValueError(f"{name} must not apply native history outside protected non-reset takes")
+        return
+    history = take.get("native_history")
+    if not isinstance(history, dict):
+        raise ValueError(f"{name} lacks stage-one native history evidence")
+    admission = history.get("admission")
+    audio = stage1["audio_shape"][0]
+    plain, added = 216 + audio + 1024, 24
+    extra = ((plain + added)**2 - plain**2) * 32 * 8 + added * 4096 * 64 + (216 + added) * (128 * 8 + 7) * 4
+    ltx.exact(admission, {
+        "target_tokens": 216, "appended_tokens": added, "audio_tokens": audio,
+        "prompt_token_bound": 1024, "heads": 32, "features": 4096,
+        "extra_workspace_bytes": extra,
+    }, f"{name} native history admission")
+    carry, total, available = (admission.get(k) for k in ("carry_bytes", "total_extra_bytes", "available_bytes"))
+    if (type(carry) is not int or carry <= 0 or type(total) is not int or total != carry + extra
+            or type(available) is not int or available < total):
+        raise ValueError(f"{name} lacks a live admission bound for native history and carry")
+    ltx.exact(history.get("input"), {
+        "stage": 1, "strength": 1.0, "target_tokens": 216, "appended_tokens": added,
+        "held_target_tokens": 72, "target_prefix_exact": True, "history_mask_zero": True,
+        "history_interval_frames": [start - 15, start - 7], "first_held_interval_frames": [start - 7, start + 1],
+        "spatial_positions_exact": True, "native_scene_sha256": previous["stage1_scene_sha256"],
+    }, f"{name} native history input")
+    ltx.exact(history.get("output"), {
+        "stage": 1, "solver_tokens": 240, "generated_tokens": 216,
+        "generated_shape": [1, 128, 9, 4, 6], "target_grid_exact": True,
+        "final_history_sha256": scene,
+    }, f"{name} native history output")
+
+
 def verify_receipt(receipt: dict, backend: str, family: str) -> dict:
     fixture = FIXTURES[family]
     h3 = family == "h3"
+    mlx_history = family == "ltx_2_3" and backend == "mlx"
     take_count = TAKE_COUNTS[backend]
     reset_index = RESET_INDICES[backend]
     ltx.exact(receipt, {
@@ -173,7 +224,14 @@ def verify_receipt(receipt: dict, backend: str, family: str) -> dict:
         verify_take(left, control[index - 1] if index else None, index, fixture, prompt,
                     reset=reset, anchored=False, h3=h3)
         verify_take(right, protected[index - 1] if index else None, index, fixture, prompt,
-                    reset=reset, anchored=index != 0 and not reset, h3=h3)
+                    reset=reset, anchored=index != 0 and not reset and not mlx_history, h3=h3)
+        if mlx_history:
+            for name, take, arm in (("control", left, control), ("protected", right, protected)):
+                ltx.exact(take, {"id": f"{name}-{index:02}" if index else "parent",
+                                 "arm": name if index else "parent"}, f"{name} take {index}")
+                verify_native_history(take, arm[index - 1] if index else None,
+                                      active=name == "protected" and index != 0 and not reset,
+                                      reset=reset, name=f"{name} take {index}")
         if index and (left["state_digest"] == right["state_digest"]
                       or not reset and left["unheld_video_digest"] == right["unheld_video_digest"]):
             raise ValueError(f"Long-chain take {index} has indistinguishable native arms")
