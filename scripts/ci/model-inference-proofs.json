@@ -43473,11 +43473,19 @@
     "cargo_features": [
       "model-inference-proof"
     ],
-    "fixture_identity": "Real F16 SDXL InstantID plus F32 SCRFD/ArcFace on same selected device; crates/media/candle-gen/candle-gen-instantid/src/validate.rs::validate::real_weight_instantid",
+    "fixture_identity": "Pinned RealVisXL BF16/Q4/Q8 tier, IdentityNet, IP-Adapter, face stack, both CLIP tokenizers, SDXL fp16-fix VAE, OpenPose, repository portrait docs/migration/evidence/sc-16956/pulid-reference.png SHA256 3995f2e856346748588e76a5557516d0218f44f5663701c5a50139d50c86a7be; 1024 square, 30 steps, seed12345, identical prompt, identity, angle and pose and cancellation controls.",
     "configuration_source": "crates/media/candle-gen/candle-gen-instantid/src/validate.rs::validate::real_weight_instantid",
-    "required_environment": [],
+    "required_environment": [
+      "IID_SDXL_BASE",
+      "IID_IDENTITYNET",
+      "IID_BUNDLE",
+      "IID_TOKENIZER_CLIP_L",
+      "IID_TOKENIZER_CLIP_BIGG",
+      "IID_VAE_FP16_FIX",
+      "IID_OPENPOSE"
+    ],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
-    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "output_contract": "Actual learned device, one late successful body, three real 1024-square images with existing ArcFace cosine gates and both cancel controls. Retain reference, identity, angle and pose PPM outputs for same-seed comparison across the three exact source tiers.",
     "configuration_controls": [],
     "default_configuration": "source_default_cpu",
     "configurations": {
@@ -43593,7 +43601,8 @@
           "slot": "instantid-reference",
           "role": "reference",
           "readers": [
-            "candle-gen::testkit::read_ppm"
+            "candle-gen::testkit::read_ppm",
+            "candle-gen::train::dataset::decode_rgb_oriented/ImageReader::open"
           ],
           "minimum_collections": 1,
           "minimum_items": 1,
@@ -43601,7 +43610,47 @@
           "scope": "case"
         }
       ]
-    }
+    },
+    "hub_snapshots": [
+      {
+        "environment": "IID_SDXL_BASE",
+        "choices": [
+          "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/bf16",
+          "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q4",
+          "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
+        ]
+      },
+      {
+        "environment": "IID_IDENTITYNET",
+        "pin": "InstantX/InstantID@57b32dfee076092ad2930c71fd6d439c2c3b1820/ControlNetModel"
+      },
+      {
+        "environment": "IID_BUNDLE",
+        "pin": "SceneWorks/instantid-mlx@bca0cacf8e5e04529bb2b326a521361b02be84fd"
+      },
+      {
+        "environment": "IID_TOKENIZER_CLIP_L",
+        "pin": "openai/clip-vit-large-patch14@32bd64288804d66eefd0ccbe215aa642df71cc41"
+      },
+      {
+        "environment": "IID_TOKENIZER_CLIP_BIGG",
+        "pin": "laion/CLIP-ViT-bigG-14-laion2B-39B-b160k@743c27bd53dfe508a0ade0f50698f99b39d03bec"
+      },
+      {
+        "environment": "IID_VAE_FP16_FIX",
+        "pin": "madebyollin/sdxl-vae-fp16-fix@207b116dae70ace3637169f1ddd2434b91b3a8cd"
+      },
+      {
+        "environment": "IID_OPENPOSE",
+        "pin": "xinsir/controlnet-openpose-sdxl-1.0@23f966cd5cfdd3f7729c903e243d87152162d2b7"
+      }
+    ],
+    "output_artifacts": [
+      "reference.ppm",
+      "identity.ppm",
+      "angle_front.ppm",
+      "pose_front.ppm"
+    ]
   },
   {
     "package": "candle-gen-instantid",

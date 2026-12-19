@@ -99,7 +99,15 @@ fn make_progress() -> impl FnMut(Progress) {
 #[test]
 #[ignore = "real-weight GPU validation; set IID_* env + run with --features cuda --release"]
 fn real_weight_instantid() {
-    let out_dir = env_path("IID_OUT");
+    let proof_output = env_opt("MODEL_PROOF_OUTPUT_DIR");
+    let pinned_proof = proof_output.is_some();
+    let out_dir = proof_output.unwrap_or_else(|| env_path("IID_OUT"));
+    let bundle = env_opt("IID_BUNDLE");
+    let ip_adapter = bundle
+        .as_ref()
+        .map(|dir| dir.join("ip-adapter.safetensors"))
+        .unwrap_or_else(|| env_path("IID_IP_ADAPTER"));
+    let face_dir = bundle.unwrap_or_else(|| env_path("IID_FACE_DIR"));
     std::fs::create_dir_all(&out_dir).unwrap();
 
     // epic 13657 (sc-13739): the SDXL tokenizers + fp16-fix VAE are passed-in components, staged on a
@@ -121,21 +129,26 @@ fn real_weight_instantid() {
     let paths = InstantIdPaths {
         sdxl_base: env_path("IID_SDXL_BASE"),
         identitynet: WeightsSource::Dir(env_path("IID_IDENTITYNET")),
-        ip_adapter: env_path("IID_IP_ADAPTER"),
+        ip_adapter,
         adapters: Vec::new(),
         sdxl: SdxlComponents::from_spec(&sdxl_spec)
             .expect("stage SDXL components (IID_TOKENIZER_CLIP_L / _BIGG, IID_VAE_FP16_FIX)"),
         // Staged on the composition so the memory contract prices them; `with_face` /
         // `with_openpose` below then attach the already-priced networks.
         openpose: env_opt("IID_OPENPOSE").map(WeightsSource::Dir),
-        face_dir: Some(env_path("IID_FACE_DIR")),
+        face_dir: Some(face_dir.clone()),
     };
 
-    eprintln!("loading InstantId (RealVisXL + IdentityNet + IP-Adapter + VAE) ...");
+    let tier = crate::memory_strategy::resolved_backbone_tier(&paths.sdxl_base)
+        .expect("resolve actual RealVisXL tier");
+    eprintln!(
+        "loading InstantId (RealVisXL {:?} + IdentityNet + IP-Adapter + VAE) ...",
+        tier.quant
+    );
     let t0 = Instant::now();
     let mut model = InstantId::load(&paths).expect("InstantId::load");
     model = model
-        .with_face(&env_path("IID_FACE_DIR"))
+        .with_face(&face_dir)
         .expect("with_face (SCRFD + ArcFace)");
     let pose_enabled = env_opt("IID_OPENPOSE").is_some();
     if let Some(op) = env_opt("IID_OPENPOSE") {
@@ -145,7 +158,20 @@ fn real_weight_instantid() {
     }
     eprintln!("loaded in {:?} (pose mode: {pose_enabled})", t0.elapsed());
 
-    let reference = read_ppm(&env_path("IID_REF"));
+    let reference = if pinned_proof {
+        let reference_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../docs/migration/evidence/sc-16956/pulid-reference.png");
+        let rgb = candle_gen::train::dataset::decode_rgb_oriented(&reference_path)
+            .expect("decode repository proof reference");
+        Image {
+            width: rgb.width(),
+            height: rgb.height(),
+            pixels: rgb.into_raw(),
+        }
+    } else {
+        read_ppm(&env_path("IID_REF"))
+    };
+    write_ppm(&out_dir.join("reference.ppm"), &reference);
     let ref_emb = model
         .largest_face(&reference)
         .expect("detect a face in the reference image")
@@ -157,10 +183,14 @@ fn real_weight_instantid() {
         ref_emb.len()
     );
 
-    let steps: usize = std::env::var("IID_STEPS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30);
+    let steps: usize = if pinned_proof {
+        30
+    } else {
+        std::env::var("IID_STEPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30)
+    };
     // The worker's `instantid_realvisxl` production defaults (RealVisXL is tuned for a low CFG).
     let base = InstantIdRequest {
         prompt: "a professional studio portrait photograph of a person, looking at the camera, \
