@@ -13,7 +13,8 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{
-    sdpa_budgeted_bhsd, AttentionOp, AttentionPlan, AttnInputs, AttnMask, AttnPolicy, AttnScale,
+    sdpa_budgeted_bhsd, AttentionBudget, AttentionChunkAxis, AttentionOp, AttentionPlan,
+    AttnInputs, AttnMask, AttnPolicy, AttnScale, CONSTRAINED_ATTN_SCORES_BUDGET,
 };
 use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::gen_core::phase::PhaseAdapterScale;
@@ -107,13 +108,41 @@ pub struct GatedAttention {
     head_dim: i32,
     scale: f32,
     /// SDPA-segment gradient checkpointing (sc-7577, training only; the z-image / Lens pattern). When
-    /// `true`, the fused `scaled_dot_product_attention` runs inside an `mlx::checkpoint` so its backward
-    /// recomputes the attention rather than retaining the `[heads, s, s]` probability matrix (the
-    /// dominant seq² term; MLX decomposes the fused SDPA to naive attention for the backward).
+    /// `true`, attention is recomputed in backward. Large score domains use the shared whole-head
+    /// recompute path, since the pinned Metal SDPA materializes scores in its training backward.
     /// Numerically identical; off in every inference path (default `false`), set by the trainer via
     /// [`Self::set_sdpa_checkpoint`] — which turns it OFF when whole-block checkpointing already covers
     /// the recompute.
     sdpa_checkpoint: bool,
+}
+
+fn checkpointed_training_attention(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    plan: AttentionPlan<'_>,
+) -> Result<Array> {
+    let shape = q.shape();
+    let chunks = plan.budget.head_chunks(
+        shape[0] as u64,
+        shape[1] as u64,
+        shape[2] as u64,
+        k.shape()[2] as u64,
+    );
+    if chunks.chunks_heads() {
+        return AttentionOp::attend_bhsd(
+            q,
+            k,
+            v,
+            scale,
+            AttnMask::None,
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_chunk_axis(AttentionChunkAxis::HeadsRecomputed),
+        );
+    }
+    AttentionOp::attend_checkpointed(q, k, v, scale, AttnMask::None, true)
 }
 
 impl GatedAttention {
@@ -265,7 +294,17 @@ impl GatedAttention {
         } else if let Some(prefix_len) = perturb_after_prefix {
             pag_attention_bhsd(&q, &k, &v, self.scale, prefix_len, attention)?
         } else if self.sdpa_checkpoint {
-            AttentionOp::attend_checkpointed(&q, &k, &v, self.scale, AttnMask::None, true)?
+            let plan = AttentionPlan {
+                budget: AttentionBudget::from_score_elements(
+                    attention
+                        .budget
+                        .max_score_elements()
+                        .min(CONSTRAINED_ATTN_SCORES_BUDGET),
+                    false,
+                ),
+                cancel: attention.cancel,
+            };
+            checkpointed_training_attention(&q, &k, &v, self.scale, plan)?
         } else {
             sdpa_budgeted_bhsd(&q, &k, &v, self.scale, None, attention)?
         };
@@ -871,6 +910,71 @@ impl AdaptableHost for TextFusionTransformer {
 mod tests {
     use super::*;
     use mlx_rs::ops::concatenate_axis;
+
+    #[test]
+    fn dense_training_attention_head_chunks_preserve_values_and_gradients() {
+        let shape = [1, 5, 9, 8];
+        let inputs = [3, 7, 11, 13].map(|seed| {
+            let data: Vec<f32> = (0..360)
+                .map(|i| (((i * seed + 5) % 37) as f32 - 18.0) / 19.0)
+                .collect();
+            Array::from_slice(&data, &shape)
+        });
+        // Two complete heads per call, including a one-head final chunk.
+        let plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(162, false));
+        for (dtype, tolerance) in [(Dtype::Float32, 1e-5), (Dtype::Bfloat16, 0.02)] {
+            let arrays = inputs.each_ref().map(|a| a.as_dtype(dtype).unwrap());
+            let primals = &arrays[..3];
+            let cotangents = &arrays[3..];
+            let (full, full_grads) = mlx_rs::transforms::vjp(
+                |xs| {
+                    vec![checkpointed_training_attention(
+                        &xs[0],
+                        &xs[1],
+                        &xs[2],
+                        0.25,
+                        AttentionPlan::UNBOUNDED,
+                    )
+                    .unwrap()]
+                },
+                primals,
+                cotangents,
+            )
+            .unwrap();
+            let (chunked, chunked_grads) = mlx_rs::transforms::vjp(
+                |xs| {
+                    vec![
+                        checkpointed_training_attention(&xs[0], &xs[1], &xs[2], 0.25, plan)
+                            .unwrap(),
+                    ]
+                },
+                primals,
+                cotangents,
+            )
+            .unwrap();
+            for (index, (a, b)) in full
+                .iter()
+                .chain(&full_grads)
+                .zip(chunked.iter().chain(&chunked_grads))
+                .enumerate()
+            {
+                let a = a.as_dtype(Dtype::Float32).unwrap();
+                let b = b.as_dtype(Dtype::Float32).unwrap();
+                let diff = a
+                    .subtract(&b)
+                    .unwrap()
+                    .abs()
+                    .unwrap()
+                    .max(None)
+                    .unwrap()
+                    .item::<f32>();
+                assert!(
+                    diff <= tolerance,
+                    "{dtype:?} attention output/gradient index {index} max diff {diff}"
+                );
+            }
+        }
+    }
 
     /// A dense `[out, in]` weight at `key` (values irrelevant — these tests route by shape, never
     /// forward), so each projection gets a distinct `out` dim we can match on.
