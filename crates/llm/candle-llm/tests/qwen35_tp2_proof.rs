@@ -70,7 +70,10 @@ fn require_two_cuda_gpus() {
 }
 
 fn sample_gpu_vram_mib() -> Vec<(usize, u64, u64)> {
-    let Ok(out) = Command::new("nvidia-smi")
+    let Some(executable) = candle_layers::gpu::resolve_nvidia_smi() else {
+        return Vec::new();
+    };
+    let Ok(out) = Command::new(executable)
         .args([
             "--query-gpu=index,memory.used,memory.total",
             "--format=csv,noheader,nounits",
