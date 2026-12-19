@@ -58,7 +58,7 @@ jobs:
     env:
       MINIMAX_H3_SNAPSHOT: ${{ vars.MINIMAX_H3_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Resolve runner-local snapshot paths
         run: python3.12 scripts/release/resolve_snapshot_paths.py MINIMAX_H3_SNAPSHOT
       - name: Report runner disk headroom
@@ -108,7 +108,7 @@ jobs:
       RM_CUDA_UUID: ${{ vars.CANDLE_MINIMAX_H3_REFMOD_CUDA_UUID }}
       CUDA_COMPUTE_CAP: "80"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: "0.12.3"
@@ -164,7 +164,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Only the synthetic-plate lanes publish media; an operator-image run leaves nothing to fetch.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: inputs.profile == 'minimax-h3-refmod'
