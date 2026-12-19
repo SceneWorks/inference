@@ -9813,7 +9813,13 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             Err(gen_core::Error::Unsupported(message)) if message.contains("krea_2_raw")
         ));
         request.features.phases = None;
-        for id in [KREA_2_RAW_ID, KREA_2_EDIT_ID, KREA_2_TURBO_EDIT_ID] {
+        let raw_plan = registry
+            .compile_render_plan(KREA_2_RAW_ID, &spec, &request)
+            .unwrap()
+            .expect("ordinary Raw uses its compiled trajectory for memory adaptation");
+        assert!(raw_plan.adapter_phases().is_empty());
+        assert_eq!(raw_plan.executed_steps(), pipeline::RAW_STEPS);
+        for id in [KREA_2_EDIT_ID, KREA_2_TURBO_EDIT_ID] {
             assert!(registry
                 .compile_render_plan(id, &spec, &request)
                 .unwrap()
