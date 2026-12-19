@@ -204227,7 +204227,7 @@
     "execution_role": "direct",
     "backend": "mlx",
     "device_binding": "runtime-stream",
-    "fixture_identity": "synthetic in-code arrays",
+    "fixture_identity": "Exact staged Kolors IP-Adapter safetensors and separately generated local numerical golden",
     "configuration_source": "body-local construction (preserved verbatim)",
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "cargo_features": [
@@ -204250,7 +204250,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs::ip_adapter_parity::kolors_ip_components_match_reference@41054a3a2c96a5e5b2631ec373b944ade10340d6d1e041bc3f4ad5846a3a0cf0",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs::ip_adapter_parity::kolors_ip_components_match_reference@557f7031f6974a4ccbabd0969c0202b7a5f0bb59c283d17b0054b9e29eedd262",
       "requirements": [
         {
           "slot": "external-file-weight-collections",
@@ -204264,7 +204264,16 @@
           "scope": "case"
         }
       ]
-    }
+    },
+    "required_environment": [
+      "KOLORS_IP_ADAPTER"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KOLORS_IP_ADAPTER",
+        "pin": "Kwai-Kolors/Kolors-IP-Adapter-Plus@5c72aa86cd8d9d23ff406d293c5473820e09e1d9"
+      }
+    ]
   },
   {
     "package": "mlx-gen-kolors",
@@ -204274,7 +204283,7 @@
     "execution_role": "direct",
     "backend": "mlx",
     "device_binding": "runtime-stream",
-    "fixture_identity": "synthetic in-code arrays",
+    "fixture_identity": "Deterministic source-defined RGB reference plus exact staged Kolors BF16 and IP-Adapter safetensors",
     "configuration_source": "body-local construction (preserved verbatim)",
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "cargo_features": [
@@ -204296,8 +204305,8 @@
     },
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs",
     "input_contract": {
-      "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs::ip_adapter_parity::kolors_ip_scale0_is_base@41054a3a2c96a5e5b2631ec373b944ade10340d6d1e041bc3f4ad5846a3a0cf0",
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs::ip_adapter_parity::kolors_ip_scale0_is_base@557f7031f6974a4ccbabd0969c0202b7a5f0bb59c283d17b0054b9e29eedd262",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -204327,13 +204336,27 @@
           "readers": [
             "mlx-gen::Weights::from_file"
           ],
-          "minimum_collections": 5,
+          "minimum_collections": 4,
           "minimum_items": 1,
           "required_grade": "reader-binding",
           "scope": "case"
         }
       ]
-    }
+    },
+    "required_environment": [
+      "KOLORS_IP_ADAPTER",
+      "KOLORS_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KOLORS_IP_ADAPTER",
+        "pin": "Kwai-Kolors/Kolors-IP-Adapter-Plus@5c72aa86cd8d9d23ff406d293c5473820e09e1d9"
+      },
+      {
+        "environment": "KOLORS_SNAPSHOT",
+        "pin": "SceneWorks/kolors-mlx@aadbd49f53b66a33ef1be09384eac409cbc44061/bf16"
+      }
+    ]
   },
   {
     "package": "mlx-gen-kolors",

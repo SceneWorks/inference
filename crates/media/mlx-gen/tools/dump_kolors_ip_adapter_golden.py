@@ -20,7 +20,6 @@ Run: ~/repos/mflux/.venv-0312/bin/python tools/dump_kolors_ip_adapter_golden.py
 Output (gitignored): tools/golden/kolors_ip_adapter_golden.safetensors
 """
 
-import glob
 import math
 from pathlib import Path
 
@@ -42,10 +41,12 @@ STD = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
 
 def snapshot() -> Path:
     base = hf_hub_cache() / "models--Kwai-Kolors--Kolors-IP-Adapter-Plus" / "snapshots"
-    snaps = sorted(glob.glob(str(base / "*")))
-    if not snaps:
-        raise SystemExit("Kolors-IP-Adapter-Plus snapshot not found in HF cache")
-    return Path(snaps[-1])
+    revision = "5c72aa86cd8d9d23ff406d293c5473820e09e1d9"
+    root = base / revision
+    for file in ("image_encoder/model.safetensors", "ip_adapter_plus_general.safetensors"):
+        if not (root / file).is_file():
+            raise SystemExit(f"Provision Kwai-Kolors/Kolors-IP-Adapter-Plus@{revision}: missing {file}")
+    return root
 
 
 # ---- the Tencent IP-Adapter "plus" Resampler (faithful port; the layout mlx-gen-sdxl reuses) ----
