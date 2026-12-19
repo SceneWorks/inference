@@ -7,7 +7,7 @@ REQUIREMENTS = Path(__file__).with_name('pid_v1pt5_requirements-oracles.in')
 
 
 def reference_packages():
-    return dict(line.split('==', 1) for line in REQUIREMENTS.read_text().splitlines() if line.strip() and not line.startswith('#'))
+    return dict(line.split('==', 1) for line in REQUIREMENTS.read_text(encoding='utf-8').splitlines() if line.strip() and not line.startswith('#'))
 
 
 def validate_reference_environment():

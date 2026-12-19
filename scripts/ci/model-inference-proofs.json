@@ -235641,7 +235641,7 @@
           "slot": "source-observable-57550e7f0e6f09570e76fa9a0f547946e1caea4d77d330ce3f1e2196c77c2802"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_forward_matches_reference@fc68d04d73c413b100a207d685acc17d429a478613df27e970324fb29b272707"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_forward_matches_reference@2cfd72974e5836a29ae11e5182acaa5f628c7601d01e02fb97b9aaf65d478cc9"
     },
     "required_environment": [
       "PID_V1PT5_CKPT"
@@ -235710,7 +235710,7 @@
           "slot": "source-observable-57550e7f0e6f09570e76fa9a0f547946e1caea4d77d330ce3f1e2196c77c2802"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_loads_and_forwards@fc68d04d73c413b100a207d685acc17d429a478613df27e970324fb29b272707"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_loads_and_forwards@2cfd72974e5836a29ae11e5182acaa5f628c7601d01e02fb97b9aaf65d478cc9"
     },
     "required_environment": [
       "PID_V1PT5_CKPT"

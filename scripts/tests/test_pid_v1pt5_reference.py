@@ -48,11 +48,11 @@ class PidV1pt5ReferenceTests(unittest.TestCase):
         self.assertGreater(max(map(abs, output)), 1e-6)
 
     def test_explicit_proofs_and_manifest_use_same_converted_pin(self):
-        manifest = tomllib.loads((ROOT / 'release/real-weight-models.toml').read_text())
+        manifest = tomllib.loads((ROOT / 'release/real-weight-models.toml').read_text(encoding='utf-8'))
         model = next(row for row in manifest['models'] if row['key'] == 'pid-flux-v1pt5')
         file, = model['expected_files']
         self.assertEqual(f'{model["repository"]}@{model["revision"]}/{file}', reference.CONVERTED_PIN)
-        registry = json.loads((ROOT / 'scripts/ci/model-inference-proofs.json').read_text())
+        registry = json.loads((ROOT / 'scripts/ci/model-inference-proofs.json').read_text(encoding='utf-8'))
         cases = [row for row in registry if row.get('package') == 'mlx-gen-pid' and row.get('fqn', '').startswith('v1pt5_real_weights::v1pt5_flux_')]
         self.assertEqual(len(cases), 2)
         for row in cases:
@@ -62,7 +62,7 @@ class PidV1pt5ReferenceTests(unittest.TestCase):
             self.assertTrue(row['input_contract']['source_identity'].endswith('@' + digest))
 
     def test_every_reference_package_is_hash_locked(self):
-        lock = (ROOT / 'scripts/reference/pid_v1pt5_requirements-oracles.txt').read_text()
+        lock = (ROOT / 'scripts/reference/pid_v1pt5_requirements-oracles.txt').read_text(encoding='utf-8')
         for package, version in reference_packages().items():
             self.assertIn(f'{package}=={version} \\\n    --hash=sha256:', lock)
 
