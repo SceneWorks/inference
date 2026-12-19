@@ -84,3 +84,8 @@ if __name__ == '__main__':
                           attn_logit_softcapping=50.0, final_logit_softcapping=30.0,
                           rms_norm_eps=1e-6), 72071)
     generate('mistral', MistralForCausalLM, MistralConfig(**COMMON, rms_norm_eps=1e-6), 72072)
+    # The retained packed Metal reader supports head widths 64/128/256. The same
+    # independently computed four-token reference now exercises its actual cache route.
+    packed = {**COMMON, "hidden_size": 64, "intermediate_size": 128,
+              "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 64}
+    generate('mistral_packed', MistralForCausalLM, MistralConfig(**packed, rms_norm_eps=1e-6), 72073)

@@ -267,8 +267,8 @@ fn every_shipped_architecture_parses_and_derives_unchanged() {
     }
 }
 
-/// The per-layer accessors sc-18769 introduces must be *pure additions* for a uniform model: every
-/// layer of every pre-Gemma-4 architecture resolves to exactly the scalars the decoder read before.
+/// Uniform projections and RoPE retain the scalar model shape. The Gemma 2 fixture has its
+/// documented alternating 4096-token sliding/full attention schedule.
 ///
 /// This is the assertion that would fail if the new table were ever wired in as the primary source
 /// and the scalar fallback drifted — the failure mode a fixture of parsed values alone cannot see,
@@ -282,7 +282,17 @@ fn uniform_architectures_resolve_every_layer_to_the_scalar_shape() {
         let whole_model_rope = cfg.build_rope();
         for layer in 0..cfg.num_layers {
             let la = cfg.layer_attention(layer);
-            assert_eq!(cfg.layer_type(layer), LayerAttentionType::Full, "{name}");
+            let window = (name == "gemma2_9b" && layer % 2 == 0).then_some(4096);
+            let expected_type = if window.is_some() {
+                LayerAttentionType::Sliding
+            } else {
+                LayerAttentionType::Full
+            };
+            assert_eq!(
+                cfg.layer_type(layer),
+                expected_type,
+                "{name}: layer {layer}"
+            );
             assert_eq!(la.head_dim, cfg.head_dim, "{name}: layer {layer} head_dim");
             assert_eq!(
                 la.num_kv_heads, cfg.num_kv_heads,
@@ -297,10 +307,7 @@ fn uniform_architectures_resolve_every_layer_to_the_scalar_shape() {
                 la.partial_rotary_factor, cfg.partial_rotary_factor,
                 "{name}: layer {layer} partial"
             );
-            assert!(
-                la.sliding_window.is_none(),
-                "{name}: layer {layer} must not be windowed"
-            );
+            assert_eq!(la.sliding_window, window, "{name}: layer {layer} window");
             assert!(!la.k_eq_v, "{name}: layer {layer} must not share k/v");
             assert_eq!(
                 cfg.layer_groups(layer),
@@ -314,7 +321,7 @@ fn uniform_architectures_resolve_every_layer_to_the_scalar_shape() {
             );
             assert_eq!(
                 cfg.layer_sliding_window(layer),
-                None,
+                window,
                 "{name}: layer {layer} window"
             );
             // The per-layer RoPE must be the whole-model RoPE, verbatim — including the llama3 /
