@@ -2431,6 +2431,11 @@ pub enum OrderedFoldOp {
         bora_b: Array,
         scale: f32,
     },
+    /// Exact source-bound result of a fused BoRA rotation sliced onto a single projection.
+    /// Reopening the same pristine checkpoint replays this result before any subsequent fold.
+    /// The rows can depend on other projections, so an independent per-target rotation or delta
+    /// reconstructed from a narrowed weight is not equivalent.
+    FusedBoraRows { weight: Array },
 }
 
 impl OrderedFoldOp {
@@ -2448,6 +2453,7 @@ impl OrderedFoldOp {
             } => mlx_rs::transforms::eval([down, up, magnitude])?,
             Self::Bora { blocks, .. } => mlx_rs::transforms::eval([blocks])?,
             Self::BoraLowRank { bora_a, bora_b, .. } => mlx_rs::transforms::eval([bora_a, bora_b])?,
+            Self::FusedBoraRows { weight } => mlx_rs::transforms::eval([weight])?,
         }
         Ok(())
     }
@@ -2524,6 +2530,14 @@ pub fn fold_ordered_adapters(base_weight: &Array, ops: &[OrderedFoldOp]) -> Resu
                 bora_b,
                 scale,
             } => apply_bora_low_rank_fold(&current, bora_a, bora_b, *scale)?,
+            OrderedFoldOp::FusedBoraRows { weight } => {
+                if current.shape() != weight.shape() || current.dtype() != weight.dtype() {
+                    return Err(Error::Msg(
+                        "fused BoRA result does not match reopened dense weight layout".into(),
+                    ));
+                }
+                weight.clone()
+            }
         };
     }
     Ok(current)

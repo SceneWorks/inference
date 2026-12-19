@@ -67,6 +67,8 @@ use mlx_gen::{Error, Result};
 
 use crate::unet::UNet2DConditionModel;
 
+mod ordered_pricing;
+
 const KOHYA_PREFIX: &str = "lora_unet_";
 const PEFT_PREFIX: &str = "base_model.model.unet.";
 
@@ -79,6 +81,7 @@ pub(crate) enum InstallKind {
     Lokr,
     ThirdPartyLokr,
     ThirdPartyLoha,
+    OrderedDense,
 }
 
 pub(crate) fn install_kind<'a>(
@@ -571,6 +574,13 @@ pub(crate) enum AdapterWork {
     },
     /// Graph operands created before a target guard, retained as logical parents, not backing IDs.
     Preparation(Vec<TensorFacts>),
+    /// A source-derived F32 matrix product in the shared ordered fold.
+    OrderedMatmul {
+        batch: u64,
+        rows: u64,
+        columns: u64,
+        inner: u64,
+    },
     /// The guard was reached; reconstruction/validation may still refuse. No installed result.
     GuardAttempt(AdapterInstallWork),
     Install(AdapterInstallWork),
@@ -1755,23 +1765,13 @@ impl AdaptableHost for SdxlOrderedHost<'_> {
     }
 }
 
-fn apply_sdxl_ordered_adapters(
-    unet: &mut UNet2DConditionModel,
-    specs: &[AdapterSpec],
-    coverage: LoraCoverage,
-    mut surface: mlx_gen::gen_core::AdapterSurface,
-) -> Result<SdxlLoraReport> {
+/// The canonical GEGLU adapter aliases must be identical in the loaded model and its header plan.
+fn ordered_host_paths(
+    surface: &mut mlx_gen::gen_core::AdapterSurface,
+    paths: Vec<String>,
+) -> Result<std::collections::BTreeSet<String>> {
     use mlx_gen::gen_core::adapter_routing::{
         AdapterAliasRule, AdapterRowSlice, FusedAdapterOutput,
-    };
-
-    let paths = match coverage {
-        LoraCoverage::Vendored => unet.lora_target_paths(),
-        LoraCoverage::Complete => {
-            let mut paths = unet.lora_target_paths_complete();
-            paths.extend(unet.conv_target_paths());
-            paths
-        }
     };
     let aliases = &mut surface
         .routing
@@ -1802,6 +1802,24 @@ fn apply_sdxl_ordered_adapters(
             outputs,
         });
     }
+    Ok(host_paths)
+}
+
+fn apply_sdxl_ordered_adapters(
+    unet: &mut UNet2DConditionModel,
+    specs: &[AdapterSpec],
+    coverage: LoraCoverage,
+    mut surface: mlx_gen::gen_core::AdapterSurface,
+) -> Result<SdxlLoraReport> {
+    let paths = match coverage {
+        LoraCoverage::Vendored => unet.lora_target_paths(),
+        LoraCoverage::Complete => {
+            let mut paths = unet.lora_target_paths_complete();
+            paths.extend(unet.conv_target_paths());
+            paths
+        }
+    };
+    let host_paths = ordered_host_paths(&mut surface, paths)?;
     let mut host = SdxlOrderedHost {
         unet,
         paths: host_paths,
@@ -1903,6 +1921,9 @@ fn apply_sdxl_adapters_with_impl(
         #[cfg(test)]
         record_adapter_work(|| AdapterWork::Selected(selected));
         match selected {
+            InstallKind::OrderedDense => {
+                unreachable!("ordered plans dispatch before the legacy loader")
+            }
             InstallKind::ThirdPartyLokr => {
                 merge_one_lokr_thirdparty(unet, &w, spec.scale, &vendored_table, &mut report)?;
             }
@@ -2618,6 +2639,7 @@ fn header_classification(
             )
         }),
         InstallKind::Lokr => classify_lokr_key(name, vendored).map(|(p, r)| (p, r.into())),
+        InstallKind::OrderedDense => None,
         InstallKind::ThirdPartyLokr | InstallKind::ThirdPartyLoha => name
             .strip_suffix(".alpha")
             .map(|p| (p.to_owned(), "alpha".into()))
@@ -2648,6 +2670,40 @@ pub(crate) fn visit_configured_adapter_outcomes(
     use mlx_gen::gen_core::weightsmeta::safetensors_file_metadata;
     use mlx_gen::ios_pricing::inventory::HeaderInventory;
     use serde_json::json;
+    let surface = crate::model::route_sdxl().structure.adapters;
+    match mlx_gen::adapters::loader::enforce_adapter_install_policy(
+        &surface,
+        "sdxl",
+        &spec.adapters,
+        false,
+    ) {
+        Ok(plan) if plan.ordered_fold.requires_strict_order => {
+            return ordered_pricing::visit(spec, unet_headers, config, surface, plan, visit);
+        }
+        Err(error) => {
+            use mlx_gen::gen_core::adapter_routing::{
+                classify_adapter_weight_kind, AdapterWeightKind,
+            };
+            // Preserve the legacy visitor's captured parse/refusal prefixes for additive files.
+            // An ordered-policy failure, however, occurs before any shared fold or adapter read.
+            for adapter in &spec.adapters {
+                if let (Ok(headers), Ok(metadata)) = (
+                    HeaderInventory::read_raw(&adapter.path),
+                    safetensors_file_metadata(&adapter.path),
+                ) {
+                    let kind = classify_adapter_weight_kind(
+                        headers.iter().map(|h| h.name.as_str()),
+                        Some(&metadata),
+                        adapter.kind,
+                    );
+                    if matches!(kind, AdapterWeightKind::Dora | AdapterWeightKind::Bora) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(_) => {}
+    }
     let (mut targets, vendored, complete) = header_targets(unet_headers, config, spec)?;
     let coverage = configured_lora_coverage();
     let lora = if coverage == LoraCoverage::Complete {
@@ -3506,6 +3562,163 @@ fn factor_semantic_facts(factors: &HeaderFactors<'_>) -> Result<serde_json::Valu
 mod tests {
     use super::*;
 
+    fn ordered_fixture_work(
+        weights: &Weights,
+        config: &crate::config::UNetConfig,
+        adapter: &std::path::Path,
+    ) -> Vec<AdapterWork> {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("unet.safetensors");
+        let named = weights
+            .keys()
+            .map(|key| (key, weights.require(key).unwrap()))
+            .collect::<Vec<_>>();
+        Array::save_safetensors(named, None, &file).unwrap();
+        let headers = mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(&file).unwrap();
+        let mut spec =
+            mlx_gen::gen_core::LoadSpec::new(mlx_gen::WeightsSource::Dir(temp.path().to_owned()));
+        spec.adapters
+            .push(AdapterSpec::new(adapter.to_owned(), 1.0, AdapterKind::Lora));
+        let (_, work) = configured_adapter_work_with(&spec, &headers, config).unwrap();
+        work
+    }
+
+    #[test]
+    fn ordered_sdxl_bora_rotates_full_fused_geglu_before_splitting() {
+        use crate::test_support::{tiny_unet_config, tiny_unet_weights};
+        let cfg = tiny_unet_config();
+        let ff = "down_blocks.1.attentions.0.transformer_blocks.0.ff";
+        let targets = [format!("{ff}.linear1"), format!("{ff}.linear2")];
+        for low_rank in [false, true] {
+            let weights = tiny_unet_weights(42).unwrap();
+            let mut unet = UNet2DConditionModel::from_weights(&weights, &cfg).unwrap();
+            let mut shapes = Vec::new();
+            for (path, value) in targets.iter().zip([1.0f32, 3.0]) {
+                let linear = unet
+                    .adaptable_mut(&path.split('.').collect::<Vec<_>>())
+                    .unwrap();
+                let shape = linear.base_shape();
+                let values = vec![value; (shape[0] * shape[1]) as usize];
+                *linear = AdaptableLinear::dense(Array::from_slice(&values, &shape), None);
+                shapes.push(shape);
+            }
+            assert_eq!(shapes[0], shapes[1]);
+            let rows = shapes[0][0] as usize;
+            let full_rows = 2 * rows;
+            let cols = shapes[0][1] as usize;
+            let source = format!("base_model.model.unet.{ff}.net.0.proj");
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("sdxl_bora.safetensors");
+            if low_rank {
+                // Transfer the second projection's first row into the first projection's first
+                // row through a single rank-one rotation spanning both halves.
+                let mut a = vec![0.0f32; full_rows];
+                let mut b = vec![0.0f32; full_rows];
+                a[rows] = 1.0;
+                b[0] = 1.0;
+                let a = Array::from_slice(&a, &[1, full_rows as i32]);
+                let b = Array::from_slice(&b, &[full_rows as i32, 1]);
+                Array::save_safetensors(
+                    [
+                        (format!("{source}.bora_a.weight").as_str(), &a),
+                        (format!("{source}.bora_b.weight").as_str(), &b),
+                    ],
+                    None,
+                    &path,
+                )
+                .unwrap();
+            } else {
+                // Full block permutation swaps the two GEGLU halves, impossible to implement
+                // with independent half-sized rotations.
+                let mut rotation = vec![0.0f32; full_rows * full_rows];
+                for r in 0..full_rows {
+                    rotation[r * full_rows + (r + rows) % full_rows] = 1.0;
+                }
+                let rotation = Array::from_slice(&rotation, &[full_rows as i32, full_rows as i32]);
+                Array::save_safetensors(
+                    [(format!("{source}.bora_block.weight").as_str(), &rotation)],
+                    None,
+                    &path,
+                )
+                .unwrap();
+            }
+            let work = ordered_fixture_work(&weights, &cfg, &path);
+            let installed: Vec<_> = work
+                .iter()
+                .filter_map(|item| match item {
+                    AdapterWork::Install(install) => Some(install.target.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                installed,
+                targets.iter().map(String::as_str).collect::<Vec<_>>()
+            );
+            let products: Vec<_> = work
+                .iter()
+                .filter_map(|item| match item {
+                    AdapterWork::OrderedMatmul {
+                        batch,
+                        rows,
+                        columns,
+                        inner,
+                    } => Some((*batch, *rows, *columns, *inner)),
+                    _ => None,
+                })
+                .collect();
+            let (full_rows_u64, cols_u64) = (full_rows as u64, cols as u64);
+            if low_rank {
+                assert_eq!(
+                    products,
+                    [
+                        (1, 1, cols_u64, full_rows_u64),
+                        (1, full_rows_u64, cols_u64, 1)
+                    ]
+                );
+            } else {
+                assert_eq!(products, [(1, full_rows_u64, cols_u64, full_rows_u64)]);
+            }
+            assert!(work
+                .iter()
+                .any(|item| matches!(item, AdapterWork::Preparation(facts)
+                if facts.iter().any(|f| f.shape == [full_rows as i32, cols as i32]))));
+            let report = apply_sdxl_adapters_with(
+                &mut unet,
+                &[AdapterSpec::new(path, 1.0, AdapterKind::Lora)],
+                LoraCoverage::Complete,
+            )
+            .unwrap();
+            assert_eq!(report.merged, 2);
+            assert_eq!(report.skipped_keys, 0);
+            for (index, target) in targets.iter().enumerate() {
+                let linear = unet
+                    .adaptable_mut(&target.split('.').collect::<Vec<_>>())
+                    .unwrap();
+                let (weight, _) = linear.dense_weight().unwrap();
+                mlx_rs::transforms::eval([weight]).unwrap();
+                let actual = weight.as_slice::<f32>();
+                for (i, value) in actual.iter().enumerate() {
+                    let expected = if low_rank {
+                        if index == 0 {
+                            if i < cols {
+                                4.0
+                            } else {
+                                1.0
+                            }
+                        } else {
+                            3.0
+                        }
+                    } else if index == 0 {
+                        3.0
+                    } else {
+                        1.0
+                    };
+                    assert_eq!(*value, expected);
+                }
+            }
+        }
+    }
+
     #[test]
     fn ordered_sdxl_dora_updates_dense_attention_and_fused_geglu_halves() {
         use crate::test_support::{tiny_unet_config, tiny_unet_weights};
@@ -3562,6 +3775,28 @@ mod tests {
             &path,
         )
         .unwrap();
+        let work = ordered_fixture_work(&weights, &cfg, &path);
+        let installed: std::collections::BTreeSet<_> = work
+            .iter()
+            .filter_map(|item| match item {
+                AdapterWork::Install(install) => Some(install.target.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            installed,
+            [q, ff1.as_str(), ff2.as_str()].into_iter().collect()
+        );
+        assert_eq!(
+            work.iter()
+                .filter(|item| matches!(item, AdapterWork::OrderedMatmul { .. }))
+                .count(),
+            3
+        );
+        for rows in [q_shape[0], ff_shape[0]] {
+            assert!(work.iter().any(|item| matches!(item, AdapterWork::Preparation(facts)
+                if facts.iter().filter(|f| f.dtype == Dtype::Float32 && f.shape == [rows, 1]).count() >= 4)));
+        }
         let report = apply_sdxl_adapters_with(
             &mut unet,
             &[AdapterSpec::new(path, 1.0, AdapterKind::Lora)],

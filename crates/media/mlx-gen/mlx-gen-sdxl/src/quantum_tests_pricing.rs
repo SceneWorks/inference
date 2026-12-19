@@ -3449,6 +3449,73 @@ fn tp_proof_spec(
     spec
 }
 
+#[test]
+fn ordered_adapter_header_admission_prices_bora_and_dora() {
+    if !cpu_child("pricing::ordered_adapter_header_admission_prices_bora_and_dora") {
+        return;
+    }
+    use crate::adapters::AdapterWork;
+    use mlx_gen::runtime::{AdapterKind, AdapterSpec};
+    let snapshot = Snapshot::new(1);
+    let inputs = snapshot.inputs(Route::Text);
+    let headers = mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(&inputs.unet).unwrap();
+    let stem = "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q";
+    let header = headers
+        .iter()
+        .find(|h| h.name == format!("{stem}.weight"))
+        .unwrap();
+    let rows = header.shape[0] as i32;
+    let columns = header.shape[1] as i32;
+    let base = format!("base_model.model.unet.{stem}");
+    let tensor = |shape: &[i32]| mlx_rs::ops::zeros::<f32>(shape).unwrap();
+    let bora = snapshot.file("bora-only.safetensors");
+    let dora = snapshot.file("dora-only.safetensors");
+    save(
+        &Weights::from_map(HashMap::from([(
+            format!("{base}.bora_block.weight"),
+            tensor(&[rows, rows]),
+        )])),
+        &bora,
+    );
+    save(
+        &Weights::from_map(HashMap::from([
+            (format!("{base}.lora_A.weight"), tensor(&[1, columns])),
+            (format!("{base}.lora_B.weight"), tensor(&[rows, 1])),
+            (format!("{base}.lora_magnitude_vector"), tensor(&[rows])),
+        ])),
+        &dora,
+    );
+    for (file, is_dora) in [(bora, false), (dora, true)] {
+        let spec = tp_proof_spec(
+            &snapshot,
+            vec![AdapterSpec::new(file, 1.0, AdapterKind::Lora)],
+        );
+        let mut accepted = false;
+        let program = Priced::build_configured(&inputs, &spec).unwrap()
+            .price_configured_observing(&spec, &inputs.unet, None, &regime(Route::Text),
+                |outcome, _, ledger, _| {
+                    assert!(outcome.refusal.is_none());
+                    assert!(ledger.preparation_upper > 0);
+                    assert!(outcome.work.iter().any(|item| matches!(item, AdapterWork::OrderedMatmul { rows: r, columns: c, inner, .. }
+                        if *r == rows as u64 && *c == columns as u64 && *inner == if is_dora { 1 } else { rows as u64 })));
+                    if is_dora {
+                        assert!(outcome.work.iter().any(|item| matches!(item, AdapterWork::Preparation(facts)
+                            if facts.iter().filter(|fact| fact.dtype == Dtype::Float32 && fact.shape == [rows, 1]).count() >= 4)));
+                    } else {
+                        assert!(outcome.work.iter().any(|item| matches!(item, AdapterWork::Preparation(facts)
+                            if facts.iter().any(|fact| fact.dtype == Dtype::Float32 && fact.shape == [1, rows, rows]))));
+                    }
+                    accepted = true;
+                    Ok(())
+                }).unwrap();
+        assert!(accepted);
+        assert!(program
+            .windows
+            .iter()
+            .any(|window| window.phase == IosPhase::Denoise));
+    }
+}
+
 /// The actual provider is the oracle: file dispatch, parser, target lookup, guards, installation,
 /// failure prefix and the resulting native target forward. No full model/sampler forward is needed.
 fn tp_proof_check(

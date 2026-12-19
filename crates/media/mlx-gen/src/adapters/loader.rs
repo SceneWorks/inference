@@ -1470,6 +1470,127 @@ pub fn apply_dora_weights(
     Ok(report)
 }
 
+/// Fold a BoRA rotation over the reconstructed source projection. A fused source can mix output
+/// rows across multiple destinations; applying its rotation independently to each destination
+/// would change the model. Retain the exact slice of the folded source for replay on the same
+/// checkpoint, then let subsequent adapters operate on the newly folded rows in file order.
+fn fold_bora_targets(
+    host: &mut impl AdaptableHost,
+    targets: &[ResolvedAdapterTarget],
+    op: OrderedFoldOp,
+) -> Result<bool> {
+    if targets.len() == 1 && targets[0].up_slice.is_none() && !targets[0].half_swap {
+        let path: Vec<_> = targets[0].canonical_module.split('.').collect();
+        let Some(linear) = host.adaptable_mut(&path) else {
+            return Ok(false);
+        };
+        linear.fold_dense_ordered(&[op])?;
+        return Ok(true);
+    }
+
+    let mut projections = Vec::with_capacity(targets.len());
+    let mut total_rows = 0usize;
+    for target in targets {
+        let path: Vec<_> = target.canonical_module.split('.').collect();
+        let Some(linear) = host.adaptable_mut(&path) else {
+            return Ok(false);
+        };
+        let (weight, _) = linear.dense_weight().ok_or_else(|| {
+            Error::Msg(format!(
+                "BoRA: fused target {} has a packed base",
+                target.canonical_module
+            ))
+        })?;
+        let rows = usize::try_from(weight.shape()[0])
+            .map_err(|_| Error::Msg("BoRA: invalid fused target rows".into()))?;
+        total_rows = total_rows
+            .checked_add(rows)
+            .ok_or_else(|| Error::Msg("BoRA: fused row count overflow".into()))?;
+        let weight = if target.half_swap {
+            swap_leading_halves(weight)?
+        } else {
+            weight.clone()
+        };
+        projections.push((target, weight, rows));
+    }
+    let mut rows = Vec::with_capacity(projections.len());
+    for (target, weight, count) in projections {
+        let (start, len) = match &target.up_slice {
+            Some(slice) => slice
+                .resolve_bounds(total_rows)
+                .map_err(|error| Error::Msg(error.to_string()))?
+                .ok_or_else(|| Error::Msg("BoRA: fused row slice is ambiguous".into()))?,
+            None if targets.len() == 1 => (0, total_rows),
+            None => {
+                return Err(Error::Msg(
+                    "BoRA: fused target is missing its output row slice".into(),
+                ))
+            }
+        };
+        if len != count {
+            return Err(Error::Msg(
+                "BoRA: fused row slice does not match target width".into(),
+            ));
+        }
+        rows.push((start, target, weight, len));
+    }
+    rows.sort_by_key(|(start, _, _, _)| *start);
+    let mut next = 0usize;
+    for (start, _, _, len) in &rows {
+        if *start != next {
+            return Err(Error::Msg(
+                "BoRA: fused row slices do not partition the source".into(),
+            ));
+        }
+        next += *len;
+    }
+    if next != total_rows {
+        return Err(Error::Msg(
+            "BoRA: fused row slices do not cover the source".into(),
+        ));
+    }
+    let weights: Vec<_> = rows.iter().map(|(_, _, weight, _)| weight).collect();
+    if weights
+        .windows(2)
+        .any(|pair| pair[0].dtype() != pair[1].dtype() || pair[0].shape()[1] != pair[1].shape()[1])
+    {
+        return Err(Error::Msg(
+            "BoRA: fused base weights have incompatible layouts".into(),
+        ));
+    }
+    let fused = concatenate_axis(&weights, 0)?;
+    let folded = super::fold_ordered_adapters(&fused, &[op])?;
+    // Build every resulting slice before changing any of the target weights.
+    let updates = rows
+        .into_iter()
+        .map(|(start, target, _, len)| {
+            let start = i32::try_from(start)
+                .map_err(|_| Error::Msg("BoRA: row offset exceeds i32".into()))?;
+            let end = start
+                .checked_add(
+                    i32::try_from(len)
+                        .map_err(|_| Error::Msg("BoRA: row length exceeds i32".into()))?,
+                )
+                .ok_or_else(|| Error::Msg("BoRA: row end exceeds i32".into()))?;
+            let weight = folded.try_index((start..end, ..))?;
+            let weight = if target.half_swap {
+                swap_leading_halves(&weight)?
+            } else {
+                weight
+            };
+            Ok((target, weight))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (target, weight) in updates {
+        let path: Vec<_> = target.canonical_module.split('.').collect();
+        let linear = host
+            .adaptable_mut(&path)
+            .ok_or_else(|| Error::Msg("BoRA: fused destination disappeared".into()))?;
+        linear.fold_dense_ordered(&[OrderedFoldOp::FusedBoraRows { weight }])?;
+    }
+    Ok(true)
+}
+
 /// Fold a **BoRA** adapter file into dense [`AdaptableLinear`](super::AdaptableLinear) targets resolved via
 /// [`CanonicalAdapterRouter`] (`WGT-3`). Non-commutative: preserves exact call order.
 pub fn apply_bora_weights(
@@ -1484,8 +1605,9 @@ pub fn apply_bora_weights(
         bora_a: Option<Array>,
         bora_b: Option<Array>,
         local_scale: Option<f32>,
+        targets: Vec<ResolvedAdapterTarget>,
     }
-    let mut groups: BTreeMap<String, BoraParts> = BTreeMap::new();
+    let mut groups: BTreeMap<Vec<String>, BoraParts> = BTreeMap::new();
     let mut report = ApplyReport::default();
 
     for key in w.keys().map(str::to_string).collect::<Vec<_>>() {
@@ -1501,8 +1623,20 @@ pub fn apply_bora_weights(
             AdapterResolution::Matched(t) => t,
         };
         let tensor = w.require(&key)?;
-        for target in targets {
-            let parts = groups.entry(target.canonical_module).or_default();
+        let target_groups = if targets.iter().any(|target| target.up_slice.is_some()) {
+            vec![targets]
+        } else {
+            targets.into_iter().map(|target| vec![target]).collect()
+        };
+        for targets in target_groups {
+            let paths = targets
+                .iter()
+                .map(|target| target.canonical_module.clone())
+                .collect::<Vec<_>>();
+            let parts = groups.entry(paths).or_insert_with(|| BoraParts {
+                targets,
+                ..Default::default()
+            });
             match role {
                 AdapterFactorRole::BoraBlock => parts.blocks = Some(tensor.clone()),
                 AdapterFactorRole::BoraA => parts.bora_a = Some(tensor.clone()),
@@ -1515,7 +1649,7 @@ pub fn apply_bora_weights(
         }
     }
 
-    for (path, parts) in groups {
+    for (paths, parts) in groups {
         let eff_scale = scale * parts.local_scale.unwrap_or(1.0);
         let op = match (parts.blocks, parts.bora_a, parts.bora_b) {
             (Some(blocks), _, _) => OrderedFoldOp::Bora {
@@ -1528,17 +1662,15 @@ pub fn apply_bora_weights(
                 scale: eff_scale,
             },
             _ => {
-                report.unmatched_paths.push(path);
+                report.unmatched_paths.extend(paths);
                 continue;
             }
         };
-        let segs: Vec<&str> = path.split('.').collect();
-        let Some(linear) = host.adaptable_mut(&segs) else {
-            report.unmatched_paths.push(path);
-            continue;
-        };
-        linear.fold_dense_ordered(&[op])?;
-        report.applied += 1;
+        if fold_bora_targets(host, &parts.targets, op)? {
+            report.applied += paths.len();
+        } else {
+            report.unmatched_paths.extend(paths);
+        }
     }
     Ok(report)
 }
