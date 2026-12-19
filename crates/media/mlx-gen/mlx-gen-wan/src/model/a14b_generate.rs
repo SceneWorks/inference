@@ -409,18 +409,12 @@ impl Wan14b {
             block_window,
             cfg.num_layers,
         );
-        let adapter_mode = if self.config.quantization.is_some() {
-            AdapterResidencyMode::Additive
-        } else {
-            AdapterResidencyMode::Folded
-        };
-        let (low_adapter_bytes, high_adapter_bytes) =
-            wan14b_adapter_bytes_per_expert(&self.adapters, adapter_mode).ok_or_else(|| {
-                Error::Msg(format!(
-                    "{}: cannot size every additive adapter before the denoise fit gate",
-                    self.descriptor.id
-                ))
-            })?;
+        let (low_adapter_bytes, high_adapter_bytes) = wan14b_adapter_resident_bytes(
+            &self.root,
+            &self.adapters,
+            self.config.quantization.is_some(),
+            self.descriptor.id,
+        )?;
         preflight_denoise_memory_guard(
             self.descriptor.id,
             wan14b_denoise_resident_bytes(
