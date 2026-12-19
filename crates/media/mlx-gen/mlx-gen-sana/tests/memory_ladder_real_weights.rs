@@ -733,20 +733,7 @@ fn attention_chunking_is_measured_at_the_dit_seam() {
 
 // ── Rung 4 ───────────────────────────────────────────────────────────────────────────────────────
 
-/// **Rung 4 is implemented, output-preserving, measured, and WITHHELD — and the withdrawal is
-/// enforced by the production path.**
-///
-/// The numbers behind the withdrawal, measured on `sana_1600m` q4 at 1024sq (Sequential+Deferred),
-/// live on [`ms::TRANSFORMER_WINDOW_WITHHELD`]. In short: the window bounds the trunk's weight
-/// residency from 1871.9 MiB to 93.59 MiB and costs +42% wall, the image is byte-identical across
-/// five production latents, and the request peak moves -1.74% — inside a **deterministic five-value
-/// positional cycle spanning 4.92%** whose value follows the row's ORDINAL and not its cadence
-/// (cadence 10 first and cadence 4 first both read exactly 2.8602 GiB under
-/// `SANA_WINDOW_PROBE_ORDER`). Bounding a phase that is not the request peak is not a saving.
-///
-/// What this test asserts is the consequence: **every rung-4 selection is refused**, by name, on the
-/// production `generate` path — not merely absent from the contract. A withheld rung a caller can
-/// still execute is a rung that ships unmeasured.
+/// Refuse the historical DiT scope and every other unpublished selection on the actual generator.
 #[test]
 #[ignore = "needs a real SANA snapshot (see the module docs for the env vars)"]
 fn the_withheld_rung_four_is_refused_by_the_production_path() {
@@ -758,21 +745,21 @@ fn the_withheld_rung_four_is_refused_by_the_production_path() {
             &spec(&dir, DEFAULT_TIER, LoadShape::DeferredMaterialization),
         )
         .expect("load sana");
-    const { assert!(ms::TRANSFORMER_WINDOW_WITHHELD) };
-
-    // Driven through [`probe_order`] so the cadence-order control stays live rather than becoming a
-    // relic of the sweep it withdrew: a permutation must refuse exactly the same set.
     let mut admitted = Vec::new();
-    for window in &probe_order() {
-        match model.generate(
-            &request(REPRESENTATIVE_IS_SPRINT, Some(full_ladder(*window)), 256, 1),
-            &mut |_| {},
-        ) {
-            Ok(_) => admitted.push(format!("cadence {window}")),
-            Err(error) => assert!(
-                error.to_string().contains("WITHHELD"),
-                "the refusal must name the withdrawal, got: {error}"
-            ),
+    for window in probe_order() {
+        if model
+            .generate(
+                &request(
+                    REPRESENTATIVE_IS_SPRINT,
+                    Some(full_ladder_scoped(window, TransformerComponent::Dit)),
+                    256,
+                    1,
+                ),
+                &mut |_| {},
+            )
+            .is_ok()
+        {
+            admitted.push(format!("DiT cadence {window}"));
         }
     }
     for component in [
@@ -780,6 +767,9 @@ fn the_withheld_rung_four_is_refused_by_the_production_path() {
         TransformerComponent::TextEncoder,
         TransformerComponent::Both,
     ] {
+        if !ms::TRANSFORMER_WINDOW_WITHHELD && component == ms::TRANSFORMER_WINDOW_COMPONENT {
+            continue;
+        }
         if model
             .generate(
                 &request(
@@ -792,12 +782,12 @@ fn the_withheld_rung_four_is_refused_by_the_production_path() {
             )
             .is_ok()
         {
-            admitted.push(format!("component {component:?}"));
+            admitted.push(format!("window component {component:?}"));
         }
     }
     assert!(
         admitted.is_empty(),
-        "the production path executed a withheld rung-4 selection: {admitted:?}"
+        "the production path admitted unpublished windows: {admitted:?}"
     );
 
     // …and the published ceiling still renders, so the refusal is specific rather than a blanket
@@ -891,6 +881,98 @@ fn the_request_peak_bearing_phase_is_measured_not_assumed() {
     eprintln!("\nMODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::the_request_peak_bearing_phase_is_measured_not_assumed");
 }
 
+// SW-5375: two independent exact Q4 inputs; alternate the control and windowed requests so the
+// result cannot be explained by the known first-row allocator effect. These are phase-isolation
+// diagnostics, not extra catalog anchors. Every row uses the production Generator::generate path.
+fn caption_window_probe(entry: &str, sprint: bool, environment: &str) {
+    let root = PathBuf::from(std::env::var_os(environment).expect("exact SANA Q4 tier"));
+    const EDGE: u32 = 1024;
+    let mut pixels = None;
+    let mut control = Vec::new();
+    let mut streamed = Vec::new();
+    for (ordinal, windowed) in [false, true, true, false].into_iter().enumerate() {
+        let model = mlx_gen_sana::provider_registry()
+            .unwrap()
+            .load(
+                entry,
+                &spec(&root, "q4", LoadShape::DeferredMaterialization),
+            )
+            .unwrap();
+        let memory = if windowed {
+            full_ladder_scoped(1, TransformerComponent::TextEncoder)
+        } else {
+            rung4_control()
+        };
+        let req = request(sprint, Some(memory), EDGE, 1);
+        clear_cache();
+        reset_peak_memory();
+        let mut text_peak = 0usize;
+        let mut render_peak = 0usize;
+        let output = model
+            .generate(&req, &mut |event| match event {
+                Progress::Loading(mlx_gen::LoadPhase::Renderer) if text_peak == 0 => {
+                    text_peak = get_peak_memory();
+                    reset_peak_memory();
+                }
+                Progress::Decoding if render_peak == 0 => {
+                    render_peak = get_peak_memory();
+                    reset_peak_memory();
+                }
+                _ => {}
+            })
+            .expect("production caption-window render");
+        let decode_peak = get_peak_memory();
+        assert!(
+            text_peak > 0 && render_peak > 0 && decode_peak > 0,
+            "missing actual stage boundaries"
+        );
+        let peak = text_peak.max(render_peak).max(decode_peak);
+        let GenerationOutput::Images(images) = output else {
+            panic!("expected SANA image")
+        };
+        let image = images.into_iter().next().expect("one output image");
+        assert_eq!((image.width, image.height), (EDGE, EDGE));
+        if let Some(ref expected) = pixels {
+            assert_eq!(
+                &image.pixels, expected,
+                "caption window changed seeded production output"
+            );
+        } else {
+            pixels = Some(image.pixels);
+        }
+        println!("SANA_CAPTION_WINDOW entry={entry} ordinal={} windowed={windowed} text_bytes={text_peak} render_bytes={render_peak} decode_bytes={decode_peak} request_bytes={peak}",ordinal+1);
+        if windowed {
+            streamed.push(peak);
+        } else {
+            control.push(peak);
+        }
+        drop(model);
+        clear_cache();
+    }
+    let control_min = *control.iter().min().unwrap();
+    let control_max = *control.iter().max().unwrap();
+    let streamed_min = *streamed.iter().min().unwrap();
+    let streamed_max = *streamed.iter().max().unwrap();
+    println!("SANA_CAPTION_WINDOW_SUMMARY entry={entry} control_min={control_min} control_max={control_max} streamed_min={streamed_min} streamed_max={streamed_max} conservative_saving_percent={:.4}",100.0*(control_min as f64-streamed_max as f64)/control_min as f64);
+    // The grade is truthful execution and output parity. The measured result decides publication.
+    #[cfg(target_os = "macos")]
+    crate::common::quantum_metal_guard::record_model_inference_device();
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn caption_window_base_q4() {
+    caption_window_probe("sana_1600m", false, "SANA_WINDOW_BASE_Q4");
+    println!("MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_base_q4");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn caption_window_sprint_q4() {
+    caption_window_probe("sana_sprint_1600m", true, "SANA_WINDOW_SPRINT_Q4");
+    println!("MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_sprint_q4");
+}
+
 // ── Domain enforcement ───────────────────────────────────────────────────────────────────────────
 
 /// **Every published parameter is reachable and every withheld one is refused — by the production
@@ -921,12 +1003,11 @@ fn the_published_domains_are_enforced_by_the_production_path() {
 
     // Collected rather than asserted in-loop, so a regression reports every value it affects.
     let mut silently_admitted: Vec<String> = Vec::new();
-    // Rung 4 is withheld, so EVERY cadence is out of domain — published-shaped and not alike.
-    for bad in ms::TRANSFORMER_WINDOW_SIZES
-        .iter()
-        .copied()
-        .chain([0_u32, 3, 6, 7, 11, 20, 21, 70])
-    {
+    for cadence in ms::TRANSFORMER_WINDOW_SIZES {
+        let result = probe(full_ladder(*cadence));
+        assert_eq!(result.is_ok(), !ms::TRANSFORMER_WINDOW_WITHHELD);
+    }
+    for bad in [0_u32, 3, 6, 7, 11, 20, 21, 70] {
         if probe(full_ladder(bad)).is_ok() {
             silently_admitted.push(format!("cadence {bad}"));
         }
@@ -949,10 +1030,7 @@ fn the_published_domains_are_enforced_by_the_production_path() {
             silently_admitted.push(format!("decode edge {bad}"));
         }
     }
-    for component in [
-        TransformerComponent::TextEncoder,
-        TransformerComponent::Both,
-    ] {
+    for component in [TransformerComponent::Dit, TransformerComponent::Both] {
         if probe(full_ladder_scoped(ms::TRANSFORMER_WINDOW_SIZE, component)).is_ok() {
             silently_admitted.push(format!("window component {component:?}"));
         }
@@ -1009,8 +1087,9 @@ fn an_eager_load_declares_and_refuses_rung_four() {
         )
         .expect_err("an eager load must refuse rung 4");
     assert!(
-        error.to_string().contains("WITHHELD"),
-        "the refusal must name the withdrawal, got: {error}"
+        error.to_string().contains("DeferredMaterialization")
+            || (ms::TRANSFORMER_WINDOW_WITHHELD && error.to_string().contains("WITHHELD")),
+        "the refusal must name the unavailable load shape, got: {error}"
     );
 }
 
@@ -1059,7 +1138,7 @@ fn every_entry_exercises_every_implemented_rung_and_mints_evidence() {
 
         let mut previous: Option<(MemoryStrategy, f64)> = None;
         let mut previous_pixels: Option<Vec<u8>> = None;
-        for (strategy, memory, policy) in [
+        let mut arms = vec![
             (
                 MemoryStrategy::Resident,
                 resident_memory(),
@@ -1083,7 +1162,15 @@ fn every_entry_exercises_every_implemented_rung_and_mints_evidence() {
                 rung3(ms::ATTENTION_CHUNK_SIZE),
                 OffloadPolicy::Sequential,
             ),
-        ] {
+        ];
+        if !ms::TRANSFORMER_WINDOW_WITHHELD {
+            arms.push((
+                MemoryStrategy::BoundedTransformerResidency,
+                full_ladder(ms::TRANSFORMER_WINDOW_SIZE),
+                OffloadPolicy::Sequential,
+            ));
+        }
+        for (strategy, memory, policy) in arms {
             let resident_row = matches!(policy, OffloadPolicy::Resident);
             let (row_load, row_contract) = if resident_row {
                 (&resident_load, &resident_contract)
@@ -1166,9 +1253,13 @@ fn every_entry_exercises_every_implemented_rung_and_mints_evidence() {
     }
     assert_eq!(
         minted,
-        ENTRIES.len() * 4,
-        "every entry must mint one record per PUBLISHED rung — rung 4 is withheld, and a withheld \
-         rung must not mint evidence that could select a fit"
+        ENTRIES.len()
+            * if ms::TRANSFORMER_WINDOW_WITHHELD {
+                4
+            } else {
+                5
+            },
+        "every entry must mint one record per published rung"
     );
 
     #[cfg(target_os = "macos")]

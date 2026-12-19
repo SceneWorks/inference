@@ -79,7 +79,7 @@ pub const ATTENTION_CHUNK_SIZE: u32 = 1_048_576;
 /// 64 Mi is the sibling families' constant and is inert at every advertised SANA geometry.
 pub const ATTENTION_CHUNK_SIZES_REJECTED: &[u32] = &[67_108_864];
 
-/// **Rung 4 is implemented, output-preserving, and WITHHELD — measured, not assumed (SC-15523).**
+/// **The original DiT-scoped window was withheld on measured evidence (SC-15523).**
 ///
 /// The window runs and it bounds what it claims to bound. From the safetensors `data_offsets`, all
 /// 20 blocks are 93.59 MiB each and the stack is 1871.9 MiB, so a `window = 1` render holds
@@ -126,21 +126,17 @@ pub const ATTENTION_CHUNK_SIZES_REJECTED: &[u32] = &[67_108_864];
 /// its own story because the encoder lives in `mlx-gen-pid` and is shared with PiD and LTX, so
 /// windowing it is a change to a component three families load.
 ///
-/// The implementation is retained deliberately: it is correct, it is exercised by the weights-free
-/// block-stream and windowed-forward tests, and it is the foundation the TextEncoder scope builds
-/// on. Flipping this one constant re-publishes the rung when a measurement justifies it.
-pub const TRANSFORMER_WINDOW_WITHHELD: bool = true;
+/// The DiT implementation remains covered by its structural tests. SW-5375 qualifies the separate
+/// Gemma-2 text-encoder scope through the shared native LLM layer stream; the DiT scope remains
+/// outside the selected request domain.
+pub const TRANSFORMER_WINDOW_WITHHELD: bool = false;
 
-/// Rung 4's block cadences over the 20-block `transformer_blocks` stack. Published only when
-/// [`TRANSFORMER_WINDOW_WITHHELD`] is cleared.
+/// Shared decoder-layer cadences for the 26-layer Gemma-2 caption encoder.
 pub const TRANSFORMER_WINDOW_SIZES: &[u32] = &[1, 2, 4, 5, 10];
 /// The default cadence — the tightest weight bound.
 pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
-/// The only component scope SANA windows. The Gemma-2 caption encoder is a uniform decoder stack and
-/// is structurally windowable too (SC-15969's survey says so), but it lives in `mlx-gen-pid` and is
-/// shared with PiD and LTX; nothing here is measured for it, so it stays unpublished and the
-/// contract REFUSES it rather than letting an unmeasured scope be selected.
-pub const TRANSFORMER_WINDOW_COMPONENT: TransformerComponent = TransformerComponent::Dit;
+/// The text-encoder scope is separate from the historical DiT measurement.
+pub const TRANSFORMER_WINDOW_COMPONENT: TransformerComponent = TransformerComponent::TextEncoder;
 
 /// The measured `2026-08-06` key of the **(`sana_1600m`, q4, Sequential)** cell — the one cell
 /// `tests/memory_ladder_real_weights.rs` actually sweeps (`REPRESENTATIVE` = `sana_1600m`,
@@ -656,6 +652,21 @@ pub(crate) fn weights_free_memory_strategy_contract(
     route_for_provider(provider_id)?.weights_free_memory_contract(spec)
 }
 
+/// Resolve only the text-encoder component of the requested window.
+pub(crate) fn text_encoder_window(memory: Option<GenerationMemory>) -> Option<usize> {
+    let memory = memory?;
+    (memory.stream_transformer_blocks
+        && memory
+            .transformer_window_component
+            .unwrap_or(TRANSFORMER_WINDOW_COMPONENT)
+            .includes_text_encoder())
+    .then(|| {
+        memory
+            .transformer_window_size
+            .unwrap_or(TRANSFORMER_WINDOW_SIZE) as usize
+    })
+}
+
 /// Refuse a request-scoped memory selection whose parameters are outside the published domain —
 /// **on the production `generate` path**, at the same layer for every rung.
 ///
@@ -704,10 +715,10 @@ pub(crate) fn validate_request_memory(
                  a 4.92% positional cycle); see TRANSFORMER_WINDOW_WITHHELD for the numbers"
             )));
         }
-        if !is_streamable(spec) {
+        if !is_streamable(spec) || spec.offload_policy != OffloadPolicy::Sequential {
             return Err(CoreError::Unsupported(format!(
                 "{provider_id}: bounded transformer residency needs a re-openable snapshot \
-                 directory loaded with DeferredMaterialization and no adapters"
+                 directory loaded with DeferredMaterialization, Sequential residency and no adapters"
             )));
         }
         // Rung 4's declared `EngagedInSameRequest` prerequisite, enforced rather than documented.
@@ -733,7 +744,7 @@ pub(crate) fn validate_request_memory(
         }
         let component = memory
             .transformer_window_component
-            .unwrap_or(TransformerComponent::Dit);
+            .unwrap_or(TRANSFORMER_WINDOW_COMPONENT);
         if component != TRANSFORMER_WINDOW_COMPONENT {
             return Err(CoreError::Unsupported(format!(
                 "{provider_id}: transformer_window_component {component:?} is outside the published \
@@ -885,9 +896,11 @@ fn prepare_with_cleanup(
                     .map_err(CoreError::Unsupported)?;
             }
             plan.with_component_lifetimes(Some(lifetimes))
-                .with_transformer_blocks(
-                    crate::config::SanaTransformerConfig::sana_1600m().num_layers as usize,
-                )
+                .with_transformer_blocks(if text_encoder_window(selection_memory).is_some() {
+                    mlx_gen_pid::Gemma2Config::gemma_2_2b().num_layers as usize
+                } else {
+                    crate::config::SanaTransformerConfig::sana_1600m().num_layers as usize
+                })
         },
     )
 }
@@ -951,7 +964,7 @@ mod tests {
     }
 
     #[test]
-    fn both_ids_publish_the_same_ladder_with_rung_four_withheld() {
+    fn both_ids_publish_the_same_text_encoder_ladder() {
         let spec = streamable_spec(OffloadPolicy::Sequential);
         let base = weights_free_memory_strategy_contract(crate::MODEL_ID, &spec).unwrap();
         let sprint = weights_free_memory_strategy_contract(crate::SPRINT_MODEL_ID, &spec).unwrap();
@@ -975,16 +988,21 @@ mod tests {
                 "{strategy:?} must be implemented on the full-ladder route"
             );
         }
-        // Rung 4: implemented, output-preserving, measured, and WITHHELD. The withdrawal is a
-        // measured verdict at a stated cell, not a structural one, so it is one flippable constant.
-        const { assert!(TRANSFORMER_WINDOW_WITHHELD) };
+        let expected = if TRANSFORMER_WINDOW_WITHHELD {
+            MemoryStrategySupport::Missing
+        } else {
+            MemoryStrategySupport::Implemented
+        };
         assert_eq!(
             base.capability(MemoryStrategy::BoundedTransformerResidency)
                 .unwrap()
                 .support,
-            MemoryStrategySupport::Missing
+            expected
         );
-        assert!(!base.lifecycle.transformer_window_materialization);
+        assert_eq!(
+            base.lifecycle.transformer_window_materialization,
+            !TRANSFORMER_WINDOW_WITHHELD
+        );
         assert_eq!(
             base.resident_request_memory,
             ResidentRequestMemory::ExplicitResident
@@ -997,9 +1015,17 @@ mod tests {
             !MemoryStrategy::BoundedTransformerResidency.engages(MemoryStrategy::StagedResidency),
             "the shared cost order must never be the source of rung 4's rung-1 edge"
         );
-        assert!(base
-            .requires(MemoryStrategy::BoundedTransformerResidency)
-            .all(|prerequisite| !matches!(prerequisite, MemoryStrategyPrerequisite::Rung { .. })));
+        assert_eq!(
+            base.requires(MemoryStrategy::BoundedTransformerResidency)
+                .any(|prerequisite| matches!(
+                    prerequisite,
+                    MemoryStrategyPrerequisite::Rung {
+                        rung: MemoryStrategy::StagedResidency,
+                        scope: MemoryPrerequisiteScope::EngagedInSameRequest
+                    }
+                )),
+            !TRANSFORMER_WINDOW_WITHHELD
+        );
     }
 
     #[test]
@@ -1009,7 +1035,10 @@ mod tests {
         assert_eq!(ATTENTION_CHUNK_SIZES_REJECTED, &[67_108_864]);
         assert_eq!(TRANSFORMER_WINDOW_SIZES, &[1, 2, 4, 5, 10]);
         assert_eq!(TRANSFORMER_WINDOW_SIZE, 1);
-        assert_eq!(TRANSFORMER_WINDOW_COMPONENT, TransformerComponent::Dit);
+        assert_eq!(
+            TRANSFORMER_WINDOW_COMPONENT,
+            TransformerComponent::TextEncoder
+        );
         let contract = weights_free_memory_strategy_contract(
             crate::MODEL_ID,
             &streamable_spec(OffloadPolicy::Sequential),
@@ -1028,8 +1057,19 @@ mod tests {
         let window = contract
             .capability(MemoryStrategy::BoundedTransformerResidency)
             .unwrap();
-        assert!(window.parameters.transformer_window_sizes.is_empty());
-        assert!(window.parameters.transformer_window_components.is_empty());
+        if TRANSFORMER_WINDOW_WITHHELD {
+            assert!(window.parameters.transformer_window_sizes.is_empty());
+            assert!(window.parameters.transformer_window_components.is_empty());
+        } else {
+            assert_eq!(
+                window.parameters.transformer_window_sizes,
+                TRANSFORMER_WINDOW_SIZES
+            );
+            assert_eq!(
+                window.parameters.transformer_window_components,
+                [TransformerComponent::TextEncoder]
+            );
+        }
         // The rejected sibling constant must stay out of the published domain in both directions.
         for rejected in ATTENTION_CHUNK_SIZES_REJECTED {
             assert!(!ATTENTION_CHUNK_SIZES.contains(rejected));
@@ -1158,7 +1198,7 @@ mod tests {
                 decode_overlap: Some(DECODE_OVERLAP as u32),
                 attention_chunk_size: Some(ATTENTION_CHUNK_SIZE),
                 transformer_window_size: Some(TRANSFORMER_WINDOW_SIZE),
-                transformer_window_component: Some(TransformerComponent::Dit),
+                transformer_window_component: Some(TRANSFORMER_WINDOW_COMPONENT),
                 ..Default::default()
             };
             // Rung 4 is withheld, so the fully published SELECTION is rungs 1-3.
@@ -1170,21 +1210,18 @@ mod tests {
             };
             validate_request_memory(provider, &spec, &published)
                 .expect("the fully published selection must be accepted");
-            // …and every rung-4 selection is refused by name, whatever its parameters.
             for window in TRANSFORMER_WINDOW_SIZES {
-                let error = validate_request_memory(
-                    provider,
-                    &spec,
-                    &GenerationMemory {
-                        transformer_window_size: Some(*window),
-                        ..full
-                    },
-                )
-                .expect_err("a withheld rung must be refused");
-                assert!(
-                    error.to_string().contains("WITHHELD"),
-                    "{provider}: the refusal must name the withdrawal, got: {error}"
-                );
+                let selection = GenerationMemory {
+                    transformer_window_size: Some(*window),
+                    ..full
+                };
+                let result = validate_request_memory(provider, &spec, &selection);
+                if TRANSFORMER_WINDOW_WITHHELD {
+                    assert!(result.unwrap_err().to_string().contains("WITHHELD"));
+                } else {
+                    result.expect("the selected text encoder cadence is published");
+                    assert_eq!(text_encoder_window(Some(selection)), Some(*window as usize));
+                }
             }
             // Every published value in every domain is reachable.
             for edge in DECODE_TILE_EDGES {
@@ -1230,10 +1267,7 @@ mod tests {
                     },
                 );
             }
-            for component in [
-                TransformerComponent::TextEncoder,
-                TransformerComponent::Both,
-            ] {
+            for component in [TransformerComponent::Dit, TransformerComponent::Both] {
                 check(
                     "window component",
                     GenerationMemory {
