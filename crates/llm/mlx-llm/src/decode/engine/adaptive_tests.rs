@@ -31,6 +31,11 @@ impl FakeClock {
     fn advance(&self, delta: Duration) {
         self.0.set(self.0.get() + delta);
     }
+
+    /// The deterministic sum of scripted advances; never reads a host clock.
+    fn scripted_ns(&self) -> u64 {
+        self.0.get().as_nanos() as u64
+    }
 }
 
 impl DecodeClock for FakeClock {
@@ -599,7 +604,7 @@ fn adaptive_resizes_depth_switches_proposers_and_hands_off_to_pipelined_plain() 
     );
     assert_eq!(
         cost.total_ns,
-        clock.now().as_nanos() as u64,
+        clock.scripted_ns(),
         "all fake-clock decode work must be charged once"
     );
     assert!(cost.ms_per_committed_token().is_some_and(|ms| ms > 0.0));
@@ -656,7 +661,7 @@ fn initial_off_pipelining_measures_every_plain_step_and_drains_discarded_work() 
         let forwards = committed + run.stats.discarded;
         assert_eq!(cost.committed_tokens, committed as u64);
         assert_eq!(cost.verify_ns, (forwards as u64) * 10_000_000);
-        assert_eq!(cost.total_ns, clock.now().as_nanos() as u64);
+        assert_eq!(cost.total_ns, clock.scripted_ns());
         assert_eq!(cost.total_ns, cost.verify_ns);
         assert_eq!(cost.host_syncs, forwards as u64);
         assert_eq!(
