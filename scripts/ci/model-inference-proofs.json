@@ -319746,7 +319746,7 @@
           "slot": "sana-caption-tokenizer"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_base_q4@71fb6faa2a3b9d26c9052bf90ce68b18797f11330bc7b86f7404c3147cf5d544"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_base_q4@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
     },
     "hub_snapshots": [
       {
@@ -319858,7 +319858,7 @@
           "slot": "sana-caption-tokenizer"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_sprint_q4@71fb6faa2a3b9d26c9052bf90ce68b18797f11330bc7b86f7404c3147cf5d544"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_sprint_q4@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
     },
     "hub_snapshots": [
       {
@@ -319970,7 +319970,7 @@
           "slot": "sana-caption-tokenizer"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_base_q4_small@71fb6faa2a3b9d26c9052bf90ce68b18797f11330bc7b86f7404c3147cf5d544"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_base_q4_small@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
     },
     "hub_snapshots": [
       {
@@ -320082,7 +320082,7 @@
           "slot": "sana-caption-tokenizer"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_sprint_q4_small@71fb6faa2a3b9d26c9052bf90ce68b18797f11330bc7b86f7404c3147cf5d544"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_sprint_q4_small@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
     },
     "hub_snapshots": [
       {

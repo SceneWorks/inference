@@ -53,11 +53,10 @@
 //! | 13 | the block stream ignores the trunk's config | `a_materialized_block_matches_its_resident_twin` | no |
 //! | 14 | the stream drops **only** the Sprint `qk_norm` gate | `a_base_config_stream_over_sprint_weights_is_present_but_wrong` | no |
 //!
-//! **Rung 4's execution has no real-weight mutation, and cannot have one.** The rung is withheld, so
-//! its mechanism is unreachable from the production `generate` path by construction — #7 proves the
-//! withholding is enforced and #11-#14 prove the mechanism weights-free. Stating that plainly is the
-//! point: an earlier revision of this table cited a real-weight rung-4 test that had been *deleted*
-//! when the rung was withdrawn, which is the fourth phantom citation this epic has produced.
+//! The DiT-scoped rung remains withheld: #7 proves the production refusal and #11-#14 exercise that
+//! mechanism weights-free. SW-5375 adds explicit real-weight caption-window measurements under the
+//! `caption-window-measurement-proof` build feature. The ordinary production build still withholds
+//! the scope because the measured conditioning savings do not move the current request peak.
 //!
 //! **Two mutations deliberately recorded as NOT reddening**, because a mutation that fails to redden
 //! bounds an assertion's reach and that is worth knowing:
