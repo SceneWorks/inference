@@ -397,7 +397,8 @@ mod probe {
 /// `nvidia-smi` `memory.used` (MiB) of the GPU at `pci`, or `None` without nvidia-smi.
 #[cfg(feature = "cuda")]
 fn nvidia_smi_used_mib(pci: &str) -> Option<u64> {
-    let out = std::process::Command::new("nvidia-smi")
+    let executable = candle_layers::gpu::resolve_nvidia_smi()?;
+    let out = std::process::Command::new(executable)
         .args([
             "--query-gpu=memory.used",
             "--format=csv,noheader,nounits",
@@ -406,6 +407,9 @@ fn nvidia_smi_used_mib(pci: &str) -> Option<u64> {
         ])
         .output()
         .ok()?;
+    if !out.status.success() {
+        return None;
+    }
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
