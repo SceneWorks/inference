@@ -742,6 +742,11 @@ impl Krea2Transformer {
         prep: &JointPrep,
     ) -> Result<Array> {
         let j = self.joint_inputs(latent, timestep, prep)?;
+        self.forward_prepared_joint(&j)
+    }
+
+    /// Execute the shared resident block stack from prepared joint inputs.
+    pub(crate) fn forward_prepared_joint(&self, j: &JointInputs) -> Result<Array> {
         let combined = self.run_blocks(
             j.combined.clone(),
             &j.tvec,
@@ -751,7 +756,7 @@ impl Krea2Transformer {
             AttentionPlan::UNBOUNDED,
             j.adapters.as_deref(),
         )?;
-        self.finalize(&combined, &j.t, &j)
+        self.finalize(&combined, &j.t, j)
     }
 
     /// Prepared text-to-image/img2img forward with an optional shared block-residency window.
