@@ -46,7 +46,8 @@ DEV_LOADER_BASE_SHA256 = {
     "memory_strategy_2_5.rs": "d410a3074ab93fa09cca95f9f2bd8a75ba04c484bcbabd747b994815b3fe2479",
 }
 DEV_LOADER_FILES = (*DEV_LOADER_BASE_SHA256, "adapters/refinement.rs")
-# Reviewed current native source at 50f8464b2f3face1b6407af145e6e1480dc4f753.
+# Reviewed current native source at 50f8464b2f3face1b6407af145e6e1480dc4f753,
+# with the proof-only typed sampler repair to quant_measurement.rs.
 # The historical comparison retains its original equal-loader restriction. This separate
 # diagnostic observes the changed production route without claiming the projection change is
 # the only difference between the frozen baseline and the current native implementation.
@@ -55,7 +56,7 @@ CURRENT_DIAGNOSTIC_SOURCE = {
     "adapters.rs": "7d7751789efb95e2b103fc24ed9945d88e63a20bd90dceabdb9d00024783b43a",
     "memory_strategy_2_5.rs": "cbf4d06899ed3c1f4edf2a3b1219f85fea7e4b2bc6ec7908b5ea896c60802d5b",
     "adapters/refinement.rs": "99f8a36f8c15e798d7e241bda9c920ec2bac2baec3689f4a9e43614267ac91d4",
-    "quant_measurement.rs": "df8759543077444c45acb31f401c6715a5e78df5d33f244217b7f61b1afc5a3a",
+    "quant_measurement.rs": "8d5dc736005f260e69474676fb02632271e8d16f129ec8299d0e6c6edb8f9601",
 }
 ORIGINAL_INSTALL = b"        adapters::install_ltx25_adapters(&mut avdit, adapters)?;"
 REPAIRED_INSTALL = b"""        if self.transformer_variant.is_dev() {
