@@ -11,13 +11,13 @@
 //!   cargo test -p mlx-gen-pid --test integration v1pt5_real_weights:: -- --ignored --nocapture
 //! ```
 //!
-//! This is the STRUCTURAL gate (correct topology consumed, finite output). Bit-level numeric parity vs
-//! the reference torch decode is sc-12142's golden step (needs the reference pipeline stood up).
+//! The structural and numerical gates run through the explicit model inference proof workflow.
+//! The independent CPU PyTorch fixture comes from `scripts/reference/pid_v1pt5_reference.py`.
 
 use mlx_gen::weights::Weights;
 use mlx_gen_pid::{PidConfig, PidNet};
 use mlx_rs::ops::{abs, max, subtract};
-use mlx_rs::{random, Array, Dtype};
+use mlx_rs::{Array, Dtype, random};
 
 fn ckpt_path() -> String {
     std::env::var("PID_V1PT5_CKPT")
@@ -79,24 +79,26 @@ fn v1pt5_flux_loads_and_forwards() {
 /// NUMERIC GOLDEN (sc-12142): the mlx v1.5 flux `PidNet::forward` matches the reference torch
 /// `PidNet.forward` (nv-tlabs/PiD) on identical inputs, within the cross-precision floor (mlx runs
 /// bf16 weights / f32 activations vs the f32 reference — the repo's parity philosophy is "no quality
-/// regression," not bit-exact). The reference dump is produced by `scratchpad/.../ref_forward_dump.py`,
+/// regression," not bit-exact). The checked-in fixture is produced by
+/// `scripts/reference/pid_v1pt5_reference.py`,
 /// which `strict`-loads the real checkpoint into the reference `PidNet` (so its config is verified to
-/// exactly match the released topology) and forwards fixed-seed inputs.
+/// exactly match the released topology) and forwards fixed deterministic inputs.
 ///
 /// ```text
 /// PID_V1PT5_CKPT=/path/pid_flux_2kto4k_v1pt5.safetensors \
-/// PID_V1PT5_REF_DUMP=/path/ref_v1pt5_flux_forward.safetensors \
 ///   cargo test -p mlx-gen-pid --test integration v1pt5_real_weights:: -- --ignored --nocapture
 /// ```
 #[test]
-#[ignore = "needs PID_V1PT5_CKPT + PID_V1PT5_REF_DUMP (reference forward dump)"]
+#[ignore = "needs the pinned converted PiD v1.5 flux checkpoint (PID_V1PT5_CKPT)"]
 fn v1pt5_flux_forward_matches_reference() {
     let w = Weights::from_file(ckpt_path()).unwrap();
     let net = PidNet::from_weights(&w, "", &v1pt5_cfg()).unwrap();
 
-    let dump = std::env::var("PID_V1PT5_REF_DUMP")
-        .expect("set PID_V1PT5_REF_DUMP to the reference forward-dump safetensors");
-    let d = Weights::from_file(&dump).unwrap();
+    let dump = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/v1pt5_flux_forward.safetensors"
+    );
+    let d = Weights::from_file(dump).expect("checked-in PiD v1.5 reference fixture");
     let f32 = |k: &str| d.require(k).unwrap().as_dtype(Dtype::Float32).unwrap();
     let (x, t, y) = (f32("x"), f32("t"), f32("y"));
     let (lq_latent, sigma, ref_out) = (f32("lq_latent"), f32("sigma"), f32("out"));
