@@ -205597,29 +205597,40 @@
           "readers": [
             "gen-core::tokenizer::TextTokenizer::from_file"
           ],
-          "minimum_collections": 3,
+          "minimum_collections": 1,
           "minimum_items": 1,
           "required_grade": "reader-binding",
           "scope": "case"
         },
         {
-          "slot": "external-directory-weight-collections",
+          "slot": "chatglm3-native-weight-collection",
           "role": "model-weights",
           "readers": [
             "mlx-gen::Weights::from_paths"
           ],
-          "minimum_collections": 3,
+          "minimum_collections": 1,
           "minimum_items": 1,
           "required_grade": "reader-binding",
           "scope": "case"
         },
         {
-          "slot": "external-file-weight-collections",
+          "slot": "chatglm3-llm-directory-weight-collection",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "unet-vae-image-encoder-and-ip-adapter-file-collections",
           "role": "model-weights",
           "readers": [
             "mlx-gen::Weights::from_file"
           ],
-          "minimum_collections": 6,
+          "minimum_collections": 4,
           "minimum_items": 1,
           "required_grade": "reader-binding",
           "scope": "case"
