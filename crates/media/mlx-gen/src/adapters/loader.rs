@@ -1255,15 +1255,20 @@ fn fold_lokr_canonical(
             };
             let base_shape = linear.base_shape();
             let mut delta = if let Some(slice) = &target.up_slice {
+                // A fused target describes rows of the full Kronecker product even when either
+                // matrix is stored as two factors. The stamp changes scaling, not geometry.
+                let out_rows = match (&g.w1, &g.w1_a, &g.w2, &g.w2_a) {
+                    (Some(w1), _, Some(w2), _) => w1.shape()[0] * w2.shape()[0],
+                    (Some(w1), _, _, Some(w2a)) => w1.shape()[0] * w2a.shape()[0],
+                    (_, Some(w1a), Some(w2), _) => w1a.shape()[0] * w2.shape()[0],
+                    (_, Some(w1a), _, Some(w2a)) => w1a.shape()[0] * w2a.shape()[0],
+                    _ => base_shape[0],
+                };
                 let raw_delta = if peft_stamped {
                     let s = peft_alpha / peft_rank;
                     reconstruct_lokr_delta_scaled(
                         s,
-                        &[
-                            g.w1.as_ref().map_or(1, |x| x.shape()[0])
-                                * g.w2.as_ref().map_or(1, |x| x.shape()[0]),
-                            base_shape[1],
-                        ],
+                        &[out_rows, base_shape[1]],
                         g.w1.as_ref(),
                         g.w1_a.as_ref(),
                         g.w1_b.as_ref(),
@@ -1274,13 +1279,6 @@ fn fold_lokr_canonical(
                         Dtype::Float32,
                     )?
                 } else {
-                    let out_rows = match (&g.w1, &g.w1_a, &g.w2, &g.w2_a) {
-                        (Some(w1), _, Some(w2), _) => w1.shape()[0] * w2.shape()[0],
-                        (Some(w1), _, _, Some(w2a)) => w1.shape()[0] * w2a.shape()[0],
-                        (_, Some(w1a), Some(w2), _) => w1a.shape()[0] * w2.shape()[0],
-                        (_, Some(w1a), _, Some(w2a)) => w1a.shape()[0] * w2a.shape()[0],
-                        _ => base_shape[0],
-                    };
                     g.delta(&[out_rows, base_shape[1]], Dtype::Float32)?
                 };
                 apply_adapter_row_slice(&raw_delta, slice)?
