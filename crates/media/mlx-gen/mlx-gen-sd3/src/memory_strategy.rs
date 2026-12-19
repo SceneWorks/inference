@@ -972,9 +972,8 @@ mod tests {
         }
     }
 
-    /// A header-valid safetensors file with no weight body: `safetensors_header_shapes` reads the
-    /// header alone, so the tensor names are all a tier proof needs. Each tensor is zero-element so
-    /// the shared parser's offset/size validation holds without a payload.
+    /// Dense header fixture with zero-element tensors and no payload. The packed fixture below
+    /// contains actual tiny affine-code and scale shapes for the shared header validator.
     fn write_header_only_safetensors(path: &std::path::Path, names: &[&str]) {
         let mut header = serde_json::Map::new();
         for name in names {
@@ -986,6 +985,21 @@ mod tests {
         let encoded = serde_json::to_vec(&header).unwrap();
         let mut bytes = (encoded.len() as u64).to_le_bytes().to_vec();
         bytes.extend(encoded);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn write_packed_safetensors(path: &std::path::Path, bits: usize) {
+        let columns = 64 * bits / 32;
+        let code_bytes = columns * 4;
+        let header = serde_json::json!({
+            "blocks.0.proj.weight": {"dtype":"U32", "shape":[1,columns], "data_offsets":[0,code_bytes]},
+            "blocks.0.proj.scales": {"dtype":"BF16", "shape":[1,1], "data_offsets":[code_bytes,code_bytes+2]},
+            "blocks.0.proj.biases": {"dtype":"BF16", "shape":[1,1], "data_offsets":[code_bytes+2,code_bytes+4]},
+        });
+        let encoded = serde_json::to_vec(&header).unwrap();
+        let mut bytes = (encoded.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(encoded);
+        bytes.resize(bytes.len() + code_bytes + 4, 0);
         std::fs::write(path, bytes).unwrap();
     }
 
@@ -1013,19 +1027,12 @@ mod tests {
             std::fs::create_dir_all(root.join(component)).unwrap();
         }
         let packed = matches!(tier, "q4" | "q8");
-        let names: &[&str] = if packed {
-            &[
-                "blocks.0.proj.weight",
-                "blocks.0.proj.scales",
-                "blocks.0.proj.biases",
-            ]
+        let transformer = root.join("transformer/diffusion_pytorch_model.safetensors");
+        if packed {
+            write_packed_safetensors(&transformer, if tier == "q4" { 4 } else { 8 });
         } else {
-            &["blocks.0.proj.weight"]
-        };
-        write_header_only_safetensors(
-            &root.join("transformer/diffusion_pytorch_model.safetensors"),
-            names,
-        );
+            write_header_only_safetensors(&transformer, &["blocks.0.proj.weight"]);
+        }
         let config = if packed {
             serde_json::json!({ "quantization": { "bits": if tier == "q4" { 4 } else { 8 }, "group_size": 64 } })
         } else {
@@ -1245,6 +1252,12 @@ mod tests {
             &disagreeing.join("transformer/diffusion_pytorch_model.safetensors"),
             &["blocks.0.proj.weight"],
         );
+        // Both are packed but the declared Q4 would otherwise admit a real Q8 tensor layout.
+        let (_crossed_temp, crossed) = turnkey_fixture(crate::MODEL_ID, "q4");
+        write_packed_safetensors(
+            &crossed.join("transformer/diffusion_pytorch_model.safetensors"),
+            8,
+        );
         // The marker itself does not parse.
         let (_unparseable_temp, unparseable) = turnkey_fixture(crate::TURBO_MODEL_ID, "q8");
         std::fs::write(unparseable.join("transformer/config.json"), b"{ not json").unwrap();
@@ -1254,6 +1267,12 @@ mod tests {
                 "dense tensors under a q4 path",
                 crate::MODEL_ID,
                 &disagreeing,
+                mlx_gen::Quant::Q4,
+            ),
+            (
+                "Q8 tensor headers under a Q4 manifest",
+                crate::MODEL_ID,
+                &crossed,
                 mlx_gen::Quant::Q4,
             ),
             (
@@ -1273,6 +1292,12 @@ mod tests {
             assert!(
                 contract.calibration.is_none(),
                 "{label} must publish no calibration identity"
+            );
+            assert!(
+                crate::artifact_inventory::stream_inventory(provider, &spec)
+                    .unwrap()
+                    .is_none(),
+                "{label} must not attach a packed window"
             );
             assert!(contract.conformance_errors().is_empty(), "{label}");
         }
