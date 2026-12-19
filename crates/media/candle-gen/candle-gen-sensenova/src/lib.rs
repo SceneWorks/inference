@@ -693,7 +693,7 @@ fn image_to_chw01(image: &Image) -> Result<Tensor> {
         )));
     }
     let (out_h, out_w) =
-        gen_core_family::sensenova_u1::source_image_size(image.width, image.height);
+        gen_core_family::sensenova_u1::source_image_size(image.width, image.height)?;
     let resized = gen_core::imageops::resize_bicubic_u8(
         &image.pixels,
         in_h,
@@ -2291,7 +2291,10 @@ mod tests {
         let small = source(64);
         let encoded = image_to_chw01(&small).unwrap();
         let (_, height, width) = encoded.dims3().unwrap();
-        assert_eq!((height as i32, width as i32), source_image_size(64, 64));
+        assert_eq!(
+            (height as i32, width as i32),
+            source_image_size(64, 64).unwrap()
+        );
         assert_eq!((height, width), (512, 512));
         let caption = text + 16 * 16 + 16;
         assert_eq!(

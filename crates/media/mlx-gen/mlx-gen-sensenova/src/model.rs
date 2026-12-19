@@ -1209,7 +1209,7 @@ fn validate_dims_and_steps(id: &str, req: &GenerationRequest) -> Result<()> {
 /// [`gen_core_family::sensenova_u1::source_image_size`], the one the NAG price reads.
 fn image_to_chw01(img: &Image) -> Result<Array> {
     let (in_w, in_h) = (img.width as i32, img.height as i32);
-    let (out_h, out_w) = gen_core_family::sensenova_u1::source_image_size(img.width, img.height);
+    let (out_h, out_w) = gen_core_family::sensenova_u1::source_image_size(img.width, img.height)?;
     // Resize (bicubic, PIL-faithful) → f32 HWC in [0,255].
     let hwc = resize_bicubic_u8(
         &img.pixels,
@@ -1646,7 +1646,7 @@ mod tests {
         // The encode resizes a 64² source to the 512² floor the price reads.
         let encoded = image_to_chw01(&source(64)).unwrap();
         assert_eq!(encoded.shape(), &[3, 512, 512]);
-        assert_eq!(source_image_size(64, 64), (512, 512));
+        assert_eq!(source_image_size(64, 64).unwrap(), (512, 512));
     }
 
     /// A reserved marker in the stored NAG negative prompt is refused only when NAG is active.
