@@ -1153,6 +1153,14 @@ fn compute_step_loss_grads(
     let (val, grads) = vg(params.clone(), 0)?;
     #[cfg(test)]
     real_weight_repro::trace_dense_phase("after_value_and_grad");
+    if checkpoint_blocks.is_none() {
+        // Evaluate the dense loss and gradients together, as the shared MLX training
+        // backend does. Reading the loss first or carrying a lazy gradient graph into
+        // the next microbatch can keep forward activations live unnecessarily.
+        mlx_gen::exec_policy::materialize_all(val.iter().chain(grads.values()))?;
+        #[cfg(test)]
+        real_weight_repro::trace_dense_phase("after_joint_materialization");
+    }
     let losses = StepLosses {
         total: val[0].item::<f32>(),
         diffusion: diffusion_on.then(|| val[1].item::<f32>()),
@@ -2159,8 +2167,9 @@ mod real_weight_repro {
     pub(super) fn trace_dense_phase(phase: &str) {
         if TRACE_DENSE_PHASES.with(std::cell::Cell::get) {
             eprintln!(
-                "KREA_DENSE_PHASE phase={phase} active_bytes={} peak_bytes={} limit_bytes={} recommended_bytes={:?}",
+                "KREA_DENSE_PHASE phase={phase} active_bytes={} cache_bytes={} peak_bytes={} limit_bytes={} recommended_bytes={:?}",
                 mlx_rs::memory::get_active_memory(),
+                mlx_rs::memory::get_cache_memory(),
                 mlx_rs::memory::get_peak_memory(),
                 mlx_rs::memory::get_memory_limit(),
                 mlx_gen::memory::recommended_working_set_bytes(),
@@ -2168,10 +2177,14 @@ mod real_weight_repro {
         }
     }
 
-    /// Reproduce the original 256 x 384 portrait geometry (384 image tokens plus 64 caption
+    /// Reproduce a training geometry (plus 64 caption
     /// tokens). Use the production BF16 dense DiT, adapter and step math with a seeded latent and
     /// detached caption feature batch, matching the train loop after its encoder is dropped.
-    fn dense_memory_fixture() -> (
+    fn dense_memory_fixture(
+        height: i32,
+        width: i32,
+        rank: i32,
+    ) -> (
         Krea2Transformer,
         TrainAdapter,
         LoraParams,
@@ -2189,14 +2202,18 @@ mod real_weight_repro {
         }
         assert!(!dit.is_quantized());
         let cfg = TrainingConfig {
-            rank: 4,
+            rank: rank as u32,
             ..Default::default()
         };
         let target_paths = resolve_target_paths(&dit, &cfg);
-        let (targets, params) = build_lora_targets(&mut dit, &target_paths, 4, 7).unwrap();
-        let x0 =
-            random::normal::<f32>(&[1, 16, 48, 32], None, None, Some(&random::key(1).unwrap()))
-                .unwrap();
+        let (targets, params) = build_lora_targets(&mut dit, &target_paths, rank, 7).unwrap();
+        let x0 = random::normal::<f32>(
+            &[1, 16, height, width],
+            None,
+            None,
+            Some(&random::key(1).unwrap()),
+        )
+        .unwrap();
         let noise =
             random::normal::<f32>(x0.shape(), None, None, Some(&random::key(2).unwrap())).unwrap();
         let context = random::normal::<f32>(
@@ -2226,7 +2243,7 @@ mod real_weight_repro {
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn dense_first_step_forward_only() {
-        let (mut dit, adapter, params, x0, context, noise) = dense_memory_fixture();
+        let (mut dit, adapter, params, x0, context, noise) = dense_memory_fixture(48, 32, 4);
         let (x_t, target) = flow_velocity_batch(&x0, &noise, 0.5).unwrap();
         let x_t = x_t.as_dtype(Dtype::Bfloat16).unwrap();
         adapter
@@ -2255,31 +2272,66 @@ mod real_weight_repro {
     #[test]
     #[ignore = "model inference; explicit model-proof workflow"]
     fn dense_first_step_memory_phases() {
-        let (mut dit, adapter, params, x0, context, noise) = dense_memory_fixture();
-        let (loss, grads) = compute_loss_grads(
-            &mut dit,
-            &params,
-            &adapter,
-            4.0,
-            4.0,
-            &x0,
-            &context,
-            0.5,
-            &noise,
-            false,
-            None,
-            Dtype::Bfloat16,
-            Some(Dtype::Bfloat16),
-            None,
-        )
-        .unwrap();
-        assert!(loss.is_finite());
-        trace_dense_phase("before_gradient_evaluation");
-        eval(grads.values()).unwrap();
-        trace_dense_phase("after_gradient_evaluation");
-        assert!(!grads.is_empty());
+        measured_dense_step(48, 32, 4);
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_memory_phases");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_1024_rank16_memory_phases() {
+        measured_dense_step(128, 128, 16);
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_1024_rank16_memory_phases");
+    }
+
+    fn measured_dense_step(height: i32, width: i32, rank: i32) {
+        let (mut dit, adapter, params, x0, context, noise) =
+            dense_memory_fixture(height, width, rank);
+        // Streaming allocator samples survive a bounded external watchdog termination.
+        // This only observes the process-wide counters and never evaluates a graph.
+        std::thread::scope(|scope| {
+            let (stop, rx) = std::sync::mpsc::channel::<()>();
+            let sampler = scope.spawn(move || {
+                let start = std::time::Instant::now();
+                loop {
+                    eprintln!(
+                        "KREA_DENSE_SAMPLE elapsed_ms={} active_bytes={} cache_bytes={} peak_bytes={}",
+                        start.elapsed().as_millis(),
+                        mlx_rs::memory::get_active_memory(),
+                        mlx_rs::memory::get_cache_memory(),
+                        mlx_rs::memory::get_peak_memory(),
+                    );
+                    if !matches!(rx.recv_timeout(std::time::Duration::from_millis(500)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                        break;
+                    }
+                }
+            });
+            let (loss, grads) = compute_loss_grads(
+                &mut dit,
+                &params,
+                &adapter,
+                rank as f32,
+                rank as f32,
+                &x0,
+                &context,
+                0.5,
+                &noise,
+                false,
+                None,
+                Dtype::Bfloat16,
+                Some(Dtype::Bfloat16),
+                None,
+            )
+            .unwrap();
+            assert!(loss.is_finite());
+            trace_dense_phase("before_gradient_evaluation");
+            eval(grads.values()).unwrap();
+            trace_dense_phase("after_gradient_evaluation");
+            assert!(!grads.is_empty());
+            drop(stop);
+            sampler.join().unwrap();
+        });
     }
 
     /// SW-7191: use the public lazy trainer, real shipped BF16 weights, and the original portrait

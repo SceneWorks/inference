@@ -213909,7 +213909,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_forward_only@658284661d9913c1297dc12b412209ea40a2d56e3137293a17c45d78e672ccea"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_forward_only@7a6b6de8cda8c0a9de4fc141774aa70897ec7fb18e377b9869f4a8b7b29fff89"
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_forward_only",
     "hub_snapshots": [
@@ -213991,9 +213991,91 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_memory_phases@658284661d9913c1297dc12b412209ea40a2d56e3137293a17c45d78e672ccea"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_memory_phases@7a6b6de8cda8c0a9de4fc141774aa70897ec7fb18e377b9869f4a8b7b29fff89"
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_memory_phases",
+    "hub_snapshots": [
+      {
+        "environment": "KREA_DENSE_MEMORY_DIR",
+        "pin": "SceneWorks/krea-2-raw-mlx@b88090c79762ba34b1de23a892da239eb76962e4/bf16"
+      }
+    ],
+    "required_environment": [
+      "KREA_DENSE_MEMORY_DIR"
+    ]
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "mlx_gen_krea",
+    "target_kind": "lib",
+    "fqn": "training::real_weight_repro::dense_1024_rank16_memory_phases",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "shipped SceneWorks BF16 Krea Raw dense differentiated loss, rank 16 LoRA, seeded 1024x1024 latent, detached 64-token caption features; paired active/cache samples and exact phase memory under external guard",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_1024_rank16_memory_phases",
+    "output_contract": "finite loss and gradient result; periodic active/cache/peak and phase-specific memory counters; exact end-only body completion marker; external footprint guard",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [
+        "KREA_DENSE_MEMORY_DIR"
+      ],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "mlx_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "krea-direct-selected-real-component"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4411"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-transformer-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4898"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-optional-model-index",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_1024_rank16_memory_phases@7a6b6de8cda8c0a9de4fc141774aa70897ec7fb18e377b9869f4a8b7b29fff89"
+    },
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_1024_rank16_memory_phases",
     "hub_snapshots": [
       {
         "environment": "KREA_DENSE_MEMORY_DIR",
@@ -214095,7 +214177,7 @@
           "slot": "krea-finalized-retained-tokenizer"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_refused_before_caching@658284661d9913c1297dc12b412209ea40a2d56e3137293a17c45d78e672ccea"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_refused_before_caching@7a6b6de8cda8c0a9de4fc141774aa70897ec7fb18e377b9869f4a8b7b29fff89"
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_refused_before_caching",
     "hub_snapshots": [
