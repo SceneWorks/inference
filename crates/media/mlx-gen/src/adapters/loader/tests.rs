@@ -317,6 +317,7 @@ fn lora_peft_honors_lora_adapter_metadata_alpha() {
 }
 
 #[test]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn strict_peft_blob_rank_uses_shapes_for_all_install_modes() {
     let tmp = tempfile::tempdir().unwrap();
     let base = Array::zeros::<f32>(&[4, 3]).unwrap();
@@ -458,9 +459,12 @@ fn strict_peft_blob_rank_uses_shapes_for_all_install_modes() {
         error.contains("declares rank 8") && error.contains("rank 2"),
         "{error}"
     );
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED adapters::loader::tests::strict_peft_blob_rank_uses_shapes_for_all_install_modes");
 }
 
 #[test]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn strict_installs_refuse_each_zero_match_file_in_input_order() {
     let tmp = tempfile::tempdir().unwrap();
     let down = Array::ones::<f32>(&[2, 3]).unwrap();
@@ -528,6 +532,8 @@ fn strict_installs_refuse_each_zero_match_file_in_input_order() {
             }
         }
     }
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED adapters::loader::tests::strict_installs_refuse_each_zero_match_file_in_input_order");
 }
 
 /// sc-5513 **live torch-PEFT A/B** (the epic 3641 / sc-3671 on-device harness; torch IS available
