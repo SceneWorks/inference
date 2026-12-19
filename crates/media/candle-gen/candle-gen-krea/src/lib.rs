@@ -937,9 +937,7 @@ impl Generator for KreaGenerator {
             )?)
         } else if self.descriptor.id == KREA_2_TURBO_ID {
             Some(pipeline::compile_turbo_plan(&self.descriptor, req, None)?)
-        } else if self.descriptor.id == KREA_2_RAW_ID
-            && req.features.chained_denoise_passes.is_some()
-        {
+        } else if self.descriptor.id == KREA_2_RAW_ID && raw_single_phase_plan_required(req) {
             Some(pipeline::compile_raw_single_phase_plan(
                 &self.descriptor,
                 req,
@@ -1379,9 +1377,12 @@ impl KreaGenerator {
                     )));
                 }
             }
-            let run = turbo
-                .or(raw_single)
-                .expect("ordinary Turbo/Raw single-phase requests have a compiled plan");
+            let run = turbo.or(raw_single).ok_or_else(|| {
+                gen_core::Error::Unsupported(format!(
+                    "{}: optimized single-phase generation requires its compiled render plan",
+                    self.descriptor.id
+                ))
+            })?;
             // Keep Krea's established text → DiT → VAE phase bodies disjoint. The shared owner
             // contributes the request-scoped warm-cache transition; this pipeline retains the
             // three-stage execution needed by every cumulative memory rung.
@@ -4687,6 +4688,14 @@ fn compile_turbo_render_plan(
     pipeline::compile_turbo_plan(&descriptor, req, Some(spec)).map(Some)
 }
 
+// Both direct generation and registry planning must compile the ordinary native-VAE
+// text-to-image trajectory before the memory selector engages higher rungs. Preserve the
+// existing optional chained denoise path and legacy unplanned img2img/PiD forms.
+fn raw_single_phase_plan_required(req: &GenerationRequest) -> bool {
+    req.features.chained_denoise_passes.is_some()
+        || (img2img_reference(req).is_none() && !req.use_pid())
+}
+
 fn compile_raw_render_plan(
     spec: &LoadSpec,
     req: &GenerationRequest,
@@ -4700,7 +4709,7 @@ fn compile_raw_render_plan(
         )));
     }
     if req.features.phases.is_none() {
-        if req.features.chained_denoise_passes.is_some() {
+        if raw_single_phase_plan_required(req) {
             let descriptor = raw_descriptor();
             validate_krea_request(&descriptor, req)?;
             return pipeline::compile_raw_single_phase_plan(&descriptor, req, Some(spec)).map(Some);
@@ -9220,6 +9229,35 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     fn multiphase_base_only_guidance_split_validates_on_raw() {
         let r = phase_req(vec![phase(20, Some(3.5)), phase(8, Some(0.0))]);
         assert!(validate_phases(KREA_2_RAW_ID, &r).is_ok());
+    }
+
+    #[test]
+    fn ordinary_raw_text_to_image_compiles_native_single_phase_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = LoadSpec::new(WeightsSource::Dir(tmp.path().into()));
+        let request = GenerationRequest {
+            prompt: "a courtyard".into(),
+            width: 1024,
+            height: 1024,
+            steps: Some(4),
+            ..Default::default()
+        };
+        let registry = provider_registry().unwrap();
+        assert!(raw_single_phase_plan_required(&request));
+        let plan = registry
+            .compile_render_plan(KREA_2_RAW_ID, &spec, &request)
+            .unwrap()
+            .unwrap();
+        assert!(plan.adapter_phases().is_empty());
+        assert_eq!(plan.executed_steps(), 4);
+        assert_eq!(plan.sigmas().len(), 5);
+        assert!(!raw_single_phase_plan_required(&GenerationRequest {
+            features: gen_core::FeatureParams {
+                pid: Some(gen_core::PidParams::enabled()),
+                ..Default::default()
+            },
+            ..request
+        }));
     }
 
     #[test]
