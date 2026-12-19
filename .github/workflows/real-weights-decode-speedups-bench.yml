@@ -123,7 +123,7 @@ jobs:
       # every process, so a timed-out campaign's documents still compare (sc-24446).
       - name: Keep the decode-speedups benchmark documents
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: decode-speedups-bench-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/decode-speedups-bench-${{ github.run_id }}-${{ github.run_attempt }}
@@ -192,7 +192,7 @@ jobs:
         run: rm -rf "${DECODE_BENCH_SCRATCH:-}"
       - name: Keep the decode-speedups benchmark documents
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: decode-speedups-bench-mlx-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/decode-speedups-bench-mlx-${{ github.run_id }}-${{ github.run_attempt }}

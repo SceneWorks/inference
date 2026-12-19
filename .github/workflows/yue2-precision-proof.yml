@@ -160,7 +160,7 @@ jobs:
           if (-not (Test-Path (Join-Path $out 'manifest.json'))) { throw 'diagnostic manifest was not produced' }
       - name: Upload raw read-only CUDA diagnostic
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-cuda-diagnostic-engine-${{ inputs.expected_engine_sha }}-control-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.YUE2_CUDA_DIAGNOSTIC_OUT }}
@@ -221,7 +221,7 @@ jobs:
           test "$(sha256sum "$out/vae_real_reference.safetensors" | cut -d' ' -f1)" = c4073edb3c7abfbf5d50a9c5bfa67c73b9b9a8ba20115570ddb616d00d5b72d4
           echo "YUE2_REF_OUT=$out" >> "$GITHUB_ENV"
       - name: Upload pinned reference and provenance
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-precision-reference
           path: ${{ env.YUE2_REF_OUT }}
@@ -356,7 +356,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload raw CUDA proof and failures
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-precision-cuda-engine-${{ inputs.expected_engine_sha }}-control-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/yue2-precision-proof
@@ -365,7 +365,7 @@ jobs:
       # Internal CC BY-NC 4.0 listening only. Upload generated WAVs, never weights or caches.
       - name: Upload CUDA listening WAVs only
         if: ${{ always() && env.YUE2_PRECISION_WORK_DIR != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-precision-listening-cuda-cc-by-nc-internal-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.YUE2_PRECISION_WORK_DIR }}/**/*.wav
@@ -458,7 +458,7 @@ jobs:
           python3.12 ../control/scripts/ci/yue2_precision_proof.py "${proof_args[@]}"
       - name: Upload raw Metal proof and failures
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-precision-metal-engine-${{ inputs.expected_engine_sha }}-control-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/yue2-precision-proof
@@ -467,7 +467,7 @@ jobs:
       # Internal CC BY-NC 4.0 listening only. Upload generated WAVs, never weights or caches.
       - name: Upload Metal listening WAVs only
         if: ${{ always() && env.YUE2_PRECISION_WORK_DIR != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-precision-listening-metal-cc-by-nc-internal-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.YUE2_PRECISION_WORK_DIR }}/**/*.wav
