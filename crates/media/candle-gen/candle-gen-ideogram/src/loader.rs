@@ -364,20 +364,25 @@ pub fn embedding_detect(w: &Weights, base: &str) -> Result<QEmbedding> {
     // A Candle-native GGML tier's stored table (SW-7285): host-resident rows.
     if let Some(stored) = w.stored_ggml(base)? {
         let table = candle_gen::quant::stored_ggml::qtensor_from_stored(&stored, &Device::Cpu)?;
-        return Ok(QEmbedding::Packed(
-            candle_gen::quant::QEmbedding::from_qtensor(table, w.dtype())?,
-        ));
+        return QEmbedding::from_qtensor(table, w.dtype());
     }
     let scales_key = format!("{base}.scales");
     if w.contains(&scales_key) {
         let wq = w.get_native(&format!("{base}.weight"))?;
         let scales = w.get_f32(&scales_key)?;
         let biases = w.get_f32(&format!("{base}.biases"))?;
-        return QEmbedding::packed(&wq, &scales, &biases, w.dtype(), w.group_size());
+        return QEmbedding::from_packed_dtype_gs(
+            &wq,
+            &scales,
+            &biases,
+            wq.device(),
+            w.dtype(),
+            w.group_size(),
+        );
     }
     let weight = w.get(&format!("{base}.weight"))?;
     let hidden = weight.dim(1)?;
-    Ok(QEmbedding::dense(Embedding::new(weight, hidden)))
+    Ok(QEmbedding::Dense(Embedding::new(weight, hidden)))
 }
 
 #[cfg(test)]
