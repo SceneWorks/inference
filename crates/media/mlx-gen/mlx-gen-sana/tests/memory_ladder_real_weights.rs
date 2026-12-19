@@ -884,9 +884,8 @@ fn the_request_peak_bearing_phase_is_measured_not_assumed() {
 // SW-5375: two independent exact Q4 inputs; alternate the control and windowed requests so the
 // result cannot be explained by the known first-row allocator effect. These are phase-isolation
 // diagnostics, not extra catalog anchors. Every row uses the production Generator::generate path.
-fn caption_window_probe(entry: &str, sprint: bool, environment: &str) {
+fn caption_window_probe(entry: &str, sprint: bool, environment: &str, edge: u32) {
     let root = PathBuf::from(std::env::var_os(environment).expect("exact SANA Q4 tier"));
-    const EDGE: u32 = 1024;
     let mut pixels = None;
     let mut control = Vec::new();
     let mut streamed = Vec::new();
@@ -903,7 +902,7 @@ fn caption_window_probe(entry: &str, sprint: bool, environment: &str) {
         } else {
             rung4_control()
         };
-        let req = request(sprint, Some(memory), EDGE, 1);
+        let req = request(sprint, Some(memory), edge, 1);
         clear_cache();
         reset_peak_memory();
         let mut text_peak = 0usize;
@@ -931,7 +930,7 @@ fn caption_window_probe(entry: &str, sprint: bool, environment: &str) {
             panic!("expected SANA image")
         };
         let image = images.into_iter().next().expect("one output image");
-        assert_eq!((image.width, image.height), (EDGE, EDGE));
+        assert_eq!((image.width, image.height), (edge, edge));
         if let Some(ref expected) = pixels {
             assert_eq!(
                 &image.pixels, expected,
@@ -940,7 +939,7 @@ fn caption_window_probe(entry: &str, sprint: bool, environment: &str) {
         } else {
             pixels = Some(image.pixels);
         }
-        println!("SANA_CAPTION_WINDOW entry={entry} ordinal={} windowed={windowed} text_bytes={text_peak} render_bytes={render_peak} decode_bytes={decode_peak} request_bytes={peak}",ordinal+1);
+        println!("SANA_CAPTION_WINDOW entry={entry} edge={edge} ordinal={} windowed={windowed} text_bytes={text_peak} render_bytes={render_peak} decode_bytes={decode_peak} request_bytes={peak}",ordinal+1);
         if windowed {
             streamed.push(peak);
         } else {
@@ -953,7 +952,7 @@ fn caption_window_probe(entry: &str, sprint: bool, environment: &str) {
     let control_max = *control.iter().max().unwrap();
     let streamed_min = *streamed.iter().min().unwrap();
     let streamed_max = *streamed.iter().max().unwrap();
-    println!("SANA_CAPTION_WINDOW_SUMMARY entry={entry} control_min={control_min} control_max={control_max} streamed_min={streamed_min} streamed_max={streamed_max} conservative_saving_percent={:.4}",100.0*(control_min as f64-streamed_max as f64)/control_min as f64);
+    println!("SANA_CAPTION_WINDOW_SUMMARY entry={entry} edge={edge} control_min={control_min} control_max={control_max} streamed_min={streamed_min} streamed_max={streamed_max} conservative_saving_percent={:.4}",100.0*(control_min as f64-streamed_max as f64)/control_min as f64);
     // The grade is truthful execution and output parity. The measured result decides publication.
     #[cfg(target_os = "macos")]
     crate::common::quantum_metal_guard::record_model_inference_device();
@@ -962,15 +961,35 @@ fn caption_window_probe(entry: &str, sprint: bool, environment: &str) {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn caption_window_base_q4() {
-    caption_window_probe("sana_1600m", false, "SANA_WINDOW_BASE_Q4");
+    caption_window_probe("sana_1600m", false, "SANA_WINDOW_BASE_Q4", 1024);
     println!("MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_base_q4");
 }
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn caption_window_sprint_q4() {
-    caption_window_probe("sana_sprint_1600m", true, "SANA_WINDOW_SPRINT_Q4");
+    caption_window_probe("sana_sprint_1600m", true, "SANA_WINDOW_SPRINT_Q4", 1024);
     println!("MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_sprint_q4");
+}
+
+// The exact 1024-square runs isolated a 45% caption-phase reduction, but the VAE controlled
+// the full request peak. A single smaller supported geometry tests that specific causal hypothesis.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn caption_window_base_q4_small() {
+    caption_window_probe("sana_1600m", false, "SANA_WINDOW_BASE_Q4", 512);
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_base_q4_small"
+    );
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn caption_window_sprint_q4_small() {
+    caption_window_probe("sana_sprint_1600m", true, "SANA_WINDOW_SPRINT_Q4", 512);
+    println!(
+        "MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_sprint_q4_small"
+    );
 }
 
 // ── Domain enforcement ───────────────────────────────────────────────────────────────────────────
