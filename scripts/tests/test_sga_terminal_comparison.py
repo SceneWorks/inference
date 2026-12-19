@@ -81,6 +81,25 @@ class TerminalTests(unittest.TestCase):
             self.assertIn(b"event::elapsed", diagnostic[path])
             self.assertNotIn(b".elapsed_ms(", diagnostic[path])
 
+    def test_z_image_terminal_overlay_uses_the_source_planned_executor(self):
+        traits = "crates/contracts/gen-core/src/generator/traits.rs"
+        def read(path):
+            return (comparison.ROOT / path).read_bytes()
+
+        def frozen(path):
+            return b"fn generate_planned(" if path == traits else read(path)
+
+        old = z_image.overlay(frozen, "base", "candle-cuda", "fixture")
+        current = z_image.overlay(read, "head", "candle-cuda", "fixture")
+        probe = "crates/media/candle-gen/candle-gen-z-image/src/bin/fixture.rs"
+        self.assertIn(b"generator.generate_planned(\n        &request,\n        &plan,\n        None,\n", old[probe])
+        self.assertNotIn(b"generate_planned_with_memory_execution", old[probe])
+        self.assertIn(b"generator.generate_planned_with_memory_execution(\n        &request,\n        &plan,\n        None,\n        None,\n", current[probe])
+        self.assertTrue(all(old[path] == current[path] for path in old if path != probe))
+        with self.assertRaisesRegex(ValueError, "compatible planned executor"):
+            z_image.overlay(lambda path: b"" if path == traits else read(path),
+                            "base", "candle-cuda", "fixture")
+
     def test_z_turbo_step_receipt_checks_completion_shape_and_clock_bounds(self):
         row = {"start_barrier_ns": 10, "before_first_step_ns": 1, "tail_event_enqueue_ns": 2,
                "finish_barrier_ns": 5,
