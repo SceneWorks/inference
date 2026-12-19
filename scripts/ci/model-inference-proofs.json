@@ -282317,6 +282317,56 @@
     "package": "mlx-gen-wan",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "vae16_boundary_diagnostic_real::wan_z16_bounded_decode_at_and_above_write_cap",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "fixed seed synthetic latent and exact BF16 Wan z16 VAE revision 991eb255c544bbb2e1f1e07da4355c2f0a5337b7",
+    "configuration_source": "Fixed seeded latent at 832x480 and 56/60/84 frames; temporal tile 16 and 24, overlap 8",
+    "output_contract": "Finite same-latent bounded outputs at and above cap, blend and first-frame mean absolute tolerance, MLX peak records and terminal body marker; no single-pass claim",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "SW-4724 pinned Wan z16 bounded decode at and above the writable cap",
+      "env_gates": [],
+      "route": "explicit model-proof workflow only"
+    },
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-wan/tests/vae16_boundary_diagnostic_real.rs",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "wan-direct-weight-collections"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/tests/vae16_boundary_diagnostic_real.rs::vae16_boundary_diagnostic_real::wan_z16_bounded_decode_at_and_above_write_cap@b0a75645ea63f98724322d88186447049a852eff98826c0335c0d364c57dabe6"
+    },
+    "required_environment": [
+      "MODEL_PROOF_HUB_ROOT"
+    ]
+  },
+  {
+    "package": "mlx-gen-wan",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "vae16_boundary_diagnostic_real::wan_z16_write_bound_diagnostic",
     "execution_role": "direct",
     "backend": "mlx",
@@ -282357,7 +282407,7 @@
           "slot": "wan-direct-weight-collections"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/tests/vae16_boundary_diagnostic_real.rs::vae16_boundary_diagnostic_real::wan_z16_write_bound_diagnostic@aa265d768edef3a1e21b770b262b15cfcf6b7ae01a8d08c04a09ffc9866d3029"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-wan/tests/vae16_boundary_diagnostic_real.rs::vae16_boundary_diagnostic_real::wan_z16_write_bound_diagnostic@b0a75645ea63f98724322d88186447049a852eff98826c0335c0d364c57dabe6"
     },
     "required_environment": [
       "MODEL_PROOF_HUB_ROOT"
