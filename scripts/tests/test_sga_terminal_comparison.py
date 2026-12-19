@@ -58,6 +58,19 @@ class TerminalTests(unittest.TestCase):
                         "head", "candle-cuda", "test",
                         current_candidate=True)
 
+    def test_current_dev_timing_cap_preserves_the_physical_reserve(self):
+        request = dict(REQUEST, variant="dev", cuda_device_uuid=comparison.WINDOWS_DEV_GPU,
+                       diagnostic=comparison.LTX_CURRENT_STAGE_DIAGNOSTIC)
+        revision = "1" * 40
+        with (patch.object(comparison.proof, "repository_identity", return_value={"revision": revision}),
+              patch.object(comparison.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+              patch.object(comparison.paired, "git", return_value="2" * 40),
+              patch.object(comparison, "terminal_overlay", return_value=(lambda *_: {}, {}))):
+            plan = comparison.plan("candle-cuda", request, revision)
+        self.assertEqual(plan["policy"]["childGpuCapBytes"], 88 * 1024**3 + 512 * 1024**2)
+        self.assertEqual(plan["policy"]["gpuFreeReserveBytes"], 4 * 1024**3)
+        self.assertEqual(ltx.policy("dev", comparison.WINDOWS_DEV_GPU)["childGpuCapBytes"], 88 * 1024**3)
+
     def test_candle_cuda_terminal_hub_root_resolves_through_the_real_staging_resolver(self):
         # No mock: the SGA terminal route calls the shared staging hub_root without a staging
         # plan, so it must take the configured model root and never the SCAIL-2 native cache.

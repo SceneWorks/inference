@@ -188,6 +188,10 @@ def plan(backend, request, head):
         policy["childFootprintCapBytes"] = WINDOWS_DEV_PROCESS_CAP_GIB * 1024**3
     if request.get("diagnostic") == LTX_CURRENT_STAGE_DIAGNOSTIC and request["variant"] == "dev":
         policy["childFootprintCapBytes"] = WINDOWS_DEV_PROCESS_CAP_GIB * 1024**3
+        # The original exact Dev pair exceeded 88 GiB by 303,038,464 bytes
+        # while the named device retained its 4 GiB free reserve. Keep that reserve
+        # and every attribution/lease check; expand only this diagnostic test cap.
+        policy["childGpuCapBytes"] = 88 * 1024**3 + 512 * 1024**2
     with TemporaryDirectory(prefix="sga-terminal-policy-") as directory:
         checked_policy = Path(directory) / "policy.json"
         proof.write_json(checked_policy, planned_card_policy(policy))
