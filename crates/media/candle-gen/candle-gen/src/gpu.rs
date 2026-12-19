@@ -12,7 +12,7 @@
 //!
 //! This module resolves `nvidia-smi` from a **trusted absolute location** (System32 /
 //! `CUDA_PATH\bin` on Windows, the standard `/usr/bin` etc. on Unix) once, caches the result in a
-//! [`OnceLock`], and only ever executes that absolute path. If no trusted binary is found the probe
+//! [`std::sync::OnceLock`], and only ever executes that absolute path. If no trusted binary is found the probe
 //! degrades cleanly (returns `None` → the caller falls back to its env override / conservative
 //! default) rather than executing whatever happens to be first on `PATH`.
 //!
