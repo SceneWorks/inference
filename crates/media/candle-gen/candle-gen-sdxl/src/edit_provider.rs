@@ -43,7 +43,7 @@ use rand::rngs::StdRng;
 use rand::SeedableRng;
 
 use crate::conditioning::SdxlConditioner;
-use crate::denoise::{decode_image_with_tiling, text_time_ids, SPATIAL_SCALE};
+use crate::denoise::{decode_image_with_tiling_and_dtype, text_time_ids, SPATIAL_SCALE};
 use crate::loaders::{load_instantid_unet_with_adapters, load_sdxl_vae, load_sdxl_vae_encoder};
 use crate::pipeline::{Pipeline, SdxlComponents, SdxlUnet};
 use crate::sampler::EulerAncestralSampler;
@@ -534,7 +534,14 @@ impl SdxlEdit {
         let pid_ref = pid_decoder.as_ref().map(|d| d as &dyn LatentDecoder);
         observe_decode_compute(&self.device, pid_ref.is_some(), self.vae_dtype);
         let tiling = crate::denoise::decode_tiling(memory)?;
-        decode_image_with_tiling(&self.vae, &latents, pid_ref, Some(&req.cancel), tiling)
+        decode_image_with_tiling_and_dtype(
+            &self.vae,
+            &latents,
+            pid_ref,
+            Some(&req.cancel),
+            tiling,
+            Some(self.vae_dtype),
+        )
     }
 
     /// VAE-encode `source` (resized to the render size, LANCZOS, normalized to `[-1,1]` NCHW) to the
