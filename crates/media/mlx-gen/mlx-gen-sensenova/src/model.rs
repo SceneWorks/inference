@@ -229,6 +229,7 @@ pub struct SenseNova {
     descriptor: ModelDescriptor,
     tokenizer: mlx_gen::tokenizer::TextTokenizer,
     model: T2iModel,
+    config: NeoChatConfig,
     /// The 8-step distilled variant — selects the distilled generation defaults (8 NFE, CFG 1.0).
     fast: bool,
     memory_strategy: gen_core::MemoryProviderContract,
@@ -839,6 +840,7 @@ fn load_inner(spec: &LoadSpec, fast: bool) -> Result<SenseNova> {
         descriptor: descriptor_for(id),
         tokenizer,
         model,
+        config: cfg,
         fast,
         memory_strategy: crate::memory_strategy::validated_memory_strategy_contract_with_artifact(
             id,
@@ -891,7 +893,9 @@ impl SenseNova {
             cfg_scale: req.guidance.unwrap_or(def_guidance),
             img_cfg_scale: image_cfg_scale(req),
             num_steps: req.steps.unwrap_or(def_steps) as usize,
-            timestep_shift: req.scheduler_shift.unwrap_or(DEFAULT_TIMESTEP_SHIFT),
+            timestep_shift: self
+                .config
+                .inference_timestep_shift(req.scheduler_shift, DEFAULT_TIMESTEP_SHIFT),
             seed,
             attention_score_budget: req
                 .memory
