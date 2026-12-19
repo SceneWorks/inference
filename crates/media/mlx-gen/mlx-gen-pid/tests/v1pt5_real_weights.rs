@@ -17,7 +17,7 @@
 use mlx_gen::weights::Weights;
 use mlx_gen_pid::{PidConfig, PidNet};
 use mlx_rs::ops::{abs, max, subtract};
-use mlx_rs::{Array, Dtype, random};
+use mlx_rs::{random, Array, Dtype};
 
 fn ckpt_path() -> String {
     std::env::var("PID_V1PT5_CKPT")
