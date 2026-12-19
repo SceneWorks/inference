@@ -43,6 +43,8 @@ WAN_MEMORY_DIAGNOSTIC = "windows-wan-memory"
 WAN_MEMORY_GPU = "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
 Z_TURBO_TIMING_DIAGNOSTIC = "windows-z-image-turbo-step-timing"
 Z_TURBO_TIMING_GPU = "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
+LTX_CURRENT_STAGE_DIAGNOSTIC = "windows-ltx25-current-stage-timing"
+LTX_CURRENT_STAGE_GPUS = {"distilled": Z_TURBO_TIMING_GPU, "dev": WINDOWS_DEV_GPU}
 PROFILES = {("candle-cuda", "ltx25"): "ltx25_tier2_fixture",
             ("mlx", "ltx25"): "ltx25_tier2_mlx",
             ("candle-cuda", "z-image"): "z_image_tier2_fixture",
@@ -100,6 +102,11 @@ def profile_for(backend, request):
         if (backend, request["profile"], request["variant"], request[binding]) != (
                 "candle-cuda", "z-image", "turbo", Z_TURBO_TIMING_GPU):
             raise ValueError("Z-Image Turbo timing diagnostic requires its dense CUDA route on the exact GPU")
+    elif request.get("diagnostic") == LTX_CURRENT_STAGE_DIAGNOSTIC:
+        if (backend != "candle-cuda" or request["profile"] != "ltx25"
+                or not isinstance(request["variant"], str)
+                or LTX_CURRENT_STAGE_GPUS.get(request["variant"]) != request[binding]):
+            raise ValueError("current LTX stage diagnostic requires the historical recipe's exact GPU")
     elif diagnostic and (backend, request["profile"], request["variant"], request[binding], request["diagnostic"]) != (
             "candle-cuda", "ltx25", "dev", WINDOWS_DEV_GPU, WINDOWS_DEV_DIAGNOSTIC):
         raise ValueError("Windows Dev memory diagnostic requires the approved Candle LTX Dev CUDA device")
@@ -118,6 +125,26 @@ def terminal_overlay(profile, backend, request, head):
         return partial(profile.overlay, phase_memory=True), {}
     if request.get("diagnostic") == Z_TURBO_TIMING_DIAGNOSTIC:
         return partial(profile.overlay, step_timing=True), {}
+    if request.get("diagnostic") == LTX_CURRENT_STAGE_DIAGNOSTIC:
+        repair = (profile.dev_loader_sources(lambda path: subprocess.check_output(
+            ["git", "show", f"{WINDOWS_DEV_REPAIR}:{path}"], cwd=ROOT, timeout=30))
+            if request["variant"] == "dev" else None)
+        provenance = {"current_source_diagnostic": {
+            "scope": "historical baseline versus the reviewed current native route, including intervening source changes",
+            "current_source_sha256": profile.CURRENT_DIAGNOSTIC_SOURCE,
+        }}
+        if repair is not None:
+            provenance["baseline_loader_repair"] = {
+                "scope": "the same frozen historical Dev baseline repair",
+                "source_revision": WINDOWS_DEV_REPAIR,
+                "shared_source_sha256": source_pair.overlay_identity(repair),
+            }
+
+        def overlay(read, arm, backend, binary):
+            return profile.overlay(read, arm, backend, binary, dev_loader=repair,
+                                   current_candidate=arm == "head")
+
+        return overlay, provenance
     if (backend, request["profile"], request["variant"]) != ("candle-cuda", "ltx25", "dev"):
         return profile.overlay, {}
     diagnostic = request.get("diagnostic") == WINDOWS_DEV_DIAGNOSTIC
@@ -159,6 +186,8 @@ def plan(backend, request, head):
         del policy["cudaDeviceUuid"]
     if WINDOWS_DEV_PROCESS_CAP_REQUEST in request:
         policy["childFootprintCapBytes"] = WINDOWS_DEV_PROCESS_CAP_GIB * 1024**3
+    if request.get("diagnostic") == LTX_CURRENT_STAGE_DIAGNOSTIC and request["variant"] == "dev":
+        policy["childFootprintCapBytes"] = WINDOWS_DEV_PROCESS_CAP_GIB * 1024**3
     with TemporaryDirectory(prefix="sga-terminal-policy-") as directory:
         checked_policy = Path(directory) / "policy.json"
         proof.write_json(checked_policy, planned_card_policy(policy))
@@ -193,6 +222,12 @@ def plan(backend, request, head):
             "steps": "each Euler prediction and update, delimited by consecutive progress callbacks",
             "stream": "CUDA events on the latent stream, which can include idle time between enqueues",
             "host": "wall time between callbacks and through final enqueue, including any waits, plus the existing barriers",
+        }
+    elif request.get("diagnostic") == LTX_CURRENT_STAGE_DIAGNOSTIC:
+        profile_contract["diagnostic_measurement"] = {
+            "stages": "synchronized first and refinement denoise spans, plus full request latency",
+            "repeatability": "six alternating opposite-order pairs after both warmups; same-arm output identity required",
+            "scope": "unscored current source comparison; differences cannot be attributed to a single change",
         }
     return {"protocol": SELECTION, "schema": 1, "runner": runner, "backend": backend,
             "asset_setup": "sga-terminal-comparison", "request": request, "policy": policy,
@@ -316,9 +351,23 @@ def summarize_z_turbo_timing(samples, preflight):
                         for name, row in samples.items()}}
 
 
+def summarize_ltx_current_stage(samples, _preflight):
+    if list(samples) != [name for name, _ in SAMPLES]:
+        raise ValueError("current LTX diagnostic requires both warmups and all six alternating pairs")
+    identities = {arm: samples[f"warmup-{arm}"]["identity"] for arm in ARMS}
+    for name, arm in SAMPLES:
+        if samples[name]["identity"] != identities[arm]:
+            raise ValueError("current LTX same-binary decoded output differed across repeats")
+    return {"fidelity": {"same_arm_exact": True, "cross_arm_exact": identities["base"] == identities["head"],
+                         "base": identities["base"], "head": identities["head"]},
+            "samples": {name: {"timing": row["timing"], "peaks": row["peaks"]}
+                        for name, row in samples.items()}}
+
+
 PAIRED_DIAGNOSTICS = {APPLE_DEV_DIAGNOSTIC: summarize_apple_diagnostic,
                       WAN_MEMORY_DIAGNOSTIC: summarize_wan_memory,
-                      Z_TURBO_TIMING_DIAGNOSTIC: summarize_z_turbo_timing}
+                      Z_TURBO_TIMING_DIAGNOSTIC: summarize_z_turbo_timing,
+                      LTX_CURRENT_STAGE_DIAGNOSTIC: summarize_ltx_current_stage}
 
 
 def require_sm120(uuid):
