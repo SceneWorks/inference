@@ -2065,6 +2065,24 @@ impl LinearFacts {
 pub trait AdaptableHost {
     fn adaptable_mut(&mut self, path: &[&str]) -> Option<&mut AdaptableLinear>;
 
+    /// Optional model-specific bounded execution for an ordered adapter file. The loader supplies
+    /// the exact canonical router and selected dispatch before reading the file payload.
+    fn prepare_ordered_adapter(
+        &mut self,
+        _path: &std::path::Path,
+        _kind: AdapterWeightKind,
+        _scale: f32,
+        _router: &CanonicalAdapterRouter,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// A model's source-derived scratch price for one ordered fold. Models without a bounded
+    /// execution path leave this unset. Fused BoRA supplies the first destination of its group.
+    fn ordered_fold_scratch(&self, _path: &str, _diff_patch: bool) -> Option<(&'static str, u64)> {
+        None
+    }
+
     /// **The probe half** — resolve a dotted path to a read-only [`LinearFacts`] snapshot, without
     /// taking the `&mut AdaptableLinear` that unfuses a packed QKV triple. See the trait doc.
     ///

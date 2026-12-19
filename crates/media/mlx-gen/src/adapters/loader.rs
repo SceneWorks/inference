@@ -1035,6 +1035,111 @@ fn slice_and_orient_lora_factors(
     Ok((down_out, up_out, mag_out, alpha_out))
 }
 
+fn before_ordered_fold(
+    host: &impl AdaptableHost,
+    path: &str,
+    diff_patch: bool,
+) -> Result<Option<&'static str>> {
+    let Some((label, scratch)) = host.ordered_fold_scratch(path, diff_patch) else {
+        return Ok(None);
+    };
+    crate::ios_quantum::before(label, scratch)?;
+    Ok(Some(label))
+}
+
+fn finish_ordered_fold(
+    host: &mut impl AdaptableHost,
+    guarded: Option<&'static str>,
+    paths: &[&str],
+    (include_weight, include_bias): (bool, bool),
+) -> Result<()> {
+    let Some(label) = guarded else {
+        return Ok(());
+    };
+    let mut outputs = Vec::new();
+    for path in paths {
+        let segs: Vec<_> = path.split('.').collect();
+        if let Some(linear) = host.adaptable_mut(&segs) {
+            if let Some((weight, bias)) = linear.dense_weight() {
+                if include_weight {
+                    outputs.push(weight.clone());
+                }
+                if include_bias {
+                    outputs.extend(bias.cloned());
+                }
+            }
+        } else if let Some(conv) = host.adaptable_conv_mut(&segs) {
+            if include_weight {
+                outputs.push(conv.weight().clone());
+            }
+        }
+    }
+    let refs: Vec<_> = outputs.iter().collect();
+    crate::ios_quantum::finish(label, &refs)
+}
+
+/// Install a magnitude-free convolution-shaped LoRA. SDXL represents pointwise shortcuts
+/// as Linear modules; share that fallback between plain LoRA and mixed DoRA checkpoints.
+#[allow(clippy::too_many_arguments)]
+fn apply_conv_lora_canonical(
+    host: &mut impl AdaptableHost,
+    path: &str,
+    down: &Array,
+    up: &Array,
+    (raw_alpha, cfg_rank): (Option<f32>, Option<f32>),
+    scale: f32,
+    pass_scales: Option<&[f32]>,
+    fold_into_dense: bool,
+) -> Result<bool> {
+    let segs: Vec<&str> = path.split('.').collect();
+    let factor_rank = down.shape().first().copied().unwrap_or(0);
+    validate_lora_alpha_rank(path, factor_rank)?;
+    let rank = cfg_rank.unwrap_or(factor_rank as f32);
+    let alpha = raw_alpha.unwrap_or(rank);
+    let guarded = if fold_into_dense {
+        before_ordered_fold(host, path, false)?
+    } else {
+        None
+    };
+    if let Some(conv) = host.adaptable_conv_mut(&segs) {
+        let delta = conv_lora_delta(down, up, alpha, rank, scale)?;
+        conv.merge_conv_delta(&delta)?;
+        finish_ordered_fold(host, guarded, &[path], (true, false))?;
+        return Ok(true);
+    }
+    if down.shape()[2..4] != [1, 1] || up.shape()[2..4] != [1, 1] {
+        return Ok(false);
+    }
+    let Some(linear) = host.adaptable_mut(&segs) else {
+        return Ok(false);
+    };
+    let down = down.reshape(&[down.shape()[0], down.shape()[1]])?;
+    let up = up.reshape(&[up.shape()[0], up.shape()[1]])?;
+    if fold_into_dense {
+        let effective_alpha = if factor_rank > 0 && rank > 0.0 && rank != factor_rank as f32 {
+            ((alpha as f64 / rank as f64) * (factor_rank as f64)) as f32
+        } else {
+            alpha
+        };
+        linear.fold_dense_ordered(&[OrderedFoldOp::Lora {
+            down,
+            up,
+            alpha: effective_alpha,
+            scale,
+        }])?;
+    } else {
+        let a = down.t();
+        let b = up.t().multiply(Array::from_slice(&[alpha / rank], &[1]))?;
+        if let Some(ps) = pass_scales.filter(|ps| !ps.is_empty()) {
+            linear.push_lora_per_pass(a, b, ps.to_vec());
+        } else {
+            linear.push(Adapter::Lora { a, b, scale });
+        }
+    }
+    finish_ordered_fold(host, guarded, &[path], (true, false))?;
+    Ok(true)
+}
+
 /// Apply a LoRA file resolved through [`CanonicalAdapterRouter`] (honoring `up_slice`,
 /// `down_slice`, `half_swap`, and `alpha_divisor`), either folding directly into dense weights
 /// (`fold_into_dense == true`, preserving strict order for mixed `[LoRA, DoRA/BoRA]` stacks and
@@ -1135,53 +1240,30 @@ fn apply_lora_canonical(
         let raw_alpha = parts.alpha.or(cfg_alpha);
         let segs: Vec<&str> = path.split('.').collect();
         if raw_down.shape().len() == 4 && raw_up.shape().len() == 4 {
-            let factor_rank_i32 = raw_down.shape().first().copied().unwrap_or(0);
-            validate_lora_alpha_rank(&path, factor_rank_i32)?;
-            let rank = cfg_rank.unwrap_or(factor_rank_i32 as f32);
-            let alpha = raw_alpha.unwrap_or(rank);
-            if let Some(conv) = host.adaptable_conv_mut(&segs) {
-                let delta = conv_lora_delta(&raw_down, &raw_up, alpha, rank, scale)?;
-                conv.merge_conv_delta(&delta)?;
+            if apply_conv_lora_canonical(
+                host,
+                &path,
+                &raw_down,
+                &raw_up,
+                (raw_alpha, cfg_rank),
+                scale,
+                pass_scales,
+                fold_into_dense,
+            )? {
                 report.applied += 1;
-                continue;
+            } else {
+                report.unmatched_paths.push(path);
             }
-            if raw_down.shape()[2..4] == [1, 1] && raw_up.shape()[2..4] == [1, 1] {
-                if let Some(linear) = host.adaptable_mut(&segs) {
-                    let down2 = raw_down.reshape(&[raw_down.shape()[0], raw_down.shape()[1]])?;
-                    let up2 = raw_up.reshape(&[raw_up.shape()[0], raw_up.shape()[1]])?;
-                    let effective_alpha =
-                        if factor_rank_i32 > 0 && rank > 0.0 && rank != factor_rank_i32 as f32 {
-                            ((alpha as f64 / rank as f64) * (factor_rank_i32 as f64)) as f32
-                        } else {
-                            alpha
-                        };
-                    if fold_into_dense {
-                        linear.fold_dense_ordered(&[OrderedFoldOp::Lora {
-                            down: down2,
-                            up: up2,
-                            alpha: effective_alpha,
-                            scale,
-                        }])?;
-                    } else {
-                        let a = down2.t();
-                        let mut b = up2.t();
-                        b = b.multiply(Array::from_slice(&[alpha / rank], &[1]))?;
-                        if let Some(ps) = pass_scales.filter(|ps| !ps.is_empty()) {
-                            linear.push_lora_per_pass(a, b, ps.to_vec());
-                        } else {
-                            linear.push(Adapter::Lora { a, b, scale });
-                        }
-                    }
-                    report.applied += 1;
-                    continue;
-                }
-            }
-            report.unmatched_paths.push(path);
             continue;
         }
         validate_lora_shapes(&path, raw_down.shape(), raw_up.shape())?;
         let (down, up, _, alpha_opt) =
             slice_and_orient_lora_factors(&raw_down, &raw_up, None, raw_alpha, &parts.target)?;
+        let guarded = if fold_into_dense {
+            before_ordered_fold(host, &path, false)?
+        } else {
+            None
+        };
         let Some(linear) = host.adaptable_mut(&segs) else {
             report.unmatched_paths.push(path);
             continue;
@@ -1217,6 +1299,7 @@ fn apply_lora_canonical(
                 linear.push(Adapter::Lora { a, b, scale });
             }
         }
+        finish_ordered_fold(host, guarded, &[&path], (true, false))?;
         report.applied += 1;
     }
     Ok(report)
@@ -1249,6 +1332,7 @@ fn fold_lokr_canonical(
         };
         for target in targets {
             let segs: Vec<&str> = target.canonical_module.split('.').collect();
+            let guarded = before_ordered_fold(host, &target.canonical_module, false)?;
             let Some(linear) = host.adaptable_mut(&segs) else {
                 report.unmatched_paths.push(target.canonical_module);
                 continue;
@@ -1302,6 +1386,7 @@ fn fold_lokr_canonical(
                 delta = swap_leading_halves(&delta)?;
             }
             linear.fold_dense_ordered(&[OrderedFoldOp::AdditiveDelta { delta, scale }])?;
+            finish_ordered_fold(host, guarded, &[&target.canonical_module], (true, false))?;
             report.applied += 1;
         }
     }
@@ -1329,6 +1414,7 @@ fn fold_loha_canonical(
         };
         for target in targets {
             let segs: Vec<&str> = target.canonical_module.split('.').collect();
+            let guarded = before_ordered_fold(host, &target.canonical_module, false)?;
             let Some(linear) = host.adaptable_mut(&segs) else {
                 report.unmatched_paths.push(target.canonical_module);
                 continue;
@@ -1345,6 +1431,7 @@ fn fold_loha_canonical(
                 delta = swap_leading_halves(&delta)?;
             }
             linear.fold_dense_ordered(&[OrderedFoldOp::AdditiveDelta { delta, scale }])?;
+            finish_ordered_fold(host, guarded, &[&target.canonical_module], (true, false))?;
             report.applied += 1;
         }
     }
@@ -1416,17 +1503,20 @@ pub fn apply_dora_weights(
         let (cfg_alpha, cfg_rank) = cfg.as_ref().map_or((None, None), |m| m.effective(&path));
         let segs: Vec<&str> = path.split('.').collect();
         if parts.magnitude.is_none() && raw_down.shape().len() == 4 && raw_up.shape().len() == 4 {
-            let factor_rank_i32 = raw_down.shape().first().copied().unwrap_or(0);
-            validate_lora_alpha_rank(&path, factor_rank_i32)?;
-            let rank = cfg_rank.unwrap_or(factor_rank_i32 as f32);
-            let alpha = parts.alpha.or(cfg_alpha).unwrap_or(rank);
-            let Some(conv) = host.adaptable_conv_mut(&segs) else {
+            if apply_conv_lora_canonical(
+                host,
+                &path,
+                &raw_down,
+                &raw_up,
+                (parts.alpha.or(cfg_alpha), cfg_rank),
+                scale,
+                None,
+                true,
+            )? {
+                report.applied += 1;
+            } else {
                 report.unmatched_paths.push(path);
-                continue;
-            };
-            let delta = conv_lora_delta(&raw_down, &raw_up, alpha, rank, scale)?;
-            conv.merge_conv_delta(&delta)?;
-            report.applied += 1;
+            }
             continue;
         }
         let (down, up, magnitude, alpha_opt) = slice_and_orient_lora_factors(
@@ -1444,6 +1534,7 @@ pub fn apply_dora_weights(
         } else {
             alpha
         };
+        let guarded = before_ordered_fold(host, &path, false)?;
         let Some(linear) = host.adaptable_mut(&segs) else {
             report.unmatched_paths.push(path);
             continue;
@@ -1465,6 +1556,7 @@ pub fn apply_dora_weights(
             },
         };
         linear.fold_dense_ordered(&[op])?;
+        finish_ordered_fold(host, guarded, &[&path], (true, false))?;
         report.applied += 1;
     }
     Ok(report)
@@ -1666,7 +1758,10 @@ pub fn apply_bora_weights(
                 continue;
             }
         };
+        let destinations: Vec<_> = paths.iter().map(String::as_str).collect();
+        let guarded = before_ordered_fold(host, destinations[0], false)?;
         if fold_bora_targets(host, &parts.targets, op)? {
+            finish_ordered_fold(host, guarded, &destinations, (true, false))?;
             report.applied += paths.len();
         } else {
             report.unmatched_paths.extend(paths);
@@ -1773,6 +1868,9 @@ pub fn apply_adapters_with_policy(
     for step in &plan.ordered_fold.steps {
         let spec = &specs[step.request_slot];
         crate::ios_quantum::before_load(ADAPTER_LOAD_QUANTUM, std::slice::from_ref(&spec.path))?;
+        if fold_into_dense {
+            host.prepare_ordered_adapter(&spec.path, step.weight_kind, step.scale, &router)?;
+        }
         let w = Weights::from_file(&spec.path)?;
         let report = match step.weight_kind {
             AdapterWeightKind::Dora => apply_dora_weights(host, &w, step.scale, &router)?,

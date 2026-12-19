@@ -241,9 +241,9 @@ fn lora_graph(
     buffers: &mut Vec<TensorFacts>,
     work: &mut Vec<AdapterWork>,
 ) -> Result<()> {
-    let down = header_tensor_fact(required_factor(factors, "down")?)?;
+    let mut down = header_tensor_fact(required_factor(factors, "down")?)?;
     let raw_up = header_tensor_fact(required_factor(factors, "up")?)?;
-    let up = selected_rows(&raw_up, target)?;
+    let mut up = selected_rows(&raw_up, target)?;
     let magnitude = factors
         .get("magnitude")
         .map(|header| header_tensor_fact(header))
@@ -258,6 +258,18 @@ fn lora_graph(
     }
     if down.shape.first().is_none_or(|rank| *rank <= 0) {
         return Err(Error::Msg("ordered LoRA rank must be positive".into()));
+    }
+    // A pointwise shortcut is a Linear in SDXL. The shared loader reshapes both factors and
+    // executes the normal ordered FP32 matrix fold rather than the convolution merge graph.
+    if base.shape.len() == 2
+        && magnitude.is_none()
+        && down.shape.len() == 4
+        && up.shape.len() == 4
+        && down.shape[2..] == [1, 1]
+        && up.shape[2..] == [1, 1]
+    {
+        down.shape.truncate(2);
+        up.shape.truncate(2);
     }
     if down.shape.len() == 4 && up.shape.len() == 4 && magnitude.is_none() {
         if down.shape[0] != up.shape[1] || shape_elements(&up.shape[2..])? != 1 {
@@ -611,10 +623,37 @@ fn record_group(
     Ok(group.targets.len())
 }
 
+fn header_diff_bias(
+    path: &str,
+    rows: i32,
+    headers: &[SafetensorsTensorHeader],
+) -> Result<Option<TensorFacts>> {
+    // Source aliases match the actual U-Net constructor (linear1/2 are halves of the
+    // fused GEGLU projection's bias, and linear3 comes from net.2).
+    let source = if let Some(prefix) = path
+        .strip_suffix(".ff.linear1")
+        .or_else(|| path.strip_suffix(".ff.linear2"))
+    {
+        format!("{prefix}.ff.net.0.proj")
+    } else if let Some(prefix) = path.strip_suffix(".ff.linear3") {
+        format!("{prefix}.ff.net.2")
+    } else {
+        path.to_owned()
+    };
+    let bias_name = format!("{source}.bias");
+    let bias_base = headers
+        .iter()
+        .find(|h| h.name == bias_name)
+        .map(|h| crate::quant::loaded_header_dtype(headers, h))
+        .transpose()?
+        .map(|dtype| output_fact(vec![rows], dtype));
+    Ok(bias_base)
+}
+
 fn record_diff(
     group: &Group<'_>,
     scale: f32,
-    headers: &[SafetensorsTensorHeader],
+    bias_base: Option<TensorFacts>,
     targets: &mut BTreeMap<String, HeaderTarget>,
     work: &mut Vec<AdapterWork>,
 ) -> Result<usize> {
@@ -628,25 +667,6 @@ fn record_diff(
     let base = target_weight_fact(target);
     let weight = group.roles.get("diff");
     let bias = group.roles.get("diff_b");
-    // Source aliases match the actual U-Net constructor (linear1/2 are halves of the
-    // fused GEGLU projection's bias, and linear3 comes from net.2).
-    let source = if let Some(prefix) = path
-        .strip_suffix(".ff.linear1")
-        .or_else(|| path.strip_suffix(".ff.linear2"))
-    {
-        format!("{prefix}.ff.net.0.proj")
-    } else if let Some(prefix) = path.strip_suffix(".ff.linear3") {
-        format!("{prefix}.ff.net.2")
-    } else {
-        path.clone()
-    };
-    let bias_name = format!("{source}.bias");
-    let bias_base = headers
-        .iter()
-        .find(|h| h.name == bias_name)
-        .map(|h| crate::quant::loaded_header_dtype(headers, h))
-        .transpose()?
-        .map(|dtype| output_fact(vec![base.shape[0]], dtype));
     let mut matched = 0;
     if let Some(candidates) = weight {
         let mut valid = false;
@@ -709,6 +729,243 @@ fn record_diff(
     Ok(matched)
 }
 
+type OrderedGroups<'a> = BTreeMap<(Vec<String>, String), Group<'a>>;
+type DiffGroups<'a> = BTreeMap<String, Group<'a>>;
+
+fn group_file<'a>(
+    headers: &'a [SafetensorsTensorHeader],
+    kind: AdapterWeightKind,
+    router: &CanonicalAdapterRouter,
+    paths: &std::collections::BTreeSet<String>,
+    targets: &BTreeMap<String, HeaderTarget>,
+    work: &mut Vec<AdapterWork>,
+    unmatched: &mut bool,
+) -> Result<(OrderedGroups<'a>, DiffGroups<'a>)> {
+    let mut groups = BTreeMap::<(Vec<String>, String), Group<'_>>::new();
+    let mut diff = BTreeMap::<String, Group<'_>>::new();
+    for header in headers {
+        // The shared diff-patch loader reopens the file and resolves plain dotted stems.
+        if let Some((stem, role)) = header
+            .name
+            .strip_suffix(".diff_b")
+            .map(|s| (s, "diff_b"))
+            .or_else(|| header.name.strip_suffix(".diff").map(|s| (s, "diff")))
+        {
+            if matches!(kind, AdapterWeightKind::DiffPatch | AdapterWeightKind::Lora) {
+                let stem = mlx_gen::adapters::loader::strip_common_lora_prefix(stem);
+                if paths.contains(stem) && targets.contains_key(stem) {
+                    let route = ResolvedAdapterTarget::direct(stem);
+                    diff.entry(stem.to_owned())
+                        .or_insert_with(|| Group {
+                            targets: vec![route],
+                            roles: BTreeMap::new(),
+                        })
+                        .roles
+                        .entry(role.into())
+                        .or_default()
+                        .push(header);
+                }
+            }
+            continue;
+        }
+        let Some((role, resolution)) = router.resolve_key(&header.name) else {
+            continue;
+        };
+        if kind == AdapterWeightKind::DiffPatch
+            || (kind == AdapterWeightKind::Lora
+                && !matches!(
+                    role,
+                    AdapterFactorRole::Down | AdapterFactorRole::Up | AdapterFactorRole::Alpha
+                ))
+            || (kind == AdapterWeightKind::Lokr
+                && !matches!(
+                    role,
+                    AdapterFactorRole::LokrFactor(_) | AdapterFactorRole::Alpha
+                ))
+            || (kind == AdapterWeightKind::Loha
+                && !matches!(
+                    role,
+                    AdapterFactorRole::LohaFactor(_) | AdapterFactorRole::Alpha
+                ))
+        {
+            continue;
+        }
+        let role = role_name(role);
+        if matches!(role, "alpha" | "bora_scale") {
+            let fact = header_tensor_fact(header)?;
+            work.push(AdapterWork::AlphaRead {
+                key: header.name.clone(),
+                scratch: if fact.dtype == Dtype::Float32 {
+                    0
+                } else {
+                    mlx_gen::ios_quantum::allocated_bytes(fact.elements().saturating_mul(4))
+                },
+            });
+        }
+        let resolved = match resolution {
+            AdapterResolution::Matched(value) => value,
+            AdapterResolution::Foreign => continue,
+            AdapterResolution::Unmatched => {
+                *unmatched = true;
+                continue;
+            }
+        };
+        let groups_for_key = if kind == AdapterWeightKind::Bora
+            && resolved.iter().any(|target| target.up_slice.is_some())
+        {
+            vec![resolved]
+        } else {
+            resolved.into_iter().map(|target| vec![target]).collect()
+        };
+        for destinations in groups_for_key {
+            let names = destinations
+                .iter()
+                .map(|target| target.canonical_module.clone())
+                .collect();
+            let raw = if matches!(kind, AdapterWeightKind::Lokr | AdapterWeightKind::Loha) {
+                mlx_gen::gen_core::adapter_routing::split_adapter_key(&header.name)
+                    .map_or(String::new(), |(stem, _)| stem.to_owned())
+            } else {
+                String::new()
+            };
+            groups
+                .entry((names, raw))
+                .or_insert_with(|| Group {
+                    targets: destinations,
+                    roles: BTreeMap::new(),
+                })
+                .roles
+                .entry(role.to_owned())
+                .or_default()
+                .push(header);
+        }
+    }
+    Ok((groups, diff))
+}
+
+/// Price the very same source groups the header exporter accounts for, using the live model's
+/// selected base geometry. Each runtime quantum covers that group's reconstruction, source reads,
+/// and final evaluation. The whole-file ledger retains these upper bounds for admission.
+pub(super) fn runtime_fold_prices(
+    host: &mut SdxlOrderedHost<'_>,
+    path: &std::path::Path,
+    kind: AdapterWeightKind,
+    scale: f32,
+    router: &CanonicalAdapterRouter,
+) -> Result<BTreeMap<(String, bool), u64>> {
+    let headers = mlx_gen::ios_pricing::inventory::HeaderInventory::read_raw(path)?;
+    let paths = host.paths.clone();
+    let mut targets = BTreeMap::new();
+    let mut biases = BTreeMap::new();
+    for path in &paths {
+        let segs: Vec<_> = path.split('.').collect();
+        let (fact, linear, unread) = if let Some(linear) = host.adaptable_mut(&segs) {
+            let Some((weight, bias)) = linear.dense_weight() else {
+                continue;
+            };
+            if let Some(bias) = bias {
+                biases.insert(path.clone(), TensorFacts::of(bias));
+            }
+            (TensorFacts::of(weight), true, unread(weight) != 0)
+        } else if let Some(conv) = host.adaptable_conv_mut(&segs) {
+            (
+                TensorFacts::of(conv.weight()),
+                false,
+                unread(conv.weight()) != 0,
+            )
+        } else {
+            continue;
+        };
+        let mut shape = fact.shape;
+        if !linear {
+            shape = vec![shape[0], shape[3], shape[1], shape[2]];
+        }
+        targets.insert(
+            path.clone(),
+            HeaderTarget {
+                shape,
+                linear,
+                source_packed_bits: None,
+                weight_dtype: fact.dtype,
+                scales_dtype: None,
+                affine_biases_dtype: None,
+                unread,
+                packing: serde_json::Value::Null,
+            },
+        );
+    }
+    let (groups, diff) = group_file(
+        &headers,
+        kind,
+        router,
+        &paths,
+        &targets,
+        &mut Vec::new(),
+        &mut false,
+    )?;
+    let mut prices = BTreeMap::<(String, bool), u64>::new();
+    for (diff_patch, group) in groups
+        .into_values()
+        .map(|group| (false, group))
+        .chain(diff.into_values().map(|group| (true, group)))
+    {
+        if !group
+            .targets
+            .iter()
+            .all(|target| targets.contains_key(&target.canonical_module))
+        {
+            continue;
+        }
+        if kind == AdapterWeightKind::Lora
+            && !diff_patch
+            && !(group.roles.contains_key("down") && group.roles.contains_key("up"))
+        {
+            continue;
+        }
+        let path = group.targets[0].canonical_module.clone();
+        let mut work = vec![AdapterWork::Selected(InstallKind::OrderedDense)];
+        // File payload was checked before loading; count all of this group's possible raw parents
+        // while the runtime fold can still read its lazy source arrays.
+        work.insert(
+            0,
+            AdapterWork::FileMaterialized(
+                group
+                    .roles
+                    .values()
+                    .flatten()
+                    .map(|header| Ok((header.name.clone(), header_tensor_fact(header)?)))
+                    .collect::<Result<_>>()?,
+            ),
+        );
+        if diff_patch {
+            record_diff(
+                &group,
+                scale,
+                biases.get(&path).cloned(),
+                &mut targets,
+                &mut work,
+            )?;
+        } else {
+            record_group(&group, kind, scale, &mut targets, &mut work)?;
+        }
+        let ledger = crate::quantum_pricing::AdapterLoadLedger::from_work_checked(&work, 0)?;
+        let scratch = ledger
+            .quanta
+            .iter()
+            .map(|q| q.resident.saturating_add(q.scratch))
+            .max()
+            .unwrap_or(0)
+            .max(ledger.retained_upper());
+        for target in group.targets {
+            let price = prices
+                .entry((target.canonical_module, diff_patch))
+                .or_default();
+            *price = price.saturating_add(scratch);
+        }
+    }
+    Ok(prices)
+}
+
 pub(super) fn visit(
     spec: &mlx_gen::gen_core::LoadSpec,
     unet_headers: &[SafetensorsTensorHeader],
@@ -717,7 +974,6 @@ pub(super) fn visit(
     plan: AdapterInstallPlan,
     mut visit: impl FnMut(AdapterOutcome<'_>) -> Result<()>,
 ) -> Result<()> {
-    use mlx_gen::gen_core::adapter_routing::split_adapter_key;
     let coverage = configured_lora_coverage();
     let (vendored, complete, convs) =
         crate::unet::adapter_target_paths_from_headers(config, unet_headers);
@@ -754,113 +1010,15 @@ pub(super) fn visit(
                     .collect::<Result<_>>()?,
             ));
             work.push(AdapterWork::Selected(InstallKind::OrderedDense));
-            let mut groups = BTreeMap::<(Vec<String>, String), Group<'_>>::new();
-            let mut diff = BTreeMap::<String, Group<'_>>::new();
-            for header in &headers {
-                // The shared diff-patch loader reopens the file and resolves plain dotted stems.
-                if let Some((stem, role)) = header
-                    .name
-                    .strip_suffix(".diff_b")
-                    .map(|s| (s, "diff_b"))
-                    .or_else(|| header.name.strip_suffix(".diff").map(|s| (s, "diff")))
-                {
-                    if matches!(
-                        step.weight_kind,
-                        AdapterWeightKind::DiffPatch | AdapterWeightKind::Lora
-                    ) {
-                        let stem = mlx_gen::adapters::loader::strip_common_lora_prefix(stem);
-                        if paths.contains(stem) && targets.contains_key(stem) {
-                            let route = ResolvedAdapterTarget::direct(stem);
-                            diff.entry(stem.to_owned())
-                                .or_insert_with(|| Group {
-                                    targets: vec![route],
-                                    roles: BTreeMap::new(),
-                                })
-                                .roles
-                                .entry(role.into())
-                                .or_default()
-                                .push(header);
-                        }
-                    }
-                    continue;
-                }
-                let Some((role, resolution)) = router.resolve_key(&header.name) else {
-                    continue;
-                };
-                if step.weight_kind == AdapterWeightKind::DiffPatch
-                    || (step.weight_kind == AdapterWeightKind::Lora
-                        && !matches!(
-                            role,
-                            AdapterFactorRole::Down
-                                | AdapterFactorRole::Up
-                                | AdapterFactorRole::Alpha
-                        ))
-                    || (step.weight_kind == AdapterWeightKind::Lokr
-                        && !matches!(
-                            role,
-                            AdapterFactorRole::LokrFactor(_) | AdapterFactorRole::Alpha
-                        ))
-                    || (step.weight_kind == AdapterWeightKind::Loha
-                        && !matches!(
-                            role,
-                            AdapterFactorRole::LohaFactor(_) | AdapterFactorRole::Alpha
-                        ))
-                {
-                    continue;
-                }
-                let role = role_name(role);
-                if matches!(role, "alpha" | "bora_scale") {
-                    let fact = header_tensor_fact(header)?;
-                    work.push(AdapterWork::AlphaRead {
-                        key: header.name.clone(),
-                        scratch: if fact.dtype == Dtype::Float32 {
-                            0
-                        } else {
-                            mlx_gen::ios_quantum::allocated_bytes(fact.elements().saturating_mul(4))
-                        },
-                    });
-                }
-                let resolved = match resolution {
-                    AdapterResolution::Matched(value) => value,
-                    AdapterResolution::Foreign => continue,
-                    AdapterResolution::Unmatched => {
-                        unmatched = true;
-                        continue;
-                    }
-                };
-                let groups_for_key = if step.weight_kind == AdapterWeightKind::Bora
-                    && resolved.iter().any(|target| target.up_slice.is_some())
-                {
-                    vec![resolved]
-                } else {
-                    resolved.into_iter().map(|target| vec![target]).collect()
-                };
-                for destinations in groups_for_key {
-                    let names = destinations
-                        .iter()
-                        .map(|target| target.canonical_module.clone())
-                        .collect();
-                    let raw = if matches!(
-                        step.weight_kind,
-                        AdapterWeightKind::Lokr | AdapterWeightKind::Loha
-                    ) {
-                        split_adapter_key(&header.name)
-                            .map_or(String::new(), |(stem, _)| stem.to_owned())
-                    } else {
-                        String::new()
-                    };
-                    groups
-                        .entry((names, raw))
-                        .or_insert_with(|| Group {
-                            targets: destinations,
-                            roles: BTreeMap::new(),
-                        })
-                        .roles
-                        .entry(role.to_owned())
-                        .or_default()
-                        .push(header);
-                }
-            }
+            let (groups, diff) = group_file(
+                &headers,
+                step.weight_kind,
+                &router,
+                &paths,
+                &targets,
+                &mut work,
+                &mut unmatched,
+            )?;
             let mut installed = Vec::new();
             for (_, group) in groups {
                 if step.weight_kind == AdapterWeightKind::DiffPatch {
@@ -894,8 +1052,9 @@ pub(super) fn visit(
                 ));
                 work.push(AdapterWork::Selected(InstallKind::OrderedDense));
                 for (_, group) in diff {
-                    matched +=
-                        record_diff(&group, step.scale, unet_headers, &mut targets, &mut work)?;
+                    let path = &group.targets[0].canonical_module;
+                    let bias = header_diff_bias(path, targets[path].shape[0], unet_headers)?;
+                    matched += record_diff(&group, step.scale, bias, &mut targets, &mut work)?;
                 }
             }
             let layouts = headers.iter().map(|header| json!({"key":header.name,"shape":header.shape,"dtype":format!("{:?}",header.dtype)})).collect::<Vec<_>>();

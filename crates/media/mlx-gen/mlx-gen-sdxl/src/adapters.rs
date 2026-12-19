@@ -1740,6 +1740,7 @@ pub(crate) fn apply_sdxl_adapters_in_key_order_for_test(
 struct SdxlOrderedHost<'a> {
     unet: &'a mut UNet2DConditionModel,
     paths: std::collections::BTreeSet<String>,
+    fold_prices: BTreeMap<(String, bool), u64>,
 }
 
 impl AdaptableHost for SdxlOrderedHost<'_> {
@@ -1758,6 +1759,26 @@ impl AdaptableHost for SdxlOrderedHost<'_> {
             return None;
         }
         self.unet.adaptable_conv_mut(path)
+    }
+
+    fn prepare_ordered_adapter(
+        &mut self,
+        path: &std::path::Path,
+        kind: mlx_gen::gen_core::adapter_routing::AdapterWeightKind,
+        scale: f32,
+        router: &mlx_gen::gen_core::adapter_routing::CanonicalAdapterRouter,
+    ) -> Result<()> {
+        if mlx_gen::ios_quantum::enabled() {
+            self.fold_prices =
+                ordered_pricing::runtime_fold_prices(self, path, kind, scale, router)?;
+        }
+        Ok(())
+    }
+
+    fn ordered_fold_scratch(&self, path: &str, diff_patch: bool) -> Option<(&'static str, u64)> {
+        self.fold_prices
+            .get(&(path.to_owned(), diff_patch))
+            .map(|price| (crate::quantum::ADAPTER_MERGE, *price))
     }
 
     fn adaptable_paths(&self) -> Vec<String> {
@@ -1823,6 +1844,7 @@ fn apply_sdxl_ordered_adapters(
     let mut host = SdxlOrderedHost {
         unet,
         paths: host_paths,
+        fold_prices: BTreeMap::new(),
     };
     let (_, report) = mlx_gen::adapters::loader::apply_adapters_with_policy(
         &mut host, &surface, "sdxl", specs, false,

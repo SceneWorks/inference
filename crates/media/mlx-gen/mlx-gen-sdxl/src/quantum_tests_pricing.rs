@@ -3450,6 +3450,113 @@ fn tp_proof_spec(
 }
 
 #[test]
+fn ordered_adapter_guards_and_pointwise_lora_in_mixed_dora_file() {
+    if !cpu_child("pricing::ordered_adapter_guards_and_pointwise_lora_in_mixed_dora_file") {
+        return;
+    }
+    use crate::adapters::{apply_sdxl_adapters_with, LoraCoverage};
+    use mlx_gen::adapters::{AdaptableHost, AdaptableLinear};
+    use mlx_gen::ios_quantum::{with_cpu_diagnostic_observer, QuantumEvent};
+    use mlx_gen::runtime::{AdapterKind, AdapterSpec};
+
+    let cfg = crate::test_support::tiny_unet_config();
+    let weights = crate::test_support::tiny_unet_weights(42).unwrap();
+    let mut unet = crate::unet::UNet2DConditionModel::from_weights(&weights, &cfg).unwrap();
+    let attention = "down_blocks.1.attentions.0.transformer_blocks.0.attn1.to_q";
+    let shortcut = unet
+        .conv_target_paths()
+        .into_iter()
+        .find(|path| path.ends_with(".conv_shortcut"))
+        .unwrap();
+    let mut base = |path: &str| {
+        let linear = unet
+            .adaptable_mut(&path.split('.').collect::<Vec<_>>())
+            .unwrap();
+        let shape = linear.base_shape();
+        *linear = AdaptableLinear::dense(mlx_rs::ops::ones::<f32>(&shape).unwrap(), None);
+        shape
+    };
+    let q = base(attention);
+    let conv = base(&shortcut);
+    let q_stem = format!("base_model.model.unet.{attention}");
+    let conv_stem = format!("lora_unet_{}", shortcut.replace('.', "_"));
+    let temp = tempfile::tempdir().unwrap();
+    let plain = temp.path().join("plain.safetensors");
+    let mixed = temp.path().join("mixed-dora.safetensors");
+    let lo = mlx_rs::ops::ones::<f32>(&[1, q[1]]).unwrap();
+    let hi = mlx_rs::ops::ones::<f32>(&[q[0], 1]).unwrap();
+    Array::save_safetensors(
+        [
+            (format!("{q_stem}.lora_A.weight").as_str(), &lo),
+            (format!("{q_stem}.lora_B.weight").as_str(), &hi),
+        ],
+        None,
+        &plain,
+    )
+    .unwrap();
+    let zero_lo = mlx_rs::ops::zeros::<f32>(&[1, q[1]]).unwrap();
+    let zero_hi = mlx_rs::ops::zeros::<f32>(&[q[0], 1]).unwrap();
+    let magnitude = Array::from_slice(&vec![3.0 * (q[1] as f32).sqrt(); q[0] as usize], &[q[0]]);
+    let conv_down = mlx_rs::ops::ones::<f32>(&[1, conv[1], 1, 1]).unwrap();
+    let conv_up = mlx_rs::ops::ones::<f32>(&[conv[0], 1, 1, 1]).unwrap();
+    let entries = [
+        (format!("{q_stem}.lora_A.weight"), &zero_lo),
+        (format!("{q_stem}.lora_B.weight"), &zero_hi),
+        (format!("{q_stem}.lora_magnitude_vector"), &magnitude),
+        (format!("{conv_stem}.lora_down.weight"), &conv_down),
+        (format!("{conv_stem}.lora_up.weight"), &conv_up),
+    ];
+    Array::save_safetensors(entries.iter().map(|(k, v)| (k.as_str(), *v)), None, &mixed).unwrap();
+    let specs = [
+        AdapterSpec::new(plain, 1.0, AdapterKind::Lora),
+        AdapterSpec::new(mixed, 1.0, AdapterKind::Lora),
+    ];
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let captured = events.clone();
+    let report = with_cpu_diagnostic_headroom(PLENTY, || {
+        with_cpu_diagnostic_observer(
+            move |event| match event {
+                QuantumEvent::Checked { label, .. } | QuantumEvent::Synchronized { label, .. }
+                    if label == ADAPTER_MERGE =>
+                {
+                    captured.borrow_mut().push(event.clone())
+                }
+                _ => {}
+            },
+            || apply_sdxl_adapters_with(&mut unet, &specs, LoraCoverage::Complete),
+        )
+    })
+    .unwrap();
+    assert_eq!(report.merged, 3);
+    assert_eq!(report.skipped_keys, 0);
+    let events = events.borrow();
+    assert_eq!(events.len(), 6);
+    for pair in events.chunks_exact(2) {
+        assert!(matches!(&pair[0], QuantumEvent::Checked { scratch, .. } if *scratch > 0));
+        assert!(matches!(&pair[1], QuantumEvent::Synchronized { .. }));
+    }
+    for (path, expected) in [(attention, 3.0f32), (shortcut.as_str(), 2.0)] {
+        let (weight, _) = unet
+            .adaptable_mut(&path.split('.').collect::<Vec<_>>())
+            .unwrap()
+            .dense_weight()
+            .unwrap();
+        assert!(
+            mlx_gen::array::is_materialized(weight),
+            "{path} must finish before load returns"
+        );
+        let expected = mlx_rs::ops::multiply(
+            mlx_rs::ops::ones::<f32>(weight.shape()).unwrap(),
+            mlx_gen::array::scalar(expected),
+        )
+        .unwrap();
+        assert!(mlx_rs::ops::all_close(weight, &expected, 1e-5, 1e-5, false)
+            .unwrap()
+            .item::<bool>());
+    }
+}
+
+#[test]
 fn ordered_adapter_header_admission_prices_bora_and_dora() {
     if !cpu_child("pricing::ordered_adapter_header_admission_prices_bora_and_dora") {
         return;
