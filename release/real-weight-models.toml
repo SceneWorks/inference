@@ -3626,6 +3626,7 @@ license = "Krea 2 Community License"
 size_class = "very-large"
 profiles = ["model-inference-proofs"]
 environment = ["KREA_DENSE_MEMORY_DIR"]
+unwired_reason = "The explicit model-inference-proofs controller binds this fixture per selected operator-dispatched case; no dedicated workflow references KREA_DENSE_MEMORY_DIR directly (SW-7191)."
 environment_subfolder = "bf16"
 download_files = [
     "bf16/model_index.json",
