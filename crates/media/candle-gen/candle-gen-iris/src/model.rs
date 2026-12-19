@@ -595,12 +595,12 @@ fn validate_generation_memory(spec: &gen_core::LoadSpec, req: &GenerationRequest
     if memory.stream_transformer_blocks {
         if !spec.adapters.is_empty() {
             return Err(Error::Unsupported(format!(
-                "{MODEL_ID}: bounded transformer residency is unavailable when runtime adapters are attached"
+                "{MODEL_ID}: GenerationMemory::stream_transformer_blocks is unavailable when runtime adapters are attached"
             )));
         }
         if spec.load_shape != gen_core::LoadShape::DeferredMaterialization {
             return Err(Error::Unsupported(format!(
-                "{MODEL_ID}: bounded transformer residency requires LoadShape::DeferredMaterialization"
+                "{MODEL_ID}: GenerationMemory::stream_transformer_blocks requires LoadShape::DeferredMaterialization"
             )));
         }
         if let Some(size) = memory.transformer_window_size {
