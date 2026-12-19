@@ -142,7 +142,10 @@ fn checkpointed_training_attention(
                 .with_chunk_axis(AttentionChunkAxis::HeadsRecomputed),
         );
     }
-    AttentionOp::attend_checkpointed(q, k, v, scale, AttnMask::None, true)
+    let groups = q.shape()[1] / k.shape()[1];
+    let k = mlx_gen::qkv::repeat_kv(k, groups, mlx_gen::qkv::RotationAxes::HeadMajor)?;
+    let v = mlx_gen::qkv::repeat_kv(v, groups, mlx_gen::qkv::RotationAxes::HeadMajor)?;
+    AttentionOp::attend_checkpointed(q, &k, &v, scale, AttnMask::None, true)
 }
 
 impl GatedAttention {
@@ -275,8 +278,13 @@ impl GatedAttention {
         };
 
         let groups = self.heads / self.kv_heads;
-        let k = repeat_kv(&k, groups)?;
-        let v = repeat_kv(&v, groups)?;
+        // Retain native grouped KV for the existing dense training attention checkpoint.
+        // Ordinary inference, PAG and NAG preserve their prior explicitly expanded layout.
+        let (k, v) = if self.sdpa_checkpoint && nag.is_none() && perturb_after_prefix.is_none() {
+            (k, v)
+        } else {
+            (repeat_kv(&k, groups)?, repeat_kv(&v, groups)?)
+        };
 
         let q = q.transpose_axes(&[0, 2, 1, 3])?; // [b, heads, s, hd]
         let k = k.transpose_axes(&[0, 2, 1, 3])?;
@@ -913,65 +921,69 @@ mod tests {
 
     #[test]
     fn dense_training_attention_head_chunks_preserve_values_and_gradients() {
-        let shape = [1, 5, 9, 8];
-        let inputs = [3, 7, 11, 13].map(|seed| {
-            let data: Vec<f32> = (0..360)
-                .map(|i| (((i * seed + 5) % 37) as f32 - 18.0) / 19.0)
-                .collect();
-            Array::from_slice(&data, &shape)
-        });
-        // Two complete heads per call, including a one-head final chunk.
+        // Two complete heads per call. The MHA case has a one-head final chunk;
+        // the GQA case splits a three-query-head group across chunk boundaries.
         let plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(162, false));
-        for (dtype, tolerance) in [(Dtype::Float32, 1e-5), (Dtype::Bfloat16, 0.02)] {
-            let arrays = inputs.each_ref().map(|a| a.as_dtype(dtype).unwrap());
-            let primals = &arrays[..3];
-            let cotangents = &arrays[3..];
-            let (full, full_grads) = mlx_rs::transforms::vjp(
-                |xs| {
-                    vec![checkpointed_training_attention(
-                        &xs[0],
-                        &xs[1],
-                        &xs[2],
-                        0.25,
-                        AttentionPlan::UNBOUNDED,
-                    )
-                    .unwrap()]
+        for (q_heads, kv_heads) in [(5, 5), (6, 2)] {
+            let inputs = [(3, q_heads), (7, kv_heads), (11, kv_heads), (13, q_heads)].map(
+                |(seed, heads)| {
+                    let data: Vec<f32> = (0..heads * 9 * 8)
+                        .map(|i| (((i * seed + 5) % 37) as f32 - 18.0) / 19.0)
+                        .collect();
+                    Array::from_slice(&data, &[1, heads, 9, 8])
                 },
-                primals,
-                cotangents,
-            )
-            .unwrap();
-            let (chunked, chunked_grads) = mlx_rs::transforms::vjp(
-                |xs| {
-                    vec![
-                        checkpointed_training_attention(&xs[0], &xs[1], &xs[2], 0.25, plan)
-                            .unwrap(),
-                    ]
-                },
-                primals,
-                cotangents,
-            )
-            .unwrap();
-            for (index, (a, b)) in full
-                .iter()
-                .chain(&full_grads)
-                .zip(chunked.iter().chain(&chunked_grads))
-                .enumerate()
-            {
-                let a = a.as_dtype(Dtype::Float32).unwrap();
-                let b = b.as_dtype(Dtype::Float32).unwrap();
-                let diff = a
-                    .subtract(&b)
-                    .unwrap()
-                    .abs()
-                    .unwrap()
-                    .max(None)
-                    .unwrap()
-                    .item::<f32>();
-                assert!(
+            );
+            for (dtype, tolerance) in [(Dtype::Float32, 1e-5), (Dtype::Bfloat16, 0.02)] {
+                let arrays = inputs.each_ref().map(|a| a.as_dtype(dtype).unwrap());
+                let primals = &arrays[..3];
+                let cotangents = &arrays[3..];
+                let (full, full_grads) = mlx_rs::transforms::vjp(
+                    |xs| {
+                        vec![checkpointed_training_attention(
+                            &xs[0],
+                            &xs[1],
+                            &xs[2],
+                            0.25,
+                            AttentionPlan::UNBOUNDED,
+                        )
+                        .unwrap()]
+                    },
+                    primals,
+                    cotangents,
+                )
+                .unwrap();
+                let (chunked, chunked_grads) = mlx_rs::transforms::vjp(
+                    |xs| {
+                        vec![
+                            checkpointed_training_attention(&xs[0], &xs[1], &xs[2], 0.25, plan)
+                                .unwrap(),
+                        ]
+                    },
+                    primals,
+                    cotangents,
+                )
+                .unwrap();
+                for (index, (a, b)) in full
+                    .iter()
+                    .chain(&full_grads)
+                    .zip(chunked.iter().chain(&chunked_grads))
+                    .enumerate()
+                {
+                    let a = a.as_dtype(Dtype::Float32).unwrap();
+                    let b = b.as_dtype(Dtype::Float32).unwrap();
+                    let diff = a
+                        .subtract(&b)
+                        .unwrap()
+                        .abs()
+                        .unwrap()
+                        .max(None)
+                        .unwrap()
+                        .item::<f32>();
+                    assert!(
                     diff <= tolerance,
-                    "{dtype:?} attention output/gradient index {index} max diff {diff}"
+                    "{dtype:?} {q_heads}Q/{kv_heads}KV attention output/gradient index {index} max diff {diff}"
                 );
+                }
             }
         }
     }
