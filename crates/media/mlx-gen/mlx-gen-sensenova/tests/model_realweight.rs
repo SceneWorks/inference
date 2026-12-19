@@ -29,7 +29,7 @@ fn registry_load_and_generate() {
         .load("sensenova_u1_8b", &spec)
         .expect("load sensenova_u1_8b via registry");
 
-    let mut noop = |_: Progress| {};
+    let mut events: Vec<Progress> = Vec::new();
     let (w, h) = (256u32, 256u32);
 
     // ---- T2I (no conditioning) ----
@@ -37,21 +37,27 @@ fn registry_load_and_generate() {
         prompt: "a red fox in a snowy forest".into(),
         width: w,
         height: h,
-        count: 1,
+        count: 2,
         steps: Some(8),
         guidance: Some(2.0),
         ..Default::default()
     };
-    let out = model.generate(&t2i, &mut noop).expect("T2I generate");
+    let out = model
+        .generate(&t2i, &mut |event| events.push(event))
+        .expect("T2I generate");
+    gen_core_testkit::check_progress_events(model.descriptor().id, &events)
+        .expect("multi-image T2I progress contract");
     match out {
         GenerationOutput::Images(imgs) => {
-            assert_eq!(imgs.len(), 1);
-            assert_eq!((imgs[0].width, imgs[0].height), (w, h));
-            assert_eq!(imgs[0].pixels.len(), (w * h * 3) as usize);
-            assert!(
-                imgs[0].pixels.iter().any(|&p| p != 0),
-                "T2I image is all-zero"
-            );
+            assert_eq!(imgs.len(), 2);
+            for image in &imgs {
+                assert_eq!((image.width, image.height), (w, h));
+                assert_eq!(image.pixels.len(), (w * h * 3) as usize);
+                assert!(
+                    image.pixels.iter().any(|&p| p != 0),
+                    "T2I image is all-zero"
+                );
+            }
             println!("T2I → {}x{} image", imgs[0].width, imgs[0].height);
         }
         _ => panic!("expected Images"),
@@ -77,7 +83,12 @@ fn registry_load_and_generate() {
         }],
         ..Default::default()
     };
-    let out = model.generate(&edit, &mut noop).expect("edit generate");
+    events.clear();
+    let out = model
+        .generate(&edit, &mut |event| events.push(event))
+        .expect("edit generate");
+    gen_core_testkit::check_progress_events(model.descriptor().id, &events)
+        .expect("reference edit progress contract");
     match out {
         GenerationOutput::Images(imgs) => {
             assert_eq!(imgs.len(), 1);
