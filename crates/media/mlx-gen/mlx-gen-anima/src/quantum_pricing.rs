@@ -473,12 +473,12 @@ pub(crate) fn price_quanta(
     });
     // Carried through the decode tail: the mid-block output it reads (the decoder `conv_in` width at
     // latent extent) and, tiled, the full-size RGB slab and output accumulators.
-    let mid_channels = facts
-        .vae
-        .iter()
-        .find(|h| crate::vae::convert_vae_key(&h.name) == "decoder.conv_in.weight")
-        .and_then(|h| h.shape.first().copied())
-        .unwrap_or(0) as u64;
+    let mut mid_channels = 0;
+    for header in &facts.vae {
+        if crate::vae::convert_vae_key(&header.name)? == "decoder.conv_in.weight" {
+            mid_channels = header.shape.first().copied().unwrap_or(0) as u64;
+        }
+    }
     let decode_carried = tensor_bytes(
         vae_width,
         &[1, mid_channels, latent[2], latent[3], latent[4]],

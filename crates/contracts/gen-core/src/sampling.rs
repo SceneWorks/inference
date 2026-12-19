@@ -273,7 +273,8 @@ impl AlphaSchedule {
 /// original-step table, never on the requested inference count. Kept signed exactly as the
 /// historical producer until the selected timestep is cast by its caller.
 pub fn lcm_style_origin_timesteps(num_train_timesteps: usize, original_steps: usize) -> Vec<i64> {
-    let original_steps = original_steps.max(1);
+    let num_train_timesteps = num_train_timesteps.clamp(1, i64::MAX as usize);
+    let original_steps = original_steps.clamp(1, num_train_timesteps);
     let k = num_train_timesteps / original_steps;
     let origin: Vec<i64> = (1..=original_steps as i64)
         .map(|i| i * k as i64 - 1)
@@ -1645,6 +1646,13 @@ mod tests {
 
     fn sdxl_sched() -> AlphaSchedule {
         AlphaSchedule::scaled_linear(1000, 0.00085, 0.012)
+    }
+
+    #[test]
+    fn lcm_origin_count_cannot_exceed_the_training_table() {
+        assert_eq!(lcm_style_origin_timesteps(3, usize::MAX), vec![2, 1, 0]);
+        assert_eq!(lcm_style_timesteps(3, 100, 3), vec![2, 1, 0]);
+        assert_eq!(lcm_style_timesteps(0, 100, 2), vec![0, 0]);
     }
 
     #[test]

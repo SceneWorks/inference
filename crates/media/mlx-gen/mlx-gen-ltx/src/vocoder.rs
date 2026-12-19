@@ -503,19 +503,28 @@ impl Generator {
     /// Diagnostic: run only `ups[i]` on a (NLC) input (isolates ConvTranspose1d).
     #[doc(hidden)]
     pub fn debug_up(&self, i: usize, x: &Array) -> Result<Array> {
-        self.ups[i].forward(x)
+        self.ups
+            .get(i)
+            .ok_or_else(|| Error::Msg(format!("ltx vocoder: missing upsample stage {i}")))?
+            .forward(x)
     }
 
     /// Diagnostic: run only `act_post` (the BigVGAN SnakeBeta) on a (NLC) input.
     #[doc(hidden)]
     pub fn debug_act_post(&self, x: &Array) -> Result<Array> {
-        self.act_post.as_ref().unwrap().forward(x)
+        self.act_post
+            .as_ref()
+            .ok_or_else(|| Error::Msg("ltx vocoder: act_post weights are missing".into()))?
+            .forward(x)
     }
 
     /// Diagnostic: run only `resblocks[idx]` on a (NLC) input.
     #[doc(hidden)]
     pub fn debug_resblock(&self, idx: usize, x: &Array) -> Result<Array> {
-        self.resblocks[idx].forward(x)
+        self.resblocks
+            .get(idx)
+            .ok_or_else(|| Error::Msg(format!("ltx vocoder: missing resblock {idx}")))?
+            .forward(x)
     }
 
     /// `(B, C, T, F)` mel/feature input → NLC `(B, T, C·F)` → `conv_pre`. The 4-axis transpose
@@ -570,7 +579,7 @@ impl Generator {
         let x = self.up_loop(x, None)?;
         let after_up_loop = x.clone();
         let after_act_post = if self.bigvgan {
-            self.act_post.as_ref().unwrap().forward(&x)?
+            self.debug_act_post(&x)?
         } else {
             leaky(&x, 0.01)?
         };

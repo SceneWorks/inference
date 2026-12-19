@@ -1601,18 +1601,7 @@ pub(crate) fn compile_edit_render_plan_for(
             req.width, req.height
         )));
     }
-    let has_ref = req.conditioning.iter().any(|c| {
-        matches!(
-            c,
-            gen_core::Conditioning::Reference { .. }
-                | gen_core::Conditioning::MultiReference { .. }
-        )
-    });
-    if !has_ref {
-        return Err(gen_core::Error::Msg(format!(
-            "{route_id} requires a Reference or MultiReference conditioning image"
-        )));
-    }
+    gen_core_family::qwen_image_edit::validate_edit_request_reference_count(route_id, req)?;
     let steps = req.steps.map(|s| s as usize).unwrap_or_else(|| {
         if lightning {
             4
