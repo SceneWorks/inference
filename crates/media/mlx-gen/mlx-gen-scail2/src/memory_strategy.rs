@@ -405,15 +405,20 @@ fn canonical_artifact_path(root: &Path, tier: QuantTier) -> bool {
 /// `artifact_tier` is the tier of the DiT **on disk**, never [`LoadSpec::quantize`], so a tier this
 /// family does not ship is unnameable rather than collapsed onto a neighbour.
 pub fn production_calibration_fingerprint(artifact_tier: Option<Quant>) -> Option<String> {
-    production_calibration_fingerprint_for_shape(artifact_tier, LoadShape::EagerMaterialization)
+    calibration_fingerprint(
+        FINGERPRINT_PROFILE.fingerprint?,
+        artifact_tier,
+        LoadShape::EagerMaterialization,
+    )
 }
 
-fn production_calibration_fingerprint_for_shape(
+fn calibration_fingerprint(
+    table: gen_core::MemoryFingerprintTable,
     artifact_tier: Option<Quant>,
     load_shape: LoadShape,
 ) -> Option<String> {
     let tier = Quant::affine_tier_label(artifact_tier)?;
-    Some(FINGERPRINT_PROFILE.fingerprint?.render(
+    Some(table.render(
         &format!(
             "{CALIBRATION_BACKEND}-{}",
             calibration_load_composition(load_shape)
@@ -495,8 +500,12 @@ fn production_calibration_identity(
         return None;
     }
     let tier = proven_artifact_tier(spec).ok().flatten()?;
-    production_calibration_fingerprint_for_shape(tier.quant(), spec.load_shape)
-        .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
+    calibration_fingerprint(
+        FINGERPRINT_PROFILE.fingerprint?,
+        tier.quant(),
+        spec.load_shape,
+    )
+    .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
 }
 
 #[derive(Clone, Debug)]
