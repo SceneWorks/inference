@@ -36,10 +36,6 @@
 //! paths are identical: the shared dequant-on-forward `QLinear` (sc-7702 — *not* candle's int8
 //! `QMatMul` fast path, whose q8_1 activation quant NaNs on outlier features).
 
-use candle_gen::candle_core::{Result, Tensor};
-use candle_gen::candle_nn::{Embedding, Module};
-use candle_gen::quant as shared;
-
 /// A Linear projection with a frozen base (**dense** or MLX-**packed**) plus optional **forward-time
 /// additive LoRA/LoKr residuals** — the shared [`candle_gen::quant::AdaptLinear`] (sc-11104). Built
 /// dense ([`QLinear::from_dense`]) or packed ([`QLinear::from_packed`], from the raw MLX triple via the
@@ -48,58 +44,15 @@ use candle_gen::quant as shared;
 /// ([`crate::adapters::install_turbo_lora_additive`]) — the base is never mutated.
 pub use candle_gen::quant::AdaptLinear as QLinear;
 
-/// A token embedding that is **dense** (`candle_nn::Embedding`) or **packed** (loaded straight from the
-/// MLX-packed tier's triple via the shared [`candle_gen::quant::QEmbedding`], sc-9412). The DiT's small
-/// `embed_image_indicator` table stays **dense** in the hosted q4/q8 tiers (only the projections are
-/// packed there), so on the DiT this always takes the dense arm; the packed arm closes the
-/// packed-detect surface for future-proofing + guards a silent dense read of u32 codes. (The Qwen3-VL
-/// TE's `embed_tokens` **is** packed, but the TE loads through the shared VarBuilder `embedding`
-/// detector, not this enum — see [`crate::text_encoder`].)
-pub enum QEmbedding {
-    Dense(Embedding),
-    Packed(shared::QEmbedding),
-}
-
-impl QEmbedding {
-    /// Wrap an already-loaded dense [`Embedding`].
-    pub fn dense(embedding: Embedding) -> Self {
-        Self::Dense(embedding)
-    }
-
-    /// Build a **packed** embedding from the MLX packed triple at `group_size`, dequantized to
-    /// `out_dtype` (the dense-path table dtype — dtype parity), on `wq`'s device.
-    pub fn packed(
-        wq: &Tensor,
-        scales: &Tensor,
-        biases: &Tensor,
-        out_dtype: candle_gen::candle_core::DType,
-        group_size: usize,
-    ) -> Result<Self> {
-        let device = wq.device().clone();
-        Ok(Self::Packed(shared::QEmbedding::from_packed_dtype_gs(
-            wq, scales, biases, &device, out_dtype, group_size,
-        )?))
-    }
-
-    /// Index-select the embedding rows for `indexes`.
-    pub fn forward(&self, indexes: &Tensor) -> Result<Tensor> {
-        match self {
-            Self::Dense(e) => __model_proof_output!(e.forward(indexes)),
-            Self::Packed(e) => __model_proof_output!(e.forward(indexes)),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn is_packed(&self) -> bool {
-        matches!(self, Self::Packed(_))
-    }
-}
+/// Shared dense and row-selective packed embedding.
+pub use candle_gen::quant::QEmbedding;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_gen::candle_core::{DType, Device};
-    use candle_gen::candle_nn::Linear;
+    use candle_gen::candle_core::{DType, Device, Result, Tensor};
+    use candle_gen::candle_nn::{Embedding, Linear};
+    use candle_gen::quant as shared;
     use candle_gen::testkit::{q4_packed, tensor_cosine};
 
     /// The Ideogram MLX tier's quant group size (64 — the MLX default; the ideogram converter emits no
@@ -148,9 +101,9 @@ mod tests {
         let (vocab, hidden) = (64usize, 128usize);
         let (wq, s, b, grid) = q4_packed(vocab, hidden, G);
 
-        let packed = QEmbedding::packed(&wq, &s, &b, DType::F32, G)?;
-        assert!(packed.is_packed(), "group-64 triple ⇒ packed embedding");
-        let dense = QEmbedding::dense(Embedding::new(
+        let packed = QEmbedding::from_packed_dtype_gs(&wq, &s, &b, &dev, DType::F32, G)?;
+        assert!(packed.is_quantized(), "group-64 triple ⇒ packed embedding");
+        let dense = QEmbedding::Dense(Embedding::new(
             Tensor::from_vec(grid, (vocab, hidden), &dev)?,
             hidden,
         ));

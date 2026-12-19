@@ -1928,7 +1928,7 @@ pub fn embedding_detect(w: &Weights, base: &str) -> Result<QEmbedding> {
     // A Candle-native GGML tier's stored table (SW-7285): host-resident rows (the shared
     // `QEmbedding` keeps only the compact row source), dequantized to f32 like the triple's.
     if let Some(table) = w.load_stored_ggml(base, &Device::Cpu)? {
-        return QEmbedding::packed_device_format(table, DType::F32);
+        return QEmbedding::from_qtensor(table, DType::F32);
     }
     let scales_key = format!("{base}.scales");
     if let (Some(_cfg), true) = (w.packed(), w.contains(&scales_key)) {
@@ -1938,11 +1938,11 @@ pub fn embedding_detect(w: &Weights, base: &str) -> Result<QEmbedding> {
         // (a dequant to bf16 would round the rows before the widen). Uniform with the sibling
         // boogu/ideogram ports, which pack this table on their MLX tiers.
         let qtensor = w.load_packed_device_format(base)?;
-        return QEmbedding::packed_device_format(qtensor, DType::F32);
+        return QEmbedding::from_qtensor(qtensor, DType::F32);
     }
     let weight = w.get(&format!("{base}.weight"))?;
     let hidden = weight.dim(1)?;
-    Ok(QEmbedding::dense(Embedding::new(weight, hidden)))
+    Ok(QEmbedding::Dense(Embedding::new(weight, hidden)))
 }
 
 /// Standard RMSNorm over the last dim with weight `w` and eps (candle's fused op).
@@ -2292,35 +2292,9 @@ mod tests {
     /// Build an MLX group-64 Q4 packed triple for an `[out, in]` weight — `(wq u32, scales, biases,
     /// affine grid)`. The affine grid is the exact dense weight the pack represents.
     fn q4_packed(out_dim: usize, in_dim: usize) -> (Tensor, Tensor, Tensor, Tensor) {
-        let dev = Device::Cpu;
-        let codes: Vec<u8> = (0..out_dim * in_dim)
-            .map(|i| ((i * 7 + i / 13) % 16) as u8)
-            .collect();
-        let groups = out_dim * in_dim / G;
-        let scales: Vec<f32> = (0..groups).map(|g| 0.0625 * (g as f32 + 1.0)).collect();
-        let biases: Vec<f32> = (0..groups).map(|g| -0.5 - 0.25 * g as f32).collect();
-        let gpr = in_dim / G;
-        let grid: Vec<f32> = (0..out_dim * in_dim)
-            .map(|i| {
-                let (row, col) = (i / in_dim, i % in_dim);
-                let g = row * gpr + col / G;
-                scales[g] * codes[i] as f32 + biases[g]
-            })
-            .collect();
-        let words: Vec<u32> = codes
-            .chunks_exact(8)
-            .map(|c| {
-                c.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (i, &q)| acc | ((q as u32 & 0xF) << (4 * i)))
-            })
-            .collect();
-        (
-            Tensor::from_vec(words, (out_dim, in_dim / 8), &dev).unwrap(),
-            Tensor::from_vec(scales, (out_dim, gpr), &dev).unwrap(),
-            Tensor::from_vec(biases, (out_dim, gpr), &dev).unwrap(),
-            Tensor::from_vec(grid, (out_dim, in_dim), &dev).unwrap(),
-        )
+        let (wq, scales, biases, grid) = candle_gen::testkit::q4_packed(out_dim, in_dim, G);
+        let grid = Tensor::from_vec(grid, (out_dim, in_dim), &Device::Cpu).unwrap();
+        (wq, scales, biases, grid)
     }
 
     fn write_component(dir: &Path, tensors: HashMap<String, Tensor>, quant: bool) {
@@ -2580,11 +2554,11 @@ mod tests {
         let w = Weights::from_dir(&dir, &dev, DType::F32)?;
         let emb = embedding_detect(&w, "embed_tokens")?;
         assert!(
-            emb.is_packed(),
+            emb.is_quantized(),
             "`.scales` + quant config ⇒ packed embedding"
         );
 
-        let dense = QEmbedding::dense(Embedding::new(grid, hidden));
+        let dense = QEmbedding::Dense(Embedding::new(grid, hidden));
         let idx = Tensor::from_vec(vec![0u32, 5, 127, 12, 5], (5,), &dev)?;
         let dev_max = (emb.forward(&idx)?.sub(&dense.forward(&idx)?)?)
             .abs()?
@@ -2813,7 +2787,7 @@ mod tests {
             "stored GGML projection must expose AdaptLinear for unified training/adaptation"
         );
         assert!(!linear_detect(&w, "attn.to_k", false)?.is_packed());
-        assert!(embedding_detect(&w, "embed_tokens")?.is_packed());
+        assert!(embedding_detect(&w, "embed_tokens")?.is_quantized());
 
         // The dense seams dequantize the stored blocks to the triple's grid instead of casting.
         let merge = w.get_cpu_merge_base("attn.to_q.weight")?;
