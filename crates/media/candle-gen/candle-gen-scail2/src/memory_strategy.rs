@@ -1553,11 +1553,12 @@ pub(crate) mod tests {
             );
         }
 
-        let registry = crate::register_memory_contract_surfaces(crate::register_providers(
-            gen_core::ProviderRegistryBuilder::new(),
-        ))
-        .build()
-        .unwrap();
+        let registry = crate::register_providers(gen_core::ProviderRegistryBuilder::new());
+        // CUDA's route already owns the memory bindings. Only the CPU witness
+        // needs the explicit surface registration.
+        #[cfg(not(feature = "cuda"))]
+        let registry = crate::register_memory_contract_surfaces(registry);
+        let registry = registry.build().unwrap();
         gen_core_testkit::memory_strategy_registry_conformance(&registry, &eager_spec);
         gen_core_testkit::memory_execution_registry_conformance(&registry, &eager_spec);
     }
