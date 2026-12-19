@@ -128,6 +128,17 @@ pub fn take_z_image_terminal_sample() -> Option<ZImageTerminalSample> {
     if step_timing:
         source = instrument_turbo_steps(source)
     probe = Path(__file__).with_name("z_image_tier2_candle.rs.in").read_bytes()
+    # The frozen comparison source predates the immutable memory execution API.
+    # Keep the compiled resident plan and native progress callback on both arms.
+    traits = read("crates/contracts/gen-core/src/generator/traits.rs")
+    if b"fn generate_planned_with_memory_execution(" not in traits:
+        if b"fn generate_planned(" not in traits:
+            raise ValueError("Z-Image terminal source lacks a compatible planned executor")
+        probe = replace_once(
+            probe,
+            b"generator.generate_planned_with_memory_execution(\n        &request,\n        &plan,\n        None,\n        None,\n",
+            b"generator.generate_planned(\n        &request,\n        &plan,\n        None,\n",
+        )
     receipt = replace_once(cuda_receipt(), b"(0, 10 * 2_u64.pow(30))",
                            f"(0, {POOL_BYTES})".encode())
     probe = replace_once(probe, b"// __SGA_CUDA_RECEIPT__", receipt)
