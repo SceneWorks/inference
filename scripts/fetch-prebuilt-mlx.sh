@@ -75,7 +75,7 @@ if [ -z "$dest" ]; then
     cache="$PMETAL_MLX_PREBUILT_CACHE"
   elif [ -n "${DEV_HOST_ROOT:-}" ]; then
     dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
-    lock_dir="$("$dev_host" lock-dir)"
+    lock_dir="$("$dev_host" lock-dir)" || { echo "fetch-prebuilt-mlx: dev-host lock-dir failed; fix DEV_HOST_ROOT instead of building MLX from source" >&2; exit 2; }
     cache="$(dirname "$lock_dir")/cache/inference/pmetal-prebuilt"
   else
     cache="$HOME/.cache/pmetal/prebuilt" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)

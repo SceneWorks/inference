@@ -1,7 +1,7 @@
 name: KV PoC campaigns (epic 20669, W1 + W2)
 
 # Runs epic 20669's GPU windows on the Mac a route label selects (`rw-krea` or `nax`; config.sh maps
-# each to a label set). Each job reuses the previous job's $HOME/kv-poc state, so every job after
+# each to a label set). Each job reuses the previous job's $KV_ROOT state, so every job after
 # the probe must land on the runner the probe landed on; no job names a machine. Measurement, not a gate:
 # no pull_request / schedule trigger, and nothing here can become a required check.
 #   W1 (mode=w1), the LLM KV campaign, with the exact commands of the dev-Mac prep's W1-COMMANDS.sh:
@@ -57,10 +57,11 @@ name: KV PoC campaigns (epic 20669, W1 + W2)
 # (.github/kv-poc/hub.sh): it can never touch /Volumes/Models or anything outside that path. A run
 # that safe-stopped therefore re-downloads on its re-dispatch.
 #
-# WHERE STATE LIVES (.github/kv-poc/common.sh): $HOME/kv-poc on the runner, outside the workspace:
+# WHERE STATE LIVES (.github/kv-poc/common.sh): KV_ROOT on the runner, outside the workspace
+# ($DEV_HOST_ROOT/campaigns/inference/kv-poc, else $HOME/kv-poc without DEV_HOST_ROOT):
 # stable inference + SceneWorks clones at the frozen SHAs (the bins check both HEADs at run time),
 # the sealed frozen dirs (frozen/ for W1, frozen-w2/ for W2; reused, never rebuilt, once they
-# verify), $HOME/kv-poc/w2-inputs (assembled VACE snapshots + fixtures), and $HOME/kv-poc/<sha>-runs
+# verify), $KV_ROOT/w2-inputs (assembled VACE snapshots + fixtures), and $KV_ROOT/<sha>-runs
 # (resume dirs + evidence). A re-dispatch with the same parameters therefore RESUMES: accepted
 # rows are kept, finished phases (their --out exists) are skipped.
 #

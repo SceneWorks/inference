@@ -80,7 +80,6 @@ forward); a placeholder is registered for it and the substitution is recorded in
 """
 
 from __future__ import annotations
-from _paths import user_path
 
 import argparse
 import hashlib
@@ -369,7 +368,7 @@ def main() -> None:
         "producer_sha256": producer_sha256,
         "story": "SW-7090",
     }
-    out_path = user_path(args.out)
+    out_path = Path(args.out).expanduser()
     save_file(tensors, str(out_path), metadata=meta)
     print(f"wrote {out_path} from {meta['reference']} {meta['reference_version']} @ {snapshot.name}")
     print(f"producer_sha256 {producer_sha256}")

@@ -40,7 +40,6 @@ on top of the installed package. Everything it imports (``AutoencoderMixin``, ``
 """
 
 from __future__ import annotations
-from _paths import user_path
 
 import argparse
 import hashlib
@@ -151,7 +150,7 @@ def main() -> None:
         "producer_sha256": producer_sha256,
         "story": "SW-7089",
     }
-    out = user_path(args.out)
+    out = Path(args.out).expanduser()
     save_file(tensors, str(out), metadata=meta)
     print(f"wrote {out} from {meta['reference']} {meta['reference_version']} @ {snapshot.name}")
     print(f"producer_sha256 {producer_sha256}")

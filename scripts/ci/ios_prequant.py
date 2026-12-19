@@ -430,9 +430,11 @@ def main():
             raise ValueError("Rust1.96 native linker required")
         # The workflow's physical-host concurrency serializes dispatches; a source-keyed
         # target reuses the expensive native build across selected route waves. With
-        # DEV_HOST_ROOT the workflow's dev-host build slot (CARGO_TARGET_DIR) holds the build.
+        # DEV_HOST_ROOT the source-keyed target sits inside the workflow's dev-host build slot
+        # (CARGO_TARGET_DIR): verify_native_artifact needs exactly one pmetal build output, so
+        # it never shares a folder with another source revision or build cell.
         if os.environ.get("DEV_HOST_ROOT") and os.environ.get("CARGO_TARGET_DIR"):
-            target = Path(os.environ["CARGO_TARGET_DIR"])
+            target = Path(os.environ["CARGO_TARGET_DIR"]) / "ios-prequant" / binding["source_sha"] / native_mode
         target.parent.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
         env.update(CARGO_TARGET_DIR=str(target), CARGO_BUILD_JOBS="4", CARGO_INCREMENTAL="0",  # dev-host: allow-path the dev-host build slot with DEV_HOST_ROOT, else the source-keyed target beside the model cache

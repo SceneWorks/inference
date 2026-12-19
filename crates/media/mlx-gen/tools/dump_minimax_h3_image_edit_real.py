@@ -80,7 +80,6 @@ their SHA-256 matches.
 """
 
 from __future__ import annotations
-from _paths import user_path
 
 import argparse
 import hashlib
@@ -539,7 +538,7 @@ def main() -> None:
         "producer_sha256": producer_sha256,
         "story": "SW-7092",
     }
-    out_path = user_path(args.out)
+    out_path = Path(args.out).expanduser()
     # `safetensors.torch` rather than `.numpy`: numpy has no bfloat16 for the bf16 sweep.
     payload = {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in tensors.items()}
     payload.update(sweep.seen)
