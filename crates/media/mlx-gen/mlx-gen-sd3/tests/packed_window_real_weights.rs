@@ -1,7 +1,9 @@
 //! Real shipped packed SD3.5 sources through the production registry and one-block window.
 
 use mlx_gen::gen_core::{
-    GenerationMemory, MemoryStrategy, MemoryStrategySupport, TransformerComponent,
+    standard_memory_behavior_context, MemoryBehaviorRoute, MemoryMode, MemoryOptimizationAuthority,
+    MemoryRunOutcome, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport,
+    TransformerComponent,
 };
 use mlx_gen::{
     GenerationOutput, GenerationRequest, Image, LoadShape, LoadSpec, OffloadPolicy, Quant,
@@ -36,23 +38,7 @@ fn compare(provider: &str, quant: Quant) {
             MemoryStrategySupport::Implemented
         );
         let turbo = provider == "sd3_5_large_turbo";
-        let mut memory = GenerationMemory {
-            stage_residency: true,
-            tile_vae_decode: true,
-            chunk_attention: true,
-            decode_tile_edge: Some(mlx_gen_sd3::memory_strategy::DECODE_TILE_EDGE),
-            decode_overlap: Some(mlx_gen_sd3::memory_strategy::DECODE_OVERLAP),
-            attention_chunk_size: Some(mlx_gen_sd3::memory_strategy::ATTENTION_CHUNK_SIZE),
-            ..Default::default()
-        };
-        if windowed {
-            memory.stream_transformer_blocks = true;
-            memory.transformer_window_size = Some(1);
-            memory.transformer_window_component = Some(TransformerComponent::Dit);
-        }
-        clear_cache();
-        reset_peak_memory();
-        let req = GenerationRequest {
+        let mut req = GenerationRequest {
             width: 512,
             height: 512,
             steps: Some(1),
@@ -60,16 +46,82 @@ fn compare(provider: &str, quant: Quant) {
             prompt: "Photograph of a red fox in a snowy forest".into(),
             negative_prompt: (!turbo).then(|| "blurred".to_owned()),
             guidance: (!turbo).then_some(if provider == "sd3_5_medium" { 5.0 } else { 3.5 }),
-            memory: Some(memory),
             ..Default::default()
         };
+        let surface = registry
+            .weights_free_memory_contract(provider, &spec)
+            .unwrap()
+            .unwrap();
+        // A source-bound test of route admission, using explicit estimated authority where no
+        // calibrated identity exists. The separately supervised real run records actual memory.
+        let context_contract = if contract.calibration.is_some() {
+            contract
+        } else {
+            &surface
+        };
+        let strategy = if windowed {
+            MemoryStrategy::BoundedTransformerResidency
+        } else {
+            MemoryStrategy::BoundedAttention
+        };
+        let mut context = standard_memory_behavior_context(
+            context_contract,
+            strategy,
+            mlx_gen::request_scope::loaded_tier(&spec),
+            MemoryBehaviorRoute {
+                mode: MemoryMode::TextToImage,
+                reference_count: 0,
+                use_pid: false,
+                has_phases: req.features.phases.is_some(),
+                overlay: None,
+            },
+        )
+        .expect("ordinary SD3 behavior context");
+        assert!(!context.has_phases);
+        context.optimization_authority = MemoryOptimizationAuthority::Estimated;
+        // The scratch-bounding attention rung does not itself require staged residency.
+        // Keep the same staged lifetime in both arms so only the block window differs.
+        context.selection.parameters.stage_residency = Some(true);
+        context.geometry.width = req.width;
+        context.geometry.height = req.height;
+        assert_eq!(
+            model.memory_strategy_safety_check(&context),
+            MemorySafetyDecision::Accept
+        );
+        let mut scope = model
+            .prepare_memory_execution(&req, &context, None)
+            .unwrap()
+            .unwrap();
+        scope
+            .apply_to_request(&mut req)
+            .expect("apply admitted memory controls");
+        let memory = req.memory.expect("admitted SD3 memory");
+        assert!(memory.stage_residency && memory.tile_vae_decode && memory.chunk_attention);
+        assert_eq!(memory.stream_transformer_blocks, windowed);
+        assert_eq!(
+            memory.transformer_window_component,
+            windowed.then_some(TransformerComponent::Dit)
+        );
         model.validate(&req).expect("valid staged request");
-        let GenerationOutput::Images(mut images) = model
-            .generate(&req, &mut |_| {})
-            .expect("generate exact packed tier")
-        else {
+        let plan = registry
+            .compile_render_plan(provider, &spec, &req)
+            .unwrap()
+            .unwrap();
+        clear_cache();
+        reset_peak_memory();
+        let completed = model
+            .generate_planned_with_execution(
+                &req,
+                &plan,
+                Some(scope.execution()),
+                None,
+                &mut |_| {},
+            )
+            .expect("generate actual admitted packed tier");
+        let Some(GenerationOutput::Images(mut images)) = completed.generation.output else {
             panic!("SD3 must generate an image")
         };
+        scope.finish(MemoryRunOutcome::Complete).unwrap();
         assert_eq!(images.len(), 1);
         let image = images.pop().unwrap();
         assert_eq!((image.width, image.height), (512, 512));
@@ -77,6 +129,7 @@ fn compare(provider: &str, quant: Quant) {
         assert!(*image.pixels.iter().max().unwrap() - *image.pixels.iter().min().unwrap() > 32);
         let peak = get_peak_memory();
         assert!(peak > 0);
+        drop(scope);
         drop(model);
         clear_cache();
         (image, peak)

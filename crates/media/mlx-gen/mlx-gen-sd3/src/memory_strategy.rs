@@ -434,19 +434,18 @@ pub(crate) fn weights_free_contract(
 }
 
 /// The SD3.5 MLX memory profile (sc-27307): requested tier, the route gate inside the shared
-/// pipeline, text-to-image and single-reference img2img fixtures (phased under `Sequential`) per
-/// implemented rung, and the turnkey fingerprint spelling.
+/// pipeline, ordinary text-to-image and single-reference img2img fixtures per implemented rung,
+/// and the turnkey fingerprint spelling. Sequential load policy stages component lifetimes
+/// independently of user-authored denoising phases.
 const MEMORY_PROFILE: mlx_gen::gen_core::ProviderMemoryProfile =
     mlx_gen::gen_core::ProviderMemoryProfile {
         gates: mlx_gen::gen_core::MemoryProfileGates::within(route_gate),
         fixtures: mlx_gen::gen_core::MemoryProfileFixtures::routes(&[
-            mlx_gen::gen_core::MemoryFixtureRoute::TEXT_TO_IMAGE
-                .with_phases(mlx_gen::gen_core::MemoryFixturePhases::WhenSequentialOffload),
+            mlx_gen::gen_core::MemoryFixtureRoute::TEXT_TO_IMAGE,
             mlx_gen::gen_core::MemoryFixtureRoute::new(
                 mlx_gen::gen_core::MemoryFixtureMode::ImageToImage,
                 1,
-            )
-            .with_phases(mlx_gen::gen_core::MemoryFixturePhases::WhenSequentialOffload),
+            ),
         ])
         .implemented_only(),
         fingerprint: Some(mlx_gen::gen_core::MemoryFingerprintTable {
@@ -492,7 +491,7 @@ fn route_gate(
     if contract.engages(
         context.selection.strategy,
         MemoryStrategy::BoundedTransformerResidency,
-    ) && (!context.has_phases || !contract.lifecycle.transformer_window_materialization)
+    ) && !contract.lifecycle.transformer_window_materialization
     {
         return Err(CoreError::Unsupported(
             "sd3 transformer streaming requires a staged Sequential + DeferredMaterialization \
@@ -935,6 +934,25 @@ mod tests {
                     .unwrap()
                     .remove(0);
             assert_eq!(fixture.context.mode, MemoryMode::TextToImage, "{provider}");
+            assert!(!fixture.context.has_phases, "{provider}");
+            assert!(fixture.request.features.phases.is_none(), "{provider}");
+            let mut reference =
+                registered_fixture(&spec, &surface, MemoryStrategy::BoundedTransformerResidency)
+                    .unwrap()
+                    .remove(1);
+            assert_eq!(
+                reference.context.mode,
+                MemoryMode::ImageToImage,
+                "{provider}"
+            );
+            assert!(!reference.context.has_phases, "{provider}");
+            assert!(reference.request.features.phases.is_none(), "{provider}");
+            reference.context.optimization_authority = MemoryOptimizationAuthority::Estimated;
+            assert_eq!(
+                safety_check(&spec, &production, &reference.context),
+                MemorySafetyDecision::Accept,
+                "{provider} ordinary img2img"
+            );
             fixture.context.optimization_authority = MemoryOptimizationAuthority::Estimated;
             assert_eq!(
                 safety_check(&spec, &production, &fixture.context),

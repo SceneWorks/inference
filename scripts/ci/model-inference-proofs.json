@@ -263006,7 +263006,7 @@
     "required_environment": [
       "SD3_PACKED_WINDOW_ROOT"
     ],
-    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "output_contract": "Actual selected Metal stream; ordinary source-bound request with no authored phases admitted through model safety and prepared execution; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
     "input_contract": {
       "fixture_kind": "mixed",
       "requirements": [
@@ -263135,7 +263135,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::large_q4@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::large_q4@d89765537ac826619cf7cd4266f21efbd0e88d5264777a0b7d623487098ad363"
     },
     "hub_snapshots": [
       {
@@ -263172,7 +263172,7 @@
     "required_environment": [
       "SD3_PACKED_WINDOW_ROOT"
     ],
-    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "output_contract": "Actual selected Metal stream; ordinary source-bound request with no authored phases admitted through model safety and prepared execution; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
     "input_contract": {
       "fixture_kind": "mixed",
       "requirements": [
@@ -263301,7 +263301,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::large_q8@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::large_q8@d89765537ac826619cf7cd4266f21efbd0e88d5264777a0b7d623487098ad363"
     },
     "hub_snapshots": [
       {
@@ -263338,7 +263338,7 @@
     "required_environment": [
       "SD3_PACKED_WINDOW_ROOT"
     ],
-    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "output_contract": "Actual selected Metal stream; ordinary source-bound request with no authored phases admitted through model safety and prepared execution; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
     "input_contract": {
       "fixture_kind": "mixed",
       "requirements": [
@@ -263467,7 +263467,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::turbo_q4@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::turbo_q4@d89765537ac826619cf7cd4266f21efbd0e88d5264777a0b7d623487098ad363"
     },
     "hub_snapshots": [
       {
@@ -263504,7 +263504,7 @@
     "required_environment": [
       "SD3_PACKED_WINDOW_ROOT"
     ],
-    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "output_contract": "Actual selected Metal stream; ordinary source-bound request with no authored phases admitted through model safety and prepared execution; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
     "input_contract": {
       "fixture_kind": "mixed",
       "requirements": [
@@ -263633,7 +263633,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::turbo_q8@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::turbo_q8@d89765537ac826619cf7cd4266f21efbd0e88d5264777a0b7d623487098ad363"
     },
     "hub_snapshots": [
       {
@@ -263670,7 +263670,7 @@
     "required_environment": [
       "SD3_PACKED_WINDOW_ROOT"
     ],
-    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "output_contract": "Actual selected Metal stream; ordinary source-bound request with no authored phases admitted through model safety and prepared execution; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
     "input_contract": {
       "fixture_kind": "mixed",
       "requirements": [
@@ -263799,7 +263799,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::medium_q4@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::medium_q4@d89765537ac826619cf7cd4266f21efbd0e88d5264777a0b7d623487098ad363"
     },
     "hub_snapshots": [
       {
@@ -263836,7 +263836,7 @@
     "required_environment": [
       "SD3_PACKED_WINDOW_ROOT"
     ],
-    "output_contract": "Actual selected Metal stream; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
+    "output_contract": "Actual selected Metal stream; ordinary source-bound request with no authored phases admitted through model safety and prepared execution; declared and loaded one-block window; actual block materialization diagnostics; seeded byte-identical image to staged-only control from the same deferred selector; late body marker",
     "input_contract": {
       "fixture_kind": "mixed",
       "requirements": [
@@ -263965,7 +263965,7 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::medium_q8@59702ea251f67e89de82f641e9f37277165184db07ff194747382cd879f0b204"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sd3/tests/packed_window_real_weights.rs::packed_window_real_weights::medium_q8@d89765537ac826619cf7cd4266f21efbd0e88d5264777a0b7d623487098ad363"
     },
     "hub_snapshots": [
       {
