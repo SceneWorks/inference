@@ -26,6 +26,9 @@ mod conformance;
 #[path = "detail_cuda_smoke.rs"]
 mod detail_cuda_smoke;
 
+#[path = "fused_edit_real_weights.rs"]
+mod fused_edit_real_weights;
+
 #[path = "preview_real_weights.rs"]
 mod preview_real_weights;
 
