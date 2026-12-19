@@ -634,7 +634,7 @@ impl Anima {
             stage_residency,
             false,
         )?;
-        let images = driver.run_two_phase(
+        let (images, adapter_reports) = driver.run_two_phase(
             &req.cancel,
             req.use_pid(),
             on_progress,
@@ -704,7 +704,17 @@ impl Anima {
                         &req.preview,
                         &req.cancel,
                         progress,
-                    ),
+                    )
+                    .map(|images| {
+                        (
+                            images,
+                            pipeline
+                                .components()
+                                .adapter_report
+                                .as_ref()
+                                .map_or_else(Vec::new, |report| report.per_adapter.clone()),
+                        )
+                    }),
                     AnimaHeavyPhase::Staged(components) => AnimaPipeline::render_encoded_planned(
                         components.as_ref(),
                         &self.device,
@@ -717,11 +727,13 @@ impl Anima {
                         &req.preview,
                         &req.cancel,
                         progress,
-                    ),
+                    )
+                    .map(|images| (images, Vec::new())),
                 }
             },
         )?;
         let mut report = gen_core::GenerationReport::from_output(GenerationOutput::Images(images));
+        report.adapter_apply_reports = adapter_reports;
         let (dt_label, dt_bytes) = match self.memory_tier.precision {
             gen_core::Precision::Fp32 => ("f32", 4),
             gen_core::Precision::Bf16 => ("bf16", 2),

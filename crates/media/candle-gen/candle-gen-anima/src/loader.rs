@@ -15,7 +15,9 @@ use candle_gen::gen_core::weightsmeta::Dtype;
 use candle_gen::gen_core::{safetensors_path_tensor_headers, AdapterSpec, Quant, WeightsSource};
 use candle_gen::{CandleError, Result};
 
-use crate::adapters::{apply_anima_adapters, install_anima_residuals};
+use crate::adapters::{
+    apply_anima_adapters_with_report, install_anima_residuals_with_report, AnimaAdapterReport,
+};
 use crate::conditioner::AnimaTextConditioner;
 use crate::config::{ConditionerConfig, DitConfig, Qwen3Config, Variant};
 use crate::text_encoder::AnimaQwen3;
@@ -382,6 +384,8 @@ pub struct AnimaComponents {
     pub text_encoder: AnimaQwen3,
     pub vae: QwenVae,
     pub tokenizers: AnimaTokenizers,
+    /// Observed merge or additive installation outcomes for the selected adapter stack.
+    pub adapter_report: Option<AnimaAdapterReport>,
     /// The compute dtype the DiT / conditioner / text encoder run at (bf16 on GPU, f32 on CPU).
     pub dtype: DType,
 }
@@ -428,6 +432,7 @@ impl AnimaComponents {
         let prefix = detect_dit_prefix(&dit_path)?;
         // Encoded checkpoints keep their base operators and install forward-time residuals.
         // Dense weights retain the existing CPU coefficient fold.
+        let mut adapter_report = None;
         let (dit_vb, packed_with_adapters) = if adapters.is_empty() {
             let source = WeightsSource::File(dit_path.clone());
             let (_receipt, vb) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
@@ -472,7 +477,9 @@ impl AnimaComponents {
                     // `{prefix}.{path}.weight`; a target that fails to route hard-errors (no silent partial —
                     // sc-10274).
                     let mut base = load_dit_map(&dit_path)?;
-                    let _report = apply_anima_adapters(&mut base, &prefix, adapters)?;
+                    adapter_report = Some(apply_anima_adapters_with_report(
+                        &mut base, &prefix, adapters,
+                    )?);
                     // Unify to the compute dtype + device (the fold ran in f32 on CPU) and build.
                     let merged: HashMap<String, Tensor> = base
                         .into_iter()
@@ -491,7 +498,11 @@ impl AnimaComponents {
         // dense conditioner. (The dense-tier fold above already baked adapters into the weights, and the
         // plain model has none.) LoKr/LoHa on a packed tier hard-errors here — sc-10713.
         if packed_with_adapters {
-            let _report = install_anima_residuals(&mut dit, &mut conditioner, adapters)?;
+            adapter_report = Some(install_anima_residuals_with_report(
+                &mut dit,
+                &mut conditioner,
+                adapters,
+            )?);
         }
 
         let te_path = root.join(TEXT_ENCODER_FILE);
@@ -523,6 +534,7 @@ impl AnimaComponents {
             text_encoder,
             vae,
             tokenizers,
+            adapter_report,
             dtype,
         })
     }
