@@ -3617,6 +3617,33 @@ expected_files = [
 ]
 
 [[models]]
+# The shipped SceneWorks BF16 Krea Raw tier supplies the current dense-training memory
+# diagnostic, using the same production transformer loader as the original upstream proof.
+key = "krea-2-raw-mlx-dense-memory-proof"
+repository = "SceneWorks/krea-2-raw-mlx"
+revision = "b88090c79762ba34b1de23a892da239eb76962e4"
+license = "Krea 2 Community License"
+size_class = "very-large"
+profiles = ["model-inference-proofs"]
+environment = ["KREA_DENSE_MEMORY_DIR"]
+download_files = [
+    "bf16/model_index.json",
+    "bf16/transformer/config.json",
+    "bf16/transformer/diffusion_pytorch_model.safetensors.index.json",
+    "bf16/transformer/diffusion_pytorch_model-00001-of-00003.safetensors",
+    "bf16/transformer/diffusion_pytorch_model-00002-of-00003.safetensors",
+    "bf16/transformer/diffusion_pytorch_model-00003-of-00003.safetensors",
+]
+expected_files = [
+    "bf16/model_index.json",
+    "bf16/transformer/config.json",
+    "bf16/transformer/diffusion_pytorch_model.safetensors.index.json",
+    "bf16/transformer/diffusion_pytorch_model-00001-of-00003.safetensors",
+    "bf16/transformer/diffusion_pytorch_model-00002-of-00003.safetensors",
+    "bf16/transformer/diffusion_pytorch_model-00003-of-00003.safetensors",
+]
+
+[[models]]
 # the trainer and adapter render (candle-gen-z-image/src/training.rs:361-367,629-640,
 # src/pipeline.rs:90-104,1094-1143)
 key = "z-image-turbo-train-proof"

@@ -2150,7 +2150,10 @@ mod real_weight_repro {
         Array,
         Array,
     ) {
-        let root = snapshot().expect("set KREA_RAW_DIR to the krea/Krea-2-Raw snapshot root");
+        let root = PathBuf::from(
+            std::env::var_os("KREA_DENSE_MEMORY_DIR")
+                .expect("set KREA_DENSE_MEMORY_DIR to the shipped Krea Raw BF16 tier"),
+        );
         let mut dit = load_transformer(&root).unwrap();
         if dit.compute_dtype() != Dtype::Bfloat16 {
             dit.cast_weights(Dtype::Bfloat16).unwrap();

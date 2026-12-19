@@ -177542,7 +177542,7 @@
     "execution_role": "direct",
     "backend": "metal",
     "fixture_identity": "Caller-provisioned Anima split_files snapshot at ANIMA_SPLIT_FILES; configuration_baseline_source_sha256=ec8d073d77108785f97a0176f012fdbb977312ecbb4d51ecd42bcc27c8712dc7; declared environment inputs=[\"ANIMA_SPLIT_FILES\"]",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs :: conformance::anima_variants_satisfy_gen_core_contract; 512×512, two-step profile and cancel_steps=6; Base, Aesthetic and Turbo explicit registry loads",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs :: conformance::anima_variants_satisfy_gen_core_contract; 512\u00d7512, two-step profile and cancel_steps=6; Base, Aesthetic and Turbo explicit registry loads",
     "output_contract": "All shared generator conformance assertions complete for all three variants, then exact MODEL_INFERENCE_BODY_COMPLETED conformance::anima_variants_satisfy_gen_core_contract; require MODEL_INFERENCE_DEVICE for the actual selected execution stream.",
     "target_kind": "test",
     "cargo_target_metadata": {
@@ -213848,7 +213848,7 @@
     "execution_role": "direct",
     "backend": "mlx",
     "device_binding": "runtime-stream",
-    "fixture_identity": "real BF16 Krea Raw dense forward-only loss, rank 4 LoRA, seeded 256x384 latent, detached 64-token caption features; prints MLX active/peak before and after scalar materialization",
+    "fixture_identity": "shipped SceneWorks BF16 Krea Raw dense forward-only loss, rank 4 LoRA, seeded 256x384 latent, detached 64-token caption features; prints MLX active/peak before and after scalar materialization",
     "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_forward_only",
     "output_contract": "finite loss and phase-specific memory counters; exact end-only body completion marker; external footprint guard",
     "cargo_features": [
@@ -213857,7 +213857,7 @@
     "route_metadata": {
       "ignore_reason": "model inference; explicit model-proof workflow",
       "env_gates": [
-        "KREA_RAW_DIR"
+        "KREA_DENSE_MEMORY_DIR"
       ],
       "route": "explicit model-proof workflow"
     },
@@ -213909,17 +213909,17 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_forward_only@6247d726fcbfeb047305ba51feb907e4e3425016c3487f25a9195e2b1b6eb127"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_forward_only@782b93bab8cbc3d6253d6446a8e2b3d0cfa6d33d609e6a8bf9ee9a9f99bc774a"
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_forward_only",
     "hub_snapshots": [
       {
-        "environment": "KREA_RAW_DIR",
-        "pin": "krea/Krea-2-Raw@4ad9f4b627a647fad78b3dfeebb09f2654aeb494"
+        "environment": "KREA_DENSE_MEMORY_DIR",
+        "pin": "SceneWorks/krea-2-raw-mlx@b88090c79762ba34b1de23a892da239eb76962e4/bf16"
       }
     ],
     "required_environment": [
-      "KREA_RAW_DIR"
+      "KREA_DENSE_MEMORY_DIR"
     ]
   },
   {
@@ -213930,7 +213930,7 @@
     "execution_role": "direct",
     "backend": "mlx",
     "device_binding": "runtime-stream",
-    "fixture_identity": "real BF16 Krea Raw dense differentiated loss, rank 4 LoRA, seeded 256x384 latent, detached 64-token caption features; logs trace, scalar loss, gradient evaluation phase memory under external guard",
+    "fixture_identity": "shipped SceneWorks BF16 Krea Raw dense differentiated loss, rank 4 LoRA, seeded 256x384 latent, detached 64-token caption features; logs trace, scalar loss, gradient evaluation phase memory under external guard",
     "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_memory_phases",
     "output_contract": "finite loss and phase-specific memory counters; exact end-only body completion marker; external footprint guard",
     "cargo_features": [
@@ -213939,7 +213939,7 @@
     "route_metadata": {
       "ignore_reason": "model inference; explicit model-proof workflow",
       "env_gates": [
-        "KREA_RAW_DIR"
+        "KREA_DENSE_MEMORY_DIR"
       ],
       "route": "explicit model-proof workflow"
     },
@@ -213991,17 +213991,17 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_memory_phases@6247d726fcbfeb047305ba51feb907e4e3425016c3487f25a9195e2b1b6eb127"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_memory_phases@782b93bab8cbc3d6253d6446a8e2b3d0cfa6d33d609e6a8bf9ee9a9f99bc774a"
     },
     "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_memory_phases",
     "hub_snapshots": [
       {
-        "environment": "KREA_RAW_DIR",
-        "pin": "krea/Krea-2-Raw@4ad9f4b627a647fad78b3dfeebb09f2654aeb494"
+        "environment": "KREA_DENSE_MEMORY_DIR",
+        "pin": "SceneWorks/krea-2-raw-mlx@b88090c79762ba34b1de23a892da239eb76962e4/bf16"
       }
     ],
     "required_environment": [
-      "KREA_RAW_DIR"
+      "KREA_DENSE_MEMORY_DIR"
     ]
   },
   {
