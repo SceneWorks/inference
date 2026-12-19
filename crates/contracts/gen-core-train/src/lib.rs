@@ -39,6 +39,12 @@ pub use qlora::{
 };
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
+/// Anima's domain-separated per-step training noise key, shared by MLX and Candle.
+pub fn anima_noise_seed(seed: u64, step: u32) -> u64 {
+    // Independent from the timestep stream and avoids the old seed+step adjacent collision.
+    technique_noise_key(seed, 0x414e_494d_415f_4e53, step, 0)
+}
+
 mod validate;
 pub use validate::*;
 

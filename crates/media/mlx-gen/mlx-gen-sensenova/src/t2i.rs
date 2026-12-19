@@ -1560,7 +1560,7 @@ impl T2iModel {
         let last_hidden = hidden.take_axis(Array::from_slice(&[s - 1], &[1]), 1)?;
         let logits = self.backbone.lm_head(&last_hidden)?;
         let vocab = logits.shape()[2];
-        let last = logits.reshape(&[vocab])?;
+        let last = logits.reshape(&[vocab])?.as_dtype(Dtype::Float32)?;
         let img_temporal = (*t.iter().max().unwrap_or(&0) + 1) as usize;
         Ok((cache, last, img_temporal))
     }
@@ -2112,7 +2112,11 @@ impl T2iModel {
         let last_hidden = hs.take_axis(Array::from_slice(&[n_img], &[1]), 1)?;
         let logits = self.backbone.lm_head(&last_hidden)?;
         let vocab = logits.shape()[2];
-        let last = logits.reshape(&[vocab])?.as_slice::<f32>().to_vec();
+        let last = logits
+            .reshape(&[vocab])?
+            .as_dtype(Dtype::Float32)?
+            .as_slice::<f32>()
+            .to_vec();
         Ok((last, t_idx + 2))
     }
 
@@ -4211,6 +4215,35 @@ mod tests {
         assert_eq!(ts.last(), Some(&1.0));
     }
 
+    #[test]
+    fn checkpoint_shift_precedence_reaches_the_step_schedule() {
+        use crate::config::MOT_8B_CONFIG;
+        let mut json: serde_json::Value = serde_json::from_str(MOT_8B_CONFIG).unwrap();
+        let shift = |json: &serde_json::Value, requested| {
+            NeoChatConfig::from_config_json(json)
+                .unwrap()
+                .inference_timestep_shift(requested, 3.0)
+        };
+        assert_eq!(shift(&json, None), 3.0);
+        json.as_object_mut().unwrap().remove("timestep_shift");
+        assert_eq!(shift(&json, None), 3.0);
+        json["timestep_shift"] = serde_json::json!(5.0);
+        assert_eq!(shift(&json, None), 5.0);
+        assert_eq!(shift(&json, Some(1.0)), 1.0);
+        let lin = Array::from_slice(&[0.0f32, 0.25, 0.5, 0.75, 1.0], &[5]);
+        for (requested, expected) in [(None, 5.0), (Some(2.0), 2.0)] {
+            let options = T2iOptions {
+                num_steps: 4,
+                timestep_shift: shift(&json, requested),
+                ..Default::default()
+            };
+            assert_eq!(
+                step_schedule(&options).unwrap(),
+                slice(&apply_time_schedule(&lin, expected).unwrap())
+            );
+        }
+    }
+
     /// F-136 (sc-11133): a folded `StepReporter` per image produces one monotone, non-restarting bar
     /// across the interleave loop — `current` offset by prior steps, `total` pinned to the grand total.
     #[test]
@@ -4323,14 +4356,23 @@ mod tests {
     #[test]
     fn smart_resize_upscales_to_min_pixels() {
         // 100×100 rounds to 96×96 (< 65536 px) → upscaled to the 256×256 bucket.
-        assert_eq!(smart_resize(100, 100, 32, 65536, 4_194_304), (256, 256));
+        assert_eq!(
+            smart_resize(100, 100, 32, 65536, 4_194_304).unwrap(),
+            (256, 256)
+        );
     }
 
     #[test]
     fn smart_resize_keeps_in_range_multiple() {
-        assert_eq!(smart_resize(512, 512, 32, 65536, 4_194_304), (512, 512));
+        assert_eq!(
+            smart_resize(512, 512, 32, 65536, 4_194_304).unwrap(),
+            (512, 512)
+        );
         // Non-multiples round to the nearest factor.
-        assert_eq!(smart_resize(500, 500, 32, 65536, 4_194_304), (512, 512));
+        assert_eq!(
+            smart_resize(500, 500, 32, 65536, 4_194_304).unwrap(),
+            (512, 512)
+        );
     }
 
     struct MockVelocityForward {

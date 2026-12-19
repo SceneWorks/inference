@@ -664,20 +664,6 @@ impl Flux2 {
         })
     }
 
-    /// Encode a prompt → `(prompt_embeds [1,512,joint], text_ids [1,512,4])`.
-    fn encode(
-        &self,
-        tokenizer: &TextTokenizer,
-        te: &Qwen3TextEncoder,
-        prompt: &str,
-    ) -> Result<(Array, Array)> {
-        let tok = tokenizer.tokenize(prompt)?;
-        let (input_ids, attention_mask) = mlx_gen::tokenizer::to_arrays(&tok);
-        let embeds = te.prompt_embeds(&input_ids, &attention_mask)?;
-        let ids = prepare_text_ids(embeds.shape()[1] as usize);
-        Ok((embeds, ids))
-    }
-
     /// Edit reference conditioning for **N** images (the fork's `prepare_reference_image_conditioning`):
     /// each image → resize → VAE-encode → crop-to-even → 2×2 patchify → BN-normalize → pack, tagged
     /// with grid ids at `t = 10 + 10·i` (the per-reference time offset), then all refs concatenated
@@ -898,30 +884,45 @@ impl Flux2 {
     ) -> Result<Option<(&'a mlx_gen::media::Image, Option<f32>)>> {
         resolve_img2img_reference(self.descriptor.id, req)
     }
+}
 
-    /// img2img init conditioning: resize → VAE-encode → NCHW → crop-to-even → center-crop/pad to the
-    /// target latent grid → 2×2 patchify → BN-normalize → pack. Returns the **clean** packed latents
-    /// `[1, lat_h·lat_w, 128]` (seed-independent — blended with the per-seed noise in `generate`).
-    /// Mirrors the fork's `_prepare_img2img_latents` (minus the noise blend); same encode chain as
-    /// `encode_reference`, plus the `_match_latent_spatial_size` step and the txt2img grid ids.
-    fn encode_init_latents(
-        &self,
-        vae: &Flux2Vae,
-        image: &mlx_gen::media::Image,
-        width: u32,
-        height: u32,
-    ) -> Result<Array> {
-        let pre = preprocess_ref_image(image, width, height)?; // NHWC [1,H,W,3]
-        let enc = vae.encode_mean(&pre)?; // NHWC [1,H/8,W/8,32]
-        let enc = enc.transpose_axes(&[0, 3, 1, 2])?; // → NCHW for the pipeline helpers
-        let enc = crop_to_even(&enc)?;
-        // Target the denoise latent grid: `latent_h·2 × latent_w·2 = H/8 × W/8`. A no-op at the
-        // standard multiple-of-16 sizes (encoded H/8 already equals the target).
-        let enc = match_latent_spatial_size(&enc, (height / 8) as i32, (width / 8) as i32)?;
-        let patchified = patchify_latents(&enc)?; // [1,128,h,w]
-        let normed = vae.bn_normalize_nchw(&patchified)?;
-        pack_latents(&normed) // [1, lat_h·lat_w, 128]
-    }
+/// Encode a prompt and build its FLUX.2 text token IDs for either normal or ControlNet routes.
+pub(crate) fn encode_prompt_with_ids(
+    tokenizer: &TextTokenizer,
+    te: &Qwen3TextEncoder,
+    prompt: &str,
+) -> Result<(Array, Array)> {
+    let tok = tokenizer.tokenize(prompt)?;
+    let (input_ids, attention_mask) = mlx_gen::tokenizer::to_arrays(&tok);
+    let embeds = te.prompt_embeds(&input_ids, &attention_mask)?;
+    let ids = prepare_text_ids(embeds.shape()[1] as usize);
+    Ok((embeds, ids))
+}
+
+/// Resize and VAE-encode an input image to the BN-normalized patchified target grid.
+/// Both img2img initialization and ControlNet pose context start with this exact chain.
+pub(crate) fn encode_conditioning_latent(
+    vae: &Flux2Vae,
+    image: &mlx_gen::media::Image,
+    width: u32,
+    height: u32,
+) -> Result<Array> {
+    let pre = preprocess_ref_image(image, width, height)?;
+    let enc = vae.encode_mean(&pre)?;
+    let enc = enc.transpose_axes(&[0, 3, 1, 2])?;
+    let enc = crop_to_even(&enc)?;
+    let enc = match_latent_spatial_size(&enc, (height / 8) as i32, (width / 8) as i32)?;
+    vae.bn_normalize_nchw(&patchify_latents(&enc)?)
+}
+
+/// Clean packed img2img init latents `[1, lat_h·lat_w, 128]`, independent of seed.
+pub(crate) fn encode_init_latents(
+    vae: &Flux2Vae,
+    image: &mlx_gen::media::Image,
+    width: u32,
+    height: u32,
+) -> Result<Array> {
+    pack_latents(&encode_conditioning_latent(vae, image, width, height)?)
 }
 
 /// Crop a NCHW latent's spatial dims down to even (the fork's `crop_to_even_spatial`), so the 2×2
@@ -985,21 +986,14 @@ pub(crate) fn resolve_img2img_reference<'a>(
     id: &str,
     req: &'a GenerationRequest,
 ) -> Result<Option<(&'a mlx_gen::media::Image, Option<f32>)>> {
-    let mut reference = None;
-    for c in &req.conditioning {
-        if let mlx_gen::Conditioning::Reference { image, strength } = c {
-            if reference.is_some() || req.source_image.is_some() {
-                return Err(Error::Msg(format!(
-                    "{id}: multiple reference images are not supported (single img2img init only)"
-                )));
-            }
-            reference = Some((image, strength.or(req.strength)));
-        }
+    let reference = mlx_gen::img2img::resolve_reference(req, id)?;
+    match (&req.source_image, reference) {
+        (Some(_), Some(_)) => Err(Error::Msg(format!(
+            "{id}: multiple reference images are not supported (single img2img init only)"
+        ))),
+        (Some(image), None) => Ok(Some((image, req.strength))),
+        (None, reference) => Ok(reference),
     }
-    if let Some(image) = &req.source_image {
-        reference = Some((image, req.strength));
-    }
-    Ok(reference)
 }
 
 impl Generator for Flux2 {
@@ -1411,15 +1405,20 @@ impl Flux2 {
         if req.cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
-        let (prompt_embeds, text_ids) = self.encode(tokenizer, &text.text_encoder, &prompt)?;
+        let (prompt_embeds, text_ids) =
+            encode_prompt_with_ids(tokenizer, &text.text_encoder, &prompt)?;
         // Classifier-free dual-forward only for the non-embedded-guidance path at guidance >1; dev
         // routes its scale through the embedded guidance embedder instead, so it never takes a
         // negative pass, and distilled klein runs at guidance 1.0 (also no negative).
         // Active NAG (CFG off) encodes its negative caption in the CFG negative's place.
         let negative = match req.active_nag() {
-            Some(nag) => Some(self.encode(tokenizer, &text.text_encoder, &nag.negative_prompt)?),
+            Some(nag) => Some(encode_prompt_with_ids(
+                tokenizer,
+                &text.text_encoder,
+                &nag.negative_prompt,
+            )?),
             None => encode_cfg_negative_with(self.variant, guidance, req, |negative| {
-                self.encode(tokenizer, &text.text_encoder, negative)
+                encode_prompt_with_ids(tokenizer, &text.text_encoder, negative)
             })?,
         };
         Ok((prompt_embeds, text_ids, negative))
@@ -1638,7 +1637,7 @@ impl Flux2 {
         // `start_step == 0`).
         let clean_init = match &img2img {
             Some((image, _)) if start_step > 0 => {
-                Some(self.encode_init_latents(vae, image, phase0_w, phase0_h)?)
+                Some(encode_init_latents(vae, image, phase0_w, phase0_h)?)
             }
             _ => None,
         };
@@ -1905,10 +1904,8 @@ impl Flux2Render<'_> {
         )?;
         match ref_plan {
             Some(plan) => ReferenceTokenConcatenator::slice_target_tokens(&out, &plan),
-            None => {
-                let idx = Array::from_slice(&(0..target_seq).collect::<Vec<i32>>(), &[target_seq]);
-                Ok(out.take_axis(&idx, 1)?)
-            }
+            None if out.shape()[1] == target_seq => Ok(out),
+            None => mlx_gen::attention::slice_axis(&out, 1, 0, target_seq),
         }
     }
 

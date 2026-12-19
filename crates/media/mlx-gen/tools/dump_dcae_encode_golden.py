@@ -28,28 +28,28 @@ import os
 import torch
 from diffusers import AutoencoderDC
 from safetensors.torch import save_file
-from _paths import hf_snapshot
+
+from _paths import fixture, hf_hub_cache
 
 SEED = 1234
 SIZE = 256
-DEFAULT_VAE_DIR = str(
-    hf_snapshot(
-        "Efficient-Large-Model/Sana_1600M_1024px_diffusers",
-        revision="d1b54936033cd7d45410ecadd692c5c502a19a38",
+OUT = fixture("mlx-gen-sana/tests/fixtures/dcae_encode_golden.safetensors")
+
+
+def default_vae_dir() -> str:
+    snapshots = (
+        hf_hub_cache()
+        / "models--Efficient-Large-Model--Sana_1600M_1024px_diffusers"
+        / "snapshots"
     )
-    / "vae"
-)
-OUT = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "mlx-gen-sana",
-    "tests",
-    "fixtures",
-    "dcae_encode_golden.safetensors",
-)
+    for vae_dir in sorted(snapshots.glob("*/vae")):
+        if (vae_dir / "config.json").is_file():
+            return str(vae_dir)
+    raise FileNotFoundError("No cached SANA VAE snapshot; set SANA_VAE_DIR to the VAE directory.")
 
 
 def main() -> None:
-    vae_dir = os.environ.get("SANA_VAE_DIR", DEFAULT_VAE_DIR)
+    vae_dir = os.environ.get("SANA_VAE_DIR") or default_vae_dir()
     vae = AutoencoderDC.from_pretrained(vae_dir, torch_dtype=torch.float32)
     vae.eval()
 

@@ -532,9 +532,9 @@ impl LlavaModel {
             .is_sequential()
             .then(crate::models::qwen35::qwen4::SmallPieces::begin);
         let mut cache = self.language.new_step_cache();
-        let logits = self
-            .language
-            .step_prefill_from_embeds(&spliced, &mut cache)?;
+        let logits = crate::decode::cancel::with_cancel_scope(cancel, || {
+            self.language.step_prefill_from_embeds(&spliced, &mut cache)
+        })?;
         let config = GenerationConfig {
             max_new_tokens,
             sampling: *params,

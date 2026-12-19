@@ -243,8 +243,9 @@ struct ExpertState {
     block_targets: Vec<Vec<BlockLoraRef>>,
     opt: TrainOptimizer,
     accumulated: Option<LoraParams>,
-    micro: u32,      // micro-steps routed to this expert so far (drives accumulation)
-    update_idx: u32, // optimizer updates applied (drives the LR schedule)
+    micro: u32,        // micro-steps routed to this expert so far (drives accumulation)
+    resume_micro: u32, // count at restore; earlier unflushed gradients are absent
+    update_idx: u32,   // optimizer updates applied (drives the LR schedule)
     /// Epic 2123 (sc-24827): this expert's adapter-noise RNG seed — the same per-expert seed its
     /// factors were initialised from, so the two experts draw independent weight/gradient noise.
     noise_seed: u64,
@@ -773,6 +774,7 @@ impl WanMoeTrainer {
                 opt,
                 accumulated: None,
                 micro: 0,
+                resume_micro: 0,
                 update_idx: 0,
                 noise_seed: seed,
                 total_updates,
@@ -794,25 +796,43 @@ impl WanMoeTrainer {
         // --- resume (F-125): restore each expert's own optimizer + factors from its own snapshot ---
         let mut start_step: u32 = 0;
         if cfg.resume {
-            let mut resumed = false;
-            for st in &mut states {
-                let rstem = resume_stem(&stem, st.suffix);
-                if let Some((snapshot, _)) = checkpoint::find_latest_resume(&req.output_dir, &rstem)
-                {
+            let suffixes: Vec<&str> = states.iter().map(|st| st.suffix).collect();
+            if let Some((step, paths)) =
+                matching_resume_snapshots(&req.output_dir, &stem, &suffixes)?
+            {
+                // Select the complete same-step set before loading any of the expert states. A
+                // corrupt bundle aborts this local training attempt before an expert runs.
+                for (st, snapshot) in states.iter_mut().zip(paths) {
                     let (loaded, meta) = checkpoint::load_resume(&snapshot, &mut st.opt)?;
+                    if meta.step != step
+                        || loaded.len() != st.params.len()
+                        || st.params.iter().any(|(key, expected)| {
+                            loaded
+                                .get(key)
+                                .is_none_or(|value| value.shape() != expected.shape())
+                        })
+                    {
+                        return Err(mlx_gen::Error::Msg(format!(
+                            "wan resume: {} checkpoint does not match the shared step {step} or expected factor surface",
+                            st.suffix
+                        )));
+                    }
                     st.params = loaded;
                     st.update_idx = meta.update_idx;
-                    start_step = meta.step; // shared: every expert is snapshotted at the same global step
-                    resumed = true;
                 }
-            }
-            if resumed {
-                // Each expert's `micro` is per-expert (steps routed to it), so it is NOT the global
-                // step — replay the deterministic selection to restore it exactly (same rule as the loop).
+                start_step = step;
+                // Each expert's micro-step clock is independent. The unflushed gradients from the
+                // prior attempt do not exist, so anchor its next denominator at this restored clock.
                 for s in 1..=start_step {
                     states[expert_index(s, dual)].micro += 1;
                 }
-                eprintln!("[F-125] wan resuming from step {start_step}");
+                for st in &mut states {
+                    st.resume_micro = st.micro;
+                }
+                on_progress(TrainingProgress::Resuming {
+                    step: start_step,
+                    total: cfg.steps,
+                });
             }
         }
 
@@ -967,7 +987,12 @@ impl WanMoeTrainer {
                 // flush is usually a partial window (cfg.steps % accum != 0); dividing by `accum`
                 // down-scaled that update (halved effective LR on the tail). Mirrors the z-image/lens
                 // F-069 fix. (z-image/lens port of sc-9097's shared floor.)
-                flush_expert_update(st, cfg, accum_window(st.micro, accum))?;
+                let window = mlx_gen::gen_core::train::schedule::actual_accumulation_window(
+                    st.micro,
+                    st.resume_micro,
+                    accum,
+                );
+                flush_expert_update(st, cfg, window)?;
             }
 
             on_progress(TrainingProgress::Training {
@@ -1079,7 +1104,12 @@ impl WanMoeTrainer {
         // (the run only saves below when `steps_run > 0`).
         for st in &mut states {
             if st.accumulated.is_some() {
-                flush_expert_update(st, cfg, accum_window(st.micro, accum))?;
+                let window = mlx_gen::gen_core::train::schedule::actual_accumulation_window(
+                    st.micro,
+                    st.resume_micro,
+                    accum,
+                );
+                flush_expert_update(st, cfg, window)?;
             }
         }
 
@@ -1117,17 +1147,6 @@ impl WanMoeTrainer {
             steps: steps_run,
             final_loss: last_loss,
         })
-    }
-}
-
-/// Grad-accumulation averaging window for a flush fired after `micro` accumulated micro-steps:
-/// the full `accum` on a window boundary, else the in-window remainder (always ≥ 1 — a flush only
-/// fires with at least one pending micro-step). Pure; pinned by the `accum_window_math` test.
-fn accum_window(micro: u32, accum: u32) -> u32 {
-    if micro.is_multiple_of(accum) {
-        accum
-    } else {
-        micro % accum
     }
 }
 
@@ -1347,6 +1366,30 @@ fn resume_stem(stem: &str, suffix: &str) -> String {
     } else {
         format!("{stem}-{suffix}")
     }
+}
+
+/// Find either no resume snapshot or one exact same-step set covering every selected expert.
+/// A partially written latest snapshot pair may never silently advance only one expert.
+fn matching_resume_snapshots(
+    dir: &Path,
+    stem: &str,
+    suffixes: &[&str],
+) -> Result<Option<(u32, Vec<std::path::PathBuf>)>> {
+    let snapshots: Vec<_> = suffixes
+        .iter()
+        .map(|suffix| checkpoint::find_latest_resume(dir, &resume_stem(stem, suffix)))
+        .collect();
+    let Some(step) = snapshots.iter().flatten().next().map(|(_, step)| *step) else {
+        return Ok(None);
+    };
+    let mut paths = Vec::with_capacity(snapshots.len());
+    for (suffix, snapshot) in suffixes.iter().zip(snapshots) {
+        match snapshot {
+            Some((path, saved_step)) if saved_step == step => paths.push(path),
+            _ => return Err(mlx_gen::Error::Msg(format!("wan resume: missing or mismatched {suffix} expert snapshot at shared step {step}; all experts must resume together"))),
+        }
+    }
+    Ok(Some((step, paths)))
 }
 
 /// Write each expert's adapter (the MoE high/low pair, or a single dense file). `step = Some` writes
@@ -1888,12 +1931,13 @@ fn still_subject_weight(
 #[cfg(test)]
 mod tests {
     use super::{
-        accum_window, canvas_stride, descriptor_i2v_14b, descriptor_t2v_14b, descriptor_ti2v_5b,
-        expert_index, expert_item_index, largest_bucket, preflight_projection, CANVAS_MAX_SIDE,
+        canvas_stride, descriptor_i2v_14b, descriptor_t2v_14b, descriptor_ti2v_5b, expert_index,
+        expert_item_index, largest_bucket, matching_resume_snapshots, preflight_projection,
+        CANVAS_MAX_SIDE,
     };
     use crate::config::WanModelConfig;
     use mlx_gen::gen_core::{BucketSchedule, ResolutionBucket, TrainingConfig};
-    use mlx_gen::train::dataset::bucket_edges;
+    use mlx_gen::train::{checkpoint, dataset::bucket_edges};
 
     /// The pre-bucket single-resolution walk: one bucket at the legacy resolution.
     fn one_bucket(n: usize) -> BucketSchedule {
@@ -2089,20 +2133,81 @@ mod tests {
     /// F-017: pins the grad-accum averaging-window math — the full `accum` on a window boundary,
     /// the in-window remainder on a partial (final-step / loop-exit tail) flush.
     #[test]
+    fn resume_requires_both_experts_at_the_same_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let suffixes = ["low_noise", "high_noise"];
+        assert!(matching_resume_snapshots(dir.path(), "adapter", &suffixes)
+            .unwrap()
+            .is_none());
+        let low = dir
+            .path()
+            .join(checkpoint::resume_snapshot_filename("adapter-low_noise", 2));
+        let high = dir.path().join(checkpoint::resume_snapshot_filename(
+            "adapter-high_noise",
+            2,
+        ));
+        std::fs::write(&low, b"fixture").unwrap();
+        assert!(matching_resume_snapshots(dir.path(), "adapter", &suffixes).is_err());
+        std::fs::write(&high, b"fixture").unwrap();
+        assert_eq!(
+            matching_resume_snapshots(dir.path(), "adapter", &suffixes)
+                .unwrap()
+                .unwrap(),
+            (2, vec![low, high])
+        );
+        std::fs::write(
+            dir.path().join(checkpoint::resume_snapshot_filename(
+                "adapter-high_noise",
+                3,
+            )),
+            b"fixture",
+        )
+        .unwrap();
+        assert!(matching_resume_snapshots(dir.path(), "adapter", &suffixes).is_err());
+    }
+
+    #[test]
     fn accum_window_math() {
         // No accumulation: every flush is a 1-window.
-        assert_eq!(accum_window(1, 1), 1);
-        assert_eq!(accum_window(7, 1), 1);
+        assert_eq!(
+            mlx_gen::gen_core::train::schedule::actual_accumulation_window(1, 0, 1),
+            1
+        );
+        assert_eq!(
+            mlx_gen::gen_core::train::schedule::actual_accumulation_window(7, 0, 1),
+            1
+        );
         // Boundary flushes: the full window.
-        assert_eq!(accum_window(2, 2), 2);
-        assert_eq!(accum_window(4, 2), 2);
-        assert_eq!(accum_window(6, 3), 3);
+        assert_eq!(
+            mlx_gen::gen_core::train::schedule::actual_accumulation_window(2, 0, 2),
+            2
+        );
+        assert_eq!(
+            mlx_gen::gen_core::train::schedule::actual_accumulation_window(4, 0, 2),
+            2
+        );
+        assert_eq!(
+            mlx_gen::gen_core::train::schedule::actual_accumulation_window(6, 0, 3),
+            3
+        );
         // Partial tail flushes — the F-017 shapes (dual, steps=6, accum=2: each expert sees 3
         // micro-steps = one full window + a pending 1-step tail).
-        assert_eq!(accum_window(3, 2), 1);
-        assert_eq!(accum_window(5, 2), 1);
-        assert_eq!(accum_window(7, 3), 1);
-        assert_eq!(accum_window(8, 3), 2);
+        assert_eq!(
+            mlx_gen::gen_core::train::schedule::actual_accumulation_window(3, 0, 2),
+            1
+        );
+        assert_eq!(
+            mlx_gen::gen_core::train::schedule::actual_accumulation_window(5, 0, 2),
+            1
+        );
+        assert_eq!(
+            mlx_gen::gen_core::train::schedule::actual_accumulation_window(7, 0, 3),
+            1
+        );
+        assert_eq!(
+            mlx_gen::gen_core::train::schedule::actual_accumulation_window(8, 0, 3),
+            2
+        );
     }
 }
 

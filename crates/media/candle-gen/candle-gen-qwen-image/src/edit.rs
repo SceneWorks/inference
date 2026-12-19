@@ -1217,11 +1217,10 @@ impl QwenEdit {
         let resolved_pag = resolve_edit_pag(req.pag.as_ref())?;
         crate::record_pag_policy("qwen_image_edit/pag", resolved_pag.as_ref());
         let resolved_nag = resolve_edit_nag(req)?;
-        if references.is_empty() {
-            return Err(CandleError::Msg(
-                "qwen edit: at least one reference image is required".to_owned(),
-            ));
-        }
+        gen_core_family::qwen_image_edit::validate_edit_reference_count(
+            "qwen edit",
+            references.len(),
+        )?;
         *candle_gen::lock_recover(&self.stream_cancel) = req.cancel.clone();
         let memory = req.memory.unwrap_or_default();
         let stage_residency = req.stage_residency || memory.stage_residency;

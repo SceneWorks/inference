@@ -975,6 +975,7 @@ mod tests {
             "wan2_2_ti2v_5b",
             "wan2_2_t2v_14b",
             "wan2_2_i2v_14b",
+            "wan2_2_vace_fun_14b",
         ] {
             assert!(
                 cuda_export.routes[route_id].memory.has_memory_behavior,

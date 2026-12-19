@@ -13,41 +13,26 @@ pub(super) fn merge_one(
     normalize: fn(&str) -> String,
     report: &mut WanLoraReport,
 ) -> Result<()> {
-    let lw = Weights::from_file(&spec.path)?;
+    let prepared = PreparedWanAdapter::load(spec)?;
+    let lw = &prepared.weights;
     // Adapter factors are lazy too: read them at load so neither the fold nor the first forward
     // waits on the safetensors reads (sc-24245; the SDXL/LTX adapter loaders' precedent).
     lw.materialize()?;
-    if spec.kind == AdapterKind::Lokr || is_lokr(&lw) {
-        // LoKr (sc-2393 — net-new; the reference Wan path is LoRA-only) merges through the same
-        // in-place weight fold, with the delta reconstructed from Kronecker factors instead of B·A.
-        return merge_one_lokr(w, &lw, spec.scale, normalize, report);
-    }
-    // Third-party LyCORIS (sc-3671): `lokr_*` / `hada_*` keys WITHOUT a `networkType=lokr` stamp
-    // (kohya / ai-toolkit / lycoris-lib). `is_lokr` (peft) is handled above, so reaching here means
-    // third-party; reconstruct per-module and merge like the peft path.
-    if is_lokr_keys(&lw) {
-        return merge_one_lokr_thirdparty(w, &lw, spec.scale, normalize, report);
-    }
-    if is_loha_keys(&lw) {
-        return merge_one_loha_thirdparty(w, &lw, spec.scale, normalize, report);
+    match prepared.family {
+        WanAdapterFamily::Lokr if prepared.peft_lokr => {
+            return merge_one_lokr(w, lw, spec.scale, normalize, report)
+        }
+        WanAdapterFamily::Lokr => {
+            return merge_one_lokr_thirdparty(w, lw, spec.scale, normalize, report)
+        }
+        WanAdapterFamily::Loha => {
+            return merge_one_loha_thirdparty(w, lw, spec.scale, normalize, report)
+        }
+        WanAdapterFamily::Lora => {}
     }
 
     // Group factors by normalized module path.
-    let mut groups: BTreeMap<String, LoraParts> = BTreeMap::new();
-    for key in lw.keys().map(str::to_string).collect::<Vec<_>>() {
-        let Some((stem, role)) = SUFFIXES
-            .iter()
-            .find_map(|(suf, role)| key.strip_suffix(suf).map(|s| (s, *role)))
-        else {
-            continue; // not a LoRA factor key (base weight / bundled extra) — ignore.
-        };
-        let parts = groups.entry(normalize(stem)).or_default();
-        match role {
-            Role::Down => parts.down = Some(lw.require(&key)?.clone()),
-            Role::Up => parts.up = Some(lw.require(&key)?.clone()),
-            Role::Alpha => parts.alpha = Some(read_scalar_alpha(lw.require(&key)?, &key)?),
-        }
-    }
+    let groups = group_lora_factors(lw, normalize)?;
 
     // PEFT/diffusers `save_lora_adapter` files carry no per-target `.alpha` tensor — `lora_alpha`/`r`
     // (+ per-module overrides) live in the `lora_adapter_metadata` header blob (sc-5513). `None` for a

@@ -22,8 +22,6 @@ use crate::array::host_i32;
 use crate::attention::{AttentionOp, AttnMask, AttnPolicy};
 use crate::exec_policy::MlxExecPolicy;
 use crate::nn::{gelu_exact, gelu_quick, TokenEmbedding};
-use crate::quant::DEFAULT_GROUP_SIZE;
-use crate::towers::t5::quantize_token_embedding;
 use crate::weights::{join, Weights};
 use crate::{Error, Result};
 use gen_core::exec_policy::ExecPolicy as _;
@@ -478,8 +476,8 @@ impl ClipTextTower {
     /// Quantize every projection (and optionally token/position embeddings, as FLUX does).
     pub fn quantize(&mut self, bits: i32, quantize_embeddings: bool) -> Result<()> {
         if quantize_embeddings {
-            quantize_token_embedding(&mut self.token_embedding, bits, DEFAULT_GROUP_SIZE)?;
-            quantize_token_embedding(&mut self.position_embedding, bits, DEFAULT_GROUP_SIZE)?;
+            self.token_embedding.quantize(bits, true)?;
+            self.position_embedding.quantize(bits, true)?;
         }
         for layer in &mut self.layers {
             for proj in layer.projections_mut() {
@@ -558,16 +556,11 @@ impl ClipTextTower {
         attention_mask: Option<&[i32]>,
         hooks: &dyn ClipQuantumHooks,
     ) -> Result<ClipTextOutput> {
-        let sh = input_ids.shape();
-        let (b, n) = (sh[0], sh[1]);
+        let vocab = embedding_rows(&self.token_embedding, self.cfg.vocab_size);
+        let max_pos = embedding_rows(&self.position_embedding, self.cfg.max_length);
+        let (b, n) = validate_input_ids(input_ids, vocab, max_pos)?;
         let (dim, tok_dtype) =
             embedding_width_and_dtype(&self.token_embedding, self.cfg.model_dims);
-        let max_pos = embedding_rows(&self.position_embedding, self.cfg.max_length);
-        if n > max_pos {
-            return Err(Error::Msg(format!(
-                "clip text: sequence length {n} exceeds max_position_embeddings ({max_pos})"
-            )));
-        }
 
         let _quantum_scope = hooks.open_scope()?;
 
@@ -683,6 +676,50 @@ fn embedding_width_and_dtype(emb: &TokenEmbedding, fallback_dim: i32) -> (i32, D
     }
 }
 
+/// Validate the public raw token input before any native embedding gather. Preserve integer
+/// token dtypes, including HF's i64, without narrowing an out-of-range 64-bit token to i32.
+fn validate_input_ids(input_ids: &Array, vocab: i32, max_pos: i32) -> Result<(i32, i32)> {
+    let [batch, length] = input_ids.shape() else {
+        return Err(Error::Msg(format!(
+            "clip text: expected rank-2 token IDs, got {:?}",
+            input_ids.shape()
+        )));
+    };
+    if *batch <= 0 || *length <= 0 {
+        return Err(Error::Msg(
+            "clip text: token batch and sequence must be nonempty".into(),
+        ));
+    }
+    if *length > max_pos {
+        return Err(Error::Msg(format!(
+            "clip text: sequence length {length} exceeds max_position_embeddings ({max_pos})"
+        )));
+    }
+    if !matches!(
+        input_ids.dtype(),
+        Dtype::Int8
+            | Dtype::Int16
+            | Dtype::Int32
+            | Dtype::Int64
+            | Dtype::Uint8
+            | Dtype::Uint16
+            | Dtype::Uint32
+            | Dtype::Uint64
+    ) {
+        return Err(Error::Msg("clip text: token IDs must be integers".into()));
+    }
+    let ids = input_ids.as_dtype(Dtype::Int64)?.reshape(&[-1])?;
+    let values = ids
+        .try_as_slice::<i64>()
+        .map_err(|error| Error::Msg(format!("clip text: unreadable token IDs: {error}")))?;
+    if let Some(id) = values.iter().find(|&&id| id < 0 || id >= i64::from(vocab)) {
+        return Err(Error::Msg(format!(
+            "clip text: token ID {id} is outside vocabulary 0..{vocab}"
+        )));
+    }
+    Ok((*batch, *length))
+}
+
 fn embedding_rows(emb: &TokenEmbedding, fallback_rows: i32) -> i32 {
     match emb {
         TokenEmbedding::Dense(w) => w.shape()[0],
@@ -774,6 +811,20 @@ fn last_argmax(ids: &[i32]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_clip_token_ids_are_checked_before_embedding() {
+        assert_eq!(
+            validate_input_ids(&Array::from_slice(&[0i64, 99], &[1, 2]), 100, 16).unwrap(),
+            (1, 2)
+        );
+        for id in [-1i64, 100, (1i64 << 32) + 1] {
+            assert!(validate_input_ids(&Array::from_slice(&[id], &[1, 1]), 100, 16).is_err());
+        }
+        assert!(validate_input_ids(&Array::from_slice(&[u64::MAX], &[1, 1]), 100, 16).is_err());
+        assert!(validate_input_ids(&Array::from_slice(&[1i32], &[1]), 100, 16).is_err());
+        assert!(validate_input_ids(&Array::from_slice(&[1f32], &[1, 1]), 100, 16).is_err());
+    }
+
     use super::*;
 
     #[test]

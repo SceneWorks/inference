@@ -229,6 +229,7 @@ pub struct SenseNova {
     descriptor: ModelDescriptor,
     tokenizer: mlx_gen::tokenizer::TextTokenizer,
     model: T2iModel,
+    config: NeoChatConfig,
     /// The 8-step distilled variant — selects the distilled generation defaults (8 NFE, CFG 1.0).
     fast: bool,
     memory_strategy: gen_core::MemoryProviderContract,
@@ -839,6 +840,7 @@ fn load_inner(spec: &LoadSpec, fast: bool) -> Result<SenseNova> {
         descriptor: descriptor_for(id),
         tokenizer,
         model,
+        config: cfg,
         fast,
         memory_strategy: crate::memory_strategy::validated_memory_strategy_contract_with_artifact(
             id,
@@ -891,7 +893,9 @@ impl SenseNova {
             cfg_scale: req.guidance.unwrap_or(def_guidance),
             img_cfg_scale: image_cfg_scale(req),
             num_steps: req.steps.unwrap_or(def_steps) as usize,
-            timestep_shift: req.scheduler_shift.unwrap_or(DEFAULT_TIMESTEP_SHIFT),
+            timestep_shift: self
+                .config
+                .inference_timestep_shift(req.scheduler_shift, DEFAULT_TIMESTEP_SHIFT),
             seed,
             attention_score_budget: req
                 .memory
@@ -1209,7 +1213,7 @@ fn validate_dims_and_steps(id: &str, req: &GenerationRequest) -> Result<()> {
 /// [`gen_core_family::sensenova_u1::source_image_size`], the one the NAG price reads.
 fn image_to_chw01(img: &Image) -> Result<Array> {
     let (in_w, in_h) = (img.width as i32, img.height as i32);
-    let (out_h, out_w) = gen_core_family::sensenova_u1::source_image_size(img.width, img.height);
+    let (out_h, out_w) = gen_core_family::sensenova_u1::source_image_size(img.width, img.height)?;
     // Resize (bicubic, PIL-faithful) → f32 HWC in [0,255].
     let hwc = resize_bicubic_u8(
         &img.pixels,
@@ -1646,7 +1650,7 @@ mod tests {
         // The encode resizes a 64² source to the 512² floor the price reads.
         let encoded = image_to_chw01(&source(64)).unwrap();
         assert_eq!(encoded.shape(), &[3, 512, 512]);
-        assert_eq!(source_image_size(64, 64), (512, 512));
+        assert_eq!(source_image_size(64, 64).unwrap(), (512, 512));
     }
 
     /// A reserved marker in the stored NAG negative prompt is refused only when NAG is active.

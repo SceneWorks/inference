@@ -45,7 +45,7 @@ pub fn fixture_revision(revision: &str) -> &str {
 ///   which are the registered `MemoryRegistration::contract` for `wan_2_2` on both lanes. Minting a
 ///   second string here would give one manifest cell two production identities.
 /// * The VACE routes are sealed from an artifact *receipt* rather than a tier-suffixed snapshot;
-///   the manifest ships them no q4/q8/bf16 ladder, so there is no per-tier cell to name.
+///   VACE-Fun has a calibration coordinate for each supported MLX numeric tier and the dense Candle route.
 ///
 /// The tier this keys on is **proven against the artifact**, not requested: `repository_revision`
 /// refuses a root whose `snapshots/<rev>/<tier>` suffix disagrees with the selected tier (and
@@ -87,6 +87,12 @@ pub(super) fn a14b_cell_tokens(
     let route_token = match route {
         WanI2vRoute::T2v14b => "wan2-2-t2v-a14b",
         WanI2vRoute::I2v14b => "wan2-2-i2v-a14b",
+        WanI2vRoute::VaceFun
+            if tier.precision == Precision::Bf16
+                && (backend == WanI2vBackend::Mlx || tier.quant.is_none()) =>
+        {
+            "wan2-2-vace-fun-14b"
+        }
         WanI2vRoute::Ti2v5b | WanI2vRoute::Vace | WanI2vRoute::VaceFun => return None,
     };
     // The backend token is load-bearing: both lanes seal the same route from *different*
@@ -132,22 +138,20 @@ pub fn weights_free_calibration_fingerprint(
 /// no filesystem at all, which is the whole point: weights-free contract derivation runs when weights
 /// are unavailable.
 ///
-/// Only the two A14B routes are served. Ti2V-5B's weights-free fixture belongs to the per-crate
-/// `memory_strategy` modules that own its production identity, and the VACE routes register no
-/// memory strategy at all, so answering for either here would publish a second fixture for a cell
-/// that already has one.
+/// The two A14B routes and supported VACE-Fun cells are served. Ti2V-5B's
+/// weights-free fixture belongs to the per-crate `memory_strategy` modules.
 pub fn weights_free_contract(
     provider_id: &str,
     backend: WanI2vBackend,
     spec: &LoadSpec,
 ) -> gen_core::Result<MemoryProviderContract> {
     let route = WanI2vRoute::for_provider(provider_id)?;
-    if !matches!(route, WanI2vRoute::T2v14b | WanI2vRoute::I2v14b) {
+    let tier = tier(spec, backend)?;
+    if a14b_cell_tokens(route, backend, tier).is_none() {
         return Err(gen_core::Error::Unsupported(format!(
             "{provider_id}: this authority publishes no weights-free contract for it"
         )));
     }
-    let tier = tier(spec, backend)?;
     let mut contract = contract(
         provider_id,
         route,
@@ -168,7 +172,8 @@ pub fn a14b_public_mode_key(route: WanI2vRoute) -> Option<&'static str> {
     match route {
         WanI2vRoute::T2v14b => Some("text_to_video"),
         WanI2vRoute::I2v14b => Some("image_to_video"),
-        WanI2vRoute::Ti2v5b | WanI2vRoute::Vace | WanI2vRoute::VaceFun => None,
+        WanI2vRoute::VaceFun => Some("replace_person"),
+        WanI2vRoute::Ti2v5b | WanI2vRoute::Vace => None,
     }
 }
 
@@ -210,11 +215,16 @@ pub fn validate_weights_free_context(
     };
     let tier = tier(spec, backend)?;
     let geometry = context.geometry;
-    let expected_references = u32::from(route == WanI2vRoute::I2v14b);
+    let carrier_ok = match route {
+        WanI2vRoute::VaceFun => (1..=4).contains(&geometry.reference_count),
+        WanI2vRoute::I2v14b => geometry.reference_count == 1,
+        _ => geometry.reference_count == 0,
+    };
     if context.mode.as_key() != mode_key
         || geometry.batch != 1
-        || geometry.reference_count != expected_references
-        || context.has_reference != (expected_references > 0)
+        || !carrier_ok
+        || context.has_reference != (geometry.reference_count > 0)
+        || a14b_cell_tokens(route, backend, tier).is_none()
         || context.use_pid
         || context.has_phases
         || context.overlay.is_some()

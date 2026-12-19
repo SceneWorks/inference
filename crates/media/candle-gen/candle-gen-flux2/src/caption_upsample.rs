@@ -141,6 +141,7 @@ pub fn build_input_ids(
         None => format!("[SYSTEM_PROMPT]{system}[/SYSTEM_PROMPT][INST]{cleaned}[/INST]"),
     };
     let ids = tokenizer.encode_ids(&text, true)?;
+    gen_core_family::caption_bound::validate_flux2_upsample_tokens(ids.len(), merged_grid)?;
     Ok(match merged_grid {
         Some(grid) => expand_image_tokens(&ids, grid),
         None => ids,

@@ -133,8 +133,9 @@ impl Wan {
             return Ok(());
         }
         self.check_dense_specs()?;
-        reject_loha_on_packed(self.descriptor.id, &self.adapters)?;
-        let report = apply_wan_adapters_additive(dit, &self.adapters, MoeExpert::High)?;
+        let prepared = prepare_packed_adapters(self.descriptor.id, &self.adapters)?;
+        let report =
+            apply_prepared_wan_adapters_additive(dit, &self.adapters, MoeExpert::High, &prepared)?;
         self.finalize_report(&report)
     }
 }

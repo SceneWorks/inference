@@ -22,6 +22,7 @@
 
 use gen_core::imageops::resize_lanczos_u8;
 use gen_core::{Error, Image, Result};
+use sha2::{Digest, Sha256};
 
 /// The default openpose stick width / joint radius (`openpose_skeleton.py` default
 /// `stickwidth=4`). Shared by the keypoint limbs here and both engines' body-pose renderers, so
@@ -561,6 +562,56 @@ pub fn draw_kps(width: u32, height: u32, kps: &[(f32, f32)]) -> Result<Image> {
     })
 }
 
+/// A completed letterboxed-reference face. Retain only the host face data and its exact
+/// source/target identity; neither the original image nor its resized canvas stays resident.
+#[derive(PartialEq, Eq)]
+struct ReferenceFaceKey {
+    source_size: (u32, u32),
+    canvas_size: (u32, u32),
+    digest: [u8; 32],
+}
+
+/// The most recent successful identity extraction for an InstantID model instance. A batch of
+/// angles or poses shares its reference face, but a different image or canvas must be detected
+/// independently. The caller clears the cache when it replaces the face-analysis weights.
+pub struct ReferenceFaceCache<F> {
+    entry: Option<(ReferenceFaceKey, F)>,
+}
+
+impl<F> Default for ReferenceFaceCache<F> {
+    fn default() -> Self {
+        Self { entry: None }
+    }
+}
+
+impl<F: Clone> ReferenceFaceCache<F> {
+    /// Use the exact same letterbox and detector on a miss as a single-image request. Failed
+    /// detection is never cached. Comparing content rather than a pointer also handles a caller
+    /// that changes an `Image` in place between requests.
+    pub fn prepare<E: From<Error>>(
+        &mut self,
+        reference: &Image,
+        width: u32,
+        height: u32,
+        detect: impl FnOnce(&Image) -> std::result::Result<F, E>,
+    ) -> std::result::Result<F, E> {
+        let key = ReferenceFaceKey {
+            source_size: (reference.width, reference.height),
+            canvas_size: (width, height),
+            digest: Sha256::digest(&reference.pixels).into(),
+        };
+        if let Some((cached, face)) = &self.entry {
+            if cached == &key {
+                return Ok(face.clone());
+            }
+        }
+        let canvas = letterbox(reference, width, height)?;
+        let face = detect(&canvas)?;
+        self.entry = Some((key, face.clone()));
+        Ok(face)
+    }
+}
+
 /// Resize `image` keeping aspect (PIL LANCZOS) and center-pad onto a black `width × height` canvas —
 /// the sc-2009 kps-distortion rule (the control image must share the output aspect). Mirrors the
 /// vendored `_letterbox`.
@@ -770,6 +821,63 @@ pub fn view_angle_kps(angle: &str, side: u32) -> Option<[(f32, f32); 5]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_face_cache_reuses_only_identical_source_and_canvas() {
+        let mut cache = ReferenceFaceCache::default();
+        let mut reference = Image {
+            width: 2,
+            height: 2,
+            pixels: vec![127; 12],
+        };
+        let mut detections = 0;
+        let mut detect = |canvas: &Image| -> Result<(u32, u32, u32)> {
+            detections += 1;
+            Ok((canvas.width, canvas.height, detections))
+        };
+        for _ in 0..11 {
+            assert_eq!(
+                cache.prepare(&reference, 4, 4, &mut detect).unwrap(),
+                (4, 4, 1)
+            );
+        }
+        assert_eq!(
+            cache.prepare(&reference, 4, 8, &mut detect).unwrap(),
+            (4, 8, 2)
+        );
+        reference.width = 1;
+        reference.height = 4;
+        assert_eq!(
+            cache.prepare(&reference, 4, 8, &mut detect).unwrap(),
+            (4, 8, 3)
+        );
+        reference.pixels[0] = 1;
+        assert_eq!(
+            cache.prepare(&reference, 4, 8, &mut detect).unwrap(),
+            (4, 8, 4)
+        );
+        assert_eq!(detections, 4);
+    }
+
+    #[test]
+    fn reference_face_cache_does_not_cache_a_failed_detection() {
+        let mut cache = ReferenceFaceCache::default();
+        let reference = Image {
+            width: 1,
+            height: 1,
+            pixels: vec![0; 3],
+        };
+        let failed = cache.prepare(&reference, 2, 2, |_| -> Result<u32> {
+            Err(Error::Msg("face absent".into()))
+        });
+        assert!(failed.is_err());
+        assert_eq!(
+            cache
+                .prepare(&reference, 2, 2, |_| -> Result<u32> { Ok(3) })
+                .unwrap(),
+            3
+        );
+    }
 
     /// F-092: `hline` fills exactly the inclusive `[xl, xr]` span at row `y` (no clamping of its own),
     /// and no-ops when `xl > xr`. Confirms the in-bounds contract the doc now puts on the caller.

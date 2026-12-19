@@ -1860,6 +1860,7 @@ pub(crate) fn route_for_id(provider_id: &str) -> gen_core::Result<gen_core::Rout
     match provider_id {
         MODEL_ID_T2V_14B => Ok(route_t2v_14b()),
         MODEL_ID_I2V_14B => Ok(route_i2v_14b()),
+        crate::model_vace_fun::MODEL_ID_VACE_FUN => Ok(crate::model_vace_fun::route()),
         _ => Err(gen_core::Error::Unsupported(format!(
             "{provider_id}: unknown Wan A14B route"
         ))),

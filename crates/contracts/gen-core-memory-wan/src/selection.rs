@@ -54,6 +54,12 @@ pub(super) fn selection_receipt_digest(selection: &MemorySelection) -> String {
         }
         None => hash.update([0]),
     }
+    // Preserve existing receipts for selections with no explicit staging control.
+    // The tagged suffix binds the optional independent staging lever.
+    if let Some(stage) = parameters.stage_residency {
+        hash.update(b"stage_residency");
+        hash.update([u8::from(stage)]);
+    }
     format!("{:x}", hash.finalize())
 }
 
@@ -404,7 +410,9 @@ pub fn selection_from_request(
     let selection = MemorySelection {
         strategy,
         parameters: MemoryStrategyParameters {
-            stage_residency: None,
+            stage_residency: (memory.stage_residency
+                && !request_contract.engages(strategy, MemoryStrategy::StagedResidency))
+            .then_some(true),
             decode_tile_edge: memory.decode_tile_edge,
             decode_overlap: memory.decode_overlap,
             attention_chunk_size: memory.attention_chunk_size,

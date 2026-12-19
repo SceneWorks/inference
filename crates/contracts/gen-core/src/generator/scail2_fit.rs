@@ -534,7 +534,8 @@ impl Scail2FitProfile {
         }
         let steps = req.steps.unwrap_or(40);
         // The published Candle dpm++ alias uses native UniPC; MLX uses its own 2M solver.
-        let mlx_dpmpp = backend == Scail2FitBackend::Mlx && req.sampler.as_deref() == Some("dpm++");
+        let mlx_dpmpp = backend == Scail2FitBackend::Mlx
+            && matches!(req.sampler.as_deref(), Some("dpmpp_2m" | "dpm++"));
         // The calibrated scheduler has bounded order-2 model history after step four.
         // Host schedule arrays are separate (native f64/f32 sigma/timestep buffers, phase
         // receipt and construction temporaries); allow eight f64 nodes per step and endpoint.
@@ -1061,6 +1062,11 @@ mod tests {
         let active = profile(Scail2FitBackend::Mlx, &spec, &different)
             .price(std::slice::from_ref(&row))
             .unwrap();
+        different.sampler = Some("dpmpp_2m".into());
+        let canonical = profile(Scail2FitBackend::Mlx, &spec, &different)
+            .price(std::slice::from_ref(&row))
+            .unwrap();
+        assert_eq!(canonical.unified_bytes, active.unified_bytes);
         assert_eq!(
             active.unified_bytes,
             row.gross_unified_bytes + 41 * 64 + 12 * 6240 * 16 * 4 * 10 + 5 * 4

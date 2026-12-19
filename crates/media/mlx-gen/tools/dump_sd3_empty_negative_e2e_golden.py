@@ -16,7 +16,7 @@ NCHW->NHWC, *255) reproduces the same RGB8. Also captured: the empty-negative un
 conditioning for an optional tighter chaos-free A/B.
 
 Gitignored output (derives from licensed weights + needs a torch env). Run from the mflux fork venv:
-    cd "$MFLUX_REPO" && .venv-0312/bin/python $MLX_GEN_DIR/tools/dump_sd3_empty_negative_e2e_golden.py
+    python tools/dump_sd3_empty_negative_e2e_golden.py
 
 Requires: `pip install diffusers transformers torch` + the licensed
 `stabilityai/stable-diffusion-3.5-large` snapshot in the HF cache (or set MODEL_ID below to a local
@@ -50,9 +50,9 @@ pipe.to(DEVICE)
 # Capture the empty-negative uncond conditioning (pooled + context) for the optional tighter A/B.
 with torch.no_grad():
     (
-        prompt_embeds,
+        _,
         neg_embeds,
-        pooled_embeds,
+        _,
         neg_pooled_embeds,
     ) = pipe.encode_prompt(
         prompt=PROMPT,

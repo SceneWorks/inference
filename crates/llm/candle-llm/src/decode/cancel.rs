@@ -41,6 +41,11 @@ pub fn with_cancel_scope<T>(cancel: &CancelFlag, forward: impl FnOnce() -> Resul
     forward()
 }
 
+/// The active prefill request, for a layer runner that accepts an explicit cancellation flag.
+pub(crate) fn current_cancel() -> Option<CancelFlag> {
+    PREFILLING.with_borrow(Clone::clone)
+}
+
 /// [`Error::Canceled`] once the request this thread runs is canceled. Only for the places between
 /// two pieces of one forward: a forward that fails leaves its cache unfinished, and a decode step,
 /// which is one piece, ends a canceled request with what it generated.

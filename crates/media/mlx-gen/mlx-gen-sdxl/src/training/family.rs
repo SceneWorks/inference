@@ -1261,9 +1261,10 @@ pub fn train_family<H: SdxlFamilyHooks>(
             params = loaded;
             start_step = meta.step;
             update_idx = meta.update_idx;
-            eprintln!(
-                "[F-125] {label} resuming from step {start_step} (optimizer update {update_idx})"
-            );
+            on_progress(TrainingProgress::Resuming {
+                step: start_step,
+                total: cfg.steps,
+            });
         }
     }
 
@@ -1313,11 +1314,9 @@ pub fn train_family<H: SdxlFamilyHooks>(
             // down-scaled that update (halved effective LR on the tail) for BOTH the SDXL and
             // Kolors trainers. Mirrors z-image/lens F-069. (When step%accum==0 the window is the
             // full `accum`.)
-            let window = if step % accum == 0 {
-                accum
-            } else {
-                step % accum
-            };
+            let window = mlx_gen::gen_core::train::schedule::actual_accumulation_window(
+                step, start_step, accum,
+            );
             let avg = average_grads(
                 accumulated
                     .take()

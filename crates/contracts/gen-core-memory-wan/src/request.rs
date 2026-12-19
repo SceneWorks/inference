@@ -206,6 +206,36 @@ pub(super) fn bridge_control_clip(
     Ok(clip)
 }
 
+/// Populate the registered weights-free VACE-Fun positive-control fixture with
+/// the same ordered carrier and sampling fields the public route admits.
+pub fn bind_vace_fun_behavior_fixture(fixture: &mut gen_core::MemoryBehaviorFixture) {
+    let request = &mut fixture.request;
+    request.video_mode = Some(format!("replace_person@{}", "a".repeat(64)).into());
+    request.steps = Some(2);
+    request.seed = Some(16402);
+    let frame = gen_core::Image {
+        width: request.width,
+        height: request.height,
+        pixels: vec![0; (request.width * request.height * 3) as usize],
+    };
+    let frames = fixture.context.geometry.frames as usize;
+    let mut conditioning = vec![Conditioning::ControlClip {
+        frames: vec![frame.clone(); frames],
+        mask: vec![frame; frames],
+        masking_strength: 1.0,
+        start_frame: 0,
+        mode: gen_core::ReplacementMode::FaceOnly,
+    }];
+    conditioning.extend(request.conditioning.drain(..).map(|entry| match entry {
+        Conditioning::Reference { image, .. } => Conditioning::Reference {
+            image,
+            strength: None,
+        },
+        other => other,
+    }));
+    request.conditioning = conditioning;
+}
+
 pub(super) fn replace_person_carrier(
     request: &GenerationRequest,
 ) -> gen_core::Result<(gen_core::ControlClipRef<'_>, Vec<&gen_core::Image>)> {

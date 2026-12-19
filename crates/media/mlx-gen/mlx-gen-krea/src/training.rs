@@ -447,12 +447,7 @@ impl KreaRawTrainer {
         let stem = adapter_stem(&req.file_name, "lora");
         // --- resume (F-125): continue from the latest snapshot of THIS adapter in output_dir, if any ---
         let start =
-            LoopStart::fresh(opt, params).resume_latest(cfg, &req.output_dir, &stem, |meta| {
-                eprintln!(
-                    "[F-125] resuming from step {} (optimizer update {})",
-                    meta.step, meta.update_idx
-                )
-            })?;
+            LoopStart::fresh(opt, params).resume_latest(cfg, &req.output_dir, &stem, |_| {})?;
 
         // sc-2127: which cached (item, bucket) latent each step trains on (round-robin over items for
         // a single bucket — the pre-bucket order; a seeded per-epoch shuffle otherwise).

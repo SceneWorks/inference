@@ -131,7 +131,7 @@ pub fn upsample_prompt(
     let sampling = UpsampleSampling {
         temperature,
         top_p: 1.0,
-        max_new_tokens,
+        max_new_tokens: max_new_tokens.min(MAX_NEW_TOKENS_CAP),
         seed,
     };
     let generated = encoder.generate_from_embeds(&embeds, EOS_TOKEN_ID, sampling, cancel)?;
@@ -166,6 +166,10 @@ pub fn build_upsample_input_ids(
     // `add_special_tokens = true` → the tokenizer's post-processor prepends `<s>` (BOS), matching the
     // chat template's `{{ bos_token }}` (and the existing dev prompt-embeds path).
     let ids = tokenizer.encode_ids(&text, true)?;
+    gen_core_family::caption_bound::validate_flux2_upsample_tokens(
+        ids.len(),
+        merged_grid.map(|(h, w)| (h.max(0) as usize, w.max(0) as usize)),
+    )?;
     match merged_grid {
         Some(grid) => Ok(expand_pixtral_image_tokens(&ids, grid)),
         None => Ok(ids),
