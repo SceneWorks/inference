@@ -21,6 +21,8 @@ HEADER = {"dev": "7ae3673a1ec39ace021c3b816c07dc548e45966f74baca32f6dc4dfe8dcc12
           "distilled": "4e7dc8ce86a0367fade5f968eb3388fc5b276b5568f6bc4776d8d85ebfcdc47f"}
 CASE = {"dev": "ltx25-packed-q4-blackwell-dev-v1", "distilled": "ltx25-packed-q4-blackwell-v1"}
 BUILD_FEATURES = "cuda,terminal-quant-measurement"
+# The native proof retires the live snapshot before releasing device allocations.
+LIVE_CUDA_POOL_PROOF = "cuda-pool.live.json"
 HUB_ENV = "LTX25_PROOF_HUB_ROOT"
 STAGE1 = {"dev": 30, "distilled": 8}
 SCHEDULE = {"dev": "ebd978a8584cd008a7e91be4bd2069fac1335e88fc2ea723ea89ea00ce872d5c",

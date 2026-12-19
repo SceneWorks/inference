@@ -415,7 +415,9 @@ class TerminalTests(unittest.TestCase):
                     output.mkdir()
                     (output / "stdout.log").write_text("SGA_LTX_MEMORY_PHASE adapter-start 1000\n", encoding="utf-8")
                     if fails:
+                        (output / ltx.LIVE_CUDA_POOL_PROOF).write_text("{}", encoding="utf-8")
                         raise ValueError("child-footprint: owned tree exceeded child cap")
+                    (output / "cuda-pool.json").write_text("{}", encoding="utf-8")
 
                 replacements = [
                     (comparison.proof, "require_host", None),
@@ -430,7 +432,7 @@ class TerminalTests(unittest.TestCase):
                     (comparison.source_pair, "build", (Path("base.exe"), build.copy())),
                     (comparison.subprocess, "run", SimpleNamespace(stdout="preflight")),
                     (ltx, "preflight", None),
-                    (comparison, "sample_limits", {"stdout.log": 1024}),
+                    (comparison, "sample_limits", {"stdout.log": 1024, "cuda-pool.json": 4096}),
                     (comparison, "read_sample", {}),
                 ]
                 mocks = {name: stack.enter_context(patch.object(owner, name, return_value=value))
@@ -448,17 +450,21 @@ class TerminalTests(unittest.TestCase):
                 mocks["run"].assert_called_once()
                 warmup.assert_called_once()
                 self.assertEqual(warmup.call_args.args[2].name, "warmup-base")
+                self.assertEqual(warmup.call_args.kwargs["cuda_pool_proof_name"], ltx.LIVE_CUDA_POOL_PROOF)
                 receipt_path = args.output / "receipt.json"
                 receipt = comparison.load_json(receipt_path)
                 self.assertFalse(receipt["accepted"])
                 self.assertEqual(receipt["diagnostic_completed"], not fails)
-                self.assertEqual(set(receipt["files"]), {"warmup-base.stdout.log"})
+                pool_leaf = ltx.LIVE_CUDA_POOL_PROOF if fails else "cuda-pool.json"
+                self.assertEqual(set(receipt["files"]), {"warmup-base.stdout.log", f"warmup-base.{pool_leaf}"})
                 self.assertNotIn("comparison_result", receipt)
                 comparison.verify(args, contract, ltx)
                 for invalid in (dict(receipt, accepted=True), dict(receipt, comparison_result={}),
                                 dict(receipt, arms={"head": build})):
                     receipt_path.write_text(json.dumps(invalid), encoding="utf-8")
-                    with self.assertRaisesRegex(ValueError, "unscored and baseline-only"):
+                    expected = ("unexpected terminal artifact position" if fails and invalid["accepted"]
+                                else "unscored and baseline-only")
+                    with self.assertRaisesRegex(ValueError, expected):
                         comparison.verify(args, contract, ltx)
                 wrong_base = dict(receipt, arms={"base": dict(build, revision="f" * 40)})
                 receipt_path.write_text(json.dumps(wrong_base), encoding="utf-8")

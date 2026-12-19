@@ -36,6 +36,7 @@ fn retain_pool(output: &Path) -> Result<String> {
         &hex[20..]
     );
     assert!(uuid.eq_ignore_ascii_case(&env::var("CUDA_VISIBLE_DEVICES")?));
+    device.synchronize()?;
     let pool = proof_pool::snapshot(0)?.ok_or("CUDA scoped proof pool was not installed")?;
     assert_eq!(
         (pool.logical_ordinal, pool.cap_bytes),
@@ -45,6 +46,7 @@ fn retain_pool(output: &Path) -> Result<String> {
                      "poolUsedBytes":pool.used_bytes,"poolUsedHighBytes":pool.used_high_bytes,
                      "poolReservedBytes":pool.reserved_bytes,"poolReservedHighBytes":pool.reserved_high_bytes});
     let pending = output.join("cuda-pool.pending");
+    let live = output.join("cuda-pool.live.json");
     let target = output.join("cuda-pool.json");
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -53,10 +55,29 @@ fn retain_pool(output: &Path) -> Result<String> {
     serde_json::to_writer(&mut file, &row)?;
     file.sync_all()?;
     drop(file);
-    assert!(!target.exists());
-    fs::rename(pending, target)?;
-    // Keep actual allocations present for the supervised Windows GPU sampler.
+    assert!(!live.exists() && !target.exists());
+    fs::rename(pending, &live)?;
+    // Keep actual allocations present for the supervised Windows GPU sampler. Once the sampled
+    // pool snapshot becomes historical, move the same immutable bytes out of the live probe's
+    // path before the pipeline drops. The supervisor still checks the device and process during
+    // teardown, but must not compare a historical reserved count to the released allocation.
     std::thread::sleep(std::time::Duration::from_millis(3500));
+    // Windows may briefly deny the rename while the sampler has the file open. The allocations
+    // remain live until the exact same receipt is archived, or the proof fails normally.
+    let rename_deadline = Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match fs::rename(&live, &target) {
+            Ok(()) => break,
+            Err(error)
+                if (error.kind() == std::io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(32))
+                    && Instant::now() < rename_deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     Ok(uuid)
 }
 

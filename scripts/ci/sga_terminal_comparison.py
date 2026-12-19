@@ -513,6 +513,9 @@ def execute(args, contract, profile):
             policy, ran = bound["policy"], bound["ran"]
             receipt["physical_claim"] = claim
             options = {"retain_windows_footprint": True} if diagnostic == WAN_MEMORY_DIAGNOSTIC else {}
+            live_pool = getattr(profile, "LIVE_CUDA_POOL_PROOF", None)
+            if cuda and live_pool is not None:
+                options["cuda_pool_proof_name"] = live_pool
             for name, arm in samples:
                 binary, arm_env = executables[arm]
                 run = work / name
@@ -526,7 +529,10 @@ def execute(args, contract, profile):
                     observations[name] = read_sample(name, run, profile, ran)
                 finally:
                     unverified = () if name in observations else profile_artifacts
-                    receipt["files"].update(collect_sample(name, run, limits, artifact, work, skip=unverified))
+                    retained = limits
+                    if name not in observations and cuda and live_pool is not None:
+                        retained = {**limits, live_pool: limits["cuda-pool.json"]}
+                    receipt["files"].update(collect_sample(name, run, retained, artifact, work, skip=unverified))
         if (claim.get("post_execution_verified") is not True
                 or profile.staged_assets(variant, model_hub, stage=False) != (snapshot, receipt["assets"])):
             raise ValueError("terminal physical release or staged model asset identity changed")
@@ -572,6 +578,12 @@ def verify(args, contract, profile):
     limits = sample_limits(profile, contract["policy"])
     samples = sample_schedule(contract["request"])
     allowed = {f"{name}.{leaf}": cap for name, _ in samples for leaf, cap in limits.items()}
+    live_pool = getattr(profile, "LIVE_CUDA_POOL_PROOF", None)
+    if (live_pool is not None and "cuda-pool.json" in limits
+            and not receipt["accepted"] and receipt.get("diagnostic_completed") is not True):
+        # A failed child may have published the still-live marker but not archived it. Keep it
+        # separately named for diagnosis; it never satisfies the completed sample's final proof.
+        allowed.update({f"{name}.{live_pool}": limits["cuda-pool.json"] for name, _ in samples})
     if {item.name for item in args.output.iterdir()} != {"receipt.json", *receipt["files"]}:
         raise ValueError("unexpected terminal upload files")
     for name, item in receipt["files"].items():
