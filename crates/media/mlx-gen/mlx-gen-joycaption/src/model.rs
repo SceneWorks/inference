@@ -198,11 +198,8 @@ impl Captioner for JoyCaption {
             tool_calls: Vec::new(),
         };
 
-        // The provider polls its own `core_llm::CancelFlag`; bridge the gen-core flag onto it. F-157:
-        // mirror on EVERY stream event (not only `Token`) and once up front, so a cancel arriving
-        // during the SigLIP vision-encode + Llama prefill (the slowest phase, before any token is
-        // streamed) is honored there rather than only at token 1.
-        let core_cancel = core_llm::CancelFlag::new();
+        // gen-core and core-llm share the same cancellation type. The provider must see a request
+        // cancellation before any stream event, including during vision encoding and prefill.
         let request = TextLlmRequest {
             messages: vec![user],
             sampling: Sampling {
@@ -217,28 +214,16 @@ impl Captioner for JoyCaption {
             },
             max_new_tokens: req.sampling.max_new_tokens,
             seed: req.sampling.seed,
-            cancel: core_cancel.clone(),
+            cancel: req.cancel.clone(),
             ..Default::default()
         };
 
-        let gen_cancel = req.cancel.clone();
-        let bridge_cancel = core_cancel;
-        // Mirror once before the provider runs so a cancel requested between the entry check and here
-        // is visible to the provider's first (prefill) cancel poll.
-        if gen_cancel.is_cancelled() {
-            bridge_cancel.cancel();
-        }
         // One progress step per generated token, `total` = the token budget (the same shape the
         // candle captioner reports): downstream per-token hooks and UI progress see every token,
         // not just a start/end pair.
         let total = req.sampling.max_new_tokens;
         let mut produced = 0u32;
         let mut on_event = |ev: StreamEvent| {
-            // Mirror on every event the provider emits (prefill/progress as well as tokens), so a
-            // cancel during vision-encode/prefill trips the provider's flag before token 1.
-            if gen_cancel.is_cancelled() {
-                bridge_cancel.cancel();
-            }
             if let StreamEvent::Token { .. } = ev {
                 produced += 1;
                 on_progress(Progress::Step {
@@ -307,6 +292,46 @@ mod tests {
             prompt: "Write a short caption.".to_owned(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn cancellation_reaches_the_provider_before_any_stream_event() {
+        struct CancelDuringPrefill {
+            descriptor: core_llm::TextLlmDescriptor,
+            caller: mlx_gen::CancelFlag,
+        }
+        impl TextLlm for CancelDuringPrefill {
+            fn descriptor(&self) -> &core_llm::TextLlmDescriptor {
+                &self.descriptor
+            }
+
+            fn validate(&self, _: &TextLlmRequest) -> core_llm::Result<()> {
+                Ok(())
+            }
+
+            fn generate(
+                &self,
+                req: &TextLlmRequest,
+                _: &mut dyn FnMut(StreamEvent),
+            ) -> core_llm::Result<core_llm::TextLlmOutput> {
+                assert!(!req.cancel.is_cancelled());
+                self.caller.cancel();
+                assert!(req.cancel.is_cancelled());
+                Err(core_llm::Error::Canceled)
+            }
+        }
+        let req = request();
+        let captioner = JoyCaption {
+            descriptor: descriptor(),
+            provider: Box::new(CancelDuringPrefill {
+                descriptor: mlx_llm::joycaption::descriptor(),
+                caller: req.cancel.clone(),
+            }),
+        };
+        assert!(matches!(
+            captioner.caption(&req, &mut |_| panic!("no token progress expected")),
+            Err(Error::Canceled)
+        ));
     }
 
     #[test]
