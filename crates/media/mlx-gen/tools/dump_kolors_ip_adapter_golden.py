@@ -16,18 +16,20 @@ torch-checkable components so the Rust port can isolate each:
 
 Also bundles `image` (raw u8 reference, f32 [0,1] [H,W,3]) for the Rust preprocess check.
 
-Run: ~/repos/mflux/.venv-0312/bin/python tools/dump_kolors_ip_adapter_golden.py
-Output (gitignored): tools/golden/kolors_ip_adapter_golden.safetensors
+Run in a CPU reference environment: python tools/dump_kolors_ip_adapter_golden.py
+Output: mlx-gen-kolors/tests/fixtures/kolors_ip_adapter_golden.safetensors
 """
 
+import argparse
 import math
 from pathlib import Path
 
-import mlx.core as mx
 import numpy as np
 import torch
 import torch.nn as nn
 from PIL import Image as PILImage
+from safetensors import safe_open
+from safetensors.torch import save_file
 
 from _paths import fixture, hf_hub_cache
 
@@ -137,43 +139,53 @@ def clip_preprocess(pixels: np.ndarray) -> np.ndarray:
 
 @torch.no_grad()
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=Path(fixture('mlx-gen-kolors/tests/fixtures/kolors_ip_adapter_golden.safetensors')))
+    args = parser.parse_args()
+    torch.set_num_threads(2)
     snap = snapshot()
     pixels = make_ref_pixels()
     nchw = clip_preprocess(pixels)
 
-    enc = CLIPVisionModelWithProjection.from_pretrained(snap / "image_encoder", torch_dtype=torch.float32)
+    enc, loading = CLIPVisionModelWithProjection.from_pretrained(
+        snap / "image_encoder", torch_dtype=torch.float32, local_files_only=True,
+        output_loading_info=True,
+    )
+    for kind in ("missing_keys", "unexpected_keys", "mismatched_keys", "error_msgs"):
+        if loading.get(kind):
+            raise ValueError(f"vision checkpoint {kind}: {loading[kind]}")
+    enc.eval()
     out = enc(torch.tensor(nchw), output_hidden_states=True)
     penultimate = out.hidden_states[-2]  # [1,577,1024]
 
-    # Load the Resampler weights from image_proj.* and run.
+    # Load only the Resampler tensors. The separately learned cross-attention tensors do
+    # not participate in the component reference.
     ip_path = snap / "ip_adapter_plus_general.safetensors"
-    from safetensors.torch import load_file
-    sd = load_file(str(ip_path))
-    image_proj = {k[len("image_proj.") :]: v for k, v in sd.items() if k.startswith("image_proj.")}
+    with safe_open(ip_path, framework="pt", device="cpu") as source:
+        image_proj = {
+            key.removeprefix("image_proj."): source.get_tensor(key)
+            for key in source.keys() if key.startswith("image_proj.")
+        }
     resampler = Resampler(
         dim=2048, depth=4, dim_head=64, heads=12, num_queries=16, embedding_dim=1024, output_dim=2048
     ).to(torch.float32)
-    missing, unexpected = resampler.load_state_dict(image_proj, strict=False)
-    print("resampler load: missing", missing, "unexpected", unexpected)
+    resampler.load_state_dict(image_proj, strict=True)
+    resampler.eval()
     tokens = resampler(penultimate.float())  # [1,16,2048]
 
-    def nhwc(t):
-        return mx.array(t.permute(0, 2, 3, 1).contiguous().cpu().numpy().astype(np.float32))
-
-    def arr(t):
-        return mx.array(t.detach().cpu().numpy().astype(np.float32))
-
     tensors = {
-        "image": mx.array(pixels.astype(np.float32) / 255.0),  # [H,W,3] in [0,1]
-        "pixels": nhwc(torch.tensor(nchw)),  # [1,336,336,3]
-        "penultimate": arr(penultimate),  # [1,577,1024]
-        "tokens": arr(tokens),  # [1,16,2048]
+        "image": torch.from_numpy(pixels.astype(np.float32) / 255.0),
+        "pixels": torch.from_numpy(nchw).permute(0, 2, 3, 1).contiguous(),
+        "penultimate": penultimate.detach().cpu().contiguous(),
+        "tokens": tokens.detach().cpu().contiguous(),
     }
-    mx.eval(list(tensors.values()))
-    meta = {"crop": str(CROP), "h": str(H), "w": str(W)}
-    out_path = fixture("tools/golden/kolors_ip_adapter_golden.safetensors")
-    mx.save_safetensors(out_path, tensors, metadata=meta)
-    print(f"wrote {out_path}")
+    meta = {
+        "crop": str(CROP), "h": str(H), "w": str(W),
+        "reference": "Kwai-Kolors/Kolors-IP-Adapter-Plus@5c72aa86cd8d9d23ff406d293c5473820e09e1d9",
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, args.output, metadata=meta)
+    print(f"wrote {args.output}")
     print(f"  penultimate {tuple(tensors['penultimate'].shape)} tokens {tuple(tensors['tokens'].shape)}")
 
 

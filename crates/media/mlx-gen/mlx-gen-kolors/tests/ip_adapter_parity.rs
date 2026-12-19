@@ -2,8 +2,8 @@
 //!
 //! `#[ignore]`d: the explicit model proof stages `Kwai-Kolors/Kolors-IP-Adapter-Plus` at
 //! `5c72aa86cd8d9d23ff406d293c5473820e09e1d9`, which contains both safetensors files, and the
-//! Kolors BF16 product snapshot for the wiring proof. The component reference remains the
-//! separately generated `tools/dump_kolors_ip_adapter_golden.py` golden. Gates isolate
+//! Kolors BF16 product snapshot for the wiring proof. The component reference is the committed CPU golden reproducible with
+//! `tools/dump_kolors_ip_adapter_golden.py`. Gates isolate
 //! each component, then verify the wiring:
 //!
 //!  - **preprocess**: `preprocess_clip_image_sized(image, 336)` matches the dumped CLIP `pixels`.
@@ -31,7 +31,7 @@ use mlx_rs::{Array, Dtype};
 
 const GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../tools/golden/kolors_ip_adapter_golden.safetensors"
+    "/tests/fixtures/kolors_ip_adapter_golden.safetensors"
 );
 
 fn kolors_snapshot() -> PathBuf {
@@ -89,10 +89,11 @@ fn golden_image(g: &Weights) -> Image {
 }
 
 #[test]
-#[ignore = "needs the Kolors-IP-Adapter-Plus snapshot + tools/golden/kolors_ip_adapter_golden.safetensors"]
+#[ignore = "needs the pinned Kolors-IP-Adapter-Plus snapshot and committed component reference"]
 fn kolors_ip_components_match_reference() {
     let snap = ip_snapshot();
-    let g = Weights::from_file(GOLDEN).expect("generate the component golden using tools/dump_kolors_ip_adapter_golden.py and the pinned safetensors snapshot");
+    let g = Weights::from_file(GOLDEN)
+        .expect("missing committed Kolors IP-Adapter component reference");
 
     // ---- preprocess ----
     let image = golden_image(&g);

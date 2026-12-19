@@ -204227,14 +204227,14 @@
     "execution_role": "direct",
     "backend": "mlx",
     "device_binding": "runtime-stream",
-    "fixture_identity": "Exact staged Kolors IP-Adapter safetensors and separately generated local numerical golden",
+    "fixture_identity": "Exact staged image encoder and IP-Adapter safetensors with committed independent CPU tensor reference",
     "configuration_source": "body-local construction (preserved verbatim)",
     "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
     "cargo_features": [
       "model-inference-proof"
     ],
     "route_metadata": {
-      "ignore_reason": "needs the Kolors-IP-Adapter-Plus snapshot + tools/golden/kolors_ip_adapter_golden.safetensors",
+      "ignore_reason": "needs the pinned Kolors-IP-Adapter-Plus snapshot and committed component reference",
       "env_gates": [],
       "route": "preexisting #[ignore] manual workflow (env-gated); run with --ignored --nocapture per the crate's documented command"
     },
@@ -204249,8 +204249,8 @@
     },
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs",
     "input_contract": {
-      "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs::ip_adapter_parity::kolors_ip_components_match_reference@557f7031f6974a4ccbabd0969c0202b7a5f0bb59c283d17b0054b9e29eedd262",
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs::ip_adapter_parity::kolors_ip_components_match_reference@fdc7fd7c0b270f410fc20d3ab8277d0bb770b4c5ebd8201c9894217c68393783",
       "requirements": [
         {
           "slot": "external-file-weight-collections",
@@ -204306,7 +204306,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs",
     "input_contract": {
       "fixture_kind": "mixed",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs::ip_adapter_parity::kolors_ip_scale0_is_base@557f7031f6974a4ccbabd0969c0202b7a5f0bb59c283d17b0054b9e29eedd262",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/ip_adapter_parity.rs::ip_adapter_parity::kolors_ip_scale0_is_base@fdc7fd7c0b270f410fc20d3ab8277d0bb770b4c5ebd8201c9894217c68393783",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -204475,7 +204475,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::attention_chunking_is_measured_against_the_rung_two_top@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::attention_chunking_is_measured_against_the_rung_two_top@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -204556,7 +204556,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::attention_chunking_is_measured_at_the_unet_seam@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::attention_chunking_is_measured_at_the_unet_seam@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "external-file-weight-collections",
@@ -204615,7 +204615,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::decode_tile_mechanism_sweep@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::decode_tile_mechanism_sweep@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -204696,7 +204696,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::every_advertised_tier_loads_and_publishes_the_ladder@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::every_advertised_tier_loads_and_publishes_the_ladder@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -204777,7 +204777,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::layerwise_decode_clears_the_bar_across_the_advertised_output_range@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::layerwise_decode_clears_the_bar_across_the_advertised_output_range@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -204858,7 +204858,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::layerwise_decode_is_priced_at_the_request_level@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::layerwise_decode_is_priced_at_the_request_level@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -204939,7 +204939,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::rung_four_preconditions_fail_closed_on_real_weights@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::rung_four_preconditions_fail_closed_on_real_weights@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -205020,7 +205020,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::staged_residency_bounds_the_request_peak_and_preserves_output@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::staged_residency_bounds_the_request_peak_and_preserves_output@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -205101,7 +205101,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_cadence_flatness_condition_is_checked_not_assumed@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_cadence_flatness_condition_is_checked_not_assumed@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -205182,7 +205182,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_end_to_end_reassembly_reproduces_the_real_generate_peak@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_end_to_end_reassembly_reproduces_the_real_generate_peak@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -205263,7 +205263,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_full_ladder_renders_under_a_memory_cap@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_full_ladder_renders_under_a_memory_cap@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -205344,7 +205344,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_published_window_domain_is_enforced_and_reachable_on_the_production_path@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_published_window_domain_is_enforced_and_reachable_on_the_production_path@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -205425,7 +205425,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_rejected_rungs_are_refused_by_the_production_path@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_rejected_rungs_are_refused_by_the_production_path@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -205506,7 +205506,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_rung_four_saving_is_the_whole_transformer_block_weight_set@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_rung_four_saving_is_the_whole_transformer_block_weight_set@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -205560,6 +205560,103 @@
     "package": "mlx-gen-kolors",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "memory_ladder_real_weights::the_rung_four_stream_replays_an_installed_ip_adapter",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Pinned Kolors q4 and IP-Adapter-Plus snapshots; fixed source-generated reference and resident/windowed replay parity",
+    "configuration_source": "Exact q4 source and pinned upstream IP-Adapter-Plus; original single resident/windowed correctness pair",
+    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "needs pinned Kolors q4 and Kolors-IP-Adapter-Plus snapshots (set KOLORS_IP_REPLAY_Q4 and KOLORS_IP_ADAPTER)",
+      "env_gates": [
+        "KOLORS_IP_REPLAY_Q4"
+      ],
+      "route": "preexisting #[ignore] manual workflow (env-gated); run with --ignored --nocapture per the crate's documented command"
+    },
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_rung_four_stream_replays_an_installed_ip_adapter@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
+      "requirements": [
+        {
+          "slot": "chatglm3-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "external-directory-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "external-file-weight-collections",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 6,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "optional-packed-marker",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/mlx-gen/src/quant.rs::packed_quant_bits_at::std::fs::read@3186"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case",
+          "when": "external-present"
+        }
+      ]
+    },
+    "required_environment": [
+      "KOLORS_IP_ADAPTER",
+      "KOLORS_IP_REPLAY_Q4"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "KOLORS_IP_ADAPTER",
+        "pin": "Kwai-Kolors/Kolors-IP-Adapter-Plus@5c72aa86cd8d9d23ff406d293c5473820e09e1d9"
+      },
+      {
+        "environment": "KOLORS_IP_REPLAY_Q4",
+        "pin": "SceneWorks/kolors-mlx@aadbd49f53b66a33ef1be09384eac409cbc44061/q4"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-kolors",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "memory_ladder_real_weights::the_text_encoder_window_bounds_the_conditioning_bearing_cell",
     "execution_role": "direct",
     "backend": "mlx",
@@ -205587,7 +205684,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_text_encoder_window_bounds_the_conditioning_bearing_cell@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_text_encoder_window_bounds_the_conditioning_bearing_cell@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -205668,7 +205765,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_text_encoder_window_scope_cannot_move_the_request_peak@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::the_text_encoder_window_scope_cannot_move_the_request_peak@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
@@ -205749,7 +205846,7 @@
     "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
     "input_contract": {
       "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::transformer_window_sweep_and_streamed_output_identity@7b68fae0795661258b7cc66fb0d4f3a5effafc082dc553f6d331c60c83fd58a7",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::transformer_window_sweep_and_streamed_output_identity@c8535668f0bc5297731cb2430030f42a136e5e860c7e7d10cab2807f1627e0d1",
       "requirements": [
         {
           "slot": "chatglm3-tokenizer",
