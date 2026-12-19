@@ -93,7 +93,7 @@ use std::sync::Arc;
 
 use candle_gen::candle_core::{Result, Tensor};
 use candle_gen::quant::{
-    ActPrecision, AdaptLinear, Nvfp4Context, Nvfp4Fallback, Nvfp4Linear, Nvfp4Regime, NVFP4_BLOCK,
+    ActPrecision, AdaptLinear, Nvfp4Context, Nvfp4Fallback, Nvfp4Linear, Nvfp4Regime,
     NVFP4_K_ALIGN, NVFP4_N_ALIGN,
 };
 
@@ -455,13 +455,13 @@ pub struct Nvfp4Capability {
 /// [`candle_gen::logical_weights::nvfp4_layout_is_native`], which answers the same question for a
 /// checkpoint's already-stored grid.
 ///
-/// The two differ in exactly one place and it matters: `Nvfp4Tensor::pack` pads the contraction to
-/// [`NVFP4_BLOCK`] (16), and `Nvfp4Linear`'s shape gate then tests that **padded** width against
-/// [`NVFP4_K_ALIGN`] (32). So `in_features = 48` is eligible while `in_features = 16` is not, and
-/// reading the raw `cols` here would have disagreed with the layer it is predicting.
+/// The dense packer pads the contraction to [`NVFP4_K_ALIGN`] (32). The resulting width is always
+/// valid when it is nonzero and representable. Output rows still require native alignment.
 pub fn dense_shape_is_fp4_eligible(rows: usize, cols: usize) -> bool {
-    let cols_padded = cols.div_ceil(NVFP4_BLOCK) * NVFP4_BLOCK;
-    cols_padded.is_multiple_of(NVFP4_K_ALIGN) && rows.is_multiple_of(NVFP4_N_ALIGN)
+    rows > 0
+        && cols > 0
+        && cols.checked_next_multiple_of(NVFP4_K_ALIGN).is_some()
+        && rows.is_multiple_of(NVFP4_N_ALIGN)
 }
 
 impl Nvfp4Capability {

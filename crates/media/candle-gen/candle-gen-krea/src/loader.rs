@@ -2213,7 +2213,8 @@ mod tests {
     }
 
     /// The same key **with** a dense shape is answered off something real — the shape — and an
-    /// eligible `[64, 64]` grid reports `layout_native: true`, an ineligible `[64, 16]` one `false`.
+    /// eligible `[64, 64]` grid and a padded K grid report `layout_native: true`, while misaligned
+    /// output rows report `false`.
     #[test]
     fn capability_reads_layout_native_off_the_dense_shape_when_there_is_no_plan_row() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2228,10 +2229,9 @@ mod tests {
             .layout_native
         };
         assert!(cap([64, 64]), "K_pad 64 % 32 == 0 and N 64 % 16 == 0");
-        assert!(
-            !cap([64, 16]),
-            "K_pad 16 is not a multiple of NVFP4_K_ALIGN"
-        );
+        assert!(cap([64, 16]), "K pads to 32");
+        assert!(cap([64, 40]), "K pads to 64");
+        assert!(!cap([63, 40]), "N is not a multiple of 16");
     }
 
     /// **The hard refusal keeps the unsafe direction, and only the two runtime accidents soften the
