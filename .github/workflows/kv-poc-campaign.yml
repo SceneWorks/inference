@@ -177,7 +177,7 @@ jobs:
       hf_hub_override: ${{ steps.resolve.outputs.hf_hub_override }}
       runs_on: ${{ steps.resolve.outputs.runs_on }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: .github
           fetch-depth: 1
@@ -215,7 +215,7 @@ jobs:
       - name: Record the runner every later job must reuse
         id: host
         run: printf 'runner_name=%s\n' "$RUNNER_NAME" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -238,7 +238,7 @@ jobs:
       KV_HF_HUB_OVERRIDE: ${{ needs.config.outputs.hf_hub_override }}
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -271,7 +271,7 @@ jobs:
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
       KV_SOFT_BUDGET_MIN: "660"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -315,7 +315,7 @@ jobs:
       KV_A3_BITS: ${{ needs.config.outputs.a3_bits }}
       KV_SOFT_BUDGET_MIN: "60"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -360,7 +360,7 @@ jobs:
       KV_A2_ONLY_COORDINATE: ${{ needs.config.outputs.a2_only_coordinate }}
       KV_SOFT_BUDGET_MIN: "660"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -403,7 +403,7 @@ jobs:
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
       KV_SOFT_BUDGET_MIN: "60"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -450,7 +450,7 @@ jobs:
       KV_NF_ONLY_COORDINATE: ${{ needs.config.outputs.nf_only_coordinate }}
       KV_SOFT_BUDGET_MIN: "240"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -486,7 +486,7 @@ jobs:
       KV_HF_HUB_OVERRIDE: ${{ needs.config.outputs.hf_hub_override }}
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -514,7 +514,7 @@ jobs:
       KV_HF_HUB_OVERRIDE: ${{ needs.config.outputs.hf_hub_override }}
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: .github
           fetch-depth: 1
@@ -539,7 +539,7 @@ jobs:
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
       KV_SOFT_BUDGET_MIN: "360"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -580,7 +580,7 @@ jobs:
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
       KV_SOFT_BUDGET_MIN: "240"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -613,7 +613,7 @@ jobs:
       KV_EXPECTED_RUNNER: ${{ needs.probe.outputs.runner_name }}
       KV_HF_HUB_OVERRIDE: ${{ needs.config.outputs.hf_hub_override }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: .github
           fetch-depth: 1

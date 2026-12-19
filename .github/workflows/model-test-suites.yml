@@ -38,7 +38,7 @@ jobs:
       CARGO_BUILD_JOBS: '1'
       RUST_TEST_THREADS: '1'
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -112,7 +112,7 @@ jobs:
       CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG: line-tables-only
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -193,7 +193,7 @@ jobs:
       CUDA_PATH: 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'
       VCVARS: 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
