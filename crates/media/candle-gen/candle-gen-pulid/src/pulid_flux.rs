@@ -529,14 +529,82 @@ impl PulidFlux {
         context: MemoryRunContext,
         spec: &LoadSpec,
     ) -> Result<Self> {
-        let contract = crate::memory_strategy::provider_contract(paths)
+        validate_pulid_spec(paths, spec)?;
+        let (contract, memory) = crate::memory_strategy::admit_load_spec(spec, &context)
             .map_err(|error| CandleError::Msg(error.to_string()))?;
-        crate::memory_strategy::validate_context(paths, &contract, &context)
-            .map_err(|error| CandleError::Msg(error.to_string()))?;
-        let memory = contract
-            .generation_memory(&context.selection)
-            .unwrap_or_default();
         Self::load_internal(paths, memory, Some(contract), Some(context), spec)
+    }
+
+    pub(crate) fn registered_memory_contract(&self) -> Option<&MemoryProviderContract> {
+        self.memory_contract.as_ref()
+    }
+
+    pub(crate) fn registered_memory_safety_check(
+        &self,
+        context: &MemoryRunContext,
+    ) -> candle_gen::gen_core::MemorySafetyDecision {
+        use candle_gen::gen_core::{MemorySafetyDecision, MemoryStrategy};
+        match &self.memory_contract {
+            Some(contract) => crate::memory_strategy::registered_safety_check(
+                &self.loaded_spec,
+                contract,
+                context,
+            ),
+            None if context.selection.strategy == MemoryStrategy::Resident => {
+                MemorySafetyDecision::Accept
+            }
+            None => MemorySafetyDecision::Reject {
+                reason: "pulid_flux requires a load admitted with a memory context".into(),
+            },
+        }
+    }
+
+    pub(crate) fn prepare_registered_memory_execution(
+        &self,
+        context: &MemoryRunContext,
+        req: &PulidFluxRequest,
+        reference: &Image,
+        plan: Option<&RenderPlan>,
+    ) -> candle_gen::gen_core::Result<Option<candle_gen::gen_core::MemoryRunHandle<'static>>> {
+        use candle_gen::gen_core::{Error, MemoryStrategy};
+        let Some(admitted) = &self.admitted_context else {
+            return if context.selection.strategy == MemoryStrategy::Resident {
+                Ok(None)
+            } else {
+                Err(Error::Unsupported(
+                    "pulid_flux requires request-scoped load admission".into(),
+                ))
+            };
+        };
+        let contract = self.memory_contract.as_ref().ok_or_else(|| {
+            Error::Msg("pulid_flux admitted model lost its memory contract".into())
+        })?;
+        // Cold and warm executions share the same loaded artifact and admitted request.
+        let mut expected = admitted.clone();
+        expected.cache_state = context.cache_state;
+        if expected != *context {
+            return Err(Error::Unsupported(
+                "pulid_flux request memory context changed after provider load".into(),
+            ));
+        }
+        candle_gen::request_scope::admit(self.registered_memory_safety_check(context))?;
+        validate_request_geometry(
+            &context.geometry,
+            context.has_reference,
+            context.use_pid,
+            req,
+        )
+        .map_err(Error::from)?;
+        if let Some(plan) = plan {
+            self.check_plan(req, reference, plan).map_err(Error::from)?;
+        }
+        candle_gen_flux::memory_strategy::reference_backbone_execution(
+            "pulid_flux",
+            self.device.clone(),
+            contract,
+            context,
+        )
+        .map(Some)
     }
 
     fn load_internal(
