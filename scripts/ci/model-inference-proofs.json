@@ -309714,7 +309714,7 @@
     "source": "crates/llm/mlx-llm/src/gguf/convert.rs",
     "input_contract": {
       "fixture_kind": "source-defined",
-      "source_identity": "crates/llm/mlx-llm/src/gguf/convert.rs::gguf::convert::tests::full_gguf_q4_q8_conversion_reloads_at_load_time_quantization_parity@df3add1d59f9949e59ba65f55fcbebd702ec43ec6ae5ca2af14b5959684e19d8",
+      "source_identity": "crates/llm/mlx-llm/src/gguf/convert.rs::gguf::convert::tests::full_gguf_q4_q8_conversion_reloads_at_load_time_quantization_parity@27af2dd3b50383df4b360f92af3eeb2c9420f3aa3bc6de0bf75aa34dee1657cf",
       "requirements": []
     }
   },
@@ -319612,6 +319612,108 @@
     ]
   },
   {
+    "package": "candle-llm",
+    "target": "sliding_attention",
+    "target_kind": "test",
+    "fqn": "gemma2_alternating_window_matches_transformers",
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "fixture_identity": "Transformers 5.14.1 / Torch 2.12.0 deterministic gemma2, 4-token window, 12-token prompt, three cached decode steps, source fixture weights sha256=420308aa1a08a1dfac1e0e7e398bef04938267929486aab5af26515aa0c44d74",
+    "configuration_source": "crates/llm/candle-llm/tests/sliding_attention.rs::gemma2_alternating_window_matches_transformers",
+    "output_contract": "actual full-prompt and cached-step logits match direct Transformers reference; named tree refusal; exact end-only body marker",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "sliding_attention",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/llm/candle-llm/tests/sliding_attention.rs",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED gemma2_alternating_window_matches_transformers",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/llm/candle-llm/tests/sliding_attention.rs::gemma2_alternating_window_matches_transformers@53d63e9babcdd289482fb378ecb7e11d3c4d87681c9b6217017ff2f285cc8bc2",
+      "requirements": [
+        {
+          "slot": "committed-transformers-synthetic-reference-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "device_witness": "source-owned successful learned Tensor backend boundary"
+  },
+  {
+    "package": "candle-llm",
+    "target": "sliding_attention",
+    "target_kind": "test",
+    "fqn": "mistral_window_matches_transformers",
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "fixture_identity": "Transformers 5.14.1 / Torch 2.12.0 deterministic mistral, 4-token window, 12-token prompt, three cached decode steps, source fixture weights sha256=901143f9d2caec237d488ed6797a1d9a8ff0976f7a8a10f7da6cc3eb26f97d90",
+    "configuration_source": "crates/llm/candle-llm/tests/sliding_attention.rs::mistral_window_matches_transformers",
+    "output_contract": "actual full-prompt and cached-step logits match direct Transformers reference; named tree refusal; exact end-only body marker",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "sliding_attention",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/llm/candle-llm/tests/sliding_attention.rs",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED mistral_window_matches_transformers",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/llm/candle-llm/tests/sliding_attention.rs::mistral_window_matches_transformers@53d63e9babcdd289482fb378ecb7e11d3c4d87681c9b6217017ff2f285cc8bc2",
+      "requirements": [
+        {
+          "slot": "committed-transformers-synthetic-reference-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "device_witness": "source-owned successful learned Tensor backend boundary"
+  },
+  {
     "package": "mlx-llm",
     "target": "mlx_llm",
     "target_kind": "lib",
@@ -319727,5 +319829,152 @@
       "source_identity": "crates/llm/mlx-llm/src/provider/tests.rs::provider::tests::sequence_logits_streams_long_text_rows_without_materializing_full_vocab_matrix",
       "requirements": []
     }
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "sliding_attention::gemma2_alternating_window_matches_transformers",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": "Transformers 5.14.1 / Torch 2.12.0 deterministic gemma2, 4-token window, 12-token prompt, three cached decode steps, source fixture weights sha256=420308aa1a08a1dfac1e0e7e398bef04938267929486aab5af26515aa0c44d74",
+    "configuration_source": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::gemma2_alternating_window_matches_transformers",
+    "output_contract": "actual full-prompt and cached-step logits match direct Transformers reference; named tree refusal; exact end-only body marker",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/llm/mlx-llm/tests/sliding_attention.rs",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED sliding_attention::gemma2_alternating_window_matches_transformers",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::gemma2_alternating_window_matches_transformers@0e43cad45ef8a6523f0455c0b7af3246322c19c9657364a52a6fcc79706118ec",
+      "requirements": [
+        {
+          "slot": "committed-transformers-synthetic-reference-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "sliding_attention::mistral_window_matches_transformers",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": "Transformers 5.14.1 / Torch 2.12.0 deterministic mistral, 4-token window, 12-token prompt, three cached decode steps, source fixture weights sha256=901143f9d2caec237d488ed6797a1d9a8ff0976f7a8a10f7da6cc3eb26f97d90",
+    "configuration_source": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::mistral_window_matches_transformers",
+    "output_contract": "actual full-prompt and cached-step logits match direct Transformers reference; named tree refusal; exact end-only body marker",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/llm/mlx-llm/tests/sliding_attention.rs",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED sliding_attention::mistral_window_matches_transformers",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::mistral_window_matches_transformers@0e43cad45ef8a6523f0455c0b7af3246322c19c9657364a52a6fcc79706118ec",
+      "requirements": [
+        {
+          "slot": "committed-transformers-synthetic-reference-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream"
+  },
+  {
+    "package": "mlx-llm",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "sliding_attention::mistral_packed_window_matches_transformers",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": "Transformers 5.14.1 / Torch 2.12.0 deterministic Mistral with packed-reader-compatible head dimension 64, 4-token window, 33-token prompt crossing a compressed 32-token group, three cached decode steps, source fixture weights sha256=184638f314063d18d48a2924713711ae3bcbce1e4ea56ededfa7af1ed7699fe2",
+    "configuration_source": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::mistral_packed_window_matches_transformers",
+    "output_contract": "actual B8 packed Mistral attention for every layer and prompt/decode step with resident codes and no full dequantization or failed dispatch; independent windowed versus full-attention Transformer logits, unchanged dense BF16 bound; B2/B4/B8 actual packed kernel parity against the independent fp32 oracle on dequantized K/V crossing the window and group boundaries",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "source": "crates/llm/mlx-llm/tests/sliding_attention.rs",
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED sliding_attention::mistral_packed_window_matches_transformers",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/llm/mlx-llm/tests/sliding_attention.rs::sliding_attention::mistral_packed_window_matches_transformers@0e43cad45ef8a6523f0455c0b7af3246322c19c9657364a52a6fcc79706118ec",
+      "requirements": [
+        {
+          "slot": "committed-transformers-synthetic-reference-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "device_binding": "runtime-stream",
+    "expected_devices": [
+      "mlx-metal"
+    ]
   }
 ]
