@@ -1763,6 +1763,8 @@ impl MiniMaxH3 {
         if prepare_window {
             let layout = make_layout()?;
             return Ok(windows::VideoRender::conditioning(
+                task,
+                resolution.checkpoint,
                 layout,
                 context,
                 condition_rows,
@@ -2453,6 +2455,8 @@ impl MiniMaxH3 {
                 Some(Tensor::cat(&blurred_rows, 1)?.contiguous()?)
             };
             return Ok(windows::VideoRender::conditioning(
+                task,
+                resolution.checkpoint,
                 layout,
                 context,
                 condition_video,
