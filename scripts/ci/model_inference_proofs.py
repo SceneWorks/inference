@@ -351,6 +351,11 @@ def configuration_manifest_features(row: dict, root: Path) -> dict:
 
 def configuration_route(row: dict, recipe: dict) -> str:
     devices = frozenset(recipe['expected_devices'])
+    if row['package'].startswith('mlx-'):
+        if (recipe['backend'] != 'mlx' or not devices or not devices <= {'mlx-cpu', 'mlx-metal'}
+                or recipe.get('execution_lane', 'mlx') != 'mlx'):
+            raise ValueError('MLX configuration requires its actual MLX devices and macOS execution lane')
+        return 'mlx'
     if {'candle-cuda', 'candle-metal'} <= devices:
         raise ValueError('one configuration cannot span incompatible CUDA/Metal execution hosts')
     actual_backend = ('candle-cuda' if 'candle-cuda' in devices else
@@ -384,8 +389,8 @@ def validate_configurations(row: dict, *, root: Path | None = None) -> None:
         if not row['package'].startswith('candle-') or row['configuration_controls'] != []:
             raise ValueError('feature-only source configurations cannot set any environment controls')
     elif source_controls:
-        if not row['package'].startswith('candle-'):
-            raise ValueError('fixed source controls require a source-declared Candle case')
+        if not row['package'].startswith(('candle-', 'mlx-')):
+            raise ValueError('fixed source controls require a source-declared native case')
     elif not sd35:
         raise ValueError('source-flag configurations require the declared SD35 source case')
     controls = row['configuration_controls']
@@ -441,10 +446,11 @@ def validate_configurations(row: dict, *, root: Path | None = None) -> None:
                 or len(set(work)) != len(work)):
             raise ValueError('configuration requires exact nonempty printable source work scopes')
         devices = recipe['expected_devices']
+        allowed_devices = ('mlx-cpu', 'mlx-metal') if row['package'].startswith('mlx-') else ('candle-cpu', 'candle-cuda', 'candle-metal')
         if (not isinstance(devices, list) or not devices
-                or any(not isinstance(device, str) or device not in ('candle-cpu', 'candle-cuda', 'candle-metal') for device in devices)
+                or any(not isinstance(device, str) or device not in allowed_devices for device in devices)
                 or len(set(devices)) != len(devices)):
-            raise ValueError('configuration devices must be explicit actual Candle NN device sets')
+            raise ValueError('configuration devices must be an explicit actual NN device set for the selected native package')
         declared_features = features(recipe)
         if not {'model-inference-proof', row['package'] + '/model-inference-proof'}.intersection(declared_features):
             raise ValueError('configuration must explicitly enable its declared proof hooks')
