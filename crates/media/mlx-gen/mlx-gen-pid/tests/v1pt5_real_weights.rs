@@ -8,11 +8,13 @@
 //!
 //! ```text
 //! PID_V1PT5_CKPT=/path/pid_flux_2kto4k_v1pt5.safetensors \
-//!   cargo test -p mlx-gen-pid --test integration v1pt5_real_weights:: -- --ignored --nocapture
+//!   cargo test -p mlx-gen-pid --test integration v1pt5_real_weights::v1pt5_flux_loads_and_forwards -- --exact --ignored --nocapture
 //! ```
 //!
 //! The structural and numerical gates run through the explicit model inference proof workflow.
 //! The independent CPU PyTorch fixture comes from `scripts/reference/pid_v1pt5_reference.py`.
+//! The numerical case has an explicit IEEE-F32 Metal configuration; structural qualification
+//! uses the ordinary native execution settings.
 
 use mlx_gen::weights::Weights;
 use mlx_gen_pid::{PidConfig, PidNet};
@@ -85,12 +87,19 @@ fn v1pt5_flux_loads_and_forwards() {
 /// exactly match the released topology) and forwards fixed deterministic inputs.
 ///
 /// ```text
-/// PID_V1PT5_CKPT=/path/pid_flux_2kto4k_v1pt5.safetensors \
-///   cargo test -p mlx-gen-pid --test integration v1pt5_real_weights:: -- --ignored --nocapture
+/// MLX_ENABLE_TF32=0 PID_V1PT5_CKPT=/path/pid_flux_2kto4k_v1pt5.safetensors \
+///   cargo test -p mlx-gen-pid --test integration v1pt5_real_weights::v1pt5_flux_forward_matches_reference -- --exact --ignored --nocapture
 /// ```
 #[test]
-#[ignore = "needs the pinned converted PiD v1.5 flux checkpoint (PID_V1PT5_CKPT)"]
+#[ignore = "needs the pinned converted PiD v1.5 Flux checkpoint and fixed IEEE-F32 Metal configuration"]
 fn v1pt5_flux_forward_matches_reference() {
+    // NAX's default TF32 GEMM truncates F32 operands. This synthetic full-forward oracle
+    // compares the genuine same-input F32 computation to Torch, with BF16 weight storage.
+    assert_eq!(
+        std::env::var("MLX_ENABLE_TF32").as_deref(),
+        Ok("0"),
+        "select the IEEE-F32 reference configuration"
+    );
     let w = Weights::from_file(ckpt_path()).unwrap();
     let net = PidNet::from_weights(&w, "", &v1pt5_cfg()).unwrap();
 
