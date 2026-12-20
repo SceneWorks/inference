@@ -961,6 +961,24 @@ pub fn tensor_cosine(a: &Tensor, b: &Tensor) -> f64 {
     dot / (na.sqrt() * nb.sqrt() + 1e-12)
 }
 
+/// Pack explicit four-bit codes into MLX's least-significant-nibble-first u32 words.
+pub fn pack_mlx_q4(codes: &[u8]) -> Vec<u32> {
+    assert_eq!(codes.len() % 8, 0);
+    assert!(
+        codes.iter().all(|&code| code <= 0xF),
+        "Q4 fixture codes must fit in a nibble"
+    );
+    codes
+        .chunks_exact(8)
+        .map(|codes| {
+            codes
+                .iter()
+                .enumerate()
+                .fold(0u32, |word, (i, &code)| word | ((code as u32) << (4 * i)))
+        })
+        .collect()
+}
+
 /// Build the canonical MLX Q4 test fixture used by the sibling Candle providers.
 pub fn q4_packed(
     out_dim: usize,
@@ -995,10 +1013,6 @@ where
     assert_eq!(in_dim % group_size, 0);
     assert_eq!(in_dim % 8, 0);
     let codes: Vec<u8> = (0..out_dim * in_dim).map(code).collect();
-    assert!(
-        codes.iter().all(|&code| code <= 0xF),
-        "Q4 fixture codes must fit in a nibble"
-    );
     let groups_per_row = in_dim / group_size;
     let groups = out_dim * groups_per_row;
     let scales: Vec<f32> = (0..groups).map(scale).collect();
@@ -1009,14 +1023,7 @@ where
             scales[group] * codes[i] as f32 + biases[group]
         })
         .collect();
-    let words = codes
-        .chunks_exact(8)
-        .map(|codes| {
-            codes.iter().enumerate().fold(0u32, |word, (i, &code)| {
-                word | ((code as u32 & 0xF) << (4 * i))
-            })
-        })
-        .collect::<Vec<_>>();
+    let words = pack_mlx_q4(&codes);
     let dev = Device::Cpu;
     (
         Tensor::from_vec(words, (out_dim, in_dim / 8), &dev).unwrap(),

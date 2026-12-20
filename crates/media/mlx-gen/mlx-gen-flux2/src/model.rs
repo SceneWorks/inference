@@ -1815,9 +1815,16 @@ fn image_guidance(req: &GenerationRequest, has_reference: bool) -> Option<f32> {
         .ok()
         .and_then(|s| s.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite());
-    req.image_guidance
+    let selected = req
+        .image_guidance
         .or(img_guidance_debug)
-        .filter(|s| *s > 1.0 && has_reference)
+        .filter(|s| *s > 1.0 && has_reference);
+    if req.image_guidance.is_none() {
+        if let Some(value) = selected {
+            mlx_gen::gen_core::report_env_override("FLUX2_IMG_GUIDANCE", value);
+        }
+    }
+    selected
 }
 
 /// The per-request transformer forward over the joint `[txt, target, ref…]` sequence.

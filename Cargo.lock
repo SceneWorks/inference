@@ -423,6 +423,7 @@ name = "candle-audio-yue"
 version = "0.0.0"
 dependencies = [
  "candle-audio",
+ "candle-layers",
  "candle-llm",
  "candle-nn",
  "regex",
@@ -659,11 +660,9 @@ dependencies = [
  "candle-transformers",
  "image",
  "rand",
- "rand_distr",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "serde_json",
- "sha2",
  "tempfile",
  "tokenizers 0.22.2",
 ]
@@ -675,10 +674,8 @@ dependencies = [
  "candle-gen",
  "candle-gen-pid",
  "candle-llm",
- "candle-transformers",
  "image",
  "rand",
- "rand_distr",
  "safetensors 0.7.0",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
@@ -687,7 +684,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "tokenizers 0.22.2",
 ]
 
 [[package]]
@@ -930,9 +926,7 @@ version = "0.0.0"
 dependencies = [
  "candle-gen",
  "candle-llm",
- "image",
  "rand",
- "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-tokenizer",
 ]
 
@@ -963,13 +957,11 @@ dependencies = [
  "candle-llm",
  "image",
  "rand",
- "rand_distr",
  "safetensors 0.7.0",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "sceneworks-gen-core-tokenizer",
  "serde_json",
- "sha2",
  "tempfile",
 ]
 
@@ -1027,8 +1019,6 @@ dependencies = [
  "candle-gen",
  "candle-gen-wan",
  "image",
- "rand",
- "rand_distr",
  "safetensors 0.7.0",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
@@ -1036,7 +1026,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "tokenizers 0.22.2",
 ]
 
 [[package]]
@@ -1142,7 +1131,6 @@ dependencies = [
  "candle-gen-perceptual",
  "image",
  "rand",
- "rand_distr",
  "safetensors 0.7.0",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-memory-wan",
@@ -1153,7 +1141,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "tokenizers 0.22.2",
 ]
 
 [[package]]
@@ -1169,7 +1156,6 @@ dependencies = [
  "candle-transformers",
  "image",
  "rand",
- "rand_distr",
  "safetensors 0.7.0",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
@@ -1178,7 +1164,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
- "tokenizers 0.22.2",
 ]
 
 [[package]]
@@ -3127,7 +3112,7 @@ dependencies = [
 [[package]]
 name = "mlx-internal-macros"
 version = "0.25.3"
-source = "git+https://github.com/michaeltrefry/mlx-rs?rev=11d0ff7c81e628beaa548e1872db974c10529efe#11d0ff7c81e628beaa548e1872db974c10529efe"
+source = "git+https://github.com/SceneWorks/mlx-rs?rev=11d0ff7c81e628beaa548e1872db974c10529efe#11d0ff7c81e628beaa548e1872db974c10529efe"
 dependencies = [
  "darling 0.21.3",
  "itertools 0.14.0",
@@ -3185,7 +3170,7 @@ dependencies = [
 [[package]]
 name = "mlx-macros"
 version = "0.25.3"
-source = "git+https://github.com/michaeltrefry/mlx-rs?rev=11d0ff7c81e628beaa548e1872db974c10529efe#11d0ff7c81e628beaa548e1872db974c10529efe"
+source = "git+https://github.com/SceneWorks/mlx-rs?rev=11d0ff7c81e628beaa548e1872db974c10529efe#11d0ff7c81e628beaa548e1872db974c10529efe"
 dependencies = [
  "darling 0.21.3",
  "proc-macro2",
@@ -3527,7 +3512,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 [[package]]
 name = "pmetal-mlx-rs"
 version = "0.25.8"
-source = "git+https://github.com/michaeltrefry/mlx-rs?rev=11d0ff7c81e628beaa548e1872db974c10529efe#11d0ff7c81e628beaa548e1872db974c10529efe"
+source = "git+https://github.com/SceneWorks/mlx-rs?rev=11d0ff7c81e628beaa548e1872db974c10529efe#11d0ff7c81e628beaa548e1872db974c10529efe"
 dependencies = [
  "dyn-clone",
  "half",
@@ -3550,7 +3535,7 @@ dependencies = [
 [[package]]
 name = "pmetal-mlx-sys"
 version = "0.2.4"
-source = "git+https://github.com/michaeltrefry/mlx-rs?rev=11d0ff7c81e628beaa548e1872db974c10529efe#11d0ff7c81e628beaa548e1872db974c10529efe"
+source = "git+https://github.com/SceneWorks/mlx-rs?rev=11d0ff7c81e628beaa548e1872db974c10529efe#11d0ff7c81e628beaa548e1872db974c10529efe"
 dependencies = [
  "bindgen",
  "cc",
@@ -4067,6 +4052,7 @@ dependencies = [
 name = "sceneworks-gen-core-ltx"
 version = "0.1.0"
 dependencies = [
+ "image",
  "safetensors 0.4.5",
  "sceneworks-gen-core",
  "sceneworks-gen-core-tokenizer",

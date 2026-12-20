@@ -44,7 +44,7 @@
 //! *latent space* with no backend in them, so the correct candle move is to reuse them — but only
 //! once the reuse is grounded in **tensor bytes** rather than in a matching Rust type name. That
 //! grounding is recorded in `docs/migration/evidence/sc-16950-krea-candle-preview.md` and pinned by
-//! `tests::committed_fit_matches_the_mlx_source_block` plus the Krea-side provenance row
+//! the workspace preview-RGB parity guard plus the Krea-side provenance row
 //! (`candle-gen-krea/tests/preview_real_weights.rs`):
 //!
 //! * `krea/Krea-2-Turbo` @ `1161245028ef398cd0a951101b2bbf486464f841` — `vae/` SHA-256
@@ -202,17 +202,14 @@ mod tests {
 
     use super::*;
 
-    /// The fit is **reused**, not refitted: these are the epic-16624 constants transcribed verbatim
-    /// from `mlx-gen-qwen-image/src/preview.rs`. Pinned as literals here so an edit to either copy
-    /// fails rather than silently forking one latent space into two colour maps.
+    /// Check local projection shape and finiteness. Full cross-backend coefficient parity is
+    /// enforced by `scripts/check_preview_rgb_constants.py` in the workspace gate.
     #[test]
-    fn committed_fit_matches_the_mlx_source_block() {
+    fn committed_fit_has_expected_shape_and_finite_values() {
         assert_eq!(RGB_FACTORS.len(), 16);
         assert_eq!(PREVIEW_LATENT_CHANNELS, 16);
-        assert_eq!(RGB_FACTORS[0], [-0.00986379, 0.0257554, 0.211834]);
-        assert_eq!(RGB_FACTORS[6], [-0.144053, -0.167288, -0.107295]);
-        assert_eq!(RGB_FACTORS[15], [0.0448471, 0.0208121, 0.0407526]);
-        assert_eq!(RGB_BIAS, [0.406258, 0.385829, 0.287052]);
+        assert!(RGB_FACTORS.iter().flatten().all(|v| v.is_finite()));
+        assert!(RGB_BIAS.iter().all(|v| v.is_finite()));
     }
 
     /// A zero latent projects to the intercept — the mid-grey a preview opens on before any structure

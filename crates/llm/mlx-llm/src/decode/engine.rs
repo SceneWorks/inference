@@ -2346,6 +2346,8 @@ where
             position_delta,
             first,
             Some(logits),
+            None,
+            &mut controller,
             PlainState {
                 history: &mut history,
                 generated: &mut generated,
@@ -2460,15 +2462,25 @@ where
             stats.forwards += 1;
             stats.verify_steps += 1;
             let next = sampler.sample(&out.logits, &history, None)?;
-            record_phase_step(&mut stats.phase_timings, elapsed_ns(handoff_clock), 0, 0);
+            let verify_ns = elapsed_ns(handoff_clock);
+            record_phase_step(&mut stats.phase_timings, verify_ns, 0, 0);
+            let mut cost = StepCost {
+                verify_ns,
+                total_ns: verify_ns,
+                host_syncs: u64::from(!next.is_device()),
+                ..StepCost::default()
+            };
             let mut waiting = PausedProposer {
-                controller: &mut controller,
                 proposer: &mut *proposer,
                 previous_hidden: &mut previous_hidden,
                 probed: &mut probed,
                 probe_position: &mut probe_position,
             };
-            waiting.fed(target, cur, out.hidden, position)?;
+            let feed_clock = clock.as_ref().map(|c| c.now());
+            cost.host_syncs = cost
+                .host_syncs
+                .saturating_add(waiting.fed(target, cur, out.hidden, position)?);
+            cost.total_ns = cost.total_ns.saturating_add(elapsed_ns(feed_clock));
             drop(out.logits);
             let end = pipelined_steps(
                 target,
@@ -2476,6 +2488,8 @@ where
                 position_delta,
                 next,
                 None,
+                Some(cost),
+                &mut controller,
                 PlainState {
                     history: &mut history,
                     generated: &mut generated,
@@ -3527,7 +3541,6 @@ fn most_catch_up_tokens(kind: ProposerKind) -> usize {
 /// when it drafts again, and the stretch's tokens and hidden rows reach it as the unpipelined
 /// steps' do.
 struct PausedProposer<'s, P: ?Sized> {
-    controller: &'s mut AdaptiveSpeculativeController,
     proposer: &'s mut P,
     /// The row of the last token the target was fed.
     previous_hidden: &'s mut Option<Array>,
@@ -3539,14 +3552,14 @@ impl<P: ?Sized> PausedProposer<'_, P> {
     /// The target was fed `token` at RoPE position `position` and returned its hidden `row`.
     /// Nothing here waits for the device, except a draft model's hand-over, once in
     /// [`MAX_DRAFT_CATCHUP_TOKENS`] tokens.
-    fn fed<T>(&mut self, target: &T, token: i32, row: Option<Array>, position: i32) -> Result<()>
+    fn fed<T>(&mut self, target: &T, token: i32, row: Option<Array>, position: i32) -> Result<u64>
     where
         T: SpeculativeTarget + ?Sized,
         P: Proposer<T>,
     {
         let kind = self.proposer.kind();
         if kind == ProposerKind::PromptLookup {
-            return Ok(());
+            return Ok(0);
         }
         if self.probed.is_empty() {
             *self.probe_position = position;
@@ -3557,7 +3570,8 @@ impl<P: ?Sized> PausedProposer<'_, P> {
             _ => preceding,
         };
         self.probed.push((token, row));
-        if self.probed.len() >= most_catch_up_tokens(kind) {
+        let catching_up = self.probed.len() >= most_catch_up_tokens(kind);
+        if catching_up {
             catch_up(
                 target,
                 &mut *self.proposer,
@@ -3569,7 +3583,7 @@ impl<P: ?Sized> PausedProposer<'_, P> {
             self.proposer
                 .commit(target, token, &[], None, position + 1)?;
         }
-        Ok(())
+        Ok(u64::from(catching_up && kind == ProposerKind::DraftModel))
     }
 }
 
@@ -3661,6 +3675,8 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized, P: Proposer<T> + ?Sized>(
     position_delta: i32,
     mut pending: SampledToken,
     mut retire_on_first_read: Option<Array>,
+    mut pending_cost: Option<StepCost>,
+    controller: &mut AdaptiveSpeculativeController,
     state: PlainState<'_>,
     mut paused: Option<PausedProposer<'_, P>>,
     config: &GenerationConfig,
@@ -3685,7 +3701,12 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized, P: Proposer<T> + ?Sized>(
     if let SampledToken::Device(id) = &pending {
         let t0 = clock.map(|c| c.now());
         dispatch_token(id, None)?;
-        record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
+        let dispatch_ns = clock_elapsed_ns(clock, t0);
+        record_phase_step(&mut stats.phase_timings, dispatch_ns, 0, 0);
+        if let Some(cost) = pending_cost.as_mut() {
+            cost.verify_ns = cost.verify_ns.saturating_add(dispatch_ns);
+            cost.total_ns = cost.total_ns.saturating_add(dispatch_ns);
+        }
     }
     // Until the caller has delivered its first token, every token is read back and emitted
     // before anything is enqueued behind it: the look-ahead's graph build and dispatch are host
@@ -3721,10 +3742,17 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized, P: Proposer<T> + ?Sized>(
             if let SampledToken::Device(id) = &next {
                 dispatch_token(id, out.hidden.as_ref())?;
             }
-            record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
+            let verify_ns = clock_elapsed_ns(clock, t0);
+            record_phase_step(&mut stats.phase_timings, verify_ns, 0, 0);
             stats.forwards += 1;
             stats.pipelined += 1;
-            Some((next, out.hidden, position))
+            let cost = StepCost {
+                verify_ns,
+                total_ns: verify_ns,
+                host_syncs: u64::from(!next.is_device()),
+                ..StepCost::default()
+            };
+            Some((next, out.hidden, position, cost))
         } else {
             None
         };
@@ -3737,12 +3765,18 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized, P: Proposer<T> + ?Sized>(
         let waiting = step_profile::part("wait for the token");
         let token = pending.resolve()?;
         drop(waiting);
-        record_phase_step(
-            &mut stats.phase_timings,
-            0,
-            clock_elapsed_ns(clock, decide_clock),
-            0,
-        );
+        let sync_ns = clock_elapsed_ns(clock, decide_clock);
+        record_phase_step(&mut stats.phase_timings, 0, sync_ns, 0);
+        // The initial draw from the prefill is outside decode-step cost, just as in
+        // the ordinary loop. Every subsequent token carries its own forward cost.
+        if let Some(mut cost) = pending_cost.take() {
+            cost.sync_ns = cost.sync_ns.saturating_add(sync_ns);
+            cost.total_ns = cost.total_ns.saturating_add(sync_ns);
+            cost.host_syncs = cost
+                .host_syncs
+                .saturating_add(u64::from(pending.is_device()));
+            controller.record_step_cost(cost, 1);
+        }
         // The first read-back evaluated the prefill: its prompt-length logits retire here and
         // the post-prefill buffer release rides the first `advance` below.
         drop(retire_on_first_read.take());
@@ -3767,7 +3801,7 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized, P: Proposer<T> + ?Sized>(
             }
         };
         if let Some(end) = end {
-            if let Some((ahead, ..)) = ahead {
+            if let Some((ahead, _, _, mut cost)) = ahead {
                 // An end the loop could not foresee (a stop token, a caller stop, a cancel): the
                 // look-ahead is already on the device, enqueued but never read back or emitted.
                 // Wait for it here so its device time lands in this request rather than in the
@@ -3776,7 +3810,13 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized, P: Proposer<T> + ?Sized>(
                 stats.discarded += 1;
                 let t0 = clock.map(|c| c.now());
                 drain_token(&ahead)?;
-                record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
+                let drain_ns = clock_elapsed_ns(clock, t0);
+                record_phase_step(&mut stats.phase_timings, drain_ns, 0, 0);
+                cost.verify_ns = cost.verify_ns.saturating_add(drain_ns);
+                cost.total_ns = cost.total_ns.saturating_add(drain_ns);
+                cost.host_syncs = cost.host_syncs.saturating_add(u64::from(ahead.is_device()));
+                // The drained look-ahead consumed work but contributed no committed token.
+                controller.record_step_cost(cost, 0);
             }
             return Ok(PlainEnd::Finished(end));
         }
@@ -3784,12 +3824,12 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized, P: Proposer<T> + ?Sized>(
         if let Some(input) = draft_input {
             return Ok(PlainEnd::Draft { token, input });
         }
-        if let Some(paused) = paused.as_mut() {
+        if paused.is_some() {
             let generated_tokens = generated.len() as u64;
-            drafting = paused.controller.observe_plain(history, generated_tokens)
-                != AdaptiveAction::Continue;
+            drafting =
+                controller.observe_plain(history, generated_tokens) != AdaptiveAction::Continue;
         }
-        let (next, row, position) = match ahead {
+        let (next, row, position, mut cost) = match ahead {
             // The step after `token` is enqueued already: the proposer drafts after its token.
             Some(ahead) => ahead,
             None if drafting => {
@@ -3815,15 +3855,29 @@ fn pipelined_steps<T: SpeculativeTarget + ?Sized, P: Proposer<T> + ?Sized>(
                 if let SampledToken::Device(id) = &next {
                     dispatch_token(id, out.hidden.as_ref())?;
                 }
-                record_phase_step(&mut stats.phase_timings, clock_elapsed_ns(clock, t0), 0, 0);
-                (next, out.hidden, position)
+                let verify_ns = clock_elapsed_ns(clock, t0);
+                record_phase_step(&mut stats.phase_timings, verify_ns, 0, 0);
+                let cost = StepCost {
+                    verify_ns,
+                    total_ns: verify_ns,
+                    host_syncs: u64::from(!next.is_device()),
+                    ..StepCost::default()
+                };
+                (next, out.hidden, position, cost)
             }
         };
         stats.verify_steps += 1;
         if let Some(paused) = paused.as_mut() {
-            paused.fed(target, token, row, position)?;
+            let feed_clock = clock.map(|c| c.now());
+            cost.host_syncs = cost
+                .host_syncs
+                .saturating_add(paused.fed(target, token, row, position)?);
+            cost.total_ns = cost
+                .total_ns
+                .saturating_add(clock_elapsed_ns(clock, feed_clock));
         }
         pending = next;
+        pending_cost = Some(cost);
     }
 }
 

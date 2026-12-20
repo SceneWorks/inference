@@ -10,7 +10,11 @@
 # (sc-8992) and several component locks re-seeded it (sc-11278).
 #
 # This gate fails the build if any `.lock().unwrap()` / `.lock().expect(…)` survives under
-# `candle-gen*/src`, so the poison class cannot be re-introduced. Two intentional exemptions:
+# `candle-gen*/src`, including in-source unit tests and test doubles. Keeping one source-tree
+# rule prevents test-only locking examples from being copied into live worker caches. The test
+# recorder can recover an overwrite-safe value with `lock_recover`; where poison would leave an
+# invalid invariant, handle the error explicitly instead of blindly recovering. Two intentional
+# exemptions:
 #   * `vm.data().lock()` — candle's OWN `VarMap` internal `Mutex`, touched only on load / merge /
 #     quantize (not our cache, not held across a render), so it is out of this finding's scope.
 #   * `candle-gen/src/sync.rs` + `candle-gen/src/lib.rs` — the helper's home: their prose/doc-comments
@@ -26,9 +30,10 @@ hits=$(grep -rnE '\.lock\(\)\.(unwrap|expect)\(' --include='*.rs' candle-gen*/sr
   || true)
 
 if [ -n "$hits" ]; then
-  echo "error (sc-11278 / F-103): panicking .lock().unwrap()/.lock().expect(...) on a shared"
-  echo "cache/component mutex. A panic while the lock is held poisons it and wedges the worker into a"
-  echo "permanent panic loop. Use candle_gen::lock_recover instead (see candle-gen/src/sync.rs)."
+  echo "error (sc-11278 / F-103): panicking lock unwrap/expect under candle-gen*/src, including tests."
+  echo "A poisoned worker cache can enter a permanent panic loop. Use candle_gen::lock_recover"
+  echo "for overwrite-safe values (see candle-gen/src/sync.rs), or handle poison explicitly if"
+  echo "the guarded value has an invariant to maintain. The same source rule applies to test doubles."
   echo "Offending sites:"
   echo "$hits"
   exit 1

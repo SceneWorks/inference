@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,8 +16,9 @@ use super::checkpoint::{
 };
 use super::grpo::{validate_grpo_group, GrpoGroupConfig, GrpoGroupEligibility};
 use super::interchange::{
-    DatasetSplitKind, EpisodeOutcomeKind, PolicyIdentity, RewardRecord, RolloutInterchangeBundle,
-    SamplingSupportKind, TaskIdentity, ValidatedRolloutBundle,
+    DataPermissionBinding, DatasetSplitKind, EpisodeOutcomeKind, PolicyIdentity, RewardRecord,
+    RolloutInterchangeBundle, SamplingSupportKind, TaskIdentity, TrainingDestinationKind,
+    ValidatedRolloutBundle,
 };
 use super::job::{NativeTrainingJobSpec, TrainingObjectiveKind};
 use super::peft_export::PeftExportReceipt;
@@ -29,10 +31,71 @@ pub const DEVWORKS_REWARD_WITNESS_SCHEMA_VERSION: &str =
 
 static THROWAWAY_WORKSPACE_NONCE: AtomicU64 = AtomicU64::new(1);
 
+type PermissionLookup = dyn Fn(&str, &str) -> Result<Option<DataPermissionBinding>, TrainingContractError>
+    + Send
+    + Sync;
+
+/// Out-of-band permission lookup supplied by the trusted training control plane.
+///
+/// The lookup receives the validated dataset digest and canonical bundle digest (both
+/// `sha256:<hex>`). It must consult the control plane's independently authorized record
+/// for that exact pair. A missing record, failure, or differing permission binding denies
+/// ingestion. This is runtime configuration, so it cannot be deserialized from a rollout.
+#[derive(Clone)]
+pub struct TrustedRolloutPermissionAuthority {
+    lookup: Arc<PermissionLookup>,
+}
+
+impl std::fmt::Debug for TrustedRolloutPermissionAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustedRolloutPermissionAuthority")
+            .finish_non_exhaustive()
+    }
+}
+
+impl TrustedRolloutPermissionAuthority {
+    pub fn new(
+        lookup: impl Fn(&str, &str) -> Result<Option<DataPermissionBinding>, TrainingContractError>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self {
+            lookup: Arc::new(lookup),
+        }
+    }
+
+    fn verify(
+        &self,
+        bundle: &ValidatedRolloutBundle,
+        declared: &DataPermissionBinding,
+    ) -> Result<(), TrainingContractError> {
+        let denied = |reason: &str| TrainingContractError::PermissionDenied {
+            reason: reason.to_string(),
+        };
+        let trusted = (self.lookup)(&bundle.dataset_manifest_digest, &bundle.bundle_digest)
+            .map_err(|_| denied("trusted rollout permission lookup failed"))?
+            .ok_or_else(|| denied("no trusted permission record for this rollout bundle"))?;
+        trusted
+            .validate()
+            .map_err(|_| denied("trusted rollout permission record denies training"))?;
+        if trusted.destination != TrainingDestinationKind::LocalNativeTraining
+            || trusted.canonical()? != declared.canonical()?
+        {
+            return Err(denied(
+                "rollout permissions differ from the trusted local training record",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Runtime options controlling output directories, checkpoint cadence, resume source, export dtype,
 /// initial behavior policy version, and cooperative cancellation for a native GRPO job.
 #[derive(Clone, Debug)]
 pub struct GrpoJobOptions {
+    /// Control-plane authority for every consumed rollout, including online provider groups.
+    pub permission_authority: TrustedRolloutPermissionAuthority,
     /// Separated PEFT export directory (`adapter_config.json` + `adapter_model.safetensors` ONLY).
     pub peft_output_dir: PathBuf,
     /// Disjoint resume directory (`resume_state.json`, `optimizer_state.safetensors`,
@@ -351,8 +414,21 @@ pub fn validate_grpo_job_spec(
         })
 }
 
-/// Fail-closed validation of one [`RolloutInterchangeBundle`] forming a GRPO rollout group against
-/// `job` and the currently active `expected_policy`.
+/// Fail-closed training admission of one [`RolloutInterchangeBundle`] against the job,
+/// active policy and trusted out-of-band permission authority.
+pub fn validate_grpo_job_and_bundle(
+    job: &NativeTrainingJobSpec,
+    bundle: &RolloutInterchangeBundle,
+    expected_policy: &PolicyIdentity,
+    permission_authority: &TrustedRolloutPermissionAuthority,
+) -> Result<(ValidatedRolloutBundle, GrpoGroupEligibility), TrainingContractError> {
+    let (validated, eligibility) =
+        validate_grpo_job_and_bundle_structure(job, bundle, expected_policy)?;
+    permission_authority.verify(&validated, &bundle.permissions)?;
+    Ok((validated, eligibility))
+}
+
+/// Structural validation used by training admission, and by internal contract tests.
 ///
 /// Enforces:
 /// - [`validate_grpo_job_spec`] (`objective == Grpo`, `grpo.is_some()`, `grad_accum_steps == 1`)
@@ -366,7 +442,7 @@ pub fn validate_grpo_job_spec(
 /// - every turn's `prompt_token_ids.len() + sampled_token_ids.len() <= job.max_seq_len`
 /// - [`validate_grpo_group`] (complete group `>= grpo.group_size`, same group/task/grader/policy,
 ///   admitted outcome kind, `reproducible == true`, finite rewards, flat-reward classification)
-pub fn validate_grpo_job_and_bundle(
+pub(crate) fn validate_grpo_job_and_bundle_structure(
     job: &NativeTrainingJobSpec,
     bundle: &RolloutInterchangeBundle,
     expected_policy: &PolicyIdentity,
@@ -1528,8 +1604,50 @@ mod tests {
         };
 
         // 1. Valid eligible group passes.
-        let (_, elig) = validate_grpo_job_and_bundle(&job, &base_bundle, &policy).unwrap();
+        let (_, elig) =
+            validate_grpo_job_and_bundle_structure(&job, &base_bundle, &policy).unwrap();
         assert!(matches!(elig, GrpoGroupEligibility::Eligible { .. }));
+
+        // Only an independently authorized record bound to the canonical bundle and dataset
+        // can pass the public training-admission boundary.
+        let validated = base_bundle.validate(Some(&policy)).unwrap();
+        let approved_dataset = validated.dataset_manifest_digest.clone();
+        let approved_bundle = validated.bundle_digest.clone();
+        let approved_permissions = base_bundle.permissions.clone();
+        let authority = TrustedRolloutPermissionAuthority::new(move |dataset, bundle| {
+            Ok((dataset == approved_dataset && bundle == approved_bundle)
+                .then(|| approved_permissions.clone()))
+        });
+        assert!(validate_grpo_job_and_bundle(&job, &base_bundle, &policy, &authority).is_ok());
+
+        let missing = TrustedRolloutPermissionAuthority::new(|_, _| Ok(None));
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&job, &base_bundle, &policy, &missing),
+            Err(TrainingContractError::PermissionDenied { .. })
+        ));
+        let mut different = base_bundle.permissions.clone();
+        different.permission_digest = hex_sha('d');
+        let disagreement =
+            TrustedRolloutPermissionAuthority::new(move |_, _| Ok(Some(different.clone())));
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&job, &base_bundle, &policy, &disagreement),
+            Err(TrainingContractError::PermissionDenied { .. })
+        ));
+        let mut changed = base_bundle.clone();
+        changed.fixture_digest = hex_sha('e');
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&job, &changed, &policy, &authority),
+            Err(TrainingContractError::PermissionDenied { .. })
+        ));
+        let mut denied_permissions = base_bundle.permissions.clone();
+        denied_permissions.denied_or_quarantined = true;
+        let denied = TrustedRolloutPermissionAuthority::new(move |_, _| {
+            Ok(Some(denied_permissions.clone()))
+        });
+        assert!(matches!(
+            validate_grpo_job_and_bundle(&job, &base_bundle, &policy, &denied),
+            Err(TrainingContractError::PermissionDenied { .. })
+        ));
 
         // 2. Stale policy rejected.
         let mut stale = base_bundle.clone();
@@ -1538,7 +1656,7 @@ mod tests {
             make_ep("ep-1", 1.0, "pol-stale", EpisodeOutcomeKind::Completed),
         ];
         assert!(matches!(
-            validate_grpo_job_and_bundle(&job, &stale, &policy),
+            validate_grpo_job_and_bundle_structure(&job, &stale, &policy),
             Err(TrainingContractError::ConflictingPolicyIdentity { .. })
         ));
 
@@ -1549,7 +1667,7 @@ mod tests {
             make_ep("ep-1", 1.0, "pol-v1", EpisodeOutcomeKind::Completed),
         ];
         assert!(matches!(
-            validate_grpo_job_and_bundle(&job, &mixed, &policy),
+            validate_grpo_job_and_bundle_structure(&job, &mixed, &policy),
             Err(TrainingContractError::ConflictingPolicyIdentity { .. })
         ));
 
@@ -1557,7 +1675,7 @@ mod tests {
         let mut incomplete = base_bundle.clone();
         incomplete.episodes.truncate(1);
         assert!(matches!(
-            validate_grpo_job_and_bundle(&job, &incomplete, &policy),
+            validate_grpo_job_and_bundle_structure(&job, &incomplete, &policy),
             Err(TrainingContractError::InvalidGrpoGroup { .. })
         ));
 
@@ -1570,7 +1688,7 @@ mod tests {
             let mut bad = base_bundle.clone();
             bad.episodes[1] = make_ep("ep-1", 1.0, "pol-v0", bad_outcome);
             assert!(matches!(
-                validate_grpo_job_and_bundle(&job, &bad, &policy),
+                validate_grpo_job_and_bundle_structure(&job, &bad, &policy),
                 Err(TrainingContractError::InvalidGrpoGroup { .. })
             ));
         }
@@ -1579,13 +1697,13 @@ mod tests {
         let mut sealed = base_bundle.clone();
         sealed.split = DatasetSplitKind::SealedFinal;
         assert!(matches!(
-            validate_grpo_job_and_bundle(&job, &sealed, &policy),
+            validate_grpo_job_and_bundle_structure(&job, &sealed, &policy),
             Err(TrainingContractError::SealedFinalSplitForbidden)
         ));
         let mut dev = base_bundle.clone();
         dev.split = DatasetSplitKind::Development;
         assert!(matches!(
-            validate_grpo_job_and_bundle(&job, &dev, &policy),
+            validate_grpo_job_and_bundle_structure(&job, &dev, &policy),
             Err(TrainingContractError::PermissionDenied { .. })
         ));
 
@@ -1593,14 +1711,14 @@ mod tests {
         let mut flat = base_bundle.clone();
         flat.episodes[0].reward.score = 0.5;
         flat.episodes[1].reward.score = 0.5;
-        let (_, flat_elig) = validate_grpo_job_and_bundle(&job, &flat, &policy).unwrap();
+        let (_, flat_elig) = validate_grpo_job_and_bundle_structure(&job, &flat, &policy).unwrap();
         assert!(matches!(flat_elig, GrpoGroupEligibility::FlatReward { .. }));
 
         // 8. Dataset identity mismatch refused with ConflictingDatasetIdentity.
         let mut wrong_ds = base_bundle.clone();
         wrong_ds.dataset_manifest_digest = hex_sha('f');
         assert!(matches!(
-            validate_grpo_job_and_bundle(&job, &wrong_ds, &policy),
+            validate_grpo_job_and_bundle_structure(&job, &wrong_ds, &policy),
             Err(TrainingContractError::ConflictingDatasetIdentity { .. })
         ));
 
@@ -1608,7 +1726,7 @@ mod tests {
         let mut bad_accum_job = job.clone();
         bad_accum_job.optimizer.grad_accum_steps = 2;
         assert!(matches!(
-            validate_grpo_job_and_bundle(&bad_accum_job, &base_bundle, &policy),
+            validate_grpo_job_and_bundle_structure(&bad_accum_job, &base_bundle, &policy),
             Err(TrainingContractError::InvalidJobSpec { .. })
         ));
 
@@ -1616,13 +1734,13 @@ mod tests {
         let mut quarantined = base_bundle.clone();
         quarantined.permissions.denied_or_quarantined = true;
         assert!(matches!(
-            validate_grpo_job_and_bundle(&job, &quarantined, &policy),
+            validate_grpo_job_and_bundle_structure(&job, &quarantined, &policy),
             Err(TrainingContractError::PermissionDenied { .. })
         ));
         let mut unauth = base_bundle.clone();
         unauth.permissions.training_authorized = false;
         assert!(matches!(
-            validate_grpo_job_and_bundle(&job, &unauth, &policy),
+            validate_grpo_job_and_bundle_structure(&job, &unauth, &policy),
             Err(TrainingContractError::PermissionDenied { .. })
         ));
 
@@ -1630,7 +1748,7 @@ mod tests {
         let mut budget_ep = base_bundle.clone();
         budget_ep.episodes[1] = make_ep("ep-1", 1.0, "pol-v0", EpisodeOutcomeKind::BudgetExhausted);
         assert!(matches!(
-            validate_grpo_job_and_bundle(&job, &budget_ep, &policy),
+            validate_grpo_job_and_bundle_structure(&job, &budget_ep, &policy),
             Err(TrainingContractError::InvalidGrpoGroup { .. })
         ));
         let mut allow_budget_job = job.clone();
@@ -1640,7 +1758,7 @@ mod tests {
             .unwrap()
             .allow_budget_exhausted = true;
         assert!(matches!(
-            validate_grpo_job_and_bundle(&allow_budget_job, &budget_ep, &policy),
+            validate_grpo_job_and_bundle_structure(&allow_budget_job, &budget_ep, &policy),
             Ok((_, GrpoGroupEligibility::Eligible { .. }))
         ));
 
@@ -1648,7 +1766,7 @@ mod tests {
         let mut short_seq_job = job.clone();
         short_seq_job.max_seq_len = 4; // prompt(3) + sampled(2) = 5 > 4
         assert!(matches!(
-            validate_grpo_job_and_bundle(&short_seq_job, &base_bundle, &policy),
+            validate_grpo_job_and_bundle_structure(&short_seq_job, &base_bundle, &policy),
             Err(TrainingContractError::InvalidRolloutTurn { .. })
         ));
 
@@ -1666,7 +1784,7 @@ mod tests {
             constraint_digest: None,
         };
         assert!(matches!(
-            validate_grpo_job_and_bundle(&job, &filtered_bundle, &policy),
+            validate_grpo_job_and_bundle_structure(&job, &filtered_bundle, &policy),
             Ok((_, GrpoGroupEligibility::Eligible { .. }))
         ));
 
@@ -1774,9 +1892,10 @@ mod tests {
         for (idx, bad_support) in unsupported_supports.into_iter().enumerate() {
             let mut bad_bundle = base_bundle.clone();
             bad_bundle.episodes[0].turns[0].sampling_support = bad_support;
-            let err = validate_grpo_job_and_bundle(&job, &bad_bundle, &policy).expect_err(
-                &format!("expected refusal for unsupported support case {idx}"),
-            );
+            let err = validate_grpo_job_and_bundle_structure(&job, &bad_bundle, &policy)
+                .expect_err(&format!(
+                    "expected refusal for unsupported support case {idx}"
+                ));
             assert!(
                 matches!(
                     err,
@@ -1873,6 +1992,7 @@ mod tests {
         let in_resume = tmp.path().join("in-resume");
 
         let valid_opts = GrpoJobOptions {
+            permission_authority: TrustedRolloutPermissionAuthority::new(|_, _| Ok(None)),
             peft_output_dir: out_peft.clone(),
             resume_output_dir: out_resume.clone(),
             resume_from: Some(ResumeSource {

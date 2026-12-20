@@ -767,6 +767,11 @@ class RunGraph:
                 self.finding('ordinary', chain, 'reviewed hardware-free SGA capability export self-check: ' + ' '.join(args))
             elif operation == 'run':
                 self.finding('model', chain, 'Cargo native driver execution')
+            elif operation == 'machete' and options == [
+                '--with-metadata',
+                'crates/media/candle-gen/candle-gen-{flux2,flux,wan,scail2,qwen-image,z-image,pid}',
+            ]:
+                self.finding('ordinary', chain, 'reviewed manifest dependency audit: ' + ' '.join(args))
             elif operation not in ('test', 'build', 'check', 'clippy', 'fmt', 'metadata', 'tree', 'doc', 'clean', 'install', 'deny', 'rustc', '--version'):
                 self.finding('unknown', chain, 'unresolved Cargo subcommand: ' + ' '.join(args))
             elif any('$' in arg or UNKNOWN in arg for arg in args) and operation == 'test':

@@ -19,7 +19,7 @@ tracing = "0.1"
 candle-core = { workspace = true }
 candle-nn = { workspace = true }
 # CUDA BF16 buffers and the host frozen Veda FP16 oracle; same version candle-core resolves.
-half = { version = "2" }
+half = { workspace = true }
 # fp8 E4M3 storage type for the cuBLASLt 8-bit GEMM wrapper (sc-9299, cuda-only): naming
 # `float8::F8E4M3` is required to clone candle's `CudaStorageSlice::F8E4M3` device buffer for the
 # raw cublasLt call. Same version candle-core resolves, so cargo unifies to ONE `float8` build.

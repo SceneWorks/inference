@@ -2312,28 +2312,9 @@ mod tests {
     /// Build a real MLX Q4 packed triple for an `[out, in]` weight (group 64), same construction as the
     /// `quant` module's fixtures: LSB-first nibble packing + per-group affine scales/biases.
     fn q4_packed_triple(out_f: usize, in_f: usize) -> (Tensor, Tensor, Tensor) {
-        let dev = Device::Cpu;
-        let gs = crate::quant::MLX_GROUP_SIZE;
-        let codes: Vec<u8> = (0..out_f * in_f)
-            .map(|i| ((i * 7 + i / 13) % 16) as u8)
-            .collect();
-        let words: Vec<u32> = codes
-            .chunks_exact(8)
-            .map(|c| {
-                c.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (i, &q)| acc | ((q as u32 & 0xF) << (4 * i)))
-            })
-            .collect();
-        let groups = out_f * in_f / gs;
-        let scales: Vec<f32> = (0..groups).map(|g| 0.0625 * (g as f32 + 1.0)).collect();
-        let biases: Vec<f32> = (0..groups).map(|g| -0.5 - 0.25 * g as f32).collect();
-        let gpr = in_f / gs;
-        (
-            Tensor::from_vec(words, (out_f, in_f / 8), &dev).unwrap(),
-            Tensor::from_vec(scales, (out_f, gpr), &dev).unwrap(),
-            Tensor::from_vec(biases, (out_f, gpr), &dev).unwrap(),
-        )
+        let (wq, scales, biases, _) =
+            crate::testkit::q4_packed(out_f, in_f, crate::quant::MLX_GROUP_SIZE);
+        (wq, scales, biases)
     }
 
     /// A `LoraLinear` wrapping a **packed** `QLinear` base (sc-9416) reports `is_packed()`, and with no

@@ -347,30 +347,12 @@ mod tests {
         Tensor::zeros(shape, DType::F32, &Device::Cpu).unwrap()
     }
 
-    /// The fit is **reused**, not refitted: these are the epic-16624 constants transcribed verbatim
-    /// from `mlx-gen-flux2/src/preview.rs`. Pinned as literals so an edit to either copy fails rather
-    /// than silently forking one latent space into two colour maps.
+    /// Check local projection shape and finiteness. Full cross-backend coefficient parity is
+    /// enforced by `scripts/check_preview_rgb_constants.py` in the workspace gate.
     #[test]
-    fn committed_fit_matches_the_mlx_source_block() {
+    fn committed_fit_has_expected_shape_and_finite_values() {
         assert_eq!(RGB_FACTORS.len(), 32);
         assert_eq!(PREVIEW_LATENT_CHANNELS, 32);
-        assert_eq!(
-            RGB_FACTORS[0],
-            [0.004_606_732, 0.000_919_550, 0.002_941_766]
-        );
-        assert_eq!(
-            RGB_FACTORS[8],
-            [-0.088_695_09, -0.062_523_74, -0.037_046_182]
-        );
-        assert_eq!(
-            RGB_FACTORS[24],
-            [0.000_000_255, 0.014_090_918, 0.012_625_638]
-        );
-        assert_eq!(
-            RGB_FACTORS[31],
-            [0.014_301_192, 0.004_776_081, 0.000_665_965]
-        );
-        assert_eq!(RGB_BIAS, [0.440_938_92, 0.424_318_4, 0.409_667_16]);
         assert!(RGB_FACTORS.iter().flatten().all(|v| v.is_finite()));
         assert!(RGB_BIAS.iter().all(|v| v.is_finite()));
     }

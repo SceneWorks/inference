@@ -1,11 +1,9 @@
 //! Euler / Euler-ancestral sampler for the candle SDXL denoise (sc-5491, epic 5480) — the candle
 //! port of `mlx-gen-sdxl::sampler::EulerSampler` (the vendored `SimpleEulerAncestralSampler`).
 //!
-//! **Why a new sampler here.** candle-gen-sdxl's txt2img path (`pipeline`) runs candle-transformers'
-//! DDIM — deterministic, *non-ancestral*. InstantID's reference pipeline (diffusers SDXL) denoises
-//! with **Euler-ancestral**, and its identity/control conditioning was tuned against that solver, so
-//! the InstantID denoise loop (2e) needs it. This is also the SDXL building block the broader
-//! IP-Adapter / ControlNet slices (sc-5488 / sc-5489) reuse.
+//! The base SDXL route defaults to deterministic DDIM and also accepts curated sampler selections.
+//! InstantID's reference pipeline uses Euler-ancestral, so the identity/control paths use this
+//! shared native sampler where their schedule requires it. IP-Adapter and ControlNet reuse it.
 //!
 //! **Two deliberate divergences from the MLX version**, both correct for the candle lane:
 //!  1. **Determinism is a seeded CPU `StdRng`, not MLX's global RNG.** The mlx version draws the

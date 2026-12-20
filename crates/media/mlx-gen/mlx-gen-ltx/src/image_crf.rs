@@ -10,12 +10,8 @@
 //! VAE. Injecting the recompressor is what makes the resolved CRF value provable by
 //! instrumentation (a test spy) rather than only by reading the `LTX_2_5_PARAMS` constant.
 //!
-//! [`default_image_recompress`] is the production recompressor. It is a real, working lossy
-//! re-encode (JPEG quality mapped from CRF) — **not** a bit- or curve-matched port of upstream's
-//! `libx264` H.264 pass. True H.264 CRF parity needs a video-codec dependency (shell to `ffmpeg`,
-//! or a native encoder) available on macOS *and* the Windows/Linux CUDA runners candle-gen-ltx
-//! targets; that cross-platform dependency choice is out of this story's scope and is called out
-//! to Michael rather than decided here.
+//! The production path uses the shared upstream-compatible libx264 implementation in
+//! `gen_core_ltx::image_crf`, with a caller-owned executable and cancel flag.
 
 use mlx_gen::{Error, Image, Result};
 
@@ -54,37 +50,68 @@ pub fn condition_image_for_checkpoint(
     preprocess_conditioning_image(image, target_width, target_height)
 }
 
-/// Production CRF recompressor (see module docs for the H.264-parity caveat). Maps the CRF's
-/// `0..=51` libx264 range (0 = lossless, 51 = worst) onto a JPEG quality (`1..=100`, inverted) and
-/// round-trips the image through a JPEG encode/decode, applying real lossy degradation that scales
-/// with the resolved CRF rather than silently skipping re-compression.
+/// Production default: the shared libx264 CRF round trip on desktop.
 pub fn default_image_recompress(image: &Image, crf: u8) -> Result<Image> {
-    use image::codecs::jpeg::JpegEncoder;
-    use image::{ExtendedColorType, ImageEncoder};
-
-    let quality = 100u32.saturating_sub(u32::from(crf) * 2).clamp(1, 100) as u8;
-    let mut buf = Vec::new();
-    JpegEncoder::new_with_quality(&mut buf, quality)
-        .write_image(
-            &image.pixels,
-            image.width,
-            image.height,
-            ExtendedColorType::Rgb8,
-        )
-        .map_err(|e| Error::Msg(format!("ltx: CRF re-compress encode (crf={crf}): {e}")))?;
-    let decoded = image::load_from_memory_with_format(&buf, image::ImageFormat::Jpeg)
-        .map_err(|e| Error::Msg(format!("ltx: CRF re-compress decode (crf={crf}): {e}")))?
-        .into_rgb8();
-    Ok(Image {
-        width: image.width,
-        height: image.height,
-        pixels: decoded.into_raw(),
-    })
+    gen_core_ltx::image_crf::recompress(image, crf, None, &mlx_gen::gen_core::CancelFlag::default())
+        .map_err(Error::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod cases {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../contracts/gen-core-ltx/tests/fixtures/image_crf/cases.rs"
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires a libx264-capable FFmpeg executable"]
+    fn codec_true_conditioning_matches_upstream_golden() {
+        let program = mlx_gen::gen_core::LtxImageRecompression::Ffmpeg {
+            program: cases::test_program(),
+        };
+        let cancel = mlx_gen::gen_core::CancelFlag::default();
+        for case in cases::CASES {
+            let image = Image {
+                width: case.width,
+                height: case.height,
+                pixels: case.input.to_vec(),
+            };
+            let (width, height) = case.output_size();
+            let tensor = condition_image_for_checkpoint(
+                &image,
+                width,
+                height,
+                case.version(),
+                None,
+                &mut |image, crf| {
+                    gen_core_ltx::image_crf::recompress(image, crf, Some(&program), &cancel)
+                        .map_err(Error::from)
+                },
+            )
+            .unwrap();
+            assert_eq!(tensor.shape(), &[1, 3, 1, height as i32, width as i32]);
+            let flat = mlx_rs::ops::reshape(&tensor, &[-1]).unwrap();
+            let actual = flat.as_slice::<f32>();
+            let expected = case.expected_ncfhw();
+            let deltas: Vec<f32> = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs() * 127.5)
+                .collect();
+            let max = deltas.iter().copied().fold(0.0, f32::max);
+            let mean = deltas.iter().sum::<f32>() / deltas.len() as f32;
+            let (max_allowed, mean_allowed) = cases::tolerances();
+            println!(
+                "LTX_CRF_GOLDEN backend=mlx reference={} crf={} input={}x{} max_rgb={max:.5} mean_rgb={mean:.5}",
+                case.reference_name, case.crf, case.width, case.height
+            );
+            assert!(max <= max_allowed + 0.0001 && mean <= mean_allowed + 0.0001);
+        }
+    }
 
     fn solid_image(w: u32, h: u32, rgb: [u8; 3]) -> Image {
         let mut pixels = Vec::with_capacity((w * h * 3) as usize);
@@ -168,7 +195,7 @@ mod tests {
     /// The production recompressor actually degrades pixels (real recompression, not a no-op
     /// pass-through) and round-trips to a same-sized RGB8 buffer.
     #[test]
-    fn default_recompress_is_real_lossy_work_not_a_noop() {
+    fn explicit_legacy_jpeg_recompression_is_lossy() {
         // A gradient (not a flat color) so JPEG's DCT quantization has something to degrade.
         let w = 16;
         let h = 16;
@@ -183,7 +210,13 @@ mod tests {
             height: h,
             pixels,
         };
-        let low_quality = default_image_recompress(&image, 51).unwrap();
+        let low_quality = gen_core_ltx::image_crf::recompress(
+            &image,
+            51,
+            Some(&mlx_gen::gen_core::LtxImageRecompression::LegacyJpeg),
+            &mlx_gen::gen_core::CancelFlag::default(),
+        )
+        .unwrap();
         assert_eq!(low_quality.width, w);
         assert_eq!(low_quality.height, h);
         assert_eq!(low_quality.pixels.len(), image.pixels.len());

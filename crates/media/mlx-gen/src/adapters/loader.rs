@@ -67,7 +67,7 @@ use crate::weights::Weights;
 use crate::{Error, Result};
 use gen_core::adapter_routing::{
     classify_adapter_weight_kind, keys_contain_diff_patch, resolve_adapter_install_policy,
-    AdapterAliasRule, AdapterAliasTable, AdapterFactorRole, AdapterInstallPlan,
+    split_adapter_key, AdapterAliasRule, AdapterAliasTable, AdapterFactorRole, AdapterInstallPlan,
     AdapterInstallRequest, AdapterResolution, AdapterRowSlice, AdapterWeightKind,
     ResolvedAdapterTarget,
 };
@@ -411,6 +411,24 @@ pub fn validate_lora_alpha_rank(path: &str, rank: i32) -> Result<()> {
     Ok(())
 }
 
+/// A PEFT blob can document the stored factor rank but cannot override it. Check the
+/// source rank before routing can split a fused factor into smaller target ranks.
+pub fn validate_peft_factor_rank(
+    path: &str,
+    factor_rank: i32,
+    declared_rank: Option<f32>,
+) -> Result<()> {
+    if let Some(declared) = declared_rank {
+        if declared != factor_rank as f32 {
+            return Err(Error::Msg(format!(
+                "lora adapter at '{path}': lora_adapter_metadata declares rank {declared} \
+                 but the lora_A factor is rank {factor_rank}; the shapes are authoritative, so the file is inconsistent"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Reject ambiguous same-role aliases identically before runtime tensors or header facts are
 /// installed. Report keys in lexical order, independent of the source HashMap's iteration order.
 /// Separate files are separate stacks and intentionally do not share this claim map.
@@ -524,7 +542,7 @@ pub fn apply_adapter_specs_autoprefix(
     specs: &[AdapterSpec],
 ) -> Result<ApplyReport> {
     let mut combined = ApplyReport::default();
-    for report in apply_adapter_specs_autoprefix_reported(host, specs)? {
+    for report in apply_adapter_specs_autoprefix_reported(host, specs, None)? {
         combined.applied += report.applied;
         combined.unmatched_paths.extend(report.unmatched_paths);
     }
@@ -537,6 +555,7 @@ pub fn apply_adapter_specs_autoprefix(
 fn apply_adapter_specs_autoprefix_reported(
     host: &mut impl AdaptableHost,
     specs: &[AdapterSpec],
+    strict_model: Option<&str>,
 ) -> Result<Vec<ApplyReport>> {
     let mut tables = HostTables::default();
     let mut reports = Vec::with_capacity(specs.len());
@@ -552,6 +571,9 @@ fn apply_adapter_specs_autoprefix_reported(
         // forward's command buffers wait on the safetensors reads — past the GPU watchdog on a
         // cold page cache (see `mlx_gen_qwen_image::loader::load_transformer_with`).
         w.materialize_accessed()?;
+        if let Some(model) = strict_model {
+            validate_strict_spec_report(model, spec, &report, false)?;
+        }
         reports.push(report);
     }
     Ok(reports)
@@ -617,7 +639,7 @@ impl PhaseAdapterSource {
     }
 
     /// Install the given strengths from this source. The caller binds each newly installed range
-    /// and enforces the same per-phase aggregate zero-match guard as a strict batch.
+    /// after each variant resolves a target, as in the strict batch install.
     pub fn install_variants<H: AdaptableHost>(
         &self,
         host: &mut H,
@@ -632,7 +654,7 @@ impl PhaseAdapterSource {
             for &key in variants {
                 let report =
                     apply_loaded_adapter(host, &mut tables, &self.weights, spec, key.scale())?;
-                validate_strict_report(0, model, 0, &report)?;
+                validate_strict_spec_report(model, spec, &report, false)?;
                 applied.push(report.applied);
                 bind(host, key);
             }
@@ -645,7 +667,7 @@ impl PhaseAdapterSource {
 }
 
 /// Provider-facing load-time adapter install: [`apply_adapter_specs_autoprefix`] plus a strict
-/// no-silent-drop policy — errors if a non-empty spec list matched nothing, or if any adapter
+/// no-silent-drop policy — errors if any file matched nothing, or if any adapter
 /// target resolved to no module. `model` names the model in the error (e.g. `"z_image_turbo"`).
 /// Both Z-Image and Qwen providers call this; the only per-family piece is the model's
 /// `AdaptableHost` key→module map.
@@ -654,7 +676,7 @@ pub fn apply_adapters_strict(
     specs: &[AdapterSpec],
     model: &str,
 ) -> Result<ApplyReport> {
-    apply_adapters_strict_inner(host, specs, model, 0)
+    apply_adapters_strict_inner(host, specs, model)
 }
 
 /// Diff-patch-aware strict install (sc-13825, MLX parity for candle sc-13726): fold any ComfyUI
@@ -690,8 +712,8 @@ pub fn apply_adapters_strict_with_diff_patch(
 /// Per-spec report form of [`apply_adapters_strict_with_diff_patch`].
 ///
 /// This preserves the batch install contract exactly: every spec's diff-patch deltas fold in input
-/// order first, then every spec's low-rank residuals install in input order, and the strict guards
-/// evaluate the batch totals. In particular, a wholly unsupported diff-patch file is reported as
+/// order first, then every spec's low-rank residuals install in input order. A file containing no
+/// recognized targets is an error. A wholly unsupported diff-patch file is reported as
 /// unapplied without failing the load when another file in the same batch applies; the batch only
 /// fails the zero-match guard when nothing across the entire batch lands.
 pub fn apply_adapters_strict_with_diff_patch_reported(
@@ -724,7 +746,7 @@ pub fn apply_adapters_strict_with_diff_patch_reported(
         );
     }
 
-    let mut reports = apply_adapter_specs_autoprefix_reported(host, specs)?;
+    let mut reports = apply_adapter_specs_autoprefix_reported(host, specs, None)?;
     debug_assert_eq!(reports.len(), diff_reports.len());
     for (report, diff) in reports.iter_mut().zip(diff_reports) {
         // Diff-patch deltas that resolved count toward the total install, so the returned report is
@@ -737,6 +759,9 @@ pub fn apply_adapters_strict_with_diff_patch_reported(
         report.diff_patch_unapplied.extend(diff.unmatched);
     }
 
+    for (spec, report) in specs.iter().zip(&reports) {
+        validate_strict_spec_report(model, spec, report, true)?;
+    }
     let applied: usize = reports.iter().map(|report| report.applied).sum();
     if !specs.is_empty() && applied == 0 {
         return Err(format!(
@@ -745,19 +770,6 @@ pub fn apply_adapters_strict_with_diff_patch_reported(
              fused→split LoRA — for a host with a BFL surface — LoKr keys, or a ComfyUI/lightx2v \
              `<module>.diff`/`.diff_b` diff-patch)",
             specs.len()
-        )
-        .into());
-    }
-    let low_rank_unmatched: Vec<&str> = reports
-        .iter()
-        .flat_map(|report| report.unmatched_paths.iter().map(String::as_str))
-        .collect();
-    if !low_rank_unmatched.is_empty() {
-        return Err(format!(
-            "{model} adapters: {} adapter target(s) matched no module (surfaced, not silently \
-             dropped): {:?}",
-            low_rank_unmatched.len(),
-            low_rank_unmatched
         )
         .into());
     }
@@ -780,15 +792,12 @@ fn specs_contain_non_commutative(specs: &[AdapterSpec]) -> Result<bool> {
     Ok(false)
 }
 
-/// Core of [`apply_adapters_strict`]: `pre_applied` is the count of diff-patch targets a prior pass
-/// already resolved — folded, or deliberately left unwritten at scale 0 (0 for the plain path). It only
-/// relaxes the zero-match guard — a diff-patch-only file whose delta already folded resolves zero
-/// low-rank residuals here, and must not read as "matched nothing".
+/// Core of [`apply_adapters_strict`]. Ordered folds and ordinary residuals enforce the
+/// same per-file strictness.
 fn apply_adapters_strict_inner(
     host: &mut impl AdaptableHost,
     specs: &[AdapterSpec],
     model: &str,
-    pre_applied: usize,
 ) -> Result<ApplyReport> {
     if !specs.is_empty() && specs_contain_non_commutative(specs)? {
         let surface = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual)
@@ -804,33 +813,35 @@ fn apply_adapters_strict_inner(
         let (_plan, report) = apply_adapters_with_policy(host, &surface, model, specs, false)?;
         return Ok(report);
     }
-    let report = apply_adapter_specs_autoprefix(host, specs)?;
-    validate_strict_report(specs.len(), model, pre_applied, &report)?;
-    Ok(report)
+    let mut combined = ApplyReport::default();
+    for report in apply_adapter_specs_autoprefix_reported(host, specs, Some(model))? {
+        combined.applied += report.applied;
+    }
+    Ok(combined)
 }
 
-fn validate_strict_report(
-    spec_count: usize,
+/// Every requested file must contribute a matched target. The diff-patch-aware API additionally
+/// permits explicitly reported unsupported deltas if another file contributes.
+fn validate_strict_spec_report(
     model: &str,
-    pre_applied: usize,
+    spec: &AdapterSpec,
     report: &ApplyReport,
+    allow_reported_diff_patch: bool,
 ) -> Result<()> {
-    if spec_count != 0 && report.applied == 0 && pre_applied == 0 {
+    if !report.unmatched_paths.is_empty() {
         return Err(format!(
-            "{model} adapters: no target modules matched across {} adapter file(s) — check the \
-             format/prefix (expected diffusers/peft LoRA, kohya `lora_unet_` LoRA, BFL/ComfyUI \
-             fused→split LoRA — for a host with a BFL surface — LoKr keys, or a ComfyUI/lightx2v \
-             `<module>.diff`/`.diff_b` diff-patch)",
-            spec_count
+            "{model} adapters: {} adapter target(s) in {} matched no module: {:?}",
+            report.unmatched_paths.len(),
+            spec.path.display(),
+            report.unmatched_paths
         )
         .into());
     }
-    if !report.unmatched_paths.is_empty() {
+    if report.applied == 0 && (!allow_reported_diff_patch || report.diff_patch_unapplied.is_empty())
+    {
         return Err(format!(
-            "{model} adapters: {} adapter target(s) matched no module (surfaced, not silently \
-             dropped): {:?}",
-            report.unmatched_paths.len(),
-            report.unmatched_paths
+            "{model} adapters: no target modules matched in {} — check the adapter format and prefix",
+            spec.path.display()
         )
         .into());
     }
@@ -1086,7 +1097,7 @@ fn apply_conv_lora_canonical(
     path: &str,
     down: &Array,
     up: &Array,
-    (raw_alpha, cfg_rank): (Option<f32>, Option<f32>),
+    raw_alpha: Option<f32>,
     scale: f32,
     pass_scales: Option<&[f32]>,
     fold_into_dense: bool,
@@ -1094,7 +1105,7 @@ fn apply_conv_lora_canonical(
     let segs: Vec<&str> = path.split('.').collect();
     let factor_rank = down.shape().first().copied().unwrap_or(0);
     validate_lora_alpha_rank(path, factor_rank)?;
-    let rank = cfg_rank.unwrap_or(factor_rank as f32);
+    let rank = factor_rank as f32;
     let alpha = raw_alpha.unwrap_or(rank);
     let guarded = if fold_into_dense {
         before_ordered_fold(host, path, false)?
@@ -1116,15 +1127,10 @@ fn apply_conv_lora_canonical(
     let down = down.reshape(&[down.shape()[0], down.shape()[1]])?;
     let up = up.reshape(&[up.shape()[0], up.shape()[1]])?;
     if fold_into_dense {
-        let effective_alpha = if factor_rank > 0 && rank > 0.0 && rank != factor_rank as f32 {
-            ((alpha as f64 / rank as f64) * (factor_rank as f64)) as f32
-        } else {
-            alpha
-        };
         linear.fold_dense_ordered(&[OrderedFoldOp::Lora {
             down,
             up,
-            alpha: effective_alpha,
+            alpha,
             scale,
         }])?;
     } else {
@@ -1154,7 +1160,7 @@ fn apply_lora_canonical(
     fold_into_dense: bool,
 ) -> Result<ApplyReport> {
     struct CanonicalLoraGroup {
-        down: Option<Array>,
+        down: Option<(Array, String)>,
         up: Option<Array>,
         alpha: Option<f32>,
         target: ResolvedAdapterTarget,
@@ -1164,9 +1170,10 @@ fn apply_lora_canonical(
     let mut report = ApplyReport::default();
 
     for key in w.keys().map(str::to_string).collect::<Vec<_>>() {
-        let Some((role, resolution)) = router.resolve_key(&key) else {
+        let Some((stem, role)) = split_adapter_key(&key) else {
             continue;
         };
+        let resolution = router.resolve_stem(stem);
         if !matches!(
             role,
             AdapterFactorRole::Down | AdapterFactorRole::Up | AdapterFactorRole::Alpha
@@ -1193,7 +1200,7 @@ fn apply_lora_canonical(
                         alpha: None,
                         target: target.clone(),
                     });
-                    entry.down = Some(tensor.clone());
+                    entry.down = Some((tensor.clone(), stem.to_owned()));
                 }
                 AdapterFactorRole::Up => {
                     claim_lora_factor(&mut claimed, &path, LoraFactorRole::Up, &key)?;
@@ -1233,10 +1240,17 @@ fn apply_lora_canonical(
 
     let cfg = wmeta::LoraAdapterMeta::from_metadata(w.metadata(wmeta::LORA_ADAPTER_METADATA_KEY));
     for (path, parts) in groups {
-        let (Some(raw_down), Some(raw_up)) = (parts.down, parts.up) else {
+        let (Some((raw_down, source_path)), Some(raw_up)) = (parts.down, parts.up) else {
             continue;
         };
-        let (cfg_alpha, cfg_rank) = cfg.as_ref().map_or((None, None), |m| m.effective(&path));
+        let (cfg_alpha, cfg_rank) = cfg
+            .as_ref()
+            .map_or((None, None), |m| m.effective(&source_path));
+        validate_peft_factor_rank(
+            &path,
+            raw_down.shape().first().copied().unwrap_or(0),
+            cfg_rank,
+        )?;
         let raw_alpha = parts.alpha.or(cfg_alpha);
         let segs: Vec<&str> = path.split('.').collect();
         if raw_down.shape().len() == 4 && raw_up.shape().len() == 4 {
@@ -1245,7 +1259,7 @@ fn apply_lora_canonical(
                 &path,
                 &raw_down,
                 &raw_up,
-                (raw_alpha, cfg_rank),
+                raw_alpha,
                 scale,
                 pass_scales,
                 fold_into_dense,
@@ -1271,18 +1285,11 @@ fn apply_lora_canonical(
         let factor_rank_i32 = down.shape().first().copied().unwrap_or(0);
         if fold_into_dense {
             validate_lora_alpha_rank(&path, factor_rank_i32)?;
-            let factor_rank = factor_rank_i32 as f32;
-            let rank = cfg_rank.unwrap_or(factor_rank);
-            let alpha = alpha_opt.unwrap_or(rank);
-            let effective_alpha = if factor_rank > 0.0 && rank > 0.0 && rank != factor_rank {
-                ((alpha as f64 / rank as f64) * (factor_rank as f64)) as f32
-            } else {
-                alpha
-            };
+            let alpha = alpha_opt.unwrap_or(factor_rank_i32 as f32);
             linear.fold_dense_ordered(&[OrderedFoldOp::Lora {
                 down,
                 up,
-                alpha: effective_alpha,
+                alpha,
                 scale,
             }])?;
         } else {
@@ -1290,7 +1297,7 @@ fn apply_lora_canonical(
             let mut b = up.t();
             if let Some(alpha) = alpha_opt {
                 validate_lora_alpha_rank(&path, factor_rank_i32)?;
-                let rank = cfg_rank.unwrap_or(factor_rank_i32 as f32);
+                let rank = factor_rank_i32 as f32;
                 b = b.multiply(Array::from_slice(&[alpha / rank], &[1]))?;
             }
             if let Some(ps) = pass_scales.filter(|ps| !ps.is_empty()) {
@@ -1449,7 +1456,7 @@ pub fn apply_dora_weights(
     router: &CanonicalAdapterRouter,
 ) -> Result<ApplyReport> {
     struct DoraParts {
-        down: Option<Array>,
+        down: Option<(Array, String)>,
         up: Option<Array>,
         magnitude: Option<Array>,
         alpha: Option<f32>,
@@ -1459,9 +1466,10 @@ pub fn apply_dora_weights(
     let mut report = ApplyReport::default();
 
     for key in w.keys().map(str::to_string).collect::<Vec<_>>() {
-        let Some((role, resolution)) = router.resolve_key(&key) else {
+        let Some((stem, role)) = split_adapter_key(&key) else {
             continue;
         };
+        let resolution = router.resolve_stem(stem);
         let targets = match resolution {
             AdapterResolution::Foreign => continue,
             AdapterResolution::Unmatched => {
@@ -1481,7 +1489,7 @@ pub fn apply_dora_weights(
                 target: target.clone(),
             });
             match role {
-                AdapterFactorRole::Down => parts.down = Some(tensor.clone()),
+                AdapterFactorRole::Down => parts.down = Some((tensor.clone(), stem.to_owned())),
                 AdapterFactorRole::Up => parts.up = Some(tensor.clone()),
                 AdapterFactorRole::DoraMagnitude => parts.magnitude = Some(tensor.clone()),
                 AdapterFactorRole::Alpha => {
@@ -1496,11 +1504,18 @@ pub fn apply_dora_weights(
 
     let cfg = wmeta::LoraAdapterMeta::from_metadata(w.metadata(wmeta::LORA_ADAPTER_METADATA_KEY));
     for (path, parts) in groups {
-        let (Some(raw_down), Some(raw_up)) = (parts.down, parts.up) else {
+        let (Some((raw_down, source_path)), Some(raw_up)) = (parts.down, parts.up) else {
             report.unmatched_paths.push(path);
             continue;
         };
-        let (cfg_alpha, cfg_rank) = cfg.as_ref().map_or((None, None), |m| m.effective(&path));
+        let (cfg_alpha, cfg_rank) = cfg
+            .as_ref()
+            .map_or((None, None), |m| m.effective(&source_path));
+        validate_peft_factor_rank(
+            &path,
+            raw_down.shape().first().copied().unwrap_or(0),
+            cfg_rank,
+        )?;
         let segs: Vec<&str> = path.split('.').collect();
         if parts.magnitude.is_none() && raw_down.shape().len() == 4 && raw_up.shape().len() == 4 {
             if apply_conv_lora_canonical(
@@ -1508,7 +1523,7 @@ pub fn apply_dora_weights(
                 &path,
                 &raw_down,
                 &raw_up,
-                (parts.alpha.or(cfg_alpha), cfg_rank),
+                parts.alpha.or(cfg_alpha),
                 scale,
                 None,
                 true,
@@ -1526,14 +1541,7 @@ pub fn apply_dora_weights(
             parts.alpha.or(cfg_alpha),
             &parts.target,
         )?;
-        let factor_rank = down.shape().first().copied().unwrap_or(0) as f32;
-        let rank = cfg_rank.unwrap_or(factor_rank);
-        let alpha = alpha_opt.unwrap_or(rank);
-        let effective_alpha = if factor_rank > 0.0 && rank > 0.0 && rank != factor_rank {
-            ((alpha as f64 / rank as f64) * (factor_rank as f64)) as f32
-        } else {
-            alpha
-        };
+        let alpha = alpha_opt.unwrap_or(down.shape().first().copied().unwrap_or(0) as f32);
         let guarded = before_ordered_fold(host, &path, false)?;
         let Some(linear) = host.adaptable_mut(&segs) else {
             report.unmatched_paths.push(path);
@@ -1544,14 +1552,14 @@ pub fn apply_dora_weights(
                 down,
                 up,
                 magnitude,
-                alpha: effective_alpha,
+                alpha,
                 scale,
                 eps: DEFAULT_DORA_EPS,
             },
             None => OrderedFoldOp::Lora {
                 down,
                 up,
-                alpha: effective_alpha,
+                alpha,
                 scale,
             },
         };
@@ -1938,6 +1946,7 @@ pub fn apply_adapters_with_policy(
             }
         };
         w.materialize_accessed()?;
+        validate_strict_spec_report(route_id, spec, &report, true)?;
         combined.applied += report.applied;
         combined.unmatched_paths.extend(report.unmatched_paths);
         combined
@@ -1945,7 +1954,11 @@ pub fn apply_adapters_with_policy(
             .extend(report.diff_patch_unapplied);
     }
 
-    validate_strict_report(specs.len(), route_id, 0, &combined)?;
+    if combined.applied == 0 {
+        if let Some(spec) = specs.first() {
+            validate_strict_spec_report(route_id, spec, &combined, false)?;
+        }
+    }
     Ok((plan, combined))
 }
 

@@ -16,9 +16,7 @@ or a second history. The workspace's existing MLX pin supplies iOS SDK selection
 and `DEP_MLX_METALLIB`. There is no additional iOS-specific fork pin or accepted
 "fork of a fork" maintenance cost.
 
-The reviewed workspace pin is `michaeltrefry/mlx-rs` at
-`355e2ae4e81c13032233a4244e956bc3547f49e4`, as resolved by the current workspace
-`Cargo.toml` and lockfile. Older `fe22998` strings in legacy package metadata are
+The active workspace pin uses `SceneWorks/mlx-rs`, with its exact revision resolved by the root `Cargo.toml` and lockfile. The previously reviewed `355e2ae4e81c13032233a4244e956bc3547f49e4` revision belonged to the same fork history. Older `fe22998` strings in legacy package metadata are
 not active dependency declarations.
 The old build-feasibility question has been replaced by cross-build CI and actual
 device evidence. Use the current manifest, not a historical branch's toolchain.

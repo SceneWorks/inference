@@ -184,20 +184,12 @@ impl Wan {
         // resident during denoise under both `Resident` and `Sequential` — the TE/VAE are staged out
         // either way; `Sequential` only additionally `clear_cache`-flushes their dead buffers — so the
         // single-DiT byte count is already the correct budget for both policies.
-        let adapter_bytes = adapter_stack_resident_bytes(
+        let adapter_bytes = wan_5b_adapter_resident_bytes(
+            &self.root,
             &self.adapters,
-            if self.config.quantization.is_some() {
-                AdapterResidencyMode::Additive
-            } else {
-                AdapterResidencyMode::Folded
-            },
-        )
-        .ok_or_else(|| {
-            Error::Msg(format!(
-                "{}: cannot size every additive adapter before the denoise fit gate",
-                self.descriptor.id
-            ))
-        })?;
+            self.config.quantization.is_some(),
+            self.descriptor.id,
+        )?;
         preflight_denoise_memory_guard(
             self.descriptor.id,
             dit_resident_bytes_for_window(

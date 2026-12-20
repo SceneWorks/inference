@@ -569,9 +569,11 @@ pub fn resolved_decode_plan(
         .and_then(|value| value.parse::<i32>().ok())
     {
         if edge == 0 {
+            mlx_gen::gen_core::report_env_override("MLX_GEN_SANA_DECODE_TILE", edge);
             return None;
         }
         if edge > 0 && crate::memory_strategy::DECODE_TILE_EDGES.contains(&(edge as u32)) {
+            mlx_gen::gen_core::report_env_override("MLX_GEN_SANA_DECODE_TILE", edge);
             return Some(DecodeTilingPlan {
                 edge,
                 overlap: DECODE_OVERLAP,

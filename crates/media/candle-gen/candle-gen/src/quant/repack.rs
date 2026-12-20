@@ -8,19 +8,6 @@ mod tests {
     use candle_core::quantized::GgmlDType;
     use candle_core::{Device, Result, Tensor};
 
-    /// Pack per-element 4-bit codes into MLX u32 words (LSB-first nibbles) — the test-side inverse
-    /// of `unpack_mlx_q4`.
-    fn pack_mlx_q4(codes: &[u8]) -> Vec<u32> {
-        codes
-            .chunks_exact(8)
-            .map(|c| {
-                c.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (i, &q)| acc | ((q as u32 & 0xF) << (4 * i)))
-            })
-            .collect()
-    }
-
     /// Position-dependent codes + per-group-distinct f16-exact scales/biases: dequantizing the
     /// repacked `Q4_1` tensor must reproduce the MLX affine grid EXACTLY. The position-dependence
     /// makes the assertion sensitive to any nibble/block/group ordering mistake on either side of
@@ -37,7 +24,11 @@ mod tests {
         let biases: Vec<f32> = (0..groups).map(|g| -0.5 - 0.25 * g as f32).collect();
         assert!(scales.iter().chain(biases.iter()).all(|&x| f16_exact(x)));
 
-        let wq = Tensor::from_vec(pack_mlx_q4(&codes), (out_dim, in_dim / 8), &Device::Cpu)?;
+        let wq = Tensor::from_vec(
+            crate::testkit::pack_mlx_q4(&codes),
+            (out_dim, in_dim / 8),
+            &Device::Cpu,
+        )?;
         let s = Tensor::from_vec(
             scales.clone(),
             (out_dim, in_dim / MLX_GROUP_SIZE),
@@ -86,7 +77,11 @@ mod tests {
         let biases: Vec<f32> = (0..groups).map(|g| -0.5 - 0.25 * g as f32).collect();
         assert!(scales.iter().chain(biases.iter()).all(|&x| f16_exact(x)));
 
-        let wq = Tensor::from_vec(pack_mlx_q4(&codes), (out_dim, in_dim / 8), &Device::Cpu)?;
+        let wq = Tensor::from_vec(
+            crate::testkit::pack_mlx_q4(&codes),
+            (out_dim, in_dim / 8),
+            &Device::Cpu,
+        )?;
         let s = Tensor::from_vec(scales.clone(), (out_dim, in_dim / G), &Device::Cpu)?;
         let b = Tensor::from_vec(biases.clone(), (out_dim, in_dim / G), &Device::Cpu)?;
         // With group 32, bits are correctly derived only when the group size is passed.

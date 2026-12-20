@@ -247,6 +247,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Validate normalized workspace
         run: ./scripts/check-workspace.py
+      # SW-3785: keep the audited native providers free of unused direct dependencies.
+      - name: Check audited dependencies
+        run: |
+          cargo install --locked --version 0.9.2 cargo-machete
+          cargo machete --with-metadata crates/media/candle-gen/candle-gen-{flux2,flux,wan,scail2,qwen-image,z-image,pid}
       # sc-19556. A RATCHET against scripts/clock_assertions_baseline.txt, not a zero-gate: the
       # residual clock-bound assertions are real and tracked, and a gate demanding zero would be
       # switched off within a week. This reds only when a file's count RISES or a newly flagged
@@ -361,6 +366,19 @@ jobs:
       # a removed or replaced table file fails a read by name (SW-7389).
       - name: Test Qwen4 lookup table reads on NTFS
         run: python3 -I scripts/ci/check_compiled_model_ignores.py -- cargo test --locked -p core-llm --lib qwen4
+      # Windows uses a separately built PATH FFmpeg. Compare it with the pinned
+      # PyAV reference implementation on the same architecture.
+      - name: Test LTX RGB conditioning with FFmpeg on Windows
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check imageio-ffmpeg==0.6.0 av==16.0.1 numpy==2.2.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LTX_CODEC_TEST_FFMPEG = python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LTX_CODEC_TEST_REFERENCE_DIR = Join-Path $env:RUNNER_TEMP 'ltx-crf-reference'
+          python crates/contracts/gen-core-ltx/tests/fixtures/image_crf/generate_reference.py $env:LTX_CODEC_TEST_REFERENCE_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p sceneworks-gen-core-ltx --test image_crf_golden -- --nocapture
 
   # THE LINUX CPU LANE, SPLIT ACROSS FOUR RUNNERS. This was one `candle-cpu` job running every step
   # in sequence at a ~40-minute median. Nothing was dropped: the four jobs below carry the same

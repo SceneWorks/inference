@@ -100,41 +100,11 @@ mod tests {
 
     // ---- helpers -----------------------------------------------------------------------------
 
-    /// Test-side MLX packer: per-element 4-bit codes → MLX u32 words (LSB-first nibbles).
-    fn pack_mlx_q4(codes: &[u8]) -> Vec<u32> {
-        codes
-            .chunks_exact(8)
-            .map(|c| {
-                c.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (i, &q)| acc | ((q as u32 & 0xF) << (4 * i)))
-            })
-            .collect()
-    }
-
     /// Build a real MLX Q4 packed triple for an `[out, in]` weight (group 64) with f16-exact,
     /// per-group-distinct scales/biases and position-dependent codes — the packed-parts fixtures the
     /// `from_packed` / detect loaders consume, plus the exact affine grid they must reproduce.
     fn q4_fixture(out_dim: usize, in_dim: usize) -> (Tensor, Tensor, Tensor, Vec<f32>) {
-        let dev = Device::Cpu;
-        let codes: Vec<u8> = (0..out_dim * in_dim)
-            .map(|i| ((i * 7 + i / 13) % 16) as u8)
-            .collect();
-        let groups = out_dim * in_dim / MLX_GROUP_SIZE;
-        let scales: Vec<f32> = (0..groups).map(|g| 0.0625 * (g as f32 + 1.0)).collect();
-        let biases: Vec<f32> = (0..groups).map(|g| -0.5 - 0.25 * g as f32).collect();
-        let gpr = in_dim / MLX_GROUP_SIZE;
-        let grid: Vec<f32> = (0..out_dim * in_dim)
-            .map(|i| {
-                let (row, col) = (i / in_dim, i % in_dim);
-                let g = row * gpr + col / MLX_GROUP_SIZE;
-                scales[g] * codes[i] as f32 + biases[g]
-            })
-            .collect();
-        let wq = Tensor::from_vec(pack_mlx_q4(&codes), (out_dim, in_dim / 8), &dev).unwrap();
-        let s = Tensor::from_vec(scales, (out_dim, gpr), &dev).unwrap();
-        let b = Tensor::from_vec(biases, (out_dim, gpr), &dev).unwrap();
-        (wq, s, b, grid)
+        crate::testkit::q4_packed(out_dim, in_dim, MLX_GROUP_SIZE)
     }
 
     // ---- packed-vs-dense forward parity ------------------------------------------------------
