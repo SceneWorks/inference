@@ -313,31 +313,12 @@ mod tests {
         .unwrap()
     }
 
-    /// The fit is **reused**, not refitted: these are the epic-16624 constants transcribed verbatim
-    /// from `mlx-gen-flux/src/preview.rs`. Pinned as literals so an edit to either copy fails rather
-    /// than silently forking one latent space into two colour maps.
+    /// Check local projection shape and finiteness. Full cross-backend coefficient parity is
+    /// enforced by `scripts/check_preview_rgb_constants.py` in the workspace gate.
     #[test]
-    fn committed_fit_matches_the_mlx_source_block() {
+    fn committed_fit_has_expected_shape_and_finite_values() {
         assert_eq!(RGB_FACTORS.len(), 16);
         assert_eq!(PREVIEW_LATENT_CHANNELS, 16);
-        assert_eq!(
-            RGB_FACTORS[0],
-            [-0.012_527_851, 0.016_290_851, 0.043_425_495]
-        );
-        assert_eq!(RGB_FACTORS[6], [0.013_718_514, 0.050_447_08, 0.043_962_63]);
-        assert_eq!(
-            RGB_FACTORS[9],
-            [0.072_232_775, 0.050_650_94, -0.021_402_475]
-        );
-        assert_eq!(
-            RGB_FACTORS[13],
-            [-0.080_196_46, -0.031_118_49, -0.082_909_666]
-        );
-        assert_eq!(
-            RGB_FACTORS[15],
-            [-0.060_526_643, -0.030_449_005, -0.025_197_53]
-        );
-        assert_eq!(RGB_BIAS, [0.495_903_46, 0.492_634_95, 0.482_487_62]);
         assert!(RGB_FACTORS.iter().flatten().all(|v| v.is_finite()));
         assert!(RGB_BIAS.iter().all(|v| v.is_finite()));
     }

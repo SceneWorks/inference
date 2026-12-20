@@ -105,9 +105,8 @@ use mlx_gen::array::{contiguous, scalar};
 // This file used to carry a hand-typed duplicate of both blocks, on the argument that widening a
 // provider's surface for a test was the wrong trade. That was defensible while the copy only fed a
 // printed delta report. It stopped being defensible when the copy started feeding an `assert!`: a
-// maintainer who pastes a new block into `preview.rs` and not into the copy — which is precisely
-// what this test's own "Paste the block printed above into src/preview.rs" instruction tells them to
-// do — would leave the gate scoring the OLD constants and reporting green while every live preview
+// maintainer who pastes a new block into `preview.rs` without updating a test-local copy would
+// leave the gate scoring the OLD constants and reporting green while every live preview
 // used the new ones. That is the gate inverting into a false green on the exact scenario it was
 // added for. `preview.rs` therefore exposes them `#[doc(hidden)] pub`, and there is one source of
 // truth; the aliases keep the local names reading as what they are at each use site.
@@ -517,7 +516,8 @@ fn fit_preview_rgb_factors() {
     let refit_clamped_r2 = 1.0 - refit_clamped_ss_res.iter().sum::<f64>() / ss_tot_all;
     let refit_mean_abs = refit_abs_sum / (total * 3) as f64;
 
-    // The block to paste into `preview.rs`, in its exact source form.
+    // The block to paste into both backend preview modules, in its exact source form.
+    println!("// Update both mlx-gen-qwen-image/src/preview.rs and candle-gen-qwen-image/src/preview.rs.");
     println!(
         "\n// {total} samples, {} renders, {STEPS}-step Lightning at {W}x{H}",
         CORPUS.len()
@@ -634,7 +634,7 @@ fn fit_preview_rgb_factors() {
         "the COMMITTED preview constants explain only R^2 = {committed_r2:.4} (floor {R2_FLOOR}) \
          on this snapshot — the VAE lineage has moved out from under `preview::RGB_FACTORS` and \
          every live preview is being projected through a stale fit. Paste the block printed above \
-         into src/preview.rs"
+         into both mlx-gen-qwen-image/src/preview.rs and candle-gen-qwen-image/src/preview.rs"
     );
     crate::model_inference_device::record_model_inference_device();
 }
