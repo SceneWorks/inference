@@ -15,12 +15,12 @@ class ConvertEvaClipImport(unittest.TestCase):
             env = {**os.environ, "HF_HUB_CACHE": hub}
             result = subprocess.run(
                 [sys.executable, "-c", "import convert_eva_clip as m; assert callable(m.remap_visual)"],
-                cwd=TOOLS, env=env, capture_output=True, text=True,
+                cwd=TOOLS, env=env, capture_output=True, text=True, encoding="utf-8",
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             missing = subprocess.run(
                 [sys.executable, "-c", "import convert_eva_clip as m; m.eva_ckpt()"],
-                cwd=TOOLS, env=env, capture_output=True, text=True,
+                cwd=TOOLS, env=env, capture_output=True, text=True, encoding="utf-8",
             )
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("FileNotFoundError", missing.stderr)
