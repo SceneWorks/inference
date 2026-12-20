@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gen_core::h3_continuity::{
     audio_head_range, audio_tail_range, clock_boundary, h3_clip_grid, video_latents_for_span,
     window_audio_boundary, window_audio_span, H3CarryBuffers, H3CarryMetadata, H3CarrySampling,
-    H3SceneLineage, H3_CONTINUITY_FPS,
+    H3SceneLineage, H3_CONTINUITY_AUDIO_HZ, H3_CONTINUITY_FPS,
 };
 pub use gen_core::h3_continuity::{
     H3CarryCapture, H3CarryGeometry, H3CarryInput, H3CarrySink, H3CarryState, H3Continuity,
@@ -16,8 +16,8 @@ pub use gen_core::h3_continuity::{
 };
 use gen_core::h3_protection::H3Protection;
 use gen_core::{
-    Conditioning, Error, GenerationRequest, H3Checkpoint, LoadSpec, Result, SourceInventory,
-    WeightsSource,
+    AudioTrack, Conditioning, Error, GenerationRequest, H3Checkpoint, LoadSpec, Result,
+    SourceInventory, WeightsSource,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -269,6 +269,28 @@ impl H3CarryPlan {
         let end = checked_frame(self.start_frame, self.geometry.frames)?;
         let samples = sample_span(self.start_frame, end, sample_rate)?;
         usize::try_from(samples).map_err(|_| invalid("PCM length exceeds platform limits"))
+    }
+
+    /// Fit native PCM to the untrimmed clip at its position on the absolute frame timeline.
+    /// Linked audio row zero is on the nearest absolute 40 Hz latent boundary, so its decoded
+    /// samples may start earlier or later than the nominal picture boundary.
+    pub fn fit_audio_to_output(
+        &self,
+        track: AudioTrack,
+        pad_join_ramp_seconds: f64,
+    ) -> Result<AudioTrack> {
+        let rate = track.sample_rate;
+        let end = checked_frame(self.start_frame, self.geometry.frames)?;
+        let latent = clock_boundary(self.start_frame, H3_CONTINUITY_AUDIO_HZ)?;
+        let origin = crate::h3_audio_pcm::decoder_audio_origin(latent, rate)?;
+        let absolute = clock_boundary(self.start_frame, rate)?..clock_boundary(end, rate)?;
+        crate::h3_audio_pcm::fit_audio_to_interval(
+            track,
+            self.geometry.frames,
+            origin,
+            absolute,
+            pad_join_ramp_seconds,
+        )
     }
 
     pub fn capture_layout(&self) -> Option<&H3CaptureLayout> {
@@ -1625,6 +1647,175 @@ mod tests {
             state = next;
         }
         assert_ne!(total, naive);
+    }
+
+    #[test]
+    fn linked_pcm_is_aligned_to_absolute_frame_boundaries_before_export() {
+        use gen_core::AudioStem;
+
+        let shape = geometry(124, true);
+        let mut req = request(H3Continuity::default());
+        let original = capture(&mut req, shape);
+        // Each decoded channel carries its absolute sample index. A tail-only length
+        // correction cannot make the samples at the retained join match across clock phases.
+        let tagged = |absolute: u64| [absolute as f32 + 1.0, -(absolute as f32 + 1.0)];
+        let make_pcm = |origin| {
+            let samples = (origin..origin + 165_600)
+                .flat_map(tagged)
+                .collect::<Vec<_>>();
+            AudioTrack {
+                stems: vec![AudioStem {
+                    name: "probe".into(),
+                    samples: samples.iter().map(|value| value * 2.0).collect(),
+                }],
+                samples,
+                sample_rate: 32_000,
+                channels: 2,
+            }
+        };
+        for fade in [0.0, 0.001] {
+            let root = prepare(&req, &shape, H3Checkpoint::Base, WEIGHTS)
+                .unwrap()
+                .unwrap();
+            let mut previous = root.fit_audio_to_output(make_pcm(0), fade).unwrap();
+            let mut rendered = previous.samples.clone();
+            let mut previous_start = 0;
+            let mut last_state = original.clone();
+            for (start, origin, nominal, length) in [
+                (85, 113_600, 113_333, 165_334),
+                (170, 226_400, 226_667, 165_333),
+                (255, 340_000, 340_000, 165_333),
+            ] {
+                let mut options = continue_from(last_state, 13);
+                options.end = Some(H3EndAnchor {
+                    state: original.clone(),
+                    frames: 5,
+                    audio_hold_frames: 5,
+                });
+                let mut request = request(options);
+                let plan = prepare(&request, &shape, H3Checkpoint::Base, WEIGHTS)
+                    .unwrap()
+                    .unwrap();
+                let join = plan.join().unwrap();
+                assert_eq!(join.start_frame, start);
+                assert_eq!(plan.output_audio_samples(32_000).unwrap(), length);
+                let out = plan.fit_audio_to_output(make_pcm(origin), fade).unwrap();
+                assert_eq!(out.channels, 2);
+                assert_eq!(out.sample_rate, 32_000);
+                assert_eq!(out.samples.len(), length * 2);
+                assert_eq!(out.stems[0].name, "probe");
+                assert_eq!(out.stems[0].samples.len(), out.samples.len());
+                let head = origin.saturating_sub(nominal) as usize;
+                assert!(out.samples[..head * 2].iter().all(|&value| value == 0.0));
+                assert_eq!(
+                    &out.samples[head * 2..head * 2 + 2],
+                    &tagged(nominal + head as u64)
+                );
+                assert_eq!(
+                    &out.samples[out.samples.len() - 2..],
+                    &tagged(nominal + length as u64 - 1)
+                );
+                for (&mix, &stem) in out.samples.iter().zip(&out.stems[0].samples) {
+                    assert_eq!(stem, mix * 2.0);
+                }
+                let old = join.previous_audio_samples(32_000).unwrap();
+                let incoming = join.incoming_audio_samples(32_000).unwrap();
+                let absolute_join = clock_boundary(join.audio_join_frame, 32_000).unwrap();
+                assert_eq!(
+                    &previous.samples[old.end as usize * 2 - 2..old.end as usize * 2],
+                    &tagged(absolute_join - 1)
+                );
+                assert_eq!(
+                    &out.samples[incoming.start as usize * 2..incoming.start as usize * 2 + 2],
+                    &tagged(absolute_join)
+                );
+                // Export retains previous media, crops the incoming aligned PCM by the join's
+                // local sample range, and concatenates. Prove every delivered channel-frame
+                // has the corresponding absolute sample index, all the way through the tail.
+                rendered.truncate((previous_start + old.end) as usize * 2);
+                rendered.extend_from_slice(
+                    &out.samples[incoming.start as usize * 2..incoming.end as usize * 2],
+                );
+                assert_eq!(rendered.len(), (nominal + length as u64) as usize * 2);
+                assert!(rendered
+                    .chunks_exact(2)
+                    .enumerate()
+                    .all(|(index, pair)| pair == tagged(index as u64)));
+                previous = out;
+                previous_start = nominal;
+                last_state = capture(&mut request, shape);
+            }
+        }
+    }
+
+    #[test]
+    fn linked_pcm_preserves_tail_padding_policy_and_raw_geometry_guard() {
+        use gen_core::AudioStem;
+
+        let shape = geometry(158, true);
+        let mut state = capture(&mut request(H3Continuity::default()), shape);
+        let track = |frames: usize| AudioTrack {
+            samples: vec![1.0; frames * 2],
+            sample_rate: 32_000,
+            channels: 2,
+            stems: vec![AudioStem {
+                name: "probe".into(),
+                samples: vec![-1.0; frames * 2],
+            }],
+        };
+        for start in [119, 238, 357] {
+            let mut req = request(continue_from(state, 13));
+            let plan = prepare(&req, &shape, H3Checkpoint::Base, WEIGHTS)
+                .unwrap()
+                .unwrap();
+            assert_eq!(plan.join().unwrap().start_frame, start);
+            for fade in [0.0, 0.001] {
+                let out = plan.fit_audio_to_output(track(210_400), fade).unwrap();
+                let length = plan.output_audio_samples(32_000).unwrap();
+                assert_eq!(out.samples.len(), length * 2);
+                assert_eq!(out.stems[0].samples.len(), out.samples.len());
+                assert!(out
+                    .samples
+                    .iter()
+                    .zip(&out.stems[0].samples)
+                    .all(|(&a, &b)| a == -b));
+                let tail = match start {
+                    119 => 533,
+                    238 => 0,
+                    _ => 267,
+                };
+                if tail != 0 {
+                    let join = length - tail;
+                    assert!(out.samples[join * 2..].iter().all(|&value| value == 0.0));
+                    if fade > 0.0 {
+                        assert_eq!(&out.samples[(join - 1) * 2..join * 2], &[0.0; 2]);
+                        assert_eq!(out.samples[(join - 33) * 2], 1.0);
+                    } else {
+                        assert_eq!(&out.samples[(join - 1) * 2..join * 2], &[1.0; 2]);
+                    }
+                } else {
+                    assert_eq!(&out.samples[out.samples.len() - 2..], &[1.0; 2]);
+                }
+                // A whole missing or extra codec row is still a geometry error in every phase.
+                for bad in [209_600, 211_200] {
+                    let error = plan
+                        .fit_audio_to_output(track(bad), fade)
+                        .unwrap_err()
+                        .to_string();
+                    assert!(error.contains("geometry error"), "{error}");
+                }
+                let mut malformed = track(210_400);
+                malformed.samples.pop();
+                assert!(plan.fit_audio_to_output(malformed, fade).is_err());
+                let mut malformed = track(210_400);
+                malformed.channels = 0;
+                assert!(plan.fit_audio_to_output(malformed, fade).is_err());
+                let mut malformed = track(210_400);
+                malformed.sample_rate = 0;
+                assert!(plan.fit_audio_to_output(malformed, fade).is_err());
+            }
+            state = capture(&mut req, shape);
+        }
     }
 
     #[test]

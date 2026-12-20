@@ -313,6 +313,11 @@ fn remember_conditioning(
     }
 }
 
+struct StagedConditioning {
+    layout: VideoLayout,
+    observation: VideoWindowConditioningObservation,
+}
+
 struct ActiveConditioning {
     index: usize,
     layout: PackedLayout,
@@ -338,7 +343,7 @@ struct WindowBackend<'a> {
     adaln: TimestepSchedule,
     staging_root: Option<PathBuf>,
     scratch: Option<tempfile::TempDir>,
-    staged: BTreeMap<usize, VideoLayout>,
+    staged: BTreeMap<usize, StagedConditioning>,
     stage_owners: Vec<usize>,
     stage_through: usize,
     model: Option<JointDit>,
@@ -455,7 +460,22 @@ impl WindowBackend<'_> {
             .collect();
         mlx_gen::exec_policy::materialize_all(entries.iter().map(|(_, value)| *value))?;
         Array::save_safetensors(entries, None, self.scratch_file(window.index))?;
-        self.staged.insert(window.index, prepared.layout);
+        let task = match resolution.task {
+            gen_core_h3::h3_task::H3Task::T2va => "t2va",
+            gen_core_h3::h3_task::H3Task::Fl2va => "fl2va",
+            gen_core_h3::h3_task::H3Task::Ref2va => "ref2va",
+        };
+        self.staged.insert(
+            window.index,
+            StagedConditioning {
+                layout: prepared.layout,
+                observation: VideoWindowConditioningObservation {
+                    checkpoint: resolution.checkpoint.as_str().into(),
+                    task: task.into(),
+                    count: self.req.conditioning.len(),
+                },
+            },
+        );
         Ok(())
     }
 
@@ -476,7 +496,9 @@ impl WindowBackend<'_> {
         let text_tags = inputs
             .remove("text_tags")
             .ok_or_else(|| Error::Msg("minimax-h3 windows: staged text tags are missing".into()))?;
-        let mut layout_spec = self.staged[&owner].clone();
+        let staged = &self.staged[&owner];
+        let mut layout_spec = staged.layout.clone();
+        let observation = staged.observation.clone();
         *layout_spec.text_tags_mut() = mlx_gen::array::host_i32(&text_tags)?;
         let mut layout = layout_spec.pack(&geometry, self.patch)?;
         layout.place_window_targets(
@@ -523,27 +545,13 @@ impl WindowBackend<'_> {
                 self.model = Some(model);
             }
         }
-        let (_, resolution) = MiniMaxH3Task::resolve_request(&self.req)?;
-        let checkpoint = match resolution.checkpoint {
-            mlx_gen::gen_core::H3Checkpoint::Base => "base",
-            mlx_gen::gen_core::H3Checkpoint::Reference => "reference",
-        };
-        let task = match resolution.task {
-            gen_core_h3::h3_task::H3Task::T2va => "t2va",
-            gen_core_h3::h3_task::H3Task::Fl2va => "fl2va",
-            gen_core_h3::h3_task::H3Task::Ref2va => "ref2va",
-        };
         self.active = Some(ActiveConditioning {
             index: window.index,
             layout,
             video,
             audio,
             curve,
-            observation: VideoWindowConditioningObservation {
-                checkpoint: checkpoint.into(),
-                task: task.into(),
-                count: self.req.conditioning.len(),
-            },
+            observation,
         });
         Ok(())
     }
