@@ -390,14 +390,10 @@ fn identical_requests_reproduce_once_the_allocator_has_settled() {
             ""
         }
     );
-    if probing {
-        // A probed cell may legitimately be worse than the default one — 512² q8 measures 5.67% —
-        // and that is a finding to publish, not a failure. What it means is that NO cadence claim
-        // can be made at that cell, which is a statement about the evidence rather than the code.
-        return;
-    }
+    // An off-default cell may legitimately be noisier than the default. It must still emit the
+    // registered completion marker once the measurements have all executed.
     assert!(
-        spread < SETTLE_TOLERANCE,
+        probing || spread < SETTLE_TOLERANCE,
         "identical requests no longer reproduce at the DEFAULT configuration: rows 2..= span \
          {min:.4}..{max:.4} GiB ({:.2}%), against a flatness tolerance of {:.0}%. This is the one \
          cell whose cadence flatness the sweep ASSERTS, so the assertion would now be running at a \
@@ -409,6 +405,68 @@ fn identical_requests_reproduce_once_the_allocator_has_settled() {
     );
 
     println!("\nMODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::identical_requests_reproduce_once_the_allocator_has_settled");
+}
+
+// SW-5331: launch each case in its own fresh process so row 1 really is cold. Compare four
+// identical seeded requests in the same composition; these are instrument diagnostics, never
+// extra product memory anchors or a claim of an effect smaller than the measured spread.
+fn allocator_position_probe(edge: u32, windowed: bool) {
+    let dir = PathBuf::from(
+        std::env::var_os("SDXL_ALLOCATOR_Q8").expect("exact RealVisXL Q8 snapshot tier"),
+    );
+    let memory = if windowed {
+        full_ladder(ms::TRANSFORMER_WINDOW_SIZE)
+    } else {
+        staged()
+    };
+    let request = request(Some(memory), edge, 1);
+    let mut peaks = Vec::new();
+    let mut reference = None;
+    for ordinal in 1..=4 {
+        let row = measure(&dir, "q8", LoadShape::DeferredMaterialization, &request);
+        assert!(row.peak_gib.is_finite() && row.peak_gib > 0.0);
+        if let Some(ref pixels) = reference {
+            assert_eq!(
+                &row.pixels, pixels,
+                "identical diagnostic request changed output"
+            );
+        } else {
+            reference = Some(row.pixels);
+        }
+        println!("ALLOCATOR_POSITION edge={edge} windowed={windowed} ordinal={ordinal} active_peak_gib={:.6}",row.peak_gib);
+        peaks.push(row.peak_gib);
+    }
+    let warm_min = peaks[1..].iter().copied().fold(f64::INFINITY, f64::min);
+    let warm_max = peaks[1..].iter().copied().fold(0.0, f64::max);
+    println!("ALLOCATOR_POSITION_SUMMARY edge={edge} windowed={windowed} cold_gib={:.6} warm_min_gib={warm_min:.6} warm_max_gib={warm_max:.6} cold_delta_percent={:.4} warm_spread_percent={:.4}",peaks[0],100.0*(peaks[0]-warm_max)/warm_max,100.0*(warm_max-warm_min)/warm_min);
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn allocator_position_windowed_small() {
+    allocator_position_probe(512, true);
+    println!("MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::allocator_position_windowed_small");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn allocator_position_unwindowed_small() {
+    allocator_position_probe(512, false);
+    println!("MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::allocator_position_unwindowed_small");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn allocator_position_windowed_control() {
+    allocator_position_probe(1024, true);
+    println!("MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::allocator_position_windowed_control");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn allocator_position_unwindowed_control() {
+    allocator_position_probe(1024, false);
+    println!("MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::allocator_position_unwindowed_control");
 }
 
 /// The order the cadence sweep executes its rows in — **the control that tells a cadence effect
