@@ -22,14 +22,14 @@
 
 #![cfg(test)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use candle_gen::gen_core::runtime::CancelFlag;
 use candle_gen::gen_core::{Image, LoadSpec, Progress, WeightsSource};
-use candle_gen::testkit::{cosine, env_path, read_ppm, write_ppm};
+use candle_gen::testkit::{cosine, env_path, read_ppm, save_image_png, write_ppm};
 use candle_gen::CandleError;
 
 use crate::model::{InstantId, InstantIdPaths, InstantIdRequest, SdxlComponents};
@@ -94,6 +94,37 @@ fn make_progress() -> impl FnMut(Progress) {
             }
         }
     }
+}
+
+fn write_validation_image(dir: &Path, name: &str, image: &Image, pinned_proof: bool) {
+    if pinned_proof {
+        save_image_png(&dir.join(format!("{name}.png")), image);
+    } else {
+        write_ppm(&dir.join(format!("{name}.ppm")), image);
+    }
+}
+
+#[test]
+fn proof_image_is_lossless_png_and_manual_validation_keeps_ppm() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = Image {
+        width: 2,
+        height: 1,
+        pixels: vec![1, 127, 255, 240, 32, 0],
+    };
+    write_validation_image(dir.path(), "result", &image, true);
+    let decoded =
+        candle_gen::train::dataset::decode_rgb_oriented(&dir.path().join("result.png")).unwrap();
+    assert_eq!(decoded.dimensions(), (2, 1));
+    assert_eq!(decoded.into_raw(), image.pixels);
+    assert!(!dir.path().join("result.ppm").exists());
+
+    write_validation_image(dir.path(), "manual", &image, false);
+    let decoded = read_ppm(&dir.path().join("manual.ppm"));
+    assert_eq!(decoded.width, image.width);
+    assert_eq!(decoded.height, image.height);
+    assert_eq!(decoded.pixels, image.pixels);
+    assert!(!dir.path().join("manual.png").exists());
 }
 
 #[test]
@@ -171,7 +202,7 @@ fn real_weight_instantid() {
     } else {
         read_ppm(&env_path("IID_REF"))
     };
-    write_ppm(&out_dir.join("reference.ppm"), &reference);
+    write_validation_image(&out_dir, "reference", &reference, pinned_proof);
     let ref_emb = model
         .largest_face(&reference)
         .expect("detect a face in the reference image")
@@ -223,7 +254,7 @@ fn real_weight_instantid() {
         .generate(&base, &reference, &mut make_progress())
         .expect("identity generate");
     eprintln!("[identity] {:?}", t.elapsed());
-    write_ppm(&out_dir.join("identity.ppm"), &img);
+    write_validation_image(&out_dir, "identity", &img, pinned_proof);
     let id_cos = output_cosine(&mut model, &ref_emb, &img, "identity");
 
     // --- 2) AngleSet (engine `generate_angle`, front view, square) ---
@@ -232,7 +263,7 @@ fn real_weight_instantid() {
         .generate_angle(&base, &reference, "front", &mut make_progress())
         .expect("angle generate");
     eprintln!("[angle:front] {:?}", t.elapsed());
-    write_ppm(&out_dir.join("angle_front.ppm"), &img);
+    write_validation_image(&out_dir, "angle_front", &img, pinned_proof);
     let ang_cos = output_cosine(&mut model, &ref_emb, &img, "angle:front");
 
     // --- 3) PoseSet (engine `generate_pose`, MultiControlNet IdentityNet + OpenPose, square) ---
@@ -243,7 +274,7 @@ fn real_weight_instantid() {
             .generate_pose(&base, &reference, &front_pose(), &mut make_progress())
             .expect("pose generate");
         eprintln!("[pose:front] {:?}", t.elapsed());
-        write_ppm(&out_dir.join("pose_front.ppm"), &img);
+        write_validation_image(&out_dir, "pose_front", &img, pinned_proof);
         pose_cos = Some(output_cosine(&mut model, &ref_emb, &img, "pose:front"));
     } else {
         eprintln!("[pose] skipped (IID_OPENPOSE unset)");

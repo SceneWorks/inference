@@ -43485,7 +43485,7 @@
       "IID_OPENPOSE"
     ],
     "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
-    "output_contract": "Actual learned device, one late successful body, three real 1024-square images with existing ArcFace cosine gates and both cancel controls. Retain reference, identity, angle and pose PPM outputs for same-seed comparison across the three exact source tiers.",
+    "output_contract": "Actual learned device, one late successful body, three real 1024-square images with existing ArcFace cosine gates and both cancel controls. Retain lossless reference, identity, angle and pose PNG outputs for same-seed comparison across the three exact source tiers.",
     "configuration_controls": [],
     "default_configuration": "source_default_cpu",
     "configurations": {
@@ -43646,10 +43646,10 @@
       }
     ],
     "output_artifacts": [
-      "reference.ppm",
-      "identity.ppm",
-      "angle_front.ppm",
-      "pose_front.ppm"
+      "reference.png",
+      "identity.png",
+      "angle_front.png",
+      "pose_front.png"
     ]
   },
   {
