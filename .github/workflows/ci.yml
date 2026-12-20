@@ -1458,11 +1458,11 @@ jobs:
     if: >-
       (github.event_name != 'workflow_dispatch' || inputs.lanes != 'windows-gpu-diagnostic') && (needs.changes.outputs.windows_cuda == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: [self-hosted, windows, cuda]
-    # All CUDA listeners share the Windows build volume. Queue across refs so the
-    # previous job's Cargo target cleanup finishes before the next restore.
-    concurrency:
-      group: inference-windows-cuda-build-storage
-      queue: max
+    # NEVER add a `concurrency:` group to this job. A repo-wide one-at-a-time queue
+    # (2026-11-22, SW-7249) let one CUDA compile run at a time across every branch for
+    # three weeks while the other runners and both GPUs sat idle. Michael did not ask
+    # for it and removed it on 2026-12-20. Disk space is his to manage; the
+    # "Wait for Windows CUDA build space" step is the only disk check this job needs.
     env:
       # Other CUDA workloads share this host. Limit Cargo's compiler processes to leave
       # headroom for sccache, linkers, nvcc, and the runner itself.
@@ -1648,10 +1648,11 @@ jobs:
     if: >-
       (github.event_name != 'workflow_dispatch' || inputs.lanes != 'windows-gpu-diagnostic') && (github.event_name == 'workflow_dispatch' && needs.changes.outputs.windows_cuda == 'true')
     runs-on: [self-hosted, windows, cuda]
-    # Manual CUDA builds share the same Windows volume as the automatic lane.
-    concurrency:
-      group: inference-windows-cuda-build-storage
-      queue: max
+    # NEVER add a `concurrency:` group to this job. A repo-wide one-at-a-time queue
+    # (2026-11-22, SW-7249) let one CUDA compile run at a time across every branch for
+    # three weeks while the other runners and both GPUs sat idle. Michael did not ask
+    # for it and removed it on 2026-12-20. Disk space is his to manage; the
+    # "Wait for Windows CUDA build space" step is the only disk check this job needs.
     env:
       # Keep manual runs inside the same per-listener budget as the automatic compile check.
       CARGO_BUILD_JOBS: "12"
