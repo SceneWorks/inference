@@ -28,6 +28,19 @@ def replace_once(root, path, old, new):
     target.write_text(body.replace(old, new), encoding="utf-8")
 
 
+def bind_planned_executor(generate, traits):
+    # Frozen ENG-4b sources have the earlier planned executor. Both forms run
+    # the same compiled resident plan with no memory override.
+    if "fn generate_planned_with_memory_execution(" in traits:
+        return generate
+    if "fn generate_planned(" not in traits:
+        raise ValueError("paired source lacks a compatible planned executor")
+    return generate.replace(
+        "generator.generate_planned_with_memory_execution(&request, &plan, None, None,",
+        "generator.generate_planned(&request, &plan, None,",
+    )
+
+
 def install(root, backend, arm, tier):
     if subprocess.check_output(["git", "status", "--porcelain"], cwd=root).strip():
         raise ValueError("overlay requires a fresh clean proof checkout")
@@ -215,6 +228,9 @@ pub fn pair_take_step_sample() -> Option<PairStepSample> {
         progress(event);
     })?;
     let ended = std::time::Instant::now();""", 1)
+    if planned:
+        traits = (root / "crates/contracts/gen-core/src/generator/traits.rs").read_text(encoding="utf-8")
+        generate = bind_planned_executor(generate, traits)
     template = (HERE / "probe.rs.in").read_text(encoding="utf-8")
     cuda_proof = ""
     if not mlx:
