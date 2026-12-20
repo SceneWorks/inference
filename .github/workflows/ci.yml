@@ -89,7 +89,7 @@ jobs:
       # merge_group runs are narrowed; see `scripts/ci/test_scope.py`.
       test_scope: ${{ steps.scope.outputs.test_scope }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           fetch-depth: 0
       - name: Validate manual raw-only selection
@@ -177,7 +177,7 @@ jobs:
     name: workspace manifest resolution
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Resolve the full workspace manifest graph
@@ -198,7 +198,7 @@ jobs:
     name: workspace formatting
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned Rust toolchain
         run: |
           rustup show
@@ -214,7 +214,7 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.lanes != 'windows-gpu-diagnostic') && (needs.changes.outputs.workspace == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned Rust toolchain
         run: rustup show
       # SAVE ONLY ON `main`. This is the canonical note; every other cache step in this file that
@@ -296,7 +296,7 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.lanes != 'windows-gpu-diagnostic') && (needs.changes.outputs.contracts == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned Rust toolchain
         run: |
           rustup show
@@ -351,7 +351,7 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.lanes != 'windows-gpu-diagnostic') && (needs.changes.outputs.contracts == 'true')
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Cache Cargo
@@ -419,7 +419,7 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.lanes != 'windows-gpu-diagnostic') && (needs.changes.outputs.candle_cpu == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned Rust toolchain
         run: |
           rustup show
@@ -496,7 +496,7 @@ jobs:
       # budget plus setup/cache time; see docs/ci-test-suites.md.
       TEST_SUITE_DEADLINE_SECONDS: 4500
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Cache Cargo
@@ -638,7 +638,7 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.lanes != 'windows-gpu-diagnostic') && (needs.changes.outputs.candle_cpu == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Cache Cargo
@@ -668,7 +668,7 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.lanes != 'windows-gpu-diagnostic') && (needs.changes.outputs.candle_cpu == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Cache Cargo
@@ -773,7 +773,7 @@ jobs:
       CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: "line-tables-only"
       CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG: "line-tables-only"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         id: mlx_checkout
       - name: Toolchain versions
         id: mlx_versions
@@ -1297,7 +1297,7 @@ jobs:
         exclude:
           - target: ${{ github.event_name == 'pull_request' && needs.changes.outputs.ios_simulator != 'true' && 'aarch64-apple-ios-sim' || 'none' }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Toolchain versions
         run: |
           sw_vers
@@ -1381,7 +1381,7 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "26.2"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Toolchain and platform versions
         run: |
           sw_vers
@@ -1525,7 +1525,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Register before rust-cache so its cache upload finishes before target removal.
       - uses: ./.github/actions/cleanup-runner-storage
       - name: Test runner storage cleanup guards
@@ -1677,7 +1677,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Register before rust-cache so its cache upload finishes before target removal.
       - uses: ./.github/actions/cleanup-runner-storage
       - name: Test runner storage cleanup guards
@@ -1914,7 +1914,7 @@ jobs:
     name: dependency policy + advisories
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Cache cargo-deny 0.19.9
         id: cargo-deny-cache
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
@@ -1941,7 +1941,7 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.lanes != 'windows-gpu-diagnostic') && (needs.changes.outputs.docs == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Check local documentation links
         run: python3 scripts/check_docs.py
 
@@ -1953,7 +1953,7 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.lanes != 'windows-gpu-diagnostic') && (needs.changes.outputs.release == 'true')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Cache Cargo graph
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
@@ -1974,7 +1974,7 @@ jobs:
       (github.event_name != 'workflow_dispatch' || inputs.lanes != 'windows-gpu-diagnostic') && (startsWith(github.ref, 'refs/tags/runtime-'))
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Cache Cargo graph
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
@@ -2061,7 +2061,7 @@ jobs:
     env:
       CUDA_VISIBLE_DEVICES: "-1"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Locate the reviewed CPython interpreter for the Windows metadata checks
         shell: cmd
         run: call scripts\ci\real-weights\moss-edit-cuda\locate-existing-reviewed-python-without-installation.cmd
