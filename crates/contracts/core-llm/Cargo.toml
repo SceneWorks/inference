@@ -38,7 +38,7 @@ minijinja = { version = "2", features = ["json", "preserve_order", "fuel"] }
 # Python-compatible str methods (.strip()/.startswith()/…) that HF templates rely on.
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 # The `f16` block scales of that table in a Q4 or Q8 tier.
-half = "2"
+half = { workspace = true }
 
 # NO tensor dependency and NO gen-ai dependency — this crate must build standalone on any platform.
 

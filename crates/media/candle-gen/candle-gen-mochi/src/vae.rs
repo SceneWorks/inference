@@ -273,8 +273,8 @@ impl MochiVaeDecoder {
         })
     }
 
-    /// Load the AsymmVAE decoder from a snapshot root: `vae/config.json` + the `vae/` safetensors at
-    /// f32 compute precision.
+    /// Load the AsymmVAE decoder from a snapshot root at f32 compute precision, preferring the
+    /// official BF16 storage checkpoint when both variants are present.
     pub fn load(root: &Path, device: &Device) -> Result<Self> {
         let cfg = MochiVaeConfig::from_model_dir(root)?;
         Self::load_with_config(root, &cfg, device)
@@ -286,7 +286,7 @@ impl MochiVaeDecoder {
         device: &Device,
     ) -> Result<Self> {
         let plan = crate::weight_plan::vae_load_plan();
-        let source = candle_gen::gen_core::WeightsSource::Dir(root.join("vae"));
+        let source = gen_core_family::mochi::vae_weight_source(root);
         let cancel = candle_gen::gen_core::CancelFlag::default();
         let mut hooks = candle_gen::gen_core::weight_plan::NoopLifecycleHooks;
         let (vae, _receipt) = candle_gen::weight_plan::execute_candle_weight_lifecycle(
@@ -297,7 +297,14 @@ impl MochiVaeDecoder {
             None,
             &cancel,
             &mut hooks,
-            |_compiled| candle_gen::component_vb(root, "vae", DType::F32, device, "mochi vae"),
+            |_compiled| match &source {
+                candle_gen::gen_core::WeightsSource::File(file) => {
+                    candle_gen::load_path_mmap(file, DType::F32, device, "mochi vae")
+                }
+                candle_gen::gen_core::WeightsSource::Dir(_) => {
+                    candle_gen::component_vb(root, "vae", DType::F32, device, "mochi vae")
+                }
+            },
             |_compiled, vb| Ok(vb),
             |_compiled, vb| Ok(vb),
             |_compiled, vb| Ok(vb),

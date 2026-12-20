@@ -3288,6 +3288,7 @@ impl CausalLm {
                 let checkpoint_prefill = input_embeds.shape()[1] > SDPA_EVAL_GROUP_QLEN;
                 for (i, layer) in layers.iter().enumerate() {
                     crate::layer_gate::before_layer(i)?;
+                    crate::decode::cancel::check_prefill()?;
                     let (layer_mask, layer_narrowing) = mask_for(i);
                     h = layer.forward(
                         &h,
@@ -3324,6 +3325,7 @@ impl CausalLm {
                 let mut pass = stream.open_pass(n_layers)?;
                 for i in 0..n_layers {
                     crate::layer_gate::before_layer(i)?;
+                    crate::decode::cancel::check_prefill()?;
                     let (layer_mask, layer_narrowing) = mask_for(i);
                     let flush_window = (i + 1) % window == 0 || i + 1 == n_layers;
                     h = stream.run_layer_in_pass(

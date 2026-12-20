@@ -588,7 +588,7 @@ pub(crate) fn write_kitchen_nvfp4_native_file(path: &std::path::Path) {
     let mut packed = vec![0u8; rows * cols / 2];
     packed[0] = 0x12; // Kitchen hi-first: even code 1, odd code 2.
     let mut block_scales = vec![0u8; Nvfp4Tensor::scale_tensor_len(rows, cols)];
-    block_scales[Nvfp4Tensor::scale_offset_for(0, 0, rows)] = 0x38; // E4M3 1.0.
+    block_scales[candle_gen::gen_core::blocked_scale_index(rows, cols / 16, 0, 0)] = 0x38; // E4M3 1.0.
     let global_scale = 2.0f32.to_le_bytes();
     // The swizzled `to_blocked` scale grid, not `[rows, blocks]`: the plan validates the stored
     // companion against `gen_core::nvfp4_scale_shape`, which is the 128×4-atom padded shape.

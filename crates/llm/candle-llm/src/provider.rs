@@ -5011,7 +5011,8 @@ impl LlamaProvider {
             usize::from(tokens.boi_token_id.is_some()) + usize::from(tokens.eoi_token_id.is_some());
 
         let mut expanded_total = prompt_ids.len();
-        let mut max_patches = 0usize;
+        let mut vision_workspace = 0u64;
+        let video_patch_budget = vid_budget * vcfg.pooling_kernel_size * vcfg.pooling_kernel_size;
         for m in messages {
             for c in &m.content {
                 match c {
@@ -5025,7 +5026,8 @@ impl LlamaProvider {
                         )
                         .map_err(to_core)?;
                         let patches = (th / vcfg.patch_size) * (tw / vcfg.patch_size);
-                        max_patches = max_patches.max(patches);
+                        vision_workspace =
+                            vision_workspace.max(vis.workspace_bytes_for_patches(patches));
                         let soft = patches / (vcfg.pooling_kernel_size * vcfg.pooling_kernel_size);
                         // 1 `<|image|>` token -> BOI + `soft` + EOI.
                         expanded_total = expanded_total
@@ -5035,17 +5037,18 @@ impl LlamaProvider {
                     Content::Video(vid) => {
                         vid.validate().map_err(CoreError::InvalidRequest)?;
                         expanded_total = expanded_total.saturating_sub(1);
+                        let mut patch_counts = Vec::with_capacity(vid.frames.len());
                         for (k, fr) in vid.frames.iter().enumerate() {
                             let (th, tw) = gemma4_vision::aspect_preserving_resize_dims(
                                 fr.height as usize,
                                 fr.width as usize,
                                 vcfg.patch_size,
-                                vid_budget * vcfg.pooling_kernel_size * vcfg.pooling_kernel_size,
+                                video_patch_budget,
                                 vcfg.pooling_kernel_size,
                             )
                             .map_err(to_core)?;
                             let patches = (th / vcfg.patch_size) * (tw / vcfg.patch_size);
-                            max_patches = max_patches.max(patches);
+                            patch_counts.push(patches);
                             let soft =
                                 patches / (vcfg.pooling_kernel_size * vcfg.pooling_kernel_size);
                             let secs = vid
@@ -5065,6 +5068,12 @@ impl LlamaProvider {
                             expanded_total =
                                 expanded_total.saturating_add(ts_len + framing_extra + soft);
                         }
+                        vision_workspace =
+                            vision_workspace.max(gemma4_vision::video_batch_workspace_bytes(
+                                vcfg,
+                                &patch_counts,
+                                video_patch_budget,
+                            ));
                     }
                     Content::Text(_) | Content::Audio(_) => {}
                 }
@@ -5072,7 +5081,7 @@ impl LlamaProvider {
         }
         // Keep `img_id` referenced to validate token id presence on every vision-bearing path.
         let _ = img_id;
-        Ok((expanded_total, vis.workspace_bytes_for_patches(max_patches)))
+        Ok((expanded_total, vision_workspace))
     }
 
     /// Build Gemma 4 31B / 26B-A4B multimodal prefill (`gemma4_vision` + bidirectional vision spans):

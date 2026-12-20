@@ -23,17 +23,16 @@
 //! [`QLinear::quantize_onto`] is a **no-op** on an already-packed projection (idempotent), so a loader
 //! can packed-detect *and* keep the unconditional post-load `quantize` pass — the two compose. The small
 //! dense leaves that stay full precision (RMSNorms, the token embedding) are moved to the GPU alongside
-//! via [`rms_norm_to`] / [`Tensor::to_device`].
+//! via [`rms_norm_to`] / `Tensor::to_device`.
 //!
 //! **The quantized matmul runs in f32.** candle's CPU `QMatMul` and the CUDA dmmv fallback need an
 //! f32 activation; FLUX.2 already flows f32, so the cast is a no-op here. The bias (when present) is
 //! kept f32 and added after the matmul.
 
 use candle_gen::candle_core::quantized::GgmlDType;
-use candle_gen::candle_core::{Device, Result, Tensor};
-use candle_gen::candle_nn::{Module, RmsNorm, VarBuilder};
+use candle_gen::candle_core::{Device, Result};
+use candle_gen::candle_nn::RmsNorm;
 use candle_gen::gen_core::Quant;
-use candle_gen::quant as shared;
 
 // The `Dense | Quantized` Linear seam now lives once in `candle-gen` (F-025 / sc-9005: FLUX.2 was one
 // of four drifted copies). FLUX.2 keeps its two forwards exactly:
@@ -55,59 +54,8 @@ pub fn ggml_dtype(quant: Quant) -> Result<GgmlDType> {
     candle_gen::quant::ggml_dtype(quant)
 }
 
-/// A token embedding that is **dense** (`candle_nn::Embedding`) or **packed** (loaded straight from an
-/// MLX-packed tier's `embed_tokens` triple via the shared [`candle_gen::quant::QEmbedding`], sc-9087).
-/// The dev Mistral TE `embed_tokens` is packed in the q4/q8 tiers, so this closes the packed-detect
-/// surface over the token embedding too (no dense embedding table materialized on the packed path).
-pub enum QEmbedding {
-    Dense(candle_gen::candle_nn::Embedding),
-    Packed(shared::QEmbedding),
-}
-
-impl QEmbedding {
-    /// **Packed-detecting** `[vocab, hidden]` embedding loader (sc-9087): packed when `{base}.scales`
-    /// is present in `vb` (build straight from the packed parts via the shared
-    /// [`candle_gen::quant::embedding`], dequantized to `vb.dtype()` — dtype parity with the dense
-    /// table), else dense (`{base}.weight`, path unchanged). `base` is the full dotted key prefix.
-    pub fn detect(vb: &VarBuilder, base: &str, vocab: usize, hidden: usize) -> Result<Self> {
-        // A Candle-native GGML tier's stored table (SW-7285) is packed too; the shared loader builds
-        // it as stored (or refuses a malformed one).
-        if vb.contains_tensor(&format!("{base}.scales"))
-            || candle_gen::quant::stored_ggml::stored_ggml_vb(vb, base)?.is_some()
-        {
-            return Ok(Self::Packed(shared::embedding(vb, base, vocab, hidden)?));
-        }
-        Ok(Self::Dense(candle_gen::candle_nn::embedding(
-            vocab,
-            hidden,
-            vb.pp(base),
-        )?))
-    }
-
-    /// Move a still-**dense** table to `device` in place (a no-op when packed — the packed table already
-    /// lives on its device). The CPU-staged dense path carries the token embedding to the GPU here.
-    pub fn to_device(&mut self, device: &Device) -> Result<()> {
-        if let Self::Dense(e) = self {
-            *self = Self::Dense(candle_gen::candle_nn::Embedding::new(
-                e.embeddings().to_device(device)?,
-                e.hidden_size(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Index-select the embedding rows for `indexes`.
-    pub fn forward(&self, indexes: &Tensor) -> Result<Tensor> {
-        match self {
-            Self::Dense(e) => __model_proof_output!(e.forward(indexes)),
-            Self::Packed(e) => __model_proof_output!(e.forward(indexes)),
-        }
-    }
-
-    pub fn is_packed(&self) -> bool {
-        matches!(self, Self::Packed(_))
-    }
-}
+/// Shared dense and row-selective packed embedding.
+pub use candle_gen::quant::QEmbedding;
 
 /// Rebuild a dense `RmsNorm` on `device` at `eps` (a no-op-cost move when already there). Used by the
 /// CPU-staged dev quant path to carry the full-precision norms onto the GPU alongside the quantized
@@ -119,8 +67,8 @@ pub fn rms_norm_to(n: &RmsNorm, eps: f64, device: &Device) -> Result<RmsNorm> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_gen::candle_core::DType;
-    use candle_gen::candle_nn::Linear;
+    use candle_gen::candle_core::{DType, Tensor};
+    use candle_gen::candle_nn::{Linear, Module, VarBuilder};
     use candle_gen::quant::MatmulStrategy;
 
     fn dense_from(w: &Tensor, b: Option<&Tensor>) -> QLinear {
@@ -200,34 +148,7 @@ mod tests {
     /// Test-side MLX Q4 packer: per-element 4-bit codes → MLX u32 words (LSB-first nibbles), group 64.
     /// Returns `(wq [out, in/8] u32, scales [out, in/64], biases [out, in/64], affine grid [out, in])`.
     fn q4_packed(out_dim: usize, in_dim: usize) -> (Tensor, Tensor, Tensor, Vec<f32>) {
-        let dev = Device::Cpu;
-        const G: usize = 64;
-        let codes: Vec<u8> = (0..out_dim * in_dim)
-            .map(|i| ((i * 7 + i / 13) % 16) as u8)
-            .collect();
-        let groups = out_dim * in_dim / G;
-        let scales: Vec<f32> = (0..groups).map(|g| 0.0625 * (g as f32 + 1.0)).collect();
-        let biases: Vec<f32> = (0..groups).map(|g| -0.5 - 0.25 * g as f32).collect();
-        let gpr = in_dim / G;
-        let grid: Vec<f32> = (0..out_dim * in_dim)
-            .map(|i| {
-                let (row, col) = (i / in_dim, i % in_dim);
-                let g = row * gpr + col / G;
-                scales[g] * codes[i] as f32 + biases[g]
-            })
-            .collect();
-        let words: Vec<u32> = codes
-            .chunks_exact(8)
-            .map(|c| {
-                c.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (i, &q)| acc | ((q as u32 & 0xF) << (4 * i)))
-            })
-            .collect();
-        let wq = Tensor::from_vec(words, (out_dim, in_dim / 8), &dev).unwrap();
-        let s = Tensor::from_vec(scales, (out_dim, gpr), &dev).unwrap();
-        let b = Tensor::from_vec(biases, (out_dim, gpr), &dev).unwrap();
-        (wq, s, b, grid)
+        candle_gen::testkit::q4_packed(out_dim, in_dim, 64)
     }
 
     /// Write a safetensors mimicking the flux2-dev packed key layout — including the `attn.to_out.0`
@@ -342,8 +263,8 @@ mod tests {
         let st = unsafe { MmapedSafetensors::new(&tmp)? };
         let vb = VarBuilder::from_backend(Box::new(st), DType::F32, dev.clone());
 
-        let emb = QEmbedding::detect(&vb, "embed_tokens", vocab, hidden)?;
-        assert!(emb.is_packed(), "`.scales` ⇒ packed embedding");
+        let emb = candle_gen::quant::embedding(&vb, "embed_tokens", vocab, hidden)?;
+        assert!(emb.is_quantized(), "`.scales` ⇒ packed embedding");
 
         let dense_table = candle_gen::candle_nn::Embedding::new(
             Tensor::from_vec(grid, (vocab, hidden), &dev)?,

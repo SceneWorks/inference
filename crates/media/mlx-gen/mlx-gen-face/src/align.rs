@@ -14,10 +14,6 @@ use mlx_rs::Array;
 /// `(rgb - 127.5) / 127.5` (the antelopev2 ArcFace blob, swapRB already folded in by warping RGB).
 pub fn to_arcface_input(crops: &[Vec<u8>]) -> Result<Array> {
     let n = crops.len() as i32;
-    let mut data = Vec::with_capacity(crops.len() * 112 * 112 * 3);
-    for crop in crops {
-        debug_assert_eq!(crop.len(), 112 * 112 * 3, "crop must be 112×112×3");
-        data.extend(crop.iter().map(|&v| (v as f32 - 127.5) / 127.5));
-    }
+    let data = arcface_rgb_data(crops)?;
     Ok(Array::from_slice(&data, &[n, 112, 112, 3]))
 }

@@ -1203,7 +1203,8 @@ pub(crate) enum KolorsMode<'r, Net = (), Tokens = ()> {
 
 impl<'r> KolorsMode<'r> {
     /// Resolve the request's mode. `ip_loaded` is whether an IP-Adapter was loaded: then the
-    /// Reference is the image prompt (and required), otherwise it is the img2img init.
+    /// Reference is the image prompt when provided; otherwise a plain text request is valid.
+    /// Without IP-Adapter weights the Reference is the img2img init.
     pub(crate) fn resolve(
         ip_loaded: bool,
         reference: Option<(&'r Image, Option<f32>)>,
@@ -1219,7 +1220,7 @@ impl<'r> KolorsMode<'r> {
             )
         };
         Ok(match (ip_loaded, reference, control) {
-            (true, None, _) => {
+            (true, None, Some(_)) => {
                 return Err(Error::Msg(
                     "kolors: an IP-Adapter is loaded but no Reference image was provided (the \
                      Reference is the image prompt in IP mode)"
@@ -1250,7 +1251,7 @@ impl<'r> KolorsMode<'r> {
                 let (image, strength) = img2img(reference);
                 Self::Img2Img { image, strength }
             }
-            (false, None, None) => Self::Txt2Img,
+            (_, None, None) => Self::Txt2Img,
         })
     }
 }
@@ -2079,11 +2080,10 @@ mod tests {
             pixels: vec![1, 2, 3],
         };
         let skeleton = Image::default();
-        let err = KolorsMode::resolve(true, None, None, None).unwrap_err();
-        assert!(
-            err.to_string().contains("no Reference image was provided"),
-            "{err}"
-        );
+        assert!(matches!(
+            KolorsMode::resolve(true, None, None, None).unwrap(),
+            KolorsMode::Txt2Img
+        ));
         let err = KolorsMode::resolve(true, None, Some((&skeleton, 1.0)), None).unwrap_err();
         assert!(
             err.to_string().contains("no Reference image was provided"),

@@ -91,11 +91,11 @@ pub enum ActPrecision {
 /// [`ActPrecision::for_outlier_layer`] uses when the provider does not thread an explicit
 /// `is_final_proj` (see [`ActPrecision::for_outlier_layer_with`], which is the authoritative form).
 ///
-/// True iff `l` (already lowercased) names a `proj_out` that is **not nested inside a transformer
-/// block** — i.e. its last dotted segment is `proj_out` (tolerating a trailing `.weight`/`.bias`
-/// tensor suffix) and it carries no block-nesting marker. That keeps SANA's top-level `proj_out`
-/// classified while leaving LTX's `transformer_blocks.{i}.ff.proj_out` and Flux/Chroma's
-/// `single_transformer_blocks.{i}.proj_out` — per-block, benign, W4A4 — alone.
+/// True when the last dotted segment is `proj_out` (allowing a trailing `.weight` or `.bias`)
+/// and the name contains neither `blocks.` nor `block_`. This covers the legacy SANA, LTX and
+/// FLUX naming examples. Other nesting spellings such as `mid_block.attentions`, `layers.{i}`
+/// and `up.{i}` are outside this heuristic, as are differently named output heads such as
+/// `audio_proj_out`. Providers that classify projections use explicit layer roles.
 fn names_final_proj(l: &str) -> bool {
     // Nested under a transformer block ⇒ a per-block projection, never the trunk head.
     if l.contains("blocks.") || l.contains("block_") {
@@ -1236,9 +1236,9 @@ mod tests {
         }
     }
 
-    /// A cross-provider layer-name corpus: every naming convention in this workspace that the shared
-    /// substring policy can plausibly be handed, including the ones that motivated sc-11045's
-    /// corrections. Used by the differential and anchor tests below.
+    /// Representative layer-name conventions covered by the legacy substring policy, including
+    /// the cases motivating sc-11045's corrections. The differential claim is limited to these
+    /// strings. Current providers classify projections with explicit layer roles.
     const NAME_CORPUS: &[&str] = &[
         // --- cross-attention, every spelling in the wild -------------------------------------
         "transformer_blocks.7.attn2.to_q",

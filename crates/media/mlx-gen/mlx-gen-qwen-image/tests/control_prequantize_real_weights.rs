@@ -14,7 +14,8 @@
 //!   cargo test -p mlx-gen-qwen-image --release --test integration control_prequantize_real_weights:: -- --ignored --nocapture
 //!
 //! Env knobs:
-//!   SC9517_CONTROL  the `-2602.safetensors` overlay (default: the HF-cache copy)
+//!   SC9517_CONTROL  the `-2602.safetensors` overlay
+//!   SC9517_PROVENANCE  the originating repository snapshot containing the overlay metadata
 //!   SC9517_OUT      output dir for the packed tier (default: a scratch dir in the temp dir)
 //!   SC9517_BITS     4 (Q4, default) or 8 (Q8)
 //!   SC9517_KEEP     if set, keep the built tier (else it is removed after the checks)
@@ -51,11 +52,11 @@ fn bits_env() -> i32 {
 
 /// Build-only harness for producing the **hostable** control tier (epic 9083 rollout): pack the
 /// overlay into `SC9517_OUT` and keep it — no load (fast, variant-agnostic). Run per tier:
-///   SC9517_CONTROL=<overlay> SC9517_OUT=<staging/control-q4> SC9517_BITS=4 \
+///   SC9517_CONTROL=<overlay> SC9517_PROVENANCE=<snapshot> SC9517_OUT=<staging/control-q4> SC9517_BITS=4 \
 ///     cargo test -p mlx-gen-qwen-image --release --test integration \
 ///     -- --ignored control_prequantize_real_weights::build_control_tier_only --nocapture
 #[test]
-#[ignore = "build-only control-tier producer for hosting; set SC9517_CONTROL/OUT/BITS"]
+#[ignore = "build-only control-tier producer for hosting; set SC9517_CONTROL/PROVENANCE/OUT/BITS"]
 fn build_control_tier_only() {
     let src = control_overlay().expect("SC9517_CONTROL (or the HF-cache -2602 overlay) required");
     let out =
@@ -66,7 +67,11 @@ fn build_control_tier_only() {
         src.display(),
         out.display()
     );
-    quantize_qwen_control_branch(&src, &out, bits).expect("quantize_qwen_control_branch succeeds");
+    let provenance = PathBuf::from(
+        std::env::var("SC9517_PROVENANCE").expect("SC9517_PROVENANCE (source repository) required"),
+    );
+    quantize_qwen_control_branch(&src, &provenance, &out, bits)
+        .expect("quantize_qwen_control_branch succeeds");
     let mf = out.join("model.safetensors");
     let sz = std::fs::metadata(&mf)
         .expect("packed model.safetensors present")
@@ -95,7 +100,11 @@ fn control_tier_packs_scope_and_loads_packed() {
         src.display(),
         out.display()
     );
-    quantize_qwen_control_branch(&src, &out, bits).expect("quantize_qwen_control_branch succeeds");
+    let provenance = PathBuf::from(
+        std::env::var("SC9517_PROVENANCE").expect("SC9517_PROVENANCE (source repository) required"),
+    );
+    quantize_qwen_control_branch(&src, &provenance, &out, bits)
+        .expect("quantize_qwen_control_branch succeeds");
 
     // The packed branch must be a single `model.safetensors` (the loader globs `*.safetensors`).
     let mf = out.join("model.safetensors");

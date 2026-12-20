@@ -100,33 +100,58 @@ pub fn smart_resize(
     factor: i32,
     min_pixels: i64,
     max_pixels: i64,
-) -> (i32, i32) {
-    let round_by = |n: f64| ((n / factor as f64).round() as i32) * factor;
-    let floor_by = |n: f64| ((n / factor as f64).floor() as i32) * factor;
-    let ceil_by = |n: f64| ((n / factor as f64).ceil() as i32) * factor;
-    let (hf, wf) = (height as f64, width as f64);
-    let mut h_bar = factor.max(round_by(hf));
-    let mut w_bar = factor.max(round_by(wf));
-    let area = (h_bar as i64) * (w_bar as i64);
+) -> Result<(i32, i32)> {
+    if height <= 0 || width <= 0 || factor <= 0 || min_pixels <= 0 || max_pixels < min_pixels {
+        return Err(gen_core::Error::Msg(
+            "sensenova smart resize: invalid dimensions or pixel bounds".into(),
+        ));
+    }
+    let quantize = |n: f64, round: fn(f64) -> f64| -> Result<i64> {
+        let units = round(n / f64::from(factor)) as i64;
+        units.checked_mul(i64::from(factor)).ok_or_else(|| {
+            gen_core::Error::Msg("sensenova smart resize: dimension overflow".into())
+        })
+    };
+    let factor_i64 = i64::from(factor);
+    let (hf, wf) = (f64::from(height), f64::from(width));
+    let mut h_bar = factor_i64.max(quantize(hf, f64::round)?);
+    let mut w_bar = factor_i64.max(quantize(wf, f64::round)?);
+    let area = h_bar
+        .checked_mul(w_bar)
+        .ok_or_else(|| gen_core::Error::Msg("sensenova smart resize: area overflow".into()))?;
     if area > max_pixels {
         let beta = ((hf * wf) / max_pixels as f64).sqrt();
-        h_bar = factor.max(floor_by(hf / beta));
-        w_bar = factor.max(floor_by(wf / beta));
+        h_bar = factor_i64.max(quantize(hf / beta, f64::floor)?);
+        w_bar = factor_i64.max(quantize(wf / beta, f64::floor)?);
     } else if area < min_pixels {
         let beta = (min_pixels as f64 / (hf * wf)).sqrt();
-        h_bar = ceil_by(hf * beta);
-        w_bar = ceil_by(wf * beta);
+        h_bar = quantize(hf * beta, f64::ceil)?;
+        w_bar = quantize(wf * beta, f64::ceil)?;
     }
-    (h_bar, w_bar)
+    let invalid = || {
+        gen_core::Error::Msg(
+            "sensenova smart resize: result does not fit the supported geometry".into(),
+        )
+    };
+    let height = i32::try_from(h_bar).map_err(|_| invalid())?;
+    let width = i32::try_from(w_bar).map_err(|_| invalid())?;
+    if height <= 0 || width <= 0 || i64::from(height) * i64::from(width) > max_pixels {
+        return Err(invalid());
+    }
+    Ok((height, width))
 }
 
-/// The `(height, width)` both providers resize a `width` x `height` source image to before encoding
-/// it: [`smart_resize`] onto the [`CELL`] grid within `[SOURCE_MIN_PIXELS, SOURCE_MAX_PIXELS]`,
-/// whatever the canvas.
-pub fn source_image_size(width: u32, height: u32) -> (i32, i32) {
+/// The `(height, width)` both providers resize a `width` x `height` source image to before encoding.
+/// Return a typed error for malformed or unsupported source dimensions.
+pub fn source_image_size(width: u32, height: u32) -> Result<(i32, i32)> {
+    let invalid = || {
+        gen_core::Error::Msg(format!(
+            "sensenova: invalid source dimensions {width}x{height}"
+        ))
+    };
     smart_resize(
-        height as i32,
-        width as i32,
+        i32::try_from(height).map_err(|_| invalid())?,
+        i32::try_from(width).map_err(|_| invalid())?,
         CELL as i32,
         SOURCE_MIN_PIXELS,
         SOURCE_MAX_PIXELS,
@@ -137,7 +162,11 @@ pub fn source_image_size(width: u32, height: u32) -> (i32, i32) {
 /// row per [`CELL`] square of its [`source_image_size`], plus [`SOURCE_MARKER_TOKENS`]. An empty
 /// side is priced as one pixel (floored to the minimum area); the providers refuse such an image.
 pub fn source_prefix_rows(width: u32, height: u32) -> u64 {
-    let (height, width) = source_image_size(width.max(1), height.max(1));
+    let Ok((height, width)) = source_image_size(width.max(1), height.max(1)) else {
+        // A malformed source will be refused in the provider. Price it conservatively before that.
+        return (SOURCE_MAX_PIXELS as u64 / u64::from(CELL).pow(2))
+            .saturating_add(u64::from(SOURCE_MARKER_TOKENS));
+    };
     let side = |pixels: i32| u64::try_from(pixels / CELL as i32).unwrap_or(0);
     side(height)
         .saturating_mul(side(width))
@@ -214,6 +243,14 @@ pub fn request_nag_workspace_bytes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn smart_resize_rejects_invalid_or_unrepresentable_geometry() {
+        assert!(super::smart_resize(0, 64, 32, 65536, 4_194_304).is_err());
+        assert!(super::smart_resize(64, 64, 0, 65536, 4_194_304).is_err());
+        assert!(super::source_image_size(u32::MAX, 1).is_err());
+        assert!(super::smart_resize(i32::MAX, 1, 32, 65536, 4_194_304).is_err());
+    }
+
     use super::*;
     use gen_core::{resolve_nag_guided, Capabilities, NagConfig};
 
@@ -262,16 +299,16 @@ mod tests {
 
     #[test]
     fn source_rows_follow_the_encode_resize() {
-        assert_eq!(source_image_size(2048, 2048), (2048, 2048));
+        assert_eq!(source_image_size(2048, 2048).unwrap(), (2048, 2048));
         assert_eq!(
             source_prefix_rows(2048, 2048),
             u64::from(NAG_REFERENCE_TOKENS)
         );
         // Larger sources are clamped to the maximum area, smaller ones floored at the minimum.
-        assert_eq!(source_image_size(4096, 4096), (2048, 2048));
-        assert_eq!(source_image_size(64, 64), (512, 512));
+        assert_eq!(source_image_size(4096, 4096).unwrap(), (2048, 2048));
+        assert_eq!(source_image_size(64, 64).unwrap(), (512, 512));
         assert_eq!(source_prefix_rows(64, 64), 16 * 16 + 16);
-        assert_eq!(source_image_size(1024, 512), (512, 1024));
+        assert_eq!(source_image_size(1024, 512).unwrap(), (512, 1024));
         assert_eq!(source_prefix_rows(1024, 512), 16 * 32 + 16);
         // An empty image never prices below the minimum area.
         assert_eq!(source_prefix_rows(0, 0), 16 * 16 + 16);

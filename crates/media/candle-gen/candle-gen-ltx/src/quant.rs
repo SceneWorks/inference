@@ -58,7 +58,7 @@
 //! captured — they prove the packed-detect seam fires on that layout, not that a real tier was ingested.
 
 use candle_gen::candle_core::{DType, Device, Result, Tensor};
-use candle_gen::candle_nn::{Embedding, Linear, Module, VarBuilder};
+use candle_gen::candle_nn::{Linear, Module, VarBuilder};
 use candle_gen::gen_core::phase::ScaleContext;
 use candle_gen::quant as shared;
 use candle_gen::quant::{ActPrecision, LokrFactors, Nvfp4Linear, Nvfp4Regime};
@@ -492,69 +492,12 @@ pub fn qlinear(vb: &VarBuilder, key: &str, bias: bool) -> Result<QLinear> {
     })
 }
 
-/// A resolved token-embedding **table** (`[vocab, hidden]`), loaded either dense (`{key}.weight`, cast
-/// to the vb dtype) or from the MLX-packed tier's `embed_tokens` triple (dequantized to the vb dtype
-/// once at load, via the shared [`candle_gen::quant::embedding`]). The Gemma encoder index-selects this
-/// table directly and applies its bespoke `× √hidden` scaling to the raw rows, so it needs the table
-/// tensor (not a `candle_nn::Embedding` wrapper). The Gemma `embed_tokens` is **dense** in the hosted
-/// tier — the packed arm only future-proofs the surface + closes the guard.
-pub struct QEmbedding {
-    /// The resolved `[vocab, hidden]` table at the vb dtype (dequantized once if the tier packs it).
-    table: Tensor,
-    /// Whether the table loaded from the packed tier — observed only by the tests.
-    #[cfg(test)]
-    packed: bool,
-}
+/// Shared row-selective packed embedding used by the diagnostic loader.
+pub use candle_gen::quant::QEmbedding;
 
-impl QEmbedding {
-    /// The `[vocab, hidden]` table (the Gemma encoder scales + index-selects it directly).
-    pub fn weight(&self) -> &Tensor {
-        &self.table
-    }
-
-    /// Index-select the embedding rows for `indexes` (the `candle_nn::Embedding` contract, used by tests
-    /// / any consumer that prefers the wrapped forward).
-    pub fn forward(&self, indexes: &Tensor) -> Result<Tensor> {
-        let hidden = self.table.dim(1)?;
-        __model_proof_output!(Embedding::new(self.table.clone(), hidden).forward(indexes))
-    }
-
-    /// Whether the table loaded from the MLX-packed tier (vs a dense `{key}.weight`).
-    #[cfg(test)]
-    pub fn is_packed(&self) -> bool {
-        self.packed
-    }
-}
-
-/// **Packed-detecting** embedding loader for `{key}` under `vb` (sc-9417): packed when `{key}.scales`
-/// is present (dequantize the packed table to the vb dtype once via the shared
-/// [`candle_gen::quant::embedding_gs`] at [`GROUP_SIZE`] — dtype parity with the dense table), else the
-/// **dense** table (`{key}.weight`, cast to the vb dtype, exactly the legacy Gemma `embed_tokens` read).
-/// `vocab`/`hidden` size the dense fallback's shape check.
+/// Packed-detecting embedding loader at the LTX checkpoint's group size.
 pub fn qembedding(vb: &VarBuilder, key: &str, vocab: usize, hidden: usize) -> Result<QEmbedding> {
-    // A Candle-native GGML tier's stored table (SW-7285) takes the same shared packed route.
-    if vb.contains_tensor(&format!("{key}.scales"))
-        || candle_gen::quant::stored_ggml::stored_ggml_vb(vb, key)?.is_some()
-    {
-        // Build the shared packed embedding (dequantizes to vb.dtype() on the vb device), then
-        // materialize its `[vocab, hidden]` table once for the Gemma encoder's direct index-select.
-        let e = shared::embedding_gs(vb, key, vocab, hidden, GROUP_SIZE)?;
-        let idx = Tensor::arange(0u32, vocab as u32, vb.device())?;
-        let table = e.forward(&idx)?;
-        return Ok(QEmbedding {
-            table,
-            #[cfg(test)]
-            packed: true,
-        });
-    }
-    let table = vb
-        .get_unchecked(&format!("{key}.weight"))?
-        .to_dtype(vb.dtype())?;
-    Ok(QEmbedding {
-        table,
-        #[cfg(test)]
-        packed: false,
-    })
+    shared::embedding_gs(vb, key, vocab, hidden, GROUP_SIZE)
 }
 
 /// Load a **dense** weight for `{key}` (`{key}.weight`, cast to `dtype`), erroring loudly if a
@@ -588,34 +531,7 @@ mod tests {
     /// (LSB-first nibbles). Returns `(wq [out, in/8] u32, scales [out, in/G], biases [out, in/G], affine
     /// grid [out, in])` — the exact packed-parts fixture the loaders consume plus the grid they reproduce.
     fn q4_packed(out_dim: usize, in_dim: usize) -> (Tensor, Tensor, Tensor, Vec<f32>) {
-        let dev = Device::Cpu;
-        let g = GROUP_SIZE;
-        let codes: Vec<u8> = (0..out_dim * in_dim)
-            .map(|i| ((i * 7 + i / 13) % 16) as u8)
-            .collect();
-        let groups = out_dim * in_dim / g;
-        let scales: Vec<f32> = (0..groups).map(|k| 0.0625 * (k as f32 + 1.0)).collect();
-        let biases: Vec<f32> = (0..groups).map(|k| -0.5 - 0.25 * k as f32).collect();
-        let gpr = in_dim / g;
-        let grid: Vec<f32> = (0..out_dim * in_dim)
-            .map(|i| {
-                let (row, col) = (i / in_dim, i % in_dim);
-                let k = row * gpr + col / g;
-                scales[k] * codes[i] as f32 + biases[k]
-            })
-            .collect();
-        let words: Vec<u32> = codes
-            .chunks_exact(8)
-            .map(|c| {
-                c.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (i, &q)| acc | ((q as u32 & 0xF) << (4 * i)))
-            })
-            .collect();
-        let wq = Tensor::from_vec(words, (out_dim, in_dim / 8), &dev).unwrap();
-        let s = Tensor::from_vec(scales, (out_dim, gpr), &dev).unwrap();
-        let b = Tensor::from_vec(biases, (out_dim, gpr), &dev).unwrap();
-        (wq, s, b, grid)
+        candle_gen::testkit::q4_packed(out_dim, in_dim, GROUP_SIZE)
     }
 
     /// Build a safetensors mimicking the **real LTX AvDiT block-0 key layout** — the exact
@@ -821,13 +737,14 @@ mod tests {
         let vb = VarBuilder::from_backend(Box::new(st), DType::F32, dev.clone());
 
         let packed = qembedding(&vb, "embed_tokens", vocab, hidden)?;
-        assert!(packed.is_packed(), "`.scales` ⇒ packed embed_tokens");
+        assert!(packed.is_quantized(), "`.scales` ⇒ packed embed_tokens");
         let dense = qembedding(&vb, "dense_embed", vocab, hidden)?;
-        assert!(!dense.is_packed(), "no `.scales` ⇒ dense embed_tokens");
+        assert!(!dense.is_quantized(), "no `.scales` ⇒ dense embed_tokens");
 
         // The packed table reproduces the affine grid (bit-exact repack).
         let grid_t = Tensor::from_vec(grid, (vocab, hidden), &dev)?;
-        let dev_max = (packed.weight().sub(&grid_t)?)
+        let indexes = Tensor::arange(0u32, vocab as u32, &dev)?;
+        let dev_max = (packed.forward(&indexes)?.sub(&grid_t)?)
             .abs()?
             .max_all()?
             .to_scalar::<f32>()?;
