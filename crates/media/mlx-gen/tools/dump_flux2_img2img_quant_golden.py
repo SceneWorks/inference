@@ -10,7 +10,7 @@ so the Rust f32-activation render is a bounded coherence floor vs this (like the
 gate), not bit-parity.
 
 Gitignored output. Run from the mflux fork venv, once per bit-width:
-    cd ~/repos/mflux && BITS=8 .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_img2img_quant_golden.py
+    cd $MFLUX_REPO && BITS=8 .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_img2img_quant_golden.py
 """
 
 import os

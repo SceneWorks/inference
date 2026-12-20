@@ -186,10 +186,10 @@ def reconcile_cases() -> list[dict]:
         {"name": "prose_with_brackets", "locked": locked, "text": "a sign reading \"[SALE]\" <obj_1> [not json"},
         {"name": "edit_rows", "locked": edit_locked,
          "text": "Add a cactus <obj_1> beside the cup <cup_1> from <ref_image_0>, keep the lamp <lamp_1>. "
-                 "[{\"id\": \"obj_1\", \"from\": \"target\", \"src_bbox\": null, \"tgt_bbox\": [550, 620, 850, 850], \"desc\": \"a cactus in a clay pot\"}, "
+                 "[{\"id\": \"obj_1\", \"from\": \"target\", \"src_bbox\": null, \"tgt_bbox\": [550, 620, 850, 850], \"desc\": \"a cactus in a clay pot\"}, "  # dev-host: allow-path JSON field value "target" (a prompt label), not a path
                  "{\"id\": \"cup_1\", \"from\": \"ref_image_0\", \"src_bbox\": [300, 100, 500, 250], \"tgt_bbox\": [300, 100, 500, 250], \"desc\": \"a white mug\"}, "
                  "{\"id\": \"lamp_1\", \"from\": \"ref_image_0\", \"src_bbox\": [0, 0, 1, 1], \"tgt_bbox\": null, \"desc\": \"bad src\"}, "
-                 "{\"id\": \"bad_1\", \"from\": \"target\", \"src_bbox\": [1, 2, 3, 4], \"tgt_bbox\": [1, 2, 3, 4], \"desc\": \"target with src\"}]"},
+                 "{\"id\": \"bad_1\", \"from\": \"target\", \"src_bbox\": [1, 2, 3, 4], \"tgt_bbox\": [1, 2, 3, 4], \"desc\": \"target with src\"}]"},  # dev-host: allow-path JSON field value "target" (a prompt label), not a path
         {"name": "odd_locked_keys", "locked": odd_locked, "text": "x <obj_1> [{\"id\": \"obj_1\", \"desc\": \"d\"}]"},
         {"name": "unicode_desc", "locked": locked,
          "text": "Un café ☕ <obj_1> <obj_2> [{\"id\": \"obj_1\", \"bbox\": [80, 60, 480, 380], \"desc\": \"ballon « rouge » \\u00e9\\n\"}]"},

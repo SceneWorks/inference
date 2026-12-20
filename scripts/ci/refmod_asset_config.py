@@ -6,7 +6,7 @@
 The identity stills are personal images and both repositories are public, so their location is
 never a workflow input, a repository variable or a logged value. Each runner that may take the
 lane carries its own JSON config file, `{"asset_root": "...", "selection": "..."}` (`selection`
-defaults to `<asset_root>/selection.json`; a leading `~/` is this runner's home). This script
+defaults to `<asset_root>/selection.json`; a leading `~` expands to this runner's home). This script
 reads it, emits `::add-mask::` for both values BEFORE exporting them through `$GITHUB_ENV` as
 `MINIMAX_H3_REFMOD_ASSETS` / `MINIMAX_H3_REFMOD_SELECTION`, and prints only whether a config was
 found on which runner. Without a config the lane uses synthetic plates (exit 0), unless
@@ -21,7 +21,7 @@ from pathlib import Path
 
 
 def expand(value: str) -> str:
-    return str(Path.home() / value[2:]) if value.startswith("~/") else value
+    return str(Path.home() / value[2:]) if value.startswith("~/") else value  # dev-host: allow-path the operator's private config may name paths in this runner's home
 
 
 def load(config: Path) -> tuple[str, str]:

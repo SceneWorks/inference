@@ -13,10 +13,11 @@ bf16-cast, `mx.quantize`) — the strongest correctness gate, proving the loaded
 bit-exact on base-1.0 (the sc-1975 root cause).
 
 Run from the mflux venv:
-  /Users/michael/Repos/mflux/.venv/bin/python3 tools/dump_sdxl_quant_golden.py
+  $REF_PYTHON tools/dump_sdxl_quant_golden.py
 """
 
 import os
+from _paths import require_env
 import sys
 
 import mlx.core as mx
@@ -29,8 +30,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _GOLDEN_DIR = os.path.join(_HERE, "golden")
 os.makedirs(_GOLDEN_DIR, exist_ok=True)
 
-sys.path.insert(0, os.environ.get(
-    "SDXL_VENDOR_PARENT", "/Users/michael/Repos/SceneWorks/apps/worker/scene_worker/_vendor"))
+sys.path.insert(0, require_env("SDXL_VENDOR_PARENT", "the `_vendor` dir of a SceneWorks checkout (apps/worker/scene_worker/_vendor, holds `mlx_sd`)"))
 from mlx_sd import StableDiffusionXL  # noqa: E402
 import mlx_sd.model_io as _mio  # noqa: E402
 

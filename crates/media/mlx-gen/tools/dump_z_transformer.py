@@ -6,7 +6,7 @@ intermediates (t_emb, embedded x/cap, post-refiner, unified, output) so a Rust p
 failure localizes to a stage instead of the whole forward.
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && uv run python ~/repos/mlx-gen/tools/dump_z_transformer.py
+    cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/dump_z_transformer.py
 """
 
 import mlx.core as mx

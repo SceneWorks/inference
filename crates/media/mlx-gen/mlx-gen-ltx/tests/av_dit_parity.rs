@@ -39,12 +39,9 @@ const AV_F32_XSTACK_AUDIO_PEAK_REL: f32 = 1.0e-5;
 const AV_F32_XSTACK_AUDIO_MEAN_REL: f32 = 1.0e-5;
 
 fn base_dir() -> std::path::PathBuf {
-    if let Ok(d) = std::env::var("LTX_BASE_DIR") {
-        return d.into();
-    }
-    let home = std::env::var("HOME").unwrap();
-    std::path::PathBuf::from(home)
-        .join("Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8")
+    std::env::var("LTX_BASE_DIR")
+        .expect("set LTX_BASE_DIR to the converted ltx_2_3_base_q8 model folder")
+        .into()
 }
 
 fn f32(x: &Array) -> Array {

@@ -14,7 +14,7 @@ a non-square canvas (exercises the centered-square letterbox); a pose with occlu
 skipped limbs); and a tiny 128² canvas for easy pixel debugging.
 
 Run from a cv2 venv (cv2 4.13 + numpy + safetensors):
-    ~/repos/mflux/.venv-0312/bin/python ~/Repos/mlx-gen/tools/dump_instantid_openpose_golden.py
+    $MFLUX_REPO/.venv-0312/bin/python $MLX_GEN_DIR/tools/dump_instantid_openpose_golden.py
 """
 import math
 from pathlib import Path

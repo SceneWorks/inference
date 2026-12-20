@@ -227,7 +227,7 @@ def bound_cuda_activity_profile(constraints: dict) -> str:
                 or constraints != expected):
             raise ValueError('shared CUDA headroom profile requires its exact registered source recipe')
         return profile
-    binding = '/'.join(str(constraints.get(key)) for key in ('package', 'target', 'fqn'))
+    binding = '/'.join(str(constraints.get(key)) for key in ('package', 'target', 'fqn'))  # dev-host: allow-path not a path: joins the package, target and fqn constraint values
     if (profile != IRIS_CUDA_CORRECTNESS_ACTIVITY or profile != proofs.IRIS_CUDA_CORRECTNESS_PROFILE
             or binding not in proofs.IRIS_CUDA_CORRECTNESS_PROOFS
             or constraints.get('source') != 'crates/media/candle-gen/candle-gen-iris/tests/quant_real_weights.rs'

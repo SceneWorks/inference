@@ -4,7 +4,7 @@ RMSNorm, HF half-split RoPE, the causal+padding mask, and the multi-layer (embed
 hidden-state concatenation. Random weights, f32 throughout (the Rust port runs f32 activations).
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_te_golden.py
+    cd $MFLUX_REPO && .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_te_golden.py
 """
 
 import mlx.core as mx

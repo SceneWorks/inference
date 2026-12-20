@@ -29,7 +29,7 @@ Outputs (``crates/audio/candle-audio-yue2/tests/fixtures/protocol/``):
 Run with the reference interpreter (no weights are loaded; peak RSS < 1 GB)::
 
     YUE2_HF_HUB=/path/to/huggingface/hub \\
-        ~/.cache/sceneworks-yue2-ref/venv/bin/python scripts/reference/yue2/protocol_fixtures.py --hub
+        "$YUE2_REF_DIR/venv/bin/python" scripts/reference/yue2/protocol_fixtures.py --hub
 """
 
 from __future__ import annotations

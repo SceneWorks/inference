@@ -7,7 +7,7 @@ weight + the **real** activation that feeds it (the golden's patchified init), t
   (2) runs quantized_matmul on the FORK's exact (wq, scales, biases, x) → if that diverges with
       byte-identical inputs, it's definitively the kernel/build (not our code), and K-dependent.
 
-Run: cd ~/Repos/mflux-sc2257 && uv run python ~/Repos/mlx-gen/tools/probe_qmm_smallK.py
+Run: cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/probe_qmm_smallK.py
 """
 
 import glob

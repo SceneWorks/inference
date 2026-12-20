@@ -13,8 +13,8 @@ The same on-disk LoRA file is later read by the Rust `wanvace_lora_real_parity` 
 via `merge_vace_adapters` and must reproduce the `out.lora` forward to the cross-backend f32 matmul
 floor, while diverging from `out.bare` (a real, non-trivial effect).
 
-Run: WANVACE_DIR=~/.cache/huggingface/hub/models--Wan-AI--Wan2.1-VACE-1.3B-diffusers/snapshots/<hash> \
-     "$HOME/mlx-flux-venv/bin/python" tools/dump_wanvace_lora_real_golden.py
+Run: WANVACE_DIR="$HF_HUB_CACHE"/models--Wan-AI--Wan2.1-VACE-1.3B-diffusers/snapshots/<hash> \
+     "$REF_PYTHON" tools/dump_wanvace_lora_real_golden.py
 Writes the committed LoRA `mlx-gen-wan/tests/fixtures/wanvace_real_lora.safetensors` (a few MB) and the
 golden `mlx-gen-wan/tests/fixtures/wanvace_lora_real_io.safetensors` (bare + lora outputs).
 """
@@ -33,7 +33,7 @@ from diffusers.loaders.lora_conversion_utils import (
     _convert_non_diffusers_wan_lora_to_diffusers,
 )
 
-from _paths import fixture
+from _paths import fixture, hf_hub_cache
 
 
 def transformer_dir() -> str:
@@ -43,9 +43,7 @@ def transformer_dir() -> str:
     if d and Path(d, "config.json").is_file():
         return d
     hits = glob.glob(
-        os.path.expanduser(
-            "~/.cache/huggingface/hub/models--Wan-AI--Wan2.1-VACE-1.3B-diffusers/snapshots/*/transformer"
-        )
+        str(hf_hub_cache() / "models--Wan-AI--Wan2.1-VACE-1.3B-diffusers/snapshots/*/transformer")
     )
     if not hits:
         raise SystemExit("set WANVACE_DIR (or download the Wan2.1-VACE-1.3B-diffusers transformer/)")

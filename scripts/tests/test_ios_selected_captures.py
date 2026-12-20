@@ -209,7 +209,8 @@ class SelectedCaptures(unittest.TestCase):
         self.assertNotIn('selection', json.loads(default))
         capture = workflow['jobs']['ios-selected-captures']
         self.assertEqual(capture['env']['IOS_CAPTURE_BINDING'], '${{ inputs.ios_pricing_compile_binding }}')
-        self.assertIn('--binding "$IOS_CAPTURE_BINDING"', capture['steps'][2]['run'])
+        run = next(step for step in capture['steps'] if step.get('name') == 'Run only registered ignored fixture captures')
+        self.assertIn('--binding "$IOS_CAPTURE_BINDING"', run['run'])
         self.assertNotIn('fromJSON(', json.dumps(capture))
         compile_env = workflow['jobs']['ios-pricing-compile-only']['env']
         for key, value in {'SOURCE_SHA': 'source_sha', 'SOURCE_MANIFEST_SHA256': 'manifest_sha256'}.items():

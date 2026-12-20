@@ -193,7 +193,7 @@ def build(work, contract, policy):
     if tier1.sha(native) != contract["fixture_module_sha256"]:
         raise ValueError("wrong native fixture")
     env = tier1.build_env(policy)
-    env["CARGO_TARGET_DIR"] = str(work / "target")
+    env["CARGO_TARGET_DIR"] = str(work / "target")  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
     toolchain = proof.verified_toolchain(env, root=scratch)
     cmd = proof.command(contract["case"], discover=True)
     cmd.insert(2, "--release")
@@ -202,7 +202,7 @@ def build(work, contract, policy):
     )
     discovery = proof.verify_discovery(contract["case"], result.stdout)
     binary = Path(discovery["executable"])
-    if not binary.resolve().is_relative_to((work / "target").resolve()):
+    if not binary.resolve().is_relative_to((work / "target").resolve()):  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
         raise ValueError("test executable escaped owned build root")
     return (
         scratch,

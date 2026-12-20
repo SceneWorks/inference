@@ -19,10 +19,10 @@ The VAE is the FLUX.2 VAE (`AutoencoderKLFlux2`); conv-weight layout alignment t
 `mlx-gen-flux2` loader is handled in E4 (sc-5987). Here it is a dtype-preserving passthrough.
 
 Run (torch venv; the gated fp8 repo must already be in the HF cache):
-  ~/mlx-flux-venv/bin/python tools/convert_ideogram4_to_mlx.py \
-      --output ~/.cache/ideogram4-mlx-convert
+  $REF_PYTHON tools/convert_ideogram4_to_mlx.py \
+      --output $IDEOGRAM4_MLX_DIR
   # fast logic/parity check without writing ~53 GB:
-  ~/mlx-flux-venv/bin/python tools/convert_ideogram4_to_mlx.py --dry-run
+  $REF_PYTHON tools/convert_ideogram4_to_mlx.py --dry-run
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from pathlib import Path
 import mlx.core as mx
 import torch
 from safetensors import safe_open
+from _paths import hf_hub_cache
 
 # Components that carry weights to convert. (scheduler / tokenizer are copied verbatim.)
 WEIGHT_COMPONENTS = (
@@ -53,7 +54,7 @@ FP8_DTYPES = {torch.float8_e4m3fn, torch.float8_e5m2}
 
 def default_fp8_snapshot() -> Path:
     """Resolve the cached gated fp8 snapshot dir."""
-    base = Path.home() / ".cache/huggingface/hub/models--ideogram-ai--ideogram-4-fp8/snapshots"
+    base = hf_hub_cache() / "models--ideogram-ai--ideogram-4-fp8" / "snapshots"
     snaps = sorted(p for p in base.glob("*") if p.is_dir())
     if not snaps:
         sys.exit(f"fp8 snapshot not found under {base} — accept the gate + download first.")
@@ -142,7 +143,7 @@ def convert_component(comp: str, src_dir: Path, out_dir: Path, *, dry_run: bool)
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--snapshot", type=Path, default=None, help="fp8 snapshot dir (default: HF cache)")
-    ap.add_argument("--output", type=Path, default=Path.home() / ".cache/ideogram4-mlx-convert")
+    ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--component", choices=WEIGHT_COMPONENTS, default=None, help="convert only this one")
     ap.add_argument("--dry-run", action="store_true", help="validate fp8/scale pairing + counts, write nothing")
     args = ap.parse_args()

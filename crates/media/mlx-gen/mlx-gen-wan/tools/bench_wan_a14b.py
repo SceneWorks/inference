@@ -9,9 +9,9 @@ vs **eager** (`--no-compile`, what the eager mlx-rs port is limited to).
 If eager-Python ≈ Rust (both ~28 s/step) and compiled-Python ≈ 22 s/step, the small-seq deficit is the
 `mx.compile` kernel fusion the reference enjoys — NOT the batching/step-caching sc-2853 hypothesized.
 
-    PY=~/Library/Application\\ Support/SceneWorks/python/venv/bin/python
+    PY=$REF_PYTHON
     "$PY" mlx-gen-wan/tools/bench_wan_a14b.py \\
-        --model-dir ~/.cache/mlx-gen-models/wan2_2_t2v_a14b_mlx_bf16
+        --model-dir <dir>/wan2_2_t2v_a14b_mlx_bf16
 """
 import argparse
 import json
@@ -43,7 +43,7 @@ def main():
     ap.add_argument("--iters", type=int, default=6)
     args = ap.parse_args()
 
-    model_dir = Path(args.model_dir).expanduser()
+    model_dir = Path(args.model_dir).expanduser()  # dev-host: allow-path expands a caller-supplied path
     cfg = load_config(model_dir)
 
     from mlx_video.models.wan.loading import load_wan_model

@@ -17,7 +17,7 @@ propagation — frame-0 conditioning goes through `_use_mask_as_output`, which p
 The Rust test feeds the captured pix_feat + high-res features into `Sam3Tracker::decode_tracked_frame`
 and compares all four outputs (cosine gate >0.9999; object_score |Δ|).
 
-Run:  /tmp/sam3ref/.venv/bin/python dump_trackframe_fixture.py
+Run:  $REF_PYTHON dump_trackframe_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 
 import hashlib

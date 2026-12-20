@@ -426,7 +426,7 @@ def _empty_gpu0_summary(directory: Path) -> dict:
             manifest.get("engineSha") == os.environ.get("EXPECTED_ENGINE_SHA") and
             manifest.get("controlSha") == os.environ.get("GITHUB_SHA") and
             manifest.get("runner") == os.environ.get("RUNNER_NAME"),
-            "empty-device probe source/runner/target changed")
+            "empty-device probe source, runner or target changed")
     for name in ("process-before", "process-after"):
         process = read_json(directory, name)
         require(process.get("pid") == 0 and process.get("status") == "no-target-process",
@@ -633,7 +633,7 @@ def _shared_gpu1_summary(directory: Path, *, admission: bool) -> dict:
             manifest.get("engineSha") == os.environ.get("EXPECTED_ENGINE_SHA") and
             manifest.get("controlSha") == os.environ.get("GITHUB_SHA") and
             manifest.get("runner") == os.environ.get("RUNNER_NAME"),
-            "shared GPU1 probe source/runner/target changed")
+            "shared GPU1 probe source, runner or target changed")
     for name in ("process-before", "process-after"):
         process = read_json(directory, name)
         require(process.get("pid") == 0 and process.get("status") == "no-target-process",

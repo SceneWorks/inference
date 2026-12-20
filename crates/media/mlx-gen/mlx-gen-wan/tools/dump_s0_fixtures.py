@@ -4,7 +4,7 @@ RoPE cos/sin, 3-D patchify/unpatchify reordering) for the Rust port to gate agai
 
 Run with the SceneWorks venv that has `mlx_video` installed:
 
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_s0_fixtures.py
 
 Writes mlx-gen-wan/tests/fixtures/s0.json (committed; small).

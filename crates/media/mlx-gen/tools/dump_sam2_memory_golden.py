@@ -14,7 +14,7 @@ Both run MLX Metal, so parity is near-bit. The Rust `tests/memory_parity.rs` (`#
 builds `MemoryEncoder` / `MemoryAttention`, runs the same fixtures, and asserts agreement.
 
 Run (MLX venv + the reference checkout, both already present):
-  PYTHONPATH=/tmp/sam2-mlx/src ~/mlx-flux-venv/bin/python \
+  PYTHONPATH="$SAM2_MLX_REPO/src" $REF_PYTHON \
       tools/dump_sam2_memory_golden.py --size large
 """
 

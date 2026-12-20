@@ -29,10 +29,10 @@ jobs:
           if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'source mismatch' }
           $uuid = (nvidia-smi -i 1 --query-gpu=uuid --format=csv,noheader,nounits).Trim()
           if ($LASTEXITCODE -ne 0 -or $uuid -notmatch '^GPU-[0-9a-fA-F-]{36}$') { throw 'physical GPU1 identity unavailable' }
-          $root = "D:\Codex\work\cuda-envelope-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $root = "D:\Codex\work\cuda-envelope-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" # dev-host: allow-path Windows host path until SW-F409 moves it to D:\dev-host
           New-Item -ItemType Directory -Path "$root\tmp" -Force | Out-Null
           $encoding = [System.Text.UTF8Encoding]::new($false)
-          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "CUDA_VISIBLE_DEVICES=$uuid`nCUDA_DEVICE_ORDER=PCI_BUS_ID`nSCENEWORKS_GPU_ID=1`nCARGO_TARGET_DIR=$root\target`nTEMP=$root\tmp`nTMP=$root\tmp`nPROOF_ROOT=$root`n", $encoding)
+          [System.IO.File]::AppendAllText($env:GITHUB_ENV, "CUDA_VISIBLE_DEVICES=$uuid`nCUDA_DEVICE_ORDER=PCI_BUS_ID`nSCENEWORKS_GPU_ID=1`nCARGO_TARGET_DIR=$root\target`nTEMP=$root\tmp`nTMP=$root\tmp`nPROOF_ROOT=$root`n", $encoding) # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
           nvidia-smi -i 1 --query-gpu=index,uuid,name,memory.total,memory.used,driver_version --format=csv | Set-Content "$root\device-before.csv"
           if ($LASTEXITCODE -ne 0) { throw 'device inventory unavailable' }
           git rev-parse HEAD | Set-Content "$root\source.txt"

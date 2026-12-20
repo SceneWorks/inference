@@ -9,11 +9,12 @@ asserting byte-exact `input_ids` — verifying the template string + the special
 Prereq: the Edit snapshot ships only vocab.json + merges.txt, so materialize the fast tokenizer once:
     MLX_GEN_QWEN_SNAPSHOT=<edit-snapshot-dir> uv run python tools/build_qwen_tokenizer.py
 Run (fork venv):
-    cd ~/repos/mflux && uv run python /path/to/mlx-gen/tools/dump_qwen_vl_tokenize_golden.py
+    cd "$MFLUX_REPO" && uv run python /path/to/mlx-gen/tools/dump_qwen_vl_tokenize_golden.py
 Output (gitignored): tools/golden/qwen_vl_tokenize_golden.safetensors
 """
 
 import glob
+from _paths import hf_hub_cache
 import os
 
 import mlx.core as mx
@@ -28,7 +29,7 @@ N_IMAGE_TOKENS = 36  # prod(grid)//4 for a (1,12,12) grid
 snap = sorted(
     p
     for p in glob.glob(
-        os.path.expanduser("~/.cache/huggingface/hub/models--Qwen--Qwen-Image-Edit-2511/snapshots/*")
+        str(hf_hub_cache() / "models--Qwen--Qwen-Image-Edit-2511/snapshots/*")
     )
     if os.path.isdir(p)
 )[0]

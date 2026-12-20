@@ -7,7 +7,7 @@ MLX's default group_size=64, bits ∈ {4, 8}, over every Linear. This dumps the 
 packing parity — the version-drift risk the epic flagged.
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && uv run python ~/repos/mlx-gen/tools/dump_quant.py
+    cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/dump_quant.py
 """
 
 import mlx.core as mx

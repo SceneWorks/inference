@@ -19,7 +19,7 @@ Pinned recipe (must match the Rust `encode_parity` test):
   seed = 1234   size = 256x256   input = tanh(randn) ∈ (-1, 1)
 
 Run (from a venv with diffusers + torch; the vendored `_vendor/pid/.venv-pid` has both):
-  SANA_VAE_DIR=~/.cache/huggingface/hub/models--Efficient-Large-Model--Sana_1600M_1024px_diffusers/snapshots/<hash>/vae \
+  SANA_VAE_DIR=$HF_HUB_CACHE/models--Efficient-Large-Model--Sana_1600M_1024px_diffusers/snapshots/<hash>/vae \
   python tools/dump_dcae_encode_golden.py
 """
 

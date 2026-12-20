@@ -43,7 +43,7 @@ jobs:
       - name: Validate immutable public source and one consumer Blackwell device
         shell: powershell
         run: |
-          if ($env:PUBLIC_REVISION -notmatch '^[0-9a-f]{40}$') {
+          if (${env:PUBLIC_REVISION} -notmatch '^[0-9a-f]{40}$') {
             throw "public_revision must be one exact lowercase 40-hex revision"
           }
           if ($env:PHYSICAL_GPU -notmatch '^\d+$') {
@@ -102,7 +102,9 @@ jobs:
       - name: Run BF16 references then candidates serially
         shell: powershell
         run: |
-          $producer = Join-Path $PWD "target\release\examples\ltx25-quant-measure.exe"
+          $targetDir = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).target_directory
+          if ($LASTEXITCODE -ne 0 -or -not $targetDir) { throw 'cargo metadata did not report the target directory' }
+          $producer = Join-Path $targetDir "release\examples\ltx25-quant-measure.exe"
           & $producer `
             --acknowledgement I_ACKNOWLEDGE_SC18777_TERMINAL_MEASUREMENT_ONLY `
             --campaign-manifest $env:CAMPAIGN_MANIFEST `

@@ -50,13 +50,14 @@ an external guard as well.
 
 Run with the YuE reference venv (torch, safetensors, sentencepiece, tokenizers, transformers):
 
-    PY=/Users/michael/.cache/sceneworks-yue-ref/venv/bin/python
+    PY="$YUE_REF_DIR/venv/bin/python"
     cargo build --release -p candle-llm --example prepare_snapshot
+    TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')"
     $PY scripts/audio/prepare_yue_assets.py xcodec --src <xcodec_mini_infer> --dest <assets>/xcodec-mini-infer \\
         --yue <YuE clone @ YuE-v1> --revision <hf sha>
     $PY scripts/audio/prepare_yue_assets.py lm --dest <assets>/yue-s2-1b-general-candle \\
         --yue <YuE clone> --source-repo m-a-p/YuE-s2-1B-general --revision <hf sha> \\
-        --preparer target/release/examples/prepare_snapshot
+        --preparer "$TARGET_DIR/release/examples/prepare_snapshot"
 
 ``lm --retier`` regenerates q8/q4 (and the metadata) for a repo already staged at the same
 upstream revision, without a fresh download.

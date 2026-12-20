@@ -43,11 +43,9 @@ const GOLDEN: &str = concat!(
 );
 
 fn base_dir() -> std::path::PathBuf {
-    if let Ok(d) = std::env::var("LTX_BASE_DIR") {
-        return d.into();
-    }
-    std::path::PathBuf::from(std::env::var("HOME").unwrap())
-        .join("Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8")
+    std::env::var("LTX_BASE_DIR")
+        .expect("set LTX_BASE_DIR to the converted ltx_2_3_base_q8 model folder")
+        .into()
 }
 
 /// The lora the golden was dumped with (`lora_path` metadata, recorded by the dump script);

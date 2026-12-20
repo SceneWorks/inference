@@ -7,8 +7,8 @@ reference `pulid.encoders_transformer.IDFormer`, runs it in float32 on determini
 `id_embedding` [1,32,2048] for the Rust parity test.
 
 Run:
-    cd /Users/michael/Repos/SceneWorks/apps/worker/scene_worker/_vendor/pulid_flux && \
-      PYTHONPATH=. /private/tmp/pulidenv/bin/python \
+    cd $SCENEWORKS_REPO/apps/worker/scene_worker/_vendor/pulid_flux && \
+      PYTHONPATH=. $REF_PYTHON \
       /path/to/mlx-gen/tools/dump_idformer_golden.py
 Output: tools/golden/idformer_golden.safetensors
 """
@@ -17,12 +17,11 @@ import os
 
 import numpy as np
 import torch
+from _paths import hf_hub_cache
 
 OUT_DIR = os.path.join(os.path.dirname(__file__), "golden")
 PULID_CKPT = glob.glob(
-    os.path.expanduser(
-        "~/.cache/huggingface/hub/models--guozinan--PuLID/snapshots/*/pulid_flux_v0.9.1.safetensors"
-    )
+    str(hf_hub_cache() / "models--guozinan--PuLID" / "snapshots" / "*" / "pulid_flux_v0.9.1.safetensors")
 )[0]
 
 

@@ -11,10 +11,10 @@ The Rust `tests/encoder_parity.rs` (`#[ignore]`, macOS/Metal) loads this file, r
 `Sam2ImageEncoder`, and asserts cosine ≈ 1 / small mean-rel vs the reference outputs.
 
 Reference repo (clone, no install needed — we import the model module directly to avoid the cv2
-video dep):  git clone https://github.com/avbiswas/sam2-mlx /tmp/sam2-mlx
+video dep):  git clone https://github.com/avbiswas/sam2-mlx "$SAM2_MLX_REPO"
 
 Run (MLX venv + the official converted weights, both already present per sc-3705):
-  PYTHONPATH=/tmp/sam2-mlx/src ~/mlx-flux-venv/bin/python \
+  PYTHONPATH="$SAM2_MLX_REPO/src" $REF_PYTHON \
       tools/dump_sam2_encoder_golden.py --size large
 """
 

@@ -7,7 +7,7 @@ so this writes that file once into the snapshot's `tokenizer/` dir (the byte-ide
 tokenizer the fork uses — same vocab, merges, NFC + ByteLevel pipeline, and special tokens).
 
 Run (fork venv, which has `transformers`):
-    cd ~/repos/mflux && uv run python ~/repos/mlx-gen/tools/build_qwen_tokenizer.py
+    cd $MFLUX_REPO && uv run python $MLX_GEN_DIR/tools/build_qwen_tokenizer.py
 Override the snapshot with MLX_GEN_QWEN_SNAPSHOT.
 """
 
@@ -15,14 +15,14 @@ import glob
 import os
 
 from transformers import AutoTokenizer
+from _paths import hf_hub_cache
 
 
 def snapshot_dir() -> str:
     if env := os.environ.get("MLX_GEN_QWEN_SNAPSHOT"):
         return env
-    home = os.path.expanduser("~")
     snaps = sorted(
-        glob.glob(f"{home}/.cache/huggingface/hub/models--Qwen--Qwen-Image/snapshots/*/")
+        glob.glob(str(hf_hub_cache() / "models--Qwen--Qwen-Image" / "snapshots" / "*") + "/")
     )
     if not snaps:
         raise SystemExit("no Qwen-Image snapshot found; set MLX_GEN_QWEN_SNAPSHOT")

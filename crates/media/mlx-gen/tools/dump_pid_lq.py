@@ -6,16 +6,17 @@ Exercises the latent-only LQ path the catalog uses: `lq_in_channels=0`, `z_to_pa
 0 and 2. Captures the LQ-projection feature sets, an isolated sigma-gate I/O, and the full PidNet
 forward (gate-injected) so the Rust port can parity-check each seam.
 
-Run: /Users/michael/Repos/mlx-gen/_vendor/pid/.venv-pid/bin/python tools/dump_pid_lq.py
+Run: $PID_PYTHON tools/dump_pid_lq.py
 """
 
 import os
+from _paths import require_env
 import sys
 
 import torch
 from safetensors.torch import save_file
 
-PID_ROOT = "/Users/michael/Repos/mlx-gen/_vendor/pid"
+PID_ROOT = require_env("PID_ROOT", "the _vendor/pid dir of an mlx-gen checkout (holds the `pid` package)")
 sys.path.insert(0, PID_ROOT)
 
 from pid._src.networks.pid_net import PidNet  # noqa: E402

@@ -12,7 +12,7 @@ under a 4-channel temporal mask → `y = [mask(4), z_video(16)]` → `[20, T_lat
 channel-concatenated onto the noise latent inside the dual-expert boundary-switched loop.
 
 Run with the SceneWorks venv (has `mlx_video` + `mlx` + `PIL`):
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_i2v_fixtures.py
 
 Writes (committed; small):

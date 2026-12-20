@@ -13,10 +13,10 @@ weights are byte-identical to what `loading.py` would load — and to what the R
 produces (the bf16 checkpoint is quantized by the same MLX op either way).
 
 Usage:
-    WAN_SRC=~/.cache/mlx-gen-models/wan2_2_t2v_a14b_mlx_bf16 \
-    WAN_DST=~/.cache/mlx-gen-models/wan2_2_t2v_a14b_mlx_q4 \
+    WAN_SRC=<dir>/wan2_2_t2v_a14b_mlx_bf16 \
+    WAN_DST=<dir>/wan2_2_t2v_a14b_mlx_q4 \
     WAN_BITS=4 WAN_GROUP=64 \
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_quant_snapshot.py
 """
 import json
@@ -45,8 +45,8 @@ def build_config(cfg_json):
 
 
 def main():
-    src = Path(os.path.expanduser(os.environ["WAN_SRC"]))
-    dst = Path(os.path.expanduser(os.environ["WAN_DST"]))
+    src = Path(os.path.expanduser(os.environ["WAN_SRC"]))  # dev-host: allow-path expands a caller-supplied path
+    dst = Path(os.path.expanduser(os.environ["WAN_DST"]))  # dev-host: allow-path expands a caller-supplied path
     bits = int(os.environ.get("WAN_BITS", "4"))
     group = int(os.environ.get("WAN_GROUP", "64"))
 

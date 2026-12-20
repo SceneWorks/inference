@@ -103,7 +103,7 @@ export PATH="$stub_dir:$PATH"
 export CUDA_COMPUTE_CAP="${CUDA_COMPUTE_CAP:-80}"
 
 # See the cached-build-script-failure gotcha above.
-target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
+target_dir="${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')}"
 rm -rf "$target_dir"/*/build/candle-kernels-* "$target_dir"/build/candle-kernels-* 2>/dev/null || true
 
 # Keep this package set aligned with the three steps in ci.yml's `windows-cuda-check` job.

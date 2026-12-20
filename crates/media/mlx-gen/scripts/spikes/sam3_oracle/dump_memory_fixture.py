@@ -20,7 +20,7 @@ it as a plain separable bilinear resize (align_corners=False).
 Dumps the staged inputs + intermediates + outputs as the parity fixtures the Rust memory encoder
 validates against (cosine gate). No MLX here.
 
-Run:  /tmp/sam3ref/.venv/bin/python dump_memory_fixture.py
+Run:  $REF_PYTHON dump_memory_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 
 import hashlib

@@ -318,9 +318,9 @@ def native(args, source, source_sha, snapshot, work, report, request):
         raise RuntimeError("need at least 36 GiB of free temporary space for native q8/q4 and build inputs")
     backend = args.backend
     package = "mlx-llm" if backend == "mlx" else "candle-llm"
-    target = work / "target"
+    target = work / "target"  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
     env = offline_environment()
-    env["CARGO_TARGET_DIR"] = str(target)
+    env["CARGO_TARGET_DIR"] = str(target)  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
     subprocess.run(["cargo", "build", "--locked", "--release", "-p", package, "--example", "prepare_snapshot"],
                    cwd=ROOT, env=env, check=True, timeout=2700)
     exe = target / "release/examples" / ("prepare_snapshot.exe" if os.name == "nt" else "prepare_snapshot")

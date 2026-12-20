@@ -23,7 +23,7 @@ Conv weights onnx OIHW -> MLX OHWI. fp32. Outputs under tools/golden/ (gitignore
                                   outputs, and insightface detect boxes/kpss + det_scale on t1.jpg
 
 Run with the dwpose-spike venv (onnx + onnxruntime + insightface + cv2 + numpy + safetensors):
-  ~/.dwpose-spike/venv/bin/python tools/convert_scrfd.py
+  $REF_PYTHON tools/convert_scrfd.py
 """
 import os
 import sys
@@ -31,9 +31,10 @@ import sys
 import numpy as np
 import onnx
 from onnx import numpy_helper
+from _paths import model_dir
 
 STAGE_BLOCKS = [3, 4, 2, 3]
-SCRFD = os.path.expanduser("~/.insightface/models/antelopev2/scrfd_10g_bnkps.onnx")
+SCRFD = str(model_dir("SCRFD_ONNX", "path to scrfd_10g_bnkps.onnx (insightface antelopev2 pack)"))
 OUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "golden")
 DET_SIZE = 640
 

@@ -15,10 +15,10 @@ re-encodes the same prompt (real-weight T5 parity), rebuilds + preprocesses the 
 
 Run with the SceneWorks venv, pointing at the converted I2V model dir + an input image:
 
-    WAN_I2V_MODEL_DIR=~/.cache/mlx-gen-models/wan2_2_i2v_a14b_mlx_bf16 \
-    WAN_I2V_IMAGE=~/Pictures/fox.png \
-    WAN_I2V_FIXTURE=/tmp/wan_i2v.safetensors \
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    WAN_I2V_MODEL_DIR=<dir>/wan2_2_i2v_a14b_mlx_bf16 \
+    WAN_I2V_IMAGE=<path to an input image>.png \
+    WAN_I2V_FIXTURE=<out dir>/wan_i2v.safetensors \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_i2v_real_fixtures.py
 
 Writes (NOT committed — tied to the 54 GB converted weights, which live outside the repo):
@@ -55,9 +55,9 @@ SCHEDULER = "unipc"
 
 
 def main():
-    model_dir = Path(os.path.expanduser(os.environ["WAN_I2V_MODEL_DIR"]))
-    image_path = Path(os.path.expanduser(os.environ["WAN_I2V_IMAGE"]))
-    fixture_path = Path(os.path.expanduser(os.environ["WAN_I2V_FIXTURE"]))
+    model_dir = Path(os.path.expanduser(os.environ["WAN_I2V_MODEL_DIR"]))  # dev-host: allow-path expands a caller-supplied path
+    image_path = Path(os.path.expanduser(os.environ["WAN_I2V_IMAGE"]))  # dev-host: allow-path expands a caller-supplied path
+    fixture_path = Path(os.path.expanduser(os.environ["WAN_I2V_FIXTURE"]))  # dev-host: allow-path expands a caller-supplied path
 
     with open(model_dir / "config.json") as f:
         cfg_json = json.load(f)

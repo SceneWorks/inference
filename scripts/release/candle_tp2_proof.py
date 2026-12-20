@@ -10,8 +10,8 @@ Two subcommands mirror `scripts/release/qwen4_acceptance.py`:
   with ``"asset_setup": "hub-snapshots"`` and ``"hub_snapshots"`` for
   ``scripts/ci/stage_pinned_hub_snapshots.py``.
 * ``run --output <dir>`` reads ``<dir>/plan.json``, acquires the host-global per-card GPU locks
-  (``%PUBLIC%\\SceneWorks\\gpu-locks\\<UUID>.lock``) for BOTH physical GPUs in deterministic
-  ascending ``(uuid, index)`` order with bounded wait/retry, and executes
+  (``<UUID>.lock`` in the host-global folder ``_gpu_lock_dir`` names) for BOTH physical GPUs in
+  deterministic ascending ``(uuid, index)`` order with bounded wait/retry, and executes
   ``crates/llm/candle-llm/tests/qwen35_tp2_proof.rs`` with ``--features cuda,model-inference-proof``
   under ``CUDA_VISIBLE_DEVICES=0,1`` and ``CUDA_DEVICE_ORDER=PCI_BUS_ID``, releasing both locks
   cleanly in ``finally``.
@@ -249,7 +249,7 @@ def _gpu_lock_dir(environ: dict[str, str], lock_dir: Path | None = None) -> Path
     if not public:
         raise RuntimeError(
             "PUBLIC environment variable is required to locate the host-global GPU lock directory "
-            "(%PUBLIC%\\SceneWorks\\gpu-locks)"
+            "(%PUBLIC%\\SceneWorks\\gpu-locks)"  # dev-host: allow-path host-global GPU lock folder shared with veda_cuda_guard.py; every holder must use the same path
         )
     return Path(public) / "SceneWorks" / "gpu-locks"
 
@@ -286,7 +286,7 @@ def claim_two_gpus(
     ``(uuid, index)`` order, with bounded wait/retry, atomic rollback on partial contention, and
     optional free-VRAM admission gating.
 
-    Uses the exact same ``%PUBLIC%\\SceneWorks\\gpu-locks\\<UUID>.lock`` 1-byte OS lock as
+    Uses the exact same ``<UUID>.lock`` 1-byte OS lock (in ``_gpu_lock_dir``) as
     ``scripts/release/veda_cuda_guard.py`` so single-GPU jobs on ``MICHAEL-TRX50`` cannot collide
     with a 2-GPU TP=2 run.
     """
