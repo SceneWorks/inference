@@ -224,6 +224,21 @@ impl SdxlConditioner {
         tokenizer_clip_l: &WeightsSource,
         tokenizer_clip_bigg: &WeightsSource,
     ) -> Result<Self> {
+        Self::load_with_towers(device, tokenizer_clip_l, tokenizer_clip_bigg, || {
+            Ok((
+                ClipTower::load_snapshot(root, Clip::L, device, dtype)?,
+                ClipTower::load_snapshot(root, Clip::BigG, device, dtype)?,
+            ))
+        })
+    }
+
+    /// Use the same tokenizer/pooling contract with the source-aware pipeline's CLIP towers.
+    pub(crate) fn load_with_towers(
+        device: &Device,
+        tokenizer_clip_l: &WeightsSource,
+        tokenizer_clip_bigg: &WeightsSource,
+        load_towers: impl FnOnce() -> Result<(ClipTower, ClipTower)>,
+    ) -> Result<Self> {
         let cfg_l = clip::Config::sdxl();
         let cfg_g = clip::Config::sdxl2();
 
@@ -256,8 +271,7 @@ Tokenizer,
             ))
         })?;
 
-        let clip_l = ClipTower::load_snapshot(root, Clip::L, device, dtype)?;
-        let clip_g = ClipTower::load_snapshot(root, Clip::BigG, device, dtype)?;
+        let (clip_l, clip_g) = load_towers()?;
 
         Ok(Self {
             tok_l,

@@ -533,19 +533,31 @@ pub fn check_progress_contract_with(
     req: &GenerationRequest,
 ) -> Result<(), String> {
     let id = g.descriptor().id;
+    let mut events = Vec::new();
+    g.generate(req, &mut |event| events.push(event))
+        .map_err(|e| {
+            format!("progress-contract[{id}]: generate() failed on the cheap request: {e}")
+        })?;
+    check_progress_events(id, &events)
+}
+
+/// Check the same progress contract on a recorded native generation. Existing output or
+/// performance proofs can share this assertion without rendering a second time.
+pub fn check_progress_events(id: &str, events: &[Progress]) -> Result<(), String> {
     let mut steps: Vec<(u32, u32)> = Vec::new();
     let mut decoding_count = 0u32;
-    g.generate(req, &mut |p| match p {
-        Progress::Step { current, total } => steps.push((current, total)),
-        Progress::Decoding => decoding_count += 1,
-        Progress::PromptUpsamplingComplete
-        | Progress::PromptEncodingComplete
-        | Progress::PostProcessing
-        | Progress::ConditioningComplete
-        | Progress::Loading(_)
-        | Progress::Upsampling { .. } => {}
-    })
-    .map_err(|e| format!("progress-contract[{id}]: generate() failed on the cheap request: {e}"))?;
+    for &p in events {
+        match p {
+            Progress::Step { current, total } => steps.push((current, total)),
+            Progress::Decoding => decoding_count += 1,
+            Progress::PromptUpsamplingComplete
+            | Progress::PromptEncodingComplete
+            | Progress::PostProcessing
+            | Progress::ConditioningComplete
+            | Progress::Loading(_)
+            | Progress::Upsampling { .. } => {}
+        }
+    }
 
     if steps.is_empty() {
         return Err(format!(

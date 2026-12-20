@@ -875,13 +875,13 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::training::grpo_runtime::validate_grpo_job_and_bundle_structure;
     use crate::training::{
-        validate_grpo_job_and_bundle, DataPermissionBinding, DatasetSplitKind, EpisodeOutcomeKind,
-        GrpoSpec, LoraTrainingSpec, NativeTrainingJobSpec, OptimizerSpec, RewardRecord,
-        RolloutEpisode, RolloutInterchangeBundle, RolloutTurn, SamplingSupport,
-        SamplingSupportKind, TaskIdentity, TrainingBaseSpec, TrainingDestinationKind,
-        TrainingObjectiveKind, NATIVE_TRAINING_JOB_SCHEMA_VERSION,
-        ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
+        DataPermissionBinding, DatasetSplitKind, EpisodeOutcomeKind, GrpoSpec, LoraTrainingSpec,
+        NativeTrainingJobSpec, OptimizerSpec, RewardRecord, RolloutEpisode,
+        RolloutInterchangeBundle, RolloutTurn, SamplingSupport, SamplingSupportKind, TaskIdentity,
+        TrainingBaseSpec, TrainingDestinationKind, TrainingObjectiveKind,
+        NATIVE_TRAINING_JOB_SCHEMA_VERSION, ROLLOUT_INTERCHANGE_SCHEMA_VERSION,
     };
     use crate::FinishReason;
 
@@ -1071,7 +1071,7 @@ mod tests {
             .expect("valid policy identity");
         let job = make_official_qwen4_grpo_job(policy.template.clone());
         let bundle = make_rollout_bundle(&policy);
-        let res = validate_grpo_job_and_bundle(&job, &bundle, &policy);
+        let res = validate_grpo_job_and_bundle_structure(&job, &bundle, &policy);
         assert!(
             matches!(res, Err(TrainingContractError::ConflictingBaseIdentity { .. })),
             "different snapshot revision with identical official config.json must be refused, got {res:?}"
@@ -1106,7 +1106,7 @@ mod tests {
             .expect("valid policy identity");
         let job = make_official_qwen4_grpo_job(policy.template.clone());
         let bundle = make_rollout_bundle(&policy);
-        let res = validate_grpo_job_and_bundle(&job, &bundle, &policy);
+        let res = validate_grpo_job_and_bundle_structure(&job, &bundle, &policy);
         assert!(
             matches!(
                 res,
@@ -1151,7 +1151,7 @@ mod tests {
                 .expect("valid policy identity");
             let job = make_official_qwen4_grpo_job(policy.template.clone());
             let bundle = make_rollout_bundle(&policy);
-            let res = validate_grpo_job_and_bundle(&job, &bundle, &policy);
+            let res = validate_grpo_job_and_bundle_structure(&job, &bundle, &policy);
             assert!(
                 matches!(res, Err(TrainingContractError::ConflictingBaseIdentity { .. })),
                 "arbitrary local dir with official config.json must be refused against official job, got {res:?}"
@@ -1183,7 +1183,7 @@ mod tests {
             .expect("valid official policy identity");
         let job = make_official_qwen4_grpo_job(official_pol.template.clone());
         let bundle = make_rollout_bundle(&official_pol);
-        validate_grpo_job_and_bundle(&job, &bundle, &official_pol)
+        validate_grpo_job_and_bundle_structure(&job, &bundle, &official_pol)
             .expect("real official HF snapshot path + official config SHA-256 must pass");
     }
 

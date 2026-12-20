@@ -403,6 +403,11 @@ fn fit_preview_rgb() {
         "holdout R2 RGB={holdout_channels:?} overall={holdout_overall:.8}"
     )
     .unwrap();
+    writeln!(
+        report,
+        "// Update both mlx-gen-z-image/src/preview.rs and candle-gen-z-image/src/preview.rs."
+    )
+    .unwrap();
     writeln!(report, "const RGB_FACTORS: [[f32; 3]; 16] = [").unwrap();
     for row in &coef[..CHANNELS] {
         writeln!(report, "    [{:.9}, {:.9}, {:.9}],", row[0], row[1], row[2]).unwrap();

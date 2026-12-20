@@ -1079,11 +1079,10 @@ mod tests {
             .map(|i| ((i * 37 + i / 11) % 251) as u8)
             .collect();
         let mut scales = vec![0u8; Nvfp4Tensor::scale_tensor_len(rows, cols)];
-        let sf_rows = rows.next_multiple_of(128);
         for r in 0..rows {
             for blk in 0..cols / 16 {
                 // Valid UE4M3 magnitudes (no NaN / sign bit): exponents around 1.0.
-                scales[Nvfp4Tensor::scale_offset_for(r, blk, sf_rows)] =
+                scales[candle_gen::gen_core::blocked_scale_index(rows, cols / 16, r, blk)] =
                     0x30 + ((r + blk) % 16) as u8;
             }
         }

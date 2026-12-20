@@ -1395,23 +1395,41 @@ impl Pipeline {
     }
 
     /// Re-compresses the image first at the checkpoint's resolved `default_image_crf` (sc-18759
-    /// — [`config::CHECKPOINT_MODEL_VERSION`] resolves to [`params::LTX_2_3_PARAMS`]'s `crf: 33`)
+    /// — the resolved execution family uses CRF 33 (2.3) or CRF 18 (2.5))
     /// before the existing normalize/layout in `conditioning::preprocess_conditioning_image`.
     fn encode_image(
         &self,
+        req: &GenerationRequest,
         vae: &LtxVideoVae,
         image: &Image,
         width: u32,
         height: u32,
     ) -> CResult<Tensor> {
+        let version = if self.split_bundle.is_some() {
+            "2.5.0"
+        } else {
+            config::CHECKPOINT_MODEL_VERSION
+        };
+        let codec = req
+            .extensions
+            .ltx
+            .as_ref()
+            .and_then(|ltx| ltx.image_recompression.as_ref());
         let video = image_crf::condition_image_for_checkpoint(
             image,
             width,
             height,
-            config::CHECKPOINT_MODEL_VERSION,
+            version,
             None,
             &self.device,
-            &mut image_crf::default_image_recompress,
+            &mut |image, crf| -> CResult<Image> {
+                Ok(gen_core_ltx::image_crf::recompress(
+                    image,
+                    crf,
+                    codec,
+                    &req.cancel,
+                )?)
+            },
         )?;
         Ok(vae.encode(&video)?)
     }
@@ -1440,7 +1458,7 @@ impl Pipeline {
                     }
                     reference_seen = true;
                     out.push(EncodedKeyframe {
-                        latent: self.encode_image(vae, image, width, height)?,
+                        latent: self.encode_image(req, vae, image, width, height)?,
                         frame_idx: 0,
                         strength: strength.or(req.strength).unwrap_or(1.0),
                     });
@@ -1450,7 +1468,7 @@ impl Pipeline {
                     frame_idx,
                     strength,
                 } => out.push(EncodedKeyframe {
-                    latent: self.encode_image(vae, image, width, height)?,
+                    latent: self.encode_image(req, vae, image, width, height)?,
                     frame_idx: Self::latent_index(*frame_idx, latent_frames, "keyframe")?,
                     strength: *strength,
                 }),
@@ -1463,7 +1481,7 @@ impl Pipeline {
                     )
                     .map_err(|error| CandleError::Msg(error.to_string()))?;
                     out.push(EncodedKeyframe {
-                        latent: self.encode_image(vae, &composite, width, height)?,
+                        latent: self.encode_image(req, vae, &composite, width, height)?,
                         frame_idx: 0,
                         strength: 1.0,
                     });

@@ -316,6 +316,226 @@ fn lora_peft_honors_lora_adapter_metadata_alpha() {
     println!("MODEL_INFERENCE_BODY_COMPLETED adapters::loader::tests::lora_peft_honors_lora_adapter_metadata_alpha");
 }
 
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn strict_peft_blob_rank_uses_shapes_for_all_install_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = Array::zeros::<f32>(&[4, 3]).unwrap();
+    let down = Array::ones::<f32>(&[2, 3]).unwrap();
+    let up = Array::ones::<f32>(&[4, 2]).unwrap();
+    let x = Array::ones::<f32>(&[1, 3]).unwrap();
+    let forward = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::ForwardResidual);
+    let merge = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge);
+
+    for (suffix, metadata, valid) in [
+        ("good", r#"{"r":2,"lora_alpha":1}"#, true),
+        (
+            "pattern_good",
+            r#"{"r":8,"lora_alpha":1,"rank_pattern":{"lin":2}}"#,
+            true,
+        ),
+        ("bad", r#"{"r":8,"lora_alpha":1}"#, false),
+        (
+            "pattern_bad",
+            r#"{"r":2,"lora_alpha":1,"rank_pattern":{"lin":8}}"#,
+            false,
+        ),
+        ("no_alpha_bad", r#"{"r":8}"#, false),
+    ] {
+        let path = scratch_file(&tmp, &format!("{suffix}.safetensors"));
+        let meta = HashMap::from([("lora_adapter_metadata".to_string(), metadata.to_string())]);
+        Array::save_safetensors(
+            vec![("lin.lora_A.weight", &down), ("lin.lora_B.weight", &up)],
+            Some(&meta),
+            &path,
+        )
+        .unwrap();
+        let spec = AdapterSpec::new(path, 0.25, AdapterKind::Lora);
+        for surface in [None, Some(&forward), Some(&merge)] {
+            let mut host = MultiHost::new(&[("lin", base.clone())]);
+            let result = match surface {
+                None => apply_adapters_strict(&mut host, std::slice::from_ref(&spec), "test"),
+                Some(surface) => apply_adapters_with_policy(
+                    &mut host,
+                    surface,
+                    "test",
+                    std::slice::from_ref(&spec),
+                    false,
+                )
+                .map(|(_, report)| report),
+            };
+            if valid {
+                assert_eq!(result.unwrap().applied, 1, "{suffix}");
+                // 3 inputs × rank 2 × alpha/rank 0.5 × request scale 0.25 = 0.75.
+                let got = host.adaptable_mut(&["lin"]).unwrap().forward(&x).unwrap();
+                let expected = Array::from_slice(&[0.75f32; 4], &[1, 4]);
+                assert!(
+                    all_close(&got, &expected, 1e-5, 1e-5, false)
+                        .unwrap()
+                        .item::<bool>(),
+                    "{suffix}"
+                );
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("declares rank 8") && error.contains("rank 2"),
+                    "{suffix}: {error}"
+                );
+            }
+        }
+    }
+
+    // A valid PEFT rank_pattern names the source projection, which may route through
+    // a family alias to a differently named target. Check the raw source before splitting.
+    let path = scratch_file(&tmp, "native_alias.safetensors");
+    let meta = HashMap::from([(
+        "lora_adapter_metadata".into(),
+        r#"{"r":8,"lora_alpha":1,"rank_pattern":{"self_attn.q":2}}"#.into(),
+    )]);
+    Array::save_safetensors(
+        vec![
+            ("diffusion_model.blocks.0.self_attn.q.lora_A.weight", &down),
+            ("diffusion_model.blocks.0.self_attn.q.lora_B.weight", &up),
+        ],
+        Some(&meta),
+        &path,
+    )
+    .unwrap();
+    let routing = gen_core::CanonicalAdapterRouting::new(
+        "wan-test",
+        "transformer",
+        gen_core::adapter_routing::families::wan_diffusers_alias_table(),
+        false,
+    );
+    let surface =
+        AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge).with_routing(routing);
+    let mut host = MultiHost::new(&[("blocks.0.attn1.to_q", base.clone())]);
+    let spec = AdapterSpec::new(path, 0.25, AdapterKind::Lora);
+    assert_eq!(
+        apply_adapters_with_policy(&mut host, &surface, "wan-test", &[spec], false)
+            .unwrap()
+            .1
+            .applied,
+        1
+    );
+    let got = host
+        .adaptable_mut(&["blocks", "0", "attn1", "to_q"])
+        .unwrap()
+        .forward(&x)
+        .unwrap();
+    assert!(all_close(
+        &got,
+        Array::from_slice(&[0.75f32; 4], &[1, 4]),
+        1e-5,
+        1e-5,
+        false
+    )
+    .unwrap()
+    .item::<bool>());
+
+    // DoRA is a separate ordered-fold constructor and must cross-check its source rank too.
+    let path = scratch_file(&tmp, "dora_bad.safetensors");
+    let mag = Array::ones::<f32>(&[4]).unwrap();
+    let meta = HashMap::from([(
+        "lora_adapter_metadata".into(),
+        r#"{"r":8,"lora_alpha":1}"#.into(),
+    )]);
+    Array::save_safetensors(
+        vec![
+            ("lin.lora_A.weight", &down),
+            ("lin.lora_B.weight", &up),
+            ("lin.lora_magnitude_vector", &mag),
+        ],
+        Some(&meta),
+        &path,
+    )
+    .unwrap();
+    let mut host = MultiHost::new(&[("lin", base.clone())]);
+    let spec = AdapterSpec::new(path, 0.25, AdapterKind::Lora);
+    let error = apply_adapters_with_policy(&mut host, &merge, "test", &[spec], false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("declares rank 8") && error.contains("rank 2"),
+        "{error}"
+    );
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED adapters::loader::tests::strict_peft_blob_rank_uses_shapes_for_all_install_modes");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn strict_installs_refuse_each_zero_match_file_in_input_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let down = Array::ones::<f32>(&[2, 3]).unwrap();
+    let up = Array::ones::<f32>(&[4, 2]).unwrap();
+    let good = save_one(
+        &tmp,
+        "good.safetensors",
+        vec![
+            ("lin.lora_A.weight", &down),
+            ("lin.lora_B.weight", &up),
+            ("lin.alpha", &Array::from_slice(&[1.0f32], &[1])),
+        ],
+    );
+    let junk = save_one(&tmp, "junk.safetensors", vec![("checkpoint.weight", &up)]);
+    let merge = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge);
+    let base = Array::zeros::<f32>(&[4, 3]).unwrap();
+    let x = Array::ones::<f32>(&[1, 3]).unwrap();
+    for (files, accepted) in [
+        (vec![junk.clone()], false),
+        (vec![good.clone(), junk.clone()], false),
+        (vec![junk.clone(), good.clone()], false),
+        (vec![good.clone(), good.clone()], true),
+    ] {
+        let specs: Vec<_> = files
+            .into_iter()
+            .map(|path| AdapterSpec::new(path, 0.25, AdapterKind::Lora))
+            .collect();
+        for mode in 0..3 {
+            let mut host = MultiHost::new(&[("lin", base.clone())]);
+            let result = match mode {
+                0 => apply_adapters_strict(&mut host, &specs, "test"),
+                1 => apply_adapters_strict_with_diff_patch(&mut host, &specs, "test"),
+                _ => apply_adapters_with_policy(&mut host, &merge, "test", &specs, false)
+                    .map(|(_, report)| report),
+            };
+            if accepted {
+                assert_eq!(result.unwrap().applied, 2);
+                let got = host.adaptable_mut(&["lin"]).unwrap().forward(&x).unwrap();
+                let expected = Array::from_slice(&[1.5f32; 4], &[1, 4]);
+                assert!(all_close(&got, &expected, 1e-5, 1e-5, false)
+                    .unwrap()
+                    .item::<bool>());
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains("junk.safetensors")
+                        && error.contains("no target modules matched"),
+                    "mode {mode}: {error}"
+                );
+                if mode != 1 && specs[0].path == junk {
+                    let got = host.adaptable_mut(&["lin"]).unwrap().forward(&x).unwrap();
+                    assert!(
+                        all_close(
+                            &got,
+                            Array::zeros::<f32>(&[1, 4]).unwrap(),
+                            1e-5,
+                            1e-5,
+                            false
+                        )
+                        .unwrap()
+                        .item::<bool>(),
+                        "junk before good must fail before good mutates the host"
+                    );
+                }
+            }
+        }
+    }
+    crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED adapters::loader::tests::strict_installs_refuse_each_zero_match_file_in_input_order");
+}
+
 /// sc-5513 **live torch-PEFT A/B** (the epic 3641 / sc-3671 on-device harness; torch IS available
 /// on the Mac at `~/mlx-flux-venv`). `#[ignore]` — gated on a real diffusers `save_lora_adapter`
 /// file, generated with peft 0.19 + diffusers 0.37:

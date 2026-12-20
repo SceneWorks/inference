@@ -1,7 +1,9 @@
 //! Kolors IP-Adapter-Plus parity (sc-3098).
 //!
-//! `#[ignore]`d: needs the `Kwai-Kolors/Kolors-IP-Adapter-Plus` snapshot (+ the Kolors snapshot &
-//! `tokenizer.json` for the e2e gate) and `tools/dump_kolors_ip_adapter_golden.py`. Gates isolate
+//! `#[ignore]`d: the explicit model proof stages `Kwai-Kolors/Kolors-IP-Adapter-Plus` at
+//! `5c72aa86cd8d9d23ff406d293c5473820e09e1d9`, which contains both safetensors files, and the
+//! Kolors BF16 product snapshot for the wiring proof. The component reference is the committed CPU golden reproducible with
+//! `tools/dump_kolors_ip_adapter_golden.py`. Gates isolate
 //! each component, then verify the wiring:
 //!
 //!  - **preprocess**: `preprocess_clip_image_sized(image, 336)` matches the dumped CLIP `pixels`.
@@ -29,7 +31,7 @@ use mlx_rs::{Array, Dtype};
 
 const GOLDEN: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../tools/golden/kolors_ip_adapter_golden.safetensors"
+    "/tests/fixtures/kolors_ip_adapter_golden.safetensors"
 );
 
 fn kolors_snapshot() -> PathBuf {
@@ -39,7 +41,14 @@ fn kolors_snapshot() -> PathBuf {
 
 fn ip_snapshot() -> PathBuf {
     let p = std::env::var("KOLORS_IP_ADAPTER").unwrap_or_else(|_| panic!("set KOLORS_IP_ADAPTER to the required snapshot dir; inference never self-fetches or derives a cache location (epic 13657)"));
-    PathBuf::from(p)
+    let root = PathBuf::from(p);
+    for file in [
+        "image_encoder/model.safetensors",
+        "ip_adapter_plus_general.safetensors",
+    ] {
+        assert!(root.join(file).is_file(), "missing Kolors IP-Adapter {file}; provision Kwai-Kolors/Kolors-IP-Adapter-Plus@5c72aa86cd8d9d23ff406d293c5473820e09e1d9 (safetensors revision)");
+    }
+    root
 }
 
 fn rel(a: &Array, b: &Array) -> (f32, f32) {
@@ -80,10 +89,11 @@ fn golden_image(g: &Weights) -> Image {
 }
 
 #[test]
-#[ignore = "needs the Kolors-IP-Adapter-Plus snapshot + tools/golden/kolors_ip_adapter_golden.safetensors"]
+#[ignore = "needs the pinned Kolors-IP-Adapter-Plus snapshot and committed component reference"]
 fn kolors_ip_components_match_reference() {
-    let g = Weights::from_file(GOLDEN).unwrap();
     let snap = ip_snapshot();
+    let g = Weights::from_file(GOLDEN)
+        .expect("missing committed Kolors IP-Adapter component reference");
 
     // ---- preprocess ----
     let image = golden_image(&g);
@@ -148,8 +158,28 @@ fn kolors_ip_scale0_is_base() {
     kolors.install_ip_adapter(pairs).unwrap();
     let (h, w, steps, cfg) = (512, 512, 8, 5.0);
 
-    let g = Weights::from_file(GOLDEN).unwrap();
-    let reference = golden_image(&g);
+    // The wiring test needs an image, not the separately produced numerical golden.
+    // This is the same deterministic pattern as the reference producer's make_ref_pixels.
+    let pixels = (0..512u32)
+        .flat_map(|y| {
+            (0..512u32).flat_map(move |x| {
+                if (160..352).contains(&x) && (160..352).contains(&y) {
+                    [40, 200, 220]
+                } else {
+                    [
+                        (x * 255 / 511) as u8,
+                        (y * 255 / 511) as u8,
+                        ((x ^ y) % 256) as u8,
+                    ]
+                }
+            })
+        })
+        .collect();
+    let reference = Image {
+        width: 512,
+        height: 512,
+        pixels,
+    };
     let ip_tokens = ip_encoder.tokens(&reference).unwrap();
 
     let pos = kolors.encode("a portrait of a person").unwrap();

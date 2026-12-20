@@ -43,8 +43,8 @@ fn main() -> Result<()> {
         .arg("-std=c++17")
         .arg("-O3")
         // --- sc-7544: multi-arch fatbin for the statically-linked quant/moe kernels ---------------
-        // THE ONLY change vs upstream candle-kernels 0.10.2 (see VENDORED.md). These kernels are
-        // compiled with `nvcc -c` (a SASS object), NOT `--ptx` like the dense build_ptx() path
+        // First documented local change vs upstream candle-kernels 0.10.2 (see VENDORED.md for all
+        // five deltas). These kernels are compiled with `nvcc -c` (a SASS object), NOT `--ptx` like the dense build_ptx() path
         // above, so the archive holds *cubin, no PTX*. cudaforge prepends ONE `-gencode` from
         // CUDA_COMPUTE_CAP (the packaging baseline 80 → `code=sm_80`, an Ampere-only cubin). On a
         // Blackwell sm_120 GPU there is then no compatible code and nothing to JIT, so every Q4/Q8

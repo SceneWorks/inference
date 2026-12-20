@@ -31,7 +31,7 @@
 
 use candle_gen::candle_core::quantized::QTensor;
 use candle_gen::candle_core::{DType, Device, Result, Tensor};
-use candle_gen::candle_nn::{Embedding, Linear, Module};
+use candle_gen::candle_nn::{Linear, Module};
 use candle_gen::gen_core::Quant;
 use candle_gen::quant::ComponentFold;
 use candle_gen::quant::{self as shared, AdaptLinear, Int8Context};
@@ -452,72 +452,14 @@ impl Module for QLinear {
     }
 }
 
-/// A token embedding that is **dense** (`candle_nn::Embedding`) or **packed** (loaded straight from the
-/// MLX-packed tier's `embed_tokens` triple via the shared [`candle_gen::quant::QEmbedding`], sc-9411).
-/// The Krea Qwen3-VL TE keeps `language_model.embed_tokens` **dense** in the hosted q4/q8 tiers (only
-/// the layer projections are packed), so this closes the packed-detect surface for future-proofing +
-/// the guard, while the hosted tier takes the dense arm.
-pub enum QEmbedding {
-    Dense(Embedding),
-    Packed(shared::QEmbedding),
-}
-
-impl QEmbedding {
-    /// Wrap an already-loaded dense [`Embedding`].
-    pub fn dense(embedding: Embedding) -> Self {
-        Self::Dense(embedding)
-    }
-
-    /// Build a **packed** embedding from the MLX packed triple at `group_size`, dequantized to
-    /// `out_dtype` (the dense-path table dtype — dtype parity), on `wq`'s device.
-    pub fn packed(
-        wq: &Tensor,
-        scales: &Tensor,
-        biases: &Tensor,
-        out_dtype: candle_gen::candle_core::DType,
-        group_size: usize,
-    ) -> Result<Self> {
-        let device = wq.device().clone();
-        Ok(Self::Packed(shared::QEmbedding::from_packed_dtype_gs(
-            wq, scales, biases, &device, out_dtype, group_size,
-        )?))
-    }
-
-    /// Build from already-device-format bytes loaded through the file-backed sidecar cache.
-    pub fn packed_device_format(qtensor: QTensor, out_dtype: DType) -> Result<Self> {
-        Ok(Self::Packed(shared::QEmbedding::from_qtensor(
-            qtensor, out_dtype,
-        )?))
-    }
-
-    /// Index-select the embedding rows for `indexes`.
-    pub fn forward(&self, indexes: &Tensor) -> Result<Tensor> {
-        match self {
-            Self::Dense(e) => __model_proof_output!(e.forward(indexes)),
-            Self::Packed(e) => __model_proof_output!(e.forward(indexes)),
-        }
-    }
-
-    pub fn to_device(&mut self, device: &Device) -> Result<()> {
-        if let Self::Dense(embedding) = self {
-            *embedding = Embedding::new(
-                embedding.embeddings().to_device(device)?,
-                embedding.hidden_size(),
-            );
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn is_packed(&self) -> bool {
-        matches!(self, Self::Packed(_))
-    }
-}
+/// Shared dense and row-selective packed embedding.
+pub use candle_gen::quant::QEmbedding;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use candle_gen::candle_core::{DType, Device};
+    use candle_gen::candle_nn::Embedding;
     use candle_gen::testkit::tensor_cosine;
 
     /// The Krea tier's MLX quant group size (64, read from `config.json` at load — pinned here as the
@@ -528,33 +470,7 @@ mod tests {
     /// nibbles). Returns `(wq [out, in/8] u32, scales [out, in/G], biases [out, in/G], affine grid)` —
     /// the exact packed-parts fixture the loaders consume plus the affine grid they reproduce.
     fn q4_packed(out_dim: usize, in_dim: usize) -> (Tensor, Tensor, Tensor, Vec<f32>) {
-        let dev = Device::Cpu;
-        let codes: Vec<u8> = (0..out_dim * in_dim)
-            .map(|i| ((i * 7 + i / 13) % 16) as u8)
-            .collect();
-        let groups = out_dim * in_dim / G;
-        let scales: Vec<f32> = (0..groups).map(|g| 0.0625 * (g as f32 + 1.0)).collect();
-        let biases: Vec<f32> = (0..groups).map(|g| -0.5 - 0.25 * g as f32).collect();
-        let gpr = in_dim / G;
-        let grid: Vec<f32> = (0..out_dim * in_dim)
-            .map(|i| {
-                let (row, col) = (i / in_dim, i % in_dim);
-                let g = row * gpr + col / G;
-                scales[g] * codes[i] as f32 + biases[g]
-            })
-            .collect();
-        let words: Vec<u32> = codes
-            .chunks_exact(8)
-            .map(|c| {
-                c.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (i, &q)| acc | ((q as u32 & 0xF) << (4 * i)))
-            })
-            .collect();
-        let wq = Tensor::from_vec(words, (out_dim, in_dim / 8), &dev).unwrap();
-        let s = Tensor::from_vec(scales, (out_dim, gpr), &dev).unwrap();
-        let b = Tensor::from_vec(biases, (out_dim, gpr), &dev).unwrap();
-        (wq, s, b, grid)
+        candle_gen::testkit::q4_packed(out_dim, in_dim, G)
     }
 
     /// A group-64 packed `QLinear` forward matches a dense linear built from the SAME affine grid the
@@ -597,9 +513,9 @@ mod tests {
         let (vocab, hidden) = (64usize, 128usize);
         let (wq, s, b, grid) = q4_packed(vocab, hidden);
 
-        let packed = QEmbedding::packed(&wq, &s, &b, DType::F32, G)?;
-        assert!(packed.is_packed(), "group-64 triple ⇒ packed embedding");
-        let dense = QEmbedding::dense(Embedding::new(
+        let packed = QEmbedding::from_packed_dtype_gs(&wq, &s, &b, &dev, DType::F32, G)?;
+        assert!(packed.is_quantized(), "group-64 triple ⇒ packed embedding");
+        let dense = QEmbedding::Dense(Embedding::new(
             Tensor::from_vec(grid, (vocab, hidden), &dev)?,
             hidden,
         ));

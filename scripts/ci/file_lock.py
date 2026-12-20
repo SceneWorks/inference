@@ -8,7 +8,7 @@ When `remove_on_exit=True` (used for placement locks inside asset directories wh
 and unlink the lockfile while still holding the lock to prevent the classic `flock`+unlink inode
 race. If `fcntl.flock` itself raises `ENOTSUP`/`EOPNOTSUPP` on an exotic filesystem and
 `fallback_excl_on_notsup=True`, callers fall back to `O_CREAT | O_EXCL` with the owner PID
-recorded in the lockfile and automatically reclaim locks whose recorded PID is no longer alive.
+recorded in the lockfile and reclaim dead-owner locks only under a separate inode record lock.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import errno
 import os
 from pathlib import Path
 import time
+import threading
 
 # Only these mean "another holder has it"; any other lock error (ENOLCK, EBADF, EINVAL, or
 # ENOTSUP when fallback is disabled) is raised instead of spinning forever.
@@ -28,6 +29,9 @@ MSVCRT_LOCK_BUSY = frozenset((errno.EACCES, errno.EDEADLK))
 # Grace period before treating an empty/unparseable `O_CREAT | O_EXCL` fallback lockfile as stale
 # (handles an owner killed between `os.open` and writing its PID).
 STALE_EMPTY_LOCK_GRACE_SECONDS = 1.0
+# POSIX byte-range locks belong to a process, not a thread. Serialize local recovery handles
+# and their close operations so a sibling thread cannot release another reclaimer's lock.
+_RECLAIM_MUTEX = threading.Lock()
 
 
 def try_lock_handle(handle, *, is_windows: bool | None = None) -> bool:
@@ -85,41 +89,48 @@ def _pid_is_alive(pid: int) -> bool:
         return True
 
 
-def _reclaim_if_dead_owner(path: Path, now_wall: float) -> bool:
-    """Unlink a stale `O_CREAT | O_EXCL` fallback lockfile if its owner PID is dead.
-
-    Returns `True` when the lockfile was removed (or already gone) so the caller should retry
-    acquisition immediately, and `False` when a live owner still holds it.
-    """
-    try:
-        st = os.stat(path)
-        raw = path.read_bytes()[:64]
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    text = raw.decode("ascii", errors="ignore").strip()
-    stale = False
+def _dead_owner(handle, now_wall: float) -> bool:
+    st = os.fstat(handle.fileno())
+    text = os.pread(handle.fileno(), 64, 0).decode("ascii", errors="ignore").strip()
     if text:
         try:
-            pid = int(text.splitlines()[0].strip())
+            return not _pid_is_alive(int(text.splitlines()[0].strip()))
         except ValueError:
-            stale = (now_wall - st.st_mtime) >= STALE_EMPTY_LOCK_GRACE_SECONDS
-        else:
-            stale = not _pid_is_alive(pid)
-    else:
-        stale = (now_wall - st.st_mtime) >= STALE_EMPTY_LOCK_GRACE_SECONDS
-    if not stale:
-        return False
-    try:
-        current = os.stat(path)
-        if (current.st_dev, current.st_ino) == (st.st_dev, st.st_ino):
+            pass
+    return (now_wall - st.st_mtime) >= STALE_EMPTY_LOCK_GRACE_SECONDS
+
+
+def _reclaim_if_dead_owner(path: Path, handle, now_wall: float) -> bool:
+    """Reclaim only the opened dead-owner inode under a kernel-serialized recovery lock.
+
+    The handle belongs to this function and closes inside the local mutex. `flock` may be
+    unsupported on this filesystem, so use a POSIX byte-range lock for recovery. If that
+    mechanism is unavailable too, refuse removal rather than race a replacement owner.
+    """
+    import fcntl
+
+    with _RECLAIM_MUTEX, handle:
+        if not _same_inode(path, handle.fileno()):
+            return True
+        if not _dead_owner(handle, now_wall):
+            return False
+        try:
+            fcntl.lockf(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0, os.SEEK_SET)
+        except OSError as error:
+            if error.errno in POSIX_LOCK_BUSY:
+                return False
+            raise OSError(error.errno, f"cannot safely reclaim fallback lock {path}: {error}") from error
+        # The old inode can be unlinked while we wait for its record lock. In that case
+        # reopening the pathname would be a different owner's lock; never unlink that inode.
+        if not _same_inode(path, handle.fileno()):
+            return True
+        if not _dead_owner(handle, now_wall):
+            return False
+        try:
             path.unlink()
+        except FileNotFoundError:
+            pass
         return True
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
 
 
 def _same_inode(path: Path, fileno: int) -> bool:
@@ -241,8 +252,7 @@ def exclusive_file_lock(
                                     except FileNotFoundError:
                                         pass
                         return
-                    handle.close()
-                    if _reclaim_if_dead_owner(path, time.time()):
+                    if _reclaim_if_dead_owner(path, handle, time.time()):
                         continue
                     if on_wait is not None:
                         on_wait(wait_count)

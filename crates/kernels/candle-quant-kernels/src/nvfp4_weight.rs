@@ -8,10 +8,8 @@
 //!   packing them through the scalar CPU packer (and retaining the host container, as
 //!   `Nvfp4Linear` does) would cost minutes and ~15 GB of host RAM for nothing. [`Nvfp4Weight`]
 //!   instead runs the device-resident bf16 weight through the **same fused quantizer** the W4A4
-//!   forward uses for activations. For `K` a multiple of [`NVFP4_K_ALIGN`] (32) its output is
-//!   byte-identical to [`Nvfp4Tensor::pack`](crate::Nvfp4Tensor::pack) + staging; otherwise it
-//!   equals the packer's output on the input zero-padded to the next multiple of 32 columns (the
-//!   packer itself pads `K` only to 16). Either way it is the sc-12078 parity contract: the same
+//!   forward uses for activations. Its output is byte-identical to the dense host packer plus
+//!   staging, including K padding to the next multiple of 32. This is the sc-12078 parity contract:
 //!   per-tensor `amax / (6·448)` global scale, per-16-block UE4M3 scale and nearest-E2M1 codes,
 //!   emitted in cuBLASLt's scale-factor layout. Only the packed bytes stay resident.
 //! - **Refuse, never downgrade.** Requesting NVFP4 where the FP4 GEMM cannot run is a load error
@@ -256,7 +254,7 @@ impl Nvfp4Weight {
             // `[rows, cols_padded]` nibbles and cuBLASLt's row-major scale-factor-atom layout for
             // whichever operand it is given. For `cols % 32 == 0` that is byte-identical to
             // `Nvfp4Tensor::pack` + staging; otherwise it equals the packer's output on the input
-            // zero-padded to `cols_padded` columns (the packer pads `K` only to 16).
+            // zero-padded to `cols_padded` columns, matching the dense host packer.
             let staged = lt.quantize_nvfp4_activation_fused(&weight.contiguous()?, cols_padded)?;
             Ok(Self {
                 rows,
@@ -395,22 +393,10 @@ impl Nvfp4Weight {
         use crate::nvfp4::{NVFP4_BLOCK, SF_ATOM_COLS, SF_ATOM_ROWS};
         let (_, cols_padded) = self.staged.shape_padded();
         let packed = self.staged.packed_to_host(&self.lt)?;
-        let device_scales = self.staged.scales_to_host(&self.lt)?;
+        let scales = self.staged.scales_to_host(&self.lt)?;
         let n_blocks = cols_padded / NVFP4_BLOCK;
         let sf_rows = self.rows.div_ceil(SF_ATOM_ROWS) * SF_ATOM_ROWS;
         let sf_cols = n_blocks.div_ceil(SF_ATOM_COLS) * SF_ATOM_COLS;
-        // Invert cuBLASLt's row-major atom tiling back into the container's own offset.
-        let num_k_atoms = sf_cols / SF_ATOM_COLS;
-        let mut scales = vec![0u8; sf_rows * sf_cols];
-        for r in 0..sf_rows {
-            for blk in 0..sf_cols {
-                let (mr, kc) = (r % SF_ATOM_ROWS, blk % SF_ATOM_COLS);
-                let atom = blk / SF_ATOM_COLS + num_k_atoms * (r / SF_ATOM_ROWS);
-                let intra = (mr % 32) * 16 + (mr / 32) * 4 + kc;
-                scales[crate::Nvfp4Tensor::scale_offset_for(r, blk, sf_rows)] =
-                    device_scales[atom * SF_ATOM_ROWS * SF_ATOM_COLS + intra];
-            }
-        }
         Ok(crate::Nvfp4Tensor {
             rows: self.rows,
             cols: cols_padded,
@@ -598,9 +584,7 @@ mod tests {
         assert_eq!(src.compile_attempts(cuda), 1, "nvrtc ran once");
     }
 
-    /// For `K` not a multiple of 32 the device pads `K` to 32 while the CPU packer pads only to 16,
-    /// so parity is against the packer run on the input zero-padded to 32 (here 80 → 96 columns;
-    /// 96 rows is below one 128-row scale atom).
+    /// Both device and host quantization pad the original K=80 to K=96.
     #[cfg(feature = "cuda")]
     #[test]
     fn load_time_quantization_of_an_unaligned_k_matches_the_packer_on_the_padded_input(
@@ -615,15 +599,8 @@ mod tests {
         let weight = Nvfp4Weight::quantize(&w, None, &ctx)?;
         assert_eq!(weight.shape(), (rows, cols));
         let host = weight.to_host()?;
-        let padded: Vec<f32> = data
-            .chunks(cols)
-            .flat_map(|row| {
-                row.iter()
-                    .copied()
-                    .chain(std::iter::repeat_n(0.0, cols_padded - cols))
-            })
-            .collect();
-        let cpu = crate::Nvfp4Tensor::pack_from_slice(&padded, rows, cols_padded)?;
+        let cpu = crate::Nvfp4Tensor::pack_from_slice(&data, rows, cols)?;
+        assert_eq!(cpu.cols_padded, cols_padded);
         assert_eq!(host.cols_padded, cpu.cols_padded);
         assert_eq!(host.global_scale, cpu.global_scale);
         assert_eq!(host.packed, cpu.packed, "E2M1 nibbles");

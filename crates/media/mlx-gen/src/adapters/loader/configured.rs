@@ -32,7 +32,6 @@ pub fn configured_adapter_facts(
 )> {
     use super::super::facts::{dtype_name, native_header_dtype, AdapterFacts, TensorFacts};
     let mut retained = Vec::new();
-    let mut batch_applied = 0usize;
     use serde_json::json;
     let table = wmeta::kohya_table(kohya_paths);
     let mut files = Vec::new();
@@ -160,10 +159,11 @@ pub fn configured_adapter_facts(
                 let a = semantic_header_shape(&headers[&down])?;
                 let b = semantic_header_shape(&headers[&up])?;
                 validate_lora_shapes(&path, &a, &b)?;
-                let fold = tensor_alpha
-                    || meta
-                        .as_ref()
-                        .is_some_and(|meta| meta.effective(&path).0.is_some());
+                let (cfg_alpha, cfg_rank) = meta
+                    .as_ref()
+                    .map_or((None, None), |meta| meta.effective(&path));
+                validate_peft_factor_rank(&path, a[0], cfg_rank)?;
+                let fold = tensor_alpha || cfg_alpha.is_some();
                 if fold {
                     validate_lora_alpha_rank(&path, a[0])?;
                 }
@@ -174,7 +174,6 @@ pub fn configured_adapter_facts(
                 } else {
                     b_dtype
                 };
-                batch_applied += 1; // Native successful push count, not per-file strictness.
                 retained.push((
                     canonical.clone(),
                     AdapterFacts::Lora {
@@ -405,7 +404,6 @@ pub fn configured_adapter_facts(
                         disabled,
                     }
                 };
-                batch_applied += 1;
                 retained.push((canonical.clone(), payload));
                 installed.push(
                     json!({"projection":canonical,"base_logical_shape":base.base_shape,
@@ -414,14 +412,14 @@ pub fn configured_adapter_facts(
                 );
             }
         }
-        // Strict NON-diff autoprefix checks aggregate successful pushes, not each file.
-        // Keep orphan/raw sources; all existing unknown-target/kind/shape/scale errors above stay.
+        // A strict runtime install refuses a file that contributes no target.
+        if installed.is_empty() {
+            return Err(Error::Msg(format!(
+                "adapter {} matched no actual projection",
+                spec.path.display()
+            )));
+        }
         files.push(json!({"format":format_name,"loaded_sources":sources,"installed":installed}));
-    }
-    if !specs.is_empty() && batch_applied == 0 {
-        return Err(Error::Msg(
-            "adapter batch matched no actual projection".into(),
-        ));
     }
     Ok((
         json!({"schema":"unfused_adapter_semantic_graph_v1","files":files}),
