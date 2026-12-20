@@ -18,7 +18,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.ci import moss_fixture_cpu as shared
-from scripts.ci.moss_cuda_unit import UnitFailure, supervise
+from scripts.ci.moss_cuda_unit import UnitFailure, supervise, target_dir
 
 LANE = "llm-decoder-fixture"
 DISPATCH_CHOICES = ("moss-cpu-fixture", "moss-metal-fixture", "llm-decoder-fixture", "moss-cuda-unit")
@@ -111,7 +111,7 @@ def compile_binary(backend: str, directory: Path, stamp: dict) -> tuple[Path, di
     if result.returncode:
         shared.render_compile_errors(result.stdout)
         raise UnitFailure("decoder compile failed; compile failure is not model execution evidence")
-    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+    target = target_dir().resolve()
     binary = shared.select_binary(result.stdout, PACKAGES[backend], target, lib_name=LIBRARIES[backend])
     record = {"command": command, "source": stamp, "package": PACKAGES[backend], "target_kind": "lib",
               "target_name": LIBRARIES[backend], "binary": str(binary), "target": str(target),

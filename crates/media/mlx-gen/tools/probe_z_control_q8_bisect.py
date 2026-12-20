@@ -4,7 +4,7 @@ Runs the fork's Q8 ZImageControlTransformer forward BY HAND (f32 activations) on
 inputs, capturing every intermediate, and also v0 at scale=0 (base path, control inert) vs scale=1.
 The Rust diag `control_q8_bisect` reproduces each stage and reports the first that diverges >1%.
 
-Run: cd ~/Repos/mflux-sc2257 && uv run python ~/Repos/mlx-gen/tools/probe_z_control_q8_bisect.py
+Run: cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/probe_z_control_q8_bisect.py
 """
 
 import glob

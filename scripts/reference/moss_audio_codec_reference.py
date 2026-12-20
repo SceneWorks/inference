@@ -42,6 +42,7 @@ import math
 import os
 import struct
 import sys
+import tempfile
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -420,8 +421,8 @@ def stage_model_dir(
     The verified snapshot is never written to: `ensure_model_snapshot.py` pins its exact file list,
     and dropping `.py` files into it would make that check fail on the next run.
 
-    `transformers` copies trust-remote-code modules into
-    `~/.cache/huggingface/modules/transformers_modules/<basename of this directory>`, so the
+    `transformers` copies trust-remote-code modules into its modules cache
+    (`modules/transformers_modules/<basename of this directory>` under the Hugging Face home), so the
     basename carries the revision — a generic name would let a stale copy of a previous pin's
     modeling code shadow the freshly fetched one.
 
@@ -449,7 +450,7 @@ def resolve_snapshot() -> Path:
         raise ReferenceError(
             f"set {SNAPSHOT_ENV} to a materialized MOSS-Audio-Tokenizer snapshot directory"
         )
-    snapshot = Path(raw).expanduser()
+    snapshot = Path(raw).expanduser()  # dev-host: allow-path expands a caller-supplied path
     if not snapshot.is_dir():
         raise ReferenceError(f"{SNAPSHOT_ENV} is not a directory: {snapshot}")
     return snapshot
@@ -634,7 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
     encode.add_argument(
         "--work-dir",
         type=Path,
-        default=Path(os.environ.get("TMPDIR", "/tmp")) / "moss-audio-codec-reference",
+        default=Path(tempfile.gettempdir()) / "moss-audio-codec-reference",
         help="scratch directory for the fetched remote code and the staged model directory",
     )
     encode.set_defaults(func=command_encode)

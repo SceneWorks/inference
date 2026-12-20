@@ -6,10 +6,11 @@ micro-conditioning time_ids) and dumps every input + the predicted eps, so the R
 be validated to tight tolerance in isolation.
 
 Run from the mflux venv:
-  /Users/michael/Repos/mflux/.venv/bin/python3 tools/dump_sdxl_unet_golden.py
+  $REF_PYTHON tools/dump_sdxl_unet_golden.py
 """
 
 import os
+from _paths import require_env
 import sys
 
 import mlx.core as mx
@@ -20,10 +21,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _GOLDEN_DIR = os.path.join(_HERE, "golden")
 os.makedirs(_GOLDEN_DIR, exist_ok=True)
 
-VENDOR_PARENT = os.environ.get(
-    "SDXL_VENDOR_PARENT",
-    "/Users/michael/Repos/SceneWorks/apps/worker/scene_worker/_vendor",
-)
+VENDOR_PARENT = require_env("SDXL_VENDOR_PARENT", "the `_vendor` dir of a SceneWorks checkout (apps/worker/scene_worker/_vendor, holds `mlx_sd`)")
 sys.path.insert(0, VENDOR_PARENT)
 from mlx_sd import StableDiffusionXL  # noqa: E402
 import mlx_sd.model_io as _mio  # noqa: E402

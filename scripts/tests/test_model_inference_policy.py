@@ -196,6 +196,17 @@ for line in result.stdout.splitlines():
         graph.python(mixed, ('mixed-fixture',))
         self.assertTrue([kind for kind, _ in graph.findings if kind != 'ordinary'])
 
+    def test_dev_host_slot_lookup_is_ordinary_and_env_options_are_skipped(self):
+        graph = policy.RunGraph(ROOT)
+        graph.command(['env', '-u', 'CARGO_TARGET_DIR', '$HOME/.local/bin/dev-host', 'env', '--format', 'github'], ('slot-fixture',))
+        self.assertEqual([kind for kind, _ in graph.findings], ['ordinary'])
+        graph = policy.RunGraph(ROOT)
+        graph.command(['env', '-u', 'CARGO_TARGET_DIR', 'target/release/driver'], ('driver-fixture',))
+        self.assertEqual([kind for kind, _ in graph.findings], ['model'])
+        graph = policy.RunGraph(ROOT)
+        graph.command(['$HOME/.local/bin/dev-host', 'run-something'], ('other-fixture',))
+        self.assertEqual([kind for kind, _ in graph.findings], ['unknown'])
+
     def test_ordinary_ci_cannot_override_model_ignores(self):
         for flag in ('--ignored', '--include-ignored', '--run-ignored all'):
             workflow = {'on': {'pull_request': None}, 'jobs': {'test': {'steps': [{'run': 'cargo test -- ' + flag}]}}}

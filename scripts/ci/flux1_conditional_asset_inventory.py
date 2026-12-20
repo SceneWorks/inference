@@ -259,7 +259,7 @@ def inventory(hub, runner, metadata_only=False, *, selected_cases=None):
     if runner not in RUNNERS:
         raise ValueError("runner is not an approved conditional proof host")
     progress(f"resolve_hub mode={'metadata' if metadata_only else 'hash'}")
-    hub = Path(hub).expanduser().resolve(strict=True)
+    hub = Path(hub).expanduser().resolve(strict=True)  # dev-host: allow-path the configured model hub may name a path in this runner's home
     if not hub.is_dir():
         raise ValueError("configured model hub is not a directory")
     budget = Budget(MAX_METADATA_SECONDS if metadata_only else None)
@@ -509,7 +509,7 @@ def stage_pinned_assets(hub, runner, token=None, fetch=fetch_pinned, *, selected
     directory is listed. If selected_cases is provided, use only their sealed file union.
     Returns one receipt row per pinned file considered.
     """
-    hub = Path(hub).expanduser().resolve(strict=True)
+    hub = Path(hub).expanduser().resolve(strict=True)  # dev-host: allow-path the configured model hub may name a path in this runner's home
     sealed = sealed_case_assets(selected_cases, runner) if selected_cases is not None else {}
     before = inventory(hub, runner, metadata_only=True, selected_cases=selected_cases)
     receipts = []

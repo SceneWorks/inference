@@ -12,7 +12,7 @@ This is byte-for-byte PiD's `_encode_text_raw` EXCEPT the CHI prompt text: SANA'
 `complex_human_instruction` wraps `Enhanced prompt` in single-quotes (PiD uses double-quotes), so the
 tokenization differs by the quote tokens. The golden therefore differs from the PiD golden.
 
-Run: /Users/michael/Repos/mlx-gen/_vendor/pid/.venv-pid/bin/python tools/dump_sana_caption.py
+Run: $PID_PYTHON tools/dump_sana_caption.py
   (any venv with transformers + a gemma-2-2b-it snapshot works; SANA's CHI list is inlined below so
    no diffusers checkout is required.)
 """

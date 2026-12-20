@@ -5,8 +5,8 @@
 //!   - **Always-on:** `clean_text` vs the reference's cleaned strings (committed in `s1.json`). This
 //!     gates the ftfy port (the fullwidth-comma fold for the Chinese negative prompt) with no weights.
 //!   - **`#[ignore]` heavy:** load the real `t5_encoder.safetensors` (~11 GB) + `tokenizer.json` and
-//!     compare encoder output to the committed golden embeds. Resolve the snapshot via `WAN_5B_DIR`
-//!     (default `~/Library/Application Support/SceneWorks/data/models/mlx/wan_2_2_ti2v_5b`); both are
+//!     compare encoder output to the committed golden embeds. Resolve the snapshot via the required `WAN_5B_DIR`
+//!     (the converted `wan_2_2_ti2v_5b` model folder); both are
 //!     produced by `tools/dump_s1_fixtures.py`.
 //!
 //! Honors "divergence is not rounding": gate against the real reference, root-cause any real gap.
@@ -19,7 +19,6 @@
 
 use std::path::PathBuf;
 
-use mlx_gen::testing::env_path_or_home;
 use mlx_gen::weights::Weights;
 use mlx_gen_wan::config::WanModelConfig;
 use mlx_gen_wan::{clean_text, load_tokenizer, Umt5Encoder};
@@ -33,9 +32,9 @@ fn fixtures() -> Value {
 }
 
 fn snapshot_dir() -> PathBuf {
-    env_path_or_home(
-        "WAN_5B_DIR",
-        "Library/Application Support/SceneWorks/data/models/mlx/wan_2_2_ti2v_5b",
+    PathBuf::from(
+        std::env::var("WAN_5B_DIR")
+            .expect("set WAN_5B_DIR to the converted wan_2_2_ti2v_5b model folder"),
     )
 }
 

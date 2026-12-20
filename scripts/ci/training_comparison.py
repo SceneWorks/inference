@@ -596,7 +596,7 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
     # One fresh owned compile namespace for the whole model comparison. Later
     # metadata discovery reuses that actual binary; no copied fingerprints and
     # no cross-listener rebuild can replace it between bounded stages.
-    os.environ['CARGO_TARGET_DIR'] = str(work / 'cargo-target')
+    os.environ['CARGO_TARGET_DIR'] = str(work / 'cargo-target')  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
     try:
         if is_card_free(value):
             # Run every stage on the registered card with the most free memory that fits, under that
@@ -674,7 +674,7 @@ def run(rows: tuple[dict, ...], backend: str, value: dict, expected: str, output
         if inherited_target is None:
             os.environ.pop('CARGO_TARGET_DIR', None)
         else:
-            os.environ['CARGO_TARGET_DIR'] = inherited_target
+            os.environ['CARGO_TARGET_DIR'] = inherited_target  # dev-host: allow-path restores the caller's own CARGO_TARGET_DIR
         receipt['elapsed_seconds'] = time.monotonic() - started
         receipt['conservative_updates_charged'] = sum(r.get('update_accounting', {}).get('conservative_charge', plan['updates_per_stage']) for r in receipt['stage_records'])
         receipt['artifacts'] = _inventory(root)

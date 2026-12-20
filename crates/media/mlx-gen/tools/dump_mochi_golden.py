@@ -66,7 +66,7 @@ import torch
 from diffusers import MochiPipeline
 from safetensors.numpy import save_file
 
-from _paths import fixture, hf_hub_cache
+from _paths import fixture, hf_hub_cache, user_path
 
 # ---------------------------------------------------------------------------- config
 
@@ -104,7 +104,7 @@ DEVICE = _auto_device()
 def _snapshot_dir() -> str:
     """Resolve the Mochi snapshot: $MOCHI_SNAPSHOT, else the standard HF cache, else the repo id."""
     if env := os.environ.get("MOCHI_SNAPSHOT"):
-        return str(Path(env).expanduser())
+        return str(user_path(env))
     cached = hf_hub_cache() / "models--genmo--mochi-1-preview" / "snapshots"
     if cached.is_dir():
         snaps = sorted(cached.iterdir())

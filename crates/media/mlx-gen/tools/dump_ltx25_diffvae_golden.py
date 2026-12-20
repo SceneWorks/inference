@@ -18,9 +18,9 @@ floor is (3, 7, 7) because stage 1 attends a 7x7 spatial window — which still 
 upsample hop, the NATTEN trailing-frame ghost pad and its crop.
 
 Run:
-    LTX2_SRC=~/src/LTX-2/packages/ltx-core/src \\
+    LTX2_SRC=$LTX2_REPO/packages/ltx-core/src \\
     LTX25_VAE_DIR=/path/to/Lightricks--LTX-2.5/vae \\
-      ~/Repos/mflux/.venv/bin/python tools/dump_ltx25_diffvae_golden.py
+      $MFLUX_REPO/.venv/bin/python tools/dump_ltx25_diffvae_golden.py
 Output (committed): mlx-gen-ltx/tests/fixtures/ltx25_diffvae_golden.safetensors
 """
 

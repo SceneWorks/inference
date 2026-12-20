@@ -50,12 +50,11 @@ class MlxTrainingAssets(unittest.TestCase):
             roots = assets.candidate_roots({"MLX_GEN_MODELS_ROOT": "~/.cache/huggingface/hub"}, home)
             self.assertEqual([root for _, root in roots], [
                 Path(os.path.realpath(home / ".cache/huggingface/hub")),
-                Path(os.path.realpath(assets.PROVISIONED_HUB)),
-                Path(os.path.realpath(home / "sceneworks-rw-weights/hub"))])
+                Path(os.path.realpath(assets.PROVISIONED_HUB))])
             self.assertTrue(roots[0][0].startswith("MLX_GEN_MODELS_ROOT="))
             roots = assets.candidate_roots({"MLX_GEN_MODELS_ROOT": str(assets.PROVISIONED_HUB)}, home)
-            self.assertEqual(len(roots), 2)
-            self.assertEqual(len(assets.candidate_roots({"MLX_GEN_MODELS_ROOT": "relative"}, home)), 2)
+            self.assertEqual(len(roots), 1)
+            self.assertEqual(len(assets.candidate_roots({"MLX_GEN_MODELS_ROOT": "relative"}, home)), 1)
 
     def test_resolution_requires_the_complete_pin_and_reports_an_inventory(self):
         pin = assets.Pin("org/model", "a" * 40, "tier", files=("config.json",))

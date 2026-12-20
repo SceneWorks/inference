@@ -45,7 +45,7 @@ done
 # are all in place. The converted tiers go to the runner's own weights root (never to Hugging Face:
 # publication is a separate step) and are removed after each tier's render to bound the disk footprint.
 # The text encoder at each tier is MiniMax-H3's existing `SceneWorks/minimax-h3-mlx` artifact.
-lane_root="$HOME/sceneworks-rw-weights"
+lane_root="/Volumes/Models/sceneworks-rw-weights" # dev-host: allow-path Tower model share (SW-F366 E2)
 hub="$(python3.12 scripts/release/runner_hub_cache.py)"
 export MINIMAX_H3_TIER_SNAPSHOT="$hub/models--SceneWorks--minimax-h3-mlx/snapshots/137ce668c55a20bc0935fd1cf2a3de8448abb7f4"
 export MINIMAX_H3_IMAGE_TIERS_ROOT="$lane_root/minimax-h3-image-tiers"

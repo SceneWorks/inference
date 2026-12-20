@@ -5,7 +5,7 @@ Loads the real `vae/` shards (cast to f32 — the Rust port's precision), then d
 Tensors are NCHW (fork-native); the Rust test transposes to NHWC.
 
 Gitignored output. Run from the mflux fork venv:
-    cd ~/repos/mflux && .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_vae_golden.py
+    cd $MFLUX_REPO && .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_vae_golden.py
 """
 
 import glob

@@ -13,7 +13,7 @@ spatial attention, `DupUp3D`/`AvgDown3D` shortcuts, the up/down `Resample` `time
 
 Run with the SceneWorks venv that has `mlx_video` + `mlx` installed:
 
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_vae22_fixtures.py
 
 Writes (committed; small):

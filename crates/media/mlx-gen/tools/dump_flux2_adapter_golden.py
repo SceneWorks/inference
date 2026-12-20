@@ -11,7 +11,7 @@ f32 floor — like the dense e2e — not an f32-vs-bf16 gap.
 The Rust gate (`tests/adapter_real_weights.rs`) loads the SAME adapter files via `LoadSpec.adapters`.
 
 Gitignored output. Run from the mflux fork venv:
-    cd ~/repos/mflux && .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_adapter_golden.py
+    cd $MFLUX_REPO && .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_adapter_golden.py
 """
 
 import mlx.core as mx

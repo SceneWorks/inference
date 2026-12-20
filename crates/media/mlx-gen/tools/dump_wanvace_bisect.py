@@ -6,7 +6,7 @@ via forward hooks so the Rust port can be byte-bisected stage by stage (patch-em
 patch-embed → condition embed → vace block 0 → main block 0). Writes a NON-committed fixture used only
 during development of the S1 parity gate.
 
-Run: /Users/michael/repos/mflux/.venv-0312/bin/python tools/dump_wanvace_bisect.py
+Run: $MFLUX_REPO/.venv-0312/bin/python tools/dump_wanvace_bisect.py
 Writes `mlx-gen-wan/tests/fixtures/wanvace_bisect.safetensors`.
 """
 

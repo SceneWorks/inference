@@ -46,7 +46,10 @@ def cache_candidates() -> list[Path]:
     for name in ("H3_INT8_GEMM_HUB_CACHE", "HF_HUB_CACHE"):
         if os.environ.get(name):
             roots.append(Path(os.environ[name]))
-    roots += [Path("/Volumes/Models/huggingface/hub"), Path.home() / ".cache/huggingface/hub"]
+    if os.environ.get("HF_HOME"):
+        roots.append(Path(os.environ["HF_HOME"]) / "hub")
+    roots.append(Path("/Volumes/Models/huggingface/hub"))  # dev-host: allow-path Tower model share (SW-F366 E2)
+    roots.append(Path.home() / ".cache/huggingface/hub")  # dev-host: allow-path Hugging Face library default when HF_HUB_CACHE/HF_HOME are unset
     folder = "models--" + REPOSITORY.replace("/", "--")
     return [root / folder / "snapshots" / REVISION / FILENAME for root in roots]
 

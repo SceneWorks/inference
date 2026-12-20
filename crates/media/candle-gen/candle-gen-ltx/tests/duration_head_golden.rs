@@ -26,14 +26,9 @@ pub const SHARED_FIXTURE_DURATION_HEAD_CASES: [&str; 3] = ["video_only", "audio_
 pub const SHARED_FIXTURE_DURATION_HEAD_REL_TOLERANCE: f32 = 5e-3;
 
 fn duration_head_file() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("LTX25_DURATION_HEAD_FILE") {
-        return p.into();
-    }
-    let home = std::env::var("HOME").unwrap();
-    std::path::PathBuf::from(home).join(
-        "Library/Application Support/SceneWorks/data/models/mlx/ltx_2_5/model_patches/\
-         ltx-2.5-duration-head-bf16.safetensors",
-    )
+    std::env::var("LTX25_DURATION_HEAD_FILE")
+        .expect("set LTX25_DURATION_HEAD_FILE to the ltx-2.5-duration-head-bf16.safetensors file")
+        .into()
 }
 
 fn rel_err(got: f32, want: f32) -> f32 {

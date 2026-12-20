@@ -3,7 +3,7 @@ vs static `shift=3.0` (the model's scheduler_config.json). Same model, prompt, s
 seeded noise — only the sigma schedule differs — so any image difference is purely the schedule.
 
 Run from the fork:
-  cd ~/repos/mflux && uv run python /path/to/mlx-gen/tools/compare_z_image_schedulers.py
+  cd $MFLUX_REPO && uv run python /path/to/mlx-gen/tools/compare_z_image_schedulers.py
 """
 
 import math

@@ -3,8 +3,8 @@
 Centralizes the HF snapshot resolution and the model + tokenizer load recipe that the five
 ``dump_sensenova_*_realweight.py`` scripts repeated verbatim, so a snapshot-pin or load-recipe
 change is a one-line edit here instead of five. The snapshot now resolves through
-``_paths.hf_hub_cache()`` (honoring ``HF_HUB_CACHE`` / ``HF_HOME``) — the hardcoded ``~/.cache``
-literal the scripts used silently ignored that override.
+``_paths.hf_hub_cache()`` (honoring ``HF_HUB_CACHE`` / ``HF_HOME``) — a hardcoded cache
+location the scripts used silently ignored that override.
 
 Run from the SenseNova reference venv (``_vendor/sensenova_u1`` with ``PYTHONPATH=src``), like the
 scripts that import this — ``tools/`` is on ``sys.path`` so ``from _sensenova_common import …``
@@ -25,8 +25,8 @@ SNAPSHOT_REV = "bfa9b436503cb8aed4f2bc60e3236710cc77468d"
 def snapshot_dir() -> str:
     """Absolute path to the pinned model snapshot under the HF hub cache.
 
-    Honors ``HF_HUB_CACHE`` / ``HF_HOME`` (via ``hf_hub_cache()``) instead of the hardcoded
-    ``~/.cache/huggingface/hub`` literal (F-157). Raises ``FileNotFoundError`` if it is absent
+    Honors ``HF_HUB_CACHE`` / ``HF_HOME`` (via ``hf_hub_cache()``) instead of a hardcoded
+    cache location (F-157). Raises ``FileNotFoundError`` if it is absent
     rather than failing later with a less obvious error.
     """
     path = hf_hub_cache() / "models--sensenova--SenseNova-U1-8B-MoT" / "snapshots" / SNAPSHOT_REV

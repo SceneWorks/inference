@@ -7,10 +7,11 @@ net or the gemma encoder — on CPU in f32, and encodes each runA `from_clean` i
 yet in Rust (a different 2D-conv VAE than mlx-gen-qwen-image's 3D QwenVae); MLX consumes these latents
 for the decode. One safetensors per sample → `clean_latent_<name>.safetensors`.
 
-Run: /Users/michael/Repos/mlx-gen/_vendor/pid/.venv-pid/bin/python tools/dump_pid_clean_latent.py
+Run: $PID_PYTHON tools/dump_pid_clean_latent.py
 """
 
 import os
+from _paths import fixture, hf_snapshot, require_env
 import sys
 
 import torch
@@ -28,7 +29,7 @@ for _n in ("empty_cache", "synchronize", "set_device"):
     setattr(torch.cuda, _n, lambda *a, **k: None)
 torch.cuda.is_available = lambda: False
 
-PID_ROOT = "/Users/michael/Repos/mlx-gen/_vendor/pid"
+PID_ROOT = require_env("PID_ROOT", "the _vendor/pid dir of an mlx-gen checkout (holds the `pid` package)")
 sys.path.insert(0, PID_ROOT)
 os.chdir(PID_ROOT)
 
@@ -36,10 +37,10 @@ from safetensors.torch import save_file  # noqa: E402
 from pid._src.tokenizers.qwenimage_vae import QwenImageVAE2d  # noqa: E402
 from pid._src.inference.inference_utils import load_input_image  # noqa: E402
 
-SNAP = os.path.expanduser("~/.cache/huggingface/hub/models--nvidia--PiD/snapshots/b4887b3c8fc65277a9b7a084292bf9fc0778c5ac")
+SNAP = str(hf_snapshot("nvidia/PiD", revision="b4887b3c8fc65277a9b7a084292bf9fc0778c5ac"))
 VAE_PTH = f"{SNAP}/checkpoints/QwenImage_VAE_2d.pth"
-RUNA = os.path.expanduser("~/pid-validate-samples/01_runA_from_clean")
-OUT_DIR = "/Users/michael/Repos/mlx-gen/.claude/worktrees/dazzling-gauss-61cef9/tools/golden/pid"
+RUNA = require_env("PID_VALIDATE_SAMPLES", "folder with the 01_runA_from_clean validation samples")
+OUT_DIR = fixture("tools/golden/pid")
 
 # The three runA `from_clean` samples (each `<name>__input__1024.png`).
 SAMPLES = ["landscape", "portrait", "text_storefront"]

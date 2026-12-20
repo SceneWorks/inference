@@ -3,7 +3,7 @@ smoke test. Loads the real 9b `text_encoder` shards (bf16, the fork's production
 tokenizes a sample prompt with FLUX.2's chat template, and dumps input_ids + prompt_embeds.
 
 Gitignored output (large, regenerable). Run from the mflux fork venv:
-    cd ~/repos/mflux && .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_te_real_golden.py
+    cd $MFLUX_REPO && .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_te_real_golden.py
 """
 
 import glob

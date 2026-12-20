@@ -32,7 +32,7 @@ produces to `crates/audio/candle-audio-yue/tests/fixtures/yue_icl_reference.json
 Where the code comes from: the YuE-v1 clone (`multimodal-art-projection/YuE` @ `YuE-v1`, commit
 ``6d4f0b1f8ce6a55fb2392e959394c46e07ee334d``) with the ``m-a-p/xcodec_mini_infer`` snapshot at
 ``inference/xcodec_mini_infer`` (revision ``fe781a67815ab47b4a3a5fce1e8d0a692da7e4e5``) from the
-shared reference environment (``YUE_REF_DIR``, default ``~/.cache/sceneworks-yue-ref``; see its
+shared reference environment (``YUE_REF_DIR``, required; see its
 README). `load_audio_mono` and `encode_audio` are **extracted from `infer.py` with `ast` and
 executed as-is** (only `torchaudio.load` is redirected to the synthesized clip — it would return
 the same `int16 / 32768` float32 tensor for a PCM-16 WAV); the ICL windowing and wrapping lines of
@@ -42,8 +42,8 @@ the SceneWorks safetensors rehost is tensor-equal), run in float32 on the CPU.
 
 Regenerating (dev box, inside the YuE reference venv; loads the ~1.3 GB codec on CPU)::
 
-    ~/.cache/sceneworks-yue-ref/venv/bin/python scripts/reference/yue_icl_reference.py \
-        [--dump /tmp/yue_icl_intermediates]
+    "$YUE_REF_DIR/venv/bin/python" scripts/reference/yue_icl_reference.py \
+        [--dump "$(mktemp -d)"]
 
 ``--tiny`` instead writes ``tests/fixtures/yue_icl_tiny_reference.safetensors``: a random-init
 (seeded), small-width model of `SoundStream`'s **encode half** built from the upstream classes —
@@ -217,7 +217,9 @@ def main() -> None:
     parser.add_argument("--tiny", action="store_true", help="write the tiny-model fixture only")
     args = parser.parse_args()
 
-    ref_dir = Path(os.environ.get("YUE_REF_DIR", Path.home() / ".cache/sceneworks-yue-ref"))
+    if not os.environ.get("YUE_REF_DIR"):
+        sys.exit("set YUE_REF_DIR to the shared YuE reference environment (see its README)")
+    ref_dir = Path(os.environ["YUE_REF_DIR"])
     inf = (ref_dir / "yue" / "inference").resolve()
     infer_py = inf / "infer.py"
     got = sha256(infer_py)

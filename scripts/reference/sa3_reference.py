@@ -273,7 +273,7 @@ def _resolve_snapshot_paths(
 
     resolved = {}
     for spec in SNAPSHOTS:
-        path = Path(environ[spec.env]).expanduser().resolve()
+        path = Path(environ[spec.env]).expanduser().resolve()  # dev-host: allow-path expands a caller-supplied path
         if not path.is_dir():
             raise InvalidReference(f"{spec.env} is not a directory: {path}")
         revision = snapshot_revision(path)

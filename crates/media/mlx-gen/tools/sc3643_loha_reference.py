@@ -5,10 +5,10 @@ Sibling of `sc3642_lokr_reference.py`. Builds REAL lycoris LoHa adapters over to
 modules and emits, per case, the third-party `<case>.safetensors` (per-module
 `<PREFIX>_<flattened.path>.hada_*` + `.alpha`, no global metadata) and `<case>.expected.safetensors`
 (ground-truth ΔW = `LohaModule.get_weight(shape)` keyed by dotted module path). The Rust test
-asserts the reconstruction matches — on-device A/B via `~/mlx-flux-venv`.
+asserts the reconstruction matches — on-device A/B via `$REF_PYTHON venv`.
 
 Cases: linear (`hada_w1_a@hada_w1_b ⊙ hada_w2_a@hada_w2_b`), conv-non-tucker (k folded into dim 1),
-and conv-tucker (`hada_t1`/`hada_t2`). Run: `~/mlx-flux-venv/bin/python tools/sc3643_loha_reference.py`.
+and conv-tucker (`hada_t1`/`hada_t2`). Run: `$REF_PYTHON tools/sc3643_loha_reference.py`.
 """
 
 import json

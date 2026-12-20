@@ -18,7 +18,7 @@ class IosSmokeFreshnessTests(unittest.TestCase):
         before = source[:start].rfind("LAUNCHED_AT=$(date +%s)")
         start = before if before != -1 else start
         end = source.index('while [ "$(date +%s)" -lt "$POLL_END" ]; do', start)
-        block = source[start:end].replace('REPORT=/tmp/ios-smoke-report.txt', 'REPORT="$POLL_REPORT"')
+        block = source[start:end].replace('REPORT="$RUN_TMP/ios-smoke-report.txt"', 'REPORT="$POLL_REPORT"')
         for environment in ["{}", '{"IOS_SMOKE_ONLY":"sana"}']:
             with self.subTest(environment=environment), tempfile.TemporaryDirectory() as temp:
                 setup = r'''

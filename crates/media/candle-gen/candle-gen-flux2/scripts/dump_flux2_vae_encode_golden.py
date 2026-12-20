@@ -14,8 +14,8 @@ The packed math (the inverse of `LensImagePipeline._decode`'s bn-denorm + 2×2 u
 
 We compare the deterministic **mean** (not `latent_dist.sample()`) so the golden is reproducible.
 
-Run (from the worktree root) with the lens-venv (diffusers ≥ 0.37):
-  & "C:\\Users\\Michael\\AppData\\Roaming\\SceneWorks\\python\\lens-venv\\Scripts\\python.exe" \\
+Run (from the worktree root) with a Python that has diffusers ≥ 0.37 (REF_PYTHON):
+  & $env:REF_PYTHON \\
       candle-gen-flux2\\scripts\\dump_flux2_vae_encode_golden.py [vae_dir] [out_dir]
 
 `vae_dir` defaults to the cached `black-forest-labs/FLUX.2-klein-9B` `vae/` (or, failing that, the
@@ -24,6 +24,7 @@ Run (from the worktree root) with the lens-venv (diffusers ≥ 0.37):
 from __future__ import annotations
 
 import glob
+import os
 import sys
 from pathlib import Path
 
@@ -42,7 +43,11 @@ def _patchify(latents: torch.Tensor) -> torch.Tensor:
 
 
 def find_vae() -> str:
-    hub = Path.home() / ".cache" / "huggingface" / "hub"
+    hub = Path(
+        os.environ.get("HF_HUB_CACHE")
+        or (Path(os.environ["HF_HOME"]) / "hub" if os.environ.get("HF_HOME") else "")
+        or Path.home() / ".cache" / "huggingface" / "hub"  # dev-host: allow-path Hugging Face library default when HF_HUB_CACHE/HF_HOME are unset
+    )
     for repo in ("models--black-forest-labs--FLUX.2-klein-9B", "models--microsoft--Lens"):
         m = sorted(glob.glob(str(hub / repo / "snapshots" / "*" / "vae")))
         if m:

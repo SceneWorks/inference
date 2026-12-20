@@ -48,7 +48,10 @@ Download = Callable[..., Any]
 
 # Where the real-weight fleet keeps its Hugging Face home when the runner environment names none:
 # every Windows CUDA box uses `E:\HuggingFace`, every Mac `/Volumes/Models/huggingface`.
-FLEET_HUB_CACHE = {"nt": r"E:\HuggingFace\hub", "posix": "/Volumes/Models/huggingface/hub"}
+FLEET_HUB_CACHE = {
+    "nt": r"E:\HuggingFace\hub",  # dev-host: allow-path Windows CUDA box model drive (SW-F366 E2)
+    "posix": "/Volumes/Models/huggingface/hub",  # dev-host: allow-path Tower model share (SW-F366 E2)
+}
 
 
 def runner_hub_cache(environ: dict | None = None, os_name: str | None = None) -> Path:
@@ -56,8 +59,8 @@ def runner_hub_cache(environ: dict | None = None, os_name: str | None = None) ->
 
     Follows `huggingface_hub`'s order -- `HF_HUB_CACHE`, then the legacy `HUGGINGFACE_HUB_CACHE`,
     then `$HF_HOME/hub` -- treating an empty value as unset. When the runner environment sets none
-    of them it uses the fleet's fixed root for this OS, not the library's `~/.cache/huggingface`
-    default, which is not where any runner keeps its weights. The result is absolute, because
+    of them it uses the fleet's fixed root for this OS, not the library's default under the home
+    folder, which is not where any runner keeps its weights. The result is absolute, because
     later steps read the exported path from other working directories (`cargo test` runs test
     binaries from the crate directory).
     """
@@ -65,9 +68,9 @@ def runner_hub_cache(environ: dict | None = None, os_name: str | None = None) ->
     os_name = os.name if os_name is None else os_name
     for name in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
         if environ.get(name):
-            return Path(os.path.abspath(Path(environ[name]).expanduser()))
+            return Path(os.path.abspath(Path(environ[name]).expanduser()))  # dev-host: allow-path expands a caller-supplied path
     if environ.get("HF_HOME"):
-        return Path(os.path.abspath(Path(environ["HF_HOME"]).expanduser())) / "hub"
+        return Path(os.path.abspath(Path(environ["HF_HOME"]).expanduser())) / "hub"  # dev-host: allow-path expands a caller-supplied path
     return Path(FLEET_HUB_CACHE["nt" if os_name == "nt" else "posix"])
 
 
@@ -333,7 +336,7 @@ def _prepare_managed_staging(snapshot: Path) -> tuple[Path, Path, dict]:
 def _clear_snapshot_payload(snapshot: Path) -> None:
     """Remove every prior payload entry while retaining only our provenance state."""
     snapshot = snapshot.resolve()
-    if snapshot == Path(snapshot.anchor) or snapshot == Path.home().resolve():
+    if snapshot == Path(snapshot.anchor) or snapshot == Path.home().resolve():  # dev-host: allow-path safety check that refuses to clear the home folder
         raise RuntimeError(f"refusing to clear an unsafe snapshot directory: {snapshot}")
     provenance_names = {MARKER, MATERIALIZATION_RECEIPT, MATERIALIZATION_INCOMPLETE}
     entries = [entry for entry in snapshot.iterdir() if entry.name not in provenance_names]
@@ -585,8 +588,8 @@ def ensure_snapshot(
 def default_xet_cache(cache: Path, environ: dict | None = None) -> None:
     """Keep the Xet chunk cache beside the hub cache when the runner sets no `HF_HOME`.
 
-    `huggingface_hub` otherwise falls back to `~/.cache/huggingface/xet`, a download byproduct in
-    the user profile rather than in the runner's Hugging Face home. Must run before
+    `huggingface_hub` otherwise falls back to `xet` under its default home-folder cache, a download
+    byproduct in the user profile rather than in the runner's Hugging Face home. Must run before
     `huggingface_hub` is imported: the library reads it into a constant at import time.
     """
     environ = os.environ if environ is None else environ

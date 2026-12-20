@@ -14,11 +14,11 @@ shared loader skips the `alpha/rank` fold and applies the residual at exactly th
 metadata and refuses to emit any `.alpha` tensor, so that property cannot silently drift.
 
 Run (torch venv; pass a local LoRA file, or --download from the gated-free ostris repo):
-  ~/mlx-flux-venv/bin/python tools/convert_ideogram4_turbo_lora.py \
-      --lora ~/Downloads/ideogram_4_turbotime_v1.safetensors \
-      --output ~/.cache/ideogram4-mlx-turbo            # writes <output>/turbo_lora.safetensors
+  $REF_PYTHON tools/convert_ideogram4_turbo_lora.py \
+      --lora $IDEOGRAM4_TURBO_LORA \
+      --output $IDEOGRAM4_TURBO_DIR            # writes <output>/turbo_lora.safetensors
   # download + validate only, write nothing:
-  ~/mlx-flux-venv/bin/python tools/convert_ideogram4_turbo_lora.py --download --dry-run
+  $REF_PYTHON tools/convert_ideogram4_turbo_lora.py --download --dry-run
 """
 
 from __future__ import annotations
@@ -104,7 +104,7 @@ def main() -> None:
     ap.add_argument(
         "--output",
         type=Path,
-        default=Path.home() / ".cache/ideogram4-mlx-turbo",
+        required=True,
         help="turbo snapshot dir (writes <dir>/turbo_lora.safetensors) or an explicit .safetensors path",
     )
     ap.add_argument("--dry-run", action="store_true", help="validate keys/ranks/counts, write nothing")

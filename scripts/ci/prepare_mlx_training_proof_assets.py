@@ -5,9 +5,9 @@ The explicit model-proof workflow binds no per-family snapshot environment for M
 provisioned Macs, so each bounded MLX training proof below names the exact pinned
 Hub snapshot(s) its test reads, and this setup resolves each one under the runner-local model
 roots, in order: `$MLX_GEN_MODELS_ROOT` (the repository variable, `~` expanded), the runner's own
-Hugging Face hub cache (`HF_HUB_CACHE`, else `$HF_HOME/hub`, else the fleet root), the provisioned
-`/Volumes/Models/huggingface/hub`, and the runner-local `~/sceneworks-rw-weights/hub`, each resolved
-to its real path (the runner's `~/.cache/huggingface/hub` is a symlink to its model store). The
+Hugging Face hub cache (`HF_HUB_CACHE`, else `$HF_HOME/hub`, else the fleet root), and the
+provisioned hub on the Tower model share, each resolved to its real path (a configured root may be
+a symlink to the model store). The
 resolved snapshot paths are appended to `GITHUB_ENV`. A pin no root holds is downloaded into the
 runner's hub cache unless the request sets `"download_missing": false`.
 
@@ -32,7 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.release.ensure_model_snapshot import runner_hub_cache  # noqa: E402
 
-PROVISIONED_HUB = Path("/Volumes/Models/huggingface/hub")
+PROVISIONED_HUB = Path("/Volumes/Models/huggingface/hub")  # dev-host: allow-path Tower model share (SW-F366 E2)
 # The provisioned Mac routes a request may select (model_inference_proofs.NAX_ROUTES); labels
 # choose the Mac, so a route never names one.
 NAX_ROUTES = frozenset({"nax", "nax-primary", "nax-cv-validation"})
@@ -142,19 +142,18 @@ def candidate_roots(env: dict[str, str], home: Path) -> list[tuple[str, Path]]:
     """The ordered runner-local model roots as `(label, resolved root)`.
 
     A configured `~` root expands against this runner. Every root is resolved to its real path (a
-    `~/.cache/huggingface/hub` that is a symlink to the provisioned store is that store); the label
+    configured root that is a symlink to the provisioned store is that store); the label
     keeps the configured spelling and its resolved target for the receipt and the inventory, and
     two spellings of one real directory are probed once.
     """
     roots = []
     configured = env.get("MLX_GEN_MODELS_ROOT", "")
     if configured:
-        expanded = home / configured[2:] if configured.startswith("~/") else Path(configured)
+        expanded = home / configured[2:] if configured.startswith("~/") else Path(configured)  # dev-host: allow-path the configured model root may name a path in this runner's home
         if os.path.isabs(expanded):
             roots.append(("MLX_GEN_MODELS_ROOT", expanded))
     roots.append(("runner-cache", runner_hub_cache(env)))
     roots.append(("provisioned", PROVISIONED_HUB))
-    roots.append(("runner-local", home / "sceneworks-rw-weights" / "hub"))
     unique, seen = [], set()
     for label, root in roots:
         real = Path(os.path.realpath(root))
@@ -303,7 +302,7 @@ def main() -> int:
     if not github_env:
         raise ValueError("GitHub Actions environment file is required")
     bindings = MLX_TRAINING_PROOFS[identities[0]]
-    roots = candidate_roots(env, Path.home())
+    roots = candidate_roots(env, Path.home())  # dev-host: allow-path expands a configured ~ model root against this runner's home
     # Downloading is the default; only an explicit `"download_missing": false` keeps a run offline.
     resolved, downloads = bind(bindings, roots, request.get("download_missing", True),
                                cache=Path(os.path.realpath(runner_hub_cache(env))))

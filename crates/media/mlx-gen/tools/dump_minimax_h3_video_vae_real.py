@@ -17,11 +17,11 @@ The output is a few hundred KB and is deliberately **not** committed: point the 
 ``MINIMAX_H3_VIDEO_VAE_REFERENCE``. Keep it outside the repository.
 
     MINIMAX_H3_SNAPSHOT=<snapshot-root> python3 tools/dump_minimax_h3_video_vae_real.py \
-        --out ~/minimax-h3-real-vae-reference.safetensors
+        --out <out dir>/minimax-h3-real-vae-reference.safetensors
 
 Then:
 
-    MINIMAX_H3_SNAPSHOT=... MINIMAX_H3_VIDEO_VAE_REFERENCE=~/minimax-h3-real-vae-reference.safetensors \
+    MINIMAX_H3_SNAPSHOT=... MINIMAX_H3_VIDEO_VAE_REFERENCE=<out dir>/minimax-h3-real-vae-reference.safetensors \
         cargo test -p mlx-gen-minimax-h3 --test integration -- real_weights:: --ignored --nocapture
 """
 
@@ -34,7 +34,7 @@ from pathlib import Path
 import torch
 from safetensors.numpy import save_file
 
-from _paths import hf_hub_cache
+from _paths import hf_hub_cache, user_path
 
 SEED = 18740
 # Latent frames: 5 tokens -> exactly one `clip_length` chunk -> 17 pixel frames.
@@ -97,7 +97,7 @@ def main() -> None:
         "seed": str(SEED),
         "story": "sc-18740",
     }
-    out = Path(args.out).expanduser()
+    out = user_path(args.out)
     save_file(tensors, str(out), metadata=meta)
     print(f"wrote {out} from {meta['reference']} {meta['reference_version']} @ {snapshot.name}")
 

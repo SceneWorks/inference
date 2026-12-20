@@ -4,7 +4,7 @@ latent/text id builders. All pure math — no model weights — so the Rust port
 tight (1e-4 for the trig RoPE, exact for the integer id builders, 1e-5 for the schedule).
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_s0_golden.py
+    cd $MFLUX_REPO && .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_s0_golden.py
 """
 
 import mlx.core as mx

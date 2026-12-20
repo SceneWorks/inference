@@ -12,7 +12,7 @@ Download the source once (≈2.8 GB):
     python -c "from huggingface_hub import hf_hub_download as d; print(d('Wan-AI/Wan2.2-TI2V-5B','Wan2.2_VAE.pth'))"
 
 Run with the SceneWorks venv (needs torch + mlx_video):
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/convert_vae22.py [--vae-pth PATH] [--out DIR]
 """
 import argparse
@@ -23,9 +23,6 @@ import mlx.core as mx
 from mlx_video.convert_wan import load_torch_weights
 from mlx_video.models.wan.vae22 import sanitize_wan22_vae_weights
 
-DEFAULT_OUT = os.path.expanduser(
-    "~/Library/Application Support/SceneWorks/data/models/mlx/wan_2_2_ti2v_5b"
-)
 
 
 def main():
@@ -35,7 +32,7 @@ def main():
         default=None,
         help="Path to Wan2.2_VAE.pth (default: fetch from HF cache via hf_hub_download)",
     )
-    ap.add_argument("--out", default=DEFAULT_OUT, help="5B snapshot dir to write vae.safetensors into")
+    ap.add_argument("--out", required=True, help="5B snapshot dir to write vae.safetensors into")
     args = ap.parse_args()
 
     vae_pth = args.vae_pth

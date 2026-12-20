@@ -87,11 +87,11 @@ def owned_runtime_root(identity: str, environ: dict | None = None) -> Path:
     owner = json.loads((work / ".actions-owner.json").read_text(encoding="utf-8"))
     for field, key in (("repository", "GITHUB_REPOSITORY"), ("run", "GITHUB_RUN_ID"), ("attempt", "GITHUB_RUN_ATTEMPT"), ("job", "GITHUB_JOB"), ("runner", "RUNNER_NAME")):
         if owner.get(field) != env[key]: raise ValueError("bespoke runtime requires this exact job's managed temp directory")
-    if PureWindowsPath(env.get("HF_HOME", "")).as_posix().lower() != "e:/huggingface":
-        raise ValueError("Windows proof model downloads must use E:/huggingface")
+    if PureWindowsPath(env.get("HF_HOME", "")).as_posix().lower() != "e:/huggingface":  # dev-host: allow-path Windows CUDA box model drive (SW-F366 E2)
+        raise ValueError("Windows proof model downloads must use E:/huggingface")  # dev-host: allow-path Windows CUDA box model drive (SW-F366 E2)
     for key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
-        if env.get(key) and PureWindowsPath(env[key]).as_posix().lower() != "e:/huggingface/hub":
-            raise ValueError("Windows proof model downloads must use E:/huggingface/hub")
+        if env.get(key) and PureWindowsPath(env[key]).as_posix().lower() != "e:/huggingface/hub":  # dev-host: allow-path Windows CUDA box model drive (SW-F366 E2)
+            raise ValueError("Windows proof model downloads must use E:/huggingface/hub")  # dev-host: allow-path Windows CUDA box model drive (SW-F366 E2)
     return work / "model-proofs" / run / identity.split("::")[-1]
 
 def main() -> int:

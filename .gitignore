@@ -20,3 +20,7 @@ ios-host/smoke/target/
 # tree — including `src/` — where the file is real source: it would build for its author and be
 # missing, silently, from every other checkout.
 **/tests/*_scratch.rs
+
+# Local agent/worktree state (the shared Claude Code hook settings are tracked)
+/.claude/*
+!/.claude/settings.json
