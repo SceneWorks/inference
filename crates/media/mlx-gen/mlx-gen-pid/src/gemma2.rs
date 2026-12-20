@@ -267,30 +267,20 @@ pub struct Gemma2 {
     cfg: Gemma2Config,
     compute_dtype: Dtype,
     promoted_weight_bytes: Vec<u64>,
+    streamed_layer_bytes: Vec<u64>,
 }
 
 impl Gemma2 {
     /// `prefix` is `"model."` for the HF checkpoint layout (or `""` for unprefixed test maps).
     pub fn from_weights(w: &Weights, prefix: &str, cfg: &Gemma2Config) -> Result<Self> {
         let trimmed = prefix.trim_end_matches('.');
-        let embed_base = if trimmed.is_empty() {
-            "embed_tokens".to_string()
-        } else {
-            format!("{trimmed}.embed_tokens")
-        };
-        let (vocab_size, compute_dtype) =
-            validate_embedding_layout(w, &embed_base, cfg.hidden_size)?;
-
+        let (vocab_size, compute_dtype, promoted_weight_bytes) =
+            Self::layout_facts(w, trimmed, cfg)?;
         let dot_prefix = if trimmed.is_empty() {
             String::new()
         } else {
             format!("{trimmed}.")
         };
-        let promoted_weight_bytes = (0..cfg.num_layers.max(0))
-            .map(|i| {
-                layer_promoted_weight_bytes(w, &format!("{dot_prefix}layers.{i}"), compute_dtype)
-            })
-            .collect();
         let selected = w.select_renamed(|key| {
             if dot_prefix.is_empty() {
                 Some(key.to_owned())
@@ -310,13 +300,116 @@ impl Gemma2 {
             &options,
         )
         .map_err(from_llm)?;
-
         Ok(Self {
             lm,
             cfg: cfg.clone(),
             compute_dtype,
             promoted_weight_bytes,
+            streamed_layer_bytes: Vec::new(),
         })
+    }
+
+    /// Bound the materialized decoder-window using the shared causal-LM source stack.
+    /// Inspect layout from the lazy source handles, then release them before the non-layer load.
+    pub fn from_streamed_source(
+        weights: Weights,
+        path: &std::path::Path,
+        prefix: &str,
+        cfg: &Gemma2Config,
+        window: usize,
+    ) -> Result<Self> {
+        if window == 0 || window > cfg.num_layers.max(0) as usize {
+            return Err(Error::Unsupported(format!(
+                "gemma2: invalid transformer window {window} for {} layers",
+                cfg.num_layers
+            )));
+        }
+        let trimmed = prefix.trim_end_matches('.');
+        let (vocab_size, compute_dtype, promoted_weight_bytes) =
+            Self::layout_facts(&weights, trimmed, cfg)?;
+        let layer_prefix = if trimmed.is_empty() {
+            "layers.".to_owned()
+        } else {
+            format!("{trimmed}.layers.")
+        };
+        let mut streamed_layer_bytes = vec![0u64; cfg.num_layers as usize];
+        for key in weights.keys() {
+            let Some((index, _)) = key
+                .strip_prefix(&layer_prefix)
+                .and_then(|suffix| suffix.split_once('.'))
+            else {
+                continue;
+            };
+            let Some(bytes) = index
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| streamed_layer_bytes.get_mut(i))
+            else {
+                continue;
+            };
+            *bytes = bytes.saturating_add(weights.require(key)?.nbytes() as u64);
+        }
+        drop(weights);
+        let options = EncoderLoadOptions::encoder_only().with_weight_prefix(trimmed);
+        let lm = CausalLm::from_source_sequential_with_dtypes(
+            mlx_llm::residency::WeightsSource::File(path.to_owned()),
+            trimmed,
+            cfg.to_llm_config(vocab_size),
+            None,
+            window,
+            compute_dtype,
+            compute_dtype,
+            &options,
+        )
+        .map_err(from_llm)?;
+        Ok(Self {
+            lm,
+            cfg: cfg.clone(),
+            compute_dtype,
+            promoted_weight_bytes,
+            streamed_layer_bytes,
+        })
+    }
+
+    fn layout_facts(
+        w: &Weights,
+        trimmed: &str,
+        cfg: &Gemma2Config,
+    ) -> Result<(i32, Dtype, Vec<u64>)> {
+        let dot_prefix = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}.")
+        };
+        let (vocab_size, compute_dtype) =
+            validate_embedding_layout(w, &format!("{dot_prefix}embed_tokens"), cfg.hidden_size)?;
+        let promoted_weight_bytes = (0..cfg.num_layers.max(0))
+            .map(|i| {
+                layer_promoted_weight_bytes(w, &format!("{dot_prefix}layers.{i}"), compute_dtype)
+            })
+            .collect();
+        Ok((vocab_size, compute_dtype, promoted_weight_bytes))
+    }
+
+    /// Set a window on the streamed decoder; a resident decoder cannot execute a window.
+    pub fn set_stream_window_size(&self, window: usize) -> Result<()> {
+        if self.lm.stream_window_size().is_none()
+            || window == 0
+            || window > self.cfg.num_layers.max(0) as usize
+        {
+            return Err(Error::Unsupported(format!(
+                "gemma2: cannot select transformer window {window} on this encoder"
+            )));
+        }
+        self.lm.set_stream_window_size(window);
+        Ok(())
+    }
+
+    /// The actual shared loader observation, absent for a resident decoder.
+    pub fn stream_observation(&self) -> Option<&mlx_llm::StreamObservation> {
+        self.lm
+            .stream_observation()
+            .map(|observation| observation.as_ref())
     }
 
     /// The activation dtype of the forward: the stored embedding dtype (dense weight, or the packed
@@ -326,8 +419,17 @@ impl Gemma2 {
     }
 
     fn layer_quantum_scratches(&self, batch: u64, tokens: u64, element_bytes: u64) -> Vec<u64> {
+        let window = self.lm.stream_window_size();
         (0..self.cfg.num_layers.max(0) as usize)
             .map(|i| {
+                let streamed_weights = window.map_or(0, |size| {
+                    let start = i / size * size;
+                    let end = (start + size).min(self.streamed_layer_bytes.len());
+                    self.streamed_layer_bytes[start..end]
+                        .iter()
+                        .copied()
+                        .fold(0, u64::saturating_add)
+                });
                 gemma_layer_bytes(
                     &self.cfg,
                     batch,
@@ -335,6 +437,7 @@ impl Gemma2 {
                     element_bytes,
                     self.promoted_weight_bytes.get(i).copied().unwrap_or(0),
                 )
+                .saturating_add(streamed_weights)
             })
             .collect()
     }
@@ -342,6 +445,20 @@ impl Gemma2 {
     /// `ids`: `[B, L]` (i32). `pad_mask`: optional `[B, L]` (1 = real, 0 = pad). Returns the
     /// last-hidden states `[B, L, hidden]` in the embedding dtype.
     pub fn forward(&self, ids: &Array, pad_mask: Option<&Array>) -> Result<Array> {
+        self.forward_cancelable(ids, pad_mask, None)
+    }
+
+    /// The same encoder forward with request cancellation at each shared decoder layer.
+    pub fn forward_cancelable(
+        &self,
+        ids: &Array,
+        pad_mask: Option<&Array>,
+        cancel: Option<&mlx_gen::CancelFlag>,
+    ) -> Result<Array> {
+        let llm_cancel = cancel.map(|flag| mlx_llm::CancelFlag::from_arc(flag.as_arc().clone()));
+        if cancel.is_some_and(mlx_gen::CancelFlag::is_cancelled) {
+            return Err(Error::Canceled);
+        }
         let sh = ids.shape();
         let (b, l) = (sh[0], sh[1]);
         let _quantum_scope = mlx_gen::ios_quantum::Scope::new();
@@ -399,7 +516,7 @@ impl Gemma2 {
                     TapPositions::Contiguous { offset: 0 },
                     attn_mask,
                     None,
-                    None,
+                    llm_cancel.as_ref(),
                     &policy,
                 )
             };

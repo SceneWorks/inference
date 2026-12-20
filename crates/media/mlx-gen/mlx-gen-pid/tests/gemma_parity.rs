@@ -101,6 +101,41 @@ fn gemma2_decoder_matches() {
         rel < 2e-2,
         "gemma2 last_hidden peak-rel={rel} (max|Δ|={d}) — divergence in the decoder forward"
     );
+    // The shared sequential stack must actually reconstruct and drain every layer, not merely
+    // return equivalent output from an eager decoder. Both the prefixed production loader and
+    // this unprefixed tiny checkpoint use the same CausalLm/TapPolicy path.
+    let path = std::path::Path::new(dir).join("gemma2_tiny.safetensors");
+    assert!(model.stream_observation().is_none());
+    let windowed = Gemma2::from_streamed_source(
+        Weights::from_file(&path).unwrap(),
+        &path,
+        "",
+        &tiny_cfg(),
+        1,
+    )
+    .unwrap();
+    let mask = mlx_rs::Array::from_slice(&[1i32, 1, 1, 1, 0, 0], &[1, 6]);
+    let resident_masked = model.forward(&ids, Some(&mask)).unwrap();
+    for window in [1, 2] {
+        windowed.set_stream_window_size(window).unwrap();
+        let streamed = windowed.forward(&ids, Some(&mask)).unwrap();
+        assert_eq!(
+            max_abs(&subtract(&streamed, &resident_masked).unwrap()),
+            0.0,
+            "window {window} changed Gemma output"
+        );
+    }
+    let observation = windowed.stream_observation().unwrap();
+    assert_eq!(observation.passes(), 2);
+    assert_eq!(observation.layers_materialized(), 4);
+    assert_eq!(observation.view_drains(), 4);
+    let canceled = mlx_gen::CancelFlag::new();
+    canceled.cancel();
+    assert!(matches!(
+        windowed.forward_cancelable(&ids, Some(&mask), Some(&canceled)),
+        Err(mlx_gen::Error::Canceled)
+    ));
+    assert_eq!(observation.passes(), 2);
     crate::model_inference_device::record_model_inference_device();
     println!("MODEL_INFERENCE_BODY_COMPLETED gemma_parity::gemma2_decoder_matches");
 }
