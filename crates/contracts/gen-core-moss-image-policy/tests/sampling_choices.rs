@@ -1,7 +1,7 @@
 use gen_core_moss_image_policy::*;
 
 #[test]
-fn ordinary_sft_accepts_only_the_curated_pairs_and_retains_defaults() {
+fn every_checkpoint_accepts_the_curated_pairs_and_retains_defaults() {
     let default =
         MossImageResolved::resolve(MossImageVariant::Sft, &MossPolicyRequest::default()).unwrap();
     assert_eq!(
@@ -9,8 +9,8 @@ fn ordinary_sft_accepts_only_the_curated_pairs_and_retains_defaults() {
         (50, 3.0, 5.0)
     );
     assert!(default.sampler.is_none() && default.scheduler.is_none());
-    for sampler in MOSS_SFT_SAMPLERS {
-        for scheduler in MOSS_SFT_SCHEDULERS {
+    for sampler in MOSS_SAMPLERS {
+        for scheduler in MOSS_SCHEDULERS {
             let request = MossPolicyRequest {
                 sampler: Some((*sampler).into()),
                 scheduler: Some((*scheduler).into()),
@@ -23,7 +23,7 @@ fn ordinary_sft_accepts_only_the_curated_pairs_and_retains_defaults() {
                 resolved
             );
             if *sampler != "euler" || *scheduler != "moss_training_grid" {
-                assert!(MossImageResolved::resolve(MossImageVariant::Base, &request).is_err());
+                assert!(MossImageResolved::resolve(MossImageVariant::Base, &request).is_ok());
                 assert!(apply_edit_defaults(&request).is_err());
             }
         }
@@ -78,8 +78,8 @@ fn turbo4_contract(acceleration: MossImageAcceleration) {
         )
         .is_ok());
     }
-    for sampler in MOSS_SFT_SAMPLERS {
-        for scheduler in MOSS_SFT_SCHEDULERS {
+    for sampler in MOSS_SAMPLERS {
+        for scheduler in MOSS_SCHEDULERS {
             let resolved = MossImageResolved::resolve(
                 MossImageVariant::Sft,
                 &MossPolicyRequest {
@@ -132,9 +132,10 @@ fn eight_step_flow_choices_roundtrip_without_changing_legacy_dmd() {
         let native = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
         assert_eq!((native.steps, native.guidance), (8, 1.0));
         assert!(native.uncond_skip_layers.is_empty());
-        assert!(MossImageResolved::resolve(MossImageVariant::Base, &request).is_err());
-        for sampler in MOSS_SFT_SAMPLERS {
-            for scheduler in MOSS_SFT_SCHEDULERS {
+        let base = MossImageResolved::resolve(MossImageVariant::Base, &request).unwrap();
+        assert_eq!((base.steps, base.guidance, base.shift), (8, 1.0, 5.0));
+        for sampler in MOSS_SAMPLERS {
+            for scheduler in MOSS_SCHEDULERS {
                 let resolved = MossImageResolved::resolve(
                     MossImageVariant::Sft,
                     &MossPolicyRequest {
@@ -191,5 +192,93 @@ fn eight_step_flow_choices_roundtrip_without_changing_legacy_dmd() {
             }
         )
         .is_err());
+    }
+}
+
+/// The recommended pair for Base fine-tunes such as MOSS Serenity, ordinary and eight-step.
+#[test]
+fn base_accepts_euler_with_the_simple_scheduler() {
+    for acceleration in [
+        MossImageAcceleration::Off,
+        MossImageAcceleration::Turbo8Bf16,
+        MossImageAcceleration::Dmd2Bf16,
+    ] {
+        let resolved = MossImageResolved::resolve(
+            MossImageVariant::Base,
+            &MossPolicyRequest {
+                sampler: Some("euler".into()),
+                scheduler: Some("simple".into()),
+                moss_image: Some(MossImageOptions {
+                    acceleration,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved.scheduler.as_deref(), Some("simple"));
+        resolved.validate().unwrap();
+    }
+}
+
+#[test]
+fn dmd2_runs_on_both_checkpoints_with_its_own_defaults() {
+    assert_eq!(
+        serde_json::to_value(MossImageAcceleration::Dmd2Bf16).unwrap(),
+        "dmd2_bf16"
+    );
+    let request = MossPolicyRequest {
+        moss_image: Some(MossImageOptions {
+            acceleration: MossImageAcceleration::Dmd2Bf16,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for variant in [MossImageVariant::Base, MossImageVariant::Sft] {
+        let native = MossImageResolved::resolve(variant, &request).unwrap();
+        assert_eq!(
+            (native.steps, native.guidance, native.shift),
+            (8, 1.0, MOSS_DMD2_SHIFT)
+        );
+        assert_eq!(native.sampler.as_deref(), Some(MOSS_DMD2_SAMPLER));
+        assert!(native.scheduler.is_none() && native.uncond_skip_layers.is_empty());
+        for sampler in MOSS_SAMPLERS {
+            for scheduler in MOSS_SCHEDULERS {
+                let resolved = MossImageResolved::resolve(
+                    variant,
+                    &MossPolicyRequest {
+                        sampler: Some((*sampler).into()),
+                        scheduler: Some((*scheduler).into()),
+                        ..request.clone()
+                    },
+                )
+                .unwrap();
+                assert_eq!(resolved.sampler.as_deref(), Some(*sampler));
+                assert_eq!(resolved.scheduler.as_deref(), Some(*scheduler));
+                assert_eq!(
+                    serde_json::from_str::<MossImageResolved>(
+                        &serde_json::to_string(&resolved).unwrap()
+                    )
+                    .unwrap(),
+                    resolved
+                );
+            }
+        }
+        for changed in [
+            MossPolicyRequest {
+                steps: Some(9),
+                ..request.clone()
+            },
+            MossPolicyRequest {
+                guidance: Some(3.0),
+                ..request.clone()
+            },
+            MossPolicyRequest {
+                negative_prompt: Some("bad".into()),
+                ..request.clone()
+            },
+        ] {
+            assert!(MossImageResolved::resolve(variant, &changed).is_err());
+        }
     }
 }

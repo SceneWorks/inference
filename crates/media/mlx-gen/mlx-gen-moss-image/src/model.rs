@@ -178,16 +178,8 @@ pub(crate) fn route_for(variant: MossImageVariant) -> gen_core::RouteRecord {
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {
-                samplers: if variant == MossImageVariant::Sft {
-                    MOSS_SFT_SAMPLERS.to_vec()
-                } else {
-                    vec!["euler"]
-                },
-                schedulers: if variant == MossImageVariant::Sft {
-                    MOSS_SFT_SCHEDULERS.to_vec()
-                } else {
-                    vec!["moss_training_grid"]
-                },
+                samplers: MOSS_SAMPLERS.to_vec(),
+                schedulers: MOSS_SCHEDULERS.to_vec(),
                 guidance_methods: vec!["cfg"],
                 supports_guidance: true,
                 supports_true_cfg: false,
@@ -1321,7 +1313,7 @@ fn execution_receipts(
     if resolved.acceleration.is_full_fp32() {
         dtypes.insert("transformer".into(), MossImageDtype::F32);
     }
-    if resolved.acceleration.unmerged_lora().is_some() {
+    if resolved.acceleration.applies_unmerged_lora() {
         dtypes.insert("lora_residual".into(), MossImageDtype::F32);
         adapter_reports.push(gen_core::AdapterApplyReport {
             adapter_path: assets
@@ -1331,7 +1323,7 @@ fn execution_receipts(
                 .pin
                 .loader_path()
                 .to_path_buf(),
-            applied: 252,
+            applied: resolved.acceleration.unmerged_lora_targets(),
             skipped: vec![],
         });
     }
@@ -2353,6 +2345,7 @@ mod nag_capability_tests {
             MossImageAcceleration::Turbo4Bf16,
             MossImageAcceleration::Turbo8Bf16,
             MossImageAcceleration::Turbo8Fp32,
+            MossImageAcceleration::Dmd2Bf16,
         ] {
             // The turbo flow's own default is CFG off, so NAG needs no `guidance`.
             let omitted = request(turbo, None);

@@ -11,7 +11,7 @@ use candle_gen::rope::{RopeLayout, RopeMath, RopeSpec};
 use candle_gen::train::projection::FrozenProjectionPack;
 use candle_gen::weights::Weights;
 use candle_gen::{CandleError, Result};
-use gen_core_moss_image::moss_image::MossImageConfig;
+use gen_core_moss_image::moss_image::{MossImageConfig, PEFT_KEY_PREFIX};
 use std::collections::BTreeSet;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -91,18 +91,33 @@ struct LowRank {
 }
 impl LowRank {
     fn load(a: &Weights, name: &str, input: usize, output: usize) -> Result<Self> {
-        let prefix = format!("diffusion_model.{name}");
-        let down = a.require(&format!("{prefix}.lora_down.weight"))?;
-        let up = a.require(&format!("{prefix}.lora_up.weight"))?;
-        let alpha = a
-            .require(&format!("{prefix}.alpha"))?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
+        // The two published key conventions. The PEFT file is BF16 and carries no alpha tensor:
+        // its alpha equals its rank.
+        let peft = format!("{PEFT_KEY_PREFIX}{name}");
+        let (prefix, down, up, alpha) = if a.contains(&format!("{peft}.lora_A.weight")) {
+            let down = a
+                .require(&format!("{peft}.lora_A.weight"))?
+                .to_dtype(DType::F32)?;
+            let up = a
+                .require(&format!("{peft}.lora_B.weight"))?
+                .to_dtype(DType::F32)?;
+            (peft, down, up, None)
+        } else {
+            let prefix = format!("diffusion_model.{name}");
+            let down = a.require(&format!("{prefix}.lora_down.weight"))?;
+            let up = a.require(&format!("{prefix}.lora_up.weight"))?;
+            let alpha = a
+                .require(&format!("{prefix}.alpha"))?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            (prefix, down, up, Some(alpha))
+        };
         let rank = down.dim(0)?;
         if down.dims() != [rank, input]
             || up.dims() != [output, rank]
-            || alpha.len() != 1
-            || !alpha[0].is_finite()
+            || alpha
+                .as_ref()
+                .is_some_and(|alpha| alpha.len() != 1 || !alpha[0].is_finite())
             || rank == 0
             || down.dtype() != DType::F32
             || up.dtype() != DType::F32
@@ -114,7 +129,7 @@ impl LowRank {
         Ok(LowRank {
             down,
             up,
-            scale: f64::from(alpha[0]) / rank as f64,
+            scale: alpha.map_or(1.0, |alpha| f64::from(alpha[0]) / rank as f64),
         })
     }
     fn bytes(&self) -> u64 {
@@ -137,6 +152,9 @@ struct Linear {
     low_rank: Option<LowRank>,
     residuals: Vec<crate::adapters::Residual>,
     residuals_frozen: bool,
+    /// Round adapter residuals to the base dtype. Set outside the blocks, where an FP32 sum would
+    /// widen the time modulation and with it the arithmetic of every block.
+    residuals_in_base_dtype: bool,
     /// Round the low-rank delta to the base dtype and add it there, as the published edit and
     /// four-step loaders do. Distillation modes choose through
     /// `MossImageAcceleration::rounds_lora_residual`; otherwise the sum is promoted to FP32.
@@ -162,6 +180,7 @@ impl Linear {
             low_rank: None,
             residuals: Vec::new(),
             residuals_frozen: false,
+            residuals_in_base_dtype: false,
             low_rank_in_base_dtype: false,
             edit_fused_bias: false,
         })
@@ -172,6 +191,7 @@ impl Linear {
             low_rank: None,
             residuals: Vec::new(),
             residuals_frozen: false,
+            residuals_in_base_dtype: false,
             low_rank_in_base_dtype: false,
             edit_fused_bias: false,
         }
@@ -206,6 +226,7 @@ impl Linear {
             low_rank,
             residuals: Vec::new(),
             residuals_frozen: false,
+            residuals_in_base_dtype: false,
             low_rank_in_base_dtype: false,
             edit_fused_bias: false,
         })
@@ -299,6 +320,7 @@ impl Linear {
             low_rank,
             residuals: self.residuals.clone(),
             residuals_frozen: self.residuals_frozen,
+            residuals_in_base_dtype: self.residuals_in_base_dtype,
             low_rank_in_base_dtype: self.low_rank_in_base_dtype,
             edit_fused_bias: self.edit_fused_bias,
         })
@@ -348,6 +370,7 @@ impl Linear {
         Ok([next(q)?, next(k)?, next(v)?])
     }
     fn apply_residuals(&self, x: &Tensor, mut output: Tensor) -> Result<Tensor> {
+        let base_dtype = output.dtype();
         for residual in &self.residuals {
             let frozen;
             let residual = if self.residuals_frozen {
@@ -359,6 +382,9 @@ impl Linear {
             if let Some(value) = residual.forward(x)? {
                 output = output.to_dtype(DType::F32)?.add(&value)?;
             }
+        }
+        if self.residuals_in_base_dtype {
+            output = output.to_dtype(base_dtype)?;
         }
         Ok(output)
     }
@@ -1263,45 +1289,77 @@ impl Transformer {
         preview.freeze_residuals(true);
         Ok(preview)
     }
+    /// Every linear an adapter may target, by its checkpoint path: the block projections, then the
+    /// modules outside the blocks.
+    fn adaptable(&self) -> Vec<(String, &Linear)> {
+        let blocks = self.layers.iter().enumerate().flat_map(|(i, b)| {
+            [
+                ("q", &b.q),
+                ("k", &b.k),
+                ("v", &b.v),
+                ("o", &b.o),
+                ("ffn_up_gate", &b.up_gate),
+                ("ffn_down", &b.down),
+            ]
+            .map(|(name, linear)| (format!("layers.{i}.proj.{name}"), linear))
+        });
+        let trunk = [
+            ("time_embedding.0", &self.time1),
+            ("time_embedding.2", &self.time2),
+            ("shared_block_modulation", &self.shared),
+            ("video_head_modulation", &self.head),
+            ("final_linear_video", &self.final_linear),
+        ]
+        .map(|(name, linear)| (name.to_owned(), linear));
+        blocks.chain(trunk).collect()
+    }
+    /// [`Self::adaptable`], mutably and in the same order.
+    fn adaptable_mut(&mut self) -> Vec<(String, &mut Linear)> {
+        let blocks = self.layers.iter_mut().enumerate().flat_map(|(i, b)| {
+            [
+                ("q", &mut b.q),
+                ("k", &mut b.k),
+                ("v", &mut b.v),
+                ("o", &mut b.o),
+                ("ffn_up_gate", &mut b.up_gate),
+                ("ffn_down", &mut b.down),
+            ]
+            .map(|(name, linear)| (format!("layers.{i}.proj.{name}"), linear))
+        });
+        let trunk = [
+            ("time_embedding.0", &mut self.time1),
+            ("time_embedding.2", &mut self.time2),
+            ("shared_block_modulation", &mut self.shared),
+            ("video_head_modulation", &mut self.head),
+            ("final_linear_video", &mut self.final_linear),
+        ]
+        .map(|(name, linear)| (name.to_owned(), linear));
+        blocks.chain(trunk).collect()
+    }
     /// Attach a published unmerged LoRA over the existing base handles. The base tensors are never
-    /// modified, so [`Self::detach_low_rank`] restores the ordinary graph exactly.
+    /// modified, so [`Self::detach_low_rank`] restores the ordinary graph exactly. Every block
+    /// projection is required; modules outside the blocks are adapted when the LoRA has them.
     pub(crate) fn attach_low_rank(&mut self, lora: &Weights) -> Result<()> {
-        for (i, block) in self.layers.iter_mut().enumerate() {
+        for block in &mut self.layers {
             // Packed ordinary forwards omit the DMD residual, so use the shared DMD forward.
             block.projection_pack = None;
-            for (name, linear) in [
-                ("q", &mut block.q),
-                ("k", &mut block.k),
-                ("v", &mut block.v),
-                ("o", &mut block.o),
-                ("ffn_up_gate", &mut block.up_gate),
-                ("ffn_down", &mut block.down),
-            ] {
-                let (output, input) = linear.base.weight_dims()?;
-                linear.low_rank = Some(LowRank::load(
-                    lora,
-                    &format!("layers.{i}.proj.{name}"),
-                    input,
-                    output,
-                )?);
+        }
+        for (name, linear) in self.adaptable_mut() {
+            if !name.starts_with("layers.")
+                && !lora.contains(&format!("{PEFT_KEY_PREFIX}{name}.lora_A.weight"))
+            {
+                continue;
             }
+            let (output, input) = linear.base.weight_dims()?;
+            linear.low_rank = Some(LowRank::load(lora, &name, input, output)?);
         }
         Ok(())
     }
     /// Drop the published LoRA and how its delta is rounded, leaving the loaded base.
     pub(crate) fn detach_low_rank(&mut self) {
-        for block in &mut self.layers {
-            for linear in [
-                &mut block.q,
-                &mut block.k,
-                &mut block.v,
-                &mut block.o,
-                &mut block.up_gate,
-                &mut block.down,
-            ] {
-                linear.low_rank = None;
-                linear.low_rank_in_base_dtype = false;
-            }
+        for (_, linear) in self.adaptable_mut() {
+            linear.low_rank = None;
+            linear.low_rank_in_base_dtype = false;
         }
     }
     pub(crate) fn training_preparation_bytes(&self, inputs: &[(&Tensor, usize, usize)]) -> u64 {
@@ -1410,19 +1468,14 @@ impl Transformer {
                 .map(|(_, t)| (t.elem_count() * t.dtype().size_in_bytes()) as u64)
                 .sum::<u64>()
             + self
-                .layers
+                .adaptable()
                 .iter()
-                .map(|b| {
-                    [&b.q, &b.k, &b.v, &b.o, &b.up_gate, &b.down]
-                        .iter()
-                        .map(|l| {
-                            l.low_rank.as_ref().map_or(0, LowRank::bytes)
-                                + l.residuals
-                                    .iter()
-                                    .map(crate::adapters::Residual::bytes)
-                                    .sum::<u64>()
-                        })
-                        .sum::<u64>()
+                .map(|(_, l)| {
+                    l.low_rank.as_ref().map_or(0, LowRank::bytes)
+                        + l.residuals
+                            .iter()
+                            .map(crate::adapters::Residual::bytes)
+                            .sum::<u64>()
                 })
                 .sum::<u64>()
     }
@@ -1576,113 +1629,59 @@ impl Transformer {
     }
     #[cfg(test)]
     pub(crate) fn adapter_scales(&self) -> Vec<f64> {
-        self.layers
-            .iter()
-            .flat_map(|b| [&b.q, &b.k, &b.v, &b.o, &b.up_gate, &b.down])
-            .flat_map(|l| &l.residuals)
+        self.adaptable()
+            .into_iter()
+            .flat_map(|(_, l)| &l.residuals)
             .map(crate::adapters::Residual::scale)
             .collect()
     }
+    /// `(output, input)` of every adaptable linear.
     pub(crate) fn projection_shapes(&self) -> std::collections::BTreeMap<String, (usize, usize)> {
-        let mut shapes = std::collections::BTreeMap::new();
-        for (i, b) in self.layers.iter().enumerate() {
-            for (name, l) in [
-                ("q", &b.q),
-                ("k", &b.k),
-                ("v", &b.v),
-                ("o", &b.o),
-                ("ffn_up_gate", &b.up_gate),
-                ("ffn_down", &b.down),
-            ] {
-                shapes.insert(
-                    format!("layers.{i}.proj.{name}"),
-                    l.base.weight_dims().expect("validated projection geometry"),
-                );
-            }
-        }
-        shapes
+        self.adaptable()
+            .into_iter()
+            .map(|(path, l)| {
+                let shape = l.base.weight_dims().expect("validated projection geometry");
+                (path, shape)
+            })
+            .collect()
     }
     pub(crate) fn push_residual(
         &mut self,
         path: &str,
         residual: crate::adapters::Residual,
     ) -> Result<()> {
-        for (i, b) in self.layers.iter_mut().enumerate() {
-            for (name, l) in [
-                ("q", &mut b.q),
-                ("k", &mut b.k),
-                ("v", &mut b.v),
-                ("o", &mut b.o),
-                ("ffn_up_gate", &mut b.up_gate),
-                ("ffn_down", &mut b.down),
-            ] {
-                if path == format!("layers.{i}.proj.{name}") {
-                    l.residuals.push(residual);
-                    return Ok(());
-                }
-            }
-        }
-        Err(CandleError::Msg(format!(
-            "unknown MOSS transformer projection {path}"
-        )))
+        let (_, linear) = self
+            .adaptable_mut()
+            .into_iter()
+            .find(|(name, _)| name == path)
+            .ok_or_else(|| {
+                CandleError::Msg(format!("unknown MOSS transformer projection {path}"))
+            })?;
+        linear.residuals.push(residual);
+        linear.residuals_in_base_dtype = !path.starts_with("layers.");
+        Ok(())
     }
     pub(crate) fn validate_residuals(&self) -> Result<()> {
-        for block in &self.layers {
-            for linear in [
-                &block.q,
-                &block.k,
-                &block.v,
-                &block.o,
-                &block.up_gate,
-                &block.down,
-            ] {
-                for residual in &linear.residuals {
-                    residual.validate()?;
-                }
+        for (_, linear) in self.adaptable() {
+            for residual in &linear.residuals {
+                residual.validate()?;
             }
         }
         Ok(())
     }
     pub(crate) fn keep_low_rank_in_base_dtype(&mut self) {
-        for block in &mut self.layers {
-            for linear in [
-                &mut block.q,
-                &mut block.k,
-                &mut block.v,
-                &mut block.o,
-                &mut block.up_gate,
-                &mut block.down,
-            ] {
-                linear.low_rank_in_base_dtype = true;
-            }
+        for (_, linear) in self.adaptable_mut() {
+            linear.low_rank_in_base_dtype = true;
         }
     }
     pub(crate) fn freeze_residuals(&mut self, freeze: bool) {
-        for block in &mut self.layers {
-            for linear in [
-                &mut block.q,
-                &mut block.k,
-                &mut block.v,
-                &mut block.o,
-                &mut block.up_gate,
-                &mut block.down,
-            ] {
-                linear.residuals_frozen = freeze;
-            }
+        for (_, linear) in self.adaptable_mut() {
+            linear.residuals_frozen = freeze;
         }
     }
     pub(crate) fn clear_residuals(&mut self) {
-        for b in &mut self.layers {
-            for l in [
-                &mut b.q,
-                &mut b.k,
-                &mut b.v,
-                &mut b.o,
-                &mut b.up_gate,
-                &mut b.down,
-            ] {
-                l.residuals.clear();
-            }
+        for (_, linear) in self.adaptable_mut() {
+            linear.residuals.clear();
         }
     }
     /// Reuse the shared seeded factor initializer and lossless serializer without using its

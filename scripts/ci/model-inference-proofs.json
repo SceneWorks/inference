@@ -99179,6 +99179,114 @@
     "package": "candle-gen-moss-image",
     "target": "candle_gen_moss_image",
     "target_kind": "lib",
+    "fqn": "tests::training_contract_tests::published_adapter_layouts_match_the_equivalent_projection_loras",
+    "source": "crates/media/candle-gen/candle-gen-moss-image/src/tests/training_contract_tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed tiny_author/fixture.json FP32 MOSS graph plus generated external adapter files: fused qkv LoRA, kohya-flattened LoRA, split and shared-row fused LoKr, and one LoRA per module outside the blocks",
+    "configuration_source": "crates/media/candle-gen/candle-gen-moss-image/src/tests/training_contract_tests.rs::tests::training_contract_tests::published_adapter_layouts_match_the_equivalent_projection_loras",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/tests/training_contract_tests.rs::tests::training_contract_tests::published_adapter_layouts_match_the_equivalent_projection_loras/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Run the Base graph with each published adapter layout; match fused and kohya LoRA and both fused LoKr forms to the equivalent per-projection LoRA output, and verify that every module outside the blocks changes the unadapted output on its own"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/tests/training_contract_tests.rs::tests::training_contract_tests::published_adapter_layouts_match_the_equivalent_projection_loras",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-moss-image",
+    "target": "candle_gen_moss_image",
+    "target_kind": "lib",
+    "fqn": "tests::training_contract_tests::peft_distillation_lora_attaches_to_blocks_and_trunk",
+    "source": "crates/media/candle-gen/candle-gen-moss-image/src/tests/training_contract_tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed tiny_author/fixture.json BF16 MOSS graph plus a generated BF16 PEFT distillation LoRA over every projection except final_linear_video",
+    "configuration_source": "crates/media/candle-gen/candle-gen-moss-image/src/tests/training_contract_tests.rs::tests::training_contract_tests::peft_distillation_lora_attaches_to_blocks_and_trunk",
+    "required_environment": [],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [],
+    "default_configuration": "fixed_cpu",
+    "configurations": {
+      "fixed_cpu": {
+        "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/tests/training_contract_tests.rs::tests::training_contract_tests::peft_distillation_lora_attaches_to_blocks_and_trunk/fixed_cpu",
+        "environment": {},
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "backend": "candle-cpu",
+        "expected_devices": [
+          "candle-cpu"
+        ],
+        "scope": "whole selected source case",
+        "required_work": [
+          "Run the graph unadapted, with the distillation LoRA on blocks and trunk, after detaching it, and with the block factors alone; verify the adapted output changes, detaching restores the original output exactly, and the trunk factors matter on their own"
+        ]
+      }
+    },
+    "configuration_kind": "feature-only",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/tests/training_contract_tests.rs::tests::training_contract_tests::peft_distillation_lora_attaches_to_blocks_and_trunk",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-moss-image",
+    "target": "candle_gen_moss_image",
+    "target_kind": "lib",
     "fqn": "tests::training_dmd_overlay_matches_generation_without_changing_parent",
     "source": "crates/media/candle-gen/candle-gen-moss-image/src/tests.rs",
     "cargo_target_metadata": {
