@@ -1776,9 +1776,17 @@ fn distilled_routes_declare_nag_and_the_dev_guider_refuses_it_typed() {
     };
     let on = nag_request(4.0);
     let expected = Some(gen_core_ltx::nag::ltx_distilled_nag_capability());
+    // The route-level LTX-2.5 descriptor is a union of the two checkpoints. Its NAG declaration
+    // follows the default distilled variant, but the loaded-variant validator must receive that
+    // variant's own capabilities (the union also advertises dev's negative-prompt axis).
+    assert_eq!(descriptor_25().capabilities.nag, expected);
+    assert!(descriptor_25()
+        .capabilities
+        .resolve_nag(&on)
+        .unwrap()
+        .is_some());
     for (id, descriptor) in [
         (MODEL_ID, descriptor()),
-        (MODEL_25_ID, descriptor_25()),
         (
             MODEL_25_ID,
             descriptor_25_for_variant(TransformerVariant::Distilled),

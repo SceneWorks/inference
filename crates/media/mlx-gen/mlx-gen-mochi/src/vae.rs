@@ -613,7 +613,8 @@ impl MochiVaeDecoder {
 }
 
 /// Load the Mochi AsymmVAE decoder from a snapshot root: reads `vae/config.json` for the decoder
-/// structure + latent statistics and the `vae/` safetensors for the weights, at f32 compute precision.
+/// structure + latent statistics and the selected VAE safetensors, at f32 compute precision.
+/// Prefer the official BF16 storage variant when both variants are present.
 pub fn load_vae_decoder(root: &Path) -> Result<MochiVaeDecoder> {
     let cfg = MochiVaeConfig::from_model_dir(root)?;
     load_vae_decoder_with_config(root, &cfg)
@@ -623,19 +624,22 @@ pub(crate) fn load_vae_decoder_with_config(
     root: &Path,
     cfg: &MochiVaeConfig,
 ) -> Result<MochiVaeDecoder> {
-    let dir = root.join("vae");
+    let source = gen_core_family::mochi::vae_weight_source(root);
     let plan = crate::weight_plan::mochi_vae_plan();
     let cancel = CancelFlag::new();
     let mut hooks = mlx_gen::gen_core::weight_plan::NoopLifecycleHooks;
     mlx_gen::weight_plan::execute_mlx_weight_lifecycle(
         &plan,
         "vae",
-        &mlx_gen::WeightsSource::Dir(dir.clone()),
+        &source,
         None,
         None,
         &cancel,
         &mut hooks,
-        |_compiled| Weights::from_dir(&dir),
+        |_compiled| match &source {
+            mlx_gen::WeightsSource::File(file) => Weights::from_file(file),
+            mlx_gen::WeightsSource::Dir(dir) => Weights::from_dir(dir),
+        },
         |_compiled, w| Ok(w),
         |_compiled, w| Ok(w),
         |_compiled, w| Ok(w),

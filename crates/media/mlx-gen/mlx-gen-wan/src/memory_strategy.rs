@@ -92,6 +92,42 @@ struct Headers {
     encoded: BTreeMap<String, EncodedRow>,
 }
 
+/// The logical element counts of encoded projections whose source operation survives the
+/// MLX load, together with the full source module namespace used by the Wan adapter router.
+pub(crate) struct NativeAdapterTargets {
+    pub(crate) elements: BTreeMap<String, u64>,
+    pub(crate) modules: Vec<String>,
+}
+
+pub(crate) fn native_adapter_targets(path: &Path) -> gen_core::Result<NativeAdapterTargets> {
+    let headers = Headers::read(path, "Wan adapter expert")?;
+    let mut elements = BTreeMap::new();
+    for (key, row) in &headers.encoded {
+        if row.tensor.residency.mode != gen_core::checkpoint_codec::ResidencyMode::Packed {
+            continue;
+        }
+        let Some(base) = key.strip_suffix(".weight") else {
+            continue;
+        };
+        let count = row
+            .tensor
+            .shape
+            .iter()
+            .try_fold(1_u64, |count, &dim| count.checked_mul(dim as u64))
+            .ok_or_else(|| {
+                gen_core::Error::Unsupported(format!("native adapter target {key} shape overflows"))
+            })?;
+        elements.insert(base.to_owned(), count);
+    }
+    let modules = headers
+        .tensors
+        .keys()
+        .filter_map(|key| key.strip_suffix(".weight"))
+        .map(str::to_owned)
+        .collect();
+    Ok(NativeAdapterTargets { elements, modules })
+}
+
 impl Headers {
     fn read(path: &Path, component: &'static str) -> gen_core::Result<Self> {
         let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(path).map_err(
@@ -113,8 +149,10 @@ impl Headers {
         }
         let mut encoded = BTreeMap::new();
         if headers.iter().any(|h| {
-            matches!(h.dtype, Dtype::F8_E4M3 | Dtype::F8_E5M2 | Dtype::I8)
-                || h.name.ends_with(".comfy_quant")
+            matches!(
+                h.dtype,
+                Dtype::F8_E4M3 | Dtype::F8_E5M2 | Dtype::I8 | Dtype::U8
+            ) || h.name.ends_with(".comfy_quant")
         }) {
             let declarations = gen_core::safetensors_path_quantization_metadata(path)?
                 .into_iter()
@@ -1604,7 +1642,7 @@ mod tests {
     impl HeaderTensor {
         fn new(name: impl Into<String>, dtype: &'static str, shape: &[usize]) -> Self {
             let width = match dtype {
-                "F8_E4M3" | "F8_E5M2" => 1_u64,
+                "F8_E4M3" | "F8_E5M2" | "I8" | "U8" => 1_u64,
                 "BF16" => 2_u64,
                 "F32" | "U32" => 4,
                 other => panic!("unsupported fixture dtype {other}"),
@@ -1861,6 +1899,163 @@ mod tests {
             .unwrap()
             .dense_linear("p", 11, 64)
             .is_err());
+    }
+
+    #[test]
+    fn native_wan_adapter_admission_prices_each_reconstructed_delta_on_its_expert() {
+        use mlx_gen::runtime::{AdapterKind, AdapterSpec, MoeExpert};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let low = root.join("low_noise_model.safetensors");
+        let high = root.join("high_noise_model.safetensors");
+        write_headers(
+            &low,
+            &[
+                HeaderTensor::new("p.weight", "F8_E4M3", &[10, 64]),
+                HeaderTensor::new("p.scale_weight", "F32", &[1]),
+                HeaderTensor::new("dense.weight", "BF16", &[10, 64]),
+            ],
+        );
+        write_headers(
+            &high,
+            &[
+                HeaderTensor::new("p.weight", "BF16", &[10, 64]),
+                HeaderTensor::new("q.weight", "F8_E4M3", &[6, 32]),
+                HeaderTensor::new("q.scale_weight", "F32", &[1]),
+            ],
+        );
+        let shared = root.join("shared.safetensors");
+        write_headers(
+            &shared,
+            &[
+                HeaderTensor::new("diffusion_model.p.lora_A.weight", "BF16", &[2, 64]),
+                HeaderTensor::new("diffusion_model.p.lora_B.weight", "BF16", &[10, 2]),
+                HeaderTensor::new("dense.lora_A.weight", "BF16", &[2, 64]),
+                HeaderTensor::new("dense.lora_B.weight", "BF16", &[10, 2]),
+            ],
+        );
+        let low_lokr = root.join("low.safetensors");
+        write_headers(
+            &low_lokr,
+            &[
+                HeaderTensor::new("lora_unet_p.lokr_w1", "BF16", &[2, 8]),
+                HeaderTensor::new("lora_unet_p.lokr_w2", "BF16", &[5, 8]),
+            ],
+        );
+        let high_lora = root.join("high.safetensors");
+        write_headers(
+            &high_lora,
+            &[
+                HeaderTensor::new("q.lora_A.weight", "BF16", &[2, 32]),
+                HeaderTensor::new("q.lora_B.weight", "F32", &[6, 2]),
+            ],
+        );
+        let high_loha = root.join("high-loha.safetensors");
+        write_headers(
+            &high_loha,
+            &[
+                HeaderTensor::new("lora_unet_q.hada_w1_a", "BF16", &[6, 2]),
+                HeaderTensor::new("lora_unet_q.hada_w1_b", "BF16", &[2, 32]),
+                HeaderTensor::new("lora_unet_q.hada_w2_a", "BF16", &[6, 2]),
+                HeaderTensor::new("lora_unet_q.hada_w2_b", "BF16", &[2, 32]),
+            ],
+        );
+        let specs = vec![
+            AdapterSpec::new(shared, 0.5, AdapterKind::Lora),
+            AdapterSpec::new(low_lokr, 1.0, AdapterKind::Lora).with_moe_expert(MoeExpert::Low),
+            AdapterSpec::new(high_lora, 1.0, AdapterKind::Lora).with_moe_expert(MoeExpert::High),
+            AdapterSpec::new(high_loha, 1.0, AdapterKind::Lora).with_moe_expert(MoeExpert::High),
+        ];
+        let expected = if mlx_gen::metal_available() {
+            (10 * 64 * (2 + 4), 6 * 32 * (4 + 4))
+        } else {
+            (0, 0) // The actual codec residency policy expands both FP8 bases to dense.
+        };
+        assert_eq!(
+            crate::model::wan14b_adapter_resident_bytes(root, &specs, false, MODEL_ID).unwrap(),
+            expected,
+        );
+        std::fs::copy(&low, root.join("model.safetensors")).unwrap();
+        // A single-expert 5B route shares the same source fold and sees the untagged LoRA.
+        assert_eq!(
+            crate::model::wan_5b_adapter_resident_bytes(root, &specs[..1], false, MODEL_ID)
+                .unwrap(),
+            if mlx_gen::metal_available() {
+                10 * 64 * 2
+            } else {
+                0
+            },
+        );
+        // The affine-packed path still charges file factors on their routed experts.
+        let packed =
+            crate::model::wan14b_adapter_resident_bytes(root, &specs, true, MODEL_ID).unwrap();
+        let size = |index: usize| std::fs::metadata(&specs[index].path).unwrap().len();
+        assert_eq!(packed, (size(0) + size(1), size(0) + size(2) + size(3)));
+
+        let dense = root.join("dense.safetensors");
+        write_headers(&dense, &[HeaderTensor::new("p.weight", "BF16", &[10, 64])]);
+        assert_eq!(
+            crate::adapters::retained_native_adapter_bytes(&dense, &specs, MoeExpert::Low).unwrap(),
+            0,
+        );
+    }
+
+    #[test]
+    fn native_wan_convrot_adapter_price_matches_retained_merge() {
+        use mlx_gen::{weights::Weights, MlxWeightSource};
+        if !mlx_gen::metal_available() {
+            return; // ConvRot is an explicitly Metal-only source projection.
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let expert = dir.path().join("expert.safetensors");
+        let descriptor = br#"{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256,"per_row":true}"#;
+        write_headers(
+            &expert,
+            &[
+                HeaderTensor::new("p.weight", "I8", &[16, 256]),
+                HeaderTensor::new("p.weight_scale", "F32", &[16, 1]),
+                HeaderTensor::new("p.comfy_quant", "U8", &[descriptor.len()]),
+            ],
+        );
+        // Fill the tiny descriptor and nonzero per-row scales into the otherwise sparse fixture.
+        use std::io::{Seek, SeekFrom};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&expert)
+            .unwrap();
+        file.seek(SeekFrom::End(-((descriptor.len() + 16 * 4) as i64)))
+            .unwrap();
+        for _ in 0..16 {
+            file.write_all(&1.0_f32.to_le_bytes()).unwrap();
+        }
+        file.write_all(descriptor).unwrap();
+        drop(file);
+        let adapter = dir.path().join("adapter.safetensors");
+        write_headers(
+            &adapter,
+            &[
+                HeaderTensor::new("p.lora_A.weight", "BF16", &[2, 256]),
+                HeaderTensor::new("p.lora_B.weight", "BF16", &[16, 2]),
+            ],
+        );
+        let specs = [AdapterSpec::new(adapter, 0.25, AdapterKind::Lora)];
+        let priced = crate::adapters::retained_native_adapter_bytes(
+            &expert,
+            &specs,
+            gen_core::MoeExpert::High,
+        )
+        .unwrap();
+        let mut weights = Weights::from_file(&expert).unwrap();
+        let report =
+            crate::adapters::merge_wan_adapters(&mut weights, &specs, gen_core::MoeExpert::High)
+                .unwrap();
+        assert_eq!(report.applied, 1);
+        assert_eq!(report.native_residuals, 1);
+        let deltas = weights.native_projection_deltas("p");
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].dtype(), mlx_rs::Dtype::Bfloat16);
+        assert_eq!(priced, 16 * 256 * 2);
+        assert_eq!(priced, deltas[0].size() as u64 * 2);
     }
 
     fn write_parts(
