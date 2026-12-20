@@ -268,6 +268,31 @@ impl Generator for PulidFluxGenerator {
         &self.descriptor
     }
 
+    fn memory_strategy_contract(&self) -> Option<&gen_core::MemoryProviderContract> {
+        self.model.registered_memory_contract()
+    }
+
+    fn memory_strategy_safety_check(
+        &self,
+        context: &gen_core::MemoryRunContext,
+    ) -> gen_core::MemorySafetyDecision {
+        self.model.registered_memory_safety_check(context)
+    }
+
+    fn prepare_memory_execution(
+        &self,
+        request: &GenerationRequest,
+        context: &gen_core::MemoryRunContext,
+        plan: Option<&RenderPlan>,
+    ) -> gen_core::Result<Option<gen_core::MemoryRunHandle<'_>>> {
+        self.descriptor
+            .capabilities
+            .validate_request(self.descriptor.id, request)?;
+        let (req, reference) = pulid_req_and_ref(request)?;
+        self.model
+            .prepare_registered_memory_execution(context, &req, reference, plan)
+    }
+
     fn generate_with_execution_report(
         &self,
         req: &GenerationRequest,
@@ -346,9 +371,27 @@ impl Generator for PulidFluxGenerator {
 }
 
 pub fn load_pulid_flux(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
+    load_pulid_generator(spec, None)
+}
+
+/// Admitted loader for the same PuLID model and memory execution used by the production worker.
+pub fn load_pulid_flux_with_memory_context(
+    spec: &LoadSpec,
+    context: gen_core::MemoryRunContext,
+) -> gen_core::Result<Box<dyn Generator>> {
+    load_pulid_generator(spec, Some(context))
+}
+
+fn load_pulid_generator(
+    spec: &LoadSpec,
+    context: Option<gen_core::MemoryRunContext>,
+) -> gen_core::Result<Box<dyn Generator>> {
     let paths = paths_from_spec(spec)?;
-    let mut model = PulidFlux::load_with_memory_spec(&paths, GenerationMemory::default(), spec)
-        .map_err(gen_core::Error::from)?;
+    let mut model = match context {
+        Some(context) => PulidFlux::load_with_memory_context_spec(&paths, context, spec),
+        None => PulidFlux::load_with_memory_spec(&paths, GenerationMemory::default(), spec),
+    }
+    .map_err(gen_core::Error::from)?;
     if let Some(pid) = &spec.pid {
         model = model.with_pid(pid).map_err(gen_core::Error::from)?;
     }

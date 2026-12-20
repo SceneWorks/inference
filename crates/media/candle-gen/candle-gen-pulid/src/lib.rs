@@ -43,7 +43,9 @@ pub use pulid_flux::{
     compile_pulid_plan, pulid_load_spec, PulidFlux, PulidFluxPaths, PulidFluxRequest,
     DEFAULT_ID_WEIGHT, SIZE_MULTIPLE,
 };
-pub use registry::{compile_pulid_render_plan, descriptor, load_pulid_flux};
+pub use registry::{
+    compile_pulid_render_plan, descriptor, load_pulid_flux, load_pulid_flux_with_memory_context,
+};
 
 /// Add the Candle PuLID-FLUX generator to an explicit media registry builder (`SW-6982`, `REG-6`).
 pub fn register_providers(

@@ -208,8 +208,8 @@ pub mod calibration {
     }
     pub mod pulid {
         pub use candle_gen_catalog::providers::pulid::{
-            compile_pulid_plan, memory_strategy, pulid_flux, pulid_load_spec, PulidFlux,
-            PulidFluxPaths, PulidFluxRequest, DEFAULT_ID_WEIGHT,
+            compile_pulid_plan, load_pulid_flux_with_memory_context, memory_strategy, pulid_flux,
+            pulid_load_spec, PulidFlux, PulidFluxPaths, PulidFluxRequest, DEFAULT_ID_WEIGHT,
         };
     }
     pub mod kolors {
