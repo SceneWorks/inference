@@ -27,6 +27,8 @@ tokenizers = { workspace = true }
 regex = { workspace = true }
 
 [dev-dependencies]
+# Trusted absolute GPU probe for the CUDA real-weight measurement harness.
+candle-layers = { workspace = true }
 # The backend-neutral generator conformance suite (progress contract, typed cancellation, seed
 # determinism, component load gate) the end-to-end seam test runs against the engine.
 sceneworks-gen-core-testkit = { workspace = true }
