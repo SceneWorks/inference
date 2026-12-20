@@ -1442,7 +1442,7 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
 /// The other layouts published MOSS adapters use: fused `qkv` LoRA and LoKr, kohya's flattened
 /// names, and modules outside the blocks. Each equals the per-projection LoRA with the same delta.
 #[test]
-#[ignore = "manual MOSS CPU model proof; CI lanes=moss-cpu-fixture"]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn published_adapter_layouts_match_the_equivalent_projection_loras() {
     let temp = tempfile::tempdir().unwrap();
     let wave = |rows: usize, cols: usize, phase: f32| {
@@ -1463,7 +1463,7 @@ fn published_adapter_layouts_match_the_equivalent_projection_loras() {
         )
         .unwrap();
         assert_eq!(reports[0].applied, applied, "{name}");
-        generation(&host, &x, &context)
+        __model_proof_output!(generation(&host, &x, &context).contiguous()).unwrap()
     };
     let bare = {
         let (host, _, x, context) = data(&Device::Cpu, DType::F32);
@@ -1563,11 +1563,15 @@ fn published_adapter_layouts_match_the_equivalent_projection_loras() {
         ]);
         assert_ne!(values(&run(&path, tensors, 1)), values(&bare), "{path}");
     }
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED tests::training_contract_tests::published_adapter_layouts_match_the_equivalent_projection_loras"
+    );
 }
 
 /// The DMD2 LoRA's PEFT file adapts the blocks and the trunk, and detaches without a trace.
 #[test]
-#[ignore = "manual MOSS CPU model proof; CI lanes=moss-cpu-fixture"]
+#[ignore = "model inference; explicit model-proof workflow"]
 fn peft_distillation_lora_attaches_to_blocks_and_trunk() {
     let (mut host, _, x, context) = data(&Device::Cpu, DType::BF16);
     let bare = generation(&host, &x, &context);
@@ -1589,7 +1593,7 @@ fn peft_distillation_lora_attaches_to_blocks_and_trunk() {
     let full = Weights::from_map(map.clone());
     host.attach_low_rank(&full).unwrap();
     host.keep_low_rank_in_base_dtype();
-    let adapted = generation(&host, &x, &context);
+    let adapted = __model_proof_output!(generation(&host, &x, &context).contiguous()).unwrap();
     assert_ne!(values(&adapted), values(&bare));
     host.detach_low_rank();
     close(&generation(&host, &x, &context), &bare, 0.);
@@ -1598,6 +1602,10 @@ fn peft_distillation_lora_attaches_to_blocks_and_trunk() {
     host.attach_low_rank(&Weights::from_map(map)).unwrap();
     host.keep_low_rank_in_base_dtype();
     assert_ne!(values(&generation(&host, &x, &context)), values(&adapted));
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED tests::training_contract_tests::peft_distillation_lora_attaches_to_blocks_and_trunk"
+    );
 }
 
 /// A scaled finite coefficient does not make the pre-scale FP32 GEMMs finite.
