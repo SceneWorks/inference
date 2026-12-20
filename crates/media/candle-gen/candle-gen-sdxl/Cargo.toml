@@ -2,7 +2,7 @@
 name = "candle-gen-sdxl"
 version = "0.0.0"
 edition = "2021"
-description = "Stable Diffusion XL (SDXL) provider crate for candle-gen (scaffold; pipeline lands in a later slice)."
+description = "Stable Diffusion XL (SDXL) native Candle generation and training provider."
 license = "Apache-2.0"
 repository = "https://github.com/michaeltrefry/candle-gen"
 keywords = ["candle", "cuda", "diffusion", "sdxl", "inference"]

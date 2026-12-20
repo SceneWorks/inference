@@ -26,16 +26,11 @@
 //! [`gen_core::GenerationOutput::Images`]), and **cancellation/progress** (typed `Canceled`, monotone
 //! `Step`).
 //!
-//! **Accepted differences vs the Python `SdxlDiffusersAdapter` (documented, not bugs):**
-//! - **Sampler:** the candle lane runs **DDIM (eta=0)** and advertises only `ddim`; the Python/MLX
-//!   default is `euler_ancestral`. sc-3673 chose DDIM for launch-portable determinism (the spike's
-//!   ancestral path was non-reproducible across launches, sc-3498). Both are SDXL-correct solvers;
-//!   cross-backend *pixel* equality is explicitly NOT a goal (RNG algorithms differ).
-//! - **Surface:** txt2img only — conditioning and the lcm/hyper accel samplers are not advertised, so
-//!   the worker keeps those shapes on the Python fallback (sc-3678) rather than the backend silently
-//!   dropping a control. (sc-6128 DID wire the few-step `lightning` sampler; the testkit's
-//!   validate-honesty check therefore now also exercises `validate(sampler="lightning")`, and
-//!   [`realvisxl_lightning_render`] is the real-weight non-degeneracy guard for the render itself.)
+//! **Conformance scope:** the base SDXL route defaults to DDIM (eta=0) and also offers curated
+//! solvers and supported acceleration routes, including Lightning. Edit, detail, ControlNet and
+//! IP-Adapter are registered as separate native routes. Their capabilities determine which request
+//! combinations validate. The distinct backend RNG algorithms do not promise cross-backend pixel
+//! equality.
 //! - **dtype:** CLIP + UNet + VAE load f16 with the `madebyollin/sdxl-vae-fp16-fix` VAE; the VAE
 //!   un-scale is the diffusers-correct 0.13025. These match diffusers' fp16 path, not a deviation.
 #![cfg(feature = "cuda")]
