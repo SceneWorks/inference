@@ -100,7 +100,7 @@ fn spec(dir: &std::path::Path, tier: &str, shape: LoadShape) -> LoadSpec {
     spec
 }
 
-/// The env var carrying the converted `Kwai-Kolors/Kolors-IP-Adapter-Plus` snapshot — the layout
+/// The env var carrying the pinned `Kwai-Kolors/Kolors-IP-Adapter-Plus` snapshot — the layout
 /// [`mlx_gen_kolors::ip_adapter::load_kolors_ip_adapter`] reads (`image_encoder/model.safetensors`
 /// plus `ip_adapter_plus_general.safetensors`).
 const IP_ADAPTER_ENV: &str = "KOLORS_IP_ADAPTER";
@@ -110,11 +110,15 @@ fn require_ip_adapter() -> PathBuf {
     let root = PathBuf::from(std::env::var(IP_ADAPTER_ENV).unwrap_or_else(|_| {
         panic!("SKIPPED-BY-ABSENCE: set {IP_ADAPTER_ENV} to a Kolors-IP-Adapter-Plus snapshot dir")
     }));
-    assert!(
-        root.join("ip_adapter_plus_general.safetensors").is_file(),
-        "SKIPPED-BY-ABSENCE: {IP_ADAPTER_ENV} must point at a snapshot containing \
-         ip_adapter_plus_general.safetensors (the upstream repo ships .bin; it needs converting)"
-    );
+    for file in [
+        "image_encoder/model.safetensors",
+        "ip_adapter_plus_general.safetensors",
+    ] {
+        assert!(
+            root.join(file).is_file(),
+            "missing Kolors IP-Adapter {file}; provision Kwai-Kolors/Kolors-IP-Adapter-Plus@5c72aa86cd8d9d23ff406d293c5473820e09e1d9"
+        );
+    }
     root
 }
 
@@ -1143,11 +1147,19 @@ fn transformer_window_sweep_and_streamed_output_identity() {
 /// shipped cadence, byte-identical. Byte-identity is the whole assertion, and it is a strong one —
 /// dropping the image prompt for even one sub-stack's layers changes the image.
 #[test]
-#[ignore = "needs a real SceneWorks/kolors-mlx snapshot + a converted Kolors-IP-Adapter-Plus \
-            snapshot (set KOLORS_LADDER_ROOT and KOLORS_IP_ADAPTER)"]
+#[ignore = "needs pinned Kolors q4 and Kolors-IP-Adapter-Plus snapshots (set KOLORS_IP_REPLAY_Q4 and KOLORS_IP_ADAPTER)"]
 fn the_rung_four_stream_replays_an_installed_ip_adapter() {
     const EDGE: u32 = 512;
-    let dir = require_tier(DEFAULT_TIER);
+    // The explicit proof stages only the exact q4 subfolder; the older manual ladder
+    // invocation can still supply a snapshot root that contains q4.
+    let dir = std::env::var("KOLORS_IP_REPLAY_Q4")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| require_tier(DEFAULT_TIER));
+    assert!(
+        dir.is_dir(),
+        "missing Kolors q4 replay snapshot: {}",
+        dir.display()
+    );
     let ip_root = require_ip_adapter();
     warm_up(&dir, DEFAULT_TIER);
 
@@ -1210,6 +1222,7 @@ fn the_rung_four_stream_replays_an_installed_ip_adapter() {
          plausible, wrong image. See mlx_gen_sdxl::block_stream's replay guard"
     );
     crate::model_inference_device::record_model_inference_device();
+    println!("MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::the_rung_four_stream_replays_an_installed_ip_adapter");
 }
 
 /// **The rung-4 saving is the whole `transformer_blocks` weight set**, cross-checked against the
