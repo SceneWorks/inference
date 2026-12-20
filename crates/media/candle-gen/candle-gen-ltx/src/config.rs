@@ -86,6 +86,7 @@ pub fn max_latent_tokens() -> usize {
     if let Ok(raw) = std::env::var("LTX_MAX_LATENT_TOKENS") {
         if let Ok(n) = raw.trim().parse::<usize>() {
             if n > 0 {
+                candle_gen::gen_core::report_env_override("LTX_MAX_LATENT_TOKENS", n);
                 return n;
             }
         }

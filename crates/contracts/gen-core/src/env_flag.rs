@@ -17,7 +17,29 @@ pub fn is_truthy_flag(value: &str) -> bool {
 /// Whether the boolean process-environment knob `name` is on: set to a value [`is_truthy_flag`]
 /// accepts. Unset, non-UTF-8 or any other value is off.
 pub fn env_flag(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| is_truthy_flag(&value))
+    let enabled = std::env::var(name).is_ok_and(|value| is_truthy_flag(&value));
+    if enabled {
+        report_env_override(name, true);
+    }
+    enabled
+}
+
+/// Report an accepted render or memory override once per effective value in this process.
+/// Pass only a known setting name and a validated, non-secret value, never raw environment data.
+pub fn report_env_override(name: &str, value: impl std::fmt::Display) {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static REPORTED: OnceLock<Mutex<BTreeSet<(String, String)>>> = OnceLock::new();
+    let value = value.to_string();
+    let first = REPORTED
+        .get_or_init(|| Mutex::new(BTreeSet::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((name.to_owned(), value.clone()));
+    if first {
+        eprintln!("[inference] environment override {name}={value}");
+    }
 }
 
 #[cfg(test)]

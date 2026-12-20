@@ -330,8 +330,12 @@ where
 
         // Fail-closed validation of permissions, split, dataset identity, exact policy identity,
         // task identity, group completeness, outcome kinds, reproducibility, and eligibility.
-        let (validated_bundle, eligibility) =
-            validate_grpo_job_and_bundle(job, &bundle, &expected_policy)?;
+        let (validated_bundle, eligibility) = validate_grpo_job_and_bundle(
+            job,
+            &bundle,
+            &expected_policy,
+            &options.permission_authority,
+        )?;
 
         let episode_ids: Vec<String> = bundle
             .episodes
@@ -795,6 +799,26 @@ mod tests {
         }
     }
 
+    fn fixture_permission_authority() -> core_llm::TrustedRolloutPermissionAuthority {
+        let fixture_dataset = format!("sha256:{}", hex_sha('a'));
+        core_llm::TrustedRolloutPermissionAuthority::new(move |dataset, _bundle| {
+            Ok((dataset == fixture_dataset).then(sample_permissions))
+        })
+    }
+
+    fn approved_bundle_authority(
+        bundle: &RolloutInterchangeBundle,
+    ) -> core_llm::TrustedRolloutPermissionAuthority {
+        let dataset = format!(
+            "sha256:{}",
+            bundle.dataset_manifest_digest.trim_start_matches("sha256:")
+        );
+        let digest = bundle.canonical_digest().unwrap();
+        core_llm::TrustedRolloutPermissionAuthority::new(move |found_dataset, found_digest| {
+            Ok((found_dataset == dataset && found_digest == digest).then(sample_permissions))
+        })
+    }
+
     fn sample_permissions() -> DataPermissionBinding {
         DataPermissionBinding {
             training_authorized: true,
@@ -1054,6 +1078,7 @@ mod tests {
         let dir_c = tmp.path().join("c");
         let dir_d = tmp.path().join("d");
         let opts_overlap = GrpoJobOptions {
+            permission_authority: fixture_permission_authority(),
             peft_output_dir: dir_a.clone(),
             resume_output_dir: dir_a.clone(),
             resume_from: None,
@@ -1068,6 +1093,7 @@ mod tests {
         ));
 
         let opts_resume_overlap = GrpoJobOptions {
+            permission_authority: fixture_permission_authority(),
             peft_output_dir: dir_a.clone(),
             resume_output_dir: dir_b.clone(),
             resume_from: Some(ResumeSource {
@@ -1085,6 +1111,7 @@ mod tests {
         ));
 
         let opts_bad_cadence = GrpoJobOptions {
+            permission_authority: fixture_permission_authority(),
             peft_output_dir: dir_a.clone(),
             resume_output_dir: dir_b.clone(),
             resume_from: None,
@@ -1099,6 +1126,7 @@ mod tests {
         ));
 
         let opts_empty_pol = GrpoJobOptions {
+            permission_authority: fixture_permission_authority(),
             peft_output_dir: dir_a,
             resume_output_dir: dir_b,
             resume_from: None,
@@ -1937,6 +1965,7 @@ mod tests {
             &job1,
             std::slice::from_ref(&ref_group),
             &GrpoJobOptions {
+                permission_authority: fixture_permission_authority(),
                 peft_output_dir: peft_1.clone(),
                 resume_output_dir: resume_1.clone(),
                 resume_from: None,
@@ -2059,26 +2088,41 @@ mod tests {
 
         // 2. Explicit refusals: stale policy, mixed policy, mixed task, incomplete, cancelled,
         //    contaminated, and SealedFinal split.
+        let run_expect_err_with_authority =
+            |bad_bundle: &RolloutInterchangeBundle,
+             tag: &str,
+             permission_authority: core_llm::TrustedRolloutPermissionAuthority| {
+                let err = run_grpo_job_on_model(
+                    &model,
+                    &job1,
+                    std::slice::from_ref(bad_bundle),
+                    &GrpoJobOptions {
+                        permission_authority,
+                        peft_output_dir: tmp.path().join(format!("peft-refuse-{tag}")),
+                        resume_output_dir: tmp.path().join(format!("resume-refuse-{tag}")),
+                        resume_from: None,
+                        checkpoint_every_steps: 1,
+                        export_dtype: SafetensorsDType::F32,
+                        cancel: TrainingCancelFlag::new(),
+                        initial_policy_version: init_policy.policy_version.clone(),
+                    },
+                    diff_opts,
+                    true,
+                )
+                .expect_err(&format!("{label}: expected refusal for {tag}"));
+                err
+            };
+
         let run_expect_err = |bad_bundle: &RolloutInterchangeBundle, tag: &str| {
-            let err = run_grpo_job_on_model(
-                &model,
-                &job1,
-                std::slice::from_ref(bad_bundle),
-                &GrpoJobOptions {
-                    peft_output_dir: tmp.path().join(format!("peft-refuse-{tag}")),
-                    resume_output_dir: tmp.path().join(format!("resume-refuse-{tag}")),
-                    resume_from: None,
-                    checkpoint_every_steps: 1,
-                    export_dtype: SafetensorsDType::F32,
-                    cancel: TrainingCancelFlag::new(),
-                    initial_policy_version: init_policy.policy_version.clone(),
-                },
-                diff_opts,
-                true,
-            )
-            .expect_err(&format!("{label}: expected refusal for {tag}"));
-            err
+            run_expect_err_with_authority(bad_bundle, tag, fixture_permission_authority())
         };
+        let missing_authority = core_llm::TrustedRolloutPermissionAuthority::new(|_, _| Ok(None));
+        assert!(matches!(
+            run_expect_err_with_authority(&ref_group, "unattested", missing_authority),
+            QwenTrainingError::Contract(TrainingContractError::PermissionDenied { .. })
+        ));
+        assert!(!tmp.path().join("peft-refuse-unattested").exists());
+        assert!(!tmp.path().join("resume-refuse-unattested").exists());
 
         let mut stale = ref_group.clone();
         for ep in &mut stale.episodes {
@@ -2151,6 +2195,7 @@ mod tests {
             &job1,
             std::slice::from_ref(&flat_group),
             &GrpoJobOptions {
+                permission_authority: fixture_permission_authority(),
                 peft_output_dir: tmp.path().join("peft-flat"),
                 resume_output_dir: tmp.path().join("resume-flat"),
                 resume_from: None,
@@ -2183,6 +2228,7 @@ mod tests {
             &model,
             &job2,
             &GrpoJobOptions {
+                permission_authority: fixture_permission_authority(),
                 peft_output_dir: peft_full.clone(),
                 resume_output_dir: resume_full.clone(),
                 resume_from: None,
@@ -2230,6 +2276,7 @@ mod tests {
                 &model,
                 &job2,
                 &GrpoJobOptions {
+                    permission_authority: fixture_permission_authority(),
                     peft_output_dir: tmp.path().join("peft-2step-bad-pv"),
                     resume_output_dir: tmp.path().join("resume-2step-bad-pv"),
                     resume_from: Some(ResumeSource {
@@ -2258,6 +2305,7 @@ mod tests {
             &model,
             &job2,
             &GrpoJobOptions {
+                permission_authority: fixture_permission_authority(),
                 peft_output_dir: tmp.path().join("peft-2step-mid-cancel"),
                 resume_output_dir: tmp.path().join("resume-2step-mid-cancel"),
                 resume_from: Some(ResumeSource {
@@ -2303,6 +2351,7 @@ mod tests {
             &model,
             &job2,
             &GrpoJobOptions {
+                permission_authority: fixture_permission_authority(),
                 peft_output_dir: tmp.path().join("peft-2step-cancel"),
                 resume_output_dir: tmp.path().join("resume-2step-cancel"),
                 resume_from: Some(ResumeSource {
@@ -2339,6 +2388,7 @@ mod tests {
             &model,
             &job2,
             &GrpoJobOptions {
+                permission_authority: fixture_permission_authority(),
                 peft_output_dir: peft_resumed.clone(),
                 resume_output_dir: resume_resumed.clone(),
                 resume_from: Some(ResumeSource {
@@ -2415,6 +2465,7 @@ mod tests {
             &model,
             &job2,
             &GrpoJobOptions {
+                permission_authority: fixture_permission_authority(),
                 peft_output_dir: bf16_full_peft.clone(),
                 resume_output_dir: bf16_full_resume.clone(),
                 resume_from: None,
@@ -2495,6 +2546,7 @@ mod tests {
             &model,
             &job2,
             &GrpoJobOptions {
+                permission_authority: fixture_permission_authority(),
                 peft_output_dir: bf16_resumed_peft.clone(),
                 resume_output_dir: bf16_resumed_resume.clone(),
                 resume_from: Some(ResumeSource {
@@ -2784,6 +2836,7 @@ mod tests {
             &job,
             std::slice::from_ref(&bundle),
             &GrpoJobOptions {
+                permission_authority: approved_bundle_authority(&bundle),
                 peft_output_dir: cl_peft.clone(),
                 resume_output_dir: cl_resume.clone(),
                 resume_from: None,
@@ -2979,6 +3032,7 @@ mod tests {
             snapshot_dir,
             &job,
             &GrpoJobOptions {
+                permission_authority: approved_bundle_authority(&bundle),
                 peft_output_dir: peft_dir.clone(),
                 resume_output_dir: resume_dir.clone(),
                 resume_from: None,
