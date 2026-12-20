@@ -2639,6 +2639,7 @@ dependencies = [
  "mlx-gen-pid",
  "mlx-llm",
  "pmetal-mlx-rs",
+ "pmetal-mlx-sys",
  "sceneworks-gen-core-family",
  "sceneworks-gen-core-testkit",
  "serde_json",
