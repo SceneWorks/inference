@@ -3554,6 +3554,28 @@ impl AdapterLoadLedger {
                         scratch: 0,
                     });
                 }
+                AdapterWork::OrderedMatmul {
+                    batch,
+                    rows,
+                    columns,
+                    inner,
+                } => {
+                    use mlx_gen::ios_pricing::native_ledger::{NativeBackend, NativeLedger};
+                    let mut ledger = NativeLedger::new(
+                        mlx_gen::ios_quantum::PAGE_BYTES,
+                        NativeBackend::Metal,
+                        "SDXL ordered adapter",
+                    )?;
+                    ledger.matmul(4, *batch, *rows, *columns, *inner)?;
+                    result.preparation_upper =
+                        result.preparation_upper.saturating_add(ledger.total);
+                    result.quanta.push(PricedQuantum {
+                        phase: IosPhase::Load,
+                        resident: resident.saturating_add(result.retained_upper()),
+                        label: q::ADAPTER_MERGE,
+                        scratch: 0,
+                    });
+                }
                 AdapterWork::GuardAttempt(install) | AdapterWork::Install(install) => {
                     let allowed = match selected {
                         Some(K::Lora) => matches!(
@@ -3565,6 +3587,9 @@ impl AdapterLoadLedger {
                         }
                         Some(K::ThirdPartyLokr | K::ThirdPartyLoha) => {
                             matches!(install.storage, S::DenseLinear | S::PackedDelta)
+                        }
+                        Some(K::OrderedDense) => {
+                            matches!(install.storage, S::DenseLinear | S::DenseConv)
                         }
                         None => {
                             return Err(Error::Msg(
