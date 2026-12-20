@@ -295,6 +295,27 @@ fn an_unhonoured_memory_control_is_refused() {
         ..Default::default()
     });
     generator.validate(&honoured).unwrap();
+
+    // The same public validation entry accepts the implemented deferred stream with
+    // its exact typed window, using the catalog-loaded miniature checkpoint.
+    let deferred_spec = spec(Precision::Bf16)
+        .with_load_shape(candle_gen::gen_core::LoadShape::DeferredMaterialization)
+        .with_offload_policy(OffloadPolicy::Sequential);
+    let deferred = candle_gen_iris::provider_registry()
+        .unwrap()
+        .load(ID, &deferred_spec)
+        .expect("the tiny snapshot loads with deferred transformer residency");
+    let mut streamed = honoured;
+    streamed.memory = Some(GenerationMemory {
+        stage_residency: true,
+        chunk_attention: true,
+        attention_chunk_size: Some(64),
+        stream_transformer_blocks: true,
+        transformer_window_size: Some(1),
+        transformer_window_component: Some(candle_gen::gen_core::TransformerComponent::Dit),
+        ..Default::default()
+    });
+    deferred.validate(&streamed).unwrap();
 }
 
 /// Declared bound on the bf16 render's largest single-channel pixel change under a binding
