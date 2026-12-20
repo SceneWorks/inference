@@ -107,7 +107,7 @@ jobs:
       - name: Report runner disk headroom
         continue-on-error: true
         run: scripts/ci/report_runner_disk_headroom.sh MLX_GEN_MODELS_ROOT
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: minimax-h3-image-vae-reference
           path: ${{ runner.temp }}/minimax-h3-image-vae-reference
@@ -169,7 +169,7 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image\install-reviewed-cpython-3-12.cmd
       - uses: ./.github/actions/setup-rust
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: minimax-h3-image-vae-reference
           path: ${{ runner.temp }}/minimax-h3-image-vae-reference
@@ -282,7 +282,7 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - name: Initialize the evidence
         run: source scripts/ci/real-weights/mlx-minimax-h3-image-pe/initialize-the-evidence.sh
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: minimax-h3-image-pe-nvfp4-reference
           path: ${{ runner.temp }}/minimax-pe-cuda-evidence
@@ -343,7 +343,7 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image-pe-render\install-reviewed-cpython-3-12.cmd
       - uses: ./.github/actions/setup-rust
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: minimax-h3-image-pe-cuda-evidence
           path: ${{ runner.temp }}/minimax-pe-cuda-evidence
@@ -369,7 +369,7 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: minimax-h3-image-pe-mlx-evidence
           path: ${{ runner.temp }}/minimax-pe-mlx-evidence
@@ -472,7 +472,7 @@ jobs:
         with:
           name: minimax-h3-image-train-candle-logs
           path: ${{ runner.temp }}/minimax-h3-image-train-candle-logs
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ !cancelled() && inputs.profile == 'minimax-h3-image-train' }}
         with:
           name: minimax-h3-image-trained-lora
@@ -510,7 +510,7 @@ jobs:
           # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
           env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
             --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: minimax-h3-image-candle-trained-lora
           path: ${{ runner.temp }}/minimax-h3-image-candle-trained-lora

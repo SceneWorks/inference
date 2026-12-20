@@ -264,7 +264,7 @@ jobs:
           persist-credentials: false
       - name: Download exact reviewed desktop-context receipt when requested
         if: inputs.idle_cuda_context_run_id != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yue2-cuda-diagnostic-engine-4127a675fc8575555e029e01b7f6867488880a8f-control-e538120368ac279cc42176c44f9d88fa5af9c9b4-37145909196-1
           run-id: ${{ inputs.idle_cuda_context_run_id }}
@@ -296,7 +296,7 @@ jobs:
           New-Item -ItemType Directory -Force (Split-Path $listening -Parent) | Out-Null
           Add-Content -Path $env:GITHUB_ENV -Value "YUE2_PRECISION_WORK_DIR=$listening"
           nvidia-smi --query-gpu=index,name,compute_cap,driver_version,memory.total,memory.used,memory.free --format=csv | Out-File -Encoding utf8 "$env:RUNNER_TEMP\yue2-precision-proof\hardware-before.csv"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yue2-precision-reference
           run-id: ${{ inputs.reference_run_id }}
@@ -424,7 +424,7 @@ jobs:
           sw_vers > "$RUNNER_TEMP/yue2-precision-proof/hardware-before.txt"
           sysctl hw.memsize >> "$RUNNER_TEMP/yue2-precision-proof/hardware-before.txt"
           system_profiler SPDisplaysDataType >> "$RUNNER_TEMP/yue2-precision-proof/hardware-before.txt"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: yue2-precision-reference
           run-id: ${{ inputs.reference_run_id }}
