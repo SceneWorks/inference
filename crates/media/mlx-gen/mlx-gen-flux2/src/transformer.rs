@@ -1581,7 +1581,7 @@ impl Flux2Transformer {
                         (txt, img),
                         &mut NoopBlockHooks,
                         || source.open(),
-                        |view, idx| source.materialize_double(view, idx),
+                        |view, idx| source.materialize_double(view, idx, cancel),
                         |(txt, img)| {
                             mlx_gen::exec_policy::materialize_all([txt, img])?;
                             source.verify_materialized_window()
@@ -1597,7 +1597,7 @@ impl Flux2Transformer {
                         (txt, img),
                         &mut step_cache_hooks,
                         || source.open(),
-                        |view, idx| source.materialize_double(view, idx),
+                        |view, idx| source.materialize_double(view, idx, cancel),
                         |(txt, img)| {
                             mlx_gen::exec_policy::materialize_all([txt, img])?;
                             source.verify_materialized_window()
@@ -1681,7 +1681,7 @@ impl Flux2Transformer {
                         hidden,
                         &mut NoopBlockHooks,
                         || source.open(),
-                        |view, idx| source.materialize_single(view, idx),
+                        |view, idx| source.materialize_single(view, idx, cancel),
                         |hidden| {
                             mlx_gen::exec_policy::materialize(hidden)?;
                             source.verify_materialized_window()
@@ -3945,6 +3945,49 @@ mod tests {
             data.extend_from_slice(&[t_val, i / 4, i % 4, 0]);
         }
         Array::from_slice(&data, &[seq, 4])
+    }
+
+    #[test]
+    fn streamed_blocks_read_their_weights_before_dropping_the_window_view() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tiny_dev_config();
+        write_tiny_dev_snapshot(tmp.path(), &cfg);
+        let stream = crate::residency::Flux2BlockStream::from_snapshot_dir(
+            tmp.path().join("transformer"),
+            cfg,
+            None,
+        );
+        let mut view = stream.open().unwrap();
+        let double_key = "transformer_blocks.0.attn.to_q.weight";
+        let single_key = "single_transformer_blocks.0.attn.to_qkv_mlp_proj.weight";
+        let unopened_key = "transformer_blocks.1.attn.to_q.weight";
+        // `peek` observes the lazy handle without marking it as consumed by the block.
+        let double_weight = view.peek(double_key).unwrap().clone();
+        let single_weight = view.peek(single_key).unwrap().clone();
+        let unopened_weight = view.peek(unopened_key).unwrap().clone();
+        let is_available = |array: &Array| {
+            let mut available = false;
+            let status =
+                unsafe { mlx_sys::_mlx_array_is_available(&mut available, array.as_ptr()) };
+            assert_eq!(status, 0);
+            available
+        };
+        assert!(!is_available(&double_weight));
+        assert!(!is_available(&single_weight));
+        assert!(!is_available(&unopened_weight));
+
+        let cancel = mlx_gen::CancelFlag::default();
+        let _double = stream.materialize_double(&mut view, 0, &cancel).unwrap();
+        assert!(is_available(&double_weight));
+        assert!(view.peek(double_key).is_none());
+        assert!(!is_available(&single_weight));
+        assert!(!is_available(&unopened_weight));
+
+        let _single = stream.materialize_single(&mut view, 0, &cancel).unwrap();
+        assert!(is_available(&single_weight));
+        assert!(view.peek(single_key).is_none());
+        assert!(!is_available(&unopened_weight));
+        assert!(view.peek(unopened_key).is_some());
     }
 
     #[test]
