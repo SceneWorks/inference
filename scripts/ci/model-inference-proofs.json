@@ -143985,6 +143985,624 @@
     "package": "candle-gen-wan",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "vram_probe::wan_pool_t2v_14b_q8",
+    "source": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "Current product pinned Wan T2V A14B q8, matching Lightning pair, fixed 1280x720x77, four steps, seed 42",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_q8",
+    "required_environment": [
+      "WAN_VRAM_DIR",
+      "WAN_VRAM_LIGHTNING_ROOT"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [
+      "WAN_POOL_CAP_GIB",
+      "WAN_VAE_BUDGET_GIB"
+    ],
+    "default_configuration": null,
+    "configurations": {
+      "roomy_baseline": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_q8/roomy_baseline",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "64",
+          "WAN_VAE_BUDGET_GIB": "27.2"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "target_reserve_1gib": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_q8/target_reserve_1gib",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "31",
+          "WAN_VAE_BUDGET_GIB": "27.2"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "negative_8gib": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_q8/negative_8gib",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "8",
+          "WAN_VAE_BUDGET_GIB": "27.2"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "target_measured_reserve": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_q8/target_measured_reserve",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "31.3818359375",
+          "WAN_VAE_BUDGET_GIB": "27.2"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool; exact 33695989760 byte pool (32 GiB less measured outside-pool 662700032 bytes plus one MiB sampling quantization)",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      }
+    },
+    "configuration_kind": "source-controls",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_q8",
+      "requirements": [
+        {
+          "slot": "wan-selected-model-components",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "wan-selected-umt5-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "WAN_VRAM_DIR",
+        "pin": "SceneWorks/wan2.2-t2v-a14b-candle-ggml@4593ce24df61a6232754725187f2a4087ba3e43d/q8"
+      },
+      {
+        "environment": "WAN_VRAM_LIGHTNING_ROOT",
+        "pin": "lightx2v/Wan2.2-Lightning@18bccf8884ec0a078eed79785eb4ef13ea16ce1e/Wan2.2-T2V-A14B-4steps-lora-rank64-Seko-V1.1"
+      }
+    ]
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "vram_probe::wan_pool_t2v_14b_bf16",
+    "source": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "Current product pinned Wan T2V A14B bf16, matching Lightning pair, fixed 1280x720x77, four steps, seed 42",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_bf16",
+    "required_environment": [
+      "WAN_VRAM_DIR",
+      "WAN_VRAM_LIGHTNING_ROOT"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [
+      "WAN_POOL_CAP_GIB",
+      "WAN_VAE_BUDGET_GIB"
+    ],
+    "default_configuration": null,
+    "configurations": {
+      "roomy_baseline": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_bf16/roomy_baseline",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "64",
+          "WAN_VAE_BUDGET_GIB": "40.8"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "target_reserve_1gib": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_bf16/target_reserve_1gib",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "47",
+          "WAN_VAE_BUDGET_GIB": "40.8"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "negative_8gib": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_bf16/negative_8gib",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "8",
+          "WAN_VAE_BUDGET_GIB": "40.8"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "target_measured_reserve": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_bf16/target_measured_reserve",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "47.3671875",
+          "WAN_VAE_BUDGET_GIB": "40.8"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool; exact 50860130304 byte pool (48 GiB less measured outside-pool 678428672 bytes plus one MiB sampling quantization)",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      }
+    },
+    "configuration_kind": "source-controls",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_bf16",
+      "requirements": [
+        {
+          "slot": "wan-selected-model-components",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "wan-selected-umt5-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "WAN_VRAM_DIR",
+        "pin": "Wan-AI/Wan2.2-T2V-A14B-Diffusers@5be7df9619b54f4e2667b2755bc6a756675b5cd7"
+      },
+      {
+        "environment": "WAN_VRAM_LIGHTNING_ROOT",
+        "pin": "lightx2v/Wan2.2-Lightning@18bccf8884ec0a078eed79785eb4ef13ea16ce1e/Wan2.2-T2V-A14B-4steps-lora-rank64-Seko-V1.1"
+      }
+    ]
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "vram_probe::wan_pool_i2v_14b_q8",
+    "source": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "Current product pinned Wan I2V A14B q8, matching Lightning pair, fixed 1280x720x77, four steps, seed 42",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_q8",
+    "required_environment": [
+      "WAN_VRAM_DIR",
+      "WAN_VRAM_LIGHTNING_ROOT"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [
+      "WAN_POOL_CAP_GIB",
+      "WAN_VAE_BUDGET_GIB"
+    ],
+    "default_configuration": null,
+    "configurations": {
+      "roomy_baseline": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_q8/roomy_baseline",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "64",
+          "WAN_VAE_BUDGET_GIB": "27.2"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "target_reserve_1gib": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_q8/target_reserve_1gib",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "31",
+          "WAN_VAE_BUDGET_GIB": "27.2"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "negative_8gib": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_q8/negative_8gib",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "8",
+          "WAN_VAE_BUDGET_GIB": "27.2"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "target_measured_reserve": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_q8/target_measured_reserve",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "31.3818359375",
+          "WAN_VAE_BUDGET_GIB": "27.2"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool; exact 33695989760 byte pool (32 GiB less measured outside-pool 662700032 bytes plus one MiB sampling quantization)",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      }
+    },
+    "configuration_kind": "source-controls",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_q8",
+      "requirements": [
+        {
+          "slot": "wan-selected-model-components",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "wan-selected-umt5-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ],
+      "source_defined_default": true
+    },
+    "hub_snapshots": [
+      {
+        "environment": "WAN_VRAM_DIR",
+        "pin": "SceneWorks/wan2.2-i2v-a14b-candle-ggml@9333bd5da34230b050b0efbfa9e497939c3eda72/q8"
+      },
+      {
+        "environment": "WAN_VRAM_LIGHTNING_ROOT",
+        "pin": "lightx2v/Wan2.2-Lightning@18bccf8884ec0a078eed79785eb4ef13ea16ce1e/Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1"
+      }
+    ]
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "vram_probe::wan_pool_i2v_14b_bf16",
+    "source": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "Current product pinned Wan I2V A14B bf16, matching Lightning pair, fixed 1280x720x77, four steps, seed 42",
+    "configuration_source": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_bf16",
+    "required_environment": [
+      "WAN_VRAM_DIR",
+      "WAN_VRAM_LIGHTNING_ROOT"
+    ],
+    "device_witness": "Source-owned successful learned Tensor boundary (not factory/host-readback metadata); final source controls and original fixture preserved",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [
+      "WAN_POOL_CAP_GIB",
+      "WAN_VAE_BUDGET_GIB"
+    ],
+    "default_configuration": null,
+    "configurations": {
+      "roomy_baseline": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_bf16/roomy_baseline",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "64",
+          "WAN_VAE_BUDGET_GIB": "40.8"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "target_reserve_1gib": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_bf16/target_reserve_1gib",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "47",
+          "WAN_VAE_BUDGET_GIB": "40.8"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "negative_8gib": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_bf16/negative_8gib",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "8",
+          "WAN_VAE_BUDGET_GIB": "40.8"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "target_measured_reserve": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_bf16/target_measured_reserve",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "46.9140625",
+          "WAN_VAE_BUDGET_GIB": "40.8"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool; exact 50373591040 byte pool (48 GiB less measured outside-pool 1164967936 bytes plus one MiB sampling quantization)",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      }
+    },
+    "configuration_kind": "source-controls",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_bf16",
+      "requirements": [
+        {
+          "slot": "wan-selected-model-components",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen::loader::mmap_var_builder"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "wan-selected-umt5-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ],
+      "source_defined_default": true
+    },
+    "hub_snapshots": [
+      {
+        "environment": "WAN_VRAM_DIR",
+        "pin": "Wan-AI/Wan2.2-I2V-A14B-Diffusers@596658fd9ca6b7b71d5057529bbf319ecbc61d74"
+      },
+      {
+        "environment": "WAN_VRAM_LIGHTNING_ROOT",
+        "pin": "lightx2v/Wan2.2-Lightning@18bccf8884ec0a078eed79785eb4ef13ea16ce1e/Wan2.2-I2V-A14B-4steps-lora-rank64-Seko-V1"
+      }
+    ]
+  },
+  {
+    "package": "candle-gen-wan",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "vram_probe::wan_vram_ti2v_5b",
     "source": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs",
     "cargo_target_metadata": {
