@@ -301,7 +301,8 @@ def retain_logs(work, artifact, receipt, phases=None):
 
 def invoke(binary, arm_root, out, env, policy, lease_env, *, preflight=False, measure=False, last_child_start=None,
            arguments=(), capture_cuda_basis=False, dedicated_adapter=None, observer=None, retain_owned_completion=False,
-           completion_claim=None, retain_windows_footprint=False, admission_estimate=None):
+           completion_claim=None, retain_windows_footprint=False, admission_estimate=None,
+           cuda_pool_proof_name="cuda-pool.json"):
     if last_child_start is not None and time.monotonic() >= last_child_start:
         raise ValueError("insufficient CUDA claim time for another fully guarded child and release")
     out.mkdir()
@@ -311,7 +312,7 @@ def invoke(binary, arm_root, out, env, policy, lease_env, *, preflight=False, me
         env["SCENEWORKS_METAL_EXECUTION_LOCK_FD"] = fd
         fds = (int(fd),)
     stderr_path = out / "stderr.log"
-    cuda_probe = (PairCudaProbe(policy, out / "cuda-pool.json", dedicated_adapter=dedicated_adapter,
+    cuda_probe = (PairCudaProbe(policy, out / cuda_pool_proof_name, dedicated_adapter=dedicated_adapter,
                                 retain_windows_footprint=retain_windows_footprint)
                   if policy is not None and policy.backend == "windows-cuda" and os.name == "nt" and not preflight else None)
     probe = cuda_probe if observer is None else observer(cuda_probe, policy)
