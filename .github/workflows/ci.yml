@@ -78,6 +78,7 @@ jobs:
       candle_cpu: ${{ steps.select.outputs.candle_cpu }}
       macos_metal: ${{ steps.select.outputs.macos_metal }}
       ios_build: ${{ steps.select.outputs.ios_build }}
+      ios_simulator: ${{ steps.select.outputs.ios_simulator }}
       windows_cuda: ${{ steps.select.outputs.windows_cuda }}
       docs: ${{ steps.select.outputs.docs }}
       release: ${{ steps.select.outputs.release }}
@@ -1289,13 +1290,12 @@ jobs:
       max-parallel: 1
       fail-fast: false
       matrix:
-        include:
-          - target: aarch64-apple-ios
-            metallib_triple: air64-apple-ios18.0.0
-          # The simulator differs from the device only in the `-simulator` suffix, which is
-          # exactly the bug a wrong-SDK selection produces, so it is asserted separately.
-          - target: aarch64-apple-ios-sim
-            metallib_triple: air64-apple-ios18.0.0-simulator
+        target: [aarch64-apple-ios, aarch64-apple-ios-sim]
+        # A pull request builds the simulator only when its change can break that target alone (see
+        # `ios_simulator` in scripts/ci/select_lanes.py). Every other event, including the push to
+        # `main`, builds both.
+        exclude:
+          - target: ${{ github.event_name == 'pull_request' && needs.changes.outputs.ios_simulator != 'true' && 'aarch64-apple-ios-sim' || 'none' }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - name: Toolchain versions
@@ -1323,7 +1323,11 @@ jobs:
       - name: Build runtime-ios for ${{ matrix.target }}
         run: cargo build --locked --target ${{ matrix.target }} -p runtime-ios
       - name: Assert the metallib targets ${{ matrix.target }}
-        run: scripts/ci/assert_metallib_triple.sh target/${{ matrix.target }} ${{ matrix.metallib_triple }}
+        # The simulator differs from the device only in the `-simulator` suffix, which is exactly the
+        # bug a wrong-SDK selection produces, so it is asserted separately.
+        env:
+          METALLIB_TRIPLE: ${{ matrix.target == 'aarch64-apple-ios-sim' && 'air64-apple-ios18.0.0-simulator' || 'air64-apple-ios18.0.0' }}
+        run: scripts/ci/assert_metallib_triple.sh target/${{ matrix.target }} "$METALLIB_TRIPLE"
       # The LLM-only product profile: `media` off compiles no image graph at all, which is a
       # different crate graph and different cfg branches from the default build above.
       - name: Build LLM-only runtime-ios for ${{ matrix.target }}

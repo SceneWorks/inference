@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.ci.select_lanes import LANES, only_lanes, select_lanes
+from scripts.ci.select_lanes import LANES, SIMULATOR_NEUTRAL_PATHS, only_lanes, select_lanes
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -81,7 +81,7 @@ class SelectLanesTests(unittest.TestCase):
         selected = {lane for lane, enabled in lanes.items() if enabled}
         self.assertEqual(
             selected,
-            {"workspace", "macos_metal", "ios_build", "real_weights"},
+            {"workspace", "macos_metal", "ios_build", "ios_simulator", "real_weights"},
         )
 
     def test_audio_family_is_candle_classified(self) -> None:
@@ -163,6 +163,68 @@ class SelectLanesTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(select_lanes([path])["ios_build"])
 
+    def test_changes_that_can_break_only_the_simulator_select_it(self) -> None:
+        for path in (
+            "crates/bundles/runtime-ios/src/lib.rs",
+            "crates/media/mlx-gen/mlx-gen-ios-catalog/src/lib.rs",
+            "crates/media/mlx-gen/src/ios_quantum.rs",
+            "crates/layers/mlx-layers/src/lib.rs",
+            "crates/llm/mlx-llm/src/lib.rs",
+            "ios-host/project.yml",
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            ".github/workflows/ci.yml",
+            "scripts/ci/select_lanes.py",
+            "scripts/ios/run_smoke.sh",
+            "new-build-system/config.json",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(select_lanes([path])["ios_simulator"])
+                # A neutral path alongside it, in either sort order, never switches it off.
+                for neutral in ("crates/contracts/gen-core/src/lib.rs", "scripts/ci/test_scope.py"):
+                    self.assertTrue(select_lanes([path, neutral])["ios_simulator"], neutral)
+
+    def test_platform_neutral_changes_build_only_the_ios_device(self) -> None:
+        for paths in (
+            ["crates/contracts/gen-core/src/lib.rs"],
+            ["crates/contracts/core-llm/src/lib.rs"],
+            # Not in the lane table, so it takes the fail-safe-to-all branch.
+            ["crates/contracts/gen-core-moss-image-policy/src/lib.rs"],
+            ["crates/bundles/runtime-catalog/src/lib.rs"],
+            ["scripts/ci/model-inference-proofs.json"],
+            ["scripts/tests/test_select_lanes.py"],
+            # A lane that iOS never compiles does not bring the simulator back.
+            [
+                "crates/contracts/gen-core/src/lib.rs",
+                "crates/media/candle-gen/candle-gen-flux/src/lib.rs",
+                "crates/media/mlx-gen/mlx-gen-flux/src/lib.rs",
+            ],
+        ):
+            with self.subTest(paths=paths):
+                lanes = select_lanes(paths)
+                self.assertTrue(lanes["ios_build"])
+                self.assertFalse(lanes["ios_simulator"])
+
+    def test_simulator_neutral_paths_hold_no_simulator_specific_code(self) -> None:
+        result = subprocess.run(
+            ["git", "grep", "-nIiE", r"target_abi|ios-sim|iphonesimulator|TARGET_OS_SIMULATOR|\"sim\"",
+             "--", *(f"{path}/**/*.rs" for path in SIMULATOR_NEUTRAL_PATHS),
+             *(f"{path}/**/Cargo.toml" for path in SIMULATOR_NEUTRAL_PATHS)],
+            cwd=REPO_ROOT, capture_output=True, encoding="utf-8",
+        )
+        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+
+    def test_every_script_the_ios_build_job_runs_selects_the_simulator(self) -> None:
+        workflow = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        job = re.search(r"(?ms)^  ios-build:\n(.*?)(?=^  \S)", workflow).group(1)
+        scripts = set(re.findall(r"scripts/[\w./-]+", job))
+        self.assertIn("scripts/ci/assert_metallib_triple.sh", scripts)
+        for script in sorted(scripts):
+            with self.subTest(script=script):
+                self.assertTrue(select_lanes([script])["ios_simulator"])
+
     def test_every_crate_on_the_ios_graph_selects_the_ios_build_lane(self) -> None:
         """The static iOS path list must cover runtime-ios's live dependency graph.
 
@@ -224,14 +286,18 @@ class SelectLanesTests(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 selected = {lane for lane, enabled in select_lanes([path]).items() if enabled}
-                self.assertEqual(selected, {"workspace", "ios_build", "macos_metal"})
+                self.assertEqual(
+                    selected, {"workspace", "ios_build", "ios_simulator", "macos_metal"}
+                )
         # Like every manifest, the harness manifest also selects `release`; nothing else.
         selected = {
             lane
             for lane, enabled in select_lanes(["ios-host/smoke/Cargo.toml"]).items()
             if enabled
         }
-        self.assertEqual(selected, {"workspace", "ios_build", "macos_metal", "release"})
+        self.assertEqual(
+            selected, {"workspace", "ios_build", "ios_simulator", "macos_metal", "release"}
+        )
 
     def test_ios_device_scripts_select_the_ios_build_lane(self) -> None:
         for path in ("scripts/ios/run_smoke.sh", "scripts/ios/campaign.py"):
