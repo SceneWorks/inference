@@ -1,7 +1,7 @@
 //! Anima tokenizes each prompt **twice**: the Qwen2 BPE tokenizer feeds the Qwen3 text encoder
 //! (`source_hidden_states`), and the T5 SentencePiece tokenizer's token ids are the conditioner's
 //! learned query tokens (`target_input_ids`). Both are vendored `tokenizer.json` fast-tokenizers
-//! (`assets/`) loaded through the shared `mlx_gen::tokenizer::TextTokenizer`.
+//! from the shared `mlx_gen::tokenizer::vendored` module, loaded through `TextTokenizer`.
 //!
 //! **Qwen2 settings are load-bearing** (Anima reference `Qwen2Tokenizer(padding="longest")`): **no
 //! BOS, no EOS**, pad token **151643**. We encode with `add_special_tokens=false` and, batch-1, build
@@ -10,6 +10,7 @@
 
 use mlx_rs::Array;
 
+use mlx_gen::tokenizer::vendored::{QWEN_TOKENIZER_JSON, T5_TOKENIZER_JSON};
 use mlx_gen::tokenizer::{ChatTemplate, TextTokenizer, TokenizerConfig};
 use mlx_gen::Result;
 
@@ -18,11 +19,6 @@ use crate::prompt_weight::parse_prompt_weights;
 
 /// Anima's `max_sequence_length` (reference default 512; also the DiT's fixed text length).
 pub(crate) const MAX_LEN: usize = 512;
-
-/// The vendored Qwen3/Qwen2 BPE tokenizer (Qwen3 lineage; text BPE identical across Qwen2.5/3).
-const QWEN_TOKENIZER_JSON: &str = include_str!("../assets/qwen_tokenizer.json");
-/// The vendored T5 SentencePiece tokenizer (google-t5, vocab 32128; shared with the retired Chroma crate).
-const T5_TOKENIZER_JSON: &str = include_str!("../assets/t5_tokenizer.json");
 
 /// Both tokenizers for the Anima prompt pipeline.
 pub struct AnimaTokenizers {
@@ -88,9 +84,9 @@ impl AnimaTokenizers {
         while ids.len() > 1 && ids.last() == Some(&0) {
             ids.pop();
         }
-        ids.truncate(MAX_LEN);
-        if ids.is_empty() {
-            // T5 EOS is id 1 (</s>); a truly empty encode shouldn't happen with add_special_tokens.
+        // Preserve the tokenizer's terminal EOS even when the prompt fills its entire context.
+        if ids.last() != Some(&1) || ids.len() > MAX_LEN {
+            ids.truncate(MAX_LEN - 1);
             ids.push(1);
         }
         let n = ids.len() as i32;
@@ -122,7 +118,7 @@ impl AnimaTokenizers {
                 span_ids.pop();
             }
             for id in span_ids {
-                if ids.len() >= MAX_LEN {
+                if ids.len() >= MAX_LEN - 1 {
                     break;
                 }
                 ids.push(id);
@@ -130,12 +126,32 @@ impl AnimaTokenizers {
             }
         }
         // Append the T5 EOS (id 1, weight 1.0), matching `T5TokenizerFast(add_special_tokens=True)`.
-        if ids.len() < MAX_LEN {
-            ids.push(1);
-            weights.push(1.0);
-        }
+        ids.push(1);
+        weights.push(1.0);
         // Empty prompt → the single EOS fallback (ids=[1], weight=[1.0]), consistent with `encode_t5`.
         let n = ids.len() as i32;
         Ok((Array::from_slice(&ids, &[1, n]), weights))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t5_weighted_and_unweighted_preserve_eos_at_the_context_limit() {
+        let tokenizer = AnimaTokenizers::load().unwrap();
+        let plain = "cat ".repeat(600);
+        let unweighted = tokenizer.encode_t5(&plain).unwrap();
+        let (weighted, weights) = tokenizer.encode_t5_weighted(&plain).unwrap();
+        assert_eq!(unweighted.as_slice::<i32>(), weighted.as_slice::<i32>());
+        assert_eq!(weighted.as_slice::<i32>().len(), MAX_LEN);
+        assert_eq!(weighted.as_slice::<i32>().last(), Some(&1));
+        assert!(weights.iter().all(|&v| v == 1.0));
+        let (weighted, weights) = tokenizer
+            .encode_t5_weighted(&format!("({plain}:1.5)"))
+            .unwrap();
+        assert_eq!(weighted.as_slice::<i32>().last(), Some(&1));
+        assert_eq!(weights.last(), Some(&1.0));
     }
 }

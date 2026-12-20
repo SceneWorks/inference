@@ -243,6 +243,41 @@ fn cond_forward(cond: &AnimaTextConditioner) -> Tensor {
 const DIT_TARGET: (&str, usize, usize) = ("blocks.0.self_attn.q_proj", 12, 12);
 const COND_TARGET: (&str, usize, usize) = ("llm_adapter.blocks.0.self_attn.q_proj", 8, 8);
 
+#[test]
+fn packed_install_reports_each_adapter_and_shape_mismatch() {
+    let good_dir = tempfile::tempdir().unwrap();
+    let bad_dir = tempfile::tempdir().unwrap();
+    let good = write_lora(good_dir.path(), &[DIT_TARGET], 2);
+    let bad = write_lora(bad_dir.path(), &[(COND_TARGET.0, 9, 8)], 2);
+    let specs = [
+        AdapterSpec::new(good.clone(), 1.0, AdapterKind::Lora),
+        AdapterSpec::new(bad.clone(), 1.0, AdapterKind::Lora),
+    ];
+    let report = candle_gen_anima::adapters::install_anima_residuals_with_report(
+        &mut build_dit(),
+        &mut build_cond(),
+        &specs,
+    )
+    .unwrap();
+    assert_eq!(report.summary.merged, 1);
+    assert_eq!(report.summary.skipped_keys, 1);
+    assert_eq!(
+        report.per_adapter,
+        [
+            candle_gen::gen_core::AdapterApplyReport {
+                adapter_path: good,
+                applied: 1,
+                skipped: vec![]
+            },
+            candle_gen::gen_core::AdapterApplyReport {
+                adapter_path: bad,
+                applied: 0,
+                skipped: vec![COND_TARGET.0.into()]
+            },
+        ]
+    );
+}
+
 /// install routes BOTH a DiT target and a conditioner target (the visit reaches both hosts), the
 /// residual shifts the built DiT's forward, and a **scale-0** residual is an exact no-op (mutation).
 #[test]

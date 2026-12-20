@@ -20,13 +20,9 @@ candle-llm = { workspace = true }
 # (CPU-first, launch-portable — sc-3673). Same workspace pin as candle-gen so the `StdRng` type the
 # `seeded_*` helpers take matches.
 rand = { workspace = true }
-# Encode the e2e real-weight smoke output to PNG (mirrors mlx-gen-pid / candle-gen-krea test IO).
-image = { workspace = true }
 sceneworks-gen-core-tokenizer = { workspace = true }
 
 [dev-dependencies]
-# Backend-neutral gen-core contract conformance floor (sc-4481); weight-gated (#[ignore]).
-sceneworks-gen-core-testkit = { workspace = true }
 # Shared test-support helpers (PPM IO / cosine / HF-cache resolution) behind candle-gen's `testkit`.
 candle-gen = { path = "../candle-gen", features = ["testkit"] }
 

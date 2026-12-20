@@ -3,8 +3,9 @@
 //! writes the `gen_core::Image` to PNG. The human-eyeball check behind sc-3695 (klein) / sc-7457 (dev).
 //!
 //! `--variant klein` (default) loads the distilled 9B (4-step, CFG-free); `--variant dev` loads the
-//! guidance-distilled 32B flagship (~28-step, embedded guidance ~4). `--quant q4|q8` is honored for
-//! dev only — the 32B is staged dense in CPU RAM and quantized onto the GPU at load.
+//! guidance-distilled 32B flagship (~28-step, embedded guidance ~4). `--quant q4|q8` is supported
+//! by both variants. Klein folds the DiT and keeps the text encoder dense, while dev also supports
+//! its quantized text-encoder path.
 //!
 //! ```text
 //! # klein (dense, 4 steps)
@@ -76,7 +77,7 @@ fn main() -> Result<()> {
         "dev" | "flux2_dev" => "flux2_dev",
         other => return Err(format!("unknown --variant {other:?} (expected klein|dev)").into()),
     };
-    // Q4/Q8 → LoadSpec.quantize (honored for dev: CPU-stage → quantize-onto-GPU); klein rejects it.
+    // Q4/Q8 → LoadSpec.quantize (CPU-stage → quantize-onto-GPU); Klein retains its dense text encoder.
     let quant = match arg(&args, "--quant").as_deref() {
         None => None,
         Some("q4") | Some("Q4") => Some(Quant::Q4),

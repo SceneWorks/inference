@@ -1702,6 +1702,7 @@ pub(crate) fn denoise_vace_slice(
             &ctx_cond_emb,
         ]
         .into_iter()
+        .chain(ctx_uncond_emb.as_ref())
         .chain(cross_nag.as_ref().map(|nag| &nag.negative)),
     )?;
     transformer.sc20686_bind(

@@ -1,8 +1,6 @@
 //! Mochi's T5-XXL tokenizer. The snapshot's `tokenizer/` ships only the sentencepiece `spiece.model`
-//! (no `tokenizer.json` a HF fast tokenizer can load), so — exactly like Chroma — we vendor the
-//! prebuilt fast-tokenizer JSON (`assets/t5_tokenizer.json`, byte-identical to the mlx-gen-mochi /
-//! Chroma asset) and load it from memory. It is the **same** google t5-v1.1-xxl tokenizer FLUX/Chroma
-//! use.
+//! (no `tokenizer.json` a HF fast tokenizer can load). Load the prebuilt, shared Google T5
+//! fast-tokenizer JSON from memory (`gen_core_tokenizer::vendored`).
 //!
 //! Mochi's `_get_t5_prompt_embeds` tokenizes with `padding="max_length"`, `max_length=256`,
 //! `truncation=True`, `add_special_tokens=True`. We disable the JSON's baked-in padding and pad
@@ -11,10 +9,8 @@
 //! builds the corresponding 0/1 attention mask.
 
 use candle_gen::{CandleError, Result};
+use gen_core_tokenizer::vendored::T5_TOKENIZER_JSON;
 use tokenizers::Tokenizer;
-
-/// The vendored T5-XXL tokenizer (google t5-v1.1-xxl) — byte-identical to Chroma's / mlx-gen-mochi's.
-const T5_TOKENIZER_JSON: &[u8] = include_bytes!("../assets/t5_tokenizer.json");
 
 /// Mochi's `max_sequence_length` (`_get_t5_prompt_embeds` default).
 pub use gen_core_family::mochi::MAX_SEQUENCE_LENGTH;
@@ -29,7 +25,7 @@ pub const EOS_TOKEN_ID: u32 = 1;
 /// natural-length ids, including the appended `</s>`; [`crate::text_encoder::tokenize`] pads to
 /// [`MAX_SEQUENCE_LENGTH`] itself so it controls the attention mask).
 pub fn load_tokenizer() -> Result<Tokenizer> {
-    let mut tok = Tokenizer::from_bytes(T5_TOKENIZER_JSON)
+    let mut tok = Tokenizer::from_bytes(T5_TOKENIZER_JSON.as_bytes())
         .map_err(|e| CandleError::Msg(format!("mochi: load vendored T5 tokenizer: {e}")))?;
     tok.with_padding(None);
     Ok(tok)

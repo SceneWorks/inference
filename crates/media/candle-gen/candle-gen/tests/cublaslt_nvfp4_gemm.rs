@@ -127,15 +127,6 @@ fn run_gemm(dev: &Device, lt: &CublasLt, m: usize, k: usize, n: usize) -> (Vec<f
     (got, dq_ref)
 }
 
-/// Offset of a logical scale byte in the packer's column-major 128×4 atom layout. This is test-side
-/// input construction, deliberately independent of the staging destination calculation below.
-fn packed_scale_offset(row: usize, block: usize, sf_rows: usize) -> usize {
-    let (m_atom, mr) = (row / 128, row % 128);
-    let (k_atom, kc) = (block / 4, block % 4);
-    let num_m_atoms = sf_rows / 128;
-    (m_atom + num_m_atoms * k_atom) * 512 + (mr % 32) * 16 + (mr / 32) * 4 + kc
-}
-
 /// Offset of a logical scale byte in cuBLASLt's row-major 128×4 destination atom layout. Kept in
 /// this device test rather than calling the private staging helper so this remains a real byte oracle.
 fn staged_scale_offset(row: usize, block: usize, sf_cols: usize) -> usize {
@@ -151,15 +142,14 @@ fn staged_nvfp4_scales_match_row_major_byte_oracle() {
         return;
     };
 
-    // Eight 16-value blocks make two K atoms. Thirty-two logical rows give exactly 256 distinct
-    // UE4M3 bytes while retaining the padded 128×4 atom shape that cuBLASLt consumes.
-    let (rows, cols_padded, sf_rows, sf_cols) = (32usize, 128usize, 128usize, 8usize);
+    // Two atoms in both dimensions exercise the order of complete atoms.
+    let (rows, cols_padded, sf_rows, sf_cols) = (256usize, 128usize, 256usize, 8usize);
     let mut scales = vec![0u8; sf_rows * sf_cols];
     let mut expected = vec![0u8; sf_rows * sf_cols];
     for row in 0..rows {
         for block in 0..sf_cols {
-            let byte = (row * sf_cols + block) as u8;
-            scales[packed_scale_offset(row, block, sf_rows)] = byte;
+            let byte = ((row / 128) * 47 + (block / 4) * 23 + row % 32 + block) as u8;
+            scales[Nvfp4Tensor::scale_offset_for(row, block, sf_cols)] = byte;
             expected[staged_scale_offset(row, block, sf_cols)] = byte;
         }
     }
@@ -178,8 +168,7 @@ fn staged_nvfp4_scales_match_row_major_byte_oracle() {
     assert_eq!(
         staged.scales_to_host(&lt).unwrap(),
         expected,
-        "staged NVFP4 scales must exactly re-tile logical (row, block) bytes into cuBLASLt's \
-         row-major 128x4 atom layout"
+        "staged NVFP4 scales must exactly match cuBLASLt's row-major 128x4 atom layout"
     );
 }
 
@@ -413,12 +402,8 @@ fn nvfp4_gemm_throughput_vs_bf16() {
     );
 }
 
-/// **Handoff item (b): operand-K alignment.** Pins the GPU-confirmed requirement — cuBLASLt's FP4
-/// block-scaled path accepts K∈{32,64,128} (bit-accurate) and rejects K∈{16,48}
-/// (`CUBLAS_STATUS_NOT_SUPPORTED`), i.e. **K must be a multiple of 32** (two NVFP4 blocks), not the
-/// single 16-element block nor the 64-element scale atom. The wrapper enforces this (`NVFP4_K_ALIGN`),
-/// so K∈{16,48} now surface as a clear wrapper error before the cuBLASLt call; K∈{32,64,128} run and
-/// match the dequant reference.
+/// The dense packer supplies a valid physical K for every tested logical width, including
+/// widths whose original 16-aligned operands were refused by cuBLASLt.
 #[test]
 fn nvfp4_k_alignment_probe() {
     let Some((dev, lt)) = nvfp4_device() else {
@@ -437,6 +422,8 @@ fn nvfp4_k_alignment_probe() {
             .unwrap();
         let w_pk = Nvfp4Tensor::pack(&w_bf16).unwrap();
         let x_pk = Nvfp4Tensor::pack(&x_bf16).unwrap();
+        assert_eq!(w_pk.cols_padded, k.next_multiple_of(32));
+        assert_eq!(x_pk.cols_padded, w_pk.cols_padded);
         match lt.matmul_nvfp4(&w_pk, &x_pk) {
             Ok(d) => {
                 let got = d
@@ -471,7 +458,7 @@ fn nvfp4_k_alignment_probe() {
     eprintln!("[sc-11039] NVFP4 accepted-K set (correct numerics) = {accepted:?}");
     assert_eq!(
         accepted,
-        vec![32, 64, 128],
-        "NVFP4 K-alignment must be multiples of 32 (K=16,48 rejected); accepted = {accepted:?}"
+        vec![16, 32, 48, 64, 128],
+        "the dense packer must supply legal padding for every logical K; accepted = {accepted:?}"
     );
 }

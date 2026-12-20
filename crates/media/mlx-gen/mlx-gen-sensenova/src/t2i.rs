@@ -157,6 +157,24 @@ impl<'a> StepReporter<'a> {
         }
     }
 
+    /// One image in an ordinary fixed-count generation request.
+    pub(crate) fn for_request_image(
+        cancel: &'a CancelFlag,
+        on_progress: &'a mut dyn FnMut(Progress),
+        index: u32,
+        count: u32,
+        steps: u32,
+    ) -> Self {
+        let (opens_denoise, opens_decode) = request_phase_bounds(index, count);
+        Self::new_folded(
+            cancel,
+            on_progress,
+            index as usize * steps as usize,
+            count as usize * steps as usize,
+        )
+        .with_phase_bounds(opens_denoise, opens_decode)
+    }
+
     /// Abort with a typed error if the request was cancelled (checked before each denoise step).
     #[cfg(test)]
     fn check_cancel(&self) -> Result<()> {
@@ -1560,7 +1578,7 @@ impl T2iModel {
         let last_hidden = hidden.take_axis(Array::from_slice(&[s - 1], &[1]), 1)?;
         let logits = self.backbone.lm_head(&last_hidden)?;
         let vocab = logits.shape()[2];
-        let last = logits.reshape(&[vocab])?;
+        let last = logits.reshape(&[vocab])?.as_dtype(Dtype::Float32)?;
         let img_temporal = (*t.iter().max().unwrap_or(&0) + 1) as usize;
         Ok((cache, last, img_temporal))
     }
@@ -2112,7 +2130,11 @@ impl T2iModel {
         let last_hidden = hs.take_axis(Array::from_slice(&[n_img], &[1]), 1)?;
         let logits = self.backbone.lm_head(&last_hidden)?;
         let vocab = logits.shape()[2];
-        let last = logits.reshape(&[vocab])?.as_slice::<f32>().to_vec();
+        let last = logits
+            .reshape(&[vocab])?
+            .as_dtype(Dtype::Float32)?
+            .as_slice::<f32>()
+            .to_vec();
         Ok((last, t_idx + 2))
     }
 
@@ -4046,6 +4068,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ordinary_multi_image_request_folds_steps_into_one_bar() {
+        let cancel = CancelFlag::new();
+        let mut events = Vec::new();
+        for index in 0..3 {
+            let mut sink = |event| events.push(event);
+            let mut reporter = StepReporter::for_request_image(&cancel, &mut sink, index, 3, 2);
+            reporter.open_denoise_phase();
+            reporter.step(1, 2);
+            reporter.step(2, 2);
+            reporter.open_decode_phase();
+        }
+        gen_core_testkit::check_progress_events("sensenova-count", &events).unwrap();
+        let steps = events
+            .iter()
+            .filter_map(|event| match event {
+                Progress::Step { current, total } => Some((*current, *total)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(steps, (1..=6).map(|step| (step, 6)).collect::<Vec<_>>());
+    }
+
     /// sc-22738: the interleave loop's per-image reporters open the denoise phase on the first
     /// image only and never the decode phase; [`finish_interleave_progress`] closes the run with
     /// exactly one `Decoding`, after the bar fill, and only when an image was denoised.
@@ -4352,14 +4397,23 @@ mod tests {
     #[test]
     fn smart_resize_upscales_to_min_pixels() {
         // 100×100 rounds to 96×96 (< 65536 px) → upscaled to the 256×256 bucket.
-        assert_eq!(smart_resize(100, 100, 32, 65536, 4_194_304), (256, 256));
+        assert_eq!(
+            smart_resize(100, 100, 32, 65536, 4_194_304).unwrap(),
+            (256, 256)
+        );
     }
 
     #[test]
     fn smart_resize_keeps_in_range_multiple() {
-        assert_eq!(smart_resize(512, 512, 32, 65536, 4_194_304), (512, 512));
+        assert_eq!(
+            smart_resize(512, 512, 32, 65536, 4_194_304).unwrap(),
+            (512, 512)
+        );
         // Non-multiples round to the nearest factor.
-        assert_eq!(smart_resize(500, 500, 32, 65536, 4_194_304), (512, 512));
+        assert_eq!(
+            smart_resize(500, 500, 32, 65536, 4_194_304).unwrap(),
+            (512, 512)
+        );
     }
 
     struct MockVelocityForward {

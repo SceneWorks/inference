@@ -80,6 +80,7 @@ pub const fn flux2_klein_nag_capability() -> gen_core::NagCapability {
     gen_core::NagCapability::new(1.0, 1.0).with_workspace(FLUX2_KLEIN_9B_NAG_WORKSPACE)
 }
 
+pub mod anima_vae;
 pub mod caption_bound;
 pub mod face_align;
 pub mod fx_program;

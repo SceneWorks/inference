@@ -23,6 +23,7 @@ pub mod cuda_arch;
 pub mod eight_bit_linear;
 pub mod exec_policy;
 pub mod fused;
+pub mod gpu;
 pub mod llm_projection;
 pub mod mlp;
 mod nag;

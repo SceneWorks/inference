@@ -94,5 +94,5 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/huggingface/candle",
-    "https://github.com/michaeltrefry/mlx-rs",
+    "https://github.com/SceneWorks/mlx-rs",
 ]

@@ -35,6 +35,40 @@ pub fn reference_latent_rows(width: usize, height: usize) -> u64 {
     ((height / PACKED_ROW_EDGE) as u64).saturating_mul((width / PACKED_ROW_EDGE) as u64)
 }
 
+/// Both native Qwen-Image edit routes admit at most five references.
+pub const MAX_EDIT_REFERENCES: usize = 5;
+
+pub fn validate_edit_reference_count(route_id: &str, count: usize) -> Result<()> {
+    if count == 0 {
+        return Err(gen_core::Error::Msg(format!(
+            "{route_id} requires a Reference or MultiReference conditioning image"
+        )));
+    }
+    if count > MAX_EDIT_REFERENCES {
+        return Err(gen_core::Error::Msg(format!(
+            "{route_id}: {count} references exceed the maximum of {MAX_EDIT_REFERENCES}"
+        )));
+    }
+    Ok(())
+}
+
+/// Count without collecting or cloning reference images, before request admission.
+pub fn validate_edit_request_reference_count(
+    route_id: &str,
+    req: &GenerationRequest,
+) -> Result<()> {
+    let count = req
+        .conditioning
+        .iter()
+        .map(|conditioning| match conditioning {
+            Conditioning::Reference { .. } => 1,
+            Conditioning::MultiReference { images } => images.len(),
+            _ => 0,
+        })
+        .fold(0usize, usize::saturating_add);
+    validate_edit_reference_count(route_id, count)
+}
+
 /// The edit references in order: a `Reference` image or every `MultiReference` image. The first
 /// drives the caption's vision tokens, the last sets the condition size of all of them.
 pub fn edit_reference_images(req: &GenerationRequest) -> Vec<&Image> {
@@ -121,6 +155,22 @@ pub fn edit_request_nag_workspace_bytes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edit_reference_count_matches_native_admission_ceiling() {
+        assert!(super::validate_edit_reference_count("qwen_image_edit", 0).is_err());
+        assert!(super::validate_edit_reference_count("qwen_image_edit", 1).is_ok());
+        assert!(super::validate_edit_reference_count(
+            "qwen_image_edit",
+            super::MAX_EDIT_REFERENCES
+        )
+        .is_ok());
+        assert!(super::validate_edit_reference_count(
+            "qwen_image_edit",
+            super::MAX_EDIT_REFERENCES + 1
+        )
+        .is_err());
+    }
+
     use super::*;
     use gen_core::{Capabilities, NagCapability, NagConfig, NagWorkspace};
 

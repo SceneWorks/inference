@@ -3516,10 +3516,19 @@ mod tests {
     #[test]
     fn smart_resize_upscales_and_keeps_in_range() {
         // 100×100 rounds to 96×96 (< min) → upscaled to the 256² bucket.
-        assert_eq!(smart_resize(100, 100, 32, 65536, 4_194_304), (256, 256));
+        assert_eq!(
+            smart_resize(100, 100, 32, 65536, 4_194_304).unwrap(),
+            (256, 256)
+        );
         // In-range stays put; non-multiples round to the nearest factor.
-        assert_eq!(smart_resize(512, 512, 32, 65536, 4_194_304), (512, 512));
-        assert_eq!(smart_resize(500, 500, 32, 65536, 4_194_304), (512, 512));
+        assert_eq!(
+            smart_resize(512, 512, 32, 65536, 4_194_304).unwrap(),
+            (512, 512)
+        );
+        assert_eq!(
+            smart_resize(500, 500, 32, 65536, 4_194_304).unwrap(),
+            (512, 512)
+        );
     }
 
     #[test]

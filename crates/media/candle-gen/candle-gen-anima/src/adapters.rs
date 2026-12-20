@@ -23,7 +23,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use candle_gen::candle_core::{DType, Tensor};
-use candle_gen::gen_core::{AdapterKind, AdapterSpec};
+use candle_gen::gen_core::{AdapterApplyReport, AdapterKind, AdapterSpec};
 use candle_gen::train::lora::{
     parse_lokr_metadata, reconstruct_lokr_delta, reconstruct_lora_delta,
 };
@@ -79,6 +79,48 @@ fn classify_lokr_key(key: &str) -> Option<(String, &'static str)> {
     }
 }
 
+/// Actual installation totals and per-adapter target outcomes, retained by the loaded model.
+pub struct AnimaAdapterReport {
+    pub summary: MergeReport,
+    pub per_adapter: Vec<AdapterApplyReport>,
+}
+
+#[derive(Default)]
+struct ApplyDetails {
+    summary: MergeReport,
+    skipped: Vec<String>,
+}
+
+impl ApplyDetails {
+    fn skip(&mut self, target: &str) {
+        self.summary.skipped_keys += 1;
+        self.skipped.push(target.to_owned());
+    }
+}
+
+fn collect_reports(specs: &[AdapterSpec], details: Vec<ApplyDetails>) -> AnimaAdapterReport {
+    let mut summary = MergeReport::default();
+    let per_adapter = specs
+        .iter()
+        .zip(details)
+        .map(|(spec, mut outcome)| {
+            summary.merged += outcome.summary.merged;
+            summary.skipped_keys += outcome.summary.skipped_keys;
+            outcome.skipped.sort();
+            outcome.skipped.dedup();
+            AdapterApplyReport {
+                adapter_path: spec.path.clone(),
+                applied: outcome.summary.merged,
+                skipped: outcome.skipped,
+            }
+        })
+        .collect();
+    AnimaAdapterReport {
+        summary,
+        per_adapter,
+    }
+}
+
 /// Fold one LoRA file into `base` (keys `{prefix}.{path}.weight`) at `scale`. Every complete `(A,B)`
 /// target is either routed (folded, path pushed to `routed`) or recorded in `unrouted` (its base key is
 /// absent) — the caller turns a non-empty `unrouted` into a hard error (strict, no silent partial).
@@ -87,7 +129,7 @@ fn merge_lora_file(
     af: &AdapterFile,
     prefix: &str,
     scale: f32,
-    report: &mut MergeReport,
+    report: &mut ApplyDetails,
     routed: &mut Vec<String>,
     unrouted: &mut Vec<String>,
 ) -> Result<()> {
@@ -99,17 +141,17 @@ fn merge_lora_file(
             Some((path, Role::Alpha)) => {
                 triples.entry(path).or_default().alpha = Some(read_scalar(key, "alpha", t)?)
             }
-            None => report.skipped_keys += 1,
+            None => report.skip(key),
         }
     }
 
     for (path, t) in triples {
         let (Some(down), Some(up)) = (t.down, t.up) else {
-            report.skipped_keys += 1; // half-pair
+            report.skip(&path); // half-pair
             continue;
         };
         if down.dims().len() != 2 || up.dims().len() != 2 {
-            report.skipped_keys += 1; // Anima adapts Linears only
+            report.skip(&path); // Anima adapts Linears only
             continue;
         }
         let base_key = format!("{prefix}.{path}.weight");
@@ -121,7 +163,11 @@ fn merge_lora_file(
         // No PEFT `.alpha` ⇒ α = rank ⇒ (alpha/rank) = 1 ⇒ scale 1.0 fold.
         let alpha = t.alpha.unwrap_or(rank);
         let delta = reconstruct_lora_delta(&down, &up, alpha, rank, scale)?;
-        merge_into(base, &base_key, &delta, report)?;
+        let merged = report.summary.merged;
+        merge_into(base, &base_key, &delta, &mut report.summary)?;
+        if report.summary.merged == merged {
+            report.skipped.push(path.clone());
+        }
         routed.push(path);
     }
     Ok(())
@@ -134,7 +180,7 @@ fn merge_lokr_file(
     af: &AdapterFile,
     prefix: &str,
     scale: f32,
-    report: &mut MergeReport,
+    report: &mut ApplyDetails,
     routed: &mut Vec<String>,
     unrouted: &mut Vec<String>,
 ) -> Result<()> {
@@ -149,7 +195,7 @@ fn merge_lokr_file(
             Some((path, factor)) => {
                 grouped.entry(path).or_default().insert(factor, t.clone());
             }
-            None => report.skipped_keys += 1,
+            None => report.skip(key),
         }
     }
 
@@ -160,7 +206,7 @@ fn merge_lokr_file(
             continue;
         };
         if w.dims().len() != 2 {
-            report.skipped_keys += 1;
+            report.skip(&path);
             continue;
         }
         let (out_f, in_f) = (w.dims()[0], w.dims()[1]);
@@ -176,7 +222,11 @@ fn merge_lokr_file(
             scale,
             (out_f, in_f),
         )?;
-        merge_into(base, &base_key, &delta, report)?;
+        let merged = report.summary.merged;
+        merge_into(base, &base_key, &delta, &mut report.summary)?;
+        if report.summary.merged == merged {
+            report.skipped.push(path.clone());
+        }
         routed.push(path);
     }
     Ok(())
@@ -193,11 +243,20 @@ pub fn apply_anima_adapters(
     prefix: &str,
     specs: &[AdapterSpec],
 ) -> Result<MergeReport> {
-    let mut report = MergeReport::default();
+    Ok(apply_anima_adapters_with_report(base, prefix, specs)?.summary)
+}
+
+pub fn apply_anima_adapters_with_report(
+    base: &mut HashMap<String, Tensor>,
+    prefix: &str,
+    specs: &[AdapterSpec],
+) -> Result<AnimaAdapterReport> {
+    let mut details = Vec::with_capacity(specs.len());
     let mut routed: Vec<String> = Vec::new();
     let mut unrouted: Vec<String> = Vec::new();
 
     for spec in specs {
+        let mut report = ApplyDetails::default();
         let af = read_adapter(&spec.path)?;
         let is_lokr = matches!(spec.kind, AdapterKind::Lokr) || af.declares_lokr();
         if is_lokr {
@@ -221,6 +280,7 @@ pub fn apply_anima_adapters(
                 &mut unrouted,
             )?;
         }
+        details.push(report);
     }
 
     if !unrouted.is_empty() {
@@ -245,7 +305,7 @@ pub fn apply_anima_adapters(
             specs.len(),
         ));
     }
-    Ok(report)
+    Ok(collect_reports(specs, details))
 }
 
 // ---- Unmerged additive-LoRA path (sc-10640, epic 10043) -----------------------------------------
@@ -283,6 +343,7 @@ pub fn apply_anima_adapters(
 /// `[in, rank]`, `b = upᵀ·(alpha/rank)` `[rank, out]` (the `alpha/rank` ratio folded into `b`, matching
 /// the fold path's split), `scale` = the spec's user strength. Held f32 (the merge dtype).
 struct PendingLora {
+    spec_index: usize,
     a: Tensor,
     b: Tensor,
     scale: f64,
@@ -320,6 +381,7 @@ fn is_lokr(af: &AdapterFile, kind: AdapterKind) -> bool {
 /// the target projection's `[out,in]` base shape is known (so a·b==out, c·d==in can be checked without
 /// materializing anything).
 struct PendingLokr {
+    spec_index: usize,
     w1: Option<Tensor>,
     w1_a: Option<Tensor>,
     w1_b: Option<Tensor>,
@@ -338,7 +400,8 @@ fn resolve_lokr_file(
     af: &AdapterFile,
     scale: f32,
     pending: &mut BTreeMap<String, Vec<PendingLokr>>,
-    skipped_keys: &mut usize,
+    spec_index: usize,
+    report: &mut ApplyDetails,
 ) -> Result<()> {
     let (rank, alpha) = parse_lokr_metadata(
         af.meta.get("rank").map(String::as_str),
@@ -354,7 +417,7 @@ fn resolve_lokr_file(
             Some((path, factor)) => {
                 grouped.entry(path).or_default().insert(factor, t.clone());
             }
-            None => *skipped_keys += 1,
+            None => report.skip(key),
         }
     }
 
@@ -364,6 +427,7 @@ fn resolve_lokr_file(
             Ok(f.get(k).map(|t| t.to_dtype(DType::F32)).transpose()?)
         };
         pending.entry(path).or_default().push(PendingLokr {
+            spec_index,
             w1: get("lokr_w1")?,
             w1_a: get("lokr_w1_a")?,
             w1_b: get("lokr_w1_b")?,
@@ -383,7 +447,8 @@ fn resolve_lora_file(
     af: &AdapterFile,
     scale: f32,
     pending: &mut BTreeMap<String, Vec<PendingLora>>,
-    skipped_keys: &mut usize,
+    spec_index: usize,
+    report: &mut ApplyDetails,
 ) -> Result<()> {
     let mut triples: BTreeMap<String, LoraTriple> = BTreeMap::new();
     for (key, t) in &af.tensors {
@@ -393,21 +458,21 @@ fn resolve_lora_file(
             Some((path, Role::Alpha)) => {
                 triples.entry(path).or_default().alpha = Some(read_scalar(key, "alpha", t)?)
             }
-            None => *skipped_keys += 1,
+            None => report.skip(key),
         }
     }
     for (path, t) in triples {
         let (Some(down), Some(up)) = (t.down, t.up) else {
-            *skipped_keys += 1; // half-pair
+            report.skip(&path); // half-pair
             continue;
         };
         if down.dims().len() != 2 || up.dims().len() != 2 {
-            *skipped_keys += 1; // Anima adapts Linears only
+            report.skip(&path); // Anima adapts Linears only
             continue;
         }
         let rank = down.dims()[0] as f64;
         if rank == 0.0 {
-            *skipped_keys += 1;
+            report.skip(&path);
             continue;
         }
         // No PEFT `.alpha` ⇒ α = rank ⇒ ratio 1.0 (the missing-alpha convention), same as the fold.
@@ -417,6 +482,7 @@ fn resolve_lora_file(
         let a = down.to_dtype(DType::F32)?.t()?.contiguous()?;
         let b = (up.to_dtype(DType::F32)?.t()?.contiguous()? * ratio)?;
         pending.entry(path).or_default().push(PendingLora {
+            spec_index,
             a,
             b,
             scale: scale as f64,
@@ -444,13 +510,22 @@ pub fn install_anima_residuals(
     conditioner: &mut AnimaTextConditioner,
     specs: &[AdapterSpec],
 ) -> Result<MergeReport> {
+    Ok(install_anima_residuals_with_report(dit, conditioner, specs)?.summary)
+}
+
+pub fn install_anima_residuals_with_report(
+    dit: &mut CosmosDiT,
+    conditioner: &mut AnimaTextConditioner,
+    specs: &[AdapterSpec],
+) -> Result<AnimaAdapterReport> {
     // The factors are read on the CPU; the base weight lives on the DiT's device (CUDA on a packed
     // tier), so they are moved onto it during the attach — else the residual matmul is a device mismatch.
     let device = dit.device().clone();
     let mut pending_lora: BTreeMap<String, Vec<PendingLora>> = BTreeMap::new();
     let mut pending_lokr: BTreeMap<String, Vec<PendingLokr>> = BTreeMap::new();
-    let mut report = MergeReport::default();
-    for spec in specs {
+    let mut details: Vec<_> = specs.iter().map(|_| ApplyDetails::default()).collect();
+    for (spec_index, spec) in specs.iter().enumerate() {
+        let report = &mut details[spec_index];
         let af = read_adapter(&spec.path)?;
         // LoHa (Hadamard) has no allocation-free structured form — reject on the packed tier (never a
         // silent materialization of the ~3.9 GB per-target delta the packed path exists to avoid).
@@ -466,9 +541,9 @@ pub fn install_anima_residuals(
             )));
         }
         if is_lokr(&af, spec.kind) {
-            resolve_lokr_file(&af, spec.scale, &mut pending_lokr, &mut report.skipped_keys)?;
+            resolve_lokr_file(&af, spec.scale, &mut pending_lokr, spec_index, report)?;
         } else {
-            resolve_lora_file(&af, spec.scale, &mut pending_lora, &mut report.skipped_keys)?;
+            resolve_lora_file(&af, spec.scale, &mut pending_lora, spec_index, report)?;
         }
     }
 
@@ -483,25 +558,27 @@ pub fn install_anima_residuals(
         let pending_lora = &pending_lora;
         let pending_lokr = &pending_lokr;
         let matched = &mut matched;
-        let report = &mut report;
+        let details = &mut details;
         let device = &device;
         let mut visit = |path: &str, lin: &mut AdaptLinear| -> Result<()> {
             let (out_f, in_f) = lin.base_shape();
             if let Some(list) = pending_lora.get(path) {
                 matched.insert(path.to_string());
                 for p in list {
+                    let report = &mut details[p.spec_index];
                     if p.a.dims()[0] != in_f || p.b.dims()[1] != out_f {
-                        report.skipped_keys += 1; // shape-mismatched factor for this projection
+                        report.skip(path); // shape-mismatched factor for this projection
                         continue;
                     }
                     lin.push_lora(p.a.to_device(device)?, p.b.to_device(device)?, p.scale)
                         .map_err(|error| candle_gen::candle_core::Error::Msg(error.to_string()))?;
-                    report.merged += 1;
+                    report.summary.merged += 1;
                 }
             }
             if let Some(list) = pending_lokr.get(path) {
                 matched.insert(path.to_string());
                 for p in list {
+                    let report = &mut details[p.spec_index];
                     // Build the small `[a,c]`/`[b,d]` Kronecker factors against the now-known base shape —
                     // never the `[out,in]` delta. `None` ⇒ not deferrable on packed ⇒ hard reject.
                     match LokrFactors::build(
@@ -520,7 +597,7 @@ pub fn install_anima_residuals(
                                 .map_err(|error| {
                                     candle_gen::candle_core::Error::Msg(error.to_string())
                                 })?;
-                            report.merged += 1;
+                            report.summary.merged += 1;
                         }
                         None => {
                             return Err(CandleError::Msg(format!(
@@ -564,7 +641,8 @@ pub fn install_anima_residuals(
                 .join(", ")
         )));
     }
-    if report.merged == 0 {
+    let report = collect_reports(specs, details);
+    if report.summary.merged == 0 {
         return Err(no_target_matched(
             "anima",
             "expected ComfyUI `diffusion_model.<path>.lora_A/B.weight` (DiT `blocks.*` + conditioner \
@@ -636,6 +714,38 @@ mod tests {
         let path = dir.join("lora.safetensors");
         candle_gen::candle_core::safetensors::save(&m, &path).unwrap();
         path
+    }
+
+    #[test]
+    fn merge_reports_each_adapter_and_shape_mismatch() {
+        let valid = tempfile::tempdir().unwrap();
+        let mismatch = tempfile::tempdir().unwrap();
+        let target = "blocks.0.self_attn.q_proj";
+        let other = "llm_adapter.blocks.0.cross_attn.k_proj";
+        let good = write_lora(valid.path(), &[target], 8, 6, 2);
+        let bad = write_lora(mismatch.path(), &[other], 9, 6, 2);
+        let specs = [
+            AdapterSpec::new(good.clone(), 1.0, AdapterKind::Lora),
+            AdapterSpec::new(bad.clone(), 1.0, AdapterKind::Lora),
+        ];
+        let report = apply_anima_adapters_with_report(&mut base_map(8, 6), PFX, &specs).unwrap();
+        assert_eq!(report.summary.merged, 1);
+        assert_eq!(report.summary.skipped_keys, 1);
+        assert_eq!(
+            report.per_adapter,
+            [
+                AdapterApplyReport {
+                    adapter_path: good,
+                    applied: 1,
+                    skipped: vec![]
+                },
+                AdapterApplyReport {
+                    adapter_path: bad,
+                    applied: 0,
+                    skipped: vec![other.into()]
+                },
+            ]
+        );
     }
 
     /// Injected weight == base + B·A **bit-exact** (f32) for a DiT target, an adaLN target, and a
@@ -852,8 +962,9 @@ mod tests {
         let af = AdapterFile { tensors, meta };
 
         let mut pending: BTreeMap<String, Vec<PendingLokr>> = BTreeMap::new();
-        let mut skipped = 0usize;
-        resolve_lokr_file(&af, 0.5, &mut pending, &mut skipped).unwrap();
+        let mut report = ApplyDetails::default();
+        resolve_lokr_file(&af, 0.5, &mut pending, 0, &mut report).unwrap();
+        assert_eq!(report.summary.skipped_keys, 0);
         let list = pending.get(path).expect("the LoKr target must resolve");
         assert_eq!(list.len(), 1);
         // full = (alpha/rank)·strength = (8/2)·0.5 = 2.0. Dropping the `·strength` term (a real
@@ -879,8 +990,9 @@ mod tests {
         let af = read_adapter(&lora_path).unwrap();
 
         let mut pending: BTreeMap<String, Vec<PendingLora>> = BTreeMap::new();
-        let mut skipped = 0usize;
-        resolve_lora_file(&af, 1.0, &mut pending, &mut skipped).unwrap();
+        let mut report = ApplyDetails::default();
+        resolve_lora_file(&af, 1.0, &mut pending, 0, &mut report).unwrap();
+        assert_eq!(report.summary.skipped_keys, 0);
 
         let list = pending.get(path).expect("the target must resolve");
         assert_eq!(list.len(), 1);
@@ -925,8 +1037,9 @@ mod tests {
         candle_gen::candle_core::safetensors::save(&m2, &ap).unwrap();
         let af2 = read_adapter(&ap).unwrap();
         let mut pending2: BTreeMap<String, Vec<PendingLora>> = BTreeMap::new();
-        let mut skipped2 = 0usize;
-        resolve_lora_file(&af2, 1.0, &mut pending2, &mut skipped2).unwrap();
+        let mut report2 = ApplyDetails::default();
+        resolve_lora_file(&af2, 1.0, &mut pending2, 0, &mut report2).unwrap();
+        assert_eq!(report2.summary.skipped_keys, 0);
         let p2 = &pending2.get(path).unwrap()[0];
         let want_b2 = (up2.t().unwrap().contiguous().unwrap() * 2.0f64).unwrap();
         let d2 = (p2.b.sub(&want_b2).unwrap())

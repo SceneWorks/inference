@@ -1090,27 +1090,8 @@ impl LokrFactors {
         if w2_t2.is_some() {
             return Ok(None);
         }
-        let f32d = |t: &Tensor| t.to_dtype(DType::F32);
-        // The small Kronecker factors — full, or the low-rank inner product (bounded by the factor
-        // dims, NEVER `out×in`): `w1_a @ w1_b` yields the small `[a, c]`, not the packed delta.
-        let factor1 = match (w1, w1_a, w1_b) {
-            (Some(w), _, _) => f32d(w)?,
-            (_, Some(a), Some(b)) => f32d(a)?.matmul(&f32d(b)?)?,
-            _ => {
-                return Err(CandleError::Msg(
-                    "lokr: w1 missing (need full lokr_w1 or lokr_w1_a·lokr_w1_b)".into(),
-                ))
-            }
-        };
-        let factor2 = match (w2, w2_a, w2_b) {
-            (Some(w), _, _) => f32d(w)?,
-            (_, Some(a), Some(b)) => f32d(a)?.matmul(&f32d(b)?)?,
-            _ => {
-                return Err(CandleError::Msg(
-                    "lokr: w2 missing (need full lokr_w2 or lokr_w2_a·lokr_w2_b)".into(),
-                ))
-            }
-        };
+        // Reconstruct only the small Kronecker factors, keeping the full packed base untouched.
+        let (factor1, factor2) = resolve_lokr_factors(w1, w1_a, w1_b, w2, w2_a, w2_b)?;
         // A conv-shaped (>2-D) factor is not a plain matrix — defer to reject/fold.
         if factor1.dims().len() != 2 || factor2.dims().len() != 2 {
             return Ok(None);
@@ -1616,6 +1597,12 @@ impl AdaptLinear {
     /// MLX-packed triple at their native dtypes (u32 codes must NOT be cast through the vb's float
     /// dtype) at group 64; otherwise read the dense `{name}.weight` unchanged.
     pub fn detect(vb: &VarBuilder, name: &str) -> candle_core::Result<Self> {
+        Self::detect_gs(vb, name, MLX_GROUP_SIZE)
+    }
+
+    /// Recover logical dimensions from the packed scales with the checkpoint's explicit group size.
+    /// GGML and dense weights already carry their own logical dimensions.
+    pub fn detect_gs(vb: &VarBuilder, name: &str, group_size: usize) -> candle_core::Result<Self> {
         // A stored GGML block carries its own `[out, in]` (SW-7285).
         if let Some(q) = crate::stored_ggml::stored_ggml_qtensor_vb(
             vb,
@@ -1639,10 +1626,11 @@ impl AdaptLinear {
             let scales = vb.get_unchecked_dtype(&scales_key, DType::F32)?;
             let biases = vb.get_unchecked_dtype(&format!("{name}.biases"), DType::F32)?;
             // scales is [out, in/group] — recover the logical dims without touching the packed codes.
-            let sdims = scales.dims();
-            let out_features = sdims[0];
-            let in_features = sdims[1] * MLX_GROUP_SIZE;
-            let q = QLinear::from_packed_gs(&wq, &scales, &biases, None, MLX_GROUP_SIZE, &device)?;
+            let (out_features, groups) = scales.dims2()?;
+            let in_features = groups.checked_mul(group_size).ok_or_else(|| {
+                candle_core::Error::Msg("packed projection input dimension overflow".into())
+            })?;
+            let q = QLinear::from_packed_gs(&wq, &scales, &biases, None, group_size, &device)?;
             Ok(Self {
                 base: Base::Packed(q),
                 out_features,
@@ -2747,6 +2735,37 @@ pub fn parse_lokr_metadata(rank: Option<&str>, alpha: Option<&str>) -> Result<(f
     Ok((rank, alpha))
 }
 
+/// Resolve each Kronecker leg from its full factor or low-rank product in F32.
+fn resolve_lokr_factors(
+    w1: Option<&Tensor>,
+    w1_a: Option<&Tensor>,
+    w1_b: Option<&Tensor>,
+    w2: Option<&Tensor>,
+    w2_a: Option<&Tensor>,
+    w2_b: Option<&Tensor>,
+) -> Result<(Tensor, Tensor)> {
+    let f32d = |t: &Tensor| t.to_dtype(DType::F32);
+    let factor1 = match (w1, w1_a, w1_b) {
+        (Some(w), _, _) => f32d(w)?,
+        (_, Some(a), Some(b)) => f32d(a)?.matmul(&f32d(b)?)?,
+        _ => {
+            return Err(CandleError::Msg(
+                "lokr: w1 missing (need full lokr_w1 or lokr_w1_a·lokr_w1_b)".into(),
+            ))
+        }
+    };
+    let factor2 = match (w2, w2_a, w2_b) {
+        (Some(w), _, _) => f32d(w)?,
+        (_, Some(a), Some(b)) => f32d(a)?.matmul(&f32d(b)?)?,
+        _ => {
+            return Err(CandleError::Msg(
+                "lokr: w2 missing (need full lokr_w2 or lokr_w2_a·lokr_w2_b)".into(),
+            ))
+        }
+    };
+    Ok((factor1, factor2))
+}
+
 /// Reconstruct the LoKr weight delta `ΔW = (alpha/rank)·scale·kron(w1, w2)` reshaped to `base_shape`
 /// (`[out, in]`), as **f32** — the inference-side merge counterpart to `LoraLinear`'s LoKr forward,
 /// using the *same* `kron2d` reconstruction. Each Kronecker leg is either a full factor (`w1`/`w2`)
@@ -2783,25 +2802,7 @@ pub fn reconstruct_lokr_delta(
             "LoKr: derived (alpha/rank) * adapter scale must be finite (got {eff})"
         )));
     }
-    let f32d = |t: &Tensor| t.to_dtype(DType::F32);
-    let factor1 = match (w1, w1_a, w1_b) {
-        (Some(w), _, _) => f32d(w)?,
-        (_, Some(a), Some(b)) => f32d(a)?.matmul(&f32d(b)?)?,
-        _ => {
-            return Err(CandleError::Msg(
-                "lokr: w1 missing (need full lokr_w1 or lokr_w1_a·lokr_w1_b)".into(),
-            ))
-        }
-    };
-    let factor2 = match (w2, w2_a, w2_b) {
-        (Some(w), _, _) => f32d(w)?,
-        (_, Some(a), Some(b)) => f32d(a)?.matmul(&f32d(b)?)?,
-        _ => {
-            return Err(CandleError::Msg(
-                "lokr: w2 missing (need full lokr_w2 or lokr_w2_a·lokr_w2_b)".into(),
-            ))
-        }
-    };
+    let (factor1, factor2) = resolve_lokr_factors(w1, w1_a, w1_b, w2, w2_a, w2_b)?;
     let delta = kron2d(&factor1, &factor2)?;
     let delta = match base_shape.into() {
         Some(shape) => delta.reshape(shape)?,
@@ -3338,6 +3339,29 @@ pub fn fold_ordered_adapters(base_weight: &Tensor, ops: &[OrderedFoldOp]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detect_gs_recovers_group_32_projection_shape() {
+        let device = Device::Cpu;
+        let tensors = std::collections::HashMap::from([
+            (
+                "proj.weight".into(),
+                Tensor::zeros((2, 8), DType::U32, &device).unwrap(),
+            ),
+            (
+                "proj.scales".into(),
+                Tensor::ones((2, 2), DType::F32, &device).unwrap(),
+            ),
+            (
+                "proj.biases".into(),
+                Tensor::zeros((2, 2), DType::F32, &device).unwrap(),
+            ),
+        ]);
+        let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
+        let loaded = AdaptLinear::detect_gs(&vb, "proj", 32).unwrap();
+        assert_eq!(loaded.base_shape(), (2, 64));
+        assert!(loaded.is_packed());
+    }
 
     #[test]
     fn scale_context_resolves_per_adapter_and_uniform_overrides() {

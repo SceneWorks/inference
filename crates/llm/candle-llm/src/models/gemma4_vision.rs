@@ -495,6 +495,30 @@ pub fn vision_workspace_bytes(cfg: &CoreVisionConfig, max_patches: usize) -> u64
     activations.saturating_add(attn_scores)
 }
 
+/// The tower pads mixed frame geometries to the full budget, while identical patch counts
+/// use just their common length. Admission and tensor packing must use this same decision.
+fn frame_batch_pack_len(patches: impl IntoIterator<Item = usize>, max_patches: usize) -> usize {
+    let mut patches = patches.into_iter();
+    let Some(first) = patches.next() else {
+        return 0;
+    };
+    if patches.all(|count| count == first) {
+        first
+    } else {
+        max_patches
+    }
+}
+
+/// Transient vision workspace for one full padded video batch, including its batch dimension.
+pub(crate) fn video_batch_workspace_bytes(
+    cfg: &CoreVisionConfig,
+    patch_counts: &[usize],
+    max_patches: usize,
+) -> u64 {
+    let pack_len = frame_batch_pack_len(patch_counts.iter().copied(), max_patches);
+    vision_workspace_bytes(cfg, pack_len).saturating_mul(patch_counts.len() as u64)
+}
+
 impl Gemma4VisionModel {
     /// Load `model.vision_tower.*` and `model.embed_vision.*` from `weights`.
     pub fn from_weights(
@@ -606,8 +630,8 @@ impl Gemma4VisionModel {
         self.dtype
     }
 
-    /// Estimate transient workspace bytes for encoding one image/video frame of `max_patches`
-    /// patches (images and video frames are encoded one by one).
+    /// Estimate transient vision workspace bytes for a single image with `max_patches` patches.
+    /// Video admission uses `video_batch_workspace_bytes` for the padded batch.
     pub fn workspace_bytes_for_patches(&self, max_patches: usize) -> u64 {
         vision_workspace_bytes(&self.cfg, max_patches)
     }
@@ -862,23 +886,15 @@ impl Gemma4VisionModel {
 
         let mut processed = Vec::with_capacity(frames.len());
         let mut counts = Vec::with_capacity(frames.len());
-        let mut all_same_patches = true;
-        let mut first_patches = 0usize;
-        for (i, fr) in frames.iter().enumerate() {
+        for fr in frames {
             let p = preprocess_gemma4_image(fr, &self.cfg, b)?;
             counts.push(p.num_soft_tokens);
-            if i == 0 {
-                first_patches = p.position_ids.len();
-            } else if p.position_ids.len() != first_patches {
-                all_same_patches = false;
-            }
             processed.push(p);
         }
-        let pack_len = if all_same_patches {
-            first_patches
-        } else {
-            max_patches
-        };
+        let pack_len = frame_batch_pack_len(
+            processed.iter().map(|item| item.position_ids.len()),
+            max_patches,
+        );
         let (pv, pos) = pack_padded_batch(&processed, patch_elems, pack_len, &self.device)?;
         let vis = self.forward_tower(&pv, &pos)?;
         let proj = self.project_features(&vis)?;
@@ -980,6 +996,25 @@ mod tests {
         );
         // Constant pixel 128/255 should stay near 0.50196 throughout patches.
         assert!((proc.patches[0] - (128.0 / 255.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn video_batch_workspace_covers_every_padded_frame() {
+        let cfg = tiny_vcfg();
+        let budget = 90;
+        assert_eq!(
+            video_batch_workspace_bytes(&cfg, &[36], budget),
+            vision_workspace_bytes(&cfg, 36)
+        );
+        assert_eq!(
+            video_batch_workspace_bytes(&cfg, &[36, 36, 36], budget),
+            3 * vision_workspace_bytes(&cfg, 36)
+        );
+        assert_eq!(
+            video_batch_workspace_bytes(&cfg, &[18, 36, 45], budget),
+            3 * vision_workspace_bytes(&cfg, budget)
+        );
+        assert_eq!(video_batch_workspace_bytes(&cfg, &[], budget), 0);
     }
 
     #[test]

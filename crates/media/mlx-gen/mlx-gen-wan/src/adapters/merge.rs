@@ -1,6 +1,112 @@
 //! Load-time Wan adapters fold into dense weights or attach to the original native projection.
 
 use super::*;
+use std::{collections::BTreeSet, path::Path};
+
+/// Header-only price of full logical deltas that a dense-fold Wan loader keeps beside
+/// native FP8/ConvRot projections. Plain dense merges add no independently resident tensor.
+pub(crate) fn retained_native_adapter_bytes(
+    checkpoint: &Path,
+    specs: &[AdapterSpec],
+    expert: MoeExpert,
+) -> Result<u64> {
+    if !specs.iter().any(|spec| spec.applies_to_expert(expert)) {
+        return Ok(0);
+    }
+    let targets = crate::memory_strategy::native_adapter_targets(checkpoint)?;
+    if targets.elements.is_empty() {
+        return Ok(0);
+    }
+    let table: BTreeMap<_, _> = targets
+        .modules
+        .iter()
+        .map(|path| (path.replace('.', "_"), path.clone()))
+        .collect();
+    specs
+        .iter()
+        .filter(|spec| spec.applies_to_expert(expert))
+        .try_fold(0_u64, |sum, spec| {
+            let bytes = retained_native_file_bytes(&targets.elements, &table, spec)?;
+            Ok(sum.saturating_add(bytes))
+        })
+}
+
+fn retained_native_file_bytes(
+    targets: &BTreeMap<String, u64>,
+    table: &BTreeMap<String, String>,
+    spec: &AdapterSpec,
+) -> Result<u64> {
+    use mlx_gen::adapters::facts::{dtype_width, native_header_dtype};
+    use mlx_gen::gen_core::weightsmeta as wm;
+
+    let headers = wm::safetensors_path_tensor_headers(&spec.path)?;
+    let metadata = wm::safetensors_file_metadata(&spec.path)?;
+    let (family, peft_lokr) = classify_wan_adapter(
+        spec.kind,
+        metadata.get("networkType").map(String::as_str),
+        || headers.iter().map(|h| h.name.as_str()),
+    );
+
+    if family != WanAdapterFamily::Lora {
+        // The merge constructors reconstruct each raw group separately at F32. Two raw
+        // aliases resolving to one native weight therefore retain two distinct deltas.
+        let suffixes: &[&str] = if peft_lokr {
+            &wm::LOKR_SUFFIXES
+        } else if family == WanAdapterFamily::Lokr {
+            &wm::LOKR_TP_SUFFIXES
+        } else {
+            &wm::LOHA_TP_SUFFIXES
+        };
+        let stems: BTreeSet<_> = headers
+            .iter()
+            .filter_map(|header| wm::split_factor_key(&header.name, suffixes).map(|(stem, _)| stem))
+            .collect();
+        return Ok(stems.into_iter().fold(0_u64, |sum, raw| {
+            let path = if peft_lokr {
+                normalize_wan_key(raw)
+            } else {
+                resolve_wan_thirdparty(raw, table, normalize_wan_key)
+            };
+            sum.saturating_add(targets.get(&path).copied().unwrap_or(0).saturating_mul(4))
+        }));
+    }
+
+    // The LoRA merge groups by normalized path, and matmul preserves the promoted factor dtype.
+    // Price complete down/up groups targeting native projections; dense and orphan groups add
+    // no retained delta. A conflicting alias cannot make the estimate smaller.
+    let mut groups: BTreeMap<String, (Option<Dtype>, Option<Dtype>)> = BTreeMap::new();
+    for header in &headers {
+        let Some((stem, role)) = lora_factor_key(&header.name) else {
+            continue;
+        };
+        let path = normalize_wan_key(stem);
+        if !targets.contains_key(&path) {
+            continue;
+        }
+        let pair = groups.entry(path).or_default();
+        let slot = match role {
+            Role::Down => &mut pair.0,
+            Role::Up => &mut pair.1,
+            Role::Alpha => continue,
+        };
+        let dtype = native_header_dtype(header.dtype)?;
+        *slot = Some(slot.map_or(dtype, |previous| {
+            Dtype::from_promoting_types(previous, dtype)
+        }));
+    }
+    Ok(groups.into_iter().fold(0_u64, |sum, (path, (down, up))| {
+        let (Some(down), Some(up)) = (down, up) else {
+            return sum;
+        };
+        let dtype = Dtype::from_promoting_types(down, up);
+        let width = if dtype.is_inexact() {
+            dtype_width(dtype)
+        } else {
+            4
+        };
+        sum.saturating_add(targets[&path].saturating_mul(width))
+    }))
+}
 
 /// Merge one LoRA file's deltas into the weight map `w` at `spec.scale`, accumulating into `report`.
 /// Mirrors `apply_lora_to_linear` per module: `ΔW = (B·A)·(alpha/rank·strength)` at the factor dtype,
@@ -13,41 +119,26 @@ pub(super) fn merge_one(
     normalize: fn(&str) -> String,
     report: &mut WanLoraReport,
 ) -> Result<()> {
-    let lw = Weights::from_file(&spec.path)?;
+    let prepared = PreparedWanAdapter::load(spec)?;
+    let lw = &prepared.weights;
     // Adapter factors are lazy too: read them at load so neither the fold nor the first forward
     // waits on the safetensors reads (sc-24245; the SDXL/LTX adapter loaders' precedent).
     lw.materialize()?;
-    if spec.kind == AdapterKind::Lokr || is_lokr(&lw) {
-        // LoKr (sc-2393 — net-new; the reference Wan path is LoRA-only) merges through the same
-        // in-place weight fold, with the delta reconstructed from Kronecker factors instead of B·A.
-        return merge_one_lokr(w, &lw, spec.scale, normalize, report);
-    }
-    // Third-party LyCORIS (sc-3671): `lokr_*` / `hada_*` keys WITHOUT a `networkType=lokr` stamp
-    // (kohya / ai-toolkit / lycoris-lib). `is_lokr` (peft) is handled above, so reaching here means
-    // third-party; reconstruct per-module and merge like the peft path.
-    if is_lokr_keys(&lw) {
-        return merge_one_lokr_thirdparty(w, &lw, spec.scale, normalize, report);
-    }
-    if is_loha_keys(&lw) {
-        return merge_one_loha_thirdparty(w, &lw, spec.scale, normalize, report);
+    match prepared.family {
+        WanAdapterFamily::Lokr if prepared.peft_lokr => {
+            return merge_one_lokr(w, lw, spec.scale, normalize, report)
+        }
+        WanAdapterFamily::Lokr => {
+            return merge_one_lokr_thirdparty(w, lw, spec.scale, normalize, report)
+        }
+        WanAdapterFamily::Loha => {
+            return merge_one_loha_thirdparty(w, lw, spec.scale, normalize, report)
+        }
+        WanAdapterFamily::Lora => {}
     }
 
     // Group factors by normalized module path.
-    let mut groups: BTreeMap<String, LoraParts> = BTreeMap::new();
-    for key in lw.keys().map(str::to_string).collect::<Vec<_>>() {
-        let Some((stem, role)) = SUFFIXES
-            .iter()
-            .find_map(|(suf, role)| key.strip_suffix(suf).map(|s| (s, *role)))
-        else {
-            continue; // not a LoRA factor key (base weight / bundled extra) — ignore.
-        };
-        let parts = groups.entry(normalize(stem)).or_default();
-        match role {
-            Role::Down => parts.down = Some(lw.require(&key)?.clone()),
-            Role::Up => parts.up = Some(lw.require(&key)?.clone()),
-            Role::Alpha => parts.alpha = Some(read_scalar_alpha(lw.require(&key)?, &key)?),
-        }
-    }
+    let groups = group_lora_factors(lw, normalize)?;
 
     // PEFT/diffusers `save_lora_adapter` files carry no per-target `.alpha` tensor — `lora_alpha`/`r`
     // (+ per-module overrides) live in the `lora_adapter_metadata` header blob (sc-5513). `None` for a
