@@ -152,7 +152,9 @@ fn vace_prep(
     nag: Option<&mlx_gen::gen_core::NagConfig>,
 ) -> Result<VacePrep> {
     let base = &config.base;
-    let clip = req.control_clip().expect("validated present");
+    let clip = req
+        .control_clip()
+        .ok_or_else(|| Error::Msg("wan VACE: missing ControlClip conditioning".into()))?;
 
     // --- Resolve knobs ---
     // VACE aligns to patch · VAE_S, matching the dense paths' `resolve_capped_dims`. The max-area

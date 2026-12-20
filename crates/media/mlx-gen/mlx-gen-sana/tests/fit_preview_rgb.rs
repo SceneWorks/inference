@@ -624,6 +624,7 @@ fn fit_preview_rgb() {
             assert!(analytic_projector_max_delta(pair, &coef) <= 1);
         }
     }
+    writeln!(report, "// Update both mlx-gen-sana/src/preview.rs and candle-gen-sana/src/preview.rs. Use the matching BASE_RGB or SPRINT_RGB pair.").unwrap();
     writeln!(report, "const RGB_FACTORS: [[f32; 3]; 32] = [").unwrap();
     for row in &coef[..CHANNELS] {
         writeln!(report, "    [{:.9}, {:.9}, {:.9}],", row[0], row[1], row[2]).unwrap();

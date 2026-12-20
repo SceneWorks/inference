@@ -177537,6 +177537,91 @@
   {
     "package": "mlx-gen-anima",
     "target": "integration",
+    "fqn": "conformance::anima_variants_satisfy_gen_core_contract",
+    "source": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs",
+    "execution_role": "direct",
+    "backend": "metal",
+    "fixture_identity": "Caller-provisioned Anima split_files snapshot at ANIMA_SPLIT_FILES; configuration_baseline_source_sha256=ec8d073d77108785f97a0176f012fdbb977312ecbb4d51ecd42bcc27c8712dc7; declared environment inputs=[\"ANIMA_SPLIT_FILES\"]",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs :: conformance::anima_variants_satisfy_gen_core_contract; 512×512, two-step profile and cancel_steps=6; Base, Aesthetic and Turbo explicit registry loads",
+    "output_contract": "All shared generator conformance assertions complete for all three variants, then exact MODEL_INFERENCE_BODY_COMPLETED conformance::anima_variants_satisfy_gen_core_contract; require MODEL_INFERENCE_DEVICE for the actual selected execution stream.",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs@sha256:ec8d073d77108785f97a0176f012fdbb977312ecbb4d51ecd42bcc27c8712dc7::conformance::anima_variants_satisfy_gen_core_contract; caller-provisioned native snapshot and explicit variant registry loads",
+      "requirements": [
+        {
+          "slot": "anima_dit_checkpoint_base",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_dit_checkpoint_aesthetic",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_dit_checkpoint_turbo",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_text_encoder_file",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_vae_file",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-gen-anima",
+    "target": "integration",
     "fqn": "encode_dtype::conditioner_honors_dtype_arg_bf16_and_fp32",
     "source": "crates/media/mlx-gen/mlx-gen-anima/tests/encode_dtype.rs",
     "execution_role": "direct",
@@ -266290,6 +266375,406 @@
     "package": "mlx-gen-sdxl",
     "target": "integration",
     "target_kind": "test",
+    "fqn": "memory_ladder_real_weights::allocator_position_unwindowed_control",
+    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
+    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
+    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_unwindowed_control@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
+      "requirements": [
+        {
+          "slot": "sdxl-bpe-tokenizer-assets",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-1-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-2-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "unet-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "vae-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ],
+      "reader_roles": {
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
+        "mlx-gen::Weights::from_file": "model-weights"
+      }
+    },
+    "required_environment": [
+      "SDXL_ALLOCATOR_Q8"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "SDXL_ALLOCATOR_Q8",
+        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sdxl",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "memory_ladder_real_weights::allocator_position_windowed_control",
+    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
+    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
+    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_windowed_control@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
+      "requirements": [
+        {
+          "slot": "sdxl-bpe-tokenizer-assets",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-1-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-2-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "unet-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "vae-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ],
+      "reader_roles": {
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
+        "mlx-gen::Weights::from_file": "model-weights"
+      }
+    },
+    "required_environment": [
+      "SDXL_ALLOCATOR_Q8"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "SDXL_ALLOCATOR_Q8",
+        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sdxl",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "memory_ladder_real_weights::allocator_position_unwindowed_small",
+    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
+    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
+    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_unwindowed_small@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
+      "requirements": [
+        {
+          "slot": "sdxl-bpe-tokenizer-assets",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-1-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-2-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "unet-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "vae-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ],
+      "reader_roles": {
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
+        "mlx-gen::Weights::from_file": "model-weights"
+      }
+    },
+    "required_environment": [
+      "SDXL_ALLOCATOR_Q8"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "SDXL_ALLOCATOR_Q8",
+        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sdxl",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "memory_ladder_real_weights::allocator_position_windowed_small",
+    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
+    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
+    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_windowed_small@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
+      "requirements": [
+        {
+          "slot": "sdxl-bpe-tokenizer-assets",
+          "role": "artifact-input",
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
+            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-1-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "text-encoder-2-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "unet-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "vae-weights",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ],
+      "reader_roles": {
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
+        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
+        "mlx-gen::Weights::from_file": "model-weights"
+      }
+    },
+    "required_environment": [
+      "SDXL_ALLOCATOR_Q8"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "SDXL_ALLOCATOR_Q8",
+        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sdxl",
+    "target": "integration",
+    "target_kind": "test",
     "fqn": "memory_ladder_real_weights::attention_chunking_is_measured_against_the_rung_two_top",
     "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
     "execution_role": "direct",
@@ -319644,403 +320129,75 @@
     }
   },
   {
-    "package": "mlx-gen-sdxl",
-    "target": "integration",
-    "target_kind": "test",
-    "fqn": "memory_ladder_real_weights::allocator_position_windowed_small",
-    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
-    "execution_role": "direct",
-    "backend": "mlx",
-    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
-    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
-    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
-    "cargo_features": [
-      "model-inference-proof"
-    ],
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::tests::dense_embedding_moved_ids_report_the_actual_gather_device",
+    "source": "crates/llm/candle-llm/src/models/llama.rs",
     "cargo_target_metadata": {
-      "name": "integration",
+      "name": "candle_llm",
       "kind": [
-        "test"
+        "lib"
       ],
       "crate_types": [
-        "bin"
+        "lib"
       ]
     },
-    "input_contract": {
-      "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_windowed_small@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
-      "requirements": [
-        {
-          "slot": "sdxl-bpe-tokenizer-assets",
-          "role": "artifact-input",
-          "readers": [
-            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
-            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "text-encoder-1-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "text-encoder-2-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "unet-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "vae-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        }
-      ],
-      "reader_roles": {
-        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
-        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
-        "mlx-gen::Weights::from_file": "model-weights"
-      }
-    },
-    "required_environment": [
-      "SDXL_ALLOCATOR_Q8"
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cpu",
+      "candle-cuda"
     ],
-    "hub_snapshots": [
-      {
-        "environment": "SDXL_ALLOCATOR_Q8",
-        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
-      }
-    ]
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-defined tiny token embedding table and moved token IDs; actual gather runs once on CPU and once on CUDA",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::dense_embedding_moved_ids_report_the_actual_gather_device",
+    "required_environment": [],
+    "device_witness": "Successful actual Dense or Q8 gather on CPU and CUDA before final output transfer",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::dense_embedding_moved_ids_report_the_actual_gather_device",
+      "requirements": []
+    }
   },
   {
-    "package": "mlx-gen-sdxl",
-    "target": "integration",
-    "target_kind": "test",
-    "fqn": "memory_ladder_real_weights::allocator_position_unwindowed_small",
-    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
-    "execution_role": "direct",
-    "backend": "mlx",
-    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
-    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
-    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
-    "cargo_features": [
-      "model-inference-proof"
-    ],
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::tests::q8_embedding_moved_ids_report_the_actual_gather_device",
+    "source": "crates/llm/candle-llm/src/models/llama.rs",
     "cargo_target_metadata": {
-      "name": "integration",
+      "name": "candle_llm",
       "kind": [
-        "test"
+        "lib"
       ],
       "crate_types": [
-        "bin"
+        "lib"
       ]
     },
-    "input_contract": {
-      "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_unwindowed_small@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
-      "requirements": [
-        {
-          "slot": "sdxl-bpe-tokenizer-assets",
-          "role": "artifact-input",
-          "readers": [
-            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
-            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "text-encoder-1-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "text-encoder-2-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "unet-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "vae-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        }
-      ],
-      "reader_roles": {
-        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
-        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
-        "mlx-gen::Weights::from_file": "model-weights"
-      }
-    },
-    "required_environment": [
-      "SDXL_ALLOCATOR_Q8"
-    ],
-    "hub_snapshots": [
-      {
-        "environment": "SDXL_ALLOCATOR_Q8",
-        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
-      }
-    ]
-  },
-  {
-    "package": "mlx-gen-sdxl",
-    "target": "integration",
-    "target_kind": "test",
-    "fqn": "memory_ladder_real_weights::allocator_position_windowed_control",
-    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
     "execution_role": "direct",
-    "backend": "mlx",
-    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
-    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
-    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cpu",
+      "candle-cuda"
+    ],
     "cargo_features": [
+      "cuda",
       "model-inference-proof"
     ],
-    "cargo_target_metadata": {
-      "name": "integration",
-      "kind": [
-        "test"
-      ],
-      "crate_types": [
-        "bin"
-      ]
-    },
+    "fixture_identity": "Source-defined tiny token embedding table and moved token IDs; actual gather runs once on CPU and once on CUDA",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::q8_embedding_moved_ids_report_the_actual_gather_device",
+    "required_environment": [],
+    "device_witness": "Successful actual Dense or Q8 gather on CPU and CUDA before final output transfer",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set",
     "input_contract": {
-      "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_windowed_control@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
-      "requirements": [
-        {
-          "slot": "sdxl-bpe-tokenizer-assets",
-          "role": "artifact-input",
-          "readers": [
-            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
-            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "text-encoder-1-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "text-encoder-2-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "unet-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "vae-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        }
-      ],
-      "reader_roles": {
-        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
-        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
-        "mlx-gen::Weights::from_file": "model-weights"
-      }
-    },
-    "required_environment": [
-      "SDXL_ALLOCATOR_Q8"
-    ],
-    "hub_snapshots": [
-      {
-        "environment": "SDXL_ALLOCATOR_Q8",
-        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
-      }
-    ]
-  },
-  {
-    "package": "mlx-gen-sdxl",
-    "target": "integration",
-    "target_kind": "test",
-    "fqn": "memory_ladder_real_weights::allocator_position_unwindowed_control",
-    "source": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs",
-    "execution_role": "direct",
-    "backend": "mlx",
-    "fixture_identity": "Fixed SceneWorks/realvisxl-mlx Q8 snapshot, identical one-step SDXL instrument diagnostic",
-    "configuration_source": "fixed source geometry and window mode; four identical requests from fresh process",
-    "output_contract": "Four valid measured peaks and byte-identical outputs, terminal body marker; differences diagnostic only",
-    "cargo_features": [
-      "model-inference-proof"
-    ],
-    "cargo_target_metadata": {
-      "name": "integration",
-      "kind": [
-        "test"
-      ],
-      "crate_types": [
-        "bin"
-      ]
-    },
-    "input_contract": {
-      "fixture_kind": "external",
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sdxl/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::allocator_position_unwindowed_control@36b75319c8d064c7a0d723b0bbf75c47637a9f8727fd743969d221af58f4fe21",
-      "requirements": [
-        {
-          "slot": "sdxl-bpe-tokenizer-assets",
-          "role": "artifact-input",
-          "readers": [
-            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322",
-            "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "text-encoder-1-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "text-encoder-2-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "unet-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        },
-        {
-          "slot": "vae-weights",
-          "role": "model-weights",
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "required_grade": "reader-binding",
-          "scope": "case"
-        }
-      ],
-      "reader_roles": {
-        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3322": "artifact-input",
-        "crates/media/mlx-gen/mlx-gen-sdxl/src/tokenizer.rs::from_files::std::fs::read_to_string@3509": "artifact-input",
-        "mlx-gen::Weights::from_file": "model-weights"
-      }
-    },
-    "required_environment": [
-      "SDXL_ALLOCATOR_Q8"
-    ],
-    "hub_snapshots": [
-      {
-        "environment": "SDXL_ALLOCATOR_Q8",
-        "pin": "SceneWorks/realvisxl-mlx@e40202d63baef826c7df95a639a811698c1178d2/q8"
-      }
-    ]
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::q8_embedding_moved_ids_report_the_actual_gather_device",
+      "requirements": []
+    }
   }
 ]

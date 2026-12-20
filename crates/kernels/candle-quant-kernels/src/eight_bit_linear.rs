@@ -53,11 +53,12 @@ enum WeightScale {
 pub struct Int8Linear {
     shape: (usize, usize),
     device: Device,
-    w_i8: Tensor, // (N, K) int codes carried in F32 — the resident weight for the non-staged path
+    // (N, K) int codes carried in F32 only for the non-staged path.
+    w_i8: Option<Tensor>,
     /// A **pre-staged** on-device `i8` weight (sc-9300): the ConvRot consume path stages the `(N, K)`
     /// codes once so the resident weight is native `i8` (1 byte/elem), not an 8×-larger I64/F32 tensor
     /// (a 12B DiT's 224 int8 projections otherwise blow VRAM). When set, the per-channel forward uses
-    /// the staged matmul; `w_i8` then holds only the small CPU source (kept for shape queries).
+    /// the staged matmul and releases the source code tensor; `shape` retains the logical dims.
     w_staged: Option<super::cublaslt::DevInt8>,
     scale_w: WeightScale,
     bias: Option<Tensor>,
@@ -79,7 +80,7 @@ impl Int8Linear {
         Ok(Self {
             shape: weight.dims2()?,
             device: weight.device().clone(),
-            w_i8: qw.q,
+            w_i8: Some(qw.q),
             w_staged: None,
             scale_w: WeightScale::PerTensor(qw.scale),
             bias,
@@ -101,7 +102,7 @@ impl Int8Linear {
     pub fn resident_bytes(&self) -> u64 {
         let tensor_bytes = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
         let weight_bytes = self.w_staged.as_ref().map_or_else(
-            || tensor_bytes(&self.w_i8),
+            || self.w_i8.as_ref().map_or(0, tensor_bytes),
             |staged| tensor_bytes(staged.codes()),
         );
         let scale_bytes = match &self.scale_w {
@@ -133,7 +134,7 @@ impl Int8Linear {
         Ok(Self {
             shape: weight.dims2()?,
             device: weight.device().clone(),
-            w_i8: qw.q,
+            w_i8: Some(qw.q),
             w_staged: None,
             scale_w: WeightScale::PerChannel(qw.scale),
             bias,
@@ -174,7 +175,7 @@ impl Int8Linear {
         Ok(Self {
             shape: w_i8.dims2()?,
             device: lt.device(),
-            w_i8,
+            w_i8: None,
             w_staged,
             scale_w: WeightScale::PerChannel(scale_w),
             bias,
@@ -199,7 +200,7 @@ impl Int8Linear {
         Ok(Self {
             shape: codes.dims2()?,
             device: codes.device().clone(),
-            w_i8: Tensor::zeros((0, 0), candle_core::DType::U8, &Device::Cpu)?,
+            w_i8: None,
             w_staged,
             scale_w: WeightScale::Kitchen(scales.reshape((1, n))?.to_device(codes.device())?),
             bias,
@@ -336,17 +337,25 @@ impl Int8Linear {
             (WeightScale::PerChannel(s), Some(w)) => self
                 .lt
                 .matmul_int8_per_channel_staged(w, s, &qx.q, qx.scale)?,
-            (WeightScale::PerChannel(s), None) => self
-                .lt
-                .matmul_int8_per_channel(&self.w_i8, s, &qx.q, qx.scale)?,
+            (WeightScale::PerChannel(s), None) => {
+                self.lt
+                    .matmul_int8_per_channel(self.unstaged_weight()?, s, &qx.q, qx.scale)?
+            }
             (WeightScale::PerTensor(s), _) => {
-                self.lt.matmul_int8(&self.w_i8, *s, &qx.q, qx.scale)?
+                self.lt
+                    .matmul_int8(self.unstaged_weight()?, *s, &qx.q, qx.scale)?
             }
             (WeightScale::Kitchen(_), _) => {
                 candle_core::bail!("Kitchen INT8 must use forward_kitchen")
             }
         };
         self.finish(restore(y)?)
+    }
+
+    fn unstaged_weight(&self) -> Result<&Tensor> {
+        self.w_i8
+            .as_ref()
+            .ok_or_else(|| candle_core::Error::Msg("Int8Linear: missing unstaged weight".into()))
     }
 
     /// Add the bias (in the output dtype).

@@ -799,13 +799,11 @@ fn reference_images(req: &GenerationRequest) -> Vec<&Image> {
 /// at the request boundary, so a malformed `qwen_image_edit` request errors cleanly instead of
 /// crashing the engine.
 fn validate_reference_images(req: &GenerationRequest) -> Result<()> {
-    let refs = reference_images(req);
-    if refs.is_empty() {
-        return Err(Error::Msg(
-            "qwen_image_edit requires a Reference or MultiReference conditioning image".into(),
-        ));
-    }
-    for img in refs {
+    gen_core_family::qwen_image_edit::validate_edit_request_reference_count(
+        "qwen_image_edit",
+        req,
+    )?;
+    for img in reference_images(req) {
         let (w, h) = (img.width as usize, img.height as usize);
         if w == 0 || h == 0 {
             return Err(Error::Msg(format!(

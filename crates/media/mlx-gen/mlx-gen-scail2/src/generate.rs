@@ -221,10 +221,7 @@ fn validate_job_geometry(width: u32, height: u32) -> Result<(usize, usize)> {
     Ok((width as usize, height as usize))
 }
 
-/// Decode an `Image` (RGB24 `u8`) → `[3, th, tw]` f32 in `[-1, 1]`, resizing if its native size
-/// differs. `mode` is `Bicubic` for photographic images, `Bilinear` for color masks (bounded — avoids
-/// the bicubic overshoot that would invent out-of-gamut colors at mask edges).
-fn image_to_chw(img: &Image, tw: usize, th: usize, mode: Interp) -> Result<Array> {
+fn validate_image_buffer(img: &Image) -> Result<()> {
     let (iw, ih) = (img.width as usize, img.height as usize);
     if img.pixels.len()
         != mlx_gen::gen_core::imageops::checked_image_buffer_len(iw, ih, 3).unwrap_or(usize::MAX)
@@ -234,6 +231,15 @@ fn image_to_chw(img: &Image, tw: usize, th: usize, mode: Interp) -> Result<Array
             img.pixels.len()
         )));
     }
+    Ok(())
+}
+
+/// Decode an `Image` (RGB24 `u8`) → `[3, th, tw]` f32 in `[-1, 1]`, resizing if its native size
+/// differs. `mode` is `Bicubic` for photographic images, `Bilinear` for color masks (bounded — avoids
+/// the bicubic overshoot that would invent out-of-gamut colors at mask edges).
+fn image_to_chw(img: &Image, tw: usize, th: usize, mode: Interp) -> Result<Array> {
+    validate_image_buffer(img)?;
+    let (iw, ih) = (img.width as usize, img.height as usize);
     let px: Vec<f32> = img.pixels.iter().map(|&p| p as f32 / 127.5 - 1.0).collect();
     let chw = Array::from_slice(&px, &[ih as i32, iw as i32, 3]).transpose_axes(&[2, 0, 1])?; // [3,H,W]
     let nchw = chw.reshape(&[1, 3, ih as i32, iw as i32])?;
@@ -410,11 +416,13 @@ pub(crate) fn generate_observed(
     // per-segment NaN guard (F-096) keys off the same flag.
     let compute_bf16 = crate::compute_bf16_opt_in();
 
-    // --- decode + resize all pixel inputs to (tw, th) ---
+    // Validate the full driving clip on the host, then resize each driving segment on demand.
+    // This keeps device input allocations bounded by the current segment (including overlap).
+    for image in job.driving_frames.iter().chain(job.driving_masks) {
+        validate_image_buffer(image)?;
+    }
     let ref_chw = image_to_chw(job.reference.image, tw, th, Interp::Bicubic)?; // [3,H,W]
     let ref_mask_chw = image_to_chw(job.reference.mask, tw, th, Interp::Bilinear)?; // [3,H,W]
-    let driving = stack_frames(job.driving_frames, tw, th)?; // [T,3,H,W]
-    let driving_mask = stack_masks(job.driving_masks, tw, th)?; // [3,T,H,W]
 
     // --- VAE (kept resident: per-segment pose encode + final decode) ---
     let vae = {
@@ -656,13 +664,7 @@ pub(crate) fn generate_observed(
         };
 
         // Pose latent (half spatial res) + driving mask for this segment.
-        let pose_seg = driving.take_axis(
-            Array::from_slice(
-                &(seg_start as i32..seg_end as i32).collect::<Vec<i32>>(),
-                &[(seg_end - seg_start) as i32],
-            ),
-            0,
-        )?; // [T,3,H,W]
+        let pose_seg = stack_frames(&job.driving_frames[seg_start..seg_end], tw, th)?; // [T,3,H,W]
         let pose_half = downsample_half(&pose_seg)?; // [T,3,H/2,W/2]
         let pose_cthw = pose_half.transpose_axes(&[1, 0, 2, 3])?; // [3,T,H/2,W/2]
         let pose_latent = vae_encode_cthw(&vae, &pose_cthw)?; // [16,T_lat,h/2,w/2]
@@ -674,13 +676,7 @@ pub(crate) fn generate_observed(
             )));
         }
 
-        let dmask_seg = driving_mask.take_axis(
-            Array::from_slice(
-                &(seg_start as i32..seg_end as i32).collect::<Vec<i32>>(),
-                &[(seg_end - seg_start) as i32],
-            ),
-            1,
-        )?; // [3,T,H,W]
+        let dmask_seg = stack_masks(&job.driving_masks[seg_start..seg_end], tw, th)?; // [3,T,H,W]
         let dmask_half = downsample_half(&dmask_seg)?; // [3,T,H/2,W/2]
         let driving_masks = extract_and_compress_mask_to_latent(&dmask_half, TEMPORAL_STRIDE)?;
 

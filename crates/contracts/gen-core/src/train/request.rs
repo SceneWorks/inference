@@ -131,6 +131,8 @@ pub enum TrainingProgress {
     LoadingModel,
     /// Encoding + caching VAE latents and prompt embeddings: item `current` of `total` (1-based).
     Caching { current: u32, total: u32 },
+    /// Restored checkpoint at completed micro-step `step`; no new loss has been measured yet.
+    Resuming { step: u32, total: u32 },
     /// Optimizer micro-step `step` of `total` (1-based) with the latest scalar `loss`.
     Training { step: u32, total: u32, loss: f32 },
     /// An intermediate adapter checkpoint was written at micro-step `step`.

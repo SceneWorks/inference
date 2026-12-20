@@ -21,69 +21,7 @@ use candle_gen::Result;
 
 pub use candle_gen_qwen_image::vae::{QwenVae, QwenVaeEncoder};
 
-/// Port of the Anima convert script's `rename_residual_key` (diffusers resnet leaf names).
-fn rename_residual_key(key: &str) -> String {
-    key.replace(".residual.0.", ".norm1.")
-        .replace(".residual.2.", ".conv1.")
-        .replace(".residual.3.", ".norm2.")
-        .replace(".residual.6.", ".conv2.")
-        .replace(".shortcut.", ".conv_shortcut.")
-}
-
-/// Port of `rename_mid_key`.
-fn rename_mid_key(key: &str) -> String {
-    let k = key
-        .replace(".middle.0.", ".mid_block.resnets.0.")
-        .replace(".middle.1.", ".mid_block.attentions.0.")
-        .replace(".middle.2.", ".mid_block.resnets.1.");
-    rename_residual_key(&k)
-}
-
-/// Port of `rename_decoder_upsample_key` (flat `decoder.upsamples.N` → grouped up_blocks).
-fn rename_decoder_upsample_key(key: &str) -> String {
-    let suffix = key.strip_prefix("decoder.upsamples.").unwrap_or(key);
-    let (index_str, rest) = suffix.split_once('.').unwrap_or((suffix, ""));
-    let index: i64 = index_str.parse().unwrap_or(-1);
-    let new_key = if index == 3 || index == 7 || index == 11 {
-        let block_index = (index - 3) / 4;
-        format!("decoder.up_blocks.{block_index}.upsamplers.0.{rest}")
-    } else {
-        let block_index = index / 4;
-        let resnet_index = index % 4;
-        format!("decoder.up_blocks.{block_index}.resnets.{resnet_index}.{rest}")
-    };
-    rename_residual_key(&new_key)
-}
-
-/// Map one original-naming Qwen VAE key to its diffusers `AutoencoderKLQwenImage` name (port of
-/// `convert_qwen_image_vae_state_dict`, rename-only). The result is what candle `QwenVae` reads.
-pub fn convert_vae_key(key: &str) -> String {
-    if let Some(rest) = key.strip_prefix("conv1.") {
-        format!("quant_conv.{rest}")
-    } else if let Some(rest) = key.strip_prefix("conv2.") {
-        format!("post_quant_conv.{rest}")
-    } else if let Some(rest) = key.strip_prefix("encoder.conv1.") {
-        format!("encoder.conv_in.{rest}")
-    } else if let Some(rest) = key.strip_prefix("decoder.conv1.") {
-        format!("decoder.conv_in.{rest}")
-    } else if let Some(rest) = key.strip_prefix("encoder.downsamples.") {
-        rename_residual_key(&format!("encoder.down_blocks.{rest}"))
-    } else if key.starts_with("decoder.upsamples.") {
-        rename_decoder_upsample_key(key)
-    } else if key.starts_with("encoder.middle.") || key.starts_with("decoder.middle.") {
-        rename_mid_key(key)
-    } else if let Some(rest) = key.strip_prefix("encoder.head.0.") {
-        format!("encoder.norm_out.{rest}")
-    } else if let Some(rest) = key.strip_prefix("encoder.head.2.") {
-        format!("encoder.conv_out.{rest}")
-    } else if let Some(rest) = key.strip_prefix("decoder.head.0.") {
-        format!("decoder.norm_out.{rest}")
-    } else if let Some(rest) = key.strip_prefix("decoder.head.2.") {
-        format!("decoder.conv_out.{rest}")
-    } else {
-        rename_residual_key(key)
-    }
-}
+pub use gen_core_family::anima_vae::convert_vae_key;
 
 /// The dtype every Anima VAE tensor is materialized at: f32 (the qwen-image golden convention —
 /// the denoised latents are f32 and this avoids a mixed-dtype conv), **not** the DiT's bf16.
@@ -132,7 +70,7 @@ fn original_vae_builder(
 ) -> Result<VarBuilder<'static>> {
     remap_file_var_builder(path, LOAD_DTYPE, device, |key, _| {
         Ok(if select(key) {
-            vec![SourceView::Whole(convert_vae_key(key))]
+            vec![SourceView::Whole(convert_vae_key(key)?)]
         } else {
             Vec::new()
         })
@@ -160,7 +98,7 @@ mod tests {
             "post_quant_conv.weight",
         ] {
             assert!(is_decoder_key(key), "{key} is read by the decoder");
-            let converted = convert_vae_key(key);
+            let converted = convert_vae_key(key).unwrap();
             assert!(
                 converted.starts_with("decoder.") || converted.starts_with("post_quant_conv."),
                 "{key} -> {converted}"
@@ -180,50 +118,56 @@ mod tests {
 
     #[test]
     fn convert_vae_key_examples() {
-        assert_eq!(convert_vae_key("conv1.weight"), "quant_conv.weight");
-        assert_eq!(convert_vae_key("conv2.bias"), "post_quant_conv.bias");
         assert_eq!(
-            convert_vae_key("encoder.conv1.weight"),
+            convert_vae_key("conv1.weight").unwrap(),
+            "quant_conv.weight"
+        );
+        assert_eq!(
+            convert_vae_key("conv2.bias").unwrap(),
+            "post_quant_conv.bias"
+        );
+        assert_eq!(
+            convert_vae_key("encoder.conv1.weight").unwrap(),
             "encoder.conv_in.weight"
         );
         assert_eq!(
-            convert_vae_key("decoder.conv1.bias"),
+            convert_vae_key("decoder.conv1.bias").unwrap(),
             "decoder.conv_in.bias"
         );
         assert_eq!(
-            convert_vae_key("encoder.head.0.gamma"),
+            convert_vae_key("encoder.head.0.gamma").unwrap(),
             "encoder.norm_out.gamma"
         );
         assert_eq!(
-            convert_vae_key("encoder.head.2.weight"),
+            convert_vae_key("encoder.head.2.weight").unwrap(),
             "encoder.conv_out.weight"
         );
         assert_eq!(
-            convert_vae_key("decoder.head.0.gamma"),
+            convert_vae_key("decoder.head.0.gamma").unwrap(),
             "decoder.norm_out.gamma"
         );
         // encoder downsample resnet: flat index preserved, residual leaf renamed.
         assert_eq!(
-            convert_vae_key("encoder.downsamples.0.residual.2.weight"),
+            convert_vae_key("encoder.downsamples.0.residual.2.weight").unwrap(),
             "encoder.down_blocks.0.conv1.weight"
         );
         // decoder upsample: index 3 is the upsampler resample conv.
         assert_eq!(
-            convert_vae_key("decoder.upsamples.3.resample.1.weight"),
+            convert_vae_key("decoder.upsamples.3.resample.1.weight").unwrap(),
             "decoder.up_blocks.0.upsamplers.0.resample.1.weight"
         );
         // decoder upsample resnet: index 0 → block 0, resnet 0.
         assert_eq!(
-            convert_vae_key("decoder.upsamples.0.residual.0.gamma"),
+            convert_vae_key("decoder.upsamples.0.residual.0.gamma").unwrap(),
             "decoder.up_blocks.0.resnets.0.norm1.gamma"
         );
         // mid-block attention (fused to_qkv is preserved — candle QwenVae reads to_qkv/proj).
         assert_eq!(
-            convert_vae_key("decoder.middle.1.to_qkv.weight"),
+            convert_vae_key("decoder.middle.1.to_qkv.weight").unwrap(),
             "decoder.mid_block.attentions.0.to_qkv.weight"
         );
         assert_eq!(
-            convert_vae_key("decoder.middle.0.residual.0.gamma"),
+            convert_vae_key("decoder.middle.0.residual.0.gamma").unwrap(),
             "decoder.mid_block.resnets.0.norm1.gamma"
         );
     }

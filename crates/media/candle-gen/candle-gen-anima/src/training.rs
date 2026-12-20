@@ -519,9 +519,8 @@ impl AnimaTrainer {
         // Epic 2123 E7: the depth-anchoring models count against the device budget (no-op with
         // nothing enabled), BEFORE any load or caching.
         if candle_gen_perceptual::any_aux_loss(cfg) {
-            let dit_path = resolve_split_files(&self.source)?
-                .join("diffusion_models")
-                .join(Variant::Base.dit_filename());
+            let root = resolve_split_files(&self.source)?;
+            let dit_path = crate::loader::dit_path_for(&self.source, &root, Variant::Base);
             let base = std::fs::metadata(&dit_path)
                 .map_err(|e| {
                     CandleError::Msg(format!("{LABEL}: stat {}: {e}", dit_path.display()))
@@ -547,6 +546,7 @@ impl AnimaTrainer {
             vae,
             tokenizers,
             dtype,
+            ..
         } = components;
         drop(vae);
         let root = resolve_split_files(&self.source)?;
@@ -718,7 +718,7 @@ impl AnimaTrainer {
             let (sigma, aux) = plan_sigma(&sample, shifted_sigma(cfg, step))?;
             let noise = flow_match::sample_noise(
                 x0.dims(),
-                flow_match::noise_seed(cfg.seed, step),
+                gen_core_train::anima_noise_seed(cfg.seed, step),
                 device,
             )?;
             let (losses_total, grads) = if cfg.gradient_checkpointing || residency.is_streamed() {

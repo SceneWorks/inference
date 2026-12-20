@@ -63,9 +63,27 @@ pub fn schedule_updates(steps: u32, grad_accum: u32, warmup_steps: u32) -> (u32,
     (total, warmup.min(total.saturating_sub(1)))
 }
 
+/// Number of newly accumulated micro-steps at a scheduled or terminal optimizer flush.
+/// A resume checkpoint contains the optimizer and factors, but not prior unflushed gradients.
+/// The first resumed flush must divide by only the gradients actually available.
+pub fn actual_accumulation_window(step: u32, resume_step: u32, accumulation: u32) -> u32 {
+    let accumulation = accumulation.max(1);
+    let nominal = step.saturating_sub(1) % accumulation + 1;
+    nominal.min(step.saturating_sub(resume_step))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumed_first_flush_uses_only_new_gradients() {
+        assert_eq!(actual_accumulation_window(3, 2, 3), 1);
+        assert_eq!(actual_accumulation_window(6, 2, 3), 3);
+        assert_eq!(actual_accumulation_window(8, 2, 3), 2);
+        assert_eq!(actual_accumulation_window(8, 7, 3), 1);
+        assert_eq!(actual_accumulation_window(7, 7, 3), 0);
+    }
 
     #[test]
     fn constant_is_flat_and_warmup_ramps() {

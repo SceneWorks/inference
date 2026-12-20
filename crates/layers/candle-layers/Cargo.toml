@@ -30,7 +30,7 @@ thiserror = { workspace = true }
 tracing = "0.1"
 serde_json = { workspace = true }
 safetensors = "0.7"
-half = "2"
+half = { workspace = true }
 rayon = "1"
 
 [dev-dependencies]

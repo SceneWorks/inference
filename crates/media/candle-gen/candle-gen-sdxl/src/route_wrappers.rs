@@ -710,8 +710,8 @@ impl Generator for SdxlIpAdapterGenerator {
         let defaults = IpAdapterSdxlRequest::default();
         let steps = request.steps.map(|s| s as usize).unwrap_or(defaults.steps);
         let guidance = request.guidance.unwrap_or(defaults.guidance);
-        let ip_adapter_scale =
-            resolve_strength(strength, request.strength, defaults.ip_adapter_scale);
+        // Reference strength controls the IP image prompt. Request strength belongs to img2img.
+        let ip_adapter_scale = strength.unwrap_or(defaults.ip_adapter_scale);
         let base_seed = request.seed.unwrap_or(0);
         let nag = self.descriptor.capabilities.resolve_nag(request)?.cloned();
         let mut model = self.model.borrow_mut();

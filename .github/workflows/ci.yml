@@ -247,6 +247,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Validate normalized workspace
         run: ./scripts/check-workspace.py
+      # SW-3785: keep the audited native providers free of unused direct dependencies.
+      - name: Check audited dependencies
+        run: |
+          cargo install --locked --version 0.9.2 cargo-machete
+          cargo machete --with-metadata crates/media/candle-gen/candle-gen-{flux2,flux,wan,scail2,qwen-image,z-image,pid}
       # sc-19556. A RATCHET against scripts/clock_assertions_baseline.txt, not a zero-gate: the
       # residual clock-bound assertions are real and tracked, and a gate demanding zero would be
       # switched off within a week. This reds only when a file's count RISES or a newly flagged
