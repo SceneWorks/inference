@@ -93,7 +93,7 @@ impl CargoFixture {
                 .append(true)
                 .open(root.join("Cargo.lock"))
                 .unwrap(),
-            "\n# git+https://github.com/michaeltrefry/mlx-rs?rev={MLX_REVISION}#{MLX_REVISION}"
+            "\n# git+https://github.com/SceneWorks/mlx-rs?rev={MLX_REVISION}#{MLX_REVISION}"
         )
         .unwrap();
 

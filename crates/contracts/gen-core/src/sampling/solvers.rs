@@ -302,7 +302,7 @@ impl<L: LatentOps> Sampler<L> for Dpmpp2m {
                 last_h
             };
             let denoised_d = match (&old_x0, prev_h) {
-                (Some(old), Some(h_last)) => {
+                (Some(old), Some(h_last)) if h != 0.0 && h_last != 0.0 => {
                     let r = h_last / h;
                     // denoised_d = (1 + 1/(2r))·x0 − (1/(2r))·old_x0
                     let a = 1.0 + 1.0 / (2.0 * r);
@@ -530,11 +530,33 @@ impl<L: LatentOps> Sampler<L> for UniPc {
             let x0 = denoise(&x, sigma)?;
             state.record_primary_estimate_if_targeted(i, sigma, &x0);
 
+            if is_terminal(sigma) {
+                // A zero-leading or repeated zero node has no valid integration interval.
+                x = x0;
+                prev_x0 = None;
+                last_sample = None;
+                prev_sigmas = [Some(sigma), prev_sigmas[0]];
+                history_steps += 1;
+                ops.observe_solver(SolverObservation::update(
+                    Solver::UniPc,
+                    i,
+                    sigma,
+                    s_next,
+                    &x,
+                    true,
+                    false,
+                ));
+                if s_next == 0.0 {
+                    break;
+                }
+                continue;
+            }
             let prev_sigma = if i > 0 {
                 Some(sigmas[i - 1])
             } else {
                 prev_sigmas[0]
-            };
+            }
+            .filter(|s| !is_terminal(*s));
 
             // Corrector: refine x_i (predicted at step i-1) using the fresh x0_i. Order-2 corrector
             // is the trapezoidal blend 0.5·(x0_{i-1} + x0_i).
@@ -568,7 +590,9 @@ impl<L: LatentOps> Sampler<L> for UniPc {
             let h = t_next - t;
             let phi = (s_next / sigma) - 1.0; // expm1(−h)
             let mut x_next = ops.axpy(s_next / sigma, &x, -phi, &x0)?;
-            if let (Some(prev), Some(s_prev)) = (&prev_x0, prev_sigma) {
+            if let (Some(prev), Some(s_prev)) =
+                (&prev_x0, prev_sigma.filter(|s| h != 0.0 && lambda(*s) != t))
+            {
                 let r = (lambda(s_prev) - t) / h; // (λ_{i-1} − λ_i)/h
                 let d1 = ops.axpy((1.0 / r) as f32, prev, (-1.0 / r) as f32, &x0)?; // (x0_{i-1}−x0_i)/r
                 x_next = ops.axpy(1.0, &x_next, -phi * 0.5, &d1)?;
@@ -849,7 +873,9 @@ impl<L: LatentOps> Sampler<L> for ErSde {
             };
 
             if stage_used >= 2 {
-                if let (Some(old), Some(sp1)) = (old_denoised.as_ref(), s_prev1) {
+                if let (Some(old), Some(sp1)) =
+                    (old_denoised.as_ref(), s_prev1.filter(|s| sigma != *s))
+                {
                     let dt = lam_t - lam_s; // < 0 (σ descends)
                     let step = -dt / NUM_INTEGRATION_POINTS as f64; // > 0
                                                                     // 200-point Riemann integrals over [σ_{i+1}, σ_i): λ_pos[k] = σ_{i+1} + k·step.
@@ -884,7 +910,9 @@ impl<L: LatentOps> Sampler<L> for ErSde {
                     );
 
                     if stage_used >= 3 {
-                        if let (Some(old_d), Some(sp2)) = (old_denoised_d.as_ref(), s_prev2) {
+                        if let (Some(old_d), Some(sp2)) =
+                            (old_denoised_d.as_ref(), s_prev2.filter(|s| sigma != *s))
+                        {
                             // Stage 3: denoised_u = (denoised_d − old_denoised_d)/((σ_i − σ_{i-2})/2);
                             //          x += (dt²/2 + s_u·φ(σ_{i+1}))·denoised_u.
                             let inv_u = 1.0 / ((lam_s - sp2 as f64) / 2.0);
@@ -909,6 +937,8 @@ impl<L: LatentOps> Sampler<L> for ErSde {
                         }
                     }
                     old_denoised_d = Some(denoised_d);
+                } else {
+                    old_denoised_d = None;
                 }
             }
 
@@ -1041,7 +1071,9 @@ impl<L: LatentOps> Sampler<L> for Dpmpp2mSde {
             let coeff_d = (-(-h_eta).exp_m1()) as f32; // 1 − e^{−h_eta}
             let mut x_next = ops.axpy(coeff_x, &x, coeff_d, &x0)?;
             // Midpoint 2nd-order correction once a previous denoised estimate exists.
-            if let (Some(old), Some(hl)) = (&old_denoised, h_last) {
+            if let (Some(old), Some(hl)) =
+                (&old_denoised, h_last.filter(|hl| h != 0.0 && *hl != 0.0))
+            {
                 let r = hl / h; // h_last / h
                 let c = (0.5 * (-(-h_eta).exp_m1()) / r) as f32;
                 let diff = ops.axpy(1.0, &x0, -1.0, old)?; // x0 − old_x0
@@ -1386,7 +1418,8 @@ impl Solver {
             };
             let aliases = match self {
                 Self::Dpmpp2m | Self::ErSde | Self::Dpmpp2mSde => terminal || next == 0.0,
-                Self::UniPc | Self::Lcm => next == 0.0,
+                Self::UniPc => terminal || next == 0.0,
+                Self::Lcm => next == 0.0,
                 _ => terminal,
             };
             out.push(SolverEpoch {
@@ -1399,7 +1432,7 @@ impl Solver {
                 previous_sample: sample,
                 outer_owners: 0,
                 correction_order,
-                corrector_after_callback: self == Self::UniPc && old && sample,
+                corrector_after_callback: self == Self::UniPc && !terminal && old && sample,
                 state_aliases_denoised_after_step: aliases,
             });
             if !terminal && next != 0.0 {
@@ -1437,8 +1470,12 @@ impl Solver {
                 Self::ErSde => {
                     old = true;
                     if correction_order >= 2 {
-                        derivative = true;
+                        derivative = i > 0 && sigmas[i - 1] != sigma;
                     }
+                }
+                Self::UniPc if terminal => {
+                    old = false;
+                    sample = false;
                 }
                 Self::UniPc if next != 0.0 => {
                     old = true;

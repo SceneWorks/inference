@@ -683,7 +683,7 @@ impl TokenEmbedding {
                     __model_proof_output!(embed(weight, input_ids))?
                 } else {
                     let ids_on_w = input_ids.to_device(weight.device())?;
-                    embed(weight, &ids_on_w)?
+                    __model_proof_output!(embed(weight, &ids_on_w))?
                 };
                 if !e.device().same_device(target_device) {
                     e = e.to_device(target_device)?;
@@ -698,7 +698,7 @@ impl TokenEmbedding {
                     __model_proof_output!(inner.forward(input_ids))?
                 } else {
                     let ids_on_w = input_ids.to_device(inner.device())?;
-                    inner.forward(&ids_on_w)?
+                    __model_proof_output!(inner.forward(&ids_on_w))?
                 };
                 if !e.device().same_device(target_device) {
                     e = e.to_device(target_device)?;
@@ -7063,6 +7063,89 @@ mod training_precision_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(feature = "cuda")]
+    fn assert_moved_embedding_gather(
+        embedding: TokenEmbedding,
+        ids: &Tensor,
+        target: &Device,
+        expected: &[f32],
+    ) {
+        let gathered = embedding.forward(ids, DType::F32, target).unwrap();
+        assert!(gathered.device().same_device(target));
+        assert_eq!(
+            gathered
+                .flatten_all()
+                .unwrap()
+                .to_device(&Device::Cpu)
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap(),
+            expected
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "model inference; explicit model workflow only"]
+    fn dense_embedding_moved_ids_report_the_actual_gather_device() {
+        let cuda = crate::device::new_cuda_for_test().expect("CUDA proof requires CUDA device");
+        let table = Tensor::from_vec(vec![1f32, 2., 3., 4.], (2, 2), &Device::Cpu).unwrap();
+        let cpu_ids = Tensor::from_vec(vec![1u32], (1, 1), &Device::Cpu).unwrap();
+        let cuda_ids = cpu_ids.to_device(&cuda).unwrap();
+        assert_moved_embedding_gather(
+            TokenEmbedding::Dense(table.clone()),
+            &cuda_ids,
+            &cuda,
+            &[3., 4.],
+        );
+        assert_moved_embedding_gather(
+            TokenEmbedding::Dense(table.to_device(&cuda).unwrap()),
+            &cpu_ids,
+            &Device::Cpu,
+            &[3., 4.],
+        );
+        #[cfg(feature = "model-inference-proof")]
+        println!("MODEL_INFERENCE_BODY_COMPLETED models::llama::tests::dense_embedding_moved_ids_report_the_actual_gather_device");
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "model inference; explicit model workflow only"]
+    fn q8_embedding_moved_ids_report_the_actual_gather_device() {
+        use crate::primitives::quant::{to_ggml_block_tensor, Q8RowEmbedding};
+        use candle_core::quantized::{GgmlDType, QTensor};
+        let cuda = crate::device::new_cuda_for_test().expect("CUDA proof requires CUDA device");
+        let table = Tensor::from_vec(
+            (0..64).map(|i| i as f32 / 64.).collect::<Vec<_>>(),
+            (2, 32),
+            &Device::Cpu,
+        )
+        .unwrap();
+        let qt = QTensor::quantize(&table, GgmlDType::Q8_0).unwrap();
+        let stored = to_ggml_block_tensor(&qt).unwrap();
+        let cpu_ids = Tensor::from_vec(vec![1u32], (1, 1), &Device::Cpu).unwrap();
+        let cuda_ids = cpu_ids.to_device(&cuda).unwrap();
+        let expected = qt
+            .dequantize(&Device::Cpu)
+            .unwrap()
+            .get(1)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        for (weight_device, ids, target) in [
+            (&Device::Cpu, &cuda_ids, &cuda),
+            (&cuda, &cpu_ids, &Device::Cpu),
+        ] {
+            let embedding = TokenEmbedding::Q8 {
+                inner: Q8RowEmbedding::from_stored("fixture", &stored, weight_device).unwrap(),
+                params: 64,
+            };
+            assert_moved_embedding_gather(embedding, ids, target, &expected);
+        }
+        #[cfg(feature = "model-inference-proof")]
+        println!("MODEL_INFERENCE_BODY_COMPLETED models::llama::tests::q8_embedding_moved_ids_report_the_actual_gather_device");
+    }
 
     /// sc-24441: a request's record names the attention its cached steps ran — the length-aware
     /// decode attention whenever the model's device positions are active (the static cache that

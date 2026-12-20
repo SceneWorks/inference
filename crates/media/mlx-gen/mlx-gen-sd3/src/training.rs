@@ -562,12 +562,7 @@ impl Sd3LoraTrainer {
             cfg,
             &req.output_dir,
             &stem,
-            |meta| {
-                eprintln!(
-                    "[F-125] resuming from step {} (optimizer update {})",
-                    meta.step, meta.update_idx
-                )
-            },
+            |_| {},
         )?;
 
         // --- train loop ---

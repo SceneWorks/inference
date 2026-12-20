@@ -160,7 +160,7 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
                 ..Default::default()
             },
             sampling: candle_gen::gen_core::SamplingSurface {
-                samplers: vec!["unipc", "dpm++"],
+                samplers: vec!["uni_pc", "dpmpp_2m", "unipc", "dpm++"],
                 supports_guidance: true,
                 ..Default::default()
             },
@@ -229,7 +229,7 @@ pub(crate) fn route() -> candle_gen::gen_core::RouteRecord {
         defaults: candle_gen::gen_core::RouteDefaults {
             steps: Some(DEFAULT_STEPS),
             guidance: Some(DEFAULT_GUIDANCE),
-            sampler: Some("unipc"),
+            sampler: Some("uni_pc"),
             ..Default::default()
         },
         bindings,
@@ -2640,7 +2640,14 @@ mod tests {
         assert!(d.capabilities.accepts(ConditioningKind::Mask));
         assert!(d.capabilities.accepts(ConditioningKind::ControlClip));
         assert!(!d.capabilities.accepts(ConditioningKind::MultiReference));
-        assert!(d.capabilities.samplers.contains(&"unipc"));
+        assert_eq!(
+            d.capabilities.samplers,
+            ["uni_pc", "dpmpp_2m", "unipc", "dpm++"]
+        );
+        assert_eq!(Sampler::parse(Some("uni_pc")), Sampler::UniPC);
+        assert_eq!(Sampler::parse(Some("dpmpp_2m")), Sampler::Dpmpp2m);
+        // Keep the historical Candle alias behavior for saved requests.
+        assert_eq!(Sampler::parse(Some("dpm++")), Sampler::UniPC);
         assert_eq!(
             d.capabilities.size_floor.explicit_size_multiple(),
             Some(DIM_ALIGN)

@@ -284,8 +284,35 @@ pub fn align_face_512(
     warp_affine(src, in_h, in_w, &m, 512, 512, FACEXLIB_BORDER_RGB)
 }
 
+/// Pack the shared normalized, interleaved ArcFace crop data. Validate every crop before allocation
+/// so malformed direct API inputs return a typed error on all native backends.
+pub fn arcface_rgb_data(crops: &[Vec<u8>]) -> Result<Vec<f32>> {
+    const CROP_BYTES: usize = 112 * 112 * 3;
+    for (index, crop) in crops.iter().enumerate() {
+        if crop.len() != CROP_BYTES {
+            return Err(Error::Msg(format!(
+                "arcface crop {index} has {} bytes; expected {CROP_BYTES} (112x112x3)",
+                crop.len()
+            )));
+        }
+    }
+    Ok(crops
+        .iter()
+        .flatten()
+        .map(|&v| (v as f32 - 127.5) / 127.5)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn malformed_arcface_crops_fail_before_tensor_construction() {
+        assert!(super::arcface_rgb_data(&[vec![0; 3]]).is_err());
+        let values = super::arcface_rgb_data(&[vec![255; 112 * 112 * 3]]).unwrap();
+        assert_eq!(values.len(), 112 * 112 * 3);
+        assert!(values.iter().all(|&v| v == 1.0));
+    }
+
     use super::*;
 
     /// The similarity solver must agree with skimage on a known transform: map the template by a

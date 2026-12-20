@@ -42,7 +42,7 @@ sha2 = { workspace = true }
 tracing = "0.1"
 # bf16 / f16 element types for the fused Prism rotation's CUDA buffers (sc-24440); the CUDA
 # operator tests encode fixture scales as IEEE f16 bytes. Same version candle-core resolves.
-half = "2"
+half = { workspace = true }
 
 [dev-dependencies]
 # Run the registered LlamaProvider through the backend-neutral contract checks.

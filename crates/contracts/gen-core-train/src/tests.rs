@@ -1424,3 +1424,12 @@ fn trainer_load_overlays_are_typed_refusals() {
         }
     }
 }
+
+#[test]
+fn anima_noise_seed_separates_adjacent_runs_and_steps() {
+    let keys: std::collections::HashSet<_> = (1..=4)
+        .flat_map(|seed| (1..=8).map(move |step| crate::anima_noise_seed(seed, step)))
+        .collect();
+    assert_eq!(keys.len(), 32);
+    assert_eq!(crate::anima_noise_seed(9, 3), crate::anima_noise_seed(9, 3));
+}

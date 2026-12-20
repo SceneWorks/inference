@@ -118,6 +118,15 @@ pub(crate) fn resolve_split_files(source: &WeightsSource) -> Result<PathBuf> {
     }
 }
 
+/// Resolve the exact DiT checkpoint named by a File source; directory sources select the variant's
+/// canonical checkpoint. Sibling text and VAE files still come from `split_files`.
+pub(crate) fn dit_path_for(source: &WeightsSource, root: &Path, variant: Variant) -> PathBuf {
+    match source {
+        WeightsSource::File(file) => file.clone(),
+        WeightsSource::Dir(_) => root.join("diffusion_models").join(variant.dit_filename()),
+    }
+}
+
 /// Per-component on-disk footprint (sc-10894) for the MLX fit-gate's staged-residency split. Anima nests
 /// its components under a resolved `split_files/` root ([`resolve_split_files`]), NOT directly under
 /// `spec.weights`: the Qwen3-0.6B text encoder in `text_encoders/`, the Cosmos DiT in
@@ -133,12 +142,16 @@ pub(crate) fn component_footprint(
     spec: &mlx_gen::LoadSpec,
 ) -> mlx_gen::gen_core::Result<mlx_gen::PerComponentBytes> {
     let root = resolve_split_files(&spec.weights)?;
-    Ok(mlx_gen::PerComponentBytes::from_root_subdirs(
+    let mut footprint = mlx_gen::PerComponentBytes::from_root_subdirs(
         &root,
         &["text_encoders"],
         &["diffusion_models"],
         &["vae"],
-    ))
+    );
+    if let WeightsSource::File(file) = &spec.weights {
+        footprint.dit = mlx_gen::gen_core::safetensors_path_bytes(file);
+    }
+    Ok(footprint)
 }
 
 /// The assembled Anima components for one variant.
@@ -246,7 +259,7 @@ pub fn load_heavy_phase_with_stream(
     streamable: bool,
 ) -> Result<(CosmosDiT, AnimaTextConditioner, QwenVae)> {
     let root = resolve_split_files(source)?;
-    let dit_path = root.join("diffusion_models").join(variant.dit_filename());
+    let dit_path = dit_path_for(source, &root, variant);
     if !dit_path.is_file() {
         return Err(Error::Msg(format!(
             "anima: DiT file not found: {}",
@@ -377,7 +390,7 @@ pub fn load_conditioning_at_dtype(
     let root = resolve_split_files(source)?;
 
     // Conditioner: bundled in the DiT file under `{prefix}.llm_adapter.*`. Cast only those keys.
-    let dit_path = root.join("diffusion_models").join(variant.dit_filename());
+    let dit_path = dit_path_for(source, &root, variant);
     if !dit_path.is_file() {
         return Err(Error::Msg(format!(
             "anima: DiT file not found: {}",
@@ -408,4 +421,23 @@ pub fn load_conditioning_at_dtype(
     te_weights.materialize_accessed()?;
 
     Ok((text_encoder, conditioner))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn explicit_dit_file_is_preserved() {
+        let root = std::path::PathBuf::from("split_files");
+        let custom = root.join("diffusion_models/custom-finetune.safetensors");
+        assert_eq!(
+            dit_path_for(&WeightsSource::File(custom.clone()), &root, Variant::Base),
+            custom
+        );
+        assert_eq!(
+            dit_path_for(&WeightsSource::Dir(root.clone()), &root, Variant::Base),
+            root.join("diffusion_models")
+                .join(Variant::Base.dit_filename())
+        );
+    }
 }

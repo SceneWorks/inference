@@ -1815,7 +1815,7 @@ fn metal_device() -> Result<String, String> {
 fn mlx_revision(lockfile: &Path) -> Result<String, String> {
     let lock = fs::read_to_string(lockfile)
         .map_err(|error| format!("read {}: {error}", lockfile.display()))?;
-    let marker = "git+https://github.com/michaeltrefry/mlx-rs?rev=";
+    let marker = "git+https://github.com/SceneWorks/mlx-rs?rev=";
     let source = lock
         .lines()
         .find(|line| line.contains(marker))

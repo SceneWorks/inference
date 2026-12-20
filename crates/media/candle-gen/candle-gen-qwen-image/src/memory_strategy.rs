@@ -659,7 +659,8 @@ fn validate_edit_route(context: &MemoryRunContext, has_adapters: bool) -> gen_co
     }
     if context.geometry.batch != 1
         || context.geometry.frames != 1
-        || !(1..=5).contains(&context.geometry.reference_count)
+        || !(1..=gen_core_family::qwen_image_edit::MAX_EDIT_REFERENCES as u32)
+            .contains(&context.geometry.reference_count)
         || !context.has_reference
     {
         return Err(gen_core::Error::Unsupported(format!(

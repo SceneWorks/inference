@@ -254,7 +254,7 @@ fn merge_module(
     // too — keeps one code path per tier rather than two divergent ones; on an unquantized base a
     // residual and a merged delta are the same arithmetic.
     match (&parts.down, &parts.up) {
-        (Some(_), Some(_)) => report.deferred_low_rank += 1,
+        (Some(_), Some(_)) => {}
         (None, None) => {}
         _ => {
             // An orphan low-rank factor (its partner targeted a non-LoRA key) — surface it here
@@ -264,46 +264,65 @@ fn merge_module(
         }
     }
 
-    // --- full-rank weight delta (`.diff`, @ strength) ---
+    // Validate the whole full-rank module before constructing or inserting either result.
+    let invalid = |target: String, skipped: &mut Vec<String>| -> Result<()> {
+        if parts.down.is_some() && parts.up.is_some() {
+            // The residual pass cannot skip a malformed hybrid's low-rank part independently.
+            return Err(Error::Msg(format!(
+                "scail2 diff-patch: incompatible hybrid module {stem} ({target})"
+            )));
+        }
+        skipped.push(target);
+        Ok(())
+    };
     if let Some(diff) = &parts.diff {
         if packed {
-            // Nothing can carry this: a dense delta cannot fold into packed u32 weights, and a
-            // full-rank `.diff` has no low-rank factor for the residual pass to install instead.
-            // Applying the rest of the file would ship a silently partial patch, so this is fatal
-            // (raised together for every affected target by `report_outcome`). The lightx2v
-            // lightning file never reaches here: its full-rank targets are the qk-norms, `norm3`,
-            // `head.head`, `img_emb.proj.{0,4}` and every Linear bias, all of which stay dense
-            // BF16 in the q4/q8 tiers — only the 2-D block projections are packed, and those carry
-            // low-rank factors.
             report.blocked_packed_diff.push(stem.to_string());
             return Ok(());
         }
         if diff.shape() != base_w.shape() {
-            report.skipped_cross_arch.push(stem.to_string());
-            return Ok(()); // cross-arch (e.g. patch_embedding in_dim 36 vs 20) — skip whole module.
+            return invalid(stem.to_string(), &mut report.skipped_cross_arch);
         }
-        let d = multiply(&f32a(diff)?, scalar(strength))?;
-        let merged = add(&f32a(&base_w)?, &d)?.as_dtype(base_w.dtype())?;
+    }
+    let bias = if let Some(diff_b) = &parts.diff_b {
+        let bkey = format!("{stem}.bias");
+        let Some(base_b) = w.get(&bkey).cloned() else {
+            return invalid(bkey, &mut report.skipped_unmatched);
+        };
+        if diff_b.shape() != base_b.shape() {
+            return invalid(bkey, &mut report.skipped_cross_arch);
+        }
+        Some((bkey, base_b, diff_b))
+    } else {
+        None
+    };
+    let merged_weight = parts
+        .diff
+        .as_ref()
+        .map(|diff| -> Result<Array> {
+            let delta = multiply(&f32a(diff)?, scalar(strength))?;
+            Ok(add(&f32a(&base_w)?, &delta)?.as_dtype(base_w.dtype())?)
+        })
+        .transpose()?;
+    let merged_bias = bias
+        .map(|(bkey, base_b, diff_b)| -> Result<(String, Array)> {
+            let delta = multiply(&f32a(diff_b)?, scalar(strength))?;
+            let merged = add(&f32a(&base_b)?, &delta)?.as_dtype(base_b.dtype())?;
+            Ok((bkey, merged))
+        })
+        .transpose()?;
+    if parts.down.is_some() && parts.up.is_some() {
+        report.deferred_low_rank += 1;
+    }
+    if let Some(merged) = merged_weight {
         w.insert(wkey, merged);
         report.merged_weights += 1;
     }
-
-    // --- bias delta (`.diff_b`, @ strength) ---
-    if let Some(diff_b) = &parts.diff_b {
-        let bkey = format!("{stem}.bias");
-        let Some(base_b) = w.get(&bkey).cloned() else {
-            report.skipped_unmatched.push(bkey);
-            return Ok(());
-        };
-        if diff_b.shape() != base_b.shape() {
-            report.skipped_cross_arch.push(bkey);
-            return Ok(());
-        }
-        let bd = multiply(&f32a(diff_b)?, scalar(strength))?;
-        let merged = add(&f32a(&base_b)?, &bd)?.as_dtype(base_b.dtype())?;
+    if let Some((bkey, merged)) = merged_bias {
         w.insert(bkey, merged);
         report.merged_biases += 1;
     }
+
     Ok(())
 }
 
@@ -760,6 +779,40 @@ mod tests {
                 "{k} must be ~unchanged at strength 0"
             );
         }
+    }
+
+    #[test]
+    fn incompatible_bias_skips_the_valid_weight_delta_together() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut weights = synthetic_dit(&tmp);
+        let stem = "blocks.0.self_attn.q";
+        let wkey = format!("{stem}.weight");
+        let bkey = format!("{stem}.bias");
+        let original_w = weights.require(&wkey).unwrap().clone();
+        let original_b = weights.require(&bkey).unwrap().clone();
+        let parts = Parts {
+            diff: Some(f32(vec![0.1; original_w.size()], original_w.shape())),
+            diff_b: Some(f32(vec![0.2; 1], &[1])),
+            ..Default::default()
+        };
+        let mut report = DiffPatchReport::default();
+        merge_module(&mut weights, stem, &parts, 1.0, &mut report).unwrap();
+        assert_eq!((report.merged_weights, report.merged_biases), (0, 0));
+        assert_eq!(report.skipped_cross_arch, vec![bkey.clone()]);
+        assert!(
+            mlx_rs::ops::eq(weights.require(&wkey).unwrap(), &original_w)
+                .unwrap()
+                .all(None)
+                .unwrap()
+                .item::<bool>()
+        );
+        assert!(
+            mlx_rs::ops::eq(weights.require(&bkey).unwrap(), &original_b)
+                .unwrap()
+                .all(None)
+                .unwrap()
+                .item::<bool>()
+        );
     }
 
     #[test]

@@ -38,7 +38,7 @@ use crate::config::NeoChatConfig;
 use crate::distill::{resolve_distill_lora, DISTILL_MERGED_MARKER};
 use crate::loader::{check_coverage, load_raw_with_companion};
 use crate::qwen3::NagGuide;
-use crate::t2i::{request_phase_bounds, StepReporter, T2iModel, T2iOptions};
+use crate::t2i::{StepReporter, T2iModel, T2iOptions};
 use crate::text::load_tokenizer;
 use gen_core_family::sensenova_u1::sensenova_u1_nag_capability;
 use mlx_gen::weights::Weights;
@@ -1093,10 +1093,9 @@ impl SenseNova {
             // denoise step (Kolors/SDXL semantics), not the image index as the old single tick did.
             // The request's two phase boundaries are opened once each — by the first image's loop
             // and the last image's loop — not once per image (sc-22738).
-            let (opens_denoise, opens_decode) = request_phase_bounds(i, req.count);
-            let reporter = StepReporter::new(&req.cancel, on_progress)
-                .with_phase_bounds(opens_denoise, opens_decode)
-                .with_prompt_encoding();
+            let reporter =
+                StepReporter::for_request_image(&req.cancel, on_progress, i, req.count, steps)
+                    .with_prompt_encoding();
             let out = mlx_gen::image_execution::with_primary_seed(opts.seed, || -> Result<_> {
                 Ok(if references.is_empty() {
                     self.model.generate_guided(
@@ -1213,7 +1212,7 @@ fn validate_dims_and_steps(id: &str, req: &GenerationRequest) -> Result<()> {
 /// [`gen_core_family::sensenova_u1::source_image_size`], the one the NAG price reads.
 fn image_to_chw01(img: &Image) -> Result<Array> {
     let (in_w, in_h) = (img.width as i32, img.height as i32);
-    let (out_h, out_w) = gen_core_family::sensenova_u1::source_image_size(img.width, img.height);
+    let (out_h, out_w) = gen_core_family::sensenova_u1::source_image_size(img.width, img.height)?;
     // Resize (bicubic, PIL-faithful) → f32 HWC in [0,255].
     let hwc = resize_bicubic_u8(
         &img.pixels,
@@ -1650,7 +1649,7 @@ mod tests {
         // The encode resizes a 64² source to the 512² floor the price reads.
         let encoded = image_to_chw01(&source(64)).unwrap();
         assert_eq!(encoded.shape(), &[3, 512, 512]);
-        assert_eq!(source_image_size(64, 64), (512, 512));
+        assert_eq!(source_image_size(64, 64).unwrap(), (512, 512));
     }
 
     /// A reserved marker in the stored NAG negative prompt is refused only when NAG is active.

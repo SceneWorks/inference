@@ -29,9 +29,44 @@ pub fn caption_text_token_bound(text: &str) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
+/// Bound FLUX.2-dev's expensive caption-upsample prefill to four times the ordinary 512-token
+/// prompt window. The image turn, including its row separators, counts toward this same limit.
+pub const FLUX2_UPSAMPLE_MAX_INPUT_TOKENS: usize = 2048;
+
+/// Validate the actual rendered-token count before image-token expansion or learned embedding.
+pub fn validate_flux2_upsample_tokens(
+    text_tokens: usize,
+    merged_grid: Option<(usize, usize)>,
+) -> gen_core::Result<()> {
+    let total = match merged_grid {
+        Some((h, w)) if h > 0 && w > 0 && text_tokens > 0 => w
+            .checked_add(1)
+            .and_then(|row| h.checked_mul(row))
+            .and_then(|image| (text_tokens - 1).checked_add(image)),
+        Some(_) => None,
+        None => Some(text_tokens),
+    };
+    if total.is_none_or(|n| n > FLUX2_UPSAMPLE_MAX_INPUT_TOKENS) {
+        return Err(gen_core::Error::Msg(format!(
+            "flux2 caption upsample: rendered input exceeds the {FLUX2_UPSAMPLE_MAX_INPUT_TOKENS}-token budget or has an invalid image grid"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flux2_prefill_budget_includes_image_rows_and_rejects_overflow() {
+        assert!(validate_flux2_upsample_tokens(2048, None).is_ok());
+        assert!(validate_flux2_upsample_tokens(2049, None).is_err());
+        assert!(validate_flux2_upsample_tokens(2048 - 2 * 4 + 1, Some((2, 3))).is_ok());
+        assert!(validate_flux2_upsample_tokens(2048 - 2 * 4 + 2, Some((2, 3))).is_err());
+        assert!(validate_flux2_upsample_tokens(10, Some((1, usize::MAX))).is_err());
+        assert!(validate_flux2_upsample_tokens(10, Some((0, 2))).is_err());
+    }
 
     #[test]
     fn ascii_counts_one_per_byte_and_other_utf8_three_per_byte() {

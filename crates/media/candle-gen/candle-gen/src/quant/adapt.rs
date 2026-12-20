@@ -278,40 +278,15 @@ mod tests {
     /// Test-side MLX Q4 packer (group 64): per-element 4-bit codes → u32 words (LSB-first nibbles).
     /// Returns `(wq [out, in/8] u32, scales [out, in/g], biases [out, in/g], affine grid [out, in])`.
     fn q4_packed(out_dim: usize, in_dim: usize) -> (Tensor, Tensor, Tensor, Vec<f32>) {
-        let dev = Device::Cpu;
-        let g = MLX_GROUP_SIZE;
-        let codes: Vec<u8> = (0..out_dim * in_dim)
-            .map(|i| ((i * 7 + i / 13) % 16) as u8)
-            .collect();
-        let gpr = in_dim / g;
-        let groups = out_dim * gpr;
-        // Small, BOUNDED scales/biases so the dequantized grid stays ~O(1). A large-magnitude grid
-        // makes `base.forward` huge, and the residual-isolation test (adapted − base) then recovers a
-        // tiny residual from a catastrophic f32 cancellation. Bounded via `% k` so it holds at any
-        // group count.
-        let scales: Vec<f32> = (0..groups)
-            .map(|gi| 0.01 * ((gi % 5) as f32 + 1.0))
-            .collect();
-        let biases: Vec<f32> = (0..groups).map(|gi| -0.03 * (gi % 7) as f32).collect();
-        let grid: Vec<f32> = (0..out_dim * in_dim)
-            .map(|i| {
-                let (row, col) = (i / in_dim, i % in_dim);
-                let gi = row * gpr + col / g;
-                scales[gi] * codes[i] as f32 + biases[gi]
-            })
-            .collect();
-        let words: Vec<u32> = codes
-            .chunks_exact(8)
-            .map(|c| {
-                c.iter()
-                    .enumerate()
-                    .fold(0u32, |acc, (i, &q)| acc | ((q as u32 & 0xF) << (4 * i)))
-            })
-            .collect();
-        let wq = Tensor::from_vec(words, (out_dim, in_dim / 8), &dev).unwrap();
-        let s = Tensor::from_vec(scales, (out_dim, gpr), &dev).unwrap();
-        let b = Tensor::from_vec(biases, (out_dim, gpr), &dev).unwrap();
-        (wq, s, b, grid)
+        // Bounded scales avoid cancellation when subtracting two large base outputs.
+        crate::testkit::q4_packed_with(
+            out_dim,
+            in_dim,
+            MLX_GROUP_SIZE,
+            |i| ((i * 7 + i / 13) % 16) as u8,
+            |i| 0.01 * ((i % 5) as f32 + 1.0),
+            |i| -0.03 * (i % 7) as f32,
+        )
     }
 
     /// A per-call unique suffix so parallel tests never share a temp file (`cargo test` runs threads in

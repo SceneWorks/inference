@@ -25,6 +25,7 @@ use gen_core::{
     render::video::{run_video_steps, VideoDenoisePhase, VideoStep},
     CancelFlag, Error, MemoryGeometry, NagCapability, NagVideoRows, NagWorkspace, Progress,
 };
+use std::path::Path;
 
 pub const LATENT_CHANNELS: u32 = 12;
 pub const MAX_SEQUENCE_LENGTH: usize = 256;
@@ -36,6 +37,24 @@ pub const DEFAULT_GUIDANCE: f32 = 4.5;
 /// Route default denoise steps of both providers.
 pub const DEFAULT_STEPS: u32 = 64;
 const DEFAULT_FRAMES: u32 = 19;
+
+/// Choose the official BF16 VAE checkpoint before either native backend compiles or loads
+/// its weight plan. The upstream directory also offers a complete FP32 checkpoint with
+/// overlapping tensor names. Converted bundles with their own filenames retain their
+/// existing directory-based loading path.
+pub fn vae_weight_source(root: &Path) -> gen_core::WeightsSource {
+    let directory = root.join("vae");
+    for name in [
+        "diffusion_pytorch_model.bf16.safetensors",
+        "diffusion_pytorch_model.safetensors",
+    ] {
+        let file = directory.join(name);
+        if file.is_file() {
+            return gen_core::WeightsSource::File(file);
+        }
+    }
+    gen_core::WeightsSource::Dir(directory)
+}
 
 /// AsymmDiT visual stream width (`24 heads x 128`).
 const VISUAL_WIDTH: u32 = 3072;
@@ -456,6 +475,36 @@ pub fn phase(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn official_vae_variant_prefers_bf16_and_keeps_converted_layouts() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("vae");
+        std::fs::create_dir(&directory).unwrap();
+        let bf16 = directory.join("diffusion_pytorch_model.bf16.safetensors");
+        let fp32 = directory.join("diffusion_pytorch_model.safetensors");
+        let converted = directory.join("model-00001-of-00002.safetensors");
+        std::fs::write(&converted, b"converted shard").unwrap();
+        assert_eq!(
+            vae_weight_source(root.path()),
+            gen_core::WeightsSource::Dir(directory.clone())
+        );
+        std::fs::write(&fp32, b"fp32 checkpoint").unwrap();
+        assert_eq!(
+            vae_weight_source(root.path()),
+            gen_core::WeightsSource::File(fp32.clone())
+        );
+        std::fs::write(&bf16, b"bf16 checkpoint").unwrap();
+        assert_eq!(
+            vae_weight_source(root.path()),
+            gen_core::WeightsSource::File(bf16.clone())
+        );
+        std::fs::remove_file(fp32).unwrap();
+        assert_eq!(
+            vae_weight_source(root.path()),
+            gen_core::WeightsSource::File(bf16)
+        );
+    }
 
     #[test]
     fn video_layout_counts_f32_latents_and_raw_decode_before_the_first_crop() {

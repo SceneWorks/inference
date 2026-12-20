@@ -35,7 +35,7 @@ safetensors = "0.7"
 # Raw f16 block-byte assembly for the MLX-packed → GGML `Q4_1` repack seam (sc-9085/sc-9086):
 # `block_q4_1` stores its per-block scale/min as f16 and candle-core does not re-export `half`.
 # Same version candle-core itself resolves (Cargo.lock), so no duplicate-crate risk.
-half = "2"
+half = { workspace = true }
 # Row-parallel Q4 repack (sc-26691); already in the lockfile via candle-gen-seedvr2.
 rayon = "1"
 # `candle_ggml_tier --keep-q8 <regex>` (SW-7285 q4 recipe override); already in the lockfile.

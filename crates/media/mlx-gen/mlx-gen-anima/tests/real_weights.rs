@@ -393,16 +393,13 @@ fn generate_all_three_variants_1024() {
         // cross-check that the DiT/conditioner port is correct independent of the stochastic solver.
         if variant == Variant::Base {
             let opts_euler = GenOptions {
+                width: 1024,
+                height: 1024,
+                steps: variant.default_steps() as usize,
+                guidance: variant.default_guidance(),
+                seed: 42,
                 sampler: Some("euler".into()),
-                ..GenOptions {
-                    width: 1024,
-                    height: 1024,
-                    steps: variant.default_steps() as usize,
-                    guidance: variant.default_guidance(),
-                    seed: 42,
-                    sampler: None,
-                    scheduler: None,
-                }
+                scheduler: None,
             };
             let img_e = pipeline
                 .generate(prompt, "", variant, &opts_euler, &cancel, &mut prog)

@@ -177537,6 +177537,91 @@
   {
     "package": "mlx-gen-anima",
     "target": "integration",
+    "fqn": "conformance::anima_variants_satisfy_gen_core_contract",
+    "source": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs",
+    "execution_role": "direct",
+    "backend": "metal",
+    "fixture_identity": "Caller-provisioned Anima split_files snapshot at ANIMA_SPLIT_FILES; configuration_baseline_source_sha256=ec8d073d77108785f97a0176f012fdbb977312ecbb4d51ecd42bcc27c8712dc7; declared environment inputs=[\"ANIMA_SPLIT_FILES\"]",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs :: conformance::anima_variants_satisfy_gen_core_contract; 512×512, two-step profile and cancel_steps=6; Base, Aesthetic and Turbo explicit registry loads",
+    "output_contract": "All shared generator conformance assertions complete for all three variants, then exact MODEL_INFERENCE_BODY_COMPLETED conformance::anima_variants_satisfy_gen_core_contract; require MODEL_INFERENCE_DEVICE for the actual selected execution stream.",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs@sha256:ec8d073d77108785f97a0176f012fdbb977312ecbb4d51ecd42bcc27c8712dc7::conformance::anima_variants_satisfy_gen_core_contract; caller-provisioned native snapshot and explicit variant registry loads",
+      "requirements": [
+        {
+          "slot": "anima_dit_checkpoint_base",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_dit_checkpoint_aesthetic",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_dit_checkpoint_turbo",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_text_encoder_file",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_vae_file",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-gen-anima",
+    "target": "integration",
     "fqn": "encode_dtype::conditioner_honors_dtype_arg_bf16_and_fp32",
     "source": "crates/media/mlx-gen/mlx-gen-anima/tests/encode_dtype.rs",
     "execution_role": "direct",
@@ -253822,6 +253907,454 @@
     "package": "mlx-gen-sana",
     "target": "integration",
     "source": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs",
+    "fqn": "memory_ladder_real_weights::caption_window_sprint_q4_small",
+    "already_ignored": true,
+    "legacy73_overlap": false,
+    "protocol": "model-inference-direct-v1",
+    "evidence_contract": "Existing original assertions/metrics; no extra rendering or fabricated integrity evidence",
+    "asset_environment_names_in_source": [
+      "SANA_BUDGET_PROBE_ORDER",
+      "SANA_PROBE_SIZE",
+      "SANA_SETTLE_ROWS",
+      "SANA_SWEEP_OUT",
+      "SANA_WINDOW_PROBE_ORDER"
+    ],
+    "fixture_identity": "Exact current SANA Q4 provider tier; same seeded 512-square one-step control/windowed pairs",
+    "source_change": "Additional increment only; original ignores, numerical checks and control surface retained",
+    "execution_role": "direct",
+    "backend": "metal",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_sprint_q4_small",
+    "prerequisites": {
+      "required_environment": [
+        "SANA_LADDER_1600M"
+      ],
+      "required_assets": [
+        "Explicit Base snapshot root containing q4/"
+      ],
+      "configuration": "Original full test-specific ladder/sweep controls; default1024; Base/Sprint native default schedule",
+      "optional_environment": [
+        "SANA_PROBE_SIZE",
+        "SANA_SETTLE_ROWS",
+        "SANA_WINDOW_PROBE_ORDER",
+        "SANA_BUDGET_PROBE_ORDER",
+        "SANA_SWEEP_OUT"
+      ]
+    },
+    "producer_execution": {
+      "kind": "none-in-this-Rust-case",
+      "offline_reference_producer_device": "not-known-not-claimed"
+    },
+    "output_contract": "Exact output parity, actual streamed-layer verification, measured phase/overall peaks, terminal body marker.",
+    "skip_policy": "Missing asset/skip is NOT PASS: absent late BODY or device evidence rejects case",
+    "device_observation": "Actual selected execution stream in unchanged model scope; defaults not unioned",
+    "evidence_status": "source-instrumented; not-executed",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "configuration_source": "Fixed 512-square diagnostic to test caption-phase dominance after the current 1024-square measurements",
+    "required_environment": [
+      "SANA_WINDOW_SPRINT_Q4"
+    ],
+    "cargo_features": [
+      "model-inference-proof",
+      "caption-window-measurement-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "sana-turnkey-gemma-file"
+        },
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "sana-turnkey-trunk-and-vae-directories"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "sana-caption-tokenizer"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_sprint_q4_small@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SANA_WINDOW_SPRINT_Q4",
+        "pin": "SceneWorks/Sana_Sprint_1.6B_1024px_mlx@225fde6c092706aa603937e26b93a75c1dde0324/q4"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sana",
+    "target": "integration",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs",
+    "fqn": "memory_ladder_real_weights::caption_window_base_q4_small",
+    "already_ignored": true,
+    "legacy73_overlap": false,
+    "protocol": "model-inference-direct-v1",
+    "evidence_contract": "Existing original assertions/metrics; no extra rendering or fabricated integrity evidence",
+    "asset_environment_names_in_source": [
+      "SANA_BUDGET_PROBE_ORDER",
+      "SANA_PROBE_SIZE",
+      "SANA_SETTLE_ROWS",
+      "SANA_SWEEP_OUT",
+      "SANA_WINDOW_PROBE_ORDER"
+    ],
+    "fixture_identity": "Exact current SANA Q4 provider tier; same seeded 512-square one-step control/windowed pairs",
+    "source_change": "Additional increment only; original ignores, numerical checks and control surface retained",
+    "execution_role": "direct",
+    "backend": "metal",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_base_q4_small",
+    "prerequisites": {
+      "required_environment": [
+        "SANA_LADDER_1600M"
+      ],
+      "required_assets": [
+        "Explicit Base snapshot root containing q4/"
+      ],
+      "configuration": "Original full test-specific ladder/sweep controls; default1024; Base/Sprint native default schedule",
+      "optional_environment": [
+        "SANA_PROBE_SIZE",
+        "SANA_SETTLE_ROWS",
+        "SANA_WINDOW_PROBE_ORDER",
+        "SANA_BUDGET_PROBE_ORDER",
+        "SANA_SWEEP_OUT"
+      ]
+    },
+    "producer_execution": {
+      "kind": "none-in-this-Rust-case",
+      "offline_reference_producer_device": "not-known-not-claimed"
+    },
+    "output_contract": "Exact output parity, actual streamed-layer verification, measured phase/overall peaks, terminal body marker.",
+    "skip_policy": "Missing asset/skip is NOT PASS: absent late BODY or device evidence rejects case",
+    "device_observation": "Actual selected execution stream in unchanged model scope; defaults not unioned",
+    "evidence_status": "source-instrumented; not-executed",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "configuration_source": "Fixed 512-square diagnostic to test caption-phase dominance after the current 1024-square measurements",
+    "required_environment": [
+      "SANA_WINDOW_BASE_Q4"
+    ],
+    "cargo_features": [
+      "model-inference-proof",
+      "caption-window-measurement-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "sana-turnkey-gemma-file"
+        },
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "sana-turnkey-trunk-and-vae-directories"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "sana-caption-tokenizer"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_base_q4_small@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SANA_WINDOW_BASE_Q4",
+        "pin": "SceneWorks/Sana_1600M_1024px_mlx@bdd56dbfe97c2d77dde7d6696e8eaf7ebe91f5b2/q4"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sana",
+    "target": "integration",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs",
+    "fqn": "memory_ladder_real_weights::caption_window_sprint_q4",
+    "already_ignored": true,
+    "legacy73_overlap": false,
+    "protocol": "model-inference-direct-v1",
+    "evidence_contract": "Existing original assertions/metrics; no extra rendering or fabricated integrity evidence",
+    "asset_environment_names_in_source": [
+      "SANA_BUDGET_PROBE_ORDER",
+      "SANA_PROBE_SIZE",
+      "SANA_SETTLE_ROWS",
+      "SANA_SWEEP_OUT",
+      "SANA_WINDOW_PROBE_ORDER"
+    ],
+    "fixture_identity": "Exact current SANA Q4 provider tier; same seeded 1024-square one-step control/windowed pairs",
+    "source_change": "Additional increment only; original ignores, numerical checks and control surface retained",
+    "execution_role": "direct",
+    "backend": "metal",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_sprint_q4",
+    "prerequisites": {
+      "required_environment": [
+        "SANA_LADDER_1600M"
+      ],
+      "required_assets": [
+        "Explicit Base snapshot root containing q4/"
+      ],
+      "configuration": "Original full test-specific ladder/sweep controls; default1024; Base/Sprint native default schedule",
+      "optional_environment": [
+        "SANA_PROBE_SIZE",
+        "SANA_SETTLE_ROWS",
+        "SANA_WINDOW_PROBE_ORDER",
+        "SANA_BUDGET_PROBE_ORDER",
+        "SANA_SWEEP_OUT"
+      ]
+    },
+    "producer_execution": {
+      "kind": "none-in-this-Rust-case",
+      "offline_reference_producer_device": "not-known-not-claimed"
+    },
+    "output_contract": "Exact output parity, actual streamed-layer verification, measured phase/overall peaks, terminal body marker.",
+    "skip_policy": "Missing asset/skip is NOT PASS: absent late BODY or device evidence rejects case",
+    "device_observation": "Actual selected execution stream in unchanged model scope; defaults not unioned",
+    "evidence_status": "source-instrumented; not-executed",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "configuration_source": "Fixed source geometry and alternate staged and TextEncoder-windowed runs",
+    "required_environment": [
+      "SANA_WINDOW_SPRINT_Q4"
+    ],
+    "cargo_features": [
+      "model-inference-proof",
+      "caption-window-measurement-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "sana-turnkey-gemma-file"
+        },
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "sana-turnkey-trunk-and-vae-directories"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "sana-caption-tokenizer"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_sprint_q4@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SANA_WINDOW_SPRINT_Q4",
+        "pin": "SceneWorks/Sana_Sprint_1.6B_1024px_mlx@225fde6c092706aa603937e26b93a75c1dde0324/q4"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sana",
+    "target": "integration",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs",
+    "fqn": "memory_ladder_real_weights::caption_window_base_q4",
+    "already_ignored": true,
+    "legacy73_overlap": false,
+    "protocol": "model-inference-direct-v1",
+    "evidence_contract": "Existing original assertions/metrics; no extra rendering or fabricated integrity evidence",
+    "asset_environment_names_in_source": [
+      "SANA_BUDGET_PROBE_ORDER",
+      "SANA_PROBE_SIZE",
+      "SANA_SETTLE_ROWS",
+      "SANA_SWEEP_OUT",
+      "SANA_WINDOW_PROBE_ORDER"
+    ],
+    "fixture_identity": "Exact current SANA Q4 provider tier; same seeded 1024-square one-step control/windowed pairs",
+    "source_change": "Additional increment only; original ignores, numerical checks and control surface retained",
+    "execution_role": "direct",
+    "backend": "metal",
+    "expected_devices": [
+      "mlx-metal"
+    ],
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_base_q4",
+    "prerequisites": {
+      "required_environment": [
+        "SANA_LADDER_1600M"
+      ],
+      "required_assets": [
+        "Explicit Base snapshot root containing q4/"
+      ],
+      "configuration": "Original full test-specific ladder/sweep controls; default1024; Base/Sprint native default schedule",
+      "optional_environment": [
+        "SANA_PROBE_SIZE",
+        "SANA_SETTLE_ROWS",
+        "SANA_WINDOW_PROBE_ORDER",
+        "SANA_BUDGET_PROBE_ORDER",
+        "SANA_SWEEP_OUT"
+      ]
+    },
+    "producer_execution": {
+      "kind": "none-in-this-Rust-case",
+      "offline_reference_producer_device": "not-known-not-claimed"
+    },
+    "output_contract": "Exact output parity, actual streamed-layer verification, measured phase/overall peaks, terminal body marker.",
+    "skip_policy": "Missing asset/skip is NOT PASS: absent late BODY or device evidence rejects case",
+    "device_observation": "Actual selected execution stream in unchanged model scope; defaults not unioned",
+    "evidence_status": "source-instrumented; not-executed",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "configuration_source": "Fixed source geometry and alternate staged and TextEncoder-windowed runs",
+    "required_environment": [
+      "SANA_WINDOW_BASE_Q4"
+    ],
+    "cargo_features": [
+      "model-inference-proof",
+      "caption-window-measurement-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "sana-turnkey-gemma-file"
+        },
+        {
+          "minimum_collections": 2,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "sana-turnkey-trunk-and-vae-directories"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::tokenizer::TextTokenizer::from_file"
+          ],
+          "required_grade": "reader-binding",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "sana-caption-tokenizer"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_base_q4@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
+    },
+    "hub_snapshots": [
+      {
+        "environment": "SANA_WINDOW_BASE_Q4",
+        "pin": "SceneWorks/Sana_1600M_1024px_mlx@bdd56dbfe97c2d77dde7d6696e8eaf7ebe91f5b2/q4"
+      }
+    ]
+  },
+  {
+    "package": "mlx-gen-sana",
+    "target": "integration",
+    "source": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs",
     "fqn": "memory_ladder_real_weights::attention_chunking_is_measured_at_the_dit_seam",
     "already_ignored": true,
     "legacy73_overlap": false,
@@ -319644,451 +320177,75 @@
     }
   },
   {
-    "package": "mlx-gen-sana",
-    "target": "integration",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs",
-    "fqn": "memory_ladder_real_weights::caption_window_base_q4",
-    "already_ignored": true,
-    "legacy73_overlap": false,
-    "protocol": "model-inference-direct-v1",
-    "evidence_contract": "Existing original assertions/metrics; no extra rendering or fabricated integrity evidence",
-    "asset_environment_names_in_source": [
-      "SANA_BUDGET_PROBE_ORDER",
-      "SANA_PROBE_SIZE",
-      "SANA_SETTLE_ROWS",
-      "SANA_SWEEP_OUT",
-      "SANA_WINDOW_PROBE_ORDER"
-    ],
-    "fixture_identity": "Exact current SANA Q4 provider tier; same seeded 1024-square one-step control/windowed pairs",
-    "source_change": "Additional increment only; original ignores, numerical checks and control surface retained",
-    "execution_role": "direct",
-    "backend": "metal",
-    "expected_devices": [
-      "mlx-metal"
-    ],
-    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_base_q4",
-    "prerequisites": {
-      "required_environment": [
-        "SANA_LADDER_1600M"
-      ],
-      "required_assets": [
-        "Explicit Base snapshot root containing q4/"
-      ],
-      "configuration": "Original full test-specific ladder/sweep controls; default1024; Base/Sprint native default schedule",
-      "optional_environment": [
-        "SANA_PROBE_SIZE",
-        "SANA_SETTLE_ROWS",
-        "SANA_WINDOW_PROBE_ORDER",
-        "SANA_BUDGET_PROBE_ORDER",
-        "SANA_SWEEP_OUT"
-      ]
-    },
-    "producer_execution": {
-      "kind": "none-in-this-Rust-case",
-      "offline_reference_producer_device": "not-known-not-claimed"
-    },
-    "output_contract": "Exact output parity, actual streamed-layer verification, measured phase/overall peaks, terminal body marker.",
-    "skip_policy": "Missing asset/skip is NOT PASS: absent late BODY or device evidence rejects case",
-    "device_observation": "Actual selected execution stream in unchanged model scope; defaults not unioned",
-    "evidence_status": "source-instrumented; not-executed",
-    "target_kind": "test",
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::tests::dense_embedding_moved_ids_report_the_actual_gather_device",
+    "source": "crates/llm/candle-llm/src/models/llama.rs",
     "cargo_target_metadata": {
-      "name": "integration",
+      "name": "candle_llm",
       "kind": [
-        "test"
+        "lib"
       ],
       "crate_types": [
-        "bin"
+        "lib"
       ]
     },
-    "configuration_source": "Fixed source geometry and alternate staged and TextEncoder-windowed runs",
-    "required_environment": [
-      "SANA_WINDOW_BASE_Q4"
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cpu",
+      "candle-cuda"
     ],
     "cargo_features": [
-      "model-inference-proof",
-      "caption-window-measurement-proof"
+      "cuda",
+      "model-inference-proof"
     ],
+    "fixture_identity": "Source-defined tiny token embedding table and moved token IDs; actual gather runs once on CPU and once on CUDA",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::dense_embedding_moved_ids_report_the_actual_gather_device",
+    "required_environment": [],
+    "device_witness": "Successful actual Dense or Q8 gather on CPU and CUDA before final output transfer",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set",
     "input_contract": {
-      "fixture_kind": "mixed",
-      "requirements": [
-        {
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "required_grade": "reader-binding",
-          "role": "model-weights",
-          "scope": "case",
-          "slot": "sana-turnkey-gemma-file"
-        },
-        {
-          "minimum_collections": 2,
-          "minimum_items": 1,
-          "readers": [
-            "mlx-gen::Weights::from_paths"
-          ],
-          "required_grade": "reader-binding",
-          "role": "model-weights",
-          "scope": "case",
-          "slot": "sana-turnkey-trunk-and-vae-directories"
-        },
-        {
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "readers": [
-            "gen-core::tokenizer::TextTokenizer::from_file"
-          ],
-          "required_grade": "reader-binding",
-          "role": "tokenizer",
-          "scope": "case",
-          "slot": "sana-caption-tokenizer"
-        }
-      ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_base_q4@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
-    },
-    "hub_snapshots": [
-      {
-        "environment": "SANA_WINDOW_BASE_Q4",
-        "pin": "SceneWorks/Sana_1600M_1024px_mlx@bdd56dbfe97c2d77dde7d6696e8eaf7ebe91f5b2/q4"
-      }
-    ]
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::dense_embedding_moved_ids_report_the_actual_gather_device",
+      "requirements": []
+    }
   },
   {
-    "package": "mlx-gen-sana",
-    "target": "integration",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs",
-    "fqn": "memory_ladder_real_weights::caption_window_sprint_q4",
-    "already_ignored": true,
-    "legacy73_overlap": false,
-    "protocol": "model-inference-direct-v1",
-    "evidence_contract": "Existing original assertions/metrics; no extra rendering or fabricated integrity evidence",
-    "asset_environment_names_in_source": [
-      "SANA_BUDGET_PROBE_ORDER",
-      "SANA_PROBE_SIZE",
-      "SANA_SETTLE_ROWS",
-      "SANA_SWEEP_OUT",
-      "SANA_WINDOW_PROBE_ORDER"
-    ],
-    "fixture_identity": "Exact current SANA Q4 provider tier; same seeded 1024-square one-step control/windowed pairs",
-    "source_change": "Additional increment only; original ignores, numerical checks and control surface retained",
-    "execution_role": "direct",
-    "backend": "metal",
-    "expected_devices": [
-      "mlx-metal"
-    ],
-    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_sprint_q4",
-    "prerequisites": {
-      "required_environment": [
-        "SANA_LADDER_1600M"
-      ],
-      "required_assets": [
-        "Explicit Base snapshot root containing q4/"
-      ],
-      "configuration": "Original full test-specific ladder/sweep controls; default1024; Base/Sprint native default schedule",
-      "optional_environment": [
-        "SANA_PROBE_SIZE",
-        "SANA_SETTLE_ROWS",
-        "SANA_WINDOW_PROBE_ORDER",
-        "SANA_BUDGET_PROBE_ORDER",
-        "SANA_SWEEP_OUT"
-      ]
-    },
-    "producer_execution": {
-      "kind": "none-in-this-Rust-case",
-      "offline_reference_producer_device": "not-known-not-claimed"
-    },
-    "output_contract": "Exact output parity, actual streamed-layer verification, measured phase/overall peaks, terminal body marker.",
-    "skip_policy": "Missing asset/skip is NOT PASS: absent late BODY or device evidence rejects case",
-    "device_observation": "Actual selected execution stream in unchanged model scope; defaults not unioned",
-    "evidence_status": "source-instrumented; not-executed",
-    "target_kind": "test",
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::tests::q8_embedding_moved_ids_report_the_actual_gather_device",
+    "source": "crates/llm/candle-llm/src/models/llama.rs",
     "cargo_target_metadata": {
-      "name": "integration",
+      "name": "candle_llm",
       "kind": [
-        "test"
+        "lib"
       ],
       "crate_types": [
-        "bin"
+        "lib"
       ]
     },
-    "configuration_source": "Fixed source geometry and alternate staged and TextEncoder-windowed runs",
-    "required_environment": [
-      "SANA_WINDOW_SPRINT_Q4"
-    ],
-    "cargo_features": [
-      "model-inference-proof",
-      "caption-window-measurement-proof"
-    ],
-    "input_contract": {
-      "fixture_kind": "mixed",
-      "requirements": [
-        {
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "required_grade": "reader-binding",
-          "role": "model-weights",
-          "scope": "case",
-          "slot": "sana-turnkey-gemma-file"
-        },
-        {
-          "minimum_collections": 2,
-          "minimum_items": 1,
-          "readers": [
-            "mlx-gen::Weights::from_paths"
-          ],
-          "required_grade": "reader-binding",
-          "role": "model-weights",
-          "scope": "case",
-          "slot": "sana-turnkey-trunk-and-vae-directories"
-        },
-        {
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "readers": [
-            "gen-core::tokenizer::TextTokenizer::from_file"
-          ],
-          "required_grade": "reader-binding",
-          "role": "tokenizer",
-          "scope": "case",
-          "slot": "sana-caption-tokenizer"
-        }
-      ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_sprint_q4@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
-    },
-    "hub_snapshots": [
-      {
-        "environment": "SANA_WINDOW_SPRINT_Q4",
-        "pin": "SceneWorks/Sana_Sprint_1.6B_1024px_mlx@225fde6c092706aa603937e26b93a75c1dde0324/q4"
-      }
-    ]
-  },
-  {
-    "package": "mlx-gen-sana",
-    "target": "integration",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs",
-    "fqn": "memory_ladder_real_weights::caption_window_base_q4_small",
-    "already_ignored": true,
-    "legacy73_overlap": false,
-    "protocol": "model-inference-direct-v1",
-    "evidence_contract": "Existing original assertions/metrics; no extra rendering or fabricated integrity evidence",
-    "asset_environment_names_in_source": [
-      "SANA_BUDGET_PROBE_ORDER",
-      "SANA_PROBE_SIZE",
-      "SANA_SETTLE_ROWS",
-      "SANA_SWEEP_OUT",
-      "SANA_WINDOW_PROBE_ORDER"
-    ],
-    "fixture_identity": "Exact current SANA Q4 provider tier; same seeded 512-square one-step control/windowed pairs",
-    "source_change": "Additional increment only; original ignores, numerical checks and control surface retained",
     "execution_role": "direct",
-    "backend": "metal",
+    "backend": "candle-cuda",
     "expected_devices": [
-      "mlx-metal"
-    ],
-    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_base_q4_small",
-    "prerequisites": {
-      "required_environment": [
-        "SANA_LADDER_1600M"
-      ],
-      "required_assets": [
-        "Explicit Base snapshot root containing q4/"
-      ],
-      "configuration": "Original full test-specific ladder/sweep controls; default1024; Base/Sprint native default schedule",
-      "optional_environment": [
-        "SANA_PROBE_SIZE",
-        "SANA_SETTLE_ROWS",
-        "SANA_WINDOW_PROBE_ORDER",
-        "SANA_BUDGET_PROBE_ORDER",
-        "SANA_SWEEP_OUT"
-      ]
-    },
-    "producer_execution": {
-      "kind": "none-in-this-Rust-case",
-      "offline_reference_producer_device": "not-known-not-claimed"
-    },
-    "output_contract": "Exact output parity, actual streamed-layer verification, measured phase/overall peaks, terminal body marker.",
-    "skip_policy": "Missing asset/skip is NOT PASS: absent late BODY or device evidence rejects case",
-    "device_observation": "Actual selected execution stream in unchanged model scope; defaults not unioned",
-    "evidence_status": "source-instrumented; not-executed",
-    "target_kind": "test",
-    "cargo_target_metadata": {
-      "name": "integration",
-      "kind": [
-        "test"
-      ],
-      "crate_types": [
-        "bin"
-      ]
-    },
-    "configuration_source": "Fixed 512-square diagnostic to test caption-phase dominance after the current 1024-square measurements",
-    "required_environment": [
-      "SANA_WINDOW_BASE_Q4"
+      "candle-cpu",
+      "candle-cuda"
     ],
     "cargo_features": [
-      "model-inference-proof",
-      "caption-window-measurement-proof"
+      "cuda",
+      "model-inference-proof"
     ],
+    "fixture_identity": "Source-defined tiny token embedding table and moved token IDs; actual gather runs once on CPU and once on CUDA",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::q8_embedding_moved_ids_report_the_actual_gather_device",
+    "required_environment": [],
+    "device_witness": "Successful actual Dense or Q8 gather on CPU and CUDA before final output transfer",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set",
     "input_contract": {
-      "fixture_kind": "mixed",
-      "requirements": [
-        {
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "required_grade": "reader-binding",
-          "role": "model-weights",
-          "scope": "case",
-          "slot": "sana-turnkey-gemma-file"
-        },
-        {
-          "minimum_collections": 2,
-          "minimum_items": 1,
-          "readers": [
-            "mlx-gen::Weights::from_paths"
-          ],
-          "required_grade": "reader-binding",
-          "role": "model-weights",
-          "scope": "case",
-          "slot": "sana-turnkey-trunk-and-vae-directories"
-        },
-        {
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "readers": [
-            "gen-core::tokenizer::TextTokenizer::from_file"
-          ],
-          "required_grade": "reader-binding",
-          "role": "tokenizer",
-          "scope": "case",
-          "slot": "sana-caption-tokenizer"
-        }
-      ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_base_q4_small@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
-    },
-    "hub_snapshots": [
-      {
-        "environment": "SANA_WINDOW_BASE_Q4",
-        "pin": "SceneWorks/Sana_1600M_1024px_mlx@bdd56dbfe97c2d77dde7d6696e8eaf7ebe91f5b2/q4"
-      }
-    ]
-  },
-  {
-    "package": "mlx-gen-sana",
-    "target": "integration",
-    "source": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs",
-    "fqn": "memory_ladder_real_weights::caption_window_sprint_q4_small",
-    "already_ignored": true,
-    "legacy73_overlap": false,
-    "protocol": "model-inference-direct-v1",
-    "evidence_contract": "Existing original assertions/metrics; no extra rendering or fabricated integrity evidence",
-    "asset_environment_names_in_source": [
-      "SANA_BUDGET_PROBE_ORDER",
-      "SANA_PROBE_SIZE",
-      "SANA_SETTLE_ROWS",
-      "SANA_SWEEP_OUT",
-      "SANA_WINDOW_PROBE_ORDER"
-    ],
-    "fixture_identity": "Exact current SANA Q4 provider tier; same seeded 512-square one-step control/windowed pairs",
-    "source_change": "Additional increment only; original ignores, numerical checks and control surface retained",
-    "execution_role": "direct",
-    "backend": "metal",
-    "expected_devices": [
-      "mlx-metal"
-    ],
-    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED memory_ladder_real_weights::caption_window_sprint_q4_small",
-    "prerequisites": {
-      "required_environment": [
-        "SANA_LADDER_1600M"
-      ],
-      "required_assets": [
-        "Explicit Base snapshot root containing q4/"
-      ],
-      "configuration": "Original full test-specific ladder/sweep controls; default1024; Base/Sprint native default schedule",
-      "optional_environment": [
-        "SANA_PROBE_SIZE",
-        "SANA_SETTLE_ROWS",
-        "SANA_WINDOW_PROBE_ORDER",
-        "SANA_BUDGET_PROBE_ORDER",
-        "SANA_SWEEP_OUT"
-      ]
-    },
-    "producer_execution": {
-      "kind": "none-in-this-Rust-case",
-      "offline_reference_producer_device": "not-known-not-claimed"
-    },
-    "output_contract": "Exact output parity, actual streamed-layer verification, measured phase/overall peaks, terminal body marker.",
-    "skip_policy": "Missing asset/skip is NOT PASS: absent late BODY or device evidence rejects case",
-    "device_observation": "Actual selected execution stream in unchanged model scope; defaults not unioned",
-    "evidence_status": "source-instrumented; not-executed",
-    "target_kind": "test",
-    "cargo_target_metadata": {
-      "name": "integration",
-      "kind": [
-        "test"
-      ],
-      "crate_types": [
-        "bin"
-      ]
-    },
-    "configuration_source": "Fixed 512-square diagnostic to test caption-phase dominance after the current 1024-square measurements",
-    "required_environment": [
-      "SANA_WINDOW_SPRINT_Q4"
-    ],
-    "cargo_features": [
-      "model-inference-proof",
-      "caption-window-measurement-proof"
-    ],
-    "input_contract": {
-      "fixture_kind": "mixed",
-      "requirements": [
-        {
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "readers": [
-            "mlx-gen::Weights::from_file"
-          ],
-          "required_grade": "reader-binding",
-          "role": "model-weights",
-          "scope": "case",
-          "slot": "sana-turnkey-gemma-file"
-        },
-        {
-          "minimum_collections": 2,
-          "minimum_items": 1,
-          "readers": [
-            "mlx-gen::Weights::from_paths"
-          ],
-          "required_grade": "reader-binding",
-          "role": "model-weights",
-          "scope": "case",
-          "slot": "sana-turnkey-trunk-and-vae-directories"
-        },
-        {
-          "minimum_collections": 1,
-          "minimum_items": 1,
-          "readers": [
-            "gen-core::tokenizer::TextTokenizer::from_file"
-          ],
-          "required_grade": "reader-binding",
-          "role": "tokenizer",
-          "scope": "case",
-          "slot": "sana-caption-tokenizer"
-        }
-      ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-sana/tests/memory_ladder_real_weights.rs::memory_ladder_real_weights::caption_window_sprint_q4_small@54351189129c20093118d3db79b8b033fbf3f02089da5ce7cb93f6b3b4028c60"
-    },
-    "hub_snapshots": [
-      {
-        "environment": "SANA_WINDOW_SPRINT_Q4",
-        "pin": "SceneWorks/Sana_Sprint_1.6B_1024px_mlx@225fde6c092706aa603937e26b93a75c1dde0324/q4"
-      }
-    ]
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::q8_embedding_moved_ids_report_the_actual_gather_device",
+      "requirements": []
+    }
   }
 ]

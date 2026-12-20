@@ -548,7 +548,7 @@ pub fn normalized_guidance_readonly<G: GuidanceOps>(
         None => diff,
     };
     if norm_threshold > 0.0 {
-        let dn = g.norm_over(&diff, shape, axes)?;
+        let dn = g.clamp_min(&g.norm_over(&diff, shape, axes)?, NORMALIZE_EPS)?;
         let num = const_like(g, &dn, norm_threshold)?;
         let scale_clamp = g.clamp_max(&g.div(&num, &dn)?, 1.0)?;
         diff = g.mul(&diff, &scale_clamp)?;
@@ -581,7 +581,7 @@ fn normalize_diff<G: GuidanceOps>(
     };
     if norm_threshold > 0.0 {
         // scale = min(1, norm_threshold / ‖diff‖).
-        let dn = g.norm_over(&diff, shape, axes)?;
+        let dn = g.clamp_min(&g.norm_over(&diff, shape, axes)?, NORMALIZE_EPS)?;
         let num = const_like(g, &dn, norm_threshold)?;
         let scale = g.clamp_max(&g.div(&num, &dn)?, 1.0)?;
         diff = g.mul(&diff, &scale)?;
@@ -1118,6 +1118,18 @@ mod tests {
             norms.iter().all(|&n| n <= 2.0 + 1e-3),
             "clamped norm {norms:?}"
         );
+    }
+
+    #[test]
+    fn apg_zero_difference_with_threshold_keeps_finite_prediction() {
+        let shape = [2, 2];
+        let cond = vec![0.0, 0.0, 1.0, 2.0];
+        for result in [
+            normalized_guidance(&OPS, &cond, &cond, 4.0, None, 1.0, 0.5, &shape, &[-1]),
+            normalized_guidance_readonly(&OPS, &cond, &cond, 4.0, None, 1.0, 0.5, &shape, &[-1]),
+        ] {
+            assert_eq!(result.unwrap(), cond);
+        }
     }
 
     #[test]
