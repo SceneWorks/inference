@@ -296,23 +296,29 @@ pub(crate) fn load_edit(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>>
             "sdxl_edit does not accept control, identity, or IP-Adapter overlays".into(),
         ));
     }
-    let sdxl_base = require_dir_weights(spec, "sdxl_edit")?;
     let components = SdxlComponents::from_spec(spec, "sdxl_edit")?;
-    let paths = SdxlEditPaths {
-        sdxl_base,
-        tokenizer_clip_l: components.tokenizer_clip_l.clone(),
-        tokenizer_clip_bigg: components.tokenizer_clip_bigg.clone(),
-        vae_fp16_fix: require_vae(&components, "sdxl_edit")?,
-        adapters: spec.adapters.clone(),
+    let mut descriptor = edit_descriptor();
+    let model = match &spec.weights {
+        WeightsSource::File(_) => {
+            descriptor.required_components = crate::pipeline::LDM_REQUIRED_COMPONENTS;
+            SdxlEdit::load_fused(spec, &components)?
+        }
+        WeightsSource::Dir(sdxl_base) => {
+            let paths = SdxlEditPaths {
+                sdxl_base: sdxl_base.clone(),
+                tokenizer_clip_l: components.tokenizer_clip_l.clone(),
+                tokenizer_clip_bigg: components.tokenizer_clip_bigg.clone(),
+                vae_fp16_fix: require_vae(&components, "sdxl_edit")?,
+                adapters: spec.adapters.clone(),
+            };
+            let mut model = SdxlEdit::load(&paths).map_err(gen_core::Error::from)?;
+            if let Some(pid) = &spec.pid {
+                model = model.with_pid(pid).map_err(gen_core::Error::from)?;
+            }
+            model
+        }
     };
-    let mut model = SdxlEdit::load(&paths).map_err(gen_core::Error::from)?;
-    if let Some(pid) = &spec.pid {
-        model = model.with_pid(pid).map_err(gen_core::Error::from)?;
-    }
-    Ok(Box::new(SdxlEditGenerator {
-        descriptor: edit_descriptor(),
-        model,
-    }))
+    Ok(Box::new(SdxlEditGenerator { descriptor, model }))
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -811,6 +817,27 @@ mod tests {
             width: 64,
             height: 64,
             pixels: vec![128; 64 * 64 * 3],
+        }
+    }
+
+    #[test]
+    fn fused_edit_rejects_non_affine_quant_and_conflicting_vae_before_weight_io() {
+        use gen_core::Quant;
+        let missing = WeightsSource::File("unused.safetensors".into());
+        let tokenizer = WeightsSource::File("unused-tokenizer.json".into());
+        let spec = LoadSpec::new(missing.clone())
+            .with_component("tokenizer_clip_l", tokenizer.clone())
+            .with_component("tokenizer_clip_bigg", tokenizer);
+        let external_vae = spec.clone().with_component("vae_fp16_fix", missing);
+        for rejected in [
+            external_vae,
+            spec.clone().with_quant(Quant::Nvfp4),
+            spec.with_quant(Quant::Fp8Rowwise),
+        ] {
+            assert!(matches!(
+                load_edit(&rejected),
+                Err(gen_core::Error::Unsupported(_))
+            ));
         }
     }
 
