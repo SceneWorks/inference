@@ -129,6 +129,7 @@ impl GemmaConfig {
             mla: None,
             yarn: None,
             mrope_section: None,
+            uniform_sliding: None,
             gemma4: Some(Box::new(table)),
             quantization_overrides: Default::default(),
             activation_role: ActivationRole::LtxTextEncoder,

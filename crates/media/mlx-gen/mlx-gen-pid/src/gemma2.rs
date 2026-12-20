@@ -103,6 +103,9 @@ impl Gemma2Config {
             mla: None,
             yarn: None,
             mrope_section: None,
+            uniform_sliding: Some(Box::new(mlx_llm::config::UniformSlidingAttention::gemma2(
+                self.num_layers.max(0) as usize,
+            ))),
             gemma4: None,
             quantization_overrides: Default::default(),
             activation_role: ActivationRole::LlmDecode,

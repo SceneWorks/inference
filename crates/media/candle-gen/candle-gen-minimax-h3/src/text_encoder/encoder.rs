@@ -90,6 +90,7 @@ fn h3_model_config(cfg: &MiniMaxH3TeConfig) -> ModelConfig {
             cfg.mrope_section[1] as i32,
             cfg.mrope_section[2] as i32,
         ]),
+        uniform_sliding: None,
         gemma4: None,
         stored_overrides: Default::default(),
     }
