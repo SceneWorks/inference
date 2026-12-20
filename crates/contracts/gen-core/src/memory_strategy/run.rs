@@ -31,6 +31,7 @@ pub struct MemoryRunContext {
     /// provider safety rejects inconsistent contexts before any provider-owned route gate runs.
     pub has_reference: bool,
     pub use_pid: bool,
+    /// Whether the request supplies an explicit denoising phase plan.
     pub has_phases: bool,
     pub geometry: MemoryGeometry,
     /// Actual ordered reference geometry, when the provider requires full token/
