@@ -100,6 +100,7 @@ impl KreaTextEncoder {
             mla: None,
             yarn: None,
             mrope_section: Some(cfg.mrope_section),
+            uniform_sliding: None,
             gemma4: None,
             quantization_overrides: Default::default(),
             activation_role: ActivationRole::LlmDecode,

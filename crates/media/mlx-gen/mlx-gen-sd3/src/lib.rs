@@ -187,11 +187,11 @@ mod explicit_registry_tests {
             assert_eq!(count(MemoryStrategy::StagedResidency), 6, "{provider_id}");
             assert_eq!(count(MemoryStrategy::BoundedDecode), 12, "{provider_id}");
             assert_eq!(count(MemoryStrategy::BoundedAttention), 12, "{provider_id}");
-            // Dense-only: the one-block window materializes on-disk BF16 tensors, so the packed
-            // tiers cannot stream and only the staged deferred selector qualifies.
+            // The actual source gate admits matching prepacked Q4/Q8 as well as dense snapshots;
+            // the staged deferred selector is required for every supported tier.
             assert_eq!(
                 count(MemoryStrategy::BoundedTransformerResidency),
-                1,
+                3,
                 "{provider_id}"
             );
             let streaming: Vec<_> = provider
@@ -206,7 +206,15 @@ mod explicit_registry_tests {
                 })
                 .map(|surface| surface.selector.id())
                 .collect();
-            assert_eq!(streaming, ["bf16:sequential:deferred"], "{provider_id}");
+            assert_eq!(
+                streaming,
+                [
+                    "bf16:sequential:deferred",
+                    "q4:sequential:deferred",
+                    "q8:sequential:deferred"
+                ],
+                "{provider_id}"
+            );
             assert!(
                 provider.iter().all(|surface| {
                     !surface.composed

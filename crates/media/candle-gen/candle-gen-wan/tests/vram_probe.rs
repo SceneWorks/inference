@@ -67,7 +67,116 @@
 
 #![cfg(feature = "cuda")]
 
+use candle_gen::candle_core::cuda_backend::proof_pool;
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread::JoinHandle;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+
+struct PoolCase {
+    tier: &'static str,
+    target_gib: u64,
+    cap_bytes: u64,
+}
+
+impl PoolCase {
+    fn new(tier: &'static str, target_gib: u64) -> Self {
+        let cap_gib = env("WAN_POOL_CAP_GIB")
+            .expect("select an exact proof cap")
+            .parse::<f64>()
+            .expect("positive pool cap GiB");
+        assert!((8.0..=64.0).contains(&cap_gib));
+        // Source-bound measured overhead is in MiB. Preserve fractional GiB exactly instead
+        // of rounding down to a whole GiB, which could itself decide a borderline fit result.
+        let exact_cap_bytes = cap_gib * GIB as f64;
+        assert_eq!(
+            exact_cap_bytes.fract(),
+            0.0,
+            "cap must identify exact bytes"
+        );
+        let cap_bytes = exact_cap_bytes as u64;
+        assert_eq!(
+            env_parse_or::<f64>("WAN_VAE_BUDGET_GIB", 0.0),
+            target_gib as f64 * 0.85
+        );
+        // The explicit libtest case runs in its own process before any Candle CUDA device
+        // is constructed. This sets the constructor's proof-only allocator control.
+        let cap = cap_bytes.to_string();
+        if let Ok(existing) = std::env::var(proof_pool::ENV) {
+            assert_eq!(existing, cap, "conflicting preconfigured pool cap");
+        }
+        std::env::set_var(proof_pool::ENV, cap);
+        Self {
+            tier,
+            target_gib,
+            cap_bytes,
+        }
+    }
+}
+
+/// Sample device residency and the actual current proof pool, without tying the
+/// reported difference to allocator-live bytes. The difference is an observation
+/// of outside-pool memory, not a hard limit or a continuous high-water counter.
+struct OutsidePoolSampler {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<(u64, u64)>>,
+}
+
+impl OutsidePoolSampler {
+    fn start(gpu: usize, baseline: u64) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let (mut peak, mut samples) = (0, 0);
+            while !active.load(Ordering::Relaxed) {
+                if let Some(pool) = proof_pool::snapshot(0).expect("read actual capped pool") {
+                    if let Some(used) = candle_gen::testkit::used_mib(gpu) {
+                        let after = proof_pool::snapshot(0)
+                            .expect("read proof pool after device sample")
+                            .expect("capped pool retained");
+                        if after.reserved_bytes == pool.reserved_bytes {
+                            peak = peak.max(
+                                (used * MIB)
+                                    .saturating_sub(baseline)
+                                    .saturating_sub(pool.reserved_bytes),
+                            );
+                            samples += 1;
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            (peak, samples)
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) -> (u64, u64) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle
+            .take()
+            .unwrap()
+            .join()
+            .expect("outside pool sampler")
+    }
+}
+
+impl Drop for OutsidePoolSampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 use candle_gen::gen_core::{
     AdapterKind, AdapterSpec, Conditioning, GenerationOutput, GenerationRequest, Image, LoadSpec,
@@ -202,15 +311,25 @@ fn lightning_adapters() -> Vec<AdapterSpec> {
     if env_parse_or::<u32>("WAN_VRAM_LIGHTNING", 1) == 0 {
         return Vec::new();
     }
-    let high = env("WAN_VRAM_LORA_HIGH").unwrap_or_else(|| {
-        panic!(
-            "set WAN_VRAM_LORA_HIGH / WAN_VRAM_LORA_LOW to the staged lightx2v/Wan2.2-Lightning \
-             high+low files for this architecture (T2V ⇒ Seko-V1.1, I2V ⇒ Seko-V1 — they are NOT \
-             cross-compatible). The A14B recipe bakes the 4-step distill on every default job, so a \
-             measurement without it records a tier nobody runs. Set WAN_VRAM_LIGHTNING=0 to opt out."
-        )
-    });
-    let low = env("WAN_VRAM_LORA_LOW").expect("set WAN_VRAM_LORA_LOW alongside WAN_VRAM_LORA_HIGH");
+    let bound_root = env("WAN_VRAM_LIGHTNING_ROOT").map(PathBuf::from);
+    let high = bound_root
+        .as_ref()
+        .map(|root| {
+            root.join("high_noise_model.safetensors")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .or_else(|| env("WAN_VRAM_LORA_HIGH"))
+        .expect("provide exactly the staged high-noise Lightning file");
+    let low = bound_root
+        .as_ref()
+        .map(|root| {
+            root.join("low_noise_model.safetensors")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .or_else(|| env("WAN_VRAM_LORA_LOW"))
+        .expect("provide exactly the staged low-noise Lightning file");
     vec![
         AdapterSpec::new(PathBuf::from(high), 1.0, AdapterKind::Lora)
             .with_moe_expert(MoeExpert::High),
@@ -221,20 +340,29 @@ fn lightning_adapters() -> Vec<AdapterSpec> {
 
 /// Measure one (engine x tier): probe the idle baseline, run ONE real production-recipe generation,
 /// and print the scrape line. See the module docs for the one-tier-per-process rule.
-fn measure(engine_id: &str) {
+fn measure(engine_id: &str, pool_case: Option<PoolCase>) {
     let dir = env("WAN_VRAM_DIR").unwrap_or_else(|| {
         panic!(
             "set WAN_VRAM_DIR to a hardlink-staged (real-file, NOT raw HF blob symlink) snapshot: \
              the tier subdir for a packed q4/q8 tier, or the dense diffusers snapshot root for bf16"
         )
     });
-    let tier = env("WAN_VRAM_TIER").unwrap_or_else(|| "unknown".to_owned());
+    let tier = pool_case
+        .as_ref()
+        .map(|case| case.tier.to_owned())
+        .or_else(|| env("WAN_VRAM_TIER"))
+        .unwrap_or_else(|| "unknown".to_owned());
     let r = recipe(engine_id);
     let (width, height) = (
         env_parse_or("WAN_VRAM_W", r.width),
         env_parse_or("WAN_VRAM_H", r.height),
     );
-    let frames = env_parse_or("WAN_VRAM_FRAMES", r.frames);
+    // The current worker floors 5s × 16fps (80 raw frames) to 77, not 81.
+    let frames = if pool_case.is_some() {
+        77
+    } else {
+        env_parse_or("WAN_VRAM_FRAMES", r.frames)
+    };
     let steps = env_parse_or("WAN_VRAM_STEPS", r.steps);
 
     let adapters = if r.moe {
@@ -246,11 +374,17 @@ fn measure(engine_id: &str) {
     // loaders read the `.scales` marker off tensor content), so `quantize` is a no-op tier-select
     // marker the engine ignores — see `load`'s sc-10025 note. Passing it would imply it selects
     // something here.
-    let spec =
+    let mut spec =
         LoadSpec::new(WeightsSource::Dir(PathBuf::from(&dir))).with_adapters(adapters.clone());
+    // The application's candle_video_offload_policy selects Sequential for both A14B routes.
+    // The advertised small-card footprints depend on swapping experts, so the capped proof
+    // must exercise the same native load policy instead of LoadSpec's resident default.
+    if pool_case.is_some() {
+        spec.offload_policy = candle_gen::gen_core::OffloadPolicy::Sequential;
+    }
 
     let conditioning = if r.i2v {
-        let image = match env("WAN_VRAM_IMAGE") {
+        let image = match pool_case.is_none().then(|| env("WAN_VRAM_IMAGE")).flatten() {
             Some(p) => {
                 let rgb = candle_gen::gen_core::__model_input_reader!(
 image::open(&p),
@@ -280,10 +414,14 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     };
 
     let req = GenerationRequest {
-        prompt: env("WAN_VRAM_PROMPT").unwrap_or_else(|| {
-            "a fluffy cat walking across a sunny garden, cinematic, shallow depth of field"
-                .to_owned()
-        }),
+        prompt: pool_case
+            .is_none()
+            .then(|| env("WAN_VRAM_PROMPT"))
+            .flatten()
+            .unwrap_or_else(|| {
+                "a fluffy cat walking across a sunny garden, cinematic, shallow depth of field"
+                    .to_owned()
+            }),
         width,
         height,
         count: 1,
@@ -307,6 +445,26 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     // Baseline on the physical GPU candle's logical cuda:0 renders on (derived from
     // CUDA_VISIBLE_DEVICES — a multi-GPU box must not render on one card and sample another).
     let mut probe = VramProbe::start_rendered();
+    let gpu = candle_gen::testkit::probe_gpu();
+    let outside_sampler = pool_case.as_ref().map(|case| {
+        assert_eq!(
+            (width, height, frames, steps, adapters.len()),
+            (1280, 720, 77, 4, 2)
+        );
+        assert!(
+            env("WAN_VRAM_LIGHTNING_ROOT").is_some(),
+            "exact Lightning snapshot binding required"
+        );
+        let baseline =
+            candle_gen::testkit::used_mib(gpu).expect("device baseline before CUDA context") * MIB;
+        println!(
+            "WAN_POOL_START target_gib={} cap_gib={} baseline_bytes={baseline} offload_policy={:?}",
+            case.target_gib,
+            gib(case.cap_bytes),
+            spec.offload_policy
+        );
+        OutsidePoolSampler::start(gpu, baseline)
+    });
 
     // sc-12818: reset the driver mempool USED_MEM_HIGH watermark up front so the DENOISE-phase read
     // (at Progress::Decoding) captures the load+denoise true concurrent-live peak from a clean slate.
@@ -314,7 +472,7 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     // im2col / decode transients ~2× — and it is split into denoise vs decode below (each reported
     // alongside the nvidia-smi peak) to ATTRIBUTE the peak: the campaign's fixed ~30 GiB A14B floor is
     // owned by the denoise attention, not the VAE decode (so a bf16 VAE, sc-12818, does not move it).
-    if !reset_cuda_mempool_high_water(CANDLE_LOGICAL_DEVICE) {
+    if pool_case.is_none() && !reset_cuda_mempool_high_water(CANDLE_LOGICAL_DEVICE) {
         eprintln!(
             "[wan-vram] WARNING: could not reset the driver mempool USED_MEM_HIGH watermark; \
              the *MemHighGib numbers still read the pool high-water (fresh process ⇒ starts at 0)"
@@ -338,44 +496,99 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     // Without this split a measured peak cannot be attributed, and attributing it is the whole
     // question: a denoise-owned peak is a legitimate per-tier constant, a decode-owned one is a fact
     // about the measuring card (sc-12402).
-    let gpu = candle_gen::testkit::probe_gpu();
     let pre_decode_mib = std::sync::atomic::AtomicU64::new(0);
     // sc-12818: the denoise-phase USED_MEM_HIGH, captured at the decode boundary (0 = not captured).
     let denoise_high_bytes = std::sync::atomic::AtomicU64::new(0);
     let generate_phase = probe.phase();
     let t0 = std::time::Instant::now();
-    let output = generator
-        .generate(&req, &mut |p: Progress| match p {
-            Progress::Step { current, total } => {
-                eprint!("\r[wan-vram] step {current}/{total}   ");
-            }
-            Progress::Decoding => {
-                let mib = candle_gen::testkit::used_mib(gpu).unwrap_or(0);
-                pre_decode_mib.store(mib, std::sync::atomic::Ordering::Relaxed);
-                // sc-12818: read the driver's true DENOISE-phase concurrent-live peak (accurate where
-                // the nvidia-smi `mib` above under-samples the attention transient), then RESET the
-                // watermark so the remaining work (the VAE decode) is measured in isolation.
+    let output = generator.generate(&req, &mut |p: Progress| match p {
+        Progress::Step { current, total } => {
+            eprint!("\r[wan-vram] step {current}/{total}   ");
+        }
+        Progress::Decoding => {
+            let mib = candle_gen::testkit::used_mib(gpu).unwrap_or(0);
+            pre_decode_mib.store(mib, std::sync::atomic::Ordering::Relaxed);
+            // sc-12818: read the driver's true DENOISE-phase concurrent-live peak (accurate where
+            // the nvidia-smi `mib` above under-samples the attention transient), then RESET the
+            // watermark so the remaining work (the VAE decode) is measured in isolation.
+            let dh = if pool_case.is_some() {
+                proof_pool::snapshot(0)
+                    .expect("read capped pool at decode")
+                    .expect("installed capped pool")
+                    .used_high_bytes
+            } else {
                 let dh = cuda_mempool_used_high_bytes(CANDLE_LOGICAL_DEVICE).unwrap_or(0);
-                denoise_high_bytes.store(dh, std::sync::atomic::Ordering::Relaxed);
                 reset_cuda_mempool_high_water(CANDLE_LOGICAL_DEVICE);
-                eprintln!(
-                    "\n[wan-vram] denoise done, decode starts — nvidia-smi high-water here: {mib} MiB \
+                dh
+            };
+            denoise_high_bytes.store(dh, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "\n[wan-vram] denoise done, decode starts — nvidia-smi high-water here: {mib} MiB \
                      ({:.1} GiB) | denoise USED_MEM_HIGH {:.2} GiB (true concurrent-live)",
-                    mib as f64 * 1048576.0 / 1073741824.0,
-                    gib(dh),
+                mib as f64 * 1048576.0 / 1073741824.0,
+                gib(dh),
+            );
+        }
+        Progress::Loading(_)
+        | Progress::PromptUpsamplingComplete
+        | Progress::PromptEncodingComplete
+        | Progress::PostProcessing
+        | Progress::ConditioningComplete
+        | Progress::Upsampling { .. } => {}
+    });
+    probe.end_gen(generate_phase);
+    if let Some(case) = pool_case.as_ref() {
+        let (outside_peak, samples) = outside_sampler.expect("pool sampler").finish();
+        let peak = proof_pool::snapshot(0)
+            .expect("read actual capped pool")
+            .expect("constructor installed the proof cap");
+        let device_peak = (probe.report().peak_gb * 1.0e9).round() as u64;
+        // CUDA may round a reservation to its allocation granularity, including beyond the
+        // requested maxSize on a fractional GiB cap. Preserve both values and any allocation
+        // error before evaluating the fit. A successful target must cover the actual reserved
+        // high watermark plus observed outside-pool residency, not only the configured cap.
+        let reserved_over_cap = peak.reserved_high_bytes.saturating_sub(peak.cap_bytes);
+        println!("WAN_POOL_EVIDENCE {{\"model\":\"{engine_id}\",\"tier\":\"{tier}\",\"offloadPolicy\":\"{:?}\",\"targetBytes\":{},\"poolCapBytes\":{},\"poolUsedHighBytes\":{},\"poolReservedHighBytes\":{},\"poolReservedOverConfiguredCapBytes\":{reserved_over_cap},\"sampledOutsidePoolPeakBytes\":{outside_peak},\"outsidePoolSamples\":{samples},\"sampledDevicePeakBytes\":{device_peak},\"completed\":{}}}", spec.offload_policy, case.target_gib * GIB, peak.cap_bytes, peak.used_high_bytes, peak.reserved_high_bytes, output.is_ok());
+        assert_eq!(peak.cap_bytes, case.cap_bytes);
+        assert!(peak.used_high_bytes <= peak.reserved_high_bytes);
+        if output.is_ok() {
+            assert_ne!(
+                case.cap_bytes,
+                8 * GIB,
+                "negative model cap unexpectedly completed"
+            );
+            assert!(samples > 0, "no outside-pool observations");
+            if case.cap_bytes < case.target_gib * GIB {
+                assert!(
+                    peak.cap_bytes + outside_peak <= case.target_gib * GIB,
+                    "measured outside-pool overhead exceeds the target's reserve"
+                );
+                assert!(
+                    peak.reserved_high_bytes.saturating_add(outside_peak) <= case.target_gib * GIB,
+                    "actual reserved high watermark plus sampled outside-pool peak exceeds card target"
+                );
+                assert!(
+                    device_peak <= case.target_gib * GIB,
+                    "sampled device peak exceeds card target"
                 );
             }
-            Progress::Loading(_) | Progress::PromptUpsamplingComplete | Progress::PromptEncodingComplete | Progress::PostProcessing | Progress::ConditioningComplete | Progress::Upsampling { .. } => {}
-        })
-        .unwrap_or_else(|e| panic!("{engine_id} ({tier}) generate: {e}"));
-    probe.end_gen(generate_phase);
+        }
+    }
+    let output = output.unwrap_or_else(|e| panic!("{engine_id} ({tier}) generate: {e}"));
     let secs = t0.elapsed().as_secs_f32();
     // sc-12818: the driver's honest concurrent-live peaks (GiB, base-2) — the accurate re-baseline for
     // the campaign's ~2×-understated nvidia-smi numbers. `decode_high` is measured from the reset at the
     // decode boundary (⇒ the isolated VAE-decode true peak, incl. resident weights/latent); `denoise_high`
     // was captured there. The overall true peak is the max — and attributes which stage owns the floor.
     let denoise_high = denoise_high_bytes.load(std::sync::atomic::Ordering::Relaxed);
-    let decode_high = cuda_mempool_used_high_bytes(CANDLE_LOGICAL_DEVICE).unwrap_or(0);
+    let decode_high = if pool_case.is_some() {
+        proof_pool::snapshot(0)
+            .expect("read installed proof pool")
+            .expect("proof pool remains installed")
+            .used_high_bytes
+    } else {
+        cuda_mempool_used_high_bytes(CANDLE_LOGICAL_DEVICE).unwrap_or(0)
+    };
     let denoise_high_gib = gib(denoise_high);
     let decode_high_gib = gib(decode_high);
     let true_mem_high_gib = denoise_high_gib.max(decode_high_gib);
@@ -397,6 +610,14 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     );
 
     let report = probe.report().assert_trustworthy(MAX_BASELINE_GB);
+    if pool_case.is_some() {
+        assert_eq!(out_frames.len(), frames as usize, "wrong frame count");
+        println!(
+            "WAN_POOL_OUTPUT_VALIDATED frames={} middle_frame_std={std:.3}",
+            out_frames.len()
+        );
+        return;
+    }
     // Attribute the peak. `decodeGb` is the decode's marginal contribution over the denoise
     // high-water; when it is ~0 the peak is denoise-owned (and the card-adaptive tiler never moved
     // it), when it dominates the peak is a fact about this card's VRAM, not about the model.
@@ -432,7 +653,7 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
 #[test]
 #[ignore = "sc-12402 VRAM campaign; needs a staged wan_2_2 tier in WAN_VRAM_DIR + an idle CUDA GPU"]
 fn wan_vram_ti2v_5b() {
-    measure("wan2_2_ti2v_5b");
+    measure("wan2_2_ti2v_5b", None);
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED vram_probe::wan_vram_ti2v_5b");
@@ -442,7 +663,7 @@ fn wan_vram_ti2v_5b() {
 #[test]
 #[ignore = "sc-12402 VRAM campaign; needs a staged wan_2_2_t2v_14b tier + Lightning pair + an idle CUDA GPU"]
 fn wan_vram_t2v_14b() {
-    measure("wan2_2_t2v_14b");
+    measure("wan2_2_t2v_14b", None);
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED vram_probe::wan_vram_t2v_14b");
@@ -452,8 +673,40 @@ fn wan_vram_t2v_14b() {
 #[test]
 #[ignore = "sc-12402 VRAM campaign; needs a staged wan_2_2_i2v_14b tier + Lightning pair + an idle CUDA GPU"]
 fn wan_vram_i2v_14b() {
-    measure("wan2_2_i2v_14b");
+    measure("wan2_2_i2v_14b", None);
 
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED vram_probe::wan_vram_i2v_14b");
+}
+
+#[test]
+#[ignore = "SW-4964 explicit Wan capped allocator proof; immutable snapshots required"]
+fn wan_pool_t2v_14b_q8() {
+    measure("wan2_2_t2v_14b", Some(PoolCase::new("q8", 32)));
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED vram_probe::wan_pool_t2v_14b_q8");
+}
+
+#[test]
+#[ignore = "SW-4964 explicit Wan capped allocator proof; immutable snapshots required"]
+fn wan_pool_t2v_14b_bf16() {
+    measure("wan2_2_t2v_14b", Some(PoolCase::new("bf16", 48)));
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED vram_probe::wan_pool_t2v_14b_bf16");
+}
+
+#[test]
+#[ignore = "SW-4964 explicit Wan capped allocator proof; immutable snapshots required"]
+fn wan_pool_i2v_14b_q8() {
+    measure("wan2_2_i2v_14b", Some(PoolCase::new("q8", 32)));
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED vram_probe::wan_pool_i2v_14b_q8");
+}
+
+#[test]
+#[ignore = "SW-4964 explicit Wan capped allocator proof; immutable snapshots required"]
+fn wan_pool_i2v_14b_bf16() {
+    measure("wan2_2_i2v_14b", Some(PoolCase::new("bf16", 48)));
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED vram_probe::wan_pool_i2v_14b_bf16");
 }

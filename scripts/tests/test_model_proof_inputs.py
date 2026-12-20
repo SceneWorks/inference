@@ -47,6 +47,33 @@ class InputReceipts(unittest.TestCase):
         roles.start(); grades.start()
         self.addCleanup(roles.stop); self.addCleanup(grades.stop)
 
+    def test_instantid_requires_the_successful_pair_of_face_analysis_weights(self):
+        registry = json.loads((ROOT / 'scripts/ci/model-inference-proofs.json').read_text(encoding='utf-8'))
+        cases = [case for case in registry if case['package'] == 'candle-gen-instantid'
+                 and case['fqn'] in ('validate::real_weight_instantid', 'curated_samplers_preserve_identity')]
+        self.assertEqual(len(cases), 2)
+        reader = 'candle-gen-face::load_on/weights'
+        for case in cases:
+            with self.subTest(case=case['fqn']):
+                requirements = case['input_contract']['requirements']
+                face = next(r for r in requirements if r['slot'] == 'instantid-face-analysis-models')
+                self.assertEqual(face['readers'], [reader])
+                self.assertEqual(face['minimum_items'], 2)
+                scope = case['fqn']
+                other = ''.join(event(item('/MOCK-ONLY/' + r['slot']), scope=scope,
+                                      reader=r['readers'][0], role=r['role'])
+                                for r in requirements if r is not face)
+                pair = [item('/MOCK-ONLY/scrfd_10g.safetensors'),
+                        item('/MOCK-ONLY/arcface_iresnet100.safetensors')]
+                both = event(pair, scope=scope, reader=reader)
+                self.assertEqual(inputs.assess_inputs(case, other + both)['input_grade'],
+                                 'successful-reader-binding')
+                for incomplete in ('', event(pair[:1], scope=scope, reader=reader),
+                                   event(pair, scope=scope, reader=reader, complete=False),
+                                   event(pair, scope=scope, reader='candle-gen::loader::mmap_var_builder')):
+                    with self.assertRaises(ValueError):
+                        inputs.assess_inputs(case, other + incomplete)
+
     def test_sensenova_mtp_requires_distinct_target_and_single_file_head_collections(self):
         registry = json.loads((ROOT / 'scripts/ci/model-inference-proofs.json').read_text(encoding='utf-8'))
         cases = [case for case in registry if case['fqn'] in (

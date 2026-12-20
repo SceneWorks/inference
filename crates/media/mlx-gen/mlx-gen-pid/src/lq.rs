@@ -186,7 +186,10 @@ impl SigmaGate {
             .content_proj
             .forward(&concatenate_axis(&[x, lq], -1)?)?; // [B,N,D]
         let b = sigma.shape()[0];
-        let sigma_off = multiply(&exp(&self.log_alpha)?, &sigma.reshape(&[b, 1, 1])?)?; // exp(log_alpha)·σ
+        // Preserve the projection's compute precision: BF16 storage must not round the
+        // exponential to BF16 when the logit and activations are F32.
+        let alpha = exp(&self.log_alpha.as_dtype(logit.dtype())?)?;
+        let sigma_off = multiply(&alpha, &sigma.reshape(&[b, 1, 1])?)?; // exp(log_alpha)·σ
         let gate = sigmoid(&subtract(&logit, &sigma_off)?)?;
         Ok(add(x, &multiply(&gate, lq)?)?)
     }

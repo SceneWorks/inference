@@ -440,7 +440,8 @@ impl KreaRawTrainer {
             matches!(adapter, TrainAdapter::Lora { .. }) && cfg.gradient_checkpointing;
         // SDPA-segment checkpointing is ALWAYS on in training. When whole-block checkpointing is on, the
         // per-block SDPA flag goes OFF (the block recompute already covers attention).
-        self.transformer.set_sdpa_checkpoint(!use_checkpoint);
+        self.transformer
+            .configure_training_execution(!use_checkpoint);
 
         let opt = adapter_optimizer(cfg)?;
         let accum = cfg.gradient_accumulation.max(1);
@@ -858,18 +859,14 @@ fn perceptual_footprint_gb(cfg: &TrainingConfig, edge: u32, entries: usize) -> f
 /// sequence is `img_len + cap_len`, and `img_len = (edge/16)²` dominates).
 const PREFLIGHT_TXT_TOKENS: f64 = 64.0;
 
-/// Projected DENSE (non-block-checkpointed) first-step peak memory, in GB, as a function of the unified
-/// token count `s = img_len + cap_len`, for the 12B Krea DiT. The structure follows the z-image/Lens
-/// `weights + linear·s + quad·s²` decomposition: the constant is the resident DiT base (bf16 ~24 GB /
-/// f32 ~48 GB; the 4B encoder is freed before the train loop), the linear term is the per-token
-/// activations across the 28 single-stream blocks, and the quadratic term is the seq² attention
-/// transient — demoted to a single block's backward transient by the always-on SDPA-segment
-/// checkpointing.
+/// Projected dense (non-block-checkpointed) first-step peak active memory, in GiB, for the unified
+/// token count `s = img_len + cap_len`. The resident DiT base, per-token activations across the
+/// 28 single-stream blocks, and attention backward transient use the existing
+/// `weights + linear·s + quad·s²` decomposition. The encoder is released before the train loop.
 ///
-/// **These constants are a CONSERVATIVE INITIAL ESTIMATE** (the DiT is larger per-layer than Lens, so
-/// its curve is not reused) — they err toward refusing borderline runs (recommending Gradient
-/// Checkpointing) rather than allowing a SIGKILL, and are to be refit from the real-weight
-/// `first_step_sweep` harness in `tests/`. `projection_is_monotonic_and_conservative` pins the shape.
+/// SW-7191 measured the shipped BF16 DiT at square 512, 768, and 1024, rank 16, batch one, and
+/// 64 caption tokens after restoring native BF16 activations. F32 and other training settings
+/// remain estimates. The existing budget margin covers allocator/process overhead separately.
 fn projected_dense_peak_gb(s: f64, bf16: bool) -> f64 {
     if bf16 {
         PREFLIGHT_BF16.0 + PREFLIGHT_BF16.1 * s + PREFLIGHT_BF16.2 * s * s
@@ -878,10 +875,13 @@ fn projected_dense_peak_gb(s: f64, bf16: bool) -> f64 {
     }
 }
 
-/// `(weights, linear, quad)` conservative initial constants for [`projected_dense_peak_gb`]. Refit both
-/// tuples from the real-weight `first_step_sweep` once measured (see `tests/`).
+/// Initial F32 estimate; SW-7191 measured BF16 only.
 const PREFLIGHT_F32: (f64, f64, f64) = (48.0, 1.20e-2, 3.0e-7);
-const PREFLIGHT_BF16: (f64, f64, f64) = (24.0, 6.0e-3, 1.5e-7);
+/// BF16 active allocations peaked at 32.60, 41.23, and 55.22 GiB (512/768/1024; real proofs
+/// 50505631514, 50505633827, 50501864711). Round the measured loaded base (24.55 GiB) to 25,
+/// retain the existing attention term, and round the maximum measured remaining per-token
+/// coefficient (0.0068193 GiB) up to 0.0069. The projections are 32.68, 42.18, and 56.30 GiB.
+const PREFLIGHT_BF16: (f64, f64, f64) = (25.0, 6.9e-3, 1.5e-7);
 
 /// Refuse a run whose dense first step would exceed this machine's memory budget (and thus get
 /// SIGKILLed), returning a catchable, actionable error instead. The budget is MLX's own reported memory
@@ -1089,21 +1089,52 @@ fn compute_step_loss_grads(
     let x_t = x_t.as_dtype(dtype)?; // no-op in f32 mode
     let timestep = Array::from_slice(&[t], &[1]);
     let context = context.clone();
+    // As in the streamed training path, a block-only adapter never differentiates the frozen
+    // caption/image projection and timestep preamble. Evaluate that preamble before the traced
+    // dense forward so the gradient graph starts at materialized joint inputs. Explicit global
+    // or text-fusion targets continue through the complete differentiable forward.
+    let prepared = if checkpoint_blocks.is_none()
+        && adapter
+            .paths()
+            .iter()
+            .all(|path| path.starts_with("transformer_blocks."))
+    {
+        let joint = transformer.train_prepare(&x_t, &timestep, &context)?;
+        mlx_gen::exec_policy::materialize_all([
+            &joint.combined,
+            &joint.t,
+            &joint.tvec,
+            &joint.rcos,
+            &joint.rsin,
+            &x_t_f32,
+            &target,
+        ])?;
+        #[cfg(test)]
+        real_weight_repro::trace_dense_phase("after_frozen_preamble");
+        Some(joint)
+    } else {
+        None
+    };
     let loss_fn = move |p: LoraParams, _: i32| -> MlxResult<Vec<Array>> {
         // Install ALL targets so the dense path (and any non-checkpointed text-fusion / global targets)
         // train through ordinary autograd; on the checkpointed path the single-stream block adapters
         // installed here are replaced inside each checkpoint segment by the explicit-input factors.
         adapter.install_as(transformer, &p, alpha, rank, lora_dtype, LOKR_DTYPE)?;
-        let v = match checkpoint_blocks {
-            Some(locals) => transformer
+        let v = match (checkpoint_blocks, prepared.as_ref()) {
+            (Some(locals), _) => transformer
                 .forward_with_blocks_checkpointed(
                     &x_t, &timestep, &context, None, &p, locals, alpha,
                 )
                 .map_err(|e| Exception::custom(e.to_string()))?,
-            None => transformer
+            (None, Some(joint)) => transformer
+                .forward_prepared_joint(joint)
+                .map_err(|e| Exception::custom(e.to_string()))?,
+            (None, None) => transformer
                 .forward(&x_t, &timestep, &context, None)
                 .map_err(|e| Exception::custom(e.to_string()))?,
         };
+        #[cfg(test)]
+        real_weight_repro::trace_dense_prediction_dtype(v.dtype(), dtype);
         let diffusion = if diffusion_on {
             let diff = subtract(&v, &target)?;
             // MSE / MAE, subject-mask weighted when on (sc-24828) — reduces to a 0-d scalar (grad
@@ -1134,13 +1165,27 @@ fn compute_step_loss_grads(
             combine_step_loss(diffusion, aux_term).map_err(|e| Exception::custom(e.to_string()))?;
         Ok(vec![total, d_out, a_out])
     };
+    #[cfg(test)]
+    real_weight_repro::trace_dense_phase("before_value_and_grad");
     let mut vg = keyed_value_and_grad(loss_fn);
     let (val, grads) = vg(params.clone(), 0)?;
+    #[cfg(test)]
+    real_weight_repro::trace_dense_phase("after_value_and_grad");
+    if checkpoint_blocks.is_none() {
+        // Evaluate the dense loss and gradients together, as the shared MLX training
+        // backend does. Reading the loss first or carrying a lazy gradient graph into
+        // the next microbatch can keep forward activations live unnecessarily.
+        mlx_gen::exec_policy::materialize_all(val.iter().chain(grads.values()))?;
+        #[cfg(test)]
+        real_weight_repro::trace_dense_phase("after_joint_materialization");
+    }
     let losses = StepLosses {
         total: val[0].item::<f32>(),
         diffusion: diffusion_on.then(|| val[1].item::<f32>()),
         aux: aux_on.then(|| val[2].item::<f32>()),
     };
+    #[cfg(test)]
+    real_weight_repro::trace_dense_phase("after_scalar_loss");
     Ok((losses, grads))
 }
 
@@ -1749,6 +1794,24 @@ mod tests {
         assert!(projected_dense_peak_gb(0.0, true) >= 20.0);
     }
 
+    #[test]
+    fn bf16_projection_covers_measured_dense_training_steps() {
+        // Exact MLX active peaks from the registered square rank-16 proofs, including the actual
+        // public trainer at 1024. The existing budget margin stays independent of this estimate.
+        for (edge, peak_bytes) in [
+            (512, 35_000_633_318u64),
+            (768, 44_274_847_156u64),
+            (1024, 59_288_086_702u64),
+        ] {
+            let side = (edge as f64 / 16.0).ceil();
+            let measured = peak_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+            let projected = projected_dense_peak_gb(side * side + PREFLIGHT_TXT_TOKENS, true);
+            assert!(projected >= measured && projected - measured <= 1.2);
+        }
+        let reference_limit = 130_567_005_798f64 / (1024.0 * 1024.0 * 1024.0);
+        assert!(check_preflight_budget(1024, true, reference_limit).is_ok());
+    }
+
     /// sc-24828: the subject-mask weight reaches BOTH backward paths (dense + block-checkpointed) of
     /// [`compute_loss_grads`] on the checked-in tiny `dit_golden` fixture DiT (no real weights). An
     /// all-ones map equals the unweighted loss; an all-zero map gives loss exactly 0 and all-zero
@@ -2115,6 +2178,299 @@ mod real_weight_repro {
         max_rel
     }
 
+    std::thread_local! {
+        static TRACE_DENSE_PHASES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Nominal train-loop boundaries. No extra synchronization or forward evaluation is inserted
+    /// into the traced function; the proof records MLX's active and peak counters at existing boundaries.
+    pub(super) fn trace_dense_phase(phase: &str) {
+        if TRACE_DENSE_PHASES.with(std::cell::Cell::get) {
+            eprintln!(
+                "KREA_DENSE_PHASE phase={phase} active_bytes={} cache_bytes={} peak_bytes={} limit_bytes={} recommended_bytes={:?}",
+                mlx_rs::memory::get_active_memory(),
+                mlx_rs::memory::get_cache_memory(),
+                mlx_rs::memory::get_peak_memory(),
+                mlx_rs::memory::get_memory_limit(),
+                mlx_gen::memory::recommended_working_set_bytes(),
+            );
+        }
+    }
+
+    pub(super) fn set_trace_dense_phases(enabled: bool) {
+        TRACE_DENSE_PHASES.with(|trace| trace.set(enabled));
+    }
+
+    pub(super) fn trace_dense_prediction_dtype(actual: Dtype, expected: Dtype) {
+        if TRACE_DENSE_PHASES.with(std::cell::Cell::get) {
+            eprintln!("KREA_DENSE_PREDICTION_DTYPE actual={actual:?} expected={expected:?}");
+            assert_eq!(
+                actual, expected,
+                "native Krea training must preserve compute dtype"
+            );
+        }
+    }
+
+    /// Reproduce a training geometry (plus 64 caption
+    /// tokens). Use the production BF16 dense DiT, adapter and step math with a seeded latent and
+    /// detached caption feature batch, matching the train loop after its encoder is dropped.
+    fn dense_memory_fixture(
+        height: i32,
+        width: i32,
+        rank: i32,
+    ) -> (
+        Krea2Transformer,
+        TrainAdapter,
+        LoraParams,
+        Array,
+        Array,
+        Array,
+    ) {
+        let root = PathBuf::from(
+            std::env::var_os("KREA_DENSE_MEMORY_DIR")
+                .expect("set KREA_DENSE_MEMORY_DIR to the shipped Krea Raw BF16 tier"),
+        );
+        let mut dit = load_transformer(&root).unwrap();
+        if dit.compute_dtype() != Dtype::Bfloat16 {
+            dit.cast_weights(Dtype::Bfloat16).unwrap();
+        }
+        assert!(!dit.is_quantized());
+        let cfg = TrainingConfig {
+            rank: rank as u32,
+            ..Default::default()
+        };
+        let target_paths = resolve_target_paths(&dit, &cfg);
+        let (targets, params) = build_lora_targets(&mut dit, &target_paths, rank, 7).unwrap();
+        let x0 = random::normal::<f32>(
+            &[1, 16, height, width],
+            None,
+            None,
+            Some(&random::key(1).unwrap()),
+        )
+        .unwrap();
+        let noise =
+            random::normal::<f32>(x0.shape(), None, None, Some(&random::key(2).unwrap())).unwrap();
+        let context = random::normal::<f32>(
+            &[1, 64, 12, 2560],
+            None,
+            None,
+            Some(&random::key(3).unwrap()),
+        )
+        .unwrap();
+        eval([&x0, &noise, &context]).unwrap();
+        eval(params.values()).unwrap();
+        dit.configure_training_execution(true);
+        mlx_rs::memory::clear_cache();
+        mlx_rs::memory::reset_peak_memory();
+        TRACE_DENSE_PHASES.with(|enabled| enabled.set(true));
+        trace_dense_phase("loaded");
+        (
+            dit,
+            TrainAdapter::Lora { targets },
+            params,
+            x0,
+            context,
+            noise,
+        )
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_first_step_forward_only() {
+        let (mut dit, adapter, params, x0, context, noise) = dense_memory_fixture(48, 32, 4);
+        let (x_t, target) = flow_velocity_batch(&x0, &noise, 0.5).unwrap();
+        let x_t = x_t.as_dtype(Dtype::Bfloat16).unwrap();
+        adapter
+            .install_as(
+                &mut dit,
+                &params,
+                4.0,
+                4.0,
+                Some(Dtype::Bfloat16),
+                LOKR_DTYPE,
+            )
+            .unwrap();
+        let v = dit
+            .forward(&x_t, &Array::from_slice(&[0.5f32], &[1]), &context, None)
+            .unwrap();
+        trace_dense_phase("before_forward_loss");
+        let loss = reduce_loss(&subtract(&v, &target).unwrap(), None, false)
+            .unwrap()
+            .item::<f32>();
+        assert!(loss.is_finite());
+        trace_dense_phase("after_forward_loss");
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_forward_only");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_first_step_memory_phases() {
+        measured_dense_step(48, 32, 4);
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_memory_phases");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_512_rank16_memory_phases() {
+        measured_dense_step(64, 64, 16);
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_512_rank16_memory_phases");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_768_rank16_memory_phases() {
+        measured_dense_step(96, 96, 16);
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_768_rank16_memory_phases");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_1024_rank16_memory_phases() {
+        measured_dense_step(128, 128, 16);
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_1024_rank16_memory_phases");
+    }
+
+    fn measured_dense_step(height: i32, width: i32, rank: i32) {
+        let (mut dit, adapter, params, x0, context, noise) =
+            dense_memory_fixture(height, width, rank);
+        // Streaming allocator samples survive a bounded external watchdog termination.
+        // This only observes the process-wide counters and never evaluates a graph.
+        std::thread::scope(|scope| {
+            let (stop, rx) = std::sync::mpsc::channel::<()>();
+            let sampler = scope.spawn(move || {
+                let start = std::time::Instant::now();
+                loop {
+                    eprintln!(
+                        "KREA_DENSE_SAMPLE elapsed_ms={} active_bytes={} cache_bytes={} peak_bytes={}",
+                        start.elapsed().as_millis(),
+                        mlx_rs::memory::get_active_memory(),
+                        mlx_rs::memory::get_cache_memory(),
+                        mlx_rs::memory::get_peak_memory(),
+                    );
+                    if !matches!(rx.recv_timeout(std::time::Duration::from_millis(500)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                        break;
+                    }
+                }
+            });
+            let (loss, grads) = compute_loss_grads(
+                &mut dit,
+                &params,
+                &adapter,
+                rank as f32,
+                rank as f32,
+                &x0,
+                &context,
+                0.5,
+                &noise,
+                false,
+                None,
+                Dtype::Bfloat16,
+                Some(Dtype::Bfloat16),
+                None,
+            )
+            .unwrap();
+            assert!(loss.is_finite());
+            trace_dense_phase("before_gradient_evaluation");
+            eval(grads.values()).unwrap();
+            trace_dense_phase("after_gradient_evaluation");
+            assert!(!grads.is_empty());
+            drop(stop);
+            sampler.join().unwrap();
+        });
+    }
+
+    /// SW-7191: use the public lazy trainer with the real shipped BF16 weights and the same
+    /// 1024-square, rank-16, batch-one, uncheckpointed settings as the production CUDA runs.
+    /// Complete three training steps and write a loadable adapter.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn dense_1024_rank16_public_trainer_step() {
+        let root = PathBuf::from(
+            std::env::var_os("KREA_DENSE_MEMORY_DIR")
+                .expect("set KREA_DENSE_MEMORY_DIR to the shipped Krea Raw BF16 tier"),
+        );
+        let recommended = mlx_gen::memory::recommended_working_set_bytes()
+            .expect("real reference Metal working set");
+        assert!((100 * 1024 * 1024 * 1024..=128 * 1024 * 1024 * 1024).contains(&recommended));
+        let tmp = tempfile::tempdir().unwrap();
+        let image_path = tmp.path().join("square.png");
+        image::RgbImage::from_fn(1024, 1024, |x, y| {
+            image::Rgb([(x / 4) as u8, (y / 4) as u8, ((x + y) / 8) as u8])
+        })
+        .save(&image_path)
+        .unwrap();
+        let mut trainer = load_trainer(&LoadSpec::new(WeightsSource::Dir(root))).unwrap();
+        let req = TrainingRequest {
+            items: vec![mlx_gen::TrainingItem {
+                image_path,
+                caption: "a square color gradient from blue to warm red and green".into(),
+                control_image_path: None,
+                model_options: Default::default(),
+                reference_image_paths: Vec::new(),
+                subject_mask_path: None,
+            }],
+            config: TrainingConfig {
+                rank: 16,
+                alpha: 16.0,
+                resolution: 1024,
+                steps: 3,
+                batch_size: 1,
+                gradient_accumulation: 1,
+                train_dtype: "bf16".into(),
+                sample_every: 0,
+                network_type: NetworkType::Lora,
+                gradient_checkpointing: false,
+                ..Default::default()
+            },
+            output_dir: tmp.path().to_path_buf(),
+            file_name: "krea_dense_rank16.safetensors".into(),
+            trigger_words: vec!["swatch".into()],
+            cancel: mlx_gen::CancelFlag::new(),
+        };
+        mlx_rs::memory::clear_cache();
+        mlx_rs::memory::reset_peak_memory();
+        TRACE_DENSE_PHASES.with(|enabled| enabled.set(true));
+        trace_dense_phase("before_public_train");
+        let mut last_step = 0;
+        let output = trainer
+            .train(&req, &mut |progress| match progress {
+                TrainingProgress::LoadingModel => trace_dense_phase("public_loading_model"),
+                TrainingProgress::Training { step, loss, .. } => {
+                    assert!(loss.is_finite());
+                    last_step = step;
+                    trace_dense_phase("public_training_progress");
+                }
+                _ => {}
+            })
+            .expect("dense training must complete on the reference Mac");
+        assert_eq!(output.steps, 3);
+        assert_eq!(last_step, 3);
+        assert!(output.final_loss.is_finite());
+        trace_dense_phase("after_public_train");
+        let calibrated_peak = projected_dense_peak_gb(4160.0, true);
+        let actual_peak = mlx_rs::memory::get_peak_memory() as f64 / (1024.0 * 1024.0 * 1024.0);
+        assert!(
+            actual_peak <= calibrated_peak,
+            "actual MLX peak {actual_peak:.2} GiB exceeded calibrated forecast {calibrated_peak:.2} GiB"
+        );
+        let mut file = std::fs::File::open(&output.adapter_path).unwrap();
+        let bytes = file.metadata().unwrap().len();
+        let (header, _) =
+            gen_core::weightsmeta::read_safetensors_header(&mut file, bytes, &output.adapter_path)
+                .unwrap();
+        let header = String::from_utf8(header).unwrap();
+        assert!(header.contains(".lora_A.weight") && header.contains(".lora_B.weight"));
+        assert!(header.contains("transformer_blocks.") && header.contains("networkType"));
+        eprintln!("KREA_DENSE_PUBLIC_TRAIN completed steps={} loss={} adapter_bytes={} recommended_bytes={recommended}", output.steps, output.final_loss, bytes);
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_1024_rank16_public_trainer_step");
+    }
+
     /// The real DiT's default target surface resolves to the single-stream block attention only:
     /// 28 blocks × {to_q, to_k, to_v, to_out.0} = 112 targets, none on `text_fusion`/globals.
     #[test]
@@ -2166,7 +2522,7 @@ mod real_weight_repro {
         )
         .unwrap();
 
-        dit.set_sdpa_checkpoint(true); // dense production path (SDPA-ckpt on)
+        dit.configure_training_execution(true); // dense production path (SDPA-ckpt on)
         let (_l, g_dense) = compute_loss_grads(
             &mut dit,
             &params,
@@ -2186,7 +2542,7 @@ mod real_weight_repro {
         .unwrap();
         eval(g_dense.values()).unwrap();
 
-        dit.set_sdpa_checkpoint(false); // block-checkpointed path (block recompute covers attention)
+        dit.configure_training_execution(false); // block-checkpointed path (block recompute covers attention)
         let (_l, g_ckpt) = compute_loss_grads(
             &mut dit,
             &params,
@@ -2346,7 +2702,7 @@ mod depth_anchoring_tests {
         ckpt: bool,
         aux: Option<AuxStep<'_>>,
     ) -> (StepLosses, LoraParams) {
-        f.dit.set_sdpa_checkpoint(!ckpt);
+        f.dit.configure_training_execution(!ckpt);
         let (l, g) = compute_step_loss_grads(
             &mut f.dit,
             &f.params,
@@ -2377,6 +2733,59 @@ mod depth_anchoring_tests {
 
     fn bits(a: &Array) -> Vec<u32> {
         a.as_slice::<f32>().iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// Exercise the native bf16 trainable DiT with both choices of the block checkpoint option;
+    /// the proof trace checks the prediction dtype inside the differentiated production step.
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn bf16_training_preserves_dtype_with_and_without_block_checkpointing() {
+        let mut f = fixture();
+        f.dit.cast_weights(Dtype::Bfloat16).unwrap();
+        real_weight_repro::set_trace_dense_phases(true);
+        for checkpoint in [false, true] {
+            f.dit.configure_training_execution(!checkpoint);
+            let (loss, grads) = compute_step_loss_grads(
+                &mut f.dit,
+                &f.params,
+                &f.adapter,
+                4.0,
+                4.0,
+                &f.x0,
+                &f.context,
+                0.5,
+                &f.noise,
+                false,
+                None,
+                Dtype::Bfloat16,
+                Some(Dtype::Bfloat16),
+                checkpoint.then_some(f.locals.as_slice()),
+                None,
+            )
+            .unwrap();
+            eval(grads.values()).unwrap();
+            assert!(loss.total.is_finite());
+            let b_gradient: f32 = grads
+                .iter()
+                .filter(|(name, _)| name.ends_with(".lora_b"))
+                .map(|(_, grad)| {
+                    grad.as_dtype(Dtype::Float32)
+                        .unwrap()
+                        .abs()
+                        .unwrap()
+                        .sum(None)
+                        .unwrap()
+                        .item::<f32>()
+                })
+                .sum();
+            assert!(
+                b_gradient.is_finite() && b_gradient > 0.0,
+                "checkpoint={checkpoint}"
+            );
+        }
+        real_weight_repro::set_trace_dense_phases(false);
+        crate::model_inference_device::record_model_inference_device();
+        println!("MODEL_INFERENCE_BODY_COMPLETED training::depth_anchoring_tests::bf16_training_preserves_dtype_with_and_without_block_checkpointing");
     }
 
     /// AC (a)+(b), dense and block-checkpointed: a depth step (key 2) computes no diffusion term,
@@ -2458,7 +2867,7 @@ mod depth_anchoring_tests {
         let context = f.context.clone();
         let dit = &mut f.dit;
         let adapter = &f.adapter;
-        dit.set_sdpa_checkpoint(true);
+        dit.configure_training_execution(true);
         let legacy = move |p: LoraParams, _: i32| -> MlxResult<Vec<Array>> {
             adapter.install_as(dit, &p, 4.0, 4.0, None, LOKR_DTYPE)?;
             let v = dit

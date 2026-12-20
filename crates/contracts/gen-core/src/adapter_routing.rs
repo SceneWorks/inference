@@ -1181,6 +1181,26 @@ impl AdapterAliasTable {
                         };
                         match resolved {
                             Some(dotted) => {
+                                // A Kohya stem can name a fused logical weight (e.g. SDXL's
+                                // GEGLU projection). Its explicit dotted alias defines the same
+                                // row split as the PEFT spelling.
+                                if let Some(outputs) = self.rules.iter().find_map(|rule| match rule
+                                {
+                                    AdapterAliasRule::FusedRowSplit {
+                                        source_stem,
+                                        outputs,
+                                    } if source_stem == &dotted => Some(outputs),
+                                    _ => None,
+                                }) {
+                                    return AdapterResolution::Matched(
+                                        outputs
+                                            .iter()
+                                            .map(|o| {
+                                                ResolvedAdapterTarget::from_fused_output(o, None)
+                                            })
+                                            .collect(),
+                                    );
+                                }
                                 return AdapterResolution::Matched(vec![
                                     ResolvedAdapterTarget::direct(dotted),
                                 ]);

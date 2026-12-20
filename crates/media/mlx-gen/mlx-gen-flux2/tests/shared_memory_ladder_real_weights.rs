@@ -144,6 +144,8 @@ fn full_ladder_runs_the_exact_true_v2_family_artifact() {
         calibration.fingerprint,
         "flux2-klein-9b-bf16-mlx-shared-ladder-true-two-t2i-v1"
     );
+    // Discard the first full-window request on the same True V2 artifact.
+    let _ = run_with_spec(spec_for(root.clone(), true), full_ladder_memory());
     let staged = run_with_spec(
         spec_for(root, false),
         GenerationMemory {
@@ -338,6 +340,7 @@ fn full_shared_ladder_reduces_request_peak_and_preserves_output() {
         ),
         ("bounded-transformer", full_ladder_memory()),
     ];
+    let _ = run(full_ladder_memory());
     let mut runs = Vec::new();
     for (name, memory) in arms {
         let run = run(memory);

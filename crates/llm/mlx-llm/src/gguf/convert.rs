@@ -370,6 +370,15 @@ fn reconstruct_config(
     cfg.insert("rms_norm_eps".into(), json!(rms_eps));
     cfg.insert("rope_theta".into(), json!(rope_theta));
     cfg.insert("tie_word_embeddings".into(), json!(tied));
+    // GGUF labels Mistral as llama; carry its explicit window into the shared parser.
+    if arch == "llama" {
+        if let Some(window) = g
+            .meta_u64(&key("attention.sliding_window"))
+            .filter(|window| *window > 0)
+        {
+            cfg.insert("sliding_window".into(), json!(window));
+        }
+    }
     if context > 0 {
         cfg.insert("max_position_embeddings".into(), json!(context));
     }
@@ -486,6 +495,30 @@ mod tests {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         GgufFile::parse(bytes).unwrap()
+    }
+
+    #[test]
+    fn llama_labelled_mistral_retains_window_metadata() {
+        use crate::gguf::reader::MetaValue;
+        let mut gguf = synthetic_llama_gguf(&vec![0.0; 64 * 64]);
+        gguf.metadata
+            .insert("llama.attention.sliding_window".into(), MetaValue::U32(4));
+        let shapes = HashMap::from([("model.embed_tokens.weight".into(), vec![2, 64])]);
+        let json =
+            reconstruct_config(&gguf, "llama", "llama", "LlamaForCausalLM", &shapes).unwrap();
+        assert_eq!(json["sliding_window"], 4);
+        let cfg = crate::config::ModelConfig::from_json(&json).unwrap();
+        assert_eq!(cfg.layer_sliding_window(0), Some(4));
+        gguf.metadata
+            .insert("llama.attention.sliding_window".into(), MetaValue::U32(0));
+        let json =
+            reconstruct_config(&gguf, "llama", "llama", "LlamaForCausalLM", &shapes).unwrap();
+        assert_eq!(
+            crate::config::ModelConfig::from_json(&json)
+                .unwrap()
+                .layer_sliding_window(0),
+            None
+        );
     }
 
     /// A minimal GGUF whose only claim is its architecture string — enough to exercise the

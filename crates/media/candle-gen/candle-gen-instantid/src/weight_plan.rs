@@ -4,9 +4,9 @@
 //! IP-Adapter (accepting both `.safetensors` `SingleFile` and PyTorch `.bin`/`.pth` `Pth`).
 
 use candle_gen::gen_core::weight_plan::{
-    BlockLayout, CompiledWeightPlan, ComponentPlan, ComponentTier, DtypeIsland, DtypePolicy,
-    KeyMatcher, KeyRules, PlannedDtype, PlannedQuantTier, QuantPredicate, SourceDialect,
-    WeightExpectation, WeightLifecycleHooks, WeightPlan,
+    AlignmentFallback, BlockLayout, CompiledWeightPlan, ComponentPlan, ComponentTier, DtypeIsland,
+    DtypePolicy, KeyMatcher, KeyRules, PlannedDtype, PlannedQuantTier, QuantPredicate,
+    SourceDialect, WeightExpectation, WeightLifecycleHooks, WeightPlan,
 };
 use candle_gen::gen_core::{CancelFlag, PreparedFilePins, Quant, WeightsSource};
 use candle_gen::Result;
@@ -48,16 +48,69 @@ pub fn instantid_ip_adapter_component_plan() -> ComponentPlan {
     }
 }
 
+/// InstantID's packed CLIP towers and load-time ControlNet folds quantize the selected Linear
+/// weights. Norms, embeddings, convolution kernels, biases and the identity IP bundle stay dense.
+fn packed_projection_plan(mut component: ComponentPlan, targets: KeyMatcher) -> ComponentPlan {
+    component.tier = ComponentTier::follow_selected();
+    component.quant_predicate = QuantPredicate {
+        enabled: true,
+        quantizable: targets,
+        excluded: vec![KeyMatcher::contains("norm")],
+        min_rank: 2,
+        group_size: candle_gen::quant::QUANT_BLOCK,
+        alignment_fallback: AlignmentFallback::KeepDense,
+    };
+    component
+}
+
 /// Full declarative [`WeightPlan`] for `instantid` (`REG-1`).
 pub fn instantid_weight_plan() -> WeightPlan {
+    let clip_projections = KeyMatcher::All {
+        matchers: vec![
+            KeyMatcher::suffix(".weight"),
+            KeyMatcher::AnyOf {
+                matchers: vec![
+                    KeyMatcher::prefix("text_model.encoder.layers."),
+                    KeyMatcher::exact("text_projection.weight"),
+                ],
+            },
+        ],
+    };
+    let control_projections = KeyMatcher::AnyOf {
+        matchers: [
+            ".linear_1.weight",
+            ".linear_2.weight",
+            ".time_emb_proj.weight",
+            ".to_q.weight",
+            ".to_k.weight",
+            ".to_v.weight",
+            ".to_out.0.weight",
+            ".ff.net.0.proj.weight",
+            ".ff.net.2.weight",
+            ".proj_in.weight",
+            ".proj_out.weight",
+        ]
+        .into_iter()
+        .map(KeyMatcher::suffix)
+        .collect(),
+    };
     WeightPlan::new(
         "instantid_candle",
         vec![
             candle_gen_sdxl::weight_plan::sdxl_unet_component_plan(),
-            candle_gen_sdxl::weight_plan::sdxl_clip_l_component_plan(),
-            candle_gen_sdxl::weight_plan::sdxl_clip_bigg_component_plan(),
+            packed_projection_plan(
+                candle_gen_sdxl::weight_plan::sdxl_clip_l_component_plan(),
+                clip_projections.clone(),
+            ),
+            packed_projection_plan(
+                candle_gen_sdxl::weight_plan::sdxl_clip_bigg_component_plan(),
+                clip_projections,
+            ),
             candle_gen_sdxl::weight_plan::sdxl_vae_component_plan(),
-            candle_gen_sdxl::weight_plan::sdxl_controlnet_component_plan(),
+            packed_projection_plan(
+                candle_gen_sdxl::weight_plan::sdxl_controlnet_component_plan(),
+                control_projections,
+            ),
             instantid_ip_adapter_component_plan(),
         ],
     )

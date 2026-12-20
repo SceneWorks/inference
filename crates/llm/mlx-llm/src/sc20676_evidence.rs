@@ -5518,6 +5518,7 @@ mod tests {
             mla: None,
             yarn: None,
             mrope_section: None,
+            uniform_sliding: None,
             gemma4: None,
             activation_role: Default::default(),
         };

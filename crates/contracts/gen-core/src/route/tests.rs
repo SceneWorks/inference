@@ -1036,6 +1036,103 @@ fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
         );
     }
 
+    let features = FeatureRegistry::standard();
+    assert!(features.evaluate_route_record(&route)["block_residency"].applicable);
+
+    // A real route-owned named-group stack need not pretend that its UNet weights are a single
+    // indexed transformer. The feature export must reflect the same executable windows.
+    let mut named = route.clone();
+    named
+        .structure
+        .weight_plan
+        .plan
+        .as_mut()
+        .unwrap()
+        .components[0]
+        .block_layout = BlockLayout::NamedGroups {
+        groups: vec!["down_blocks".into(), "up_blocks".into()],
+    };
+    let memory = named.structure.memory_contract.as_mut().unwrap();
+    memory.staged_residency = RouteStagedResidencyMode::Unconditional;
+    if let RouteBlockStackMemorySpec::Streamable {
+        require_streamable_weight_plan,
+        window_sizes,
+        ..
+    } = &mut memory.block_stack
+    {
+        *require_streamable_weight_plan = false;
+        *window_sizes = &[1, 4];
+    }
+    let named_contract = named.weights_free_memory_contract(&seq_def).unwrap();
+    assert_eq!(
+        named_contract
+            .capability(MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Implemented
+    );
+    // Attaching an executable contract in the catalog must not change the underlying
+    // generator descriptor, which may have been computed before the attachment.
+    let mut descriptor_route = named.clone();
+    descriptor_route.structure.memory_contract = None;
+    assert_eq!(
+        named.compute_descriptor(),
+        descriptor_route.compute_descriptor()
+    );
+    let exported = crate::export::ExportedRouteV2::from_route_record(&named, None, false);
+    let r4 = exported
+        .features
+        .iter()
+        .find(|feature| feature.feature_id == "block_residency")
+        .unwrap();
+    assert!(r4.applicable);
+    assert_eq!(
+        r4.parameter_schema["window_size"]["allowed_values"],
+        serde_json::json!([1, 4])
+    );
+    assert!(r4
+        .conditions
+        .iter()
+        .any(|condition| condition == "deferred materialization"));
+    assert_eq!(
+        exported.memory.staged_residency_availability,
+        "unconditionally_engaged"
+    );
+
+    // Marker-bearing artifacts remain conditional. The feature is potential support and does
+    // not change the actual memory contract verdict for a snapshot without the marker.
+    let mut marker = named.clone();
+    marker
+        .structure
+        .memory_contract
+        .as_mut()
+        .unwrap()
+        .block_stack = RouteBlockStackMemorySpec::StreamableWhenMarkerFile {
+        marker: "merged.sentinel",
+        window_sizes: &[1, 4],
+        components: WINDOW_COMPS,
+        requires_deferred_materialization: true,
+        requires_sequential_offload: RouteWindowSequentialOffload::StagedSequential,
+        require_streamable_weight_plan: false,
+        overlay_policy: RouteWindowOverlayPolicy::DisallowAllOverlays,
+        dense_only: false,
+    };
+    let marker_apps = features.evaluate_route_record(&marker);
+    assert!(marker_apps["block_residency"].applicable);
+    assert!(marker_apps["block_residency"]
+        .conditions
+        .iter()
+        .any(|condition| condition.contains("merged.sentinel")));
+    assert_eq!(
+        marker
+            .weights_free_memory_contract(&seq_def)
+            .unwrap()
+            .capability(MemoryStrategy::BoundedTransformerResidency)
+            .unwrap()
+            .support,
+        MemoryStrategySupport::Missing
+    );
+
     // 1. Removing sequential offload support flips Rung 1 & Rung 4 off.
     let mut no_seq = route.clone();
     no_seq.structure.residency.supports_sequential_offload = false;
@@ -1047,6 +1144,7 @@ fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
             .support,
         MemoryStrategySupport::Missing
     );
+    assert!(!features.evaluate_route_record(&no_seq)["block_residency"].applicable);
     assert_eq!(
         c_no_seq
             .capability(MemoryStrategy::BoundedTransformerResidency)
@@ -1086,10 +1184,12 @@ fn route_memory_derivation_flips_all_rungs_from_primary_route_declarations() {
             .support,
         MemoryStrategySupport::Missing
     );
+    assert!(!features.evaluate_route_record(&non_stream)["block_residency"].applicable);
 
     // 4. Setting requires_control_overlay flips clean-base rungs 2/3/4 off structurally.
     let mut control_route = route.clone();
     control_route.structure.weight_plan.requires_control_overlay = true;
+    assert!(!features.evaluate_route_record(&control_route)["block_residency"].applicable);
     let c_control = control_route
         .weights_free_memory_contract(&seq_def)
         .unwrap();

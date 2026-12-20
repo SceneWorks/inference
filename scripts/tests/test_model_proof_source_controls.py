@@ -43,6 +43,36 @@ class SourceControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'explicit configuration required'):
             proof.select((case,), 'all', 'candle-cuda')
 
+    def test_mlx_source_precision_recipe_binds_only_the_declared_macos_execution(self):
+        case = row()
+        source = 'crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs'
+        case.update(package='mlx-gen-pid', target='integration', target_kind='test',
+                    fqn='v1pt5_real_weights::v1pt5_flux_forward_matches_reference', source=source,
+                    configuration_controls=['MLX_ENABLE_TF32'])
+        recipe = {'source_identity': source + '::v1pt5_real_weights::v1pt5_flux_forward_matches_reference/ieee_f32',
+                  'environment': {'MLX_ENABLE_TF32': '0'}, 'backend': 'mlx',
+                  'expected_devices': ['mlx-metal'], 'cargo_features': ['model-inference-proof'],
+                  'scope': 'whole independent F32 reference test', 'required_work': ['learned output and existing assertion']}
+        case['configurations'] = {'ieee_f32': recipe}
+        chosen = proof.select((case,), proof.identity(case), 'mlx', 'ieee_f32')[0]
+        environment = {'MLX_ENABLE_TF32': '1'}
+        proof.apply_configuration(chosen, environment)
+        self.assertEqual(environment, {'MLX_ENABLE_TF32': '0'})
+        self.assertEqual(proof.configuration_bindings(chosen, environment)['MLX_ENABLE_TF32'], {'present': True, 'value': '0'})
+        with self.assertRaisesRegex(ValueError, 'explicit configuration required'):
+            proof.select((case,), proof.identity(case), 'mlx')
+        with self.assertRaisesRegex(ValueError, 'backend differs'):
+            proof.select((case,), proof.identity(case), 'candle-cuda', 'ieee_f32')
+        for invalid in ({'expected_devices': ['candle-cuda']}, {'execution_lane': 'candle-metal'}, {'backend': 'candle-cpu'}):
+            case['configurations']['ieee_f32'] = {**recipe, **invalid}
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                proof.validate_configurations(case)
+        case['configurations']['ieee_f32'] = recipe
+        case['configuration_controls'] = ['CUDA_VISIBLE_DEVICES']
+        case['configurations']['ieee_f32'] = {**recipe, 'environment': {'CUDA_VISIBLE_DEVICES': '0'}}
+        with self.assertRaises(ValueError):
+            proof.validate_configurations(case)
+
     def test_presence_controls_preserve_empty_and_zero_strings_not_boolean_coercion(self):
         case = row()
         case.update(configuration_controls=['SA3_TEST_METAL', 'SA3_TEST_CUDA'])

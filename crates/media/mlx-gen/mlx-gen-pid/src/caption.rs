@@ -153,11 +153,32 @@ impl CaptionEncoder {
     /// short caption leaves the 300 slots dominated by PAD embeddings, dropping this mask lets the
     /// padding swamp the real conditioning — so a masked consumer MUST use this variant.
     pub fn encode_with_mask(&self, caption: &str) -> Result<(Array, Array)> {
+        self.encode_with_mask_cancelable(caption, None)
+    }
+
+    /// Completed passes, reconstructed layers, and released layer views from the shared loader.
+    pub fn streamed_layers(&self) -> Option<(usize, usize, usize)> {
+        self.gemma
+            .stream_observation()
+            .map(|obs| (obs.passes(), obs.layers_materialized(), obs.view_drains()))
+    }
+
+    pub fn set_stream_window_size(&self, window: usize) -> Result<()> {
+        self.gemma.set_stream_window_size(window)
+    }
+
+    pub fn encode_with_mask_cancelable(
+        &self,
+        caption: &str,
+        cancel: Option<&mlx_gen::CancelFlag>,
+    ) -> Result<(Array, Array)> {
         let (ids, mask) = self.token_ids(caption)?;
         let max_len = ids.len() as i32;
         let ids_arr = Array::from_slice(&ids, &[1, max_len]);
         let mask_arr = Array::from_slice(&mask, &[1, max_len]);
-        let hidden = self.gemma.forward(&ids_arr, Some(&mask_arr))?; // [1, max_len, 2304]
+        let hidden = self
+            .gemma
+            .forward_cancelable(&ids_arr, Some(&mask_arr), cancel)?; // [1, max_len, 2304]
 
         // Gather the padding mask at the SAME select_index so it stays aligned with the embeddings.
         let (sel, sel_mask) = gather_selected_mask(&mask)?;

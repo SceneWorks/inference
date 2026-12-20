@@ -21,6 +21,8 @@ HEADER = {"dev": "7ae3673a1ec39ace021c3b816c07dc548e45966f74baca32f6dc4dfe8dcc12
           "distilled": "4e7dc8ce86a0367fade5f968eb3388fc5b276b5568f6bc4776d8d85ebfcdc47f"}
 CASE = {"dev": "ltx25-packed-q4-blackwell-dev-v1", "distilled": "ltx25-packed-q4-blackwell-v1"}
 BUILD_FEATURES = "cuda,terminal-quant-measurement"
+# The native proof retires the live snapshot before releasing device allocations.
+LIVE_CUDA_POOL_PROOF = "cuda-pool.live.json"
 HUB_ENV = "LTX25_PROOF_HUB_ROOT"
 STAGE1 = {"dev": 30, "distilled": 8}
 SCHEDULE = {"dev": "ebd978a8584cd008a7e91be4bd2069fac1335e88fc2ea723ea89ea00ce872d5c",
@@ -46,6 +48,18 @@ DEV_LOADER_BASE_SHA256 = {
     "memory_strategy_2_5.rs": "d410a3074ab93fa09cca95f9f2bd8a75ba04c484bcbabd747b994815b3fe2479",
 }
 DEV_LOADER_FILES = (*DEV_LOADER_BASE_SHA256, "adapters/refinement.rs")
+# Reviewed current native source at 50f8464b2f3face1b6407af145e6e1480dc4f753,
+# with the proof-only typed sampler repair to quant_measurement.rs.
+# The historical comparison retains its original equal-loader restriction. This separate
+# diagnostic observes the changed production route without claiming the projection change is
+# the only difference between the frozen baseline and the current native implementation.
+CURRENT_DIAGNOSTIC_SOURCE = {
+    "lib.rs": "9eea36e206ba6ba4a6ed993ce0b0b3503674638edb209025a9e295fbbd4a97fa",
+    "adapters.rs": "7d7751789efb95e2b103fc24ed9945d88e63a20bd90dceabdb9d00024783b43a",
+    "memory_strategy_2_5.rs": "cbf4d06899ed3c1f4edf2a3b1219f85fea7e4b2bc6ec7908b5ea896c60802d5b",
+    "adapters/refinement.rs": "99f8a36f8c15e798d7e241bda9c920ec2bac2baec3689f4a9e43614267ac91d4",
+    "quant_measurement.rs": "8d5dc736005f260e69474676fb02632271e8d16f129ec8299d0e6c6edb8f9601",
+}
 ORIGINAL_INSTALL = b"        adapters::install_ltx25_adapters(&mut avdit, adapters)?;"
 REPAIRED_INSTALL = b"""        if self.transformer_variant.is_dev() {
             // Resident blocks own their tensors. The streamed path retains its own builder.
@@ -169,7 +183,7 @@ fn sga_ltx25_memory_phase(phase: &str) {
 '''
 
 
-def overlay(read, arm, backend, binary, *, dev_loader=None, diagnostic=False):
+def overlay(read, arm, backend, binary, *, dev_loader=None, diagnostic=False, current_candidate=False):
     if backend != "candle-cuda":
         raise ValueError("LTX Tier 2 fixture requires the native Candle CUDA provider")
     if diagnostic and (arm != "base" or dev_loader is None):
@@ -180,6 +194,12 @@ def overlay(read, arm, backend, binary, *, dev_loader=None, diagnostic=False):
     lib = f"{source}/lib.rs"
     data = read(lib)
     loader_overlay = {}
+    if current_candidate:
+        if arm != "head" or diagnostic or any(
+            hashlib.sha256(read(f"{source}/{name}")).hexdigest() != expected
+            for name, expected in CURRENT_DIAGNOSTIC_SOURCE.items()
+        ):
+            raise ValueError("unreviewed current LTX stage diagnostic source")
     if dev_loader is not None:
         if arm == "base":
             for name, digest in DEV_LOADER_BASE_SHA256.items():
@@ -189,22 +209,39 @@ def overlay(read, arm, backend, binary, *, dev_loader=None, diagnostic=False):
             data = edit_once(data, ORIGINAL_INSTALL, REPAIRED_INSTALL)
             for original, repaired in DEV_CANCELLATION_EDITS:
                 data = edit_once(data, original, repaired)
-        elif (dev_loader_sources(read) != dev_loader or data.count(REPAIRED_INSTALL) != 1
+        elif not current_candidate and (dev_loader_sources(read) != dev_loader or data.count(REPAIRED_INSTALL) != 1
               or any(data.count(repaired) != 1 for _, repaired in DEV_CANCELLATION_EDITS)):
             raise ValueError("candidate LTX Dev loader differs from the baseline repair")
     report = b'\n        println!("SGA_LTX_ADAPTER {} {}", sga_adapters.applied, sga_adapters.skipped_keys);'
     if REPAIRED_INSTALL in data:
         observed = REPAIRED_INSTALL.replace(b"        if ", b"        let sga_adapters = if ", 1).replace(b")?;", b")?")
         data = edit_once(data, REPAIRED_INSTALL, observed + b";" + report)
+        if current_candidate:
+            # The current source also constructs the staged resident component in a second
+            # route. Preserve both native adapter install operations and observe whichever runs.
+            nested = b"""            if self.transformer_variant.is_dev() {
+                drop(dit_vb);
+                adapters::install_ltx25_dev_adapters(&mut avdit, adapters, cancel)?;
+            } else {
+                adapters::install_ltx25_adapters(&mut avdit, adapters)?;
+            }"""
+            nested_observed = nested.replace(b"            if ", b"            let sga_adapters = if ", 1).replace(b")?;", b")?")
+            data = edit_once(data, nested, nested_observed + b";" + report.replace(b"\n        ", b"\n            "))
     else:
         observed = b"        let sga_adapters = adapters::install_ltx25_adapters(&mut avdit, adapters)?;"
         data = edit_once(data, ORIGINAL_INSTALL, observed + report)
     # Mark the existing render's two compute spans. Other render routes are outside this fixture.
+    stage1_end = (b"        if let Some(carry) = carry.as_deref_mut() {\n            carry.observe_stage(\n                LtxCarryStage::Stage1,"
+                  if current_candidate else b"        // The denoised half-resolution latent enters the learned upsampler")
+    stage2_begin = (b"        let stage2 = if !stage2_has_keys {"
+                    if current_candidate else b"        let stage2 = if stage2_keyframes.is_empty() {")
+    stage2_end = (b"        if let Some(carry) = carry {\n            carry.observe_stage(\n                LtxCarryStage::Stage2,"
+                  if current_candidate else b"        let (vlat, alat) = (stage2.video, stage2.audio);")
     for marker, event in (
         (b"        let (vlat, alat) = if self.transformer_variant.is_dev() {", b"        let sga_stage1 = sga_ltx25_timer_start(&self.device)?;\n"),
-        (b"        // The denoised half-resolution latent enters the learned upsampler", b"        sga_ltx25_timer_end(&self.device, sga_stage1, 0, &stage1_plan.sigmas)?;\n\n"),
-        (b"        let stage2 = if stage2_keyframes.is_empty() {", b"        let sga_stage2 = sga_ltx25_timer_start(&self.device)?;\n"),
-        (b"        let (vlat, alat) = (stage2.video, stage2.audio);", b"        sga_ltx25_timer_end(&self.device, sga_stage2, 1, &STAGE2_SIGMAS)?;\n"),
+        (stage1_end, b"        sga_ltx25_timer_end(&self.device, sga_stage1, 0, &stage1_plan.sigmas)?;\n\n"),
+        (stage2_begin, b"        let sga_stage2 = sga_ltx25_timer_start(&self.device)?;\n"),
+        (stage2_end, b"        sga_ltx25_timer_end(&self.device, sga_stage2, 1, &STAGE2_SIGMAS)?;\n"),
     ):
         data = edit_once(data, marker, event + marker)
     if diagnostic:
