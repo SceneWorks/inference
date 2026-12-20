@@ -48,8 +48,7 @@ use mlx_gen::gen_core::GenerationRequest;
 use crate::audio_config::{AUDIO_OUTPUT_CHANNELS, AUDIO_SAMPLE_RATE};
 use crate::config::{LATENT_CHANNELS, VAE_RATIO};
 use crate::denoise::{
-    adaln_schedule, JointGeometry, JointSchedule, JointVelocity, PackedLayout,
-    MAX_AV_DRIFT_SECONDS, MINIMAX_H3_FPS,
+    adaln_schedule, JointGeometry, JointSchedule, JointVelocity, PackedLayout, MINIMAX_H3_FPS,
 };
 use crate::spatial_tiling::SpatialTiling;
 
@@ -395,13 +394,13 @@ pub fn frames_to_images(video: &Array) -> Result<Vec<Image>> {
     mlx_gen::image::u8_frames_to_images(&frames)
 }
 
-/// How the delivered soundtrack is reconciled with the delivered picture.
+/// How the ordinary standalone soundtrack is reconciled with the delivered picture.
 ///
 /// # The decision: **the audio is fitted to the picture** — trimmed or silence-padded at the tail.
 ///
 /// The two tracks are the same length at only 5 of the 14 legal durations. The residual is
 /// `(round(num_frames / 24 · 40) − num_frames / 24 · 40) / 40` seconds — bounded at
-/// [`MAX_AV_DRIFT_SECONDS`] (12.5 ms) and in practice ±8.33 ms or 0, cycling with period 3.
+/// [`crate::denoise::MAX_AV_DRIFT_SECONDS`] (12.5 ms) and in practice ±8.33 ms or 0, cycling with period 3.
 ///
 /// Four things decide it:
 ///
@@ -443,9 +442,9 @@ pub fn frames_to_images(video: &Array) -> Result<Vec<Image>> {
 /// content to fix a defect that is not present, including at the five counts where the fit is
 /// currently a no-op.
 ///
-/// Enforced rather than documented: this function is the only path from decoded PCM to the delivered
+/// For standalone clips, this function converts decoded PCM to the delivered
 /// [`AudioTrack`], it computes the target from `num_frames` and `fps` alone, and it **errors** if the
-/// correction it would apply exceeds [`MAX_AV_DRIFT_SECONDS`] — a correction that large means the
+/// correction it would apply exceeds [`crate::denoise::MAX_AV_DRIFT_SECONDS`] — a correction that large means the
 /// geometry is wrong, not that the mux policy has work to do. The fade is pinned by
 /// `the_pad_join_is_faded_rather_than_stepped`, which measures the largest single-sample jump in the
 /// delivered track and is red at 1.0 without it.
@@ -459,11 +458,10 @@ pub(crate) fn fit_audio_to_continuity(
     geometry: &RequestGeometry,
     carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
 ) -> Result<AudioTrack> {
-    let want = match carry {
-        Some(plan) => plan.output_audio_samples(track.sample_rate)?,
-        None => geometry.delivered_audio_samples(),
-    };
-    fit_audio_to_sample_count(track, geometry, want)
+    match carry {
+        Some(plan) => Ok(plan.fit_audio_to_output(track, PAD_JOIN_RAMP_SECONDS)?),
+        None => fit_audio_to_sample_count(track, geometry, geometry.delivered_audio_samples()),
+    }
 }
 
 pub(crate) fn fit_audio_to_sample_count(
@@ -471,40 +469,12 @@ pub(crate) fn fit_audio_to_sample_count(
     geometry: &RequestGeometry,
     want: usize,
 ) -> Result<AudioTrack> {
-    let channels = usize::from(track.channels);
-    if channels == 0 {
-        return Err(Error::Msg(
-            "minimax_h3 mux: the decoded soundtrack declares zero channels".into(),
-        ));
-    }
-    if !track.samples.len().is_multiple_of(channels) {
-        return Err(Error::Msg(format!(
-            "minimax_h3 mux: {} interleaved samples is not a whole number of {channels}-channel \
-             frames",
-            track.samples.len()
-        )));
-    }
-    let have = track.samples.len() / channels;
-    let drift = (have as f64 - want as f64) / f64::from(track.sample_rate.max(1));
-    if drift.abs() > MAX_AV_DRIFT_SECONDS + 1e-6 {
-        return Err(Error::Msg(format!(
-            "minimax_h3 mux: the decoded soundtrack is {have} samples against the {want} that \
-             {} frames at {MINIMAX_H3_FPS} fps implies — {drift:+.4} s, beyond the \
-             {MAX_AV_DRIFT_SECONDS} s the audio-latent rounding can produce. That is a geometry \
-             error, not a mux one",
-            geometry.joint.num_frames
-        )));
-    }
-
-    let mut out = track;
-    let rate = out.sample_rate;
-    fit_tail(&mut out.samples, channels, want, rate);
-    for stem in &mut out.stems {
-        // Stems carry the parent's rate and channel count and are separately renderable, so the
-        // same join in a stem is the same click. One code path rather than two.
-        fit_tail(&mut stem.samples, channels, want, rate);
-    }
-    Ok(out)
+    Ok(gen_core_h3::h3_audio_pcm::fit_decoder_audio_tail(
+        track,
+        geometry.joint.num_frames as usize,
+        want,
+        PAD_JOIN_RAMP_SECONDS,
+    )?)
 }
 
 /// How much content is faded to zero before appended silence — see [`fit_audio_to_video`].
@@ -513,40 +483,6 @@ pub(crate) fn fit_audio_to_sample_count(
 /// `π / 2(R − 1)` ≈ 0.05 of full scale at 32 kHz, ~26 dB down on the 1.0 edge it replaces) and short
 /// enough to be three orders of magnitude under the ±8.33 ms of tail the policy already moves.
 pub const PAD_JOIN_RAMP_SECONDS: f64 = 0.001;
-
-/// Fit one interleaved buffer to `want` frames per channel: truncate if long, fade-then-pad if
-/// short, leave alone if exact. See [`fit_audio_to_video`] for why only the pad direction fades.
-///
-/// Compares SAMPLE counts, not frame counts. Only the parent track is checked for being a whole
-/// number of channel-frames; a stem that is not would floor to the same frame count as a correctly
-/// sized one and skip a truncation this has always performed.
-fn fit_tail(samples: &mut Vec<f32>, channels: usize, want: usize, sample_rate: u32) {
-    let target = want * channels;
-    match samples.len().cmp(&target) {
-        std::cmp::Ordering::Greater => samples.truncate(target),
-        std::cmp::Ordering::Equal => {}
-        std::cmp::Ordering::Less => {
-            let have = samples.len() / channels;
-            let ramp =
-                ((f64::from(sample_rate) * PAD_JOIN_RAMP_SECONDS).round() as usize).min(have);
-            for k in 0..ramp {
-                // Raised cosine over the last `ramp` frames of content. Exactly 1.0 at k = 0 and
-                // exactly 0.0 at k = ramp - 1, so neither end of the fade is itself an edge: the
-                // content before it is untouched and the silence after it joins zero to zero.
-                let gain = if ramp == 1 {
-                    0.0
-                } else {
-                    0.5 * (1.0 + (std::f64::consts::PI * k as f64 / (ramp - 1) as f64).cos())
-                };
-                let frame = have - ramp + k;
-                for c in 0..channels {
-                    samples[frame * channels + c] *= gain as f32;
-                }
-            }
-            samples.resize(target, 0.0);
-        }
-    }
-}
 
 /// The two latent blocks a request starts from, drawn from one seed.
 ///
@@ -1309,7 +1245,7 @@ mod tests {
             );
             let delta = (decoded as f64 - want as f64) / f64::from(AUDIO_SAMPLE_RATE);
             assert!(
-                delta.abs() <= MAX_AV_DRIFT_SECONDS + 1e-9,
+                delta.abs() <= crate::denoise::MAX_AV_DRIFT_SECONDS + 1e-9,
                 "{frames} frames: correction {delta:.5} s exceeds the bound"
             );
             if decoded != want {

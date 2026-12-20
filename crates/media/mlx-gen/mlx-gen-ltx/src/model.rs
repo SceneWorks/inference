@@ -75,7 +75,7 @@ use crate::duration_head::DurationHead;
 use crate::enhance::{self, EnhanceConfig, SampleParams};
 use crate::gemma::{GemmaConfig, GemmaModel, GemmaQuant};
 use crate::gemma4_te::Ltx25TextEncoder;
-use crate::image_crf::{condition_image_for_checkpoint, default_image_recompress};
+use crate::image_crf::condition_image_for_checkpoint;
 use crate::pipeline::{
     decode_audio_track, decode_to_frames_with_tiling, generate_av_latents_for_variant,
     generate_av_latents_iclora, preprocess_conditioning_clip, to_uint8_frames, StageClip,

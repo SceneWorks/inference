@@ -114,8 +114,8 @@ impl Ltx {
             if req.cancel.is_cancelled() {
                 return Err(Error::Canceled);
             }
-            let s1 = self.encode_conditioning(image, req.height / 2, req.width / 2)?;
-            let s2 = self.encode_conditioning(image, req.height, req.width)?;
+            let s1 = self.encode_conditioning(req, image, req.height / 2, req.width / 2)?;
+            let s2 = self.encode_conditioning(req, image, req.height, req.width)?;
             mlx_gen::exec_policy::materialize_all([&s1, &s2])?;
             out.push((s1, s2, IMAGE_FRAME_IDX, strength));
         }
@@ -132,8 +132,8 @@ impl Ltx {
             let composite = crate::conditioning::compose_ordered_character_references(
                 images, req.width, req.height,
             )?;
-            let s1 = self.encode_conditioning(&composite, req.height / 2, req.width / 2)?;
-            let s2 = self.encode_conditioning(&composite, req.height, req.width)?;
+            let s1 = self.encode_conditioning(req, &composite, req.height / 2, req.width / 2)?;
+            let s2 = self.encode_conditioning(req, &composite, req.height, req.width)?;
             mlx_gen::exec_policy::materialize_all([&s1, &s2])?;
             out.push((s1, s2, IMAGE_FRAME_IDX, 1.0));
         }
@@ -152,8 +152,8 @@ impl Ltx {
                     kf.frame_idx
                 )));
             }
-            let s1 = self.encode_conditioning(kf.image, req.height / 2, req.width / 2)?;
-            let s2 = self.encode_conditioning(kf.image, req.height, req.width)?;
+            let s1 = self.encode_conditioning(req, kf.image, req.height / 2, req.width / 2)?;
+            let s2 = self.encode_conditioning(req, kf.image, req.height, req.width)?;
             mlx_gen::exec_policy::materialize_all([&s1, &s2])?;
             out.push((s1, s2, idx, kf.strength));
         }
@@ -262,17 +262,29 @@ impl Ltx {
     /// decode); the caller casts the latent to the path dtype.
     ///
     /// Re-compresses the image first at the checkpoint's resolved `default_image_crf` (sc-18759 —
-    /// [`CHECKPOINT_MODEL_VERSION`] resolves to [`crate::params::LTX_2_3_PARAMS`]'s `crf: 33`)
+    /// the active execution family resolves to CRF 33 (2.3) or CRF 18 (2.5))
     /// before the existing f32 normalize/layout in [`preprocess_conditioning_image`].
-    pub(super) fn encode_conditioning(&self, image: &Image, px_h: u32, px_w: u32) -> Result<Array> {
-        let video = condition_image_for_checkpoint(
-            image,
-            px_w,
-            px_h,
-            CHECKPOINT_MODEL_VERSION,
-            None,
-            &mut default_image_recompress,
-        )?; // f32 (1,3,1,px_h,px_w)
+    pub(super) fn encode_conditioning(
+        &self,
+        req: &GenerationRequest,
+        image: &Image,
+        px_h: u32,
+        px_w: u32,
+    ) -> Result<Array> {
+        let version = match &self.execution {
+            LtxExecution::Ltx23 => CHECKPOINT_MODEL_VERSION,
+            LtxExecution::Ltx25(_) => "2.5.0",
+        };
+        let codec = req
+            .extensions
+            .ltx
+            .as_ref()
+            .and_then(|ltx| ltx.image_recompression.as_ref());
+        let video =
+            condition_image_for_checkpoint(image, px_w, px_h, version, None, &mut |image, crf| {
+                gen_core_ltx::image_crf::recompress(image, crf, codec, &req.cancel)
+                    .map_err(Error::from)
+            })?; // f32 (1,3,1,px_h,px_w)
         self.vae.encode(&video)
     }
 }

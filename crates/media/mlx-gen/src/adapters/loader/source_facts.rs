@@ -413,8 +413,12 @@ pub enum AdapterSourceRefusal {
     Materialization {
         file: usize,
     },
-    AggregateNoMatch,
-    AggregateUnmatched,
+    FileNoMatch {
+        file: usize,
+    },
+    FileUnmatched {
+        file: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1564,11 +1568,12 @@ fn lora_work(
         work.operations[operation].completed = true;
         // Native .t() calls precede the exact matrix gate. Do not erase that refused prefix.
         super::validate_lora_shapes(&group.raw, &a.shape, &b.shape)?;
-        let fold = !group.alpha.is_empty()
-            || ctx
-                .lora_meta
-                .as_ref()
-                .is_some_and(|m| m.effective(&group.raw).0.is_some());
+        let (cfg_alpha, cfg_rank) = ctx
+            .lora_meta
+            .as_ref()
+            .map_or((None, None), |meta| meta.effective(&group.raw));
+        super::validate_peft_factor_rank(&group.raw, a.shape[0], cfg_rank)?;
+        let fold = !group.alpha.is_empty() || cfg_alpha.is_some();
         work.recipe = Some(AdapterSourceRecipe::Lora {
             down,
             up,
@@ -1816,6 +1821,8 @@ fn loha_work(
 #[derive(Clone, Default)]
 struct State {
     next_file: usize,
+    file_start_applied: usize,
+    file_start_unmatched: usize,
     prefix: AdapterSourcePrefix,
     conditions: Vec<AdapterSourceCondition>,
 }
@@ -1925,7 +1932,7 @@ fn finish_file(
     delivery: &mut Delivery<'_>,
     state: &mut State,
     context: &FileContext,
-) -> AdapterSourceResult<()> {
+) -> AdapterSourceResult<bool> {
     state
         .prefix
         .work
@@ -1951,8 +1958,21 @@ fn finish_file(
         .counts
         .unmatched
         .extend(context.unresolved.iter().cloned());
+    let file = context.source.epoch.0;
+    if state.prefix.counts.unmatched.len() != state.file_start_unmatched {
+        refuse(
+            delivery,
+            state,
+            AdapterSourceRefusal::FileUnmatched { file },
+        )?;
+        return Ok(false);
+    }
+    if state.prefix.counts.applied == state.file_start_applied {
+        refuse(delivery, state, AdapterSourceRefusal::FileNoMatch { file })?;
+        return Ok(false);
+    }
     state.next_file += 1;
-    Ok(())
+    Ok(true)
 }
 
 fn parse_frontiers(
@@ -2101,31 +2121,16 @@ pub fn visit_configured_adapter_source_cases(
         match task {
             Task::File(mut state) => {
                 if state.next_file == specs.len() {
-                    if !specs.is_empty()
-                        && state.prefix.counts.applied == 0
-                        && state.prefix.counts.pre_applied == 0
-                    {
-                        refuse(
-                            &mut delivery,
-                            &state,
-                            AdapterSourceRefusal::AggregateNoMatch,
-                        )?;
-                    } else if !state.prefix.counts.unmatched.is_empty() {
-                        refuse(
-                            &mut delivery,
-                            &state,
-                            AdapterSourceRefusal::AggregateUnmatched,
-                        )?;
-                    } else {
-                        delivery.emit(
-                            &state.prefix,
-                            &state.conditions,
-                            AdapterSourceOutcome::Complete,
-                        )?;
-                    }
+                    delivery.emit(
+                        &state.prefix,
+                        &state.conditions,
+                        AdapterSourceOutcome::Complete,
+                    )?;
                     continue;
                 }
                 let index = state.next_file;
+                state.file_start_applied = state.prefix.counts.applied;
+                state.file_start_unmatched = state.prefix.counts.unmatched.len();
                 state
                     .prefix
                     .work
@@ -2196,8 +2201,9 @@ pub fn visit_configured_adapter_source_cases(
                 group,
             } => {
                 if group == context.groups.len() {
-                    finish_file(&mut delivery, &mut state, &context)?;
-                    stack.push(Task::File(state));
+                    if finish_file(&mut delivery, &mut state, &context)? {
+                        stack.push(Task::File(state));
+                    }
                     continue;
                 }
                 let raw = &context.groups[group];
@@ -2491,8 +2497,9 @@ pub fn visit_configured_adapter_source_cases(
                 plans,
             } => {
                 if index == plans.len() {
-                    finish_file(&mut delivery, &mut state, &context)?;
-                    stack.push(Task::File(state));
+                    if finish_file(&mut delivery, &mut state, &context)? {
+                        stack.push(Task::File(state));
+                    }
                     continue;
                 }
                 let plan = &plans[index];
@@ -3277,12 +3284,60 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_zero_relaxation_does_not_change_successful_semantic_v1_json_or_unknown_targets() {
+    fn configured_rank_disagreement_refuses_before_install() {
         let dir = tempfile::tempdir().unwrap();
-        let orphan = file(
+        for (name, metadata, accepted) in [
+            ("valid", r#"{"r":2,"lora_alpha":1}"#, true),
+            ("invalid", r#"{"r":2,"rank_pattern":{"p":8}}"#, false),
+        ] {
+            let path = file_meta(
+                dir.path(),
+                name,
+                &[
+                    ("p.lora_A.weight", &[2, 8], "F32"),
+                    ("p.lora_B.weight", &[8, 2], "F32"),
+                ],
+                serde_json::json!({"lora_adapter_metadata": metadata}),
+            );
+            let specs = [spec(path)];
+            let facts =
+                super::super::configured_adapter_facts(&specs, &[], Dtype::Bfloat16, projection);
+            assert_eq!(facts.is_ok(), accepted);
+            let mut complete = false;
+            let mut rank_refused = false;
+            visit_configured_adapter_source_cases(
+                &specs,
+                &[],
+                Dtype::Bfloat16,
+                &mut projection,
+                &mut |case| {
+                    match &case.outcome {
+                        AdapterSourceOutcome::Complete => complete = true,
+                        AdapterSourceOutcome::Refused(AdapterSourceRefusal::Constructor {
+                            message,
+                            ..
+                        }) if message.contains("declares rank 8") && message.contains("rank 2") => {
+                            rank_refused = true;
+                            assert!(case.prefix.retained.is_empty());
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(complete, accepted);
+            assert_eq!(rank_refused, !accepted);
+        }
+    }
+
+    #[test]
+    fn configured_strict_files_match_native_per_file_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = file(
             dir.path(),
-            "orphan-semantic",
-            &[("p.lora_A.weight", &[1, 8], "F32")],
+            "junk-semantic",
+            &[("unrecognized", &[1, 8], "F32")],
         );
         let good = file(
             dir.path(),
@@ -3292,40 +3347,57 @@ mod tests {
                 ("p.lora_B.weight", &[8, 1], "F32"),
             ],
         );
-        let (old_success, _) = super::super::configured_adapter_facts(
-            &[spec(good.clone())],
-            &[],
-            Dtype::Bfloat16,
-            projection,
-        )
-        .unwrap();
-        let (batch, retained) = super::super::configured_adapter_facts(
-            &[spec(orphan.clone()), spec(good.clone())],
-            &[],
-            Dtype::Bfloat16,
-            projection,
-        )
-        .unwrap();
-        assert_eq!(batch["schema"], "unfused_adapter_semantic_graph_v1");
-        assert_eq!(
-            batch["files"][1], old_success["files"][0],
-            "old successful per-file JSON semantics preserved exactly"
-        );
-        assert_eq!(retained.len(), 1);
+        for (paths, refused_file) in [
+            (vec![junk.clone()], Some(0)),
+            (vec![good.clone(), junk.clone()], Some(1)),
+            (vec![junk.clone(), good.clone()], Some(0)),
+            (vec![good.clone(), good.clone()], None),
+        ] {
+            let specs: Vec<_> = paths.into_iter().map(spec).collect();
+            let facts =
+                super::super::configured_adapter_facts(&specs, &[], Dtype::Bfloat16, projection);
+            let mut terminal = Vec::new();
+            visit_configured_adapter_source_cases(
+                &specs,
+                &[],
+                Dtype::Bfloat16,
+                &mut projection,
+                &mut |case| {
+                    match &case.outcome {
+                        AdapterSourceOutcome::Refused(AdapterSourceRefusal::FileNoMatch {
+                            file,
+                        }) => {
+                            assert_eq!(case.prefix.files.len(), *file + 1);
+                            terminal.push(Some(*file));
+                        }
+                        AdapterSourceOutcome::Complete => terminal.push(None),
+                        _ => {}
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(terminal, vec![refused_file]);
+            match refused_file {
+                Some(file) => assert!(facts
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&specs[file].path.to_string_lossy().to_string())),
+                None => {
+                    let (json, retained) = facts.unwrap();
+                    assert_eq!(json["schema"], "unfused_adapter_semantic_graph_v1");
+                    assert_eq!(json["files"][0], json["files"][1]);
+                    assert_eq!(retained.len(), 2);
+                }
+            }
+        }
         assert!(super::super::configured_adapter_facts(
-            &[spec(orphan)],
+            &[spec(good)],
             &[],
             Dtype::Bfloat16,
-            projection
+            |_| Ok(None)
         )
         .is_err());
-        assert!(
-            super::super::configured_adapter_facts(&[spec(good)], &[], Dtype::Bfloat16, |_| Ok(
-                None
-            ))
-            .is_err(),
-            "unknown target policy not relaxed"
-        );
     }
 
     #[test]

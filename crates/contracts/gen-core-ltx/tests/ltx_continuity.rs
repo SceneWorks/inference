@@ -438,13 +438,212 @@ fn pcm_fit_reconciles_causal_codec_endpoint_and_rejects_larger_errors() {
     };
     assert_eq!(plan.fit_output_audio(&mut track).unwrap(), 2800);
     assert_eq!(track.samples.len(), 130_000 * 2);
-    assert_eq!(track.samples[(127_200 - 48) * 2], 0.5);
-    assert_eq!(track.samples[127_200 * 2 - 1], 0.0);
-    assert!(track.samples[127_200 * 2..]
+    assert!(track.samples[..640 * 2].iter().all(|&value| value == 0.0));
+    assert_eq!(track.samples[640 * 2], 0.5);
+    let decoded_end = 640 + 127_200;
+    assert_eq!(track.samples[(decoded_end - 48) * 2], 0.5);
+    assert_eq!(track.samples[decoded_end * 2 - 1], 0.0);
+    assert!(track.samples[decoded_end * 2..]
         .iter()
         .all(|&value| value == 0.0));
     track.samples.truncate(120_000 * 2);
     assert!(plan.fit_output_audio(&mut track).is_err());
+}
+
+// Give each absolute sample and channel a unique value, including the first
+// sample, so a misplaced or silent frame cannot match accidentally.
+fn indexed_audio(origin: u64, frames: usize, rate: u32) -> AudioTrack {
+    AudioTrack {
+        sample_rate: rate,
+        channels: 2,
+        samples: (origin..origin + frames as u64)
+            .flat_map(|sample| {
+                let marker = (sample + 1) as f32;
+                [marker, -marker]
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn linked_pcm_aligns_absolute_stereo_samples_at_every_stride_phase_and_join() {
+    for (parent_start, frame_origin, latent_origin, cut) in [
+        (0, 80_000, 80_640, 104_000),
+        (40, 160_000, 159_360, 184_000),
+        (80, 240_000, 240_000, 264_000),
+    ] {
+        let plan = resolve(&request(linked(state(metadata(parent_start, true))))).unwrap();
+        let raw_count = plan.audio_frames() * 1920 - 1440;
+        let mut track = indexed_audio(latent_origin, raw_count, 48_000);
+        assert_eq!(
+            plan.fit_output_audio(&mut track).unwrap(),
+            130_000 - raw_count as i64
+        );
+        assert_eq!(track.samples.len(), 130_000 * 2);
+
+        let first = frame_origin.max(latent_origin);
+        let fade_start = latent_origin + raw_count as u64 - 48;
+        for absolute in frame_origin..fade_start {
+            let local = ((absolute - frame_origin) * 2) as usize;
+            let marker = if absolute < first {
+                0.0
+            } else {
+                (absolute + 1) as f32
+            };
+            assert_eq!(track.samples[local..local + 2], [marker, -marker]);
+        }
+        let joined = plan.join().unwrap().incoming_audio_samples(48_000).unwrap();
+        assert_eq!(frame_origin + joined.start, cut);
+        assert_eq!(joined.end, 130_000);
+        for absolute in [cut - 1, cut, cut + 1] {
+            let local = ((absolute - frame_origin) * 2) as usize;
+            assert_eq!(
+                track.samples[local..local + 2],
+                [(absolute + 1) as f32, -((absolute + 1) as f32)]
+            );
+        }
+        let fade = ((fade_start - frame_origin) * 2) as usize;
+        assert_eq!(track.samples[fade], (fade_start + 1) as f32);
+        let decoded_end = ((latent_origin + raw_count as u64 - frame_origin) * 2) as usize;
+        assert!(track.samples[decoded_end - 2..]
+            .iter()
+            .all(|&value| value == 0.0));
+    }
+}
+
+#[test]
+fn ordinary_and_capture_only_requests_keep_their_zero_origin_behavior() {
+    for mut req in [
+        request(LtxContinuity::default()),
+        GenerationRequest {
+            width: GEOMETRY.width,
+            height: GEOMETRY.height,
+            frames: Some(GEOMETRY.frames as u32),
+            fps: Some(GEOMETRY.fps),
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            LtxCarryPlan::build(&req, LtxModelFamily::Ltx23, LtxVariant::Distilled, GEOMETRY)
+                .unwrap()
+                .is_none()
+        );
+        req.extensions.ltx_mut().continuity = Some(LtxContinuity {
+            capture: Some(LtxCarryCapture {
+                tail_frames: 25,
+                head_frames: None,
+                sink: LtxCarrySink::new(|_| {}),
+            }),
+            ..Default::default()
+        });
+        let plan = resolve(&req).unwrap();
+        assert!(plan.join().is_none());
+        assert_eq!((plan.start_frame(), plan.audio_start_latent()), (0, 0));
+        let mut track = indexed_audio(0, 129_120, 48_000);
+        assert_eq!(plan.fit_output_audio(&mut track).unwrap(), 880);
+        assert_eq!(track.samples.len(), 130_000 * 2);
+        assert_eq!(track.samples[..4], [1.0, -1.0, 2.0, -2.0]);
+        assert!(track.samples[(129_120 - 1) * 2..]
+            .iter()
+            .all(|&value| value == 0.0));
+    }
+}
+
+#[test]
+fn pcm_alignment_uses_rational_sample_boundaries_for_fractional_clocks() {
+    let geometry = LtxCarryGeometry {
+        fps: 29,
+        ..GEOMETRY
+    };
+    for (parent_start, frame_origin, latent_origin, cut, end) in [
+        (0, 60_851, 59_999, 79_106, 159_734),
+        (40, 121_702, 121_763, 139_957, 220_585),
+    ] {
+        let mut parent = metadata(parent_start, true);
+        parent.geometry = geometry;
+        let mut req = request(linked(state(parent)));
+        req.fps = Some(geometry.fps);
+        let plan =
+            LtxCarryPlan::build(&req, LtxModelFamily::Ltx23, LtxVariant::Distilled, geometry)
+                .unwrap()
+                .unwrap();
+        // Neither 29 video fps nor the 25 Hz latent clock divides this PCM rate.
+        let count = (end - latent_origin + 100) as usize;
+        let mut track = indexed_audio(latent_origin, count, 44_117);
+        let expected = end - frame_origin;
+        assert_eq!(
+            plan.fit_output_audio(&mut track).unwrap(),
+            expected as i64 - count as i64
+        );
+        assert_eq!(track.samples.len(), expected as usize * 2);
+        for absolute in frame_origin..end {
+            let local = ((absolute - frame_origin) * 2) as usize;
+            let marker = if absolute < latent_origin {
+                0.0
+            } else {
+                (absolute + 1) as f32
+            };
+            assert_eq!(track.samples[local..local + 2], [marker, -marker]);
+        }
+        assert_eq!(
+            plan.join().unwrap().incoming_audio_samples(44_117).unwrap(),
+            cut - frame_origin..expected
+        );
+    }
+}
+
+#[test]
+fn pcm_alignment_preserves_codec_tolerance_and_rejects_invalid_tracks() {
+    let plan = resolve(&request(linked(state(metadata(0, true))))).unwrap();
+    // The tail starts at 80640 and must reach frame 105 at sample 210000.
+    let expected = 129_360;
+    let allowance = 3361;
+    for raw_count in [expected - allowance, expected + allowance] {
+        let mut track = indexed_audio(80_640, raw_count, 48_000);
+        assert_eq!(
+            plan.fit_output_audio(&mut track).unwrap(),
+            130_000 - raw_count as i64
+        );
+    }
+    for raw_count in [expected - allowance - 1, expected + allowance + 1] {
+        let mut track = indexed_audio(80_640, raw_count, 48_000);
+        let original = track.clone();
+        assert!(plan.fit_output_audio(&mut track).is_err());
+        assert_eq!(track, original);
+    }
+    let valid = indexed_audio(80_640, expected, 48_000);
+    let invalid = [
+        AudioTrack {
+            channels: 1,
+            ..valid.clone()
+        },
+        AudioTrack {
+            channels: 0,
+            ..valid.clone()
+        },
+        AudioTrack {
+            sample_rate: 0,
+            ..valid.clone()
+        },
+        AudioTrack {
+            samples: vec![],
+            ..valid.clone()
+        },
+        AudioTrack {
+            samples: vec![0.0; 3],
+            ..valid.clone()
+        },
+        AudioTrack {
+            stems: vec![gen_core::AudioStem::default()],
+            ..valid
+        },
+    ];
+    for mut track in invalid {
+        let original = track.clone();
+        assert!(plan.fit_output_audio(&mut track).is_err());
+        assert_eq!(track, original);
+    }
 }
 
 #[test]

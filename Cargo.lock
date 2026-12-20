@@ -4052,6 +4052,7 @@ dependencies = [
 name = "sceneworks-gen-core-ltx"
 version = "0.1.0"
 dependencies = [
+ "image",
  "safetensors 0.4.5",
  "sceneworks-gen-core",
  "sceneworks-gen-core-tokenizer",
