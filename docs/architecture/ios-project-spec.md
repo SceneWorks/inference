@@ -42,6 +42,10 @@ the app sandbox. Simulator compilation is packaging/build coverage, not target
 memory, speed, thermal or hardware-correctness evidence. Ordinary macOS/CPU/CUDA
 lanes remain in place; this epic does not replace them with iOS CI.
 
+On a pull request the simulator half runs only when `ios_simulator` is also
+selected: changes confined to the shared contract crates, `runtime-catalog` or
+unrelated scripts build the device target alone. Pushes to `main` build both.
+
 ## Public loading contract
 
 Every registered image model and mode loads through ONE admission seam
