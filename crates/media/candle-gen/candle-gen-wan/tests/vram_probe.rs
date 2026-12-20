@@ -542,13 +542,15 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         let peak = proof_pool::snapshot(0)
             .expect("read actual capped pool")
             .expect("constructor installed the proof cap");
-        assert_eq!(peak.cap_bytes, case.cap_bytes);
-        assert!(
-            peak.used_high_bytes <= peak.reserved_high_bytes
-                && peak.reserved_high_bytes <= peak.cap_bytes
-        );
         let device_peak = (probe.report().peak_gb * 1.0e9).round() as u64;
-        println!("WAN_POOL_EVIDENCE {{\"model\":\"{engine_id}\",\"tier\":\"{tier}\",\"offloadPolicy\":\"{:?}\",\"targetBytes\":{},\"poolCapBytes\":{},\"poolUsedHighBytes\":{},\"poolReservedHighBytes\":{},\"sampledOutsidePoolPeakBytes\":{outside_peak},\"outsidePoolSamples\":{samples},\"sampledDevicePeakBytes\":{device_peak},\"completed\":{}}}", spec.offload_policy, case.target_gib * GIB, peak.cap_bytes, peak.used_high_bytes, peak.reserved_high_bytes, output.is_ok());
+        // CUDA may round a reservation to its allocation granularity, including beyond the
+        // requested maxSize on a fractional GiB cap. Preserve both values and any allocation
+        // error before evaluating the fit. A successful target must cover the actual reserved
+        // high watermark plus observed outside-pool residency, not only the configured cap.
+        let reserved_over_cap = peak.reserved_high_bytes.saturating_sub(peak.cap_bytes);
+        println!("WAN_POOL_EVIDENCE {{\"model\":\"{engine_id}\",\"tier\":\"{tier}\",\"offloadPolicy\":\"{:?}\",\"targetBytes\":{},\"poolCapBytes\":{},\"poolUsedHighBytes\":{},\"poolReservedHighBytes\":{},\"poolReservedOverConfiguredCapBytes\":{reserved_over_cap},\"sampledOutsidePoolPeakBytes\":{outside_peak},\"outsidePoolSamples\":{samples},\"sampledDevicePeakBytes\":{device_peak},\"completed\":{}}}", spec.offload_policy, case.target_gib * GIB, peak.cap_bytes, peak.used_high_bytes, peak.reserved_high_bytes, output.is_ok());
+        assert_eq!(peak.cap_bytes, case.cap_bytes);
+        assert!(peak.used_high_bytes <= peak.reserved_high_bytes);
         if output.is_ok() {
             assert_ne!(
                 case.cap_bytes,
@@ -560,6 +562,10 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
                 assert!(
                     peak.cap_bytes + outside_peak <= case.target_gib * GIB,
                     "measured outside-pool overhead exceeds the target's reserve"
+                );
+                assert!(
+                    peak.reserved_high_bytes.saturating_add(outside_peak) <= case.target_gib * GIB,
+                    "actual reserved high watermark plus sampled outside-pool peak exceeds card target"
                 );
                 assert!(
                     device_peak <= case.target_gib * GIB,
