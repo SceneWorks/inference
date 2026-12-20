@@ -365,8 +365,14 @@ fn measure(engine_id: &str, pool_case: Option<PoolCase>) {
     // loaders read the `.scales` marker off tensor content), so `quantize` is a no-op tier-select
     // marker the engine ignores — see `load`'s sc-10025 note. Passing it would imply it selects
     // something here.
-    let spec =
+    let mut spec =
         LoadSpec::new(WeightsSource::Dir(PathBuf::from(&dir))).with_adapters(adapters.clone());
+    // The application's candle_video_offload_policy selects Sequential for both A14B routes.
+    // The advertised small-card footprints depend on swapping experts, so the capped proof
+    // must exercise the same native load policy instead of LoadSpec's resident default.
+    if pool_case.is_some() {
+        spec.offload_policy = candle_gen::gen_core::OffloadPolicy::Sequential;
+    }
 
     let conditioning = if r.i2v {
         let image = match pool_case.is_none().then(|| env("WAN_VRAM_IMAGE")).flatten() {
@@ -443,8 +449,8 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         let baseline =
             candle_gen::testkit::used_mib(gpu).expect("device baseline before CUDA context") * MIB;
         println!(
-            "WAN_POOL_START target_gib={} cap_gib={} baseline_bytes={baseline}",
-            case.target_gib, case.cap_gib
+            "WAN_POOL_START target_gib={} cap_gib={} baseline_bytes={baseline} offload_policy={:?}",
+            case.target_gib, case.cap_gib, spec.offload_policy
         );
         OutsidePoolSampler::start(gpu, baseline)
     });
@@ -531,7 +537,7 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
                 && peak.reserved_high_bytes <= peak.cap_bytes
         );
         let device_peak = (probe.report().peak_gb * 1.0e9).round() as u64;
-        println!("WAN_POOL_EVIDENCE {{\"model\":\"{engine_id}\",\"tier\":\"{tier}\",\"targetBytes\":{},\"poolCapBytes\":{},\"poolUsedHighBytes\":{},\"poolReservedHighBytes\":{},\"sampledOutsidePoolPeakBytes\":{outside_peak},\"outsidePoolSamples\":{samples},\"sampledDevicePeakBytes\":{device_peak},\"completed\":{}}}", case.target_gib * GIB, peak.cap_bytes, peak.used_high_bytes, peak.reserved_high_bytes, output.is_ok());
+        println!("WAN_POOL_EVIDENCE {{\"model\":\"{engine_id}\",\"tier\":\"{tier}\",\"offloadPolicy\":\"{:?}\",\"targetBytes\":{},\"poolCapBytes\":{},\"poolUsedHighBytes\":{},\"poolReservedHighBytes\":{},\"sampledOutsidePoolPeakBytes\":{outside_peak},\"outsidePoolSamples\":{samples},\"sampledDevicePeakBytes\":{device_peak},\"completed\":{}}}", spec.offload_policy, case.target_gib * GIB, peak.cap_bytes, peak.used_high_bytes, peak.reserved_high_bytes, output.is_ok());
         if output.is_ok() {
             assert_ne!(case.cap_gib, 8, "negative model cap unexpectedly completed");
             assert!(samples > 0, "no outside-pool observations");

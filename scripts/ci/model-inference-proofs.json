@@ -143719,9 +143719,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       },
       "target_reserve_1gib": {
@@ -143739,9 +143739,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       },
       "negative_8gib": {
@@ -143759,9 +143759,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       }
     },
@@ -143853,9 +143853,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       },
       "target_reserve_1gib": {
@@ -143873,9 +143873,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       },
       "negative_8gib": {
@@ -143893,9 +143893,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       }
     },
@@ -143987,9 +143987,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       },
       "target_reserve_1gib": {
@@ -144007,9 +144007,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       },
       "negative_8gib": {
@@ -144027,9 +144027,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       }
     },
@@ -144122,9 +144122,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       },
       "target_reserve_1gib": {
@@ -144142,9 +144142,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       },
       "negative_8gib": {
@@ -144162,9 +144162,9 @@
           "candle-cuda"
         ],
         "required_cuda_physical_index": 0,
-        "scope": "Exact current product legal default render using an enforced constructor-owned CUDA memory pool",
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
         "required_work": [
-          "Render with exact assets, fixed geometry and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
       }
     },
