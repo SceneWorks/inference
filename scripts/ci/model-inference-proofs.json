@@ -235675,20 +235675,19 @@
     "target_kind": "test",
     "fqn": "v1pt5_real_weights::v1pt5_flux_forward_matches_reference",
     "execution_role": "direct",
-    "backend": "mlx",
+    "backend": null,
     "device_binding": "runtime-stream",
     "fixture_identity": "exact pinned PiD v1.5 Flux converted checkpoint plus checked-in CPU PyTorch original-EMA golden",
-    "configuration_source": "body-local construction (preserved verbatim)",
-    "output_contract": "original asserts preserved; end-only body marker; explicit model-proof workflow",
-    "cargo_features": [
-      "model-inference-proof"
-    ],
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_forward_matches_reference; explicit IEEE-F32 Metal GEMM configuration for independent CPU F32 oracle",
+    "output_contract": "Original 3e-2 peak-relative assertion, exact MLX Metal device evidence and end-only body marker; precision environment is source-declared and recorded.",
+    "cargo_features": [],
     "route_metadata": {
-      "ignore_reason": "needs the pinned converted PiD v1.5 flux checkpoint (PID_V1PT5_CKPT)",
+      "ignore_reason": "needs the pinned converted PiD v1.5 Flux checkpoint and fixed IEEE-F32 Metal configuration",
       "env_gates": [
+        "MLX_ENABLE_TF32",
         "PID_V1PT5_BACKBONE"
       ],
-      "route": "preexisting #[ignore] manual workflow (env-gated); run with --ignored --nocapture per the crate's documented command"
+      "route": "explicit model-proof workflow selects ieee_f32; manual exact case uses MLX_ENABLE_TF32=0"
     },
     "cargo_target_metadata": {
       "name": "integration",
@@ -235726,7 +235725,7 @@
           "slot": "source-observable-57550e7f0e6f09570e76fa9a0f547946e1caea4d77d330ce3f1e2196c77c2802"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_forward_matches_reference@2cfd72974e5836a29ae11e5182acaa5f628c7601d01e02fb97b9aaf65d478cc9"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_forward_matches_reference@9fc451a5a41a39db34af7b7395e1cdc07a67b772fa9b5af78672b93d7a62de5b"
     },
     "required_environment": [
       "PID_V1PT5_CKPT"
@@ -235736,7 +235735,35 @@
         "environment": "PID_V1PT5_CKPT",
         "pin": "SceneWorks/pid-flux@6d5c1f1049e863f1757f68fd81c6bc850a95609d/pid_flux_2kto4k_v1pt5.safetensors"
       }
-    ]
+    ],
+    "expected_devices": [],
+    "configuration_kind": "source-controls",
+    "configuration_controls": [
+      "MLX_ENABLE_TF32",
+      "PID_V1PT5_BACKBONE"
+    ],
+    "default_configuration": null,
+    "configurations": {
+      "ieee_f32": {
+        "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_forward_matches_reference/ieee_f32",
+        "environment": {
+          "MLX_ENABLE_TF32": "0",
+          "PID_V1PT5_BACKBONE": null
+        },
+        "backend": "mlx",
+        "expected_devices": [
+          "mlx-metal"
+        ],
+        "cargo_features": [
+          "model-inference-proof"
+        ],
+        "scope": "Entire registered same-input BF16-stored, F32-activation PiD numeric oracle on MLX Metal with IEEE F32 GEMMs.",
+        "required_work": [
+          "Load the exact converted PiD checkpoint and checked-in original EMA F32 golden",
+          "Execute actual complete forward and assert original peak-relative error below 3e-2"
+        ]
+      }
+    }
   },
   {
     "package": "mlx-gen-pid",
@@ -235795,7 +235822,7 @@
           "slot": "source-observable-57550e7f0e6f09570e76fa9a0f547946e1caea4d77d330ce3f1e2196c77c2802"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_loads_and_forwards@2cfd72974e5836a29ae11e5182acaa5f628c7601d01e02fb97b9aaf65d478cc9"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-pid/tests/v1pt5_real_weights.rs::v1pt5_real_weights::v1pt5_flux_loads_and_forwards@9fc451a5a41a39db34af7b7395e1cdc07a67b772fa9b5af78672b93d7a62de5b"
     },
     "required_environment": [
       "PID_V1PT5_CKPT"
