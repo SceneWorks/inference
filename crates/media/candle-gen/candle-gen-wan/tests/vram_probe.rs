@@ -81,23 +81,32 @@ const MIB: u64 = 1024 * 1024;
 struct PoolCase {
     tier: &'static str,
     target_gib: u64,
-    cap_gib: u64,
+    cap_bytes: u64,
 }
 
 impl PoolCase {
     fn new(tier: &'static str, target_gib: u64) -> Self {
         let cap_gib = env("WAN_POOL_CAP_GIB")
             .expect("select an exact proof cap")
-            .parse::<u64>()
+            .parse::<f64>()
             .expect("positive pool cap GiB");
-        assert!((8..=64).contains(&cap_gib));
+        assert!((8.0..=64.0).contains(&cap_gib));
+        // Source-bound measured overhead is in MiB. Preserve fractional GiB exactly instead
+        // of rounding down to a whole GiB, which could itself decide a borderline fit result.
+        let exact_cap_bytes = cap_gib * GIB as f64;
+        assert_eq!(
+            exact_cap_bytes.fract(),
+            0.0,
+            "cap must identify exact bytes"
+        );
+        let cap_bytes = exact_cap_bytes as u64;
         assert_eq!(
             env_parse_or::<f64>("WAN_VAE_BUDGET_GIB", 0.0),
             target_gib as f64 * 0.85
         );
         // The explicit libtest case runs in its own process before any Candle CUDA device
         // is constructed. This sets the constructor's proof-only allocator control.
-        let cap = (cap_gib * GIB).to_string();
+        let cap = cap_bytes.to_string();
         if let Ok(existing) = std::env::var(proof_pool::ENV) {
             assert_eq!(existing, cap, "conflicting preconfigured pool cap");
         }
@@ -105,7 +114,7 @@ impl PoolCase {
         Self {
             tier,
             target_gib,
-            cap_gib,
+            cap_bytes,
         }
     }
 }
@@ -450,7 +459,9 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
             candle_gen::testkit::used_mib(gpu).expect("device baseline before CUDA context") * MIB;
         println!(
             "WAN_POOL_START target_gib={} cap_gib={} baseline_bytes={baseline} offload_policy={:?}",
-            case.target_gib, case.cap_gib, spec.offload_policy
+            case.target_gib,
+            gib(case.cap_bytes),
+            spec.offload_policy
         );
         OutsidePoolSampler::start(gpu, baseline)
     });
@@ -531,7 +542,7 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         let peak = proof_pool::snapshot(0)
             .expect("read actual capped pool")
             .expect("constructor installed the proof cap");
-        assert_eq!(peak.cap_bytes, case.cap_gib * GIB);
+        assert_eq!(peak.cap_bytes, case.cap_bytes);
         assert!(
             peak.used_high_bytes <= peak.reserved_high_bytes
                 && peak.reserved_high_bytes <= peak.cap_bytes
@@ -539,9 +550,13 @@ origin = candle_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
         let device_peak = (probe.report().peak_gb * 1.0e9).round() as u64;
         println!("WAN_POOL_EVIDENCE {{\"model\":\"{engine_id}\",\"tier\":\"{tier}\",\"offloadPolicy\":\"{:?}\",\"targetBytes\":{},\"poolCapBytes\":{},\"poolUsedHighBytes\":{},\"poolReservedHighBytes\":{},\"sampledOutsidePoolPeakBytes\":{outside_peak},\"outsidePoolSamples\":{samples},\"sampledDevicePeakBytes\":{device_peak},\"completed\":{}}}", spec.offload_policy, case.target_gib * GIB, peak.cap_bytes, peak.used_high_bytes, peak.reserved_high_bytes, output.is_ok());
         if output.is_ok() {
-            assert_ne!(case.cap_gib, 8, "negative model cap unexpectedly completed");
+            assert_ne!(
+                case.cap_bytes,
+                8 * GIB,
+                "negative model cap unexpectedly completed"
+            );
             assert!(samples > 0, "no outside-pool observations");
-            if case.cap_gib < case.target_gib {
+            if case.cap_bytes < case.target_gib * GIB {
                 assert!(
                     peak.cap_bytes + outside_peak <= case.target_gib * GIB,
                     "measured outside-pool overhead exceeds the target's reserve"

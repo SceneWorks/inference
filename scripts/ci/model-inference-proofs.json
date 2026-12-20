@@ -143763,6 +143763,26 @@
         "required_work": [
           "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
+      },
+      "target_measured_reserve": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_q8/target_measured_reserve",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "31.3818359375",
+          "WAN_VAE_BUDGET_GIB": "27.2"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool; exact 33695989760 byte pool (32 GiB less measured outside-pool 662700032 bytes plus one MiB sampling quantization)",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
       }
     },
     "configuration_kind": "source-controls",
@@ -143894,6 +143914,26 @@
         ],
         "required_cuda_physical_index": 0,
         "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "target_measured_reserve": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_t2v_14b_bf16/target_measured_reserve",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "47.3671875",
+          "WAN_VAE_BUDGET_GIB": "40.8"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool; exact 50860130304 byte pool (48 GiB less measured outside-pool 678428672 bytes plus one MiB sampling quantization)",
         "required_work": [
           "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
@@ -144031,6 +144071,26 @@
         "required_work": [
           "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
+      },
+      "target_measured_reserve": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_q8/target_measured_reserve",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "31.3818359375",
+          "WAN_VAE_BUDGET_GIB": "27.2"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool; exact 33695989760 byte pool (32 GiB less measured outside-pool 662700032 bytes plus one MiB sampling quantization)",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
       }
     },
     "configuration_kind": "source-controls",
@@ -144163,6 +144223,26 @@
         ],
         "required_cuda_physical_index": 0,
         "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool",
+        "required_work": [
+          "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
+        ]
+      },
+      "target_measured_reserve": {
+        "source_identity": "crates/media/candle-gen/candle-gen-wan/tests/vram_probe.rs::vram_probe::wan_pool_i2v_14b_bf16/target_measured_reserve",
+        "environment": {
+          "WAN_POOL_CAP_GIB": "46.9140625",
+          "WAN_VAE_BUDGET_GIB": "40.8"
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "required_cuda_physical_index": 0,
+        "scope": "Current product A14B sequential-expert-offload render using an enforced constructor-owned CUDA memory pool; exact 50373591040 byte pool (48 GiB less measured outside-pool 1164967936 bytes plus one MiB sampling quantization)",
         "required_work": [
           "Render with exact assets, fixed geometry, native Sequential offload and Lightning route; report continuous actual pool counters and separately sampled outside-pool usage. On a model allocation failure preserve diagnostic evidence."
         ]
