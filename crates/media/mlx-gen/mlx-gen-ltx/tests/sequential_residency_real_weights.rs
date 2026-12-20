@@ -399,9 +399,14 @@ fn staged_generate(
         .load("ltx_2_3", &spec)
         .expect("load ltx_2_3");
     reset_peak_memory();
-    let out = m.generate(request, &mut |_| {}).expect("generate");
+    let mut events = Vec::new();
+    let out = m
+        .generate(request, &mut |event| events.push(event))
+        .expect("generate");
     let peak_active = get_peak_memory();
     let end_cache = get_cache_memory();
+    gen_core_testkit::check_progress_events(m.descriptor().id, &events)
+        .expect("the registered LTX staged path satisfies the progress contract");
     let (frames, has_audio) = match out {
         GenerationOutput::Video { frames, audio, .. } => (frames, audio.is_some()),
         other => panic!("expected Video, got {other:?}"),

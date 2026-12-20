@@ -1055,6 +1055,9 @@ pub fn run_flow_match_training<T: FlowMatchTrainer>(
     let mut progress = |event| super::policy::without_production_profile(|| on_progress(event));
     let on_progress: &mut dyn FnMut(TrainingProgress) = &mut progress;
     let cfg = &req.config;
+    if cfg.steps == 0 {
+        return Err(CandleError::Msg(format!("{}: steps must be > 0", T::LABEL)));
+    }
     let device = model.device();
     let bounded_profile = super::profile::active();
     let recovery_profile = super::profile::recovery_active();
@@ -2782,6 +2785,21 @@ mod tests {
         let out = run_flow_match_training(&model, &req, &mut |_| {}, &mut Vec::new()).unwrap();
         assert_eq!(out.steps, 6);
         assert_eq!(model.saves.get(), 3, "2 checkpoints + 1 final");
+    }
+
+    #[test]
+    fn driver_rejects_zero_steps_before_work() {
+        let model = MockTrainer {
+            device: Device::Cpu,
+            steps_seen: Cell::new(0),
+            saves: Cell::new(0),
+            cache_len: 2,
+        };
+        let (_fixture, req) = mock_request(2, 0, 1, 0, CancelFlag::new());
+        let err = run_flow_match_training(&model, &req, &mut |_| {}, &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("steps must be > 0"));
+        assert_eq!(model.steps_seen.get(), 0);
+        assert_eq!(model.saves.get(), 0);
     }
 
     /// A cancel tripped before the first step yields the typed `Canceled` (no identity adapter shipped).

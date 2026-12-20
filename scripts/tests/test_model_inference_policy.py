@@ -400,6 +400,12 @@ class WorkflowExecutionGraph(unittest.TestCase):
         self.script('scripts/meta.sh', 'metadata() { cargo metadata --no-deps; }\nmetadata\n')
         self.assertEqual(self.errors(self.workflow('bash scripts/meta.sh')), [])
 
+    def test_reviewed_candle_dependency_audit_is_ordinary(self):
+        command = ('cargo machete --with-metadata '
+                   'crates/media/candle-gen/candle-gen-{flux2,flux,wan,scail2,qwen-image,z-image,pid}')
+        self.assertEqual(self.errors(self.workflow(command)), [])
+        self.assertTrue(self.errors(self.workflow('cargo machete --fix')))
+
     def test_dispatch_only_unknown_driver_is_not_automatic(self):
         workflow = self.workflow('"$DYNAMIC_RUNNER" --run')
         workflow['on'] = {'workflow_dispatch': None}

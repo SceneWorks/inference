@@ -60,7 +60,7 @@ Write-Host "[check-cuda] $cargo"
 
 # cmd (not pwsh) sources vcvars in-process and runs cargo in the same environment — avoids the MSYS
 # `cmd /c` path-mangling gotcha. `call ... && ...` chains so a vcvars/cargo failure propagates.
-$inner = "call `"$Vcvars`" && set CUDA_COMPUTE_CAP=$ComputeCap && set `"CUDA_PATH=$CudaPath`" && cd /d `"$repo`" && $cargo"
+$inner = "call `"$Vcvars`" && set `"CUDA_COMPUTE_CAP=$ComputeCap`" && set `"CUDA_PATH=$CudaPath`" && cd /d `"$repo`" && $cargo"
 & cmd /c $inner
 $code = $LASTEXITCODE
 

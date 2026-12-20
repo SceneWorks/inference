@@ -74,6 +74,7 @@ fn interleave_realweight_matches_reference() {
         ..Default::default()
     };
     // Generous budget so the rollout reaches images on the port's own (possibly divergent) path.
+    let mut events = Vec::new();
     let out = model
         .interleave_gen(
             &tokenizer,
@@ -87,7 +88,7 @@ fn interleave_realweight_matches_reference() {
             10,
             None,
             &mlx_gen::CancelFlag::new(),
-            &mut |_| {},
+            &mut |event| events.push(event),
         )
         .expect("interleave_gen");
 
@@ -101,6 +102,8 @@ fn interleave_realweight_matches_reference() {
         "no <image> placeholder in text"
     );
     assert!(!out.images.is_empty(), "interleave produced no images");
+    gen_core_testkit::check_progress_events("sensenova-interleave", &events)
+        .expect("model-driven interleave progress contract");
     for img in &out.images {
         let n = img.shape().iter().product::<i32>();
         let v = img.reshape(&[n]).unwrap();

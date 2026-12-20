@@ -2,8 +2,10 @@
 import importlib.util
 import json
 import struct
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / 'ci/refmod_upstream_exchange.py'
@@ -110,6 +112,24 @@ class FetchAndGate(unittest.TestCase):
         self.assertTrue(all(exchange.COMMUNITY_REVISION in url for url, _, _ in seen[1:]))
         self.assertEqual({c['expect'] for c in record['community']}, {'load', 'refuse'})
         self.assertTrue((self.work / 'fetch.json').is_file())
+
+    def test_load_upstream_core_registers_dataclasses(self):
+        core = self.work / 'upstream' / 'core.py'
+        core.parent.mkdir()
+        core.write_text(
+            'from __future__ import annotations\n'
+            'from dataclasses import dataclass\n'
+            '@dataclass\n'
+            'class RefMod:\n'
+            '    name: str\n',
+            encoding='utf-8',
+        )
+        module_name = 'h3refmod_upstream_core'
+        self.addCleanup(sys.modules.pop, module_name, None)
+        with patch.object(exchange, 'UPSTREAM_CORE_SHA256', exchange.sha256_file(core)):
+            module = exchange.load_upstream_core(self.work)
+        self.assertIs(sys.modules[module_name], module)
+        self.assertEqual(module.RefMod('reference').name, 'reference')
 
     def test_fetch_refuses_a_digest_mismatch(self):
         source = self.work / 'core.py'

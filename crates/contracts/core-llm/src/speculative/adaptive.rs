@@ -1612,16 +1612,23 @@ impl AdaptiveSpeculativeController {
         }
     }
 
-    /// Observe one completed engine step and decide whether to continue, resize depth, switch
-    /// proposer, or fall back to plain decode.
-    pub fn observe_step(&mut self, input: AdaptiveStepInput) -> AdaptiveAction {
-        let total_ns = input.cost.effective_total_ns();
-        if total_ns > 0 || input.cost.host_syncs > 0 {
-            self.cost.record(input.cost, input.committed as u64);
+    /// Record measured decode work without changing an adaptive decision. Pipelined plain
+    /// decoding observes its token history separately through [`Self::observe_plain`].
+    pub fn record_step_cost(&mut self, cost: StepCost, committed: u64) {
+        let total_ns = cost.effective_total_ns();
+        if total_ns > 0 || cost.host_syncs > 0 {
+            self.cost.record(cost, committed);
             if total_ns > 0 {
                 self.has_timed_cost = true;
             }
         }
+    }
+
+    /// Observe one completed engine step and decide whether to continue, resize depth, switch
+    /// proposer, or fall back to plain decode.
+    pub fn observe_step(&mut self, input: AdaptiveStepInput) -> AdaptiveAction {
+        let total_ns = input.cost.effective_total_ns();
+        self.record_step_cost(input.cost, input.committed as u64);
         let pending_tree = self.pending_tree_rows.take();
         let untimed = std::mem::take(&mut self.pending_untimed);
         let lookup_cascade = std::mem::take(&mut self.pending_lookup_cascade);

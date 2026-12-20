@@ -431,6 +431,7 @@ impl JoyCaptionModel {
         if cancel.is_cancelled() {
             return Err(Error::Canceled);
         }
+        let prefill_cancel = crate::decode::cancel::watch_prefill(cancel);
         let _small_pieces = self
             .offload_policy
             .is_sequential()
@@ -447,6 +448,8 @@ impl JoyCaptionModel {
         let logits = self
             .language
             .decode_logits_from_embeds(&spliced, &mut cache, 0)?;
+        crate::decode::cancel::check_prefill()?;
+        drop(prefill_cancel);
         let config = GenerationConfig {
             max_new_tokens,
             sampling: *params,
@@ -643,10 +646,16 @@ impl TextLlm for JoyCaptionProvider {
             expand_image_tokens_with(&prompt_ids, self.model.image_seq_length).len() as u32;
 
         core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
-        let features = self
-            .model
-            .image_features(&image.pixels, image.width as usize, image.height as usize)
-            .map_err(to_core)?;
+        let features = {
+            let _prefill_cancel = crate::decode::cancel::watch_prefill(&req.cancel);
+            crate::decode::cancel::check_prefill().map_err(to_core)?;
+            let features = self
+                .model
+                .image_features(&image.pixels, image.width as usize, image.height as usize)
+                .map_err(to_core)?;
+            crate::decode::cancel::check_prefill().map_err(to_core)?;
+            features
+        };
 
         let params = SamplingParams::from(&req.sampling);
         let max_new = req.max_new_tokens as usize;
@@ -1276,6 +1285,21 @@ mod tests {
                 .into_iter()
                 .collect::<Vec<_>>()
         );
+        // Cancel from the first decoder layer after vision encoding, before any token event.
+        let canceled = request(None);
+        let cancel = canceled.cancel.clone();
+        let mut events = Vec::new();
+        let result = crate::layer_gate::with_layer_gate(
+            move |_| {
+                cancel.cancel();
+                Ok(())
+            },
+            || provider.generate(&canceled, &mut |event| events.push(event)),
+        );
+        assert!(matches!(result, Err(CoreError::Canceled)));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, CoreEvent::Token { .. })));
         crate::model_inference_device::record_model_inference_device();
         println!("MODEL_INFERENCE_BODY_COMPLETED joycaption::tests::the_provider_reports_its_decode_and_the_auto_fallback");
     }

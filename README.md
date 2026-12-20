@@ -47,6 +47,7 @@ Start in [`docs/`](docs/README.md). The essentials:
   snapshot preparers.
 - **[Model Catalog Reference](docs/reference/model-catalog.md)** — every shipped provider id
   per platform, with the MLX/Candle deltas.
+- **[Production Environment Overrides](docs/architecture/production-environment.md)** — the supported render and memory overrides, their precedence, and logging.
 - **[Architecture Rationale](docs/architecture/inference-rearchitecture.md)** — why the
   repositories were consolidated, why provider discovery is explicit, the alternatives
   considered, and the tradeoffs accepted.

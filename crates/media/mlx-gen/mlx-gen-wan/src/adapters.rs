@@ -44,8 +44,7 @@ use mlx_rs::ops::{matmul, multiply};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::loader::{
-    is_loha_keys, is_lokr, is_lokr_keys, parse_loha_thirdparty, parse_lokr, parse_lokr_thirdparty,
-    resolve_lokr_path,
+    parse_loha_thirdparty, parse_lokr, parse_lokr_thirdparty, resolve_lokr_path,
 };
 use mlx_gen::adapters::{build_lokr_factors, read_scalar_alpha, AdaptableHost, Adapter};
 use mlx_gen::array::scalar;
@@ -201,6 +200,12 @@ const SUFFIXES: [(&str, Role); 5] = [
     (".alpha", Role::Alpha),
 ];
 
+fn lora_factor_key(key: &str) -> Option<(&str, Role)> {
+    SUFFIXES
+        .iter()
+        .find_map(|(suffix, role)| key.strip_suffix(suffix).map(|stem| (stem, *role)))
+}
+
 /// Group PEFT/kohya factors identically for the dense fold and additive residual paths.
 fn group_lora_factors(
     weights: &Weights,
@@ -208,10 +213,7 @@ fn group_lora_factors(
 ) -> Result<BTreeMap<String, LoraParts>> {
     let mut groups: BTreeMap<String, LoraParts> = BTreeMap::new();
     for key in weights.keys() {
-        let Some((stem, role)) = SUFFIXES
-            .iter()
-            .find_map(|(suffix, role)| key.strip_suffix(suffix).map(|stem| (stem, *role)))
-        else {
+        let Some((stem, role)) = lora_factor_key(key) else {
             continue;
         };
         let parts = groups.entry(normalize(stem)).or_default();
@@ -288,6 +290,24 @@ enum WanAdapterFamily {
     Loha,
 }
 
+/// Classify the same stored format from header facts and loaded weight keys.
+fn classify_wan_adapter<'a, I: Iterator<Item = &'a str>>(
+    kind: AdapterKind,
+    network_type: Option<&str>,
+    keys: impl Fn() -> I,
+) -> (WanAdapterFamily, bool) {
+    use mlx_gen::gen_core::weightsmeta as wm;
+    let peft_lokr = kind == AdapterKind::Lokr || wm::is_lokr_network_type(network_type);
+    let family = if peft_lokr || wm::keys_contain_lokr(keys()) {
+        WanAdapterFamily::Lokr
+    } else if wm::keys_contain_loha(keys()) {
+        WanAdapterFamily::Loha
+    } else {
+        WanAdapterFamily::Lora
+    };
+    (family, peft_lokr)
+}
+
 /// A single header read and its exact format classification. When a packed model validates
 /// all adapters before installing any residual, retain these lazy weight handles for installation
 /// rather than parsing each file again (including the two-expert resident path).
@@ -300,14 +320,10 @@ pub(crate) struct PreparedWanAdapter {
 impl PreparedWanAdapter {
     fn load(spec: &AdapterSpec) -> Result<Self> {
         let weights = Weights::from_file(&spec.path)?;
-        let peft_lokr = spec.kind == AdapterKind::Lokr || is_lokr(&weights);
-        let family = if peft_lokr || is_lokr_keys(&weights) {
-            WanAdapterFamily::Lokr
-        } else if is_loha_keys(&weights) {
-            WanAdapterFamily::Loha
-        } else {
-            WanAdapterFamily::Lora
-        };
+        let (family, peft_lokr) =
+            classify_wan_adapter(spec.kind, weights.metadata("networkType"), || {
+                weights.keys()
+            });
         Ok(Self {
             weights,
             family,

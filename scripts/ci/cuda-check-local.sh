@@ -16,10 +16,10 @@
 #     `ProfileOutput.wall` with no reader, which is `-D dead-code`. Six crates were clippied on
 #     macOS before the push and none of them compiled the file the error was in.
 #
-# WHY IT WORKS WITHOUT A GPU. The CI lane itself is deliberately GPU-free: it runs
-# `cargo test --no-run`, `cargo clippy`, and `cargo doc`, none of which create a CUDA context or
-# allocate VRAM. They need nvcc only because dependency BUILD SCRIPTS shell out to it. Since
-# nothing here links a kernel or runs one, a stub `nvcc` satisfies all three blockers:
+# WHY IT WORKS WITHOUT A GPU. The real CI lane has the CUDA toolkit and can link test executables
+# with `cargo test --no-run`. This local preflight uses `cargo check --lib --tests`, `cargo clippy`,
+# and `cargo doc`, so it type-checks those targets without final executable linking or CUDA model
+# execution. A stub `nvcc` satisfies the dependency build-script blockers:
 #
 #   1. `cudarc` build.rs        -> panics unless `nvcc --version` succeeds.
 #   2. `candle-kernels` build.rs -> `ComputeCapDetectionFailed` unless CUDA_COMPUTE_CAP is set
@@ -31,8 +31,8 @@
 # reads LINE INDEX 3 (the fourth line), splits it on ", " and takes [1], then splits THAT on " "
 # and takes [1]. So the fourth line must parse to a release in cudarc's SUPPORTED_CUDA_VERSIONS.
 #
-# WHAT THIS DOES NOT DO. It type-checks; it does not RUN anything. `cargo test` (without
-# --no-run) would link, and linking needs a real libcuda. Executing the cuda-gated `#[test]`s
+# WHAT THIS DOES NOT DO. It type-checks the CUDA-dependent graph. `cargo test --no-run` still links
+# test executables and needs the real CUDA libraries. Executing the cuda-gated `#[test]`s
 # still requires the manual `windows-cuda` lane or a real device. That is fine — this script
 # targets the compile/lint/doc failures, which are the ones that waste a shared-runner slot.
 #
@@ -43,7 +43,7 @@
 #
 # USAGE
 #   scripts/ci/cuda-check-local.sh              # clippy only (the fast, most common check)
-#   scripts/ci/cuda-check-local.sh all          # clippy + compile (--no-run) + rustdoc, as CI runs them
+#   scripts/ci/cuda-check-local.sh all          # clippy + library/test type-check + rustdoc
 set -euo pipefail
 
 mode="${1:-clippy}"
@@ -113,8 +113,8 @@ echo "==> clippy --features cuda (the lint twin of the Windows lane)"
 cargo clippy --locked --all-targets "${pkgs[@]}" --features cuda -- -D warnings
 
 if [ "$mode" = "all" ]; then
-  echo "==> test --no-run --features cuda (compile only; never links a kernel)"
-  cargo test --locked --lib --tests "${pkgs[@]}" --features cuda --no-run
+  echo "==> check --lib --tests --features cuda (no test executable linking)"
+  cargo check --locked --lib --tests "${pkgs[@]}" --features cuda
 
   echo "==> doc --features cuda"
   RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps "${pkgs[@]}" --features cuda

@@ -242,7 +242,11 @@ fn psnr_latent(got: &[f32], reference: &[f32]) -> f64 {
 /// Assert the GPU is idle before a timed run. These are the epic's numbers of record — a contaminated
 /// bench is worse than none (sc-11039's 2.96× was retracted for exactly this).
 fn assert_exclusive_gpu(tag: &str) {
-    let out = std::process::Command::new("nvidia-smi")
+    let Some(executable) = candle_gen::gpu::resolve_nvidia_smi() else {
+        eprintln!("[sc-12110] trusted nvidia-smi unavailable; cannot verify exclusivity");
+        return;
+    };
+    let out = std::process::Command::new(executable)
         .args([
             "--query-gpu=index,memory.used,utilization.gpu",
             "--format=csv,noheader,nounits",
