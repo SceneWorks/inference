@@ -280,7 +280,7 @@ jobs:
           exit /b %rc%
       - name: Keep the YuE CUDA evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue-cuda-evidence
           path: ${{ runner.temp }}/yue-cuda-evidence
@@ -475,7 +475,7 @@ jobs:
       # weights and stay on the runner).
       - name: Keep the YuE2 CUDA evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-cuda-evidence
           path: ${{ runner.temp }}/yue2-cuda-evidence
