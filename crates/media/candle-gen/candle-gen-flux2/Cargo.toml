@@ -19,19 +19,11 @@ sceneworks-gen-core-family = { workspace = true }
 # student (4× SR) that consumes the packed 128-ch BN-normalized latent directly. Wired behind
 # `req.use_pid` (default off → the byte-exact native Flux2Vae `decode_packed`).
 candle-gen-pid = { path = "../candle-gen-pid" }
-# FLUX.2 has NO candle-transformers reference impl (unlike FLUX.1's `flux`): the MMDiT, the 32-ch
-# 2×2-patchify VAE, and the Qwen3 prompt-embeds path are all written here on candle-core/candle-nn.
-# candle-transformers is still pulled (transitively, same build) but no FLUX.2 model is reused.
-candle-transformers = { workspace = true }
 # Reuse the repository-owned deterministic token sampler and contiguous KV-cache primitives for the
 # native Mistral3 caption-upsample decode.
 candle-llm = { workspace = true }
-# Qwen3 tokenizer.json loading (the FLUX.2 text encoder is a Qwen3 dense LM). The Qwen chat-template
-# wrapping is reused from gen-core's `TextTokenizer` (re-exported through `candle_gen::gen_core`).
-tokenizers = { workspace = true }
 # Deterministic CPU-seeded initial noise (sc-3673 parity) — NOT candle's CUDA `randn`.
 rand = { workspace = true }
-rand_distr = { workspace = true }
 # Parse the snapshot's transformer/text_encoder/vae config.json files where needed.
 serde_json = { workspace = true }
 serde = { workspace = true }
@@ -51,8 +43,8 @@ test-support = []
 # production build compiles an inert hook stub (`src/sc20686_observer_off.rs`). The candle-cuda
 # campaign builds the `flux2-edit` example with this feature; never selected by runtime bundles.
 campaign-observer = ["dep:sha2"]
-metal = ["candle-gen/metal", "candle-transformers/metal", "candle-gen-pid/metal", "candle-llm/metal"]
-cuda = ["candle-gen/cuda", "candle-transformers/cuda", "candle-gen-pid/cuda", "candle-llm/cuda"]
+metal = ["candle-gen/metal", "candle-gen-pid/metal", "candle-llm/metal"]
+cuda = ["candle-gen/cuda", "candle-gen-pid/cuda", "candle-llm/cuda"]
 
 [dev-dependencies]
 # The real SC-20686 observer also compiles into this crate's own unit-test build (sc-27288).

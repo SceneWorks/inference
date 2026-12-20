@@ -404,12 +404,29 @@ mod tests {
         );
         assert!(!tp_d.is_quantized(), "dense text_projection falls back");
 
-        let x = Tensor::randn(0f32, 1f32, (2, dim), &Device::Cpu)?;
-        let cos = tensor_cosine(&tp_p.forward(&x)?, &tp_d.forward(&x)?) as f32;
+        // A random draw produced cosine 0.999972 in CI despite unchanged code. Use two
+        // deterministic, nonconstant input rows so near-cancellation cannot vary by run.
+        let values = (0..2 * dim)
+            .map(|i| ((i * 37 + 11) % 101) as f32 / 50.0 - 1.0)
+            .collect::<Vec<_>>();
+        let x = Tensor::from_vec(values, (2, dim), &Device::Cpu)?;
+        let packed = tp_p.forward(&x)?;
+        let dense = tp_d.forward(&x)?;
+        let cos = tensor_cosine(&packed, &dense) as f32;
         assert!(
             cos > 0.99999,
             "packed vs dense text_projection cosine {cos:.6}"
         );
+        // Cosine alone accepts uniform gain changes. Normalize the maximum absolute
+        // difference by the dense output peak rather than unstable near-zero elements.
+        let peak = dense.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(peak.is_finite() && peak > 0.0);
+        let relative_error = (&packed - &dense)?.abs()?.max_all()?.to_scalar::<f32>()? / peak;
+        assert!(
+            relative_error < 0.002,
+            "packed vs dense text_projection relative max error {relative_error:.6}"
+        );
+        println!("packed projection cosine={cos:.8}, relative max error={relative_error:.8}");
         std::fs::remove_file(&tmp_p).ok();
         std::fs::remove_file(&tmp_d).ok();
         #[cfg(feature = "model-inference-proof")]

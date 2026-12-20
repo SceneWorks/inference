@@ -35,11 +35,13 @@ use mlx_rs::Array;
 
 use crate::chunk::MemoryConfig;
 use crate::config::{Flux2Config, FLUX2_DEV_CONTROL_ID};
-use crate::model::{crop_to_even, match_latent_spatial_size, validate_request, Flux2TextOwned};
+use crate::model::{
+    encode_conditioning_latent, encode_init_latents, encode_prompt_with_ids, validate_request,
+    Flux2TextOwned,
+};
 use crate::pipeline::{
     add_noise_by_interpolation, create_noise, fun_control_context_from_latents, init_time_step,
-    pack_latents, patchify_latents, prepare_grid_ids, prepare_text_ids, preprocess_ref_image,
-    schedule_with,
+    prepare_grid_ids, schedule_with,
 };
 use crate::transformer::Flux2ControlTransformer;
 use crate::vae::Flux2Vae;
@@ -326,62 +328,6 @@ impl Flux2DevControl {
         })
     }
 
-    /// Tokenize + encode the prompt into `(prompt_embeds, text_ids)` (the dev Mistral TE path; same
-    /// as [`crate::model::Flux2`]'s `encode`). Takes the encoder as an argument so the residency seam's
-    /// phase-A closure supplies either the warm-resident or the just-loaded `Sequential` encoder.
-    fn encode(
-        tokenizer: &TextTokenizer,
-        text: &Flux2TextOwned,
-        prompt: &str,
-    ) -> Result<(Array, Array)> {
-        let tok = tokenizer.tokenize(prompt)?;
-        let (input_ids, attention_mask) = mlx_gen::tokenizer::to_arrays(&tok);
-        let embeds = text
-            .text_encoder
-            .prompt_embeds(&input_ids, &attention_mask)?;
-        let ids = prepare_text_ids(embeds.shape()[1] as usize);
-        Ok((embeds, ids))
-    }
-
-    /// The optional img2img init image (a single `Reference`) + its strength (the per-reference
-    /// strength wins over `req.strength`). More than one `Reference` is an error.
-    fn resolve_reference<'a>(
-        &self,
-        req: &'a GenerationRequest,
-    ) -> Result<Option<(&'a Image, Option<f32>)>> {
-        let mut reference = None;
-        for c in &req.conditioning {
-            if let Conditioning::Reference { image, strength } = c {
-                if reference.is_some() {
-                    return Err(Error::Msg(format!(
-                        "{FLUX2_DEV_CONTROL_ID}: a single img2img init reference is supported"
-                    )));
-                }
-                reference = Some((image, strength.or(req.strength)));
-            }
-        }
-        Ok(reference)
-    }
-
-    /// img2img init conditioning (same encode chain as [`crate::model::Flux2`]): resize → VAE-encode
-    /// → NCHW → crop-to-even → match the target latent grid → 2×2 patchify → BN-normalize → pack.
-    /// Returns the **clean** packed init latents `[1, lat_h·lat_w, 128]` (seed-independent).
-    fn encode_init_latents(
-        vae: &Flux2Vae,
-        image: &Image,
-        width: u32,
-        height: u32,
-    ) -> Result<Array> {
-        let pre = preprocess_ref_image(image, width, height)?;
-        let enc = vae.encode_mean(&pre)?;
-        let enc = enc.transpose_axes(&[0, 3, 1, 2])?;
-        let enc = crop_to_even(&enc)?;
-        let enc = match_latent_spatial_size(&enc, (height / 8) as i32, (width / 8) as i32)?;
-        let patchified = patchify_latents(&enc)?;
-        let normed = vae.bn_normalize_nchw(&patchified)?;
-        pack_latents(&normed)
-    }
-
     /// Build the packed control context `[1, seq, 260]` from the pose/union control image — the
     /// fork's `pipeline_flux2_control.py`: VAE-encode → 2×2 patchify → BN-normalize → pack
     /// (`control_latents`, 128), concatenated with a zero inpaint **mask** (4) and a zero **inpaint
@@ -396,13 +342,7 @@ impl Flux2DevControl {
         width: u32,
         height: u32,
     ) -> Result<Array> {
-        let pre = preprocess_ref_image(image, width, height)?;
-        let enc = vae.encode_mean(&pre)?; // NHWC [1,H/8,W/8,32]
-        let enc = enc.transpose_axes(&[0, 3, 1, 2])?; // NCHW
-        let enc = crop_to_even(&enc)?;
-        let enc = match_latent_spatial_size(&enc, (height / 8) as i32, (width / 8) as i32)?;
-        let patchified = patchify_latents(&enc)?; // [1,128,h,w]
-        let control_lat = vae.bn_normalize_nchw(&patchified)?;
+        let control_lat = encode_conditioning_latent(vae, image, width, height)?;
         // Union pose-only layout: pack the control latent → [1, seq, 128], then concat a zero mask
         // (1 latent channel × 2×2 patch = 4) + zero inpaint latent (= in_channels, 128) on the packed
         // feature axis → 260 = CONTROL_IN_DIM. The pack + channel-fill is `fun_control_context_from_latents`
@@ -470,7 +410,7 @@ impl Flux2DevControl {
         let (control_image, control_scale) = self.resolve_control(req)?;
         observe_control_scale(control_scale);
         // Optional img2img init (the fork's `image`/`inpaint_image` seed) via a single `Reference`.
-        let img2img = self.resolve_reference(req)?;
+        let img2img = mlx_gen::img2img::resolve_reference(req, FLUX2_DEV_CONTROL_ID)?;
         let start_step = match &img2img {
             Some((_, strength)) => init_time_step(steps, *strength),
             None => 0,
@@ -514,9 +454,12 @@ impl Flux2DevControl {
             on_progress,
             |text: &Flux2TextOwned| -> Result<EncodedCaptions> {
                 run.begin_conditioning()?;
-                let (prompt_embeds, text_ids) = Self::encode(tokenizer, text, &req.prompt)?;
+                let (prompt_embeds, text_ids) =
+                    encode_prompt_with_ids(tokenizer, &text.text_encoder, &req.prompt)?;
                 let negative = nag
-                    .map(|nag| Self::encode(tokenizer, text, &nag.negative_prompt))
+                    .map(|nag| {
+                        encode_prompt_with_ids(tokenizer, &text.text_encoder, &nag.negative_prompt)
+                    })
                     .transpose()?;
                 Ok((prompt_embeds, text_ids, negative))
             },
@@ -537,9 +480,9 @@ impl Flux2DevControl {
                 let control_context =
                     self.encode_control_context(vae, control_image, req.width, req.height)?;
                 let clean_init = match &img2img {
-                    Some((image, _)) if start_step > 0 => Some(Self::encode_init_latents(
-                        vae, image, req.width, req.height,
-                    )?),
+                    Some((image, _)) if start_step > 0 => {
+                        Some(encode_init_latents(vae, image, req.width, req.height)?)
+                    }
                     _ => None,
                 };
                 // F-037: force the control-context (and any img2img init) VAE encode so the check

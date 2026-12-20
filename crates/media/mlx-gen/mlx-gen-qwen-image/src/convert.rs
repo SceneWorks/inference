@@ -20,7 +20,7 @@ use mlx_gen::quant::{
     copy_dir, copy_turnkey_assets, load_dir_map, quantize_map, save_map, write_quantized_config,
 };
 use mlx_gen::weights::Weights;
-use mlx_gen::Result;
+use mlx_gen::{Error, Result};
 use mlx_rs::Array;
 
 use mlx_gen::quant::DEFAULT_GROUP_SIZE;
@@ -108,7 +108,20 @@ pub fn prequantize_turnkey(src_root: &Path, dst_root: &Path, bits: i32) -> Resul
 /// packed-detect via `linear_from`, so the tier loads with no dense transient (and
 /// `QwenImageControl`'s load-time `.quantize()` no-ops on it — see [`crate::model_control`]). The
 /// candle lane consumes the SAME hosted tier via `candle_gen::quant` (epic 9083). `bits` = 4 or 8.
-pub fn quantize_qwen_control_branch(src: &Path, dst: &Path, bits: i32) -> Result<()> {
+/// `provenance_root` is the originating repository snapshot for this overlay. Callers must supply
+/// it explicitly, because a checkpoint may have been copied to an unrelated directory.
+pub fn quantize_qwen_control_branch(
+    src: &Path,
+    provenance_root: &Path,
+    dst: &Path,
+    bits: i32,
+) -> Result<()> {
+    if !provenance_root.is_dir() {
+        return Err(Error::Msg(format!(
+            "qwen control conversion: provenance root {} must be a repository directory",
+            provenance_root.display()
+        )));
+    }
     std::fs::create_dir_all(dst)?;
     // The overlay ships as a single `.safetensors` (canonical) or a dir of shards; read either into a
     // key→Array map (the shared `load_dir_map` only handles dirs, so a file goes via `from_file`).
@@ -127,13 +140,8 @@ pub fn quantize_qwen_control_branch(src: &Path, dst: &Path, bits: i32) -> Result
     // `{base}.scales` and ignore this block) + the source repo's README/LICENSE, so the hosted tier
     // is self-describing + licensed (F-045). The overlay ships no config.json → the block starts from
     // an empty object.
-    let src_root = if src.is_dir() {
-        src
-    } else {
-        src.parent().unwrap_or(src)
-    };
-    write_quantized_config(src_root, dst, bits, DEFAULT_GROUP_SIZE)?;
-    copy_turnkey_assets(src_root, dst)
+    write_quantized_config(provenance_root, dst, bits, DEFAULT_GROUP_SIZE)?;
+    copy_turnkey_assets(provenance_root, dst)
 }
 
 #[cfg(test)]
@@ -141,6 +149,34 @@ mod tests {
     use super::*;
     use mlx_rs::ops::{eq, quantize};
     use mlx_rs::Dtype;
+
+    #[test]
+    fn control_conversion_uses_explicit_provenance_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint_dir = root.path().join("copied_checkpoint");
+        let source = root.path().join("origin");
+        let output = root.path().join("packed");
+        std::fs::create_dir_all(&checkpoint_dir).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(checkpoint_dir.join("README.md"), "unrelated").unwrap();
+        std::fs::write(source.join("README.md"), "origin").unwrap();
+        let file = checkpoint_dir.join("control.safetensors");
+        save_map(
+            &file,
+            &HashMap::from([(
+                "transformer_blocks.0.attn.norm_q.weight".into(),
+                Array::ones::<f32>(&[64]).unwrap(),
+            )]),
+        )
+        .unwrap();
+        assert!(quantize_qwen_control_branch(&file, &file, &output, 4).is_err());
+        assert!(!output.exists());
+        quantize_qwen_control_branch(&file, &source, &output, 4).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(output.join("README.md")).unwrap(),
+            "origin"
+        );
+    }
 
     #[test]
     fn transformer_predicate_packs_every_linear_not_the_norms() {

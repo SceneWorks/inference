@@ -182,7 +182,12 @@ def load_upstream_core(work: Path):
         raise ExchangeError('upstream core.py does not match the frozen commit')
     spec = importlib.util.spec_from_file_location('h3refmod_upstream_core', core)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(spec.name, None)
+        raise
     return module
 
 

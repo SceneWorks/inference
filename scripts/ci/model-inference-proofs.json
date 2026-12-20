@@ -177537,6 +177537,91 @@
   {
     "package": "mlx-gen-anima",
     "target": "integration",
+    "fqn": "conformance::anima_variants_satisfy_gen_core_contract",
+    "source": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs",
+    "execution_role": "direct",
+    "backend": "metal",
+    "fixture_identity": "Caller-provisioned Anima split_files snapshot at ANIMA_SPLIT_FILES; configuration_baseline_source_sha256=ec8d073d77108785f97a0176f012fdbb977312ecbb4d51ecd42bcc27c8712dc7; declared environment inputs=[\"ANIMA_SPLIT_FILES\"]",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs :: conformance::anima_variants_satisfy_gen_core_contract; 512×512, two-step profile and cancel_steps=6; Base, Aesthetic and Turbo explicit registry loads",
+    "output_contract": "All shared generator conformance assertions complete for all three variants, then exact MODEL_INFERENCE_BODY_COMPLETED conformance::anima_variants_satisfy_gen_core_contract; require MODEL_INFERENCE_DEVICE for the actual selected execution stream.",
+    "target_kind": "test",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs@sha256:ec8d073d77108785f97a0176f012fdbb977312ecbb4d51ecd42bcc27c8712dc7::conformance::anima_variants_satisfy_gen_core_contract; caller-provisioned native snapshot and explicit variant registry loads",
+      "requirements": [
+        {
+          "slot": "anima_dit_checkpoint_base",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_dit_checkpoint_aesthetic",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_dit_checkpoint_turbo",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_text_encoder_file",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "anima_vae_file",
+          "role": "model-weights",
+          "readers": [
+            "mlx-gen::Weights::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "mlx-gen-anima",
+    "target": "integration",
     "fqn": "encode_dtype::conditioner_honors_dtype_arg_bf16_and_fp32",
     "source": "crates/media/mlx-gen/mlx-gen-anima/tests/encode_dtype.rs",
     "execution_role": "direct",
@@ -319658,6 +319743,78 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/llm/mlx-llm/src/provider/tests.rs::provider::tests::sequence_logits_streams_long_text_rows_without_materializing_full_vocab_matrix",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::tests::dense_embedding_moved_ids_report_the_actual_gather_device",
+    "source": "crates/llm/candle-llm/src/models/llama.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cpu",
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-defined tiny token embedding table and moved token IDs; actual gather runs once on CPU and once on CUDA",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::dense_embedding_moved_ids_report_the_actual_gather_device",
+    "required_environment": [],
+    "device_witness": "Successful actual Dense or Q8 gather on CPU and CUDA before final output transfer",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::dense_embedding_moved_ids_report_the_actual_gather_device",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "fqn": "models::llama::tests::q8_embedding_moved_ids_report_the_actual_gather_device",
+    "source": "crates/llm/candle-llm/src/models/llama.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cpu",
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Source-defined tiny token embedding table and moved token IDs; actual gather runs once on CPU and once on CUDA",
+    "configuration_source": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::q8_embedding_moved_ids_report_the_actual_gather_device",
+    "required_environment": [],
+    "device_witness": "Successful actual Dense or Q8 gather on CPU and CUDA before final output transfer",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/llama.rs::models::llama::tests::q8_embedding_moved_ids_report_the_actual_gather_device",
       "requirements": []
     }
   }

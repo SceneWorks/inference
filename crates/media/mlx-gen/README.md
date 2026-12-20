@@ -2,21 +2,18 @@
 
 Rust-native inference for generative **image and video** models on Apple [MLX](https://github.com/ml-explore/mlx), built on [`mlx-rs`](https://crates.io/crates/mlx-rs).
 
-> **Status:** active — two dozen model provider crates with merged, parity-validated engines spanning image, video, upscaling, identity, and understanding models. Built as a Rust library workspace consumed in-process; not yet published to crates.io. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
+The MLX media engine is a Rust library consumed in-process. It implements the model stack descended from the Python `mflux` / `mlx-video` lineage and newer native providers through the backend-neutral `gen-core` contracts. Model families expose explicit registrations through their own crates. See [ARCHITECTURE.md](ARCHITECTURE.md) for the design.
 
-A from-scratch Rust reimplementation of the MLX image/video model stack (a divergence from the Python `mflux` / `mlx-video` lineage), collapsing on-device inference into a single statically-linked component with no Python sidecar. Each model family is its own provider crate registered through the core `mlx-gen` `Generator` contract.
+**Supported models and capabilities**
 
-**Supported models**
+The [macOS provider catalog](mlx-gen-catalog/src/lib.rs) owns the complete registered platform surface. Query its `ProviderRegistry` for the current generator, trainer, captioner, and transform descriptors, including the modes and precision tiers each exposes. The [catalog's manifest](mlx-gen-catalog/Cargo.toml) lists all composed provider packages, including utility APIs.
 
-- **Image:** FLUX.1 (schnell/dev, incl. Hyper few-step), FLUX.2 (klein-9b and dev — txt2img, edit, ControlNet, KV-cache edit; Qwen3 text encoder + 32-ch VAE), Qwen-Image (+ Edit, + ControlNet), Stable Diffusion XL (+ inpaint/outpaint, IP-Adapter, tile-ControlNet, LCM/Lightning/Hyper), Kolors (bilingual, ChatGLM3 text encoder), Z-Image (incl. ControlNet), SenseNova-U1 (unified understanding + generation: T2I, image-edit, VQA, interleaved document), Ideogram 4.0 (+ Turbo)
-- **Video:** Wan2.2 (text/image/TI2V, incl. VACE and VACE-Fun), SCAIL-2 (controlled character animation / motion transfer; Wan2.1-14B I2V backbone), LTX-2.3 (text-to-video + audio)
-- **Upscaling / restoration:** SeedVR2 (one-step diffusion super-resolution, image and video; 3B/7B)
-- **Identity:** PuLID-FLUX and InstantID, over a native MLX face stack (SCRFD + ArcFace + BiSeNet)
-- **Understanding & utility:** JoyCaption (captioning), SAM2 / SAM3 (segmentation; SAM3 adds open-vocabulary concept segmentation + video tracking)
-- **Adapters:** LoRA, LoKr (reconstruct + forward-time residual + stacking, quant-safe), ControlNet, IP-Adapter
-- **Training:** native MLX LoRA / LoKr fine-tuning for SDXL, Z-Image, Kolors, Wan2.2 and LTX-2.3 (adamw / adam / rose / prodigy optimizers, dataset + checkpoint plumbing)
-- **Quantization:** group-wise affine Q4 / Q8 (byte-identical to the reference packing)
-- **Weight loading:** most models load directly from their Hugging Face / diffusers snapshot — no conversion step. Families that ship in a non-loadable source format include a native Rust converter (FLUX.2 single-file → diffusers; Wan2.2 torch `.pth` reader, T2V/I2V/TI2V + VAE; LTX-2.3 single-file → split MLX). A few models that ship as fp8 or scattered torch checkpoints are provisioned by an offline Python converter under `tools/` (Ideogram 4 fp8, InstantID, and the face-stack sub-models)
+- **Image generation and editing:** models include FLUX, FLUX.2, FLUX.3, Qwen-Image and Qwen-Image-2.1, Stable Diffusion XL and 3.5, Kolors, Z-Image, SenseNova-U1, Ideogram, Krea 2 (including Raw), SANA (including Sprint), Anima, Iris, MOSS-Image, and Supra2.
+- **Video and audio:** models include Wan, LTX, SCAIL-2, MiniMax H3, and Mochi. The catalog describes which modes and conditioning inputs each provider accepts.
+- **Upscaling and restoration:** the catalog includes SeedVR2 image/video super-resolution and Kandinsky ImageSR; the shared PiD latent decoder is available in the providers that register its support.
+- **Identity and utility:** PuLID-FLUX, InstantID, native face analysis, captioning, depth, CLIP, and SAM2/SAM3 segmentation and tracking.
+- **Adapters and training:** provider registrations describe the available LoRA, LoKr, ControlNet, IP-Adapter, and native training capabilities. Training includes Anima and Krea 2 Raw alongside supported SDXL, Z-Image, Kolors, Wan and LTX providers.
+- **Weights:** native snapshot loading and provider-specific conversion support; dense and packed affine Q4/Q8 tiers as declared by each provider. Offline conversion and parity tooling live in `tools/` and provider crates.
 
 Requires a Mac with full Xcode + the Metal Toolchain (MLX's Metal kernels compile from source).
 

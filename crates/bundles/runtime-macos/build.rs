@@ -48,7 +48,7 @@ fn program_output(program: &str, args: &[&str]) -> String {
 fn mlx_revision(lockfile: &Path) -> String {
     let lock = fs::read_to_string(lockfile)
         .unwrap_or_else(|error| panic!("read {}: {error}", lockfile.display()));
-    let marker = "git+https://github.com/michaeltrefry/mlx-rs?rev=";
+    let marker = "git+https://github.com/SceneWorks/mlx-rs?rev=";
     let source = lock
         .lines()
         .find(|line| line.contains(marker))

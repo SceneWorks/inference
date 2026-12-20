@@ -21,6 +21,7 @@ fn extract_edit_references(
     request: &GenerationRequest,
     route_id: &str,
 ) -> gen_core::Result<Vec<Image>> {
+    gen_core_family::qwen_image_edit::validate_edit_request_reference_count(route_id, request)?;
     let mut refs = Vec::new();
     for cond in &request.conditioning {
         match cond {
@@ -32,11 +33,6 @@ fn extract_edit_references(
                 )));
             }
         }
-    }
-    if refs.is_empty() {
-        return Err(gen_core::Error::Msg(format!(
-            "{route_id} requires at least one Reference or MultiReference conditioning image"
-        )));
     }
     Ok(refs)
 }

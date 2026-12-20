@@ -26,6 +26,7 @@ pub fn safe_budget_gib() -> f64 {
     if let Ok(raw) = std::env::var("SEEDVR2_BUDGET_GIB") {
         if let Ok(gib) = raw.trim().parse::<f64>() {
             if gib > 0.0 {
+                candle_gen::gen_core::report_env_override("SEEDVR2_BUDGET_GIB", gib);
                 return gib;
             }
         }

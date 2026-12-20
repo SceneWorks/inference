@@ -171,7 +171,12 @@ fn anima_vae_matches_the_qwen_fit_vae_tensor_for_tensor() {
     // The rename must be a bijection onto the fit donor's key set: no collision, no orphan either way.
     let renamed: BTreeMap<String, String> = anima
         .keys()
-        .map(|key| (candle_gen_anima::vae::convert_vae_key(key), key.clone()))
+        .map(|key| {
+            (
+                candle_gen_anima::vae::convert_vae_key(key).unwrap(),
+                key.clone(),
+            )
+        })
         .collect();
     assert_eq!(
         renamed.len(),

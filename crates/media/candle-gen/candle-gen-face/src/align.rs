@@ -16,11 +16,7 @@ use candle_gen::Result;
 /// `conv2d` is NCHW, so the crops are built NHWC then permuted to NCHW here.
 pub fn to_arcface_input(crops: &[Vec<u8>], device: &Device) -> Result<Tensor> {
     let n = crops.len();
-    let mut data = Vec::with_capacity(n * 112 * 112 * 3);
-    for crop in crops {
-        debug_assert_eq!(crop.len(), 112 * 112 * 3, "crop must be 112×112×3");
-        data.extend(crop.iter().map(|&v| (v as f32 - 127.5) / 127.5));
-    }
+    let data = arcface_rgb_data(crops)?;
     let nhwc = Tensor::from_vec(data, (n, 112, 112, 3), device)?;
     Ok(nhwc.permute((0, 3, 1, 2))?.contiguous()?)
 }

@@ -17,14 +17,8 @@ candle-gen = { path = "../candle-gen" }
 # shifts, Wan-I2V image cross-attn, the open-CLIP ViT-H/14 visual encoder, 28-ch masks) layer on top.
 # This is the first vertical candle-gen → candle-gen-wan dependency (mirrors mlx-gen-scail2 → mlx-gen-wan).
 candle-gen-wan = { path = "../candle-gen-wan" }
-# UMT5 tokenizer.json (reused via candle-gen-wan's text path).
-tokenizers = { workspace = true }
-# Deterministic CPU-seeded per-segment initial noise (sc-3673 parity).
-rand = { workspace = true }
-rand_distr = { workspace = true }
 # config.json (mask_dim / dims) sidecar reading + adapter `__metadata__` (sc-6838 LoRA, later).
 serde_json = { workspace = true }
-safetensors = "0.7"
 sha2 = { workspace = true }
 sceneworks-gen-core-tokenizer = { workspace = true }
 
@@ -35,6 +29,8 @@ metal = ["candle-gen/metal", "candle-gen-wan/metal"]
 cuda = ["candle-gen/cuda", "candle-gen-wan/cuda"]
 
 [dev-dependencies]
+# Synthetic checkpoint/adapter fixtures use the native Candle safetensors version.
+safetensors = "0.7"
 image = { workspace = true }
 sceneworks-gen-core-testkit = { workspace = true }
 tempfile = { workspace = true }

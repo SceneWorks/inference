@@ -25,6 +25,7 @@ image = { workspace = true, optional = true }
 # The shared epic-2123 aux-loss builder (sc-24830): config -> PerceptualPath (depth anchoring
 # through TAEW2.1, the Qwen-Image VAE's tiny decoder).
 mlx-gen-perceptual = { path = "../mlx-gen-perceptual", optional = true }
+sceneworks-gen-core-family = { workspace = true }
 sceneworks-gen-core-train = { workspace = true }
 
 [features]
