@@ -178532,7 +178532,7 @@
     "execution_role": "direct",
     "backend": "metal",
     "fixture_identity": "Caller-provisioned Anima split_files snapshot at ANIMA_SPLIT_FILES; configuration_baseline_source_sha256=ec8d073d77108785f97a0176f012fdbb977312ecbb4d51ecd42bcc27c8712dc7; declared environment inputs=[\"ANIMA_SPLIT_FILES\"]",
-    "configuration_source": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs :: conformance::anima_variants_satisfy_gen_core_contract; 512×512, two-step profile and cancel_steps=6; Base, Aesthetic and Turbo explicit registry loads",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-anima/tests/conformance.rs :: conformance::anima_variants_satisfy_gen_core_contract; 512\u00d7512, two-step profile and cancel_steps=6; Base, Aesthetic and Turbo explicit registry loads",
     "output_contract": "All shared generator conformance assertions complete for all three variants, then exact MODEL_INFERENCE_BODY_COMPLETED conformance::anima_variants_satisfy_gen_core_contract; require MODEL_INFERENCE_DEVICE for the actual selected execution stream.",
     "target_kind": "test",
     "cargo_target_metadata": {
@@ -214805,6 +214805,36 @@
     "package": "mlx-gen-krea",
     "target": "mlx_gen_krea",
     "target_kind": "lib",
+    "fqn": "training::depth_anchoring_tests::bf16_training_preserves_dtype_with_and_without_block_checkpointing",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "Tiny reference DiT fixture and source-local tensors, explicit BF16 dense and block-checkpointed training",
+    "configuration_source": "Body-local tiny DiT fixture cast to BF16, rank4, two checkpoint settings",
+    "output_contract": "Actual BF16 prediction dtype and finite nonzero adapter gradient on both checkpoint settings; terminal model body marker",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "cargo_target_metadata": {
+      "name": "mlx_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "requirements": [],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::bf16_training_preserves_dtype_with_and_without_block_checkpointing@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
+    }
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "mlx_gen_krea",
+    "target_kind": "lib",
     "fqn": "training::depth_anchoring_tests::depth_off_is_bit_identical_to_the_legacy_step",
     "execution_role": "direct",
     "backend": "mlx",
@@ -214828,7 +214858,7 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::depth_off_is_bit_identical_to_the_legacy_step@f8886ab9514262f25fc3219f168312960b39c021a802045ad7e93b5233e6fba7"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::depth_off_is_bit_identical_to_the_legacy_step@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {
@@ -214858,7 +214888,7 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::depth_step_trains_the_lora_through_depth_only_on_both_paths@f8886ab9514262f25fc3219f168312960b39c021a802045ad7e93b5233e6fba7"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::depth_step_trains_the_lora_through_depth_only_on_both_paths@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {
@@ -214888,7 +214918,7 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::two_buckets_interleave_with_per_entry_references@f8886ab9514262f25fc3219f168312960b39c021a802045ad7e93b5233e6fba7"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::depth_anchoring_tests::two_buckets_interleave_with_per_entry_references@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {
@@ -214958,8 +214988,522 @@
           "when": "external-present"
         }
       ],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::checkpointed_grads_match_dense@f8886ab9514262f25fc3219f168312960b39c021a802045ad7e93b5233e6fba7"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::checkpointed_grads_match_dense@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "mlx_gen_krea",
+    "target_kind": "lib",
+    "fqn": "training::real_weight_repro::dense_first_step_forward_only",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "shipped SceneWorks BF16 Krea Raw dense forward-only loss, rank 4 LoRA, seeded 256x384 latent, detached 64-token caption features; prints MLX active/peak before and after scalar materialization",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_forward_only",
+    "output_contract": "finite loss and phase-specific memory counters; exact end-only body completion marker; external footprint guard",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [
+        "KREA_DENSE_MEMORY_DIR"
+      ],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "mlx_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "krea-direct-selected-real-component"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4411"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-transformer-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4898"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-optional-model-index",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_forward_only@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
+    },
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_forward_only",
+    "hub_snapshots": [
+      {
+        "environment": "KREA_DENSE_MEMORY_DIR",
+        "pin": "SceneWorks/krea-2-raw-mlx@b88090c79762ba34b1de23a892da239eb76962e4/bf16"
+      }
+    ],
+    "required_environment": [
+      "KREA_DENSE_MEMORY_DIR"
+    ]
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "mlx_gen_krea",
+    "target_kind": "lib",
+    "fqn": "training::real_weight_repro::dense_first_step_memory_phases",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "shipped SceneWorks BF16 Krea Raw dense differentiated loss, rank 4 LoRA, seeded 256x384 latent, detached 64-token caption features; logs trace, scalar loss, gradient evaluation phase memory under external guard",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_memory_phases",
+    "output_contract": "finite loss and phase-specific memory counters; exact end-only body completion marker; external footprint guard",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [
+        "KREA_DENSE_MEMORY_DIR"
+      ],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "mlx_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "krea-direct-selected-real-component"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4411"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-transformer-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4898"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-optional-model-index",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_first_step_memory_phases@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
+    },
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_first_step_memory_phases",
+    "hub_snapshots": [
+      {
+        "environment": "KREA_DENSE_MEMORY_DIR",
+        "pin": "SceneWorks/krea-2-raw-mlx@b88090c79762ba34b1de23a892da239eb76962e4/bf16"
+      }
+    ],
+    "required_environment": [
+      "KREA_DENSE_MEMORY_DIR"
+    ]
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "mlx_gen_krea",
+    "target_kind": "lib",
+    "fqn": "training::real_weight_repro::dense_512_rank16_memory_phases",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "shipped SceneWorks BF16 Krea Raw dense differentiated loss, rank 16 LoRA, seeded 512x512 latent, detached 64-token caption features; paired active/cache samples and exact phase memory under external guard",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_512_rank16_memory_phases",
+    "output_contract": "finite loss and gradient result; periodic active/cache/peak and phase-specific memory counters; exact end-only body completion marker; external footprint guard",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [
+        "KREA_DENSE_MEMORY_DIR"
+      ],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "mlx_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "krea-direct-selected-real-component"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4411"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-transformer-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4898"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-optional-model-index",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_512_rank16_memory_phases@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
+    },
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_512_rank16_memory_phases",
+    "hub_snapshots": [
+      {
+        "environment": "KREA_DENSE_MEMORY_DIR",
+        "pin": "SceneWorks/krea-2-raw-mlx@b88090c79762ba34b1de23a892da239eb76962e4/bf16"
+      }
+    ],
+    "required_environment": [
+      "KREA_DENSE_MEMORY_DIR"
+    ]
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "mlx_gen_krea",
+    "target_kind": "lib",
+    "fqn": "training::real_weight_repro::dense_768_rank16_memory_phases",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "shipped SceneWorks BF16 Krea Raw dense differentiated loss, rank 16 LoRA, seeded 768x768 latent, detached 64-token caption features; paired active/cache samples and exact phase memory under external guard",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_768_rank16_memory_phases",
+    "output_contract": "finite loss and gradient result; periodic active/cache/peak and phase-specific memory counters; exact end-only body completion marker; external footprint guard",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [
+        "KREA_DENSE_MEMORY_DIR"
+      ],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "mlx_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "krea-direct-selected-real-component"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4411"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-transformer-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4898"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-optional-model-index",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_768_rank16_memory_phases@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
+    },
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_768_rank16_memory_phases",
+    "hub_snapshots": [
+      {
+        "environment": "KREA_DENSE_MEMORY_DIR",
+        "pin": "SceneWorks/krea-2-raw-mlx@b88090c79762ba34b1de23a892da239eb76962e4/bf16"
+      }
+    ],
+    "required_environment": [
+      "KREA_DENSE_MEMORY_DIR"
+    ]
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "mlx_gen_krea",
+    "target_kind": "lib",
+    "fqn": "training::real_weight_repro::dense_1024_rank16_memory_phases",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "shipped SceneWorks BF16 Krea Raw dense differentiated loss, rank 16 LoRA, seeded 1024x1024 latent, detached 64-token caption features; paired active/cache samples and exact phase memory under external guard",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_1024_rank16_memory_phases",
+    "output_contract": "finite loss and gradient result; periodic active/cache/peak and phase-specific memory counters; exact end-only body completion marker; external footprint guard",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [
+        "KREA_DENSE_MEMORY_DIR"
+      ],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "mlx_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "krea-direct-selected-real-component"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4411"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-transformer-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4898"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-optional-model-index",
+          "when": "external-present"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_1024_rank16_memory_phases@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
+    },
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_1024_rank16_memory_phases",
+    "hub_snapshots": [
+      {
+        "environment": "KREA_DENSE_MEMORY_DIR",
+        "pin": "SceneWorks/krea-2-raw-mlx@b88090c79762ba34b1de23a892da239eb76962e4/bf16"
+      }
+    ],
+    "required_environment": [
+      "KREA_DENSE_MEMORY_DIR"
+    ]
+  },
+  {
+    "package": "mlx-gen-krea",
+    "target": "mlx_gen_krea",
+    "target_kind": "lib",
+    "fqn": "training::real_weight_repro::dense_1024_rank16_public_trainer_step",
+    "execution_role": "direct",
+    "backend": "mlx",
+    "device_binding": "runtime-stream",
+    "fixture_identity": "128 GiB reference Mac, exact shipped SceneWorks Krea Raw BF16 tier, public lazy Trainer::train, 1024x1024 synthetic square image, rank16, batch1, BF16, no gradient checkpointing",
+    "configuration_source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_1024_rank16_public_trainer_step",
+    "output_contract": "Three real uncheckpointed BF16 dense trainer steps, finite losses, PEFT adapter header verified, measured active peak within calibrated forecast, end-only completion marker and actual device",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "route_metadata": {
+      "ignore_reason": "model inference; explicit model-proof workflow",
+      "env_gates": [
+        "KREA_DENSE_MEMORY_DIR"
+      ],
+      "route": "explicit model-proof workflow"
+    },
+    "cargo_target_metadata": {
+      "name": "mlx_gen_krea",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "source": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs",
+    "input_contract": {
+      "fixture_kind": "mixed",
+      "requirements": [
+        {
+          "minimum_collections": 3,
+          "minimum_items": 1,
+          "readers": [
+            "mlx-gen::Weights::from_paths"
+          ],
+          "required_grade": "reader-binding",
+          "role": "model-weights",
+          "scope": "case",
+          "slot": "krea-real-trainer-weight-collections"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4411"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-transformer-config"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "crates/media/mlx-gen/mlx-gen-krea/src/config.rs::from_snapshot::std::fs::read_to_string@4898"
+          ],
+          "required_grade": "reader-binding",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-direct-optional-model-index",
+          "when": "external-present"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::ValidatedEncoderSource::read_unchanged"
+          ],
+          "required_grade": "validated-content",
+          "role": "artifact-input",
+          "scope": "case",
+          "slot": "krea-finalized-retained-encoder"
+        },
+        {
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "readers": [
+            "gen-core::ValidatedTokenizerSource::read_unchanged"
+          ],
+          "required_grade": "validated-content",
+          "role": "tokenizer",
+          "scope": "case",
+          "slot": "krea-finalized-retained-tokenizer"
+        }
+      ],
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::real_weight_repro::dense_1024_rank16_public_trainer_step@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
+    },
+    "body_completion_marker": "MODEL_INFERENCE_BODY_COMPLETED training::real_weight_repro::dense_1024_rank16_public_trainer_step",
+    "hub_snapshots": [
+      {
+        "environment": "KREA_DENSE_MEMORY_DIR",
+        "pin": "SceneWorks/krea-2-raw-mlx@b88090c79762ba34b1de23a892da239eb76962e4/bf16"
+      }
+    ],
+    "required_environment": [
+      "KREA_DENSE_MEMORY_DIR"
+    ]
   },
   {
     "package": "mlx-gen-krea",
@@ -214988,7 +215532,7 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads@f8886ab9514262f25fc3219f168312960b39c021a802045ad7e93b5233e6fba7"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::tests::streamed_1_block_matches_resident_checkpointed_grads@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {
@@ -215018,7 +215562,7 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "requirements": [],
-      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::tests::subject_mask_weight_reaches_both_backward_paths@f8886ab9514262f25fc3219f168312960b39c021a802045ad7e93b5233e6fba7"
+      "source_identity": "crates/media/mlx-gen/mlx-gen-krea/src/training.rs::training::tests::subject_mask_weight_reaches_both_backward_paths@cf52722824e7f53e381e5d4666341c74fc7abb7133366535f5097f605655d015"
     }
   },
   {

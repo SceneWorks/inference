@@ -64,6 +64,29 @@ class ExportModelSnapshotPathsTests(unittest.TestCase):
         self.assertTrue(first[0].endswith("/" + "a" * 40))
         self.assertTrue(second[0].endswith("/" + "b" * 40))
 
+    def test_exports_the_manifest_pinned_krea_bf16_subfolder(self) -> None:
+        manifest = SCRIPT.parents[2] / "release" / "real-weight-models.toml"
+        key = "krea-2-raw-mlx-dense-memory-proof"
+        model = EXPORT.load_model(manifest, key)
+        snapshot = f"models--SceneWorks--krea-2-raw-mlx/snapshots/{model['revision']}/bf16"
+        self.assertEqual(
+            EXPORT.environment_assignments(manifest, [key], "/runner/hub"),
+            [f"KREA_DENSE_MEMORY_DIR=/runner/hub/{snapshot}"],
+        )
+        self.assertEqual(
+            EXPORT.environment_assignments(manifest, [key], r"E:\HuggingFace\hub"),
+            ["KREA_DENSE_MEMORY_DIR=E:\\HuggingFace\\hub\\" + snapshot.replace("/", "\\")],
+        )
+        self.assertTrue(all(name.startswith("bf16/") for name in model["expected_files"]))
+        self.assertIn("bf16/text_encoder/model.safetensors", model["expected_files"])
+        self.assertIn("bf16/vae/diffusion_pytorch_model.safetensors", model["expected_files"])
+
+    def test_environment_subfolder_must_stay_inside_the_snapshot(self) -> None:
+        model = {"key": "sa3-test", "repository": "example/test", "revision": "a" * 40}
+        for subfolder in ("", "/bf16", "../bf16", "bf16/..", "bf16//vae", "C:/bf16", "bf16\\vae", "bf16\nINJECTED=value", 42):
+            with self.subTest(subfolder=subfolder), self.assertRaisesRegex(RuntimeError, "normalized relative path"):
+                EXPORT.snapshot_path("/runner/hub", {**model, "environment_subfolder": subfolder})
+
     def test_invalid_model_key_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             manifest = self.manifest(Path(temp))

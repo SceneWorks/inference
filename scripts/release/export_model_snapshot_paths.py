@@ -16,10 +16,11 @@ else:
 
 
 def snapshot_path(hub_cache: str, model: dict) -> str:
-    """Return the model's snapshot directory in the runner's Hugging Face hub cache.
+    """Return the exported model directory in the runner's Hugging Face hub cache.
 
     `models--<org>--<name>/snapshots/<revision>`, the layout `ensure_model_snapshot.py` materializes
-    through the cache, so a snapshot fetched once is reused by every later run.
+    through the cache, so a snapshot fetched once is reused by every later run. An explicitly
+    declared environment subfolder selects a tier within that same immutable snapshot.
     """
     root = (
         PureWindowsPath(hub_cache)
@@ -27,7 +28,17 @@ def snapshot_path(hub_cache: str, model: dict) -> str:
         else PurePosixPath(hub_cache)
     )
     repository = "models--" + model["repository"].replace("/", "--")
-    return str(root / repository / "snapshots" / model["revision"])
+    path = root / repository / "snapshots" / model["revision"]
+    subfolder = model.get("environment_subfolder")
+    if subfolder is not None:
+        if (
+            not isinstance(subfolder, str)
+            or any(character in subfolder for character in ("\\", ":", "\r", "\n", "\x00"))
+            or any(part in ("", ".", "..") for part in subfolder.split("/"))
+        ):
+            raise RuntimeError(f"model {model['key']!r} environment_subfolder must be a normalized relative path")
+        path = path.joinpath(*subfolder.split("/"))
+    return str(path)
 
 
 def environment_assignments(manifest: Path, keys: list[str], hub_cache: str) -> list[str]:
