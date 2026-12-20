@@ -8,7 +8,7 @@ self-contained vendor of `avbiswas/sam2-mlx`'s `mlx_sam/convert.py` (Apache-2.0)
 config inlined.
 
 Run (torch venv; the .pt is downloaded on demand):
-  ~/mlx-flux-venv/bin/python tools/convert_sam2_to_mlx.py --hf-id facebook/sam2.1-hiera-large \\
+  $REF_PYTHON tools/convert_sam2_to_mlx.py --hf-id facebook/sam2.1-hiera-large \\
       --output tools/golden/sam2.1_hiera_large.safetensors
 
 Then host the output under `SceneWorks/sam2-mlx` (see the story / README).

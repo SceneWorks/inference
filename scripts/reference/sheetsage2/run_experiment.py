@@ -825,8 +825,12 @@ def _scrub(value, work: Path):
     if isinstance(value, list):
         return [_scrub(v, work) for v in value]
     if isinstance(value, str):
-        hub = os.environ.get("HF_HUB_CACHE") or str(Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")) / "hub")
-        return value.replace(str(work), "$WORK").replace(hub, "$HF_HUB_CACHE").replace(str(Path.home()), "~")
+        hub = os.environ.get("HF_HUB_CACHE") or (
+            str(Path(os.environ["HF_HOME"]) / "hub") if os.environ.get("HF_HOME")
+            else str(Path.home() / ".cache/huggingface/hub")  # dev-host: allow-path Hugging Face library default when HF_HUB_CACHE/HF_HOME are unset
+        )
+        home = str(Path.home())  # dev-host: allow-path redacts the home folder from committed evidence
+        return value.replace(str(work), "$WORK").replace(hub, "$HF_HUB_CACHE").replace(home, "~")
     return value
 
 

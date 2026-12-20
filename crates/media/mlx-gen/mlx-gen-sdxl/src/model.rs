@@ -2964,7 +2964,9 @@ fn compile_sdxl_for_mode(
             (run_sigmas, executed_steps, capture_sigma, sampler)
         }
         crate::sampling::SamplingRoute::Ancestral => {
-            let schedule = mlx_gen::gen_core::sampling::DiscreteAncestralSchedule::sdxl();
+            // Compile against the same FP16 timestep rounding and sigma table used by the
+            // loaded ancestral sampler so a PiD early-stop cannot change the phase spans.
+            let schedule = EulerSampler::new_with_dtype(&cfg, true, DTYPE)?;
             let (steps_to_run, start_time) = match true_init_strength {
                 Some(strength_opt) => {
                     let default_strength = if mask.is_some() {
@@ -2973,24 +2975,14 @@ fn compile_sdxl_for_mode(
                         DEFAULT_STRENGTH
                     };
                     let strength = resolve_strength(strength_opt, default_strength);
-                    ancestral_strength_schedule(
-                        sampling.steps(),
-                        schedule.max_time() as f32,
-                        strength,
-                    )
+                    ancestral_strength_schedule(sampling.steps(), schedule.max_time(), strength)
                 }
-                None => (sampling.steps(), schedule.max_time() as f32),
+                None => (sampling.steps(), schedule.max_time()),
             };
             let run_sigmas = if steps_to_run == 0 {
                 vec![0.0]
             } else {
-                let mut sigmas: Vec<f32> = schedule
-                    .timesteps(steps_to_run, start_time as f64)
-                    .into_iter()
-                    .map(|(t, _)| schedule.sigma(t) as f32)
-                    .collect();
-                sigmas.push(0.0);
-                sigmas
+                AncestralEuler::new(&schedule, steps_to_run, start_time)?.edm_sigmas()
             };
             let keep = match (req.use_pid() && mask.is_none())
                 .then(|| vp_capture_plan(&run_sigmas, req.pid_capture_sigma()))
@@ -3280,6 +3272,67 @@ pub const ACTIVATION_MEMORY_REGISTRATION: mlx_gen::gen_core::ActivationMemoryReg
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ancestral_pid_early_stop_preserves_inert_split_with_fp16_schedule() {
+        use mlx_gen::gen_core::{
+            driver::SliceSpec, sampling::vp_sigma_from_edm, FeatureParams, PidParams, RenderRun,
+        };
+
+        let steps = 30;
+        let cfg = DiffusionConfig::sdxl_base();
+        let sampler = EulerSampler::new_with_dtype(&cfg, true, DTYPE).unwrap();
+        let runtime = AncestralEuler::new(&sampler, steps, sampler.max_time()).unwrap();
+        let sigmas = runtime.edm_sigmas();
+        let old = mlx_gen::gen_core::sampling::DiscreteAncestralSchedule::sdxl();
+        let mut host_sigmas: Vec<f32> = old
+            .timesteps(steps, old.max_time())
+            .into_iter()
+            .map(|(t, _)| old.sigma(t) as f32)
+            .collect();
+        host_sigmas.push(0.0);
+        // Choose a threshold between the two trajectories that would split their step counts.
+        let (ceiling, keep) = (2..steps - 1)
+            .find_map(|i| {
+                let a = vp_sigma_from_edm(sigmas[i]);
+                let b = vp_sigma_from_edm(host_sigmas[i]);
+                let ceiling = (a + b) * 0.5;
+                let runtime_plan = vp_capture_plan(&sigmas, Some(ceiling))?;
+                let host_plan = vp_capture_plan(&host_sigmas, Some(ceiling))?;
+                (runtime_plan.keep != host_plan.keep).then_some((ceiling, runtime_plan.keep))
+            })
+            .expect("FP16 and host schedules differ at a PiD capture boundary");
+        let req = GenerationRequest {
+            prompt: "SDXL ancestral PiD".into(),
+            width: 1024,
+            height: 1024,
+            steps: Some(steps as u32),
+            sampler: Some("euler_ancestral".into()),
+            features: FeatureParams {
+                pid: Some(PidParams::with_capture_sigma(ceiling)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+        let plan = compile_sdxl(&spec, &req)
+            .unwrap()
+            .expect("native SDXL plan");
+        assert_eq!(plan.sigmas(), sigmas);
+        assert_eq!(plan.executed_steps(), keep - 1);
+        let plan = plan.with_inert_split_at(1).unwrap();
+        let run = RenderRun::with_phase_observer(&plan, &req.cancel, None);
+        run.encode(|| Ok::<_, Error>(())).unwrap();
+        run.begin_rendering().unwrap();
+        let truncated = runtime.truncate_to(keep - 1);
+        let slices = SliceSpec::from_render_run(Some(&run), truncated.edm_sigmas().len() - 1);
+        assert_eq!(slices.len(), 2);
+        for slice in slices {
+            run.begin_denoise_phase(slice.phase).unwrap();
+            run.end_denoise_phase(slice.phase).unwrap();
+        }
+        run.finish_image_denoise_phases().unwrap();
+    }
 
     /// sc-27336: the typed SDXL mode matrix — which role the Reference / Mask / Control inputs
     /// play — weights-free.

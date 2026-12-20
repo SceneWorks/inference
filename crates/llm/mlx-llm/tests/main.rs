@@ -142,6 +142,9 @@ mod sensenova_loop_real_weights;
 #[path = "sensenova_mtp.rs"]
 mod sensenova_mtp;
 
+#[path = "sliding_attention.rs"]
+mod sliding_attention;
+
 #[path = "snapshot_hf.rs"]
 mod snapshot_hf;
 

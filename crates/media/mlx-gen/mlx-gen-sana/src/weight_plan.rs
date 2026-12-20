@@ -107,7 +107,7 @@ pub fn sana_text_encoder_component_plan() -> ComponentPlan {
         block_layout: BlockLayout::IndexedBlocks {
             prefix: "model.layers.".into(),
             count: 26,
-            streamable: false,
+            streamable: true,
         },
         expectations: WeightExpectation {
             required_keys: Vec::new(),

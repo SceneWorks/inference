@@ -445,7 +445,7 @@ pub const ATTENTION_SUPPORT: bool = false;
 /// not per depth. 10 is therefore the widest cadence that means anything here: it holds one *whole*
 /// deep sub-stack, i.e. one re-open per stack per step instead of ten.
 ///
-/// ## Measured: four cadences, one saving — except at the smallest advertised output
+/// ## Measured: four cadences, one resolved saving; two cells are inconclusive
 ///
 /// `transformer_window_sweep_and_streamed_output_identity` (`SDXL_WINDOW_PROBE_TIER` /
 /// `SDXL_WINDOW_PROBE_SIZE` drive the off-default rows), `realvisxl`, fresh bundle per row, every row
@@ -461,9 +461,9 @@ pub const ATTENTION_SUPPORT: bool = false;
 /// | q8 | 512² | 7.499 | *withdrawn — instrument resolution 5.67%, no cadence claim possible* |||||
 /// | q4 | 512² | 6.460 | *withdrawn — same artifact, and never in the published table* |||||
 ///
-/// Five of six configurations are flat to the millibyte. **The sixth is not, and it is the advertised
-/// `min_size`** — which is exactly where the phase-separation argument below says the flatness should
-/// fail, so it is a confirmed prediction rather than an anomaly.
+/// All five resolved configurations are flat to the millibyte. The two quantized 512² cells at
+/// the advertised `min_size` have insufficient instrument resolution to establish a cadence effect.
+/// They provide no measured boundary for the phase-separation argument below.
 ///
 /// **Read this table as an observation, not as a gated invariant.** Exactly one row of it is
 /// asserted — **q8 / 1024²**, the sweep's default tier and geometry. The others come from re-running
@@ -495,8 +495,7 @@ pub const ATTENTION_SUPPORT: bool = false;
 ///    execution order. So the instrument is perfectly capable of detecting a real cadence effect —
 ///    it detects one in latency, and none in peak.
 ///
-/// **Conclusion: cadence has no measurable effect on the request peak anywhere in the advertised
-/// range.** At every cell where the instrument resolves better than the differences being claimed
+/// **Conclusion: no cadence effect was resolved in the measured configurations.** At every cell where the instrument resolves better than the differences being claimed
 /// (1024² bf16/q8/q4, 768² q8, 512² bf16) all four cadences read the *same peak to the millibyte*,
 /// order-independently. At the two cells where it does not (512² q8 and 512² q4, both ~5.7%
 /// resolution) **no cadence claim is possible in either direction**, and the previously published

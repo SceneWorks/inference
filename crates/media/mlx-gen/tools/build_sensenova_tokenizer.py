@@ -19,6 +19,7 @@ import sys
 import torch
 from safetensors.torch import save_file
 from transformers import AutoTokenizer
+from _paths import hf_hub_cache
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -29,9 +30,7 @@ from sensenova_u1.models.neo_unify.utils import SYSTEM_MESSAGE_FOR_GEN
 def hf_snapshot() -> str:
     cache = os.environ.get(
         "SENSENOVA_U1_SNAPSHOT",
-        os.path.expanduser(
-            "~/.cache/huggingface/hub/models--sensenova--SenseNova-U1-8B-MoT/snapshots"
-        ),
+        str(hf_hub_cache() / "models--sensenova--SenseNova-U1-8B-MoT" / "snapshots"),
     )
     if os.path.isdir(cache) and "snapshots" in cache:
         snaps = [os.path.join(cache, d) for d in os.listdir(cache)]

@@ -21,7 +21,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from scripts.ci.moss_cuda_unit import UnitFailure, supervise  # noqa: E402
+from scripts.ci.moss_cuda_unit import UnitFailure, supervise, target_dir  # noqa: E402
 
 PACKAGES = {"candle": "candle-gen-moss-image", "mlx": "mlx-gen-moss-image"}
 CASES = (
@@ -571,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if os.name != "posix" or (args.backend == "mlx" and sys.platform != "darwin"):
             raise UnitFailure("this CPU fixture profile requires its declared POSIX host")
-        target = Path(os.environ.get("CARGO_TARGET_DIR", str(ROOT / "target")))
+        target = target_dir()
         if args.command == "compile":
             stamp = source_stamp()
             result = subprocess.run(compile_argv(args.backend), cwd=ROOT, stdout=subprocess.PIPE,

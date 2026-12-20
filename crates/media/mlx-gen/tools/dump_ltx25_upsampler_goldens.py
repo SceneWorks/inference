@@ -25,10 +25,10 @@ the golden exercises the un-normalize → upsample → re-normalize wrapper upst
 than arithmetic asserted against itself.
 
 Run:
-    LTX2_SRC=~/src/LTX-2/packages/ltx-core/src \\
+    LTX2_SRC=$LTX2_REPO/packages/ltx-core/src \\
     LTX25_UPSAMPLER_DIR=/path/to/Lightricks--LTX-2.5/latent_upscale_models \\
     LTX25_VAE_DIR=/path/to/Lightricks--LTX-2.5/vae \\
-      ~/Repos/mflux/.venv/bin/python tools/dump_ltx25_upsampler_goldens.py
+      $MFLUX_REPO/.venv/bin/python tools/dump_ltx25_upsampler_goldens.py
 Output (committed):
     mlx-gen-ltx/tests/fixtures/ltx25_spatial_upsampler_golden.safetensors
     mlx-gen-ltx/tests/fixtures/ltx25_temporal_upsampler_golden.safetensors
@@ -51,7 +51,7 @@ from _ltx25_diffvae_ref import (
     require_finite,
     vae_dir,
 )
-from _paths import fixture, require_env
+from _paths import fixture, require_env, user_path
 
 SPATIAL = "ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
 TEMPORAL = "ltx-2.5-latent-temporal-upscaler-x2-bf16-1.0.safetensors"
@@ -65,12 +65,12 @@ FRAME_COUNT_PROBES = (1, 9, 17)
 
 
 def upsampler_dir() -> Path:
-    return Path(
+    return user_path(
         require_env(
             "LTX25_UPSAMPLER_DIR",
             f"directory holding {SPATIAL} / {TEMPORAL} from the gated Lightricks/LTX-2.5 repo",
         )
-    ).expanduser()
+    )
 
 
 def load_reference_upsampler(path: Path):

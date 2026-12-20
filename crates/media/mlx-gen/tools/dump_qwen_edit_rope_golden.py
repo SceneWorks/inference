@@ -6,7 +6,7 @@ latents (image index 0) concatenated with the reference (index 1, frame-axis off
 the max over both grids). This is the novel core of the Edit transformer path.
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && uv run python /path/to/mlx-gen/tools/dump_qwen_edit_rope_golden.py
+    cd "$MFLUX_REPO" && uv run python /path/to/mlx-gen/tools/dump_qwen_edit_rope_golden.py
 
 Writes `tools/golden/qwen_edit_rope_golden.safetensors`, which is gitignored — but unlike every other
 script here, the artifact this one produces is COMMITTED. sc-17519 promoted it to

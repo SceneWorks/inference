@@ -7,16 +7,17 @@ isolated from the schedule (a fixed timestep is fed to both sides; mlx-gen's sin
 embedding equals diffusers `get_timestep_embedding`).
 
 Run from the mflux venv:
-    ~/repos/mflux/.venv/bin/python ~/Repos/mlx-gen/tools/dump_sdxl_controlnet_golden.py
+    $MFLUX_REPO/.venv/bin/python $MLX_GEN_DIR/tools/dump_sdxl_controlnet_golden.py
 """
 from pathlib import Path
+from _paths import hf_hub_cache
 
 import torch
 from diffusers import ControlNetModel
 from safetensors.torch import save_file
 
 CN_DIR = next(
-    (Path.home() / ".cache/huggingface/hub/models--xinsir--controlnet-tile-sdxl-1.0/snapshots").iterdir()
+    (hf_hub_cache() / "models--xinsir--controlnet-tile-sdxl-1.0/snapshots").iterdir()
 )
 OUT = Path(__file__).resolve().parent / "golden" / "sdxl_controlnet_golden.safetensors"
 

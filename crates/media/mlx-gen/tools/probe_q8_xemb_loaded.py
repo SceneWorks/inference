@@ -14,7 +14,7 @@ bisection found diverging ~0.3%) and the t-embedder (M=1 gemv, never isolated), 
 Within-fork conclusions are printed; the f32/uint32 tensors are dumped so a Rust diag can repeat the
 exact comparison on the source-built MLX and localize the Rust-vs-fork gap.
 
-Run: cd ~/Repos/mflux-sc2257 && uv run python ~/Repos/mlx-gen/tools/probe_q8_xemb_loaded.py
+Run: cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/probe_q8_xemb_loaded.py
 """
 
 import glob

@@ -171,6 +171,8 @@ fn sum_selected_headers(
             let bytes = if (mode == MossImageAcceleration::Turbo8Fp32
                 && *role == MossImageAssetRole::Transformer)
                 || *role == MossImageAssetRole::Vae
+                // The DMD2 LoRA is published in BF16 and applied in FP32.
+                || *role == MossImageAssetRole::DmdLora
                 || (*role == MossImageAssetRole::TextEncoder && frozen_hf_norm(&h.name))
             {
                 h.materialized_bytes(4)?
@@ -423,8 +425,9 @@ pub fn request_workspace_bytes_for_mode(
     let staging = published_source_staging_bytes(mode)?;
     request_workspace_bytes_with_staging(width, height, expanded, context, branches, staging)
 }
-/// FP32 eight-step sampling casts the original SFT parent. Lazy casts may retain the
-/// BF16 source until materialization, so charge that transient in workspace, never residency.
+/// FP32 eight-step sampling casts the original parent; Base and SFT shards are the same size. Lazy
+/// casts may retain the BF16 source until materialization, so charge that transient in workspace,
+/// never residency.
 pub(crate) fn published_source_staging_bytes(
     mode: moss_image::MossImageAcceleration,
 ) -> Result<u64> {
@@ -994,6 +997,7 @@ mod cpu_tests {
             MossImageAcceleration::Turbo4Bf16,
             MossImageAcceleration::Turbo8Bf16,
             MossImageAcceleration::Turbo8Fp32,
+            MossImageAcceleration::Dmd2Bf16,
         ] {
             let flow = selected_facts_with(&sources, mode, |a| {
                 assert!(!matches!(

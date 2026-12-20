@@ -26,7 +26,7 @@ checkpoint); the mlx-gen loader casts to the model dtype (fp16) at load time. Ou
 (see tools/golden/README.md) — multi-GB, regenerable, licensed weights.
 
 Run from a torch venv (has torch + safetensors):
-    ~/repos/mflux/.venv-0312/bin/python ~/Repos/mlx-gen/tools/convert_instantid.py
+    $MFLUX_REPO/.venv-0312/bin/python $MLX_GEN_DIR/tools/convert_instantid.py
     # optional: --src <snapshot dir>  --out <output dir>
 """
 import argparse
@@ -36,8 +36,9 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
+from _paths import hf_hub_cache
 
-HUB = Path.home() / ".cache/huggingface/hub"
+HUB = hf_hub_cache()
 DEFAULT_SRC = (
     HUB
     / "models--InstantX--InstantID/snapshots/57b32dfee076092ad2930c71fd6d439c2c3b1820"

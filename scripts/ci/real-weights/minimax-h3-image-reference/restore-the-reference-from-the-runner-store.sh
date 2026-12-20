@@ -3,7 +3,7 @@
 # store is shared by every branch that runs on the box. A hit is verified file by file against the
 # SHA-256 manifest written at publish time; a failing entry is deleted and treated as a miss.
 set -o pipefail
-lane_root="$HOME/sceneworks-rw-weights"
+lane_root="/Volumes/Models/sceneworks-rw-weights" # dev-host: allow-path Tower model share (SW-F366 E2)
 if [[ -L "$lane_root" ]]; then
   echo "task-owned weights root must be an internal directory: $lane_root" >&2; exit 1
 fi

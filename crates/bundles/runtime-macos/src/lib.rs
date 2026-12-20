@@ -686,6 +686,25 @@ mod tests {
             "macOS MLX export must advertise nvfp4 refusal"
         );
 
+        for id in ["sdxl", "kolors"] {
+            let route = &export.routes[id];
+            let r4 = route
+                .features
+                .iter()
+                .find(|feature| feature.feature_id == "block_residency")
+                .unwrap();
+            assert!(r4.applicable, "{id}: {:?}", r4.reasons);
+            assert_eq!(
+                r4.parameter_schema["window_size"]["allowed_values"],
+                serde_json::json!([1, 2, 5, 10]),
+                "{id}"
+            );
+            assert_eq!(
+                route.memory.staged_residency_availability, "unconditionally_engaged",
+                "{id}"
+            );
+        }
+
         let bytes_a = export.to_canonical_json_bytes().unwrap();
         let bytes_b = super::capabilities_export()
             .unwrap()

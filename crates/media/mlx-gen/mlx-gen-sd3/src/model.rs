@@ -277,8 +277,13 @@ pub(crate) fn build_residency(
         move |_streamable| {
             load_text_encoders_component(resolve_root(&spec_text, id)?, spec_text.quantize)
         },
-        move |_use_pid, _streamable| {
-            load_heavy(&spec_heavy, resolve_root(&spec_heavy, id)?, variant)
+        move |_use_pid, windowed| {
+            load_heavy(
+                &spec_heavy,
+                resolve_root(&spec_heavy, id)?,
+                variant,
+                windowed,
+            )
         },
     )
 }
@@ -313,12 +318,34 @@ fn load_text_encoders_component(root: &Path, quant: Option<Quant>) -> Result<Sd3
 /// `Resident` path builds the same bundle up front. The quantize-then-adapters order matches the
 /// pre-seam `load_variant`; the components are independent of the text encoders (separate weight files,
 /// deterministic RNG-free quant/merge), so both residencies are byte-identical.
-fn load_heavy(spec: &LoadSpec, root: &Path, variant: Sd3Variant) -> Result<Sd3Heavy> {
+fn load_heavy(
+    spec: &LoadSpec,
+    root: &Path,
+    variant: Sd3Variant,
+    windowed: bool,
+) -> Result<Sd3Heavy> {
     let arch = variant.arch();
-    // Resolved before the load so the loader knows whether the block bodies stay lazy (sc-24245).
-    let inventory = crate::artifact_inventory::stream_inventory(variant.id(), spec)?;
+    // A deferred selector may serve a lower rung too. Defer the blocks only for an actual
+    // windowed request and fail closed if its artifact no longer matches the admitted selector.
+    let inventory = if windowed {
+        Some(
+            crate::artifact_inventory::stream_inventory(variant.id(), spec)?.ok_or_else(|| {
+                Error::Unsupported(
+                    "sd3: transformer window requires a matching admitted source".into(),
+                )
+            })?,
+        )
+    } else {
+        None
+    };
     let mut transformer = loader::load_transformer_with(root, &arch, inventory.is_some())?;
     let vae = loader::load_vae(root)?;
+    // Evict the unmaterialized block stack before quantization. The window owns each block's
+    // requested packing; the ordinary quantizer below handles only the retained trunk in this arm.
+    if let Some(inventory) = inventory {
+        transformer = transformer.with_block_stream(inventory, arch, spec.quantize);
+        transformer.finalize_block_stream()?;
+    }
     if let Some(q) = spec.quantize {
         transformer.quantize(q.bits())?;
     }
@@ -328,16 +355,6 @@ fn load_heavy(spec: &LoadSpec, root: &Path, variant: Sd3Variant) -> Result<Sd3He
     // when `spec.adapters` is empty.
     if !spec.adapters.is_empty() {
         crate::adapters::apply_sd3_adapters(&mut transformer, &spec.adapters)?;
-    }
-    // SC-18606: the one-block window is variant-generic. `stream_inventory` is the SAME seam
-    // `memory_strategy::contract_for` consults to decide whether to publish
-    // `BoundedTransformerResidency` as `Implemented`, so a route can never advertise a rung this
-    // loader would then decline to attach — nor the reverse. `None` (an unstreamable selector or a
-    // snapshot with no readable `transformer/` subtree) leaves the resident block stack in place,
-    // exactly matching the rung-4-`Missing` contract the same spec produces.
-    if let Some(inventory) = inventory {
-        transformer = transformer.with_block_stream(inventory, arch);
-        transformer.finalize_block_stream()?;
     }
     Ok(Sd3Heavy { transformer, vae })
 }

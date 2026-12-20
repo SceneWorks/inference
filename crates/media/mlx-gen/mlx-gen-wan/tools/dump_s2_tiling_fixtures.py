@@ -11,7 +11,7 @@ weights and decodes `tiled_in` with the matching `TilingConfig`.
 
 Run with the SceneWorks venv (has `mlx_video`):
 
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_s2_tiling_fixtures.py
 
 Writes (committed; small):

@@ -97,7 +97,7 @@ impl Renderer {
         let key = BackboneKey::new(sources, mode)?;
         let kept = kept.filter(|backbone| Some(&backbone.key) == key.as_ref());
         let mixed = mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
-        let adapter = if mode.unmerged_lora().is_some() {
+        let adapter = if mode.applies_unmerged_lora() {
             Some(load_weights(
                 &assets,
                 MossImageAssetRole::DmdLora,
@@ -170,7 +170,7 @@ impl Renderer {
                     .pin
                     .loader_path()
                     .into(),
-                applied: 252,
+                applied: mode.unmerged_lora_targets(),
                 skipped: vec![],
             })
         } else {
@@ -206,7 +206,7 @@ impl Renderer {
                 "MOSS block-streamed execution does not support runtime adapters".into(),
             ));
         }
-        if mode.unmerged_lora().is_some()
+        if mode.applies_unmerged_lora()
             || mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16)
         {
             return Err(CandleError::Unsupported(

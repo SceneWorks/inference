@@ -128,6 +128,17 @@ pub fn take_z_image_terminal_sample() -> Option<ZImageTerminalSample> {
     if step_timing:
         source = instrument_turbo_steps(source)
     probe = Path(__file__).with_name("z_image_tier2_candle.rs.in").read_bytes()
+    # The frozen comparison source predates the immutable memory execution API.
+    # Keep the compiled resident plan and native progress callback on both arms.
+    traits = read("crates/contracts/gen-core/src/generator/traits.rs")
+    if b"fn generate_planned_with_memory_execution(" not in traits:
+        if b"fn generate_planned(" not in traits:
+            raise ValueError("Z-Image terminal source lacks a compatible planned executor")
+        probe = replace_once(
+            probe,
+            b"generator.generate_planned_with_memory_execution(\n        &request,\n        &plan,\n        None,\n        None,\n",
+            b"generator.generate_planned(\n        &request,\n        &plan,\n        None,\n",
+        )
     receipt = replace_once(cuda_receipt(), b"(0, 10 * 2_u64.pow(30))",
                            f"(0, {POOL_BYTES})".encode())
     probe = replace_once(probe, b"// __SGA_CUDA_RECEIPT__", receipt)
@@ -288,7 +299,7 @@ def read_artifact_pixels(image, size):
     return b"".join(rows[offset + 1:offset + stride] for offset in range(0, len(rows), stride))
 
 
-def observe(stdout, result, _uuid, variant, *, step_timing=False):
+def observe(stdout, result, _uuid, variant, *, step_timing=False, phase_timing=False):
     if stdout.splitlines().count("SGA_Z_IMAGE_TIER2_BODY " + variant) != 1:
         raise ValueError("missing completed resident Z-Image generation")
     if not step_timing and turbo_step_timing_markers(stdout):
@@ -320,6 +331,8 @@ def observe(stdout, result, _uuid, variant, *, step_timing=False):
     observation = {"identity": {"plan": plan, "sample": sample, "progress": row["progress"],
                                 "rgb_sha256": hashlib.sha256(image).hexdigest()},
                    "timing": {"e2e_ns": end_to_end, "denoise_per_step_ns": denoise // STEPS[variant]}}
+    if phase_timing:
+        observation["timing"].update(phases, denoise_ns=denoise)
     if step_timing:
         if variant != "turbo":
             raise ValueError("step timing requires the frozen dense Z-Image Turbo route")

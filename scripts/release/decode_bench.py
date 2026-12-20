@@ -1306,7 +1306,7 @@ def parser() -> argparse.ArgumentParser:
         "--model",
         action="append",
         default=[],
-        help="KEY=SNAPSHOT, one per model (run mode); e.g. qwen3-8b=E:\\...\\snapshots\\<rev>",
+        help="KEY=SNAPSHOT, one per model (run mode); e.g. qwen3-8b=<hub>/models--Qwen--Qwen3-8B/snapshots/<rev>",
     )
     camp_p.add_argument("--binary", help="built test executable containing decode_bench (run mode)")
     camp_p.add_argument(

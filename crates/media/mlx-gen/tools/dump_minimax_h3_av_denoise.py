@@ -37,7 +37,7 @@ shrunken geometry would lose:
 * both keyframe anchors are present, so the ``max(video_t, 0.999)`` conditioning class and the
   discontiguous ``video_indices`` are both exercised.
 
-    MINIMAX_H3_SNAPSHOT=... ~/.minimax-h3-spike/venv/bin/python tools/dump_minimax_h3_av_denoise.py
+    MINIMAX_H3_SNAPSHOT=... $REF_PYTHON tools/dump_minimax_h3_av_denoise.py
 """
 
 from __future__ import annotations

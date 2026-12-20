@@ -11,7 +11,7 @@ Two factor forms are exercised: attention.to_q uses full w1/w2; feed_forward.w1 
 low-rank w2 (w2_a @ w2_b).
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && uv run python ~/repos/mlx-gen/tools/dump_lokr_loader.py
+    cd $MFLUX_REPO && uv run python $MLX_GEN_DIR/tools/dump_lokr_loader.py
 """
 
 import mlx.core as mx

@@ -6,8 +6,8 @@ VAE — the context is injected directly, like the base-Wan S3 parity). Dumps **
 (a few MB) so the Rust port loads the same 7 GB safetensors shards directly and compares its
 `forward_vace` against this output.
 
-Run: WANVACE_DIR=~/.cache/huggingface/hub/models--Wan-AI--Wan2.1-VACE-1.3B-diffusers/snapshots/<hash> \
-     /Users/michael/repos/mflux/.venv-0312/bin/python tools/dump_wanvace_real_golden.py
+Run: WANVACE_DIR="$HF_HUB_CACHE"/models--Wan-AI--Wan2.1-VACE-1.3B-diffusers/snapshots/<hash> \
+     $MFLUX_REPO/.venv-0312/bin/python tools/dump_wanvace_real_golden.py
 Writes `mlx-gen-wan/tests/fixtures/wanvace_real_io.safetensors`.
 """
 
@@ -21,7 +21,7 @@ import torch
 from safetensors.torch import save_file
 from diffusers.models.transformers.transformer_wan_vace import WanVACETransformer3DModel
 
-from _paths import fixture
+from _paths import fixture, hf_hub_cache
 
 
 def transformer_dir() -> str:
@@ -32,9 +32,7 @@ def transformer_dir() -> str:
         return d
     # Default: the HF cache snapshot.
     hits = glob.glob(
-        os.path.expanduser(
-            "~/.cache/huggingface/hub/models--Wan-AI--Wan2.1-VACE-1.3B-diffusers/snapshots/*/transformer"
-        )
+        str(hf_hub_cache() / "models--Wan-AI--Wan2.1-VACE-1.3B-diffusers/snapshots/*/transformer")
     )
     if not hits:
         raise SystemExit("set WANVACE_DIR (or download Wan-AI/Wan2.1-VACE-1.3B-diffusers transformer/)")

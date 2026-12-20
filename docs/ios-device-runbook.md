@@ -896,6 +896,7 @@ export DEVELOPMENT_TEAM=R2526H7YN9
 export SMOKE_BUNDLE_ID=com.michaeltrefry.SceneWorksSmoke
 # Use a fresh evidence directory for this session.
 export EVIDENCE="$HOME/ios-evidence/$(date -u +%Y%m%dT%H%M%SZ)"
+export IOS_SMOKE_OUT_DIR="$(mktemp -d)"  # run_smoke.sh writes its reports here
 mkdir -p "$EVIDENCE"
 git rev-parse HEAD > "$EVIDENCE/source-sha.txt"
 
@@ -941,8 +942,8 @@ for entitlement in on off; do
       scripts/ios/run_smoke.sh --device "$DEVICE" --memory-entitlement "$entitlement"
     # Stop the sequence, but keep the failed status/log and enter section 6 recovery.
     if [ "$ATTEMPT_STATUS" -ne 0 ]; then break 2; fi
-    cp /tmp/ios-smoke-launch-memory.txt "$EVIDENCE/$ATTEMPT.launch-memory.txt"
-    cp /tmp/ios-smoke-report.txt "$EVIDENCE/$ATTEMPT.report.txt"
+    cp "$IOS_SMOKE_OUT_DIR"/ios-smoke-launch-memory.txt "$EVIDENCE/$ATTEMPT.launch-memory.txt"
+    cp "$IOS_SMOKE_OUT_DIR"/ios-smoke-report.txt "$EVIDENCE/$ATTEMPT.report.txt"
   done
 done
 ```
@@ -994,7 +995,7 @@ The installed app must exist first; the remote tree is `Documents/sana/`.
 run_attempt sana-admitted YES env IOS_SMOKE_ONLY=sana \
   scripts/ios/run_smoke.sh --media --device "$DEVICE" --memory-entitlement on
 if [ "$ATTEMPT_STATUS" -eq 0 ]; then
-  cp /tmp/ios-smoke-report.txt "$EVIDENCE/$ATTEMPT.report.txt"
+  cp "$IOS_SMOKE_OUT_DIR"/ios-smoke-report.txt "$EVIDENCE/$ATTEMPT.report.txt"
 fi
 # If nonzero, retain the saved status/log and use section 6 before another attempt.
 ```
@@ -1131,8 +1132,8 @@ Only `CURRENT` files may be attributed to this attempt. Fresh progress alone
 does not establish the entitlement: require a `CURRENT` launch record matching
 YES/NO as well; otherwise keep build/entitlement attribution unverified. Store
 all stale/mismatched files as historical evidence, not this run's measurements.
-The script also attempts `/tmp/ios-sana-progress.txt` on failure; apply the same
-attribution discipline. Preserve logs immediately: `/tmp/ios-smoke-report.txt`
+The script also attempts `$IOS_SMOKE_OUT_DIR/ios-sana-progress.txt` on failure; apply the same
+attribution discipline. Preserve logs immediately: `$IOS_SMOKE_OUT_DIR/ios-smoke-report.txt`
 and launch-memory filenames are reused. Retrieve crash/termination reports through Xcode Devices and Simulators
 or the phone's Analytics Data, matching app, time, device and source receipt.
 Do not label a timeout or a breadcrumb as a jetsam diagnosis.

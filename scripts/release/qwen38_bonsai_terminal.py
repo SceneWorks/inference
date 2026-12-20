@@ -3044,7 +3044,7 @@ def snapshot_metadata(path: Path | None, model: dict[str, Any]) -> dict[str, Any
 
 def qualify_snapshots(args: argparse.Namespace) -> int:
     """Record cheap metadata at configured paths and exact pinned candidates in known HF roots."""
-    home = Path.home()
+    home = Path.home()  # dev-host: allow-path diagnostic record of the home folder and the Hugging Face library default hub
     candidate_roots = [("HOME", home),
                        ("default_huggingface_hub", home / ".cache" / "huggingface" / "hub")]
     hub_roots = [candidate_roots[1]]

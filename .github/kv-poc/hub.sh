@@ -16,7 +16,7 @@
 #
 # Bash 3.2 (the runners' /bin/bash): no mapfile, no ${x,,}.
 
-KV_DEFAULT_HF_HUB=/Volumes/Models/huggingface/hub
+KV_DEFAULT_HF_HUB=/Volumes/Models/huggingface/hub # dev-host: allow-path Tower model share (SW-F366 E2)
 
 # Syntax only (no filesystem access, so the hosted `config` job can run it before a self-hosted
 # job queues). <home> is the runner's $HOME, or empty on the hosted job, where only the macOS
@@ -49,12 +49,12 @@ hub_override_syntax_problem() {
     esac
   else
     case "$path" in
-      /Users/*/?*) ;;
-      *) echo "hf_hub_override must be strictly under a macOS home (/Users/<user>/...), got '$path'"; return 1 ;;
+      /Users/*/?*) ;; # dev-host: allow-path validates the override's shape against the macOS home layout
+      *) echo "hf_hub_override must be strictly under a macOS home (/Users/<user>/...), got '$path'"; return 1 ;; # dev-host: allow-path validates the override's shape against the macOS home layout
     esac
   fi
   case "$path" in
-    "$KV_DEFAULT_HF_HUB"|"$KV_DEFAULT_HF_HUB"/*|/Volumes|/Volumes/*) echo "hf_hub_override must not be on /Volumes, got '$path'"; return 1 ;;
+    "$KV_DEFAULT_HF_HUB"|"$KV_DEFAULT_HF_HUB"/*|/Volumes|/Volumes/*) echo "hf_hub_override must not be on /Volumes, got '$path'"; return 1 ;; # dev-host: allow-path refuses the Tower model share as an override
   esac
   return 0
 }

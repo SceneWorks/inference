@@ -18,27 +18,22 @@ use mlx_gen::weights::Weights;
 use mlx_gen_ltx::convert::{convert_and_assemble, LtxConvertOpts};
 use mlx_rs::ops::array_eq;
 
-/// The SceneWorks app-support model store the parity goldens live in.
-///
-/// `LTX_GOLDEN_ROOT` overrides it, `$HOME` stays the default. Without an override
-/// `run_base_parity` read `$HOME` unconditionally, so pointing the suite at a real store did
-/// nothing — the row asserted `golden.is_dir()` against a path the caller could not move.
+/// The model store the parity goldens live in, from the required `LTX_GOLDEN_ROOT` (the folder
+/// holding the converted `<golden_id>` model folders). Tests never default to the SceneWorks app
+/// data folder.
 fn golden_root() -> PathBuf {
-    std::env::var("LTX_GOLDEN_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("HOME").expect("HOME"))
-                .join("Library/Application Support/SceneWorks/data/models/mlx")
-        })
+    PathBuf::from(
+        std::env::var("LTX_GOLDEN_ROOT")
+            .expect("set LTX_GOLDEN_ROOT to the folder holding the converted LTX model folders"),
+    )
 }
 
-/// The eros golden split dir (`LTX_EROS_DIR` or the default SceneWorks data path).
+/// The eros golden split dir, from the required `LTX_EROS_DIR`.
 fn eros_golden_dir() -> PathBuf {
-    if let Ok(d) = std::env::var("LTX_EROS_DIR") {
-        return PathBuf::from(d);
-    }
-    let home = std::env::var("HOME").unwrap();
-    PathBuf::from(home).join("Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_eros")
+    PathBuf::from(
+        std::env::var("LTX_EROS_DIR")
+            .expect("set LTX_EROS_DIR to the converted ltx_2_3_eros model folder"),
+    )
 }
 
 /// The eros single-file source (`LTX_EROS_SRC` or the HF cache snapshot).

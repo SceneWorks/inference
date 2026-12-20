@@ -3,7 +3,7 @@
 
 One consistent zidane + "person" run: saves the detector's inputs (the 72² FPN feature + the
 projected text features + attention mask) and outputs (pred_logits / pred_boxes / presence_logits).
-    /tmp/sam3ref/.venv/bin/python dump_detr_fixture.py
+    $REF_PYTHON dump_detr_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 import os
 import urllib.request

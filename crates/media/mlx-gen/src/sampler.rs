@@ -4183,6 +4183,9 @@ mod guidance_ops_tests {
             tiling_law: Some(gen_core::latent_codec::KL2D_FLUX2_TILING_LAW),
             supports_bounded_attention: true,
             streamable_block_count: Some(8),
+            block_residency_windows: None,
+            block_residency_unavailable_reason: None,
+            block_residency_conditions: Vec::new(),
         };
         let base = ComposedRenderPlan {
             route_id: route.route_id.clone(),

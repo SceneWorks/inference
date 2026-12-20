@@ -3,9 +3,9 @@
 `image_strength`).
 
 Run from the mflux fork venv (loads the full ~54 GB model):
-    cd ~/repos/mflux && uv run python ~/repos/mlx-gen/tools/dump_qwen_image_img2img_golden.py
+    cd "$MFLUX_REPO" && uv run python $MLX_GEN_DIR/tools/dump_qwen_image_img2img_golden.py
 Set `QUANTIZE=8` to dump the Q8 transformer golden instead (transformer-only, the fork's scope):
-    cd ~/repos/mflux && QUANTIZE=8 uv run python ~/repos/mlx-gen/tools/dump_qwen_image_img2img_golden.py
+    cd "$MFLUX_REPO" && QUANTIZE=8 uv run python $MLX_GEN_DIR/tools/dump_qwen_image_img2img_golden.py
 
 Faithful to the fork: `LatentCreator.create_for_txt2img_or_img2img(..., img2img=Img2Img(...))` seeds
 the latents (VAE-encode the init image, pack, blend `(1-σ)·clean + σ·noise` at

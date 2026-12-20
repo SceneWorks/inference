@@ -1152,7 +1152,7 @@ fn component_dtypes(mode: MossImageAcceleration, cpu: bool) -> BTreeMap<String, 
             d.insert(key.into(), MossImageDtype::F32);
         }
     }
-    if mode.unmerged_lora().is_some() {
+    if mode.applies_unmerged_lora() {
         d.insert("lora_residual".into(), MossImageDtype::F32);
     }
     d
@@ -1192,16 +1192,8 @@ pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
                 ..Default::default()
             },
             sampling: gen_core::SamplingSurface {
-                samplers: if v == MossImageVariant::Sft {
-                    MOSS_SFT_SAMPLERS.to_vec()
-                } else {
-                    vec!["euler"]
-                },
-                schedulers: if v == MossImageVariant::Sft {
-                    MOSS_SFT_SCHEDULERS.to_vec()
-                } else {
-                    vec!["moss_training_grid"]
-                },
+                samplers: MOSS_SAMPLERS.to_vec(),
+                schedulers: MOSS_SCHEDULERS.to_vec(),
                 guidance_methods: vec!["cfg"],
                 supports_guidance: true,
                 ..Default::default()
@@ -1363,7 +1355,7 @@ pub fn register_providers(registry: ProviderRegistryBuilder) -> ProviderRegistry
                 operation: gen_core::ImportedModelOperation::Generate,
                 provider_id: "moss_image_base",
                 required_components: None,
-                inherit_adapters: false,
+                inherit_adapters: true,
             }],
             ..gen_core::MOSS_IMAGE_CHECKPOINT_ADAPTER
         })

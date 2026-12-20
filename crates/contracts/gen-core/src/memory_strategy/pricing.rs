@@ -4931,6 +4931,9 @@ mod sw_7047_chained_pricing_tests {
             tiling_law: Some(crate::latent_codec::KL2D_FLUX2_TILING_LAW),
             supports_bounded_attention: true,
             streamable_block_count: Some(19),
+            block_residency_windows: None,
+            block_residency_unavailable_reason: None,
+            block_residency_conditions: Vec::new(),
         }
     }
 
@@ -4960,6 +4963,9 @@ mod sw_7047_chained_pricing_tests {
             tiling_law: None,
             supports_bounded_attention: false,
             streamable_block_count: None,
+            block_residency_windows: None,
+            block_residency_unavailable_reason: None,
+            block_residency_conditions: Vec::new(),
         }
     }
 

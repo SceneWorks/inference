@@ -22,14 +22,14 @@
 
 #![cfg(test)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
 use candle_gen::gen_core::runtime::CancelFlag;
 use candle_gen::gen_core::{Image, LoadSpec, Progress, WeightsSource};
-use candle_gen::testkit::{cosine, env_path, read_ppm, write_ppm};
+use candle_gen::testkit::{cosine, env_path, read_ppm, save_image_png, write_ppm};
 use candle_gen::CandleError;
 
 use crate::model::{InstantId, InstantIdPaths, InstantIdRequest, SdxlComponents};
@@ -96,10 +96,49 @@ fn make_progress() -> impl FnMut(Progress) {
     }
 }
 
+fn write_validation_image(dir: &Path, name: &str, image: &Image, pinned_proof: bool) {
+    if pinned_proof {
+        save_image_png(&dir.join(format!("{name}.png")), image);
+    } else {
+        write_ppm(&dir.join(format!("{name}.ppm")), image);
+    }
+}
+
+#[test]
+fn proof_image_is_lossless_png_and_manual_validation_keeps_ppm() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = Image {
+        width: 2,
+        height: 1,
+        pixels: vec![1, 127, 255, 240, 32, 0],
+    };
+    write_validation_image(dir.path(), "result", &image, true);
+    let decoded =
+        candle_gen::train::dataset::decode_rgb_oriented(&dir.path().join("result.png")).unwrap();
+    assert_eq!(decoded.dimensions(), (2, 1));
+    assert_eq!(decoded.into_raw(), image.pixels);
+    assert!(!dir.path().join("result.ppm").exists());
+
+    write_validation_image(dir.path(), "manual", &image, false);
+    let decoded = read_ppm(&dir.path().join("manual.ppm"));
+    assert_eq!(decoded.width, image.width);
+    assert_eq!(decoded.height, image.height);
+    assert_eq!(decoded.pixels, image.pixels);
+    assert!(!dir.path().join("manual.png").exists());
+}
+
 #[test]
 #[ignore = "real-weight GPU validation; set IID_* env + run with --features cuda --release"]
 fn real_weight_instantid() {
-    let out_dir = env_path("IID_OUT");
+    let proof_output = env_opt("MODEL_PROOF_OUTPUT_DIR");
+    let pinned_proof = proof_output.is_some();
+    let out_dir = proof_output.unwrap_or_else(|| env_path("IID_OUT"));
+    let bundle = env_opt("IID_BUNDLE");
+    let ip_adapter = bundle
+        .as_ref()
+        .map(|dir| dir.join("ip-adapter.safetensors"))
+        .unwrap_or_else(|| env_path("IID_IP_ADAPTER"));
+    let face_dir = bundle.unwrap_or_else(|| env_path("IID_FACE_DIR"));
     std::fs::create_dir_all(&out_dir).unwrap();
 
     // epic 13657 (sc-13739): the SDXL tokenizers + fp16-fix VAE are passed-in components, staged on a
@@ -121,21 +160,26 @@ fn real_weight_instantid() {
     let paths = InstantIdPaths {
         sdxl_base: env_path("IID_SDXL_BASE"),
         identitynet: WeightsSource::Dir(env_path("IID_IDENTITYNET")),
-        ip_adapter: env_path("IID_IP_ADAPTER"),
+        ip_adapter,
         adapters: Vec::new(),
         sdxl: SdxlComponents::from_spec(&sdxl_spec)
             .expect("stage SDXL components (IID_TOKENIZER_CLIP_L / _BIGG, IID_VAE_FP16_FIX)"),
         // Staged on the composition so the memory contract prices them; `with_face` /
         // `with_openpose` below then attach the already-priced networks.
         openpose: env_opt("IID_OPENPOSE").map(WeightsSource::Dir),
-        face_dir: Some(env_path("IID_FACE_DIR")),
+        face_dir: Some(face_dir.clone()),
     };
 
-    eprintln!("loading InstantId (RealVisXL + IdentityNet + IP-Adapter + VAE) ...");
+    let tier = crate::memory_strategy::resolved_backbone_tier(&paths.sdxl_base)
+        .expect("resolve actual RealVisXL tier");
+    eprintln!(
+        "loading InstantId (RealVisXL {:?} + IdentityNet + IP-Adapter + VAE) ...",
+        tier.quant
+    );
     let t0 = Instant::now();
     let mut model = InstantId::load(&paths).expect("InstantId::load");
     model = model
-        .with_face(&env_path("IID_FACE_DIR"))
+        .with_face(&face_dir)
         .expect("with_face (SCRFD + ArcFace)");
     let pose_enabled = env_opt("IID_OPENPOSE").is_some();
     if let Some(op) = env_opt("IID_OPENPOSE") {
@@ -145,7 +189,20 @@ fn real_weight_instantid() {
     }
     eprintln!("loaded in {:?} (pose mode: {pose_enabled})", t0.elapsed());
 
-    let reference = read_ppm(&env_path("IID_REF"));
+    let reference = if pinned_proof {
+        let reference_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../docs/migration/evidence/sc-16956/pulid-reference.png");
+        let rgb = candle_gen::train::dataset::decode_rgb_oriented(&reference_path)
+            .expect("decode repository proof reference");
+        Image {
+            width: rgb.width(),
+            height: rgb.height(),
+            pixels: rgb.into_raw(),
+        }
+    } else {
+        read_ppm(&env_path("IID_REF"))
+    };
+    write_validation_image(&out_dir, "reference", &reference, pinned_proof);
     let ref_emb = model
         .largest_face(&reference)
         .expect("detect a face in the reference image")
@@ -157,10 +214,14 @@ fn real_weight_instantid() {
         ref_emb.len()
     );
 
-    let steps: usize = std::env::var("IID_STEPS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(30);
+    let steps: usize = if pinned_proof {
+        30
+    } else {
+        std::env::var("IID_STEPS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30)
+    };
     // The worker's `instantid_realvisxl` production defaults (RealVisXL is tuned for a low CFG).
     let base = InstantIdRequest {
         prompt: "a professional studio portrait photograph of a person, looking at the camera, \
@@ -193,7 +254,7 @@ fn real_weight_instantid() {
         .generate(&base, &reference, &mut make_progress())
         .expect("identity generate");
     eprintln!("[identity] {:?}", t.elapsed());
-    write_ppm(&out_dir.join("identity.ppm"), &img);
+    write_validation_image(&out_dir, "identity", &img, pinned_proof);
     let id_cos = output_cosine(&mut model, &ref_emb, &img, "identity");
 
     // --- 2) AngleSet (engine `generate_angle`, front view, square) ---
@@ -202,7 +263,7 @@ fn real_weight_instantid() {
         .generate_angle(&base, &reference, "front", &mut make_progress())
         .expect("angle generate");
     eprintln!("[angle:front] {:?}", t.elapsed());
-    write_ppm(&out_dir.join("angle_front.ppm"), &img);
+    write_validation_image(&out_dir, "angle_front", &img, pinned_proof);
     let ang_cos = output_cosine(&mut model, &ref_emb, &img, "angle:front");
 
     // --- 3) PoseSet (engine `generate_pose`, MultiControlNet IdentityNet + OpenPose, square) ---
@@ -213,7 +274,7 @@ fn real_weight_instantid() {
             .generate_pose(&base, &reference, &front_pose(), &mut make_progress())
             .expect("pose generate");
         eprintln!("[pose:front] {:?}", t.elapsed());
-        write_ppm(&out_dir.join("pose_front.ppm"), &img);
+        write_validation_image(&out_dir, "pose_front", &img, pinned_proof);
         pose_cos = Some(output_cosine(&mut model, &ref_emb, &img, "pose:front"));
     } else {
         eprintln!("[pose] skipped (IID_OPENPOSE unset)");

@@ -25,12 +25,9 @@ use mlx_gen_ltx::transformer::Precision;
 use mlx_gen_ltx::{apply_ltx_adapters, LtxDiT};
 
 fn snapshot() -> PathBuf {
-    if let Ok(p) = std::env::var("LTX_BASE_DIR") {
-        return PathBuf::from(p);
-    }
-    let home = std::env::var("HOME").unwrap();
-    PathBuf::from(home)
-        .join("Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8")
+    std::env::var("LTX_BASE_DIR")
+        .expect("set LTX_BASE_DIR to the converted ltx_2_3_base_q8 model folder")
+        .into()
 }
 
 /// The Gemma text-encoder dir: `LTX_GEMMA_DIR`, else the base tier's sibling `gemma/` (the hosted

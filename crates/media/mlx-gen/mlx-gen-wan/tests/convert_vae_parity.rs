@@ -17,13 +17,11 @@ use mlx_gen_wan::convert::convert_vae22;
 use mlx_rs::ops::array_eq;
 
 fn golden_vae() -> PathBuf {
-    if let Ok(d) = std::env::var("WAN_TI2V_5B_DIR") {
-        return PathBuf::from(d).join("vae.safetensors");
-    }
-    let home = std::env::var("HOME").unwrap();
-    PathBuf::from(home).join(
-        "Library/Application Support/SceneWorks/data/models/mlx/wan_2_2_ti2v_5b/vae.safetensors",
+    PathBuf::from(
+        std::env::var("WAN_TI2V_5B_DIR")
+            .expect("set WAN_TI2V_5B_DIR to the converted wan_2_2_ti2v_5b model folder"),
     )
+    .join("vae.safetensors")
 }
 
 fn source_pth() -> PathBuf {

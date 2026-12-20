@@ -8,7 +8,7 @@ already validated separately (`WanVae::encode`, sc-2678), so it is NOT exercised
 Params mirror a valid Wan2.1-VACE geometry: vae_scale_factor_temporal=4, vae_scale_factor_spatial=8,
 transformer patch_size[1]=2; num_frames=13 (→ 4 latent frames), H=W=32 (→ new_h=new_w=4), num_ref=1.
 
-Run: /Users/michael/repos/mflux/.venv-0312/bin/python tools/dump_wanvace_cond_golden.py
+Run: $MFLUX_REPO/.venv-0312/bin/python tools/dump_wanvace_cond_golden.py
 Writes `mlx-gen-wan/tests/fixtures/wanvace_cond_golden.safetensors`.
 """
 

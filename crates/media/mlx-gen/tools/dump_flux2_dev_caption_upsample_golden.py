@@ -10,7 +10,7 @@ weights are loaded — only the tokenizer/processor — so this is cheap.
 
 Run from the reference venv (transformers + diffusers + the dev snapshot in the HF cache):
 
-    ~/mlx-flux-venv/bin/python ~/Repos/mlx-gen/tools/dump_flux2_dev_caption_upsample_golden.py
+    $REF_PYTHON $MLX_GEN_DIR/tools/dump_flux2_dev_caption_upsample_golden.py
 """
 
 import os

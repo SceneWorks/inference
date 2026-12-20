@@ -82,6 +82,9 @@ impl Gemma2Config {
             mla: None,
             yarn: None,
             mrope_section: None,
+            uniform_sliding: Some(Box::new(
+                candle_llm::config::UniformSlidingAttention::gemma2(self.num_layers.max(0) as usize),
+            )),
             gemma4: None,
             stored_overrides: Default::default(),
         }

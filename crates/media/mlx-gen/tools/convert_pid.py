@@ -17,7 +17,7 @@ Usage:
   python tools/convert_pid.py --selftest                   # unit-test the key transform (no torch.load)
 
 Run from the reference venv: <repo-root>/_vendor/pid/.venv-pid/bin/python
-(e.g. ~/Repos/mlx-gen/_vendor/pid/.venv-pid/bin/python — the venv is created by the PiD porting
+(e.g. $MLX_GEN_DIR/_vendor/pid/.venv-pid/bin/python — the venv is created by the PiD porting
 spike, not committed).
 """
 

@@ -75,7 +75,9 @@ def remove_source_worktrees(work, sources):
                            cwd=source, check=True, timeout=120)
 
 
-def variants(tier):
+def variants(tier, same_binary_control=False):
+    if same_binary_control:
+        return ("schnell",)
     return ("dev",) if tier == ENG4B else evidence.VARIANTS
 
 
@@ -87,20 +89,22 @@ def preflight_key(tier, arm, variant):
     return f"{arm}-{variant}" if tier in fixture.ENG4B_TIERS else variant
 
 
-def phase_names(tier):
+def phase_names(tier, same_binary_control=False):
+    models = variants(tier, same_binary_control)
     return tuple(f"preflight-{preflight_key(tier, arm, variant)}"
-                 for arm in planned_arms(tier) for variant in variants(tier)) + tuple(
-                     f"{arm}-{variant}" for variant in variants(tier) for arm in evidence.ARMS) + tuple(
-                         name for name, _, _ in measured_cases(tier))
+                 for arm in planned_arms(tier) for variant in models) + tuple(
+                     f"{arm}-{variant}" for variant in models for arm in evidence.ARMS) + tuple(
+                         name for name, _, _ in measured_cases(tier, same_binary_control))
 
 
-def measured_cases(tier):
-    return performance.cases(variants(tier)) if tier == ENG4B_REAL else ()
+def measured_cases(tier, same_binary_control=False):
+    return performance.cases(variants(tier, same_binary_control)) if tier == ENG4B_REAL else ()
 
 
 def plan(backend, value, head, tier):
     eng4b = tier in fixture.ENG4B_TIERS
     measured = tier == ENG4B_REAL
+    same_binary = measured and isinstance(value, dict) and value.get("same_binary_schnell_control") is True
     baseline, baseline_tree = overlay.eng4b_baseline(tier) if eng4b else (BASE, None)
     if backend not in LANES or tier not in TIERS or head == baseline:
         raise ValueError("select distinct head and supported proof tier/backend")
@@ -110,6 +114,8 @@ def plan(backend, value, head, tier):
     fields = {"selection", "policy", *({"runner"} if backend == "mlx" else set())}
     if measured and type(value) is dict and type(value.get("download_missing")) is bool:
         fields.add("download_missing")
+    if same_binary:
+        fields.add("same_binary_schnell_control")
     if (type(value) is not dict or set(value) != fields
             or value["selection"] != selection or (backend == "mlx" and value.get("runner") != "nax")):
         raise ValueError(f"comparison requires exact {selection} selection and secondary MLX runner where applicable")
@@ -127,7 +133,9 @@ def plan(backend, value, head, tier):
         if backend == "candle-cuda" and policy.child_gpu_cap_bytes > 18 * 1024**3:
             raise ValueError("proof exceeds 18 GiB GPU child cap")
     source = proof.repository_identity(head)
-    for variant in variants(tier):
+    if same_binary:
+        baseline, baseline_tree = source["revision"], source["tree"]
+    for variant in variants(tier, same_binary):
         fixture.geometry(variant)
     settings = evidence.SETTINGS
     identity = {}
@@ -143,15 +151,18 @@ def plan(backend, value, head, tier):
     if measured:
         identity["performance_contract"] = performance.CONTRACT
         identity["pinned_fixtures"] = {variant: fixture.real_snapshot_identity(variant, tier)
-                                       for variant in variants(tier)}
+                                       for variant in variants(tier, same_binary)}
         settings = dict(settings, weights="complete provisioned Q4 snapshots from the pinned file hashes",
                         depth={"double": 19, "single": 38, "clip": 12, "t5": 24},
                         plans="compiled and used on both arms", scope="Candle CUDA resident plain T2I")
+    if same_binary:
+        identity["same_binary_schnell_control"] = True
+        settings = dict(settings, guidance={"schnell": None}, scope="unchanged-binary Candle CUDA resident Schnell timing control")
     return {"runner": LANES[backend], "asset_setup": asset_setup,
             "backend": backend, "base": baseline, "head": source["revision"], "head_tree": source["tree"],
             "tier": tier, "geometry_sha256": fixture.sha(fixture.HERE / "geometry.tsv"),
             "request": value, "settings": settings, **identity,
-            "cuda_claim_budget_seconds": cuda_claim_budget(policy, tier)[0] if backend == "candle-cuda" else None}
+            "cuda_claim_budget_seconds": cuda_claim_budget(policy, tier, same_binary)[0] if backend == "candle-cuda" else None}
 
 
 def build(work, sources, arm, backend, tier, env):
@@ -173,7 +184,7 @@ def build(work, sources, arm, backend, tier, env):
     changes = subprocess.check_output(["git", "diff", "--binary", "HEAD"], cwd=root)
     tc = proof.verified_toolchain(env, root=root)
     target = work / (arm + "-target")
-    env["CARGO_TARGET_DIR"] = str(target)
+    env["CARGO_TARGET_DIR"] = str(target)  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
     if tier == ENG4B_REAL:
         cmd, profile = list(performance.BUILD), "release"
     else:
@@ -188,11 +199,11 @@ def build(work, sources, arm, backend, tier, env):
                     "macos_deployment_target": env.get("MACOSX_DEPLOYMENT_TARGET") if backend == "mlx" else None}
 
 
-def stage_terminal_snapshots(hub, provenance):
+def stage_terminal_snapshots(hub, provenance, same_binary_control=False):
     hub = hub.resolve(strict=True)
     pins = {variant: {"repository": provenance[variant]["repo"],
                       "revision": provenance[variant]["snapshot"], "subfolder": "q4"}
-            for variant in variants(ENG4B_REAL)}
+            for variant in variants(ENG4B_REAL, same_binary_control)}
     expected = {(pin["repository"], pin["revision"]): provenance[variant]["q4_files"]
                 for variant, pin in pins.items()}
     by_destination = {}
@@ -232,7 +243,7 @@ def stage_terminal_snapshots(hub, provenance):
     hub_snapshots.stage(pins, hub, manifest=terminal_manifest, fetch=fetch)
 
 
-def snapshots(work, tier, *, download_missing=False):
+def snapshots(work, tier, *, download_missing=False, same_binary_control=False):
     paths, identities = {}, {}
     provenance = json.loads((fixture.HERE / "headers.json").read_text(encoding="utf-8"))
     if tier not in ("tier1", ENG4B):
@@ -241,8 +252,8 @@ def snapshots(work, tier, *, download_missing=False):
             raise ValueError("real proof requires the configured local model hub")
         if tier == ENG4B_REAL and download_missing:
             hub.mkdir(parents=True, exist_ok=True)
-            stage_terminal_snapshots(hub, provenance)
-    for variant in variants(tier):
+            stage_terminal_snapshots(hub, provenance, same_binary_control)
+    for variant in variants(tier, same_binary_control):
         if tier in ("tier1", ENG4B):
             root = work / ("random-" + variant)
             fixture.make_snapshot(root, variant, q4=tier == ENG4B)
@@ -257,11 +268,11 @@ def snapshots(work, tier, *, download_missing=False):
 RELEASE_RESERVE_SECONDS = 30  # execution_claim's final CUDA release verification window
 
 
-def cuda_claim_budget(policy, tier="tier1"):
+def cuda_claim_budget(policy, tier="tier1", same_binary_control=False):
     # One child allowance for lock acquisition/admission, one for each sequential
     # phase, and time for termination and the existing post-idle verification.
     reserve = RELEASE_RESERVE_SECONDS + policy.term_grace_millis / 1000 + policy.poll_millis / 1000
-    return (len(phase_names(tier)) + 1) * policy.deadline_seconds + reserve, reserve
+    return (len(phase_names(tier, same_binary_control)) + 1) * policy.deadline_seconds + reserve, reserve
 
 
 def retained_log_limits(policy):
@@ -281,7 +292,7 @@ def retained_phase_limits(phase, policy):
 def retain_logs(work, artifact, receipt, phases=None):
     records = receipt["logs"]
     errors = []
-    for phase in phase_names(receipt["tier"]) if phases is None else phases:
+    for phase in phase_names(receipt["tier"], receipt.get("same_binary_schnell_control", False)) if phases is None else phases:
         limits = retained_phase_limits(phase, receipt["request"]["policy"])
         for suffix, cap in limits.items():
             source = work / phase / suffix
@@ -301,7 +312,8 @@ def retain_logs(work, artifact, receipt, phases=None):
 
 def invoke(binary, arm_root, out, env, policy, lease_env, *, preflight=False, measure=False, last_child_start=None,
            arguments=(), capture_cuda_basis=False, dedicated_adapter=None, observer=None, retain_owned_completion=False,
-           completion_claim=None, retain_windows_footprint=False, admission_estimate=None):
+           completion_claim=None, retain_windows_footprint=False, admission_estimate=None,
+           cuda_pool_proof_name="cuda-pool.json"):
     if last_child_start is not None and time.monotonic() >= last_child_start:
         raise ValueError("insufficient CUDA claim time for another fully guarded child and release")
     out.mkdir()
@@ -311,7 +323,7 @@ def invoke(binary, arm_root, out, env, policy, lease_env, *, preflight=False, me
         env["SCENEWORKS_METAL_EXECUTION_LOCK_FD"] = fd
         fds = (int(fd),)
     stderr_path = out / "stderr.log"
-    cuda_probe = (PairCudaProbe(policy, out / "cuda-pool.json", dedicated_adapter=dedicated_adapter,
+    cuda_probe = (PairCudaProbe(policy, out / cuda_pool_proof_name, dedicated_adapter=dedicated_adapter,
                                 retain_windows_footprint=retain_windows_footprint)
                   if policy is not None and policy.backend == "windows-cuda" and os.name == "nt" and not preflight else None)
     probe = cuda_probe if observer is None else observer(cuda_probe, policy)
@@ -437,6 +449,8 @@ def remove_work(work, temporary):
 def execute(args, contract):
     backend, tier = args.backend, contract["tier"]
     measured = tier == ENG4B_REAL
+    same_binary = contract.get("same_binary_schnell_control", False)
+    models = variants(tier, same_binary)
     proof.require_host(backend, dict(os.environ), "nax" if backend == "mlx" else "hosted")
     tmp = Path(os.environ["RUNNER_TEMP"])
     artifact = proof.owned_output(args.output, tmp)
@@ -444,7 +458,8 @@ def execute(args, contract):
                "run_id": os.environ["GITHUB_RUN_ID"], "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
                "host": platform.platform(), "runner_name": os.environ["RUNNER_NAME"], "arms": {}, "logs": {}}
     work = tmp / f"f1p-{receipt['run_id']}-{receipt['run_attempt']}"
-    sources = {"head": ROOT, "base": ROOT / "flux1-baseline"}
+    sources = {"head": ROOT, "base": ROOT if same_binary else ROOT / "flux1-baseline"}
+    source_roots = {arm: work / ("head" if same_binary else arm) for arm in evidence.ARMS}
     created_work = False
     primary_error = None
     try:
@@ -455,8 +470,9 @@ def execute(args, contract):
             raise ValueError("baseline is not the profile's exact reviewed engine")
         if tier in fixture.ENG4B_TIERS and git(sources["base"], "rev-parse", "HEAD^{tree}") != contract["base_tree"]:
             raise ValueError("ENG-4b baseline tree differs from the reviewed merge")
+        snapshot_options = {"same_binary_control": True} if same_binary else {}
         paths, receipt["fixtures"] = snapshots(
-            work, tier, download_missing=contract["request"].get("download_missing", False))
+            work, tier, download_missing=contract["request"].get("download_missing", False), **snapshot_options)
         request_policy = contract["request"]["policy"]
         # Builds never touch a GPU: a request that names no card builds first, then chooses (and if
         # need be switches) its card in the claim's own admission window.
@@ -465,7 +481,7 @@ def execute(args, contract):
         policy = load_policy(policy_path)
         # Both executables finish linking before either arm's first render.
         exes, environments = {}, {}
-        for arm in evidence.ARMS:
+        for arm in (("head",) if same_binary else evidence.ARMS):
             env = os.environ.copy()
             env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
             env["CARGO_INCREMENTAL"] = "0"
@@ -478,6 +494,11 @@ def execute(args, contract):
             binary, build_info = build(work, sources, arm, backend, tier, env)
             exes[arm], environments[arm] = binary, env
             receipt["arms"][arm] = {"build": build_info, "renders": {}}
+        if same_binary:
+            # Two control labels refer to one actual executable, not two independently compiled arms.
+            exes["base"] = exes["head"]
+            environments["base"] = environments["head"].copy()
+            receipt["arms"]["base"] = {"build": receipt["arms"]["head"]["build"], "renders": {}}
         if measured:
             performance.require_matched_builds(receipt["arms"])
         receipt["allocator"] = {"scope": "fresh process per revision and variant on the same physical device",
@@ -492,7 +513,7 @@ def execute(args, contract):
         lease_env = environments["base"]
         claim_deadline = last_child_start = budget = None
         if backend == "candle-cuda":
-            budget, reserve = cuda_claim_budget(policy, tier)
+            budget, reserve = cuda_claim_budget(policy, tier, same_binary)
             claim_deadline = time.monotonic() + budget
             last_child_start = claim_deadline - reserve - policy.deadline_seconds
         # A request that names no card runs on the registered card with the most free memory that fits.
@@ -524,12 +545,12 @@ def execute(args, contract):
             receipt["physical_claim"] = claim
             receipt["preflight"] = {}
             for arm in planned_arms(tier):
-                for variant in variants(tier):
+                for variant in models:
                     key = preflight_key(tier, arm, variant)
                     out = work / ("preflight-" + key)
                     model = "flux1_" + variant
                     env = dict(environments[arm], PAIR_MODEL=model, PAIR_SNAPSHOT=str(paths[variant]))
-                    _, stdout = invoke(exes[arm], work / arm, out, env, policy, lease_env, preflight=True,
+                    _, stdout = invoke(exes[arm], source_roots[arm], out, env, policy, lease_env, preflight=True,
                                        last_child_start=last_child_start)
                     plan_data = json.loads((out / "plan.json").read_text(encoding="utf-8"))
                     evidence.validate_plan(plan_data, variant, backend)
@@ -537,14 +558,14 @@ def execute(args, contract):
                         raise ValueError("missing compiled native preflight")
                     receipt["preflight"][key] = plan_data
             if measured:
-                require_equal_plans(receipt["preflight"], tier)
+                require_equal_plans(receipt["preflight"], tier, same_binary)
             write(artifact / "receipt.json", receipt)
-            for variant in variants(tier):
+            for variant in models:
                 for arm in evidence.ARMS:
                     out = work / (arm + "-" + variant)
                     env = dict(environments[arm], PAIR_MODEL="flux1_" + variant,
                                PAIR_SNAPSHOT=str(paths[variant]))
-                    guard, stdout = invoke(exes[arm], work / arm, out, env, policy, lease_env,
+                    guard, stdout = invoke(exes[arm], source_roots[arm], out, env, policy, lease_env,
                                            last_child_start=last_child_start)
                     planned = arm in planned_arms(tier)
                     observed = evidence.read_arm(out, stdout, arm, variant, backend, artifact, planned=planned)
@@ -554,24 +575,24 @@ def execute(args, contract):
                 evidence.compare(*(receipt["arms"][arm]["renders"][variant] for arm in evidence.ARMS))
             if measured:
                 receipt["performance_samples"] = {}
-                for name, variant, arm in measured_cases(tier):
+                for name, variant, arm in measured_cases(tier, same_binary):
                     out = work / name
                     env = dict(environments[arm], PAIR_MODEL="flux1_" + variant,
                                PAIR_SNAPSHOT=str(paths[variant]))
-                    invoke(exes[arm], work / arm, out, env, policy, lease_env, measure=True,
+                    invoke(exes[arm], source_roots[arm], out, env, policy, lease_env, measure=True,
                            last_child_start=last_child_start)
                     reference = receipt["arms"][arm]["renders"][variant]
                     capture_measured_output(out, reference)
                     receipt["performance_samples"][name] = read_measured_sample(receipt, name, variant, arm, out)
         if not claim.get("post_execution_verified"):
             raise ValueError("physical release not verified")
-        for variant in variants(tier):
+        for variant in models:
             if fixture.snapshot_identity(paths[variant], variant, tier) != receipt["fixtures"][variant]:
                 raise ValueError("snapshot changed during A/B")
         if measured:
-            receipt["performance"] = performance.evaluate(receipt["performance_samples"], variants(tier))
+            receipt["performance"] = performance.evaluate(receipt["performance_samples"], models)
             status = receipt["performance"]["status"]
-            if status != "pass":
+            if status != "pass" and not same_binary:
                 raise ValueError("FLUX.1 terminal performance is " + status + " at the frozen sample budget")
         receipt["accepted"] = True
     except BaseException as exc:
@@ -618,7 +639,9 @@ def verify(args, contract):
         raise ValueError("comparison receipt identity mismatch")
     allowed = {"receipt.json"}
     tier = contract["tier"]
-    phases = phase_names(tier)
+    same_binary = contract.get("same_binary_schnell_control", False)
+    models = variants(tier, same_binary)
+    phases = phase_names(tier, same_binary)
     limits = {phase + "." + suffix: cap for phase in phases
               for suffix, cap in retained_phase_limits(phase, contract["request"]["policy"]).items()}
     for name, item in r["logs"].items():
@@ -637,7 +660,7 @@ def verify(args, contract):
     if completed and (r.get("log_errors") or not required <= r["logs"].keys()):
         raise ValueError("accepted comparison lacks complete verified child logs")
     for arm in evidence.ARMS:
-        for variant in variants(tier):
+        for variant in models:
             row = r["arms"].get(arm, {}).get("renders", {}).get(variant)
             if not row and not completed:
                 continue
@@ -663,15 +686,15 @@ def verify(args, contract):
             raise ValueError("unreleased accepted comparison")
         if tier in fixture.ENG4B_TIERS:
             verify_eng4b_identity(r, contract, args.backend)
-        for variant in variants(tier):
+        for variant in models:
             evidence.compare(*(r["arms"][arm]["renders"][variant] for arm in evidence.ARMS))
         if tier == ENG4B_REAL:
             samples = {name: read_measured_sample(r, name, variant, arm, args.output, published=True)
-                       for name, variant, arm in measured_cases(tier)}
-            report = performance.evaluate(samples, variants(tier))
+                       for name, variant, arm in measured_cases(tier, same_binary)}
+            report = performance.evaluate(samples, models)
             if r["performance_samples"] != samples or r["performance"] != report:
                 raise ValueError("performance report disagrees with verified measurement artifacts")
-            if r["accepted"] != (report["status"] == "pass" and "cleanup_failure" not in r):
+            if r["accepted"] != ((same_binary or report["status"] == "pass") and "cleanup_failure" not in r):
                 raise ValueError("terminal comparison acceptance disagrees with measured results")
 
 
@@ -692,15 +715,16 @@ def read_measured_sample(receipt, name, variant, arm, directory, *, published=Fa
     return performance.read_sample(read, variant, preflight, reference, policy)
 
 
-def require_equal_plans(plans, tier):
-    for variant in variants(tier):
+def require_equal_plans(plans, tier, same_binary_control=False):
+    for variant in variants(tier, same_binary_control):
         if plans[preflight_key(tier, "base", variant)] != plans[preflight_key(tier, "head", variant)]:
             raise ValueError("terminal comparison requires equivalent base and head plans")
 
 
 def verify_eng4b_identity(receipt, contract, backend):
     tier = contract["tier"]
-    models = variants(tier)
+    same_binary = contract.get("same_binary_schnell_control", False)
+    models = variants(tier, same_binary)
     keys = {preflight_key(tier, arm, variant) for arm in evidence.ARMS for variant in models}
     if receipt["preflight"].keys() != keys or set(receipt["fixtures"]) != set(models):
         raise ValueError("ENG-4b receipt does not bind both plans and the exact fixture")
@@ -713,8 +737,10 @@ def verify_eng4b_identity(receipt, contract, backend):
     else:
         if receipt["fixtures"] != contract["pinned_fixtures"]:
             raise ValueError("terminal comparison snapshot differs from the published hashes")
-        require_equal_plans(receipt["preflight"], tier)
+        require_equal_plans(receipt["preflight"], tier, same_binary)
         performance.require_matched_builds(receipt["arms"])
+        if same_binary and receipt["arms"]["base"]["build"] != receipt["arms"]["head"]["build"]:
+            raise ValueError("Schnell control must reuse one exact binary")
     for arm in evidence.ARMS:
         row = receipt["arms"][arm]
         build = row["build"]

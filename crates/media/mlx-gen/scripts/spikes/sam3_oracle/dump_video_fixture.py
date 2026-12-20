@@ -9,7 +9,7 @@ object id list, plus the preprocessed `pixel_values` and the tokenized prompt â€
 The Rust test feeds the captured frames + input_ids into the port and compares per-frame
 per-`obj_id` masks (cosine) and the object-id sets.
 
-Run:  /tmp/sam3ref/.venv/bin/python dump_video_fixture.py
+Run:  $REF_PYTHON dump_video_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 
 sc-4995: the `kernels` cv-utils ops (`generic_nms` / `cc_2d`) are GPU-only and unavailable on this
 Mac, so the stock reference runs in its no-`kernels` fallback (detection NMS off, hole-fill off). To

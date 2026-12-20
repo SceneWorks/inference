@@ -1357,8 +1357,11 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
         &generation(&host_native, &x_e, &context_e),
         0.,
     );
-    // Refusals stay actionable and install nothing: external LoKr and unknown targets. (A native-stamped bf16 tensor is already pinned refused by the "bf16"
-    // defect case above.)
+    // An external file's tensors decide LoRA or LoKr, not the kind the caller declared.
+    let (_, _, _, result) = apply_one(&external_path, true, MossImageVariant::Base);
+    assert_eq!(result.unwrap()[0].applied, 2);
+    // Refusals stay actionable and install nothing. (A native-stamped bf16 tensor is already
+    // pinned refused by the "bf16" defect case above.)
     let mut no_alpha_meta = kohya.clone();
     no_alpha_meta.remove("ss_network_alpha");
     let no_alpha: BTreeMap<String, Tensor> = external
@@ -1424,7 +1427,6 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
     let collision_path = temp.path().join("collision.safetensors");
     write_adapter_file(&collision_path, &collision, &kohya);
     for (path, lokr, needle) in [
-        (&external_path, true, "PEFT LoRA only"),
         (&stray_path, false, "unknown transformer projection"),
         (&collision_path, false, "name the same factor"),
     ] {
@@ -1435,6 +1437,175 @@ fn external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints() {
         );
         close(&generation(&host, &x, &context), &bare, 0.);
     }
+}
+
+/// The other layouts published MOSS adapters use: fused `qkv` LoRA and LoKr, kohya's flattened
+/// names, and modules outside the blocks. Each equals the per-projection LoRA with the same delta.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn published_adapter_layouts_match_the_equivalent_projection_loras() {
+    let temp = tempfile::tempdir().unwrap();
+    let wave = |rows: usize, cols: usize, phase: f32| {
+        let v = (0..rows * cols)
+            .map(|i| (i as f32 * 0.37 + phase).sin() * 0.1)
+            .collect::<Vec<_>>();
+        Tensor::from_vec(v, (rows, cols), &Device::Cpu).unwrap()
+    };
+    let run = |name: &str, tensors: BTreeMap<String, Tensor>, applied: usize| {
+        let path = temp.path().join(format!("{name}.safetensors"));
+        write_adapter_file(&path, &tensors, &BTreeMap::new());
+        let (mut host, _, x, context) = data(&Device::Cpu, DType::F32);
+        let reports = crate::adapters::apply(
+            &mut host,
+            MossImageVariant::Base,
+            &[adapter_spec(path.clone(), false, 1.)],
+            &[PinnedWeightsFile::pin(&path).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(reports[0].applied, applied, "{name}");
+        __model_proof_output!(generation(&host, &x, &context).contiguous()).unwrap()
+    };
+    let bare = {
+        let (host, _, x, context) = data(&Device::Cpu, DType::F32);
+        generation(&host, &x, &context)
+    };
+    // `delta` covers q, k and v of block 0, 16 rows each.
+    let split = |delta: &Tensor| {
+        ["q", "k", "v"]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, leaf)| {
+                let path = format!("diffusion_model.layers.0.proj.{leaf}");
+                [
+                    (
+                        format!("{path}.lora_A.weight"),
+                        Tensor::eye(16, DType::F32, &Device::Cpu).unwrap(),
+                    ),
+                    (
+                        format!("{path}.lora_B.weight"),
+                        delta.narrow(0, i * 16, 16).unwrap().contiguous().unwrap(),
+                    ),
+                ]
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let kron = |a: &Tensor, b: &Tensor| {
+        let (a, b) = (a.to_vec2::<f32>().unwrap(), b.to_vec2::<f32>().unwrap());
+        let rows = a.len() * b.len();
+        let cols = a[0].len() * b[0].len();
+        let v = (0..rows * cols)
+            .map(|i| {
+                let (row, col) = (i / cols, i % cols);
+                a[row / b.len()][col / b[0].len()] * b[row % b.len()][col % b[0].len()]
+            })
+            .collect::<Vec<_>>();
+        Tensor::from_vec(v, (rows, cols), &Device::Cpu).unwrap()
+    };
+    let (down, up) = (wave(2, 16, 0.1), wave(48, 2, 0.8));
+    let expected = run("split-lora", split(&up.matmul(&down).unwrap()), 3);
+    assert_ne!(values(&expected), values(&bare));
+    for (name, prefix, parts) in [
+        (
+            "fused",
+            "diffusion_model.layers.0.proj.qkv",
+            ["lora_A", "lora_B"],
+        ),
+        (
+            "kohya",
+            "lora_unet_layers_0_proj_qkv",
+            ["lora_down", "lora_up"],
+        ),
+    ] {
+        let tensors = BTreeMap::from([
+            (format!("{prefix}.{}.weight", parts[0]), down.clone()),
+            (format!("{prefix}.{}.weight", parts[1]), up.clone()),
+        ]);
+        close(&run(name, tensors, 3), &expected, 1e-5);
+    }
+    // The first factor's rows split evenly over q, k and v, or the three share its rows.
+    for (name, first, second) in [
+        ("lokr-split", wave(3, 4, 0.2), wave(16, 4, 0.5)),
+        ("lokr-window", wave(4, 4, 0.2), wave(12, 4, 0.5)),
+    ] {
+        let expected = run(
+            &format!("{name}-expected"),
+            split(&kron(&first, &second)),
+            3,
+        );
+        let fused = BTreeMap::from([
+            (
+                "diffusion_model.layers.0.proj.qkv.lokr_w1".to_owned(),
+                first,
+            ),
+            (
+                "diffusion_model.layers.0.proj.qkv.lokr_w2".to_owned(),
+                second,
+            ),
+        ]);
+        close(&run(name, fused, 3), &expected, 1e-5);
+    }
+    // Modules outside the blocks, each on its own, change the output.
+    let (host, _, _, _) = data(&Device::Cpu, DType::F32);
+    for (path, (output, input)) in host
+        .projection_shapes()
+        .into_iter()
+        .filter(|(path, _)| !path.starts_with("layers."))
+    {
+        let tensors = BTreeMap::from([
+            (
+                format!("diffusion_model.{path}.lora_A.weight"),
+                wave(2, input, 0.3),
+            ),
+            (
+                format!("diffusion_model.{path}.lora_B.weight"),
+                wave(output, 2, 0.9),
+            ),
+        ]);
+        assert_ne!(values(&run(&path, tensors, 1)), values(&bare), "{path}");
+    }
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED tests::training_contract_tests::published_adapter_layouts_match_the_equivalent_projection_loras"
+    );
+}
+
+/// The DMD2 LoRA's PEFT file adapts the blocks and the trunk, and detaches without a trace.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn peft_distillation_lora_attaches_to_blocks_and_trunk() {
+    let (mut host, _, x, context) = data(&Device::Cpu, DType::BF16);
+    let bare = generation(&host, &x, &context);
+    let mut map = HashMap::new();
+    for (path, (output, input)) in host.projection_shapes() {
+        if path == "final_linear_video" {
+            continue;
+        }
+        for (factor, value, shape) in [("lora_A", 0.05, (2, input)), ("lora_B", 0.1, (output, 2))] {
+            map.insert(
+                format!("base_model.model.{path}.{factor}.weight"),
+                Tensor::full(value, shape, &Device::Cpu)
+                    .unwrap()
+                    .to_dtype(DType::BF16)
+                    .unwrap(),
+            );
+        }
+    }
+    let full = Weights::from_map(map.clone());
+    host.attach_low_rank(&full).unwrap();
+    host.keep_low_rank_in_base_dtype();
+    let adapted = __model_proof_output!(generation(&host, &x, &context).contiguous()).unwrap();
+    assert_ne!(values(&adapted), values(&bare));
+    host.detach_low_rank();
+    close(&generation(&host, &x, &context), &bare, 0.);
+    // The trunk factors matter on their own.
+    map.retain(|key, _| key.contains(".layers."));
+    host.attach_low_rank(&Weights::from_map(map)).unwrap();
+    host.keep_low_rank_in_base_dtype();
+    assert_ne!(values(&generation(&host, &x, &context)), values(&adapted));
+    #[cfg(feature = "model-inference-proof")]
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED tests::training_contract_tests::peft_distillation_lora_attaches_to_blocks_and_trunk"
+    );
 }
 
 /// A scaled finite coefficient does not make the pre-scale FP32 GEMMs finite.

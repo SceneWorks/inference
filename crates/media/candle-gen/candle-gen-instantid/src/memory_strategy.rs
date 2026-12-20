@@ -77,7 +77,9 @@ fn face_stack_bytes(dir: &Path) -> gen_core::Result<u64> {
 /// declared in `overlay_bytes` (the aggregate this contract's
 /// [`MemoryFormulaVariable::OverlayBytes`] makes load-bearing) rather than folded into the three
 /// base-model fields. User LoRA/LoKr adapters are folded onto the UNet at load and therefore add no
-/// resident bytes of their own.
+/// resident bytes of their own on the dense fold. Packed adapters retain additive residuals
+/// priced through the shared SDXL adapter formula. Control overlays are priced from the
+/// same dense source and native GGML fold as the model loader.
 ///
 /// OpenPose and the face stack are priced **because the served generator holds them**:
 /// `InstantId::with_openpose` loads a second full SDXL ControlNet through the same
@@ -87,22 +89,39 @@ fn face_stack_bytes(dir: &Path) -> gen_core::Result<u64> {
 /// networks, which is exactly the defect class E1 excludes. A composition that attaches neither
 /// leaves both `None` and pays nothing.
 pub fn asset_facts(paths: &InstantIdPaths) -> gen_core::Result<MemoryAssetFacts> {
-    let conditioning = component_bytes(&paths.sdxl_base.join("text_encoder"))?
-        .saturating_add(component_bytes(&paths.sdxl_base.join("text_encoder_2"))?);
-    let transformer = component_bytes(&paths.sdxl_base.join("unet"))?;
+    asset_facts_for_tier(paths, resolved_backbone_tier(&paths.sdxl_base)?)
+}
+
+pub(crate) fn asset_facts_for_tier(
+    paths: &InstantIdPaths,
+    tier: MemoryNumericTier,
+) -> gen_core::Result<MemoryAssetFacts> {
+    let (conditioning, transformer) =
+        candle_gen_sdxl::snapshot_backbone_resident_bytes(&paths.sdxl_base, tier)?;
     let decoder = component_bytes(source_path(paths.sdxl.vae_fp16_fix()))?;
-    let overlay = component_bytes(source_path(&paths.identitynet))?
+    let overlay = candle_gen_sdxl::controlnet_resident_bytes(&paths.identitynet, tier.quant)?
         .saturating_add(component_bytes(&paths.ip_adapter)?)
         .saturating_add(
-            gen_core::adapter_stack_resident_bytes(&paths.adapters, AdapterResidencyMode::Folded)
-                .ok_or_else(|| {
+            gen_core::adapter_stack_upcast_resident_bytes(
+                &paths.adapters,
+                if tier.quant.is_some() {
+                    AdapterResidencyMode::Additive
+                } else {
+                    AdapterResidencyMode::Folded
+                },
+                FLOAT_WIDTH,
+                gen_core::UpcastLoraCopy::PerForward,
+            )
+            .ok_or_else(|| {
                 gen_core::Error::Unsupported(
                     "instantid: every resident adapter must have an exact non-zero size".into(),
                 )
             })?,
         );
     let overlay = match &paths.openpose {
-        Some(source) => overlay.saturating_add(component_bytes(source_path(source))?),
+        Some(source) => overlay.saturating_add(candle_gen_sdxl::controlnet_resident_bytes(
+            source, tier.quant,
+        )?),
         None => overlay,
     };
     let overlay = match &paths.face_dir {
@@ -147,7 +166,18 @@ pub fn provider_contract_for_paths_with_load_shape(
     offload_policy: OffloadPolicy,
     load_shape: LoadShape,
 ) -> gen_core::Result<MemoryProviderContract> {
+    let tier = resolved_backbone_tier(&paths.sdxl_base)?;
+    provider_contract_for_resolved_tier(paths, tier, offload_policy, load_shape)
+}
+
+pub(crate) fn provider_contract_for_resolved_tier(
+    paths: &InstantIdPaths,
+    tier: MemoryNumericTier,
+    offload_policy: OffloadPolicy,
+    load_shape: LoadShape,
+) -> gen_core::Result<MemoryProviderContract> {
     let mut spec = LoadSpec::new(WeightsSource::Dir(paths.sdxl_base.clone()));
+    spec.quantize = tier.quant;
     spec.offload_policy = offload_policy;
     spec.load_shape = load_shape;
     spec.adapters = paths.adapters.clone();
@@ -155,7 +185,7 @@ pub fn provider_contract_for_paths_with_load_shape(
         &spec,
         RouteMemoryDerivationMode::Production,
         RouteMemoryRuntimeFacts {
-            asset_facts: asset_facts(paths)?,
+            asset_facts: asset_facts_for_tier(paths, tier)?,
             architecture_facts_override: Some(architecture_facts(paths)),
             ..Default::default()
         },
@@ -238,7 +268,7 @@ const INSTANTID_FORMULA_VARIABLES: &[MemoryFormulaVariable] = &[
 pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
     RouteMemoryContractSpec {
         resident_only: false,
-        surface_universe: RouteMemorySurfaceUniverse::Bf16Only,
+        surface_universe: RouteMemorySurfaceUniverse::StandardCandle,
         backend: RouteMemoryBackendSpec::CANDLE_STAGED,
         staged_residency: RouteStagedResidencyMode::Unconditional,
         synchronized_phase_release: RouteSynchronizedPhaseRelease::Always,
@@ -291,7 +321,7 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
             require_dir_in_weights_free: false,
             require_dir_in_production: false,
             required_precision: None,
-            validate_supported_quants_from_weight_plan: false,
+            validate_supported_quants_from_weight_plan: true,
             allow_adapters: true,
             allow_control: RouteControlOverlayRule::AllowOptional,
             allow_extra_controls: true,
@@ -307,13 +337,25 @@ pub(crate) fn memory_contract_spec() -> RouteMemoryContractSpec {
 }
 
 pub fn provider_contract() -> MemoryProviderContract {
+    provider_contract_for_tier(resolved_numeric_tier())
+}
+
+pub fn provider_contract_for_tier(tier: MemoryNumericTier) -> MemoryProviderContract {
+    let mut spec = LoadSpec::new(WeightsSource::Dir(
+        "/__sceneworks_memory_contract_surface__".into(),
+    ));
+    spec.quantize = tier.quant;
     crate::registry::route_instantid()
-        .weights_free_memory_contract(&LoadSpec::new(WeightsSource::Dir(
-            "/__sceneworks_memory_contract_surface__".into(),
-        )))
+        .weights_free_memory_contract(&spec)
         .expect("instantid weights-free route contract derivation is infallible")
 }
 
+/// Resolve the selected tier from all three real SDXL configuration files and tensor headers.
+pub fn resolved_backbone_tier(root: &Path) -> gen_core::Result<MemoryNumericTier> {
+    candle_gen_sdxl::resolved_numeric_tier(&LoadSpec::new(WeightsSource::Dir(root.to_owned())))
+}
+
+/// Dense catalog tier retained for existing callers.
 pub const fn resolved_numeric_tier() -> MemoryNumericTier {
     MemoryNumericTier {
         // `Bf16` is gen-core's dense-default sentinel; InstantID materializes fp16 weights.
@@ -325,6 +367,7 @@ pub const fn resolved_numeric_tier() -> MemoryNumericTier {
 
 pub fn safety_check(
     contract: &MemoryProviderContract,
+    tier: MemoryNumericTier,
     identity: &InstantIdMemoryIdentity,
     context: &MemoryRunContext,
 ) -> MemorySafetyDecision {
@@ -345,12 +388,7 @@ pub fn safety_check(
         }
         Ok(())
     };
-    gen_core::standard_memory_strategy_safety_check(
-        contract,
-        context,
-        Some(resolved_numeric_tier()),
-        Some(&route),
-    )
+    gen_core::standard_memory_strategy_safety_check(contract, context, Some(tier), Some(&route))
 }
 
 pub fn validate_context(
@@ -358,7 +396,16 @@ pub fn validate_context(
     identity: &InstantIdMemoryIdentity,
     context: &MemoryRunContext,
 ) -> gen_core::Result<()> {
-    candle_gen::request_scope::admit(safety_check(contract, identity, context))
+    validate_context_for_tier(contract, resolved_numeric_tier(), identity, context)
+}
+
+pub fn validate_context_for_tier(
+    contract: &MemoryProviderContract,
+    tier: MemoryNumericTier,
+    identity: &InstantIdMemoryIdentity,
+    context: &MemoryRunContext,
+) -> gen_core::Result<()> {
+    candle_gen::request_scope::admit(safety_check(contract, tier, identity, context))
 }
 
 #[cfg(test)]
@@ -460,18 +507,18 @@ pub(crate) mod tests {
         .unwrap();
         context.evidence_revision = REQUEST_EVIDENCE_REVISION.into();
         assert_eq!(
-            safety_check(&contract, &identity, &context),
+            safety_check(&contract, resolved_numeric_tier(), &identity, &context),
             MemorySafetyDecision::Accept
         );
         context.evidence_revision = "borrowed-sdxl-evidence".into();
         assert!(matches!(
-            safety_check(&contract, &identity, &context),
+            safety_check(&contract, resolved_numeric_tier(), &identity, &context),
             MemorySafetyDecision::Reject { .. }
         ));
         context.evidence_revision = REQUEST_EVIDENCE_REVISION.into();
         context.overlay = Some("instantid-v1/identity/a2/p1/r1/artifacts-a".into());
         assert!(matches!(
-            safety_check(&contract, &identity, &context),
+            safety_check(&contract, resolved_numeric_tier(), &identity, &context),
             MemorySafetyDecision::Reject { .. }
         ));
     }
@@ -506,9 +553,12 @@ pub(crate) mod tests {
             // here rather than pinned to a literal.
             (rows as u64) * (columns as u64) * FLOAT_WIDTH
         };
-        let conditioning = write("sdxl/text_encoder/model.safetensors", 16, 8)
-            + write("sdxl/text_encoder_2/model.safetensors", 12, 8);
-        let transformer = write("sdxl/unet/diffusion_pytorch_model.safetensors", 64, 32);
+        let conditioning = write("sdxl/text_encoder/model.fp16.safetensors", 16, 8)
+            + write("sdxl/text_encoder_2/model.fp16.safetensors", 12, 8);
+        let transformer = write("sdxl/unet/diffusion_pytorch_model.fp16.safetensors", 64, 32);
+        for component in ["unet", "text_encoder", "text_encoder_2"] {
+            std::fs::write(root.join("sdxl").join(component).join("config.json"), b"{}").unwrap();
+        }
         let decoder = write("vae/diffusion_pytorch_model.safetensors", 4, 2);
         let overlay = write("identitynet/diffusion_pytorch_model.safetensors", 24, 16)
             + write("ip-adapter.safetensors", 6, 4);
@@ -526,6 +576,133 @@ pub(crate) mod tests {
             face_dir: None,
         };
         (paths, conditioning, transformer, decoder, overlay)
+    }
+
+    #[test]
+    fn packed_tiers_bind_actual_headers_and_native_resident_bytes() {
+        use candle_gen::candle_core::{DType, Device, Tensor};
+        use gen_core::{MemoryBehaviorRoute, MemoryStrategy, Quant};
+        use std::collections::HashMap;
+
+        for (bits, quant, packed_block_bytes, folded_block_bytes) in
+            [(4, Quant::Q4, 20, 18), (8, Quant::Q8, 34, 34)]
+        {
+            let temp = tempfile::tempdir().unwrap();
+            let (paths, _, _, decoder, _) = priced_paths(&temp);
+            for (component, file) in [
+                ("unet", "diffusion_pytorch_model.safetensors"),
+                ("text_encoder", "model.safetensors"),
+                ("text_encoder_2", "model.safetensors"),
+            ] {
+                let dir = paths.sdxl_base.join(component);
+                std::fs::write(
+                    dir.join("config.json"),
+                    format!(r#"{{"quantization":{{"bits":{bits},"group_size":64}}}}"#),
+                )
+                .unwrap();
+                let tensors = HashMap::from([
+                    (
+                        "linear.weight".to_owned(),
+                        Tensor::zeros((2, bits * 2), DType::U32, &Device::Cpu).unwrap(),
+                    ),
+                    (
+                        "linear.scales".to_owned(),
+                        Tensor::ones((2, 1), DType::F16, &Device::Cpu).unwrap(),
+                    ),
+                    (
+                        "linear.biases".to_owned(),
+                        Tensor::zeros((2, 1), DType::F16, &Device::Cpu).unwrap(),
+                    ),
+                    (
+                        "conv.weight".to_owned(),
+                        Tensor::zeros((2, 2, 1, 1), DType::F16, &Device::Cpu).unwrap(),
+                    ),
+                ]);
+                candle_gen::candle_core::safetensors::save(&tensors, dir.join(file)).unwrap();
+            }
+            let control_tensors = HashMap::from([
+                (
+                    "time_embedding.linear_1.weight".to_owned(),
+                    Tensor::zeros((2, 64), DType::F16, &Device::Cpu).unwrap(),
+                ),
+                (
+                    "time_embedding.linear_1.bias".to_owned(),
+                    Tensor::zeros((2,), DType::F16, &Device::Cpu).unwrap(),
+                ),
+                (
+                    "conv_in.weight".to_owned(),
+                    Tensor::zeros((2, 2, 1, 1), DType::F16, &Device::Cpu).unwrap(),
+                ),
+            ]);
+            candle_gen::candle_core::safetensors::save(
+                &control_tensors,
+                source_path(&paths.identitynet).join("diffusion_pytorch_model.safetensors"),
+            )
+            .unwrap();
+            let tier = resolved_backbone_tier(&paths.sdxl_base).unwrap();
+            assert_eq!(tier.quant, Some(quant));
+            let assets = asset_facts(&paths).unwrap();
+            let backbone_component = 4 * packed_block_bytes + 8;
+            assert_eq!(assets.transformer_bytes, backbone_component);
+            assert_eq!(assets.conditioning_bytes, 2 * backbone_component);
+            assert_eq!(assets.decoder_bytes, decoder);
+            assert_eq!(
+                assets.overlay_bytes,
+                4 * folded_block_bytes + 8 + 8 + 6 * 4 * 2
+            );
+            let identity = InstantIdMemoryIdentity {
+                route: InstantIdRoute::Identity,
+                adapter_count: 0,
+                use_pid: false,
+                face_restore: false,
+                artifact_fingerprint: format!("q{bits}-fixture"),
+            };
+            let contract = provider_contract_for_tier(tier);
+            let mut context = gen_core::standard_memory_behavior_context(
+                &contract,
+                MemoryStrategy::StagedResidency,
+                tier,
+                MemoryBehaviorRoute {
+                    mode: MemoryMode::Other("character_image".into()),
+                    reference_count: 1,
+                    use_pid: false,
+                    has_phases: false,
+                    overlay: Some(identity.overlay_key()),
+                },
+            )
+            .unwrap();
+            context.evidence_revision = REQUEST_EVIDENCE_REVISION.into();
+            assert!(validate_context_for_tier(&contract, tier, &identity, &context).is_ok());
+            assert!(validate_context_for_tier(
+                &contract,
+                resolved_numeric_tier(),
+                &identity,
+                &context
+            )
+            .is_err());
+            #[cfg(not(any(feature = "cuda", feature = "metal")))]
+            assert!(crate::model::InstantId::load_with_memory_context(
+                &paths,
+                identity.clone(),
+                context
+            )
+            .is_ok());
+            // A mislabeled physical tier is rejected even when all component configs agree.
+            for component in ["unet", "text_encoder", "text_encoder_2"] {
+                std::fs::write(
+                    paths.sdxl_base.join(component).join("config.json"),
+                    format!(
+                        r#"{{"quantization":{{"bits":{},"group_size":64}}}}"#,
+                        if bits == 4 { 8 } else { 4 }
+                    ),
+                )
+                .unwrap();
+            }
+            assert!(resolved_backbone_tier(&paths.sdxl_base)
+                .unwrap_err()
+                .to_string()
+                .contains("declared"));
+        }
     }
 
     /// The two auxiliary networks, written as a synthetic tree beside a [`priced_paths`] fixture.

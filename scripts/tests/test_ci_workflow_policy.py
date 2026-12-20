@@ -3811,13 +3811,13 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         for step in [compile, lint]:
             self.assertFalse(step.get("continue-on-error", False))
 
-    def test_windows_cuda_jobs_queue_before_allocating_build_storage(self) -> None:
+    def test_windows_cuda_jobs_check_space_without_a_repo_wide_queue(self) -> None:
         jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
-        queue = {"group": "inference-windows-cuda-build-storage", "queue": "max"}
         for name in ("windows-cuda-check", "windows-cuda"):
             with self.subTest(job=name):
                 job = jobs[name]
-                self.assertEqual(job["concurrency"], queue)
+                # Michael removed the one-at-a-time queue on 2026-12-20: never add it back.
+                self.assertNotIn("concurrency", job)
                 steps = {step.get("name"): index for index, step in enumerate(job["steps"])}
                 admission = steps["Wait for Windows CUDA build space"]
                 cache = steps["Cache Cargo and CUDA objects"]

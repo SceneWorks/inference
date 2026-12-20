@@ -93,6 +93,7 @@ fn encoder_layer_matches_fork() {
         mla: None,
         yarn: None,
         mrope_section: None,
+        uniform_sliding: None,
         gemma4: None,
         quantization_overrides: Default::default(),
         activation_role: ActivationRole::LlmDecode,

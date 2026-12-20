@@ -42,7 +42,11 @@ APPLE_DEV_DIAGNOSTIC = "apple-dev-step-timing"
 WAN_MEMORY_DIAGNOSTIC = "windows-wan-memory"
 WAN_MEMORY_GPU = "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
 Z_TURBO_TIMING_DIAGNOSTIC = "windows-z-image-turbo-step-timing"
+Z_BASE_TIMING_DIAGNOSTIC = "windows-z-image-base-phase-timing"
 Z_TURBO_TIMING_GPU = "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0"
+LTX_CURRENT_STAGE_DIAGNOSTIC = "windows-ltx25-current-stage-timing"
+LTX_CURRENT_STAGE_GPUS = {"distilled": Z_TURBO_TIMING_GPU, "dev": WINDOWS_DEV_GPU}
+Z_TIMING_GPU_CAP_GIB = 64
 PROFILES = {("candle-cuda", "ltx25"): "ltx25_tier2_fixture",
             ("mlx", "ltx25"): "ltx25_tier2_mlx",
             ("candle-cuda", "z-image"): "z_image_tier2_fixture",
@@ -96,10 +100,16 @@ def profile_for(backend, request):
         if (backend, request["profile"], request["variant"], request[binding]) != (
                 "candle-cuda", "wan", "a14b-t2v-candle", WAN_MEMORY_GPU):
             raise ValueError("Wan memory diagnostic requires the registered CUDA A14B T2V route on its exact GPU")
-    elif request.get("diagnostic") == Z_TURBO_TIMING_DIAGNOSTIC:
+    elif request.get("diagnostic") in (Z_TURBO_TIMING_DIAGNOSTIC, Z_BASE_TIMING_DIAGNOSTIC):
+        variant = "turbo" if request["diagnostic"] == Z_TURBO_TIMING_DIAGNOSTIC else "base"
         if (backend, request["profile"], request["variant"], request[binding]) != (
-                "candle-cuda", "z-image", "turbo", Z_TURBO_TIMING_GPU):
-            raise ValueError("Z-Image Turbo timing diagnostic requires its dense CUDA route on the exact GPU")
+                "candle-cuda", "z-image", variant, Z_TURBO_TIMING_GPU):
+            raise ValueError("Z-Image timing diagnostic requires its selected dense CUDA route on the exact GPU")
+    elif request.get("diagnostic") == LTX_CURRENT_STAGE_DIAGNOSTIC:
+        if (backend != "candle-cuda" or request["profile"] != "ltx25"
+                or not isinstance(request["variant"], str)
+                or LTX_CURRENT_STAGE_GPUS.get(request["variant"]) != request[binding]):
+            raise ValueError("current LTX stage diagnostic requires the historical recipe's exact GPU")
     elif diagnostic and (backend, request["profile"], request["variant"], request[binding], request["diagnostic"]) != (
             "candle-cuda", "ltx25", "dev", WINDOWS_DEV_GPU, WINDOWS_DEV_DIAGNOSTIC):
         raise ValueError("Windows Dev memory diagnostic requires the approved Candle LTX Dev CUDA device")
@@ -118,6 +128,26 @@ def terminal_overlay(profile, backend, request, head):
         return partial(profile.overlay, phase_memory=True), {}
     if request.get("diagnostic") == Z_TURBO_TIMING_DIAGNOSTIC:
         return partial(profile.overlay, step_timing=True), {}
+    if request.get("diagnostic") == LTX_CURRENT_STAGE_DIAGNOSTIC:
+        repair = (profile.dev_loader_sources(lambda path: subprocess.check_output(
+            ["git", "show", f"{WINDOWS_DEV_REPAIR}:{path}"], cwd=ROOT, timeout=30))
+            if request["variant"] == "dev" else None)
+        provenance = {"current_source_diagnostic": {
+            "scope": "historical baseline versus the reviewed current native route, including intervening source changes",
+            "current_source_sha256": profile.CURRENT_DIAGNOSTIC_SOURCE,
+        }}
+        if repair is not None:
+            provenance["baseline_loader_repair"] = {
+                "scope": "the same frozen historical Dev baseline repair",
+                "source_revision": WINDOWS_DEV_REPAIR,
+                "shared_source_sha256": source_pair.overlay_identity(repair),
+            }
+
+        def overlay(read, arm, backend, binary):
+            return profile.overlay(read, arm, backend, binary, dev_loader=repair,
+                                   current_candidate=arm == "head")
+
+        return overlay, provenance
     if (backend, request["profile"], request["variant"]) != ("candle-cuda", "ltx25", "dev"):
         return profile.overlay, {}
     diagnostic = request.get("diagnostic") == WINDOWS_DEV_DIAGNOSTIC
@@ -144,7 +174,8 @@ def sample_schedule(request):
     return {WINDOWS_DEV_DIAGNOSTIC: DIAGNOSTIC_SAMPLES,
             APPLE_DEV_DIAGNOSTIC: APPLE_DIAGNOSTIC_SAMPLES,
             WAN_MEMORY_DIAGNOSTIC: WAN_MEMORY_SAMPLES,
-            Z_TURBO_TIMING_DIAGNOSTIC: OPPOSITE_ORDER_SAMPLES}.get(request.get("diagnostic"), SAMPLES)
+            Z_TURBO_TIMING_DIAGNOSTIC: OPPOSITE_ORDER_SAMPLES,
+            Z_BASE_TIMING_DIAGNOSTIC: OPPOSITE_ORDER_SAMPLES}.get(request.get("diagnostic"), SAMPLES)
 
 
 def plan(backend, request, head):
@@ -159,6 +190,16 @@ def plan(backend, request, head):
         del policy["cudaDeviceUuid"]
     if WINDOWS_DEV_PROCESS_CAP_REQUEST in request:
         policy["childFootprintCapBytes"] = WINDOWS_DEV_PROCESS_CAP_GIB * 1024**3
+    if request.get("diagnostic") == LTX_CURRENT_STAGE_DIAGNOSTIC and request["variant"] == "dev":
+        policy["childFootprintCapBytes"] = WINDOWS_DEV_PROCESS_CAP_GIB * 1024**3
+        # The original exact Dev pair exceeded 88 GiB by 303,038,464 bytes
+        # while the named device retained its 4 GiB free reserve. Keep that reserve
+        # and every attribution/lease check; expand only this diagnostic test cap.
+        policy["childGpuCapBytes"] = 88 * 1024**3 + 512 * 1024**2
+    if request.get("diagnostic") in (Z_TURBO_TIMING_DIAGNOSTIC, Z_BASE_TIMING_DIAGNOSTIC):
+        # Actual WDDM global-used growth exceeded the original 34 GiB test cap
+        # in both variants. Keep the physical free-memory reserve and attribution checks.
+        policy["childGpuCapBytes"] = Z_TIMING_GPU_CAP_GIB * 1024**3
     with TemporaryDirectory(prefix="sga-terminal-policy-") as directory:
         checked_policy = Path(directory) / "policy.json"
         proof.write_json(checked_policy, planned_card_policy(policy))
@@ -193,6 +234,18 @@ def plan(backend, request, head):
             "steps": "each Euler prediction and update, delimited by consecutive progress callbacks",
             "stream": "CUDA events on the latent stream, which can include idle time between enqueues",
             "host": "wall time between callbacks and through final enqueue, including any waits, plus the existing barriers",
+            "fidelity": "same-arm RGB identity and identical native plan; report cross-arm RGB differences",
+        }
+    elif request.get("diagnostic") == Z_BASE_TIMING_DIAGNOSTIC:
+        profile_contract["diagnostic_measurement"] = {
+            "phases": "provider load, before synchronized denoise, denoise, after denoise and decode",
+            "fidelity": "same-arm RGB identity and identical native plan; report cross-arm RGB differences",
+        }
+    elif request.get("diagnostic") == LTX_CURRENT_STAGE_DIAGNOSTIC:
+        profile_contract["diagnostic_measurement"] = {
+            "stages": "synchronized first and refinement denoise spans, plus full request latency",
+            "repeatability": "six alternating opposite-order pairs after both warmups; same-arm output identity required",
+            "scope": "unscored current source comparison; differences cannot be attributed to a single change",
         }
     return {"protocol": SELECTION, "schema": 1, "runner": runner, "backend": backend,
             "asset_setup": "sga-terminal-comparison", "request": request, "policy": policy,
@@ -253,6 +306,8 @@ def read_sample(name, directory, profile, contract, *, upload=False):
     req = contract["request"]
     options = {"step_timing": True} if req.get("diagnostic") in (
         APPLE_DEV_DIAGNOSTIC, Z_TURBO_TIMING_DIAGNOSTIC) else {}
+    if req.get("diagnostic") == Z_BASE_TIMING_DIAGNOSTIC:
+        options["phase_timing"] = True
     stdout = file("stdout.log").read_text(encoding="utf-8")
     readback = profile.observe(stdout, file("result.json"),
                                req[DEVICE_KEY[contract["backend"]]], req["variant"], **options)
@@ -308,17 +363,58 @@ def summarize_wan_memory(samples, preflight):
                         for name, row in samples.items()}}
 
 
-def summarize_z_turbo_timing(samples, preflight):
+def summarize_z_timing(samples, preflight, *, step_timing=False):
     if list(samples) != [name for name, _ in OPPOSITE_ORDER_SAMPLES]:
-        raise ValueError("Z-Image Turbo timing diagnostic requires both warmups and both opposite-order pairs")
-    return {"fidelity": paired_reference(samples, preflight)["identity"],
-            "samples": {name: {"timing": row["timing"], "peaks": row["peaks"], "denoise": row["step_timings"]}
+        raise ValueError("Z-Image timing diagnostic requires both warmups and both opposite-order pairs")
+    reference = samples["warmup-base"]
+    identities = {arm: samples[f"warmup-{arm}"]["identity"] for arm in ARMS}
+    metadata = {key: value for key, value in reference["identity"].items() if key != "rgb_sha256"}
+    for name, arm in OPPOSITE_ORDER_SAMPLES:
+        row = samples[name]
+        identity = row["identity"]
+        # Timing comparison across different revisions is diagnostic only. Repeats
+        # of the SAME binary must still reproduce exactly, and the render plan
+        # and all other execution identity must match across both arms.
+        if identity != identities[arm] or not isinstance(identity.get("rgb_sha256"), str):
+            raise ValueError("Z-Image same-binary output differed across repetitions")
+        if ({key: value for key, value in identity.items() if key != "rgb_sha256"} != metadata
+                or row["timing"].keys() != reference["timing"].keys()
+                or row["peaks"].keys() != reference["peaks"].keys()
+                or "e2e_ns" not in row["timing"]
+                or identity.get("plan") != preflight):
+            raise ValueError("Z-Image timing diagnostic changed its plan or metric surface")
+    return {"fidelity": {
+                "arms": identities,
+                "same_arm_rgb_match": True,
+                "cross_arm_rgb_match": identities["base"]["rgb_sha256"] == identities["head"]["rgb_sha256"],
+            },
+            "samples": {name: {"timing": row["timing"], "peaks": row["peaks"],
+                               **({"denoise": row["step_timings"]} if step_timing else {})}
+                        for name, row in samples.items()}}
+
+
+def summarize_z_turbo_timing(samples, preflight):
+    return summarize_z_timing(samples, preflight, step_timing=True)
+
+
+def summarize_ltx_current_stage(samples, _preflight):
+    if list(samples) != [name for name, _ in SAMPLES]:
+        raise ValueError("current LTX diagnostic requires both warmups and all six alternating pairs")
+    identities = {arm: samples[f"warmup-{arm}"]["identity"] for arm in ARMS}
+    for name, arm in SAMPLES:
+        if samples[name]["identity"] != identities[arm]:
+            raise ValueError("current LTX same-binary decoded output differed across repeats")
+    return {"fidelity": {"same_arm_exact": True, "cross_arm_exact": identities["base"] == identities["head"],
+                         "base": identities["base"], "head": identities["head"]},
+            "samples": {name: {"timing": row["timing"], "peaks": row["peaks"]}
                         for name, row in samples.items()}}
 
 
 PAIRED_DIAGNOSTICS = {APPLE_DEV_DIAGNOSTIC: summarize_apple_diagnostic,
                       WAN_MEMORY_DIAGNOSTIC: summarize_wan_memory,
-                      Z_TURBO_TIMING_DIAGNOSTIC: summarize_z_turbo_timing}
+                      Z_TURBO_TIMING_DIAGNOSTIC: summarize_z_turbo_timing,
+                      Z_BASE_TIMING_DIAGNOSTIC: summarize_z_timing,
+                      LTX_CURRENT_STAGE_DIAGNOSTIC: summarize_ltx_current_stage}
 
 
 def require_sm120(uuid):
@@ -460,6 +556,9 @@ def execute(args, contract, profile):
             policy, ran = bound["policy"], bound["ran"]
             receipt["physical_claim"] = claim
             options = {"retain_windows_footprint": True} if diagnostic == WAN_MEMORY_DIAGNOSTIC else {}
+            live_pool = getattr(profile, "LIVE_CUDA_POOL_PROOF", None)
+            if cuda and live_pool is not None:
+                options["cuda_pool_proof_name"] = live_pool
             for name, arm in samples:
                 binary, arm_env = executables[arm]
                 run = work / name
@@ -473,7 +572,10 @@ def execute(args, contract, profile):
                     observations[name] = read_sample(name, run, profile, ran)
                 finally:
                     unverified = () if name in observations else profile_artifacts
-                    receipt["files"].update(collect_sample(name, run, limits, artifact, work, skip=unverified))
+                    retained = limits
+                    if name not in observations and cuda and live_pool is not None:
+                        retained = {**limits, live_pool: limits["cuda-pool.json"]}
+                    receipt["files"].update(collect_sample(name, run, retained, artifact, work, skip=unverified))
         if (claim.get("post_execution_verified") is not True
                 or profile.staged_assets(variant, model_hub, stage=False) != (snapshot, receipt["assets"])):
             raise ValueError("terminal physical release or staged model asset identity changed")
@@ -519,6 +621,12 @@ def verify(args, contract, profile):
     limits = sample_limits(profile, contract["policy"])
     samples = sample_schedule(contract["request"])
     allowed = {f"{name}.{leaf}": cap for name, _ in samples for leaf, cap in limits.items()}
+    live_pool = getattr(profile, "LIVE_CUDA_POOL_PROOF", None)
+    if (live_pool is not None and "cuda-pool.json" in limits
+            and not receipt["accepted"] and receipt.get("diagnostic_completed") is not True):
+        # A failed child may have published the still-live marker but not archived it. Keep it
+        # separately named for diagnosis; it never satisfies the completed sample's final proof.
+        allowed.update({f"{name}.{live_pool}": limits["cuda-pool.json"] for name, _ in samples})
     if {item.name for item in args.output.iterdir()} != {"receipt.json", *receipt["files"]}:
         raise ValueError("unexpected terminal upload files")
     for name, item in receipt["files"].items():

@@ -16,7 +16,7 @@ ChatGLM3 ships only a **slow** SentencePiece tokenizer (`tokenizer/tokenizer.mod
     attention_mask / position_ids — the byte-identical gate for the Rust `KolorsTokenizer`.
 
 Run (fork venv with transformers + sentencepiece):
-    ~/repos/mflux/.venv-0312/bin/python tools/build_kolors_tokenizer.py
+    $MFLUX_REPO/.venv-0312/bin/python tools/build_kolors_tokenizer.py
 """
 
 import glob

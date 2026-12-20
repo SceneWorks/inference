@@ -265,7 +265,8 @@ mod tests {
             | MossImageAcceleration::Turbo4Bf16
             | MossImageAcceleration::Turbo4Fp32
             | MossImageAcceleration::Turbo8Bf16
-            | MossImageAcceleration::Turbo8Fp32 => (),
+            | MossImageAcceleration::Turbo8Fp32
+            | MossImageAcceleration::Dmd2Bf16 => (),
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => paths.extend([
                 (
                     MossImageAssetRole::DmdTime,
@@ -290,7 +291,7 @@ mod tests {
                 ));
             }
         }
-        let lora = mode.unmerged_lora();
+        let lora = mode.unmerged_lora(r.variant);
         paths.extend(lora.map(|lora| (MossImageAssetRole::DmdLora, lora.relative_path.into())));
         let assets = paths
             .into_iter()
@@ -324,6 +325,7 @@ mod tests {
             | MossImageAcceleration::Turbo8Fp32 => MossImageSamplingReceipt::Euler {
                 sigmas: moss_image_schedule(r.steps, r.shift, r.training_shift).unwrap(),
             },
+            MossImageAcceleration::Dmd2Bf16 => r.ordinary_sampling_receipt().unwrap(),
             _ => MossImageSamplingReceipt::Dmd {
                 step_codes: vec![0.5; r.steps as usize],
                 mix_matrix_sha256: "b".repeat(64),
@@ -365,7 +367,7 @@ mod tests {
             component_dtypes.insert("lora_residual".into(), MossImageDtype::F32);
             adapter_reports.push(gen_core::AdapterApplyReport {
                 adapter_path: "/not/a/model".into(),
-                applied: 252,
+                applied: mode.unmerged_lora_targets(),
                 skipped: vec![],
             });
             if mode.is_full_fp32() {
@@ -423,10 +425,11 @@ mod tests {
             MossImageExecutionDevice::Cuda,
             MossImageExecutionDevice::Mlx,
         ] {
-            for (mode, steps) in [
-                (MossImageAcceleration::Turbo4Bf16, 4),
-                (MossImageAcceleration::Turbo8Bf16, 8),
-                (MossImageAcceleration::Turbo8Fp32, 8),
+            for (mode, steps, solver) in [
+                (MossImageAcceleration::Turbo4Bf16, 4, "euler"),
+                (MossImageAcceleration::Turbo8Bf16, 8, "euler"),
+                (MossImageAcceleration::Turbo8Fp32, 8, "euler"),
+                (MossImageAcceleration::Dmd2Bf16, 8, "lcm"),
             ] {
                 let report = receipt(mode, device);
                 let backend = if device == MossImageExecutionDevice::Mlx {
@@ -440,7 +443,7 @@ mod tests {
                 else {
                     panic!("sampling facts")
                 };
-                assert_eq!(sampling["solver"], "euler");
+                assert_eq!(sampling["solver"], solver);
                 assert_eq!(sampling["steps"], steps);
                 assert!(report
                     .data()

@@ -96,10 +96,8 @@ pub enum Architecture {
     ChatGlm3,
 }
 
-/// Which attention flavour a decoder layer runs — Gemma 4's `layer_types` entries.
-///
-/// Every architecture before Gemma 4 is uniform (one shape for all layers), which is
-/// [`LayerAttentionType::Full`] for the whole stack.
+/// Which attention flavour a decoder layer runs. Gemma 2 and windowed Mistral share a
+/// uniform RoPE schedule with other Llama-shaped decoders but may restrict visible keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerAttentionType {
     /// `sliding_attention`: the layer only attends the `sliding_window` most recent keys.
@@ -124,6 +122,128 @@ impl LayerAttentionType {
             "full_attention" => Some(LayerAttentionType::Full),
             _ => None,
         }
+    }
+}
+
+/// The explicit theta in modern uniform-RoPE config spelling. Older `rope_theta` remains
+/// authoritative, and per-layer Gemma 3/4 or Qwen-VL schedules use their existing parsers.
+pub fn uniform_rope_theta(v: &Value, architecture: Architecture) -> Option<f32> {
+    if !matches!(architecture, Architecture::Gemma2 | Architecture::Llama) {
+        return None;
+    }
+    v.get("rope_parameters")?
+        .get("rope_theta")?
+        .as_f64()
+        .map(|theta| theta as f32)
+}
+
+/// Sliding-window policy for decoders whose rope and projection shapes are uniform.
+/// Gemma 2 alternates local and global attention; Mistral's windowed variant uses local
+/// attention on every layer. An explicit upstream `layer_types` schedule wins when supplied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UniformSlidingAttention {
+    window: i32,
+    layer_types: Vec<LayerAttentionType>,
+}
+
+impl UniformSlidingAttention {
+    pub fn gemma2(num_layers: usize) -> Self {
+        Self::default_schedule(4096, num_layers, true)
+    }
+
+    fn default_schedule(window: i32, num_layers: usize, alternating: bool) -> Self {
+        let layer_types = (0..num_layers)
+            .map(|i| {
+                if !alternating || i % 2 == 0 {
+                    LayerAttentionType::Sliding
+                } else {
+                    LayerAttentionType::Full
+                }
+            })
+            .collect();
+        Self {
+            window,
+            layer_types,
+        }
+    }
+
+    pub fn from_json(
+        v: &Value,
+        architecture: Architecture,
+        num_layers: usize,
+    ) -> Result<Option<Self>, ModelConfigError> {
+        let gemma2 = architecture == Architecture::Gemma2;
+        // Mistral and Llama share a decoder shape. llama.cpp also labels windowed Mistral
+        // GGUFs "llama", so a positive window in either declared Llama-shaped config is
+        // authoritative. Do not apply Mistral's schedule to other architecture aliases.
+        let llama_shaped = architecture == Architecture::Llama
+            && (v
+                .get("model_type")
+                .and_then(Value::as_str)
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case("mistral") || name.eq_ignore_ascii_case("llama")
+                })
+                || v.get("architectures")
+                    .and_then(Value::as_array)
+                    .is_some_and(|names| {
+                        names.iter().any(|name| {
+                            name.as_str().is_some_and(|name| {
+                                name.eq_ignore_ascii_case("MistralForCausalLM")
+                                    || name.eq_ignore_ascii_case("LlamaForCausalLM")
+                            })
+                        })
+                    }));
+        if !gemma2 && !llama_shaped {
+            return Ok(None);
+        }
+        let window = match v.get("sliding_window") {
+            None if gemma2 => 4096,
+            None | Some(Value::Null) => return Ok(None),
+            Some(window) => window
+                .as_i64()
+                .and_then(|n| i32::try_from(n).ok())
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    ModelConfigError::Config(
+                        "sliding_window must be a positive integer or null".into(),
+                    )
+                })?,
+        };
+        let Some(types) = v.get("layer_types").filter(|value| !value.is_null()) else {
+            return Ok(Some(Self::default_schedule(window, num_layers, gemma2)));
+        };
+        let layer_types = types
+            .as_array()
+            .filter(|types| types.len() == num_layers)
+            .ok_or_else(|| {
+                ModelConfigError::Config(
+                    "layer_types must contain one entry per decoder layer".into(),
+                )
+            })?
+            .iter()
+            .map(|kind| {
+                kind.as_str()
+                    .and_then(LayerAttentionType::parse)
+                    .ok_or_else(|| {
+                        ModelConfigError::Config("unsupported sliding attention layer type".into())
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(Self {
+            window,
+            layer_types,
+        }))
+    }
+
+    pub fn layer_type(&self, index: usize) -> LayerAttentionType {
+        self.layer_types
+            .get(index)
+            .copied()
+            .unwrap_or(LayerAttentionType::Full)
+    }
+
+    pub fn layer_window(&self, index: usize) -> Option<i32> {
+        (self.layer_type(index) == LayerAttentionType::Sliding).then_some(self.window)
     }
 }
 
@@ -1170,6 +1290,53 @@ pub fn mrope_section(v: &Value) -> Option<[i32; 3]> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn uniform_sliding_schedules_respect_explicit_source_config() {
+        let default = UniformSlidingAttention::from_json(&json!({}), Architecture::Gemma2, 4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (0..4).map(|i| default.layer_window(i)).collect::<Vec<_>>(),
+            [Some(4096), None, Some(4096), None]
+        );
+        let explicit =
+            json!({"sliding_window": 8, "layer_types": ["full_attention", "sliding_attention"]});
+        let mask = UniformSlidingAttention::from_json(&explicit, Architecture::Gemma2, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            [mask.layer_window(0), mask.layer_window(1)],
+            [None, Some(8)]
+        );
+        let mistral = json!({"model_type": "mistral", "sliding_window": 4});
+        let mask = UniformSlidingAttention::from_json(&mistral, Architecture::Llama, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!([mask.layer_window(0), mask.layer_window(1)], [Some(4); 2]);
+        let no_window = json!({"model_type": "mistral", "sliding_window": null});
+        assert!(
+            UniformSlidingAttention::from_json(&no_window, Architecture::Llama, 2)
+                .unwrap()
+                .is_none()
+        );
+        let qwen = json!({"model_type": "qwen2", "sliding_window": 4, "use_sliding_window": false});
+        assert!(
+            UniformSlidingAttention::from_json(&qwen, Architecture::Llama, 2)
+                .unwrap()
+                .is_none()
+        );
+        let invalid = json!({"model_type": "mistral", "sliding_window": -1});
+        assert!(UniformSlidingAttention::from_json(&invalid, Architecture::Llama, 2).is_err());
+        assert!(UniformSlidingAttention::from_json(&explicit, Architecture::Gemma2, 3).is_err());
+        assert_eq!(
+            uniform_rope_theta(
+                &json!({"rope_parameters": {"rope_theta": 10000}}),
+                Architecture::Gemma2
+            ),
+            Some(10000.0)
+        );
+    }
 
     /// sc-27255: a VLM wrapper dispatches on its nested decoder (the MLX rule both engines now
     /// share), and a nested block that names no decoder falls back to the top level.

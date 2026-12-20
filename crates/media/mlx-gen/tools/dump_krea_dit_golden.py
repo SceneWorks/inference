@@ -14,7 +14,7 @@ under `in.*`, reference output under `out.*`):
 plus `rope_golden` (the reference RoPE cos/sin for the DiT positions, to localize the #1 parity risk).
 
 Run from a torch venv (CPU is fine — the CUDNN-only SDPA + `torch.compile` are monkeypatched out):
-    ~/Repos/mflux/.venv/bin/python tools/dump_krea_dit_golden.py
+    $MFLUX_REPO/.venv/bin/python tools/dump_krea_dit_golden.py
 """
 
 from __future__ import annotations

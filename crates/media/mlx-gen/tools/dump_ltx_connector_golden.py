@@ -38,9 +38,9 @@ the three divergences reproduces the PREVIOUS (un-patched) fixture to 1.9e-4 —
 below are the complete semantic delta.
 
 Run (mflux venv + mlx_video source):
-    MLX_VIDEO_SRC=~/.cache/uv/archive-v0/DtG1XO51ABFxUGHg \
+    MLX_VIDEO_SRC=$UV_CACHE_DIR/archive-v0/DtG1XO51ABFxUGHg \
     LTX_EROS_DIR=<LTX-2.3 tier dir with connector.safetensors + embedded_config.json> \
-      ~/Repos/mflux/.venv/bin/python tools/dump_ltx_connector_golden.py
+      $MFLUX_REPO/.venv/bin/python tools/dump_ltx_connector_golden.py
 Output (committed): mlx-gen-ltx/tests/fixtures/ltx_connector_golden.safetensors
 
 Cross-check (torch, CPU; needs LTX2_SRC → <LTX-2 checkout>/packages/ltx-core/src):
@@ -61,15 +61,11 @@ from pathlib import Path
 import numpy as np
 
 from _ltx25_diffvae_ref import REFERENCE_COMMIT
-from _paths import fixture, require_env
+from _paths import find_mlx_video_src, fixture, require_env, user_path
 
 
 def _find_mlx_video_src() -> str:
-    if env := os.environ.get("MLX_VIDEO_SRC"):
-        return str(Path(env).expanduser())
-    for cand in sorted(glob.glob(str(Path.home() / ".cache/uv/archive-v0/*/mlx_video"))):
-        return str(Path(cand).parent)
-    raise SystemExit("Set MLX_VIDEO_SRC to the dir containing `mlx_video/`.")
+    return find_mlx_video_src()
 
 
 sys.path.insert(0, _find_mlx_video_src())
@@ -158,11 +154,11 @@ ConnectorAttention.__call__ = _attn_call_2sigmoid
 Embeddings1DConnector._precompute_freqs_cis = _rope_f32_quantized_indices
 # -------------------------------------------------------------------------------------------------
 
-MODEL_DIR = Path(require_env(
+MODEL_DIR = user_path(require_env(
     "LTX_EROS_DIR",
     "the LTX-2.3 model/tier directory holding connector.safetensors and embedded_config.json "
     "(e.g. the SceneWorks/ltx-2.3-mlx bf16 tier)",
-)).expanduser()
+))
 
 tcfg = json.loads((MODEL_DIR / "embedded_config.json").read_text())["transformer"]
 DIM = int(tcfg["connector_num_attention_heads"]) * int(tcfg["connector_attention_head_dim"])
@@ -196,7 +192,7 @@ def cross_check(old_fixture: str | None) -> None:
         "LTX2_SRC", f"path to packages/ltx-core/src of a Lightricks/LTX-2 checkout at {REFERENCE_COMMIT}"
     )
     if ltx_core_on_path_torch not in sys.path:
-        sys.path.insert(0, str(Path(ltx_core_on_path_torch).expanduser()))
+        sys.path.insert(0, str(user_path(ltx_core_on_path_torch)))
     import ltx_core.model.transformer.gelu_approx as ga
     from ltx_core.text_encoders.gemma.embeddings_connector import (
         AudioEmbeddings1DConnectorConfigurator,

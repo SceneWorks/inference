@@ -54,8 +54,8 @@ use crate::registry::{
 };
 use crate::route::{
     AdapterInstallPolicy, ModelBinding, PreviewSupport, ProductLimits, RenderPlanScope,
-    ResidencyPhaseKind, ResidencyPhaseNode, RouteDefaults, RouteRecord, SeedAndBatchSemantics,
-    SeedScheme, WeightSourceKind,
+    ResidencyPhaseKind, ResidencyPhaseNode, RouteDefaults, RouteMemoryDerivationMode, RouteRecord,
+    RouteStagedResidencyMode, SeedAndBatchSemantics, SeedScheme, WeightSourceKind,
 };
 use crate::runtime::Quant;
 use crate::text_embed::TextEmbedderDescriptor;
@@ -742,6 +742,7 @@ impl ExportedRouteV2 {
             || registry.is_some_and(|reg| reg.has_video_plan(record.route_id));
 
         let capabilities = &descriptor.capabilities;
+        let staged_residency = staged_residency_for_route(record, capabilities);
         let modes = derive_route_modes(
             record.modality,
             capabilities,
@@ -899,12 +900,9 @@ impl ExportedRouteV2 {
                     .then(|| render_plan_scope_name(record.bindings.render_plan_scope).to_string()),
                 has_video_plan,
                 supports_sequential_offload: capabilities.supports_sequential_offload,
-                unconditionally_engages_staged_residency: capabilities
-                    .unconditionally_engages_staged_residency,
-                staged_residency_availability: staged_residency_name(
-                    capabilities.staged_residency_availability(),
-                )
-                .to_string(),
+                unconditionally_engages_staged_residency: staged_residency
+                    == StagedResidencyAvailability::UnconditionallyEngaged,
+                staged_residency_availability: staged_residency_name(staged_residency).to_string(),
                 supports_kv_cache: capabilities.supports_kv_cache,
                 request_memory_strategies: capabilities
                     .request_memory_strategies
@@ -1671,6 +1669,8 @@ pub struct ExportedFeatureApplicabilityV2 {
     pub hook_points: Vec<String>,
     pub memory_effect: ExportedFeatureMemoryEffectV2,
     pub reasons: Vec<ExportedFeatureRefusalV2>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub conditioned_routes: BTreeMap<String, ExportedFeatureApplicabilityV2>,
 }
@@ -1735,6 +1735,7 @@ impl ExportedFeatureApplicabilityV2 {
                     message: r.message.clone(),
                 })
                 .collect(),
+            conditions: app.conditions.clone(),
             conditioned_routes: app
                 .conditioned_routes
                 .iter()
@@ -3129,6 +3130,58 @@ fn render_plan_scope_name(scope: RenderPlanScope) -> &'static str {
     match scope {
         RenderPlanScope::SingleAndMultiPass => "single_and_multi_pass",
         RenderPlanScope::MultiphaseOnly => "multiphase_only",
+    }
+}
+
+// Catalog registrations attach the executable memory contract to an otherwise identical
+// provider RouteRecord. Preserve the public generator descriptor's declared residency surface;
+// the SGA memory export is where that enriched contract supplies the actual R1 availability.
+fn staged_residency_for_route(
+    record: &RouteRecord,
+    capabilities: &Capabilities,
+) -> StagedResidencyAvailability {
+    use StagedResidencyAvailability::{Absent, Selectable, UnconditionallyEngaged};
+    let Some(memory) = record.structure.memory_contract.as_ref() else {
+        return capabilities.staged_residency_availability();
+    };
+    if memory.resident_only {
+        return Absent;
+    }
+    match memory.staged_residency {
+        RouteStagedResidencyMode::Unsupported
+        | RouteStagedResidencyMode::StructurallyNotApplicable(_) => Absent,
+        RouteStagedResidencyMode::Unconditional => UnconditionallyEngaged,
+        RouteStagedResidencyMode::FromResidencySurface => {
+            capabilities.staged_residency_availability()
+        }
+        _ => {
+            let implemented = record
+                .memory_contract_surface_specs()
+                .is_some_and(|surfaces| {
+                    surfaces.into_iter().any(|surface| {
+                        record
+                            .derive_memory_contract(
+                                &surface.spec,
+                                RouteMemoryDerivationMode::WeightsFree {
+                                    resolved_tier: Some(surface.selector.tier),
+                                },
+                            )
+                            .is_ok_and(|contract| {
+                                contract
+                                    .capability(MemoryStrategy::StagedResidency)
+                                    .is_some_and(|capability| {
+                                        capability.support
+                                            == crate::MemoryStrategySupport::Implemented
+                                    })
+                            })
+                    })
+                });
+            if implemented {
+                Selectable
+            } else {
+                Absent
+            }
+        }
     }
 }
 

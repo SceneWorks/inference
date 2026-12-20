@@ -46,7 +46,7 @@ whose ``metadata.json`` disagrees.
 Requires torch + diffusers + safetensors, and the snapshot for the real-weight goldens. Run:
 
     MINIMAX_H3_SNAPSHOT=<snapshot-root> \
-        ~/.minimax-h3-spike/venv/bin/python \
+        $REF_PYTHON \
         mlx-gen-minimax-h3/tools/dump_minimax_h3_audio_vae_encode.py
 """
 

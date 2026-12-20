@@ -2507,9 +2507,21 @@ impl CausalLm {
     /// on its branch, and its KV-sharing tail layers read another layer's whole cache — neither
     /// keeps ancestor-only visibility exact.
     pub fn tree_unsupported(&self) -> Option<&'static str> {
-        self.cfg.gemma4.is_some().then_some(
-            "Gemma 4's sliding-window and KV-sharing layers cannot verify a tree exactly",
-        )
+        if self
+            .cfg
+            .gemma4
+            .as_deref()
+            .is_some_and(|g| g.num_kv_shared_layers > 0)
+        {
+            return Some("KV-sharing layers cannot verify a tree exactly");
+        }
+        if (0..self.cfg.num_layers).any(|i| self.cfg.layer_sliding_window(i).is_some()) {
+            return Some("sliding-window attention layers cannot verify a tree exactly");
+        }
+        self.cfg
+            .gemma4
+            .is_some()
+            .then_some("per-layer attention tables cannot verify a tree exactly")
     }
 
     /// Batched forward over a **left-padded** `[batch, seq]` step with **per-sequence** RoPE positions
@@ -4504,6 +4516,36 @@ impl LlamaAttention {
         })
     }
 
+    /// Resolve the cache reader's mask using the same causal window intersection as `windowed`.
+    /// An additive or symmetric band has no direct packed representation and must fall back.
+    fn packed_attention_mask(
+        &self,
+        mask: AttnMask<'_>,
+        narrowing: MaskNarrowing,
+    ) -> PackedAttentionMask {
+        match mask {
+            AttnMask::Causal => self
+                .sliding_window
+                .map_or(PackedAttentionMask::Causal, |window| {
+                    PackedAttentionMask::SlidingWindow(window.max(0) as usize)
+                }),
+            AttnMask::SlidingCausal { window } => PackedAttentionMask::SlidingWindow(
+                self.sliding_window
+                    .map_or(window, |local| window.min(local))
+                    .max(0) as usize,
+            ),
+            AttnMask::None
+                if self.sliding_window.is_some()
+                    && (self.bidirectional_sliding
+                        || narrowing == MaskNarrowing::Bidirectional) =>
+            {
+                PackedAttentionMask::Additive
+            }
+            AttnMask::None => PackedAttentionMask::None,
+            AttnMask::Additive(_) => PackedAttentionMask::Additive,
+        }
+    }
+
     /// Project the attended output `[b, heads, s, head_dim]` back to `[b, s, hidden]` through `o`.
     fn output(&self, attn: &Array) -> Result<Array> {
         let sh = attn.shape(); // [b, heads, s, head_dim]
@@ -4542,14 +4584,7 @@ impl LlamaAttention {
                         // reader cannot preserve those extra semantics without a dense shared
                         // tensor.
                         if self.softcap.is_none() {
-                            let packed_mask = match mask {
-                                AttnMask::Causal => PackedAttentionMask::Causal,
-                                AttnMask::SlidingCausal { window } => {
-                                    PackedAttentionMask::SlidingWindow(window as usize)
-                                }
-                                AttnMask::None => PackedAttentionMask::None,
-                                AttnMask::Additive(_) => PackedAttentionMask::Additive,
-                            };
+                            let packed_mask = self.packed_attention_mask(mask, narrowing);
                             if let Some(out) = cache.try_packed_attention(
                                 layer_idx,
                                 &q,
@@ -4616,10 +4651,7 @@ impl LlamaAttention {
             )
         })?;
         let mut outs: Vec<Option<Array>> = (0..caches.len()).map(|_| None).collect();
-        let packed_mask = match self.sliding_window {
-            Some(window) => PackedAttentionMask::SlidingWindow(window.max(0) as usize),
-            None => PackedAttentionMask::Causal,
-        };
+        let packed_mask = self.packed_attention_mask(AttnMask::Causal, MaskNarrowing::Causal);
         // The paged compressed sequences of one pool attend in one fused dispatch (sc-20681).
         if self.softcap.is_none() && !self.stores_kv {
             let mut group = caches

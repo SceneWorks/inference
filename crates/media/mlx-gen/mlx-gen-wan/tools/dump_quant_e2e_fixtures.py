@@ -11,10 +11,10 @@ chain, so the Rust gate (`tests/quant_e2e_parity.rs`) re-checks real-weight T5 p
 
 Run with the SceneWorks venv, pointing at the converted model dir + a fixture base path:
 
-    WAN_A14B_MODEL_DIR=~/.cache/mlx-gen-models/wan2_2_t2v_a14b_mlx_bf16 \
-    WAN_A14B_QUANT_FIXTURE=/tmp/wan_a14b_quant \
+    WAN_A14B_MODEL_DIR=<dir>/wan2_2_t2v_a14b_mlx_bf16 \
+    WAN_A14B_QUANT_FIXTURE=<out dir>/wan_a14b_quant \
     WAN_QUANT_BITS=4,8 \
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_quant_e2e_fixtures.py
 
 Writes (NOT committed — tied to the 54 GB weights), one per bits:
@@ -61,8 +61,8 @@ def quantize_expert(model, bits):
 
 
 def main():
-    model_dir = Path(os.path.expanduser(os.environ["WAN_A14B_MODEL_DIR"]))
-    fixture_base = Path(os.path.expanduser(os.environ["WAN_A14B_QUANT_FIXTURE"]))
+    model_dir = Path(os.path.expanduser(os.environ["WAN_A14B_MODEL_DIR"]))  # dev-host: allow-path expands a caller-supplied path
+    fixture_base = Path(os.path.expanduser(os.environ["WAN_A14B_QUANT_FIXTURE"]))  # dev-host: allow-path expands a caller-supplied path
     bits_list = [int(b) for b in os.environ.get("WAN_QUANT_BITS", "4,8").split(",")]
 
     with open(model_dir / "config.json") as f:

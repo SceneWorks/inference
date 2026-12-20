@@ -135,6 +135,9 @@ fn guided_route(route_id: &str, modality: Modality) -> FeatureRouteStructure {
         tiling_law: (modality == Modality::Image).then_some(KL2D_16CH_TILING_LAW),
         supports_bounded_attention: modality != Modality::Audio && modality != Modality::Vector,
         streamable_block_count: Some(16),
+        block_residency_windows: None,
+        block_residency_unavailable_reason: None,
+        block_residency_conditions: Vec::new(),
     }
 }
 

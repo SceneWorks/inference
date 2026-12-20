@@ -351,6 +351,11 @@ def configuration_manifest_features(row: dict, root: Path) -> dict:
 
 def configuration_route(row: dict, recipe: dict) -> str:
     devices = frozenset(recipe['expected_devices'])
+    if row['package'].startswith('mlx-'):
+        if (recipe['backend'] != 'mlx' or not devices or not devices <= {'mlx-cpu', 'mlx-metal'}
+                or recipe.get('execution_lane', 'mlx') != 'mlx'):
+            raise ValueError('MLX configuration requires its actual MLX devices and macOS execution lane')
+        return 'mlx'
     if {'candle-cuda', 'candle-metal'} <= devices:
         raise ValueError('one configuration cannot span incompatible CUDA/Metal execution hosts')
     actual_backend = ('candle-cuda' if 'candle-cuda' in devices else
@@ -384,8 +389,8 @@ def validate_configurations(row: dict, *, root: Path | None = None) -> None:
         if not row['package'].startswith('candle-') or row['configuration_controls'] != []:
             raise ValueError('feature-only source configurations cannot set any environment controls')
     elif source_controls:
-        if not row['package'].startswith('candle-'):
-            raise ValueError('fixed source controls require a source-declared Candle case')
+        if not row['package'].startswith(('candle-', 'mlx-')):
+            raise ValueError('fixed source controls require a source-declared native case')
     elif not sd35:
         raise ValueError('source-flag configurations require the declared SD35 source case')
     controls = row['configuration_controls']
@@ -441,10 +446,11 @@ def validate_configurations(row: dict, *, root: Path | None = None) -> None:
                 or len(set(work)) != len(work)):
             raise ValueError('configuration requires exact nonempty printable source work scopes')
         devices = recipe['expected_devices']
+        allowed_devices = ('mlx-cpu', 'mlx-metal') if row['package'].startswith('mlx-') else ('candle-cpu', 'candle-cuda', 'candle-metal')
         if (not isinstance(devices, list) or not devices
-                or any(not isinstance(device, str) or device not in ('candle-cpu', 'candle-cuda', 'candle-metal') for device in devices)
+                or any(not isinstance(device, str) or device not in allowed_devices for device in devices)
                 or len(set(devices)) != len(devices)):
-            raise ValueError('configuration devices must be explicit actual Candle NN device sets')
+            raise ValueError('configuration devices must be an explicit actual NN device set for the selected native package')
         declared_features = features(recipe)
         if not {'model-inference-proof', row['package'] + '/model-inference-proof'}.intersection(declared_features):
             raise ValueError('configuration must explicitly enable its declared proof hooks')
@@ -576,7 +582,7 @@ def load_registry(path: Path = REGISTRY_PATH, *, root: Path = ROOT) -> tuple[dic
         if any(not isinstance(row[field], str) for field in ('package', 'target', 'fqn', 'source')):
             raise ValueError('fixed Cargo/source identities must be strings')
         if not NAME.fullmatch(row['package']) or not NAME.fullmatch(row['target']):
-            raise ValueError('invalid fixed Cargo package/target')
+            raise ValueError('invalid fixed Cargo package or target')
         if not FQN.fullmatch(row['fqn']):
             raise ValueError('FQN must be the ACTUAL libtest name, not a package/path guess')
         if not isinstance(row['execution_role'], str) or row['execution_role'] not in ROLES:
@@ -1248,7 +1254,7 @@ def configure_native_darwin_build(env, rustc, *, root, system):
     """Avoid Apple's malformed proc-macro LINKEDIT output; never configure a cross target.
 
     Cargo's encoded flags preserve paths containing spaces and take precedence over
-    plain/target Rust flags. The proof controller builds only its native host target.
+    plain and target Rust flags. The proof controller builds only its native host target.
     Probe SDK/linker compatibility before discovery; native MLX verification stays independent.
     """
     if system != "Darwin":
@@ -1303,7 +1309,7 @@ def verified_toolchain(env: dict[str, str], *, root: Path = ROOT) -> dict:
         raise ValueError('RUSTUP_TOOLCHAIN differs from repository toolchain declaration')
     if os.name == 'nt':
         return verified_windows_toolchain(env, root, raw, channel, override)
-    cargo_home = Path(env.get('CARGO_HOME') or str(Path.home() / '.cargo'))
+    cargo_home = Path(env.get('CARGO_HOME') or str(Path.home() / '.cargo'))  # dev-host: allow-path rustup's default CARGO_HOME when CARGO_HOME is unset
     if not cargo_home.is_absolute():
         raise ValueError('Cargo home must be absolute for verified Rustup selection')
     bin_dir = cargo_home / 'bin'

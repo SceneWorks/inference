@@ -43,6 +43,9 @@ mod medium;
 #[path = "medium_transformer.rs"]
 mod medium_transformer;
 
+#[path = "packed_window_real_weights.rs"]
+mod packed_window_real_weights;
+
 #[path = "preview_real_weights.rs"]
 mod preview_real_weights;
 

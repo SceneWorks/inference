@@ -28,7 +28,7 @@ Outputs under tools/golden/ (gitignored):
                                    face_features_image [512,512,3] f32 (the consumer output)
 
 Run with the bisenet tool venv (torch + facexlib + safetensors + numpy):
-  ~/.bisenet-spike/venv/bin/python tools/convert_bisenet.py
+  $REF_PYTHON tools/convert_bisenet.py
 """
 import os
 import sys

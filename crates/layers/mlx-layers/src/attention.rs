@@ -1902,25 +1902,46 @@ fn head_budgeted_bhsd_impl(
         }
         let len = per_chunk.min(h - start);
         let q_chunk = slice_axis(q, 1, start, len)?;
-        let (k_chunk, v_chunk) = slice_kv_for_head_chunk(k, v, h, h_kv, start, len)?;
         let chunk_mask = match (mask, mask_head_axis) {
             (Some(m), Some(axis)) => Some(slice_axis(m, axis, start, len)?),
             (other, _) => other.cloned(),
         };
         let out = if recompute {
+            // Retain only the compact KV heads in the checkpoint inputs. Expand GQA inside
+            // the existing attention checkpoint, so partial groups do not retain replicated
+            // K/V tensors for every head chunk until backward.
+            let groups = h / h_kv;
+            let kv_start = start / groups;
+            let kv_end = (start + len - 1) / groups + 1;
+            let kv_len = kv_end - kv_start;
+            let offset = start % groups;
+            let k_cover = slice_axis(k, 1, kv_start, kv_len)?;
+            let v_cover = slice_axis(v, 1, kv_start, kv_len)?;
             let mut chunk = mlx_rs::transforms::checkpoint(
                 move |xs: &[Array]| -> mlx_rs::error::Result<Vec<Array>> {
                     let mask = xs.get(3);
-                    Ok(vec![sdpa_unfused_bhsd(&xs[0], &xs[1], &xs[2], scale, mask)
-                        .map_err(|e| {
-                            mlx_rs::error::Exception::custom(e.to_string())
-                        })?])
+                    let (k_chunk, v_chunk) = slice_kv_for_head_chunk(
+                        &xs[1],
+                        &xs[2],
+                        kv_len * groups,
+                        kv_len,
+                        offset,
+                        len,
+                    )
+                    .map_err(|e| mlx_rs::error::Exception::custom(e.to_string()))?;
+                    Ok(vec![sdpa_unfused_bhsd(
+                        &xs[0], &k_chunk, &v_chunk, scale, mask,
+                    )
+                    .map_err(|e| {
+                        mlx_rs::error::Exception::custom(e.to_string())
+                    })?])
                 },
             );
-            let mut inputs = vec![q_chunk, k_chunk, v_chunk];
+            let mut inputs = vec![q_chunk, k_cover, v_cover];
             inputs.extend(chunk_mask);
             chunk(&inputs)?.remove(0)
         } else {
+            let (k_chunk, v_chunk) = slice_kv_for_head_chunk(k, v, h, h_kv, start, len)?;
             sdpa_budgeted_bhsd_impl(
                 &q_chunk,
                 &k_chunk,

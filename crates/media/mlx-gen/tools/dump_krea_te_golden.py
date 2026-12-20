@@ -9,7 +9,7 @@ the hidden-state stack + prefix slice) the real 4B uses.
 
 Random norm weights (Qwen3 RMSNorm init = ones, which hides the weight-multiply) exercise every path.
 
-Run from a torch venv:  ~/Repos/mflux/.venv/bin/python tools/dump_krea_te_golden.py
+Run from a torch venv:  $MFLUX_REPO/.venv/bin/python tools/dump_krea_te_golden.py
 """
 
 from __future__ import annotations

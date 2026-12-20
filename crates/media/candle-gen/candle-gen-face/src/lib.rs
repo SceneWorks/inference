@@ -95,10 +95,18 @@ impl CandleFaceAnalysis {
 /// `arcface_iresnet100.safetensors`, onto `device`. (The face stack runs f32 regardless of the
 /// build's default dtype.)
 pub fn load_on(dir: &Path, device: &Device) -> Result<CandleFaceAnalysis> {
-    let scrfd_w = Weights::from_file(&dir.join(SCRFD_FILE), device)?;
-    let arcface_w = Weights::from_file(&dir.join(ARCFACE_FILE), device)?;
+    let scrfd_path = dir.join(SCRFD_FILE);
+    let arcface_path = dir.join(ARCFACE_FILE);
+    let scrfd_w = Weights::from_file(&scrfd_path, device)?;
+    let arcface_w = Weights::from_file(&arcface_path, device)?;
     let scrfd = Scrfd::from_weights(&scrfd_w)?;
     let arcface = ArcFace::from_weights(&arcface_w)?;
+    #[cfg(feature = "model-inference-proof")]
+    candle_gen::gen_core::model_input_proof::record_reader_paths(
+        "candle-gen-face::load_on/weights",
+        candle_gen::gen_core::model_input_proof::InputRole::ModelWeights,
+        &[&scrfd_path, &arcface_path],
+    );
     Ok(CandleFaceAnalysis {
         inner: FaceAnalysis::new(scrfd, arcface, device.clone()),
         descriptor: CandleFaceAnalysis::descriptor(),

@@ -73,22 +73,16 @@ const PROMPT: &str = "A cat playing a grand piano on a city rooftop at sunset.";
 const MAX_TOKENS: usize = 128;
 
 fn base_dir() -> std::path::PathBuf {
-    if let Ok(d) = std::env::var("LTX_BASE_DIR") {
-        return d.into();
-    }
-    let home = std::env::var("HOME").unwrap();
-    std::path::PathBuf::from(home)
-        .join("Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8")
+    std::env::var("LTX_BASE_DIR")
+        .expect("set LTX_BASE_DIR to the converted ltx_2_3_base_q8 model folder")
+        .into()
 }
 
-/// The Q4 checkpoint dir (`$LTX_BASE_Q4_DIR` or the default snapshot) — the sc-2686 acceptance target.
+/// The Q4 checkpoint dir (`$LTX_BASE_Q4_DIR`, required) — the sc-2686 acceptance target.
 fn base_q4_dir() -> std::path::PathBuf {
-    if let Ok(d) = std::env::var("LTX_BASE_Q4_DIR") {
-        return d.into();
-    }
-    let home = std::env::var("HOME").unwrap();
-    std::path::PathBuf::from(home)
-        .join("Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q4")
+    std::env::var("LTX_BASE_Q4_DIR")
+        .expect("set LTX_BASE_Q4_DIR to the converted ltx_2_3_base_q4 model folder")
+        .into()
 }
 
 fn gemma_dir() -> std::path::PathBuf {

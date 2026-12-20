@@ -20,11 +20,12 @@ Two tiers, selected by argv:
     compares px>8 (a torch↔MLX backend gap, NOT 0.00%; interpret against the ancestral baseline).
 
 Run from a torch+diffusers venv (NOT the mlx venv):
-  /Users/michael/Repos/mflux/.venv/bin/python3 tools/dump_sdxl_accel_golden.py
-  /Users/michael/Repos/mflux/.venv/bin/python3 tools/dump_sdxl_accel_golden.py render
+  $REF_PYTHON tools/dump_sdxl_accel_golden.py
+  $REF_PYTHON tools/dump_sdxl_accel_golden.py render
 """
 
 import os
+from _paths import hf_hub_cache
 import sys
 
 import numpy as np
@@ -128,7 +129,7 @@ def dump_scheduler_isolation():
 
 def _repo_root_for(name: str) -> str:
     repo = os.path.join(
-        os.path.expanduser("~/.cache/huggingface/hub"), f"models--{name.replace('/', '--')}"
+        str(hf_hub_cache()), f"models--{name.replace('/', '--')}"
     )
     snaps = os.path.join(repo, "snapshots")
     snap = next(os.path.join(snaps, d) for d in os.listdir(snaps))

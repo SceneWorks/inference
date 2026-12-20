@@ -190,6 +190,11 @@ fn serial_resident_attention_and_rung4() {
         "published bounded-attention arm does not chunk at {size}x{size}"
     );
 
+    {
+        let warmup = load(LoadShape::DeferredMaterialization);
+        let _ = run(warmup.as_ref(), rung4_memory());
+    }
+    clear_cache();
     let eager = load(LoadShape::EagerMaterialization);
     let resident = run(eager.as_ref(), GenerationMemory::default());
     let attention = run(

@@ -18,7 +18,7 @@ MoT of ``ar_fixtures.synthetic_model`` plus NAR heads whose weights are the same
 (``synthetic_heads``; the Rust side rebuilds them bit-identically in ``nar::synthetic``).
 
 ``real``  (YuE2-3B, F32 on the CPU; minutes) writes the upstream reference for the real weights to
-``$YUE2_NAR_REFERENCE_DIR`` (default ``~/.cache/sceneworks-yue2-fixtures/nar``) — **outside the
+``$YUE2_NAR_REFERENCE_DIR`` (required; a folder outside the repository) — **outside the
 repository**, because latents computed by the CC BY-NC 4.0 weights are derived from them — and
 commits only ``tests/fixtures/nar_real_reference.json`` (cases, token ids, and the SHA-256 of the
 reference file). Expected peak RSS ~21 GB (both MoT paths in F32 plus the mapped checkpoint); run
@@ -26,9 +26,9 @@ it alone, never beside the native real-weight test.
 
 Usage (the shared reference environment, see README.md)::
 
-    ~/.cache/sceneworks-yue2-ref/venv/bin/python scripts/reference/yue2/nar_fixtures.py synthetic
-    HF_HUB_OFFLINE=1 YUE2_HF_HUB=/Volumes/Models/huggingface/hub \\
-        ~/.cache/sceneworks-yue2-ref/venv/bin/python scripts/reference/yue2/nar_fixtures.py real
+    "$YUE2_REF_DIR/venv/bin/python" scripts/reference/yue2/nar_fixtures.py synthetic
+    HF_HUB_OFFLINE=1 YUE2_HF_HUB="$HF_HUB_CACHE" \\
+        "$YUE2_REF_DIR/venv/bin/python" scripts/reference/yue2/nar_fixtures.py real
 """
 from __future__ import annotations
 
@@ -240,8 +240,10 @@ def synthetic(_args) -> None:
 
 
 def reference_dir() -> Path:
-    return Path(os.environ.get("YUE2_NAR_REFERENCE_DIR",
-                               Path.home() / ".cache/sceneworks-yue2-fixtures/nar"))
+    value = os.environ.get("YUE2_NAR_REFERENCE_DIR")
+    if not value:
+        raise SystemExit("set YUE2_NAR_REFERENCE_DIR to a folder outside the repository for the real reference")
+    return Path(value)
 
 
 def real(args) -> None:

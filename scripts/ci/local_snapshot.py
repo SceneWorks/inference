@@ -1,6 +1,6 @@
 """Where the files of a model lie, and a copy of them on the runner's own disk for one run.
 
-The hub folder of a runner can be a network share, as `/Volumes/Models` of the Macs is. A model that
+The hub folder of a runner can be a network share, as the Macs' Tower model share is. A model that
 reads from its files while it decodes, as Qwen4 reads its n-gram table, is then measured with the
 network. `storage` says where the files are, so that a figure can name it, and `local_copy` puts them on
 the disk of a folder as long as a run needs them.
