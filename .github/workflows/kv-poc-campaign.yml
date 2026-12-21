@@ -303,7 +303,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect a1
       - name: Upload A1 evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-a1-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/a1/
@@ -347,7 +347,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect a3
       - name: Upload A3 evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-a3-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/a3/
@@ -392,7 +392,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect a2
       - name: Upload A2 evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-a2-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/a2/
@@ -435,7 +435,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect b
       - name: Upload B evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-b-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/b/
@@ -482,7 +482,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect nf
       - name: Upload NF evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-nf-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/nf/
@@ -586,7 +586,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect d
       - name: Upload D evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-d-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/d/
@@ -627,7 +627,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect d-control
       - name: Upload D-control evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-d-control-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/d-control/

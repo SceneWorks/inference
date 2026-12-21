@@ -81,7 +81,7 @@ jobs:
       - name: Publish the reference to the runner store
         if: steps.store.outputs.hit != 'true'
         run: source scripts/ci/real-weights/minimax-h3-image-reference/publish-the-reference-to-the-runner-store.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: minimax-h3-image-vae-reference
           path: minimax-h3-image-vae-reference
@@ -135,7 +135,7 @@ jobs:
       - name: Run the sampler A/B
         if: ${{ !cancelled() && inputs.profile == 'minimax-h3-image' }}
         run: source scripts/ci/real-weights/mlx-minimax-h3-image/run-the-sampler-a-b.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && inputs.profile == 'minimax-h3-image' }}
         with:
           name: minimax-h3-image-sampler-ab-mlx
@@ -144,7 +144,7 @@ jobs:
       - name: Run the acceptance renders
         if: ${{ !cancelled() }}
         run: source scripts/ci/real-weights/mlx-minimax-h3-image/run-the-acceptance-renders.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: minimax-h3-image-acceptance-mlx
@@ -185,7 +185,7 @@ jobs:
         if: ${{ !cancelled() && inputs.profile == 'minimax-h3-image' }}
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image\run-the-sampler-a-b.cmd
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && inputs.profile == 'minimax-h3-image' }}
         with:
           name: minimax-h3-image-sampler-ab-candle
@@ -195,12 +195,12 @@ jobs:
         if: ${{ !cancelled() }}
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image\run-the-acceptance-renders.cmd
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: minimax-h3-image-acceptance-cuda
           path: ${{ runner.temp }}/minimax-h3-image-acceptance
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: minimax-h3-image-cuda-evidence
@@ -253,7 +253,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-minimax-h3-image-pe\run-the-nvfp4-reference.cmd
       - name: Keep the NVFP4 reference
         if: steps.nvfp4.outputs.nvfp4_reference == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: minimax-h3-image-pe-nvfp4-reference
           path: ${{ runner.temp }}/minimax-pe-cuda-evidence/nvfp4.json
@@ -262,7 +262,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-minimax-h3-image-pe\convert-and-score-the-candle-tiers.cmd
       - name: Keep the evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: minimax-h3-image-pe-cuda-evidence
           path: ${{ runner.temp }}/minimax-pe-cuda-evidence
@@ -311,7 +311,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-minimax-h3-image-pe/convert-and-score-the-mlx-tiers.sh
       - name: Keep the evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: minimax-h3-image-pe-mlx-evidence
           path: ${{ runner.temp }}/minimax-pe-mlx-evidence
@@ -350,7 +350,7 @@ jobs:
       - name: Render the short and the expanded prompt
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image-pe-render\render-the-short-and-the-expanded-prompt.cmd
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: minimax-h3-image-pe-render-cuda
@@ -390,7 +390,7 @@ jobs:
             --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Render the short and the expanded prompt
         run: source scripts/ci/real-weights/mlx-minimax-h3-image-pe-render/render-the-short-and-the-expanded-prompt.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: minimax-h3-image-pe-render-mlx
@@ -427,12 +427,12 @@ jobs:
         run: source scripts/ci/real-weights/mlx-minimax-h3-image-train/convert-the-q4-dit-tier.sh
       - name: Run the trainer gates
         run: source scripts/ci/real-weights/mlx-minimax-h3-image-train/run-the-trainer-gates.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: minimax-h3-image-trained-lora
           path: ${{ runner.temp }}/minimax-h3-image-trained-lora
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: minimax-h3-image-train-mlx-logs
@@ -462,12 +462,12 @@ jobs:
       - name: Run the Candle trainer gates
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image-train\run-the-candle-trainer-gates.cmd
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: minimax-h3-image-candle-trained-lora
           path: ${{ runner.temp }}/minimax-h3-image-candle-trained-lora
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: minimax-h3-image-train-candle-logs
@@ -568,7 +568,7 @@ jobs:
       - name: Remove the staged weights
         if: always()
         run: source scripts/ci/real-weights/mlx-minimax-h3-image-refmod/remove-the-staged-weights.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: minimax-h3-image-refmod-mlx
@@ -599,7 +599,7 @@ jobs:
         timeout-minutes: 560
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image-refmod\run-the-refmod-identity-probe.cmd
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: minimax-h3-image-refmod-cuda
@@ -692,7 +692,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-minimax-h3-image-publish/publish-the-pe-mlx-tiers.sh
       - name: Keep the publication reports
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: minimax-h3-image-publication-mlx
           path: ${{ runner.temp }}/sw-7104-publication-reports
@@ -750,7 +750,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-minimax-h3-image-pe-publish\publish-the-pe-candle-tiers.cmd
       - name: Keep the publication reports
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: minimax-h3-image-publication-candle
           path: ${{ runner.temp }}\sw-7104-publication-reports

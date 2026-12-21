@@ -78,7 +78,7 @@ jobs:
         run: python3 scripts/ci/moss_fixture_cpu_profile.py ${{ matrix.backend }}
       - name: Upload exact-head CPU evidence (not a pass by artifact existence)
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: moss-cpu-${{ matrix.backend }}-${{ github.sha }}
           path: ${{ runner.temp }}/moss-cpu-${{ matrix.backend }}-evidence
@@ -130,7 +130,7 @@ jobs:
         run: python3 scripts/ci/moss_fixture_cpu_profile.py mlx --metal-only
       - name: Upload exact-head Metal evidence (not a pass by artifact existence)
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: moss-metal-${{ github.sha }}
           path: ${{ runner.temp }}/moss-metal-evidence
@@ -191,7 +191,7 @@ jobs:
         run: python3 scripts/ci/llm_decoder_fixture.py run ${{ matrix.backend }}
       - name: Upload exact-head shared decoder evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: llm-decoder-${{ matrix.backend }}-${{ github.sha }}
           path: ${{ runner.temp }}/llm-decoder-${{ matrix.backend }}-evidence

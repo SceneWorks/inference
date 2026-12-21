@@ -202,7 +202,7 @@ jobs:
           "%REVIEWED_PYTHON%" ..\control\scripts\ci\yue2_app_precision_profile.py run-captures --app . --engine ..\engine --data "%APP_RUN_ROOT%\app-data" --output "%APP_RUN_ROOT%\profile" --evidence "%APP_EVIDENCE%" --cases "%APP_RUN_ROOT%\cases" --backend cuda
       - name: Upload CUDA JSON/log/raw-sampler receipts only
         if: always() && steps.run-root.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-app-precision-cuda-engine-${{ inputs.expected_engine_sha }}-control-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -215,7 +215,7 @@ jobs:
       # Keep WAVs separate from the metrics artifact and on the original host.
       - name: Upload generated CUDA WAVs for internal listening
         if: always() && steps.run-root.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-app-precision-cuda-listening-internal-cc-by-nc-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.APP_RUN_ROOT }}/profile/**/run/audio.wav
@@ -359,7 +359,7 @@ jobs:
             --evidence "$APP_EVIDENCE" --cases "$APP_RUN_ROOT/cases" --backend metal
       - name: Upload Metal JSON/log/raw-sampler receipts only
         if: always() && steps.run-root.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-app-precision-metal-engine-${{ inputs.expected_engine_sha }}-control-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -372,7 +372,7 @@ jobs:
       # Keep WAVs separate from the metrics artifact and on the original host.
       - name: Upload generated Metal WAVs for internal listening
         if: always() && steps.run-root.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-app-precision-metal-listening-internal-cc-by-nc-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.APP_RUN_ROOT }}/profile/**/run/audio.wav
