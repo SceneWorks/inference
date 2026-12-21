@@ -251,6 +251,11 @@ pub struct MossImageOptions {
     pub acceleration: MossImageAcceleration,
     pub max_sequence_length: u32,
     pub uncond_skip_layers: Option<Vec<u32>>,
+    /// The fraction of the schedule (`0 <= start <= stop <= 1`) in which `uncond_skip_layers`
+    /// are skipped from the unconditional CFG pass: ComfyUI's SkipLayerGuidanceDiTSimple window.
+    /// Absent, the window follows `slg` (or the whole schedule), as before it existed.
+    pub uncond_skip_start: Option<f32>,
+    pub uncond_skip_stop: Option<f32>,
     pub slg: Option<MossSkipLayerGuidance>,
     pub pag: Option<PagConfig>,
     pub training_shift: Option<f32>,
@@ -261,6 +266,8 @@ impl Default for MossImageOptions {
             acceleration: MossImageAcceleration::Off,
             max_sequence_length: 4096,
             uncond_skip_layers: None,
+            uncond_skip_start: None,
+            uncond_skip_stop: None,
             slg: None,
             pag: None,
             training_shift: None,
@@ -271,6 +278,12 @@ impl MossImageOptions {
     pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
         if let Some(x) = self.training_shift.filter(|x| !x.is_finite()) {
             return Some(("moss_image.training_shift", x));
+        }
+        if let Some(x) = self.uncond_skip_start.filter(|x| !x.is_finite()) {
+            return Some(("moss_image.uncond_skip_start", x));
+        }
+        if let Some(x) = self.uncond_skip_stop.filter(|x| !x.is_finite()) {
+            return Some(("moss_image.uncond_skip_stop", x));
         }
         if let Some(slg) = &self.slg {
             for (name, value) in [
@@ -306,6 +319,15 @@ impl MossImageOptions {
         }
         None
     }
+    /// The requested unconditional-skip window; an absent bound is the schedule's edge.
+    pub fn uncond_skip_window(&self) -> Option<(f32, f32)> {
+        (self.uncond_skip_start.is_some() || self.uncond_skip_stop.is_some()).then(|| {
+            (
+                self.uncond_skip_start.unwrap_or(0.0),
+                self.uncond_skip_stop.unwrap_or(1.0),
+            )
+        })
+    }
     pub fn validate(&self) -> Result<()> {
         require(
             self.first_nonfinite_float().is_none(),
@@ -318,6 +340,7 @@ impl MossImageOptions {
         if let Some(layers) = &self.uncond_skip_layers {
             validate_layers(layers)?;
         }
+        self.uncond_skip_window().map(validate_window).transpose()?;
         if let Some(slg) = &self.slg {
             slg.validate()?;
         }
@@ -347,6 +370,10 @@ impl Serialize for MossImageOptions {
             acceleration: MossImageAcceleration,
             max_sequence_length: u32,
             uncond_skip_layers: &'a Option<Vec<u32>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            uncond_skip_start: Option<f32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            uncond_skip_stop: Option<f32>,
             slg: &'a Option<MossSkipLayerGuidance>,
             #[serde(skip_serializing_if = "Option::is_none")]
             pag: &'a Option<PagConfig>,
@@ -356,6 +383,8 @@ impl Serialize for MossImageOptions {
             acceleration: self.acceleration,
             max_sequence_length: self.max_sequence_length,
             uncond_skip_layers: &self.uncond_skip_layers,
+            uncond_skip_start: self.uncond_skip_start,
+            uncond_skip_stop: self.uncond_skip_stop,
             slg: &self.slg,
             pag: &self.pag,
             training_shift: self.training_shift,
@@ -380,6 +409,10 @@ impl<'de> Deserialize<'de> for MossImageOptions {
             #[serde(default)]
             uncond_skip_layers: Option<Vec<u32>>,
             #[serde(default)]
+            uncond_skip_start: Option<f32>,
+            #[serde(default)]
+            uncond_skip_stop: Option<f32>,
+            #[serde(default)]
             slg: Option<MossSkipLayerGuidance>,
             #[serde(default)]
             pag: Option<PagConfig>,
@@ -391,6 +424,8 @@ impl<'de> Deserialize<'de> for MossImageOptions {
             acceleration: wire.acceleration,
             max_sequence_length: wire.max_sequence_length,
             uncond_skip_layers: wire.uncond_skip_layers,
+            uncond_skip_start: wire.uncond_skip_start,
+            uncond_skip_stop: wire.uncond_skip_stop,
             slg: wire.slg,
             pag: wire.pag,
             training_shift: wire.training_shift,
@@ -511,6 +546,9 @@ pub struct MossImageResolved {
     pub scheduler: Option<String>,
     pub max_sequence_length: u32,
     pub uncond_skip_layers: Vec<u32>,
+    /// The unconditional-skip window when one was given; omission preserves old receipts (the
+    /// window then follows `slg`, or the whole schedule).
+    pub uncond_skip_window: Option<(f32, f32)>,
     pub slg: Option<MossSkipLayerGuidance>,
     pub pag: Option<PagResolved>,
 }
@@ -605,6 +643,8 @@ impl MossImageResolved {
         if let Some(layers) = &options.uncond_skip_layers {
             validate_layers(layers)?;
         }
+        let uncond_skip_window = options.uncond_skip_window();
+        uncond_skip_window.map(validate_window).transpose()?;
         if let Some(slg) = &options.slg {
             slg.validate()?;
         }
@@ -625,6 +665,7 @@ impl MossImageResolved {
                     && options.training_shift.is_none()
                     && options.slg.is_none()
                     && options.uncond_skip_layers.is_none()
+                    && uncond_skip_window.is_none()
                     && request.guidance_method.is_none(),
                 "DMD uses fixed step codes, no Euler, layer skipping or SLG",
             )?;
@@ -667,14 +708,15 @@ impl MossImageResolved {
                 .clone()
                 .filter(|v| dmd2 || v != "moss_training_grid"),
             max_sequence_length: options.max_sequence_length,
+            // Layer 22 leaves the unconditional pass by default in every flow mode. The 4-step,
+            // 8-step and DMD2 modes default to CFG 1, which runs no unconditional pass, so the
+            // default only takes effect once a user raises CFG (as the Serenity recipe does).
             uncond_skip_layers: if accelerated {
                 vec![]
-            } else if turbo4 || turbo8 || dmd2 {
-                // CFG is off by default here, so no unconditional layers are skipped unless asked.
-                options.uncond_skip_layers.unwrap_or_default()
             } else {
                 options.uncond_skip_layers.unwrap_or_else(|| vec![22])
             },
+            uncond_skip_window,
             slg: options.slg,
             pag,
         })
@@ -697,6 +739,8 @@ impl MossImageResolved {
                     acceleration: self.acceleration,
                     max_sequence_length: self.max_sequence_length,
                     uncond_skip_layers: ordinary.then(|| self.uncond_skip_layers.clone()),
+                    uncond_skip_start: self.uncond_skip_window.map(|w| w.0),
+                    uncond_skip_stop: self.uncond_skip_window.map(|w| w.1),
                     slg: self.slg.clone(),
                     pag: None,
                     training_shift: ordinary.then_some(self.training_shift),
@@ -710,17 +754,19 @@ impl MossImageResolved {
         )
     }
 
+    /// Whether SLG's skipped-layer pass runs at this step.
     pub fn skipping_active(&self, step: usize, actual_steps: usize) -> bool {
-        if actual_steps == 0 || step >= actual_steps {
-            return false;
-        }
-        let (start, stop) = self
-            .slg
-            .as_ref()
-            .map(|s| (s.start, s.stop))
-            .unwrap_or((0.0, 1.0));
-        let fraction = step as f32 / actual_steps as f32;
-        start <= fraction && fraction < stop
+        let window = self.slg.as_ref().map(|s| (s.start, s.stop));
+        in_window(window.unwrap_or((0.0, 1.0)), step, actual_steps)
+    }
+
+    /// Whether `uncond_skip_layers` leave the unconditional pass at this step: its own window,
+    /// else SLG's (the coupling before the window existed), else the whole schedule.
+    pub fn uncond_skipping_active(&self, step: usize, actual_steps: usize) -> bool {
+        let window = self
+            .uncond_skip_window
+            .or_else(|| self.slg.as_ref().map(|s| (s.start, s.stop)));
+        in_window(window.unwrap_or((0.0, 1.0)), step, actual_steps)
     }
 
     pub fn pag_step_scale(&self, step: usize, actual_steps: usize) -> f32 {
@@ -749,6 +795,10 @@ impl Serialize for MossImageResolved {
             scheduler: Option<String>,
             max_sequence_length: u32,
             uncond_skip_layers: &'a [u32],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            uncond_skip_start: Option<f32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            uncond_skip_stop: Option<f32>,
             slg: &'a Option<MossSkipLayerGuidance>,
             #[serde(skip_serializing_if = "Option::is_none")]
             pag: &'a Option<PagResolved>,
@@ -764,6 +814,8 @@ impl Serialize for MossImageResolved {
             scheduler: self.scheduler.clone(),
             max_sequence_length: self.max_sequence_length,
             uncond_skip_layers: &self.uncond_skip_layers,
+            uncond_skip_start: self.uncond_skip_window.map(|w| w.0),
+            uncond_skip_stop: self.uncond_skip_window.map(|w| w.1),
             slg: &self.slg,
             pag: &self.pag,
         }
@@ -789,6 +841,10 @@ impl<'de> Deserialize<'de> for MossImageResolved {
             scheduler: Option<String>,
             max_sequence_length: u32,
             uncond_skip_layers: Vec<u32>,
+            #[serde(default)]
+            uncond_skip_start: Option<f32>,
+            #[serde(default)]
+            uncond_skip_stop: Option<f32>,
             slg: Option<MossSkipLayerGuidance>,
             #[serde(default)]
             pag: Option<PagResolved>,
@@ -805,12 +861,33 @@ impl<'de> Deserialize<'de> for MossImageResolved {
             scheduler: wire.scheduler,
             max_sequence_length: wire.max_sequence_length,
             uncond_skip_layers: wire.uncond_skip_layers,
+            uncond_skip_window: wire.uncond_skip_start.zip(wire.uncond_skip_stop),
             slg: wire.slg,
             pag: wire.pag,
         };
+        require(
+            wire.uncond_skip_start.is_some() == wire.uncond_skip_stop.is_some(),
+            "a resolved unconditional-skip window records both bounds",
+        )
+        .map_err(serde::de::Error::custom)?;
         value.validate().map_err(serde::de::Error::custom)?;
         Ok(value)
     }
+}
+
+fn validate_window((start, stop): (f32, f32)) -> Result<()> {
+    require(
+        start.is_finite() && stop.is_finite() && 0.0 <= start && start <= stop && stop <= 1.0,
+        "the unconditional-skip window requires 0 <= start <= stop <= 1",
+    )
+}
+
+fn in_window((start, stop): (f32, f32), step: usize, actual_steps: usize) -> bool {
+    if actual_steps == 0 || step >= actual_steps {
+        return false;
+    }
+    let fraction = step as f32 / actual_steps as f32;
+    start <= fraction && fraction < stop
 }
 
 fn validate_layers(layers: &[u32]) -> Result<()> {

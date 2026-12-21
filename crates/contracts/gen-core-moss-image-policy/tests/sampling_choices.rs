@@ -61,7 +61,8 @@ fn turbo4_contract(acceleration: MossImageAcceleration) {
     };
     let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
     assert_eq!((resolved.steps, resolved.guidance), (4, 1.0));
-    assert!(resolved.uncond_skip_layers.is_empty());
+    // Layer 22 is the default everywhere; at CFG 1 there is no unconditional pass to skip it from.
+    assert_eq!(resolved.uncond_skip_layers, [22]);
     assert!(MossImageResolved::resolve(MossImageVariant::Base, &request).is_err());
     let encoded = serde_json::to_string(&resolved).unwrap();
     assert_eq!(
@@ -122,6 +123,8 @@ fn accepts_experiments(variant: MossImageVariant, request: &MossPolicyRequest) {
     let mut options = request.moss_image.clone().unwrap();
     options.slg = Some(slg.clone());
     options.uncond_skip_layers = Some(vec![22]);
+    options.uncond_skip_start = Some(0.0);
+    options.uncond_skip_stop = Some(0.5);
     options.training_shift = Some(2.0);
     for steps in [1, 12, 30] {
         let resolved = MossImageResolved::resolve(
@@ -147,6 +150,7 @@ fn accepts_experiments(variant: MossImageVariant, request: &MossPolicyRequest) {
         );
         assert_eq!(resolved.slg.as_ref(), Some(&slg));
         assert_eq!(resolved.uncond_skip_layers, vec![22]);
+        assert_eq!(resolved.uncond_skip_window, Some((0.0, 0.5)));
         resolved.validate().unwrap();
         assert_eq!(
             serde_json::from_str::<MossImageResolved>(&serde_json::to_string(&resolved).unwrap())
@@ -171,7 +175,7 @@ fn eight_step_flow_choices_roundtrip_without_changing_legacy_dmd() {
         };
         let native = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
         assert_eq!((native.steps, native.guidance), (8, 1.0));
-        assert!(native.uncond_skip_layers.is_empty());
+        assert_eq!(native.uncond_skip_layers, [22]);
         let base = MossImageResolved::resolve(MossImageVariant::Base, &request).unwrap();
         assert_eq!((base.steps, base.guidance, base.shift), (8, 1.0, 5.0));
         for sampler in MOSS_SAMPLERS {
@@ -275,7 +279,8 @@ fn dmd2_runs_on_both_checkpoints_with_its_own_defaults() {
             (8, 1.0, MOSS_DMD2_SHIFT)
         );
         assert_eq!(native.sampler.as_deref(), Some(MOSS_DMD2_SAMPLER));
-        assert!(native.scheduler.is_none() && native.uncond_skip_layers.is_empty());
+        assert!(native.scheduler.is_none());
+        assert_eq!(native.uncond_skip_layers, [22]);
         for sampler in MOSS_SAMPLERS {
             for scheduler in MOSS_SCHEDULERS {
                 let resolved = MossImageResolved::resolve(
@@ -300,4 +305,130 @@ fn dmd2_runs_on_both_checkpoints_with_its_own_defaults() {
         }
         accepts_experiments(variant, &request);
     }
+}
+
+fn options(f: impl FnOnce(&mut MossImageOptions)) -> MossPolicyRequest {
+    let mut options = MossImageOptions::default();
+    f(&mut options);
+    MossPolicyRequest {
+        guidance: Some(4.0),
+        moss_image: Some(options),
+        ..Default::default()
+    }
+}
+
+/// ComfyUI's SkipLayerGuidanceDiTSimple (layer 22, 0-0.5): the unconditional skip gets its own
+/// window, independent of SLG, and replays through the wire and the resolved receipt.
+#[test]
+fn unconditional_skip_window_is_its_own_control() {
+    let resolve = |request: &MossPolicyRequest| {
+        MossImageResolved::resolve(MossImageVariant::Base, request).unwrap()
+    };
+    let windowed = resolve(&options(|o| {
+        o.uncond_skip_start = Some(0.0);
+        o.uncond_skip_stop = Some(0.5);
+    }));
+    assert_eq!(windowed.uncond_skip_window, Some((0.0, 0.5)));
+    assert!(windowed.slg.is_none());
+    let active: Vec<_> = (0..10)
+        .map(|s| windowed.uncond_skipping_active(s, 10))
+        .collect();
+    assert_eq!(
+        active,
+        [true, true, true, true, true, false, false, false, false, false]
+    );
+    let json = serde_json::to_value(&windowed).unwrap();
+    assert_eq!(
+        (
+            json["uncond_skip_start"].as_f64(),
+            json["uncond_skip_stop"].as_f64()
+        ),
+        (Some(0.0), Some(0.5))
+    );
+    assert_eq!(
+        serde_json::from_value::<MossImageResolved>(json).unwrap(),
+        windowed
+    );
+
+    // A lone bound keeps the schedule's other edge.
+    assert_eq!(
+        resolve(&options(|o| o.uncond_skip_stop = Some(0.3))).uncond_skip_window,
+        Some((0.0, 0.3))
+    );
+    assert_eq!(
+        resolve(&options(|o| o.uncond_skip_start = Some(0.6))).uncond_skip_window,
+        Some((0.6, 1.0))
+    );
+
+    // Its own window wins over SLG's, which keeps its own.
+    let both = resolve(&options(|o| {
+        o.uncond_skip_start = Some(0.0);
+        o.uncond_skip_stop = Some(0.2);
+        o.slg = Some(MossSkipLayerGuidance {
+            layers: vec![9],
+            scale: 1.0,
+            start: 0.5,
+            stop: 1.0,
+        });
+    }));
+    assert!(both.uncond_skipping_active(1, 10) && !both.uncond_skipping_active(6, 10));
+    assert!(!both.skipping_active(1, 10) && both.skipping_active(6, 10));
+
+    // Without a window the skip follows SLG's (as before the window existed), else the whole run;
+    // the wire and the receipt stay as they were.
+    let legacy = resolve(&options(|o| {
+        o.slg = Some(MossSkipLayerGuidance {
+            layers: vec![22],
+            scale: 0.0,
+            start: 0.0,
+            stop: 0.5,
+        });
+    }));
+    assert!(legacy.uncond_skipping_active(4, 10) && !legacy.uncond_skipping_active(5, 10));
+    let plain = resolve(&options(|_| {}));
+    assert!(plain.uncond_skip_window.is_none() && plain.uncond_skipping_active(9, 10));
+    let encoded = serde_json::to_value(&plain).unwrap();
+    assert!(
+        encoded.get("uncond_skip_start").is_none() && encoded.get("uncond_skip_stop").is_none()
+    );
+    let wire = serde_json::to_value(MossImageOptions::default()).unwrap();
+    assert!(wire.get("uncond_skip_start").is_none());
+    let parsed: MossImageOptions =
+        serde_json::from_value(serde_json::json!({"uncond_skip_start":0.0,"uncond_skip_stop":0.5}))
+            .unwrap();
+    assert_eq!(parsed.uncond_skip_window(), Some((0.0, 0.5)));
+}
+
+#[test]
+fn unconditional_skip_window_rejects_impossible_ranges_and_fixed_dmd() {
+    for (start, stop) in [
+        (Some(0.6), Some(0.5)),
+        (Some(-0.1), None),
+        (None, Some(1.5)),
+        (Some(f32::NAN), None),
+    ] {
+        let request = options(|o| {
+            o.uncond_skip_start = start;
+            o.uncond_skip_stop = stop;
+        });
+        assert!(
+            MossImageResolved::resolve(MossImageVariant::Base, &request).is_err(),
+            "{start:?}..{stop:?}"
+        );
+    }
+    let dmd = MossPolicyRequest {
+        moss_image: Some(MossImageOptions {
+            acceleration: MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+            uncond_skip_stop: Some(0.5),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(MossImageResolved::resolve(MossImageVariant::Sft, &dmd).is_err());
+    let one_bound = serde_json::json!({
+        "variant":"base","acceleration":"off","steps":30,"guidance":4.0,"shift":5.0,
+        "training_shift":1.0,"max_sequence_length":4096,"uncond_skip_layers":[22],
+        "uncond_skip_start":0.0,"slg":null
+    });
+    assert!(serde_json::from_value::<MossImageResolved>(one_bound).is_err());
 }

@@ -150,6 +150,7 @@ pub fn completed_identity(
                     "training_shift":ExecutionFact::f32_bits(r.training_shift)?,
                     "max_sequence_length":r.max_sequence_length,
                     "uncond_skip_layers":r.uncond_skip_layers,
+                    "uncond_skip_window":r.uncond_skip_window.map(|(start, stop)| Ok::<_,gen_core::Error>(json!([ExecutionFact::f32_bits(start)?, ExecutionFact::f32_bits(stop)?]))).transpose()?,
                     "slg":r.slg.as_ref().map(|slg| Ok::<_,gen_core::Error>(json!({"layers":slg.layers, "scale":ExecutionFact::f32_bits(slg.scale)?, "start":ExecutionFact::f32_bits(slg.start)?, "stop":ExecutionFact::f32_bits(slg.stop)?}))).transpose()?,
                     "component_dtypes":data.component_dtypes,
                     "adapters":data.adapter_reports.iter().map(|a| json!({"applied":a.applied,"skipped":a.skipped})).collect::<Vec<_>>(),

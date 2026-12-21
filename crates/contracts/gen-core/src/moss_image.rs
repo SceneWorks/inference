@@ -231,8 +231,12 @@ pub struct MossSkipLayerGuidance {
 pub struct MossImageOptions {
     pub acceleration: MossImageAcceleration,
     pub max_sequence_length: u32,
-    /// None uses author default `[22]` for ordinary inference. Some(empty) disables skipping.
+    /// None uses author default `[22]` in every flow mode. Some(empty) disables skipping.
     pub uncond_skip_layers: Option<Vec<u32>>,
+    /// The schedule fraction in which `uncond_skip_layers` leave the unconditional pass
+    /// (ComfyUI's SkipLayerGuidanceDiTSimple start/end). None follows `slg`, else the whole run.
+    pub uncond_skip_start: Option<f32>,
+    pub uncond_skip_stop: Option<f32>,
     pub slg: Option<MossSkipLayerGuidance>,
     pub pag: Option<crate::PagConfig>,
     /// None uses the frozen training grid shift 1.0.
@@ -260,6 +264,7 @@ pub struct MossImageResolved {
     pub scheduler: Option<String>,
     pub max_sequence_length: u32,
     pub uncond_skip_layers: Vec<u32>,
+    pub uncond_skip_window: Option<(f32, f32)>,
     pub slg: Option<MossSkipLayerGuidance>,
     pub pag: Option<crate::PagResolved>,
 }
@@ -341,6 +346,8 @@ impl From<MossImageOptions> for policy::MossImageOptions {
             acceleration: value.acceleration.into(),
             max_sequence_length: value.max_sequence_length,
             uncond_skip_layers: value.uncond_skip_layers,
+            uncond_skip_start: value.uncond_skip_start,
+            uncond_skip_stop: value.uncond_skip_stop,
             slg: value.slg.map(Into::into),
             pag: value.pag,
             training_shift: value.training_shift,
@@ -353,6 +360,8 @@ impl From<policy::MossImageOptions> for MossImageOptions {
             acceleration: value.acceleration.into(),
             max_sequence_length: value.max_sequence_length,
             uncond_skip_layers: value.uncond_skip_layers,
+            uncond_skip_start: value.uncond_skip_start,
+            uncond_skip_stop: value.uncond_skip_stop,
             slg: value.slg.map(Into::into),
             pag: value.pag,
             training_shift: value.training_shift,
@@ -372,6 +381,7 @@ impl From<MossImageResolved> for policy::MossImageResolved {
             scheduler: value.scheduler,
             max_sequence_length: value.max_sequence_length,
             uncond_skip_layers: value.uncond_skip_layers,
+            uncond_skip_window: value.uncond_skip_window,
             slg: value.slg.map(Into::into),
             pag: value.pag,
         }
@@ -390,6 +400,7 @@ impl From<policy::MossImageResolved> for MossImageResolved {
             scheduler: value.scheduler,
             max_sequence_length: value.max_sequence_length,
             uncond_skip_layers: value.uncond_skip_layers,
+            uncond_skip_window: value.uncond_skip_window,
             slg: value.slg.map(Into::into),
             pag: value.pag,
         }
@@ -487,6 +498,9 @@ impl MossImageResolved {
     }
     pub fn skipping_active(&self, step: usize, actual_steps: usize) -> bool {
         policy::MossImageResolved::from(self.clone()).skipping_active(step, actual_steps)
+    }
+    pub fn uncond_skipping_active(&self, step: usize, actual_steps: usize) -> bool {
+        policy::MossImageResolved::from(self.clone()).uncond_skipping_active(step, actual_steps)
     }
     pub fn pag_step_scale(&self, step: usize, actual_steps: usize) -> f32 {
         policy::MossImageResolved::from(self.clone()).pag_step_scale(step, actual_steps)
