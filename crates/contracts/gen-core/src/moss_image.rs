@@ -465,7 +465,7 @@ impl MossImageResolved {
     /// Resolve ordinary generation schedules through the shared flow scheduler implementations.
     pub fn sigmas(&self) -> Result<Vec<f32>> {
         if self.acceleration == MossImageAcceleration::Dmd2Bf16 && self.scheduler.is_none() {
-            return moss_dmd2_schedule(self.steps);
+            return moss_dmd2_schedule(self.steps, self.shift);
         }
         if self
             .scheduler
@@ -1242,11 +1242,16 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
     }
     Ok(())
 }
-/// The DMD2 LoRA's schedule: evenly spaced times `1, (n-1)/n, ..., 1/n` under its flow shift, then a
-/// terminal zero. Unlike [`moss_image_schedule`] it is not snapped to the training grid.
-pub fn moss_dmd2_schedule(steps: u32) -> Result<Vec<f32>> {
-    require(steps > 0, "invalid schedule steps")?;
-    let shift = f64::from(MOSS_DMD2_SHIFT);
+/// The DMD2 LoRA's schedule: evenly spaced times `1, (n-1)/n, ..., 1/n` under a flow shift, then a
+/// terminal zero. The published recipe uses [`MOSS_DMD2_SHIFT`], which resolution defaults to; a
+/// chosen shift moves the same schedule. Unlike [`moss_image_schedule`] it is not snapped to the
+/// training grid.
+pub fn moss_dmd2_schedule(steps: u32, shift: f32) -> Result<Vec<f32>> {
+    require(
+        steps > 0 && shift.is_finite() && shift > 0.0,
+        "invalid schedule steps/shift",
+    )?;
+    let shift = f64::from(shift);
     Ok((0..steps)
         .map(|i| {
             let t = f64::from(steps - i) / f64::from(steps);
@@ -1647,7 +1652,7 @@ mod execution_receipt_tests {
     /// The published recipe: shift exp(1.5) over evenly spaced times, then zero.
     #[test]
     fn dmd2_schedule_matches_the_published_recipe() {
-        let got = moss_dmd2_schedule(8).unwrap();
+        let got = moss_dmd2_schedule(8, MOSS_DMD2_SHIFT).unwrap();
         assert_eq!(got.len(), 9);
         let shift = 1.5_f64.exp();
         for (i, sigma) in got[..8].iter().enumerate() {
@@ -1656,7 +1661,41 @@ mod execution_receipt_tests {
             assert!((f64::from(*sigma) - want).abs() < 1e-6, "step {i}");
         }
         assert_eq!((got[0], got[8]), (1.0, 0.0));
-        assert!(moss_dmd2_schedule(0).is_err());
+        assert!(moss_dmd2_schedule(0, MOSS_DMD2_SHIFT).is_err());
+        assert!(moss_dmd2_schedule(8, 0.0).is_err());
+        assert!(moss_dmd2_schedule(8, f32::NAN).is_err());
+    }
+    /// A DMD2 request without a scheduler keeps the published schedule at the default shift, and a
+    /// chosen shift moves the sigmas it runs (not only the receipt).
+    #[test]
+    fn dmd2_default_schedule_follows_the_requested_shift() {
+        let resolve = |scheduler_shift: Option<f32>| -> MossImageResolved {
+            policy::MossImageResolved::resolve(
+                policy::MossImageVariant::Base,
+                &policy::MossPolicyRequest {
+                    steps: Some(8),
+                    scheduler_shift,
+                    moss_image: Some(policy::MossImageOptions {
+                        acceleration: policy::MossImageAcceleration::Dmd2Bf16,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .into()
+        };
+        let default = resolve(None);
+        assert_eq!(default.scheduler, None);
+        assert_eq!(
+            default.sigmas().unwrap(),
+            moss_dmd2_schedule(8, MOSS_DMD2_SHIFT).unwrap()
+        );
+        let shifted = resolve(Some(2.0));
+        assert_eq!(shifted.scheduler, None);
+        let sigmas = shifted.sigmas().unwrap();
+        assert_eq!(sigmas, moss_dmd2_schedule(8, 2.0).unwrap());
+        assert_ne!(sigmas, default.sigmas().unwrap());
     }
     #[test]
     fn author_fp32_nondefault_schedules_and_nearest_indices() {
