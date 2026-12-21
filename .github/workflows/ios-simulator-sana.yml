@@ -191,7 +191,7 @@ jobs:
       - name: Link both catalog entry points without launching
         working-directory: source
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/ios-catalog-build
+          CARGO_TARGET_DIR: ${{ runner.temp }}/ios-catalog-build # dev-host: allow-path GitHub-hosted runner without DEV_HOST_ROOT
         run: |
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           python3 ../scripts/ios/catalog_size.py "$RUNNER_TEMP/ios-catalog-size.json"

@@ -4,7 +4,8 @@
 # Sourced by every macOS job. The runners' /bin/bash is 3.2: no mapfile, no associative arrays,
 # no ${x,,}, and an EMPTY array expanded under `set -u` is an error -- keep it that way.
 #
-# Everything the campaign keeps lives under $KV_ROOT (default $HOME/kv-poc), OUTSIDE the Actions
+# Everything the campaign keeps lives under $KV_ROOT (default <DEV_HOST_ROOT>/campaigns/inference/
+# kv-poc when DEV_HOST_ROOT is set, else $HOME/kv-poc), OUTSIDE the Actions
 # workspace, because actions/checkout wipes the workspace between jobs and the campaign binaries
 # bind their inference tree at COMPILE time (CARGO_MANIFEST_DIR) and read `git rev-parse HEAD` of
 # it, and of $SCENEWORKS_ROOT, at RUN time. Both trees must therefore sit at fixed paths, at the
@@ -16,7 +17,8 @@
 #   $KV_ROOT/<inference_sha>/frozen-w2    W2 bins (sc20686_wan, sc20686_flux2_edit)
 #                                         + mlx.metallib + media policy + reference images, sealed alike
 #   $KV_ROOT/<inference_sha>-runs         resume dirs + evidence (a re-dispatch resumes here)
-#   $KV_ROOT/cargo-target                 persistent CARGO_TARGET_DIR
+#   $KV_ROOT/cargo-target                 persistent CARGO_TARGET_DIR without DEV_HOST_ROOT (with it, the
+#                                         job's dev-host build slot)
 #   $KV_ROOT/tools                        hash-locked huggingface_hub install
 #   $KV_ROOT/w2-inputs                    W2 assembled VACE snapshots (per-file links into the hub
 #                                         cache) + the generated VACE control/mask fixtures
@@ -34,8 +36,14 @@ if [ -n "${KV_EXPECTED_RUNNER:-}" ] && [ "${RUNNER_NAME:-}" != "$KV_EXPECTED_RUN
   exit 1
 fi
 
-KV_ROOT="${KV_POC_ROOT:-$HOME/kv-poc}"
-KV_HF_HUB="${KV_POC_HF_HUB:-/Volumes/Models/huggingface/hub}"
+if [ -n "${KV_POC_ROOT:-}" ]; then
+  KV_ROOT="$KV_POC_ROOT"
+elif [ -n "${DEV_HOST_ROOT:-}" ]; then
+  KV_ROOT="$DEV_HOST_ROOT/campaigns/inference/kv-poc"
+else
+  KV_ROOT="$HOME/kv-poc" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
+fi
+KV_HF_HUB="${KV_POC_HF_HUB:-${HF_HUB_CACHE:-/Volumes/Models/huggingface/hub}}" # dev-host: allow-path Tower model share (SW-F366 E2)
 # A run's validated HF hub override (config.sh `hf_hub_override`, hub.sh) replaces the hub for every
 # job of that run, created here when missing; the `cleanup` job deletes it after the last phase.
 # shellcheck source=.github/kv-poc/hub.sh
@@ -89,8 +97,10 @@ W2_VACE_FUN="$W2_INPUTS/assembled/wan_vace_fun"
 W2_FIXTURES="$W2_INPUTS/fixtures/sc20686"
 W2_POLICY=media-64.json
 # The two reference images the SC-20686 coordinates read (FLUX --reference/--reference2, Wan I2V
-# --image, VACE --reference), copied from the frozen inference tree into $F2/inputs: path:sha256.
-W2_REFERENCES="tests/fixtures/iris/dog.jpg:164d8dfe707fb854e288ad2eea65c2db87e90af11f689c85502860eeaf3f4794
+# --image, VACE --reference), copied from the frozen inference tree into $F2/inputs: path:sha256,
+# where path may list `|`-separated alternatives, the first present in the frozen tree winning
+# (dog.jpg sat under the vendored Mage-Flow assets until SW-7301 moved it on 2026-11-28).
+W2_REFERENCES="tests/fixtures/iris/dog.jpg|crates/media/mlx-gen/_vendor/mage_flow/assets/dog.jpg:164d8dfe707fb854e288ad2eea65c2db87e90af11f689c85502860eeaf3f4794
 docs/migration/evidence/sc-16956/pulid-reference.png:3995f2e856346748588e76a5557516d0218f44f5663701c5a50139d50c86a7be"
 
 KV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -157,7 +167,7 @@ available_gib() {
 
 lms_bin() {
   if command -v lms >/dev/null 2>&1; then command -v lms
-  elif [ -x "$HOME/.lmstudio/bin/lms" ]; then echo "$HOME/.lmstudio/bin/lms"
+  elif [ -x "$HOME/.lmstudio/bin/lms" ]; then echo "$HOME/.lmstudio/bin/lms" # dev-host: allow-path LM Studio's own CLI install location when lms is not on PATH
   fi
 }
 

@@ -19,7 +19,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.ci import moss_fixture_cpu as fixture
-from scripts.ci.moss_cuda_unit import UnitFailure, supervise
+from scripts.ci.moss_cuda_unit import UnitFailure, supervise, target_dir
 
 PHASE_TEST = "training_memory::tests::every_phase_rejects_one_byte_below_and_accepts_boundary"
 CADENCE_TEST = "training::review_admission_tests::resume_accepts_checkpoint_cadence_inside_accumulation_window"
@@ -50,7 +50,9 @@ CPU_MODEL_TESTS = {
         'tests::training_contract_tests::committed_mlx_cpu_adapters_generate_portably',
         'tests::training_contract_tests::cpu_production_graph_four_cases_checkpoint_gradients_updates_and_strict_reload',
         'tests::training_contract_tests::external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints',
+        'tests::training_contract_tests::peft_distillation_lora_attaches_to_blocks_and_trunk',
         'tests::training_contract_tests::periodic_and_final_exports_preserve_request_trigger_words',
+        'tests::training_contract_tests::published_adapter_layouts_match_the_equivalent_projection_loras',
         'tests::training_contract_tests::strict_adapter_rejects_orphans_crossed_axes_nonfinite_and_derived_overflow',
         'tests::training_contract_tests::strict_application_rejects_unscaled_intermediate_overflow_before_success',
         'tests::training_contract_tests::structured_lokr_matches_independent_f64_kronecker_for_both_orders_and_decompositions',
@@ -175,7 +177,7 @@ def venue(backend: str) -> dict:
     return {"repository": os.environ["GITHUB_REPOSITORY"], "head": head,
             "ref": os.environ.get("GITHUB_REF"), "backend": backend, "runner_os": expected_os,
             "toolchain": rustc, "cache_hit": os.environ.get("MOSS_CPU_CACHE_HIT", "unknown"),
-            "target": str(Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()),
+            "target": str(target_dir().resolve()),
             "case_deadline_seconds": fixture.DEADLINE, "case_rss_cap_bytes": fixture.RSS_CAP,
             "push_route_proof": push_route_proof()}
 
@@ -193,10 +195,10 @@ def mutations(backend: str) -> list[dict]:
         result.extend([
             {"id": "native-lora-global-alpha-fallback",
              "path": "crates/media/mlx-gen/mlx-gen-moss-image/src/adapters.rs",
-             "old": "                    let alpha = contract::external_lora_alpha(\n                        tensor_alpha,\n                        fallback_alpha,\n                        a.shape()[0] as f32,\n                    )?;",
-             "new": "                    let alpha = contract::external_lora_alpha(\n                        tensor_alpha,\n                        None,\n                        a.shape()[0] as f32,\n                    )?;",
+             "old": "                    } else {\n                        global_alpha\n                    };",
+             "new": "                    } else {\n                        a.shape()[0] as f32\n                    };",
              "test": "transformer::review_structured_math_tests::real_loader_uses_nondefault_rank_alpha_and_user_strength_on_the_projection",
-             "panic": "native LoRA global alpha fallback/target precedence differs from Candle parity oracle"},
+             "panic": "native LoRA global alpha fallback/target precedence differs from Candle parity oracle"},  # dev-host: allow-path not a path: the exact panic text the Rust mutation oracle asserts
             {"id": "bf16-o-only-attention-output-dtype",
              "path": "crates/media/mlx-gen/mlx-gen-moss-image/src/transformer.rs",
              "old": "    let value_dtype = v.dtype();",
@@ -284,7 +286,7 @@ def compiled_core_controls(directory: Path, package: str, lib_name: str, names: 
                 "groups": groups,
                 "cargo_json_sha256": fixture.file_digest(cargo_log),
                 "tests": [{"test": name, "status": "blocked_compile"} for name in names]}
-    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    target = target_dir()
     binary = fixture.select_binary(result.stdout, package, target, lib_name=lib_name)
     listing = supervise([str(binary), "--list"], fixture.CpuOwner(), directory / f"{prefix}-unfiltered-list.log",
                         deadline=fixture.DEADLINE, rss_cap=fixture.RSS_CAP)

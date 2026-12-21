@@ -45,15 +45,15 @@ Two seeded Gaussian latents (scaled to the encoded latent's std) cover tiling at
 production core ``REAL_PROD_CORE`` so the production tiling has several tiles; each decoder's
 ``YuE2Pipeline.decode`` at that core is stored as ``<variant>.prod_pipeline``).
 Because these waveforms are derived from CC BY-NC 4.0 weights they are written OUTSIDE the
-repository (``--out``, default ``~/.cache/sceneworks-yue2-fixtures/vae``); only
+repository (``--out``, default ``$YUE2_VAE_REFERENCE_DIR``; one of them is required); only
 ``vae_real_reference.json`` (their SHA-256, shapes, statistics and Python's own measured
 tiled-vs-full error) is committed, and the Rust test refuses reference files whose hash differs.
 
 Run with the pinned reference environment (``setup_reference_env.sh``)::
 
-    ~/.cache/sceneworks-yue2-ref/venv/bin/python scripts/reference/yue2/vae_reference.py tiny
+    "$YUE2_REF_DIR/venv/bin/python" scripts/reference/yue2/vae_reference.py tiny
     HF_HUB_OFFLINE=1 YUE2_HF_HUB=/path/to/hub \\
-        ~/.cache/sceneworks-yue2-ref/venv/bin/python scripts/reference/yue2/vae_reference.py real
+        "$YUE2_REF_DIR/venv/bin/python" scripts/reference/yue2/vae_reference.py real
 
 Measured peak RSS: tiny 0.34 GB; real 5.9 GB (one 530 MB FP32 VAE resident at a time, loaded
 twice over by ``safe_open`` + ``load_state_dict``, plus torch) — CPU only.
@@ -113,7 +113,9 @@ def sha256_file(path: Path) -> str:
 
 
 def environment() -> dict:
-    env = Path(os.environ.get("YUE2_REF_DIR", Path.home() / ".cache/sceneworks-yue2-ref"))
+    if not os.environ.get("YUE2_REF_DIR"):
+        sys.exit("set YUE2_REF_DIR to the reference environment setup_reference_env.sh built")
+    env = Path(os.environ["YUE2_REF_DIR"])
     data = json.loads((env / "ENVIRONMENT.json").read_text(encoding="utf-8"))
     if data["yue2_commit"] != YUE2_COMMIT:
         sys.exit(f"reference environment is at {data['yue2_commit']}, expected {YUE2_COMMIT}")
@@ -386,14 +388,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("mode", nargs="?", default="tiny", choices=["tiny", "real"])
     parser.add_argument("--hub", type=Path, default=os.environ.get("YUE2_HF_HUB"))
-    parser.add_argument("--out", type=Path,
-                        default=Path.home() / ".cache/sceneworks-yue2-fixtures/vae")
+    parser.add_argument("--out", type=Path, default=os.environ.get("YUE2_VAE_REFERENCE_DIR") or None,
+                        help="folder outside the repository for the real reference "
+                             "(default: $YUE2_VAE_REFERENCE_DIR)")
     args = parser.parse_args()
     if args.mode == "tiny":
         tiny()
     else:
         if args.hub is None:
             sys.exit("set YUE2_HF_HUB or pass --hub")
+        if args.out is None:
+            sys.exit("set YUE2_VAE_REFERENCE_DIR or pass --out")
         real(args.hub, args.out)
 
 

@@ -1275,6 +1275,18 @@ impl QEmbedding {
         matches!(self, Self::Quantized { .. })
     }
 
+    /// Move a dense embedding to the requested device; packed rows already live in host storage
+    /// and are transferred to the index tensor's device on lookup.
+    pub fn to_device(&mut self, device: &Device) -> Result<()> {
+        if let Self::Dense(embedding) = self {
+            *embedding = Embedding::new(
+                embedding.embeddings().to_device(device)?,
+                embedding.hidden_size(),
+            );
+        }
+        Ok(())
+    }
+
     fn from_quantized_table(table: QTensor, out_dtype: DType) -> Result<Self> {
         let dims = table.shape().dims();
         if dims.len() != 2 {

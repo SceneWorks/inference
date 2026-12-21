@@ -101,6 +101,7 @@ pub(crate) fn route_instantid() -> gen_core::RouteRecord {
             },
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
+                supported_quants: &[gen_core::Quant::Q4, gen_core::Quant::Q8],
                 requires_identity_overlay: true,
                 requires_control_overlay: true,
                 plan: Some(crate::weight_plan::instantid_weight_plan()),

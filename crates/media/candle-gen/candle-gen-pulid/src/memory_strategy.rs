@@ -177,6 +177,19 @@ pub(crate) fn registered_safety_check(
     gen_core::standard_registered_safety_check(&MEMORY_PROFILE, spec, contract, context)
 }
 
+/// Validate the actual load specification before deriving the materialization controls.
+pub(crate) fn admit_load_spec(
+    spec: &LoadSpec,
+    context: &MemoryRunContext,
+) -> gen_core::Result<(MemoryProviderContract, gen_core::GenerationMemory)> {
+    let contract = registered_provider_contract(spec)?;
+    candle_gen::request_scope::admit(registered_safety_check(spec, &contract, context))?;
+    let memory = contract
+        .generation_memory(&context.selection)
+        .unwrap_or_default();
+    Ok((contract, memory))
+}
+
 pub(crate) fn registered_valid_fixture(
     spec: &LoadSpec,
     contract: &MemoryProviderContract,
@@ -406,6 +419,60 @@ mod tests {
                 .transformer_window_components,
             vec![TransformerComponent::Dit]
         );
+    }
+
+    #[test]
+    fn admitted_registry_loader_uses_exact_resident_and_optimized_spec_before_allocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = paths(&tmp);
+        for (shape, offload, strategy) in [
+            (
+                LoadShape::EagerMaterialization,
+                OffloadPolicy::Resident,
+                MemoryStrategy::Resident,
+            ),
+            (
+                LoadShape::DeferredMaterialization,
+                OffloadPolicy::Sequential,
+                MemoryStrategy::BoundedTransformerResidency,
+            ),
+        ] {
+            let spec = crate::pulid_load_spec(&paths)
+                .with_load_shape(shape)
+                .with_offload_policy(offload);
+            let contract = registered_provider_contract(&spec).unwrap();
+            let tier = profile_tier(&spec, &contract).unwrap();
+            let mut context = gen_core::standard_memory_behavior_context(
+                &contract,
+                strategy,
+                tier,
+                MemoryBehaviorRoute {
+                    mode: MemoryMode::Other("character_image".to_owned()),
+                    reference_count: 1,
+                    use_pid: false,
+                    has_phases: false,
+                    overlay: Some("identity".to_owned()),
+                },
+            )
+            .unwrap();
+            let (admitted, memory) = admit_load_spec(&spec, &context).unwrap();
+            assert_eq!(admitted.load_shape, shape);
+            assert_eq!(
+                admitted.asset_facts.overlay_bytes,
+                contract.asset_facts.overlay_bytes
+            );
+            assert!(admitted.asset_facts.overlay_bytes > 0);
+            assert_eq!(memory.stream_transformer_blocks, strategy.is_optimized());
+            assert_eq!(memory.stage_residency, strategy.is_optimized());
+            context.overlay = None;
+            assert!(admit_load_spec(&spec, &context).is_err());
+            // The public admitted loader must refuse before attempting device allocation on the tiny fixture.
+            assert!(crate::load_pulid_flux_with_memory_context(&spec, context)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("identity"));
+        }
     }
 
     #[test]

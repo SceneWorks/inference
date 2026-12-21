@@ -823,6 +823,64 @@ mod tests {
         assert_eq!(cuda_export.feature_set, FEATURE_SET_CANDLE_CUDA);
         assert_eq!(cuda_export.audio_backend.as_deref(), Some("candle"));
 
+        // Native R4 owners include indexed DiTs and named-group UNets. The exported capability
+        // uses the route-owned execution contract, including actual overlay exclusions.
+        for id in [
+            "sd3_5_medium",
+            "sd3_5_large",
+            "sd3_5_large_turbo",
+            "sana_1600m",
+            "sana_sprint_1600m",
+            "ideogram_4",
+            "kolors",
+            "sdxl",
+        ] {
+            let route = &cuda_export.routes[id];
+            let r4 = route
+                .features
+                .iter()
+                .find(|feature| feature.feature_id == "block_residency")
+                .unwrap();
+            assert!(r4.applicable, "{id}: {:?}", r4.reasons);
+            assert!(
+                r4.parameter_schema["window_size"]["allowed_values"]
+                    .as_array()
+                    .is_some_and(|values| !values.is_empty()),
+                "{id}: missing exact window domain"
+            );
+            assert_eq!(
+                route.memory.staged_residency_availability, "unconditionally_engaged",
+                "{id}"
+            );
+        }
+        for id in [
+            "kolors_control",
+            "kolors_ip_adapter",
+            "sdxl_control",
+            "sdxl_ip_adapter",
+        ] {
+            let r4 = cuda_export.routes[id]
+                .features
+                .iter()
+                .find(|feature| feature.feature_id == "block_residency")
+                .unwrap();
+            assert!(
+                !r4.applicable,
+                "{id}: required overlays exclude block residency"
+            );
+            assert!(!r4.reasons.is_empty());
+        }
+        let fast = cuda_export.routes["sensenova_u1_8b_fast"]
+            .features
+            .iter()
+            .find(|feature| feature.feature_id == "block_residency")
+            .unwrap();
+        assert!(fast.applicable);
+        assert!(fast
+            .conditions
+            .iter()
+            .any(|condition| condition.contains("checkpoint directory contains")));
+
         // Byte-for-byte determinism across repeated exports (and simulated pin-only change).
         let cpu_bytes_1 = cpu_export.to_canonical_json_bytes().unwrap();
         let cpu_bytes_2 = super::capabilities_export()

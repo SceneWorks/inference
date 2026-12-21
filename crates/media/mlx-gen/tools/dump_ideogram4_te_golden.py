@@ -7,8 +7,8 @@ the Rust parity test feeds verbatim. Loading the *converted bf16* (not the sourc
 the forward-graph check from the already-verified fp8 dequant (sc-5984).
 
 Run:
-  ~/mlx-flux-venv/bin/python tools/dump_ideogram4_te_golden.py \
-      --converted ~/.cache/ideogram4-mlx-convert \
+  $REF_PYTHON tools/dump_ideogram4_te_golden.py \
+      --converted $IDEOGRAM4_MLX_DIR \
       --out tools/golden/ideogram4_te.safetensors
 """
 
@@ -27,7 +27,7 @@ PROMPT = "A medium-shot photograph of a red fox sitting in a snowy forest at gol
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--converted", type=Path, default=Path.home() / ".cache/ideogram4-mlx-convert")
+    ap.add_argument("--converted", type=Path, required=True)
     ap.add_argument("--snapshot", type=Path, default=None, help="fp8 snapshot (for the tokenizer)")
     ap.add_argument("--out", type=Path, default=Path("tools/golden/ideogram4_te.safetensors"))
     ap.add_argument("--prompt", default=PROMPT)

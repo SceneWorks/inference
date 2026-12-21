@@ -189,6 +189,7 @@ pub(crate) fn encode_nag_caption(
     text_encoder: &SanaTextEncoder,
     nag: Option<&mlx_gen::gen_core::NagConfig>,
     cfg_on: bool,
+    cancel: Option<&mlx_gen::CancelFlag>,
 ) -> Result<Option<SanaNagCaption>> {
     let Some(config) = nag else {
         return Ok(None);
@@ -196,7 +197,8 @@ pub(crate) fn encode_nag_caption(
     if cfg_on {
         return Err(nag_with_cfg());
     }
-    let (caption, mask) = text_encoder.encode_with_mask(&config.negative_prompt)?;
+    let (caption, mask) =
+        text_encoder.encode_with_mask_cancelable(&config.negative_prompt, cancel)?;
     Ok(Some(SanaNagCaption::new(
         caption,
         Some(mask),
@@ -569,9 +571,11 @@ pub fn resolved_decode_plan(
         .and_then(|value| value.parse::<i32>().ok())
     {
         if edge == 0 {
+            mlx_gen::gen_core::report_env_override("MLX_GEN_SANA_DECODE_TILE", edge);
             return None;
         }
         if edge > 0 && crate::memory_strategy::DECODE_TILE_EDGES.contains(&(edge as u32)) {
+            mlx_gen::gen_core::report_env_override("MLX_GEN_SANA_DECODE_TILE", edge);
             return Some(DecodeTilingPlan {
                 edge,
                 overlap: DECODE_OVERLAP,
@@ -648,18 +652,20 @@ pub(crate) fn resolved_rung_plan(
     } else {
         AttentionBudget::UNBOUNDED
     };
-    let window = memory
-        .stream_transformer_blocks
-        .then(|| {
-            BlockPlan::new(
-                n_blocks,
-                memory
-                    .transformer_window_size
-                    .unwrap_or(crate::memory_strategy::TRANSFORMER_WINDOW_SIZE)
-                    as usize,
-            )
-        })
-        .transpose()?;
+    let window = (memory.stream_transformer_blocks
+        && memory
+            .transformer_window_component
+            .unwrap_or(crate::memory_strategy::TRANSFORMER_WINDOW_COMPONENT)
+            .includes_dit())
+    .then(|| {
+        BlockPlan::new(
+            n_blocks,
+            memory
+                .transformer_window_size
+                .unwrap_or(crate::memory_strategy::TRANSFORMER_WINDOW_SIZE) as usize,
+        )
+    })
+    .transpose()?;
     Ok(crate::transformer::SanaForwardPlan { attention, window })
 }
 
@@ -1508,6 +1514,7 @@ pub fn encode_conditioning(
         negative_prompt,
         guidance,
         None,
+        None,
     )
 }
 
@@ -1521,16 +1528,18 @@ pub(crate) fn encode_conditioning_with_nag(
     negative_prompt: Option<&str>,
     guidance: f32,
     nag: Option<&mlx_gen::gen_core::NagConfig>,
+    cancel: Option<&mlx_gen::CancelFlag>,
 ) -> Result<SanaConditioning> {
     let cfg_on = !sprint && guidance > 1.0;
-    let (cond, cond_mask) = text_encoder.encode_with_mask(prompt)?;
+    let (cond, cond_mask) = text_encoder.encode_with_mask_cancelable(prompt, cancel)?;
     let uncond = if cfg_on {
-        let (u, um) = text_encoder.encode_with_mask(negative_prompt.unwrap_or(""))?;
+        let (u, um) =
+            text_encoder.encode_with_mask_cancelable(negative_prompt.unwrap_or(""), cancel)?;
         Some((u, um))
     } else {
         None
     };
-    let nag = encode_nag_caption(text_encoder, nag, cfg_on)?;
+    let nag = encode_nag_caption(text_encoder, nag, cfg_on, cancel)?;
     let conditioning = SanaConditioning {
         cond,
         cond_mask,
@@ -2421,11 +2430,11 @@ mod tests {
     fn check_registered_mask_routes(source: &str) -> Result<()> {
         let encode = braced_item(source, "pub(crate) fn encode_conditioning_with_nag(");
         if encode
-            .matches("text_encoder.encode_with_mask(prompt)?")
+            .matches("text_encoder.encode_with_mask_cancelable(prompt, cancel)?")
             .count()
             != 1
             || encode
-                .matches("text_encoder.encode_with_mask(negative_prompt.unwrap_or(\"\"))?")
+                .matches("text_encoder.encode_with_mask_cancelable(negative_prompt.unwrap_or(\"\"), cancel)?")
                 .count()
                 != 1
         {

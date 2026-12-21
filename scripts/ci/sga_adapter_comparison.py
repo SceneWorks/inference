@@ -124,7 +124,7 @@ def build(work, origin, arm, contract, profile, env, *, release=False, cuda_feat
             output.write(data)
     toolchain = proof.verified_toolchain(env, root=root)
     target = work / (arm + "-target")
-    env["CARGO_TARGET_DIR"] = str(target)
+    env["CARGO_TARGET_DIR"] = str(target)  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
     command = ["cargo", "build", "--locked", "-p", profile.package(backend), "--bin", PROOF_BIN, "--no-default-features"]
     if release:
         command += ["--release"]

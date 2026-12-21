@@ -51,7 +51,7 @@ pub use grpo_runtime::{
     DevWorksGrpoTaskSpec, DevWorksRewardWitness, DevWorksRubricCheck, DevWorksRubricKind,
     GrpoGroupStepRecord, GrpoJobOptions, GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator,
     GrpoProvenanceReport, GrpoResourceProvenance, GrpoRewardProvenance, GrpoSamplingProvenance,
-    DEVWORKS_REWARD_WITNESS_SCHEMA_VERSION,
+    TrustedRolloutPermissionAuthority, DEVWORKS_REWARD_WITNESS_SCHEMA_VERSION,
 };
 pub use interchange::{
     DataPermissionBinding, DatasetSplitKind, EpisodeOutcomeKind, PolicyIdentity, RewardRecord,

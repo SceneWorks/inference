@@ -21,7 +21,22 @@ pub fn apply_wan_adapters_additive(
     specs: &[AdapterSpec],
     expert: MoeExpert,
 ) -> Result<WanLoraReport> {
-    apply_additive_into(host, specs, expert, normalize_wan_key)
+    apply_additive_into(host, specs, expert, normalize_wan_key, None)
+}
+
+/// Install the exact already-validated file headers and factors on a packed host.
+pub(crate) fn apply_prepared_wan_adapters_additive(
+    host: &mut impl AdaptableHost,
+    specs: &[AdapterSpec],
+    expert: MoeExpert,
+    prepared: &[PreparedWanAdapter],
+) -> Result<WanLoraReport> {
+    if prepared.len() != specs.len() {
+        return Err(Error::Msg(
+            "wan: prepared adapters do not match the requested set".into(),
+        ));
+    }
+    apply_additive_into(host, specs, expert, normalize_wan_key, Some(prepared))
 }
 
 /// Shared additive-install core (the forward-time-residual analog of [`merge_adapters_into`]) — Pass 1
@@ -32,6 +47,7 @@ pub(super) fn apply_additive_into(
     specs: &[AdapterSpec],
     expert: MoeExpert,
     normalize: fn(&str) -> String,
+    prepared: Option<&[PreparedWanAdapter]>,
 ) -> Result<WanLoraReport> {
     let selected: Vec<(usize, &AdapterSpec)> =
         select_expert_adapters(specs, expert, ExpertAdapterOrder::SharedFirst).collect();
@@ -50,7 +66,15 @@ pub(super) fn apply_additive_into(
     let mut report = WanLoraReport::default();
     for (index, spec) in selected {
         apply_recorded(&mut report, index, |r| {
-            install_one_additive(host, spec, normalize, r)
+            let loaded;
+            let adapter = match prepared {
+                Some(prepared) => &prepared[index],
+                None => {
+                    loaded = PreparedWanAdapter::load(spec)?;
+                    &loaded
+                }
+            };
+            install_one_additive(host, spec, adapter, normalize, r)
         })?;
     }
     record_execution_adapters(specs, &report, expert, "packed_additive");
@@ -63,23 +87,28 @@ pub(super) fn apply_additive_into(
 pub(super) fn install_one_additive(
     host: &mut impl AdaptableHost,
     spec: &AdapterSpec,
+    prepared: &PreparedWanAdapter,
     normalize: fn(&str) -> String,
     report: &mut WanLoraReport,
 ) -> Result<()> {
-    let lw = Weights::from_file(&spec.path)?;
+    let lw = &prepared.weights;
     // Adapter factors are lazy too: read them at load so neither the fold nor the first forward
     // waits on the safetensors reads (sc-24245; the SDXL/LTX adapter loaders' precedent).
     lw.materialize()?;
-    if spec.kind == AdapterKind::Lokr || is_lokr(&lw) {
-        return install_one_lokr_additive(host, &lw, spec.scale, normalize, report);
+    match prepared.family {
+        WanAdapterFamily::Lokr if prepared.peft_lokr => {
+            install_one_lokr_additive(host, lw, spec.scale, normalize, report)
+        }
+        WanAdapterFamily::Lokr => {
+            install_one_lokr_thirdparty_additive(host, lw, spec.scale, normalize, report)
+        }
+        WanAdapterFamily::Loha => {
+            install_one_loha_thirdparty_additive(host, lw, spec.scale, normalize, report)
+        }
+        WanAdapterFamily::Lora => {
+            install_one_lora_additive(host, lw, spec.scale, normalize, report)
+        }
     }
-    if is_lokr_keys(&lw) {
-        return install_one_lokr_thirdparty_additive(host, &lw, spec.scale, normalize, report);
-    }
-    if is_loha_keys(&lw) {
-        return install_one_loha_thirdparty_additive(host, &lw, spec.scale, normalize, report);
-    }
-    install_one_lora_additive(host, &lw, spec.scale, normalize, report)
 }
 
 /// Push `adapter` onto the host module at the (already-normalized) native path `path`. A path outside
@@ -112,21 +141,7 @@ pub(super) fn install_one_lora_additive(
     normalize: fn(&str) -> String,
     report: &mut WanLoraReport,
 ) -> Result<()> {
-    let mut groups: BTreeMap<String, LoraParts> = BTreeMap::new();
-    for key in lw.keys().map(str::to_string).collect::<Vec<_>>() {
-        let Some((stem, role)) = SUFFIXES
-            .iter()
-            .find_map(|(suf, role)| key.strip_suffix(suf).map(|s| (s, *role)))
-        else {
-            continue;
-        };
-        let parts = groups.entry(normalize(stem)).or_default();
-        match role {
-            Role::Down => parts.down = Some(lw.require(&key)?.clone()),
-            Role::Up => parts.up = Some(lw.require(&key)?.clone()),
-            Role::Alpha => parts.alpha = Some(read_scalar_alpha(lw.require(&key)?, &key)?),
-        }
-    }
+    let groups = group_lora_factors(lw, normalize)?;
 
     let cfg = LoraAdapterMeta::from_metadata(lw.metadata(LORA_ADAPTER_METADATA_KEY));
     for (path, parts) in groups {

@@ -30,12 +30,12 @@ The output carries two full videos (~33 MB each at f32) plus a sub-tile control,
 file, deliberately **not committed**. Keep it outside the repository.
 
     MINIMAX_H3_SNAPSHOT=<snapshot-root> python3 tools/dump_minimax_h3_video_vae_tiling.py \
-        --out ~/minimax-h3-vae-tiling-reference.safetensors
+        --out <out dir>/minimax-h3-vae-tiling-reference.safetensors
 
 Then:
 
     MINIMAX_H3_SNAPSHOT=... \
-    MINIMAX_H3_VIDEO_VAE_TILING_REFERENCE=~/minimax-h3-vae-tiling-reference.safetensors \
+    MINIMAX_H3_VIDEO_VAE_TILING_REFERENCE=<out dir>/minimax-h3-vae-tiling-reference.safetensors \
         cargo test -p mlx-gen-minimax-h3 --test integration -- \
             real_weights::real_weight_tiling --ignored --nocapture
 """
@@ -50,7 +50,7 @@ from pathlib import Path
 import torch
 from safetensors.numpy import save_file
 
-from _paths import hf_hub_cache
+from _paths import hf_hub_cache, user_path
 
 SEED = 18786
 # 5 tokens -> exactly one `clip_length` chunk -> 17 pixel frames. Tiling is applied per temporal
@@ -181,7 +181,7 @@ def main() -> None:
         "tile_delta_rel_max_abs": f"{tile_delta / peak:.6e}",
         "subtile_delta_max_abs": f"{sub_delta:.6e}",
     }
-    out = Path(args.out).expanduser()
+    out = user_path(args.out)
     save_file(tensors, str(out), metadata=meta)
     print(f"wrote {out} from {meta['reference']} {meta['reference_version']} @ {snapshot.name}")
 

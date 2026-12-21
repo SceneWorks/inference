@@ -1906,7 +1906,7 @@ impl Sdxl {
         };
         let latent_shape = [1, (init_h / 8) as i32, (init_w / 8) as i32, 4];
         let init = build_init_latents_with_size(request, heavy.vae, mode, init_w, init_h)?;
-        let vp_plan = self.resolve_vp_plan(request, &init)?;
+        let vp_plan = self.resolve_vp_plan(request, &init, run)?;
         let capture_sigma = vp_plan.map(|p| p.sigma).unwrap_or(0.0);
         let pid_decoder = resolve_pid_decoder_at_sigma(
             heavy.pid,
@@ -1981,6 +1981,7 @@ impl Sdxl {
         &self,
         request: &SdxlRequest<'_>,
         init: &SdxlInitLatents,
+        run: Option<&mlx_gen::gen_core::RenderRun<'_, '_>>,
     ) -> Result<Option<VpCapturePlan>> {
         let req = request.req;
         if !(req.use_pid() && req.pid_capture_sigma().is_some()) {
@@ -2001,41 +2002,47 @@ impl Sdxl {
                 }
             )));
         }
-        // Resolve the VP capture against the EXACT σ schedule this run will denoise, so `keep` and
-        // the achieved degrade σ agree with the truncated trajectory. (This mirrors the per-path
-        // schedule build in `build_init` — deterministic host math, no RNG, so it does not perturb
-        // the ancestral noise stream.)
-        let steps = request.sampling.steps();
-        let max_time = self.sampler.max_time();
-        let init_strength = init
+        // Use the same resolved sigma sequence as the render's initializer. This also
+        // respects the admitted low-resolution/chained trajectory when one is present.
+        let strength = init
             .requested_strength()
             .map(|strength| resolve_strength(strength, DEFAULT_STRENGTH));
-        let edm_sigmas = if request.sampling.route().is_curated() {
-            let full_sigmas = request.sampling.curated_full_sigmas(&self.alpha_schedule)?;
-            match init.requested_strength() {
-                Some(strength_opt) if req.features.low_res_start.is_some() => {
-                    let raw_strength = strength_opt.unwrap_or(DEFAULT_STRENGTH);
-                    let start = mlx_gen::gen_core::resolve_img2img_init_time_step(
-                        full_sigmas.len().saturating_sub(1),
-                        Some(raw_strength),
-                    )?;
-                    full_sigmas[start..].to_vec()
-                }
-                Some(strength_opt) => {
-                    let strength = resolve_strength(strength_opt, DEFAULT_STRENGTH);
-                    curated_strength_schedule(&full_sigmas, steps, strength)
-                }
-                None => full_sigmas,
-            }
+        let edm_sigmas = if request.sampling.route().is_curated()
+            || run.is_some_and(|run| run.plan().chained_denoise_passes().is_some())
+        {
+            curated_run_sigmas(request, init, &self.alpha_schedule, run)?
         } else {
-            let (eff, start_time) = match init_strength {
-                Some(strength) => ancestral_strength_schedule(steps, max_time, strength),
-                None => (steps, max_time),
-            };
+            let steps = request.sampling.steps();
+            let max_time = self.sampler.max_time();
+            let (eff, start_time) = strength.map_or((steps, max_time), |strength| {
+                ancestral_strength_schedule(steps, max_time, strength)
+            });
             AncestralEuler::new(&self.sampler, eff, start_time)?.edm_sigmas()
         };
         Ok(vp_capture_plan(&edm_sigmas, req.pid_capture_sigma()))
     }
+}
+
+/// The untruncated curated schedule used by both initialization and VP capture.
+/// A compiled render plan owns its already-resolved trajectory (including low-res start).
+fn curated_run_sigmas(
+    request: &SdxlRequest<'_>,
+    init: &SdxlInitLatents,
+    alpha_schedule: &AlphaSchedule,
+    run: Option<&mlx_gen::gen_core::RenderRun<'_, '_>>,
+) -> Result<Vec<f32>> {
+    if let Some(run) = run {
+        return Ok(run.plan().denoise_sigmas().to_vec());
+    }
+    let full = request.sampling.curated_full_sigmas(alpha_schedule)?;
+    Ok(match init.requested_strength() {
+        Some(strength) => curated_strength_schedule(
+            &full,
+            request.sampling.steps(),
+            resolve_strength(strength, DEFAULT_STRENGTH),
+        ),
+        None => full,
+    })
 }
 
 /// The request-level SDXL plan resolved before the residency lifecycle (sc-27336): sampling,
@@ -2094,6 +2101,7 @@ impl<'r> SdxlMode<'r> {
         mask: Option<&'r Image>,
         control_count: usize,
         is_accel: bool,
+        req_strength: Option<f32>,
     ) -> Self {
         if let Some((image, strength)) = reference {
             if uses_ip_reference(
@@ -2109,6 +2117,7 @@ impl<'r> SdxlMode<'r> {
                 };
             }
             if !is_accel {
+                let strength = strength.or(req_strength);
                 return match mask {
                     Some(mask) => Self::Inpaint {
                         image,
@@ -2216,6 +2225,7 @@ fn prepare_conditioning<'r, 'h>(
         request.mask,
         request.control_reqs.len(),
         request.sampling.route().is_acceleration(),
+        req.strength,
     );
     let guidance = match mode {
         SdxlMode::Ip { image, scale } => SdxlGuidance::Ip {
@@ -2373,54 +2383,23 @@ impl<'a, 'p, 's> SdxlRenderPlan<'a, 'p, 's> {
     /// in raw σ-space; the curated solver + scheduler are selected per request. Supports
     /// txt2img / img2img / ControlNet / IP-Adapter (inpaint is refused by `validate_image_roles`).
     fn build_curated_init(&self) -> Result<(mlx_rs::Array, SdxlInit<'a>)> {
-        let steps = self.request.sampling.steps();
         let ms = DiscreteModelSampling::sdxl(self.alpha_schedule);
-        let full_sigmas = if self.request.sampling.route().is_curated() {
-            self.request
-                .sampling
-                .curated_full_sigmas(self.alpha_schedule)?
-        } else {
-            let scheduler = self
-                .request
-                .req
-                .scheduler
-                .as_deref()
-                .and_then(mlx_gen::gen_core::sampling::Scheduler::from_name)
-                .unwrap_or(mlx_gen::gen_core::sampling::Scheduler::Normal);
-            mlx_gen::gen_core::sampling::schedule_sigmas(scheduler, &ms, steps)
-        };
+        let run_sigmas =
+            curated_run_sigmas(self.request, self.init, self.alpha_schedule, self.run)?;
         let noise = mlx_rs::random::normal::<f32>(&self.latent_shape, None, None, None)?;
-        // Raw k-diffusion σ-space init: txt2img `ε·σ_max`; img2img runs the strength-tail of the
-        // schedule, seeded `x₀ + ε·σ_start` (diffusers EulerDiscrete add_noise). A strength that
-        // rounds to 0 effective steps leaves the schedule at `[0.0]` → the init is returned.
-        let (run_sigmas, init) = match self.init {
+        let init_sigma = match self.run {
+            Some(run) => run.effective_chained_start_sigma(&ms, &run_sigmas)?,
+            None => run_sigmas[0],
+        };
+        // Raw k-diffusion σ-space init: txt2img ε·σ_max, img2img x₀ + ε·σ_start.
+        let init = match self.init {
             SdxlInitLatents::Image { x0, strength }
             | SdxlInitLatents::Inpaint { x0, strength, .. } => {
                 let strength = resolve_strength(*strength, DEFAULT_STRENGTH);
                 mlx_gen::image_execution::scalar("sdxl.strength", strength);
-                let rs = match self.run {
-                    Some(run) => run.plan().denoise_sigmas().to_vec(),
-                    None => curated_strength_schedule(&full_sigmas, steps, strength),
-                };
-                let init_sigma = match self.run {
-                    Some(run) => run.effective_chained_start_sigma(&ms, &rs)?,
-                    None => rs[0],
-                };
-                let init = add(x0, &multiply(&noise, scalar(init_sigma))?)?;
-                (rs, init)
+                add(x0, &multiply(&noise, scalar(init_sigma))?)?
             }
-            SdxlInitLatents::Noise => {
-                let rs = match self.run {
-                    Some(run) => run.plan().denoise_sigmas().to_vec(),
-                    None => full_sigmas,
-                };
-                let init_sigma = match self.run {
-                    Some(run) => run.effective_chained_start_sigma(&ms, &rs)?,
-                    None => rs[0],
-                };
-                let init = multiply(&noise, scalar(init_sigma))?;
-                (rs, init)
-            }
+            SdxlInitLatents::Noise => multiply(&noise, scalar(init_sigma))?,
         };
         Ok((
             init,
@@ -2723,9 +2702,8 @@ fn decode_phase(
 }
 
 impl Sdxl {
-    /// Extract the single img2img init image + its strength from the request's conditioning (the
-    /// per-reference strength wins over `req.strength`). SDXL img2img conditions on exactly one init
-    /// image, so more than one `Reference` is an error.
+    /// Extract the single reference and its per-image strength. The resolved mode determines
+    /// whether request-level strength is an img2img fallback or the per-image IP scale applies.
     fn resolve_reference<'a>(
         &self,
         req: &'a GenerationRequest,
@@ -2839,7 +2817,7 @@ pub(crate) fn validate_low_res_start_request(
     let reference = reference_inputs(req)?;
     let run_sigmas = match reference {
         Some((_, strength_opt)) => {
-            let raw_strength = strength_opt.unwrap_or(DEFAULT_STRENGTH);
+            let raw_strength = strength_opt.or(req.strength).unwrap_or(DEFAULT_STRENGTH);
             let start = mlx_gen::gen_core::resolve_img2img_init_time_step(
                 full_sigmas.len().saturating_sub(1),
                 Some(raw_strength),
@@ -2941,7 +2919,7 @@ fn compile_sdxl_for_mode(
     let true_init_strength = if is_ip {
         None
     } else {
-        reference.map(|(_, strength)| strength)
+        reference.map(|(_, strength)| strength.or(req.strength))
     };
 
     let (run_sigmas, executed_steps, capture_sigma, sampler_name): (
@@ -2986,7 +2964,9 @@ fn compile_sdxl_for_mode(
             (run_sigmas, executed_steps, capture_sigma, sampler)
         }
         crate::sampling::SamplingRoute::Ancestral => {
-            let schedule = mlx_gen::gen_core::sampling::DiscreteAncestralSchedule::sdxl();
+            // Compile against the same FP16 timestep rounding and sigma table used by the
+            // loaded ancestral sampler so a PiD early-stop cannot change the phase spans.
+            let schedule = EulerSampler::new_with_dtype(&cfg, true, DTYPE)?;
             let (steps_to_run, start_time) = match true_init_strength {
                 Some(strength_opt) => {
                     let default_strength = if mask.is_some() {
@@ -2995,24 +2975,14 @@ fn compile_sdxl_for_mode(
                         DEFAULT_STRENGTH
                     };
                     let strength = resolve_strength(strength_opt, default_strength);
-                    ancestral_strength_schedule(
-                        sampling.steps(),
-                        schedule.max_time() as f32,
-                        strength,
-                    )
+                    ancestral_strength_schedule(sampling.steps(), schedule.max_time(), strength)
                 }
-                None => (sampling.steps(), schedule.max_time() as f32),
+                None => (sampling.steps(), schedule.max_time()),
             };
             let run_sigmas = if steps_to_run == 0 {
                 vec![0.0]
             } else {
-                let mut sigmas: Vec<f32> = schedule
-                    .timesteps(steps_to_run, start_time as f64)
-                    .into_iter()
-                    .map(|(t, _)| schedule.sigma(t) as f32)
-                    .collect();
-                sigmas.push(0.0);
-                sigmas
+                AncestralEuler::new(&schedule, steps_to_run, start_time)?.edm_sigmas()
             };
             let keep = match (req.use_pid() && mask.is_none())
                 .then(|| vp_capture_plan(&run_sigmas, req.pid_capture_sigma()))
@@ -3303,6 +3273,67 @@ pub const ACTIVATION_MEMORY_REGISTRATION: mlx_gen::gen_core::ActivationMemoryReg
 mod tests {
     use super::*;
 
+    #[test]
+    fn ancestral_pid_early_stop_preserves_inert_split_with_fp16_schedule() {
+        use mlx_gen::gen_core::{
+            driver::SliceSpec, sampling::vp_sigma_from_edm, FeatureParams, PidParams, RenderRun,
+        };
+
+        let steps = 30;
+        let cfg = DiffusionConfig::sdxl_base();
+        let sampler = EulerSampler::new_with_dtype(&cfg, true, DTYPE).unwrap();
+        let runtime = AncestralEuler::new(&sampler, steps, sampler.max_time()).unwrap();
+        let sigmas = runtime.edm_sigmas();
+        let old = mlx_gen::gen_core::sampling::DiscreteAncestralSchedule::sdxl();
+        let mut host_sigmas: Vec<f32> = old
+            .timesteps(steps, old.max_time())
+            .into_iter()
+            .map(|(t, _)| old.sigma(t) as f32)
+            .collect();
+        host_sigmas.push(0.0);
+        // Choose a threshold between the two trajectories that would split their step counts.
+        let (ceiling, keep) = (2..steps - 1)
+            .find_map(|i| {
+                let a = vp_sigma_from_edm(sigmas[i]);
+                let b = vp_sigma_from_edm(host_sigmas[i]);
+                let ceiling = (a + b) * 0.5;
+                let runtime_plan = vp_capture_plan(&sigmas, Some(ceiling))?;
+                let host_plan = vp_capture_plan(&host_sigmas, Some(ceiling))?;
+                (runtime_plan.keep != host_plan.keep).then_some((ceiling, runtime_plan.keep))
+            })
+            .expect("FP16 and host schedules differ at a PiD capture boundary");
+        let req = GenerationRequest {
+            prompt: "SDXL ancestral PiD".into(),
+            width: 1024,
+            height: 1024,
+            steps: Some(steps as u32),
+            sampler: Some("euler_ancestral".into()),
+            features: FeatureParams {
+                pid: Some(PidParams::with_capture_sigma(ceiling)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let spec = LoadSpec::new(WeightsSource::Dir("/nonexistent".into()));
+        let plan = compile_sdxl(&spec, &req)
+            .unwrap()
+            .expect("native SDXL plan");
+        assert_eq!(plan.sigmas(), sigmas);
+        assert_eq!(plan.executed_steps(), keep - 1);
+        let plan = plan.with_inert_split_at(1).unwrap();
+        let run = RenderRun::with_phase_observer(&plan, &req.cancel, None);
+        run.encode(|| Ok::<_, Error>(())).unwrap();
+        run.begin_rendering().unwrap();
+        let truncated = runtime.truncate_to(keep - 1);
+        let slices = SliceSpec::from_render_run(Some(&run), truncated.edm_sigmas().len() - 1);
+        assert_eq!(slices.len(), 2);
+        for slice in slices {
+            run.begin_denoise_phase(slice.phase).unwrap();
+            run.end_denoise_phase(slice.phase).unwrap();
+        }
+        run.finish_image_denoise_phases().unwrap();
+    }
+
     /// sc-27336: the typed SDXL mode matrix — which role the Reference / Mask / Control inputs
     /// play — weights-free.
     #[test]
@@ -3311,41 +3342,49 @@ mod tests {
         let mask = Image::default();
         let reference = Some((&image, Some(0.4)));
         assert!(matches!(
-            SdxlMode::resolve(true, None, None, 0, false),
+            SdxlMode::resolve(true, None, None, 0, false, None),
             SdxlMode::Txt2Img
         ));
         assert!(matches!(
-            SdxlMode::resolve(false, None, None, 2, true),
+            SdxlMode::resolve(false, None, None, 2, true, None),
             SdxlMode::Control { init: None }
         ));
         // Loaded IP weights + a bare Reference: the image prompt, its strength the IP scale.
         assert!(matches!(
-            SdxlMode::resolve(true, reference, None, 0, false),
+            SdxlMode::resolve(true, reference, None, 0, false, None),
             SdxlMode::Ip { scale, .. } if scale == 0.4
         ));
         assert!(matches!(
-            SdxlMode::resolve(true, Some((&image, None)), None, 0, false),
+            SdxlMode::resolve(true, Some((&image, None)), None, 0, false, None),
             SdxlMode::Ip { scale, .. } if scale == IP_DEFAULT_SCALE
+        ));
+        assert!(matches!(
+            SdxlMode::resolve(true, Some((&image, None)), None, 0, false, Some(0.9)),
+            SdxlMode::Ip { scale, .. } if scale == IP_DEFAULT_SCALE
+        ));
+        assert!(matches!(
+            SdxlMode::resolve(false, Some((&image, None)), None, 0, false, Some(0.9)),
+            SdxlMode::Img2Img { strength: Some(s), .. } if s == 0.9
         ));
         // Without IP weights the Reference is the init.
         assert!(matches!(
-            SdxlMode::resolve(false, reference, None, 0, false),
+            SdxlMode::resolve(false, reference, None, 0, false, None),
             SdxlMode::Img2Img { strength: Some(s), .. } if s == 0.4
         ));
         // A mask or a control owns the request even with IP weights loaded.
         assert!(matches!(
-            SdxlMode::resolve(true, reference, Some(&mask), 0, false),
+            SdxlMode::resolve(true, reference, Some(&mask), 0, false, None),
             SdxlMode::Inpaint { strength: Some(s), .. } if s == 0.4
         ));
         assert!(matches!(
-            SdxlMode::resolve(true, reference, None, 1, false),
+            SdxlMode::resolve(true, reference, None, 1, false, None),
             SdxlMode::Control { init: Some(_) }
         ));
         // Acceleration is txt2img-only: its Reference is refused by `validate_image_roles` and is
         // never an init here.
         assert!(validate_image_roles("lightning", true, false, true, false).is_err());
         assert!(matches!(
-            SdxlMode::resolve(false, reference, None, 0, true),
+            SdxlMode::resolve(false, reference, None, 0, true, None),
             SdxlMode::Txt2Img
         ));
         // A Mask needs its Reference, and never combines with Control.
@@ -4424,7 +4463,7 @@ pub(crate) fn reference_inputs(req: &GenerationRequest) -> Result<Option<(&Image
                         .into(),
                 ));
             }
-            reference = Some((image, strength.or(req.strength)));
+            reference = Some((image, *strength));
         }
     }
     if reference.is_none() && req.conditioning.is_empty() {

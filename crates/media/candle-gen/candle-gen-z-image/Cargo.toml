@@ -31,17 +31,8 @@ candle-transformers = { workspace = true }
 # build (no skew; the vendored code refers to `candle_core`/`candle_nn` directly).
 candle-core = { workspace = true }
 candle-nn = { workspace = true }
-# Qwen tokenizer.json loading. The Qwen chat-template + host-vec tokenization itself comes from
-# gen-core's `TextTokenizer` (re-exported through `candle_gen::gen_core`); this is only the
-# underlying HF `tokenizers` runtime gen-core builds on, shared at the workspace pin.
-tokenizers = { workspace = true }
 # Deterministic CPU-seeded initial noise (sc-3673 parity) — NOT candle's CUDA `randn`.
 rand = { workspace = true }
-rand_distr = { workspace = true }
-# Read trained adapter `.safetensors` (tensors + the `networkType`/`rank`/`alpha` metadata the LoKr
-# merge needs) at inference-side load (sc-5166 adapter merge). Candle's own version (0.7), matching
-# candle-gen, so the `View` impl candle-core provides for `Tensor` is the same one.
-safetensors = "0.7"
 # Detect a pre-quantized MLX-packed tier by the `quantization` block in a component's `config.json`
 # (sc-9408 packed-load — `candle_gen::quant::PackedConfig::from_config`). Same dep flux2 uses (sc-9087).
 serde_json = { workspace = true }
@@ -63,6 +54,8 @@ cuda = ["candle-gen/cuda", "candle-llm/cuda", "candle-transformers/cuda", "candl
 flash-attn = ["cuda", "candle-gen/flash-attn"]
 
 [dev-dependencies]
+# Synthetic checkpoint/adapter fixtures use the native Candle safetensors version.
+safetensors = "0.7"
 # RAII fixture roots for the test helpers (sc-17791). A `TempDir` guard removes the tree on
 # `Drop` — including out of a panicking test, which is the only path the old
 # `env::temp_dir().join(..)` + trailing `remove_dir_all` shape ever leaked on.

@@ -86,7 +86,7 @@ fn asset_facts(spec: &LoadSpec, variant: Variant) -> gen_core::Result<MemoryAsse
     let root = crate::loader::resolve_split_files(&spec.weights)?;
     let conditioning = component_bytes(&root.join(crate::loader::TEXT_ENCODER_FILE), FLOAT_WIDTH)?;
     let transformer = component_bytes(
-        &root.join("diffusion_models").join(variant.dit_filename()),
+        &crate::loader::dit_path_for(&spec.weights, &root, variant),
         FLOAT_WIDTH,
     )?;
     let vae_file = root.join(crate::loader::VAE_FILE);

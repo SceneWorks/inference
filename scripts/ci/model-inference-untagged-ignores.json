@@ -120,10 +120,6 @@
     "test": "real_dit_forward_matches_upstream"
   },
   {
-    "source": "crates/media/mlx-gen/mlx-gen-kolors/tests/memory_ladder_real_weights.rs",
-    "test": "the_rung_four_stream_replays_an_installed_ip_adapter"
-  },
-  {
     "source": "crates/media/mlx-gen/mlx-gen-minimax-h3/tests/adapter_topology.rs",
     "test": "the_delta_is_independent_of_the_body_weights_it_folds_onto"
   },

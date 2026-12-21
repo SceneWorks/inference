@@ -13,7 +13,7 @@ re-freeze end-to-end. (The DiT runs bf16, so the gap is the known cross-build bf
 the loop — bounded, like S4.)
 
 Run with the SceneWorks venv:
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_ti2v_fixtures.py
 
 Writes (committed; small):

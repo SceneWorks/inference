@@ -35,11 +35,6 @@ pub const CLIP_MAX_LENGTH: usize = 77;
 /// CLIP eos / `<|endoftext|>` id (49407) — the canonical CLIP-BPE vocab maximum, used as the
 /// per-encoder pad-id fallback when a `tokenizer_config.json` `pad_token` cannot be resolved.
 pub const CLIP_EOS_ID: i32 = 49407;
-/// CLIP pad token id — DEPRECATED alias of [`CLIP_EOS_ID`]. **Not** the correct pad for CLIP-bigG,
-/// which pads with `!` (0); see [`resolve_clip_pad_id`] (sc-9581). Kept only so no external caller
-/// breaks; the pipeline resolves the per-encoder pad token instead.
-pub const CLIP_PAD_ID: i32 = CLIP_EOS_ID;
-
 /// The per-encoder CLIP pad token ids for SD3.5 (sc-9581). SD3.5's two CLIP tokenizers pad with
 /// DIFFERENT tokens: CLIP-L (`tokenizer/`) pads with `<|endoftext|>` (49407) but OpenCLIP-bigG
 /// (`tokenizer_2/`) pads with `!` (id 0). Padding bigG with eos instead of `!` corrupts its

@@ -20,7 +20,7 @@ use crate::array::scalar;
 use crate::attention::AttentionOp;
 use crate::exec_policy::MlxExecPolicy;
 use crate::nn::{gelu_tanh, TokenEmbedding};
-use crate::quant::{quantize_cached as quantize, DEFAULT_GROUP_SIZE};
+use crate::quant::DEFAULT_GROUP_SIZE;
 use crate::weights::{join, Weights};
 use crate::{CancelFlag, Error, Result, WeightsSource};
 use gen_core::exec_policy::ExecPolicy as _;
@@ -169,26 +169,6 @@ pub fn validate_t5_group_size(group_size: i32) -> Result<()> {
             "T5 quantization group size must be 32 or 64, got {group_size}"
         )))
     }
-}
-
-/// Quantize a [`TokenEmbedding`] in place at an explicit `(bits, group_size)` (packing from bf16,
-/// matching the offline converter's affine quantization). No-op if already quantized or native.
-pub(crate) fn quantize_token_embedding(
-    emb: &mut TokenEmbedding,
-    bits: i32,
-    group_size: i32,
-) -> Result<()> {
-    if let TokenEmbedding::Dense(w) = emb {
-        let (wq, scales, biases) = quantize(&w.as_dtype(Dtype::Bfloat16)?, group_size, bits)?;
-        *emb = TokenEmbedding::Quantized {
-            wq,
-            scales,
-            biases,
-            group_size,
-            bits,
-        };
-    }
-    Ok(())
 }
 
 /// Build an additive `[1, 1, 1, L]` f32 key-padding mask from a `[1, L]` 0/1 mask (`1` = keep,
@@ -453,7 +433,8 @@ impl T5TextEncoder {
                     .to_owned(),
             ));
         }
-        quantize_token_embedding(&mut self.shared, bits, group_size)?;
+        self.shared
+            .quantize_with_group_size(bits, group_size, true)?;
         for block in &mut self.blocks {
             block.quantize(bits, group_size)?;
         }
@@ -820,7 +801,7 @@ impl T5Attention {
         }
         if quantize_rel_bias {
             if let Some(rel_bias) = &mut self.rel_bias {
-                quantize_token_embedding(rel_bias, bits, group_size)?;
+                rel_bias.quantize_with_group_size(bits, group_size, true)?;
             }
         }
         Ok(())

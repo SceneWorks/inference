@@ -1399,7 +1399,7 @@ impl Pipeline {
             .collect()
     }
 
-    fn load_vae_encoder(&self) -> Result<crate::unet::VaeMomentsEncoder> {
+    pub(crate) fn load_vae_encoder(&self) -> Result<crate::unet::VaeMomentsEncoder> {
         if let Some(ldm) = &self.ldm {
             let vs = ldm.builder(SdxlComponent::Vae, DType::F32, &self.device);
             crate::unet::VaeMomentsEncoder::new(vs, VAE_SCALE)
@@ -2365,6 +2365,28 @@ mod tests {
             .map(|index| index as f32 * 0.01 - 0.3)
             .collect::<Vec<_>>();
         let latents = Tensor::from_vec(values, (1, 4, 3, 5), &device).unwrap();
+
+        // The edit helper must decode its F16 sampler output through the F32 imported VAE.
+        // Compare the actual RGB bytes to an independently pre-cast native input.
+        let edit_latents = latents.to_dtype(DType::F16).unwrap();
+        let expected_edit = crate::denoise::decode_image_with_tiling(
+            &vae,
+            &edit_latents.to_dtype(DType::F32).unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let actual_edit = crate::denoise::decode_image_with_tiling_and_dtype(
+            &vae,
+            &edit_latents,
+            None,
+            None,
+            None,
+            Some(DType::F32),
+        )
+        .unwrap();
+        assert_eq!(actual_edit.pixels, expected_edit.pixels);
 
         let legacy_tensor = vae.decode(&(latents.clone() / VAE_SCALE).unwrap()).unwrap();
         let via_seam = SdxlLatentDecoder::new(&vae).decode(&latents).unwrap();

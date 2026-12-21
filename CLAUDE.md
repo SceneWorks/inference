@@ -39,6 +39,49 @@ cargo test --locked --no-default-features --lib -p runtime-cpu   # or runtime-ma
 cargo test --locked --no-default-features --features audio --lib -p runtime-cpu
 ```
 
+### Strict Rust documentation
+
+Run the rustdoc gate in `.github/workflows/ci.yml` whose package selection covers the crates you
+changed. Documenting only a shared contract crate cannot detect a provider's broken intra-doc links.
+Each lane denies rustdoc warnings and documents its own buildable packages without dependencies.
+
+```sh
+# Rustdoc Linux CPU packages
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps \
+  -p core-llm -p core-llm-testkit \
+  -p sceneworks-gen-backend -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2 \
+  -p sceneworks-gen-core -p sceneworks-gen-core-testkit \
+  -p sceneworks-gen-core-dist -p sceneworks-gen-core-telemetry \
+  -p sceneworks-gen-core-checkpoint -p sceneworks-gen-core-supra2-policy -p sceneworks-gen-core-family \
+  -p sceneworks-gen-core-flux3 -p sceneworks-gen-core-h3 -p sceneworks-gen-core-image \
+  -p sceneworks-gen-core-iris -p sceneworks-gen-core-kandinsky-imagesr -p sceneworks-gen-core-ltx \
+  -p sceneworks-gen-core-memory-wan -p sceneworks-gen-core-moss-image -p sceneworks-gen-core-moss-image-policy \
+  -p sceneworks-gen-core-nag-policy -p sceneworks-gen-core-pag-policy -p sceneworks-gen-core-tokenizer \
+  -p sceneworks-gen-core-train -p candle-llm -p candle-quant-kernels -p candle-checkpoint -p candle-layers \
+  -p 'candle-gen*' -p 'candle-audio*' -p runtime-cpu -p runtime-catalog
+
+# Rustdoc mlx-llm campaign harness (macOS)
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --keep-going --no-deps -p mlx-llm --features campaign
+
+# Rustdoc macOS MLX packages
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --keep-going --no-deps \
+  -p mlx-llm -p mlx-llm-server -p mlx-layers -p mlx-gen -p 'mlx-gen-*' \
+  -p runtime-macos -p runtime-ios -p sceneworks-gen-cv -p sceneworks-gen-backend \
+  -p sceneworks-gen-model-flux3 -p sceneworks-gen-model-supra2 --features runtime-macos/cv
+```
+
+On the Windows CUDA lane, initialize the same VS2022 BuildTools environment and `CUDA_COMPUTE_CAP`
+as the compile lane. The `Rustdoc Candle CUDA packages` step uses `cmd.exe` syntax:
+
+```cmd
+set RUSTDOCFLAGS=-D warnings
+cargo doc --locked --no-deps -p candle-llm -p candle-quant-kernels -p candle-checkpoint -p candle-layers -p "candle-gen*" -p "candle-audio*" -p runtime-cuda --features cuda,runtime-cuda/cv
+```
+
+On Windows, `cargo fmt --all --check` can exceed the OS command-line length limit (error 206)
+before formatting. Run `cargo fmt -p <crate> --check` for each changed package. Dependency-only
+vendored crates are outside the repository's ordinary formatting gate.
+
 Run a **single test**: `cargo test --locked -p <crate> <test_name>`
 (e.g. `cargo test --locked -p mlx-llm --test integration conformance::real_model_passes_core_llm_conformance -- --ignored`).
 Real-weight tests are `#[ignore]`d and gated behind snapshot env vars — see `.github/workflows/real-weights.yml`.

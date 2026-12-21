@@ -4,7 +4,7 @@ reference on the *actual converted* Wan2.2-TI2V-5B weights, for the Rust dense 5
 `Wan22Vae` + `denoise`/`denoise_ti2v` + the DiT `forward`/`forward_tokens`) to gate against e2e.
 
 sc-12896: fixtures now MUST be dumped on the version-matched **0.32.0 non-NAX** env — mlx 0.32.0
-built from source at MACOSX_DEPLOYMENT_TARGET=15.0 (e.g. ~/Repos/mflux/.venv-0320 +
+built from source at MACOSX_DEPLOYMENT_TARGET=15.0 (e.g. $MFLUX_REPO/.venv-0320 +
 PYTHONPATH=<mlx_video src>); the SceneWorks-venv instructions below are the original recipe.
 Unlike the tiny seeded gates, this loads the **real** 5B snapshot (10 GB DiT + 11 GB UMT5 + 2.8 GB
 z48 VAE) and runs the genuine chain. Only the init **noise** and the **preprocessed image tensor**
@@ -15,9 +15,9 @@ noise, and compares the final latents + decoded frames for both modes.
 
 Run with the SceneWorks venv, pointing at the 5B snapshot:
 
-    WAN_5B_MODEL_DIR="$HOME/Library/Application Support/SceneWorks/data/models/mlx/wan_2_2_ti2v_5b" \
-    WAN_5B_FIXTURE=/tmp/wan_5b_ti2v.safetensors \
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    WAN_5B_MODEL_DIR=<dir>/wan_2_2_ti2v_5b \
+    WAN_5B_FIXTURE=<out dir>/wan_5b_ti2v.safetensors \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_ti2v_real_fixtures.py
 
 Writes (NOT committed — tied to the heavy converted weights):
@@ -59,8 +59,8 @@ def vae22_decode_to_video(vae, latents):
 
 
 def main():
-    model_dir = Path(os.path.expanduser(os.environ["WAN_5B_MODEL_DIR"]))
-    fixture_path = Path(os.path.expanduser(os.environ["WAN_5B_FIXTURE"]))
+    model_dir = Path(os.path.expanduser(os.environ["WAN_5B_MODEL_DIR"]))  # dev-host: allow-path expands a caller-supplied path
+    fixture_path = Path(os.path.expanduser(os.environ["WAN_5B_FIXTURE"]))  # dev-host: allow-path expands a caller-supplied path
 
     with open(model_dir / "config.json") as f:
         cfg_json = json.load(f)

@@ -14,10 +14,10 @@ The reference package isn't pip-installed anywhere; its source ships in the uv a
 script finds it and adds it to sys.path, then runs under any env with mlx + numpy (e.g. the mflux
 fork venv):
 
-    MLX_VIDEO_SRC=~/.cache/uv/archive-v0/DtG1XO51ABFxUGHg \
-      ~/Repos/mflux/.venv/bin/python tools/dump_ltx_s0_golden.py
+    MLX_VIDEO_SRC=$UV_CACHE_DIR/archive-v0/DtG1XO51ABFxUGHg \
+      $MFLUX_REPO/.venv/bin/python tools/dump_ltx_s0_golden.py
 
-If MLX_VIDEO_SRC is unset, the archive is auto-discovered under ~/.cache/uv/archive-v0/*.
+If MLX_VIDEO_SRC is unset, the archive is auto-discovered under $UV_CACHE_DIR/archive-v0/*.
 Output (committed — small, synthetic, weight-free): mlx-gen-ltx/tests/fixtures/ltx_s0_golden.safetensors
 """
 
@@ -26,17 +26,11 @@ import os
 import sys
 from pathlib import Path
 
-from _paths import fixture
+from _paths import find_mlx_video_src, fixture
 
 
 def _find_mlx_video_src() -> str:
-    if env := os.environ.get("MLX_VIDEO_SRC"):
-        return str(Path(env).expanduser())
-    for cand in sorted(glob.glob(str(Path.home() / ".cache/uv/archive-v0/*/mlx_video"))):
-        return str(Path(cand).parent)
-    raise SystemExit(
-        "Could not find the mlx_video source. Set MLX_VIDEO_SRC to the dir containing `mlx_video/`."
-    )
+    return find_mlx_video_src()
 
 
 sys.path.insert(0, _find_mlx_video_src())

@@ -355,7 +355,7 @@ def checkout_and_overlay(work, contract, arm):
 def build(work, contract, arm, policy):
     root, record = checkout_and_overlay(work, contract, arm)
     env = build_env(policy)
-    env["CARGO_TARGET_DIR"] = str(work / (arm + "-target"))
+    env["CARGO_TARGET_DIR"] = str(work / (arm + "-target"))  # dev-host: allow-path proof builds in its own run-scoped target so the binary it runs is the one it built
     toolchain = proof.verified_toolchain(env, root=root)
     binaries, targets = {}, {}
     for model in cohorts.models(contract["cases"]):

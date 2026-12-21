@@ -213,7 +213,13 @@ def supervise(
 
 
 def target_dir() -> Path:
-    return Path(os.environ.get("CARGO_TARGET_DIR") or REPO_ROOT / "target")
+    """Cargo's build folder: CARGO_TARGET_DIR, else the `target_directory` cargo metadata reports."""
+    configured = os.environ.get("CARGO_TARGET_DIR")
+    if configured:
+        return Path(configured)
+    metadata = subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps"], cwd=REPO_ROOT,
+                              stdout=subprocess.PIPE, text=True, encoding="utf-8", check=True)
+    return Path(json.loads(metadata.stdout)["target_directory"])
 
 
 def smi_path() -> str:

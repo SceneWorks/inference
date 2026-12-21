@@ -95,6 +95,7 @@ fn to_llm_config(cfg: &GemmaConfig) -> ModelConfig {
         mla: None,
         yarn: None,
         mrope_section: None,
+        uniform_sliding: None,
         gemma4: Some(Box::new(table)),
         stored_overrides: Default::default(),
     }

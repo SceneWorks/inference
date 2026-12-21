@@ -46,3 +46,5 @@ path = "tests/main.rs"
 
 [features]
 model-inference-proof = ["mlx-gen/model-inference-proof", "mlx-gen-pid/model-inference-proof"]
+# Explicit measurement-only build of the candidate scope withheld from production.
+caption-window-measurement-proof = ["model-inference-proof"]

@@ -13,7 +13,7 @@ Cases cover: square + view-angle kps, non-square + detected-style kps, an extrem
 sticks), and a tiny canvas (easy pixel debugging).
 
 Run from a torch/cv venv (has cv2 + numpy + Pillow):
-    ~/repos/mflux/.venv-0312/bin/python ~/Repos/mlx-gen/tools/dump_instantid_kps_golden.py
+    $MFLUX_REPO/.venv-0312/bin/python $MLX_GEN_DIR/tools/dump_instantid_kps_golden.py
 """
 import math
 from pathlib import Path

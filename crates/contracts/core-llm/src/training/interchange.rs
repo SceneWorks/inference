@@ -775,8 +775,9 @@ pub struct ValidatedRolloutBundle {
 }
 
 impl RolloutInterchangeBundle {
-    /// Strictly validate schema version, split, permissions, producer provenance, every episode
-    /// and turn invariant, and optional expected policy compatibility.
+    /// Strictly validate schema version, split, declared permission fields, producer provenance,
+    /// every episode and turn invariant, and optional expected policy compatibility.
+    /// Training ingestion must also verify the permission claim against its trusted authority.
     pub fn validate(
         &self,
         expected_policy: Option<&PolicyIdentity>,

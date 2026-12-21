@@ -208,7 +208,23 @@ pub fn decode_image_with_tiling(
     cancel: Option<&CancelFlag>,
     tiling: Option<TilingConfig>,
 ) -> Result<Image> {
-    let native = SdxlLatentDecoder::new(vae);
+    decode_image_with_tiling_and_dtype(vae, latents, pid, cancel, tiling, None)
+}
+
+/// The edit provider can load a fused checkpoint's original VAE in f32 while its sampler
+/// remains in f16. Only the native decoder receives that conversion; PiD keeps its normalized input.
+pub(crate) fn decode_image_with_tiling_and_dtype(
+    vae: &SdxlVaeDecoder,
+    latents: &Tensor,
+    pid: Option<&dyn LatentDecoder>,
+    cancel: Option<&CancelFlag>,
+    tiling: Option<TilingConfig>,
+    native_decode_dtype: Option<DType>,
+) -> Result<Image> {
+    let native = match native_decode_dtype {
+        Some(dtype) => SdxlLatentDecoder::with_decode_dtype(vae, dtype),
+        None => SdxlLatentDecoder::new(vae),
+    };
     let decoder: &dyn LatentDecoder = pid.unwrap_or(&native);
     if cancel.is_some_and(CancelFlag::is_cancelled) {
         return Err(CandleError::Canceled);

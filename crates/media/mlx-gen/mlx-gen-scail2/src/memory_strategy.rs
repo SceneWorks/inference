@@ -46,19 +46,13 @@ const CALIBRATION_BACKEND: &str = "mlx";
 /// clean against the other lane's sealed receipt.
 const STRUCTURAL_EVIDENCE_BACKEND: &str = "mlx-metal";
 
-/// The load composition every published SCAIL-2 cell actually runs, named inside the identity.
-///
-/// The route is Resident-only ([`build_contract`] publishes `Resident` as the sole
-/// [`MemoryStrategySupport::Implemented`] strategy, and [`validate_route`] refuses any other
-/// selection) and the structural receipt this provider seals is stamped
-/// [`CALIBRATION_LOAD_SHAPE`], so a deferred spec would publish an identity whose composition its
-/// own receipt contradicts. [`production_calibration_identity`] withholds there rather than naming
-/// a composition it does not run.
-const CALIBRATION_LOAD_COMPOSITION: &str = "resident-eager";
-
-/// The one load shape [`CALIBRATION_LOAD_COMPOSITION`] names — the shape
-/// [`build_structural_evidence`] hard-stamps on the sealed receipt.
-const CALIBRATION_LOAD_SHAPE: LoadShape = LoadShape::EagerMaterialization;
+/// Eager captures keep their retained identity; deferred loads publish their own composition.
+fn calibration_load_composition(shape: LoadShape) -> &'static str {
+    match shape {
+        LoadShape::EagerMaterialization => "resident-eager",
+        LoadShape::DeferredMaterialization => "deferred",
+    }
+}
 
 /// Isolated identity of the weights-free registry-conformance surface (sc-22736).
 ///
@@ -405,16 +399,30 @@ fn canonical_artifact_path(root: &Path, tier: QuantTier) -> bool {
 /// The tier is a key because three tiers are three different resident sets and one anchor cannot
 /// price all three. The backend is a key because this repository is backend-shared —
 /// `candle-gen-scail2` opens the same bytes under the same provider id — and the two lanes hold
-/// those bytes in different realizations. `LoadShape` is deliberately NOT a key:
-/// [`MemoryCalibrationIdentity::load_shape`] carries the materialization axis separately, and the
-/// only composition this route runs is named once by `CALIBRATION_LOAD_COMPOSITION`.
+/// those bytes in different realizations. The eager identity is retained byte-for-byte; deferred
+/// materialization has a distinct fingerprint as well as a distinct typed load shape.
 ///
 /// `artifact_tier` is the tier of the DiT **on disk**, never [`LoadSpec::quantize`], so a tier this
 /// family does not ship is unnameable rather than collapsed onto a neighbour.
 pub fn production_calibration_fingerprint(artifact_tier: Option<Quant>) -> Option<String> {
+    calibration_fingerprint(
+        FINGERPRINT_PROFILE.fingerprint?,
+        artifact_tier,
+        LoadShape::EagerMaterialization,
+    )
+}
+
+fn calibration_fingerprint(
+    table: gen_core::MemoryFingerprintTable,
+    artifact_tier: Option<Quant>,
+    load_shape: LoadShape,
+) -> Option<String> {
     let tier = Quant::affine_tier_label(artifact_tier)?;
-    Some(FINGERPRINT_PROFILE.fingerprint?.render(
-        &format!("{CALIBRATION_BACKEND}-{CALIBRATION_LOAD_COMPOSITION}"),
+    Some(table.render(
+        &format!(
+            "{CALIBRATION_BACKEND}-{}",
+            calibration_load_composition(load_shape)
+        ),
         tier,
     ))
 }
@@ -467,8 +475,8 @@ fn proven_artifact_tier(spec: &LoadSpec) -> gen_core::Result<Option<QuantTier>> 
 
 /// The identity a loaded SCAIL-2 cell publishes, bound to the artifact it opens (sc-22736).
 ///
-/// This is the BINDING; [`production_calibration_fingerprint`] is the table. Three gates, all
-/// fail-closed:
+/// This is the BINDING; the production fingerprint table names the actual load shape. Two gates,
+/// both fail-closed:
 ///
 /// * `spec.quantize` must be unset. On this engine the tier is the *directory*: every canonical
 ///   tier is already packed (or dense bf16), so a `quantize` knob would be an independent on-load
@@ -480,8 +488,6 @@ fn proven_artifact_tier(spec: &LoadSpec) -> gen_core::Result<Option<QuantTier>> 
 /// * the load must carry no adapter. An overlay is a different resident set — `overlay_bytes` and
 ///   the folded-full-rank transient both move — and the clean base cell is the one the anchor
 ///   prices.
-/// * the spec's load shape must be the one [`CALIBRATION_LOAD_COMPOSITION`] names, because the
-///   sealed structural receipt stamps exactly that shape.
 ///
 /// Withholding is never fatal. [`proven_artifact_tier`] returns a `Result`, and `.ok()?` turns an
 /// unreadable or self-inconsistent artifact into *no identity* rather than a refused load — the
@@ -490,12 +496,16 @@ fn production_calibration_identity(
     spec: &LoadSpec,
     adapters_present: bool,
 ) -> Option<MemoryCalibrationIdentity> {
-    if spec.quantize.is_some() || adapters_present || spec.load_shape != CALIBRATION_LOAD_SHAPE {
+    if spec.quantize.is_some() || adapters_present {
         return None;
     }
     let tier = proven_artifact_tier(spec).ok().flatten()?;
-    production_calibration_fingerprint(tier.quant())
-        .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
+    calibration_fingerprint(
+        FINGERPRINT_PROFILE.fingerprint?,
+        tier.quant(),
+        spec.load_shape,
+    )
+    .map(|fingerprint| MemoryCalibrationIdentity::new(fingerprint, spec.load_shape))
 }
 
 #[derive(Clone, Debug)]
@@ -561,7 +571,8 @@ impl PreparedMemory {
             RouteMemoryDerivationMode::Production,
             runtime,
         )?;
-        let structural_evidence = build_structural_evidence(&artifact, &adapters, tier);
+        let structural_evidence =
+            build_structural_evidence(&artifact, &adapters, tier, spec.load_shape);
         structural_evidence.validate()?;
         Ok(Self {
             contract,
@@ -781,8 +792,15 @@ fn build_structural_evidence(
     artifact: &ArtifactReceipt,
     adapters: &[AdapterReceipt],
     tier: MemoryNumericTier,
+    load_shape: LoadShape,
 ) -> MemoryStructuralResidentEvidence {
-    build_structural_evidence_in_backend(artifact, adapters, tier, STRUCTURAL_EVIDENCE_BACKEND)
+    build_structural_evidence_in_backend(
+        artifact,
+        adapters,
+        tier,
+        load_shape,
+        STRUCTURAL_EVIDENCE_BACKEND,
+    )
 }
 
 /// [`build_structural_evidence`] with the backend token passed in, so a test can prove the token is
@@ -795,6 +813,7 @@ fn build_structural_evidence_in_backend(
     artifact: &ArtifactReceipt,
     adapters: &[AdapterReceipt],
     tier: MemoryNumericTier,
+    load_shape: LoadShape,
     backend: &str,
 ) -> MemoryStructuralResidentEvidence {
     let mut hasher = Sha256::new();
@@ -802,6 +821,10 @@ fn build_structural_evidence_in_backend(
     hasher.update(CANONICAL_REVISION);
     hasher.update(backend);
     hasher.update(artifact.tier.directory());
+    // Preserve the existing eager receipt while binding deferred materialization distinctly.
+    if load_shape == LoadShape::DeferredMaterialization {
+        hasher.update(b"\0deferred-materialization");
+    }
     for pin in &artifact.pins {
         hasher.update(format!("{pin:?}"));
     }
@@ -823,9 +846,7 @@ fn build_structural_evidence_in_backend(
         variant: artifact.tier.directory().to_owned(),
         receipt_sha256: format!("{:x}", hasher.finalize()),
         tier,
-        // The one composition this route runs; `production_calibration_identity` withholds for any
-        // other spec load shape rather than naming a composition this receipt contradicts.
-        load_shape: CALIBRATION_LOAD_SHAPE,
+        load_shape,
         asset_facts: artifact.facts,
         request_transient_bytes: adapters.iter().fold(0_u64, |sum, adapter| {
             sum.saturating_add(adapter.transient_bytes)
@@ -1853,6 +1874,68 @@ pub(crate) mod tests {
         );
         spec.prepare_with_file_pins(pins).unwrap();
         (temp, spec)
+    }
+
+    #[test]
+    fn measured_load_shapes_bind_distinct_native_receipts_and_admit_full_optimization() {
+        let request = request("animation", 832, 480, 45);
+        for tier in ["bf16", "q4", "q8"] {
+            let (_temp, spec) = fixture_spec(tier, None);
+            let eager = PreparedMemory::prepare(&spec).unwrap();
+            let deferred_spec = spec.with_load_shape(LoadShape::DeferredMaterialization);
+            let deferred = PreparedMemory::prepare(&deferred_spec).unwrap();
+            for (memory, shape, composition) in [
+                (&eager, LoadShape::EagerMaterialization, "resident-eager"),
+                (&deferred, LoadShape::DeferredMaterialization, "deferred"),
+            ] {
+                let identity = memory.contract.calibration.as_ref().unwrap();
+                assert_eq!(
+                    identity.fingerprint,
+                    format!("scail2-14b-{tier}-mlx-{composition}-v1")
+                );
+                assert_eq!(identity.load_shape, shape);
+                assert_eq!(memory.structural_evidence.load_shape, shape);
+                assert_eq!(memory.structural_evidence.variant, tier);
+                assert_eq!(memory.structural_evidence.tier, memory.tier);
+            }
+            assert_ne!(
+                eager.structural_evidence.receipt_sha256,
+                deferred.structural_evidence.receipt_sha256
+            );
+            assert_eq!(eager.contract.asset_facts, deferred.contract.asset_facts);
+            let mut context =
+                admitted_context(&deferred, &request, gen_core::MemoryCacheState::Cold);
+            context.overlay = None;
+            context.selection.strategy = MemoryStrategy::BoundedTransformerResidency;
+            context.selection.parameters = gen_core::MemoryStrategyParameters {
+                stage_residency: Some(true),
+                decode_tile_edge: Some(192),
+                decode_overlap: Some(64),
+                attention_chunk_size: Some(16_777_216),
+                transformer_window_size: Some(1),
+                transformer_window_component: Some(gen_core::TransformerComponent::Dit),
+            };
+            context.optimization_authority = gen_core::MemoryOptimizationAuthority::Calibrated;
+            context.evidence_revision = request_evidence_revision(
+                &deferred.structural_evidence,
+                &request,
+                context.selection,
+            )
+            .unwrap();
+            assert!(matches!(
+                safety_check(&deferred, &context),
+                MemorySafetyDecision::Accept
+            ));
+            assert!(!matches!(
+                safety_check(&eager, &context),
+                MemorySafetyDecision::Accept
+            ));
+            context.calibration_fingerprint = eager.contract.calibration.unwrap().fingerprint;
+            assert!(!matches!(
+                safety_check(&deferred, &context),
+                MemorySafetyDecision::Accept
+            ));
+        }
     }
 
     #[test]

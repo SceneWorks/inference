@@ -81,17 +81,27 @@ impl TokenEmbedding {
     /// packed as-is (Z-Image's path). The two are equivalent for a bf16-native checkpoint — the flag
     /// preserves each caller's exact prior behaviour.
     pub fn quantize(&mut self, bits: i32, cast_to_bf16: bool) -> Result<()> {
+        self.quantize_with_group_size(bits, DEFAULT_GROUP_SIZE, cast_to_bf16)
+    }
+
+    /// Pack a dense embedding at an explicitly selected affine group size.
+    pub fn quantize_with_group_size(
+        &mut self,
+        bits: i32,
+        group_size: i32,
+        cast_to_bf16: bool,
+    ) -> Result<()> {
         if let Self::Dense(w) = self {
             let (wq, scales, biases) = if cast_to_bf16 {
-                quantize(&w.as_dtype(Dtype::Bfloat16)?, 64, bits)?
+                quantize(&w.as_dtype(Dtype::Bfloat16)?, group_size, bits)?
             } else {
-                quantize(w, 64, bits)?
+                quantize(w, group_size, bits)?
             };
             *self = Self::Quantized {
                 wq,
                 scales,
                 biases,
-                group_size: 64,
+                group_size,
                 bits,
             };
         }
@@ -593,6 +603,20 @@ pub fn embedding_compute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_embedding_quantization_preserves_explicit_group_size() {
+        let mut embedding = TokenEmbedding::Dense(Array::ones::<f32>(&[2, 96]).unwrap());
+        embedding.quantize_with_group_size(4, 32, true).unwrap();
+        assert!(matches!(
+            embedding,
+            TokenEmbedding::Quantized {
+                group_size: 32,
+                bits: 4,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn quant_alignment_and_packed_metadata_validation() {

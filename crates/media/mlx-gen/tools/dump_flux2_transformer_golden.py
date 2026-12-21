@@ -6,7 +6,7 @@ Random weights, f32 throughout (`ModelConfig.precision = float32` so the fork's 
 stay f32 — the Rust port runs f32 activations).
 
 Run from the mflux fork venv:
-    cd ~/repos/mflux && .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_transformer_golden.py
+    cd $MFLUX_REPO && .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_transformer_golden.py
 """
 
 import mlx.core as mx

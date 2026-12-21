@@ -4,7 +4,7 @@
 # Every YuE2 fixture generator and reference comparison runs against ONE pinned upstream: the YuE
 # GitHub source at commit 92a73cc7652fcc1f937855e4b765e0a0edd7ff2e, installed with the exact
 # dependency pins its own pyproject.toml declares. The environment lives OUTSIDE every repository
-# (default ~/.cache/sceneworks-yue2-ref, override with YUE2_REF_DIR) and is never committed.
+# (YUE2_REF_DIR, required) and is never committed.
 #
 # Idempotent: re-running re-verifies the checkout (HEAD == pinned commit, clean tree) and the venv
 # and only installs what is missing. See scripts/reference/yue2/README.md.
@@ -13,7 +13,7 @@ set -euo pipefail
 YUE2_COMMIT="92a73cc7652fcc1f937855e4b765e0a0edd7ff2e"
 YUE2_REPO_URL="https://github.com/multimodal-art-projection/YuE"
 PYTHON="${YUE2_PYTHON:-python3.12}"
-REF_DIR="${YUE2_REF_DIR:-$HOME/.cache/sceneworks-yue2-ref}"
+REF_DIR="${YUE2_REF_DIR:?set YUE2_REF_DIR to a folder outside the repository for the YuE2 reference environment}"
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../../.." && pwd)"

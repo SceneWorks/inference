@@ -3,11 +3,12 @@ reordered, block0, blocks_all, merger, final) at grid (1,28,28) on the real pixe
 `__call__`, to find the first stage that diverges from the Rust port. Loads vision weights (bf16).
 sc-2465 slice 7a debugging.
 
-Run: cd ~/repos/mflux && uv run python /path/to/mlx-gen/tools/dump_qwen_edit_vision_stages_debug.py
+Run: cd "$MFLUX_REPO" && uv run python /path/to/mlx-gen/tools/dump_qwen_edit_vision_stages_debug.py
 Output (gitignored): tools/golden/qwen_edit_vision_stages_debug.safetensors
 """
 
 import glob
+from _paths import hf_hub_cache
 import os
 
 import mlx.core as mx
@@ -22,7 +23,7 @@ pixel_values = tok["pixel_values"].astype(mx.float32)
 grid_thw = tok["image_grid_thw"]
 
 snap = sorted(
-    p for p in glob.glob(os.path.expanduser("~/.cache/huggingface/hub/models--Qwen--Qwen-Image-Edit-2511/snapshots/*")) if os.path.isdir(p)
+    p for p in glob.glob(str(hf_hub_cache() / "models--Qwen--Qwen-Image-Edit-2511/snapshots/*")) if os.path.isdir(p)
 )[0]
 vision_params = {}
 for shard in sorted(glob.glob(os.path.join(snap, "text_encoder", "*.safetensors"))):

@@ -8,7 +8,7 @@ isolates the new 7a path from the tokenizer / VL encoder / VAE-encode (each sepa
 
 Loads the full Edit model (~54 GB); run on a machine with enough RAM.
 Run from the mflux fork venv (use the 0.31.2 venv for the sc-2782 golden):
-    cd ~/repos/mflux && QUANTIZE=8 .venv-0312/bin/python /path/to/mlx-gen/tools/dump_qwen_image_edit_golden.py
+    cd "$MFLUX_REPO" && QUANTIZE=8 .venv-0312/bin/python /path/to/mlx-gen/tools/dump_qwen_image_edit_golden.py
 Output (gitignored): tools/golden/qwen_image_edit_golden.safetensors
 
 Snapshot: defaults to `Qwen/Qwen-Image-Edit-2511` (2509 is superseded — sc-2782). The fork's
@@ -20,6 +20,7 @@ is a clean fork↔Rust check. Override with `QWEN_EDIT_REPO=<repo-or-local-dir>`
 """
 
 import os
+from _paths import scratch_dir
 
 import mlx.core as mx
 import numpy as np
@@ -42,12 +43,13 @@ GUIDANCE = 4.0
 W0, H0 = 512, 512
 base1 = np.add.outer(np.arange(H0), np.arange(W0)).astype(np.int64) % 256
 rgb1 = np.stack([base1, (base1 * 2) % 256, (base1 * 3) % 256], axis=-1).astype(np.uint8)
-ref_path = "/tmp/qwen_edit_ref.png"
+_SCRATCH = scratch_dir("qwen-edit-ref")
+ref_path = str(_SCRATCH / "qwen_edit_ref.png")
 Image.fromarray(rgb1).save(ref_path)
 
 base2 = (2 * np.arange(H0)[:, None] + np.arange(W0)[None, :]).astype(np.int64) % 256
 rgb2 = np.stack([(base2 * 3) % 256, base2, (base2 * 2) % 256], axis=-1).astype(np.uint8)
-ref_path2 = "/tmp/qwen_edit_ref2.png"
+ref_path2 = str(_SCRATCH / "qwen_edit_ref2.png")
 Image.fromarray(rgb2).save(ref_path2)
 
 # MULTI → condition on [ref1, ref2] (dual-latent multi-reference, sc-2529); else single ref.

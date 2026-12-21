@@ -204,7 +204,7 @@ impl AnimaPipeline {
     ) -> Result<Image> {
         let variant = checked_variant(self.variant, variant)?;
         let cond = self.encode_prompt(prompt)?;
-        let uncond = if variant.uses_cfg() {
+        let uncond = if variant.uses_cfg() && opts.guidance != 1.0 {
             Some(self.encode_prompt(negative)?)
         } else {
             None

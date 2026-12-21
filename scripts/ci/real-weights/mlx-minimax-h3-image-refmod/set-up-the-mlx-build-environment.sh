@@ -5,10 +5,13 @@
 # dylibs), and the fork's prebuilt libmlx (sc-21382), exported through GITHUB_ENV for the gates step
 # (the test binary has no compiled-in metallib). Exit 1 from the fetch = nothing published for the
 # pinned mlx-rs rev: libmlx then builds from source, which needs the Xcode Metal Toolchain.
-target="$RUNNER_TEMP/minimax-h3-image-refmod-cargo-target-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-mkdir -p "$target"
+# With DEV_HOST_ROOT the workflow's "Use the dev-host build slot" step already set CARGO_TARGET_DIR.
+if [[ -z "${DEV_HOST_ROOT:-}" ]]; then
+  target="$RUNNER_TEMP/minimax-h3-image-refmod-cargo-target-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+  mkdir -p "$target"
+  echo "CARGO_TARGET_DIR=$target" >> "$GITHUB_ENV" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
+fi
 {
-  echo "CARGO_TARGET_DIR=$target"
   echo "CARGO_PROFILE_RELEASE_STRIP=none"
   echo "CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none"
 } >> "$GITHUB_ENV"

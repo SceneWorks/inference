@@ -129,7 +129,7 @@ def prepare_assets(work, source, assets):
     Hub paths are only ever stat'ed by exact name (see `fs_probe`): a PiD Gemma snapshot is
     checked file by file against the inventoried names, never listed.
     """
-    hub = Path(os.environ["FLUX1_HUB"]).expanduser().resolve(strict=True)
+    hub = Path(os.environ["FLUX1_HUB"]).expanduser().resolve(strict=True)  # dev-host: allow-path the configured model hub may name a path in this runner's home
     staged = work / "conditional-assets"
     staged.mkdir()
     rows = {}

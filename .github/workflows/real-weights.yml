@@ -273,7 +273,7 @@ concurrency:
 # margin; re-sizing them from the first weekly run that executes with a warm target directory is
 # sc-17057's scope, and they stay unchanged here rather than being guessed down (sc-16981).
 env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host; macOS fallback without DEV_HOST_ROOT
   # rust-lang/rust#157750: a fresh macOS build strips host proc-macro dylibs into E0463
   # ("can't find crate for `*_derive`"), so keep every profile and its build overrides unstripped.
   CARGO_PROFILE_DEV_STRIP: none
@@ -321,10 +321,24 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
+      - name: Run-scoped target without DEV_HOST_ROOT
+        shell: bash
+        run: |
+          if [ -n "${DEV_HOST_ROOT:-}" ]; then exit 0; fi
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/ios-selected-target-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
       - name: Run only registered ignored fixture captures
         shell: python3.12 -I scripts/ci/inference_metal_launcher.py --wait-seconds 21600 -- /bin/bash --noprofile --norc -eo pipefail {0}
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/ios-selected-target-${{ github.run_id }}-${{ github.run_attempt }}
         run: python3.12 -I scripts/ci/ios_selected_captures.py --binding "$IOS_CAPTURE_BINDING"
       - name: Upload discovery, completed bodies and exact selected counts
         if: always()
@@ -422,6 +436,17 @@ jobs:
       - name: Install the pinned Hugging Face client for a missing source
         shell: bash
         run: source scripts/ci/real-weights/ios-prequant/install-the-pinned-hugging-face-client-for-a-missing-source.sh
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Convert one pinned CPU tier with external limits
         shell: bash
         run: python3.12 -I scripts/ci/ios_prequant.py
@@ -467,6 +492,17 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - name: Toolchain versions
         run: rustc --version && cargo --version && python3.12 --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Materialize exact Kolors q4 snapshot
         env:
           PYTHONPATH: ${{ runner.temp }}/huggingface-hub
@@ -550,6 +586,17 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - name: Toolchain versions
         run: rustc --version && cargo --version && python3.12 --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Materialize exact SDXL-family q4 snapshot
         env:
           PYTHONPATH: ${{ runner.temp }}/huggingface-hub
@@ -600,6 +647,17 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=normal)"
       - name: Toolchain versions
         run: rustc --version && cargo --version && python3.12 --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # Report-only: what this box had free, and which of these snapshots it already holds,
       # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
       # and are invisible from the runners themselves, so a run log is the only record of
@@ -688,6 +746,17 @@ jobs:
         run: source scripts/ci/real-weights/mlx-memory-evidence-v1/resolve-and-bind-exact-sceneworks-provenance-outside-the-inference-worktree.sh
       - name: Toolchain versions
         run: rustc --version && cargo --version && python3.12 --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # Report-only: what this box had free, and which of these snapshots it already holds,
       # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
       # and are invisible from the runners themselves, so a run log is the only record of
@@ -764,6 +833,17 @@ jobs:
         env:
           STARVECTOR_TERMINAL_DIR: ${{ runner.temp }}/starvector-terminal-mlx
         run: source scripts/ci/real-weights/starvector-terminal-mlx/verify-pre-provisioned-exact-native-snapshots.sh
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Run exact native MLX StarVector hooks
         env:
           STARVECTOR_TERMINAL_DIR: ${{ runner.temp }}/starvector-terminal-mlx
@@ -848,20 +928,40 @@ jobs:
       QWEN38_ACCEPTANCE_CASES: reasoning_low,reasoning_medium,reasoning_xhigh,preserve_thinking,tool_roundtrip,json_thinking,mtp_greedy,mtp_json,mtp_image,mtp_video
       BONSAI_ACCEPTANCE_CASES: reasoning_low,reasoning_medium,reasoning_xhigh,preserve_thinking,tool_roundtrip,json_thinking
       BONSAI_FORMAT_CASES: image,video_forward,video_reverse
-      QWEN_BONSAI_RUN_DIR: /Volumes/Models/Codex-builds/sc-23935/ci-${{ github.run_id }}-${{ github.run_attempt }}
-      QWEN_BONSAI_OUTPUT_DIR: /Volumes/Models/Codex-builds/sc-23935/ci-${{ github.run_id }}-${{ github.run_attempt }}/evidence
-      QWEN_BONSAI_TOOLS_DIR: /Volumes/Models/Codex-builds/sc-23935/ci-${{ github.run_id }}-${{ github.run_attempt }}/tools
-      CARGO_TARGET_DIR: /Volumes/Models/Codex-builds/sc-23935/ci-${{ github.run_id }}-${{ github.run_attempt }}/cargo-target
-      TMPDIR: /Volumes/Models/Codex-builds/sc-23935/ci-${{ github.run_id }}-${{ github.run_attempt }}/tmp
     steps:
       - shell: bash
         name: Prepare external campaign storage
         # A pending macOS volume permission must not consume the model-test budget.
         timeout-minutes: 2
+        # With DEV_HOST_ROOT the run folder is this host's campaign folder, and the dev-host build
+        # slot step below supplies CARGO_TARGET_DIR and TMPDIR; without it, all of them stay in
+        # the run folder on the model volume.
         run: |
-          test ! -e "$QWEN_BONSAI_RUN_DIR"
-          mkdir -p "$QWEN_BONSAI_OUTPUT_DIR" "$QWEN_BONSAI_TOOLS_DIR" "$CARGO_TARGET_DIR" "$TMPDIR"
+          if [ -n "${DEV_HOST_ROOT:-}" ]; then
+            run_dir="$DEV_HOST_ROOT/campaigns/inference/sc-23935/ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          else
+            run_dir="/Volumes/Models/Codex-builds/sc-23935/ci-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
+          fi
+          test ! -e "$run_dir"
+          mkdir -p "$run_dir/evidence" "$run_dir/tools"
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then
+            mkdir -p "$run_dir/cargo-target" "$run_dir/tmp"
+            printf 'CARGO_TARGET_DIR=%s\nTMPDIR=%s\n' "$run_dir/cargo-target" "$run_dir/tmp" >> "$GITHUB_ENV" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
+          fi
+          printf 'QWEN_BONSAI_RUN_DIR=%s\nQWEN_BONSAI_OUTPUT_DIR=%s\nQWEN_BONSAI_TOOLS_DIR=%s\n' \
+            "$run_dir" "$run_dir/evidence" "$run_dir/tools" >> "$GITHUB_ENV"
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Validate exclusive qualification phase
         run: python3.12 scripts/release/qwen38_bonsai_terminal.py validate-phase --preflight-only "${{ inputs.qwen38_bonsai_preflight_only }}" --provision-only "${{ inputs.qwen38_bonsai_provision_only }}"
       - name: Capture hardware before provisioning or model load
@@ -1175,6 +1275,17 @@ jobs:
           MLX_LLM_TEST_MODEL MLX_LLM_QWEN3_MODEL
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # Report-only: what this box had free, and which of these snapshots it already holds,
       # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
       # and are invisible from the runners themselves, so a run log is the only record of
@@ -1228,6 +1339,17 @@ jobs:
           MLX_LLM_JOYCAPTION_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # An unset repo variable would otherwise reach `ensure_model_snapshot.py` as an empty path and
       # fail as a confusing "revision mismatch" rather than "you did not configure this lane".
       - name: Require the operator-provisioned snapshot paths
@@ -1304,6 +1426,17 @@ jobs:
           "$python_path" --version
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Report runner disk headroom
         # The script exits 0 on every path, but the STEP can still fail for reasons it never
         # sees -- a lost exec bit, a wrong working directory. A step that only produces a
@@ -1409,6 +1542,17 @@ jobs:
           MLX_GEN_MODELS_ROOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # An unset repo variable would otherwise reach `ensure_model_snapshot.py` as an empty path and
       # fail as a confusing "revision mismatch" rather than "you did not configure this lane".
       - name: Require the operator-provisioned snapshot paths
@@ -1610,6 +1754,17 @@ jobs:
           FLUX_DEV_DIR QWEN_IMAGE_MLX_SNAPSHOT PID_QWEN_SNAPSHOT PID_FLUX_SNAPSHOT PID_GEMMA_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Require the operator-provisioned snapshot paths
         run: source scripts/ci/real-weights/mlx-qwen-image-pid/require-the-operator-provisioned-snapshot-paths.sh
       - name: Report runner disk headroom
@@ -1667,6 +1822,17 @@ jobs:
         run: python3.12 scripts/release/resolve_snapshot_paths.py QWEN_IMAGE_MLX_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Require the operator-provisioned snapshot paths
         run: source scripts/ci/real-weights/mlx-qwen-image-producers/require-the-operator-provisioned-snapshot-paths.sh
       - name: Report runner disk headroom
@@ -1717,6 +1883,17 @@ jobs:
         run: scripts/ci/report_runner_disk_headroom.sh MLX_GEN_MODELS_ROOT
       - name: Toolchain versions
         run: rustc --version && cargo --version && sw_vers
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Bind the manifest-pinned q4 Krea tier
         run: |
           python3.12 scripts/release/export_model_snapshot_paths.py \
@@ -1876,6 +2053,17 @@ jobs:
           MINIMAX_H3_VIDEO_VAE_ENCODE_REFERENCE MINIMAX_H3_TE_REFERENCE
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # An unset repo variable would otherwise reach `ensure_model_snapshot.py` as an empty path and
       # fail as a confusing "revision mismatch" rather than "you did not configure this lane".
       - name: Require the operator-provisioned snapshot path
@@ -2084,6 +2272,17 @@ jobs:
           KOKORO_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # Report-only: what this box had free, and which of these snapshots it already holds,
       # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
       # and are invisible from the runners themselves, so a run log is the only record of
@@ -2153,6 +2352,17 @@ jobs:
           MOSS_SFX_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # Report-only: what this box had free, and which of these snapshots it already holds,
       # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
       # and are invisible from the runners themselves, so a run log is the only record of
@@ -2195,6 +2405,17 @@ jobs:
           ACESTEP_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # Report-only: what this box had free, and which of these snapshots it already holds,
       # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
       # and are invisible from the runners themselves, so a run log is the only record of
@@ -2238,6 +2459,17 @@ jobs:
           KOKORO_SNAPSHOT CHATTERBOX_VE_SNAPSHOT OPENVOICE_V2_SNAPSHOT WHISPER_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # Report-only: what this box had free, and which of these snapshots it already holds,
       # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
       # and are invisible from the runners themselves, so a run log is the only record of
@@ -2281,6 +2513,17 @@ jobs:
           KOKORO_SNAPSHOT CHATTERBOX_SNAPSHOT CHATTERBOX_PERTH_SNAPSHOT CHATTERBOX_VE_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # Report-only: what this box had free, and which of these snapshots it already holds,
       # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
       # and are invisible from the runners themselves, so a run log is the only record of
@@ -2325,6 +2568,17 @@ jobs:
           KOKORO_SNAPSHOT WHISPER_SNAPSHOT CLAP_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # Report-only: what this box had free, and which of these snapshots it already holds,
       # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
       # and are invisible from the runners themselves, so a run log is the only record of
@@ -2367,6 +2621,17 @@ jobs:
           CHATTERBOX_VE_SNAPSHOT MOSS_TTSD_SNAPSHOT MOSS_XY_TOKENIZER_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # Report-only: what this box had free, and which of these snapshots it already holds,
       # BEFORE anything transfers. Also names the runner -- `rw-*` labels live in org settings
       # and are invisible from the runners themselves, so a run log is the only record of
@@ -2445,6 +2710,17 @@ jobs:
           MOSS_TTS_REALTIME_SNAPSHOT MOSS_AUDIO_TOKENIZER_SNAPSHOT WHISPER_SNAPSHOT CHATTERBOX_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       # An unset repo variable would otherwise reach `ensure_model_snapshot.py` as an empty path and
       # fail as a confusing "revision mismatch" rather than "you did not configure this lane".
       - name: Require the operator-provisioned snapshot paths
@@ -2490,6 +2766,17 @@ jobs:
         run: python3.12 scripts/release/export_model_snapshot_paths.py --model same-l
       - name: Toolchain and hardware versions
         run: source scripts/ci/real-weights/same-l-metal/toolchain-and-hardware-versions.sh
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Materialize and verify immutable SAME-L snapshot
         run: source scripts/ci/real-weights/same-l-metal/materialize-and-verify-immutable-same-l-snapshot.sh
       - name: Verify SAME-L short and long band boundaries on Metal
@@ -2516,6 +2803,17 @@ jobs:
             --model same-s --model same-l
       - name: Toolchain and hardware versions
         run: source scripts/ci/real-weights/same-chunked-metal/toolchain-and-hardware-versions.sh
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Materialize and verify immutable SAME snapshots
         run: source scripts/ci/real-weights/same-chunked-metal/materialize-and-verify-immutable-same-snapshots.sh
       - name: Verify frozen SAME-S and SAME-L chunk ownership on Metal
@@ -2545,6 +2843,17 @@ jobs:
             grep -E 'Model Name|Model Identifier|Chip|Total Number of Cores|Memory|Chipset Model|Metal Support'
           rustc --version
           cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Materialize and verify immutable small-music snapshot
         run: source scripts/ci/real-weights/sa3-small-music-metal/materialize-and-verify-immutable-small-music-snapshot.sh
       - name: Run registered provider conformance and concurrent RNG isolation on Metal
@@ -2573,6 +2882,17 @@ jobs:
         run: source scripts/ci/real-weights/sa3-small-sfx-metal/configure-immutable-small-sfx-and-small-music-snapshot-paths.sh
       - name: Toolchain and hardware versions
         run: source scripts/ci/real-weights/sa3-small-sfx-metal/toolchain-and-hardware-versions.sh
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Materialize and verify both immutable small snapshots
         run: source scripts/ci/real-weights/sa3-small-sfx-metal/materialize-and-verify-both-immutable-small-snapshots.sh
       # sc-14546 moved `--test variant_binding` to the `sa3-base-identity-metal` job. Every gate in
@@ -2620,6 +2940,17 @@ jobs:
             grep -E 'Model Name|Model Identifier|Chip|Total Number of Cores|Memory|Chipset Model|Metal Support'
           rustc --version
           cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Run the crate unit tests against real Metal
         # Weight-free, seconds long, and the only lane where the device-dependent unit tests execute
         # on an accelerator: `zero_element_tensors_load_on_the_target_device` is a no-op on the CPU
@@ -2675,6 +3006,17 @@ jobs:
           sw_vers
           rustc --version
           cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Materialize and verify all six immutable snapshots
         run: source scripts/ci/real-weights/sa3-base-identity-metal/materialize-and-verify-all-six-immutable-snapshots.sh
       - name: Reject every cross-variant weight path (full mutation matrix)
@@ -2718,6 +3060,17 @@ jobs:
             grep -E 'Model Name|Model Identifier|Chip|Total Number of Cores|Memory|Chipset Model|Metal Support'
           rustc --version
           cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Materialize and verify both immutable small-base snapshots
         run: source scripts/ci/real-weights/sa3-small-base-metal/materialize-and-verify-both-immutable-small-base-snapshots.sh
       - name: Run registered base provider conformance and concurrent RNG isolation on Metal
@@ -4060,6 +4413,25 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - name: Toolchain versions
         run: rustc --version && cargo --version && python3.12 --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        env:
+          # The build step's strip setting, so the slot is keyed with it (SW-F366 E4).
+          CARGO_PROFILE_RELEASE_STRIP: "none"
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
+      - name: Own target dir without DEV_HOST_ROOT, so a stripped artifact never lingers
+        shell: bash
+        run: |
+          if [ -n "${DEV_HOST_ROOT:-}" ]; then exit 0; fi
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target-iris-depth-train" >> "$GITHUB_ENV" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
       - name: Check the runner and its free memory
         id: machine
         run: source scripts/ci/real-weights/mlx-iris-depth-train/check-the-runner-and-its-free-memory.sh
@@ -4074,8 +4446,6 @@ jobs:
           IRIS_OUT: ${{ runner.temp }}/iris-depth-train-evidence
           # The test's temp root (its 12 GB export), applied to the test process only.
           IRIS_TMPDIR: ${{ runner.temp }}
-          # Own target dir, so a stripped artifact never lingers.
-          CARGO_TARGET_DIR: ${{ runner.temp }}/target-iris-depth-train
           # Rust 1.96/LLVM 22 can mis-strip macOS proc-macro dylibs into E0463
           # (rust-lang/rust#157750) — what failed this job's builds; keep the release build
           # unstripped, as `mlx-qwen-image-2-1` does.
@@ -4316,6 +4686,17 @@ jobs:
           MLX_GEN_MODELS_ROOT SUPRA2_SOURCE_SNAPSHOT SUPRA2_T5_SNAPSHOT SUPRA2_VAE_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Build the Supra2 MLX test binary
         run: source scripts/ci/real-weights/mlx-supra2/build-the-test-binary.sh
       - name: Materialize and verify immutable snapshots
@@ -4491,15 +4872,28 @@ jobs:
           [[ "$RUNNER_TEMP" = /* ]]
           [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
           [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          # With DEV_HOST_ROOT the dev-host build slot step below supplies the Cargo target.
+          [[ -z "${DEV_HOST_ROOT:-}" ]] || exit 0
           target="$RUNNER_TEMP/qwen-image-2-1-cargo-target-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$target"
-          printf 'CARGO_TARGET_DIR=%s\n' "$target" >> "$GITHUB_ENV"
+          printf 'CARGO_TARGET_DIR=%s\n' "$target" >> "$GITHUB_ENV" # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
       - name: Resolve runner-local snapshot paths
         run: >-
           python3.12 scripts/release/resolve_snapshot_paths.py
           MLX_GEN_MODELS_ROOT MLX_GEN_QWEN_IMAGE_2_1_SNAPSHOT MLX_GEN_QWEN_IMAGE_2_1_TIER_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Require the resolved snapshot paths and initialize evidence
         run: source scripts/ci/real-weights/mlx-qwen-image-2-1/require-the-resolved-snapshot-paths-and-initialize-evidence.sh
       - name: Initialize the current diagnostic-only receipt
@@ -4531,8 +4925,19 @@ jobs:
         if: inputs.qwen_image_2_1_lora_runner == 'rw-mage' && inputs.qwen_image_2_1_lora_phase != 'probe' && inputs.qwen_image_2_1_lora_phase != 'current-diagnostic' && inputs.qwen_image_2_1_lora_phase != 'current-trajectory'
         shell: bash
         run: |
-          cache_base="$HOME/sceneworks-rw-weights"
+          cache_base="/Volumes/Models/sceneworks-rw-weights" # dev-host: allow-path Tower model share (SW-F366 E2)
+          mkdir -p "$cache_base"
           [[ "$cache_base" == /* && -d "$cache_base" && ! -L "$cache_base" ]]
+          # One-time move of the cache this runner kept before SW-7134; its source artifact has
+          # expired, so it cannot be downloaded again. --cache-status re-verifies every hash.
+          legacy="$HOME/sceneworks-rw-weights/qwen21-transfer-cache" # dev-host: allow-path one-time migration source (pre-SW-7134 runner cache)
+          if [[ ! -e "$cache_base/qwen21-transfer-cache" && -d "$legacy" && ! -L "$legacy" ]]; then
+            staging="$cache_base/.qwen21-transfer-cache.migrating-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            rm -rf "$staging"
+            cp -R "$legacy" "$staging"
+            mv "$staging" "$cache_base/qwen21-transfer-cache"
+            echo "Moved the transferred-adapter cache from $legacy to $cache_base"
+          fi
           status="$(python3.12 scripts/ci/qwen21_adapter_imports.py \
             --manifest scripts/ci/qwen21_adapter_imports.json \
             --cache-status --source-cache-root "$cache_base")"
@@ -4573,7 +4978,7 @@ jobs:
         if: inputs.qwen_image_2_1_lora_runner == 'rw-mage' && inputs.qwen_image_2_1_lora_phase != 'probe' && inputs.qwen_image_2_1_lora_phase != 'current-diagnostic' && inputs.qwen_image_2_1_lora_phase != 'current-trajectory' && steps.qwen21_transfer_cache.outputs.hit == 'false'
         shell: bash
         run: |
-          cache_base="$HOME/sceneworks-rw-weights"
+          cache_base="/Volumes/Models/sceneworks-rw-weights" # dev-host: allow-path Tower model share (SW-F366 E2)
           python3.12 scripts/ci/qwen21_adapter_imports.py \
             --manifest scripts/ci/qwen21_adapter_imports.json \
             --stage-source "$RUNNER_TEMP/qwen21-transfer-source-37392084691/imports/adapters" \
@@ -4683,6 +5088,17 @@ jobs:
       - name: Toolchain versions
         if: env.IRIS_RESTORE_SKIP == '0'
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Build the Iris MLX test binary
         if: env.IRIS_RESTORE_SKIP == '0'
         run: source scripts/ci/real-weights/mlx-iris-restore-train/build-the-test-binary.sh
@@ -4747,6 +5163,17 @@ jobs:
       - name: Toolchain versions
         if: env.IRIS_CURRICULA_SKIP == '0'
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Build the Iris MLX test binary
         if: env.IRIS_CURRICULA_SKIP == '0'
         run: source scripts/ci/real-weights/mlx-iris-curricula-train/build-the-test-binary.sh
@@ -4811,6 +5238,17 @@ jobs:
           IRIS_LPIPS_VGG16_DIR IRIS_LPIPS_LIN_DIR
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Build the Iris MLX test binary
         run: source scripts/ci/real-weights/mlx-iris-memory-probe/build-the-test-binary.sh
       - name: Materialize and verify immutable snapshots
@@ -4874,6 +5312,17 @@ jobs:
           VEDA_AB_PREDICTOR_SNAPSHOT VEDA_AB_TURBO_SNAPSHOT
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Build the MiniMax-H3 MLX test binaries
         run: source scripts/ci/real-weights/mlx-veda/build-the-test-binaries.sh
       - name: Materialize and verify immutable snapshots
@@ -4942,6 +5391,17 @@ jobs:
       - name: Toolchain versions
         if: env.FLUX3_SKIP == '0'
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Build the FLUX 3 MLX test binary
         if: env.FLUX3_SKIP == '0'
         run: source scripts/ci/real-weights/mlx-flux3-klein/build-the-test-binary.sh
@@ -5368,6 +5828,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: . ./scripts/ci/real-weights/model-proof-execute/windows-rust.ps1
+      - name: Use the dev-host build slot
+        if: runner.os == 'macOS'
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Report actual host and pinned toolchain (no model execution)
         shell: bash
         run: source scripts/ci/real-weights/model-proof-execute/host.sh
@@ -5485,7 +5957,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
       CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG: line-tables-only
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target # dev-host: allow-path GitHub-hosted runner without DEV_HOST_ROOT
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - name: Toolchain versions
@@ -5514,7 +5986,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'synthetic-w4a8-mlx' || inputs.profile == 'synthetic-w4a8-both')
     runs-on: [self-hosted, macOS, ARM64, rw-llm]
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines); the build slot step overrides it
       MACOSX_DEPLOYMENT_TARGET: "26.2"
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -5530,6 +6002,17 @@ jobs:
           xcrun metal --version
           rustc --version
           cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Fetch prebuilt MLX (sc-21382)
         # Same contract as the `macos-nax` step of this name.
         run: source scripts/ci/real-weights/synthetic-w4a8-mlx/fetch-prebuilt-mlx-sc-21382.sh
@@ -5625,7 +6108,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'synthetic-w4a8-cuda' || inputs.profile == 'synthetic-w4a8-both')
     runs-on: [self-hosted, windows, cuda]
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
       CARGO_BUILD_JOBS: "12"
       CUDA_COMPUTE_CAP: "80"
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
@@ -5844,6 +6327,17 @@ jobs:
           "$python_path" --version
       - name: Toolchain versions
         run: rustc --version && cargo --version
+      - name: Use the dev-host build slot
+        # Inline (not a local action) so a checkout of an older source SHA still runs it.
+        # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
+        shell: bash
+        run: |
+          if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "No DEV_HOST_ROOT on this runner, so cargo keeps its default build folder."; exit 0; fi
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
+          # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
+          # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Materialize and verify immutable snapshot
         run: source scripts/ci/real-weights/eng16-chained-denoise-mlx/materialize-and-verify-immutable-snapshot.sh
       - name: Run MLX z_image_turbo chained denoise proof

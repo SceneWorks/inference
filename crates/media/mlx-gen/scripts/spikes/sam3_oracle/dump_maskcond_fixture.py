@@ -17,7 +17,7 @@ The Rust test feeds the captured pix_feat + high-res features + mask into
 `Sam3Tracker::decode_mask_conditioning_frame` and compares high_res + object_pointer + object_score
 (cosine gate >0.9999; the low-res antialias downsample is not bit-reproduced — unused on this path).
 
-Run:  /tmp/sam3ref/.venv/bin/python dump_maskcond_fixture.py
+Run:  $REF_PYTHON dump_maskcond_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 
 import hashlib

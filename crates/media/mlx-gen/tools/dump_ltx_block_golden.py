@@ -12,8 +12,8 @@ adaLN-single timestep projections are fed as fixture inputs (their own gates are
 isolates the block.
 
 Run (mflux venv + mlx_video source):
-    MLX_VIDEO_SRC=~/.cache/uv/archive-v0/DtG1XO51ABFxUGHg \
-      ~/Repos/mflux/.venv/bin/python tools/dump_ltx_block_golden.py
+    MLX_VIDEO_SRC=$UV_CACHE_DIR/archive-v0/DtG1XO51ABFxUGHg \
+      $MFLUX_REPO/.venv/bin/python tools/dump_ltx_block_golden.py
 Output (committed): mlx-gen-ltx/tests/fixtures/ltx_block_golden.safetensors
 """
 
@@ -22,15 +22,11 @@ import os
 import sys
 from pathlib import Path
 
-from _paths import fixture
+from _paths import find_mlx_video_src, fixture, model_dir
 
 
 def _find_mlx_video_src() -> str:
-    if env := os.environ.get("MLX_VIDEO_SRC"):
-        return str(Path(env).expanduser())
-    for cand in sorted(glob.glob(str(Path.home() / ".cache/uv/archive-v0/*/mlx_video"))):
-        return str(Path(cand).parent)
-    raise SystemExit("Set MLX_VIDEO_SRC to the dir containing `mlx_video/`.")
+    return find_mlx_video_src()
 
 
 sys.path.insert(0, _find_mlx_video_src())
@@ -56,7 +52,7 @@ from mlx_video.models.ltx.transformer import (  # noqa: E402
     TransformerArgs,
 )
 
-MODEL = Path.home() / "Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8"
+MODEL = model_dir("LTX_MODEL_DIR", "folder holding the ltx_2_3_base_q8 (or _q4) MLX checkpoint (split_model.json, transformer.safetensors, ...)")
 
 DIM, HEADS, HEAD_DIM = 4096, 32, 128
 S, CTX = 8, 16  # tokens, context length

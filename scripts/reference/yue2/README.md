@@ -18,7 +18,7 @@ build-time tooling only; production YuE2 runs natively (epic E3).
 scripts/reference/yue2/setup_reference_env.sh
 ```
 
-- Clones the upstream into `$YUE2_REF_DIR/YuE` (default `~/.cache/sceneworks-yue2-ref`), checks
+- Clones the upstream into `$YUE2_REF_DIR/YuE` (`YUE2_REF_DIR` is required; on a dev-host machine use a folder under `$DEV_HOST_ROOT/hosts/<host>/cache/inference/`), checks
   out the pinned commit detached, and refuses to continue unless `HEAD` is that commit and the tree
   is clean.
 - Creates `$YUE2_REF_DIR/venv` with `python3.12` (override with `YUE2_PYTHON`) and installs the
@@ -56,7 +56,7 @@ export YUE2_HF_HUB=/path/to/huggingface/hub
 Run generators with the reference interpreter, offline, against the pinned snapshots:
 
 ```sh
-HF_HUB_OFFLINE=1 YUE2_HF_HUB=... ~/.cache/sceneworks-yue2-ref/venv/bin/python scripts/reference/yue2/<generator>.py
+HF_HUB_OFFLINE=1 YUE2_HF_HUB=... "$YUE2_REF_DIR/venv/bin/python" scripts/reference/yue2/<generator>.py
 ```
 
 Conventions for YuE2 generators (mirroring the YuE1 ones under `scripts/reference/`):
@@ -76,9 +76,9 @@ Conventions for YuE2 generators (mirroring the YuE1 ones under `scripts/referenc
 | --- | --- |
 | `asset_manifest.py` | `crates/audio/candle-audio-yue2/manifests/*.json` — the conversion manifests: every closure file's size and SHA-256 (checked against upstream's own `weights_manifest.json` via `yue2.storage.model_identity`), the identity conversion, and every tensor's name, dtype, shape and value digest as PyTorch loads it. Peak RSS measured at 7.6 GB (mostly the mmapped YuE2-3B file). |
 | `protocol_fixtures.py` | `crates/audio/candle-audio-yue2/tests/fixtures/protocol/` — text-tokenizer, request-protocol and symbolic-plan fixtures, all evaluated by upstream code (see that directory's README). `--hub` adds the pinned-`qwen.tiktoken` cases. No weights loaded; peak RSS ~0.4 GB. |
-| `nar_fixtures.py` | `synthetic`: the committed CI fixture for the native acoustic stage (`crates/audio/candle-audio-yue2/tests/fixtures/nar_synthetic.*`) — upstream `yue2.nar.synthesize` / `CachedNAR` / `nar_velocity` on the synthetic MoT with hashed NAR heads, from upstream's own full-song noise, every velocity evaluation recorded. `real`: YuE2-3B in F32; the latents derive from CC BY-NC weights so they are written outside the repository (`~/.cache/sceneworks-yue2-fixtures/nar`) and only their SHA-256 and the cases are committed (`tests/fixtures/nar_real_reference.json`). Peak RSS: see that directory's README. |
+| `nar_fixtures.py` | `synthetic`: the committed CI fixture for the native acoustic stage (`crates/audio/candle-audio-yue2/tests/fixtures/nar_synthetic.*`) — upstream `yue2.nar.synthesize` / `CachedNAR` / `nar_velocity` on the synthetic MoT with hashed NAR heads, from upstream's own full-song noise, every velocity evaluation recorded. `real`: YuE2-3B in F32; the latents derive from CC BY-NC weights so they are written outside the repository (`$YUE2_NAR_REFERENCE_DIR`) and only their SHA-256 and the cases are committed (`tests/fixtures/nar_real_reference.json`). Peak RSS: see that directory's README. |
 | `fp8_fixtures.py` | `crates/audio/candle-audio-yue2/tests/fixtures/fp8_quantize.json` — upstream `yue2.quantization.quantize_tensor` (the experimental FP8 AR mode's per-tensor E4M3 quantizer) on four generated BF16 tensors: the exact F32 scale and E4M3 codes the native `fp8::quantize_e4m3` must reproduce (sc-22995). No weights; peak RSS ~0.4 GB. |
-| `vae_reference.py` | `tiny`: the committed CI fixture for the native VAE (`crates/audio/candle-audio-yue2/tests/fixtures/vae_tiny*`) — two released-topology VAEs at toy widths with randomized weights (standard/legacy), upstream `decode`, `YuE2Pipeline.decode` output and encoder posterior for one shared latent. `real`: the pinned-weight reference (both decoders on the same encoded latents); the waveforms are derived from CC BY-NC weights so they are written outside the repository (`~/.cache/sceneworks-yue2-fixtures/vae`) and only their SHA-256 and statistics are committed (`tests/fixtures/vae_real_reference.json`). Peak RSS measured at 0.34 GB (tiny) / 5.9 GB (real). |
+| `vae_reference.py` | `tiny`: the committed CI fixture for the native VAE (`crates/audio/candle-audio-yue2/tests/fixtures/vae_tiny*`) — two released-topology VAEs at toy widths with randomized weights (standard/legacy), upstream `decode`, `YuE2Pipeline.decode` output and encoder posterior for one shared latent. `real`: the pinned-weight reference (both decoders on the same encoded latents); the waveforms are derived from CC BY-NC weights so they are written outside the repository (`$YUE2_VAE_REFERENCE_DIR` or `--out`) and only their SHA-256 and statistics are committed (`tests/fixtures/vae_real_reference.json`). Peak RSS measured at 0.34 GB (tiny) / 5.9 GB (real). |
 
 The Rust side re-derives the tensor digests natively and compares
 (`crates/audio/candle-audio-yue2/tests/real_weights.rs`, `#[ignore]`d; set `YUE2_HF_HUB`). The VAE

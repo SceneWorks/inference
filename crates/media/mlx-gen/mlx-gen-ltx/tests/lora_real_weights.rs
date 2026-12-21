@@ -49,33 +49,23 @@ const GOLDEN: &str = concat!(
 );
 
 fn base_dir() -> std::path::PathBuf {
-    if let Ok(d) = std::env::var("LTX_BASE_DIR") {
-        return d.into();
-    }
-    let home = std::env::var("HOME").unwrap();
-    std::path::PathBuf::from(home)
-        .join("Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8")
+    std::env::var("LTX_BASE_DIR")
+        .expect("set LTX_BASE_DIR to the converted ltx_2_3_base_q8 model folder")
+        .into()
 }
 
 fn lora_path() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("LTX_LORA") {
-        return p.into();
-    }
-    let home = std::env::var("HOME").unwrap();
-    std::path::PathBuf::from(home).join(
-        "Library/Application Support/SceneWorks/data/loras/crisp_enhance/LTX2.3_Crisp_Enhance.safetensors",
-    )
+    std::env::var("LTX_LORA")
+        .expect("set LTX_LORA to the LTX2.3_Crisp_Enhance.safetensors file")
+        .into()
 }
 
 /// A multi-surface LoRA that also trains the audio + cross-modal stacks (default
 /// `DR34ML4Y_LTXXX_V2`; any full-surface lora works — the gates derive expectations from the file).
 fn multi_lora_path() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("LTX_LORA_MULTI") {
-        return p.into();
-    }
-    let home = std::env::var("HOME").unwrap();
-    std::path::PathBuf::from(home)
-        .join("SceneWorks/data/loras/ltx_video_dr34ml4y_ltx/DR34ML4Y_LTXXX_V2.safetensors")
+    std::env::var("LTX_LORA_MULTI")
+        .expect("set LTX_LORA_MULTI to the DR34ML4Y_LTXXX_V2.safetensors file (any full-surface lora works)")
+        .into()
 }
 
 /// File-derived per-surface expectations for the multi-surface gates (sc-13019): unique

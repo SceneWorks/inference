@@ -242,7 +242,9 @@ pub(super) fn valid_locked_mlx_fields(version: &str, source: &str, revision: &st
         && revision
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        && source == format!("git+{PMETAL_MLX_REPOSITORY}?rev={revision}#{revision}")
+        && [PMETAL_MLX_REPOSITORY, HISTORICAL_PMETAL_MLX_REPOSITORY]
+            .iter()
+            .any(|repository| source == format!("git+{repository}?rev={revision}#{revision}"))
 }
 
 pub(super) fn valid_locked_mlx_identity(provenance: &ReceiptProvenance) -> bool {

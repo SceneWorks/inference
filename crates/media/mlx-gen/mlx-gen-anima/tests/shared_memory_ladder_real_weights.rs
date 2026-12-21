@@ -230,6 +230,8 @@ fn full_shared_ladder_reduces_peak_and_preserves_output() {
         ),
     ];
 
+    // Discard one windowed request before publishing allocator peaks (SW-5331).
+    let _ = run(LoadShape::DeferredMaterialization, full_ladder());
     let mut runs = Vec::new();
     for (name, shape, memory) in arms {
         let run = run(shape, memory);
@@ -385,6 +387,11 @@ fn decode_tile_sweep_bounds_the_admitted_ladder() {
         (image, peak)
     };
 
+    // Prime the tiled decoder before recording either member of the comparison.
+    let _ = decode(Some(TilingConfig::spatial_only(
+        ladder::DECODE_TILE_EDGE as i32,
+        ladder::DECODE_OVERLAP as i32,
+    )));
     let (reference, untiled_peak) = decode(None);
     println!("TILE edge=untiled decode_gib={:.3}", gib(untiled_peak));
 
@@ -526,6 +533,8 @@ fn decode_tile_sweep_bounds_the_admitted_ladder() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow; needs the licensed circlestone-labs/Anima snapshot and Apple/Metal"]
 fn transformer_window_sweep_shows_the_published_domain_is_exact() {
+    // Discard one windowed request before publishing allocator peaks (SW-5331).
+    let _ = run(LoadShape::DeferredMaterialization, full_ladder());
     use mlx_gen_anima::pipeline::{AnimaHeavy, AnimaText};
     use mlx_gen_anima::{config::Variant, DEFAULT_SAMPLER};
 
@@ -913,6 +922,7 @@ fn every_catalog_entry_executes_the_full_ladder_on_its_own_checkpoint() {
             (image, peak)
         };
 
+        let _ = render(LoadShape::DeferredMaterialization, full_ladder());
         let (baseline, baseline_peak) =
             render(LoadShape::EagerMaterialization, GenerationMemory::default());
         let (bounded, bounded_peak) = render(LoadShape::DeferredMaterialization, full_ladder());
@@ -961,6 +971,8 @@ fn every_catalog_entry_executes_the_full_ladder_on_its_own_checkpoint() {
 #[test]
 #[ignore = "model inference; explicit model-proof workflow; needs the licensed circlestone-labs/Anima snapshot and Apple/Metal"]
 fn batch_count_survives_the_denoise_decode_phase_split() {
+    // Discard one windowed request before publishing allocator peaks (SW-5331).
+    let _ = run(LoadShape::DeferredMaterialization, full_ladder());
     let render = |shape: LoadShape, memory: GenerationMemory| {
         let generator = mlx_gen_anima::provider_registry()
             .expect("anima registry")

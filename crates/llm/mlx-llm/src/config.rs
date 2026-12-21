@@ -25,7 +25,7 @@ pub use core_llm::gemma4::{
 pub use core_llm::model_config::{
     Architecture, BidirectionalAttention, Gemma3Config, Gemma4Config, LayerAttention,
     LayerAttentionType, MlaConfig, ModelConfigError, MoeConfig, RawQuantization, RopeScaling,
-    RopeType, YarnConfig,
+    RopeType, UniformSlidingAttention, YarnConfig,
 };
 
 /// Builds a [`LayerAttention`]'s MLX [`Rope`] (the shared descriptor is tensor-free).
@@ -118,6 +118,8 @@ pub struct ModelConfig {
     /// inlining it inflated the provider's decoder enum enough to trip `clippy::large_enum_variant`.
     /// One pointer keeps the common config exactly as cheap as it was.
     pub gemma4: Option<Box<Gemma4Config>>,
+    /// Sliding-attention schedule for uniform-RoPE Gemma 2 and Mistral decoders.
+    pub uniform_sliding: Option<Box<UniformSlidingAttention>>,
     /// What this decoder's activations feed — the key of the activation-dtype policy
     /// ([`crate::primitives::activation`]): [`ActivationRole::LlmDecode`] for every parsed config;
     /// the LTX-2.5 text encoder sets [`ActivationRole::LtxTextEncoder`] (sc-24446).
@@ -182,6 +184,7 @@ impl ModelConfig {
                 yarn: None,
                 mrope_section: None,
                 gemma4: Some(gemma4),
+                uniform_sliding: None,
                 activation_role: ActivationRole::LlmDecode,
             });
         }
@@ -232,15 +235,17 @@ impl ModelConfig {
         let rms_norm_eps = f32_opt("rms_norm_eps")
             .or_else(|| f32_opt("layernorm_epsilon"))
             .unwrap_or(1e-5);
-        let rope_theta = f32_opt("rope_theta").unwrap_or_else(|| {
-            if architecture.is_chatglm3() {
-                10_000.0 * f32_opt("rope_ratio").unwrap_or(1.0)
-            } else if architecture.is_gemma3() || architecture.is_qwen25_vl() {
-                1_000_000.0
-            } else {
-                500_000.0
-            }
-        });
+        let rope_theta = f32_opt("rope_theta")
+            .or_else(|| core_llm::model_config::uniform_rope_theta(v, architecture))
+            .unwrap_or_else(|| {
+                if architecture.is_chatglm3() {
+                    10_000.0 * f32_opt("rope_ratio").unwrap_or(1.0)
+                } else if architecture.is_gemma3() || architecture.is_qwen25_vl() {
+                    1_000_000.0
+                } else {
+                    500_000.0
+                }
+            });
         let tie_word_embeddings = v
             .get("tie_word_embeddings")
             .or_else(|| top.get("tie_word_embeddings"))
@@ -336,6 +341,8 @@ impl ModelConfig {
             yarn,
             mrope_section,
             gemma4,
+            uniform_sliding: UniformSlidingAttention::from_json(v, architecture, num_layers)?
+                .map(Box::new),
             activation_role: ActivationRole::LlmDecode,
         })
     }
@@ -396,9 +403,8 @@ impl ModelConfig {
     /// The attention descriptor for decoder layer `i`.
     ///
     /// Gemma 4 resolves through its [`Gemma4Config`] table (`sliding_attention` vs
-    /// `full_attention`); **every** other architecture resolves every layer to the same descriptor
-    /// built from the scalar `head_dim` / `num_kv_heads` / `rope_theta` / `partial_rotary_factor` —
-    /// so a uniform model reads exactly the values it read before this table existed.
+    /// `full_attention`); other decoders use one set of projection and RoPE scalars. Gemma 2
+    /// and windowed Mistral may additionally narrow the mask per layer.
     pub fn layer_attention(&self, layer_idx: usize) -> LayerAttention {
         match &self.gemma4 {
             Some(g) => g.layer(layer_idx),
@@ -409,18 +415,23 @@ impl ModelConfig {
                 rope_theta: self.rope_theta,
                 partial_rotary_factor: self.partial_rotary_factor,
                 rope_factor: 1.0,
-                sliding_window: None,
+                sliding_window: self
+                    .uniform_sliding
+                    .as_deref()
+                    .and_then(|w| w.layer_window(layer_idx)),
                 k_eq_v: false,
             },
         }
     }
 
-    /// The layer type of decoder layer `i` — [`LayerAttentionType::Full`] for every uniform
-    /// (pre-Gemma-4) architecture.
+    /// The attention mask type of decoder layer `i`.
     pub fn layer_type(&self, layer_idx: usize) -> LayerAttentionType {
         match &self.gemma4 {
             Some(g) => g.layer_type(layer_idx),
-            None => LayerAttentionType::Full,
+            None => self
+                .uniform_sliding
+                .as_deref()
+                .map_or(LayerAttentionType::Full, |w| w.layer_type(layer_idx)),
         }
     }
 

@@ -245,6 +245,12 @@ pub(super) fn fold_one_diff_module(
         .as_ref()
         .is_some_and(|d| facts.bias_shape.as_deref() == Some(d.shape()));
 
+    let guarded = if live && (parts.diff.is_some() || bias_ok) {
+        super::before_ordered_fold(host, stem, true)?
+    } else {
+        None
+    };
+
     if let Some(diff) = &parts.diff {
         if live {
             host.adaptable_mut(&segs)
@@ -266,6 +272,7 @@ pub(super) fn fold_one_diff_module(
             report.skipped.push(format!("{stem}.bias"));
         }
     }
+    super::finish_ordered_fold(host, guarded, &[stem], (parts.diff.is_some(), bias_ok))?;
     Ok(())
 }
 

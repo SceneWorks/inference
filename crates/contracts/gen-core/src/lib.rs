@@ -313,7 +313,7 @@ pub use encoder_contract::{
     TextEncoderPlanningFacts, TextEncoderSourceLayout, ValidatedEncoderSource,
     ValidatedTokenizerSource,
 };
-pub use env_flag::env_flag;
+pub use env_flag::{env_flag, report_env_override};
 pub use error::{
     run_with_cleanup_policy, run_with_cleanup_policy_with_outcome, CleanupPolicyOutcome, Error,
     ErrorClass, Result,
@@ -334,8 +334,8 @@ pub use generator::{
     FamilyExtensionKind, FamilyExtensions, FeatureParams, Flux3Extension, GenerationMemory,
     GenerationOutput, GenerationPhase, GenerationReport, GenerationRequest, GenerationWarning,
     Generator, GuidanceMethodId, H3Checkpoint, H3Extension, HdrRequest, Ideogram46Extension,
-    KeyframeRef, KreaExtension, LtxExtension, Modality, ModelDescriptor, MossImageExtension,
-    NagRequestShape, OutputChannels, OutputLimiter, PhaseAdapter, PidParams,
+    KeyframeRef, KreaExtension, LtxExtension, LtxImageRecompression, Modality, ModelDescriptor,
+    MossImageExtension, NagRequestShape, OutputChannels, OutputLimiter, PhaseAdapter, PidParams,
     PrecisionFloorComponent, PulidExtension, ReplacementMode, RequestWorkspaceBound, SavedPlan,
     ScheduleId, SeedVr2Extension, SizeFloor, SolverId, SongCover, SongCoverMode, SongCoverVoice,
     SongDecoder, SongParams, SongPlanning, SpeechSegment, StagedResidencyAvailability, StepSupport,

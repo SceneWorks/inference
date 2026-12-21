@@ -3,16 +3,15 @@
 cleaned text + token ids, for the Rust port to gate against.
 
 sc-12896: fixtures now MUST be dumped on the version-matched **0.32.0 non-NAX** env — mlx 0.32.0
-built from source at MACOSX_DEPLOYMENT_TARGET=15.0 (e.g. ~/Repos/mflux/.venv-0320 +
+built from source at MACOSX_DEPLOYMENT_TARGET=15.0 (e.g. $MFLUX_REPO/.venv-0320 +
 PYTHONPATH=<mlx_video src>); the SceneWorks-venv instructions below are the original recipe.
 
 Run with the SceneWorks venv that has `mlx_video` + torch + ftfy + transformers installed:
 
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_s1_fixtures.py
 
-Side effects (idempotent): builds the converted 5B snapshot dir (default
-`~/Library/Application Support/SceneWorks/data/models/mlx/wan_2_2_ti2v_5b`, override `WAN_5B_DIR`)
+Side effects (idempotent): builds the converted 5B snapshot dir (set `WAN_5B_DIR` to the converted wan_2_2_ti2v_5b dir)
 containing `t5_encoder.safetensors` (bf16, from the original `.pth`), `config.json`, and a copy of
 the `google/umt5-xxl` `tokenizer.json` — the same files the Rust heavy parity test loads.
 
@@ -32,12 +31,16 @@ from mlx_video.convert_wan import load_torch_weights, sanitize_wan_t5_weights
 from mlx_video.models.wan.config import WanModelConfig
 from mlx_video.models.wan.loading import _clean_text, encode_text, load_t5_encoder
 
-HOME = os.path.expanduser("~")
-HF = os.path.join(HOME, ".cache/huggingface/hub")
-OUT_DIR = os.environ.get(
-    "WAN_5B_DIR",
-    os.path.join(HOME, "Library/Application Support/SceneWorks/data/models/mlx/wan_2_2_ti2v_5b"),
+def raise_missing(name, hint):
+    raise SystemExit(f"{name} is required: {hint}")
+
+
+HF = os.environ.get("HF_HUB_CACHE") or (
+    os.path.join(os.environ["HF_HOME"], "hub")
+    if os.environ.get("HF_HOME")
+    else os.path.expanduser("~/.cache/huggingface/hub")  # dev-host: allow-path Hugging Face library default when HF_HUB_CACHE/HF_HOME are unset
 )
+OUT_DIR = os.environ.get("WAN_5B_DIR") or raise_missing("WAN_5B_DIR", "directory that holds (or receives) the converted wan_2_2_ti2v_5b model")
 
 # Prompts: an English prompt, a second English prompt, and the full Chinese negative prompt — the
 # load-bearing case for `_clean_text` (fullwidth commas → ASCII) + a long (non-trivial) sequence.

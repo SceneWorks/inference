@@ -1613,11 +1613,6 @@ impl MiniMaxH3 {
             return Err(CandleError::Canceled);
         }
         let geometry = self.request_geometry(req)?;
-        let output_audio_samples = continuity
-            .as_ref()
-            .map(|carry| carry.plan.output_audio_samples(AUDIO_SAMPLE_RATE))
-            .transpose()?
-            .unwrap_or_else(|| geometry.delivered_audio_samples());
         let evaluations = req.steps.unwrap_or(DEFAULT_STEPS);
         if evaluations > MAX_STEPS {
             return Err(CandleError::Msg(format!(
@@ -1678,7 +1673,6 @@ impl MiniMaxH3 {
                 &geometry,
                 &schedule,
                 seed,
-                output_audio_samples,
                 continuity.as_mut(),
                 (&mut warm, keep),
                 prepare_window,
@@ -1769,6 +1763,8 @@ impl MiniMaxH3 {
         if prepare_window {
             let layout = make_layout()?;
             return Ok(windows::VideoRender::conditioning(
+                task,
+                resolution.checkpoint,
                 layout,
                 context,
                 condition_rows,
@@ -1917,7 +1913,7 @@ impl MiniMaxH3 {
                         frames * AUDIO_SAMPLE_RATE as usize / MINIMAX_H3_FPS as usize,
                     )?,
                     &geometry,
-                    output_audio_samples,
+                    continuity.as_ref().map(|carry| &carry.plan),
                 )?),
             }));
         }
@@ -1964,7 +1960,11 @@ impl MiniMaxH3 {
             track?
         };
         phase.done();
-        let audio = finish_audio(audio, &geometry, output_audio_samples)?;
+        let audio = finish_audio(
+            audio,
+            &geometry,
+            continuity.as_ref().map(|carry| &carry.plan),
+        )?;
         if frames.len() != geometry.joint.num_frames {
             return Err(CandleError::Msg(format!(
                 "{MODEL_ID}: decoded {} frames for a {}-frame request",
@@ -2004,8 +2004,7 @@ impl MiniMaxH3 {
         geometry: &RequestGeometry,
         schedule: &JointSchedule,
         seed: u64,
-        output_audio_samples: usize,
-        continuity: Option<&mut crate::continuity::RenderContinuity>,
+        mut continuity: Option<&mut crate::continuity::RenderContinuity>,
         (warm, keep): (&mut VideoWarm, bool),
         prepare_window: bool,
         on_progress: &mut dyn FnMut(Progress),
@@ -2456,6 +2455,8 @@ impl MiniMaxH3 {
                 Some(Tensor::cat(&blurred_rows, 1)?.contiguous()?)
             };
             return Ok(windows::VideoRender::conditioning(
+                task,
+                resolution.checkpoint,
                 layout,
                 context,
                 condition_video,
@@ -2562,7 +2563,7 @@ impl MiniMaxH3 {
             h3_terminal_telemetry
                 .then_some(&mut observe_step as &mut dyn FnMut(usize, std::time::Duration)),
             held,
-            continuity,
+            continuity.as_deref_mut(),
         )?;
         phase.done();
         drop(curved);
@@ -2603,7 +2604,7 @@ impl MiniMaxH3 {
                         frames * AUDIO_SAMPLE_RATE as usize / MINIMAX_H3_FPS as usize,
                     )?,
                     geometry,
-                    output_audio_samples,
+                    continuity.as_ref().map(|carry| &carry.plan),
                 )?,
                 trim,
                 MINIMAX_H3_FPS,
@@ -2657,7 +2658,11 @@ impl MiniMaxH3 {
             track?
         };
         phase.done();
-        let audio = finish_audio(audio, geometry, output_audio_samples)?;
+        let audio = finish_audio(
+            audio,
+            geometry,
+            continuity.as_ref().map(|carry| &carry.plan),
+        )?;
         if frames.len() != geometry.joint.num_frames {
             return Err(CandleError::Msg(format!(
                 "{MODEL_ID}: decoded {} frames for a {}-frame composed request",
@@ -2943,9 +2948,16 @@ impl MiniMaxH3 {
 fn finish_audio(
     audio: candle_gen::gen_core::AudioTrack,
     geometry: &RequestGeometry,
-    sample_count: usize,
+    carry: Option<&gen_core_h3::h3_continuity::H3CarryPlan>,
 ) -> Result<candle_gen::gen_core::AudioTrack> {
-    let audio = crate::pipeline::fit_audio_to_sample_count(audio, geometry, sample_count)?;
+    validate_audio_format(crate::pipeline::fit_audio_to_continuity(
+        audio, geometry, carry,
+    )?)
+}
+
+fn validate_audio_format(
+    audio: candle_gen::gen_core::AudioTrack,
+) -> Result<candle_gen::gen_core::AudioTrack> {
     if audio.sample_rate != AUDIO_SAMPLE_RATE || audio.channels != AUDIO_OUTPUT_CHANNELS {
         return Err(CandleError::Msg(format!(
             "{MODEL_ID}: the decoded soundtrack is {} Hz / {} channels, expected \

@@ -16,6 +16,7 @@ LANES = (
     "candle_cpu",
     "macos_metal",
     "ios_build",
+    "ios_simulator",
     "windows_cuda",
     "docs",
     "release",
@@ -88,9 +89,34 @@ def _is_ios_bound(path: str) -> bool:
     return False
 
 
-def _all(lanes: dict[str, bool]) -> None:
+# The device and simulator builds compile the same crates for the same architecture and OS; only
+# `target_abi = "sim"` code, the SDK MLX is built with and the linked platform differ. Platform-neutral
+# Rust has none of those, so the device build alone proves it compiles. `ios_simulator` is therefore
+# off for a change confined to these paths, and a pull request then skips the simulator build (every
+# other event still runs it). test_select_lanes asserts they hold no simulator-specific code.
+SIMULATOR_NEUTRAL_PATHS = (
+    "crates/bundles/runtime-catalog",
+    "crates/contracts",
+)
+
+# The scripts that can affect the simulator build; every other script is tooling it never runs.
+SIMULATOR_SCRIPTS = (
+    "scripts/ci/assert_metallib_triple.sh",
+    "scripts/ci/select_lanes.py",
+    "scripts/ios",
+)
+
+
+def _is_simulator_neutral(path: str) -> bool:
+    if _under(path, "scripts"):
+        return not any(_under(path, script) for script in SIMULATOR_SCRIPTS)
+    return any(_under(path, prefix) for prefix in SIMULATOR_NEUTRAL_PATHS)
+
+
+def _all(lanes: dict[str, bool], *, ios_simulator: bool = True) -> None:
     for lane in lanes:
-        lanes[lane] = True
+        if lane != "ios_simulator" or ios_simulator:
+            lanes[lane] = True
 
 
 def only_lanes(names: Iterable[str]) -> dict[str, bool]:
@@ -129,13 +155,15 @@ def select_lanes(paths: Iterable[str], force_all: bool = False) -> dict[str, boo
     for path in normalized:
         if _is_ios_bound(path):
             lanes["ios_build"] = True
+            if not _is_simulator_neutral(path):
+                lanes["ios_simulator"] = True
 
         # `ios-host/` is the explicit root-workspace device-harness package
         # plus the Xcode host app. `ios_build` cross-builds and iOS-Clippies the harness; its
         # weights-free unit tests and host Clippy ride `macos_metal`. No shipped crate depends on
         # it, so no other lane can observe a change here.
         if _under(path, "ios-host"):
-            lanes.update(ios_build=True, macos_metal=True)
+            lanes.update(ios_build=True, ios_simulator=True, macos_metal=True)
             continue
 
         # SA3's non-ignored parity/oracle targets read committed safetensors/JSON artifacts from
@@ -172,7 +200,7 @@ def select_lanes(paths: Iterable[str], force_all: bool = False) -> dict[str, boo
             continue
 
         if _under(path, "scripts/ci") or _under(path, ".github/workflows"):
-            _all(lanes)
+            _all(lanes, ios_simulator=not _is_simulator_neutral(path))
             continue
 
         if path in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"} or _under(
@@ -302,11 +330,11 @@ def select_lanes(paths: Iterable[str], force_all: bool = False) -> dict[str, boo
             continue
 
         if _under(path, "scripts"):
-            _all(lanes)
+            _all(lanes, ios_simulator=not _is_simulator_neutral(path))
             continue
 
         # New top-level code/build paths must fail safe until explicitly classified.
-        _all(lanes)
+        _all(lanes, ios_simulator=not _is_simulator_neutral(path))
 
     if any(path.endswith("Cargo.toml") for path in normalized):
         lanes["release"] = True

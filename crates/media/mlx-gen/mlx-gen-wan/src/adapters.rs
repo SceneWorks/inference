@@ -44,8 +44,7 @@ use mlx_rs::ops::{matmul, multiply};
 use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::loader::{
-    is_loha_keys, is_lokr, is_lokr_keys, parse_loha_thirdparty, parse_lokr, parse_lokr_thirdparty,
-    resolve_lokr_path,
+    parse_loha_thirdparty, parse_lokr, parse_lokr_thirdparty, resolve_lokr_path,
 };
 use mlx_gen::adapters::{build_lokr_factors, read_scalar_alpha, AdaptableHost, Adapter};
 use mlx_gen::array::scalar;
@@ -201,6 +200,32 @@ const SUFFIXES: [(&str, Role); 5] = [
     (".alpha", Role::Alpha),
 ];
 
+fn lora_factor_key(key: &str) -> Option<(&str, Role)> {
+    SUFFIXES
+        .iter()
+        .find_map(|(suffix, role)| key.strip_suffix(suffix).map(|stem| (stem, *role)))
+}
+
+/// Group PEFT/kohya factors identically for the dense fold and additive residual paths.
+fn group_lora_factors(
+    weights: &Weights,
+    normalize: fn(&str) -> String,
+) -> Result<BTreeMap<String, LoraParts>> {
+    let mut groups: BTreeMap<String, LoraParts> = BTreeMap::new();
+    for key in weights.keys() {
+        let Some((stem, role)) = lora_factor_key(key) else {
+            continue;
+        };
+        let parts = groups.entry(normalize(stem)).or_default();
+        match role {
+            Role::Down => parts.down = Some(weights.require(key)?.clone()),
+            Role::Up => parts.up = Some(weights.require(key)?.clone()),
+            Role::Alpha => parts.alpha = Some(read_scalar_alpha(weights.require(key)?, key)?),
+        }
+    }
+    Ok(groups)
+}
+
 /// Emit a single, uniform warning for adapter targets that aren't present in the loaded checkpoint —
 /// a *partial* skip, distinct from the hard "matched no module" error the model entries return. The
 /// three Wan `Generator` load paths (`model.rs` ×2, `model_vace.rs`) share this so the message can't
@@ -254,7 +279,7 @@ pub(crate) fn warn_skipped_adapters(model_id: &str, skipped: &[String]) {
 /// (LoRA via low-rank factors, LoKr via the structured vec-trick, sc-10050); **LoHa** on a packed tier
 /// is still deferred (sc-10051), so the loader rejects only LoHa up front rather than dequantizing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WanAdapterFamily {
+enum WanAdapterFamily {
     /// PEFT / kohya LoRA (`lora_A/B` or `lora_down/up`) — additive on any tier.
     Lora,
     /// LoKr (peft `networkType=lokr`, or third-party `lokr_*` keys) — additive on any tier: the
@@ -265,18 +290,45 @@ pub enum WanAdapterFamily {
     Loha,
 }
 
-/// Classify one adapter file into a [`WanAdapterFamily`] using the SAME precedence
-/// [`install_one_additive`]/[`merge_one`] dispatch on: an explicit `AdapterKind::Lokr` spec kind, a
-/// peft LoKr metadata stamp ([`is_lokr`]), third-party LoKr keys ([`is_lokr_keys`]), or LoHa keys
-/// ([`is_loha_keys`]) — anything else is plain LoRA. LoKr precedes LoHa (a file is never both). Reads
-/// the file once (the caller reuses the load).
-fn classify_family(lw: &Weights, kind: AdapterKind) -> WanAdapterFamily {
-    if kind == AdapterKind::Lokr || is_lokr(lw) || is_lokr_keys(lw) {
+/// Classify the same stored format from header facts and loaded weight keys.
+fn classify_wan_adapter<'a, I: Iterator<Item = &'a str>>(
+    kind: AdapterKind,
+    network_type: Option<&str>,
+    keys: impl Fn() -> I,
+) -> (WanAdapterFamily, bool) {
+    use mlx_gen::gen_core::weightsmeta as wm;
+    let peft_lokr = kind == AdapterKind::Lokr || wm::is_lokr_network_type(network_type);
+    let family = if peft_lokr || wm::keys_contain_lokr(keys()) {
         WanAdapterFamily::Lokr
-    } else if is_loha_keys(lw) {
+    } else if wm::keys_contain_loha(keys()) {
         WanAdapterFamily::Loha
     } else {
         WanAdapterFamily::Lora
+    };
+    (family, peft_lokr)
+}
+
+/// A single header read and its exact format classification. When a packed model validates
+/// all adapters before installing any residual, retain these lazy weight handles for installation
+/// rather than parsing each file again (including the two-expert resident path).
+pub(crate) struct PreparedWanAdapter {
+    weights: Weights,
+    family: WanAdapterFamily,
+    peft_lokr: bool,
+}
+
+impl PreparedWanAdapter {
+    fn load(spec: &AdapterSpec) -> Result<Self> {
+        let weights = Weights::from_file(&spec.path)?;
+        let (family, peft_lokr) =
+            classify_wan_adapter(spec.kind, weights.metadata("networkType"), || {
+                weights.keys()
+            });
+        Ok(Self {
+            weights,
+            family,
+            peft_lokr,
+        })
     }
 }
 
@@ -298,9 +350,17 @@ fn classify_family(lw: &Weights, kind: AdapterKind) -> WanAdapterFamily {
 /// and errors on the first LoHa; a LoRA/LoKr set passes through untouched. No-op on a dense base (the
 /// caller only calls this when the snapshot is packed).
 pub fn reject_loha_on_packed(model_id: &str, specs: &[AdapterSpec]) -> Result<()> {
+    prepare_packed_adapters(model_id, specs).map(|_| ())
+}
+
+pub(crate) fn prepare_packed_adapters(
+    model_id: &str,
+    specs: &[AdapterSpec],
+) -> Result<Vec<PreparedWanAdapter>> {
+    let mut prepared = Vec::with_capacity(specs.len());
     for spec in specs {
-        let lw = Weights::from_file(&spec.path)?;
-        if classify_family(&lw, spec.kind) == WanAdapterFamily::Loha {
+        let adapter = PreparedWanAdapter::load(spec)?;
+        if adapter.family == WanAdapterFamily::Loha {
             return Err(Error::Unsupported(format!(
                 "{model_id}: this is a LoHa (LyCORIS Hadamard) adapter, which cannot run on a \
                  quantized (packed Q4/Q8) Wan tier. LoHa's delta is a Hadamard product of two \
@@ -314,8 +374,9 @@ pub fn reject_loha_on_packed(model_id: &str, specs: &[AdapterSpec]) -> Result<()
                 spec.path.display()
             )));
         }
+        prepared.push(adapter);
     }
-    Ok(())
+    Ok(prepared)
 }
 
 #[cfg(test)]

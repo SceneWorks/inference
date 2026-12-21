@@ -377,16 +377,8 @@ pub fn load_sdxl_vae_encoder(
     Ok(enc)
 }
 
-/// Load a stock diffusers SDXL `ControlNetModel` (the InstantID IdentityNet, or the OpenPose CN for
-/// pose mode) from a `WeightsSource`. A `Dir` resolves `diffusion_pytorch_model.safetensors` (then the
-/// `.fp16` variant); a `File` is used directly. No conversion — the diffusers key layout is what
-/// [`ControlNet::new`] reads.
-pub fn load_sdxl_controlnet(
-    source: &WeightsSource,
-    device: &Device,
-    dtype: DType,
-) -> Result<ControlNet> {
-    let file = match source {
+pub(crate) fn controlnet_weight_file(source: &WeightsSource) -> Result<PathBuf> {
+    Ok(match source {
         WeightsSource::File(f) => f.clone(),
         WeightsSource::Dir(d) => {
             let primary = d.join("diffusion_pytorch_model.safetensors");
@@ -404,7 +396,19 @@ pub fn load_sdxl_controlnet(
                 }
             }
         }
-    };
+    })
+}
+
+/// Load a stock diffusers SDXL `ControlNetModel` (the InstantID IdentityNet, or the OpenPose CN for
+/// pose mode) from a `WeightsSource`. A `Dir` resolves `diffusion_pytorch_model.safetensors` (then the
+/// `.fp16` variant); a `File` is used directly. No conversion — the diffusers key layout is what
+/// [`ControlNet::new`] reads.
+pub fn load_sdxl_controlnet(
+    source: &WeightsSource,
+    device: &Device,
+    dtype: DType,
+) -> Result<ControlNet> {
+    let file = controlnet_weight_file(source)?;
     let plan = crate::weight_plan::controlnet_load_plan();
     let file_src = WeightsSource::File(file.clone());
     let cancel = candle_gen::gen_core::CancelFlag::default();

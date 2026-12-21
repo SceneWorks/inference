@@ -15,8 +15,8 @@ script dumps, for a chosen bit-width:
       step-0 velocity, decoded image), so the Rust `load(Q).generate()` can be gated end-to-end.
 
 Gitignored output. Run from the mflux fork venv, once per bit-width:
-    cd ~/repos/mflux && BITS=8 .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_quant_golden.py
-    cd ~/repos/mflux && BITS=4 .venv/bin/python ~/repos/mlx-gen/tools/dump_flux2_quant_golden.py
+    cd $MFLUX_REPO && BITS=8 .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_quant_golden.py
+    cd $MFLUX_REPO && BITS=4 .venv/bin/python $MLX_GEN_DIR/tools/dump_flux2_quant_golden.py
 """
 
 import os

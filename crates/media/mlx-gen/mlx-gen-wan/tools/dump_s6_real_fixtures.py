@@ -13,9 +13,9 @@ compares the final latents + decoded frames.
 
 Run with the SceneWorks venv, pointing at the converted model dir:
 
-    WAN_A14B_MODEL_DIR=~/.cache/mlx-gen-models/wan2_2_t2v_a14b_mlx_bf16 \
-    WAN_A14B_FIXTURE=/tmp/wan_a14b_s6.safetensors \
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    WAN_A14B_MODEL_DIR=<dir>/wan2_2_t2v_a14b_mlx_bf16 \
+    WAN_A14B_FIXTURE=<out dir>/wan_a14b_s6.safetensors \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_s6_real_fixtures.py
 
 Writes (NOT committed — tied to the 54 GB converted weights, which live outside the repo):
@@ -48,8 +48,8 @@ SCHEDULER = "unipc"
 
 
 def main():
-    model_dir = Path(os.path.expanduser(os.environ["WAN_A14B_MODEL_DIR"]))
-    fixture_path = Path(os.path.expanduser(os.environ["WAN_A14B_FIXTURE"]))
+    model_dir = Path(os.path.expanduser(os.environ["WAN_A14B_MODEL_DIR"]))  # dev-host: allow-path expands a caller-supplied path
+    fixture_path = Path(os.path.expanduser(os.environ["WAN_A14B_FIXTURE"]))  # dev-host: allow-path expands a caller-supplied path
 
     # Config from the converted dir (wan22_t2v_14b: dual, boundary 0.875, shift 12, guide [3,4]).
     with open(model_dir / "config.json") as f:

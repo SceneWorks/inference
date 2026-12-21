@@ -12,11 +12,11 @@ This is the definitive "parity vs a reference-merged golden" gate. The reference
 
 Run with the SceneWorks venv, pointing at the converted model dir + the lauren high/low pair:
 
-    WAN_A14B_MODEL_DIR=~/.cache/mlx-gen-models/wan2_2_t2v_a14b_mlx_bf16 \
-    WAN_LORA_HIGH="~/Library/Application Support/SceneWorks/data/loras/lauren_high/lauren_wan22_high_epoch_95.safetensors" \
-    WAN_LORA_LOW="~/Library/Application Support/SceneWorks/data/loras/lauren_low/lauren_wan22_low_epoch_30.safetensors" \
-    WAN_LORA_FIXTURE=/tmp/wan_a14b_lora.safetensors \
-    "$HOME/Library/Application Support/SceneWorks/python/venv/bin/python" \
+    WAN_A14B_MODEL_DIR=<dir>/wan2_2_t2v_a14b_mlx_bf16 \
+    WAN_LORA_HIGH="<lora dir>/lauren_wan22_high_epoch_95.safetensors" \
+    WAN_LORA_LOW="<lora dir>/lauren_wan22_low_epoch_30.safetensors" \
+    WAN_LORA_FIXTURE=<out dir>/wan_a14b_lora.safetensors \
+    "$REF_PYTHON" \
         mlx-gen-wan/tools/dump_lora_real_fixtures.py
 
 Writes (NOT committed — tied to the 54 GB converted weights):
@@ -44,10 +44,10 @@ LORA_STRENGTH = 1.0
 
 
 def main():
-    model_dir = Path(os.path.expanduser(os.environ["WAN_A14B_MODEL_DIR"]))
-    fixture_path = Path(os.path.expanduser(os.environ["WAN_LORA_FIXTURE"]))
-    lora_high = os.path.expanduser(os.environ["WAN_LORA_HIGH"])
-    lora_low = os.path.expanduser(os.environ["WAN_LORA_LOW"])
+    model_dir = Path(os.path.expanduser(os.environ["WAN_A14B_MODEL_DIR"]))  # dev-host: allow-path expands a caller-supplied path
+    fixture_path = Path(os.path.expanduser(os.environ["WAN_LORA_FIXTURE"]))  # dev-host: allow-path expands a caller-supplied path
+    lora_high = os.path.expanduser(os.environ["WAN_LORA_HIGH"])  # dev-host: allow-path expands a caller-supplied path
+    lora_low = os.path.expanduser(os.environ["WAN_LORA_LOW"])  # dev-host: allow-path expands a caller-supplied path
 
     with open(model_dir / "config.json") as f:
         cfg_json = json.load(f)

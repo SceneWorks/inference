@@ -34,9 +34,8 @@ use super::unet_2d_blocks::{
 
 /// The canonical SDXL UNet sub-config (`stabilityai/stable-diffusion-xl-base-1.0/unet/config.json`) —
 /// 3 blocks `320/640/1280`, transformer depths `[—, 2, 10]`, 5/10/20 heads, `cross_attention_dim 2048`,
-/// linear projection. Shared by the ControlNet (and the sc-5491 phase-2c InstantID UNet); mirrors the
-/// (private) copies in `training.rs` / `pipeline.rs`. `pub` so the candle-gen-kolors IP-Adapter
-/// provider (sc-5488) builds the same vendored stack from the SDXL-family Kolors UNet.
+/// linear projection. Shared by inference, including the ControlNet and InstantID U-Nets, and the
+/// training path. Exported for the candle-gen-kolors IP-Adapter provider's SDXL-family U-Net.
 pub fn sdxl_unet_config() -> UNet2DConditionModelConfig {
     let bc = |out_channels, use_cross_attn, attention_head_dim| BlockConfig {
         out_channels,
@@ -271,6 +270,55 @@ fn residual_channels(cfg: &UNet2DConditionModelConfig) -> Vec<usize> {
 }
 
 impl ControlNet {
+    /// Fold the same timestep, resnet and attention projections as the SDXL UNet, while
+    /// migrating the dense convolution/norm surface from a CPU-staged ControlNet.
+    pub fn quantize_onto(
+        &mut self,
+        quant: candle_gen::gen_core::Quant,
+        device: &candle_core::Device,
+    ) -> Result<()> {
+        let mut fold = |linear: &mut candle_gen::train::lora::LoraLinear| {
+            linear.quantize_base_onto(quant, device)
+        };
+        self.time_embedding.visit_lora_mut(&mut fold)?;
+        self.add_embedding.visit_lora_mut(&mut fold)?;
+        for block in &mut self.down_blocks {
+            match block {
+                CnDownBlock::Basic(block) => block.visit_lora_mut(&mut fold)?,
+                CnDownBlock::CrossAttn(block) => block.visit_lora_mut(&mut fold)?,
+            }
+        }
+        self.mid_block.visit_lora_mut(&mut fold)?;
+        let mut move_conv = |conv: &mut Conv2d| conv.move_to_device(device).map_err(Into::into);
+        move_conv(&mut self.conv_in)?;
+        move_conv(&mut self.cond_embedding.conv_in)?;
+        move_conv(&mut self.cond_embedding.conv_out)?;
+        for conv in self
+            .cond_embedding
+            .blocks
+            .iter_mut()
+            .chain(&mut self.down_zero)
+        {
+            move_conv(conv)?;
+        }
+        move_conv(&mut self.mid_zero)?;
+        for block in &mut self.down_blocks {
+            match block {
+                CnDownBlock::Basic(block) => {
+                    block.visit_conv_lora_mut(&mut move_conv)?;
+                    block.move_norms_to(device)?;
+                }
+                CnDownBlock::CrossAttn(block) => {
+                    block.visit_conv_lora_mut(&mut move_conv)?;
+                    block.move_norms_to(device)?;
+                }
+            }
+        }
+        self.mid_block.visit_conv_lora_mut(&mut move_conv)?;
+        self.mid_block.move_norms_to(device)?;
+        Ok(())
+    }
+
     /// Build from a diffusers SDXL `ControlNetModel` `VarBuilder` (diffusers key layout) + `cfg`.
     pub fn new(vs: VarBuilder, cfg: &ControlNetConfig) -> Result<Self> {
         let u = &cfg.unet;
@@ -525,6 +573,36 @@ mod tests {
             projection_class_embeddings_input_dim: 32,
             conditioning_channels: 3,
             cond_block_out_channels: vec![16, 32, 96, 256],
+        }
+    }
+
+    #[test]
+    fn controlnet_folds_all_eligible_projections_in_both_native_tiers() {
+        use candle_gen::gen_core::Quant;
+        for quant in [Quant::Q4, Quant::Q8] {
+            let device = Device::Cpu;
+            let vm = VarMap::new();
+            let mut cfg = tiny_cfg();
+            cfg.unet.cross_attention_dim = 32;
+            let mut cn =
+                ControlNet::new(VarBuilder::from_varmap(&vm, DType::F32, &device), &cfg).unwrap();
+            cn.quantize_onto(quant, &device).unwrap();
+            let mut count = 0;
+            let mut check = |linear: &mut candle_gen::train::lora::LoraLinear| {
+                assert!(linear.is_packed());
+                count += 1;
+                Ok(())
+            };
+            cn.time_embedding.visit_lora_mut(&mut check).unwrap();
+            cn.add_embedding.visit_lora_mut(&mut check).unwrap();
+            for block in &mut cn.down_blocks {
+                match block {
+                    CnDownBlock::Basic(block) => block.visit_lora_mut(&mut check).unwrap(),
+                    CnDownBlock::CrossAttn(block) => block.visit_lora_mut(&mut check).unwrap(),
+                }
+            }
+            cn.mid_block.visit_lora_mut(&mut check).unwrap();
+            assert!(count > 10);
         }
     }
 

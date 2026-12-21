@@ -30,8 +30,8 @@ use mlx_rs::random;
 use mlx_rs::Array;
 
 use crate::adapters::{
-    adapter_apply_reports, apply_wan_adapters_additive, merge_wan_adapters, reject_loha_on_packed,
-    warn_skipped_adapters, WanLoraReport,
+    adapter_apply_reports, apply_prepared_wan_adapters_additive, merge_wan_adapters,
+    prepare_packed_adapters, warn_skipped_adapters, WanLoraReport,
 };
 use crate::config::{WanModelConfig, WanQuant, MIN_SIZE};
 use crate::feature_cache::TrunkCache;

@@ -10,7 +10,7 @@ and the F32 scale. The native ``fp8::quantize_e4m3`` must reproduce both bit for
 No weights are loaded (the inputs are generated here); peak RSS ~0.4 GB. Run with the pinned
 reference environment (see README.md):
 
-    ~/.cache/sceneworks-yue2-ref/venv/bin/python scripts/reference/yue2/fp8_fixtures.py
+    "$YUE2_REF_DIR/venv/bin/python" scripts/reference/yue2/fp8_fixtures.py
 """
 from __future__ import annotations
 

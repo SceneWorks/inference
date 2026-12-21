@@ -6,7 +6,7 @@ norm-sandwich layers → final RMSNorm → last-hidden), with **eager** attentio
 soft-capping path runs, then dumps input_ids + the last-hidden states. The Rust `Gemma2` port loads
 the bare state_dict (prefix="") and must match.
 
-Run: /Users/michael/Repos/mlx-gen/_vendor/pid/.venv-pid/bin/python tools/dump_pid_gemma.py
+Run: $PID_PYTHON tools/dump_pid_gemma.py
 """
 
 import os

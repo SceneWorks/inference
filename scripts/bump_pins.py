@@ -66,7 +66,7 @@ class PinGroup:
 PIN_GROUPS = {
     "mlx": PinGroup(
         key="mlx",
-        git="https://github.com/michaeltrefry/mlx-rs",
+        git="https://github.com/SceneWorks/mlx-rs",
         manifest_deps=("mlx-rs", "mlx-sys"),
         lock_packages=("pmetal-mlx-rs", "pmetal-mlx-sys"),
     ),

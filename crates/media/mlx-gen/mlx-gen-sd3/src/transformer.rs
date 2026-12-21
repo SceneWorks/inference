@@ -786,7 +786,7 @@ impl JointBlock {
         })
     }
 
-    fn quantize(&mut self, bits: i32) -> Result<()> {
+    pub(crate) fn quantize(&mut self, bits: i32) -> Result<()> {
         match &mut self.norm1 {
             ImageNorm::Zero(z) => z.quantize(bits)?,
             ImageNorm::ZeroX(z) => z.quantize(bits)?,
@@ -1486,8 +1486,11 @@ impl Sd3Transformer {
         mut self,
         inventory: crate::artifact_inventory::Sd3ArtifactInventory,
         arch: Sd3Arch,
+        quantize: Option<mlx_gen::Quant>,
     ) -> Self {
-        self.block_stream = Some(crate::residency::Sd3BlockStream::new(inventory, arch));
+        self.block_stream = Some(crate::residency::Sd3BlockStream::new(
+            inventory, arch, quantize,
+        ));
         self
     }
 
@@ -1704,6 +1707,11 @@ impl Sd3Transformer {
                 },
                 |block, (i, t), _kv, _ctx| block.forward_guided(&i, &t, &temb, plan, nag),
             )?;
+            #[cfg(feature = "model-inference-proof")]
+            println!(
+                "SD3_WINDOW_DIAGNOSTICS blocks={} materialized={} evictions={}",
+                _diag.blocks_executed, _diag.blocks_materialized, _diag.evictions
+            );
             img = next_img;
         } else {
             let Some((first_block, rest_blocks)) = self.blocks.split_first() else {

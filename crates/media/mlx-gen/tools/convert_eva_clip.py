@@ -15,18 +15,21 @@ The checkpoint is fp16-native; numpy (hence safetensors.numpy) has no bf16, so w
 native dtype) or f32. The Rust loader casts to bf16 at load if the generate path wants it.
 
 Usage:
-    /private/tmp/pulidenv/bin/python tools/convert_eva_clip.py [--out PATH] [--dtype f16|f32]
+    $REF_PYTHON tools/convert_eva_clip.py [--out PATH] [--dtype f16|f32]
 """
 import argparse
 import hashlib
 import os
 
 import numpy as np
+from _paths import hf_snapshot
 
-EVA_CKPT = os.path.expanduser(
-    "~/.cache/huggingface/hub/models--QuanSun--EVA-CLIP/snapshots/"
-    "11afd202f2ae80869d6cef18b1ec775e79bd8d12/EVA02_CLIP_L_336_psz14_s6B.pt"
-)
+def eva_ckpt() -> str:
+    """Pinned EVA02-CLIP checkpoint, resolved when weights load (importing remap_visual needs no cache)."""
+    return str(
+        hf_snapshot("QuanSun/EVA-CLIP", revision="11afd202f2ae80869d6cef18b1ec775e79bd8d12")
+        / "EVA02_CLIP_L_336_psz14_s6B.pt"
+    )
 
 
 def _sha256(path: str) -> str:
@@ -67,23 +70,24 @@ def load_visual_state_dict() -> dict:
     """
     import torch
 
+    ckpt = eva_ckpt()
     try:
-        sd = torch.load(EVA_CKPT, map_location="cpu", weights_only=True)
+        sd = torch.load(ckpt, map_location="cpu", weights_only=True)
     except Exception as e:  # noqa: BLE001 — fall back only behind an explicit, hash-verified opt-in
         expected = os.environ.get("EVA_CLIP_SHA256")
         if not expected:
             raise SystemExit(
-                f"convert_eva_clip: {EVA_CKPT} could not be loaded with weights_only=True ({e}).\n"
+                f"convert_eva_clip: {ckpt} could not be loaded with weights_only=True ({e}).\n"
                 "Refusing to unpickle a third-party checkpoint unsafely. If you trust this exact "
                 "file, verify it and re-run with EVA_CLIP_SHA256=<sha256> to allow weights_only=False."
             ) from e
-        actual = _sha256(EVA_CKPT)
+        actual = _sha256(ckpt)
         if actual.lower() != expected.lower():
             raise SystemExit(
-                f"convert_eva_clip: SHA-256 mismatch for {EVA_CKPT}\n"
+                f"convert_eva_clip: SHA-256 mismatch for {ckpt}\n"
                 f"  expected {expected}\n  actual   {actual}"
             )
-        sd = torch.load(EVA_CKPT, map_location="cpu", weights_only=False)
+        sd = torch.load(ckpt, map_location="cpu", weights_only=False)
     if isinstance(sd, dict) and "state_dict" in sd:
         sd = sd["state_dict"]
     return {k[len("visual."):]: v for k, v in sd.items() if k.startswith("visual.")}

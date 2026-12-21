@@ -274,7 +274,7 @@ def resolve_hub_root(env: dict[str, str], *, platform: str | None = None) -> Pat
     configured = env.get("MODEL_PROOF_HUB_ROOT", "").strip()
     if not configured:
         raise ValueError("MODEL_PROOF_HUB_ROOT (the runner model root variable) is unset")
-    expanded = os.path.expanduser(configured)
+    expanded = os.path.expanduser(configured)  # dev-host: allow-path the configured model root may name a path in this runner's home
     root = Path(expanded)
     if not (root.is_absolute() or PureWindowsPath(expanded).is_absolute()):
         raise ValueError("MODEL_PROOF_HUB_ROOT must be an absolute or ~ path")
@@ -284,7 +284,7 @@ def resolve_hub_root(env: dict[str, str], *, platform: str | None = None) -> Pat
     active_platform = sys.platform if platform is None else platform
     if active_platform == "darwin" and len(root.parts) >= 3 and root.parts[:2] == ("/", "Volumes"):
         if not Path("/", "Volumes", root.parts[2]).exists():
-            home = Path(os.path.expanduser(env.get("HOME") or "~"))
+            home = Path(os.path.expanduser(env.get("HOME") or "~"))  # dev-host: allow-path fallback hub when the configured external model volume is not mounted
             return home / "Library/Caches/SceneWorks/model-proof/huggingface/hub"
     return root
 

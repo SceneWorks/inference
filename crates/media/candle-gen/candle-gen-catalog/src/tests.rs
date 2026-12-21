@@ -296,7 +296,7 @@ fn checkpoint_adapter_catalog_uses_shared_portable_authority_and_real_candle_bin
             operation: ImportedModelOperation::Generate,
             provider_id: "moss_image_base",
             required_components: None,
-            inherit_adapters: false,
+            inherit_adapters: true,
         },
         ImportedModelRegistration {
             family: "qwen-image",

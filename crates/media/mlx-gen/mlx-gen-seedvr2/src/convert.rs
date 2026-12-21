@@ -193,11 +193,8 @@ mod tests {
     }
 
     fn temp_file(tmp: &tempfile::TempDir, label: &str) -> std::path::PathBuf {
-        tmp.path().join(format!(
-            "mlx-gen-seedvr2-{label}-{}-{}.safetensors",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ))
+        // Each test owns a unique TempDir; libtest names can contain Windows-illegal colons.
+        tmp.path().join(format!("{label}.safetensors"))
     }
 
     #[test]

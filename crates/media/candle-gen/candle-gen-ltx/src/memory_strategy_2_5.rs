@@ -11,13 +11,14 @@ use candle_gen::candle_core::Device;
 use candle_gen::gen_core::RouteMemoryDerivationMode;
 use candle_gen::gen_core::{
     self, GenerationRequest, LoadSpec, MemoryAssetFacts, MemoryBehaviorFixture,
-    MemoryBehaviorRoute, MemoryFormulaVariable, MemoryMode, MemoryNumericTier,
-    MemoryProviderContract, MemoryRunContext, MemorySafetyDecision, MemoryStrategy,
-    MemoryStrategySupport, Quant, ResidentRequestMemory, RouteAttentionMemorySpec,
-    RouteBlockStackMemorySpec, RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec,
-    RouteControlOverlayRule, RouteCudaCapabilityMode, RouteCudaWindowMaterialization,
-    RouteFormulaEnvelopeMode, RouteMemoryArchitectureSpec, RouteMemoryBackendSpec,
-    RouteMemoryContractSpec, RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
+    MemoryBehaviorRoute, MemoryComponentKind, MemoryComponentResidency, MemoryFormulaVariable,
+    MemoryMode, MemoryNumericTier, MemoryProviderContract, MemoryResidentComponent,
+    MemoryRunContext, MemorySafetyDecision, MemoryStrategy, MemoryStrategySupport, Quant,
+    ResidentRequestMemory, RouteAttentionMemorySpec, RouteBlockStackMemorySpec,
+    RouteCalibrationSource, RouteCalibrationSpec, RouteCodecMemorySpec, RouteControlOverlayRule,
+    RouteCudaCapabilityMode, RouteCudaWindowMaterialization, RouteFormulaEnvelopeMode,
+    RouteMemoryArchitectureSpec, RouteMemoryBackendSpec, RouteMemoryContractSpec,
+    RouteMemoryFormulaSpec, RouteMemoryLoadRules, RouteMemoryRuntimeFacts,
     RouteMemorySurfaceUniverse, RouteOverlayDirRule, RouteStagedResidencyMode,
     RouteSynchronizedPhaseRelease, RouteWindowOverlayPolicy, RouteWindowSequentialOffload,
     TransformerComponent, WeightsSource,
@@ -450,8 +451,23 @@ fn runtime_facts_for_bundle(
     spec: &LoadSpec,
     bundle: &gen_core_ltx::ltx_checkpoint::LtxBundle,
 ) -> gen_core::Result<RouteMemoryRuntimeFacts> {
+    let asset_facts = exact_load_receipt(spec, bundle)?;
+    // The Dev refinement adapter remains an auxiliary resident stack. Keep
+    // its existing F32 byte accounting separate from the base component envelope.
+    let resident_components = (asset_facts.overlay_bytes > 0)
+        .then(|| MemoryResidentComponent {
+            id: "adapter_stack".to_owned(),
+            kind: MemoryComponentKind::AdapterStack,
+            resident_bytes: asset_facts.overlay_bytes,
+            bounded_by: None,
+            residency: MemoryComponentResidency::WholeRender,
+        })
+        .into_iter()
+        .collect();
     Ok(RouteMemoryRuntimeFacts {
-        asset_facts: exact_load_receipt(spec, bundle)?,
+        asset_facts,
+        resident_components,
+        replace_resident_components: true,
         architecture_facts_override: Some(architecture_facts(spec, Some(bundle))),
         ..Default::default()
     })
@@ -1371,6 +1387,90 @@ mod tests {
             ),
             MemorySafetyDecision::Reject { .. }
         ));
+    }
+
+    #[test]
+    fn dev_adapter_is_a_typed_resident_component_for_every_tier_and_decoder() {
+        for (tier, bits, quant) in [
+            ("bf16", 16, None),
+            ("q4", 4, Some(Quant::Q4)),
+            ("q8", 8, Some(Quant::Q8)),
+        ] {
+            for diffusion_vae in [false, true] {
+                let directory = tempfile::tempdir().unwrap();
+                let root = directory.path();
+                let mut load = physical_spec(root, diffusion_vae, true);
+                load.quantize = quant;
+                write_tier_manifest(root, tier, quant.is_some(), bits);
+                write_safetensors(&root.join("vocoder.safetensors"), &[], 47);
+                let adapter = root.join("refinement.safetensors");
+                write_safetensors(&adapter, &[], 41);
+
+                let clean = memory_strategy_contract(&load).unwrap();
+                assert_eq!(clean.asset_facts.overlay_bytes, 0);
+                assert!(clean.resident_components().is_empty());
+                load.adapters
+                    .push(AdapterSpec::new(adapter, 1.0, AdapterKind::Lora));
+                let overlay = gen_core::adapter_stack_identity(&load.adapters).unwrap();
+
+                for (policy, strategy) in [
+                    (OffloadPolicy::Resident, MemoryStrategy::Resident),
+                    (OffloadPolicy::Sequential, MemoryStrategy::BoundedAttention),
+                ] {
+                    load.offload_policy = policy;
+                    let contract = memory_strategy_contract(&load).unwrap();
+                    assert_eq!(
+                        contract.asset_facts.base_bytes,
+                        clean.asset_facts.base_bytes
+                    );
+                    assert_eq!(contract.asset_facts.overlay_bytes, 164);
+                    assert_eq!(
+                        contract.resident_components(),
+                        &[MemoryResidentComponent {
+                            id: "adapter_stack".to_owned(),
+                            kind: MemoryComponentKind::AdapterStack,
+                            resident_bytes: 164,
+                            bounded_by: None,
+                            residency: MemoryComponentResidency::WholeRender,
+                        }]
+                    );
+                    assert_eq!(
+                        contract.total_resident_bytes(),
+                        clean.asset_facts.base_bytes + 164
+                    );
+                    let mut context = gen_core::standard_memory_behavior_context(
+                        &contract,
+                        strategy,
+                        resolved_numeric_tier(&load).unwrap(),
+                        MemoryBehaviorRoute {
+                            mode: MemoryMode::Other("text_to_video".into()),
+                            reference_count: 0,
+                            use_pid: false,
+                            has_phases: false,
+                            overlay: Some(overlay.clone()),
+                        },
+                    )
+                    .unwrap();
+                    if strategy == MemoryStrategy::BoundedAttention {
+                        context.selection.parameters.stage_residency = Some(true);
+                        context.selection.parameters.attention_chunk_size = Some(16_777_216);
+                        if !diffusion_vae {
+                            context.selection.parameters.decode_tile_edge = Some(192);
+                            context.selection.parameters.decode_overlap = Some(64);
+                        }
+                    }
+                    assert_eq!(
+                        registered_safety_check(&load, &contract, &context),
+                        MemorySafetyDecision::Accept
+                    );
+                    context.overlay = Some("adapters:crossed".into());
+                    assert!(matches!(
+                        registered_safety_check(&load, &contract, &context),
+                        MemorySafetyDecision::Reject { .. }
+                    ));
+                }
+            }
+        }
     }
 
     #[test]

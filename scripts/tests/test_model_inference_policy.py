@@ -196,6 +196,17 @@ for line in result.stdout.splitlines():
         graph.python(mixed, ('mixed-fixture',))
         self.assertTrue([kind for kind, _ in graph.findings if kind != 'ordinary'])
 
+    def test_dev_host_slot_lookup_is_ordinary_and_env_options_are_skipped(self):
+        graph = policy.RunGraph(ROOT)
+        graph.command(['env', '-u', 'CARGO_TARGET_DIR', '$HOME/.local/bin/dev-host', 'env', '--format', 'github'], ('slot-fixture',))
+        self.assertEqual([kind for kind, _ in graph.findings], ['ordinary'])
+        graph = policy.RunGraph(ROOT)
+        graph.command(['env', '-u', 'CARGO_TARGET_DIR', 'target/release/driver'], ('driver-fixture',))
+        self.assertEqual([kind for kind, _ in graph.findings], ['model'])
+        graph = policy.RunGraph(ROOT)
+        graph.command(['$HOME/.local/bin/dev-host', 'run-something'], ('other-fixture',))
+        self.assertEqual([kind for kind, _ in graph.findings], ['unknown'])
+
     def test_ordinary_ci_cannot_override_model_ignores(self):
         for flag in ('--ignored', '--include-ignored', '--run-ignored all'):
             workflow = {'on': {'pull_request': None}, 'jobs': {'test': {'steps': [{'run': 'cargo test -- ' + flag}]}}}
@@ -388,6 +399,12 @@ class WorkflowExecutionGraph(unittest.TestCase):
     def test_metadata_script_can_resolve_shell_function(self):
         self.script('scripts/meta.sh', 'metadata() { cargo metadata --no-deps; }\nmetadata\n')
         self.assertEqual(self.errors(self.workflow('bash scripts/meta.sh')), [])
+
+    def test_reviewed_candle_dependency_audit_is_ordinary(self):
+        command = ('cargo machete --with-metadata '
+                   'crates/media/candle-gen/candle-gen-{flux2,flux,wan,scail2,qwen-image,z-image,pid}')
+        self.assertEqual(self.errors(self.workflow(command)), [])
+        self.assertTrue(self.errors(self.workflow('cargo machete --fix')))
 
     def test_dispatch_only_unknown_driver_is_not_automatic(self):
         workflow = self.workflow('"$DYNAMIC_RUNNER" --run')

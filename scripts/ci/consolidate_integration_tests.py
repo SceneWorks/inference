@@ -3,7 +3,7 @@
 
 Cargo links every `tests/*.rs` file into its own test binary. On the macOS MLX lane that
 was 666 integration-test binaries per run, each statically linking the 187 MB libmlx.a:
-the link step dominated the lane and `target/` reached 35-38 GB on the hosted runner.
+the link step dominated the lane and the build folder reached 35-38 GB on the hosted runner.
 
 A converted crate sets `autotests = false`, declares a single `[[test]]` target named
 `integration` whose entry point is `tests/main.rs`, and `tests/main.rs` declares every

@@ -6,10 +6,10 @@ masks — the quality source-of-truth) into one gitignored golden safetensors. T
 IoU lands in the spike's ort-vs-PyTorch band (zidane ~0.99, bus ~0.93) — the engine-side GO gate.
 
 No model is run here: it just repackages files already on disk from the spike
-(`/tmp/sc3635/{zidane,bus}/`: `*.jpg`, `inputs.json`, `ref_pt_mask.png`, `mask_ortcpu.png`).
+(`<spike-dir>/{zidane,bus}/`: `*.jpg`, `inputs.json`, `ref_pt_mask.png`, `mask_ortcpu.png`).
 
 Run:
-  ~/mlx-flux-venv/bin/python tools/dump_sam2_photo_golden.py
+  $REF_PYTHON tools/dump_sam2_photo_golden.py
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ IMAGES = ("zidane", "bus")
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--spike-dir", default="/tmp/sc3635")
+    ap.add_argument("--spike-dir", required=True, help="folder with the sc-3635 spike files ({zidane,bus}/...)")
     ap.add_argument("--out-dir", default=os.path.join(os.path.dirname(__file__), "golden"))
     args = ap.parse_args()
 

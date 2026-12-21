@@ -25,7 +25,11 @@ use super::*;
 
 pub(super) enum VideoRender {
     Complete(Box<GenerationOutput>),
-    WindowConditioning(Box<WindowConditioning>),
+    WindowConditioning {
+        prepared: Box<WindowConditioning>,
+        task: MiniMaxH3Task,
+        checkpoint: gen_core::H3Checkpoint,
+    },
 }
 
 impl VideoRender {
@@ -34,19 +38,25 @@ impl VideoRender {
     }
 
     pub(super) fn conditioning(
+        task: MiniMaxH3Task,
+        checkpoint: gen_core::H3Checkpoint,
         layout: PackedLayout,
         context: Tensor,
         video: Option<Tensor>,
         audio: Option<Tensor>,
         blurred: Option<Tensor>,
     ) -> Self {
-        Self::WindowConditioning(Box::new(WindowConditioning {
-            layout,
-            context,
-            video,
-            audio,
-            blurred,
-        }))
+        Self::WindowConditioning {
+            prepared: Box::new(WindowConditioning {
+                layout,
+                context,
+                video,
+                audio,
+                blurred,
+            }),
+            task,
+            checkpoint,
+        }
     }
 }
 
@@ -425,12 +435,6 @@ impl Blender<'_> {
                 continue;
             }
             let local = physical_request(self.request, self.plan, window)?;
-            let (task, resolution) = MiniMaxH3Task::resolve_request(&local)?;
-            let task_name = match task {
-                MiniMaxH3Task::T2va => "t2va",
-                MiniMaxH3Task::Fl2va => "fl2va",
-                MiniMaxH3Task::Ref2va => "ref2va",
-            };
             let rendered = self.provider.render(
                 &local,
                 &std::cell::Cell::new(false),
@@ -438,10 +442,20 @@ impl Blender<'_> {
                 true,
                 self.progress,
             )?;
-            let VideoRender::WindowConditioning(prepared) = rendered else {
+            let VideoRender::WindowConditioning {
+                prepared,
+                task,
+                checkpoint,
+            } = rendered
+            else {
                 return Err(CandleError::Msg(format!(
                     "{MODEL_ID}: window conditioning did not finish"
                 )));
+            };
+            let task_name = match task {
+                MiniMaxH3Task::T2va => "t2va",
+                MiniMaxH3Task::Fl2va => "fl2va",
+                MiniMaxH3Task::Ref2va => "ref2va",
             };
             if window.index == 0 {
                 cache.media_origin = prepared.layout.window_media_origin();
@@ -450,7 +464,7 @@ impl Blender<'_> {
             cache.observations.insert(
                 window.index,
                 VideoWindowConditioningObservation {
-                    checkpoint: resolution.checkpoint.as_str().to_owned(),
+                    checkpoint: checkpoint.as_str().to_owned(),
                     task: task_name.to_owned(),
                     count: local.conditioning.len(),
                 },
@@ -695,11 +709,11 @@ impl Blender<'_> {
         let track = vae.decode_audio_track(&audio)?;
         drop((vae, audio));
         crate::dit::release_device_memory(device)?;
-        let track = finish_audio(
+        let track = validate_audio_format(crate::pipeline::fit_audio_to_sample_count(
             track,
             &geometry,
             window.decoder_audio_samples(AUDIO_SAMPLE_RATE)?,
-        )?;
+        )?)?;
         self.verify_unchanged()?;
         Ok(H3WindowDecoded {
             frames,

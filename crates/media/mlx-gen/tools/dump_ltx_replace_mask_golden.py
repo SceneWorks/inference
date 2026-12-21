@@ -3,7 +3,7 @@
 toward neutral gray 118 by `strength` via PIL `convert("L")` → `point(int(v*s))` → `composite`. The
 Rust `apply_replacement_mask` port must match this Pillow output byte-for-byte.
 
-Run: /Users/michael/repos/mflux/.venv-0312/bin/python tools/dump_ltx_replace_mask_golden.py
+Run: $MFLUX_REPO/.venv-0312/bin/python tools/dump_ltx_replace_mask_golden.py
 Writes `mlx-gen-ltx/tests/fixtures/ltx_replace_mask_golden.safetensors`.
 """
 

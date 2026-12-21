@@ -18,7 +18,7 @@ wrap the three sub-methods to capture, for the first memory-conditioned call (fr
 The Rust test rebuilds the `memory`/`memory_pos`/`num_obj_ptr` from the raw per-frame outputs and runs
 the full conditioning, comparing the conditioned feature map (cosine gate >0.9999).
 
-Run:  /tmp/sam3ref/.venv/bin/python dump_memcond_fixture.py
+Run:  $REF_PYTHON dump_memcond_fixture.py  (REF_PYTHON: the SAM3 reference venv's python, see README.md)
 """
 
 import hashlib

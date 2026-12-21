@@ -721,7 +721,7 @@ const SIGMOID_BIAS_FOR_MEM: f32 = -10.0;
 const MEM_OUT_CHANNELS: i32 = 64; // memory_encoder_output_channels
 const MEM_POS_FEATS: i32 = MEM_OUT_CHANNELS / 2; // PositionEmbeddingSine num_position_features (32)
 const MEM_SINE_TEMPERATURE: f32 = 10000.0;
-const NUM_MASKMEM: i32 = 7; // num_maskmem (memory bank depth)
+pub(crate) const NUM_MASKMEM: i32 = 7; // num_maskmem (memory bank depth)
 
 /// Grouped 2-D conv on an **NHWC** input with an OHWI weight (+ channel bias). `groups == channels`
 /// is the depthwise case (`memory_fuser` 7×7); everything else is `groups = 1`.

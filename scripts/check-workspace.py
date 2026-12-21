@@ -2712,7 +2712,7 @@ def check_snapshot_path_derivation(root: Path) -> None:
     What this enforces, precisely, and no more: a ``$HOME`` read in a function that **also** joins a
     store-shaped literal (``SNAPSHOT_STORE_LITERAL``) and reads **no** other env var. All three
     conditions are needed. Dropping the store-literal one re-flags every bare ``fn home()`` accessor
-    and every ``~/``-expander; dropping the env-read one re-flags every legitimate
+    and every home-relative (tilde) path expander; dropping the env-read one re-flags every legitimate
     ``env::var(NAME).unwrap_or_else(|_| home.join(…))``.
 
     Two residual gaps, named rather than implied away:
@@ -4128,6 +4128,10 @@ def main() -> int:
         check_snapshot_path_derivation(ROOT)
         check_audio_hub_layout_derivation(ROOT)
         check_test_temp_dir_guards(ROOT)
+        from check_preview_rgb_constants import check as check_preview_rgb_constants
+        preview_violations = check_preview_rgb_constants(ROOT)
+        if preview_violations:
+            fail("preview RGB coefficient parity violation:\n  " + "\n  ".join(preview_violations))
         check_candle_gen_raw_mmap_seam(ROOT)
         from check_native_projection_catalog import check_all
         projection_violations = check_all(ROOT)

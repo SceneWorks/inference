@@ -3,16 +3,17 @@
 Quantifies whether the MLX XLabs IP-Adapter delivers resemblance comparable to the diffusers torch
 path. Uses `openai/clip-vit-large-patch14` (the same tower the IP-Adapter conditions on). Run:
 
-    HF_HUB_OFFLINE=1 ~/mlx-flux-venv/bin/python tools/flux_ip_compare.py /tmp/flux_ab
+    HF_HUB_OFFLINE=1 $REF_PYTHON tools/flux_ip_compare.py "$FLUX_AB_DIR"
 """
 import sys
+from _paths import require_env
 
 import numpy as np
 import torch
 from PIL import Image
 from transformers import CLIPVisionModelWithProjection
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/flux_ab"
+OUT = sys.argv[1] if len(sys.argv) > 1 else require_env("FLUX_AB_DIR", "work folder shared by flux_ip_torch_ab.py and flux_ip_compare.py (or pass it as argv[1])")
 MLX_NAME = sys.argv[2] if len(sys.argv) > 2 else "mlx_ip.png"
 model = CLIPVisionModelWithProjection.from_pretrained(
     "openai/clip-vit-large-patch14", torch_dtype=torch.float32

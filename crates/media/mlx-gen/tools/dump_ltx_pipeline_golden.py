@@ -1,8 +1,8 @@
 """LTX-2.3 two-stage T2V pipeline golden — reference `generate_av.py` video path (sc-2679 S5).
 
 sc-12896: goldens now MUST be dumped on the version-matched **0.32.0 non-NAX** env — mlx 0.32.0
-built from source at MACOSX_DEPLOYMENT_TARGET=15.0 (e.g. ~/Repos/mflux/.venv-0320); the old
-/tmp/mlx312 (0.31.2) instructions below are retained for provenance only.
+built from source at MACOSX_DEPLOYMENT_TARGET=15.0 (e.g. $MFLUX_REPO/.venv-0320); the old
+the 0.31.2 instructions below are retained for provenance only.
 
 Runs the **real** `ltx_2_3_base_q8` transformer (Q8) + upsampler + VAE decoder through the reference
 2-stage distilled denoise — stage-1 denoise (8 steps) → 2× spatial upsample → re-noise → stage-2
@@ -18,11 +18,11 @@ The legacy Euler + fixed distilled sigmas are the reference's `use_unified` bran
 split-weight unified checkpoint → `is_unified_mlx_model` True).
 
 **MUST run with mlx 0.31.2** (the Rust build): `quantized_matmul` changed 0.31.0→0.31.2; a 0.31.0
-golden mismatches the Rust quant path by ~5e-4/op. Use `/tmp/mlx312/bin/python`.
+golden mismatches the Rust quant path by ~5e-4/op. Use `$REF_PYTHON`.
 
 Run (mlx 0.31.2 env + mlx_video source):
-    MLX_VIDEO_SRC=~/.cache/uv/archive-v0/DtG1XO51ABFxUGHg \
-      /tmp/mlx312/bin/python tools/dump_ltx_pipeline_golden.py
+    MLX_VIDEO_SRC=$UV_CACHE_DIR/archive-v0/DtG1XO51ABFxUGHg \
+      $REF_PYTHON tools/dump_ltx_pipeline_golden.py
 Output (committed): mlx-gen-ltx/tests/fixtures/ltx_pipeline_golden.safetensors
 """
 
@@ -32,15 +32,11 @@ import sys
 import types
 from pathlib import Path
 
-from _paths import fixture
+from _paths import find_mlx_video_src, fixture, model_dir
 
 
 def _find_mlx_video_src() -> str:
-    if env := os.environ.get("MLX_VIDEO_SRC"):
-        return str(Path(env).expanduser())
-    for cand in sorted(glob.glob(str(Path.home() / ".cache/uv/archive-v0/*/mlx_video"))):
-        return str(Path(cand).parent)
-    raise SystemExit("Set MLX_VIDEO_SRC to the dir containing `mlx_video/`.")
+    return find_mlx_video_src()
 
 
 sys.path.insert(0, _find_mlx_video_src())
@@ -75,7 +71,7 @@ from mlx_video.models.ltx.upsampler import load_upsampler, upsample_latents  # n
 from mlx_video.models.ltx.video_vae.decoder import load_vae_decoder  # noqa: E402
 from mlx_video.utils import to_denoised  # noqa: E402
 
-MODEL = Path.home() / "Library/Application Support/SceneWorks/data/models/mlx/ltx_2_3_base_q8"
+MODEL = model_dir("LTX_MODEL_DIR", "folder holding the ltx_2_3_base_q8 (or _q4) MLX checkpoint (split_model.json, transformer.safetensors, ...)")
 DIM, CTX = 4096, 16
 LF, H1, W1 = 2, 2, 2  # stage-1 latent frames/height/width → stage-2 is 2× spatial (4×4)
 

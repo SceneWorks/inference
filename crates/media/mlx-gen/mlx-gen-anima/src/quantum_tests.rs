@@ -1837,6 +1837,7 @@ fn text_encoder_bf16_matches_legacy_mixed_precision_and_dtypes() {
         mla: None,
         yarn: None,
         mrope_section: None,
+        uniform_sliding: None,
         gemma4: None,
         quantization_overrides: Default::default(),
         activation_role: ActivationRole::LlmDecode,

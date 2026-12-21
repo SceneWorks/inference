@@ -15,13 +15,14 @@ full **detect → align → embed** loop with the native SCRFD too.
 The Rust port warps the RGB image directly (swapRB folded in), so all crops here are dumped RGB.
 
 Run with the dwpose-spike venv (insightface + onnxruntime + cv2 + skimage + numpy + safetensors):
-  ~/.dwpose-spike/venv/bin/python tools/dump_face_align_golden.py
+  $REF_PYTHON tools/dump_face_align_golden.py
 Outputs tools/golden/face_align_goldens.safetensors (gitignored).
 """
 import os
 import sys
 
 import numpy as np
+from _paths import model_dir
 
 OUT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "golden")
 DET_SIZE = 640
@@ -64,7 +65,7 @@ def main() -> int:
     blob = cv2.dnn.blobFromImage(det_img, 1.0 / 128, (DET_SIZE, DET_SIZE), (127.5, 127.5, 127.5), swapRB=True)
 
     # --- authoritative antelopev2 FaceAnalysis (det + 5kps + glintr100 embedding)
-    antelope_root = os.environ.get("PULID_FLUX_INSIGHTFACE_ROOT", os.path.expanduser("~/.insightface"))
+    antelope_root = str(model_dir("PULID_FLUX_INSIGHTFACE_ROOT", "insightface root holding models/antelopev2"))
     app = FaceAnalysis(name="antelopev2", root=antelope_root, providers=["CPUExecutionProvider"])
     app.prepare(ctx_id=0, det_size=(DET_SIZE, DET_SIZE))
     rec_sess = app.models["recognition"].session

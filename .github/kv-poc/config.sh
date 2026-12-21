@@ -4,7 +4,7 @@
 # workflow_dispatch: the dispatch inputs (DISPATCH_* env).
 # push to kv-poc-run/**: .github/kv-poc-run.json at the pushed commit, with the same keys.
 # baseline_evidence_ref (optional, default inference_ref): the inference SHA whose completed A1
-# evidence ($HOME/kv-poc/<sha>-runs/evidence/sc20671-dense) A3 binds. sc20676 itself refuses it
+# evidence ($KV_ROOT/<sha>-runs/evidence/sc20671-dense) A3 binds. sc20676 itself refuses it
 # unless that SHA is an ancestor of inference_ref with an unchanged SC-20671 dense closure.
 # a3_bits (optional, default "2"): comma list of A3 `--kv-bits` values (2, 4, 8), run in list order.
 # a2_methods (optional, default "group-affine"): comma list of A2 `--kv-method` values
@@ -61,7 +61,7 @@ case "$mode" in probe|w1|w2) ;; *) fail "mode must be probe, w1 or w2, got '$mod
 [ -n "$baseline_sha" ] || baseline_sha="$inference_sha"
 [[ "$baseline_sha" =~ ^[0-9a-f]{40}$ ]] || fail "baseline_evidence_ref must be empty or a full 40-hex commit id, got '$baseline_sha'"
 # A closed set of route labels, each mapped to a label set. Every campaign job reuses state the
-# previous job left under the host's $HOME/kv-poc, so all of a run's macOS jobs must land on the
+# previous job left under the host's KV_ROOT (common.sh), so all of a run's macOS jobs must land on the
 # SAME Mac. The `nax` label is registered on BOTH Macs (run 36816509385 split across them), so the
 # `nax` route adds `rw-starvector`. Which Mac carries a label is an operator setting and nothing
 # here names one: the probe job records the runner it landed on, and every later job refuses a

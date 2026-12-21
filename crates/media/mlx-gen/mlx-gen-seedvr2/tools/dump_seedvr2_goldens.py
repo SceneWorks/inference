@@ -1,9 +1,9 @@
 """Dump SeedVR2 parity goldens for the mlx-gen-seedvr2 Rust port (sc-4813).
 
 Runs in the mflux frozen-fork venv (the MLX reference):
-    cd ~/Repos/mflux-sc2257
-    .venv/bin/python <this> --component vae   --dir ~/.cache/mlx-gen-seedvr2-golden
-    .venv/bin/python <this> --component dit   --dir ~/.cache/mlx-gen-seedvr2-golden
+    cd "$MFLUX_REPO"
+    .venv/bin/python <this> --component vae   --dir <golden dir>
+    .venv/bin/python <this> --component dit   --dir <golden dir>
 
 For each component it writes, to --dir:
   * `<comp>_f32.safetensors` — the **already-converted** MLX weights (flattened tree, f32). These are
@@ -44,9 +44,9 @@ def cast_f32(module):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--component", required=True, choices=["vae", "dit", "e2e", "video"])
-    ap.add_argument("--dir", default=os.path.expanduser("~/.cache/mlx-gen-seedvr2-golden"))
+    ap.add_argument("--dir", required=True, help="output directory for the golden files")
     ap.add_argument("--model", default="3b", choices=["3b", "7b"])
-    ap.add_argument("--image", default="/tmp/sc_seedvr2/candle_hr1024.png")
+    ap.add_argument("--image", default=os.environ.get("SEEDVR2_IMAGE"), help="input image for the e2e/video components (or SEEDVR2_IMAGE)")
     ap.add_argument("--resolution", type=int, default=256)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()

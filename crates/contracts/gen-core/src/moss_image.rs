@@ -14,8 +14,8 @@ pub use crate::moss_image_assets::{
 };
 use crate::{Error, GenerationRequest, Image, Result};
 pub use policy::{
-    moss_image_pag_capability, MOSS_IMAGE_DEFAULT_PAG_LAYERS, MOSS_IMAGE_NUM_BLOCKS,
-    MOSS_SFT_SAMPLERS, MOSS_SFT_SCHEDULERS,
+    moss_image_pag_capability, MOSS_DMD2_SAMPLER, MOSS_DMD2_SHIFT, MOSS_IMAGE_DEFAULT_PAG_LAYERS,
+    MOSS_IMAGE_NUM_BLOCKS, MOSS_SAMPLERS, MOSS_SCHEDULERS,
 };
 
 pub const BASE_REPO: &str = "OpenMOSS-Team/MOSS-Image-Base";
@@ -24,6 +24,23 @@ pub const SFT_REPO: &str = "OpenMOSS-Team/MOSS-Image-SFT";
 pub const SFT_REVISION: &str = "fc5de0d56fc910cbca6f6625a70f5f582b26deb1";
 pub const DMD_REPO: &str = "lodestones/MOSS-Image-SFT-8-steps-dmd";
 pub const DMD_REVISION: &str = "5ff314b4c1470876b114b810146085db8a181a6e";
+/// The same eight-step data-space distillation for the Base checkpoint and its fine-tunes.
+pub const BASE_DMD_REPO: &str = "lodestones/MOSS-Image-Base-8-steps-dmd";
+pub const BASE_DMD_REVISION: &str = "da05cb3b52899179e2bb5f7efe1058fefcbae21b";
+/// data-archetype's DMD2 LoRA, distilled on Base and published for SFT and fine-tunes as well.
+pub const DMD2_REPO: &str = "data-archetype/moss_image_base_dmd2";
+pub const DMD2_REVISION: &str = "f36d91fc11a3135cf499504e57f2bc9a17a0c1dc";
+pub const DMD2_LORA_COMPONENT: &str = "moss-dmd2-lora";
+/// The recommended v2 release in its per-projection PEFT form. The ComfyUI file packs each
+/// block's q/k/v LoRAs into one larger LoRA that makes the same weight change.
+pub const DMD2_LORA_FILE: &str = "transformer_v2/adapter_model.safetensors";
+/// Modules outside the transformer blocks that the DMD2 LoRA also adapts.
+pub const DMD2_TRUNK_MODULES: [&str; 4] = [
+    "time_embedding.0",
+    "time_embedding.2",
+    "shared_block_modulation",
+    "video_head_modulation",
+];
 pub const PIPELINE_SHA256: &str =
     "1dac1aca9feb1bfdfc727a401e4b67d61a505d3190706d1b7d2d784f88678b31";
 pub const LICENSE: &str = "Apache-2.0";
@@ -67,6 +84,13 @@ impl MossImageVariant {
             Self::Sft => SFT_REVISION,
         }
     }
+    /// The published data-space DMD package distilled on this checkpoint.
+    pub fn dmd_source(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Base => (BASE_DMD_REPO, BASE_DMD_REVISION),
+            Self::Sft => (DMD_REPO, DMD_REVISION),
+        }
+    }
     pub fn from_provider_id(id: &str) -> Option<Self> {
         match id {
             "moss_image_base" => Some(Self::Base),
@@ -85,7 +109,7 @@ impl MossImageVariant {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MossDmdPrecision {
-    /// BF16 SFT backbone plus unmerged FP32 low-rank residuals, time MLP, shared/head modulation.
+    /// BF16 backbone plus unmerged FP32 low-rank residuals, time MLP, shared/head modulation.
     #[default]
     UnmergedBf16,
     /// The published merged distilled transformer loaded AND executed in FP32, without autocast.
@@ -101,11 +125,14 @@ pub enum MossImageAcceleration {
     /// The same four-step distillation as its published FP32 LoRA, unmerged over the BF16 SFT
     /// backbone. Never merge it into BF16 weights: most of the delta is below their rounding step.
     Turbo4Bf16,
-    /// Frozen eight-step LoRA on the unchanged SFT backbone with standard flow sampling.
+    /// Frozen eight-step LoRA on the unchanged backbone with standard flow sampling.
     Turbo8Bf16,
     Turbo8Fp32,
+    /// data-archetype's eight-step DMD2 LoRA, unmerged over the BF16 backbone, with the
+    /// fresh-noise sampler and flow shift it was distilled on.
+    Dmd2Bf16,
 }
-/// A published distillation LoRA applied unmerged to the SFT backbone.
+/// A published distillation LoRA applied unmerged to the backbone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MossUnmergedLora {
     pub component: &'static str,
@@ -114,17 +141,25 @@ pub struct MossUnmergedLora {
     pub relative_path: &'static str,
 }
 impl MossImageAcceleration {
-    /// The distillation LoRA this mode applies at run time; `None` when its weights are merged.
-    pub fn unmerged_lora(self) -> Option<MossUnmergedLora> {
+    /// The distillation LoRA this mode applies at run time to `variant`; `None` when its weights
+    /// are merged.
+    pub fn unmerged_lora(self, variant: MossImageVariant) -> Option<MossUnmergedLora> {
         match self {
             Self::Dmd(MossDmdPrecision::UnmergedBf16) | Self::Turbo8Bf16 | Self::Turbo8Fp32 => {
+                let (repository, revision) = variant.dmd_source();
                 Some(MossUnmergedLora {
                     component: DMD_LORA_COMPONENT,
-                    repository: DMD_REPO,
-                    revision: DMD_REVISION,
+                    repository,
+                    revision,
                     relative_path: "lora.safetensors",
                 })
             }
+            Self::Dmd2Bf16 => Some(MossUnmergedLora {
+                component: DMD2_LORA_COMPONENT,
+                repository: DMD2_REPO,
+                revision: DMD2_REVISION,
+                relative_path: DMD2_LORA_FILE,
+            }),
             Self::Turbo4Bf16 => Some(MossUnmergedLora {
                 component: TURBO4_LORA_COMPONENT,
                 repository: TURBO4_REPO,
@@ -134,10 +169,23 @@ impl MossImageAcceleration {
             Self::Off | Self::Dmd(MossDmdPrecision::FullFp32) | Self::Turbo4Fp32 => None,
         }
     }
+    /// Whether this mode applies an [`Self::unmerged_lora`]; every variant agrees.
+    pub fn applies_unmerged_lora(self) -> bool {
+        self.unmerged_lora(MossImageVariant::Sft).is_some()
+    }
+    /// Modules the [`Self::unmerged_lora`] adapts: every block projection, plus the trunk for DMD2.
+    pub fn unmerged_lora_targets(self) -> usize {
+        let blocks = policy::MOSS_IMAGE_NUM_BLOCKS as usize * DMD_PROJECTIONS.len();
+        match self {
+            Self::Dmd2Bf16 => blocks + DMD2_TRUNK_MODULES.len(),
+            _ if self.applies_unmerged_lora() => blocks,
+            _ => 0,
+        }
+    }
     /// Whether the [`Self::unmerged_lora`] residual is rounded to the backbone's BF16 before it is
     /// added. The data-space recurrence degrades visibly when rounded, so it sums in FP32.
     pub fn rounds_lora_residual(self) -> bool {
-        matches!(self, Self::Turbo4Bf16 | Self::Turbo8Bf16)
+        matches!(self, Self::Turbo4Bf16 | Self::Turbo8Bf16 | Self::Dmd2Bf16)
     }
     pub fn is_full_fp32(self) -> bool {
         matches!(
@@ -148,7 +196,7 @@ impl MossImageAcceleration {
     pub fn is_turbo8(self) -> bool {
         matches!(self, Self::Turbo8Bf16 | Self::Turbo8Fp32)
     }
-    /// Published replacement checkpoint; eight-step LoRA instead retains the SFT parent.
+    /// Published replacement checkpoint; eight-step LoRA instead retains its parent.
     pub fn uses_replacement_transformer(self) -> bool {
         matches!(
             self,
@@ -162,11 +210,11 @@ impl MossImageAcceleration {
             DMD_TRANSFORMER_COMPONENT
         }
     }
-    pub fn transformer_source(self) -> (&'static str, &'static str) {
+    pub fn transformer_source(self, variant: MossImageVariant) -> (&'static str, &'static str) {
         if self == Self::Turbo4Fp32 {
             (TURBO4_REPO, TURBO4_REVISION)
         } else {
-            (DMD_REPO, DMD_REVISION)
+            variant.dmd_source()
         }
     }
 }
@@ -239,6 +287,7 @@ impl From<MossImageAcceleration> for policy::MossImageAcceleration {
             MossImageAcceleration::Turbo4Bf16 => Self::Turbo4Bf16,
             MossImageAcceleration::Turbo8Bf16 => Self::Turbo8Bf16,
             MossImageAcceleration::Turbo8Fp32 => Self::Turbo8Fp32,
+            MossImageAcceleration::Dmd2Bf16 => Self::Dmd2Bf16,
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => {
                 Self::Dmd(policy::MossDmdPrecision::UnmergedBf16)
             }
@@ -256,6 +305,7 @@ impl From<policy::MossImageAcceleration> for MossImageAcceleration {
             policy::MossImageAcceleration::Turbo4Bf16 => Self::Turbo4Bf16,
             policy::MossImageAcceleration::Turbo8Bf16 => Self::Turbo8Bf16,
             policy::MossImageAcceleration::Turbo8Fp32 => Self::Turbo8Fp32,
+            policy::MossImageAcceleration::Dmd2Bf16 => Self::Dmd2Bf16,
             policy::MossImageAcceleration::Dmd(policy::MossDmdPrecision::UnmergedBf16) => {
                 Self::Dmd(MossDmdPrecision::UnmergedBf16)
             }
@@ -403,10 +453,13 @@ impl MossImageResolved {
     }
     /// Resolve ordinary generation schedules through the shared flow scheduler implementations.
     pub fn sigmas(&self) -> Result<Vec<f32>> {
+        if self.acceleration == MossImageAcceleration::Dmd2Bf16 && self.scheduler.is_none() {
+            return moss_dmd2_schedule(self.steps);
+        }
         if self
             .scheduler
             .as_deref()
-            .is_some_and(|name| !policy::MOSS_SFT_SCHEDULERS.contains(&name))
+            .is_some_and(|name| !policy::MOSS_SCHEDULERS.contains(&name))
         {
             return Err(Error::Unsupported("unsupported MOSS scheduler".into()));
         }
@@ -859,7 +912,10 @@ mod adapter_receipt_wire {
             .collect())
     }
 }
-fn receipt_asset_paths(mode: MossImageAcceleration) -> BTreeMap<(MossImageAssetRole, String), ()> {
+fn receipt_asset_paths(
+    mode: MossImageAcceleration,
+    variant: MossImageVariant,
+) -> BTreeMap<(MossImageAssetRole, String), ()> {
     let mut result = BTreeMap::new();
     for path in SNAPSHOT_FILES.iter().copied().filter(|p| *p != "LICENSE") {
         let role = if path.starts_with("transformer/") {
@@ -891,7 +947,7 @@ fn receipt_asset_paths(mode: MossImageAcceleration) -> BTreeMap<(MossImageAssetR
             );
         }
     }
-    if let Some(lora) = mode.unmerged_lora() {
+    if let Some(lora) = mode.unmerged_lora(variant) {
         result.insert((MossImageAssetRole::DmdLora, lora.relative_path.into()), ());
     }
     match mode {
@@ -899,7 +955,8 @@ fn receipt_asset_paths(mode: MossImageAcceleration) -> BTreeMap<(MossImageAssetR
         | MossImageAcceleration::Turbo4Bf16
         | MossImageAcceleration::Turbo4Fp32
         | MossImageAcceleration::Turbo8Bf16
-        | MossImageAcceleration::Turbo8Fp32 => (),
+        | MossImageAcceleration::Turbo8Fp32
+        | MossImageAcceleration::Dmd2Bf16 => (),
         MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => {
             result.insert(
                 (
@@ -936,7 +993,7 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
         "selected MLX stream device cannot be attached to another backend",
     )?;
     let r = &data.resolved;
-    let mut expected = receipt_asset_paths(r.acceleration);
+    let mut expected = receipt_asset_paths(r.acceleration, r.variant);
     let imported = data
         .assets
         .iter()
@@ -975,29 +1032,19 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
             continue;
         }
         let (repo, revision) = match asset.role {
-            MossImageAssetRole::Transformer
-                if matches!(
-                    r.acceleration,
-                    MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32)
-                ) =>
-            {
-                (DMD_REPO, DMD_REVISION)
-            }
-            MossImageAssetRole::Transformer
-                if r.acceleration == MossImageAcceleration::Turbo4Fp32 =>
-            {
-                (TURBO4_REPO, TURBO4_REVISION)
+            MossImageAssetRole::Transformer if r.acceleration.uses_replacement_transformer() => {
+                r.acceleration.transformer_source(r.variant)
             }
             MossImageAssetRole::Transformer => (r.variant.repository(), r.variant.revision()),
             MossImageAssetRole::DmdLora => r
                 .acceleration
-                .unmerged_lora()
+                .unmerged_lora(r.variant)
                 .map(|lora| (lora.repository, lora.revision))
                 .ok_or_else(|| {
                     Error::Unsupported("MOSS merged mode cannot consume a distillation LoRA".into())
                 })?,
             MossImageAssetRole::DmdTime | MossImageAssetRole::DmdDataspace => {
-                (DMD_REPO, DMD_REVISION)
+                r.variant.dmd_source()
             }
             _ => (SFT_REPO, SFT_REVISION),
         };
@@ -1031,7 +1078,8 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
             | MossImageAcceleration::Turbo4Bf16
             | MossImageAcceleration::Turbo4Fp32
             | MossImageAcceleration::Turbo8Bf16
-            | MossImageAcceleration::Turbo8Fp32,
+            | MossImageAcceleration::Turbo8Fp32
+            | MossImageAcceleration::Dmd2Bf16,
         ) => {
             require(
                 r.sampler.as_ref() == Some(sampler) && *sigmas == r.sigmas()?,
@@ -1153,7 +1201,7 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
             expected_types.insert(key.into(), MossImageDtype::F32);
         }
     }
-    let unmerged = r.acceleration.unmerged_lora().is_some();
+    let unmerged = r.acceleration.applies_unmerged_lora();
     if unmerged {
         expected_types.insert("lora_residual".into(), MossImageDtype::F32);
     }
@@ -1167,7 +1215,7 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
     if unmerged {
         require(
             data.adapter_reports.len() == 1
-                && data.adapter_reports[0].applied == 42 * 6
+                && data.adapter_reports[0].applied == r.acceleration.unmerged_lora_targets()
                 && data.adapter_reports[0].skipped.is_empty()
                 && !data.adapter_reports[0].adapter_path.as_os_str().is_empty(),
             "receipt must record complete unmerged adapter installation",
@@ -1179,6 +1227,19 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
         )?;
     }
     Ok(())
+}
+/// The DMD2 LoRA's schedule: evenly spaced times `1, (n-1)/n, ..., 1/n` under its flow shift, then a
+/// terminal zero. Unlike [`moss_image_schedule`] it is not snapped to the training grid.
+pub fn moss_dmd2_schedule(steps: u32) -> Result<Vec<f32>> {
+    require(steps > 0, "invalid schedule steps")?;
+    let shift = f64::from(MOSS_DMD2_SHIFT);
+    Ok((0..steps)
+        .map(|i| {
+            let t = f64::from(steps - i) / f64::from(steps);
+            (shift * t / (1.0 + (shift - 1.0) * t)) as f32
+        })
+        .chain([0.0])
+        .collect())
 }
 /// Training V2 grid: FP32 shift, nearest training sigma (ties choose lower), unique consecutive.
 /// Returns sigmas including terminal zero; transformer times are sigmas[..len-1] * 1000.
@@ -1301,7 +1362,7 @@ mod execution_receipt_tests {
         let native =
             moss_image_schedule(resolved.steps, resolved.shift, resolved.training_shift).unwrap();
         assert_eq!(resolved.sigmas().unwrap(), native);
-        for name in policy::MOSS_SFT_SCHEDULERS {
+        for name in policy::MOSS_SCHEDULERS {
             resolved.scheduler = Some((*name).into());
             let expected = crate::sampling::flow_schedule_with_shift(
                 Some(name),
@@ -1327,8 +1388,8 @@ mod execution_receipt_tests {
             MossImageAcceleration::Turbo8Bf16,
             MossImageAcceleration::Turbo8Fp32,
         ] {
-            for sampler in policy::MOSS_SFT_SAMPLERS {
-                for scheduler in policy::MOSS_SFT_SCHEDULERS {
+            for sampler in policy::MOSS_SAMPLERS {
+                for scheduler in policy::MOSS_SCHEDULERS {
                     let mut data = example(mode);
                     data.resolved.sampler = (*sampler != "euler").then(|| (*sampler).into());
                     data.resolved.scheduler =
@@ -1403,8 +1464,14 @@ mod execution_receipt_tests {
         reject(&|d| d.resolved.acceleration = MossImageAcceleration::Turbo8Bf16);
     }
     fn example(mode: MossImageAcceleration) -> MossImageExecutionData {
+        example_on(MossImageVariant::Sft, mode)
+    }
+    fn example_on(
+        variant: MossImageVariant,
+        mode: MossImageAcceleration,
+    ) -> MossImageExecutionData {
         let resolved = MossImageResolved::resolve(
-            MossImageVariant::Sft,
+            variant,
             &GenerationRequest {
                 extensions: crate::FamilyExtensions {
                     moss_image: Some(crate::MossImageExtension::from_options(MossImageOptions {
@@ -1417,7 +1484,7 @@ mod execution_receipt_tests {
             },
         )
         .unwrap();
-        let assets = receipt_asset_paths(mode)
+        let assets = receipt_asset_paths(mode, resolved.variant)
             .into_keys()
             .map(|(role, path)| {
                 let (repo, rev) = if role == MossImageAssetRole::Transformer
@@ -1425,7 +1492,7 @@ mod execution_receipt_tests {
                 {
                     (TURBO4_REPO, TURBO4_REVISION)
                 } else if role == MossImageAssetRole::DmdLora {
-                    let lora = mode.unmerged_lora().unwrap();
+                    let lora = mode.unmerged_lora(resolved.variant).unwrap();
                     (lora.repository, lora.revision)
                 } else if matches!(
                     role,
@@ -1433,7 +1500,9 @@ mod execution_receipt_tests {
                 ) || (role == MossImageAssetRole::Transformer
                     && mode == MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32))
                 {
-                    (DMD_REPO, DMD_REVISION)
+                    variant.dmd_source()
+                } else if role == MossImageAssetRole::Transformer {
+                    (variant.repository(), variant.revision())
                 } else {
                     (SFT_REPO, SFT_REVISION)
                 };
@@ -1447,14 +1516,7 @@ mod execution_receipt_tests {
             })
             .collect();
         let sampling = if !matches!(mode, MossImageAcceleration::Dmd(_)) {
-            MossImageSamplingReceipt::Euler {
-                sigmas: moss_image_schedule(
-                    resolved.steps,
-                    resolved.shift,
-                    resolved.training_shift,
-                )
-                .unwrap(),
-            }
+            resolved.ordinary_sampling_receipt().unwrap()
         } else {
             MossImageSamplingReceipt::Dmd {
                 step_codes: vec![1.; resolved.steps as usize],
@@ -1509,11 +1571,11 @@ mod execution_receipt_tests {
                 component_dtypes.insert(key.into(), MossImageDtype::F32);
             }
         }
-        if mode.unmerged_lora().is_some() {
+        if mode.applies_unmerged_lora() {
             component_dtypes.insert("lora_residual".into(), MossImageDtype::F32);
             adapter_reports.push(crate::AdapterApplyReport {
                 adapter_path: "/fixture/lora.safetensors".into(),
-                applied: 252,
+                applied: mode.unmerged_lora_targets(),
                 skipped: vec![],
             });
         }
@@ -1535,6 +1597,52 @@ mod execution_receipt_tests {
             adapter_reports,
             pag: None,
         }
+    }
+    /// Base runs its own data-space package, and the DMD2 LoRA runs on either checkpoint.
+    #[test]
+    fn base_acceleration_receipts_name_the_package_distilled_on_base() {
+        for mode in [
+            MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+            MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32),
+            MossImageAcceleration::Turbo8Bf16,
+            MossImageAcceleration::Turbo8Fp32,
+            MossImageAcceleration::Dmd2Bf16,
+        ] {
+            for variant in [MossImageVariant::Base, MossImageVariant::Sft] {
+                let data = example_on(variant, mode);
+                MossImageExecutionReport::new(data.clone()).unwrap();
+                let other = match variant {
+                    MossImageVariant::Base => MossImageVariant::Sft,
+                    MossImageVariant::Sft => MossImageVariant::Base,
+                };
+                let mut crossed = data;
+                for asset in &mut crossed.assets {
+                    if asset.repository == variant.dmd_source().0 {
+                        asset.repository = other.dmd_source().0.into();
+                        asset.revision = other.dmd_source().1.into();
+                    }
+                }
+                assert_eq!(
+                    MossImageExecutionReport::new(crossed).is_ok(),
+                    mode == MossImageAcceleration::Dmd2Bf16,
+                    "{variant:?} {mode:?}"
+                );
+            }
+        }
+    }
+    /// The published recipe: shift exp(1.5) over evenly spaced times, then zero.
+    #[test]
+    fn dmd2_schedule_matches_the_published_recipe() {
+        let got = moss_dmd2_schedule(8).unwrap();
+        assert_eq!(got.len(), 9);
+        let shift = 1.5_f64.exp();
+        for (i, sigma) in got[..8].iter().enumerate() {
+            let t = 1.0 - i as f64 / 8.0;
+            let want = shift * t / (1.0 + (shift - 1.0) * t);
+            assert!((f64::from(*sigma) - want).abs() < 1e-6, "step {i}");
+        }
+        assert_eq!((got[0], got[8]), (1.0, 0.0));
+        assert!(moss_dmd2_schedule(0).is_err());
     }
     #[test]
     fn author_fp32_nondefault_schedules_and_nearest_indices() {

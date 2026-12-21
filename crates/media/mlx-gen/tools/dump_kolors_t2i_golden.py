@@ -15,7 +15,7 @@ deterministic. Dumps:
 512²/8 steps to bound the CPU-f32 cost (parity is about matching the pipeline, not image quality).
 
 Loads the full pipeline f32 (~35 GB). Run backgrounded:
-    ~/repos/mflux/.venv-0312/bin/python tools/dump_kolors_t2i_golden.py
+    $MFLUX_REPO/.venv-0312/bin/python tools/dump_kolors_t2i_golden.py
 Output (gitignored): tools/golden/kolors_t2i_golden.safetensors
 """
 

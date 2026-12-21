@@ -562,13 +562,30 @@ fn generation_runtime_facts(
         quant,
     )?;
     let conditioning = text_encoder_bytes(&resources.text_encoder_dir, spec.quantize)?;
-    let calibration =
-        production_calibration_identity(&[backbone_tier, text_tier], requested).then(|| {
+    let calibration = match (backbone_tier, text_tier, requested, spec.load_shape) {
+        // The desktop generation catalog ships the dense backbone and text tower and packs them
+        // once during eager loading. Its load peak and executable strategy domain differ from a
+        // pre-packed export. Give that real product load its own calibration identity, while iOS
+        // continues to require the stored tier and streamed loads still refuse re-quantization.
+        (
+            None,
+            None,
+            Some(gen_core::Quant::Q4 | gen_core::Quant::Q8),
+            LoadShape::EagerMaterialization,
+        ) if cfg!(target_os = "macos") => Some(MemoryCalibrationIdentity::new(
+            format!(
+                "{}-dense-load-quantized",
+                calibration_fingerprint_for(IrisTask::Generation, precision, requested)
+            ),
+            spec.load_shape,
+        )),
+        _ => production_calibration_identity(&[backbone_tier, text_tier], requested).then(|| {
             MemoryCalibrationIdentity::new(
                 calibration_fingerprint_for(IrisTask::Generation, precision, requested),
                 spec.load_shape,
             )
-        });
+        }),
+    };
     let overlays = adapter_overlay_components(
         spec,
         precision,
@@ -731,11 +748,10 @@ pub(crate) fn export_contract(
     )
 }
 
-/// Whether a load publishes its calibration identity: only when every artifact it reads stores the
-/// tier it asks for (`requested`, `None` = dense). A dense artifact asked for at q8/q4 would be a
-/// load-time requantization whose peak no anchor measured, and a packed artifact asked for at the
-/// other packed tier is not a shipped load either — both publish no identity, which the iOS
-/// catalog refuses as an `artifact` refusal before pricing anything.
+/// Whether a load publishes the stored-tier calibration identity: every artifact it reads must
+/// store the tier it asks for (`requested`, `None` = dense). Desktop eager generation assigns a
+/// separate identity to its supported dense load-time quantization above. A mismatched stored tier
+/// still publishes no identity, which the iOS catalog refuses before pricing anything.
 pub(crate) fn production_calibration_identity(
     artifacts: &[Option<gen_core::Quant>],
     requested: Option<gen_core::Quant>,
@@ -1863,6 +1879,79 @@ mod tests {
                 );
                 assert_eq!(check(b, b), MemorySafetyDecision::Accept, "{task:?} {b:?}");
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_dense_load_quantization_has_its_own_eager_calibration_identity() {
+        use gen_core::{standard_memory_behavior_context, MemoryBehaviorRoute, Quant};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let aligned_tower = write_aligned_tiny_text_encoder(scratch.path());
+        let mut spec = tiny_spec(IrisTask::Generation);
+        spec.components.insert(
+            gen_core_iris::TEXT_ENCODER_COMPONENT.into(),
+            WeightsSource::Dir(aligned_tower),
+        );
+
+        for quant in [Quant::Q4, Quant::Q8] {
+            let eager_spec = spec.clone().with_quant(quant);
+            let contract = memory_strategy_contract(MODEL_ID, &eager_spec).unwrap();
+            let packed_fingerprint =
+                calibration_fingerprint_for(IrisTask::Generation, Precision::Bf16, Some(quant));
+            let identity = contract.calibration.as_ref().unwrap();
+            assert_eq!(
+                identity.fingerprint,
+                format!("{packed_fingerprint}-dense-load-quantized")
+            );
+            assert_eq!(identity.load_shape, LoadShape::EagerMaterialization);
+            assert_eq!(
+                support(&contract, MemoryStrategy::StagedResidency),
+                "implemented"
+            );
+            assert_eq!(
+                support(&contract, MemoryStrategy::BoundedAttention),
+                "implemented"
+            );
+            assert_eq!(
+                support(&contract, MemoryStrategy::BoundedTransformerResidency),
+                "missing"
+            );
+
+            for strategy in [MemoryStrategy::Resident, MemoryStrategy::BoundedAttention] {
+                let mut context = standard_memory_behavior_context(
+                    &contract,
+                    strategy,
+                    MemoryNumericTier {
+                        precision: Precision::Bf16,
+                        quant: Some(quant),
+                        component_precision_floors: &[],
+                    },
+                    MemoryBehaviorRoute {
+                        mode: MemoryMode::TextToImage,
+                        reference_count: 0,
+                        use_pid: false,
+                        has_phases: true,
+                        overlay: None,
+                    },
+                )
+                .unwrap();
+                assert!(matches!(
+                    safety_check(&eager_spec, &contract, &context),
+                    MemorySafetyDecision::Accept
+                ));
+                context.calibration_fingerprint = packed_fingerprint.clone();
+                assert!(matches!(
+                    safety_check(&eager_spec, &contract, &context),
+                    MemorySafetyDecision::Reject { .. }
+                ));
+            }
+            let deferred = eager_spec.with_load_shape(LoadShape::DeferredMaterialization);
+            assert!(memory_strategy_contract(MODEL_ID, &deferred)
+                .unwrap_err()
+                .to_string()
+                .contains("re-quantize"));
         }
     }
 

@@ -1,12 +1,16 @@
-//! Transformer-only portable adapters, native or external. The native format validates its full
-//! stamp set; an unstamped external PEFT LoRA (maltrainer / ComfyUI convention) is admitted on
-//! tensor evidence, with `diffusion_model.`-prefixed keys stripped and bf16/f16 factors upcast to
-//! the same FP32 residual stack. Base- and SFT-trained adapters load on either checkpoint
-//! (2026-10-29). The supplied DMD stack is independent.
+//! Portable adapters, native or external. The native format validates its full stamp set. Any other
+//! MOSS LoRA or LoKr is placed by `gen_core_moss_image::external_adapter` from its tensor names and
+//! shapes, and its BF16/FP16 factors are upcast to the same FP32 residual stack. Base- and
+//! SFT-trained adapters load on either checkpoint (2026-10-29). The supplied DMD stack is
+//! independent.
 use crate::{precision::linear_fp32, transformer::Transformer};
+use gen_core_moss_image::external_adapter::{
+    external_adapter_plan, ExternalFactors, ExternalResidual,
+};
 use gen_core_moss_image::moss_image_training as contract;
 use mlx_gen::{
     adapters::{AdaptableHost, Adapter},
+    attention::slice_axis,
     gen_core::{self, moss_image::MossImageVariant},
     runtime::{AdapterKind, AdapterSpec},
     Error, Result,
@@ -123,6 +127,9 @@ pub(crate) struct Lokr {
     first: Factor,
     second: Factor,
     scale: f32,
+    /// First output row and row count that belong to this projection, when the factors cover more
+    /// than it.
+    output_rows: Option<(i32, i32)>,
 }
 impl Lokr {
     pub(crate) fn from_group(
@@ -144,6 +151,7 @@ impl Lokr {
             first: Factor::from_group(group, "lokr_w1")?,
             second: Factor::from_group(group, "lokr_w2")?,
             scale,
+            output_rows: None,
         })
     }
     pub(crate) fn arrays(&self) -> Vec<&Array> {
@@ -156,6 +164,7 @@ impl Lokr {
             first: self.first.rebound(arrays, cursor),
             second: self.second.rebound(arrays, cursor),
             scale: self.scale,
+            output_rows: self.output_rows,
         }
     }
     pub(crate) fn residual(&self, x: &Array) -> Result<Option<Array>> {
@@ -189,10 +198,11 @@ impl Lokr {
             )?
         };
         output_shape.push(a * b);
-        Ok(Some(multiply(
-            y.reshape(&output_shape)?,
-            Array::from_f32(self.scale),
-        )?))
+        let mut y = y.reshape(&output_shape)?;
+        if let Some((start, rows)) = self.output_rows {
+            y = slice_axis(&y, output_shape.len() as i32 - 1, start, rows)?;
+        }
+        Ok(Some(multiply(y, Array::from_f32(self.scale))?))
     }
     pub(crate) fn materialize_and_validate(&self) -> Result<()> {
         for array in self.arrays() {
@@ -246,6 +256,87 @@ pub(crate) fn validate_lora(adapter: &Adapter) -> Result<()> {
     }
 }
 
+/// One adapter of the stack whose header has been checked but whose tensors are not yet installed.
+enum Validated {
+    Native {
+        groups: BTreeMap<String, BTreeMap<String, Vec<usize>>>,
+        scale: f32,
+        global_alpha: f32,
+    },
+    External {
+        plan: Vec<ExternalResidual>,
+        global_alpha: Option<f32>,
+    },
+}
+
+/// Install one target of an external adapter. `scale` is its own alpha/rank, `strength` the user's.
+fn install_external(
+    host: &mut Transformer,
+    target: &ExternalResidual,
+    (output, input): (usize, usize),
+    stored: &dyn Fn(&str) -> Result<Array>,
+    scale: f32,
+    strength: f32,
+) -> Result<()> {
+    let effective = scale * strength;
+    if !effective.is_finite() {
+        return Err(Error::Unsupported(
+            "MOSS adapter effective scale must be finite".into(),
+        ));
+    }
+    let rows = |array: Array, span: &Option<(usize, usize)>| -> Result<Array> {
+        match *span {
+            Some((start, rows)) => Ok(slice_axis(&array, 0, start as i32, rows as i32)?),
+            None => Ok(array),
+        }
+    };
+    match &target.factors {
+        ExternalFactors::Lora {
+            down, up, up_rows, ..
+        } => {
+            let a = stored(down)?;
+            let b = rows(stored(up)?, up_rows)?;
+            if a.shape()[1] as usize != input || b.shape()[0] as usize != output {
+                return Err(Error::Unsupported(format!(
+                    "MOSS adapter shape mismatch at {}",
+                    target.path
+                )));
+            }
+            validate_lora_factors(&a, &b, if strength == 0. { 0. } else { 1. })?;
+            validate_lora_factors(&a, &b, effective)?;
+            host.adaptable_mut(&target.path.split('.').collect::<Vec<_>>())
+                .ok_or_else(|| Error::Unsupported("MOSS LoRA target disappeared".into()))?
+                .push(Adapter::Lora {
+                    a: a.t(),
+                    b: multiply(b.t(), Array::from_f32(scale))?,
+                    scale: strength,
+                });
+            Ok(())
+        }
+        ExternalFactors::Lokr {
+            factors,
+            first_rows,
+            output_rows,
+            ..
+        } => {
+            let mut group = BTreeMap::new();
+            for (factor, key) in factors {
+                let mut array = stored(key)?;
+                // The first factor's rows live in `w1_a` when it is stored decomposed.
+                if matches!(factor.as_str(), "lokr_w1" | "lokr_w1_a") {
+                    array = rows(array, first_rows)?;
+                }
+                group.insert(factor.clone(), array);
+            }
+            let covered = Factor::from_group(&group, "lokr_w1")?.shape().0
+                * Factor::from_group(&group, "lokr_w2")?.shape().0;
+            let mut lokr = Lokr::from_group(&group, &[covered, input as i32], effective)?;
+            lokr.output_rows = output_rows.map(|(start, rows)| (start as i32, rows as i32));
+            host.push_lokr(&target.path, lokr)
+        }
+    }
+}
+
 /// `_variant` is deliberately unused since the Base/SFT pair accepts either parent's adapters
 /// (2026-10-29): kept in the signature so every call site still states which checkpoint it loads.
 pub(crate) fn apply(
@@ -254,6 +345,17 @@ pub(crate) fn apply(
     specs: &[AdapterSpec],
 ) -> Result<Vec<gen_core::AdapterApplyReport>> {
     let allowed = host.adaptable_paths();
+    let mut shapes = BTreeMap::new();
+    for path in &allowed {
+        let parts: Vec<_> = path.split('.').collect();
+        let facts = host
+            .adaptable_facts(&parts)
+            .ok_or_else(|| Error::Msg(format!("unknown MOSS projection {path}")))?;
+        shapes.insert(
+            path.clone(),
+            (facts.base_shape[0] as usize, facts.base_shape[1] as usize),
+        );
+    }
     let mut validated = Vec::new();
     // Header/metadata validation for the entire stack precedes installation.
     for spec in specs {
@@ -263,40 +365,41 @@ pub(crate) fn apply(
             ));
         }
         let meta = gen_core::weightsmeta::safetensors_file_metadata(&spec.path)?;
-        let native = contract::is_native_format(&meta)?;
-        let lokr = meta.get("networkType").is_some_and(|v| v == "lokr");
-        if native {
-            // Loading accepts either Base/SFT parent; the stamps only have to be consistent.
-            contract::validate_metadata(&meta)?;
-            if !matches!(
-                (&spec.kind, lokr),
-                (AdapterKind::Lora, false) | (AdapterKind::Lokr, true)
-            ) {
-                return Err(Error::Unsupported(
-                    "MOSS adapter kind does not match its safetensors metadata".into(),
-                ));
+        if !contract::is_native_format(&meta)? {
+            // What its tensors are decides between LoRA and LoKr; the caller's declared kind and
+            // the file's stamps are free-form outside the native format.
+            use gen_core::weightsmeta::Dtype as FileDtype;
+            let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(&spec.path)?;
+            if let Some(header) = headers
+                .iter()
+                .find(|h| !matches!(h.dtype, FileDtype::F32 | FileDtype::BF16 | FileDtype::F16))
+            {
+                return Err(Error::Unsupported(format!(
+                    "MOSS adapter tensor {} must be FP32, BF16 or F16",
+                    header.name
+                )));
             }
-        } else if matches!(spec.kind, AdapterKind::Lokr) || lokr {
+            let tensors: Vec<_> = headers.into_iter().map(|h| (h.name, h.shape)).collect();
+            validated.push(Validated::External {
+                plan: external_adapter_plan(&tensors, &shapes)?,
+                global_alpha: contract::external_global_alpha(&meta)?,
+            });
+            continue;
+        }
+        // Loading accepts either Base/SFT parent; the stamps only have to be consistent.
+        contract::validate_metadata(&meta)?;
+        let lokr = meta.get("networkType").is_some_and(|v| v == "lokr");
+        if !matches!(
+            (&spec.kind, lokr),
+            (AdapterKind::Lora, false) | (AdapterKind::Lokr, true)
+        ) {
             return Err(Error::Unsupported(
-                "external MOSS adapters load as PEFT LoRA only; LoKr needs the native \
-                 moss_transformer_adapter_v1 format"
-                    .into(),
+                "MOSS adapter kind does not match its safetensors metadata".into(),
             ));
         }
-        // Native files stamp a global rank/alpha; external PEFT files carry per-target alpha
-        // scalars (with `alpha`/`ss_network_alpha` as the file-level fallback) and their rank is
-        // whatever each target's factors say — SVD-resized external adapters legitimately vary it.
-        let (metadata_rank, fallback_alpha) = if native {
-            let (rank, alpha) = contract::lokr_scaling(&meta)?;
-            (Some(rank), Some(alpha))
-        } else {
-            (None, contract::external_global_alpha(&meta)?)
-        };
+        let (metadata_rank, global_alpha) = contract::lokr_scaling(&meta)?;
         let scale = if lokr {
-            let (Some(rank), Some(alpha)) = (metadata_rank, fallback_alpha) else {
-                unreachable!("LoKr is native-only, which always carries rank/alpha stamps");
-            };
-            let scale = (alpha / rank) * spec.scale;
+            let scale = (global_alpha / metadata_rank) * spec.scale;
             if !scale.is_finite() {
                 return Err(Error::Unsupported(
                     "MOSS LoKr effective scale overflows FP32".into(),
@@ -316,51 +419,20 @@ pub(crate) fn apply(
             &[".lora_A.weight", ".lora_B.weight", ".alpha"]
         };
         let mut groups = BTreeMap::<String, BTreeMap<String, Vec<usize>>>::new();
-        // Logical `{path}.{factor}` → the file's own key, so external `diffusion_model.`-prefixed
-        // tensors are read back under the exact name they were validated by.
-        let mut stored_keys = BTreeMap::<String, String>::new();
         for header in headers {
-            // The native format is FP32 by contract; external trainers ship bf16/f16, upcast
-            // losslessly to the same FP32 residual stack at install below.
-            if header.dtype != gen_core::weightsmeta::Dtype::F32
-                && (native
-                    || !matches!(
-                        header.dtype,
-                        gen_core::weightsmeta::Dtype::BF16 | gen_core::weightsmeta::Dtype::F16
-                    ))
-            {
+            if header.dtype != gen_core::weightsmeta::Dtype::F32 {
                 return Err(Error::Unsupported(format!(
-                    "MOSS adapter tensor {} must be FP32{}",
-                    header.name,
-                    if native { "" } else { ", BF16 or F16" }
+                    "MOSS adapter tensor {} must be FP32",
+                    header.name
                 )));
             }
-            let logical = if native {
-                header.name.as_str()
-            } else {
-                header
-                    .name
-                    .strip_prefix(contract::EXTERNAL_KEY_PREFIX)
-                    .unwrap_or(&header.name)
-            };
-            let (path, factor) = gen_core::weightsmeta::split_factor_key(logical, suffixes)
+            let (path, factor) = gen_core::weightsmeta::split_factor_key(&header.name, suffixes)
                 .ok_or_else(|| {
                     Error::Unsupported(format!("unsupported MOSS adapter tensor {}", header.name))
                 })?;
-            if !allowed.iter().any(|p| p == path) {
+            if !shapes.contains_key(path) {
                 return Err(Error::Unsupported(format!(
                     "MOSS adapter target {path} is not a transformer projection"
-                )));
-            }
-            // Two spellings of one logical factor (prefixed and unprefixed) must not silently
-            // shadow each other: the maps key by the logical name, so an unchecked insert would
-            // drop one supplied tensor and still report successful application.
-            if let Some(previous) =
-                stored_keys.insert(format!("{path}.{factor}"), header.name.clone())
-            {
-                return Err(Error::Unsupported(format!(
-                    "MOSS adapter tensors {previous} and {} name the same factor {path}.{factor}",
-                    header.name
                 )));
             }
             groups
@@ -407,36 +479,63 @@ pub(crate) fn apply(
                     }
                 }
                 if !matches!((rank_a, rank_b), (Some(a), Some(b)) if a == b
-                    && metadata_rank.is_none_or(|rank| a as f32 == rank))
+                    && a as f32 == metadata_rank)
                 {
                     return Err(Error::Unsupported(
-                        "MOSS LoRA factors must agree on one rank per target (and match the \
-                         metadata rank on a native adapter)"
-                            .into(),
+                        "MOSS LoRA factors must agree on the metadata rank".into(),
                     ));
                 }
             }
         }
-        validated.push((groups, stored_keys, scale, fallback_alpha));
+        validated.push(Validated::Native {
+            groups,
+            scale,
+            global_alpha,
+        });
     }
     let mut reports = Vec::new();
-    for (spec, (groups, stored_keys, scale, fallback_alpha)) in specs.iter().zip(validated) {
+    for (spec, validated) in specs.iter().zip(validated) {
         let weights = mlx_gen::weights::Weights::from_file(&spec.path)?;
         // Consume CPU-only lazy file reads before finite checks or residual math enter Metal.
         weights.materialize()?;
         for key in weights.keys() {
             finite(weights.require(key)?, &format!("source tensor {key}"))?;
         }
-        // One reader for both key spaces: the stored-key map resolves the logical
-        // `{path}.{factor}` back to the file's own (possibly `diffusion_model.`-prefixed) name,
-        // and the upcast folds external bf16/f16 factors into the same FP32 residual stack the
-        // native format mandates (a no-op on already-FP32 tensors).
-        let stored = |logical: &str| -> Result<Array> {
-            let key = stored_keys
-                .get(logical)
-                .map(String::as_str)
-                .unwrap_or(logical);
-            Ok(weights.require(key)?.as_dtype(Dtype::Float32)?)
+        // External BF16/F16 factors are upcast into the FP32 residual stack the native format
+        // mandates; a no-op on tensors that are already FP32.
+        let stored =
+            |key: &str| -> Result<Array> { Ok(weights.require(key)?.as_dtype(Dtype::Float32)?) };
+        let scalar = |key: &str| -> Result<f32> {
+            match crate::pipeline::logical_f32_readback(&stored(key)?)?[..] {
+                [value] => Ok(value),
+                _ => Err(Error::Unsupported("invalid MOSS alpha scalar".into())),
+            }
+        };
+        let (groups, scale, global_alpha) = match validated {
+            Validated::Native {
+                groups,
+                scale,
+                global_alpha,
+            } => (groups, scale, global_alpha),
+            Validated::External { plan, global_alpha } => {
+                for target in &plan {
+                    let alpha = target.alpha.as_deref().map(scalar).transpose()?;
+                    install_external(
+                        host,
+                        target,
+                        shapes[&target.path],
+                        &stored,
+                        target.scale(alpha, global_alpha)?,
+                        spec.scale,
+                    )?;
+                }
+                reports.push(gen_core::AdapterApplyReport {
+                    adapter_path: spec.path.clone(),
+                    applied: plan.len(),
+                    skipped: Vec::new(),
+                });
+                continue;
+            }
         };
         let applied = match spec.kind {
             AdapterKind::Lora => {
@@ -452,20 +551,11 @@ pub(crate) fn apply(
                 for path in groups.keys() {
                     let a = stored(&format!("{path}.lora_A.weight"))?;
                     let b = stored(&format!("{path}.lora_B.weight"))?;
-                    let tensor_alpha = if groups[path].contains_key("alpha") {
-                        Some(
-                            crate::pipeline::logical_f32_readback(&stored(&format!(
-                                "{path}.alpha"
-                            ))?)?[0],
-                        )
+                    let alpha = if groups[path].contains_key("alpha") {
+                        scalar(&format!("{path}.alpha"))?
                     } else {
-                        None
+                        global_alpha
                     };
-                    let alpha = contract::external_lora_alpha(
-                        tensor_alpha,
-                        fallback_alpha,
-                        a.shape()[0] as f32,
-                    )?;
                     let effective = (alpha / a.shape()[0] as f32) * scale;
                     if !alpha.is_finite() || !effective.is_finite() {
                         return Err(Error::Unsupported(
