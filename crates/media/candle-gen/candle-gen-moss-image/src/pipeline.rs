@@ -613,7 +613,7 @@ pub(crate) fn sample_graph(
             if !is_dmd {
                 if resolved.guidance != 1.0 {
                     let neg = &negative.expect("validated CFG conditioning").rows[row];
-                    let active = resolved.skipping_active(step, total_steps);
+                    let active = resolved.uncond_skipping_active(step, total_steps);
                     let skip = if active {
                         resolved.uncond_skip_layers.as_slice()
                     } else {
