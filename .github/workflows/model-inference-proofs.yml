@@ -58,7 +58,7 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
           # Paired video proofs verify their migration base as an ancestor before building; the
@@ -142,7 +142,7 @@ jobs:
         id: fresh_checkout
         shell: bash
         run: mkdir -- "$MODEL_PROOF_CWD"
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         id: source
         with:
           path: ${{ env.MODEL_PROOF_CWD }}
@@ -161,7 +161,7 @@ jobs:
       # cannot run a stale copy.
       - name: Check out the storage action for the fresh proof checkout
         if: runner.os == 'Windows' && matrix.fresh_source
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           path: proof-storage-action
           ref: ${{ github.sha }}
@@ -175,42 +175,42 @@ jobs:
           dev-host: 'true'
       - name: Check out the exact pre-migration engine for the paired proof
         if: matrix.asset_setup == 'flux1-comparison'
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: 2b09938e33370915d4f853389961709b8bbf8bf9
           path: flux1-baseline
           persist-credentials: false
       - name: Check out the exact adapter comparison baseline
         if: matrix.asset_setup == 'sga-adapter-comparison'
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: e86b8d5fc493c16b2d9d852e0c9ecbdefee58294
           path: sga-adapter-baseline
           persist-credentials: false
       - name: Check out the exact terminal comparison baseline
         if: matrix.asset_setup == 'sga-terminal-comparison'
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: 481a982db44b58937c15c2d3f0cbf918b116d04d
           path: sga-terminal-baseline
           persist-credentials: false
       - name: Check out the exact Dec 1 pilot comparison baseline
         if: matrix.asset_setup == 'sga-dec1-pilot-comparison'
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: 89c06f33a51d72ae7104db7cf2eacd80273e93a4
           path: sga-dec1-baseline
           persist-credentials: false
       - name: Check out the merged ENG-4a engine for the FLUX.1 ENG-4b proof
         if: matrix.asset_setup == 'flux1-eng4b-comparison'
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: e86b8d5fc493c16b2d9d852e0c9ecbdefee58294
           path: flux1-baseline
           persist-credentials: false
       - name: Check out the merged main engine for terminal FLUX.1 comparison
         if: matrix.asset_setup == 'flux1-eng4b-terminal-comparison'
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: be45bdf746c5d4a12d4db76f9653b8686e7f33f8
           path: flux1-baseline
@@ -502,7 +502,7 @@ jobs:
             echo ::error::Selected runner differs from actual runner
             exit /b 1
           )
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
