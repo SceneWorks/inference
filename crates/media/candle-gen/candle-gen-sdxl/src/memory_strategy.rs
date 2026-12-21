@@ -5,6 +5,7 @@
 //! complete content seal for every lazily opened base, component, control, IP, PiD, and ordered
 //! adapter source.  Legacy loads without `resolved_route` remain resident-only.
 
+#[cfg(test)]
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -274,7 +275,7 @@ fn validate_shared_component_revisions(spec: &LoadSpec) -> gen_core::Result<()> 
 }
 
 fn packed_bits(root: &Path) -> gen_core::Result<Option<u8>> {
-    let mut result = None;
+    let mut configs = Vec::new();
     for component in ["unet", "text_encoder", "text_encoder_2"] {
         let config = root.join(component).join("config.json");
         let value: serde_json::Value = serde_json::from_slice(
@@ -292,14 +293,16 @@ ArtifactInput,
         .map_err(|error| {
             gen_core::Error::Msg(format!("sdxl: parse {}: {error}", config.display()))
         })?;
-        let bits =
-            candle_gen::quant::PackedConfig::from_config(&value).map(|packed| packed.bits as u8);
-        if result.is_some() && bits != result {
-            return Err(gen_core::Error::Unsupported(format!(
-                "sdxl: crossed packed configuration between UNet and CLIP ({result:?} vs {bits:?})"
-            )));
-        }
-        result = bits;
+        configs.push(candle_gen::quant::PackedConfig::from_config(&value));
+    }
+    let result = configs[0].map(|packed| packed.bits);
+    if configs
+        .iter()
+        .any(|config| config.map(|packed| packed.bits) != result)
+    {
+        return Err(gen_core::Error::Unsupported(
+            "sdxl: crossed packed configuration between UNet and CLIP".into(),
+        ));
     }
     if let Some(bits) = result {
         if !matches!(bits, 4 | 8) {
@@ -307,11 +310,17 @@ ArtifactInput,
                 "sdxl: packed tier declares unsupported {bits}-bit tensors"
             )));
         }
-        validate_packed_headers(root, bits)?;
+        for (path, config) in main_tensor_paths(root, true).iter().zip(configs) {
+            let config = config.expect("all components agree on packed bits");
+            let group_size = usize::try_from(config.group_size).map_err(|_| {
+                gen_core::Error::Unsupported("sdxl: invalid packed group size".into())
+            })?;
+            validate_packed_headers(path, bits as usize, group_size)?;
+        }
     } else {
         validate_dense_headers(root)?;
     }
-    Ok(result)
+    Ok(result.map(|bits| bits as u8))
 }
 
 fn main_tensor_paths(root: &Path, packed: bool) -> [PathBuf; 3] {
@@ -330,44 +339,66 @@ fn main_tensor_paths(root: &Path, packed: bool) -> [PathBuf; 3] {
     }
 }
 
-fn validate_packed_headers(root: &Path, _bits: u8) -> gen_core::Result<()> {
-    for path in main_tensor_paths(root, true) {
-        let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(&path)?;
-        let names = headers
-            .iter()
-            .map(|header| header.name.as_str())
-            .collect::<BTreeSet<_>>();
-        let mut triples = 0_usize;
-        for header in &headers {
-            if let Some(base) = header.name.strip_suffix(".scales") {
-                let weight = format!("{base}.weight");
-                let biases = format!("{base}.biases");
-                let weight_header = headers.iter().find(|candidate| candidate.name == weight);
-                if weight_header
-                    .is_none_or(|candidate| candidate.dtype != gen_core::weightsmeta::Dtype::U32)
-                    || !names.contains(biases.as_str())
-                {
-                    return Err(gen_core::Error::Unsupported(format!(
-                        "sdxl: packed tensor {base} lacks the required U32 weight/scales/biases triple"
-                    )));
-                }
-                triples += 1;
-            }
-        }
-        if triples == 0 {
+fn validate_packed_headers(path: &Path, bits: usize, group_size: usize) -> gen_core::Result<()> {
+    let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(path)?;
+    let by_name = headers
+        .iter()
+        .map(|header| (header.name.as_str(), header))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut triples = 0_usize;
+    for scales in &headers {
+        let Some(base) = scales.name.strip_suffix(".scales") else {
+            continue;
+        };
+        let (Some(weight), Some(biases)) = (
+            by_name.get(format!("{base}.weight").as_str()),
+            by_name.get(format!("{base}.biases").as_str()),
+        ) else {
             return Err(gen_core::Error::Unsupported(format!(
-                "sdxl: {} claims packing but contains no packed tensor triples",
-                path.display()
+                "sdxl: packed tensor {base} lacks the required U32 weight/scales/biases triple"
+            )));
+        };
+        candle_gen::quant::mlx_packed_qtensor_resident_bytes(weight, scales, biases, group_size)?;
+        let [_, packed_columns] = weight.shape.as_slice() else {
+            unreachable!()
+        };
+        let [_, scale_columns] = scales.shape.as_slice() else {
+            unreachable!()
+        };
+        if packed_columns.checked_mul(32)
+            != scale_columns
+                .checked_mul(group_size)
+                .and_then(|width| width.checked_mul(bits))
+        {
+            return Err(gen_core::Error::Unsupported(format!(
+                "sdxl: packed tensor {base} does not match the declared Q{bits} tier"
             )));
         }
+        triples += 1;
+    }
+    if triples == 0 {
+        return Err(gen_core::Error::Unsupported(format!(
+            "sdxl: {} claims packing but contains no packed tensor triples",
+            path.display()
+        )));
     }
     Ok(())
 }
 
 fn validate_dense_headers(root: &Path) -> gen_core::Result<()> {
-    for path in main_tensor_paths(root, false) {
-        let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(&path)?;
-        if headers.is_empty() || headers.iter().any(|header| !header.is_float()) {
+    for (index, path) in main_tensor_paths(root, false).iter().enumerate() {
+        let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(path)?;
+        // Standard older CLIP snapshots may retain the integer position_ids buffer. The reused
+        // tower synthesizes this buffer; it is not a quantized weight or an invalid dense tier.
+        let valid = |header: &gen_core::weightsmeta::SafetensorsTensorHeader| {
+            header.is_float()
+                || (index > 0
+                    && header.name == "text_model.embeddings.position_ids"
+                    && header.dtype == gen_core::weightsmeta::Dtype::I64)
+        };
+        if !headers.iter().any(|header| header.is_float())
+            || headers.iter().any(|header| !valid(header))
+        {
             return Err(gen_core::Error::Unsupported(format!(
                 "sdxl: dense tier {} must contain only floating tensors",
                 path.display()
@@ -723,12 +754,16 @@ fn pid_source_bytes(source: &Path) -> gen_core::Result<u64> {
 }
 
 fn pid_file_bytes(path: &Path) -> gen_core::Result<u64> {
+    packed_file_resident_bytes(path, pid_float_width(), candle_gen::quant::MLX_GROUP_SIZE)
+}
+
+/// Count the GGML tensors actually retained by Candle after packing MLX affine triples.
+fn packed_file_resident_bytes(path: &Path, width: u64, group_size: usize) -> gen_core::Result<u64> {
     let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(path)?;
     let by_name = headers
         .iter()
         .map(|header| (header.name.as_str(), header))
         .collect::<std::collections::HashMap<_, _>>();
-    let width = pid_float_width();
     headers.iter().try_fold(0_u64, |sum, header| {
         if header.name.ends_with(".scales") || header.name.ends_with(".biases") {
             // MLX affine sidecars: transient inputs to the repack, not separately resident.
@@ -742,16 +777,13 @@ fn pid_file_bytes(path: &Path) -> gen_core::Result<u64> {
         });
         let bytes = match packed {
             Some((scales, biases)) => candle_gen::quant::mlx_packed_qtensor_resident_bytes(
-                header,
-                scales,
-                biases,
-                candle_gen::quant::MLX_GROUP_SIZE,
+                header, scales, biases, group_size,
             )?,
             None if header.is_float() => header.materialized_bytes(width)?,
             None => header.data_bytes,
         };
         sum.checked_add(bytes)
-            .ok_or_else(|| gen_core::Error::Msg("sdxl: PiD tensor byte sum overflow".into()))
+            .ok_or_else(|| gen_core::Error::Msg("sdxl: packed tensor byte sum overflow".into()))
     })
 }
 
@@ -1157,6 +1189,90 @@ fn build_contract(
 
 pub fn provider_contract_for_spec(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
     Ok(SdxlArtifactSeal::capture(spec)?.contract)
+}
+
+/// Resident bytes of an SDXL ControlNet using the same dense source selection as its loader.
+/// Candle folds each learned Linear to the native GGML tier; convolution/norm tensors stay f16
+/// and the folded projection's dense bias is retained in f32 by QLinear.
+pub fn controlnet_resident_bytes(
+    source: &WeightsSource,
+    quant: Option<Quant>,
+) -> gen_core::Result<u64> {
+    let path = crate::loaders::controlnet_weight_file(source).map_err(gen_core::Error::from)?;
+    let Some(quant) = quant else {
+        return filtered_tensor_bytes(&path, FLOAT_WIDTH, &|_| true);
+    };
+    let dtype = candle_gen::quant::ggml_dtype(quant)
+        .map_err(|error| gen_core::Error::Msg(error.to_string()))?;
+    let headers = gen_core::weightsmeta::safetensors_path_tensor_headers(&path)?;
+    let matrix_headers = headers.iter().filter(|header| {
+        header.is_float()
+            && candle_gen::logical_weights::standard_linear_weight(&header.name, &header.shape)
+    });
+    let matrices = matrix_headers
+        .map(|header| header.name.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    headers.iter().try_fold(0_u64, |sum, header| {
+        let bytes = if matrices.contains(header.name.as_str()) {
+            if !header.shape[1].is_multiple_of(dtype.block_size()) {
+                return Err(gen_core::Error::Unsupported(format!(
+                    "sdxl ControlNet projection {} cannot fold to {quant:?}",
+                    header.name
+                )));
+            }
+            (header.materialized_bytes(1)? / dtype.block_size() as u64)
+                .checked_mul(dtype.type_size() as u64)
+                .ok_or_else(|| {
+                    gen_core::Error::Msg("sdxl ControlNet packed byte count overflow".into())
+                })?
+        } else if header.is_float() {
+            let width = if header
+                .name
+                .strip_suffix(".bias")
+                .is_some_and(|base| matrices.contains(format!("{base}.weight").as_str()))
+            {
+                4
+            } else {
+                FLOAT_WIDTH
+            };
+            header.materialized_bytes(width)?
+        } else {
+            header.data_bytes
+        };
+        sum.checked_add(bytes)
+            .ok_or_else(|| gen_core::Error::Msg("sdxl ControlNet byte sum overflow".into()))
+    })
+}
+
+/// Resident conditioning and UNet bytes for the actual snapshot files used by the shared loaders.
+/// Packed affine sidecars are accounted for once, at Candle's resident GGML size.
+pub fn snapshot_backbone_resident_bytes(
+    root: &Path,
+    tier: MemoryNumericTier,
+) -> gen_core::Result<(u64, u64)> {
+    use crate::pipeline::{detect_packed_clip, detect_packed_unet, Clip};
+
+    let bytes = |source: Option<(PathBuf, usize)>| -> gen_core::Result<u64> {
+        let (path, group_size) = source.ok_or_else(|| {
+            gen_core::Error::Unsupported(
+                "sdxl: selected packed backbone has a dense component".into(),
+            )
+        })?;
+        packed_file_resident_bytes(&path, FLOAT_WIDTH, group_size)
+    };
+    if tier.quant.is_some() {
+        let unet = bytes(detect_packed_unet(root).map_err(gen_core::Error::from)?)?;
+        let clip_l = bytes(detect_packed_clip(root, &Clip::L).map_err(gen_core::Error::from)?)?;
+        let clip_g = bytes(detect_packed_clip(root, &Clip::BigG).map_err(gen_core::Error::from)?)?;
+        Ok((clip_l.saturating_add(clip_g), unet))
+    } else {
+        let [unet, clip_l, clip_g] = main_tensor_paths(root, false);
+        let dense = |path: &Path| filtered_tensor_bytes(path, FLOAT_WIDTH, &|_| true);
+        Ok((
+            dense(&clip_l)?.saturating_add(dense(&clip_g)?),
+            dense(&unet)?,
+        ))
+    }
 }
 
 pub fn resolved_numeric_tier(spec: &LoadSpec) -> gen_core::Result<MemoryNumericTier> {
@@ -1700,10 +1816,10 @@ mod tests {
         safetensors::serialize_to_file(vec![("x.weight".to_owned(), tensor)], None, path).unwrap();
     }
 
-    fn write_packed_tensor(path: &Path) {
-        let weight = Tensor::zeros((1,), DType::U32, &Device::Cpu).unwrap();
-        let scales = Tensor::zeros((1,), DType::F16, &Device::Cpu).unwrap();
-        let biases = Tensor::zeros((1,), DType::F16, &Device::Cpu).unwrap();
+    fn write_packed_tensor(path: &Path, bits: usize) {
+        let weight = Tensor::zeros((1, 2 * bits), DType::U32, &Device::Cpu).unwrap();
+        let scales = Tensor::zeros((1, 1), DType::F16, &Device::Cpu).unwrap();
+        let biases = Tensor::zeros((1, 1), DType::F16, &Device::Cpu).unwrap();
         safetensors::serialize_to_file(
             vec![
                 ("x.weight".to_owned(), weight),
@@ -2789,6 +2905,22 @@ mod tests {
     fn dense_receipt_rejects_config_and_tensor_forgery() {
         let temp = tempfile::tempdir().unwrap();
         let (spec, root) = dense_spec(&temp);
+        safetensors::serialize_to_file(
+            vec![
+                (
+                    "x.weight".to_owned(),
+                    Tensor::zeros((1,), DType::F16, &Device::Cpu).unwrap(),
+                ),
+                (
+                    "text_model.embeddings.position_ids".to_owned(),
+                    Tensor::zeros((1, 77), DType::I64, &Device::Cpu).unwrap(),
+                ),
+            ],
+            None,
+            &root.join("text_encoder/model.fp16.safetensors"),
+        )
+        .unwrap();
+        assert_eq!(resolved_numeric_tier(&spec).unwrap().quant, None);
         std::fs::write(
             root.join("unet/config.json"),
             br#"{"quantization":{"bits":4,"group_size":64}}"#,
@@ -2839,7 +2971,7 @@ mod tests {
                 ),
             ] {
                 std::fs::remove_file(root.join(dense)).unwrap();
-                write_packed_tensor(&root.join(packed));
+                write_packed_tensor(&root.join(packed), bits);
             }
             spec.weights = WeightsSource::Dir(root.clone());
             spec.quantize = Some(quant);

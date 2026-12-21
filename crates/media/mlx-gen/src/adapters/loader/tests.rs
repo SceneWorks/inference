@@ -901,6 +901,98 @@ impl AdaptableHost for BflHost {
     }
 }
 
+#[test]
+fn ordered_stamped_decomposed_lokr_then_dora_splits_fused_qkv() {
+    use gen_core::{adapter_routing::families, AdapterInstallPolicy, CanonicalAdapterRouting};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let lokr = scratch_file(&tmp, "ordered_decomposed_lokr.safetensors");
+    let metadata = HashMap::from([
+        ("networkType".to_string(), "lokr".to_string()),
+        ("alpha".to_string(), "1".to_string()),
+        ("rank".to_string(), "1".to_string()),
+    ]);
+    Array::save_safetensors(
+        vec![
+            (
+                "diffusion_model.double_blocks.0.img_attn.qkv.lokr_w1_a",
+                &Array::from_slice(&[1.0f32, 2.0, -1.0], &[3, 1]),
+            ),
+            (
+                "diffusion_model.double_blocks.0.img_attn.qkv.lokr_w1_b",
+                &Array::from_slice(&[1.0f32], &[1, 1]),
+            ),
+            (
+                "diffusion_model.double_blocks.0.img_attn.qkv.lokr_w2_a",
+                &Array::from_slice(&[1.0f32, 3.0], &[2, 1]),
+            ),
+            (
+                "diffusion_model.double_blocks.0.img_attn.qkv.lokr_w2_b",
+                &Array::from_slice(&[1.0f32, 2.0, 2.0], &[1, 3]),
+            ),
+        ],
+        Some(&metadata),
+        &lokr,
+    )
+    .unwrap();
+    let dora = save_one(
+        &tmp,
+        "ordered_dora.safetensors",
+        vec![
+            (
+                "transformer_blocks.0.attn.to_q.lora_down.weight",
+                &Array::from_slice(&[0.0f32; 3], &[1, 3]),
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.lora_up.weight",
+                &Array::from_slice(&[0.0f32; 2], &[2, 1]),
+            ),
+            (
+                "transformer_blocks.0.attn.to_q.lora_magnitude_vector",
+                &Array::from_slice(&[6.0f32, 9.0], &[2]),
+            ),
+        ],
+    );
+    let surface = AdapterSurface::lora_and_lokr(AdapterInstallPolicy::FusedMerge).with_routing(
+        CanonicalAdapterRouting::new(
+            "flux2-test",
+            "transformer",
+            families::flux2_mlx_alias_table(),
+            false,
+        ),
+    );
+    let specs = [
+        AdapterSpec::new(lokr, 1.0, AdapterKind::Lokr),
+        AdapterSpec::new(dora, 1.0, AdapterKind::Lora),
+    ];
+    let mut host = BflHost::new();
+    let (plan, report) =
+        apply_adapters_with_policy(&mut host, &surface, "flux2_klein_9b", &specs, false).unwrap();
+    assert!(plan.ordered_fold.requires_strict_order);
+    assert_eq!(report.applied, 4);
+    for (name, expected) in [
+        ("to_q", [2.0f32, 4.0, 4.0, 3.0, 6.0, 6.0]),
+        ("to_k", [2.0, 4.0, 4.0, 6.0, 12.0, 12.0]),
+        ("to_v", [-1.0, -2.0, -2.0, -3.0, -6.0, -6.0]),
+    ] {
+        let linear = &host.mods[&format!("transformer_blocks.0.attn.{name}")];
+        assert!(linear.adapters().is_empty());
+        let (weight, _) = linear.dense_weight().unwrap();
+        assert!(
+            all_close(
+                weight,
+                Array::from_slice(&expected, &[2, 3]),
+                1e-5,
+                1e-5,
+                false
+            )
+            .unwrap()
+            .item::<bool>(),
+            "incorrect ordered fold for {name}"
+        );
+    }
+}
+
 /// A `networkType=lokr` file in BFL/ComfyUI fused naming (`diffusion_model.…img_attn.qkv` fused,
 /// `…img_attn.proj` renamed) must apply onto a FLUX-shaped host: the fused qkv delta is rebuilt at
 /// `[6,3]` and row-sliced into `to_q/to_k/to_v`, and the proj rename lands whole on `to_out`. Before

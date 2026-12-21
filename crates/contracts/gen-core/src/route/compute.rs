@@ -10,7 +10,134 @@ use crate::generator::{
 };
 use crate::runtime::Quant;
 
+use super::memory_derive::{
+    RouteBlockStackMemorySpec, RouteMemoryDerivationMode, RouteWindowOverlayPolicy,
+    RouteWindowSequentialOffload,
+};
 use super::types::{RenderPlanScope, RouteRecord};
+
+fn has_block_residency_surface(record: &RouteRecord, stack: RouteBlockStackMemorySpec) -> bool {
+    // A marker describes a potentially valid artifact, not every installed snapshot. Check the
+    // remaining load prerequisites without assuming that the marker exists on this host.
+    let marker_variant = if let RouteBlockStackMemorySpec::StreamableWhenMarkerFile {
+        window_sizes,
+        components,
+        requires_deferred_materialization,
+        requires_sequential_offload,
+        require_streamable_weight_plan,
+        overlay_policy,
+        dense_only,
+        ..
+    } = stack
+    {
+        let mut route = record.clone();
+        route
+            .structure
+            .memory_contract
+            .as_mut()
+            .expect("declared contract")
+            .block_stack = RouteBlockStackMemorySpec::Streamable {
+            window_sizes,
+            components,
+            requires_deferred_materialization,
+            requires_sequential_offload,
+            require_streamable_weight_plan,
+            overlay_policy,
+            withheld_reason: None,
+            dense_only,
+        };
+        Some(route)
+    } else {
+        None
+    };
+    let route = marker_variant.as_ref().unwrap_or(record);
+    route
+        .memory_contract_surface_specs()
+        .is_some_and(|surfaces| {
+            surfaces.into_iter().any(|surface| {
+                route
+                    .derive_memory_contract(
+                        &surface.spec,
+                        RouteMemoryDerivationMode::WeightsFree {
+                            resolved_tier: Some(surface.selector.tier),
+                        },
+                    )
+                    .is_ok_and(|contract| {
+                        contract
+                            .capability(crate::MemoryStrategy::BoundedTransformerResidency)
+                            .is_some_and(|capability| {
+                                capability.support == crate::MemoryStrategySupport::Implemented
+                            })
+                    })
+            })
+        })
+}
+
+fn block_residency_conditions(stack: RouteBlockStackMemorySpec) -> Vec<String> {
+    let mut conditions = vec!["reopenable checkpoint directory".to_string()];
+    let (deferred, offload, overlay, dense) = match stack {
+        RouteBlockStackMemorySpec::Streamable {
+            requires_deferred_materialization,
+            requires_sequential_offload,
+            overlay_policy,
+            dense_only,
+            ..
+        } => (
+            requires_deferred_materialization,
+            requires_sequential_offload,
+            overlay_policy,
+            dense_only,
+        ),
+        RouteBlockStackMemorySpec::StreamableWhenMarkerFile {
+            marker,
+            requires_deferred_materialization,
+            requires_sequential_offload,
+            overlay_policy,
+            dense_only,
+            ..
+        } => {
+            conditions.push(format!("checkpoint directory contains {marker}"));
+            (
+                requires_deferred_materialization,
+                requires_sequential_offload,
+                overlay_policy,
+                dense_only,
+            )
+        }
+        _ => return Vec::new(),
+    };
+    if deferred {
+        conditions.push("deferred materialization".into());
+    }
+    match offload {
+        RouteWindowSequentialOffload::None => {}
+        RouteWindowSequentialOffload::PolicyOnly => {
+            conditions.push("sequential offload policy".into())
+        }
+        RouteWindowSequentialOffload::StagedSequential => {
+            conditions.push("staged residency with sequential offload policy".into())
+        }
+    }
+    match overlay {
+        RouteWindowOverlayPolicy::AllowAny => {}
+        RouteWindowOverlayPolicy::DisallowRuntimeAdapters => {
+            conditions.push("no runtime adapters".into())
+        }
+        RouteWindowOverlayPolicy::DisallowAllOverlays => {
+            conditions.push("no runtime overlays".into())
+        }
+        RouteWindowOverlayPolicy::ControlOnly => {
+            conditions.push("a control checkpoint with no unrelated overlays".into())
+        }
+        RouteWindowOverlayPolicy::AllowSingleControlOrIpNoAdapters => conditions.push(
+            "at most one optional control or IP adapter overlay and no unrelated adapters".into(),
+        ),
+    }
+    if dense {
+        conditions.push("dense weight tier".into());
+    }
+    conditions
+}
 
 impl RouteRecord {
     /// Compute [`Capabilities`] purely from this route's primary declarations (`REG-2`, `AP5`).
@@ -165,7 +292,7 @@ impl RouteRecord {
         let supports_bounded_attention = has_bounded_attention_strategy
             || (!matches!(self.modality, Modality::Audio | Modality::Vector)
                 && !matches!(s.denoiser, super::types::ModelBinding::NonDiffusion { .. }));
-        let streamable_block_count = s.weight_plan.plan.as_ref().and_then(|plan| {
+        let indexed_streamable_count = s.weight_plan.plan.as_ref().and_then(|plan| {
             plan.components
                 .iter()
                 .filter_map(|component| match component.block_layout {
@@ -178,6 +305,75 @@ impl RouteRecord {
                 })
                 .max()
         });
+        // The actual route memory contract can use a separately owned stack (e.g. an
+        // SDXL UNet's named groups). Its explicit support and window domain take precedence
+        // over the legacy indexed WeightPlan hint. Request-specific prerequisites still belong
+        // to memory-contract derivation/admission.
+        let (
+            streamable_block_count,
+            block_residency_windows,
+            block_residency_unavailable_reason,
+            block_residency_conditions,
+        ) = match s.memory_contract.as_ref() {
+            None => (indexed_streamable_count, None, None, Vec::new()),
+            Some(memory) if memory.resident_only => {
+                (None, None, Some("route is resident-only"), Vec::new())
+            }
+            Some(memory) => match memory.block_stack {
+                RouteBlockStackMemorySpec::Streamable {
+                    withheld_reason: Some(reason),
+                    ..
+                }
+                | RouteBlockStackMemorySpec::StructurallyNotApplicable(reason) => {
+                    (None, None, Some(reason), Vec::new())
+                }
+                RouteBlockStackMemorySpec::Streamable {
+                    window_sizes,
+                    require_streamable_weight_plan,
+                    ..
+                }
+                | RouteBlockStackMemorySpec::StreamableWhenMarkerFile {
+                    window_sizes,
+                    require_streamable_weight_plan,
+                    ..
+                } => {
+                    if require_streamable_weight_plan && indexed_streamable_count.is_none() {
+                        (
+                            None,
+                            None,
+                            Some("route requires an indexed streamable WeightPlan"),
+                            Vec::new(),
+                        )
+                    } else if !has_block_residency_surface(self, memory.block_stack) {
+                        (
+                            None,
+                            None,
+                            Some("no declared load surface supports block residency"),
+                            Vec::new(),
+                        )
+                    } else {
+                        (
+                            window_sizes.iter().copied().max(),
+                            Some(window_sizes),
+                            None,
+                            block_residency_conditions(memory.block_stack),
+                        )
+                    }
+                }
+                RouteBlockStackMemorySpec::EagerOnly => (
+                    None,
+                    None,
+                    Some("route requires eager materialization"),
+                    Vec::new(),
+                ),
+                RouteBlockStackMemorySpec::Unsupported => (
+                    None,
+                    None,
+                    Some("route does not implement block residency"),
+                    Vec::new(),
+                ),
+            },
+        };
 
         let is_diffusion_route =
             !matches!(s.denoiser, super::types::ModelBinding::NonDiffusion { .. });
@@ -207,6 +403,9 @@ impl RouteRecord {
             tiling_law: s.latent_codec.tiling_law.copied(),
             supports_bounded_attention,
             streamable_block_count,
+            block_residency_windows,
+            block_residency_unavailable_reason,
+            block_residency_conditions,
         }
     }
 

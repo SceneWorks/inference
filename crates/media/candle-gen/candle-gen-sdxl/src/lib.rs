@@ -326,12 +326,14 @@ fn qualified_replay_route(
 }
 
 pub use memory_strategy::{
+    controlnet_resident_bytes,
     provider_contract_for_spec,
     resolved_numeric_tier,
     // Exported so the sibling providers that load *this* crate's vendored SDXL UNet + VAE
     // (candle-gen-instantid, sc-5491) publish the identical architecture axes at their own pinned
     // activation width rather than duplicating the geometry constants.
     sdxl_unet_family_architecture_facts,
+    snapshot_backbone_resident_bytes,
     SdxlArtifactSeal,
     SdxlSurface,
     REQUEST_EVIDENCE_REVISION,

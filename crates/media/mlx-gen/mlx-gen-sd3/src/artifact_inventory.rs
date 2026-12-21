@@ -98,12 +98,12 @@ fn turnkey_path_tier(provider_id: &str, root: &Path) -> Option<Option<Quant>> {
 /// converter writes into `transformer/config.json` (`mlx_gen::quant::write_quantized_config`) and
 /// cross-checked against the packed triples in the safetensors headers.
 ///
-/// Header-only: `safetensors_header_shapes` reads the JSON header and never the weight body, so this
+/// Header-only: the shared packed-bit validator reads the JSON header and never the weight body, so this
 /// costs a few KB of I/O against a 27-39 GB tree. Fails closed — a config that declares a packing the
 /// tensors do not carry, or packed tensors with no config, is not a tier this can name.
 fn packed_transformer_tier(root: &Path) -> Result<Option<Quant>> {
     let transformer = root.join("transformer");
-    let declared = match mlx_gen::gen_core::__model_input_reader!(
+    let config = match mlx_gen::gen_core::__model_input_reader!(
 std::fs::read_to_string(transformer.join("config.json")),
 "crates/media/mlx-gen/mlx-gen-sd3/src/artifact_inventory.rs::packed_transformer_tier::std::fs::read_to_string@4826",
 ArtifactInput,
@@ -116,11 +116,8 @@ transformer.join("config.json"),
                     "sd3 transformer config at {}: {error}",
                     transformer.display()
                 ))
-            })?
-            .get("quantization")
-            .and_then(|block| block.get("bits"))
-            .and_then(serde_json::Value::as_i64),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
         Err(error) => {
             return Err(Error::Msg(format!(
                 "sd3 transformer config at {}: {error}",
@@ -128,6 +125,10 @@ transformer.join("config.json"),
             )))
         }
     };
+    let marker = config.get("quantization");
+    let declared = marker
+        .and_then(|block| block.get("bits"))
+        .and_then(serde_json::Value::as_i64);
     let quant = match declared {
         None => None,
         Some(4) => Some(Quant::Q4),
@@ -138,22 +139,23 @@ transformer.join("config.json"),
             )))
         }
     };
-    let mut packed = false;
-    for name in visible_files(&transformer)? {
-        if Path::new(&name)
-            .extension()
-            .is_none_or(|extension| extension != "safetensors")
-        {
-            continue;
-        }
-        let headers = crate::convert::safetensors_header_shapes(&transformer.join(&name))?;
-        packed |= headers.keys().any(|key| key.ends_with(".scales"));
-    }
-    if packed != quant.is_some() {
+    let actual_bits = mlx_gen::quant::packed_bits_from_headers(&transformer)?;
+    if actual_bits.map(i64::from) != declared {
         return Err(Error::Unsupported(format!(
-            "sd3 transformer at {} declares quantization {declared:?} but its tensors are {}packed",
+            "sd3 transformer at {} declares quantization {declared:?} but its packed tensor headers report {actual_bits:?}",
             transformer.display(),
-            if packed { "" } else { "not " }
+        )));
+    }
+    if quant.is_some()
+        && marker
+            .and_then(|block| block.get("group_size"))
+            .and_then(serde_json::Value::as_i64)
+            != Some(i64::from(mlx_gen::quant::HEADER_PACKED_GROUP_SIZE))
+    {
+        return Err(Error::Unsupported(format!(
+            "sd3 transformer at {} must declare the converter's packed group size {}",
+            transformer.display(),
+            mlx_gen::quant::HEADER_PACKED_GROUP_SIZE,
         )));
     }
     Ok(quant)
@@ -583,6 +585,17 @@ pub(crate) fn stream_inventory(
 ) -> Result<Option<Sd3ArtifactInventory>> {
     if !crate::memory_strategy::structurally_streamable(spec) {
         return Ok(None);
+    }
+    // `Some(Q4/Q8)` may mean load-time quantization or the selected prepacked tier. Only the
+    // actual matching on-disk tier guarantees a bounded packed load; a dense/crossed/malformed
+    // source retains the historical non-streamed load instead of promising a window it cannot price.
+    if let Some(requested) = spec.quantize {
+        let WeightsSource::Dir(root) = &spec.weights else {
+            return Ok(None);
+        };
+        if !matches!(packed_transformer_tier(root), Ok(Some(on_disk)) if on_disk == requested) {
+            return Ok(None);
+        }
     }
     if let Some(exact) = calibrated_inventory(provider_id, spec)? {
         return Ok(Some(exact));

@@ -119,6 +119,7 @@ pub(crate) fn qwen3_vl_config(cfg: &Ideogram4TextEncoderConfig) -> ModelConfig {
         mla: None,
         yarn: None,
         mrope_section: None,
+        uniform_sliding: None,
         gemma4: None,
         stored_overrides: Default::default(),
     }

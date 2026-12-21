@@ -520,14 +520,22 @@ impl Sources {
         if imported.is_some() && selection.is_some_and(|mode| mode.is_full_fp32()) {
             return Err(Error::Unsupported(
                 "an imported MOSS transformer cannot run an FP32 acceleration mode: it would \
-                 replace or expand the imported weights; use turbo4_bf16, turbo8_bf16 or unmerged_bf16"
+                 replace or expand the imported weights; use turbo4_bf16, turbo8_bf16, dmd2_bf16 or \
+                 unmerged_bf16"
                     .into(),
             ));
         }
         let mode = selection.unwrap_or(MossImageAcceleration::Off);
         let full = mode.uses_replacement_transformer();
-        if variant == MossImageVariant::Base && mode != MossImageAcceleration::Off {
-            return Err(Error::Unsupported("MOSS DMD requires SFT".into()));
+        if variant == MossImageVariant::Base
+            && matches!(
+                mode,
+                MossImageAcceleration::Turbo4Bf16 | MossImageAcceleration::Turbo4Fp32
+            )
+        {
+            return Err(Error::Unsupported(
+                "MOSS four-step turbo requires SFT".into(),
+            ));
         }
         if moss_dmd_components(mode)
             .iter()
@@ -574,20 +582,12 @@ impl Sources {
                 DMD_TRANSFORMER_COMPONENT,
                 TURBO4_TRANSFORMER_COMPONENT,
                 TURBO4_LORA_COMPONENT,
+                DMD2_LORA_COMPONENT,
             ]
             .contains(&key.as_str())
             {
                 return Err(Error::Unsupported(format!("unknown MOSS component {key}")));
             }
-        }
-        if variant == MossImageVariant::Base
-            && spec.components.keys().any(|id| {
-                id != "checkpoint-transformer"
-                    && id != MOSS_SHARED_SNAPSHOT_COMPONENT
-                    && id != mlx_gen::gen_core::moss_image_edit::EDIT_COMPONENT
-            })
-        {
-            return Err(Error::Unsupported("Base cannot load SFT-only DMD components; use the exact SFT parent for optional acceleration".into()));
         }
         let root = dir(&spec.weights)?;
         let shared = match spec.components.get(MOSS_SHARED_SNAPSHOT_COMPONENT) {
@@ -661,7 +661,8 @@ impl Sources {
             )?;
         }
         let mut optional = Vec::new();
-        let lora = mode.unmerged_lora().map(|lora| {
+        let (dmd_repository, dmd_revision) = variant.dmd_source();
+        let lora = mode.unmerged_lora(variant).map(|lora| {
             (
                 lora.component,
                 (lora.repository, lora.revision, lora.relative_path),
@@ -671,12 +672,12 @@ impl Sources {
         for (id, (repository, revision, file), role) in lora.into_iter().chain([
             (
                 DMD_TIME_COMPONENT,
-                (DMD_REPO, DMD_REVISION, "time_embedding.safetensors"),
+                (dmd_repository, dmd_revision, "time_embedding.safetensors"),
                 MossImageAssetRole::DmdTime,
             ),
             (
                 DMD_DATASPACE_COMPONENT,
-                (DMD_REPO, DMD_REVISION, "dataspace.safetensors"),
+                (dmd_repository, dmd_revision, "dataspace.safetensors"),
                 MossImageAssetRole::DmdDataspace,
             ),
         ]) {
@@ -706,15 +707,15 @@ impl Sources {
             } else {
                 path
             };
+            let (repository, revision) = mode.transformer_source(variant);
             for asset in MOSS_IMAGE_ASSETS.iter().filter(|a| {
-                a.repository == mode.transformer_source().0
-                    && a.relative_path.starts_with("transformer/")
+                a.repository == repository && a.relative_path.starts_with("transformer/")
             }) {
                 optional.push(Asset::capture_with_check(
                     spec,
                     root.join(asset.relative_path),
-                    mode.transformer_source().0,
-                    mode.transformer_source().1,
+                    repository,
+                    revision,
                     asset.relative_path,
                     MossImageAssetRole::Transformer,
                     check,
@@ -839,7 +840,7 @@ impl Sources {
                 .optional
                 .iter()
                 .filter(|a| match *id {
-                    DMD_LORA_COMPONENT | TURBO4_LORA_COMPONENT => {
+                    DMD_LORA_COMPONENT | TURBO4_LORA_COMPONENT | DMD2_LORA_COMPONENT => {
                         a.role == MossImageAssetRole::DmdLora
                     }
                     DMD_TIME_COMPONENT => a.role == MossImageAssetRole::DmdTime,
@@ -948,7 +949,7 @@ impl Sources {
         weights.materialize_accessed()?;
         weights.remove_accessed();
         let legacy_dmd = mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
-        if mode.unmerged_lora().is_some() {
+        if mode.applies_unmerged_lora() {
             let lora = read_weights(
                 assets
                     .iter()
@@ -957,7 +958,7 @@ impl Sources {
                 |_| true,
                 cancel,
             )?;
-            if lora.len() != 756 {
+            if lora.len() != unmerged_lora_shapes(mode).len() {
                 return Err(Error::Unsupported(
                     "incomplete/extra MOSS distillation LoRA tensors".into(),
                 ));
@@ -983,6 +984,8 @@ impl Sources {
                         "unconsumed MOSS time replacement tensors".into(),
                     ));
                 }
+            } else if mode == MossImageAcceleration::Dmd2Bf16 {
+                model.install_peft_lora(&lora, &DMD2_TRUNK_MODULES)?;
             } else {
                 model.install_distillation_lora(&lora, 128, mode.rounds_lora_residual())?;
             }
@@ -1004,7 +1007,7 @@ impl Sources {
         window_size: usize,
         cancel: &CancelFlag,
     ) -> Result<Transformer> {
-        if mode.unmerged_lora().is_some()
+        if mode.applies_unmerged_lora()
             || mode == MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16)
         {
             return Err(Error::Unsupported(
@@ -1086,6 +1089,7 @@ pub(crate) fn read_weights<'a>(
         let meta = CheckpointMeta::from_bytes(bytes)?;
         declarations.extend(meta.metadata("_quantization_metadata").map(str::to_owned));
         let expected = match asset.role {
+            MossImageAssetRole::DmdLora if asset.repo == DMD2_REPO => Some(dmd2_lora_shapes()),
             MossImageAssetRole::DmdLora => Some(dmd_lora_shapes()),
             MossImageAssetRole::DmdTime => Some(dmd_replacement_shapes()),
             MossImageAssetRole::DmdDataspace => Some(
@@ -1230,19 +1234,38 @@ mod cpu_tests {
             DMD_LORA_COMPONENT.into(),
             WeightsSource::File(tmp.path().join("dmd.safetensors")),
         );
+        // An installed acceleration package passes the component check on Base too.
+        let mut checks = 0;
         let error = Sources::prepare_inner(
             MossImageVariant::Base,
             &spec,
             Some(MossImageAcceleration::Off),
+            &mut || {
+                checks += 1;
+                if checks == 2 {
+                    Err(mlx_gen::gen_core::Error::Unsupported(
+                        "reached-source-preparation".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("reached-source-preparation"), "{error}");
+        // The four-step package was distilled on SFT.
+        let error = Sources::prepare_inner(
+            MossImageVariant::Base,
+            &spec,
+            Some(MossImageAcceleration::Turbo4Bf16),
             &mut || Ok(()),
         )
         .err()
         .unwrap()
         .to_string();
-        assert!(
-            error.contains("Base cannot load SFT-only DMD components"),
-            "{error}"
-        );
+        assert!(error.contains("four-step turbo requires SFT"), "{error}");
     }
 
     fn header_fixture() -> Vec<u8> {

@@ -98,6 +98,7 @@ pub(crate) fn route_instantid() -> RouteRecord {
             },
             weight_plan: gen_core::WeightPlanDeclaration {
                 source_kind: gen_core::WeightSourceKind::SnapshotDirectory,
+                supported_quants: &[gen_core::Quant::Q4, gen_core::Quant::Q8],
                 required_components: REQUIRED_COMPONENTS,
                 requires_identity_overlay: true,
                 requires_control_overlay: true,
@@ -159,8 +160,8 @@ impl Generator for InstantIdGenerator {
         context: &gen_core::MemoryRunContext,
     ) -> gen_core::MemorySafetyDecision {
         match &self.memory {
-            Some((contract, _, identity)) => {
-                crate::memory_strategy::safety_check(contract, identity, context)
+            Some((contract, tier, identity)) => {
+                crate::memory_strategy::safety_check(contract, *tier, identity, context)
             }
             None if context.selection.strategy == gen_core::MemoryStrategy::Resident
                 && !self.model.borrow().is_staged_residency() =>
@@ -405,6 +406,15 @@ fn resolve_instantid_paths(
 
 pub fn load_instantid(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     let (paths, face_dir) = resolve_instantid_paths(spec)?;
+    if let Some(quant) = spec.quantize {
+        let tier = crate::memory_strategy::resolved_backbone_tier(&paths.sdxl_base)?;
+        if tier.quant != Some(quant) {
+            return Err(gen_core::Error::Unsupported(format!(
+                "InstantID requested {quant:?} but the snapshot declares {:?}",
+                tier.quant
+            )));
+        }
+    }
     let mut model = if spec.offload_policy.is_sequential() {
         InstantId::load_staged(&paths)
     } else if spec.load_shape == gen_core::LoadShape::DeferredMaterialization {
@@ -454,6 +464,11 @@ pub fn load_instantid_with_memory_context(
     validate_registered_memory_identity(spec, &identity)?;
     let (paths, face_dir) = resolve_instantid_paths(spec)?;
     let tier = context.selection.tier;
+    if spec.quantize.is_some() && spec.quantize != tier.quant {
+        return Err(gen_core::Error::Unsupported(
+            "InstantID load quant does not match the admitted tier".into(),
+        ));
+    }
     let offload = if context.load_shape == gen_core::LoadShape::DeferredMaterialization
         || matches!(
             context.selection.strategy,

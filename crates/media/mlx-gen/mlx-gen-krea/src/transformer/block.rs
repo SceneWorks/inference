@@ -13,7 +13,8 @@ use mlx_rs::{Array, Dtype};
 
 use mlx_gen::adapters::{prefixed_paths, AdaptableHost, AdaptableLinear};
 use mlx_gen::attention::{
-    sdpa_budgeted_bhsd, AttentionOp, AttentionPlan, AttnInputs, AttnMask, AttnPolicy, AttnScale,
+    sdpa_budgeted_bhsd, AttentionBudget, AttentionChunkAxis, AttentionOp, AttentionPlan,
+    AttnInputs, AttnMask, AttnPolicy, AttnScale, CONSTRAINED_ATTN_SCORES_BUDGET,
 };
 use mlx_gen::gen_core::nag::AttnNag;
 use mlx_gen::gen_core::phase::PhaseAdapterScale;
@@ -107,13 +108,44 @@ pub struct GatedAttention {
     head_dim: i32,
     scale: f32,
     /// SDPA-segment gradient checkpointing (sc-7577, training only; the z-image / Lens pattern). When
-    /// `true`, the fused `scaled_dot_product_attention` runs inside an `mlx::checkpoint` so its backward
-    /// recomputes the attention rather than retaining the `[heads, s, s]` probability matrix (the
-    /// dominant seq² term; MLX decomposes the fused SDPA to naive attention for the backward).
+    /// `true`, attention is recomputed in backward. Large score domains use the shared whole-head
+    /// recompute path, since the pinned Metal SDPA materializes scores in its training backward.
     /// Numerically identical; off in every inference path (default `false`), set by the trainer via
     /// [`Self::set_sdpa_checkpoint`] — which turns it OFF when whole-block checkpointing already covers
     /// the recompute.
     sdpa_checkpoint: bool,
+}
+
+fn checkpointed_training_attention(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    scale: f32,
+    plan: AttentionPlan<'_>,
+) -> Result<Array> {
+    let shape = q.shape();
+    let chunks = plan.budget.head_chunks(
+        shape[0] as u64,
+        shape[1] as u64,
+        shape[2] as u64,
+        k.shape()[2] as u64,
+    );
+    if chunks.chunks_heads() {
+        return AttentionOp::attend_bhsd(
+            q,
+            k,
+            v,
+            scale,
+            AttnMask::None,
+            AttnPolicy::dense()
+                .with_plan(plan)
+                .with_chunk_axis(AttentionChunkAxis::HeadsRecomputed),
+        );
+    }
+    let groups = q.shape()[1] / k.shape()[1];
+    let k = mlx_gen::qkv::repeat_kv(k, groups, mlx_gen::qkv::RotationAxes::HeadMajor)?;
+    let v = mlx_gen::qkv::repeat_kv(v, groups, mlx_gen::qkv::RotationAxes::HeadMajor)?;
+    AttentionOp::attend_checkpointed(q, &k, &v, scale, AttnMask::None, true)
 }
 
 impl GatedAttention {
@@ -246,8 +278,13 @@ impl GatedAttention {
         };
 
         let groups = self.heads / self.kv_heads;
-        let k = repeat_kv(&k, groups)?;
-        let v = repeat_kv(&v, groups)?;
+        // Retain native grouped KV for the existing dense training attention checkpoint.
+        // Ordinary inference, PAG and NAG preserve their prior explicitly expanded layout.
+        let (k, v) = if self.sdpa_checkpoint && nag.is_none() && perturb_after_prefix.is_none() {
+            (k, v)
+        } else {
+            (repeat_kv(&k, groups)?, repeat_kv(&v, groups)?)
+        };
 
         let q = q.transpose_axes(&[0, 2, 1, 3])?; // [b, heads, s, hd]
         let k = k.transpose_axes(&[0, 2, 1, 3])?;
@@ -265,7 +302,17 @@ impl GatedAttention {
         } else if let Some(prefix_len) = perturb_after_prefix {
             pag_attention_bhsd(&q, &k, &v, self.scale, prefix_len, attention)?
         } else if self.sdpa_checkpoint {
-            AttentionOp::attend_checkpointed(&q, &k, &v, self.scale, AttnMask::None, true)?
+            let plan = AttentionPlan {
+                budget: AttentionBudget::from_score_elements(
+                    attention
+                        .budget
+                        .max_score_elements()
+                        .min(CONSTRAINED_ATTN_SCORES_BUDGET),
+                    false,
+                ),
+                cancel: attention.cancel,
+            };
+            checkpointed_training_attention(&q, &k, &v, self.scale, plan)?
         } else {
             sdpa_budgeted_bhsd(&q, &k, &v, self.scale, None, attention)?
         };
@@ -505,6 +552,7 @@ impl AdaptableHost for TextFusionBlock {
 #[derive(Clone)]
 pub struct SingleStreamBlock {
     scale_shift_table: Array, // [1, 1, 6·hidden]
+    native_training_modulation: bool,
     prenorm: RmsScale,
     postnorm: RmsScale,
     attn: GatedAttention,
@@ -562,6 +610,7 @@ impl SingleStreamBlock {
             .reshape(&[1, 1, 6 * hidden])?;
         Ok(Self {
             scale_shift_table: sst,
+            native_training_modulation: false,
             prenorm: RmsScale::from_weights(w, &join(prefix, "norm1.weight"), eps)?,
             postnorm: RmsScale::from_weights(w, &join(prefix, "norm2.weight"), eps)?,
             attn: GatedAttention::from_weights(
@@ -645,7 +694,12 @@ impl SingleStreamBlock {
         let (prescale, preshift, pregate) = (&m[0], &m[1], &m[2]);
         let (postscale, postshift, postgate) = (&m[3], &m[4], &m[5]);
 
-        let pre = mlx_gen::nn::modulate(&self.prenorm.forward(x)?, prescale, preshift, false)?;
+        let pre = mlx_gen::nn::modulate(
+            &self.prenorm.forward(x)?,
+            prescale,
+            preshift,
+            self.native_training_modulation,
+        )?;
         let attn = self.attn.forward_guided(
             &pre,
             Some((cos, sin)),
@@ -656,7 +710,12 @@ impl SingleStreamBlock {
         )?;
         let x = mlx_gen::nn::gated(x, pregate, &attn)?;
 
-        let post = mlx_gen::nn::modulate(&self.postnorm.forward(&x)?, postscale, postshift, false)?;
+        let post = mlx_gen::nn::modulate(
+            &self.postnorm.forward(&x)?,
+            postscale,
+            postshift,
+            self.native_training_modulation,
+        )?;
         let mlp = self.mlp.forward_with_phase(&post, adapters)?;
         mlx_gen::nn::gated(&x, postgate, &mlp)
     }
@@ -676,6 +735,12 @@ impl SingleStreamBlock {
 
     pub fn set_sdpa_checkpoint(&mut self, on: bool) {
         self.attn.set_sdpa_checkpoint(on);
+    }
+
+    /// Match Krea's reference Python scalar promotion for the explicit training compute dtype.
+    /// A strong f32 tensor literal would promote every bf16 block activation and matmul.
+    pub(crate) fn set_native_training_modulation(&mut self, on: bool) {
+        self.native_training_modulation = on;
     }
 
     pub fn cast_weights(&mut self, dtype: Dtype) -> Result<()> {
@@ -871,6 +936,118 @@ impl AdaptableHost for TextFusionTransformer {
 mod tests {
     use super::*;
     use mlx_rs::ops::concatenate_axis;
+
+    #[test]
+    fn bf16_modulation_does_not_require_fp32_activation_promotion() {
+        use mlx_gen::OpModeGuard;
+        let _mode = OpModeGuard::enter(mlx_gen::OpMode::Composable);
+        let x = Array::from_slice(&[0.5f32, -0.75], &[1, 1, 2])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let scale = Array::from_slice(&[0.25f32, -0.125], &[1, 1, 2])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let shift = Array::from_slice(&[0.125f32, 0.25], &[1, 1, 2])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let legacy = mlx_gen::nn::modulate(&x, &scale, &shift, false).unwrap();
+        let native = mlx_gen::nn::modulate(&x, &scale, &shift, true).unwrap();
+        assert_eq!(legacy.dtype(), Dtype::Float32);
+        assert_eq!(native.dtype(), Dtype::Bfloat16);
+        let weight = Array::from_slice(&[1.0f32, 0.0, 0.0, 1.0], &[2, 2])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        assert_eq!(
+            mlx_rs::ops::matmul(&legacy, &weight).unwrap().dtype(),
+            Dtype::Float32
+        );
+        assert_eq!(
+            mlx_rs::ops::matmul(&native, &weight).unwrap().dtype(),
+            Dtype::Bfloat16
+        );
+        let expected = Array::from_slice(&[0.75f32, -0.40625], &[1, 1, 2]);
+        let actual = native.as_dtype(Dtype::Float32).unwrap();
+        assert_eq!(
+            actual
+                .subtract(&expected)
+                .unwrap()
+                .abs()
+                .unwrap()
+                .max(None)
+                .unwrap()
+                .item::<f32>(),
+            0.0
+        );
+    }
+
+    #[test]
+    fn dense_training_attention_head_chunks_preserve_values_and_gradients() {
+        // Two complete heads per call. The MHA case has a one-head final chunk;
+        // the GQA case splits a three-query-head group across chunk boundaries.
+        let plan = AttentionPlan::budgeted(AttentionBudget::from_score_elements(162, false));
+        for (q_heads, kv_heads) in [(5, 5), (6, 2)] {
+            let inputs = [(3, q_heads), (7, kv_heads), (11, kv_heads), (13, q_heads)].map(
+                |(seed, heads)| {
+                    let data: Vec<f32> = (0..heads * 9 * 8)
+                        .map(|i| (((i * seed + 5) % 37) as f32 - 18.0) / 19.0)
+                        .collect();
+                    Array::from_slice(&data, &[1, heads, 9, 8])
+                },
+            );
+            for (dtype, tolerance) in [(Dtype::Float32, 1e-5), (Dtype::Bfloat16, 0.02)] {
+                let arrays = inputs.each_ref().map(|a| a.as_dtype(dtype).unwrap());
+                let primals = &arrays[..3];
+                let cotangents = &arrays[3..];
+                let (full, full_grads) = mlx_rs::transforms::vjp(
+                    |xs| {
+                        vec![checkpointed_training_attention(
+                            &xs[0],
+                            &xs[1],
+                            &xs[2],
+                            0.25,
+                            AttentionPlan::UNBOUNDED,
+                        )
+                        .unwrap()]
+                    },
+                    primals,
+                    cotangents,
+                )
+                .unwrap();
+                let (chunked, chunked_grads) = mlx_rs::transforms::vjp(
+                    |xs| {
+                        vec![
+                            checkpointed_training_attention(&xs[0], &xs[1], &xs[2], 0.25, plan)
+                                .unwrap(),
+                        ]
+                    },
+                    primals,
+                    cotangents,
+                )
+                .unwrap();
+                for (index, (a, b)) in full
+                    .iter()
+                    .chain(&full_grads)
+                    .zip(chunked.iter().chain(&chunked_grads))
+                    .enumerate()
+                {
+                    let a = a.as_dtype(Dtype::Float32).unwrap();
+                    let b = b.as_dtype(Dtype::Float32).unwrap();
+                    let diff = a
+                        .subtract(&b)
+                        .unwrap()
+                        .abs()
+                        .unwrap()
+                        .max(None)
+                        .unwrap()
+                        .item::<f32>();
+                    assert!(
+                    diff <= tolerance,
+                    "{dtype:?} {q_heads}Q/{kv_heads}KV attention output/gradient index {index} max diff {diff}"
+                );
+                }
+            }
+        }
+    }
 
     /// A dense `[out, in]` weight at `key` (values irrelevant — these tests route by shape, never
     /// forward), so each projection gets a distinct `out` dim we can match on.

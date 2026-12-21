@@ -50,7 +50,9 @@ CPU_MODEL_TESTS = {
         'tests::training_contract_tests::committed_mlx_cpu_adapters_generate_portably',
         'tests::training_contract_tests::cpu_production_graph_four_cases_checkpoint_gradients_updates_and_strict_reload',
         'tests::training_contract_tests::external_prefixed_bf16_lora_loads_as_is_on_both_checkpoints',
+        'tests::training_contract_tests::peft_distillation_lora_attaches_to_blocks_and_trunk',
         'tests::training_contract_tests::periodic_and_final_exports_preserve_request_trigger_words',
+        'tests::training_contract_tests::published_adapter_layouts_match_the_equivalent_projection_loras',
         'tests::training_contract_tests::strict_adapter_rejects_orphans_crossed_axes_nonfinite_and_derived_overflow',
         'tests::training_contract_tests::strict_application_rejects_unscaled_intermediate_overflow_before_success',
         'tests::training_contract_tests::structured_lokr_matches_independent_f64_kronecker_for_both_orders_and_decompositions',
@@ -193,8 +195,8 @@ def mutations(backend: str) -> list[dict]:
         result.extend([
             {"id": "native-lora-global-alpha-fallback",
              "path": "crates/media/mlx-gen/mlx-gen-moss-image/src/adapters.rs",
-             "old": "                    let alpha = contract::external_lora_alpha(\n                        tensor_alpha,\n                        fallback_alpha,\n                        a.shape()[0] as f32,\n                    )?;",
-             "new": "                    let alpha = contract::external_lora_alpha(\n                        tensor_alpha,\n                        None,\n                        a.shape()[0] as f32,\n                    )?;",
+             "old": "                    } else {\n                        global_alpha\n                    };",
+             "new": "                    } else {\n                        a.shape()[0] as f32\n                    };",
              "test": "transformer::review_structured_math_tests::real_loader_uses_nondefault_rank_alpha_and_user_strength_on_the_projection",
              "panic": "native LoRA global alpha fallback/target precedence differs from Candle parity oracle"},  # dev-host: allow-path not a path: the exact panic text the Rust mutation oracle asserts
             {"id": "bf16-o-only-attention-output-dtype",

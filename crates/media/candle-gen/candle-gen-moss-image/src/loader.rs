@@ -248,13 +248,15 @@ fn component_file(
 }
 #[cfg(test)]
 fn transformer_config(
+    variant: MossImageVariant,
     selection: Option<MossImageAcceleration>,
     spec: &LoadSpec,
     ordinary: &[Asset],
 ) -> gen_core::Result<MossImageConfig> {
-    transformer_config_with_check(selection, spec, ordinary, &mut || Ok(()))
+    transformer_config_with_check(variant, selection, spec, ordinary, &mut || Ok(()))
 }
 fn transformer_config_with_check(
+    variant: MossImageVariant,
     selection: Option<MossImageAcceleration>,
     spec: &LoadSpec,
     ordinary: &[Asset],
@@ -276,7 +278,7 @@ fn transformer_config_with_check(
         } else {
             dir.join("transformer/config.json")
         };
-        let (repository, revision) = mode.transformer_source();
+        let (repository, revision) = mode.transformer_source(variant);
         MossImageConfig::from_json(
             &Asset::new_with_check(
                 spec,
@@ -405,7 +407,8 @@ impl Sources {
         if imported.is_some() && selection.is_some_and(|mode| mode.is_full_fp32()) {
             return Err(gen_core::Error::Unsupported(
                 "an imported MOSS transformer cannot run an FP32 acceleration mode: it would \
-                 replace or expand the imported weights; use turbo4_bf16, turbo8_bf16 or unmerged_bf16"
+                 replace or expand the imported weights; use turbo4_bf16, turbo8_bf16, dmd2_bf16 or \
+                 unmerged_bf16"
                     .into(),
             ));
         }
@@ -418,8 +421,15 @@ impl Sources {
         {
             return Err(gen_core::Error::Unsupported("MOSS selected DMD closure missing; provision frozen DMD assets for explicit request".into()));
         }
-        if variant == MossImageVariant::Base && mode != MossImageAcceleration::Off {
-            return Err(gen_core::Error::Unsupported("MOSS DMD requires SFT".into()));
+        if variant == MossImageVariant::Base
+            && matches!(
+                mode,
+                MossImageAcceleration::Turbo4Bf16 | MossImageAcceleration::Turbo4Fp32
+            )
+        {
+            return Err(gen_core::Error::Unsupported(
+                "MOSS four-step turbo requires SFT".into(),
+            ));
         }
         if spec.precision != gen_core::Precision::Bf16
             || spec.quantize.is_some()
@@ -445,6 +455,7 @@ impl Sources {
             DMD_TRANSFORMER_COMPONENT,
             TURBO4_TRANSFORMER_COMPONENT,
             TURBO4_LORA_COMPONENT,
+            DMD2_LORA_COMPONENT,
         ];
         if spec
             .components
@@ -453,13 +464,6 @@ impl Sources {
         {
             return Err(gen_core::Error::Unsupported(
                 "unknown MOSS component".into(),
-            ));
-        }
-        if variant == MossImageVariant::Base
-            && spec.components.keys().any(|k| k.starts_with("moss-dmd-"))
-        {
-            return Err(gen_core::Error::Unsupported(
-                "MOSS DMD components require the exact SFT parent, not Base".into(),
             ));
         }
         let base = root(&spec.weights)?;
@@ -523,7 +527,7 @@ impl Sources {
                 )?);
             }
         }
-        let config = transformer_config_with_check(selection, spec, &ordinary, check)?;
+        let config = transformer_config_with_check(variant, selection, spec, &ordinary, check)?;
         let text_config = Qwen35Config::from_json(
             &ordinary
                 .iter()
@@ -577,11 +581,12 @@ impl Sources {
             }
         }
         let mut headers = validate_source_dtypes(&ordinary, check)?;
+        let (dmd_repository, dmd_revision) = variant.dmd_source();
         let data = if matches!(mode, MossImageAcceleration::Dmd(_)) {
             let data = component_file(
                 spec,
                 DMD_DATASPACE_COMPONENT,
-                (DMD_REPO, DMD_REVISION, "dataspace.safetensors"),
+                (dmd_repository, dmd_revision, "dataspace.safetensors"),
                 MossImageAssetRole::DmdDataspace,
                 check,
             )?;
@@ -590,7 +595,7 @@ impl Sources {
         } else {
             None
         };
-        let mixed = if let Some(source) = mode.unmerged_lora() {
+        let mixed = if let Some(source) = mode.unmerged_lora(variant) {
             let lora = component_file(
                 spec,
                 source.component,
@@ -598,18 +603,18 @@ impl Sources {
                 MossImageAssetRole::DmdLora,
                 check,
             )?;
-            validate_fp32(&lora, &dmd_lora_shapes(), check)?;
+            validate_frozen(&lora, &unmerged_lora_shapes(mode), check)?;
             let mut assets = vec![lora];
             // Only the data-space recurrence also replaces the time embedding.
             if let Some(data) = &data {
                 let time = component_file(
                     spec,
                     DMD_TIME_COMPONENT,
-                    (DMD_REPO, DMD_REVISION, "time_embedding.safetensors"),
+                    (dmd_repository, dmd_revision, "time_embedding.safetensors"),
                     MossImageAssetRole::DmdTime,
                     check,
                 )?;
-                validate_fp32(&time, &dmd_replacement_shapes(), check)?;
+                validate_frozen(&time, &dmd_replacement_shapes(), check)?;
                 assets.extend([time, data.clone()]);
             }
             Some(assets)
@@ -628,7 +633,7 @@ impl Sources {
                 p.join("transformer")
             };
             let mut assets = Vec::new();
-            let (repository, revision) = mode.transformer_source();
+            let (repository, revision) = mode.transformer_source(variant);
             for asset in MOSS_IMAGE_ASSETS.iter().filter(|a| {
                 a.repository == repository && a.relative_path.starts_with("transformer/")
             }) {
@@ -772,7 +777,7 @@ impl Sources {
         let mut a = self.ordinary.clone();
         match mode {
             MossImageAcceleration::Off=>(),
-            MossImageAcceleration::Turbo4Bf16 | MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 => a.extend(self.mixed.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS unmerged flow sampling requires its frozen LoRA".into()))?),
+            MossImageAcceleration::Turbo4Bf16 | MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 | MossImageAcceleration::Dmd2Bf16 => a.extend(self.mixed.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS unmerged flow sampling requires its frozen LoRA".into()))?),
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16)=>a.extend(self.mixed.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS unmerged_bf16 needs prepared moss-dmd-lora/time/dataspace; provision frozen DMD assets".into()))?),
             MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32) | MossImageAcceleration::Turbo4Fp32 =>{a.retain(|a|a.role!=MossImageAssetRole::Transformer);a.extend(self.full.clone().ok_or_else(||gen_core::Error::Unsupported("MOSS full_fp32 needs prepared published moss-dmd-transformer/dataspace; provision frozen full FP32 DMD assets".into()))?);}
         }
@@ -1071,12 +1076,13 @@ fn validate_source_dtypes(
         .filter(|a| a.relative.ends_with(".safetensors"))
     {
         check()?;
-        let expected =
-            if a.repo == DMD_REPO || a.repo == TURBO4_REPO || a.role == MossImageAssetRole::Vae {
-                weightsmeta::Dtype::F32
-            } else {
-                weightsmeta::Dtype::BF16
-            };
+        let expected = if [DMD_REPO, BASE_DMD_REPO, TURBO4_REPO].contains(&a.repo)
+            || a.role == MossImageAssetRole::Vae
+        {
+            weightsmeta::Dtype::F32
+        } else {
+            weightsmeta::Dtype::BF16
+        };
         let headers = asset_headers(a, check)?;
         if a.repo != IMPORTED_TRANSFORMER_REPOSITORY
             && headers.iter().any(|h| {
@@ -1094,7 +1100,7 @@ fn validate_source_dtypes(
     }
     Ok(result)
 }
-fn validate_fp32(
+fn validate_frozen(
     a: &Asset,
     expected: &BTreeMap<String, Vec<usize>>,
     check: &mut dyn FnMut() -> gen_core::Result<()>,
@@ -1158,7 +1164,7 @@ fn validate_fp32(
                 "MOSS actual validation bytes differ from approved identity".into(),
             ));
         }
-        validate_fp32_bytes_cancellable(&bytes, expected, reader.check)
+        validate_frozen_bytes_cancellable(&bytes, expected, reader.check)
     });
     check()?;
     result?;
@@ -1170,13 +1176,13 @@ fn validate_fp32(
 }
 
 #[cfg(test)]
-pub(crate) fn validate_fp32_bytes(
+pub(crate) fn validate_frozen_bytes(
     bytes: &[u8],
     expected: &BTreeMap<String, Vec<usize>>,
 ) -> gen_core::Result<()> {
-    validate_fp32_bytes_cancellable(bytes, expected, &mut || Ok(()))
+    validate_frozen_bytes_cancellable(bytes, expected, &mut || Ok(()))
 }
-fn validate_fp32_bytes_cancellable(
+fn validate_frozen_bytes_cancellable(
     bytes: &[u8],
     expected: &BTreeMap<String, Vec<usize>>,
     check: &mut dyn FnMut() -> gen_core::Result<()>,
@@ -1190,18 +1196,27 @@ fn validate_fp32_bytes_cancellable(
         ));
     }
     for (name, tensor) in tensors {
-        if format!("{:?}", tensor.dtype()) != "F32"
+        // The PEFT DMD2 LoRA is published in BF16; every other distillation tensor is FP32.
+        let (dtype, width) = if name.starts_with(PEFT_KEY_PREFIX) {
+            ("BF16", 2)
+        } else {
+            ("F32", 4)
+        };
+        if format!("{:?}", tensor.dtype()) != dtype
             || expected.get(&name).map(Vec::as_slice) != Some(tensor.shape())
         {
             return Err(gen_core::Error::Unsupported(format!(
                 "MOSS DMD dtype/shape/coverage mismatch {name}"
             )));
         }
-        for (index, bytes) in tensor.data().chunks_exact(4).enumerate() {
+        for (index, bytes) in tensor.data().chunks_exact(width).enumerate() {
             if index.is_multiple_of(16384) {
                 check()?;
             }
-            let value = f32::from_le_bytes(bytes.try_into().expect("four bytes"));
+            // BF16 is the upper half of an FP32.
+            let mut wide = [0; 4];
+            wide[4 - width..].copy_from_slice(bytes);
+            let value = f32::from_le_bytes(wide);
             if !value.is_finite() || (name.ends_with(".alpha") && value != 128.0) {
                 return Err(gen_core::Error::Unsupported(format!(
                     "MOSS nonfinite tensor or invalid rank-128 alpha {name}"
@@ -1216,7 +1231,7 @@ fn validate_dataspace(
     a: &Asset,
     check: &mut dyn FnMut() -> gen_core::Result<()>,
 ) -> gen_core::Result<()> {
-    validate_fp32(
+    validate_frozen(
         a,
         &[
             ("latent_mix.Q".into(), vec![128, 128]),
@@ -1706,7 +1721,9 @@ mod constructor_tests {
         }];
         let full = Some(MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32));
         assert_eq!(
-            transformer_config(full, &spec, &ordinary).unwrap().dim,
+            transformer_config(MossImageVariant::Sft, full, &spec, &ordinary)
+                .unwrap()
+                .dim,
             3072
         );
         for mode in [
@@ -1715,8 +1732,11 @@ mod constructor_tests {
             MossImageAcceleration::Turbo4Bf16,
             MossImageAcceleration::Turbo8Bf16,
             MossImageAcceleration::Turbo8Fp32,
+            MossImageAcceleration::Dmd2Bf16,
         ] {
-            assert!(transformer_config(Some(mode), &spec, &ordinary).is_err());
+            assert!(
+                transformer_config(MossImageVariant::Sft, Some(mode), &spec, &ordinary).is_err()
+            );
             assert_eq!(
                 snapshot_files(Some(mode))
                     .filter(|p| p.starts_with("transformer/"))
@@ -1748,6 +1768,6 @@ mod constructor_tests {
             "{error}"
         );
         std::fs::write(config, b"corrupt selected published config").unwrap();
-        assert!(transformer_config(full, &spec, &ordinary).is_err());
+        assert!(transformer_config(MossImageVariant::Sft, full, &spec, &ordinary).is_err());
     }
 }

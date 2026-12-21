@@ -55,6 +55,22 @@ class PairCudaProbeTests(unittest.TestCase):
         self.assertEqual(self.probe.gpu_free_and_tree_bytes(self.owner)[1], 120 * MIB)
         self.assertEqual(self.probe.gpu_usage_basis, "owned-process-attributed")
 
+    def test_retiring_live_pool_preserves_attributed_peak_and_global_teardown_observation(self):
+        self.write()
+        live = self.path.with_name("cuda-pool.live.json")
+        self.path.rename(live)
+        self.probe.proof_path = live
+        recorded = live.read_bytes()
+        self.assertEqual(self.probe.gpu_free_and_tree_bytes(self.owner)[1], 120 * MIB)
+        self.assertEqual(self.probe.gpu_usage_basis, "owned-process-attributed")
+        # The proof producer renames the same snapshot before its allocations are released.
+        live.rename(self.path)
+        self.probe.system.global_used = 50 * MIB
+        self.assertEqual(self.probe.gpu_free_and_tree_bytes(self.owner)[1], 50 * MIB)
+        self.assertEqual(self.probe.gpu_usage_basis, "global-used-upper-bound")
+        self.assertEqual(self.probe.measurement()["pool_fallback_peak_bytes"], 120 * MIB)
+        self.assertEqual(self.path.read_bytes(), recorded)
+
     def test_pdh_collects_on_failed_nvidia_tick_between_two_valid_samples(self):
         adapter = {"cuda_uuid": UUID, "luid": "luid_0x00000000_0x00000001", "node_mask": 1,
                    "physical_node": 0, "counter": wddm.COUNTER}

@@ -69,6 +69,13 @@ impl SanaTextEncoder {
     /// Load gemma-2-2b-it from a snapshot directory (`<dir>/gemma-2-2b-it.safetensors` +
     /// `<dir>/tokenizer.json`) and build the SANA text encoder.
     pub fn from_snapshot(dir: impl AsRef<Path>) -> Result<Self> {
+        Self::from_snapshot_with_window(dir, None)
+    }
+
+    pub(crate) fn from_snapshot_with_window(
+        dir: impl AsRef<Path>,
+        window: Option<usize>,
+    ) -> Result<Self> {
         let dir = dir.as_ref();
         let file = dir.join("gemma-2-2b-it.safetensors");
         let source = mlx_gen::WeightsSource::File(file.clone());
@@ -91,10 +98,15 @@ impl SanaTextEncoder {
             |_compiled, w| Ok(w),
             |_compiled, w| Ok(w),
             |_compiled, w| {
-                let gemma = Gemma2::from_weights(&w, "model.", &Gemma2Config::gemma_2_2b())?;
-                // Materialize at load (sc-24245; see `crate::model::load_heavy`).
-                w.materialize_accessed()?;
-                Ok(gemma)
+                let config = Gemma2Config::gemma_2_2b();
+                if let Some(window) = window {
+                    Gemma2::from_streamed_source(w, &file, "model.", &config, window)
+                } else {
+                    let gemma = Gemma2::from_weights(&w, "model.", &config)?;
+                    // Materialize the resident caption encoder at load (sc-24245).
+                    w.materialize_accessed()?;
+                    Ok(gemma)
+                }
             },
             |_compiled, gemma| Ok(gemma),
             |gemma, _receipt| Ok(gemma),
@@ -131,7 +143,34 @@ impl SanaTextEncoder {
     /// `prompt_attention_mask`). Required for correctness: a short caption leaves the 300 slots mostly
     /// PAD, so without the mask the padding embeddings swamp the real conditioning.
     pub fn encode_with_mask(&self, caption: &str) -> Result<(Array, Array)> {
-        self.inner.encode_with_mask(&preprocess(caption))
+        self.encode_with_mask_cancelable(caption, None)
+    }
+
+    pub(crate) fn verify_streamed_layers(&self, passes: usize) -> Result<(usize, usize, usize)> {
+        let Some(observed) = self.inner.streamed_layers() else {
+            return Err(mlx_gen::Error::Unsupported(
+                "SANA requested a caption encoder window but did not load the streamed decoder"
+                    .into(),
+            ));
+        };
+        let layers = passes * Gemma2Config::gemma_2_2b().num_layers as usize;
+        if observed != (passes, layers, layers) {
+            return Err(mlx_gen::Error::Msg(format!("SANA caption window expected {passes} passes and {layers} materialized/released layers, observed {observed:?}")));
+        }
+        Ok(observed)
+    }
+
+    pub(crate) fn set_stream_window_size(&self, window: usize) -> Result<()> {
+        self.inner.set_stream_window_size(window)
+    }
+
+    pub(crate) fn encode_with_mask_cancelable(
+        &self,
+        caption: &str,
+        cancel: Option<&mlx_gen::CancelFlag>,
+    ) -> Result<(Array, Array)> {
+        self.inner
+            .encode_with_mask_cancelable(&preprocess(caption), cancel)
     }
 }
 

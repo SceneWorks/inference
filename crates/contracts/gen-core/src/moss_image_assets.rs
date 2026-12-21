@@ -305,6 +305,97 @@ pub const MOSS_IMAGE_ASSETS: &[MossImageAssetIdentity] = &[
         sha256: "a8f42088bfeb12511db9354ca4d5cc21c1c4600c3df955f18df87f85d1f910bb",
     },
     MossImageAssetIdentity {
+        repository: "lodestones/MOSS-Image-Base-8-steps-dmd",
+        revision: "da05cb3b52899179e2bb5f7efe1058fefcbae21b",
+        relative_path: "README.md",
+        bytes: 2614,
+        sha256: "1767a08ca5b47e8a9ca5b4efb545f483cf6288270e681b841521b5fef3d7995c",
+    },
+    MossImageAssetIdentity {
+        repository: "lodestones/MOSS-Image-Base-8-steps-dmd",
+        revision: "da05cb3b52899179e2bb5f7efe1058fefcbae21b",
+        relative_path: "dataspace.safetensors",
+        bytes: 65728,
+        sha256: "d38c88b1a8f685db4c31ac00931f472dfb2f364577cb438bfca6fe65fde2a3f9",
+    },
+    MossImageAssetIdentity {
+        repository: "lodestones/MOSS-Image-Base-8-steps-dmd",
+        revision: "da05cb3b52899179e2bb5f7efe1058fefcbae21b",
+        relative_path: "lora.safetensors",
+        bytes: 1189176800,
+        sha256: "f0e6cd07f222dfaea798afe3b796e2c2995cadfd44ad56e02ca616f0467aec28",
+    },
+    MossImageAssetIdentity {
+        repository: "lodestones/MOSS-Image-Base-8-steps-dmd",
+        revision: "da05cb3b52899179e2bb5f7efe1058fefcbae21b",
+        relative_path: "time_embedding.safetensors",
+        bytes: 41017896,
+        sha256: "ef942d6668920835080d84ecfb19d0e3a7f918b442c75e5a1d40e4d49e2cdb5a",
+    },
+    MossImageAssetIdentity {
+        repository: "lodestones/MOSS-Image-Base-8-steps-dmd",
+        revision: "da05cb3b52899179e2bb5f7efe1058fefcbae21b",
+        relative_path: "transformer/config.json",
+        bytes: 240,
+        sha256: "3291c3a1c7adc22b8182a0de25ca8ec97474d72715ce84adbab09cc0be24f666",
+    },
+    MossImageAssetIdentity {
+        repository: "lodestones/MOSS-Image-Base-8-steps-dmd",
+        revision: "da05cb3b52899179e2bb5f7efe1058fefcbae21b",
+        relative_path: "transformer/diffusion_pytorch_model-00001-of-00004.safetensors",
+        bytes: 5362224248,
+        sha256: "8b9f4adfb9bc07821b6033716b9b4c3fcaf8aa9c584cfaa82b032b2bf4c0318e",
+    },
+    MossImageAssetIdentity {
+        repository: "lodestones/MOSS-Image-Base-8-steps-dmd",
+        revision: "da05cb3b52899179e2bb5f7efe1058fefcbae21b",
+        relative_path: "transformer/diffusion_pytorch_model-00002-of-00004.safetensors",
+        bytes: 5360639512,
+        sha256: "96672075d1a794d9fbe14ed5a996babbf0a20732d21a59f6cdcee4b2e09cf941",
+    },
+    MossImageAssetIdentity {
+        repository: "lodestones/MOSS-Image-Base-8-steps-dmd",
+        revision: "da05cb3b52899179e2bb5f7efe1058fefcbae21b",
+        relative_path: "transformer/diffusion_pytorch_model-00003-of-00004.safetensors",
+        bytes: 5234810496,
+        sha256: "6d2a297925a38b8bad25fd14caf2f8f555ee100eb2eab179d3bd967366287757",
+    },
+    MossImageAssetIdentity {
+        repository: "lodestones/MOSS-Image-Base-8-steps-dmd",
+        revision: "da05cb3b52899179e2bb5f7efe1058fefcbae21b",
+        relative_path: "transformer/diffusion_pytorch_model-00004-of-00004.safetensors",
+        bytes: 4371606768,
+        sha256: "5ddc4c80637dc49e39b7587141276f680360810e2191b24d4deef1080ca67057",
+    },
+    MossImageAssetIdentity {
+        repository: "lodestones/MOSS-Image-Base-8-steps-dmd",
+        revision: "da05cb3b52899179e2bb5f7efe1058fefcbae21b",
+        relative_path: "transformer/diffusion_pytorch_model.safetensors.index.json",
+        bytes: 40297,
+        sha256: "a8f42088bfeb12511db9354ca4d5cc21c1c4600c3df955f18df87f85d1f910bb",
+    },
+    MossImageAssetIdentity {
+        repository: "data-archetype/moss_image_base_dmd2",
+        revision: "f36d91fc11a3135cf499504e57f2bc9a17a0c1dc",
+        relative_path: "LICENSE",
+        bytes: 11358,
+        sha256: "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    },
+    MossImageAssetIdentity {
+        repository: "data-archetype/moss_image_base_dmd2",
+        revision: "f36d91fc11a3135cf499504e57f2bc9a17a0c1dc",
+        relative_path: "transformer_v2/adapter_config.json",
+        bytes: 527,
+        sha256: "9120d6f146a4ba4fd780351fa4e5db0ab810db6b8dd35cd59620084afea51772",
+    },
+    MossImageAssetIdentity {
+        repository: "data-archetype/moss_image_base_dmd2",
+        revision: "f36d91fc11a3135cf499504e57f2bc9a17a0c1dc",
+        relative_path: "transformer_v2/adapter_model.safetensors",
+        bytes: 1628110032,
+        sha256: "3450bb380be6d96f104f649a5edb1891a338bd4f4de1ae835cdbda4612c3663b",
+    },
+    MossImageAssetIdentity {
         repository: "akhaliq/MOSS-Image-SFT-4-steps",
         revision: "2ded95c37a029360245926fe72e475e30039bbfb",
         relative_path: "moss_image_sft_4step_v2.0.safetensors",
@@ -390,14 +481,14 @@ pub fn verify_moss_image_asset(
 mod tests {
     use super::*;
     use crate::moss_image::{
-        BASE_REPO, BASE_REVISION, DMD_REPO, DMD_REVISION, SFT_REPO, SFT_REVISION, TURBO4_REPO,
-        TURBO4_REVISION,
+        BASE_DMD_REPO, BASE_DMD_REVISION, BASE_REPO, BASE_REVISION, DMD2_REPO, DMD2_REVISION,
+        DMD_REPO, DMD_REVISION, SFT_REPO, SFT_REVISION, TURBO4_REPO, TURBO4_REVISION,
     };
     use std::collections::BTreeSet;
 
     #[test]
     fn complete_unique_manifest_has_only_exact_frozen_sources() {
-        assert_eq!(MOSS_IMAGE_ASSETS.len(), 47);
+        assert_eq!(MOSS_IMAGE_ASSETS.len(), 60);
         let mut unique = BTreeSet::new();
         for a in MOSS_IMAGE_ASSETS {
             assert!(unique.insert((a.repository, a.revision, a.relative_path)));
@@ -410,6 +501,8 @@ mod tests {
                 (BASE_REPO, BASE_REVISION),
                 (SFT_REPO, SFT_REVISION),
                 (DMD_REPO, DMD_REVISION),
+                (BASE_DMD_REPO, BASE_DMD_REVISION),
+                (DMD2_REPO, DMD2_REVISION),
                 (TURBO4_REPO, TURBO4_REVISION)
             ]
             .contains(&(a.repository, a.revision)));
