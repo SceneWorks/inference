@@ -28,7 +28,7 @@ fn needs_prompt_encoding(
 ) -> bool {
     inputs.positive.is_none()
         || nag
-        || (acceleration == MossImageAcceleration::Off
+        || (!matches!(acceleration, MossImageAcceleration::Dmd(_))
             && guidance != 1.0
             && inputs.negative.is_none())
 }
@@ -518,7 +518,7 @@ impl MossImage {
         inputs: MossImageAdvancedInputs<'_>,
     ) -> Result<u64> {
         let (r, count) = self.validate_inputs(request, inputs)?;
-        let branches = if r.acceleration == MossImageAcceleration::Off {
+        let branches = if !matches!(r.acceleration, MossImageAcceleration::Dmd(_)) {
             1 + u32::from(r.guidance != 1.0)
                 + u32::from(
                     r.slg
@@ -1039,7 +1039,7 @@ impl MossImage {
                     negative: None,
                 });
                 continue;
-            } else if resolved.acceleration == MossImageAcceleration::Off
+            } else if !matches!(resolved.acceleration, MossImageAcceleration::Dmd(_))
                 && resolved.guidance != 1.0
             {
                 Some(if let Some(e) = inputs.negative {
@@ -1601,7 +1601,7 @@ impl Generator for MossImage {
     }
 }
 fn request_branches(resolved: &MossImageResolved) -> u32 {
-    if matches!(resolved.acceleration, MossImageAcceleration::Off) {
+    if !matches!(resolved.acceleration, MossImageAcceleration::Dmd(_)) {
         1 + u32::from(resolved.guidance != 1.0)
             + u32::from(
                 resolved

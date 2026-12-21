@@ -40,6 +40,22 @@ fn prompt_encoding_is_required_only_for_missing_active_embeddings() {
                 ),
                 positive.is_none()
             );
+            // The turbo and DMD2 LoRAs run the flow sampler, so CFG above 1 needs a negative
+            // branch exactly as ordinary sampling does; at their default CFG 1 there is none.
+            for mode in [
+                MossImageAcceleration::Turbo4Bf16,
+                MossImageAcceleration::Turbo8Bf16,
+                MossImageAcceleration::Dmd2Bf16,
+            ] {
+                assert_eq!(
+                    needs_prompt_encoding(inputs, mode, 2.0, false),
+                    positive.is_none() || negative.is_none()
+                );
+                assert_eq!(
+                    needs_prompt_encoding(inputs, mode, 1.0, false),
+                    positive.is_none()
+                );
+            }
         }
     }
 }

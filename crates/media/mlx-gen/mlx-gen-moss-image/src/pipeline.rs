@@ -460,7 +460,7 @@ impl Sampling<'_> {
             let mut prediction = conditional.clone();
             let active = r.skipping_active(step, actual);
             if r.guidance != 1.0 {
-                let skip = if active {
+                let skip = if r.uncond_skipping_active(step, actual) {
                     r.uncond_skip_layers.as_slice()
                 } else {
                     &[]
