@@ -110,6 +110,7 @@ impl Flux2BlockStream {
         &self,
         view: &mut Weights,
         index: usize,
+        cancel: &mlx_gen::CancelFlag,
     ) -> Result<DoubleBlock> {
         if index >= self.double_blocks() {
             return Err(Error::Msg(format!(
@@ -125,6 +126,10 @@ impl Flux2BlockStream {
             self.cfg.head_dim as i32,
             self.quant,
         )?;
+        // Drain pending reads for this block on the CPU before the denoise graph can
+        // wait on disk I/O inside a Metal command buffer. Only the accessed keys
+        // are materialized; unopened blocks stay lazy and the window stays bounded.
+        view.materialize_accessed_cancelable(cancel)?;
         view.remove_accessed();
         if let Some(bits) = self.runtime_quant_bits {
             block.quantize(bits)?;
@@ -136,6 +141,7 @@ impl Flux2BlockStream {
         &self,
         view: &mut Weights,
         index: usize,
+        cancel: &mlx_gen::CancelFlag,
     ) -> Result<SingleBlock> {
         if index >= self.single_blocks() {
             return Err(Error::Msg(format!(
@@ -150,6 +156,10 @@ impl Flux2BlockStream {
             self.cfg.head_dim as i32,
             self.quant,
         )?;
+        // Drain pending reads for this block on the CPU before the denoise graph can
+        // wait on disk I/O inside a Metal command buffer. Only the accessed keys
+        // are materialized; unopened blocks stay lazy and the window stays bounded.
+        view.materialize_accessed_cancelable(cancel)?;
         view.remove_accessed();
         if let Some(bits) = self.runtime_quant_bits {
             block.quantize(bits)?;
