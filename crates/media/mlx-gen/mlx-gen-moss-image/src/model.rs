@@ -812,6 +812,7 @@ impl MossImage {
                     references,
                     use_cache: edit.use_kv_cache,
                     nag: request.active_nag(),
+                    seed: samples.first().and_then(|s| s.seed).unwrap_or(0),
                 }
                 .run(&noise, &request.cancel, progress)
             } else {
@@ -1600,7 +1601,7 @@ impl Generator for MossImage {
             .map(|state| self.cached_owned_weight_bytes(&state))
     }
 }
-fn request_branches(resolved: &MossImageResolved) -> u32 {
+pub(crate) fn request_branches(resolved: &MossImageResolved) -> u32 {
     if !matches!(resolved.acceleration, MossImageAcceleration::Dmd(_)) {
         1 + u32::from(resolved.guidance != 1.0)
             + u32::from(
@@ -1941,11 +1942,12 @@ mod cpu_tests {
             MossImage::validate_generator_request_policy(MossImageVariant::Sft, &spec, &dmd_edit)
                 .unwrap_err();
         assert!(
-            matches!(err, gen_core::Error::Unsupported(_)) && err.to_string().contains("edit+DMD"),
+            matches!(err, gen_core::Error::Unsupported(_))
+                && err.to_string().contains("no edit sampler"),
             "expected Unsupported edit+DMD refusal, got {err}"
         );
 
-        // Edit + SLG is rejected by validate.
+        // Edit + SLG and edit + unconditional skipped layers are accepted by validate.
         let mut slg_edit = make_edit_req();
         slg_edit.extensions.moss_image_mut().options = Some(MossImageOptions {
             slg: Some(MossSkipLayerGuidance {
@@ -1954,30 +1956,17 @@ mod cpu_tests {
                 start: 0.0,
                 stop: 1.0,
             }),
-            ..Default::default()
-        });
-        let err =
-            MossImage::validate_generator_request_policy(MossImageVariant::Sft, &spec, &slg_edit)
-                .unwrap_err();
-        assert!(
-            matches!(err, gen_core::Error::Unsupported(_)) && err.to_string().contains("SLG"),
-            "expected Unsupported edit+SLG refusal, got {err}"
-        );
-
-        // Edit + uncond_skip_layers is rejected by validate.
-        let mut skip_edit = make_edit_req();
-        skip_edit.extensions.moss_image_mut().options = Some(MossImageOptions {
             uncond_skip_layers: Some(vec![20]),
             ..Default::default()
         });
-        let err =
-            MossImage::validate_generator_request_policy(MossImageVariant::Sft, &spec, &skip_edit)
-                .unwrap_err();
-        assert!(
-            matches!(err, gen_core::Error::Unsupported(_))
-                && err.to_string().contains("full-layer CFG"),
-            "expected Unsupported edit+skip-layers refusal, got {err}"
-        );
+        MossImage::validate_generator_request_policy(MossImageVariant::Sft, &spec, &slg_edit)
+            .unwrap();
+        // So are another sampler and scheduler.
+        let mut sampler_edit = make_edit_req();
+        sampler_edit.sampler = Some("er_sde".into());
+        sampler_edit.scheduler = Some("simple".into());
+        MossImage::validate_generator_request_policy(MossImageVariant::Sft, &spec, &sampler_edit)
+            .unwrap();
 
         // Edit + conditioning is rejected by validate.
         let mut cond_edit = make_edit_req();

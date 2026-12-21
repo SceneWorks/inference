@@ -22,10 +22,14 @@ fn every_checkpoint_accepts_the_curated_pairs_and_retains_defaults() {
                 serde_json::from_str::<MossImageResolved>(&encoded).unwrap(),
                 resolved
             );
-            if *sampler != "euler" || *scheduler != "moss_training_grid" {
-                assert!(MossImageResolved::resolve(MossImageVariant::Base, &request).is_ok());
-                assert!(apply_edit_defaults(&request).is_err());
-            }
+            assert!(MossImageResolved::resolve(MossImageVariant::Base, &request).is_ok());
+            // Edit samples the same flow schedule: every pair is offered there too.
+            let edit = apply_edit_defaults(&request).unwrap();
+            assert_eq!(
+                (edit.sampler.as_deref(), edit.scheduler.as_deref()),
+                (Some(*sampler), Some(*scheduler))
+            );
+            assert!(MossImageResolved::resolve(MossImageVariant::Base, &edit).is_ok());
         }
     }
     for scheduler in ["karras", "exponential", "unknown"] {
@@ -299,5 +303,103 @@ fn dmd2_runs_on_both_checkpoints_with_its_own_defaults() {
             }
         }
         accepts_experiments(variant, &request);
+    }
+}
+
+#[test]
+fn edit_runs_every_flow_acceleration_with_its_own_defaults_and_every_control() {
+    for (acceleration, variant, steps, shift, sampler) in [
+        (
+            MossImageAcceleration::Turbo4Bf16,
+            MossImageVariant::Sft,
+            4,
+            5.0,
+            None,
+        ),
+        (
+            MossImageAcceleration::Turbo4Fp32,
+            MossImageVariant::Sft,
+            4,
+            5.0,
+            None,
+        ),
+        (
+            MossImageAcceleration::Turbo8Bf16,
+            MossImageVariant::Base,
+            8,
+            5.0,
+            None,
+        ),
+        (
+            MossImageAcceleration::Turbo8Fp32,
+            MossImageVariant::Sft,
+            8,
+            5.0,
+            None,
+        ),
+        (
+            MossImageAcceleration::Dmd2Bf16,
+            MossImageVariant::Base,
+            8,
+            MOSS_DMD2_SHIFT,
+            Some(MOSS_DMD2_SAMPLER),
+        ),
+    ] {
+        let options = MossImageOptions {
+            acceleration,
+            ..Default::default()
+        };
+        let edit = apply_edit_defaults(&MossPolicyRequest {
+            moss_image: Some(options.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let defaults = MossImageResolved::resolve(variant, &edit).unwrap();
+        assert_eq!(
+            (defaults.steps, defaults.guidance, defaults.shift),
+            (steps, 1.0, shift),
+            "{acceleration:?}"
+        );
+        assert_eq!(defaults.sampler.as_deref(), sampler);
+        assert!(defaults.uncond_skip_layers.is_empty() && defaults.slg.is_none());
+
+        let slg = MossSkipLayerGuidance {
+            layers: vec![7, 8, 9],
+            scale: 2.0,
+            start: 0.01,
+            stop: 0.5,
+        };
+        let tuned = apply_edit_defaults(&MossPolicyRequest {
+            steps: Some(12),
+            guidance: Some(4.0),
+            scheduler_shift: Some(3.0),
+            negative_prompt: Some("blurry".into()),
+            sampler: Some("er_sde".into()),
+            scheduler: Some("simple".into()),
+            moss_image: Some(MossImageOptions {
+                uncond_skip_layers: Some(vec![22]),
+                slg: Some(slg.clone()),
+                training_shift: Some(2.0),
+                ..options
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let tuned = MossImageResolved::resolve(variant, &tuned).unwrap();
+        assert_eq!(
+            (
+                tuned.steps,
+                tuned.guidance,
+                tuned.shift,
+                tuned.training_shift
+            ),
+            (12, 4.0, 3.0, 2.0)
+        );
+        assert_eq!(
+            (tuned.sampler.as_deref(), tuned.scheduler.as_deref()),
+            (Some("er_sde"), Some("simple"))
+        );
+        assert_eq!(tuned.uncond_skip_layers, vec![22]);
+        assert_eq!(tuned.slg, Some(slg));
     }
 }

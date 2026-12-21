@@ -868,6 +868,7 @@ pub(crate) fn sample_edit(
         use_cache: inputs.use_kv_cache,
         images_per_prompt: req.count as usize,
         nag: req.active_nag(),
+        seed: samples.first().and_then(|sample| sample.seed).unwrap_or(0),
     }
     .run(&noise, &req.cancel, progress)?;
     if tensor_f32(&latents)?.iter().any(|v| !v.is_finite()) {
@@ -876,9 +877,7 @@ pub(crate) fn sample_edit(
     Ok(Sampling {
         latents,
         samples,
-        sampling: MossImageSamplingReceipt::Euler {
-            sigmas: moss_image_schedule(resolved.steps, resolved.shift, resolved.training_shift)?,
-        },
+        sampling: resolved.ordinary_sampling_receipt()?,
     })
 }
 

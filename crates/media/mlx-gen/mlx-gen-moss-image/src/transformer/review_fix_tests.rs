@@ -240,6 +240,7 @@ fn routing_owner_tracks_widening_and_dmd_weight_replacement() {
         lokr: Vec::new(),
         residuals_in_base_dtype: false,
         low_rank_in_base_dtype: false,
+        edit_adapter: None,
         edit_fused_bias: false,
     };
     p.widen().unwrap();

@@ -159,6 +159,9 @@ struct Linear {
     /// four-step loaders do. Distillation modes choose through
     /// `MossImageAcceleration::rounds_lora_residual`; otherwise the sum is promoted to FP32.
     low_rank_in_base_dtype: bool,
+    /// The frozen edit adapter, stacked on any published distillation LoRA in `low_rank`. Its delta
+    /// is always rounded to the base dtype and added there, as the published edit loader does.
+    edit_low_rank: Option<LowRank>,
     edit_fused_bias: bool,
 }
 impl Linear {
@@ -182,6 +185,7 @@ impl Linear {
             residuals_frozen: false,
             residuals_in_base_dtype: false,
             low_rank_in_base_dtype: false,
+            edit_low_rank: None,
             edit_fused_bias: false,
         })
     }
@@ -193,6 +197,7 @@ impl Linear {
             residuals_frozen: false,
             residuals_in_base_dtype: false,
             low_rank_in_base_dtype: false,
+            edit_low_rank: None,
             edit_fused_bias: false,
         }
     }
@@ -228,6 +233,7 @@ impl Linear {
             residuals_frozen: false,
             residuals_in_base_dtype: false,
             low_rank_in_base_dtype: false,
+            edit_low_rank: None,
             edit_fused_bias: false,
         })
     }
@@ -235,6 +241,7 @@ impl Linear {
         if layers.iter().any(|l| {
             l.base.is_native()
                 || l.low_rank.is_some()
+                || l.edit_low_rank.is_some()
                 || l.edit_fused_bias
                 || (l.dtype() == DType::BF16 && l.base.device().is_cpu())
         }) {
@@ -294,12 +301,16 @@ impl Linear {
             candle_gen::train::block_swap::linear_bytes(&self.base)
         };
         base.saturating_add(self.low_rank.as_ref().map_or(0, LowRank::bytes))
+            .saturating_add(self.edit_low_rank.as_ref().map_or(0, LowRank::bytes))
     }
     fn offload_base_to_host(&mut self) -> Result<()> {
         if !self.base.is_native() {
             self.base = candle_gen::train::block_swap::linear_to_device(&self.base, &Device::Cpu)?;
         }
-        if let Some(lr) = &mut self.low_rank {
+        for lr in [&mut self.low_rank, &mut self.edit_low_rank]
+            .into_iter()
+            .flatten()
+        {
             *lr = lr.to_device(&Device::Cpu)?;
         }
         Ok(())
@@ -322,6 +333,11 @@ impl Linear {
             residuals_frozen: self.residuals_frozen,
             residuals_in_base_dtype: self.residuals_in_base_dtype,
             low_rank_in_base_dtype: self.low_rank_in_base_dtype,
+            edit_low_rank: self
+                .edit_low_rank
+                .as_ref()
+                .map(|lr| lr.to_device(device))
+                .transpose()?,
             edit_fused_bias: self.edit_fused_bias,
         })
     }
@@ -389,50 +405,58 @@ impl Linear {
         Ok(output)
     }
     /// The base projection (`base`, when the caller already ran it) plus the published low-rank
-    /// delta.
+    /// delta, then the edit adapter's delta when one is installed.
     fn forward_dmd(&self, x: &Tensor, base: Option<Tensor>) -> Result<Tensor> {
         let base = match base {
             Some(base) => base,
             None => self.base_forward(&x.to_dtype(self.dtype())?)?,
         };
-        if let Some(a) = &self.low_rank {
-            if self.low_rank_in_base_dtype {
-                let project = |input: &Tensor, weight: &Tensor| -> Result<Tensor> {
-                    let dtype = weight.dtype();
-                    let input = input.to_dtype(dtype)?;
-                    if input.device().is_cpu() && dtype == DType::BF16 {
-                        Ok(candle_nn::Linear::new(weight.to_dtype(DType::F32)?, None)
-                            .forward(&input.to_dtype(DType::F32)?)?
-                            .to_dtype(dtype)?)
-                    } else {
-                        Ok(candle_nn::Linear::new(weight.clone(), None).forward(&input)?)
-                    }
-                };
-                let residual = project(&project(x, &a.down)?, &a.up)?;
-                // `base + (residual * scale).to_dtype(base)`: without the full-size FP32 scaled
-                // copy and its cast, which cost more than the two low-rank products.
-                return Ok(add_scaled(
-                    &base,
-                    &residual,
-                    AddScale::Scalar(a.scale),
-                    residual.dtype(),
-                    base.dtype(),
-                )?);
-            }
-            let low =
-                candle_nn::Linear::new(a.down.clone(), None).forward(&x.to_dtype(DType::F32)?)?;
-            let low = candle_nn::Linear::new(a.up.clone(), None).forward(&low)?;
-            Ok(add_scaled(
-                &base,
-                &low,
-                AddScale::Scalar(a.scale),
-                DType::F32,
-                DType::F32,
-            )?)
-        } else {
-            Ok(base)
+        let base = match &self.low_rank {
+            Some(a) => add_low_rank(x, base, a, self.low_rank_in_base_dtype)?,
+            None => base,
+        };
+        match &self.edit_low_rank {
+            Some(a) => add_low_rank(x, base, a, true),
+            None => Ok(base),
         }
     }
+}
+
+/// `base` plus one low-rank delta of `x`: rounded to the base dtype and added there when
+/// `in_base_dtype`, otherwise computed and summed in FP32.
+fn add_low_rank(x: &Tensor, base: Tensor, a: &LowRank, in_base_dtype: bool) -> Result<Tensor> {
+    if in_base_dtype {
+        let project = |input: &Tensor, weight: &Tensor| -> Result<Tensor> {
+            let dtype = weight.dtype();
+            let input = input.to_dtype(dtype)?;
+            if input.device().is_cpu() && dtype == DType::BF16 {
+                Ok(candle_nn::Linear::new(weight.to_dtype(DType::F32)?, None)
+                    .forward(&input.to_dtype(DType::F32)?)?
+                    .to_dtype(dtype)?)
+            } else {
+                Ok(candle_nn::Linear::new(weight.clone(), None).forward(&input)?)
+            }
+        };
+        let residual = project(&project(x, &a.down)?, &a.up)?;
+        // `base + (residual * scale).to_dtype(base)`: without the full-size FP32 scaled
+        // copy and its cast, which cost more than the two low-rank products.
+        return Ok(add_scaled(
+            &base,
+            &residual,
+            AddScale::Scalar(a.scale),
+            residual.dtype(),
+            base.dtype(),
+        )?);
+    }
+    let low = candle_nn::Linear::new(a.down.clone(), None).forward(&x.to_dtype(DType::F32)?)?;
+    let low = candle_nn::Linear::new(a.up.clone(), None).forward(&low)?;
+    Ok(add_scaled(
+        &base,
+        &low,
+        AddScale::Scalar(a.scale),
+        DType::F32,
+        DType::F32,
+    )?)
 }
 
 #[derive(Clone)]
@@ -1360,6 +1384,7 @@ impl Transformer {
         for (_, linear) in self.adaptable_mut() {
             linear.low_rank = None;
             linear.low_rank_in_base_dtype = false;
+            linear.edit_low_rank = None;
         }
     }
     pub(crate) fn training_preparation_bytes(&self, inputs: &[(&Tensor, usize, usize)]) -> u64 {
@@ -1472,6 +1497,7 @@ impl Transformer {
                 .iter()
                 .map(|(_, l)| {
                     l.low_rank.as_ref().map_or(0, LowRank::bytes)
+                        + l.edit_low_rank.as_ref().map_or(0, LowRank::bytes)
                         + l.residuals
                             .iter()
                             .map(crate::adapters::Residual::bytes)
@@ -3143,7 +3169,7 @@ mod attention_layout_tests {
 }
 
 mod edit;
-pub(crate) use edit::EditConditioning;
+pub(crate) use edit::{EditCache, EditConditioning};
 
 /// SW-6129: the DiT `rotate` is the shared `candle_gen::rope::apply_rope`.
 #[cfg(test)]

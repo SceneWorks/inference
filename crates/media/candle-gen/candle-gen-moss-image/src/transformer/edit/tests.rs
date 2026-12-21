@@ -64,6 +64,15 @@ fn compare_bf16(a: &Tensor, b: &Value, label: &str) {
     compare(a, b, bf16_bound(b), label);
 }
 fn model(f: &Value, device: &Device, fp32: bool) -> Transformer {
+    model_with(f, device, fp32, |_| {})
+}
+/// The edit model, with `before_edit` run on the loaded backbone before the edit adapter installs.
+fn model_with(
+    f: &Value,
+    device: &Device,
+    fp32: bool,
+    before_edit: impl FnOnce(&mut Transformer),
+) -> Transformer {
     let weights = Weights::from_map(
         f["weights"]
             .as_object()
@@ -104,6 +113,7 @@ fn model(f: &Value, device: &Device, fp32: bool) -> Transformer {
             .map(|(k, v)| (k.clone(), array(v, device)))
             .collect(),
     );
+    before_edit(&mut model);
     model.install_edit(&adapters, 2).unwrap();
     if fp32 {
         // Diagnostic graph only: the exact represented BF16 weights widened to F32.
@@ -117,7 +127,7 @@ fn model(f: &Value, device: &Device, fp32: bool) -> Transformer {
                 &mut block.up_gate,
                 &mut block.down,
             ] {
-                let a = p.low_rank.as_mut().unwrap();
+                let a = p.edit_low_rank.as_mut().unwrap();
                 a.down = a.down.to_dtype(DType::F32).unwrap();
                 a.up = a.up.to_dtype(DType::F32).unwrap();
             }
@@ -256,6 +266,7 @@ fn sampler_precision(f: &Value, device: &Device, fp32: bool) {
             use_cache: true,
             images_per_prompt: 1,
             nag: None,
+            seed: 0,
         };
         crate::edit::SAMPLING_TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
         let output = sampling
@@ -443,6 +454,7 @@ fn request_local_lifecycle(f: &Value, device: &Device) {
                     use_cache,
                     images_per_prompt: 1,
                     nag: None,
+                    seed: 0,
                 }
                 .run(&noise, cancel, progress)
             };
@@ -486,6 +498,7 @@ fn request_local_lifecycle(f: &Value, device: &Device) {
                 use_cache: true,
                 images_per_prompt: 1,
                 nag: None,
+                seed: 0,
             }
             .run(&noise, &CancelFlag::new(), &mut |_| {})
             .is_err());
@@ -551,6 +564,7 @@ fn request_local_lifecycle(f: &Value, device: &Device) {
                         use_cache: true,
                         images_per_prompt: 1,
                         nag: None,
+                        seed: 0,
                     }
                     .run(&hidden, &CancelFlag::new(), &mut |_| {})
                     .unwrap(),
@@ -701,6 +715,7 @@ fn run(device: &Device) {
             use_cache: true,
             images_per_prompt: 1,
             nag: None,
+            seed: 0,
         };
         let mut steps = Vec::new();
         let sampled = sampling
@@ -808,6 +823,7 @@ fn run(device: &Device) {
                     references: &references,
                     cache: Some(&custom_cache),
                 },
+                &[],
                 &[0],
                 &cancel,
             )
@@ -1070,4 +1086,154 @@ fn shared_pag_span_is_bit_identical_to_the_retired_private_edit_split() {
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit::tests::shared_pag_span_is_bit_identical_to_the_retired_private_edit_split"
     );
+}
+
+/// Every flow control the text-to-image sampler offers runs on the edit sampler too: skip-layer
+/// guidance, unconditional skipped layers, the stochastic and few-step samplers and the curated
+/// schedulers each change the edit, finite and identical with and without the reference K/V cache.
+/// The edit adapter stacks on a distillation LoRA in its own slot instead of being refused.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn edit_sampler_runs_every_flow_control_and_stacks_on_a_distillation_lora() {
+    let device = &Device::Cpu;
+    let f = multi_fixture();
+    let model = model(&f, device, false);
+    let input = &f["inputs"];
+    let hidden = array(&input["hidden_states"], device);
+    let positive = [masked(&input["positive"], &input["positive_mask"], device)];
+    let negative = [masked(&input["negative"], &input["negative_mask"], device)];
+    let references: Vec<_> = input["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| array(v, device))
+        .collect();
+    let default = resolved();
+    let sampling = crate::edit::EditSampling {
+        transformer: &model,
+        resolved: &default,
+        positive: &positive,
+        negative: &negative,
+        references: &references,
+        use_cache: true,
+        images_per_prompt: 1,
+        nag: None,
+        seed: 7,
+    };
+    let baseline = values(
+        &sampling
+            .run(&hidden, &CancelFlag::new(), &mut |_| {})
+            .unwrap(),
+    );
+    let resolve = |adjust: &dyn Fn(&mut GenerationRequest)| {
+        let mut req = request();
+        adjust(&mut req);
+        MossImageResolved::resolve(MossImageVariant::Sft, &edit_request(&req).unwrap()).unwrap()
+    };
+    let cases = [
+        (
+            "skip-layer guidance",
+            resolve(&|req| {
+                options(req).slg = Some(MossSkipLayerGuidance {
+                    layers: vec![1],
+                    scale: 2.0,
+                    start: 0.0,
+                    stop: 1.0,
+                })
+            }),
+        ),
+        (
+            "unconditional skipped layers",
+            resolve(&|req| options(req).uncond_skip_layers = Some(vec![0])),
+        ),
+        (
+            "er_sde on the simple scheduler",
+            resolve(&|req| {
+                req.sampler = Some("er_sde".into());
+                req.scheduler = Some("simple".into());
+            }),
+        ),
+        (
+            "lcm on the beta scheduler",
+            resolve(&|req| {
+                req.sampler = Some("lcm".into());
+                req.scheduler = Some("beta".into());
+            }),
+        ),
+        (
+            "Euler on the simple scheduler",
+            resolve(&|req| req.scheduler = Some("simple".into())),
+        ),
+    ];
+    for (label, resolved) in &cases {
+        let cached = crate::edit::EditSampling {
+            resolved,
+            ..sampling
+        }
+        .run(&hidden, &CancelFlag::new(), &mut |_| {})
+        .unwrap();
+        let uncached = crate::edit::EditSampling {
+            resolved,
+            use_cache: false,
+            ..sampling
+        }
+        .run(&hidden, &CancelFlag::new(), &mut |_| {})
+        .unwrap();
+        let cached = values(&cached);
+        assert!(cached.iter().all(|v| v.is_finite()), "{label}: finite");
+        assert_eq!(cached, values(&uncached), "{label}: cache parity");
+        assert_ne!(cached, baseline, "{label}: the control reached the edit");
+    }
+
+    // A distillation LoRA already in the projections' low-rank slot stays there under the edit.
+    let stacked = model_with(&f, device, false, |transformer| {
+        for block in &mut transformer.layers {
+            for p in [
+                &mut block.q,
+                &mut block.k,
+                &mut block.v,
+                &mut block.o,
+                &mut block.up_gate,
+                &mut block.down,
+            ] {
+                let (output, input) = p.base.weight_dims().unwrap();
+                p.low_rank = Some(LowRank {
+                    down: Tensor::full(0.05f32, (2, input), device).unwrap(),
+                    up: Tensor::full(0.05f32, (output, 2), device).unwrap(),
+                    scale: 1.0,
+                });
+            }
+        }
+    });
+    assert!(stacked.layers.iter().all(|block| {
+        [
+            &block.q,
+            &block.k,
+            &block.v,
+            &block.o,
+            &block.up_gate,
+            &block.down,
+        ]
+        .iter()
+        .all(|p| p.low_rank.is_some() && p.edit_low_rank.is_some())
+    }));
+    let stacked_out = values(
+        &crate::edit::EditSampling {
+            transformer: &stacked,
+            ..sampling
+        }
+        .run(&hidden, &CancelFlag::new(), &mut |_| {})
+        .unwrap(),
+    );
+    assert!(stacked_out.iter().all(|v| v.is_finite()));
+    assert_ne!(
+        stacked_out, baseline,
+        "the distillation LoRA reached the edit"
+    );
+}
+fn options(req: &mut GenerationRequest) -> &mut MossImageOptions {
+    req.extensions
+        .moss_image_mut()
+        .options
+        .get_or_insert_with(Default::default)
 }

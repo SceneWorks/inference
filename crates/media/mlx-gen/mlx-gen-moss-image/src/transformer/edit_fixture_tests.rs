@@ -565,11 +565,10 @@ fn fixture_model(f: &Value, fp32: bool) -> Transformer {
         // production package validator continues requiring BF16 A/B tensors.
         for block in &mut model.blocks {
             for p in &mut block.projections {
-                if let Some((a, b, scale)) = &p.adapter {
-                    p.adapter = Some((
+                if let Some((a, b)) = &p.edit_adapter {
+                    p.edit_adapter = Some((
                         a.as_dtype(Dtype::Float32).unwrap(),
                         b.as_dtype(Dtype::Float32).unwrap(),
-                        *scale,
                     ));
                 }
             }
@@ -619,6 +618,7 @@ fn sampler_precision(f: &Value) {
                 negative: &negative,
                 references: &refs,
                 use_cache: true,
+                seed: 0,
             };
             crate::edit::SAMPLING_TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
             let output = sampling
@@ -844,6 +844,7 @@ fn request_local_lifecycle(f: &Value) {
                     negative: &negative,
                     references: &references,
                     use_cache,
+                    seed: 0,
                 }
                 .run(&noise, cancel, progress)
             };
@@ -886,6 +887,7 @@ fn request_local_lifecycle(f: &Value) {
                 negative: &negative,
                 references: &references,
                 use_cache: true,
+                seed: 0,
             }
             .run(&noise, &CancelFlag::new(), &mut |_| {})
             .is_err());
@@ -948,6 +950,7 @@ fn request_local_lifecycle(f: &Value) {
                         negative: &negative_batch,
                         references: &refs,
                         use_cache: true,
+                        seed: 0,
                     }
                     .run(&hidden, &CancelFlag::new(), &mut |_| {})
                     .unwrap(),
@@ -1168,6 +1171,7 @@ fn run_oracle(cpu_only: bool) {
             negative: &negative_batch,
             references: refs,
             use_cache: true,
+            seed: 0,
         };
         let mut steps = Vec::new();
         let sampled = sampling
@@ -1238,6 +1242,7 @@ fn run_oracle(cpu_only: bool) {
             negative: &negative_batch,
             references: refs,
             use_cache: true,
+            seed: 0,
         }
         .run(&hidden, &CancelFlag::new(), &mut |_| {})
         .unwrap();
@@ -1286,6 +1291,7 @@ fn run_oracle(cpu_only: bool) {
                 },
                 references: refs,
                 use_cache: true,
+                seed: 0,
             }
             .run(&hidden, &CancelFlag::new(), &mut |_| {})
             .unwrap();
@@ -1301,6 +1307,7 @@ fn run_oracle(cpu_only: bool) {
                 },
                 references: refs,
                 use_cache: false,
+                seed: 0,
             }
             .run(&hidden, &CancelFlag::new(), &mut |_| {})
             .unwrap();
@@ -1312,6 +1319,111 @@ fn run_oracle(cpu_only: bool) {
                 assert_ne!(cached_vals, logical_f32_readback(&sampled).unwrap());
             }
         }
+        // Every flow control the text-to-image sampler offers runs on the edit sampler too, finite
+        // and identical with and without the reference K/V cache.
+        let baseline = logical_f32_readback(&sampled).unwrap();
+        let flow_resolved = |adjust: &dyn Fn(&mut mlx_gen::GenerationRequest)| {
+            let mut request = mlx_gen::GenerationRequest {
+                steps: Some(2),
+                guidance: Some(4.0),
+                width: 48,
+                height: 32,
+                ..Default::default()
+            };
+            adjust(&mut request);
+            mlx_gen::gen_core::moss_image::MossImageResolved::resolve(
+                mlx_gen::gen_core::moss_image::MossImageVariant::Sft,
+                &gen_core_moss_image::moss_image_edit::edit_request(&request).unwrap(),
+            )
+            .unwrap()
+        };
+        let flow_cases = [
+            (
+                "skip-layer guidance",
+                flow_resolved(&|request| {
+                    edit_options(request).slg =
+                        Some(mlx_gen::gen_core::moss_image::MossSkipLayerGuidance {
+                            layers: vec![1],
+                            scale: 2.0,
+                            start: 0.0,
+                            stop: 1.0,
+                        })
+                }),
+            ),
+            (
+                "unconditional skipped layers",
+                flow_resolved(&|request| edit_options(request).uncond_skip_layers = Some(vec![0])),
+            ),
+            (
+                "er_sde on the simple scheduler",
+                flow_resolved(&|request| {
+                    request.sampler = Some("er_sde".into());
+                    request.scheduler = Some("simple".into());
+                }),
+            ),
+            (
+                "lcm on the beta scheduler",
+                flow_resolved(&|request| {
+                    request.sampler = Some("lcm".into());
+                    request.scheduler = Some("beta".into());
+                }),
+            ),
+        ];
+        for (label, resolved) in &flow_cases {
+            let run = |use_cache| {
+                logical_f32_readback(
+                    &crate::edit::EditSampling {
+                        nag: None,
+                        transformer: &model,
+                        resolved,
+                        positive: &positive_batch,
+                        negative: &negative_batch,
+                        references: refs,
+                        use_cache,
+                        seed: 7,
+                    }
+                    .run(&hidden, &CancelFlag::new(), &mut |_| {})
+                    .unwrap(),
+                )
+                .unwrap()
+            };
+            let cached = run(true);
+            assert!(cached.iter().all(|v| v.is_finite()), "{label}: finite");
+            assert_eq!(cached, run(false), "{label}: cache parity");
+            assert_ne!(cached, baseline, "{label}: the control reached the edit");
+        }
+        // The edit adapter has its own slot: a distillation LoRA beside it stays and is applied.
+        let mut stacked = fixture_model(&f, false);
+        for block in &mut stacked.blocks {
+            for projection in &mut block.projections {
+                let (output, input) = (projection.weight.shape()[0], projection.weight.shape()[1]);
+                let filled = |shape: [i32; 2]| {
+                    Array::from_slice(&vec![0.05f32; (shape[0] * shape[1]) as usize], &shape)
+                };
+                projection.adapter = Some((filled([2, input]), filled([output, 2]), 1.0));
+                assert!(projection.edit_adapter.is_some());
+            }
+        }
+        let stacked_out = logical_f32_readback(
+            &crate::edit::EditSampling {
+                nag: None,
+                transformer: &stacked,
+                resolved: &resolved,
+                positive: &positive_batch,
+                negative: &negative_batch,
+                references: refs,
+                use_cache: true,
+                seed: 0,
+            }
+            .run(&hidden, &CancelFlag::new(), &mut |_| {})
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(stacked_out.iter().all(|v| v.is_finite()));
+        assert_ne!(
+            stacked_out, baseline,
+            "the distillation LoRA reached the edit"
+        );
     }
     if !cpu_only {
         sampler_precision(&f);
@@ -1429,4 +1541,13 @@ fn nag_guides_video_rows_and_shares_references_with_both_branches() {
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit_fixture_tests::nag_guides_video_rows_and_shares_references_with_both_branches"
     );
+}
+fn edit_options(
+    request: &mut mlx_gen::GenerationRequest,
+) -> &mut mlx_gen::gen_core::moss_image::MossImageOptions {
+    request
+        .extensions
+        .moss_image_mut()
+        .options
+        .get_or_insert_with(Default::default)
 }
