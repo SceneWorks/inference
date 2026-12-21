@@ -2529,9 +2529,9 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         for retired in ("inputs.campaign_manifest", "inputs.evidence_root", "inputs.promotion_input", "inputs.output_dir"):
             self.assertNotIn(retired, promotion)
         self.assertIn("actions: read", promotion)
-        self.assertIn(
-            "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+        self.assertRegex(
             promotion,
+            r"actions/download-artifact@(?:d3f86a106a0bac45b974a628896c90dbdf5c8093|9000827ccba6bdab643e8b6fd33ac0654aef8333)\b",
         )
         self.assertIn("run-id: ${{ inputs.campaign_run_id }}", promotion)
         self.assertIn("github-token: ${{ github.token }}", promotion)
