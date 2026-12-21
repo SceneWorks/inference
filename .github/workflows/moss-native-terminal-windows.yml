@@ -125,13 +125,18 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           if (-not $env:DEV_HOST_ROOT) { throw 'DEV_HOST_ROOT is not set on this runner, so it has no dev-host build slot.' }
-          $cli = Get-Command dev-host -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-          $devHost = 'C:\dev-host-tools\dev-host.exe' # dev-host: allow-path the Windows CUDA hosts' installed CLI
-          if ($cli) { $devHost = $cli.Source }
-          if (-not (Test-Path -LiteralPath $devHost -PathType Leaf)) { throw "dev-host is neither on PATH nor at $devHost; install it on this runner." }
+          $devHost = $null
+          foreach ($candidate in @($env:DEV_HOST_BIN, 'C:\dev-host-tools\dev-host.exe')) { # dev-host: allow-path the Windows CUDA hosts' installed CLI
+              if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $devHost = $candidate; break }
+          }
+          if (-not $devHost) {
+              $cli = Get-Command dev-host -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($cli) { $devHost = $cli.Source }
+          }
+          if (-not $devHost) { throw 'dev-host is not at DEV_HOST_BIN, at the installed copy or on PATH; install it on this runner.' }
           Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
           $session = "actions-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB-$env:RUNNER_NAME-$([guid]::NewGuid().ToString('N').Substring(0,8))"
-          $lines = @(& $devHost env --format github --project inference --worktree $env:GITHUB_WORKSPACE --session $session --slots 16)
+          $lines = @(& $devHost env --format github --project inference --worktree $env:GITHUB_WORKSPACE --session $session)
           if ($LASTEXITCODE -ne 0) { throw "dev-host env exited with $LASTEXITCODE" }
           if (-not ($lines | Where-Object { ("$_" -split '=', 2)[0] -eq 'CARGO_TARGET_DIR' })) { throw "dev-host env printed no build slot: $($lines -join ' | ')" }
           $lines | ForEach-Object { Write-Host $_ }

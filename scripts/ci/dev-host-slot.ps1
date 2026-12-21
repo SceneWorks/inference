@@ -18,19 +18,23 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (-not $env:DEV_HOST_ROOT) { throw 'DEV_HOST_ROOT is not set on this runner, so it has no dev-host build slot.' }
-$cli = Get-Command dev-host -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-$devHost = 'C:\dev-host-tools\dev-host.exe' # dev-host: allow-path the Windows CUDA hosts' installed CLI
-if ($cli) { $devHost = $cli.Source }
-if (-not (Test-Path -LiteralPath $devHost -PathType Leaf)) { throw "dev-host is neither on PATH nor at $devHost; install it on this runner." }
+# Use the CLI the job-started hook and cleanup-runner-storage use: DEV_HOST_BIN, then the installed
+# copy, then PATH. Another dev-host on PATH can keep a different slot registry and folder layout.
+$devHost = $null
+foreach ($candidate in @($env:DEV_HOST_BIN, 'C:\dev-host-tools\dev-host.exe')) { # dev-host: allow-path the Windows CUDA hosts' installed CLI
+    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $devHost = $candidate; break }
+}
+if (-not $devHost) {
+    $cli = Get-Command dev-host -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cli) { $devHost = $cli.Source }
+}
+if (-not $devHost) { throw 'dev-host is not at DEV_HOST_BIN, at the installed copy or on PATH; install it on this runner.' }
 # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT.
 Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
 # The session names only the temp folder; the slot follows the worktree and build key. Matrix legs
 # share GITHUB_JOB, so a per-call suffix keeps sequential legs on one runner out of each other's temp.
 $session = "actions-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB-$env:RUNNER_NAME-$([guid]::NewGuid().ToString('N').Substring(0,8))"
-# 16 slots per build key: four listeners on this host times up to four checkouts per job (workspace,
-# inference, inference-pre-epic, engine) must not exceed the cap, or dev-host reassigns a slot that
-# a running job still uses but holds no Cargo lock on (for example while it runs a test binary).
-$lines = @(& $devHost env --format github --project $Project --worktree $Worktree --session $session --slots 16)
+$lines = @(& $devHost env --format github --project $Project --worktree $Worktree --session $session)
 if ($LASTEXITCODE -ne 0) { throw "dev-host env exited with $LASTEXITCODE" }
 $slot = $null
 foreach ($line in $lines) {

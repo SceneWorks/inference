@@ -5687,8 +5687,21 @@ class WindowsDevHostSlotTests(unittest.TestCase):
         source = DEV_HOST_SLOT_SCRIPT.read_text(encoding="utf-8")
         self.assertIn("$ErrorActionPreference = 'Stop'", source)
         self.assertIn("if (-not $env:DEV_HOST_ROOT) { throw", source)
-        self.assertIn("if (-not (Test-Path -LiteralPath $devHost -PathType Leaf)) { throw", source)
-        self.assertIn("env --format github --project $Project --worktree $Worktree --session $session", source)
+        self.assertIn("if (-not $devHost) { throw", source)
+        self.assertIn("env --format github --project $Project --worktree $Worktree --session $session)", source)
+        moss = yaml.safe_load(WORKFLOW.with_name("moss-native-terminal-windows.yml").read_text(encoding="utf-8"))
+        inline = next(
+            step["run"] for step in moss["jobs"]["native"]["steps"] if step.get("name") == DEV_HOST_SLOT_STEP
+        )
+        for body in (source, inline):
+            with self.subTest(source="inline" if body is inline else "script"):
+                # The CLI the job-started hook and cleanup-runner-storage use comes first; PATH can
+                # hold another dev-host with a different slot registry and layout.
+                order = [body.find(probe) for probe in ("$env:DEV_HOST_BIN", "dev-host-tools", "Get-Command dev-host")]
+                self.assertTrue(-1 not in order and order == sorted(order), order)
+                self.assertIn("if (-not $devHost) { throw", body)
+                # Every caller on the host must use the same slot cap, the host's dev-host.conf.
+                self.assertNotIn("--slots", body)
         self.assertIn('if ($LASTEXITCODE -ne 0) { throw', source)
         self.assertIn("if (-not $slot) { throw", source)
         self.assertIn("Out-File -FilePath $env:GITHUB_ENV -Append", source)
