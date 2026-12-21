@@ -133,6 +133,9 @@ jobs:
           if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
           echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Require operator-provided MiniMax-H3 snapshot
         shell: cmd
         run: |

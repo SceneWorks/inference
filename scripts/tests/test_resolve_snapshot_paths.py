@@ -9,6 +9,7 @@ from scripts.ci.real_weights_workflow import inline_text as real_weights_inline_
 from scripts.release.resolve_snapshot_paths import resolve
 from scripts.tests.test_manual_model_workflow_relocation import (
     CURRENT_STEP_DIGESTS, REPINNED_UPLOAD_ARTIFACT, digest, receipt_markers, receipt_upload_pin,
+    receipt_windows_slot,
 )
 
 
@@ -297,6 +298,9 @@ REPINNED_FIXTURE_ROUTES = {
 
 def committed_fixture_route(job, platform):
     steps = receipt_markers(job.get('steps', []))
+    if platform == 'windows':
+        # SW-7254: the exact dev-host slot step changes where Cargo builds, not what runs.
+        steps = receipt_windows_slot(steps)
     if platform == 'macOS':
         # The relocation receipt predates the reviewed python3.12 spelling.
         # Match that receipt only after rejecting the unpinned old interpreter.

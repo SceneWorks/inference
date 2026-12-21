@@ -47,6 +47,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
         with:
           toolchain: 1.96.0
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Build and package the Windows archive (no GPU execution)
         shell: cmd
         run: |

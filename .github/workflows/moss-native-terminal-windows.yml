@@ -118,6 +118,24 @@ jobs:
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
+      # Inline, unlike scripts/ci/dev-host-slot.ps1 elsewhere: this job checks out an older pinned
+      # inference revision, which may predate that script. Same body; the controller requires it.
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:DEV_HOST_ROOT) { throw 'DEV_HOST_ROOT is not set on this runner, so it has no dev-host build slot.' }
+          $cli = Get-Command dev-host -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          $devHost = 'C:\dev-host-tools\dev-host.exe' # dev-host: allow-path the Windows CUDA hosts' installed CLI
+          if ($cli) { $devHost = $cli.Source }
+          if (-not (Test-Path -LiteralPath $devHost -PathType Leaf)) { throw "dev-host is neither on PATH nor at $devHost; install it on this runner." }
+          Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+          $session = "actions-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB-$env:RUNNER_NAME"
+          $lines = @(& $devHost env --format github --project inference --worktree $env:GITHUB_WORKSPACE --session $session)
+          if ($LASTEXITCODE -ne 0) { throw "dev-host env exited with $LASTEXITCODE" }
+          if (-not ($lines | Where-Object { ("$_" -split '=', 2)[0] -eq 'CARGO_TARGET_DIR' })) { throw "dev-host env printed no build slot: $($lines -join ' | ')" }
+          $lines | ForEach-Object { Write-Host $_ }
+          $lines | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding ascii
       - name: Verify native-only transport on CPU
         shell: powershell
         run: '& $env:MOSS_NATIVE_CONTROLLER -SelfTest'

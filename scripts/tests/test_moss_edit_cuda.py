@@ -266,16 +266,17 @@ class WindowsJobMetadataTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
-    def test_dedicated_manual_graph_and_owned_target_preserve_device_boundary(self):
+    def test_dedicated_manual_graph_and_dev_host_slot_preserve_device_boundary(self):
         workflow = yaml.safe_load(real_weights_inline_text())
         job = workflow['jobs']['moss-edit-cuda']
         self.assertIn("github.event_name == 'workflow_dispatch'", job['if'])
         self.assertIn("inputs.profile == 'moss-edit-cuda'", job['if'])
         self.assertEqual(job['env']['CUDA_VISIBLE_DEVICES'], '-1')
         self.assertEqual(job['env']['CUDA_COMPUTE_CAP'], '120'); self.assertEqual(job['env']['CARGO_BUILD_JOBS'], '4')
-        target = next(step for step in job['steps'] if step.get('name', '').startswith('Reserve an exclusive'))
-        self.assertIn('$env:RUNNER_TEMP', target['run']); self.assertIn('$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT', target['run'])
-        self.assertIn('Target directory already exists', target['run'])
+        # SW-F409: Cargo builds in the job's dev-host slot under DEV_HOST_ROOT, not a per-run folder.
+        slot = [step for step in job['steps'] if step.get('name') == 'Use the dev-host build slot']
+        self.assertEqual([step.get('run') for step in slot], ['./scripts/ci/dev-host-slot.ps1'])
+        self.assertNotIn('CARGO_TARGET_DIR', job['env'])
         self.assertNotIn('concurrency', job)
         commands = '\n'.join(step.get('run', '') for step in job['steps'])
         self.assertNotIn('uv python install', commands); self.assertNotIn('pip install', commands)

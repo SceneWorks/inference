@@ -73,7 +73,6 @@ jobs:
       CUDA_COMPUTE_CAP: "120"
       APP_RUN_ROOT: 'E:\sceneworks-terminal\sc-23002-yue2-precision\${{ github.run_id }}-${{ github.run_attempt }}' # dev-host: allow-path Windows host path until SW-F409 moves it to D:\dev-host
       APP_EVIDENCE: 'E:\sceneworks-terminal\sc-23002-yue2-precision\${{ github.run_id }}-${{ github.run_attempt }}\evidence' # dev-host: allow-path Windows host path until SW-F409 moves it to D:\dev-host
-      CARGO_TARGET_DIR: 'E:\sceneworks-terminal\sc-23002-yue2-precision\${{ github.run_id }}-${{ github.run_attempt }}\target' # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
       CARGO_NET_OFFLINE: "true"
     steps:
       - name: Confirm exact dispatch and fresh run-owned path before provisioning
@@ -149,6 +148,10 @@ jobs:
         run: |
           $actual = (& rustc --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or $actual -notmatch [regex]::Escape($env:RUSTUP_TOOLCHAIN)) { throw "app Rust toolchain mismatch: $actual" }
+      - name: Use the dev-host build slot
+        working-directory: app
+        shell: powershell
+        run: ../control/scripts/ci/dev-host-slot.ps1 -Project sceneworks -Worktree "$env:GITHUB_WORKSPACE\app"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22

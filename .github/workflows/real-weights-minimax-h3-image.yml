@@ -40,7 +40,7 @@ permissions:
   contents: read
 
 env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host; macOS fallback without DEV_HOST_ROOT
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path fallback without DEV_HOST_ROOT (macOS and hosted jobs); Windows jobs take a dev-host build slot
   # rust-lang/rust#157750: a fresh macOS build strips host proc-macro dylibs into E0463
   # ("can't find crate for `*_derive`"), so keep every profile and its build overrides unstripped.
   CARGO_PROFILE_DEV_STRIP: none
@@ -169,6 +169,9 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image\install-reviewed-cpython-3-12.cmd
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: minimax-h3-image-vae-reference
@@ -236,6 +239,9 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image-pe\select-git-bash.cmd
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell
         run: |
@@ -343,6 +349,9 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image-pe-render\install-reviewed-cpython-3-12.cmd
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: minimax-h3-image-pe-cuda-evidence
@@ -459,6 +468,9 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image-train\install-reviewed-cpython-3-12.cmd
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Run the Candle trainer gates
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image-train\run-the-candle-trainer-gates.cmd
@@ -595,6 +607,9 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image-refmod\install-reviewed-cpython-3-12.cmd
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Run the RefMod identity probe
         timeout-minutes: 560
         shell: cmd
@@ -737,6 +752,9 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\candle-minimax-h3-image-pe-publish\materialize-and-verify-immutable-snapshots.cmd
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell
         run: |

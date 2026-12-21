@@ -200,6 +200,9 @@ jobs:
       # All CUDA listeners share one Windows build volume: remove this job's cold target afterwards
       # and wait for room before building it, exactly like ci.yml's CUDA compile lanes.
       - uses: ./.github/actions/cleanup-runner-storage
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Wait for Windows CUDA build space
         shell: powershell
         timeout-minutes: 11

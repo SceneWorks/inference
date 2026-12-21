@@ -158,7 +158,6 @@ jobs:
     timeout-minutes: 720
     env:
       QWEN38_FULL_TIERS_MODEL: ${{ inputs.model }}
-      CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
       CANDLE_GEN_MODELS_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
       PUBLISH_SCRATCH: D:\sceneworks-terminal\weights\sw-7202-full-tiers-${{ github.run_id }}-${{ github.run_attempt }} # dev-host: allow-path Windows host path until SW-F409 moves it to D:\dev-host
       HF_HUB_DISABLE_XET: "1"
@@ -196,6 +195,9 @@ jobs:
           if exist "%PUBLISH_REPORTS%" rmdir /s /q "%PUBLISH_REPORTS%"
           mkdir "%PUBLISH_REPORTS%" || exit /b 1
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell
         run: |

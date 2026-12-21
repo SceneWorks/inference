@@ -23,7 +23,7 @@ permissions:
   contents: read
 
 env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host; macOS fallback without DEV_HOST_ROOT
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path fallback without DEV_HOST_ROOT (macOS and hosted jobs); Windows jobs take a dev-host build slot
 
 jobs:
   # sc-24446 (epic sc-24432 terminal campaign): the decode-speedups benchmark on the CUDA box — per
@@ -61,7 +61,6 @@ jobs:
       DECODE_BENCH_MATRIX: ${{ inputs.decode_bench_matrix }}
       DECODE_BENCH_SNAPSHOT_QWEN38: ${{ vars.CANDLE_BONSAI_QWEN38_SNAPSHOT }}
       DECODE_BENCH_SNAPSHOT_BONSAI_MLX: ${{ vars.CANDLE_BONSAI_MLX_SNAPSHOT }}
-      DECODE_BENCH_PRE_EPIC_TARGET: ${{ github.workspace }}/../cargo-target-pre-epic
       # SW-7200: where a matrix's `hub:` pins are bound and staged.
       MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
       CUDA_DEVICE_ORDER: PCI_BUS_ID
@@ -103,6 +102,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
         with:
           toolchain: 1.96.0
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1 -Worktree "$env:GITHUB_WORKSPACE\inference"
+      # The pre-epic checkout builds in a slot of its own; its toolchain is resolved from that checkout.
+      - name: Use a second dev-host build slot for the pre-epic checkout
+        shell: powershell
+        working-directory: inference-pre-epic
+        run: ../inference/scripts/ci/dev-host-slot.ps1 -Worktree "$env:GITHUB_WORKSPACE\inference-pre-epic" -TargetVariable DECODE_BENCH_PRE_EPIC_TARGET
       # The runner service exports RUSTC_WRAPPER=sccache, whose daemon resets mid-build on heavy
       # Candle/CUDA graphs — see `candle-qwen-image-2-1`. Clear it for this job only.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
