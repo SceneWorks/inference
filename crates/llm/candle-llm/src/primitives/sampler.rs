@@ -959,11 +959,11 @@ fn nucleus_weights(v: &[f32], params: &SamplingParams) -> Vec<(usize, f32)> {
     weights
 }
 
-/// [`nucleus_weights`] with a min-p filter between top-k and top-p: the order ComfyUI and
-/// Hugging Face use (temperature, top-k, min-p, top-p). Min-p drops every candidate whose
+/// The nucleus weights (temperature, then top-k, then top-p) with a min-p filter between top-k
+/// and top-p: the order ComfyUI and Hugging Face use. Min-p drops every candidate whose
 /// probability is below `min_p` times the most likely candidate's; weights are relative to the
-/// row maximum, so that is a weight below `min_p * max_weight`. `min_p <= 0` is plain
-/// [`nucleus_weights`].
+/// row maximum, so that is a weight below `min_p * max_weight`. `min_p <= 0` gives the plain
+/// nucleus weights.
 pub fn min_p_weights(v: &[f32], params: &SamplingParams, min_p: f32) -> Vec<(usize, f32)> {
     if min_p <= 0.0 {
         return nucleus_weights(v, params);
