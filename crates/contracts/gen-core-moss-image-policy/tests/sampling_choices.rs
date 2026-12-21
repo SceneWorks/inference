@@ -106,14 +106,54 @@ fn turbo4_contract(acceleration: MossImageAcceleration) {
         )
         .is_err());
     }
-    assert!(MossImageResolved::resolve(
-        MossImageVariant::Sft,
-        &MossPolicyRequest {
-            guidance: Some(3.0),
-            ..request
-        }
-    )
-    .is_err());
+    accepts_experiments(MossImageVariant::Sft, &request);
+}
+
+/// The 4-step, 8-step and DMD2 LoRAs run the ordinary flow sampler. Their published CFG 1, shift
+/// and step count are defaults only: CFG with a negative prompt, SLG, skipped layers, another shift,
+/// training shift or step count all resolve as asked and replay through `validate`.
+fn accepts_experiments(variant: MossImageVariant, request: &MossPolicyRequest) {
+    let slg = MossSkipLayerGuidance {
+        layers: vec![7, 8, 9],
+        scale: 2.0,
+        start: 0.01,
+        stop: 0.5,
+    };
+    let mut options = request.moss_image.clone().unwrap();
+    options.slg = Some(slg.clone());
+    options.uncond_skip_layers = Some(vec![22]);
+    options.training_shift = Some(2.0);
+    for steps in [1, 12, 30] {
+        let resolved = MossImageResolved::resolve(
+            variant,
+            &MossPolicyRequest {
+                steps: Some(steps),
+                guidance: Some(4.0),
+                scheduler_shift: Some(3.0),
+                negative_prompt: Some("blurry".into()),
+                moss_image: Some(options.clone()),
+                ..request.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                resolved.steps,
+                resolved.guidance,
+                resolved.shift,
+                resolved.training_shift
+            ),
+            (steps, 4.0, 3.0, 2.0)
+        );
+        assert_eq!(resolved.slg.as_ref(), Some(&slg));
+        assert_eq!(resolved.uncond_skip_layers, vec![22]);
+        resolved.validate().unwrap();
+        assert_eq!(
+            serde_json::from_str::<MossImageResolved>(&serde_json::to_string(&resolved).unwrap())
+                .unwrap(),
+            resolved
+        );
+    }
 }
 
 #[test]
@@ -165,14 +205,8 @@ fn eight_step_flow_choices_roundtrip_without_changing_legacy_dmd() {
             )
             .is_err());
         }
-        assert!(MossImageResolved::resolve(
-            MossImageVariant::Sft,
-            &MossPolicyRequest {
-                steps: Some(9),
-                ..request
-            }
-        )
-        .is_err());
+        accepts_experiments(MossImageVariant::Sft, &request);
+        accepts_experiments(MossImageVariant::Base, &request);
     }
     for precision in [MossDmdPrecision::UnmergedBf16, MossDmdPrecision::FullFp32] {
         let request = MossPolicyRequest {
@@ -264,21 +298,6 @@ fn dmd2_runs_on_both_checkpoints_with_its_own_defaults() {
                 );
             }
         }
-        for changed in [
-            MossPolicyRequest {
-                steps: Some(9),
-                ..request.clone()
-            },
-            MossPolicyRequest {
-                guidance: Some(3.0),
-                ..request.clone()
-            },
-            MossPolicyRequest {
-                negative_prompt: Some("bad".into()),
-                ..request.clone()
-            },
-        ] {
-            assert!(MossImageResolved::resolve(variant, &changed).is_err());
-        }
+        accepts_experiments(variant, &request);
     }
 }

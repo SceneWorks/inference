@@ -629,40 +629,14 @@ impl MossImageResolved {
                 "DMD uses fixed step codes, no Euler, layer skipping or SLG",
             )?;
         }
-        if turbo4 || turbo8 {
+        // The 4-step, 8-step and DMD2 LoRAs run the ordinary flow sampler. Their published
+        // settings (CFG 1, their own shift, training shift 1, no SLG or skipped layers) are only
+        // defaults: every control stays adjustable, so a user can try CFG, SLG, PAG or another
+        // shift or step count on top of the acceleration.
+        if turbo4 {
             require(
-                turbo8 || variant == MossImageVariant::Sft,
+                variant == MossImageVariant::Sft,
                 "four-step turbo requires the exact SFT parent",
-            )?;
-            require(
-                (if turbo4 { 4..=8 } else { 1..=8 }).contains(&steps) && guidance == 1.0,
-                "turbo flow sampling requires its supported step range and guidance 1",
-            )?;
-            require(
-                request.scheduler_shift.is_none_or(|s| s == 5.0)
-                    && options.training_shift.is_none_or(|s| s == 1.0)
-                    && request.negative_prompt.as_deref().is_none_or(str::is_empty)
-                    && options.slg.is_none()
-                    && options.uncond_skip_layers.is_none()
-                    && request.pag.is_none()
-                    && options.pag.is_none(),
-                "turbo flow sampling uses shift 5, training shift 1 and no CFG/SLG/PAG",
-            )?;
-        }
-        if dmd2 {
-            require(
-                (1..=8).contains(&steps) && guidance == 1.0,
-                "DMD2 requires 1..=8 steps and guidance 1",
-            )?;
-            require(
-                shift == MOSS_DMD2_SHIFT
-                    && options.training_shift.is_none_or(|s| s == 1.0)
-                    && request.negative_prompt.as_deref().is_none_or(str::is_empty)
-                    && options.slg.is_none()
-                    && options.uncond_skip_layers.is_none()
-                    && request.pag.is_none()
-                    && options.pag.is_none(),
-                "DMD2 uses shift 4.4817, training shift 1 and no CFG/SLG/PAG",
             )?;
         }
         let pag = match effective_pag_config(request.pag.as_ref(), options.pag.as_ref())? {
@@ -693,8 +667,11 @@ impl MossImageResolved {
                 .clone()
                 .filter(|v| dmd2 || v != "moss_training_grid"),
             max_sequence_length: options.max_sequence_length,
-            uncond_skip_layers: if accelerated || turbo4 || turbo8 || dmd2 {
+            uncond_skip_layers: if accelerated {
                 vec![]
+            } else if turbo4 || turbo8 || dmd2 {
+                // CFG is off by default here, so no unconditional layers are skipped unless asked.
+                options.uncond_skip_layers.unwrap_or_default()
             } else {
                 options.uncond_skip_layers.unwrap_or_else(|| vec![22])
             },
@@ -704,7 +681,9 @@ impl MossImageResolved {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let ordinary = matches!(self.acceleration, MossImageAcceleration::Off);
+        // Every mode but DMD's fixed step codes samples on a flow schedule with its own shifts and
+        // skipped layers, so those are replayed; DMD has none of them.
+        let ordinary = !matches!(self.acceleration, MossImageAcceleration::Dmd(_));
         let expected = Self::resolve(
             self.variant,
             &MossPolicyRequest {

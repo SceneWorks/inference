@@ -45,7 +45,7 @@ fn needs_prompt_encoding(
 ) -> bool {
     inputs.positive.is_none()
         || nag
-        || (acceleration == MossImageAcceleration::Off
+        || (!matches!(acceleration, MossImageAcceleration::Dmd(_))
             && guidance != 1.0
             && inputs.negative.is_none())
 }

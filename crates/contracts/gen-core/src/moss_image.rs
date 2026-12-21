@@ -579,7 +579,7 @@ impl MossImageAdvancedInputs<'_> {
                 "negative embeddings must match positive batch and replace negative text",
             )?;
             require(
-                matches!(resolved.acceleration, MossImageAcceleration::Off),
+                !matches!(resolved.acceleration, MossImageAcceleration::Dmd(_)),
                 "DMD does not consume negative embeddings",
             )?;
         }
@@ -591,7 +591,7 @@ impl MossImageAdvancedInputs<'_> {
                 "negative prompt batch must match positive batch and replace other negative input",
             )?;
             require(
-                matches!(resolved.acceleration, MossImageAcceleration::Off),
+                !matches!(resolved.acceleration, MossImageAcceleration::Dmd(_)),
                 "DMD does not consume negative prompts",
             )?;
         }
@@ -1160,7 +1160,7 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
         }
         require(
             sample.negative.is_some()
-                == (matches!(r.acceleration, MossImageAcceleration::Off) && r.guidance != 1.0),
+                == (!matches!(r.acceleration, MossImageAcceleration::Dmd(_)) && r.guidance != 1.0),
             "receipt negative conditioning does not match executed CFG",
         )?;
     }
