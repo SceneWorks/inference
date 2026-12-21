@@ -1355,6 +1355,15 @@ fn run_oracle(cpu_only: bool) {
                 flow_resolved(&|request| edit_options(request).uncond_skip_layers = Some(vec![0])),
             ),
             (
+                "unconditional skipped layers inside their own window",
+                flow_resolved(&|request| {
+                    let options = edit_options(request);
+                    options.uncond_skip_layers = Some(vec![0]);
+                    options.uncond_skip_start = Some(0.0);
+                    options.uncond_skip_stop = Some(0.5);
+                }),
+            ),
+            (
                 "er_sde on the simple scheduler",
                 flow_resolved(&|request| {
                     request.sampler = Some("er_sde".into());
@@ -1369,6 +1378,7 @@ fn run_oracle(cpu_only: bool) {
                 }),
             ),
         ];
+        let mut flow_outputs = Vec::new();
         for (label, resolved) in &flow_cases {
             let run = |use_cache| {
                 logical_f32_readback(
@@ -1391,7 +1401,13 @@ fn run_oracle(cpu_only: bool) {
             assert!(cached.iter().all(|v| v.is_finite()), "{label}: finite");
             assert_eq!(cached, run(false), "{label}: cache parity");
             assert_ne!(cached, baseline, "{label}: the control reached the edit");
+            flow_outputs.push(cached);
         }
+        // The window narrows the unconditional skip to the first of the two steps.
+        assert_ne!(
+            flow_outputs[1], flow_outputs[2],
+            "the unconditional skip window reached the edit"
+        );
         // The edit adapter has its own slot: a distillation LoRA beside it stays and is applied.
         let mut stacked = fixture_model(&f, false);
         for block in &mut stacked.blocks {

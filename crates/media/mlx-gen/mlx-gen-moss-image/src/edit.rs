@@ -540,7 +540,9 @@ impl EditSampling<'_> {
             .slg
             .as_ref()
             .filter(|slg| !slg.layers.is_empty() && slg.scale > 0.0 && skipping);
-        let uncond_skip = if skipping {
+        // The unconditional skip keeps its own window (else SLG's, else the whole run), as in text
+        // to image.
+        let uncond_skip = if self.resolved.uncond_skipping_active(index, total_steps) {
             self.resolved.uncond_skip_layers.as_slice()
         } else {
             &[]

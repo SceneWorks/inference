@@ -1147,6 +1147,15 @@ fn edit_sampler_runs_every_flow_control_and_stacks_on_a_distillation_lora() {
             resolve(&|req| options(req).uncond_skip_layers = Some(vec![0])),
         ),
         (
+            "unconditional skipped layers inside their own window",
+            resolve(&|req| {
+                let options = options(req);
+                options.uncond_skip_layers = Some(vec![0]);
+                options.uncond_skip_start = Some(0.0);
+                options.uncond_skip_stop = Some(0.5);
+            }),
+        ),
+        (
             "er_sde on the simple scheduler",
             resolve(&|req| {
                 req.sampler = Some("er_sde".into());
@@ -1165,6 +1174,7 @@ fn edit_sampler_runs_every_flow_control_and_stacks_on_a_distillation_lora() {
             resolve(&|req| req.scheduler = Some("simple".into())),
         ),
     ];
+    let mut outputs = Vec::new();
     for (label, resolved) in &cases {
         let cached = crate::edit::EditSampling {
             resolved,
@@ -1183,7 +1193,13 @@ fn edit_sampler_runs_every_flow_control_and_stacks_on_a_distillation_lora() {
         assert!(cached.iter().all(|v| v.is_finite()), "{label}: finite");
         assert_eq!(cached, values(&uncached), "{label}: cache parity");
         assert_ne!(cached, baseline, "{label}: the control reached the edit");
+        outputs.push(cached);
     }
+    // The window narrows the unconditional skip to the first half instead of every step.
+    assert_ne!(
+        outputs[1], outputs[2],
+        "the unconditional skip window reached the edit"
+    );
 
     // A distillation LoRA already in the projections' low-rank slot stays there under the edit.
     let stacked = model_with(&f, device, false, |transformer| {
@@ -1230,6 +1246,8 @@ fn edit_sampler_runs_every_flow_control_and_stacks_on_a_distillation_lora() {
         stacked_out, baseline,
         "the distillation LoRA reached the edit"
     );
+    #[cfg(feature = "model-inference-proof")]
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED transformer::edit::tests::edit_sampler_runs_every_flow_control_and_stacks_on_a_distillation_lora");
 }
 fn options(req: &mut GenerationRequest) -> &mut MossImageOptions {
     req.extensions
