@@ -1096,7 +1096,8 @@ try {
         Plain-Path $path
         [Environment]::SetEnvironmentVariable($pair[0],$path,'Process')
     }
-    $env:CARGO_TARGET_DIR=Join-Path $persistent 'target' # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
+    # The workflow's dev-host slot step supplies the build folder: a slot under DEV_HOST_ROOT (SW-F409).
+    Require ($env:DEV_HOST_ROOT -and $env:CARGO_TARGET_DIR -and [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR).StartsWith([IO.Path]::GetFullPath($env:DEV_HOST_ROOT).TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)) 'dev-host build slot under DEV_HOST_ROOT required'
     $env:MOSS_NATIVE_OUTPUT_DIR=$script:evidence
     # Import only the installed, fixed MSVC environment. No input is inserted into cmd source.
     $vcvars='C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'

@@ -29,9 +29,6 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
-
 jobs:
   candle-dflash2-distill:
     name: DFlash2 domain distillation and paired bench (Candle/CUDA)
@@ -73,6 +70,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
         with:
           toolchain: 1.96.0
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # Clear the runner-global sccache wrapper for heavy Candle/CUDA compilation only.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell

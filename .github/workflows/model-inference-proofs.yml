@@ -270,6 +270,12 @@ jobs:
           # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
           env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
             --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
+      - name: Use the dev-host build slot
+        if: runner.os == 'Windows'
+        # The Windows run step keeps TEMP/TMP in the storage action's DEV_HOST_JOB_ROOT; take only the slot.
+        working-directory: ${{ env.MODEL_PROOF_CWD }}
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1 -SlotOnly
       - name: Report actual host and pinned toolchain (no model execution)
         working-directory: ${{ env.MODEL_PROOF_CWD }}
         shell: bash

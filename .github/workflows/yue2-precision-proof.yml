@@ -69,7 +69,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host; macOS fallback without DEV_HOST_ROOT
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path fallback without DEV_HOST_ROOT (macOS and hosted jobs); Windows jobs take a dev-host build slot
   # rust-lang/rust#157750: a fresh macOS build strips host proc-macro dylibs into E0463
   # ("can't find crate for `*_derive`"), so keep every profile and its build overrides unstripped.
   CARGO_PROFILE_DEV_STRIP: none
@@ -325,6 +325,9 @@ jobs:
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
         with:
           toolchain: 1.96.0
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ../control/scripts/ci/dev-host-slot.ps1 -Worktree "$env:GITHUB_WORKSPACE\engine"
       - name: Build the two tiny CUDA smoke tests and YuE2 precision integration test
         shell: cmd
         run: |

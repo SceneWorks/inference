@@ -1534,8 +1534,8 @@ jobs:
       # The runner service exports RUSTC_WRAPPER=sccache globally (it appears nowhere in the repo's
       # CI config); its daemon resets mid-build on heavy Candle/CUDA graphs ("An existing connection
       # was forcibly closed by the remote host (os error 10054)" with zero rustc diagnostics). Clear
-      # the wrapper for THIS job only; sibling jobs keep sccache and the registry/git/target caches
-      # stay intact. Same step as windows-candle.yml's heavy Candle lane.
+      # the wrapper for THIS job only; sibling jobs keep sccache, and the registry/git cache and the
+      # job's warm dev-host build slot stay intact. Same step as windows-candle.yml's heavy Candle lane.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell
         run: |
@@ -1568,6 +1568,9 @@ jobs:
         with:
           toolchain: 1.96.0
           components: clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Wait for Windows CUDA build space
         id: cuda_build_space
         shell: powershell
@@ -1581,6 +1584,11 @@ jobs:
           # proxies dangling. This is the real cause of the breakage that
           # scripts/win/use-real-rust-toolchain.cmd works around in the app repo.
           cache-bin: "false"
+          # The build folder is the sticky dev-host slot (SW-F409), which stays warm between runs
+          # and which dev-host cleanup manages. rust-cache ignores CARGO_TARGET_DIR: with targets on
+          # it would restore `<workspace>/target`, which nothing builds into, and pruning the slot
+          # instead would make every build cold. It keeps caching the Cargo registry and git.
+          cache-targets: "false"
           # Save only on `main` — see the note on the `workspace` job's cache step. Unlike the
           # `windows-cuda` lane below, this one runs on every PR that touches the CUDA paths, so it
           # is one of the lanes that was writing a PR-scoped cache nothing else could read.
@@ -1701,6 +1709,9 @@ jobs:
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Wait for Windows CUDA build space
         id: cuda_build_space
         shell: powershell
@@ -1720,6 +1731,8 @@ jobs:
           # proxies dangling. This is the real cause of the breakage that
           # scripts/win/use-real-rust-toolchain.cmd works around in the app repo.
           cache-bin: "false"
+          # The dev-host slot is the build folder; see `windows-cuda-check`.
+          cache-targets: "false"
       # sc-26754: Actions schedules this lane; preserve the required physical GPU1 boundary.
       - name: Bind physical GPU1 and isolate synthetic test caches
         id: gpu1

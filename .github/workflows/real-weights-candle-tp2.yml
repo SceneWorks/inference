@@ -22,9 +22,6 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
-
 jobs:
   candle-tp2-proof:
     name: Qwen35 TP=2 2-GPU proof (Candle/CUDA)
@@ -65,6 +62,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
         with:
           toolchain: 1.96.0
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # The runner service exports RUSTC_WRAPPER=sccache, whose daemon resets mid-build on heavy
       # Candle/CUDA graphs; clear it for this job only.
       - name: Disable unstable sccache wrapper for the heavy Candle lane

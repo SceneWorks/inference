@@ -83,11 +83,9 @@ jobs:
           rem Inside the workspace so each cell's directory can be selected by an upload glob; the
           rem checkout's clean removes it on the next run.
           for %%I in ("%GITHUB_WORKSPACE%\veda-ab-out") do set "VEDA_AB_RESULTS_DIR=%%~fI"
-          for %%I in ("%GITHUB_WORKSPACE%\..\veda-ab-target") do set "CARGO_TARGET_DIR=%%~fI"& REM dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
           for %%I in ("%GITHUB_WORKSPACE%\..\veda-ab-assets") do set "ASSETS=%%~fI"
           mkdir "%VEDA_AB_RESULTS_DIR%" || exit /b 1
           echo VEDA_AB_RESULTS_DIR=%VEDA_AB_RESULTS_DIR%>>"%GITHUB_ENV%"
-          echo CARGO_TARGET_DIR=%CARGO_TARGET_DIR%>>"%GITHUB_ENV%"& REM dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
           echo VEDA_AB_BUILD_LOG=%RUNNER_TEMP%\veda-ab-build.json>>"%GITHUB_ENV%"
           echo VEDA_AB_PREDICTOR_SNAPSHOT=%ASSETS%\minimax-h3-veda-predictor>>"%GITHUB_ENV%"
           echo VEDA_AB_TURBO_SNAPSHOT=%ASSETS%\minimax-h3-turbo-loras>>"%GITHUB_ENV%"
@@ -129,6 +127,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
         with:
           toolchain: 1.96.0
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # Same as the other heavy Candle/CUDA lanes: the runner's global sccache wrapper resets mid-build.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell
