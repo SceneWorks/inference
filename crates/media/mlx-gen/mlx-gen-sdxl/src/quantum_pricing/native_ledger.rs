@@ -2707,6 +2707,14 @@ impl NativeLedger {
                         self.lr_tensor(tensor)?;
                     }
                 }
+                W::OrderedMatmul {
+                    batch,
+                    rows,
+                    columns,
+                    inner,
+                } => {
+                    self.matmul(4, *batch, *rows, *columns, *inner)?;
+                }
                 W::GuardAttempt(install) => {
                     // These are source-declared arrays, not install.scratch/pre_guard
                     // aggregate budgets. Some parents are views/already charged; counting

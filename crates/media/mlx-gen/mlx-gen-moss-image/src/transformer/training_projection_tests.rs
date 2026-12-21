@@ -16,6 +16,7 @@ fn custom_stack_is_fp32_scaled_and_keeps_dmd_separate() {
             0.5,
         )),
         custom: AdaptableLinear::dense(weight, None),
+        residuals_in_base_dtype: false,
         low_rank_in_base_dtype: false,
         edit_fused_bias: false,
     };

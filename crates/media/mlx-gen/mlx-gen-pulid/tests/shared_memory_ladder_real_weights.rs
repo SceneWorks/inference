@@ -100,6 +100,11 @@ origin = mlx_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     resident_spec.load_shape = LoadShape::EagerMaterialization;
     let resident =
         mlx_gen_pulid::pulid_flux::load_pulid_flux(&resident_spec).expect("resident load");
+    // Warm the resident path before measuring the unchanged one-step identity request.
+    let _ = resident
+        .generate(&request, &mut |_| {})
+        .expect("resident warmup");
+    mlx_rs::memory::clear_cache();
     mlx_rs::memory::reset_peak_memory();
     let resident_pixels = pixels(
         resident
@@ -144,11 +149,13 @@ origin = mlx_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
     let mut full_context = None;
 
     // Serially exercise every constrained rung; each arm uses the shared selector/request scope.
-    for strategy in [
-        MemoryStrategy::StagedResidency,
-        MemoryStrategy::BoundedDecode,
-        MemoryStrategy::BoundedAttention,
-        MemoryStrategy::BoundedTransformerResidency,
+    // The first fully bounded request warms the deferred model before the measured comparisons.
+    for (warmup, strategy) in [
+        (true, MemoryStrategy::BoundedTransformerResidency),
+        (false, MemoryStrategy::StagedResidency),
+        (false, MemoryStrategy::BoundedDecode),
+        (false, MemoryStrategy::BoundedAttention),
+        (false, MemoryStrategy::BoundedTransformerResidency),
     ] {
         let context = standard_memory_behavior_context(
             contract,
@@ -181,6 +188,13 @@ origin = mlx_gen::gen_core::model_input_proof::SourceOrigin::ExternalSelected
                 .expect("optimized render"),
         );
         let peak = mlx_rs::memory::get_peak_memory();
+        if warmup {
+            // Exercise and finish the first actual windowed execution, but do not publish its
+            // cold high-water mark as a rung measurement.
+            scope.finish(MemoryRunOutcome::Complete).unwrap();
+            mlx_rs::memory::clear_cache();
+            continue;
+        }
         let delta = mean_abs_delta(&resident_pixels, &arm_pixels);
         assert!(
             delta <= 3.0,

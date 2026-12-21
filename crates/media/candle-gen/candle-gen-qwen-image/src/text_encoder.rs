@@ -55,6 +55,7 @@ fn to_llm_config(cfg: &TextEncoderConfig) -> ModelConfig {
         mla: None,
         yarn: None,
         mrope_section: Some([16, 24, 24]),
+        uniform_sliding: None,
         gemma4: None,
         stored_overrides: Default::default(),
     }

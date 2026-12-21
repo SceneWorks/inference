@@ -1651,6 +1651,17 @@ pub fn group_affine_kernel_fp32_parity_errors_at(
             query_len: 1,
             mask: PackedAttentionMask::Causal,
         },
+        // A local window crossing a packed-group boundary during both prefill and decode.
+        ParityCase {
+            history: 33,
+            query_len: 33,
+            mask: PackedAttentionMask::SlidingWindow(4),
+        },
+        ParityCase {
+            history: 34,
+            query_len: 1,
+            mask: PackedAttentionMask::SlidingWindow(4),
+        },
     ];
     let mut errors = Vec::new();
     for case in cases {

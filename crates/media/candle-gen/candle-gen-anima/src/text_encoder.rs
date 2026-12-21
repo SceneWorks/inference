@@ -107,6 +107,7 @@ impl AnimaQwen3 {
             mla: None,
             yarn: None,
             mrope_section: None,
+            uniform_sliding: None,
             gemma4: None,
             stored_overrides: Default::default(),
         };

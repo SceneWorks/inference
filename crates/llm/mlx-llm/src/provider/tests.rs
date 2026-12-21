@@ -3194,6 +3194,7 @@ pub(crate) fn synthetic_causal_model_with_rope(
         mla: None,
         yarn: None,
         mrope_section: None,
+        uniform_sliding: None,
         gemma4: None,
         activation_role: Default::default(),
     };

@@ -4002,6 +4002,9 @@ mod guidance_ops_tests {
             tiling_law: Some(gen_core::latent_codec::KL2D_FLUX2_TILING_LAW),
             supports_bounded_attention: true,
             streamable_block_count: Some(8),
+            block_residency_windows: None,
+            block_residency_unavailable_reason: None,
+            block_residency_conditions: Vec::new(),
         };
         // Small synthetic image geometry (64x64 -> low_res 32x32, hires_fix 128x128) => tiny CPU tensors!
         let base = ComposedRenderPlan {

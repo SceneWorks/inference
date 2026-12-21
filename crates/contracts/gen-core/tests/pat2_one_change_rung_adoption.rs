@@ -65,6 +65,9 @@ fn attention_backed_route(route_id: &str, modality: Modality) -> FeatureRouteStr
         tiling_law: Some(KL2D_16CH_TILING_LAW),
         supports_bounded_attention: true,
         streamable_block_count: Some(32),
+        block_residency_windows: None,
+        block_residency_unavailable_reason: None,
+        block_residency_conditions: Vec::new(),
         conditioning_modules: Vec::new(),
     }
 }
@@ -445,6 +448,7 @@ impl FeatureSpec for SyntheticSharedRungFeature {
                     min: 2,
                     max: 16,
                     default: Some(4),
+                    allowed_values: None,
                 },
                 description: "Synthetic shared-layer partition factor",
             }],

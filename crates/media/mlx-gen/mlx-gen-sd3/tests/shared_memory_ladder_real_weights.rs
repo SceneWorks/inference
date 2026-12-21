@@ -214,6 +214,7 @@ fn full_ladder_executes_single_reference_img2img() {
         clear_cache();
         (image, peak)
     };
+    let _ = render(true, full_ladder());
     let (staged, staged_peak) = render(
         false,
         GenerationMemory {
@@ -308,6 +309,8 @@ fn full_shared_ladder_reduces_peak_and_preserves_output() {
         ),
         ("bounded-transformer", full_ladder()),
     ];
+    // Discard the first windowed row before comparing active request peaks.
+    let _ = run(full_ladder());
     let mut runs = Vec::new();
     for (name, memory) in arms {
         let run = run(memory);
@@ -376,6 +379,7 @@ fn structurally_admitted_variants_reduce_peak_and_preserve_output() {
             "{provider} must not claim measured calibration from a structural admission"
         );
 
+        let _ = run_provider(provider, &root, full_ladder());
         let staged = run_provider(
             provider,
             &root,

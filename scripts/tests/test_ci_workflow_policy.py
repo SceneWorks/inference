@@ -3919,23 +3919,47 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         config = tomllib.loads(
             (WORKFLOW.parents[2] / ".cargo" / "config.toml").read_text(encoding="utf-8")
         )
-        matrix = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["ios-build"][
-            "strategy"
-        ]["matrix"]["include"]
+        job = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["ios-build"]
+        step = next(step for step in job["steps"] if "assert_metallib_triple.sh" in step.get("run", ""))
+        self.assertIn('"$METALLIB_TRIPLE"', step["run"])
+        choice = re.fullmatch(
+            r"\$\{\{ matrix\.target == '([^']+)' && '([^']+)' \|\| '([^']+)' \}\}",
+            step["env"]["METALLIB_TRIPLE"],
+        )
+        self.assertIsNotNone(choice, step["env"])
+        triples = {choice.group(1): choice.group(2)}
+        for target in job["strategy"]["matrix"]["target"]:
+            triples.setdefault(target, choice.group(3))
         expected = {
             "aarch64-apple-ios": ("ios", ""),
             "aarch64-apple-ios-sim": ("ios-simulator", "-simulator"),
         }
-        self.assertEqual({entry["target"] for entry in matrix}, set(expected))
-        for entry in matrix:
-            platform, suffix = expected[entry["target"]]
-            with self.subTest(target=entry["target"]):
-                flags = " ".join(config["target"][entry["target"]]["rustflags"])
+        self.assertEqual(set(job["strategy"]["matrix"]["target"]), set(expected))
+        self.assertEqual(set(triples), set(expected))
+        for target, triple in triples.items():
+            platform, suffix = expected[target]
+            with self.subTest(target=target):
+                flags = " ".join(config["target"][target]["rustflags"])
                 floor = re.search(rf"-platform_version,{re.escape(platform)},(\d+\.\d+),", flags)
                 self.assertIsNotNone(floor, flags)
-                self.assertEqual(
-                    entry["metallib_triple"], f"air64-apple-ios{floor.group(1)}.0{suffix}"
-                )
+                self.assertEqual(triple, f"air64-apple-ios{floor.group(1)}.0{suffix}")
+
+    def test_only_pull_requests_can_skip_the_ios_simulator_build(self) -> None:
+        """The push to `main`, tags and dispatches always build the device and the simulator."""
+        jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+        self.assertEqual(
+            jobs["changes"]["outputs"]["ios_simulator"], "${{ steps.select.outputs.ios_simulator }}"
+        )
+        matrix = jobs["ios-build"]["strategy"]["matrix"]
+        self.assertEqual(matrix["target"], ["aarch64-apple-ios", "aarch64-apple-ios-sim"])
+        self.assertEqual(
+            matrix["exclude"],
+            [{"target": "${{ github.event_name == 'pull_request' "
+                        "&& needs.changes.outputs.ios_simulator != 'true' "
+                        "&& 'aarch64-apple-ios-sim' || 'none' }}"}],
+        )
+        # `include` is applied after `exclude`, so a simulator entry there would undo it.
+        self.assertNotIn("include", matrix)
 
     def test_ios_device_harness_is_built_linted_and_tested_without_the_gpu_smoke(self) -> None:
         """Epic 16774 E3: the root-workspace harness retains its explicit guarded build/test lanes."""

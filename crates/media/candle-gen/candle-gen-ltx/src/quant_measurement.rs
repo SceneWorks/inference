@@ -490,7 +490,7 @@ fn terminal_generation_request(case: &Ltx25QuantMeasurementCase) -> GenerationRe
         // instead have one native 30-step guided Euler trajectory and deliberately advertise no
         // sampler axis, so an explicit distilled alias must not cross that variant boundary.
         sampler: (case.transformer_variant == TransformerVariant::Distilled)
-            .then(|| "rectified-flow".to_owned()),
+            .then(|| "rectified-flow".into()),
         ..Default::default()
     }
 }

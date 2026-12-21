@@ -33,6 +33,44 @@ Z_TURBO_DIAGNOSTIC = dict(REQUEST, profile="z-image", variant="turbo",
 
 
 class TerminalTests(unittest.TestCase):
+    def test_current_ltx_stage_diagnostic_preserves_controls_and_output_identity(self):
+        for variant, gpu in comparison.LTX_CURRENT_STAGE_GPUS.items():
+            request = dict(REQUEST, variant=variant, cuda_device_uuid=gpu,
+                           diagnostic=comparison.LTX_CURRENT_STAGE_DIAGNOSTIC)
+            self.assertIs(comparison.profile_for("candle-cuda", request), ltx)
+            with self.assertRaises(ValueError):
+                comparison.profile_for("candle-cuda", dict(request, cuda_device_uuid=UUID))
+            self.assertEqual(comparison.sample_schedule(request), comparison.SAMPLES)
+        samples = {name: {"identity": {"video": "same", "audio": "same"},
+                          "timing": {"e2e_ns": 100}, "peaks": {"device": 1000}}
+                   for name, _ in comparison.SAMPLES}
+        compare = comparison.summarize_ltx_current_stage
+        self.assertTrue(compare(samples, {})["fidelity"]["cross_arm_exact"])
+        for name, arm in comparison.SAMPLES:
+            if arm == "head":
+                samples[name]["identity"] = {"video": "different", "audio": "same"}
+        self.assertFalse(compare(samples, {})["fidelity"]["cross_arm_exact"])
+        samples["pair-1-head"]["identity"] = {"video": "unstable", "audio": "same"}
+        with self.assertRaisesRegex(ValueError, "same-binary"):
+            compare(samples, {})
+        with self.assertRaisesRegex(ValueError, "unreviewed current LTX"):
+            ltx.overlay(lambda path: b"\nfn terminal_generation_request(" if path.endswith("quant_measurement.rs") else b"changed",
+                        "head", "candle-cuda", "test",
+                        current_candidate=True)
+
+    def test_current_dev_timing_cap_preserves_the_physical_reserve(self):
+        request = dict(REQUEST, variant="dev", cuda_device_uuid=comparison.WINDOWS_DEV_GPU,
+                       diagnostic=comparison.LTX_CURRENT_STAGE_DIAGNOSTIC)
+        revision = "1" * 40
+        with (patch.object(comparison.proof, "repository_identity", return_value={"revision": revision}),
+              patch.object(comparison.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+              patch.object(comparison.paired, "git", return_value="2" * 40),
+              patch.object(comparison, "terminal_overlay", return_value=(lambda *_: {}, {}))):
+            plan = comparison.plan("candle-cuda", request, revision)
+        self.assertEqual(plan["policy"]["childGpuCapBytes"], 88 * 1024**3 + 512 * 1024**2)
+        self.assertEqual(plan["policy"]["gpuFreeReserveBytes"], 4 * 1024**3)
+        self.assertEqual(ltx.policy("dev", comparison.WINDOWS_DEV_GPU)["childGpuCapBytes"], 88 * 1024**3)
+
     def test_candle_cuda_terminal_hub_root_resolves_through_the_real_staging_resolver(self):
         # No mock: the SGA terminal route calls the shared staging hub_root without a staging
         # plan, so it must take the configured model root and never the SCAIL-2 native cache.
@@ -61,8 +99,53 @@ class TerminalTests(unittest.TestCase):
         observations = {name: sample for name, _ in schedule}
         summary = comparison.PAIRED_DIAGNOSTICS[comparison.Z_TURBO_TIMING_DIAGNOSTIC]
         self.assertEqual(set(summary(observations, None)), {"fidelity", "samples"})
+        mismatched = {name: {**row, "identity": {"rgb_sha256": arm}}
+                      for (name, arm), row in zip(schedule, observations.values())}
+        result = summary(mismatched, None)
+        self.assertTrue(result["fidelity"]["same_arm_rgb_match"])
+        self.assertFalse(result["fidelity"]["cross_arm_rgb_match"])
+        with self.assertRaisesRegex(ValueError, "terminal output"):
+            comparison.paired_reference(mismatched, None)
+        mismatched["pair-1-head"] = sample
+        with self.assertRaisesRegex(ValueError, "same-binary"):
+            summary(mismatched, None)
         with self.assertRaisesRegex(ValueError, "opposite-order pairs"):
             summary(dict(reversed(list(observations.items()))), None)
+
+    def test_z_turbo_timing_diagnostic_changes_only_the_gpu_test_limit(self):
+        ordinary = {key: value for key, value in Z_TURBO_DIAGNOSTIC.items() if key != "diagnostic"}
+        revision = "1" * 40
+        with (patch.object(comparison.proof, "repository_identity", return_value={"revision": revision}),
+              patch.object(comparison.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+              patch.object(comparison.paired, "git", return_value="2" * 40),
+              patch.object(comparison, "terminal_overlay", return_value=(lambda *_: {}, {}))):
+            normal = comparison.plan("candle-cuda", ordinary, revision)
+            diagnostic = comparison.plan("candle-cuda", Z_TURBO_DIAGNOSTIC, revision)
+        self.assertEqual(normal["policy"]["childGpuCapBytes"], 34 * 1024**3)
+        self.assertEqual(diagnostic["policy"], {**normal["policy"], "childGpuCapBytes": 64 * 1024**3})
+
+    def test_z_base_phase_diagnostic_preserves_unscored_route_and_reports_source_drift(self):
+        base = dict(Z_TURBO_DIAGNOSTIC, variant="base", diagnostic=comparison.Z_BASE_TIMING_DIAGNOSTIC)
+        self.assertIs(comparison.profile_for("candle-cuda", base), z_image)
+        with self.assertRaises(ValueError):
+            comparison.profile_for("candle-cuda", dict(base, variant="turbo"))
+        schedule = comparison.sample_schedule(base)
+        self.assertEqual(schedule, comparison.OPPOSITE_ORDER_SAMPLES)
+        revision = "1" * 40
+        with (patch.object(comparison.proof, "repository_identity", return_value={"revision": revision}),
+              patch.object(comparison.subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+              patch.object(comparison.paired, "git", return_value="2" * 40),
+              patch.object(comparison, "terminal_overlay", return_value=(lambda *_: {}, {}))):
+            plan = comparison.plan("candle-cuda", base, revision)
+        self.assertEqual(plan["policy"]["childGpuCapBytes"], 64 * 1024**3)
+        self.assertNotIn("comparison", plan)
+        sample = {"timing": {"e2e_ns": 1000, "render_before_denoise": 700},
+                  "peaks": {"host_process_bytes": 600}}
+        observations = {name: {**sample, "identity": {"rgb_sha256": arm}}
+                        for name, arm in schedule}
+        result = comparison.summarize_z_timing(observations, None)
+        self.assertFalse(result["fidelity"]["cross_arm_rgb_match"])
+        self.assertEqual(result["samples"]["pair-2-base"]["timing"]["render_before_denoise"], 700)
 
     def test_z_turbo_overlay_keeps_the_two_original_sampler_barriers(self):
         make_overlay, metadata = comparison.terminal_overlay(z_image, "candle-cuda", Z_TURBO_DIAGNOSTIC, "")
@@ -80,6 +163,25 @@ class TerminalTests(unittest.TestCase):
             self.assertEqual(diagnostic[path].count(b".synchronize()?"), plain[path].count(b".synchronize()?"))
             self.assertIn(b"event::elapsed", diagnostic[path])
             self.assertNotIn(b".elapsed_ms(", diagnostic[path])
+
+    def test_z_image_terminal_overlay_uses_the_source_planned_executor(self):
+        traits = "crates/contracts/gen-core/src/generator/traits.rs"
+        def read(path):
+            return (comparison.ROOT / path).read_bytes()
+
+        def frozen(path):
+            return b"fn generate_planned(" if path == traits else read(path)
+
+        old = z_image.overlay(frozen, "base", "candle-cuda", "fixture")
+        current = z_image.overlay(read, "head", "candle-cuda", "fixture")
+        probe = "crates/media/candle-gen/candle-gen-z-image/src/bin/fixture.rs"
+        self.assertIn(b"generator.generate_planned(\n        &request,\n        &plan,\n        None,\n", old[probe])
+        self.assertNotIn(b"generate_planned_with_memory_execution", old[probe])
+        self.assertIn(b"generator.generate_planned_with_memory_execution(\n        &request,\n        &plan,\n        None,\n        None,\n", current[probe])
+        self.assertTrue(all(old[path] == current[path] for path in old if path != probe))
+        with self.assertRaisesRegex(ValueError, "compatible planned executor"):
+            z_image.overlay(lambda path: b"" if path == traits else read(path),
+                            "base", "candle-cuda", "fixture")
 
     def test_z_turbo_step_receipt_checks_completion_shape_and_clock_bounds(self):
         row = {"start_barrier_ns": 10, "before_first_step_ns": 1, "tail_event_enqueue_ns": 2,
@@ -377,7 +479,9 @@ class TerminalTests(unittest.TestCase):
                     output.mkdir()
                     (output / "stdout.log").write_text("SGA_LTX_MEMORY_PHASE adapter-start 1000\n", encoding="utf-8")
                     if fails:
+                        (output / ltx.LIVE_CUDA_POOL_PROOF).write_text("{}", encoding="utf-8")
                         raise ValueError("child-footprint: owned tree exceeded child cap")
+                    (output / "cuda-pool.json").write_text("{}", encoding="utf-8")
 
                 replacements = [
                     (comparison.proof, "require_host", None),
@@ -392,7 +496,7 @@ class TerminalTests(unittest.TestCase):
                     (comparison.source_pair, "build", (Path("base.exe"), build.copy())),
                     (comparison.subprocess, "run", SimpleNamespace(stdout="preflight")),
                     (ltx, "preflight", None),
-                    (comparison, "sample_limits", {"stdout.log": 1024}),
+                    (comparison, "sample_limits", {"stdout.log": 1024, "cuda-pool.json": 4096}),
                     (comparison, "read_sample", {}),
                 ]
                 mocks = {name: stack.enter_context(patch.object(owner, name, return_value=value))
@@ -410,17 +514,21 @@ class TerminalTests(unittest.TestCase):
                 mocks["run"].assert_called_once()
                 warmup.assert_called_once()
                 self.assertEqual(warmup.call_args.args[2].name, "warmup-base")
+                self.assertEqual(warmup.call_args.kwargs["cuda_pool_proof_name"], ltx.LIVE_CUDA_POOL_PROOF)
                 receipt_path = args.output / "receipt.json"
                 receipt = comparison.load_json(receipt_path)
                 self.assertFalse(receipt["accepted"])
                 self.assertEqual(receipt["diagnostic_completed"], not fails)
-                self.assertEqual(set(receipt["files"]), {"warmup-base.stdout.log"})
+                pool_leaf = ltx.LIVE_CUDA_POOL_PROOF if fails else "cuda-pool.json"
+                self.assertEqual(set(receipt["files"]), {"warmup-base.stdout.log", f"warmup-base.{pool_leaf}"})
                 self.assertNotIn("comparison_result", receipt)
                 comparison.verify(args, contract, ltx)
                 for invalid in (dict(receipt, accepted=True), dict(receipt, comparison_result={}),
                                 dict(receipt, arms={"head": build})):
                     receipt_path.write_text(json.dumps(invalid), encoding="utf-8")
-                    with self.assertRaisesRegex(ValueError, "unscored and baseline-only"):
+                    expected = ("unexpected terminal artifact position" if fails and invalid["accepted"]
+                                else "unscored and baseline-only")
+                    with self.assertRaisesRegex(ValueError, expected):
                         comparison.verify(args, contract, ltx)
                 wrong_base = dict(receipt, arms={"base": dict(build, revision="f" * 40)})
                 receipt_path.write_text(json.dumps(wrong_base), encoding="utf-8")

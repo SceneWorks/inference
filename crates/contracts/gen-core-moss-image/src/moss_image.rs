@@ -11,15 +11,17 @@ use gen_core::{
 // Shared byte authority for both native backends.
 pub use gen_core::moss_image::MossImageAdvancedGenerator;
 pub use gen_core::moss_image::{
+    moss_dmd2_schedule, moss_image_schedule, MossUnmergedLora, BASE_DMD_REPO, BASE_DMD_REVISION,
+    DMD2_LORA_COMPONENT, DMD2_LORA_FILE, DMD2_REPO, DMD2_REVISION, DMD2_TRUNK_MODULES,
+    MOSS_DMD2_SAMPLER, MOSS_DMD2_SHIFT, MOSS_SAMPLERS, MOSS_SCHEDULERS, SNAPSHOT_FILES,
+    TURBO4_LORA_COMPONENT, TURBO4_LORA_FILE, TURBO4_REPO, TURBO4_REVISION,
+    TURBO4_TRANSFORMER_COMPONENT,
+};
+pub use gen_core::moss_image::{
     moss_image_asset, verify_moss_image_asset, MossImageAssetIdentity, MOSS_IMAGE_ASSETS,
 };
 pub use gen_core::moss_image::{
     moss_image_pag_capability, MOSS_IMAGE_DEFAULT_PAG_LAYERS, MOSS_IMAGE_NUM_BLOCKS,
-    MOSS_SFT_SAMPLERS, MOSS_SFT_SCHEDULERS,
-};
-pub use gen_core::moss_image::{
-    moss_image_schedule, MossUnmergedLora, SNAPSHOT_FILES, TURBO4_LORA_COMPONENT, TURBO4_LORA_FILE,
-    TURBO4_REPO, TURBO4_REVISION, TURBO4_TRANSFORMER_COMPONENT,
 };
 pub use gen_core::moss_image::{
     MossDmdPrecision, MossImageAcceleration, MossImageAdvancedInputs, MossImageAdvancedOutput,
@@ -252,6 +254,44 @@ pub fn dmd_lora_shapes() -> BTreeMap<String, Vec<usize>> {
     }
     expected
 }
+/// Exact tensor coverage of the DMD2 LoRA: PEFT keys, rank 256 (512 on `ffn_up_gate`), no alpha
+/// tensors because its alpha equals its rank.
+pub fn dmd2_lora_shapes() -> BTreeMap<String, Vec<usize>> {
+    let blocks = (0..42).flat_map(|index| {
+        DMD_PROJECTIONS.map(|name| {
+            let (input, output, rank) = match name {
+                "ffn_down" => (8192, 3072, 256),
+                "ffn_up_gate" => (3072, 16384, 512),
+                _ => (3072, 3072, 256),
+            };
+            (format!("layers.{index}.proj.{name}"), input, output, rank)
+        })
+    });
+    let trunk = DMD2_TRUNK_MODULES
+        .into_iter()
+        .zip([(256, 3072), (3072, 3072), (3072, 18432), (3072, 6144)])
+        .map(|(name, (input, output))| (name.to_owned(), input, output, 256));
+    blocks
+        .chain(trunk)
+        .flat_map(|(path, input, output, rank)| {
+            let prefix = format!("{PEFT_KEY_PREFIX}{path}");
+            [
+                (format!("{prefix}.lora_A.weight"), vec![rank, input]),
+                (format!("{prefix}.lora_B.weight"), vec![output, rank]),
+            ]
+        })
+        .collect()
+}
+/// Key prefix of a PEFT-format adapter file.
+pub const PEFT_KEY_PREFIX: &str = "base_model.model.";
+/// Exact tensor coverage of the distillation LoRA `acceleration` applies unmerged.
+pub fn unmerged_lora_shapes(acceleration: MossImageAcceleration) -> BTreeMap<String, Vec<usize>> {
+    if acceleration == MossImageAcceleration::Dmd2Bf16 {
+        dmd2_lora_shapes()
+    } else {
+        dmd_lora_shapes()
+    }
+}
 pub fn dmd_replacement_shapes() -> BTreeMap<String, Vec<usize>> {
     [
         ("time_embedding.0.weight", vec![3072, 256]),
@@ -276,17 +316,26 @@ pub fn validate_dmd_tensors(
     for (name, shape) in expected {
         let view = &tensors[name];
         let elements = shape.iter().try_fold(1usize, |n, v| n.checked_mul(*v));
+        // The PEFT DMD2 LoRA is published in BF16; every other distillation tensor is FP32.
+        let (dtype, width) = if name.starts_with(PEFT_KEY_PREFIX) {
+            (Dtype::BF16, 2)
+        } else {
+            (Dtype::F32, 4)
+        };
         require(
-            view.dtype == Dtype::F32
+            view.dtype == dtype
                 && (view.shape == shape
                     || (name.ends_with(".alpha")
                         && view.shape.iter().try_fold(1usize, |n, v| n.checked_mul(*v))
                             == Some(1)))
-                && elements.and_then(|n| n.checked_mul(4)) == Some(view.data.len()),
+                && elements.and_then(|n| n.checked_mul(width)) == Some(view.data.len()),
             &format!("DMD tensor shape/dtype mismatch: {name}"),
         )?;
-        for bytes in view.data.chunks_exact(4) {
-            let v = f32::from_le_bytes(bytes.try_into().unwrap());
+        for bytes in view.data.chunks_exact(width) {
+            // BF16 is the upper half of an FP32.
+            let mut wide = [0; 4];
+            wide[4 - width..].copy_from_slice(bytes);
+            let v = f32::from_le_bytes(wide);
             if !v.is_finite() || (name.ends_with(".alpha") && v != 128.0) {
                 return Err(Error::Unsupported(format!(
                     "MOSS-Image: DMD tensor must be finite (alpha=128): {name}"
@@ -296,7 +345,8 @@ pub fn validate_dmd_tensors(
     }
     Ok(())
 }
-/// Validate all three unmerged files together, bound to the exact SFT parent and adapter package.
+/// Validate all three unmerged files together, bound to one parent checkpoint and the
+/// adapter package distilled on it.
 pub fn validate_dmd_package(
     parent_repo: &str,
     parent_revision: &str,
@@ -306,9 +356,13 @@ pub fn validate_dmd_package(
     replacements: &BTreeMap<String, TensorView<'_>>,
     dataspace: &BTreeMap<String, TensorView<'_>>,
 ) -> Result<()> {
-    MossImageVariant::Sft.validate_identity(parent_repo, parent_revision)?;
+    let parent = [MossImageVariant::Base, MossImageVariant::Sft]
+        .into_iter()
+        .find(|v| v.repository() == parent_repo)
+        .unwrap_or(MossImageVariant::Sft);
+    parent.validate_identity(parent_repo, parent_revision)?;
     require(
-        package_repo == DMD_REPO && package_revision == DMD_REVISION,
+        (package_repo, package_revision) == parent.dmd_source(),
         "DMD package identity mismatch",
     )?;
     validate_dmd_tensors(lora, &dmd_lora_shapes())?;
@@ -433,6 +487,7 @@ pub fn moss_dmd_components(acceleration: MossImageAcceleration) -> &'static [&'s
         MossImageAcceleration::Turbo8Bf16 | MossImageAcceleration::Turbo8Fp32 => {
             &[DMD_LORA_COMPONENT]
         }
+        MossImageAcceleration::Dmd2Bf16 => &[DMD2_LORA_COMPONENT],
         MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16) => &[
             DMD_LORA_COMPONENT,
             DMD_TIME_COMPONENT,
@@ -536,6 +591,7 @@ mod tests {
             MossImageAcceleration::Turbo4Bf16,
             MossImageAcceleration::Turbo8Bf16,
             MossImageAcceleration::Turbo8Fp32,
+            MossImageAcceleration::Dmd2Bf16,
         ] {
             let request = GenerationRequest {
                 extensions: gen_core::FamilyExtensions {
@@ -595,7 +651,7 @@ mod tests {
     }
     #[test]
     fn dmd_rejects_every_incompatible_control_and_accepts_both_published_policies() {
-        assert!(MossImageResolved::resolve(MossImageVariant::Base, &dmd_request()).is_err());
+        assert!(MossImageResolved::resolve(MossImageVariant::Base, &dmd_request()).is_ok());
         for policy in [MossDmdPrecision::UnmergedBf16, MossDmdPrecision::FullFp32] {
             for steps in 1..=8 {
                 let mut req = dmd_request();

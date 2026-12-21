@@ -20,10 +20,10 @@
 ///
 /// **This is operation- and runtime-specific, not a universal "any tensor over 2^31 is wrong" law**
 /// (sc-12438 corrected the earlier universal framing). It stood in for several distinct 0.31.2 failures
-/// sharing the 2^31-element (`i32`) threshold — but **sc-12748: on this repo's current pin (MLX 0.32.0
-/// via `pmetal-mlx-rs eb76c4ba` + the sc-12746 pad/concat copy-gate patch) every operation the
-/// tiled/untiled video decode actually uses above the bound is now int64-safe.** Re-probed on this
-/// exact pin on 2026-08-11 at `128×D×480×848` (`D=41` →
+/// sharing the 2^31-element (`i32`) threshold. **sc-12748** verified individual operations on
+/// MLX 0.32.0 (`pmetal-mlx-rs eb76c4ba` + the sc-12746 pad/concat copy-gate patch), not every
+/// end-to-end decoder geometry. Re-probed on that pin on 2026-08-11 at
+/// `128×D×480×848` (`D=41` →
 /// 2,136,145,920 = 0.995×; `D=42` → 2,188,247,040 = 1.019×) with position-dependent data compared only
 /// on sub-bound slices (`mlx-gen/tests/mlx_write_bound_probe.rs`):
 ///
@@ -36,14 +36,14 @@
 /// | `from_slice` (host `Vec` → over-bound `Array`) | **overflow** — mlx-rs asserts `len == shape.product::<i32>()` (MLX #3327) | **still i32-capped** — a fork-side mlx-rs bug, unfixed; the one residual (the decode paths read back via `as_slice`, never `from_slice` the full output) |
 /// | reading back (`as_slice`) an over-bound array | correct | correct |
 ///
-/// Consequences for the guard sites that reference this bound (all relaxed in **sc-12748**):
+/// Consequences for the guard sites that reference this bound:
 ///  - **Decoder-stage write** ([`VaeTiling::writable_frame_cap`], used by [`budgeted_plan`]): the widest
-///    full-resolution tensor a *single* decode/tile writes. Its failure was the `conv3d` row, now
-///    **EXACT** on this pin (#3524), and the video decoders whose full-res write it bounds are conv-only
-///    at that stage (LTX/Mochi are attention-free; Wan's VAE attention runs at latent resolution). So the
-///    convolution-corruption justification is **retired**; the cap is kept as belt-and-suspenders
-///    defense-in-depth (a cheap tiling trigger that yields correct output regardless, guarding against a
-///    future MLX regression re-breaking conv or a future full-res op the probes don't cover).
+///    full-resolution tensor a *single* decode/tile writes. Individual conv3d probes improved after
+///    MLX #3524; sc-8446 subsequently observed divergent pixels in an oversized single-pass Wan z16
+///    decode. SW-4724 reproduced agreement below the cap at 36 and 52 frames, but the 56-frame
+///    single-pass attempt exhausted the available shared-host memory reserve. The precise correctness
+///    boundary remains unqualified. Keep the conservative write cap as a tiling constraint independent
+///    of memory fit.
 ///  - **Assembled-output write** (`mlx_gen::vae_tiling::check_output_writable`): the full
 ///    `output`/`weights` accumulators a tiled decode builds by `pad`-and-add and reads back via
 ///    `contiguous`'s multi-dimensional `reshape`+`as_slice` path. Every operation in that path is now
@@ -163,23 +163,18 @@ impl VaeTiling {
     /// exceeds it (only reachable at resolutions far beyond any shipped bucket).
     ///
     /// On MLX 0.31.2 exceeding this returned **wrong pixels, silently** (the widest write is a conv3d).
-    /// sc-12748 recorded that on the current pin (0.32.0, #3524) that conv is int64-safe (see
-    /// [`MAX_WRITABLE_ELEMS`]), and concluded this is no longer a correctness bound — retained as a
-    /// defense-in-depth tiling trigger and a conservative single-pass ceiling.
+    /// sc-12748 verified over-bound conv3d arithmetic on its then-current pin (0.32.0, #3524;
+    /// see [`MAX_WRITABLE_ELEMS`]). During sc-8446 an 84-frame single-pass z16 decode at 832×480
+    /// (1.5× this cap) differed from the tiled decode of the same latent at frame zero: saturation
+    /// 0.068 versus 0.329. The earlier 36-frame under-cap pair agreed.
     ///
-    /// ⚠️ **That conclusion is contradicted by observation and by this module's own
-    /// [`budgeted_plan`] doc, which still calls it "the correctness bound that memory cannot see".**
-    /// During sc-8446 an 84-output-frame single-pass z16 decode at 832×480 — 1.5× over this cap —
-    /// produced a washed-out result that diverges from every tiled decode of the same latents **at
-    /// frame 0** (saturation 0.068 vs 0.329; the two agree at 0.293 when the same comparison is run at
-    /// 36 frames, under the cap). A correct decode's first frame cannot depend on the clip length, so
-    /// this is the silently-wrong-wide-write signature, not a tiling artifact.
-    ///
-    /// ⚠️ Scope of that evidence: it is **one over-cap and one under-cap point**. It establishes a
-    /// *length-dependent* correctness failure; it does **not** establish that the threshold is exactly
-    /// this cap. A bisection belongs in the story before this doc is rewritten rather than annotated.
-    /// Tracked as **sc-15402** (which also links the prior sc-12438 / sc-12748 work); until it is
-    /// settled, treat exceeding this cap as unsafe.
+    /// SW-4724's current learned-weight BF16-asset diagnostic at this exact geometry reproduced
+    /// agreement at 36 and 52 output frames (mean absolute errors 0.020562 and 0.023661, respectively;
+    /// each first-frame mean absolute error 0.000001). At 52 frames the single-pass MLX allocation
+    /// peak was 95,511,430,552 bytes. The 56-frame single pass stopped when the 128 GiB host's free
+    /// memory fell below its test reserve; the 56/over-cap single-pass correctness remains unmeasured.
+    /// These observations establish a reason to retain the conservative cap, but do not locate a
+    /// universal correctness threshold. Independent memory-fit planning remains mandatory.
     pub fn writable_frame_cap(&self, out_h: i32, out_w: i32) -> i64 {
         let per_frame = self.full_res_channels as i64 * out_h as i64 * out_w as i64;
         if per_frame <= 0 {
@@ -890,11 +885,10 @@ impl std::error::Error for TilingBudgetError {}
 /// the accumulator-only floor (the unavoidable cost of holding the assembled output). The estimator
 /// owns every model/dtype constant, so this selector carries none.
 ///
-/// `vae` supplies the **correctness** bound that memory cannot see: past
-/// [`VaeTiling::writable_frame_cap`] a single pass does not OOM, it returns wrong pixels silently
-/// (sc-12349). Without it this selector had an inverted safety property — the tiling decision was
-/// purely a memory test while the write bound is fixed, so **a bigger machine was more likely to pick
-/// the silently-wrong single pass**. Both bounds now apply; neither substitutes for the other.
+/// `vae` supplies a conservative write constraint independent of available memory. Historical
+/// oversized single-pass decoder writes could silently corrupt pixels (sc-12349, sc-8446);
+/// later operation-level probes do not qualify every decoder shape. A larger memory budget must
+/// therefore not bypass [`VaeTiling::writable_frame_cap`]. Both the write cap and memory fit apply.
 pub fn budgeted_plan(
     vae: VaeTiling,
     out_height: i32,

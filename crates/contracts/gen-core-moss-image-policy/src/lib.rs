@@ -85,6 +85,9 @@ pub enum MossImageAcceleration {
     Turbo4Bf16,
     Turbo8Bf16,
     Turbo8Fp32,
+    /// data-archetype's eight-step DMD2 LoRA: a clean estimate re-noised with fresh noise at every
+    /// step, on its own flow shift.
+    Dmd2Bf16,
 }
 
 impl MossImageAcceleration {
@@ -95,7 +98,11 @@ impl MossImageAcceleration {
         match self {
             Self::Off => 3.0,
             Self::Dmd(_) => 0.0,
-            Self::Turbo4Fp32 | Self::Turbo4Bf16 | Self::Turbo8Bf16 | Self::Turbo8Fp32 => 1.0,
+            Self::Turbo4Fp32
+            | Self::Turbo4Bf16
+            | Self::Turbo8Bf16
+            | Self::Turbo8Fp32
+            | Self::Dmd2Bf16 => 1.0,
         }
     }
 
@@ -118,6 +125,7 @@ enum AccelerationWire {
     Turbo4Bf16,
     Turbo8Bf16,
     Turbo8Fp32,
+    Dmd2Bf16,
     UnmergedBf16,
     FullFp32,
 }
@@ -132,6 +140,7 @@ impl Serialize for MossImageAcceleration {
             Self::Turbo4Bf16 => AccelerationWire::Turbo4Bf16,
             Self::Turbo8Bf16 => AccelerationWire::Turbo8Bf16,
             Self::Turbo8Fp32 => AccelerationWire::Turbo8Fp32,
+            Self::Dmd2Bf16 => AccelerationWire::Dmd2Bf16,
             Self::Dmd(MossDmdPrecision::UnmergedBf16) => AccelerationWire::UnmergedBf16,
             Self::Dmd(MossDmdPrecision::FullFp32) => AccelerationWire::FullFp32,
         }
@@ -148,6 +157,7 @@ impl<'de> Deserialize<'de> for MossImageAcceleration {
             AccelerationWire::Turbo4Bf16 => Self::Turbo4Bf16,
             AccelerationWire::Turbo8Bf16 => Self::Turbo8Bf16,
             AccelerationWire::Turbo8Fp32 => Self::Turbo8Fp32,
+            AccelerationWire::Dmd2Bf16 => Self::Dmd2Bf16,
             AccelerationWire::UnmergedBf16 => Self::Dmd(MossDmdPrecision::UnmergedBf16),
             AccelerationWire::FullFp32 => Self::Dmd(MossDmdPrecision::FullFp32),
         })
@@ -473,8 +483,14 @@ impl MossPolicyRequest {
     }
 }
 
-pub const MOSS_SFT_SAMPLERS: &[&str] = &["euler", "er_sde"];
-pub const MOSS_SFT_SCHEDULERS: &[&str] = &[
+/// Flow shift the DMD2 LoRA was distilled on: `exp(1.5)`.
+pub const MOSS_DMD2_SHIFT: f32 = 4.481_689;
+/// The sampler the DMD2 LoRA was distilled for, and its default: jump to the clean estimate, then
+/// re-noise with fresh noise.
+pub const MOSS_DMD2_SAMPLER: &str = "lcm";
+/// Samplers and schedulers every MOSS checkpoint offers, Base, SFT and imported fine-tunes alike.
+pub const MOSS_SAMPLERS: &[&str] = &["euler", "er_sde", "lcm"];
+pub const MOSS_SCHEDULERS: &[&str] = &[
     "moss_training_grid",
     "simple",
     "beta",
@@ -490,7 +506,7 @@ pub struct MossImageResolved {
     pub guidance: f32,
     pub shift: f32,
     pub training_shift: f32,
-    /// Non-default ordinary SFT sampling choices; omission preserves old receipts.
+    /// Non-default sampling choices; omission preserves old receipts.
     pub sampler: Option<String>,
     pub scheduler: Option<String>,
     pub max_sequence_length: u32,
@@ -522,17 +538,19 @@ impl MossImageResolved {
             !request.conditioning_present,
             "reference/edit/control conditioning is not supported",
         )?;
+        let dmd2 = options.acceleration == MossImageAcceleration::Dmd2Bf16;
         require(
-            request.sampler.as_deref().is_none_or(|v| {
-                v == "euler" || (variant == MossImageVariant::Sft && MOSS_SFT_SAMPLERS.contains(&v))
-            }),
+            request
+                .sampler
+                .as_deref()
+                .is_none_or(|v| MOSS_SAMPLERS.contains(&v)),
             "unsupported MOSS sampler",
         )?;
         require(
-            request.scheduler.as_deref().is_none_or(|v| {
-                v == "moss_training_grid"
-                    || (variant == MossImageVariant::Sft && MOSS_SFT_SCHEDULERS.contains(&v))
-            }),
+            request
+                .scheduler
+                .as_deref()
+                .is_none_or(|v| MOSS_SCHEDULERS.contains(&v)),
             "unsupported MOSS scheduler",
         )?;
         require(
@@ -563,7 +581,7 @@ impl MossImageResolved {
         );
         let steps = request.steps.unwrap_or(if turbo4 {
             4
-        } else if accelerated || turbo8 {
+        } else if accelerated || turbo8 || dmd2 {
             8
         } else {
             50
@@ -571,7 +589,9 @@ impl MossImageResolved {
         let guidance = request
             .guidance
             .unwrap_or(options.acceleration.default_guidance());
-        let shift = request.scheduler_shift.unwrap_or(5.0);
+        let shift = request
+            .scheduler_shift
+            .unwrap_or(if dmd2 { MOSS_DMD2_SHIFT } else { 5.0 });
         let training_shift = options.training_shift.unwrap_or(1.0);
         require(
             guidance.is_finite()
@@ -589,10 +609,6 @@ impl MossImageResolved {
             slg.validate()?;
         }
         if accelerated {
-            require(
-                variant == MossImageVariant::Sft,
-                "DMD requires the exact SFT parent",
-            )?;
             require(
                 (1..=8).contains(&steps),
                 "DMD steps must select a trained prefix in 1..=8",
@@ -615,8 +631,8 @@ impl MossImageResolved {
         }
         if turbo4 || turbo8 {
             require(
-                variant == MossImageVariant::Sft,
-                "turbo flow sampling requires the exact SFT parent",
+                turbo8 || variant == MossImageVariant::Sft,
+                "four-step turbo requires the exact SFT parent",
             )?;
             require(
                 (if turbo4 { 4..=8 } else { 1..=8 }).contains(&steps) && guidance == 1.0,
@@ -631,6 +647,22 @@ impl MossImageResolved {
                     && request.pag.is_none()
                     && options.pag.is_none(),
                 "turbo flow sampling uses shift 5, training shift 1 and no CFG/SLG/PAG",
+            )?;
+        }
+        if dmd2 {
+            require(
+                (1..=8).contains(&steps) && guidance == 1.0,
+                "DMD2 requires 1..=8 steps and guidance 1",
+            )?;
+            require(
+                shift == MOSS_DMD2_SHIFT
+                    && options.training_shift.is_none_or(|s| s == 1.0)
+                    && request.negative_prompt.as_deref().is_none_or(str::is_empty)
+                    && options.slg.is_none()
+                    && options.uncond_skip_layers.is_none()
+                    && request.pag.is_none()
+                    && options.pag.is_none(),
+                "DMD2 uses shift 4.4817, training shift 1 and no CFG/SLG/PAG",
             )?;
         }
         let pag = match effective_pag_config(request.pag.as_ref(), options.pag.as_ref())? {
@@ -649,13 +681,19 @@ impl MossImageResolved {
             guidance,
             shift,
             training_shift,
-            sampler: request.sampler.clone().filter(|v| v != "euler"),
+            // DMD2's own defaults are neither Euler nor the training grid, so it records both
+            // choices as given and only fills in an absent sampler.
+            sampler: if dmd2 {
+                request.sampler.clone().or(Some(MOSS_DMD2_SAMPLER.into()))
+            } else {
+                request.sampler.clone().filter(|v| v != "euler")
+            },
             scheduler: request
                 .scheduler
                 .clone()
-                .filter(|v| v != "moss_training_grid"),
+                .filter(|v| dmd2 || v != "moss_training_grid"),
             max_sequence_length: options.max_sequence_length,
-            uncond_skip_layers: if accelerated || turbo4 || turbo8 {
+            uncond_skip_layers: if accelerated || turbo4 || turbo8 || dmd2 {
                 vec![]
             } else {
                 options.uncond_skip_layers.unwrap_or_else(|| vec![22])

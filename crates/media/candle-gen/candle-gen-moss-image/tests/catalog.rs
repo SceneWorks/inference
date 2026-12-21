@@ -29,7 +29,7 @@ fn checkpoint_import_reuses_the_existing_base_loader() {
         )
         .unwrap();
     assert_eq!(descriptor.id, "moss_image_base");
-    assert!(!descriptor.capabilities.supports_lora && !descriptor.capabilities.supports_lokr);
+    assert!(descriptor.capabilities.supports_lora && descriptor.capabilities.supports_lokr);
     let spec = LoadSpec::new(WeightsSource::Dir("unused-snapshot".into()));
     let error = registry
         .load_imported(
@@ -65,7 +65,7 @@ fn checkpoint_import_reaches_sft_only_when_named() {
     let sft = descriptor(Some("moss_image_sft")).unwrap();
     assert_eq!(sft.id, "moss_image_sft");
     assert!(sft.capabilities.samplers.contains(&"er_sde"));
-    assert!(!sft.capabilities.supports_lora && !sft.capabilities.supports_lokr);
+    assert!(sft.capabilities.supports_lora && sft.capabilities.supports_lokr);
     assert!(descriptor(Some("krea_2_raw")).is_none());
     // The SFT provider owns its companions, so it reaches source preparation from one snapshot.
     let spec = LoadSpec::new(WeightsSource::Dir("missing-snapshot".into()))

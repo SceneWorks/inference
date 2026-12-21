@@ -445,7 +445,10 @@ pub struct InstantId {
     reload: InstantIdReload,
     staged_residency: bool,
     memory_contract: Option<candle_gen::gen_core::MemoryProviderContract>,
-    memory_identity: Option<crate::memory_strategy::InstantIdMemoryIdentity>,
+    memory_identity: Option<(
+        crate::memory_strategy::InstantIdMemoryIdentity,
+        candle_gen::gen_core::MemoryNumericTier,
+    )>,
     active_memory_observer: RefCell<Option<Rc<SharedMemoryObserver>>>,
     active_decode_tiling: Option<candle_gen::gen_core::tiling::TilingConfig>,
     active_attention_memory: Option<candle_gen::gen_core::GenerationMemory>,
@@ -507,6 +510,7 @@ struct InstantIdReload {
     /// beside it: they used to be reload-only fields, which meant a staged reload re-materialized
     /// two networks the memory contract had never been shown (epic SC-22657, E1).
     paths: InstantIdPaths,
+    tier: Option<candle_gen::gen_core::MemoryNumericTier>,
     pid: Option<PidWeights>,
 }
 
@@ -514,8 +518,26 @@ impl InstantIdReload {
     fn new(paths: &InstantIdPaths) -> Self {
         Self {
             paths: paths.clone(),
+            tier: None,
             pid: None,
         }
+    }
+}
+
+/// The published quantized backbone uses Candle's packed SDXL loaders. IdentityNet and
+/// OpenPose start from upstream dense artifacts and use the shared ControlNet projection fold,
+/// matching the MLX route's load-time overlay quantization without a dense GPU staging copy.
+fn load_controlnet_for_tier(
+    source: &WeightsSource,
+    device: &Device,
+    tier: candle_gen::gen_core::MemoryNumericTier,
+) -> Result<ControlNet> {
+    if let Some(quant) = tier.quant {
+        let mut controlnet = load_sdxl_controlnet(source, &Device::Cpu, DTYPE)?;
+        controlnet.quantize_onto(quant, device)?;
+        Ok(controlnet)
+    } else {
+        load_sdxl_controlnet(source, device, DTYPE)
     }
 }
 
@@ -580,6 +602,12 @@ impl InstantId {
         if self.unet.is_some() {
             return Ok(());
         }
+        let tier = match self.reload.tier {
+            Some(tier) => tier,
+            None => crate::memory_strategy::resolved_backbone_tier(&self.reload.paths.sdxl_base)
+                .map_err(CandleError::from)?,
+        };
+        self.reload.tier = Some(tier);
         let paths = &self.reload.paths;
         let root = paths.sdxl_base.as_path();
         let mut unet = if let Some(window_size) = self.active_stream_window {
@@ -600,7 +628,7 @@ impl InstantId {
         } else {
             load_instantid_unet_with_adapters(root, &self.device, DTYPE, &paths.adapters)?
         };
-        let identitynet = load_sdxl_controlnet(&paths.identitynet, &self.device, DTYPE)?;
+        let identitynet = load_controlnet_for_tier(&paths.identitynet, &self.device, tier)?;
         let ipa = Weights::from_file(&paths.ip_adapter, &self.device, DTYPE).map_err(|e| {
             CandleError::Msg(format!(
                 "instantid: load ip-adapter {:?} (run tools/convert_instantid.py): {e}",
@@ -609,7 +637,7 @@ impl InstantId {
         })?;
         unet.install_ip_adapter(load_ip_kv_pairs(&ipa)?)?;
         let openpose = match &self.reload.paths.openpose {
-            Some(source) => Some(load_sdxl_controlnet(source, &self.device, DTYPE)?),
+            Some(source) => Some(load_controlnet_for_tier(source, &self.device, tier)?),
             None => None,
         };
         self.unet = Some(unet);
@@ -711,6 +739,15 @@ impl InstantId {
     /// is a load-time contract error there (epic 13657, sc-13739), so this reads them verbatim and never
     /// self-fetches the tokenizers or VAE.
     pub fn load(paths: &InstantIdPaths) -> Result<Self> {
+        let tier = crate::memory_strategy::resolved_backbone_tier(&paths.sdxl_base)
+            .map_err(CandleError::from)?;
+        Self::load_resolved(paths, tier)
+    }
+
+    fn load_resolved(
+        paths: &InstantIdPaths,
+        tier: candle_gen::gen_core::MemoryNumericTier,
+    ) -> Result<Self> {
         let device = candle_gen::default_device()?;
         let root = paths.sdxl_base.as_path();
 
@@ -729,7 +766,7 @@ impl InstantId {
         } else {
             load_instantid_unet_with_adapters(root, &device, DTYPE, &paths.adapters)?
         };
-        let identitynet = load_sdxl_controlnet(&paths.identitynet, &device, DTYPE)?;
+        let identitynet = load_controlnet_for_tier(&paths.identitynet, &device, tier)?;
 
         // Face IP-Adapter: the Resampler (`image_proj.*`) + the decoupled K/V pairs (`ip_adapter.*`),
         // both from the converted bundle (loaded directly at the UNet dtype).
@@ -762,7 +799,10 @@ impl InstantId {
             reference_face_cache: Default::default(),
             pid: None,
             device,
-            reload: InstantIdReload::new(paths),
+            reload: InstantIdReload {
+                tier: Some(tier),
+                ..InstantIdReload::new(paths)
+            },
             staged_residency: false,
             memory_contract: None,
             memory_identity: None,
@@ -824,23 +864,27 @@ impl InstantId {
         } else {
             candle_gen::gen_core::OffloadPolicy::Resident
         };
-        let contract = crate::memory_strategy::provider_contract_for_paths_with_load_shape(
+        let tier = crate::memory_strategy::resolved_backbone_tier(&paths.sdxl_base)
+            .map_err(CandleError::from)?;
+        let contract = crate::memory_strategy::provider_contract_for_resolved_tier(
             paths,
+            tier,
             offload_policy,
             load_shape,
         )
         .map_err(|error| CandleError::Msg(error.to_string()))?;
-        crate::memory_strategy::validate_context(&contract, &identity, &context)
+        crate::memory_strategy::validate_context_for_tier(&contract, tier, &identity, &context)
             .map_err(|error| CandleError::Msg(error.to_string()))?;
         let staged_residency =
             contract.engages(context.selection.strategy, MemoryStrategy::StagedResidency);
         let mut model = if staged_residency {
             Self::load_staged(paths)?
         } else {
-            Self::load(paths)?
+            Self::load_resolved(paths, tier)?
         };
+        model.reload.tier = Some(tier);
         model.memory_contract = Some(contract);
-        model.memory_identity = Some(identity);
+        model.memory_identity = Some((identity, tier));
         Ok(model)
     }
 
@@ -854,7 +898,7 @@ impl InstantId {
         req: &InstantIdRequest,
         route: crate::memory_strategy::InstantIdRoute,
     ) -> Result<MemoryRunHandle<'static>> {
-        let loaded_identity = self.memory_identity.as_ref().ok_or_else(|| {
+        let (loaded_identity, loaded_tier) = self.memory_identity.as_ref().ok_or_else(|| {
             CandleError::Msg("instantid: model was not loaded with a memory context".into())
         })?;
         let contract = self
@@ -880,8 +924,13 @@ impl InstantId {
                 "instantid: request geometry/PiD route changed after admission".into(),
             ));
         }
-        crate::memory_strategy::validate_context(&contract, identity, context)
-            .map_err(|error| CandleError::Msg(error.to_string()))?;
+        crate::memory_strategy::validate_context_for_tier(
+            &contract,
+            *loaded_tier,
+            identity,
+            context,
+        )
+        .map_err(|error| CandleError::Msg(error.to_string()))?;
         let staged = contract.engages(context.selection.strategy, MemoryStrategy::StagedResidency);
         let next_decode_tiling =
             if contract.engages(context.selection.strategy, MemoryStrategy::BoundedDecode) {
@@ -1032,7 +1081,10 @@ impl InstantId {
         self.reload.paths.openpose = Some(openpose.clone());
         self.reprice_sealed_contract()?;
         if !self.staged_residency {
-            self.openpose = Some(load_sdxl_controlnet(openpose, &self.device, DTYPE)?);
+            let tier = self.reload.tier.ok_or_else(|| {
+                CandleError::Msg("instantid: missing loaded backbone tier".into())
+            })?;
+            self.openpose = Some(load_controlnet_for_tier(openpose, &self.device, tier)?);
         }
         Ok(self)
     }
@@ -1047,8 +1099,13 @@ impl InstantId {
         let Some(contract) = self.memory_contract.as_mut() else {
             return Ok(());
         };
-        contract.asset_facts = crate::memory_strategy::asset_facts(&self.reload.paths)
-            .map_err(|error| CandleError::Msg(error.to_string()))?;
+        let tier = self
+            .reload
+            .tier
+            .ok_or_else(|| CandleError::Msg("instantid: missing admitted backbone tier".into()))?;
+        contract.asset_facts =
+            crate::memory_strategy::asset_facts_for_tier(&self.reload.paths, tier)
+                .map_err(|error| CandleError::Msg(error.to_string()))?;
         Ok(())
     }
 
@@ -1549,6 +1606,11 @@ impl InstantId {
     ) -> Result<Tensor> {
         let unet = Self::require(&self.unet, "UNet")?;
         record_loaded_unet_compute(&self.device);
+        if let Some(tier) = self.reload.tier {
+            if let Some(label) = candle_gen::gen_core::Quant::affine_tier_label(tier.quant) {
+                candle_gen::execution::policy("instantid/backbone_tier", label.into());
+            }
+        }
         let sampler_name = req.sampler.as_deref().unwrap_or("euler_ancestral");
         let scheduler_curated = req
             .scheduler

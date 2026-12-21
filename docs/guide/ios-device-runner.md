@@ -2,10 +2,11 @@
 
 The current per-change automated protection is the `ios_build` selection in
 [ci.yml](../../.github/workflows/ci.yml): hosted macOS cross-builds the device and
-simulator targets and checks the metallib's platform triple. It is not a phone
-run. This feature does **not** install an `ios-device` CI lane or a six-hour
-heartbeat workflow; do not register a dedicated runner on the assumption those
-workflows exist.
+simulator targets and checks the metallib's platform triple. A pull request that
+cannot break the simulator alone builds only the device. It is not a phone run.
+This feature does **not** install an `ios-device` CI lane or a six-hour heartbeat
+workflow; do not register a dedicated runner on the assumption those workflows
+exist.
 
 For the actual connected-phone procedure, use the
 [device runbook](../ios-device-runbook.md). It contains checkout prerequisites,

@@ -420,6 +420,28 @@ class Collector(unittest.TestCase):
                 proof.publish_file(source, destination / 'hard.png', root, 100)
             self.assertEqual(victim.read_bytes(), b'private')
 
+    def test_registered_instantid_images_use_the_existing_uploadable_format(self):
+        rows = json.loads((ROOT / 'scripts/ci/model-inference-proofs.json').read_text(encoding='utf-8'))
+        row = next(r for r in rows if r['package'] == 'candle-gen-instantid'
+                   and r['fqn'] == 'validate::real_weight_instantid')
+        self.assertEqual(row['output_artifacts'],
+                         ['reference.png', 'identity.png', 'angle_front.png', 'pose_front.png'])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            generated = root / 'generated'; generated.mkdir()
+            published = root / 'published'; published.mkdir()
+            for relative in row['output_artifacts']:
+                source = generated / relative
+                source.write_bytes(b'MOCK-ONLY output format check')
+                proof.publish_file(source, published / relative, generated, 4096,
+                                   destination_root=published)
+                self.assertEqual((published / relative).read_bytes(), source.read_bytes())
+            legacy = generated / 'reference.ppm'
+            legacy.write_bytes(b'MOCK-ONLY legacy output format')
+            with self.assertRaises(ValueError):
+                proof.publish_file(legacy, published / legacy.name, generated, 4096,
+                                   destination_root=published)
+
     def _mock_run(self, root, *, fail=False, missing=False, preseal=None, row_override=None, input_body='', observer_events=True, generated_outputs=None, backend='mlx', supervisor_module=None, card_free=False):
         row = case() if row_override is None else row_override
         if missing:
