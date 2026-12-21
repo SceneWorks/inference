@@ -72,6 +72,10 @@
     "test": "native_complete_surface_campaign"
   },
   {
+    "source": "crates/media/candle-gen/candle-gen-moss-image/tests/real_weights.rs",
+    "test": "moss_prompt_enhancer_real_weights"
+  },
+  {
     "source": "crates/media/candle-gen/candle-gen-supra2/tests/real_weights.rs",
     "test": "components_match_torch_reference"
   },

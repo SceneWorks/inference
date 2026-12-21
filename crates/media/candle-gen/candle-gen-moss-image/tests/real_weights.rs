@@ -523,3 +523,136 @@ fn comparison_initialization(
         "claim_limit":"content/configuration witnesses; not a claim of whole checkpoint bytes or tensor equality from source flags"
     }));
 }
+
+/// The in-job prompt enhancer on the published SFT checkpoint: one plain render, one enhanced
+/// render (head attach + caption + render), the same enhanced render again (warm head, same seed,
+/// same caption), and a replay that encodes the recorded caption without generating. Writes the
+/// PNGs, receipts, captions and timings to `MOSS_ENHANCER_OUTPUT_DIR`.
+#[test]
+#[ignore = "requires the MOSS-Image SFT snapshot, the Qwen3.5-9B head shard and a CUDA device"]
+fn moss_prompt_enhancer_real_weights() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    let sft = required("MOSS_SFT_SNAPSHOT");
+    let head = required("MOSS_ENHANCER_HEAD_SHARD");
+    let output = required("MOSS_ENHANCER_OUTPUT_DIR");
+    std::fs::create_dir_all(&output).unwrap();
+    let mut spec = LoadSpec::new(WeightsSource::Dir(sft.clone()));
+    spec.components.insert(
+        MOSS_SHARED_SNAPSHOT_COMPONENT.into(),
+        WeightsSource::Dir(sft.clone()),
+    );
+    spec.components.insert(
+        PROMPT_ENHANCER_HEAD_COMPONENT.into(),
+        WeightsSource::File(head.clone()),
+    );
+    let mut paths: BTreeSet<PathBuf> = SNAPSHOT_FILES
+        .iter()
+        .filter(|p| **p != "LICENSE")
+        .map(|p| sft.join(p))
+        .collect();
+    paths.insert(head);
+    spec.prepare_with_file_pins(
+        paths
+            .into_iter()
+            .map(|p| PinnedWeightsFile::pin(p).unwrap()),
+    )
+    .unwrap();
+    let device = if std::env::var("MOSS_ENHANCER_OWN_STREAM").as_deref() == Ok("1") {
+        Device::new_cuda_with_stream(0).unwrap()
+    } else {
+        Device::new_cuda(0).unwrap()
+    };
+    let generator =
+        MossImageGenerator::load_on_device(MossImageVariant::Sft, &spec, device).unwrap();
+    let reports = Arc::new(Mutex::new(Vec::<PromptEnhancementReport>::new()));
+    let sink_reports = reports.clone();
+    let plain = GenerationRequest {
+        prompt: std::env::var("MOSS_ENHANCER_PROMPT")
+            .unwrap_or_else(|_| "a red fox curled up asleep in fresh snow at dusk".into()),
+        width: 1024,
+        height: 1024,
+        steps: Some(28),
+        seed: Some(20261221),
+        prompt_enhancement: PromptEnhancementSink::new(move |r| {
+            sink_reports.lock().unwrap().push(r)
+        }),
+        ..Default::default()
+    };
+    let enhanced = GenerationRequest {
+        enhance_prompt: true,
+        ..plain.clone()
+    };
+    let mut timings = serde_json::Map::new();
+    let mut run = |name: &str, req: &GenerationRequest| {
+        reports.lock().unwrap().clear();
+        let started = Instant::now();
+        let completed = generator
+            .generate_with_report(req, &mut |p| eprintln!("{name} {p:?}"))
+            .unwrap();
+        let seconds = started.elapsed().as_secs_f64();
+        let report = completed.moss_image_report().cloned().unwrap();
+        let images = images(completed.output.unwrap());
+        save(&output, name, &images, &report);
+        timings.insert(name.into(), serde_json::json!(seconds));
+        eprintln!("{name}: {seconds:.2}s");
+        (images, report, reports.lock().unwrap().clone())
+    };
+    let (_, plain_report, plain_reports) = run("plain-warmup", &plain);
+    assert!(plain_report.data().prompt_enhancement.is_none());
+    assert_eq!(plain_reports.len(), 1);
+    let _ = run("plain", &plain);
+    let (first, first_report, first_reports) = run("enhanced-cold-head", &enhanced);
+    let (second, second_report, _) = run("enhanced-warm-head", &enhanced);
+    let receipt = first_report.data().prompt_enhancement.clone().unwrap();
+    assert_eq!(receipt.source, MossPromptEnhancementSource::Generated);
+    assert_eq!(
+        second_report
+            .data()
+            .prompt_enhancement
+            .as_ref()
+            .unwrap()
+            .captions[0]
+            .caption_sha256,
+        receipt.captions[0].caption_sha256,
+        "one seed, one caption"
+    );
+    let caption = first_reports[0].effective_prompt.clone();
+    assert_ne!(caption, plain.prompt, "the enhancer rewrote the prompt");
+    std::fs::write(output.join("caption.txt"), &caption).unwrap();
+    let mut replay = enhanced.clone();
+    replay.extensions.moss_image_mut().options = Some(MossImageOptions {
+        prompt_enhancer: Some(MossPromptEnhancer {
+            captions: vec![caption.clone()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (replayed, replay_report, _) = run("replay-recorded-caption", &replay);
+    assert_eq!(
+        replay_report
+            .data()
+            .prompt_enhancement
+            .as_ref()
+            .unwrap()
+            .source,
+        MossPromptEnhancementSource::Recorded
+    );
+    assert_eq!(
+        first, second,
+        "the warm head reproduces the cold-head render"
+    );
+    assert_eq!(
+        first, replayed,
+        "replay reproduces the render without generating"
+    );
+    std::fs::write(
+        output.join("timings.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "seconds": timings,
+            "receipt": receipt,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}

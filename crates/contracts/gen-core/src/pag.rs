@@ -604,6 +604,7 @@ mod tests {
                 skipped: vec![],
             }],
             pag: Some(pag_exec.clone()),
+            prompt_enhancement: None,
         };
         let dmd_report = MossImageExecutionReport::new(dmd_data.clone()).unwrap();
         assert_eq!(dmd_report.pag(), Some(&pag_exec));
@@ -711,6 +712,7 @@ mod tests {
             component_dtypes: ordinary_dtypes,
             adapter_reports: vec![],
             pag: Some(edit_pag.clone()),
+            prompt_enhancement: None,
         })
         .unwrap();
         let edit_report = MossImageEditExecutionReport {

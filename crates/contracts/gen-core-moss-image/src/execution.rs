@@ -414,6 +414,7 @@ mod tests {
             component_dtypes,
             adapter_reports,
             pag: None,
+            prompt_enhancement: None,
         })
         .unwrap()
     }

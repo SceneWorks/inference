@@ -85,6 +85,7 @@ impl Fixture {
             tokenizer,
             spec,
             headers,
+            enhancer_head: None,
         })
     }
     pub fn trainer(&self, variant: MossImageVariant) -> gen_core::Result<Box<dyn Trainer>> {

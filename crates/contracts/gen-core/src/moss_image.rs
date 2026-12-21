@@ -14,8 +14,11 @@ pub use crate::moss_image_assets::{
 };
 use crate::{Error, GenerationRequest, Image, Result};
 pub use policy::{
-    moss_image_pag_capability, MOSS_DMD2_SAMPLER, MOSS_DMD2_SHIFT, MOSS_IMAGE_DEFAULT_PAG_LAYERS,
-    MOSS_IMAGE_NUM_BLOCKS, MOSS_SAMPLERS, MOSS_SCHEDULERS,
+    moss_image_pag_capability, MossPromptEnhancer, MOSS_DMD2_SAMPLER, MOSS_DMD2_SHIFT,
+    MOSS_IMAGE_DEFAULT_PAG_LAYERS, MOSS_IMAGE_NUM_BLOCKS, MOSS_PROMPT_ENHANCER_MAX_TOKENS,
+    MOSS_PROMPT_ENHANCER_MAX_TOKENS_LIMIT, MOSS_PROMPT_ENHANCER_MIN_P,
+    MOSS_PROMPT_ENHANCER_SYSTEM_PROMPT, MOSS_PROMPT_ENHANCER_TEMPERATURE,
+    MOSS_PROMPT_ENHANCER_TOP_K, MOSS_PROMPT_ENHANCER_TOP_P, MOSS_SAMPLERS, MOSS_SCHEDULERS,
 };
 
 pub const BASE_REPO: &str = "OpenMOSS-Team/MOSS-Image-Base";
@@ -58,6 +61,15 @@ pub const DMD_LORA_COMPONENT: &str = "moss-dmd-lora";
 pub const DMD_TIME_COMPONENT: &str = "moss-dmd-time";
 pub const DMD_DATASPACE_COMPONENT: &str = "moss-dmd-dataspace";
 pub const DMD_TRANSFORMER_COMPONENT: &str = "moss-dmd-transformer";
+/// Optional prompt-enhancer head: the stock Qwen3.5-9B checkpoint's `lm_head.weight`. MOSS's
+/// `text_encoder/` is that checkpoint's body (byte-identical, `A_log`/`dt_bias` rounded to
+/// bf16) without the head; attaching it lets the loaded encoder write the caption it encodes.
+pub const PROMPT_ENHANCER_HEAD_COMPONENT: &str = "moss-prompt-enhancer-head";
+pub const PROMPT_ENHANCER_HEAD_REPO: &str = "Qwen/Qwen3.5-9B";
+pub const PROMPT_ENHANCER_HEAD_REVISION: &str = "c202236235762e1c871ad0ccb60c8ee5ba337b9a";
+/// The stock shard that holds `lm_head.weight`; only that tensor is read from it.
+pub const PROMPT_ENHANCER_HEAD_FILE: &str = "model.safetensors-00001-of-00004.safetensors";
+pub const PROMPT_ENHANCER_HEAD_TENSOR: &str = "lm_head.weight";
 pub const DMD_PROJECTIONS: [&str; 6] = ["q", "k", "v", "o", "ffn_up_gate", "ffn_down"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -237,6 +249,8 @@ pub struct MossImageOptions {
     pub pag: Option<crate::PagConfig>,
     /// None uses the frozen training grid shift 1.0.
     pub training_shift: Option<f32>,
+    /// The prompt enhancer's own knobs beside the shared `enhance_*` request fields.
+    pub prompt_enhancer: Option<MossPromptEnhancer>,
 }
 impl Default for MossImageOptions {
     fn default() -> Self {
@@ -344,6 +358,7 @@ impl From<MossImageOptions> for policy::MossImageOptions {
             slg: value.slg.map(Into::into),
             pag: value.pag,
             training_shift: value.training_shift,
+            prompt_enhancer: value.prompt_enhancer,
         }
     }
 }
@@ -356,6 +371,7 @@ impl From<policy::MossImageOptions> for MossImageOptions {
             slg: value.slg.map(Into::into),
             pag: value.pag,
             training_shift: value.training_shift,
+            prompt_enhancer: value.prompt_enhancer,
         }
     }
 }
@@ -446,6 +462,12 @@ impl MossImageResolved {
         require(
             request.first_nonfinite_float().is_none(),
             "nonfinite request control",
+        )?;
+        // Enhancer knobs without enhancement would be silently ignored; refuse them on every
+        // backend. A backend without the enhancer refuses `enhance_prompt` by capability.
+        require(
+            options.prompt_enhancer.is_none() || request.enhance_prompt,
+            "moss_image.prompt_enhancer requires enhance_prompt=true",
         )?;
         policy::MossImageResolved::resolve(variant.into(), &moss_policy_request(request))
             .map(Into::into)
@@ -703,6 +725,8 @@ pub enum MossImageAssetRole {
     DmdLora,
     DmdTime,
     DmdDataspace,
+    /// The Qwen3.5-9B language-model head the prompt enhancer attaches to the text encoder.
+    PromptEnhancerHead,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -845,6 +869,65 @@ pub struct MossImageExecutionData {
     pub adapter_reports: Vec<crate::AdapterApplyReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pag: Option<crate::PagExecutionReport>,
+    /// Present when the request enabled the prompt enhancer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_enhancement: Option<MossPromptEnhancementReceipt>,
+}
+/// Where an enhanced request's captions came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MossPromptEnhancementSource {
+    /// Written by the loaded text encoder in this job.
+    Generated,
+    /// Carried by the request (a replay) and encoded as given.
+    Recorded,
+}
+/// One prompt's enhancement, in prompt order. Hashes only, like the conditioning receipt; the
+/// texts travel on the request's prompt-enhancement report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MossPromptEnhancementCaptionReceipt {
+    pub original_sha256: String,
+    pub caption_sha256: String,
+    /// Chat prompt tokens prefilled and tokens generated (`0` for a recorded caption).
+    pub prompt_tokens: u32,
+    pub generated_tokens: u32,
+    /// `true` when generation hit the token budget before the model finished.
+    pub truncated: bool,
+    pub prefill_ms: u64,
+    pub decode_ms: u64,
+}
+/// The generation settings a generated enhancement actually ran with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MossPromptEnhancementSettings {
+    pub sampling: bool,
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    pub max_new_tokens: u32,
+    pub seed: u64,
+    pub thinking: bool,
+    /// `None` when no system turn was sent.
+    pub system_prompt_sha256: Option<String>,
+    /// The frozen head file the enhancer generated with.
+    pub head: MossImageAssetReceipt,
+    /// Time to attach the language-model head this request (`0` when it was already resident).
+    pub head_attach_ms: u64,
+    /// The decode engine's CUDA-graph and sampler records (`graph: ...`, `host:min_p`).
+    pub cuda_graphs: String,
+    pub sampler: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MossPromptEnhancementReceipt {
+    pub source: MossPromptEnhancementSource,
+    pub captions: Vec<MossPromptEnhancementCaptionReceipt>,
+    /// `Some` exactly when `source` is `generated`.
+    pub settings: Option<MossPromptEnhancementSettings>,
 }
 /// Validated actual completed execution, exposed by the additive Generator getter. The provider
 /// clears this before every attempt and publishes only after final success/cancellation checks.
@@ -987,6 +1070,38 @@ fn receipt_asset_paths(
 }
 fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
     data.resolved.validate()?;
+    if let Some(enhancement) = &data.prompt_enhancement {
+        require(
+            enhancement.captions.len() == data.conditioning.len(),
+            "prompt enhancement must record one caption per prompt",
+        )?;
+        require(
+            enhancement
+                .captions
+                .iter()
+                .zip(&data.conditioning)
+                .all(|(c, r)| {
+                    r.positive.source == MossImageConditioningSource::Text
+                        && r.positive.sha256 == c.caption_sha256
+                }),
+            "prompt enhancement captions must be the encoded positive texts",
+        )?;
+        require(
+            enhancement.settings.is_some()
+                == (enhancement.source == MossPromptEnhancementSource::Generated),
+            "generated prompt enhancement records its settings; a recorded one has none",
+        )?;
+        if let Some(settings) = &enhancement.settings {
+            let head = &settings.head;
+            require(
+                head.role == MossImageAssetRole::PromptEnhancerHead
+                    && head.repository == PROMPT_ENHANCER_HEAD_REPO
+                    && head.revision == PROMPT_ENHANCER_HEAD_REVISION
+                    && head.relative_path == PROMPT_ENHANCER_HEAD_FILE,
+                "prompt enhancement must name the pinned enhancer head",
+            )?;
+        }
+    }
     require(
         data.execution_device == MossImageExecutionDevice::Mlx
             || data.selected_stream_device.is_none(),
@@ -1596,9 +1711,116 @@ mod execution_receipt_tests {
             component_dtypes,
             adapter_reports,
             pag: None,
+            prompt_enhancement: None,
         }
     }
     /// Base runs its own data-space package, and the DMD2 LoRA runs on either checkpoint.
+    fn enhancement(source: MossPromptEnhancementSource) -> MossPromptEnhancementReceipt {
+        MossPromptEnhancementReceipt {
+            source,
+            captions: vec![MossPromptEnhancementCaptionReceipt {
+                original_sha256: "a".repeat(64),
+                caption_sha256: HASH.into(),
+                prompt_tokens: 300,
+                generated_tokens: 180,
+                truncated: false,
+                prefill_ms: 40,
+                decode_ms: 3000,
+            }],
+            settings: (source == MossPromptEnhancementSource::Generated).then(|| {
+                MossPromptEnhancementSettings {
+                    sampling: true,
+                    temperature: 0.7,
+                    top_k: 64,
+                    top_p: 0.95,
+                    min_p: 0.05,
+                    repetition_penalty: 1.0,
+                    presence_penalty: 0.0,
+                    max_new_tokens: 4096,
+                    seed: 7,
+                    thinking: false,
+                    system_prompt_sha256: Some("b".repeat(64)),
+                    head: MossImageAssetReceipt {
+                        role: MossImageAssetRole::PromptEnhancerHead,
+                        repository: PROMPT_ENHANCER_HEAD_REPO.into(),
+                        revision: PROMPT_ENHANCER_HEAD_REVISION.into(),
+                        relative_path: PROMPT_ENHANCER_HEAD_FILE.into(),
+                        sha256: HASH.into(),
+                    },
+                    head_attach_ms: 900,
+                    cuda_graphs: "eager".into(),
+                    sampler: "host:min_p".into(),
+                }
+            }),
+        }
+    }
+
+    #[test]
+    fn prompt_enhancement_receipt_binds_captions_to_the_encoded_text() {
+        for source in [
+            MossPromptEnhancementSource::Generated,
+            MossPromptEnhancementSource::Recorded,
+        ] {
+            let mut data = example(MossImageAcceleration::Off);
+            data.prompt_enhancement = Some(enhancement(source));
+            let report = MossImageExecutionReport::new(data.clone()).unwrap();
+            let wire = serde_json::to_value(&report).unwrap();
+            let back: MossImageExecutionData = serde_json::from_value(wire).unwrap();
+            assert_eq!(back, data);
+
+            let mut wrong_caption = data.clone();
+            wrong_caption.prompt_enhancement.as_mut().unwrap().captions[0].caption_sha256 =
+                "c".repeat(64);
+            assert!(MossImageExecutionReport::new(wrong_caption).is_err());
+
+            let mut extra = data.clone();
+            let caption = extra.prompt_enhancement.as_ref().unwrap().captions[0].clone();
+            extra
+                .prompt_enhancement
+                .as_mut()
+                .unwrap()
+                .captions
+                .push(caption);
+            assert!(MossImageExecutionReport::new(extra).is_err());
+
+            let mut flipped = data.clone();
+            flipped.prompt_enhancement.as_mut().unwrap().source = match source {
+                MossPromptEnhancementSource::Generated => MossPromptEnhancementSource::Recorded,
+                MossPromptEnhancementSource::Recorded => MossPromptEnhancementSource::Generated,
+            };
+            assert!(MossImageExecutionReport::new(flipped).is_err());
+        }
+        let mut other_head = example(MossImageAcceleration::Off);
+        let mut receipt = enhancement(MossPromptEnhancementSource::Generated);
+        receipt.settings.as_mut().unwrap().head.revision = "main".into();
+        other_head.prompt_enhancement = Some(receipt);
+        assert!(MossImageExecutionReport::new(other_head).is_err());
+        // Receipts without enhancement keep their wire shape, and older receipts still read.
+        let plain = serde_json::to_value(
+            MossImageExecutionReport::new(example(MossImageAcceleration::Off)).unwrap(),
+        )
+        .unwrap();
+        assert!(!plain.to_string().contains("prompt_enhancement"));
+        serde_json::from_value::<MossImageExecutionData>(plain).unwrap();
+    }
+
+    #[test]
+    fn prompt_enhancer_knobs_require_enhancement() {
+        let request = |enhance_prompt| GenerationRequest {
+            enhance_prompt,
+            extensions: crate::FamilyExtensions {
+                moss_image: Some(crate::MossImageExtension::from_options(MossImageOptions {
+                    prompt_enhancer: Some(MossPromptEnhancer::default()),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(MossImageResolved::resolve(MossImageVariant::Sft, &request(false)).is_err());
+        MossImageResolved::resolve(MossImageVariant::Sft, &request(true)).unwrap();
+    }
+
     #[test]
     fn base_acceleration_receipts_name_the_package_distilled_on_base() {
         for mode in [

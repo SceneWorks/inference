@@ -10,6 +10,7 @@ const _: fn() = || {
 
 mod adapters;
 mod edit;
+mod enhancer;
 mod loader;
 pub mod memory_strategy;
 mod pipeline;
@@ -331,6 +332,37 @@ impl MossImageGenerator {
         MossImageVariant::from_provider_id(self.descriptor.id).expect("static descriptor")
     }
     /// Drain queued CUDA frees, so that the driver's free memory reflects what was dropped.
+    /// The bytes caption generation adds to this request's peak: the head (unless it is already
+    /// attached) and the decode workspace. A byte-level BPE token covers at least one byte, so the
+    /// chat text's byte length bounds its prompt tokens without tokenizing.
+    fn enhancer_bytes(
+        &self,
+        state: &State,
+        plan: Option<&enhancer::Plan>,
+        req: &GenerationRequest,
+        prompts: usize,
+    ) -> u64 {
+        let Some(enhancer::Plan::Generate(settings)) = plan else {
+            return 0;
+        };
+        let longest = if prompts > 1 {
+            req.prompt_batch.iter().map(String::len).max().unwrap_or(0)
+        } else {
+            req.prompt.len()
+        };
+        let chat = enhancer::chat_text(
+            settings.system_prompt.as_deref(),
+            &" ".repeat(longest),
+            settings.thinking,
+        )
+        .len() as u64;
+        enhancer::generation_bytes(
+            &self.sources.text_config,
+            chat,
+            settings.max_new_tokens as u64,
+            state.text.as_ref().is_some_and(Qwen35Model::has_lm_head),
+        )
+    }
     fn sync_device(&self) -> candle_gen::Result<()> {
         candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
             &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
@@ -461,6 +493,15 @@ impl MossImageGenerator {
         }
         let images = inputs.validate(req, &r)?;
         checked_host_elements(req, images)?;
+        let prompt_count = req.prompt_batch.len().max(1);
+        let enhance = enhancer::plan(req, prompt_count)?;
+        if enhance.is_some() && (inputs.positive.is_some() || edit.is_some()) {
+            return Err(gen_core::Error::Unsupported(
+                "MOSS prompt enhancement rewrites text prompts; it does not take supplied \
+                 positive embeddings or edit requests"
+                    .into(),
+            ));
+        }
         let mem_opts = memory_strategy::resolve_request_memory_options(&self.sources.spec, req)?;
         if mem_opts.stream_window_size.is_some() && edit.is_some() {
             return Err(gen_core::Error::Unsupported(
@@ -485,6 +526,9 @@ impl MossImageGenerator {
                     .transpose()?
                     .unwrap_or(0),
             )
+            .and_then(|peak| {
+                peak.checked_add(self.enhancer_bytes(state, enhance.as_ref(), req, prompt_count))
+            })
             .ok_or_else(|| gen_core::Error::Unsupported("MOSS edit peak overflow".into()))?;
         if let Some(context) = admission {
             let demand = peak.saturating_sub(
@@ -525,6 +569,40 @@ impl MossImageGenerator {
             transformer::check_cancel(&req.cancel)?;
             state.text = Some(self.sources.text(&self.device)?);
         }
+        // The head stays attached only while requests keep generating captions, so a resident
+        // encoder never carries its 2 GB past the request that last needed it.
+        if !matches!(enhance, Some(enhancer::Plan::Generate(_))) {
+            if let Some(text) = state.text.as_mut().filter(|t| t.has_lm_head()) {
+                text.detach_lm_head();
+                self.sync_device()?;
+            }
+        }
+        let (prompts, prompt_enhancement) = match &enhance {
+            Some(plan) => {
+                let enhanced = enhancer::run(
+                    &self.sources,
+                    state.text.as_mut().expect("text loaded"),
+                    &prompts,
+                    plan,
+                    &req.cancel,
+                    on_progress,
+                )?;
+                for report in enhanced.reports {
+                    candle_gen::execution::emit_prompt_enhancement(&req.prompt_enhancement, report);
+                }
+                on_progress(Progress::PromptUpsamplingComplete);
+                (enhanced.captions, Some(enhanced.receipt))
+            }
+            None => {
+                for prompt in &prompts {
+                    candle_gen::execution::emit_prompt_enhancement(
+                        &req.prompt_enhancement,
+                        PromptEnhancementReport::absent(prompt),
+                    );
+                }
+                (prompts, None)
+            }
+        };
         let encode = || -> candle_gen::Result<_> {
             let positive = if let Some(e) = inputs.positive {
                 text_encoder::supplied(e, &self.device)?
@@ -776,6 +854,7 @@ impl MossImageGenerator {
             component_dtypes: component_dtypes(r.acceleration, self.device.is_cpu()),
             adapter_reports,
             pag: pag_report.clone(),
+            prompt_enhancement,
         })?;
         transformer::check_cancel(&req.cancel)?;
         if let (Some(edit), Some(assets), Some((_, references))) =
@@ -1185,6 +1264,9 @@ pub(crate) fn route(v: MossImageVariant) -> gen_core::RouteRecord {
         structure: gen_core::RouteStructure {
             text_encoders: gen_core::TextEncoderSurface {
                 encoders: vec![gen_core::TextEncoderDeclaration::new("qwen35", None)],
+                // The in-job caption enhancer runs on this encoder with its optional head.
+                supports_prompt_enhancement: true,
+                max_enhance_tokens: Some(MOSS_PROMPT_ENHANCER_MAX_TOKENS_LIMIT),
                 ..Default::default()
             },
             conditioning: gen_core::ConditioningSurface {

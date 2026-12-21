@@ -160785,6 +160785,39 @@
       "model-inference-proof"
     ],
     "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "fqn": "models::qwen35::tests::attached_lm_head_matches_the_published_head",
+    "source": "crates/llm/candle-llm/src/models/qwen35.rs",
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35.rs::models::qwen35::tests::attached_lm_head_matches_the_published_head; source-defined synthetic decoder weights and original assertions",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35.rs::models::qwen35::tests::attached_lm_head_matches_the_published_head",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35.rs::models::qwen35::tests::attached_lm_head_matches_the_published_head",
+      "requirements": []
+    },
+    "expected_devices": [
+      "candle-cpu"
+    ]
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
     "fqn": "models::qwen35::tests::headless_decoder_preserves_normalized_hidden_and_hybrid_cache",
     "source": "crates/llm/candle-llm/src/models/qwen35.rs",
     "fixture_identity": "crates/llm/candle-llm/src/models/qwen35.rs::models::qwen35::tests::headless_decoder_preserves_normalized_hidden_and_hybrid_cache; source-defined synthetic decoder weights and original assertions",

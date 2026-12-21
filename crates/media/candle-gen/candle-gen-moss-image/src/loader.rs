@@ -212,6 +212,9 @@ pub(crate) struct Sources {
     pub config: MossImageConfig,
     pub text_config: Qwen35Config,
     pub tokenizer: Asset,
+    /// The optional prompt-enhancer head source, bound when its component is installed. Read
+    /// only when a request generates a caption.
+    pub enhancer_head: Option<Asset>,
     pub spec: LoadSpec,
     pub headers: BTreeMap<[u8; 32], Vec<weightsmeta::SafetensorsTensorHeader>>,
 }
@@ -456,6 +459,7 @@ impl Sources {
             TURBO4_TRANSFORMER_COMPONENT,
             TURBO4_LORA_COMPONENT,
             DMD2_LORA_COMPONENT,
+            PROMPT_ENHANCER_HEAD_COMPONENT,
         ];
         if spec
             .components
@@ -671,6 +675,23 @@ impl Sources {
         if let Some(assets) = &mixed {
             headers.extend(validate_source_dtypes(assets, check)?);
         }
+        let enhancer_head = if spec.components.contains_key(PROMPT_ENHANCER_HEAD_COMPONENT) {
+            let head = component_file(
+                spec,
+                PROMPT_ENHANCER_HEAD_COMPONENT,
+                (
+                    PROMPT_ENHANCER_HEAD_REPO,
+                    PROMPT_ENHANCER_HEAD_REVISION,
+                    PROMPT_ENHANCER_HEAD_FILE,
+                ),
+                MossImageAssetRole::PromptEnhancerHead,
+                check,
+            )?;
+            validate_enhancer_head(&head, &text_config)?;
+            Some(head)
+        } else {
+            None
+        };
         let tokenizer = ordinary
             .iter()
             .find(|a| a.relative == "tokenizer/tokenizer.json")
@@ -701,6 +722,7 @@ impl Sources {
             config,
             text_config,
             tokenizer,
+            enhancer_head,
             spec: spec.clone(),
             headers,
         })
@@ -728,7 +750,32 @@ impl Sources {
         for pin in &self.adapter_pins {
             pin.verify_unchanged()?;
         }
+        if let Some(head) = &self.enhancer_head {
+            head.pin.verify_unchanged()?;
+        }
         Ok(())
+    }
+    /// The prompt enhancer's `lm_head.weight` `[vocab, hidden]` at the text encoder's dtype on
+    /// `device`, read from the authenticated head source.
+    pub fn enhancer_head_weight(&self, device: &Device, cancel: &CancelFlag) -> Result<Tensor> {
+        let head = self.enhancer_head.as_ref().ok_or_else(|| {
+            CandleError::Unsupported(format!(
+                "MOSS prompt enhancement needs the optional {PROMPT_ENHANCER_HEAD_COMPONENT} \
+                 ({PROMPT_ENHANCER_HEAD_REPO} @ {PROMPT_ENHANCER_HEAD_REVISION} \
+                 {PROMPT_ENHANCER_HEAD_FILE}); install it or turn enhancement off"
+            ))
+        })?;
+        crate::transformer::check_cancel(cancel)?;
+        let bytes = head.authenticated_bytes()?;
+        crate::transformer::check_cancel(cancel)?;
+        let tensor = candle_gen::candle_core::safetensors::SliceSafetensors::new(&bytes)?
+            .load(PROMPT_ENHANCER_HEAD_TENSOR, device)?;
+        let dtype = if device.is_cpu() {
+            DType::F32
+        } else {
+            DType::BF16
+        };
+        Ok(tensor.to_dtype(dtype)?)
     }
     pub fn training_vae_cancellable(
         &self,
@@ -836,6 +883,27 @@ impl Sources {
             },
         )?)
     }
+}
+/// The head source must carry exactly the head the text tower needs: `lm_head.weight` as BF16
+/// `[vocab, hidden]`. Read from the header only.
+fn validate_enhancer_head(head: &Asset, text: &Qwen35Config) -> gen_core::Result<()> {
+    let headers = weightsmeta::safetensors_path_tensor_headers(head.pin.canonical_target_path())?;
+    let want = [text.vocab_size as u64, text.hidden_size as u64];
+    let found = headers
+        .iter()
+        .find(|h| h.name == PROMPT_ENHANCER_HEAD_TENSOR)
+        .ok_or_else(|| {
+            gen_core::Error::Unsupported(format!(
+                "MOSS prompt-enhancer head source has no {PROMPT_ENHANCER_HEAD_TENSOR}"
+            ))
+        })?;
+    if found.shape.iter().map(|d| *d as u64).ne(want) || found.dtype != weightsmeta::Dtype::BF16 {
+        return Err(gen_core::Error::Unsupported(format!(
+            "MOSS prompt-enhancer head is {:?} {:?}; the text tower needs BF16 {want:?}",
+            found.dtype, found.shape
+        )));
+    }
+    Ok(())
 }
 fn validate_shards(
     dir: &Path,

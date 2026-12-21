@@ -8663,6 +8663,44 @@ impl Qwen35Model {
         self.prism
     }
 
+    /// Whether vocabulary logits are available (a head was loaded or attached).
+    pub fn has_lm_head(&self) -> bool {
+        self.lm_head.is_some()
+    }
+
+    /// Give a decoder loaded headless ([`Self::from_weights_headless`]) a dense `lm_head`
+    /// `[vocab, hidden]`, so the same resident body that encodes can also generate. The body is
+    /// untouched: the head is one extra projection, cast to the compute dtype on this device.
+    /// Refuses a model that already has a head, a Qwen4 or Prism model, and a wrong shape.
+    pub fn attach_lm_head(&mut self, weight: Tensor) -> Result<()> {
+        if self.lm_head.is_some() {
+            return Err(Error::Config("Qwen35Model already has an lm_head".into()));
+        }
+        if self.qwen4.is_some() || self.prism || self.stack.is_tp2() {
+            return Err(Error::Config(
+                "attach_lm_head serves a dense single-device Qwen3.5 decoder only".into(),
+            ));
+        }
+        let want = [self.cfg.vocab_size as usize, self.cfg.hidden_size as usize];
+        if weight.dims() != want {
+            return Err(Error::Config(format!(
+                "lm_head shape {:?} does not match [vocab, hidden] {want:?}",
+                weight.dims()
+            )));
+        }
+        let weight = weight.to_device(&self.device)?.to_dtype(self.dtype)?;
+        self.lm_head = Some(std::sync::Arc::new(Projection::load(weight, None)?));
+        self.head_rows = std::sync::OnceLock::new();
+        Ok(())
+    }
+
+    /// Drop an attached `lm_head`, returning the decoder to headless. Its device memory is freed
+    /// when the last handle drops.
+    pub fn detach_lm_head(&mut self) {
+        self.lm_head = None;
+        self.head_rows = std::sync::OnceLock::new();
+    }
+
     /// The LM head over already-normalized rows `[.., hidden]` → `[.., vocab]` (a block draft
     /// scores its rows with the target's head).
     pub fn lm_head(&self, normalized: &Tensor) -> Result<Tensor> {
@@ -11036,6 +11074,59 @@ pub(crate) mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::tests::headless_decoder_preserves_normalized_hidden_and_hybrid_cache");
+    }
+
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn attached_lm_head_matches_the_published_head() {
+        let cfg = Qwen35Config::from_json(&cfg_json()).unwrap();
+        let weights = synthetic_weights_with_prefix(&cfg, "language_model");
+        let lm = Qwen35Model::from_weights(&weights, "language_model", cfg.clone()).unwrap();
+        let mut tensors = weights.into_map();
+        let head = tensors.remove("lm_head.weight").unwrap();
+        let weights = Weights::from_map(tensors, Device::Cpu);
+        let mut encoder =
+            Qwen35Model::from_weights_headless(&weights, "language_model", cfg.clone()).unwrap();
+        assert!(!encoder.has_lm_head());
+        encoder.attach_lm_head(head.clone()).unwrap();
+        assert!(encoder.has_lm_head());
+        let expected = lm
+            .forward(&ids(&[1, 7, 3]), &mut lm.new_cache(), 0)
+            .unwrap();
+        let mut cache = encoder.new_cache();
+        let logits = encoder.forward(&ids(&[1, 7, 3]), &mut cache, 0).unwrap();
+        assert!(max_abs_diff(&logits, &expected) < 1e-6);
+        // The hidden-state path the text encoder reads is unchanged by the head.
+        cache.reset();
+        let (_, hidden) = lm
+            .forward_with_hidden(&ids(&[1, 7, 3]), &mut lm.new_cache(), 0)
+            .unwrap();
+        let encoded = encoder
+            .forward_hidden(&ids(&[1, 7, 3]), &mut cache, 0)
+            .unwrap();
+        assert!(max_abs_diff(&encoded, &hidden) < 1e-6);
+        assert!(encoder.attach_lm_head(head).is_err(), "one head at a time");
+        encoder.detach_lm_head();
+        assert!(!encoder.has_lm_head());
+        assert!(encoder
+            .forward(&ids(&[1]), &mut encoder.new_cache(), 0)
+            .is_err());
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::tests::attached_lm_head_matches_the_published_head");
+    }
+
+    #[test]
+    fn attach_lm_head_rejects_a_wrong_shape() {
+        let cfg = Qwen35Config::from_json(&cfg_json()).unwrap();
+        let mut tensors = synthetic_weights_with_prefix(&cfg, "language_model").into_map();
+        let head = tensors.remove("lm_head.weight").unwrap();
+        let weights = Weights::from_map(tensors, Device::Cpu);
+        let mut encoder =
+            Qwen35Model::from_weights_headless(&weights, "language_model", cfg.clone()).unwrap();
+        let transposed = head.t().unwrap().contiguous().unwrap();
+        assert!(encoder.attach_lm_head(transposed).is_err());
+        assert!(!encoder.has_lm_head());
     }
 
     #[test]

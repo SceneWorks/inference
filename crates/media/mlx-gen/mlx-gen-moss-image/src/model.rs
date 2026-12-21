@@ -927,6 +927,7 @@ impl MossImage {
             component_dtypes: dtypes,
             adapter_reports,
             pag: pag_report.clone(),
+            prompt_enhancement: None,
         })?;
         check(&request.cancel)?;
         if let (Some(edit), Some(assets), Some((_, references))) =
