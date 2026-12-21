@@ -8,8 +8,9 @@ import yaml
 from scripts.ci.real_weights_workflow import inline_text as real_weights_inline_text
 from scripts.release.resolve_snapshot_paths import resolve
 from scripts.tests.test_manual_model_workflow_relocation import (
-    CURRENT_STEP_DIGESTS, REPINNED_UPLOAD_ARTIFACT, digest, receipt_markers, receipt_upload_pin,
-    receipt_windows_slot,
+    CURRENT_STEP_DIGESTS, REPINNED_UPLOAD_ARTIFACT, REVIEWED_ACTION_PINS,
+    UPLOAD_ARTIFACT_V4, UPLOAD_ARTIFACT_V7, digest, receipt_action_pins,
+    receipt_markers, receipt_upload_pin, receipt_windows_slot,
 )
 
 
@@ -297,7 +298,7 @@ REPINNED_FIXTURE_ROUTES = {
 
 
 def committed_fixture_route(job, platform):
-    steps = receipt_markers(job.get('steps', []))
+    steps = receipt_action_pins(receipt_markers(job.get('steps', [])))
     if platform == 'windows':
         # SW-7254: the exact dev-host slot step changes where Cargo builds, not what runs.
         steps = receipt_windows_slot(steps)
@@ -595,6 +596,30 @@ class WeightSetLabelTests(unittest.TestCase):
         for marker in ("HF_HUB_OFFLINE='1'", "HF_HOME=str(out / 'hf')",
                        "'--exact', '--ignored'", 'frozen_edit_oracle_on_metal'):
             self.assertIn(marker, metal)
+
+    def test_reviewed_action_upgrades_preserve_only_exact_fixture_contracts(self):
+        upgrades = {old: new for new, old in REVIEWED_ACTION_PINS.items()}
+        upgrades[UPLOAD_ARTIFACT_V4] = UPLOAD_ARTIFACT_V7
+        for name, platform in (('moss-edit-metal', 'macOS'),
+                               ('moss-edit-cuda', 'windows'),
+                               ('synthetic-w4a8-cuda', 'windows')):
+            job = copy.deepcopy(self.workflow['jobs'][name])
+            for step in job['steps']:
+                if step.get('uses') in upgrades:
+                    step['uses'] = upgrades[step['uses']]
+            self.assertTrue(committed_fixture_route(job, platform), name)
+            for mutation in ('unknown pin', 'changed inputs', 'snapshot reader', 'dispatch'):
+                mutant = copy.deepcopy(job)
+                action = next(s for s in mutant['steps'] if 'uses' in s)
+                if mutation == 'unknown pin':
+                    action['uses'] = action['uses'].split('@')[0] + '@' + '0' * 40
+                elif mutation == 'changed inputs':
+                    action.setdefault('with', {})['ref'] = 'main'
+                elif mutation == 'snapshot reader':
+                    mutant['steps'].append({'run': 'python read_snapshot.py'})
+                else:
+                    mutant['if'] = "github.event_name == 'workflow_dispatch'"
+                self.assertFalse(committed_fixture_route(mutant, platform), (name, mutation))
 
 
 if __name__ == "__main__":

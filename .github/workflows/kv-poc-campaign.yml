@@ -178,7 +178,7 @@ jobs:
       hf_hub_override: ${{ steps.resolve.outputs.hf_hub_override }}
       runs_on: ${{ steps.resolve.outputs.runs_on }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: .github
           fetch-depth: 1
@@ -216,7 +216,7 @@ jobs:
       - name: Record the runner every later job must reuse
         id: host
         run: printf 'runner_name=%s\n' "$RUNNER_NAME" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -243,7 +243,7 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: none
       CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -287,7 +287,7 @@ jobs:
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
       KV_SOFT_BUDGET_MIN: "660"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -303,7 +303,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect a1
       - name: Upload A1 evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-a1-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/a1/
@@ -331,7 +331,7 @@ jobs:
       KV_A3_BITS: ${{ needs.config.outputs.a3_bits }}
       KV_SOFT_BUDGET_MIN: "60"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -347,7 +347,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect a3
       - name: Upload A3 evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-a3-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/a3/
@@ -376,7 +376,7 @@ jobs:
       KV_A2_ONLY_COORDINATE: ${{ needs.config.outputs.a2_only_coordinate }}
       KV_SOFT_BUDGET_MIN: "660"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -392,7 +392,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect a2
       - name: Upload A2 evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-a2-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/a2/
@@ -419,7 +419,7 @@ jobs:
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
       KV_SOFT_BUDGET_MIN: "60"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -435,7 +435,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect b
       - name: Upload B evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-b-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/b/
@@ -466,7 +466,7 @@ jobs:
       KV_NF_ONLY_COORDINATE: ${{ needs.config.outputs.nf_only_coordinate }}
       KV_SOFT_BUDGET_MIN: "240"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -482,7 +482,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect nf
       - name: Upload NF evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-nf-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/nf/
@@ -502,7 +502,7 @@ jobs:
       KV_HF_HUB_OVERRIDE: ${{ needs.config.outputs.hf_hub_override }}
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -534,7 +534,7 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: none
       CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP: none
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: .github
           fetch-depth: 1
@@ -570,7 +570,7 @@ jobs:
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
       KV_SOFT_BUDGET_MIN: "360"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -586,7 +586,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect d
       - name: Upload D evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-d-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/d/
@@ -611,7 +611,7 @@ jobs:
       SCENEWORKS_SHA: ${{ needs.config.outputs.sceneworks_sha }}
       KV_SOFT_BUDGET_MIN: "240"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: |
             .github
@@ -627,7 +627,7 @@ jobs:
         run: bash .github/kv-poc/phase.sh collect d-control
       - name: Upload D-control evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kv-poc-d-control-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/kv-poc-artifact/d-control/
@@ -644,7 +644,7 @@ jobs:
       KV_EXPECTED_RUNNER: ${{ needs.probe.outputs.runner_name }}
       KV_HF_HUB_OVERRIDE: ${{ needs.config.outputs.hf_hub_override }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           sparse-checkout: .github
           fetch-depth: 1

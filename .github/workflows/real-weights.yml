@@ -288,7 +288,7 @@ jobs:
     name: Require an intentional model profile selection
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
       - name: Reject an empty profile or an unconfirmed aggregate
         env:
           MODEL_PROFILE: ${{ inputs.profile }}
@@ -317,7 +317,7 @@ jobs:
         run: |
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
           command -v python3.12 >/dev/null
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -342,7 +342,7 @@ jobs:
         run: python3.12 -I scripts/ci/ios_selected_captures.py --binding "$IOS_CAPTURE_BINDING"
       - name: Upload discovery, completed bodies and exact selected counts
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ios-selected-captures-${{ github.sha }}
           path: ${{ runner.temp }}/ios-selected-captures
@@ -367,7 +367,7 @@ jobs:
           [[ "$SOURCE_SHA" == "$GITHUB_SHA" ]]
           [[ "$COMPILE_PHASE" == compile-only || "$COMPILE_PHASE" == compile-host || "$COMPILE_PHASE" == prerequisite-probe ]]
           command -v python3.12 >/dev/null || { echo "::error::Preinstalled Python3.12 required; no provisioning"; exit 1; }
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ fromJSON(inputs.ios_pricing_compile_binding).source_sha }}
           persist-credentials: false
@@ -377,7 +377,7 @@ jobs:
         run: python3.12 -I scripts/ci/ios_pricing_compile_only.py --manifest scripts/ci/ios-pricing-compile-manifest.json --seconds 1800 --phase "$COMPILE_PHASE"
       - name: Upload compile receipt, logs and source provenance
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ios-pricing-compile-${{ fromJSON(inputs.ios_pricing_compile_binding).source_sha }}-${{ fromJSON(inputs.ios_pricing_compile_binding).host }}
           path: ${{ runner.temp }}/ios-pricing-compile-${{ github.run_id }}-${{ github.run_attempt }}
@@ -419,7 +419,7 @@ jobs:
         shell: bash
         run: |
           command -v python3.12 >/dev/null
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -452,7 +452,7 @@ jobs:
         run: python3.12 -I scripts/ci/ios_prequant.py
       - name: Upload receipt only
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ios-prequant-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ios-prequant-receipt.json
@@ -489,7 +489,7 @@ jobs:
       DECODE_QUALITY_TIER: q4
       DECODE_QUALITY_CANDIDATES: ${{ matrix.candidate.value }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Toolchain versions
         run: rustc --version && cargo --version && python3.12 --version
       - name: Use the dev-host build slot
@@ -514,7 +514,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-decode-quality-kolors/run-production-latent-quality-admission.sh
       - name: Upload semantic quality receipts
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: decode-quality-v2-kolors-kolors-${{ matrix.candidate.geometry }}
           if-no-files-found: error
@@ -583,7 +583,7 @@ jobs:
       DECODE_QUALITY_SAMPLER: ${{ matrix.model.sampler }}
       DECODE_QUALITY_CANDIDATES: ${{ matrix.candidate.value }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Toolchain versions
         run: rustc --version && cargo --version && python3.12 --version
       - name: Use the dev-host build slot
@@ -609,7 +609,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-decode-quality-sdxl/run-production-latent-quality-admission.sh
       - name: Upload semantic quality receipts
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: decode-quality-v2-sdxl-${{ matrix.model.id }}-${{ matrix.candidate.geometry }}
           if-no-files-found: error
@@ -630,7 +630,7 @@ jobs:
       SANA_LADDER_1600M: ${{ vars.SANA_LADDER_1600M }}
       INFERENCE_REVISION: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -685,7 +685,7 @@ jobs:
           SANA_MODEL_INVENTORY_AFTER: ${{ runner.temp }}/sana-drift-ceiling/sana-1600m-mlx-model-inventory-after.json
         run: source scripts/ci/real-weights/mlx-sana-drift-ceiling/run-the-ceiling-bearing-drift-tests.sh
       - name: Upload drift log, inventory, and render evidence
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sana-drift-ceiling-${{ github.sha }}
           if-no-files-found: error
@@ -724,7 +724,7 @@ jobs:
             echo "sceneworks_revision must be an exact lowercase commit SHA" >&2
             exit 1
           fi
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -781,7 +781,7 @@ jobs:
           MEMORY_MODEL_INVENTORY_AFTER: ${{ runner.temp }}/memory-evidence-v1/z-image-turbo-model-inventory-after.json
         run: source scripts/ci/real-weights/mlx-memory-evidence-v1/run-and-verify-z-image-resident-versus-staged-evidence.sh
       - name: Upload evidence log and bound output artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: memory-evidence-v1-z-image-${{ github.sha }}
           if-no-files-found: error
@@ -813,7 +813,7 @@ jobs:
       STARVECTOR_1B_SNAPSHOT: ${{ vars.MLX_GEN_MODELS_ROOT }}/models--starvector--starvector-1b-im2svg/snapshots/380ab95d25a8e9ab1dc825debe238b4953ae13b9
       STARVECTOR_8B_SNAPSHOT: ${{ vars.MLX_GEN_MODELS_ROOT }}/models--starvector--starvector-8b-im2svg/snapshots/518beea8dcb5f7a37c5911e92d1d62a76beee7f9
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Validate immutable terminal corpus and receipt contract
         run: >-
           node scripts/release/starvector_terminal_evidence.mjs validate-plan
@@ -849,7 +849,7 @@ jobs:
           STARVECTOR_TERMINAL_DIR: ${{ runner.temp }}/starvector-terminal-mlx
         run: source scripts/ci/real-weights/starvector-terminal-mlx/run-exact-native-mlx-starvector-hooks.sh
       - name: Upload MLX terminal provenance
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: starvector-terminal-mlx-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
@@ -869,7 +869,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: starvector-terminal-mlx-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -904,7 +904,7 @@ jobs:
         shell: cmd
         run: call scripts\ci\real-weights\starvector-terminal-candle\seal-exact-terminal-preflight-provenance.cmd
       - name: Upload complete terminal preflight provenance
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: starvector-terminal-preflight-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
@@ -953,7 +953,7 @@ jobs:
           fi
           printf 'QWEN_BONSAI_RUN_DIR=%s\nQWEN_BONSAI_OUTPUT_DIR=%s\nQWEN_BONSAI_TOOLS_DIR=%s\n' \
             "$run_dir" "$run_dir/evidence" "$run_dir/tools" >> "$GITHUB_ENV"
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Use the dev-host build slot
         # Inline (not a local action) so a checkout of an older source SHA still runs it.
         # After the toolchain step: dev-host keys the slot by toolchain (SW-F366 E4).
@@ -1045,7 +1045,7 @@ jobs:
         run: source scripts/ci/real-weights/qwen38-bonsai-mlx/run-mlx-ptq1-q8-format-route.sh
       - name: Upload MLX qualification or sealed row evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen38-bonsai-mlx-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.QWEN_BONSAI_OUTPUT_DIR }}
@@ -1075,7 +1075,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: "0.12.3"
@@ -1189,7 +1189,7 @@ jobs:
         run: call scripts\ci\real-weights\qwen38-bonsai-candle\stage-the-eight-cuda-accelerator-cells.cmd
       - name: Upload immutable Candle CUDA row evidence
         if: always() && inputs.qwen38_bonsai_preflight_only != true && inputs.qwen38_bonsai_provision_only != true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen38-bonsai-cuda-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}\qwen38-bonsai-cuda-${{ github.run_id }}-${{ github.run_attempt }}
@@ -1202,7 +1202,7 @@ jobs:
           "%REVIEWED_PYTHON%" scripts/release/qwen38_bonsai_artifacts.py check-partition --role cuda --root "%RUNNER_TEMP%\qwen38-bonsai-cuda-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%" --runtime-sha "%GITHUB_SHA%" || exit /b 1
       - name: Upload Candle preflight or provision qualification
         if: always() && (inputs.qwen38_bonsai_preflight_only == true || inputs.qwen38_bonsai_provision_only == true)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen38-bonsai-candle-qualification-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}\qwen38-bonsai-candle
@@ -1219,7 +1219,7 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: "0.12.3"
@@ -1250,7 +1250,7 @@ jobs:
         run: source scripts/ci/real-weights/qwen38-bonsai-aggregate/validate-exact-source-physical-windows-host-all-cases-and-ag.sh
       - name: Upload the selected roots and sealed terminal report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen38-bonsai-terminal-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/qwen38-bonsai-aggregate
@@ -1270,7 +1270,7 @@ jobs:
       MLX_LLM_TEST_MODEL: ${{ vars.MLX_LLM_TEST_MODEL }}
       MLX_LLM_QWEN3_MODEL: ${{ vars.MLX_LLM_QWEN3_MODEL }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -1334,7 +1334,7 @@ jobs:
     env:
       MLX_LLM_JOYCAPTION_SNAPSHOT: ${{ vars.MLX_LLM_JOYCAPTION_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -1404,7 +1404,7 @@ jobs:
       # repo-keyed snapshot (sc-13755); inference never self-fetches or derives a cache location.
       MLX_GEN_MODELS_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -1536,7 +1536,7 @@ jobs:
       # for the pin to drift.
       MLX_GEN_MODELS_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -1753,7 +1753,7 @@ jobs:
       PID_FLUX_SNAPSHOT: ${{ vars.PID_FLUX_SNAPSHOT }}
       PID_GEMMA_SNAPSHOT: ${{ vars.PID_GEMMA_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Resolve runner-local snapshot paths
         run: >-
           python3.12 scripts/release/resolve_snapshot_paths.py
@@ -1823,7 +1823,7 @@ jobs:
     env:
       QWEN_IMAGE_MLX_SNAPSHOT: ${{ vars.QWEN_IMAGE_MLX_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Resolve runner-local snapshot paths
         run: python3.12 scripts/release/resolve_snapshot_paths.py QWEN_IMAGE_MLX_SNAPSHOT
       - name: Toolchain versions
@@ -1853,7 +1853,7 @@ jobs:
       # the same "surrender your evidence" contract the (retired) Krea Realtime S18 sweep was held to.
       - name: Upload the Run-B latents
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen-image-pid-runb-latents-${{ github.sha }}
           path: crates/media/mlx-gen/tools/golden/pid/runb_*.safetensors
@@ -1881,7 +1881,7 @@ jobs:
     env:
       MLX_GEN_MODELS_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Resolve runner-local snapshot paths
         run: python3.12 scripts/release/resolve_snapshot_paths.py MLX_GEN_MODELS_ROOT
       - name: Report runner disk headroom
@@ -1917,7 +1917,7 @@ jobs:
           KREA_ALTERNATE_DECODER_OUTPUT_DIR: ${{ runner.temp }}/krea-alternate-decoder
         run: scripts/ci/run_krea_alternate_decoder_smoke.sh
       - name: Upload fixed-seed correctness artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: krea-alternate-decoder-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
@@ -2039,7 +2039,7 @@ jobs:
       # materialized on this runner, which this lane does not do.
       MINIMAX_H3_TE_REFERENCE: ${{ vars.MINIMAX_H3_TE_REFERENCE }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -2267,7 +2267,7 @@ jobs:
     env:
       KOKORO_SNAPSHOT: ${{ vars.KOKORO_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -2347,7 +2347,7 @@ jobs:
     env:
       MOSS_SFX_SNAPSHOT: ${{ vars.MOSS_SFX_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -2400,7 +2400,7 @@ jobs:
     env:
       ACESTEP_SNAPSHOT: ${{ vars.ACESTEP_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -2454,7 +2454,7 @@ jobs:
       OPENVOICE_V2_SNAPSHOT: ${{ vars.OPENVOICE_V2_SNAPSHOT }}
       WHISPER_SNAPSHOT: ${{ vars.WHISPER_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -2508,7 +2508,7 @@ jobs:
       CHATTERBOX_PERTH_SNAPSHOT: ${{ vars.CHATTERBOX_PERTH_SNAPSHOT }}
       CHATTERBOX_VE_SNAPSHOT: ${{ vars.CHATTERBOX_VE_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -2563,7 +2563,7 @@ jobs:
       WHISPER_SNAPSHOT: ${{ vars.WHISPER_SNAPSHOT }}
       CLAP_SNAPSHOT: ${{ vars.CLAP_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -2616,7 +2616,7 @@ jobs:
       MOSS_TTSD_SNAPSHOT: ${{ vars.MOSS_TTSD_SNAPSHOT }}
       MOSS_XY_TOKENIZER_SNAPSHOT: ${{ vars.MOSS_XY_TOKENIZER_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -2705,7 +2705,7 @@ jobs:
       WHISPER_SNAPSHOT: ${{ vars.WHISPER_SNAPSHOT }}
       CHATTERBOX_SNAPSHOT: ${{ vars.CHATTERBOX_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # Repository variables hold ONE value for every runner in a label pool, but the two
       # macOS boxes do not share a home directory. A `~/`-relative value is resolved here
       # against the home of whichever runner actually claimed this job; absolute values
@@ -2767,7 +2767,7 @@ jobs:
       SA3_SAME_L_CASE: standalone
       SA3_TEST_METAL: "1"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Configure immutable SAME-L snapshot path
         run: python3.12 scripts/release/export_model_snapshot_paths.py --model same-l
       - name: Toolchain and hardware versions
@@ -2802,7 +2802,7 @@ jobs:
     env:
       SA3_TEST_METAL: "1"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Configure immutable SAME snapshot paths
         run: |
           python3.12 scripts/release/export_model_snapshot_paths.py \
@@ -2839,7 +2839,7 @@ jobs:
     env:
       SA3_TEST_METAL: "1"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Configure immutable small-music snapshot path
         run: python3.12 scripts/release/export_model_snapshot_paths.py --model stable-audio-3-small-music
       - name: Toolchain and hardware versions
@@ -2883,7 +2883,7 @@ jobs:
     env:
       SA3_TEST_METAL: "1"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Configure immutable small-sfx and small-music snapshot paths
         run: source scripts/ci/real-weights/sa3-small-sfx-metal/configure-immutable-small-sfx-and-small-music-snapshot-paths.sh
       - name: Toolchain and hardware versions
@@ -2936,7 +2936,7 @@ jobs:
       # through SAME-L, so this is where that case belongs.
       SA3_SAME_L_CASE: embedded
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Configure immutable medium, medium-base and small snapshot paths
         run: source scripts/ci/real-weights/sa3-medium-metal/configure-immutable-medium-medium-base-and-small-snapshot-pa.sh
       - name: Toolchain and hardware versions
@@ -3004,7 +3004,7 @@ jobs:
       # silently skipped gate here is a gate that runs nowhere at all.
       SA3_REQUIRE_ALL_SNAPSHOTS: "1"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Configure all six immutable Stable Audio 3 snapshot paths
         run: source scripts/ci/real-weights/sa3-base-identity-metal/configure-all-six-immutable-stable-audio-3-snapshot-paths.sh
       - name: Toolchain and hardware versions
@@ -3054,7 +3054,7 @@ jobs:
     env:
       SA3_TEST_METAL: "1"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Configure both immutable small-base snapshot paths
         run: |
           python3.12 scripts/release/export_model_snapshot_paths.py \
@@ -3109,7 +3109,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -3162,7 +3162,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -3218,7 +3218,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -3288,7 +3288,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -3375,7 +3375,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -3439,7 +3439,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -3492,7 +3492,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -3541,7 +3541,7 @@ jobs:
       HF_HUB_DISABLE_TELEMETRY: "1"
       HF_HUB_VERBOSITY: "error"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Select Git Bash
         shell: cmd
         run: |
@@ -3581,7 +3581,7 @@ jobs:
         run: source scripts/ci/real-weights/candle-scail2-shared/load-through-the-production-provider-minimally-render-and-measure-the-shared-package.sh
       - name: Upload exact SCAIL CUDA evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scail2-shared-cuda-${{ github.sha }}
           path: ${{ runner.temp }}\scail2-shared-cuda.log
@@ -3604,7 +3604,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -3661,7 +3661,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -3737,7 +3737,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -3924,7 +3924,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -4096,7 +4096,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-minimax-h3\measure-candle-vramgbbytier-bf16-shipped-geometry.cmd
       - name: Keep the VRAM evidence
         if: inputs.minimax_h3_vram_probe && !cancelled()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: minimax-h3-candle-vram-bf16
           path: |
@@ -4197,7 +4197,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -4259,7 +4259,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-qwen-image-2-1\run-the-qwen-image-2-1-real-weight-renders.cmd
       - name: Keep the Qwen-Image 2.1 CUDA evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen-image-2-1-cuda-evidence
           path: ${{ runner.temp }}/qwen-image-2-1-cuda-evidence
@@ -4310,7 +4310,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -4363,7 +4363,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-qwen-image-2-1-turbo\run-the-qwen-image-2-1-turbo-real-weight-renders.cmd
       - name: Keep the Qwen-Image 2.1 Turbo CUDA evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen-image-2-1-turbo-cuda-evidence
           path: ${{ runner.temp }}/qwen-image-2-1-turbo-cuda-evidence
@@ -4392,7 +4392,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -4435,7 +4435,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-qwen-image-2-1-train\measure-the-training-peaks.cmd
       - name: Keep the training-peak evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen-image-2-1-train-cuda-evidence
           path: ${{ runner.temp }}/qwen-image-2-1-train-cuda-evidence
@@ -4461,7 +4461,7 @@ jobs:
     runs-on: [self-hosted, macOS, ARM64, rw-chroma]
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Toolchain versions
         run: rustc --version && cargo --version && python3.12 --version
       - name: Use the dev-host build slot
@@ -4504,7 +4504,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-iris-depth-train/run-the-guarded-depth-full-fine-tune.sh
       - name: Upload depth-training evidence
         if: always() && steps.machine.outputs.ok == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: iris-depth-train-mlx-evidence
           if-no-files-found: warn
@@ -4565,7 +4565,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -4611,7 +4611,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-iris\run-the-iris-real-weight-checks.cmd
       - name: Keep the Iris CUDA evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: iris-cuda-evidence
           path: ${{ runner.temp }}/iris-cuda-evidence
@@ -4651,7 +4651,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -4700,7 +4700,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-supra2\run-the-supra2-cuda-checks.cmd
       - name: Keep the Supra2 CUDA evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: supra2-cuda-evidence
           path: ${{ runner.temp }}/supra2-cuda-evidence
@@ -4729,7 +4729,7 @@ jobs:
       SUPRA2_T5_SNAPSHOT: ${{ vars.MLX_GEN_MODELS_ROOT }}/models--google--flan-t5-base/snapshots/7bcac572ce56db69c1ea7c8af255c5d7c9672fc2
       SUPRA2_VAE_SNAPSHOT: ${{ vars.MLX_GEN_MODELS_ROOT }}/models--stabilityai--sd-vae-ft-mse/snapshots/31f26fdeee1355a5c34592e401dd41e45d25a493
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Initialize the Supra2 MLX evidence
         run: source scripts/ci/real-weights/mlx-supra2/initialize-the-evidence.sh
       - name: Resolve runner-local snapshot paths
@@ -4764,7 +4764,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-supra2/run-the-supra2-mlx-checks.sh
       - name: Keep the Supra2 MLX evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: supra2-mlx-evidence
           path: ${{ runner.temp }}/supra2-mlx-evidence
@@ -4921,7 +4921,7 @@ jobs:
                                encoding="utf-8")
           os.replace(temporary, receipt)
           PY
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Initialize isolated Qwen-Image 2.1 Cargo target
         shell: bash
         run: |
@@ -5090,7 +5090,7 @@ jobs:
           PY
       - name: Keep the Qwen-Image 2.1 MLX evidence
         if: ${{ always() && (inputs.qwen_image_2_1_lora_phase == 'current-diagnostic' || inputs.qwen_image_2_1_lora_phase == 'current-trajectory' || !cancelled()) }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen-image-2-1-mlx-evidence
           path: ${{ runner.temp }}/qwen-image-2-1-mlx-evidence
@@ -5128,7 +5128,7 @@ jobs:
       IRIS_LPIPS_VGG16_DIR: ${{ vars.MLX_GEN_MODELS_ROOT }}/models--timm--vgg16.tv_in1k/snapshots/b8d8aa2dd860af9233c8c67385a8097fd6c35d3f
       IRIS_LPIPS_LIN_DIR: ${{ vars.MLX_GEN_MODELS_ROOT }}/models--vivym--lpips/snapshots/270571f1fb2a2c4c5f920cec96cd87838c345982
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Check the host (>= 128 GB, memory pressure)
         run: source scripts/ci/real-weights/mlx-iris-restore-train/check-the-host.sh
       - name: Resolve runner-local snapshot paths
@@ -5167,7 +5167,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-iris-restore-train/run-the-guarded-checks.sh
       - name: Keep the Iris MLX restoration-training evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: iris-restore-mlx-evidence
           path: ${{ runner.temp }}/iris-restore-mlx-evidence
@@ -5203,7 +5203,7 @@ jobs:
       IRIS_TEXT_ENCODER_DIR: ${{ vars.MLX_GEN_MODELS_ROOT }}/models--Qwen--Qwen3-VL-4B-Instruct/snapshots/ebb281ec70b05090aa6165b016eac8ec08e71b17
       IRIS_REPA_TEACHER_DIR: ${{ vars.MLX_GEN_MODELS_ROOT }}/models--facebook--dinov2-base/snapshots/f9e44c814b77203eaa57a6bdbbd535f21ede1415
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Check the host (>= 128 GB, memory pressure)
         run: source scripts/ci/real-weights/mlx-iris-curricula-train/check-the-host.sh
       - name: Resolve runner-local snapshot paths
@@ -5242,7 +5242,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-iris-curricula-train/run-the-guarded-checks.sh
       - name: Keep the Iris MLX curricula evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: iris-curricula-mlx-evidence
           path: ${{ runner.temp }}/iris-curricula-mlx-evidence
@@ -5279,7 +5279,7 @@ jobs:
       IRIS_PROBE_STEADY_STEPS: ${{ inputs.iris_memory_mlx_steady_steps }}
       IRIS_PROBE_EMULATED_STEPS: ${{ inputs.iris_memory_mlx_emulated_steps }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Check the host (>= 128 GB)
         run: source scripts/ci/real-weights/mlx-iris-memory-probe/check-the-host.sh
       - name: Resolve runner-local snapshot paths
@@ -5314,7 +5314,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-iris-memory-probe/run-the-guarded-probes.sh
       - name: Keep the Iris MLX memory-probe evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: iris-memory-probe-mlx-evidence
           path: ${{ runner.temp }}/iris-memory-probe-mlx-evidence
@@ -5353,7 +5353,7 @@ jobs:
       VEDA_MLX_PHASE: ${{ inputs.veda_mlx_phase }}
       VEDA_MLX_CELLS: ${{ inputs.veda_mlx_cells }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Check the host (>= 128 GB) and the dispatch inputs
         run: source scripts/ci/real-weights/mlx-veda/check-the-host.sh
       - name: Resolve runner-local snapshot paths
@@ -5392,7 +5392,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-veda/run-the-guarded-ab.sh
       - name: Keep the MLX Veda evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: veda-mlx-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           # The raw frames / PCM (~0.4 GB per render) are dropped; result.json, logs, mp4s, PNGs kept.
@@ -5431,7 +5431,7 @@ jobs:
       FLUX3_REAL_SIZE: "1024"
       FLUX3_REAL_STEPS: "16"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Check the host (>= 48 GB, memory pressure) and the dispatch inputs
         run: source scripts/ci/real-weights/mlx-flux3-klein/check-the-host.sh
       - name: Resolve runner-local snapshot paths
@@ -5470,7 +5470,7 @@ jobs:
         run: source scripts/ci/real-weights/mlx-flux3-klein/run-the-guarded-checks.sh
       - name: Keep the FLUX 3 MLX evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flux3-klein-mlx-evidence
           path: ${{ runner.temp }}/flux3-klein-mlx-evidence
@@ -5505,7 +5505,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -5551,7 +5551,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-flux3-klein\run-the-flux3-real-weight-checks.cmd
       - name: Keep the FLUX 3 CUDA evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flux3-klein-cuda-evidence
           path: ${{ runner.temp }}/flux3-klein-cuda-evidence
@@ -5583,7 +5583,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -5623,7 +5623,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-iris-memory-probe\run-the-memory-probes.cmd
       - name: Keep the Iris CUDA memory-probe evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: iris-memory-probe-cuda-evidence
           path: ${{ runner.temp }}/iris-memory-probe-cuda-evidence
@@ -5666,7 +5666,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -5711,7 +5711,7 @@ jobs:
         run: call scripts\ci\real-weights\candle-iris-curricula\run-the-curricula-checks.cmd
       - name: Keep the Iris CUDA curricula evidence
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: iris-curricula-cuda-evidence
           path: ${{ runner.temp }}/iris-curricula-cuda-evidence
@@ -5731,7 +5731,7 @@ jobs:
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
       CARGO_BUILD_JOBS: "2"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Prepare normalized evidence paths and require admitted CUDA listener
         shell: cmd
         run: call scripts\ci\real-weights\veda-s3-cuda\prepare-normalized-evidence-paths-and-require-admitted-cuda.cmd
@@ -5759,7 +5759,7 @@ jobs:
         run: '"%REVIEWED_PYTHON%" scripts\release\veda_s3_cuda.py'
       - name: Preserve CUDA S3 evidence on success or failure
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: veda-s3-cuda-${{ github.sha }}
           path: ${{ runner.temp }}/veda-s3-cuda-${{ github.run_id }}-${{ github.run_attempt }}/
@@ -5776,7 +5776,7 @@ jobs:
       backend: ${{ steps.plan.outputs.backend }}
       request: ${{ steps.plan.outputs.request }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -5805,7 +5805,7 @@ jobs:
     env:
       MODEL_PROOF_REQUEST: ${{ needs.model-proof-plan.outputs.request }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -5823,7 +5823,7 @@ jobs:
         run: call scripts\ci\real-weights\model-proof-execute\sensenova-windows-reference.cmd
       - name: Retain bounded reference evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sensenova-loop-reference-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sensenova-reference-report-${{ github.run_id }}-${{ github.run_attempt }}
@@ -5853,7 +5853,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
       CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -5975,7 +5975,7 @@ jobs:
         run: source scripts/ci/real-weights/model-proof-execute/evidence.sh
       - name: Upload exact case evidence, safe generated outputs, logs and summary
         if: always() && steps.evidence.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: model-proof-${{ github.sha }}-${{ needs.model-proof-plan.outputs.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.MODEL_PROOF_EVIDENCE }}
@@ -5989,7 +5989,7 @@ jobs:
         run: source scripts/ci/real-weights/model-proof-execute/sensenova-seal.sh
       - name: Upload native SenseNova input receipts
         if: ${{ always() && matrix.asset_setup == 'sensenova-loop' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sensenova-loop-native-inputs-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sensenova-native-report-${{ github.run_id }}-${{ github.run_attempt }}
@@ -6012,7 +6012,7 @@ jobs:
         run: call scripts\ci\real-weights\model-proof-execute\sensenova-windows-publish.cmd
       - name: Upload verified SenseNova publication receipt
         if: matrix.asset_setup == 'sensenova-loop' && fromJSON(needs.model-proof-plan.outputs.request).sensenova_publish == true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sensenova-loop-publication-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sensenova-publication-report-${{ github.run_id }}-${{ github.run_attempt }}
@@ -6032,7 +6032,7 @@ jobs:
       CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG: line-tables-only
       CARGO_TARGET_DIR: ${{ github.workspace }}/target # dev-host: allow-path GitHub-hosted runner without DEV_HOST_ROOT
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Toolchain versions
         run: |
           sw_vers
@@ -6047,7 +6047,7 @@ jobs:
       - name: Fetch prebuilt MLX (sc-21382)
         run: source scripts/ci/real-weights/h3-pruned-hosted-metal/fetch-prebuilt-mlx-sc-21382.sh
       - name: Cache Cargo and MLX native build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           cache-bin: "false"
       - name: Check H3 precise pruned projection on hosted Metal (manual)
@@ -6062,7 +6062,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines); the build slot step overrides it
       MACOSX_DEPLOYMENT_TARGET: "26.2"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Record source revision
         run: |
           set -euo pipefail
@@ -6092,7 +6092,7 @@ jobs:
       # No `save-if: main`: this lane is manual and never runs on `main`. `cache-bin: "false"` is
       # mandatory on the persistent Mac for the rust-cache/rustup reason documented on `macos-nax`.
       - name: Cache Cargo and MLX native build
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           cache-bin: "false"
       - name: Prove W4A8 native arithmetic against the external fixture
@@ -6186,7 +6186,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       # The runner service exports RUSTC_WRAPPER=sccache globally (it appears nowhere in the repo's
       # CI config); its daemon resets mid-build on heavy Candle/CUDA graphs ("os error 10054" with
       # zero rustc diagnostics). Clear the wrapper for THIS job only; sibling jobs keep sccache and
@@ -6227,7 +6227,7 @@ jobs:
         shell: powershell
         run: . ./scripts/ci/real-weights/synthetic-w4a8-cuda/bind-h3-synthetic-proof-to-physical-gpu0-by-uuid.ps1
       - name: Cache Cargo and CUDA objects
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           cache-bin: "false"
           cache-targets: "false"
@@ -6292,7 +6292,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - uses: ./.github/actions/cleanup-runner-storage
       - name: Select Git Bash
         shell: cmd
@@ -6305,7 +6305,7 @@ jobs:
       - name: Use the dev-host build slot
         shell: powershell
         run: ./scripts/ci/dev-host-slot.ps1
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           cache-bin: "false"
           cache-targets: "false"
@@ -6324,7 +6324,7 @@ jobs:
           "%REVIEWED_PYTHON%" -m scripts.ci.moss_edit_cuda
       - name: Preserve bounded numerical and owned-process receipts
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: moss-edit-cuda-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -6343,13 +6343,13 @@ jobs:
     env:
       RUSTUP_AUTO_INSTALL: "0"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           persist-credentials: false
       - name: Compile and list the exact oracle without allocating a Metal device
         run: python3.12 scripts/ci/moss_edit_metal.py prepare
       - name: Publish prepared source, runtime, binary, and test identities
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: moss-metal-prepared-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -6361,7 +6361,7 @@ jobs:
         run: python3.12 scripts/ci/moss_edit_metal.py execute
       - name: Preserve numerical and owned-process receipts
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: moss-metal-result-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -6382,7 +6382,7 @@ jobs:
     env:
       ZIMAGE_SNAPSHOT: ${{ vars.ZIMAGE_SNAPSHOT }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Resolve runner-local snapshot paths
         run: python3.12 scripts/release/resolve_snapshot_paths.py ZIMAGE_SNAPSHOT
       - name: Report runner disk headroom
@@ -6422,7 +6422,7 @@ jobs:
         run: source scripts/ci/real-weights/eng16-chained-denoise-mlx/run-mlx-z-image-turbo-chained-denoise-proof.sh
       - name: Upload MLX chained denoise proof receipt
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sw7049-eng16-mlx-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sw7049-eng16-mlx
@@ -6442,7 +6442,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
       - name: Install pinned uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -6481,7 +6481,7 @@ jobs:
         run: call scripts\ci\real-weights\eng16-chained-denoise-cuda\run-cuda-sa3-small-sfx-chained-denoise-proof.cmd
       - name: Upload CUDA chained denoise proof receipts
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sw7049-eng16-cuda-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sw7049-eng16-cuda

@@ -91,17 +91,17 @@ jobs:
           New-Item -ItemType Directory -Path $env:APP_EVIDENCE -Force | Out-Null
           nvidia-smi --query-gpu=index,name,compute_cap,memory.total,memory.used,memory.free,driver_version --format=csv > "$env:APP_EVIDENCE\hardware-before.csv"
           if ($LASTEXITCODE -ne 0) { throw 'physical CUDA hardware probe failed' }
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           path: control
           persist-credentials: false
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           repository: SceneWorks/SceneWorks
           ref: ${{ inputs.expected_app_sha }}
           path: app
           persist-credentials: false
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ inputs.expected_engine_sha }}
           path: engine
@@ -205,7 +205,7 @@ jobs:
           "%REVIEWED_PYTHON%" ..\control\scripts\ci\yue2_app_precision_profile.py run-captures --app . --engine ..\engine --data "%APP_RUN_ROOT%\app-data" --output "%APP_RUN_ROOT%\profile" --evidence "%APP_EVIDENCE%" --cases "%APP_RUN_ROOT%\cases" --backend cuda
       - name: Upload CUDA JSON/log/raw-sampler receipts only
         if: always() && steps.run-root.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-app-precision-cuda-engine-${{ inputs.expected_engine_sha }}-control-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -218,7 +218,7 @@ jobs:
       # Keep WAVs separate from the metrics artifact and on the original host.
       - name: Upload generated CUDA WAVs for internal listening
         if: always() && steps.run-root.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-app-precision-cuda-listening-internal-cc-by-nc-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.APP_RUN_ROOT }}/profile/**/run/audio.wav
@@ -263,17 +263,17 @@ jobs:
           { hostname; sw_vers; sysctl hw.memsize; df -h /Volumes/Models; } > "$APP_EVIDENCE/hardware-before.txt" # dev-host: allow-path Tower model share (SW-F366 E2)
           # With DEV_HOST_ROOT the dev-host build slot step supplies the Cargo target.
           if [ -z "${DEV_HOST_ROOT:-}" ]; then echo "CARGO_TARGET_DIR=$APP_RUN_ROOT/target" >> "$GITHUB_ENV"; fi # dev-host: allow-path fallback without DEV_HOST_ROOT (hosted runners, developer machines)
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           path: control
           persist-credentials: false
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           repository: SceneWorks/SceneWorks
           ref: ${{ inputs.expected_app_sha }}
           path: app
           persist-credentials: false
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ inputs.expected_engine_sha }}
           path: engine
@@ -362,7 +362,7 @@ jobs:
             --evidence "$APP_EVIDENCE" --cases "$APP_RUN_ROOT/cases" --backend metal
       - name: Upload Metal JSON/log/raw-sampler receipts only
         if: always() && steps.run-root.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-app-precision-metal-engine-${{ inputs.expected_engine_sha }}-control-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -375,7 +375,7 @@ jobs:
       # Keep WAVs separate from the metrics artifact and on the original host.
       - name: Upload generated Metal WAVs for internal listening
         if: always() && steps.run-root.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yue2-app-precision-metal-listening-internal-cc-by-nc-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.APP_RUN_ROOT }}/profile/**/run/audio.wav

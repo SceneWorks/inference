@@ -43,7 +43,7 @@ jobs:
       CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG: "line-tables-only"
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           fetch-depth: 0
       - name: Install pinned Rust toolchain
@@ -68,7 +68,7 @@ jobs:
           fi
       - name: Cache Cargo and pinned native dependencies
         id: cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: moss-cpu-fixture-${{ matrix.backend }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -78,7 +78,7 @@ jobs:
         run: python3 scripts/ci/moss_fixture_cpu_profile.py ${{ matrix.backend }}
       - name: Upload exact-head CPU evidence (not a pass by artifact existence)
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: moss-cpu-${{ matrix.backend }}-${{ github.sha }}
           path: ${{ runner.temp }}/moss-cpu-${{ matrix.backend }}-evidence
@@ -97,7 +97,7 @@ jobs:
       CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG: "line-tables-only"
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           fetch-depth: 0
       - name: Install pinned Rust toolchain
@@ -120,7 +120,7 @@ jobs:
           fi
       - name: Cache Cargo and pinned native dependencies
         id: cache
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: moss-metal-fixture
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -130,7 +130,7 @@ jobs:
         run: python3 scripts/ci/moss_fixture_cpu_profile.py mlx --metal-only
       - name: Upload exact-head Metal evidence (not a pass by artifact existence)
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: moss-metal-${{ github.sha }}
           path: ${{ runner.temp }}/moss-metal-evidence
@@ -157,7 +157,7 @@ jobs:
       CARGO_PROFILE_TEST_BUILD_OVERRIDE_DEBUG: "line-tables-only"
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           fetch-depth: 0
       - name: Reject conflicting decoder selectors before toolchain setup
@@ -183,7 +183,7 @@ jobs:
             exit "$rc"
           fi
       - name: Cache Cargo and pinned native dependencies
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           shared-key: llm-decoder-fixture-${{ matrix.backend }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -191,7 +191,7 @@ jobs:
         run: python3 scripts/ci/llm_decoder_fixture.py run ${{ matrix.backend }}
       - name: Upload exact-head shared decoder evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: llm-decoder-${{ matrix.backend }}-${{ github.sha }}
           path: ${{ runner.temp }}/llm-decoder-${{ matrix.backend }}-evidence
@@ -221,7 +221,7 @@ jobs:
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -261,7 +261,7 @@ jobs:
       # No `save-if: main`, for the reason given on `windows-cuda`; cache-bin is off for the same
       # persistent-runner rustup.exe reason.
       - name: Cache Cargo and CUDA objects
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           cache-bin: "false"
           # The dev-host slot is the build folder (SW-F409); rust-cache would restore an unused <workspace>/target.

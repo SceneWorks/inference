@@ -91,6 +91,7 @@ CURRENT_STEP_DIGESTS = {
 # the v4 SHA every other workflow step uses. The receipts above stay authoritative: the test maps
 # exactly that `uses:` value back and requires the complete step list to match unchanged.
 UPLOAD_ARTIFACT_V4 = 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02'
+UPLOAD_ARTIFACT_V7 = 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
 UPLOAD_ARTIFACT_RECEIPT = 'actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a'
 REPINNED_UPLOAD_ARTIFACT = ('moss-edit-cuda', 'moss-edit-metal')
 
@@ -99,7 +100,7 @@ def receipt_upload_pin(steps):
     """Copy of `steps` with the sc-27365 v4 upload pin mapped back to the receipt's SHA."""
     steps = copy.deepcopy(steps)
     for step in steps:
-        if step.get('uses') == UPLOAD_ARTIFACT_V4:
+        if step.get('uses') in (UPLOAD_ARTIFACT_V4, UPLOAD_ARTIFACT_V7):
             step['uses'] = UPLOAD_ARTIFACT_RECEIPT
     return steps
 
@@ -135,8 +136,27 @@ def receipt_windows_slot(steps):
     return receipt_cache_targets([step for step in steps if step != WINDOWS_SLOT_STEP])
 
 
+# Reviewed Dependabot upgrades change only action identities. Keep the frozen
+# command receipts and normalize only these exact pins; inputs and commands still
+# participate in the digest, and unknown pins must fail closed.
+REVIEWED_ACTION_PINS = {
+    'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1':
+        'actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd',
+    'Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926':
+        'Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32',
+}
+
+
+def receipt_action_pins(steps):
+    steps = copy.deepcopy(steps)
+    for step in steps:
+        if step.get('uses') in REVIEWED_ACTION_PINS:
+            step['uses'] = REVIEWED_ACTION_PINS[step['uses']]
+    return steps
+
+
 def receipt_steps(name, steps):
-    steps = receipt_markers(steps)
+    steps = receipt_action_pins(receipt_markers(steps))
     if name in SW7254_SLOT_JOBS:
         steps = receipt_cache_targets(steps)
     return receipt_upload_pin(steps) if name in REPINNED_UPLOAD_ARTIFACT else steps

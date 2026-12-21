@@ -60,7 +60,7 @@ jobs:
     env:
       QWEN38_FULL_TIERS_MODEL: ${{ inputs.model }}
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           persist-credentials: false
       - name: Prepare the run
@@ -138,7 +138,7 @@ jobs:
         run: python3.12 scripts/ci/qwen38_full_tiers.py publish --model "$QWEN38_FULL_TIERS_MODEL" --backend mlx --scratch "$PUBLISH_SCRATCH" --reports "$PUBLISH_REPORTS"
       - name: Keep the publication report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen38-full-tiers-${{ inputs.model }}-mlx
           path: ${{ runner.temp }}/qwen38-full-tiers-reports
@@ -163,7 +163,7 @@ jobs:
       HF_HUB_DISABLE_XET: "1"
       VCVARS: "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           persist-credentials: false
       - name: Install pinned uv
@@ -234,7 +234,7 @@ jobs:
         run: '"%REVIEWED_PYTHON%" scripts\ci\qwen38_full_tiers.py publish --model %QWEN38_FULL_TIERS_MODEL% --backend candle --scratch "%PUBLISH_SCRATCH%" --reports "%PUBLISH_REPORTS%"'
       - name: Keep the publication report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: qwen38-full-tiers-${{ inputs.model }}-candle
           path: ${{ runner.temp }}\qwen38-full-tiers-reports
