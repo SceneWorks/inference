@@ -1246,6 +1246,20 @@ fn validate_execution_receipt(data: &MossImageExecutionData) -> Result<()> {
 /// terminal zero. The published recipe uses [`MOSS_DMD2_SHIFT`], which resolution defaults to; a
 /// chosen shift moves the same schedule. Unlike [`moss_image_schedule`] it is not snapped to the
 /// training grid.
+/// Counts a flow sampler's model evaluations in schedule steps, so step-keyed guidance windows (SLG,
+/// PAG, the unconditional skip) follow the schedule. MOSS's menu (Euler, ER-SDE, LCM) evaluates once
+/// per step today; a two-evaluation solver (Heun, DPM++ SDE) added to it would otherwise run the
+/// windows out early.
+pub fn moss_flow_step_counter(sampler: &str, total_steps: usize) -> impl FnMut() -> usize {
+    let solver = crate::sampling::canonical_solver_or_euler(Some(sampler));
+    let mut evaluation = 0;
+    move || {
+        let step = crate::sampling::step_index_for_eval(solver, evaluation, total_steps);
+        evaluation += 1;
+        step
+    }
+}
+
 pub fn moss_dmd2_schedule(steps: u32, shift: f32) -> Result<Vec<f32>> {
     require(
         steps > 0 && shift.is_finite() && shift > 0.0,
@@ -1371,6 +1385,31 @@ mod execution_receipt_tests {
     use super::*;
     use crate::Progress;
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    #[test]
+    fn two_evaluation_samplers_keep_guidance_windows_on_schedule_steps() {
+        let mut resolved =
+            MossImageResolved::resolve(MossImageVariant::Sft, &GenerationRequest::default())
+                .unwrap();
+        resolved.uncond_skip_layers = vec![22];
+        resolved.slg = None;
+        let total = 4;
+        // Heun over four steps: two evaluations for each of the first three, one for the last.
+        let mut heun = moss_flow_step_counter("heun", total);
+        let steps: Vec<usize> = (0..7).map(|_| heun()).collect();
+        assert_eq!(steps, [0, 0, 1, 1, 2, 2, 3]);
+        resolved.uncond_skip_window = None;
+        assert!(steps
+            .iter()
+            .all(|&step| resolved.uncond_skipping_active(step, total)));
+        resolved.uncond_skip_window = Some((0.0, 0.5));
+        let active: Vec<bool> = steps
+            .iter()
+            .map(|&step| resolved.uncond_skipping_active(step, total))
+            .collect();
+        assert_eq!(active, [true, true, true, true, false, false, false]);
+        let mut euler = moss_flow_step_counter("euler", total);
+        assert_eq!((0..4).map(|_| euler()).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
     #[test]
     fn sampling_menus_use_shared_flow_schedules_and_preserve_the_shifted_author_grid() {
         let mut resolved =

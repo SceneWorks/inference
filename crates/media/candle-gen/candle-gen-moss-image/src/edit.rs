@@ -636,7 +636,9 @@ impl EditSampling<'_> {
         if let Some(sampler) = self.resolved.sampler.as_deref() {
             // The same flow samplers as text-to-image (DMD2's `lcm` among them), over the guided
             // edit velocity.
-            let mut step = 0;
+            // Guidance windows count schedule steps, not Heun or DPM++ SDE evaluations.
+            let mut next_step =
+                candle_gen::gen_core::moss_image::moss_flow_step_counter(sampler, total_steps);
             let out = candle_gen::sampler::run_flow_sampler(
                 Some(sampler),
                 candle_gen::gen_core::sampling::TimestepConvention::Sigma,
@@ -647,6 +649,7 @@ impl EditSampling<'_> {
                 progress,
                 None,
                 |input, sigma| {
+                    let step = next_step();
                     let velocity = self.velocities(
                         input,
                         step,
@@ -656,7 +659,6 @@ impl EditSampling<'_> {
                         cancel,
                         |_, _, _, _| {},
                     )?;
-                    step += 1;
                     Ok(velocity)
                 },
             )?;

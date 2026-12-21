@@ -634,7 +634,9 @@ impl EditSampling<'_> {
         if let Some(sampler) = self.resolved.sampler.as_deref() {
             // The same flow samplers as text-to-image (DMD2's `lcm` among them), over the guided
             // edit velocity.
-            let mut step = 0;
+            // Guidance windows count schedule steps, not Heun or DPM++ SDE evaluations.
+            let mut next_step =
+                mlx_gen::gen_core::moss_image::moss_flow_step_counter(sampler, total_steps);
             let out = mlx_gen::sampler::run_flow_sampler(
                 mlx_gen::sampler::SamplerRun {
                     sampler_name: Some(sampler),
@@ -646,6 +648,7 @@ impl EditSampling<'_> {
                 mlx_gen::gen_core::sampling::TimestepConvention::Sigma,
                 latents,
                 |input, sigma| {
+                    let step = next_step();
                     let velocities = self.velocities(
                         input,
                         step,
@@ -655,7 +658,6 @@ impl EditSampling<'_> {
                         cancel,
                         |_, _, _| {},
                     )?;
-                    step += 1;
                     Ok(concatenate_axis(&velocities.iter().collect::<Vec<_>>(), 0)?)
                 },
             )?;
