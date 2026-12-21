@@ -1534,8 +1534,8 @@ jobs:
       # The runner service exports RUSTC_WRAPPER=sccache globally (it appears nowhere in the repo's
       # CI config); its daemon resets mid-build on heavy Candle/CUDA graphs ("An existing connection
       # was forcibly closed by the remote host (os error 10054)" with zero rustc diagnostics). Clear
-      # the wrapper for THIS job only; sibling jobs keep sccache and the registry/git/target caches
-      # stay intact. Same step as windows-candle.yml's heavy Candle lane.
+      # the wrapper for THIS job only; sibling jobs keep sccache, and the registry/git cache and the
+      # job's warm dev-host build slot stay intact. Same step as windows-candle.yml's heavy Candle lane.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell
         run: |

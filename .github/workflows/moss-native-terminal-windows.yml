@@ -130,8 +130,8 @@ jobs:
           if ($cli) { $devHost = $cli.Source }
           if (-not (Test-Path -LiteralPath $devHost -PathType Leaf)) { throw "dev-host is neither on PATH nor at $devHost; install it on this runner." }
           Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
-          $session = "actions-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB-$env:RUNNER_NAME"
-          $lines = @(& $devHost env --format github --project inference --worktree $env:GITHUB_WORKSPACE --session $session)
+          $session = "actions-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB-$env:RUNNER_NAME-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+          $lines = @(& $devHost env --format github --project inference --worktree $env:GITHUB_WORKSPACE --session $session --slots 16)
           if ($LASTEXITCODE -ne 0) { throw "dev-host env exited with $LASTEXITCODE" }
           if (-not ($lines | Where-Object { ("$_" -split '=', 2)[0] -eq 'CARGO_TARGET_DIR' })) { throw "dev-host env printed no build slot: $($lines -join ' | ')" }
           $lines | ForEach-Object { Write-Host $_ }

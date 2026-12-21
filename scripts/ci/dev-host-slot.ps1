@@ -24,8 +24,13 @@ if ($cli) { $devHost = $cli.Source }
 if (-not (Test-Path -LiteralPath $devHost -PathType Leaf)) { throw "dev-host is neither on PATH nor at $devHost; install it on this runner." }
 # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT.
 Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
-$session = "actions-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB-$env:RUNNER_NAME"
-$lines = @(& $devHost env --format github --project $Project --worktree $Worktree --session $session)
+# The session names only the temp folder; the slot follows the worktree and build key. Matrix legs
+# share GITHUB_JOB, so a per-call suffix keeps sequential legs on one runner out of each other's temp.
+$session = "actions-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:GITHUB_JOB-$env:RUNNER_NAME-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+# 16 slots per build key: four listeners on this host times up to four checkouts per job (workspace,
+# inference, inference-pre-epic, engine) must not exceed the cap, or dev-host reassigns a slot that
+# a running job still uses but holds no Cargo lock on (for example while it runs a test binary).
+$lines = @(& $devHost env --format github --project $Project --worktree $Worktree --session $session --slots 16)
 if ($LASTEXITCODE -ne 0) { throw "dev-host env exited with $LASTEXITCODE" }
 $slot = $null
 foreach ($line in $lines) {

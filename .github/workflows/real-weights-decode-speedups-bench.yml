@@ -39,7 +39,7 @@ jobs:
   # copied as its header says. Neither nests in the other, so each document's recorded `git status`
   # describes only its own tree — the runner refuses a head document from a dirty tree and a
   # baseline document whose tree differs by more than the copied driver. The runner script builds
-  # both (the pre-epic one in its own persistent target directory beside the shared one) with the
+  # both, each in its own dev-host build slot (DECODE_BENCH_PRE_EPIC_TARGET for the pre-epic one), with the
   # commit and dirty flag stamped at compile time, so a stale binary is refused, not measured.
   #
   # The box has two identical RTX PRO 6000s. Once the builds are done, the runner script takes

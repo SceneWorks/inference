@@ -5569,6 +5569,9 @@ WINDOWS_JOBS_WITHOUT_A_SLOT_STEP = {
         "cleanup-runner-storage `build-slot` exports DEV_HOST_BUILD_SLOT from `dev-host env`, and "
         "the consumer passes it to `cargo build --target-dir`"
     ),
+    # Accepted exception (SW-F409 review): this job, like the paired-proof scripts the
+    # model-inference-proofs `prove` job runs after its slot step, builds in a run-scoped RUNNER_TEMP
+    # target so each proof runs the binary it built; the runner wipes RUNNER_TEMP after every job.
     ("real-weights.yml", "sensenova-loop-reference"): (
         "scripts/ci/sensenova_loop_assets.py builds its one example into its own run-scoped target "
         "so the binary it runs is the one it built"
