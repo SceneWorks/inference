@@ -768,4 +768,7 @@ fn moss_2048_peak_stays_below_the_estimate() {
         run("staged", &staged),
         "staging changes memory, not pixels"
     );
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED real_weights::moss_2048_peak_stays_below_the_estimate"
+    );
 }
