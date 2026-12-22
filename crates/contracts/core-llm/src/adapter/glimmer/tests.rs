@@ -1,0 +1,456 @@
+use super::*;
+use crate::training::{
+    peft_export::write_glimmer_peft_adapter, LoraTrainingSpec, PeftTensorPayload,
+};
+use serde_json::json;
+use std::fs;
+
+fn fixture(kind: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../llm/testdata/glimmer/peft")
+        .join(kind)
+}
+
+fn config() -> Value {
+    serde_json::from_slice(&fs::read(fixture("bf16").join("adapter_config.json")).unwrap()).unwrap()
+}
+
+fn spec(kind: &str) -> LlmAdapterSpec {
+    LlmAdapterSpec::from_source(fixture(kind).to_str().unwrap())
+}
+
+fn publisher_sha(variant: Variant) -> &'static str {
+    variant.build().unwrap().digest("config.json").unwrap()
+}
+
+#[test]
+fn all_logical_targets_match_publisher_headers_and_peft_scope() {
+    let cfg = model::Config::parse(
+        &serde_json::from_str(include_str!("../../glimmer/config.json")).unwrap(),
+    )
+    .unwrap();
+    let tensors = cfg.tensors();
+    let resolve = |modules| {
+        let mut c = config();
+        c["target_modules"] = modules;
+        Variant::Bf16.declared_targets(&PeftLoraConfig::from_json_value(&c)?)
+    };
+    let targets = resolve(json!(Projection::ALL.map(Projection::peft_suffix))).unwrap();
+    assert_eq!(targets.len(), 416);
+    for (layer, p) in targets {
+        let key = format!(
+            "model.language_model.layers.{layer}.{}.weight",
+            p.peft_suffix()
+        );
+        let (out, input) = p.shape();
+        assert_eq!(tensors[&key], ("BF16".into(), vec![out, input]));
+    }
+    assert_eq!(resolve(json!(["gate_proj"])).unwrap().len(), 104);
+    assert_eq!(resolve(json!(["self_attn.gate_proj"])).unwrap().len(), 52);
+    assert_eq!(
+        resolve(json!(
+            r"model\.language_model\.layers\.[0-9]+\.self_attn\.q_proj"
+        ))
+        .unwrap()
+        .len(),
+        52
+    );
+    for bad in [
+        json!(["q_proj"]),
+        json!(["k_proj"]),
+        json!(["v_proj"]),
+        json!(["self_attn.output_gate_proj"]),
+        json!(["self_attn.q_proj", "lm_head"]),
+        json!(["self_attn.q_proj", "foreign"]),
+        json!(["o_proj", "o_proj"]),
+        json!(["layers.52.self_attn.o_proj"]),
+        json!(r".*\.q_proj"),
+        json!(r".*\.o_proj|model\.vision_projection"),
+        json!(r".*\.o_proj|model\.language_model\.layers"),
+        json!("("),
+    ] {
+        assert!(resolve(bad.clone()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn three_exact_peft_sources_and_qad_admission_are_distinct() {
+    let mut digests = BTreeSet::new();
+    let mut tensors = BTreeSet::new();
+    for (kind, variant) in [
+        ("bf16", Variant::Bf16),
+        ("int4", Variant::Int4),
+        ("nvfp4", Variant::Nvfp4),
+    ] {
+        let b = variant.build().unwrap();
+        let sha = publisher_sha(variant);
+        let digest = b.reference_adapter_digest.as_deref().unwrap();
+        let spec = spec(kind)
+            .with_expected_digest(digest)
+            .with_expected_base_config_sha256(sha)
+            .with_expected_base_model(variant.origin().repository());
+        let adapter = resolve_adapter(&spec, variant, sha, None).unwrap();
+        assert!(digests.insert(adapter.identity.adapter_digest.clone()));
+        assert!(tensors.insert(adapter.identity.weights_sha256.clone()));
+        assert_eq!(adapter.identity.adapter_digest, digest);
+        assert_eq!(adapter.identity.mapped_projection_count, 8);
+        assert_eq!(adapter.identity.tensor_count, 16);
+        assert_eq!(
+            adapter
+                .projections
+                .iter()
+                .map(|p| p.projection)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(Projection::ALL)
+        );
+        for p in adapter.projections {
+            assert_eq!(p.dtype, SafetensorsDType::F32);
+            let rank = if p.projection == Projection::SelfAttnGateProj {
+                2
+            } else {
+                1
+            };
+            let alpha = if p.projection == Projection::MlpGateProj {
+                3.0
+            } else {
+                2.0
+            };
+            assert_eq!(p.rank, rank);
+            assert_eq!(p.lora_alpha, alpha);
+            assert_eq!(p.scale, alpha / (rank as f64).sqrt());
+        }
+        let permitted = variant == Variant::Bf16 || cfg!(feature = "model-inference-proof");
+        assert_eq!(check_pairing(variant, digest).is_ok(), permitted);
+        for other in [Variant::Bf16, Variant::Int4, Variant::Nvfp4] {
+            if other != variant {
+                assert!(resolve_adapter(
+                    &LlmAdapterSpec::from_source(&spec.source),
+                    other,
+                    publisher_sha(other),
+                    None
+                )
+                .is_err());
+                if other != Variant::Bf16 {
+                    assert!(check_pairing(other, digest).is_err());
+                }
+            }
+        }
+        for bad in [
+            spec.clone()
+                .with_expected_digest(format!("sha256:{}", "0".repeat(64))),
+            spec.clone()
+                .with_expected_base_config_sha256("0".repeat(64)),
+            spec.clone().with_expected_base_model("Qwen/Qwen4-35B-A3B"),
+        ] {
+            assert!(resolve_adapter(&bad, variant, sha, None).is_err());
+        }
+    }
+}
+
+#[test]
+fn strict_config_and_tensor_validation_refuse_partial_or_foreign_inputs() {
+    let c = config();
+    let cfg = PeftLoraConfig::from_json_value(&c).unwrap();
+    assert!(PeftLoraConfig::parse_for_family(&c, false).is_err());
+    assert!(PeftLoraConfig::parse_for_family(&c, true).is_err());
+    for (field, value) in [
+        ("peft_version", json!("bogus")),
+        ("peft_version", Value::Null),
+        ("scaling_mode", json!("foreign")),
+        ("unrecognized", Value::Null),
+        ("init_lora_weights", json!("Orthogonal")),
+        ("init_lora_weights", json!("orthogonal")),
+        ("revision", Value::Null),
+        ("revision", json!(Tier::Nvfp4.revision())),
+        ("base_model_name_or_path", json!("foreign")),
+        ("use_dora", json!(true)),
+        ("modules_to_save", json!(["embed_tokens"])),
+        ("target_parameters", json!(["gate_proj"])),
+        ("task_type", json!("SEQ_CLS")),
+        ("lora_dropout", json!(-0.5)),
+        ("rank_pattern", json!({" gate_proj":1})),
+        ("rank_pattern", json!({"gate_proj":0})),
+    ] {
+        let mut bad = c.clone();
+        bad[field] = value;
+        assert!(
+            PeftLoraConfig::parse(&bad, Some(Family::Glimmer)).is_err(),
+            "{field}"
+        );
+    }
+    let raw = c.to_string().replacen('{', r#"{"revis\u0069on":"bad","#, 1);
+    assert!(PeftLoraConfig::from_json_str(&raw).is_err());
+    let raw = c
+        .to_string()
+        .replace(r#""rank_pattern":{"#, r#""rank_pattern":{"a":1,"a":2,"#);
+    assert!(PeftLoraConfig::from_json_str(&raw).is_err());
+
+    let h = inspect_header(&fixture("bf16").join("adapter_model.safetensors"), true).unwrap();
+    let key = h.tensors.keys().next().unwrap().clone();
+    for new_key in [
+        key.replace(".layers.0.", ".layers.00."),
+        key.replace(".layers.0.", ".layers.52."),
+        key.replace("base_model.model.", ""),
+        key.replace("language_model", "vision_tower"),
+        key.replace(".weight", ".default.weight"),
+        key.replace("gate_proj", "output_gate_proj"),
+    ] {
+        let mut bad = h.clone();
+        let entry = bad.tensors.remove(&key).unwrap();
+        bad.tensors.insert(new_key.clone(), entry);
+        assert!(
+            resolve_projections(&Variant::Bf16, &cfg, &bad).is_err(),
+            "{new_key}"
+        );
+    }
+    for mutate in 0..5 {
+        let mut bad = h.clone();
+        match mutate {
+            0 => {
+                bad.tensors.remove(&key);
+            }
+            1 => {
+                bad.tensors
+                    .retain(|name, _| !name.contains("self_attn.gate_proj"));
+            }
+            2 => bad.tensors.get_mut(&key).unwrap().shape.reverse(),
+            3 => bad.tensors.get_mut(&key).unwrap().dtype = SafetensorsDType::F16,
+            _ => {
+                bad.metadata.insert("format".into(), "tf".into());
+            }
+        }
+        assert!(resolve_projections(&Variant::Bf16, &cfg, &bad).is_err());
+    }
+    for field in ["alpha_pattern", "rank_pattern"] {
+        let mut bad = c.clone();
+        bad[field]["not_a_projection"] = json!(7);
+        let parsed = PeftLoraConfig::from_json_value(&bad).unwrap();
+        assert!(resolve_projections(&Variant::Bf16, &parsed, &h).is_err());
+    }
+}
+
+#[test]
+fn strict_header_checks_raw_duplicates_gaps_and_unreferenced_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("raw.safetensors");
+    let entry = r#""key":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}"#;
+    for (body, size) in [
+        (format!("{entry},{entry}"), 4),
+        (entry.replace(r#""shape":"#, r#""shape":[2],"shape":"#), 4),
+        (entry.replace("[0,4]", "[1,5]"), 5),
+        (entry.to_owned(), 5),
+    ] {
+        let raw = format!("{{{body}}}");
+        let mut bytes = (raw.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(raw.as_bytes());
+        bytes.extend(vec![0; size]);
+        fs::write(&file, bytes).unwrap();
+        assert!(inspect_safetensors_header(&file).is_ok());
+        assert!(inspect_header(&file, true).is_err());
+    }
+}
+
+// Synthetic trusted manifests exercise the real verifier with small files.
+// Only this test module constructs them. The public path uses OFFICIAL.
+fn snapshot(root: &Path, variant: Variant, receipt: Option<Value>) -> (base::Build, LoadSpec) {
+    let mut files = Vec::new();
+    let mut add = |path: &str, data: &[u8]| {
+        fs::write(root.join(path), data).unwrap();
+        files.push(
+            json!({"path":path,"size":data.len(),"sha256":format!("{:x}",Sha256::digest(data))}),
+        );
+    };
+    add("config.json", include_bytes!("../../glimmer/config.json"));
+    add(
+        "model.safetensors.index.json",
+        br#"{"weight_map":{"weight":"model.safetensors"}}"#,
+    );
+    add("model.safetensors", b"test payload");
+    if let Some(v) = receipt {
+        add("SOURCE_REVISION.json", &serde_json::to_vec(&v).unwrap());
+    }
+    let build = serde_json::from_value(json!({
+        "build":variant, "repository":variant.origin().repository(),
+        "revision":variant.origin().revision(), "files":files,
+    }))
+    .unwrap();
+    (build, LoadSpec::dense(root.to_str().unwrap()))
+}
+
+#[test]
+fn q8_requires_matching_source_backend_and_sealed_receipt_and_shards() {
+    let source = Variant::Bf16.build().unwrap();
+    for (v, backend) in [(Variant::MlxQ8, "mlx"), (Variant::CandleQ8, "candle")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let receipt = json!({
+            "source_repo": Tier::Bf16.repository(), "source_revision": Tier::Bf16.revision(),
+            "source_config_sha256": source.digest("config.json").unwrap(),
+            "source_index_sha256":source.digest("model.safetensors.index.json").unwrap(),
+            "tier":"q8","backend":backend,
+        });
+        for field in [
+            "source_repo",
+            "source_revision",
+            "source_config_sha256",
+            "source_index_sha256",
+            "tier",
+            "backend",
+        ] {
+            let mut bad = receipt.clone();
+            bad[field] = json!("wrong");
+            let (build, load) = snapshot(root, v, Some(bad));
+            assert!(build.verify(&load).is_err(), "{field}");
+        }
+        let (build, load) = snapshot(root, v, Some(receipt));
+        let base = build.verify(&load).unwrap();
+        let adapter = validate_peft_dir_for_base(&fixture("bf16"), &base).unwrap();
+        assert_eq!(adapter.geometry.variant(), v);
+        assert_eq!(adapter.geometry.origin(), Tier::Bf16);
+        assert_eq!(adapter.geometry.shards().count(), 1);
+        assert_eq!(adapter.geometry.config_sha256(), base.config_sha256());
+        assert!(validate_peft_dir_for_base(&fixture("int4"), &base).is_err());
+        assert!(verify_base(&load, v).is_err()); // no arbitrary local manifest admission
+        fs::write(root.join("extra.safetensors"), b"extra").unwrap();
+        assert!(build.verify(&load).is_err());
+        fs::remove_file(root.join("extra.safetensors")).unwrap();
+        for name in [
+            "config.json",
+            "model.safetensors.index.json",
+            "model.safetensors",
+            "SOURCE_REVISION.json",
+        ] {
+            let path = root.join(name);
+            let original = fs::read(&path).unwrap();
+            let mut changed = original.clone();
+            changed[0] ^= 1;
+            fs::write(&path, changed).unwrap();
+            assert!(build.verify(&load).is_err(), "{name}");
+            assert!(adapter.geometry.ensure_unchanged().is_err());
+            fs::write(path, original).unwrap();
+        }
+    }
+}
+
+#[test]
+fn public_load_refuses_fake_snapshot_quantization_and_cancellation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp
+        .path()
+        .join("models--meta-models--Muse-Glimmer-1.5-30B/snapshots")
+        .join(Tier::Bf16.revision());
+    fs::create_dir_all(&root).unwrap();
+    let (_, load) = snapshot(&root, Variant::Bf16, None);
+    let mut load = load.with_adapter_spec(spec("bf16"));
+    assert!(validate_adapter_load(&load, Variant::Bf16).is_err());
+    load.quantize = Some(Quantize::Q8);
+    assert!(matches!(
+        validate_adapter_load(&load, Variant::Bf16),
+        Err(Error::Unsupported(_))
+    ));
+    let flag = crate::CancelFlag::new();
+    flag.cancel();
+    assert!(matches!(
+        validate_adapter_load(&load.with_cancel(flag), Variant::Bf16),
+        Err(Error::Canceled)
+    ));
+}
+
+fn payloads(
+    dir: &Path,
+    projections: &[ResolvedLoraProjection<Projection>],
+) -> Vec<PeftTensorPayload<Projection>> {
+    let file = dir.join("adapter_model.safetensors");
+    let raw = fs::read(&file).unwrap();
+    let header = inspect_header(&file, true).unwrap();
+    let bytes = |key: &str| {
+        let [start, end] = header.tensors[key].data_offsets;
+        let offset = 8 + header.header_len;
+        raw[(start + offset) as usize..(end + offset) as usize].to_vec()
+    };
+    projections
+        .iter()
+        .map(|p| PeftTensorPayload {
+            layer: p.layer,
+            projection: p.projection,
+            dtype: p.dtype,
+            rank: p.rank,
+            in_features: p.in_features,
+            out_features: p.out_features,
+            lora_a_bytes: bytes(&p.lora_a_key),
+            lora_b_bytes: bytes(&p.lora_b_key),
+        })
+        .collect()
+}
+
+#[test]
+fn independent_peft_payloads_round_trip_native_export_and_sealed_reload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (build, load) = snapshot(tmp.path(), Variant::Bf16, None);
+    let base = build.verify(&load).unwrap();
+    let reference = validate_peft_dir_for_base(&fixture("bf16"), &base).unwrap();
+    let cfg = PeftLoraConfig::from_json_value(&config()).unwrap();
+    let lora = LoraTrainingSpec {
+        rank: cfg.r,
+        alpha: cfg.lora_alpha,
+        use_rslora: cfg.use_rslora,
+        init_seed: 0,
+        target_modules: reference
+            .projections
+            .iter()
+            .map(|p| {
+                format!(
+                    "model.language_model.layers.{}.{}",
+                    p.layer,
+                    p.projection.peft_suffix()
+                )
+            })
+            .collect(),
+        target_parameters: Vec::new(),
+        rank_pattern: cfg.rank_pattern,
+        alpha_pattern: cfg.alpha_pattern,
+    };
+    let data = payloads(&fixture("bf16"), &reference.projections);
+    let dest = tmp.path().join("native");
+    assert!(write_glimmer_peft_adapter(&dest, &lora, &data[1..]).is_err());
+    assert!(!dest.exists());
+    let receipt = write_glimmer_peft_adapter(&dest, &lora, &data).unwrap();
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 2);
+    let reloaded = validate_peft_dir_for_base(&dest, &base).unwrap();
+    assert_eq!(reloaded.identity.adapter_digest, receipt.adapter_digest);
+    assert_eq!(reloaded.identity.config_sha256, receipt.config_sha256);
+    assert_eq!(reloaded.identity.weights_sha256, receipt.weights_sha256);
+    assert_eq!(reloaded.projections, reference.projections);
+    assert_eq!(payloads(&dest, &reloaded.projections), data);
+    assert_eq!(reloaded.geometry.origin(), Tier::Bf16);
+    assert_eq!(reloaded.geometry.shards().count(), 1);
+    assert!(write_glimmer_peft_adapter(&dest, &lora, &data).is_err());
+    fs::write(dest.join("adapter_config.json"), "{}").unwrap();
+    assert!(reloaded.geometry.ensure_unchanged().is_err());
+    assert!(validate_peft_dir_for_base(&dest, &base).is_err());
+}
+
+#[test]
+fn orthogonal_checks_the_effective_rank_of_every_projection() {
+    let mut c = config();
+    c["init_lora_weights"] = json!("orthogonal");
+    c["r"] = json!(2);
+    c["rank_pattern"] = json!({"self_attn.gate_proj":3});
+    assert!(PeftLoraConfig::from_json_value(&c).is_err());
+    c["r"] = json!(1);
+    c["rank_pattern"] = json!({".*":2});
+    PeftLoraConfig::from_json_value(&c).unwrap();
+}
+
+#[test]
+fn relative_adapter_returns_the_absolute_paths_of_its_seals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (build, load) = snapshot(tmp.path(), Variant::Bf16, None);
+    let base = build.verify(&load).unwrap();
+    let relative = Path::new("../../llm/testdata/glimmer/peft/bf16");
+    let adapter = validate_peft_dir_for_base(relative, &base).unwrap();
+    let seals = adapter.geometry.adapter.as_ref().unwrap();
+    assert!(adapter.weights_path.is_absolute() && adapter.config_path.is_absolute());
+    assert_eq!(adapter.config_path, seals[0].loader_path());
+    assert_eq!(adapter.weights_path, seals[1].loader_path());
+}

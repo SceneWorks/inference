@@ -126,9 +126,21 @@ pub struct ModelConfig {
     pub activation_role: ActivationRole,
 }
 
+/// Glimmer's nested decoder, dedicated attention gate and partial RoPE
+/// schedule cannot use the generic Llama decoder or affine snapshot writer.
+pub(crate) fn reject_generic_glimmer(config: &Value) -> Result<()> {
+    if core_llm::glimmer::Config::recognizes(config) {
+        return Err(Error::Unsupported(
+            "Glimmer requires its native decoder and publisher-matched tier".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl ModelConfig {
     /// Parse from an already-decoded `config.json` value.
     pub fn from_json(top: &Value) -> Result<Self> {
+        reject_generic_glimmer(top)?;
         let architecture = Architecture::from_config(top)?;
         // The hybrid Qwen3.6 decoder has its own config/weights path in the provider. Do not
         // mis-parse its VLM-wrapped config as a generic full-attention decoder here.

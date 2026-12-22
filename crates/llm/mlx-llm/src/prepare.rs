@@ -30,10 +30,12 @@ fn to_quant_spec(q: Quantize) -> CoreResult<QuantSpec> {
 }
 
 pub fn can_prepare(spec: &PrepareSpec) -> bool {
-    matches!(
-        detect_format(&spec.source),
-        Ok(ModelFormat::Gguf | ModelFormat::Safetensors)
-    )
+    match detect_format(&spec.source) {
+        Ok(ModelFormat::Gguf) => true,
+        Ok(ModelFormat::Safetensors) => crate::provider::read_json(&spec.source, "config.json")
+            .is_none_or(|cfg| !core_llm::glimmer::Config::recognizes(&cfg)),
+        Err(_) => false,
+    }
 }
 
 pub fn prepare(spec: &PrepareSpec) -> CoreResult<PrepareReport> {
@@ -120,6 +122,7 @@ fn validate_supported_hf_architecture(source: &Path) -> CoreResult<serde_json::V
             source.display()
         ))
     })?;
+    crate::config::reject_generic_glimmer(&config).map_err(to_core)?;
     let load_spec = LoadSpec::dense(source.to_string_lossy().to_string());
     if !crate::provider::can_load(&load_spec) && !crate::joycaption::can_load(&load_spec) {
         return Err(CoreError::Unsupported(format!(
@@ -196,6 +199,32 @@ mod tests {
             dir.join("model.safetensors"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn glimmer_cannot_enter_generic_load_or_prepare() {
+        let root = unique_dir("glimmer");
+        let out = unique_out("glimmer-out");
+        let raw = include_str!("../../../contracts/core-llm/src/glimmer/config.json");
+        let config = serde_json::from_str(raw).unwrap();
+        std::fs::write(root.join("config.json"), raw).unwrap();
+        let load = LoadSpec::dense(root.to_str().unwrap());
+        assert!(!crate::provider::can_load(&load));
+        assert!(crate::config::ModelConfig::from_json(&config).is_err());
+        assert!(
+            matches!(crate::provider::LlamaProvider::load(&load),Err(CoreError::Unsupported(reason)) if reason.contains("Glimmer"))
+        );
+        for spec in [
+            PrepareSpec::dense(&root, &out),
+            PrepareSpec::quantized(&root, &out, Quantize::Q8),
+        ] {
+            assert!(!can_prepare(&spec));
+            assert!(
+                matches!(prepare(&spec),Err(CoreError::Unsupported(reason)) if reason.contains("Glimmer"))
+            );
+        }
+        assert!(write_hf_snapshot(&root, &out, Some(QuantSpec::q8())).is_err());
+        assert!(!out.exists());
     }
 
     #[test]
