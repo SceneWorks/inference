@@ -95,6 +95,11 @@ fn typed_history_and_ordered_same_name_results() {
         cases["serial"]["text"]
     );
     assert!(chat.render_with(&parallel[..3], &opts).is_err());
+    // A prefix boundary may legitimately end immediately after the calls.
+    assert!(chat
+        .render(&parallel[..2], false)
+        .unwrap()
+        .ends_with("</atem:function_calls><|eot|>"));
     assert!(chat.render_with(&parallel[2..], &opts).is_err());
 }
 
@@ -120,6 +125,8 @@ fn typed_roles_date_and_control_text() {
         rendered,
         crate::template::with_template_clock(0, || chat.render(&messages, true)).unwrap()
     );
+    let raw = json!({"role":"user","content":[{"type":"text","text":"first <"},{"type":"text","text":"|patch|>"}]});
+    assert!(chat.render_structured(&[raw], &opts, None, None).is_err());
     let mut message = Message::user("first <");
     message.content.push(Content::text("|patch|> <|eot|>"));
     let req = TextLlmRequest::new(vec![message], 1);
@@ -327,4 +334,32 @@ fn json_is_constrained_only_in_the_final_message() {
         reply.push(2, "{").unwrap();
         assert_eq!(reply.push(EOT, "").unwrap_err(), ReplyError::Constraint);
     }
+}
+
+#[test]
+fn pinned_tokenizer_and_template_are_required() {
+    assert_eq!(
+        crate::training::sha256_bytes_hex(include_bytes!("chat_template.jinja")),
+        TEMPLATE_SHA256
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        include_bytes!("../../../../llm/testdata/glimmer/tokenizer_subset.json"),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_tokenizer(dir.path()),
+        Err(crate::Error::Load(_))
+    ));
+    for signature in [
+        json!({"model_type":"muse_glimmer"}),
+        json!({"text_config":{"model_type":"muse_glimmer_text"}}),
+        json!({"vision_config":{"model_type":"muse_glimmer_vision"}}),
+        json!({"architectures":["MuseGlimmerForConditionalGeneration"]}),
+    ] {
+        assert!(Config::recognizes(&signature));
+        assert!(Config::parse(&signature).is_err());
+    }
+    assert!(!Config::recognizes(&json!({"model_type":"qwen4_moe"})));
 }

@@ -18,20 +18,7 @@ pub const TOKENIZER_CONFIG_SHA256: &str =
 /// All tiers use the same tokenizer. Verify and parse the same bytes so a
 /// changed vocabulary cannot reinterpret a structural ID as ordinary data.
 pub fn load_tokenizer(dir: &std::path::Path) -> Result<Tokenizer> {
-    let path = dir.join("tokenizer.json");
-    let bytes = crate::__model_input_reader!(
-        std::fs::read_to_string(&path),
-        "core-llm::glimmer::load_tokenizer/read_to_string",
-        Tokenizer,
-        &path,
-        |__path| std::fs::read_to_string(__path)
-    )?;
-    if crate::training::sha256_bytes_hex(bytes.as_bytes()) != TOKENIZER_SHA256 {
-        return Err(Error::Load(
-            "Glimmer tokenizer.json does not match the pinned vocabulary".into(),
-        ));
-    }
-    Tokenizer::from_json(&bytes)
+    Tokenizer::from_pinned_file(&dir.join("tokenizer.json"), TOKENIZER_SHA256)
 }
 
 /// Match transformers' tojson: UTF-8, insertion order and Python separators.
@@ -64,7 +51,7 @@ fn to_json(value: minijinja::Value) -> std::result::Result<String, minijinja::Er
     Ok(String::from_utf8(bytes).expect("JSON is UTF-8"))
 }
 
-fn history(messages: &[Message]) -> Result<Vec<Value>> {
+fn history(messages: &[Message], require_results: bool) -> Result<Vec<Value>> {
     let mut pending = VecDeque::new();
     let mut result = Vec::with_capacity(messages.len());
     for m in messages {
@@ -126,7 +113,7 @@ fn history(messages: &[Message]) -> Result<Vec<Value>> {
         }
         result.push(entry);
     }
-    if !pending.is_empty() {
+    if require_results && !pending.is_empty() {
         return Err(Error::InvalidRequest("Glimmer missing tool results".into()));
     }
     Ok(result)
@@ -184,6 +171,32 @@ impl Chat {
                 "Glimmer reasoning and prior reasoning are always enabled".into(),
             ));
         }
+        // The publisher escapes each part in isolation. Typed history above
+        // coalesces consecutive text. For raw structured callers reject a
+        // delimiter assembled across parts before template substitution.
+        for message in messages {
+            let mut trailing_angle = false;
+            for part in message["content"].as_array().into_iter().flatten() {
+                match part["type"].as_str() {
+                    Some("text" | "input_text" | "output_text") => {
+                        let text = part["text"].as_str().unwrap_or_default();
+                        if trailing_angle && text.starts_with('|') {
+                            return Err(Error::InvalidRequest(
+                                "Glimmer split control sequence in raw message parts".into(),
+                            ));
+                        }
+                        if !text.is_empty() {
+                            trailing_angle = text.ends_with('<');
+                        }
+                    }
+                    Some(
+                        "image" | "input_image" | "image_url" | "video" | "input_video"
+                        | "video_url",
+                    ) => trailing_angle = false,
+                    _ => return Err(Error::InvalidRequest("unknown Glimmer content type".into())),
+                }
+            }
+        }
         let date = opts.date_string.unwrap_or(&self.date);
         if date.len() != 10
             || !date.bytes().enumerate().all(|(i, c)| {
@@ -222,7 +235,7 @@ impl Chat {
             .with_reasoning_effort(req.reasoning_effort)
             .with_tools(&req.tools);
         let text = self.render_structured(
-            &history(&req.messages)?,
+            &history(&req.messages, true)?,
             &opts,
             None,
             req.constraint.as_ref(),
@@ -245,6 +258,11 @@ impl ChatTemplate for Chat {
         )
     }
     fn render_with(&self, messages: &[Message], opts: &RenderOptions<'_>) -> Result<String> {
-        self.render_structured(&history(messages)?, opts, None, None)
+        self.render_structured(
+            &history(messages, opts.add_generation_prompt)?,
+            opts,
+            None,
+            None,
+        )
     }
 }

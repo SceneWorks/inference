@@ -636,11 +636,10 @@ pub struct TextLlmRequest {
     pub seed: Option<u64>,
     /// Optional output constraint (e.g. valid JSON).
     pub constraint: Option<Constraint>,
-    /// Reasoning ("thinking") mode. Honored only by providers advertising
-    /// [`supports_thinking`](crate::TextLlmCapabilities::supports_thinking); [`ThinkingMode::Auto`]
-    /// (the default) leaves the model's template default in place.
+    /// Auto uses the template default. A controllable model honors both
+    /// explicit modes. An always-on model refuses Disabled.
     pub thinking: ThinkingMode,
-    /// Optional Qwen `reasoning_effort` passed only to providers advertising
+    /// Optional `reasoning_effort` passed only to providers advertising
     /// [`supports_reasoning_effort`](crate::TextLlmCapabilities::supports_reasoning_effort).
     /// `None` omits the kwarg and preserves the model's own default (Qwen3.8 resolves that to `xhigh`).
     pub reasoning_effort: Option<ReasoningEffort>,

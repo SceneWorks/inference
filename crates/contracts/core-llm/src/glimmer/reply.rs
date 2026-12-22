@@ -167,7 +167,11 @@ impl<'a> Reply<'a> {
                 match channel {
                     Channel::Content => {
                         if let Some(mask) = self.mask() {
-                            if mask.allowed().get(id as usize) != Some(&true) {
+                            if mask
+                                .allowed_packed()
+                                .get(id as usize / 32)
+                                .is_none_or(|word| word & (1 << (id % 32)) == 0)
+                            {
                                 return Err(Constraint);
                             }
                             mask.accept(id);

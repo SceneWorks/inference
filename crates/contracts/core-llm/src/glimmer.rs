@@ -6,6 +6,8 @@
 
 mod chat;
 mod config;
+#[cfg(test)]
+mod geometry_tests;
 mod media;
 mod reply;
 #[cfg(test)]

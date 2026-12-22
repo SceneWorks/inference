@@ -78,6 +78,24 @@ impl Tokenizer {
         )
     }
 
+    /// Bind the verified file bytes to the same tokenizer reader used by
+    /// from_file and from_file_with_markers in manual proof receipts.
+    pub(crate) fn from_pinned_file(path: &Path, sha256: &str) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        if crate::training::sha256_bytes_hex(text.as_bytes()) != sha256 {
+            return Err(Error::Load(format!(
+                "tokenizer {}: expected pinned SHA-256 {sha256}",
+                path.display()
+            )));
+        }
+        crate::__model_input_result!(
+            Self::from_json(&text),
+            "core-llm::tokenizer::Tokenizer::from_file",
+            Tokenizer,
+            &[path]
+        )
+    }
+
     /// Load from an in-memory `tokenizer.json` string.
     pub fn from_json(json: &str) -> Result<Self> {
         let inner: tokenizers::Tokenizer =
