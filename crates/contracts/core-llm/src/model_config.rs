@@ -29,6 +29,8 @@ pub enum ModelConfigError {
 pub enum Architecture {
     /// Llama family (also Mistral — same decoder shape: no q/k norm, no QKV bias).
     Llama,
+    /// Muse Glimmer 1.5 uses local RoPE, global unrotated attention and a gated output.
+    Glimmer,
     /// Qwen3 family: adds per-head q/k RMSNorm in attention.
     Qwen3,
     /// Phi-3 family: the Llama decoder shape, but with a **packed** `qkv_proj` (q‖k‖v) and a packed
@@ -193,7 +195,7 @@ impl UniformSlidingAttention {
                             })
                         })
                     }));
-        if !gemma2 && !llama_shaped {
+        if !gemma2 && !llama_shaped && architecture != Architecture::Glimmer {
             return Ok(None);
         }
         let window = match v.get("sliding_window") {
@@ -829,6 +831,11 @@ impl Architecture {
     /// `text_config`; dispatch reads that nested decoder's `architectures` / `model_type` when it
     /// names either, else the top level (sc-27255: the MLX rule, shared by both backends).
     pub fn from_config(v: &Value) -> Result<Self, ModelConfigError> {
+        if crate::glimmer::Config::recognizes(v) {
+            crate::glimmer::Config::parse(v)
+                .map_err(|e| ModelConfigError::Config(e.to_string()))?;
+            return Ok(Architecture::Glimmer);
+        }
         if crate::sensenova_loop::SenseNovaLoop::from_config(v)
             .map_err(ModelConfigError::Unsupported)?
             .is_some()
@@ -915,6 +922,7 @@ impl Architecture {
     pub fn family(self) -> &'static str {
         match self {
             Architecture::Llama => "llama",
+            Architecture::Glimmer => crate::glimmer::MODEL_TYPE,
             Architecture::Qwen3 => "qwen3",
             Architecture::Phi3 => "phi3",
             Architecture::Qwen2Moe => "qwen2_moe",
@@ -994,7 +1002,11 @@ impl Architecture {
     /// Whether the decoder fields live under a `text_config` VLM wrapper when nested (Qwen3-VL,
     /// Qwen2.5-VL, Gemma-3, and both Gemma 4 variants; flat configs fall back to top-level).
     pub fn nests_text_config(self) -> bool {
-        self.is_qwen3_vl() || self.is_qwen25_vl() || self.is_gemma3() || self.is_gemma4()
+        self == Architecture::Glimmer
+            || self.is_qwen3_vl()
+            || self.is_qwen25_vl()
+            || self.is_gemma3()
+            || self.is_gemma4()
     }
 
     /// Whether the block uses the 4-norm "sandwich" residual (Gemma-2, Gemma-3, Gemma 4, GLM-4)
@@ -1002,7 +1014,8 @@ impl Architecture {
     pub fn is_sandwich(self) -> bool {
         matches!(
             self,
-            Architecture::Gemma2
+            Architecture::Glimmer
+                | Architecture::Gemma2
                 | Architecture::Gemma3
                 | Architecture::Glm4
                 | Architecture::Gemma4Unified
@@ -1290,6 +1303,32 @@ pub fn mrope_section(v: &Value) -> Option<[i32; 3]> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn glimmer_dispatch_requires_the_full_schedule() {
+        let mut cfg: Value = serde_json::from_str(include_str!("glimmer/config.json")).unwrap();
+        let arch = Architecture::from_config(&cfg).unwrap();
+        assert_eq!(arch, Architecture::Glimmer);
+        assert!(arch.nests_text_config() && arch.is_sandwich());
+        assert!(!arch.norm_unit_offset() && !arch.has_qk_norm());
+        let schedule = UniformSlidingAttention::from_json(
+            &cfg["text_config"],
+            arch,
+            crate::glimmer::NUM_LAYERS,
+        )
+        .unwrap()
+        .unwrap();
+        let glimmer = crate::glimmer::Config::parse(&cfg).unwrap();
+        for i in 0..crate::glimmer::NUM_LAYERS {
+            assert_eq!(
+                schedule.layer_window(i),
+                (glimmer.attention(i).unwrap() == crate::glimmer::Attention::Local)
+                    .then_some(crate::glimmer::SLIDING_WINDOW as i32)
+            );
+        }
+        cfg["text_config"]["layer_types"][3] = "sliding_attention".into();
+        assert!(Architecture::from_config(&cfg).is_err());
+    }
 
     #[test]
     fn uniform_sliding_schedules_respect_explicit_source_config() {
