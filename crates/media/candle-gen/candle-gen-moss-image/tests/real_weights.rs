@@ -685,3 +685,87 @@ fn moss_prompt_enhancer_real_weights() {
     .unwrap();
     println!("\nMODEL_INFERENCE_BODY_COMPLETED real_weights::moss_prompt_enhancer_real_weights");
 }
+
+/// SW-7608: admission prices the text encoder at the dtype the device loads, so the estimate no
+/// longer carries a spare 14.8 GiB. A 2048x2048 render must still peak below it, resident and staged.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn moss_2048_peak_stays_below_the_estimate() {
+    let sft = required("MOSS_SFT_SNAPSHOT");
+    let output = PathBuf::from(
+        std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("manual executor output directory"),
+    )
+    .join("peak_2048");
+    std::fs::create_dir_all(&output).unwrap();
+    let mut spec = LoadSpec::new(WeightsSource::Dir(sft.clone()));
+    spec.components.insert(
+        MOSS_SHARED_SNAPSHOT_COMPONENT.into(),
+        WeightsSource::Dir(sft.clone()),
+    );
+    spec.prepare_with_file_pins(
+        SNAPSHOT_FILES
+            .iter()
+            .filter(|p| **p != "LICENSE")
+            .map(|p| PinnedWeightsFile::pin(sft.join(p)).unwrap()),
+    )
+    .unwrap();
+    let gpu = candle_gen::testkit::probe_gpu();
+    let before_mib = candle_gen::testkit::used_mib(gpu).expect("nvidia-smi reports the GPU");
+    let generator = MossImageGenerator::load_on_device(
+        MossImageVariant::Sft,
+        &spec,
+        Device::new_cuda(0).unwrap(),
+    )
+    .unwrap();
+    let normal = GenerationRequest {
+        prompt: "a red fox curled up asleep in fresh snow at dusk".into(),
+        width: 2048,
+        height: 2048,
+        steps: Some(28),
+        seed: Some(20261222),
+        ..Default::default()
+    };
+    let staged = GenerationRequest {
+        memory: Some(GenerationMemory {
+            stage_residency: true,
+            ..Default::default()
+        }),
+        ..normal.clone()
+    };
+    let mut peaks = serde_json::Map::new();
+    let mut run = |name: &str, req: &GenerationRequest| {
+        let estimate = generator
+            .estimated_peak_bytes(req, MossImageAdvancedInputs::default())
+            .unwrap();
+        let sampler = candle_gen::testkit::PeakSampler::start(gpu);
+        let completed = generator
+            .generate_with_report(req, &mut |p| eprintln!("{name} {p:?}"))
+            .unwrap();
+        let observed = sampler.stop().saturating_sub(before_mib) * 1024 * 1024;
+        eprintln!("{name}: peak {observed} of estimated {estimate}");
+        let report = completed.moss_image_report().cloned().unwrap();
+        let images = images(completed.output.unwrap());
+        save(&output, name, &images, &report);
+        peaks.insert(
+            name.into(),
+            serde_json::json!({ "observedBytes": observed, "estimatedBytes": estimate }),
+        );
+        // Written before the comparison, so a peak over its estimate still leaves both numbers.
+        std::fs::write(
+            output.join("metrics.json"),
+            serde_json::to_vec_pretty(&peaks).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            observed > 0 && observed <= estimate,
+            "{name}: observed {observed} bytes, admission priced {estimate}"
+        );
+        images
+    };
+    let resident = run("normal", &normal);
+    assert_eq!(
+        resident,
+        run("staged", &staged),
+        "staging changes memory, not pixels"
+    );
+}

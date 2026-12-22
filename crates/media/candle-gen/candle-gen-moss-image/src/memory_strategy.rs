@@ -1,12 +1,12 @@
 //! Structural costs only; no native calibration or optimized-fit measurement is claimed.
 use crate::enhancer::MemoryDemand;
-use crate::loader::Sources;
+use crate::loader::{loaded_tensor_bytes, text_encoder_dtype, Sources};
 use candle_gen::gen_core::attention::AttentionBudget;
 use candle_gen::gen_core::{self, *};
 use gen_core_moss_image::moss_image::*;
 
-pub(crate) fn footprint_sources(s: &Sources) -> gen_core::Result<PerComponentBytes> {
-    let facts = selected_facts(s, MossImageAcceleration::Off)?;
+pub(crate) fn footprint_sources(s: &Sources, on_cpu: bool) -> gen_core::Result<PerComponentBytes> {
+    let facts = selected_facts(s, MossImageAcceleration::Off, on_cpu)?;
     Ok(PerComponentBytes {
         dit: facts.transformer_bytes.saturating_add(facts.overlay_bytes),
         text_encoder: facts.conditioning_bytes,
@@ -111,8 +111,11 @@ pub(crate) fn memory_contract_spec(variant: MossImageVariant) -> gen_core::Route
     }
 }
 
-pub(crate) fn runtime_facts(s: &Sources) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
-    let bytes = selected_facts(s, MossImageAcceleration::Off)?;
+pub(crate) fn runtime_facts(
+    s: &Sources,
+    on_cpu: bool,
+) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
+    let bytes = selected_facts(s, MossImageAcceleration::Off, on_cpu)?;
     Ok(gen_core::RouteMemoryRuntimeFacts {
         asset_facts: MemoryAssetFacts {
             base_bytes: bytes.base_bytes,
@@ -129,17 +132,19 @@ pub(crate) fn runtime_facts(s: &Sources) -> gen_core::Result<gen_core::RouteMemo
 pub(crate) fn contract_sources(
     variant: MossImageVariant,
     s: &Sources,
+    on_cpu: bool,
 ) -> gen_core::Result<MemoryProviderContract> {
     crate::route(variant).derive_memory_contract_with_overrides(
         &s.spec,
         gen_core::RouteMemoryDerivationMode::Production,
-        runtime_facts(s)?,
+        runtime_facts(s, on_cpu)?,
     )
 }
 /// Conservative request-scaled upper bound from authenticated tensor headers, never a measurement.
 /// It covers the whole request from cold, including the prompt enhancer's head and decode, so
 /// static, loaded-provider and execution-time admission agree; callers credit residency on top.
-/// `on_cpu` is the device the request runs on; only the enhancer's cost depends on it.
+/// `on_cpu` is the device the request runs on; the text encoder and the enhancer cost twice as much
+/// there.
 pub(crate) fn estimate(
     s: &Sources,
     r: &MossImageResolved,
@@ -157,6 +162,7 @@ pub(crate) fn estimate(
         staged,
         inference_attention_budget(),
         enhancer,
+        on_cpu,
     )
 }
 
@@ -169,14 +175,25 @@ pub(crate) fn edit_estimate(
     req: &GenerationRequest,
     images: usize,
     staged: bool,
+    on_cpu: bool,
 ) -> gen_core::Result<u64> {
-    estimate_with_attention(s, r, req, images, staged, AttentionBudget::UNBOUNDED, None)
+    estimate_with_attention(
+        s,
+        r,
+        req,
+        images,
+        staged,
+        AttentionBudget::UNBOUNDED,
+        None,
+        on_cpu,
+    )
 }
 
 fn inference_attention_budget() -> AttentionBudget {
     candle_gen::attention::attention_budget_from_usize(candle_gen::ATTN_SCORES_BUDGET)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn estimate_with_attention(
     s: &Sources,
     r: &MossImageResolved,
@@ -185,8 +202,9 @@ fn estimate_with_attention(
     staged: bool,
     attention: AttentionBudget,
     enhancer: Option<MemoryDemand>,
+    on_cpu: bool,
 ) -> gen_core::Result<u64> {
-    let f = request_facts(s, r.acceleration, enhancer)?;
+    let f = request_facts(s, r.acceleration, enhancer, on_cpu)?;
     let mut w = workspace(
         req.width,
         req.height,
@@ -239,7 +257,12 @@ pub(crate) fn adapter_bytes(s: &Sources) -> gen_core::Result<u64> {
     s.ensure_unchanged()?;
     Ok(bytes)
 }
-fn selected_facts(s: &Sources, mode: MossImageAcceleration) -> gen_core::Result<MemoryAssetFacts> {
+fn selected_facts(
+    s: &Sources,
+    mode: MossImageAcceleration,
+    on_cpu: bool,
+) -> gen_core::Result<MemoryAssetFacts> {
+    let text_dtype = text_encoder_dtype(on_cpu);
     let mut text = 0u64;
     let mut dit = 0u64;
     let mut vae = 0u64;
@@ -260,7 +283,7 @@ fn selected_facts(s: &Sources, mode: MossImageAcceleration) -> gen_core::Result<
             let n = h.element_count()?;
             let cost = match a.role {
                 MossImageAssetRole::TextEncoder if h.name.starts_with("language_model.") => {
-                    text = text.saturating_add(n * 4);
+                    text = text.saturating_add(loaded_tensor_bytes(h, text_dtype)?);
                     0
                 }
                 MossImageAssetRole::Transformer => {
@@ -302,8 +325,9 @@ fn request_facts(
     s: &Sources,
     mode: MossImageAcceleration,
     enhancer: Option<MemoryDemand>,
+    on_cpu: bool,
 ) -> gen_core::Result<MemoryAssetFacts> {
-    let mut facts = selected_facts(s, mode)?;
+    let mut facts = selected_facts(s, mode, on_cpu)?;
     if let Some(enhancer) = enhancer {
         facts.conditioning_bytes = facts.conditioning_bytes.saturating_add(enhancer.head);
         facts.base_bytes = facts.base_bytes.saturating_add(enhancer.head);
@@ -312,13 +336,18 @@ fn request_facts(
 }
 
 /// Authenticated residency for only the explicitly selected source closure, without device creation.
-/// Conditioning is conservatively priced at FP32; optional files do not enable or affect OFF.
+/// Conditioning is priced at the dtype the registered loader's device loads it at: BF16 on an
+/// accelerator, FP32 on a CPU. Optional files do not enable or affect OFF.
 pub fn selected_asset_facts(
     variant: MossImageVariant,
     spec: &LoadSpec,
     mode: MossImageAcceleration,
 ) -> gen_core::Result<MemoryAssetFacts> {
-    selected_facts(&Sources::selected(variant, spec, mode)?, mode)
+    selected_facts(
+        &Sources::selected(variant, spec, mode)?,
+        mode,
+        default_device_is_cpu(),
+    )
 }
 
 /// One-call static admission facts. Workspace excludes the separately reported owned-shard buffer.
@@ -382,7 +411,7 @@ pub fn selected_preload_estimate_with_check(
 
 /// Whether the registered loader's `candle_gen::default_device` is a CPU. The build decides that,
 /// so preload admission knows it without creating the device; `default_dtype` is FP32 only there.
-fn default_device_is_cpu() -> bool {
+pub(crate) fn default_device_is_cpu() -> bool {
     candle_gen::default_dtype() == candle_gen::candle_core::DType::F32
 }
 
@@ -405,7 +434,7 @@ pub(crate) fn preload_estimate(
     )?
     .max(enhancer.map_or(0, |e| e.workspace.saturating_add(FIXED_OVERHEAD_BYTES)));
     Ok(SelectedPreloadEstimate {
-        asset_facts: request_facts(s, r.acceleration, enhancer)?,
+        asset_facts: request_facts(s, r.acceleration, enhancer, on_cpu)?,
         workspace_bytes,
         owned_shard_transient_bytes: request_owned_shard_bytes(s, r.acceleration, enhancer)?,
         peak_bytes: estimate(s, r, request, images, staged, on_cpu)?,
@@ -653,12 +682,23 @@ pub(crate) fn architecture_facts(s: &Sources) -> MemoryArchitectureFacts {
     }
 }
 
-/// Cold typed edit admission: validates controls and exact package before device dispatch.
+/// Cold typed edit admission: validates controls and exact package before device dispatch, priced
+/// for the device the registered loader creates.
 pub fn edit_request_peak(
     variant: MossImageVariant,
     spec: &LoadSpec,
     request: &GenerationRequest,
     inputs: gen_core::moss_image_edit::MossImageEditInputs<'_>,
+) -> gen_core::Result<u64> {
+    edit_request_peak_on(variant, spec, request, inputs, default_device_is_cpu())
+}
+/// [`edit_request_peak`] for a request that runs on a known device.
+pub(crate) fn edit_request_peak_on(
+    variant: MossImageVariant,
+    spec: &LoadSpec,
+    request: &GenerationRequest,
+    inputs: gen_core::moss_image_edit::MossImageEditInputs<'_>,
+    on_cpu: bool,
 ) -> gen_core::Result<u64> {
     inputs.validate()?;
     let request = gen_core_moss_image::moss_image_edit::edit_request(request)?;
@@ -683,6 +723,7 @@ pub fn edit_request_peak(
         &request,
         images,
         mem_opts.stage_residency,
+        on_cpu,
     )?
     .checked_add(edit)
     .ok_or_else(|| gen_core::Error::Unsupported("MOSS edit peak overflow".into()))
@@ -791,6 +832,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_encoder_is_priced_at_the_dtype_each_device_loads() {
+        use weightsmeta::Dtype;
+        let mut s = crate::tests::synthetic_sources();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("encoder.safetensors");
+        std::fs::write(&path, b"encoder").unwrap();
+        let pin = PinnedWeightsFile::pin(path).unwrap();
+        let header =
+            |name: &str, dtype, n: usize, width: usize| weightsmeta::SafetensorsTensorHeader {
+                name: name.into(),
+                dtype,
+                shape: vec![n],
+                data_bytes: (n * width) as u64,
+            };
+        s.headers.insert(
+            *pin.content_sha256().unwrap(),
+            vec![
+                header("language_model.a.weight", Dtype::BF16, 1000, 2),
+                // A dense float is cast whatever it is stored at.
+                header("language_model.b.weight", Dtype::F32, 100, 4),
+                // Encoded and integer tensors keep their stored bytes on every device.
+                header("language_model.c.weight", Dtype::F8_E4M3, 64, 1),
+                header("language_model.d.index", Dtype::I64, 8, 8),
+                // The vision tower is never loaded.
+                header("visual.weight", Dtype::BF16, 5000, 2),
+            ],
+        );
+        s.ordinary = vec![crate::loader::Asset {
+            #[cfg(feature = "test-support")]
+            fixture_digest: None,
+            pin,
+            role: MossImageAssetRole::TextEncoder,
+            repo: SFT_REPO,
+            revision: SFT_REVISION,
+            relative: "text_encoder/model-00001-of-00004.safetensors".into(),
+        }];
+        let (cpu, gpu) = (1100 * 4 + 128, 1100 * 2 + 128);
+        for (on_cpu, text) in [(true, cpu), (false, gpu)] {
+            let facts = selected_facts(&s, MossImageAcceleration::Off, on_cpu).unwrap();
+            assert_eq!(facts.conditioning_bytes, text);
+            assert_eq!(facts.base_bytes, text);
+            assert_eq!(footprint_sources(&s, on_cpu).unwrap().text_encoder, text);
+            let contract = contract_sources(MossImageVariant::Sft, &s, on_cpu).unwrap();
+            assert_eq!(contract.asset_facts.conditioning_bytes, text);
+        }
+        // Text-to-image and edit, resident and staged, all shrink by exactly the narrower encoder.
+        // The small canvas keeps text encoding the largest staged phase.
+        let request = GenerationRequest {
+            width: 256,
+            height: 256,
+            ..Default::default()
+        };
+        let mut r = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
+        r.max_sequence_length = 64;
+        r.guidance = 1.0;
+        let staged_text = |on_cpu| {
+            let w = workspace(256, 256, 1, 64, 1, inference_attention_budget()).unwrap();
+            let f = selected_facts(&s, r.acceleration, on_cpu).unwrap();
+            f.conditioning_bytes + w.text >= w.denoise.max(w.decode)
+        };
+        for staged in [false, true] {
+            let saved = |of: &dyn Fn(bool) -> u64| of(true) - of(false);
+            let want = if !staged || (staged_text(true) && staged_text(false)) {
+                cpu - gpu
+            } else {
+                0
+            };
+            assert_eq!(
+                saved(&|cpu| estimate(&s, &r, &request, 1, staged, cpu).unwrap()),
+                want
+            );
+            assert_eq!(
+                saved(&|cpu| edit_estimate(&s, &r, &request, 1, staged, cpu).unwrap()),
+                want
+            );
+        }
+    }
+
+    #[test]
     fn imported_transformer_staging_uses_the_largest_retained_source_pin() {
         let mut sources = crate::tests::synthetic_sources();
         let tmp = tempfile::tempdir().unwrap();
@@ -844,7 +964,7 @@ mod tests {
         );
         let request = GenerationRequest::default();
         let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
-        let facts = selected_facts(&sources, MossImageAcceleration::Off).unwrap();
+        let facts = selected_facts(&sources, MossImageAcceleration::Off, true).unwrap();
         let workspace = request_workspace_bytes(
             request.width,
             request.height,
@@ -864,8 +984,12 @@ mod tests {
     #[test]
     fn ordered_edit_provider_guard_accepts_one_to_four_only_with_component() {
         let mut spec = LoadSpec::new(WeightsSource::Dir("unused-memory-guard".into()));
-        let contract =
-            contract_sources(MossImageVariant::Sft, &crate::tests::synthetic_sources()).unwrap();
+        let contract = contract_sources(
+            MossImageVariant::Sft,
+            &crate::tests::synthetic_sources(),
+            true,
+        )
+        .unwrap();
         let cal = contract
             .calibration
             .as_ref()
@@ -1048,9 +1172,9 @@ mod tests {
         assert_eq!(resolved.max_sequence_length, 4096);
         assert_eq!(branches(&resolved), 1);
         let bounded = estimate(&s, &resolved, &request, 1, false, true).unwrap();
-        let facts = selected_facts(&s, resolved.acceleration).unwrap();
+        let facts = selected_facts(&s, resolved.acceleration, true).unwrap();
         let assets = facts.base_bytes + facts.overlay_bytes;
-        let dense = edit_estimate(&s, &resolved, &request, 1, false).unwrap();
+        let dense = edit_estimate(&s, &resolved, &request, 1, false, true).unwrap();
         // At 4MP the bounded transformer scratch is below the unchanged 18 GiB VAE envelope.
         assert_eq!(bounded, assets + 18 * 1024_u64.pow(3) + 512 * 1024 * 1024);
         let tokens = 2048_u64 * 2048 / 256 + 4096;
@@ -1157,22 +1281,27 @@ mod tests {
         s.ordinary = vec![base];
         s.full = Some(vec![full, q.clone()]);
         s.mixed = Some(vec![lora, time, q]);
-        let off = selected_facts(&s, MossImageAcceleration::Off).unwrap();
+        let off = selected_facts(&s, MossImageAcceleration::Off, true).unwrap();
         assert_eq!(off.transformer_bytes, 12);
         assert_eq!(off.overlay_bytes, 0);
-        let full =
-            selected_facts(&s, MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32)).unwrap();
+        let full = selected_facts(
+            &s,
+            MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32),
+            true,
+        )
+        .unwrap();
         assert_eq!(full.transformer_bytes, 24);
         assert_eq!(full.overlay_bytes, 16);
         let mixed = selected_facts(
             &s,
             MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16),
+            true,
         )
         .unwrap();
         assert_eq!(mixed.transformer_bytes, 12);
         assert!(mixed.overlay_bytes > 36);
         let dmd = s.mixed.replace(vec![turbo4_lora]);
-        let turbo4 = selected_facts(&s, MossImageAcceleration::Turbo4Bf16).unwrap();
+        let turbo4 = selected_facts(&s, MossImageAcceleration::Turbo4Bf16, true).unwrap();
         // BF16 backbone plus the FP32 factors: no replacement tensors and no FP32 islands.
         assert_eq!(turbo4.transformer_bytes, 12);
         assert_eq!(turbo4.overlay_bytes, 20);
@@ -1184,7 +1313,7 @@ mod tests {
             MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32),
         ] {
             r.acceleration = mode;
-            let f = selected_facts(&s, mode).unwrap();
+            let f = selected_facts(&s, mode, true).unwrap();
             let workspace = request_workspace_bytes(
                 request.width,
                 request.height,
@@ -1223,9 +1352,12 @@ mod tests {
             .unwrap(),
             off
         );
-        assert!(
-            selected_facts(&s, MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32)).is_err()
-        );
+        assert!(selected_facts(
+            &s,
+            MossImageAcceleration::Dmd(MossDmdPrecision::FullFp32),
+            true
+        )
+        .is_err());
         let adapter = tmp.path().join("custom.safetensors");
         let tensor = candle_gen::candle_core::Tensor::ones(
             (2, 3),
@@ -1250,11 +1382,11 @@ mod tests {
             pass_scales: None,
             moe_expert: None,
         }];
-        let adapted = selected_facts(&s, MossImageAcceleration::Off).unwrap();
+        let adapted = selected_facts(&s, MossImageAcceleration::Off, true).unwrap();
         assert_eq!(adapted.overlay_bytes, actual);
-        let footprint = footprint_sources(&s).unwrap();
+        let footprint = footprint_sources(&s, true).unwrap();
         assert_eq!(footprint.dit, adapted.transformer_bytes + actual);
-        let contract = contract_sources(MossImageVariant::Sft, &s).unwrap();
+        let contract = contract_sources(MossImageVariant::Sft, &s, true).unwrap();
         assert_eq!(contract.asset_facts.overlay_bytes, actual);
         assert_eq!(
             contract.asset_facts.base_bytes + contract.asset_facts.overlay_bytes,
