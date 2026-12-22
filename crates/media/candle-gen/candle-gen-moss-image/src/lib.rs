@@ -249,9 +249,18 @@ impl MossImageGenerator {
         budget: MemoryBudget,
     ) -> gen_core::Result<u64> {
         let peak = self.estimated_peak_bytes(request, inputs)?;
-        let state = candle_gen::lock_recover(&self.state);
+        self.incremental_demand(&candle_gen::lock_recover(&self.state), peak, budget)
+    }
+    /// `peak` less the weights this generator already holds, including an attached enhancer head.
+    /// The only residency credit: every estimate prices the whole request as if cold.
+    fn incremental_demand(
+        &self,
+        state: &State,
+        peak: u64,
+        budget: MemoryBudget,
+    ) -> gen_core::Result<u64> {
         Ok(peak.saturating_sub(
-            self.cached_resident_bytes(&state)?
+            self.cached_resident_bytes(state)?
                 .min(budget.committed_bytes),
         ))
     }
@@ -332,37 +341,6 @@ impl MossImageGenerator {
         MossImageVariant::from_provider_id(self.descriptor.id).expect("static descriptor")
     }
     /// Drain queued CUDA frees, so that the driver's free memory reflects what was dropped.
-    /// The bytes caption generation adds to this request's peak: the head (unless it is already
-    /// attached) and the decode workspace. A byte-level BPE token covers at least one byte, so the
-    /// chat text's byte length bounds its prompt tokens without tokenizing.
-    fn enhancer_bytes(
-        &self,
-        state: &State,
-        plan: Option<&enhancer::Plan>,
-        req: &GenerationRequest,
-        prompts: usize,
-    ) -> u64 {
-        let Some(enhancer::Plan::Generate(settings)) = plan else {
-            return 0;
-        };
-        let longest = if prompts > 1 {
-            req.prompt_batch.iter().map(String::len).max().unwrap_or(0)
-        } else {
-            req.prompt.len()
-        };
-        let chat = enhancer::chat_text(
-            settings.system_prompt.as_deref(),
-            &" ".repeat(longest),
-            settings.thinking,
-        )
-        .len() as u64;
-        enhancer::generation_bytes(
-            &self.sources.text_config,
-            chat,
-            settings.max_new_tokens as u64,
-            state.text.as_ref().is_some_and(Qwen35Model::has_lm_head),
-        )
-    }
     fn sync_device(&self) -> candle_gen::Result<()> {
         candle_gen::gen_core::exec_policy::ExecPolicy::synchronize(
             &candle_gen::exec_policy::CandleExecPolicy::new(self.device.clone()),
@@ -493,8 +471,8 @@ impl MossImageGenerator {
         }
         let images = inputs.validate(req, &r)?;
         checked_host_elements(req, images)?;
-        let prompt_count = req.prompt_batch.len().max(1);
-        let enhance = enhancer::plan(req, prompt_count)?;
+        let prompts = enhancer::request_prompts(req);
+        let enhance = enhancer::plan(req, prompts.len())?;
         if enhance.is_some() && (inputs.positive.is_some() || edit.is_some()) {
             return Err(gen_core::Error::Unsupported(
                 "MOSS prompt enhancement rewrites text prompts; it does not take supplied \
@@ -526,15 +504,9 @@ impl MossImageGenerator {
                     .transpose()?
                     .unwrap_or(0),
             )
-            .and_then(|peak| {
-                peak.checked_add(self.enhancer_bytes(state, enhance.as_ref(), req, prompt_count))
-            })
             .ok_or_else(|| gen_core::Error::Unsupported("MOSS edit peak overflow".into()))?;
         if let Some(context) = admission {
-            let demand = peak.saturating_sub(
-                self.cached_resident_bytes(state)?
-                    .min(context.budget.committed_bytes),
-            );
+            let demand = self.incremental_demand(state, peak, context.budget)?;
             if context.geometry.width != req.width
                 || context.geometry.height != req.height
                 || context.geometry.batch as usize != images
@@ -556,11 +528,6 @@ impl MossImageGenerator {
         if staged {
             release_then_sync(state.take_weights(), || self.sync_device())?;
         }
-        let prompts = if req.prompt_batch.is_empty() {
-            vec![req.prompt.clone()]
-        } else {
-            req.prompt_batch.clone()
-        };
         let need_text = needs_prompt_encoding(inputs, r.acceleration, r.guidance, nag.is_some());
         if need_text && state.text.is_none() {
             if staged {
@@ -582,7 +549,7 @@ impl MossImageGenerator {
                 let enhanced = enhancer::run(
                     &self.sources,
                     state.text.as_mut().expect("text loaded"),
-                    &prompts,
+                    prompts,
                     plan,
                     &req.cancel,
                     on_progress,
@@ -594,13 +561,13 @@ impl MossImageGenerator {
                 (enhanced.captions, Some(enhanced.receipt))
             }
             None => {
-                for prompt in &prompts {
+                for prompt in prompts {
                     candle_gen::execution::emit_prompt_enhancement(
                         &req.prompt_enhancement,
                         PromptEnhancementReport::absent(prompt),
                     );
                 }
-                (prompts, None)
+                (prompts.to_vec(), None)
             }
         };
         let encode = || -> candle_gen::Result<_> {

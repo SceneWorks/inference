@@ -825,6 +825,157 @@ fn dmd_header_validation_checks_finite_values_coverage_dtype_and_mutation() {
             .contains("nonfinite")
     );
 }
+/// A loaded text encoder of `synthetic_sources`' geometry, zero weights and no head.
+fn synthetic_text_encoder() -> Qwen35Model {
+    let cfg = synthetic_sources().text_config;
+    let n = |v: i32| v as usize;
+    let (h, inter) = (n(cfg.hidden_size), n(cfg.intermediate_size));
+    let (heads, head_dim) = (n(cfg.linear_num_value_heads), n(cfg.linear_value_head_dim));
+    let value = heads * head_dim;
+    let conv = 2 * n(cfg.linear_key_head_dim) * n(cfg.linear_num_key_heads) + value;
+    let mut map = std::collections::HashMap::new();
+    let mut put = |name: String, shape: &[usize]| {
+        map.insert(
+            format!("{MOSS_TEXT_ENCODER_PREFIX}.{name}"),
+            Tensor::zeros(shape, DType::F32, &Device::Cpu).unwrap(),
+        );
+    };
+    put("embed_tokens.weight".into(), &[n(cfg.vocab_size), h]);
+    put("norm.weight".into(), &[h]);
+    for i in 0..cfg.num_layers {
+        assert!(
+            cfg.is_linear(i),
+            "the synthetic config has linear layers only"
+        );
+        for (name, shape) in [
+            ("input_layernorm.weight", vec![h]),
+            ("post_attention_layernorm.weight", vec![h]),
+            ("mlp.gate_proj.weight", vec![inter, h]),
+            ("mlp.up_proj.weight", vec![inter, h]),
+            ("mlp.down_proj.weight", vec![h, inter]),
+            ("linear_attn.in_proj_qkv.weight", vec![conv, h]),
+            ("linear_attn.in_proj_z.weight", vec![value, h]),
+            ("linear_attn.in_proj_a.weight", vec![heads, h]),
+            ("linear_attn.in_proj_b.weight", vec![heads, h]),
+            (
+                "linear_attn.conv1d.weight",
+                vec![conv, 1, n(cfg.linear_conv_kernel_dim)],
+            ),
+            ("linear_attn.A_log", vec![heads]),
+            ("linear_attn.dt_bias", vec![heads]),
+            ("linear_attn.norm.weight", vec![head_dim]),
+            ("linear_attn.out_proj.weight", vec![h, value]),
+        ] {
+            put(format!("layers.{i}.{name}"), &shape);
+        }
+    }
+    Qwen35Model::from_weights_headless(
+        &candle_llm::primitives::Weights::from_map(map, Device::Cpu),
+        MOSS_TEXT_ENCODER_PREFIX,
+        cfg,
+    )
+    .unwrap()
+}
+fn enhanced_request(staged: bool) -> GenerationRequest {
+    GenerationRequest {
+        prompt: "a cat".into(),
+        enhance_prompt: true,
+        memory: Some(gen_core::GenerationMemory {
+            stage_residency: staged,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+#[test]
+fn static_loaded_and_runtime_admission_agree_on_an_enhanced_request() {
+    let generator = synthetic_generator();
+    let s = &generator.sources;
+    for staged in [false, true] {
+        let enhanced = enhanced_request(staged);
+        let plain = GenerationRequest {
+            enhance_prompt: false,
+            ..enhanced.clone()
+        };
+        let r = MossImageResolved::resolve(MossImageVariant::Sft, &enhanced).unwrap();
+        let runtime = memory_strategy::estimate(s, &r, &enhanced, 1, staged).unwrap();
+        let preload = memory_strategy::preload_estimate(s, &r, &enhanced, 1, staged).unwrap();
+        assert_eq!(preload.peak_bytes, runtime);
+        assert_eq!(
+            generator
+                .estimated_peak_bytes(&enhanced, MossImageAdvancedInputs::default())
+                .unwrap(),
+            runtime
+        );
+        let demand = enhancer::memory_demand(&s.text_config, &enhanced)
+            .unwrap()
+            .unwrap();
+        assert_eq!(demand.head, 32 * 4096 * 2);
+        let bare = memory_strategy::preload_estimate(s, &r, &plain, 1, staged).unwrap();
+        assert_eq!(
+            preload.asset_facts.conditioning_bytes,
+            bare.asset_facts.conditioning_bytes + demand.head
+        );
+        if !staged {
+            // The render holds the head too, so the resident peak grows by exactly the head.
+            assert_eq!(runtime, bare.peak_bytes + demand.head);
+        }
+        // A budget long enough to outgrow the render shows in every estimate.
+        let long = GenerationRequest {
+            enhance_max_tokens: Some(MOSS_PROMPT_ENHANCER_MAX_TOKENS_LIMIT),
+            prompt_batch: vec!["a long prompt ".repeat(20_000)],
+            ..enhanced.clone()
+        };
+        let long = memory_strategy::preload_estimate(s, &r, &long, 1, staged).unwrap();
+        assert!(long.workspace_bytes > preload.workspace_bytes);
+        assert!(long.peak_bytes > preload.peak_bytes);
+    }
+}
+#[test]
+fn a_warm_enhancer_head_is_credited_once_and_priced_again_when_staging() {
+    let generator = synthetic_generator();
+    let resident = enhanced_request(false);
+    let budget = MemoryBudget {
+        total_bytes: u64::MAX / 2,
+        committed_bytes: u64::MAX / 4,
+        reclaimable_bytes: 0,
+        reserved_headroom_bytes: 0,
+    };
+    let peak = |req: &GenerationRequest| {
+        generator
+            .estimated_peak_bytes(req, MossImageAdvancedInputs::default())
+            .unwrap()
+    };
+    let demand = |req: &GenerationRequest| {
+        generator
+            .estimated_incremental_peak_bytes(req, MossImageAdvancedInputs::default(), budget)
+            .unwrap()
+    };
+    let cold = peak(&resident);
+    assert_eq!(demand(&resident), cold);
+
+    // What the first enhanced request leaves behind: the encoder with its head attached.
+    let mut text = synthetic_text_encoder();
+    let body = text.weight_census().total().resident_bytes;
+    text.attach_lm_head(Tensor::zeros((32, 4096), DType::F32, &Device::Cpu).unwrap())
+        .unwrap();
+    let held = text.weight_census().total().resident_bytes;
+    let head = held - body;
+    assert!(head > 0, "the census counts the attached head");
+    candle_gen::lock_recover(&generator.state).text = Some(text);
+
+    // The second enhanced request has the same peak, less everything held, the head once.
+    assert_eq!(peak(&resident), cold);
+    assert_eq!(demand(&resident), cold - held);
+
+    // Staging drops the warm weights and loads them again: the peak still carries the head.
+    let staged = enhanced_request(true);
+    let staged_peak = peak(&staged);
+    assert_eq!(demand(&staged), staged_peak - held);
+    candle_gen::lock_recover(&generator.state).text = None;
+    assert_eq!(peak(&staged), staged_peak);
+    assert_eq!(demand(&staged), staged_peak);
+}
 #[test]
 fn architecture_facts_and_structural_cost_scale_batch_context_and_guidance() {
     let s = synthetic_sources();

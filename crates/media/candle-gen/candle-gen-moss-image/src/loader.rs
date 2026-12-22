@@ -770,6 +770,12 @@ impl Sources {
         crate::transformer::check_cancel(cancel)?;
         let tensor = candle_gen::candle_core::safetensors::SliceSafetensors::new(&bytes)?
             .load(PROMPT_ENHANCER_HEAD_TENSOR, device)?;
+        #[cfg(feature = "model-inference-proof")]
+        candle_gen::gen_core::model_input_proof::record_reader_paths(
+            "candle-gen-moss-image::loader::enhancer_head_weight",
+            candle_gen::gen_core::model_input_proof::InputRole::ModelWeights,
+            &[head.pin.canonical_target_path()],
+        );
         let dtype = if device.is_cpu() {
             DType::F32
         } else {

@@ -111,43 +111,75 @@ pub(crate) fn plan(req: &GenerationRequest, prompts: usize) -> gen_core::Result<
     })))
 }
 
-/// The bytes a generating request adds on top of the encoder: the attached head (unless it is
-/// already resident) and the decode workspace — the static KV cache for the chat prompt plus the
-/// budget, and the logits rows. The recurrent Gated DeltaNet states are fixed-size and small next
-/// to these; the slack covers them and the step temporaries.
-pub(crate) fn generation_bytes(
+/// What generating captions adds to a request's structural peak. `head` is a weight of the
+/// conditioning component: it stays attached for the whole request, and past it on a resident
+/// encoder, so it is priced whether or not it is already loaded, and the residency credit is the
+/// only place a warm head is subtracted. `workspace` is live only while the captions decode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MemoryDemand {
+    pub head: u64,
+    pub workspace: u64,
+}
+
+/// The texts a request conditions on, in prompt order: the batch whenever there is one, however
+/// short. Execution and [`memory_demand`] both read them here.
+pub(crate) fn request_prompts(req: &GenerationRequest) -> &[String] {
+    if req.prompt_batch.is_empty() {
+        std::slice::from_ref(&req.prompt)
+    } else {
+        &req.prompt_batch
+    }
+}
+
+/// The enhancer's memory for `req`, or `None` when it generates no caption. Reads no weights. A
+/// byte-level BPE token covers at least one byte, so the chat text's byte length bounds its prompt
+/// tokens without tokenizing. Prompts decode one at a time, so the longest sets the workspace.
+pub(crate) fn memory_demand(
     text: &Qwen35Config,
-    prompt_tokens: u64,
-    max_new_tokens: u64,
-    head_resident: bool,
-) -> u64 {
+    req: &GenerationRequest,
+) -> gen_core::Result<Option<MemoryDemand>> {
+    let prompts = request_prompts(req);
+    let Some(Plan::Generate(settings)) = plan(req, prompts.len())? else {
+        return Ok(None);
+    };
+    let template = chat_text(settings.system_prompt.as_deref(), "", settings.thinking).len();
+    let longest = prompts.iter().map(String::len).max().unwrap_or(0);
     let full_layers = (0..text.num_layers).filter(|&i| !text.is_linear(i)).count() as u64;
-    workspace_bytes(
+    Ok(Some(generation_demand(
         text.vocab_size.max(0) as u64,
         text.hidden_size.max(0) as u64,
         full_layers,
         (text.num_kv_heads.max(0) as u64) * (text.head_dim.max(0) as u64),
-        prompt_tokens.saturating_add(max_new_tokens),
-        head_resident,
-    )
+        (template as u64).saturating_add(longest as u64),
+        u64::from(settings.max_new_tokens),
+    )))
 }
 
-fn workspace_bytes(
+/// The head and everything here is BF16, the encoder's compute dtype on an accelerator.
+fn generation_demand(
     vocab: u64,
     hidden: u64,
     full_layers: u64,
     kv_width: u64,
-    positions: u64,
-    head_resident: bool,
-) -> u64 {
-    let head = if head_resident { 0 } else { vocab * hidden * 2 };
-    // K and V, bf16, per full-attention layer and position.
-    let kv = (full_layers * 2 * kv_width * 2).saturating_mul(positions);
+    prompt_tokens: u64,
+    max_new_tokens: u64,
+) -> MemoryDemand {
+    // K and V per full-attention layer and position, allocated once for the prompt and budget.
+    let kv = (full_layers * 2 * kv_width * 2)
+        .saturating_mul(prompt_tokens.saturating_add(max_new_tokens));
+    // The prompt runs through the encoder's own body, so its activations take the same per-token
+    // envelope as `memory_strategy`'s text workspace, at this dtype's width.
+    let prefill = prompt_tokens.saturating_mul(hidden * 2 * 32);
     // Logits in the compute dtype and as the host sampler's f32 row, twice for the step outputs.
     let logits = vocab * (2 + 4) * 2;
-    head.saturating_add(kv)
-        .saturating_add(logits)
-        .saturating_add(256 << 20)
+    MemoryDemand {
+        head: vocab * hidden * 2,
+        // The slack covers the fixed-size Gated DeltaNet states and the step temporaries.
+        workspace: kv
+            .saturating_add(prefill)
+            .saturating_add(logits)
+            .saturating_add(256 << 20),
+    }
 }
 
 /// The chat prompt ComfyUI's `TextGenerate` sends a Qwen3.5 with `use_default_template`: an
@@ -554,12 +586,52 @@ mod tests {
     }
 
     #[test]
-    fn generation_bytes_price_head_kv_and_logits() {
+    fn generation_demand_prices_head_kv_prefill_and_logits() {
         // Qwen3.5-9B: 8 full-attention layers, 4 KV heads x 256.
-        let resident = workspace_bytes(248_320, 4096, 8, 4 * 256, 500 + 4096, true);
-        let cold = workspace_bytes(248_320, 4096, 8, 4 * 256, 500 + 4096, false);
-        assert_eq!(cold - resident, 248_320 * 4096 * 2);
+        let demand = generation_demand(248_320, 4096, 8, 4 * 256, 500, 4096);
+        assert_eq!(demand.head, 248_320 * 4096 * 2);
         let kv = 8 * 2 * 4 * 256 * 2 * (500 + 4096);
-        assert_eq!(resident, kv + 248_320 * 6 * 2 + (256 << 20));
+        let prefill = 500 * 4096 * 2 * 32;
+        assert_eq!(
+            demand.workspace,
+            kv + prefill + 248_320 * 6 * 2 + (256 << 20)
+        );
+    }
+
+    #[test]
+    fn memory_demand_measures_the_prompts_that_run() {
+        let text = crate::tests::synthetic_sources().text_config;
+        let demand = |prompt: &str, batch: &[&str]| {
+            let req = GenerationRequest {
+                prompt: prompt.into(),
+                prompt_batch: batch.iter().map(|p| (*p).into()).collect(),
+                ..request(true, None)
+            };
+            memory_demand(&text, &req).unwrap().unwrap()
+        };
+        let long = "a long prompt ".repeat(100);
+        // A one-entry batch replaces the prompt, so it sets the size in both directions.
+        assert_eq!(demand("", &[&long]), demand(&long, &[]));
+        assert_eq!(demand(&long, &["a cat"]), demand("a cat", &[]));
+        assert!(demand("", &[&long]).workspace > demand("", &["a cat"]).workspace);
+        assert_eq!(demand("", &["a cat", &long]), demand(&long, &[]));
+    }
+
+    #[test]
+    fn only_a_generating_request_has_memory_demand() {
+        let text = crate::tests::synthetic_sources().text_config;
+        assert_eq!(memory_demand(&text, &request(false, None)).unwrap(), None);
+        let recorded = request(
+            true,
+            Some(MossPromptEnhancer {
+                captions: vec!["A long caption.".into()],
+                ..Default::default()
+            }),
+        );
+        assert_eq!(memory_demand(&text, &recorded).unwrap(), None);
+        // An invalid plan refuses at admission instead of being priced as no enhancement.
+        assert!(
+            memory_demand(&text, &request(false, Some(MossPromptEnhancer::default()))).is_err()
+        );
     }
 }
