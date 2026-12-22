@@ -47,6 +47,7 @@
 
 use std::collections::HashMap;
 
+use core_llm::glimmer;
 use core_llm::{
     CancelFlag, ComputePrecision, EncoderLoadOptions, TapCombine, TapMaskMode, TapPolicy, TapSlot,
 };
@@ -1390,6 +1391,13 @@ impl CausalLm {
 
     /// A fresh contiguous KV cache sized for this model.
     pub fn new_cache(&self) -> ContiguousKvCache {
+        if self.cfg.architecture == Architecture::Glimmer {
+            return ContiguousKvCache::with_windows(
+                (0..self.loaded_layers())
+                    .map(|i| self.cfg.layer_sliding_window(i))
+                    .collect(),
+            );
+        }
         ContiguousKvCache::new(self.loaded_layers())
     }
 
@@ -1570,6 +1578,9 @@ impl CausalLm {
     /// Embed token ids `[batch, seq]` → `[batch, seq, hidden]` (bf16). Gemma scales by √hidden.
     pub fn embed(&self, input_ids: &Array) -> Result<Array> {
         let e = self.embed_raw(input_ids)?;
+        if self.cfg.architecture == Architecture::Glimmer {
+            return rms_norm_unscaled(&e, self.cfg.rms_norm_eps);
+        }
         match self.embed_scale {
             Some(s) => Ok(multiply(&e, &Array::from_f32(s).as_dtype(e.dtype())?)?),
             None => Ok(e),
@@ -1625,6 +1636,29 @@ impl CausalLm {
         cache: &mut dyn KvCache,
         offset: i32,
     ) -> Result<Array> {
+        if self.cfg.architecture == Architecture::Glimmer {
+            use crate::models::qwen35::qwen4;
+            let n = input_ids.shape()[1];
+            glimmer::check_positions(offset as usize, n as usize)
+                .map_err(|e| Error::Config(e.to_string()))?;
+            // Slice before embedding so even a million-token prompt never constructs
+            // a prompt-length hidden state.
+            if n > qwen4::prefill_tokens() {
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                use mlx_rs::ops::indexing::TryIndexOp as _;
+                for piece in qwen4::prefill_pieces(n) {
+                    let x = self.embed(&input_ids.try_index((.., piece.clone()))?)?;
+                    let ropes = self.stack_rope(piece.end - piece.start, offset + piece.start)?;
+                    if piece.end == n {
+                        return self.forward_to_last_logits(&x, cache, &ropes, AttnMask::Causal);
+                    }
+                    let h = self.run_decoder_stack(&x, cache, &ropes, AttnMask::Causal)?;
+                    mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&h)?;
+                    drop(h);
+                    qwen4::between_pieces()?;
+                }
+            }
+        }
         let embeds = self.embed(input_ids)?;
         self.decode_logits_from_embeds(&embeds, cache, offset)
     }
@@ -3471,6 +3505,14 @@ impl CausalLm {
         } else {
             lm_head.forward(&normed)?
         };
+        let logits = if self.cfg.architecture == Architecture::Glimmer {
+            multiply(
+                &logits.as_dtype(Dtype::Float32)?,
+                Array::from_f32(glimmer::OUTPUT_MULTIPLIER as f32),
+            )?
+        } else {
+            logits
+        };
         let logits = match self.final_softcap {
             // Soft-cap in f32 for precision (the cap denominator matters near the extremes).
             Some(c) => soft_cap(&logits.as_dtype(Dtype::Float32)?, c)?,
@@ -3613,7 +3655,9 @@ fn resolve_checkpoint_layout_from_keys(
     } else {
         let gemma4_nested =
             cfg.architecture.is_gemma4() && has_key("model.language_model.embed_tokens.weight");
-        let vlm_nested = cfg.architecture.is_qwen3_vl() || gemma4_nested;
+        let vlm_nested = cfg.architecture.is_qwen3_vl()
+            || cfg.architecture == Architecture::Glimmer
+            || gemma4_nested;
         let root = if vlm_nested {
             "model.language_model".to_string()
         } else {
@@ -3722,6 +3766,9 @@ impl crate::decode::Decode for CausalLm {
         // Every decoder now crosses the experimental cache factory before its first mutation.
         // The explicit override remains off by default, so this returns the identical established
         // contiguous cache while preserving a single, testable future selection seam.
+        if self.cfg.architecture == Architecture::Glimmer {
+            return Box::new(self.new_cache());
+        }
         select_decoder_cache(PackedCacheRequest::disabled(self.loaded_layers())).into_cache()
     }
 
@@ -3902,6 +3949,7 @@ pub(crate) struct LlamaLayer {
     attn: Attention,
     ffn: Ffn,
     eps: f32,
+    post_eps: f32,
     /// Gemma 4's `layer_scalar` `[1]` buffer, multiplying the block output **after** both residual
     /// adds. `None` ⇒ no scaling (every architecture before Gemma 4).
     layer_scalar: Option<Array>,
@@ -3932,6 +3980,9 @@ impl LlamaLayer {
                         }
                     }
                     QkvWeights::Fused(qkv) => q_proj(qkv)?,
+                }
+                if let Some(gate) = &mut a.glimmer_gate {
+                    q_proj(gate)?;
                 }
                 q_proj(&mut a.o)?;
             }
@@ -4003,6 +4054,9 @@ impl LlamaLayer {
                     }
                     QkvWeights::Fused(qkv) => f(qkv),
                 }
+                if let Some(gate) = &a.glimmer_gate {
+                    f(gate);
+                }
                 f(&a.o);
             }
             Attention::Mla(a) => {
@@ -4037,6 +4091,9 @@ impl LlamaLayer {
                         }
                     }
                     QkvWeights::Fused(qkv) => qkv.push_arrays(&mut out),
+                }
+                if let Some(gate) = &a.glimmer_gate {
+                    gate.push_arrays(&mut out);
                 }
                 a.o.push_arrays(&mut out);
                 out.extend(a.q_norm.iter().cloned());
@@ -4111,7 +4168,7 @@ impl LlamaLayer {
         capture_gemma4: bool,
     ) -> Result<(Array, Option<Gemma4LayerTrace>)> {
         let (cos, sin) = ropes.get(self.rope_slot);
-        let normed = rms_norm(x, &self.input_ln, self.eps)?;
+        let normed = self.block_norm(x, &self.input_ln, self.eps)?;
         let attn = self
             .attn
             .forward(&normed, cos, sin, mask, narrowing, cache, layer_idx, shared)?;
@@ -4126,12 +4183,22 @@ impl LlamaLayer {
         layer_idx: usize,
     ) -> Result<Array> {
         let (cos, sin) = ropes.get(self.rope_slot);
-        let normed = rms_norm(x, &self.input_ln, self.eps)?;
+        let normed = self.block_norm(x, &self.input_ln, self.eps)?;
         let attn = self
             .attn
             .forward_per_seq(&normed, cos, sin, caches, layer_idx)?;
         let (out, _) = self.combine_ffn_inner(x, &attn, false)?;
         Ok(out)
+    }
+
+    /// Glimmer stores the four (1 + weight) scales in FP32. Round only
+    /// after the multiply so the residual stream remains BF16.
+    fn block_norm(&self, x: &Array, weight: &Array, eps: f32) -> Result<Array> {
+        if matches!(&self.attn,Attention::Gqa(a) if a.glimmer_gate.is_some()) {
+            Ok(mlx_layers::norm::rms_norm_f32(x, weight, eps)?)
+        } else {
+            rms_norm(x, weight, eps)
+        }
     }
 
     /// The residual + MLP half shared by both forwards: the Llama pre-norm, or the 4-norm sandwich
@@ -4148,7 +4215,7 @@ impl LlamaLayer {
         let mut trace: Option<Gemma4LayerTrace> = None;
         let out = match (&self.pre_ff_ln, &self.post_ff_ln, &self.ffn) {
             (Some(pre_ff), Some(post_ff), Ffn::Gemma4Moe(g4)) => {
-                let attn = rms_norm(attn, &self.post_ln, self.eps)?;
+                let attn = rms_norm(attn, &self.post_ln, self.post_eps)?;
                 let r = add(x, &attn)?;
                 let h1 = rms_norm(
                     &g4.dense.forward(&rms_norm(&r, pre_ff, self.eps)?)?,
@@ -4182,10 +4249,10 @@ impl LlamaLayer {
             // Sandwich (Gemma-2 / GLM-4 / Gemma 4 dense): post-norm the attention and MLP outputs
             // before each add.
             (Some(pre_ff), Some(post_ff), _) => {
-                let attn = rms_norm(attn, &self.post_ln, self.eps)?;
+                let attn = self.block_norm(attn, &self.post_ln, self.post_eps)?;
                 let h = add(x, &attn)?;
-                let ffn = self.ffn.forward(&rms_norm(&h, pre_ff, self.eps)?)?;
-                let ffn = rms_norm(&ffn, post_ff, self.eps)?;
+                let ffn = self.ffn.forward(&self.block_norm(&h, pre_ff, self.eps)?)?;
+                let ffn = self.block_norm(&ffn, post_ff, self.post_eps)?;
                 add(&h, &ffn)?
             }
             // Llama pre-norm: `post_ln` is the MLP pre-norm.
@@ -4324,6 +4391,8 @@ enum QkvWeights {
 #[derive(Debug)]
 struct LlamaAttention {
     qkv: QkvWeights,
+    /// Muse gates the attended channels with the normalized block input.
+    glimmer_gate: Option<Box<Projection>>,
     o: Projection,
     q_norm: Option<Array>,
     /// `None` for an architecture without q/k norm, and for a KV-sharing tail layer (which
@@ -4387,7 +4456,22 @@ impl LlamaAttention {
         if let Some(qn) = &self.q_norm {
             q = rms_norm(&q, qn, self.eps)?;
         }
-        Ok(apply_rope(&q, cos, sin, self.rope_interleaved)?.transpose_axes(&[0, 2, 1, 3])?)
+        if self.glimmer_gate.is_some() {
+            q = rms_norm_unscaled(&q, self.eps)?;
+            q = multiply(
+                q.as_dtype(Dtype::Float32)?,
+                Array::from_f32(glimmer::QK_SCALE_FACTOR as f32),
+            )?
+            .as_dtype(raw_q.dtype())?;
+        }
+        self.rotate(&q, cos, sin)
+    }
+
+    fn rotate(&self, x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
+        if self.glimmer_gate.is_some() && self.sliding_window.is_none() {
+            return Ok(x.transpose_axes(&[0, 2, 1, 3])?);
+        }
+        Ok(apply_rope(x, cos, sin, self.rope_interleaved)?.transpose_axes(&[0, 2, 1, 3])?)
     }
 
     /// **The K and V paths diverge before the first norm.** V is built from the *raw* projection
@@ -4412,7 +4496,10 @@ impl LlamaAttention {
             k = rms_norm(&k, kn, self.eps)?;
         }
 
-        let k = apply_rope(&k, cos, sin, self.rope_interleaved)?.transpose_axes(&[0, 2, 1, 3])?;
+        if self.glimmer_gate.is_some() {
+            k = rms_norm_unscaled(&k, self.eps)?;
+        }
+        let k = self.rotate(&k, cos, sin)?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
         Ok((k, v))
     }
@@ -4504,7 +4591,17 @@ impl LlamaAttention {
                     } else {
                         sliding_causal_mask(q_len, k_len, window)?
                     };
-                    let combined = add(a, &band)?;
+                    // A bounded cache exposes a suffix of the absolute mask.
+                    use mlx_rs::ops::indexing::TryIndexOp as _;
+                    let cols = a.shape().last().copied().unwrap_or(0);
+                    let cropped;
+                    let slice = if self.glimmer_gate.is_some() && cols > k_len {
+                        cropped = a.try_index((mlx_rs::ops::indexing::Ellipsis, cols - k_len..))?;
+                        &cropped
+                    } else {
+                        a
+                    };
+                    let combined = add(slice, &band)?;
                     *buf = Some(combined.as_dtype(a.dtype())?);
                     match buf.as_ref() {
                         Some(m) => AttnMask::Additive(m),
@@ -4547,12 +4644,18 @@ impl LlamaAttention {
     }
 
     /// Project the attended output `[b, heads, s, head_dim]` back to `[b, s, hidden]` through `o`.
-    fn output(&self, attn: &Array) -> Result<Array> {
+    fn output(&self, attn: &Array, x: &Array) -> Result<Array> {
         let sh = attn.shape(); // [b, heads, s, head_dim]
         let (b, s) = (sh[0], sh[2]);
         let merged =
             attn.transpose_axes(&[0, 2, 1, 3])?
                 .reshape(&[b, s, self.num_heads * self.head_dim])?;
+        let merged = if let Some(gate) = &self.glimmer_gate {
+            let g = self.proj_forward(gate, x)?;
+            multiply(&merged, crate::primitives::nn::sigmoid_fp32(&g)?)?
+        } else {
+            merged
+        };
         self.proj_forward(&self.o, &merged)
     }
 
@@ -4594,7 +4697,7 @@ impl LlamaAttention {
                                 self.scale,
                                 self.stores_kv,
                             )? {
-                                return self.output(&out);
+                                return self.output(&out, x);
                             }
                         } else if let Some(softcap) = self.softcap {
                             let reason = format!(
@@ -4631,7 +4734,7 @@ impl LlamaAttention {
         // GQA-shaped K/V go straight to the fused kernel (native GQA); Gemma-2's score soft-cap forces
         // the eager path. `sdpa_capped` dispatches on `softcap` + head dims.
         let out = sdpa_capped(&q, &k_all, &v_all, self.scale, self.softcap, mask)?;
-        self.output(&out)
+        self.output(&out, x)
     }
 
     pub(crate) fn forward_per_seq(
@@ -4749,7 +4852,7 @@ impl LlamaAttention {
             .collect::<Result<Vec<_>>>()?;
         let refs: Vec<&Array> = outs.iter().collect();
         let out = concatenate_axis(&refs, 0)?; // [b, heads, s, head_dim]
-        self.output(&out)
+        self.output(&out, x)
     }
 }
 
@@ -5267,11 +5370,14 @@ impl LayerPlan {
         // **Gemma-2 / Gemma-3** norms are `(1 + weight)`; fold the +1 into the stored weight so the
         // standard `rms_norm` applies it. (Llama / Qwen3 / Qwen3-VL / Qwen2.5-VL / GLM-4 / ChatGLM3
         // and Gemma 4 norm weights are standard RMSNorm — used verbatim.)
+        let glimmer = cfg.architecture == Architecture::Glimmer;
         let norm_offset = cfg.architecture.norm_unit_offset();
         let gemma = cfg.architecture.is_gemma();
         let norm_w = |key: String| -> Result<Array> {
             let t = req_compute(key)?;
-            if norm_offset {
+            if glimmer {
+                Ok(add(t.as_dtype(Dtype::Float32)?, Array::from_f32(1.))?)
+            } else if norm_offset {
                 Ok(add(&t, &Array::from_f32(1.0).as_dtype(t.dtype())?)?)
             } else {
                 Ok(t)
@@ -5312,6 +5418,7 @@ impl LayerPlan {
             let o = proj_b(lp("self_attention.dense.weight"), Some(qd))?;
             Attention::Gqa(LlamaAttention {
                 qkv,
+                glimmer_gate: None,
                 o,
                 q_norm: None,
                 k_norm: None,
@@ -5377,6 +5484,10 @@ impl LayerPlan {
             };
             Attention::Gqa(LlamaAttention {
                 qkv,
+                glimmer_gate: glimmer
+                    .then(|| proj_b(lp("self_attn.gate_proj.weight"), Some(cfg.hidden_size)))
+                    .transpose()?
+                    .map(Box::new),
                 o: proj_b(lp("self_attn.o_proj.weight"), Some(qd))?,
                 q_norm,
                 k_norm,
@@ -5587,6 +5698,11 @@ impl LayerPlan {
             attn,
             ffn,
             eps,
+            post_eps: if glimmer {
+                glimmer::POST_NORM_EPS as f32
+            } else {
+                eps
+            },
             layer_scalar,
             rope_slot,
         })

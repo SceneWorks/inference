@@ -132,6 +132,7 @@ pub(crate) fn layer_index_of(key: &str) -> Option<usize> {
         || key.starts_with("vision_model.")
         || key.starts_with("visual.")
         || key.starts_with("model.visual.")
+        || key.starts_with("model.vision_tower.")
         || key.starts_with("model.image_encoder.")
         || key.starts_with("model.vision_embedder.")
         || key.starts_with("model.audio_embedder.")
@@ -999,6 +1000,10 @@ mod tests {
             Some(7)
         );
         assert_eq!(layer_index_of("mtp.layers.0.self_attn.q_proj.weight"), None);
+        assert_eq!(
+            layer_index_of("model.vision_tower.layers.0.attn.q_proj.weight"),
+            None
+        );
         assert_eq!(
             layer_index_of("vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight"),
             None

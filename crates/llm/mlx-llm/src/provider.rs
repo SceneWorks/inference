@@ -71,6 +71,9 @@ use crate::prism::PrismMlxPack;
 use mlx_rs::ops::concatenate_axis;
 use mlx_rs::{Array, Dtype};
 
+mod glimmer;
+#[cfg(test)]
+mod glimmer_proof;
 #[cfg(feature = "model-inference-proof")]
 mod sensenova_proof;
 mod sequence_logits;
@@ -1516,6 +1519,7 @@ pub struct LlamaProvider {
     /// `model.embed_vision.*`), present iff this is a [`Architecture::Gemma4`] checkpoint that
     /// ships them (SW-7406).
     gemma4_vision: Option<crate::models::Gemma4VisionTower>,
+    glimmer: Option<Box<glimmer::Runtime>>,
     /// Campaign-only prefix cache; ordinary serving never consults this state.
     #[cfg_attr(not(feature = "campaign"), allow(dead_code))]
     campaign_prefix_cache: RefCell<Option<crate::decode::PrefixCache>>,
@@ -3208,11 +3212,26 @@ impl LlamaProvider {
             }
         }
         let stop_tokens = eos_token_ids(dir);
-        let resolved_template = resolve_chat_template(dir, arch, qwen4.as_ref());
+        let glimmer = (arch == Architecture::Glimmer)
+            .then(|| glimmer::Runtime::load(dir, &cfg_value, &weights))
+            .transpose()?;
+        let resolved_template = if let Some(runtime) = &glimmer {
+            ResolvedChatTemplate {
+                template: Box::new(runtime.chat.clone()),
+                supports_thinking: false,
+                supports_reasoning_effort: true,
+                supports_preserve_thinking: false,
+                supports_tools: true,
+                tool_call_format: None,
+                thinking_markers: DEFAULT_THINKING_MARKERS,
+            }
+        } else {
+            resolve_chat_template(dir, arch, qwen4.as_ref())
+        };
         descriptor.capabilities.supports_thinking = resolved_template.supports_thinking;
         descriptor.capabilities.supports_reasoning_effort =
             resolved_template.supports_reasoning_effort;
-        if resolved_template.supports_reasoning_effort {
+        if resolved_template.supports_reasoning_effort && glimmer.is_none() {
             descriptor.capabilities.reasoning_efforts = if is_prism {
                 vec![ReasoningEffort::XHigh, ReasoningEffort::Medium]
             } else {
@@ -3276,6 +3295,7 @@ impl LlamaProvider {
             vision,
             gemma4,
             gemma4_vision,
+            glimmer,
             campaign_prefix_cache: RefCell::new(None),
             execution_fence: LlamaProvider::new_execution_fence(),
             campaign_template_date: None,
@@ -3414,6 +3434,7 @@ impl LlamaProvider {
             vision,
             gemma4: None,
             gemma4_vision: None,
+            glimmer: None,
             campaign_prefix_cache: RefCell::new(None),
             execution_fence: LlamaProvider::new_execution_fence(),
             campaign_template_date: None,
@@ -3576,6 +3597,7 @@ impl LlamaProvider {
             vision: None,
             gemma4: None,
             gemma4_vision: None,
+            glimmer: None,
             campaign_prefix_cache: RefCell::new(None),
             execution_fence: LlamaProvider::new_execution_fence(),
             campaign_template_date: None,
@@ -4275,7 +4297,9 @@ fn load_provider_tokenizer(
     arch: Architecture,
     qwen4: Option<&Qwen4Moe>,
 ) -> CoreResult<Tokenizer> {
-    if qwen4.is_some() {
+    if arch == Architecture::Glimmer {
+        core_llm::glimmer::load_tokenizer(dir)
+    } else if qwen4.is_some() {
         core_llm::qwen4::load_tokenizer(dir)
     } else if arch == Architecture::Gemma4 {
         core_llm::gemma4::load_tokenizer(dir)
@@ -5113,6 +5137,9 @@ impl LlamaProvider {
         match &self.model {
             Decoder::Causal(_) => {
                 let spec = req.speculative_or(self.speculative_default);
+                if self.glimmer.is_some() {
+                    return spec == core_llm::Speculative::Off;
+                }
                 let spec_ok = spec == core_llm::Speculative::Off
                     || (self.has_gemma4_assistant()
                         && matches!(
@@ -5851,7 +5878,9 @@ impl LlamaProvider {
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
-        struct AdmittedCausalSlot {
+        struct AdmittedCausalSlot<'a> {
+            media: Vec<core_llm::glimmer::Media<'a>>,
+            stream: Option<core_llm::glimmer::ReplyStream<'a>>,
             orig_index: usize,
             opens_thinking: bool,
             prompt_ids: Vec<i32>,
@@ -5859,14 +5888,14 @@ impl LlamaProvider {
             multimodal: bool,
         }
         let mut results = Vec::new();
-        let mut admitted: Vec<AdmittedCausalSlot> = Vec::new();
+        let mut admitted: Vec<AdmittedCausalSlot<'_>> = Vec::new();
         let available = core_llm::operational_memory_override().and_then(|operational| {
             core_llm::effective_memory_budget(core_llm::available_host_memory_bytes(), operational)
         });
         let mut required_total = 0_u64;
         for &i in indices {
             let req = &reqs[i];
-            let prepared = (|| -> CoreResult<Option<AdmittedCausalSlot>> {
+            let prepared = (|| -> CoreResult<Option<AdmittedCausalSlot<'_>>> {
                 self.validate(req)?;
                 if req.cancel.is_cancelled() {
                     return Err(CoreError::Canceled);
@@ -5878,29 +5907,67 @@ impl LlamaProvider {
                     } else {
                         (Vec::new(), Vec::new())
                     };
-                let multimodal =
-                    self.gemma4_vision.is_some() && (!images.is_empty() || !videos.is_empty());
-                let msgs = self.vision_messages(&req.messages, &videos, false)?;
-                let (_prompt, prompt_ids, opens_thinking) =
-                    self.render_prompt_with_segments(req, &msgs)?;
-                let (admitted_prompt, vision_ws) = if multimodal {
-                    self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?
-                } else {
-                    (prompt_ids.len(), 0)
-                };
+                let mut media = Vec::new();
+                let mut stream = None;
+                let (prompt_ids, opens_thinking, admitted_prompt, vision_ws, multimodal) =
+                    if let Some(runtime) = &self.glimmer {
+                        let p = runtime.chat.encode(req, &self.tokenizer)?;
+                        stream = Some(core_llm::glimmer::ReplyStream::new(
+                            &self.tokenizer,
+                            req,
+                            req.constraint.as_ref().map(|_| self.constraint_table()),
+                        )?);
+                        media = p.media;
+                        (
+                            p.ids.iter().map(|&id| id as i32).collect(),
+                            false,
+                            p.ids.len(),
+                            glimmer::vision_workspace(&media)?,
+                            !media.is_empty(),
+                        )
+                    } else {
+                        let multimodal = self.gemma4_vision.is_some()
+                            && (!images.is_empty() || !videos.is_empty());
+                        let msgs = self.vision_messages(&req.messages, &videos, false)?;
+                        let (_prompt, prompt_ids, opens_thinking) =
+                            self.render_prompt_with_segments(req, &msgs)?;
+                        let (admitted_prompt, vision_ws) = if multimodal {
+                            self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?
+                        } else {
+                            (prompt_ids.len(), 0)
+                        };
+                        (
+                            prompt_ids,
+                            opens_thinking,
+                            admitted_prompt,
+                            vision_ws,
+                            multimodal,
+                        )
+                    };
                 let vision_workspace = vision_ws
                     .checked_add(request_media_workspace_bytes(&req.messages)?)
                     .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
                 let max_context = self.descriptor.capabilities.max_context_tokens;
                 validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
-                let required = estimate_mlx_request_bytes(
-                    admitted_prompt,
-                    req.max_new_tokens,
-                    self.model.memory_geometry(),
-                    vision_workspace,
-                    0,
-                    self.model.workspace_contract(),
-                )
+                let required = if self.glimmer.is_some() {
+                    glimmer::request_bytes(
+                        model.config(),
+                        admitted_prompt,
+                        req.max_new_tokens,
+                        self.model.memory_geometry(),
+                        vision_workspace,
+                        0,
+                    )
+                } else {
+                    estimate_mlx_request_bytes(
+                        admitted_prompt,
+                        req.max_new_tokens,
+                        self.model.memory_geometry(),
+                        vision_workspace,
+                        0,
+                        self.model.workspace_contract(),
+                    )
+                }
                 .ok_or_else(|| {
                     CoreError::InvalidRequest("request memory estimate overflow".into())
                 })?;
@@ -5922,6 +5989,8 @@ impl LlamaProvider {
                 required_total = total;
                 Ok(Some(AdmittedCausalSlot {
                     orig_index: i,
+                    media,
+                    stream,
                     opens_thinking,
                     prompt_ids,
                     admitted_prompt,
@@ -5973,7 +6042,24 @@ impl LlamaProvider {
                     .unwrap_or_else(crate::decode::stream::default_seed)
             })
             .collect::<Vec<_>>();
-        let any_multimodal = admitted.iter().any(|s| s.multimodal);
+        let mut streams = admitted
+            .iter_mut()
+            .map(|s| s.stream.take())
+            .collect::<Vec<_>>();
+        let mut masks = admitted
+            .iter()
+            .map(|s| {
+                let req = &reqs[s.orig_index];
+                req.constraint.as_ref().map(|_| {
+                    core_llm::glimmer::Mask::new(&self.tokenizer, req, self.constraint_table())
+                })
+            })
+            .collect::<Vec<_>>();
+        let stops = halts
+            .iter()
+            .map(|halt| move || halt.get())
+            .collect::<Vec<_>>();
+        let any_multimodal = self.glimmer.is_some() || admitted.iter().any(|s| s.multimodal);
         let config = crate::decode::ContinuousConfig {
             max_batch: admitted.len(),
             block_size: 16,
@@ -5994,7 +6080,8 @@ impl LlamaProvider {
             let slots = admitted
                 .iter()
                 .zip(&resolved_seeds)
-                .map(|(s, &seed)| {
+                .zip(masks.iter_mut().zip(&stops))
+                .map(|((s, &seed), (mask, stop))| {
                     let req = &reqs[s.orig_index];
                     let prompt_ids = s.prompt_ids.clone();
                     let multimodal = s.multimodal;
@@ -6002,6 +6089,19 @@ impl LlamaProvider {
                     let max_new_tokens = req.max_new_tokens;
                     let prefill: crate::decode::continuous::CausalPrefillFn<'_> =
                         Box::new(move |m, pool| {
+                            if let Some(runtime) = &self.glimmer {
+                                let mut cache = m.new_cache();
+                                let logits = runtime
+                                    .prefill(m, &mut cache, &prompt_ids, &s.media, 0)
+                                    .map_err(
+                                        crate::decode::continuous::CausalPrefillError::Backend,
+                                    )?;
+                                return Ok(crate::decode::continuous::PrefilledCausalSlot {
+                                    cache: Box::new(cache),
+                                    logits,
+                                    history: prompt_ids,
+                                });
+                            }
                             let mut cache = crate::primitives::PagedKvCache::with_pool(
                                 pool,
                                 m.config().num_layers,
@@ -6033,7 +6133,7 @@ impl LlamaProvider {
                                         crate::decode::continuous::CausalPrefillError::Backend,
                                     )?;
                                 Ok(crate::decode::continuous::PrefilledCausalSlot {
-                                    cache,
+                                    cache: Box::new(cache),
                                     logits,
                                     history: g4.expanded_ids,
                                 })
@@ -6044,7 +6144,7 @@ impl LlamaProvider {
                                         crate::decode::continuous::CausalPrefillError::Backend,
                                     )?;
                                 Ok(crate::decode::continuous::PrefilledCausalSlot {
-                                    cache,
+                                    cache: Box::new(cache),
                                     logits,
                                     history: prompt_ids,
                                 })
@@ -6056,11 +6156,19 @@ impl LlamaProvider {
                             sampling: SamplingParams::from(&req.sampling),
                             seed: Some(seed),
                             max_new_tokens: req.max_new_tokens as usize,
-                            stop_tokens: self.stop_tokens.clone(),
+                            stop_tokens: if self.glimmer.is_some() {
+                                Vec::new()
+                            } else {
+                                self.stop_tokens.clone()
+                            },
                         },
                         prompt_len: s.admitted_prompt,
                         cancel: req.cancel.clone(),
                         prefill,
+                        constraint: mask
+                            .as_mut()
+                            .map(|c| c as &mut dyn RewindableConstraintMask),
+                        should_stop: self.glimmer.as_ref().map(|_| stop as &dyn Fn() -> bool),
                     }
                 })
                 .collect();
@@ -6072,7 +6180,11 @@ impl LlamaProvider {
                 &mut |b, event| {
                     if let StreamEvent::Token { id, .. } = event {
                         let index = admitted[b].orig_index;
-                        pipelines[b].push(id as u32, &halts[b], &mut |e| on_event(index, e));
+                        if let Some(stream) = streams[b].as_mut() {
+                            halts[b].set(stream.push(id as u32, &mut |e| on_event(index, e)));
+                        } else {
+                            pipelines[b].push(id as u32, &halts[b], &mut |e| on_event(index, e));
+                        }
                     }
                 },
             )
@@ -6163,29 +6275,15 @@ impl LlamaProvider {
         let fused_path = crate::primitives::fused::fused_tally()
             .since(&fused_start)
             .path_report();
-        for (((s, (pipeline, halt)), slot_res), &seed) in admitted
+        for ((((s, (pipeline, halt)), slot_res), &seed), stream) in admitted
             .iter()
             .zip(pipelines.into_iter().zip(&halts))
             .zip(outputs)
             .zip(&resolved_seeds)
+            .zip(streams)
         {
             let (out, prompt_len, kv_cache) = match slot_res {
                 Ok(v) => v,
-                Err(error) => {
-                    results.push((s.orig_index, Err(error)));
-                    continue;
-                }
-            };
-            let (streamed, thinking_buf, _) =
-                pipeline.finish(halt, false, &mut |e| on_event(s.orig_index, e));
-            let text = if thinking_active {
-                Ok(streamed)
-            } else {
-                let ids = out.tokens.iter().map(|&t| t as u32).collect::<Vec<_>>();
-                self.tokenizer.decode(&ids, true)
-            };
-            let text = match text {
-                Ok(text) => text,
                 Err(error) => {
                     results.push((s.orig_index, Err(error)));
                     continue;
@@ -6200,10 +6298,52 @@ impl LlamaProvider {
                 prompt_tokens: prompt_len as u32,
                 generated_tokens: out.tokens.len() as u32,
             };
+            let mut reply = if let Some(stream) = stream {
+                match stream.finish(finish, &mut |e| on_event(s.orig_index, e)) {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        results.push((s.orig_index, Err(err)));
+                        continue;
+                    }
+                }
+            } else {
+                let (streamed, thinking_buf, _) =
+                    pipeline.finish(halt, false, &mut |e| on_event(s.orig_index, e));
+                let text = if thinking_active {
+                    Ok(streamed)
+                } else {
+                    let ids = out.tokens.iter().map(|&t| t as u32).collect::<Vec<_>>();
+                    self.tokenizer.decode(&ids, true)
+                };
+                let text = match text {
+                    Ok(text) => text,
+                    Err(error) => {
+                        results.push((s.orig_index, Err(error)));
+                        continue;
+                    }
+                };
+                TextLlmOutput {
+                    text,
+                    thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                    tool_calls: Vec::new(),
+                    usage,
+                    mtp: None,
+                    timings: None,
+                    decode: None,
+                    kv_cache: None,
+                    finish_reason: Some(finish),
+                    commentary: None,
+                    assistant_messages: Vec::new(),
+                    policy_trace: None,
+                }
+            };
+            reply.usage = usage;
+            reply.kv_cache = kv_cache;
+            reply.finish_reason = Some(finish);
             let decode_report = self.continuous_decode_report(
                 &reqs[s.orig_index],
                 ContinuousReportSpec {
-                    constrained: false,
+                    constrained: reqs[s.orig_index].constraint.is_some(),
                     prompt_len,
                     generated_tokens: out.tokens.len(),
                     target_forwards: if s.multimodal {
@@ -6230,6 +6370,7 @@ impl LlamaProvider {
                     dropped_for_memory: false,
                 },
             );
+            reply.decode = Some(decode_report);
             on_event(
                 s.orig_index,
                 CoreEvent::Done {
@@ -6240,20 +6381,7 @@ impl LlamaProvider {
             results.push((
                 s.orig_index,
                 Ok((
-                    TextLlmOutput {
-                        text,
-                        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
-                        tool_calls: Vec::new(),
-                        usage,
-                        mtp: None,
-                        timings: None,
-                        decode: Some(decode_report),
-                        kv_cache,
-                        finish_reason: Some(finish),
-                        commentary: None,
-                        assistant_messages: Vec::new(),
-                        policy_trace: None,
-                    },
+                    reply,
                     BatchExecutionMeta {
                         resolved_seed: seed,
                         prompt_len,
@@ -7827,7 +7955,7 @@ impl LlamaProvider {
             return Err(CoreError::Canceled); // typed pre-inference cancel
         }
         let tool_seg = self.tool_segmenter(req);
-        let tool_seg = if !flags.strict_tool_completion {
+        let tool_seg = if !flags.strict_tool_completion || self.glimmer.is_some() {
             tool_seg
         } else if req.tools.is_empty() {
             None
@@ -7894,12 +8022,33 @@ impl LlamaProvider {
             &vision_messages
         };
 
-        let (_prompt, prompt_ids, opens_thinking) =
-            self.render_prompt_with_segments(req, messages)?;
+        let glimmer_prompt = self
+            .glimmer
+            .as_ref()
+            .map(|runtime| runtime.chat.encode(req, &self.tokenizer))
+            .transpose()?;
+        let glimmer_media = glimmer_prompt
+            .as_ref()
+            .map_or(&[][..], |p| p.media.as_slice());
+        let (_prompt, prompt_ids, opens_thinking) = if let Some(p) = &glimmer_prompt {
+            (
+                String::new(),
+                p.ids.iter().map(|&id| id as i32).collect(),
+                false,
+            )
+        } else {
+            self.render_prompt_with_segments(req, messages)?
+        };
 
         // MLX uses unified memory. Admit from a fresh host availability snapshot before visual
         // preprocessing or model execution, using pure request geometry for visual expansion.
-        let (admitted_prompt, visual_tokens, vision_workspace) = if gemma4_vision_request {
+        let (admitted_prompt, visual_tokens, vision_workspace) = if glimmer_prompt.is_some() {
+            (
+                prompt_ids.len(),
+                0,
+                glimmer::vision_workspace(glimmer_media)?,
+            )
+        } else if gemma4_vision_request {
             let (admitted_prompt, vision_workspace) =
                 self.gemma4_vision_admission(req, &prompt_ids, &images, &videos)?;
             (admitted_prompt, 0, vision_workspace)
@@ -8117,7 +8266,9 @@ impl LlamaProvider {
         // The cross-turn prefix cache (sc-24437 / SW-F356 / SW-7357) keys on pure-text token ids:
         // Gemma 4 multimodal prompts bypass it, and Qwen-VL multimodal prompts participate only up
         // to `raw_pre_vision_len` strictly before the first vision token (zero pre-vision bypasses).
-        let raw_pre_vision_len = if multimodal && !any_gemma4_mm {
+        let raw_pre_vision_len = if let Some(item) = glimmer_media.first() {
+            item.tokens.start
+        } else if multimodal && !any_gemma4_mm {
             self.vision.as_ref().map_or(0, |v| {
                 let split = core_llm::pre_vision_split_point(
                     &prompt_ids,
@@ -8134,12 +8285,13 @@ impl LlamaProvider {
         } else {
             0
         };
-        let mm_prefix_candidate = multimodal && !any_gemma4_mm && raw_pre_vision_len > 0;
+        let mm_prefix_candidate =
+            (multimodal || !glimmer_media.is_empty()) && !any_gemma4_mm && raw_pre_vision_len > 0;
         let checkpoint_policy = req.prefix_checkpoints_or(self.prefix_checkpoints_default);
         let mut checkpoint_fallbacks: Vec<String> = Vec::new();
         let (mut prefix_path, mut prefix_reason) = prefix_path_for(
             self.prefix.borrow().budget_bytes() > 0,
-            multimodal && raw_pre_vision_len == 0,
+            (multimodal || !glimmer_media.is_empty()) && raw_pre_vision_len == 0,
             any_gemma4_mm,
         );
         if let Some(reason) = prefix_reason {
@@ -8186,6 +8338,7 @@ impl LlamaProvider {
             BoundaryCandidates::default()
         };
         let reuse_mode = match &self.model {
+            Decoder::Causal(_) if self.glimmer.is_some() => PrefixReuse::WholeEntry,
             Decoder::Causal(_) => PrefixReuse::AnyPrefix,
             Decoder::Qwen35(_) => PrefixReuse::WholeEntry,
         };
@@ -8730,7 +8883,12 @@ impl LlamaProvider {
             max_new_tokens: req.max_new_tokens as usize,
             sampling: SamplingParams::from(&req.sampling),
             seed: req.seed,
-            stop_tokens: self.stop_tokens.clone(),
+            // Glimmer distinguishes EOT from EOS when committing parallel tools.
+            stop_tokens: if self.glimmer.is_some() {
+                Vec::new()
+            } else {
+                self.stop_tokens.clone()
+            },
         };
 
         let mut prefix_hit = 0usize;
@@ -8741,10 +8899,20 @@ impl LlamaProvider {
         };
 
         // Structured-output constraint (story 7166): build a JSON mask over the cached decode table.
-        let mut json_mask = req
-            .constraint
-            .as_ref()
-            .map(|constraint| self.json_mask_for_request(constraint, req, opens_thinking));
+        let mut json_mask =
+            req.constraint
+                .as_ref()
+                .map(|constraint| -> Box<dyn RewindableConstraintMask + '_> {
+                    if self.glimmer.is_some() {
+                        Box::new(core_llm::glimmer::Mask::new(
+                            &self.tokenizer,
+                            req,
+                            self.constraint_table(),
+                        ))
+                    } else {
+                        Box::new(self.json_mask_for_request(constraint, req, opens_thinking))
+                    }
+                });
 
         // Request `stop` strings (story 7349): a backend-neutral matcher over the decoded text.
         // Matching is in the detokenization seam below (not the token-id loop) because a stop string
@@ -8787,6 +8955,17 @@ impl LlamaProvider {
         // stop strings, thinking or tools are active.
         let tokenizer = &self.tokenizer;
         let mut pipeline = TextPipeline::new(tokenizer, segmenter, tool_seg, stop_matcher);
+        let mut glimmer_stream = self
+            .glimmer
+            .as_ref()
+            .map(|_| {
+                core_llm::glimmer::ReplyStream::new(
+                    tokenizer,
+                    req,
+                    req.constraint.as_ref().map(|_| self.constraint_table()),
+                )
+            })
+            .transpose()?;
         let mut policy_sampler = req
             .capture_policy_trace
             .then(|| crate::decode::PolicyTraceSampler::from_config(&config));
@@ -8798,11 +8977,16 @@ impl LlamaProvider {
         let mut run = {
             let mut sink = |ev: StreamEvent| {
                 if let StreamEvent::Token { id, .. } = ev {
-                    pipeline.push(id as u32, &halt, &mut *on_event);
+                    if let Some(stream) = glimmer_stream.as_mut() {
+                        halt.set(stream.push(id as u32, &mut *on_event));
+                    } else {
+                        pipeline.push(id as u32, &halt, &mut *on_event);
+                    }
                 }
             };
             let should_stop = || halt.get();
-            let should_stop_opt = stop_active.then_some(&should_stop as &dyn Fn() -> bool);
+            let should_stop_opt = (stop_active || self.glimmer.is_some())
+                .then_some(&should_stop as &dyn Fn() -> bool);
             let width = route.width();
             match (&mm, &g4) {
                 // Qwen-VL multimodal: prefill pure-text pre-vision prefix up to `pre_vision_len`
@@ -8876,7 +9060,7 @@ impl LlamaProvider {
                                     EngineOptions {
                                         constraint: json_mask
                                             .as_mut()
-                                            .map(|m| m as &mut dyn RewindableConstraintMask),
+                                            .map(|m| &mut **m as &mut dyn RewindableConstraintMask),
                                         should_stop: should_stop_opt,
                                         delivered: Some(&delivered),
                                         prefill_clock: clock,
@@ -8993,7 +9177,7 @@ impl LlamaProvider {
                                     EngineOptions {
                                         constraint: json_mask
                                             .as_mut()
-                                            .map(|m| m as &mut dyn RewindableConstraintMask),
+                                            .map(|m| &mut **m as &mut dyn RewindableConstraintMask),
                                         should_stop: should_stop_opt,
                                         delivered: Some(&delivered),
                                         prefill_clock: clock,
@@ -9090,7 +9274,7 @@ impl LlamaProvider {
                                 EngineOptions {
                                     constraint: json_mask
                                         .as_mut()
-                                        .map(|m| m as &mut dyn RewindableConstraintMask),
+                                        .map(|m| &mut **m as &mut dyn RewindableConstraintMask),
                                     should_stop: should_stop_opt,
                                     delivered: Some(&delivered),
                                     prefill_clock: clock,
@@ -9157,7 +9341,7 @@ impl LlamaProvider {
                     let options = EngineOptions {
                         constraint: json_mask
                             .as_mut()
-                            .map(|m| m as &mut dyn RewindableConstraintMask),
+                            .map(|m| &mut **m as &mut dyn RewindableConstraintMask),
                         should_stop: should_stop_opt,
                         delivered: Some(&delivered),
                         prefill_clock: None,
@@ -9312,7 +9496,9 @@ impl LlamaProvider {
                                 &req.cancel,
                                 &mut sink,
                                 store,
-                                json_mask.as_mut().map(|m| m as &mut dyn ConstraintMask),
+                                json_mask
+                                    .as_mut()
+                                    .map(|m| &mut **m as &mut dyn ConstraintMask),
                                 should_stop_opt,
                                 Some(&mut *observer),
                                 packed,
@@ -9329,7 +9515,9 @@ impl LlamaProvider {
                             &config,
                             &req.cancel,
                             &mut sink,
-                            json_mask.as_mut().map(|m| m as &mut dyn ConstraintMask),
+                            json_mask
+                                .as_mut()
+                                .map(|m| &mut **m as &mut dyn ConstraintMask),
                             should_stop_opt,
                             Some(&mut *observer),
                         ),
@@ -9351,7 +9539,7 @@ impl LlamaProvider {
                     let options = EngineOptions {
                         constraint: json_mask
                             .as_mut()
-                            .map(|m| m as &mut dyn RewindableConstraintMask),
+                            .map(|m| &mut **m as &mut dyn RewindableConstraintMask),
                         should_stop: should_stop_opt,
                         delivered: Some(&delivered),
                         prefill_clock: Some(Instant::now()),
@@ -9511,7 +9699,7 @@ impl LlamaProvider {
                                     self.prefix
                                         .borrow_mut()
                                         .restore_with_diagnostic::<ContiguousKvCache>(
-                                            &prompt_ids,
+                                            lookup_prompt,
                                             false,
                                         )
                                         .map_err(to_core)?
@@ -9531,6 +9719,7 @@ impl LlamaProvider {
                                     proposer_skipped_longer,
                                     restore_time,
                                     capture_time,
+                                    boundaries,
                                 ) = if use_assistant {
                                     let target =
                                         Gemma4AssistantTarget::new(model).map_err(to_core)?;
@@ -9552,16 +9741,41 @@ impl LlamaProvider {
                                         prefill.proposer_skipped_longer,
                                         prefill.restore_time,
                                         prefill.capture_time,
+                                        prefill.boundaries,
                                     )
                                 } else {
-                                    let prefill = prefill_restored_with_plan(
-                                        model,
-                                        restore_outcome,
-                                        &prompt_ids,
-                                        &kept_boundaries,
-                                        false,
-                                        &req.cancel,
-                                    )
+                                    let prefill = if let Some(runtime) = &self.glimmer {
+                                        crate::decode::prefix::prefill_restored_with_suffix(
+                                            model,
+                                            restore_outcome,
+                                            &prompt_ids,
+                                            &kept_boundaries,
+                                            false,
+                                            &req.cancel,
+                                            |cache, start| {
+                                                let logits = runtime.prefill(
+                                                    model,
+                                                    cache,
+                                                    &prompt_ids,
+                                                    glimmer_media,
+                                                    start,
+                                                )?;
+                                                Ok(crate::decode::TargetOutput {
+                                                    logits,
+                                                    hidden: None,
+                                                })
+                                            },
+                                        )
+                                    } else {
+                                        prefill_restored_with_plan(
+                                            model,
+                                            restore_outcome,
+                                            &prompt_ids,
+                                            &kept_boundaries,
+                                            false,
+                                            &req.cancel,
+                                        )
+                                    }
                                     .map_err(to_core)?;
                                     (
                                         prefill.cache,
@@ -9572,6 +9786,7 @@ impl LlamaProvider {
                                         prefill.proposer_skipped_longer,
                                         prefill.restore_time,
                                         prefill.capture_time,
+                                        prefill.boundaries,
                                     )
                                 };
                                 checkpoint_telemetry.restore_time = restore_time;
@@ -9641,7 +9856,7 @@ impl LlamaProvider {
                                             run,
                                             cache,
                                             &kept_boundaries,
-                                            Vec::new(),
+                                            boundaries,
                                             &[],
                                             boundary_plan.promote_reused,
                                         )
@@ -9847,36 +10062,58 @@ impl LlamaProvider {
             .since(&fused_start)
             .path_report();
 
-        // End-of-generation tails (thinking marker, tool block, stop prefix), in pipeline order.
-        let (streamed, thinking_buf, tool_seg) =
-            pipeline.finish(&halt, stop_active, &mut *on_event);
-        // Result text: the streamed answer when stop strings, thinking, or tools are active (any of
-        // which means the streamed channel is the authoritative answer with markup removed);
-        // otherwise the original decode-all-tokens path (byte-identical to before). Reasoning and
-        // tool calls, if the model produced any, are reported separately (markup excluded from text).
-        // `streamed` accumulates only `IncrementalDetok`-released deltas, so it carries no
-        // transient U+FFFD placeholders; a character truncated by end-of-generation is dropped
-        // rather than surfaced as U+FFFD (sc-12452).
-        let mut text = if stop_active || thinking_active || tools_active {
-            streamed
-        } else {
-            let gen_u32: Vec<u32> = out.tokens.iter().map(|&i| i as u32).collect();
-            tokenizer.decode(&gen_u32, true)?
-        };
-        let thinking = (!thinking_buf.is_empty()).then_some(thinking_buf);
-        let tool_completion = tool_seg
-            .as_ref()
-            .map(ToolCallSegmenter::completion)
-            .unwrap_or_default();
-        let mut tool_calls = tool_seg.map(|mut ts| ts.take_calls()).unwrap_or_default();
-        if matches!(self.tool_call_format, Some(ToolCallFormat::BareJson)) && tools_active {
-            let parsed = bare_json_tool_calls(&text, &req.tools);
-            if !parsed.is_empty() {
-                tool_calls = parsed;
-                text.clear();
-            }
-        }
         let finish = map_finish(out.finish_reason);
+        let (text, thinking, tool_calls, tool_completion, commentary, assistant_messages) =
+            if let Some(stream) = glimmer_stream {
+                let reply = stream.finish(finish, &mut *on_event)?;
+                (
+                    reply.text,
+                    reply.thinking,
+                    reply.tool_calls,
+                    core_llm::ToolCallCompletion::Complete,
+                    reply.commentary,
+                    reply.assistant_messages,
+                )
+            } else {
+                // End-of-generation tails (thinking marker, tool block, stop prefix), in pipeline order.
+                let (streamed, thinking_buf, tool_seg) =
+                    pipeline.finish(&halt, stop_active, &mut *on_event);
+                // Result text: the streamed answer when stop strings, thinking, or tools are active (any of
+                // which means the streamed channel is the authoritative answer with markup removed);
+                // otherwise the original decode-all-tokens path (byte-identical to before). Reasoning and
+                // tool calls, if the model produced any, are reported separately (markup excluded from text).
+                // `streamed` accumulates only `IncrementalDetok`-released deltas, so it carries no
+                // transient U+FFFD placeholders; a character truncated by end-of-generation is dropped
+                // rather than surfaced as U+FFFD (sc-12452).
+                let mut text = if stop_active || thinking_active || tools_active {
+                    streamed
+                } else {
+                    let gen_u32: Vec<u32> = out.tokens.iter().map(|&i| i as u32).collect();
+                    tokenizer.decode(&gen_u32, true)?
+                };
+                let thinking = (!thinking_buf.is_empty()).then_some(thinking_buf);
+                let tool_completion = tool_seg
+                    .as_ref()
+                    .map(ToolCallSegmenter::completion)
+                    .unwrap_or_default();
+                let mut tool_calls = tool_seg.map(|mut ts| ts.take_calls()).unwrap_or_default();
+                if matches!(self.tool_call_format, Some(ToolCallFormat::BareJson)) && tools_active {
+                    let parsed = bare_json_tool_calls(&text, &req.tools);
+                    if !parsed.is_empty() {
+                        tool_calls = parsed;
+                        text.clear();
+                    }
+                }
+
+                (
+                    text,
+                    thinking,
+                    tool_calls,
+                    tool_completion,
+                    None,
+                    Vec::new(),
+                )
+            };
         let usage = Usage {
             prompt_tokens: prompt_len as u32,
             generated_tokens: out.tokens.len() as u32,
@@ -9934,8 +10171,8 @@ impl LlamaProvider {
             decode: (!observed).then_some(report),
             finish_reason: Some(finish),
             kv_cache: kv_report,
-            commentary: None,
-            assistant_messages: Vec::new(),
+            commentary,
+            assistant_messages,
             policy_trace,
         };
         Ok(StrictTextLlmOutput {
@@ -10267,6 +10504,11 @@ impl LlamaProvider {
     ) -> Option<u64> {
         let target = match &self.model {
             Decoder::Qwen35(m) => m.config().prefix_snapshot_bytes(boundary.position, mtp)?,
+            Decoder::Causal(model) if self.glimmer.is_some() => glimmer::kv_bytes(
+                model.config(),
+                boundary.position as u64,
+                self.model.memory_geometry().element_bytes,
+            )?,
             Decoder::Causal(_) => {
                 if !boundary.protected && !multimodal {
                     0
@@ -10366,6 +10608,19 @@ impl LlamaProvider {
         // (sc-20682), dense otherwise. A verify's overshoot rows stay dense on either cache (the
         // compressed cache keeps a step's rows unquantized until the rollback, sc-20681).
         let target = match compressed {
+            None if self.glimmer.is_some() => {
+                let Decoder::Causal(model) = &self.model else {
+                    return None;
+                };
+                glimmer::request_bytes(
+                    model.config(),
+                    prompt_tokens,
+                    max_new_tokens,
+                    geometry,
+                    vision_workspace,
+                    priced_width,
+                )?
+            }
             None => estimate_mlx_request_bytes(
                 prompt_tokens,
                 max_new_tokens,
@@ -11266,13 +11521,20 @@ fn sync_gemma4_vision_budgets(d: &mut TextLlmDescriptor, cfg: &ModelConfig) {
 fn descriptor_for(cfg: &ModelConfig) -> TextLlmDescriptor {
     let mut d = provider_descriptor();
     d.family = cfg.architecture.family().to_string();
+    if cfg.architecture == Architecture::Glimmer {
+        d.capabilities = TextLlmCapabilities {
+            prefix_checkpoints: d.capabilities.prefix_checkpoints,
+            ..core_llm::glimmer::capabilities()
+        };
+    }
     d.capabilities.supports_lora_adapter = false;
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
     sync_gemma4_vision_budgets(&mut d, cfg);
     d.capabilities.speculative = vec![prompt_lookup_capabilities(speculative_max_depth(
         causal_attention_geometries(cfg),
     ))];
-    d.capabilities.tree_verify = tree_verify_capabilities(cfg.gemma4.is_none());
+    d.capabilities.tree_verify =
+        tree_verify_capabilities(cfg.gemma4.is_none() && cfg.architecture != Architecture::Glimmer);
     d
 }
 

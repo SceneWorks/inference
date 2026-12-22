@@ -294,6 +294,31 @@ impl SnapshotFacts {
             }
             headers.push(header);
         }
+        if core_llm::glimmer::Config::recognizes(&config) {
+            let desc = core_llm::glimmer::Config::parse(&config)?;
+            if desc.tier() != core_llm::glimmer::Tier::Bf16 {
+                return Err(Error::Unsupported(format!(
+                    "Glimmer {:?} requires its own packed weight loader",
+                    desc.tier()
+                )));
+            }
+            let mut entries = Vec::new();
+            for header in &headers {
+                for t in header_tensors(header)? {
+                    let shape = t
+                        .shape
+                        .iter()
+                        .map(|&n| usize::try_from(n).map_err(|_| overflow()))
+                        .collect::<Result<Vec<_>>>()?;
+                    entries.push((t.name, t.dtype, shape));
+                }
+            }
+            desc.validate_tensors(
+                entries
+                    .iter()
+                    .map(|(name, dtype, shape)| (*name, *dtype, shape.as_slice())),
+            )?;
+        }
         let source_load_extra = source_load_extra(&shards, &headers)?;
         let mut facts = Self {
             config,
@@ -432,7 +457,9 @@ impl SnapshotFacts {
                 core_llm::model_config::Architecture::from_config(&self.config),
                 Ok(core_llm::model_config::Architecture::Gemma4)
             );
-        let arrays = if qwen4 || gemma4 || cell.is_in(MATERIALIZED_VERIFIED) {
+        let glimmer =
+            cell.conversion.is_some() && core_llm::glimmer::Config::recognizes(&self.config);
+        let arrays = if qwen4 || gemma4 || glimmer || cell.is_in(MATERIALIZED_VERIFIED) {
             let is_qwen35 = qwen4
                 || matches!(
                     cell.model_type.as_str(),

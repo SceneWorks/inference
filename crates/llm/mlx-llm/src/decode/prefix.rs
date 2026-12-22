@@ -194,6 +194,10 @@ fn draft_snapshot_for_kv(
 pub trait PrefixSnapshot: Clone + Sized {
     /// How a stored copy may be reused.
     const REUSE: PrefixReuse;
+    /// A bounded cache shares only exact snapshots, even for a softmax decoder.
+    fn reuse(&self) -> PrefixReuse {
+        Self::REUSE
+    }
     /// Restore a cache holding the entry's first `len` positions (`len <=` its positions).
     fn restore(entry: &PrefixEntry, len: usize) -> Result<Self>;
     /// Wrap this cache (and the MTP head's state at the same boundary) as an entry.
@@ -218,6 +222,13 @@ pub trait PrefixSnapshot: Clone + Sized {
 
 impl PrefixSnapshot for ContiguousKvCache {
     const REUSE: PrefixReuse = PrefixReuse::AnyPrefix;
+    fn reuse(&self) -> PrefixReuse {
+        if self.windowed() {
+            PrefixReuse::WholeEntry
+        } else {
+            Self::REUSE
+        }
+    }
 
     fn restore(entry: &PrefixEntry, len: usize) -> Result<Self> {
         match entry {
@@ -732,7 +743,7 @@ impl PrefixCache {
         mtp: Option<MtpBoundary>,
         block_draft: Option<BlockDraftPrefixSnapshot>,
     ) {
-        match C::REUSE {
+        match cache.reuse() {
             PrefixReuse::AnyPrefix => {
                 let mut tokens = prompt.to_vec();
                 tokens.extend_from_slice(generated);
@@ -783,7 +794,7 @@ impl PrefixCache {
         boundary: Option<Boundary<C>>,
         mtp: Option<MtpBoundary>,
     ) -> Result<()> {
-        let cache = match C::REUSE {
+        let cache = match cache.reuse() {
             PrefixReuse::AnyPrefix => cache.committed(run.committed_cache_len.max(0) as usize)?,
             PrefixReuse::WholeEntry => cache,
         };
@@ -868,7 +879,7 @@ impl PrefixCache {
         let mut any_evicted = false;
         let mut promoted = false;
 
-        match C::REUSE {
+        match cache.reuse() {
             PrefixReuse::AnyPrefix => {
                 let cache = cache.committed(run.committed_cache_len.max(0) as usize)?;
                 let mut protected_planned: Vec<PlannedBoundary> = planned
@@ -1213,8 +1224,8 @@ impl PrefixCache {
         protected: bool,
     ) -> core_llm::PrefixInsertOutcome {
         let bytes = entry.bytes();
-        let reuse = match entry {
-            PrefixEntry::Kv { .. } => PrefixReuse::AnyPrefix,
+        let reuse = match &entry {
+            PrefixEntry::Kv { cache, .. } => cache.reuse(),
             PrefixEntry::Hybrid { .. } => PrefixReuse::WholeEntry,
         };
         self.store.insert_with_meta_for_adapter(
@@ -1417,6 +1428,39 @@ where
     T: SpeculativeTarget + ?Sized,
     T::Cache: PrefixSnapshot,
 {
+    prefill_restored_with_suffix(
+        target,
+        restore_outcome,
+        prompt,
+        planned,
+        want_hidden,
+        cancel,
+        |cache, cursor| {
+            target.forward(
+                cache,
+                &input_ids(&prompt[cursor..]),
+                cursor as i32,
+                LogitsScope::Last,
+                want_hidden,
+            )
+        },
+    )
+}
+
+/// A multimodal suffix can share the exact same pre-vision boundary capture as text.
+pub(crate) fn prefill_restored_with_suffix<T>(
+    target: &T,
+    restore_outcome: PrefixRestoreOutcome<T::Cache>,
+    prompt: &[i32],
+    planned: &[PlannedBoundary],
+    want_hidden: bool,
+    cancel: &CancelFlag,
+    suffix: impl FnOnce(&mut T::Cache, usize) -> Result<crate::decode::engine::TargetOutput>,
+) -> Result<PrefixPrefill<T::Cache>>
+where
+    T: SpeculativeTarget + ?Sized,
+    T::Cache: PrefixSnapshot,
+{
     let restore_time = restore_outcome.restore_time;
     let proposer_skipped_longer = restore_outcome.proposer_skipped_longer;
     let (mut cache, reused, mtp, block_draft, matched_kind) = match restore_outcome.restored {
@@ -1430,7 +1474,7 @@ where
             prompt.len()
         )));
     }
-    let splits: Vec<PlannedBoundary> = if T::Cache::REUSE == PrefixReuse::WholeEntry {
+    let mut splits: Vec<PlannedBoundary> = if cache.reuse() == PrefixReuse::WholeEntry {
         planned
             .iter()
             .copied()
@@ -1442,18 +1486,40 @@ where
     if cancel.is_cancelled() {
         return Err(Error::Canceled);
     }
+    // With bounded softmax K/V an earlier prefix cannot be reconstructed after
+    // eviction. Capture it before crossing the boundary, then resume at its
+    // absolute position. Recurrent decoders keep their one-pass capture path.
+    let mut window_snapshots = Vec::new();
+    let mut cursor = reused;
+    if T::Cache::REUSE == PrefixReuse::AnyPrefix && !splits.is_empty() {
+        splits.sort_by_key(|b| b.position);
+        core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
+        for b in splits.drain(..) {
+            if b.position > cursor {
+                let out = target.forward(
+                    &mut cache,
+                    &input_ids(&prompt[cursor..b.position]),
+                    cursor as i32,
+                    LogitsScope::Last,
+                    want_hidden,
+                )?;
+                use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+                mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&out.logits)?;
+                if cancel.is_cancelled() {
+                    return Err(Error::Canceled);
+                }
+                cursor = b.position;
+            }
+            let snap = cache.at_boundary(cursor)?;
+            window_snapshots.push(Boundary::new(cursor, snap, b.kind, b.protected));
+        }
+    }
     if !splits.is_empty() {
         let positions: Vec<usize> = splits.iter().map(|b| b.position).collect();
         cache.capture_boundaries(&positions);
     }
     core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
-    let out = target.forward(
-        &mut cache,
-        &input_ids(&prompt[reused..]),
-        reused as i32,
-        LogitsScope::Last,
-        want_hidden,
-    )?;
+    let out = suffix(&mut cache, cursor)?;
     if cancel.is_cancelled() {
         // Cancelled while the forward ran: no snapshot of a prefill the request abandons.
         return Err(Error::Canceled);
@@ -1469,6 +1535,7 @@ where
                 .ok()
                 .map(|snap| Boundary::new(b.position, snap, b.kind, b.protected))
         })
+        .chain(window_snapshots)
         .collect();
     let capture_time = if boundaries.is_empty() {
         Duration::ZERO

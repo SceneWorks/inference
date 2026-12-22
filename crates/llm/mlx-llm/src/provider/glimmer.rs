@@ -1,0 +1,293 @@
+//! Bind the shared Glimmer prompt, processor and grammar to the causal provider.
+use super::*;
+use crate::models::{glimmer_vision::Tower, qwen35::qwen4};
+use core_llm::glimmer as g;
+use mlx_rs::ops::indexing::TryIndexOp;
+
+pub(super) struct Runtime {
+    pub(super) chat: g::Chat,
+    pub(super) tower: Tower,
+    pub(super) visual_ids: [i32; 2],
+}
+
+impl Runtime {
+    pub(super) fn load(
+        dir: &Path,
+        cfg: &serde_json::Value,
+        weights: &Weights,
+    ) -> CoreResult<Box<Self>> {
+        let config = g::Config::parse(cfg)?;
+        let read = |name| {
+            read_json(dir, name)
+                .ok_or_else(|| CoreError::Load(format!("Glimmer requires valid {name}")))
+        };
+        g::Config::validate_processor(&read("processor_config.json")?)?;
+        g::Config::validate_generation(&read("generation_config.json")?)?;
+        Ok(Box::new(Self {
+            chat: g::Chat::new(),
+            visual_ids: [g::IMAGE_TOKEN_ID as i32, g::VIDEO_TOKEN_ID as i32],
+            tower: Tower::load(weights, config).map_err(to_core)?,
+        }))
+    }
+
+    /// Materialize one bounded decoder tile at a time. A large image can
+    /// straddle two tiles, but each independent pair is encoded only once.
+    pub(super) fn prefill(
+        &self,
+        model: &CausalLm,
+        cache: &mut dyn KvCache,
+        ids: &[i32],
+        media: &[g::Media<'_>],
+        start: usize,
+    ) -> crate::Result<Array> {
+        self.prefill_with(model, cache, ids, media, start, |_| Ok(()))
+    }
+
+    pub(super) fn prefill_with(
+        &self,
+        model: &CausalLm,
+        cache: &mut dyn KvCache,
+        ids: &[i32],
+        media: &[g::Media<'_>],
+        start: usize,
+        mut observe: impl FnMut(&Array) -> crate::Result<()>,
+    ) -> crate::Result<Array> {
+        if media.is_empty() {
+            return model.decode_logits(&input_ids(&ids[start..]), cache, start as i32);
+        }
+        let mut cursor = 0;
+        let mut current = None;
+        let mut logits = None;
+        for range in qwen4::prefill_pieces((ids.len() - start) as i32) {
+            crate::decode::cancel::check_prefill()?;
+            let left = start + range.start as usize;
+            let right = start + range.end as usize;
+            let tokens = &ids[left..right];
+            let mut features = Vec::new();
+            while let Some(item) = media.get(cursor) {
+                if item.tokens.start >= right {
+                    break;
+                }
+                let encoded = match current.take() {
+                    Some(a) => a,
+                    None => {
+                        let a = self.tower.encode(item)?;
+                        observe(&a)?;
+                        a
+                    }
+                };
+                let a = left.saturating_sub(item.tokens.start) as i32;
+                let b = (right.min(item.tokens.end) - item.tokens.start) as i32;
+                features.push(encoded.try_index((a..b, ..))?);
+                if item.tokens.end > right {
+                    current = Some(encoded);
+                    break;
+                }
+                cursor += 1;
+            }
+            let mut x = model.embed_input_ids(&input_ids(tokens))?;
+            if !features.is_empty() {
+                let refs: Vec<_> = features.iter().collect();
+                let rows = concatenate_axis(&refs, 0)?;
+                x = model.splice_vision_features(&x, tokens, &rows, &self.visual_ids)?;
+            }
+            let last = model.decode_logits_from_embeds(&x, cache, left as i32)?;
+            if right < ids.len() {
+                MlxExecPolicy::new().materialize(&last)?;
+                qwen4::between_pieces()?;
+            } else {
+                logits = Some(last);
+            }
+        }
+        logits.ok_or_else(|| crate::Error::Msg("empty Glimmer prefill suffix".into()))
+    }
+}
+
+impl ConstraintMask for g::Mask<'_> {
+    fn allowed(&mut self) -> &[bool] {
+        self.allowed()
+    }
+    fn allowed_packed_cached(
+        &mut self,
+        vocab: usize,
+    ) -> (std::borrow::Cow<'_, [u32]>, Option<u64>, bool) {
+        self.allowed_packed_cached(vocab)
+    }
+    fn accept(&mut self, token: i32) {
+        self.accept(token);
+    }
+}
+impl RewindableConstraintMask for g::Mask<'_> {
+    fn checkpoint(&self) -> usize {
+        self.checkpoint()
+    }
+    fn rewind(&mut self, checkpoint: usize) {
+        self.rewind(checkpoint);
+    }
+    fn forced_tokens(&mut self, len: usize) -> Vec<i32> {
+        self.forced_tokens(len)
+    }
+}
+
+pub(super) fn vision_workspace(media: &[g::Media<'_>]) -> CoreResult<u64> {
+    let Some(n) = media.iter().map(|m| m.grid.height * m.grid.width).max() else {
+        return Ok(0);
+    };
+    // One pair at a time. Count the FP32 resize, patch, position gather,
+    // largest activation workspace and projections held for one decoder tile.
+    let n = n as u64;
+    let h = g::VISION_HIDDEN_SIZE as u64;
+    let attention = batched_vision_attention_bytes(
+        1,
+        n as usize,
+        g::VISION_HEADS as i32,
+        g::VISION_HEADS as i32,
+        (g::VISION_HIDDEN_SIZE / g::VISION_HEADS) as i32,
+    )
+    .ok_or_else(|| CoreError::InvalidRequest("Glimmer vision attention overflow".into()))?;
+    let features = (2 * g::MAX_IMAGE_TOKENS as u64 + qwen4::prefill_tokens() as u64)
+        * g::HIDDEN_SIZE as u64
+        * 2;
+    Ok(attention
+        + 4 * n * (3 * g::PATCH_FEATURES as u64 + 12 * h + 2 * g::VISION_INTERMEDIATE_SIZE as u64)
+        + features)
+}
+
+pub(super) fn kv_bytes(cfg: &ModelConfig, positions: u64, element: u64) -> Option<u64> {
+    let block = crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64;
+    let global = round_up(positions, block)?;
+    (0..cfg.num_layers).try_fold(0_u64, |sum, i| {
+        let attn = cfg.layer_attention(i);
+        let rows = attn
+            .sliding_window
+            .map_or(global, |w| positions.min(w as u64));
+        sum.checked_add(checked_product([
+            rows,
+            attn.num_kv_heads as u64,
+            attn.head_dim as u64,
+            2,
+            element,
+        ])?)
+    })
+}
+
+/// Includes the old K/V beside the growing global buffers and the local
+/// tile before compaction. This is an allocation bound, not measured capacity.
+pub(super) fn request_bytes(
+    cfg: &ModelConfig,
+    prompt: usize,
+    new: u32,
+    geometry: LlmMemoryGeometry,
+    vision: u64,
+    width: u32,
+) -> Option<u64> {
+    let total = (prompt as u64).checked_add(new as u64)?;
+    let active = prompt.min(qwen4::prefill_tokens() as usize);
+    let kv = kv_bytes(cfg, total, geometry.element_bytes)?;
+    let attention = prefill_attention_tile_bytes(
+        total,
+        geometry.query_heads,
+        geometry.kv_heads,
+        geometry.head_dim,
+        geometry.score_element_bytes,
+    )?;
+    let base = core_llm::estimate_tiled_request_bytes_with_kv_bytes(
+        active, geometry, vision, width, attention, 1, kv,
+    )?;
+    let runtime = mlx_runtime_request_bytes_with_kv_position(
+        active,
+        total,
+        width as u64,
+        (active as u64).min(SDPA_MAX_FUSED_QLEN as u64),
+        geometry,
+        0,
+        false,
+    )?;
+    let row = checked_product([
+        2,
+        geometry.kv_heads,
+        geometry.head_dim,
+        geometry.element_bytes,
+    ])?;
+    let capacity = round_up(total, crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64)?;
+    let global = (0..cfg.num_layers)
+        .filter(|&i| cfg.layer_sliding_window(i).is_none())
+        .count() as u64;
+    let retired = checked_product([global.min(MLX_EVAL_BUFFER_WINDOW), row, capacity])?;
+    let local = checked_product([
+        cfg.num_layers as u64 - global,
+        row,
+        g::SLIDING_WINDOW as u64 + active as u64,
+    ])?;
+    let gate = checked_product([active as u64, geometry.query_heads, geometry.head_dim, 4, 3])?;
+    checked_sum([base, runtime, retired, local, gate, geometry.vocab_size * 4])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glimmer_prices_actual_resident_layers_without_claiming_device_capacity() {
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        let contract = g::Config::parse(&raw).unwrap();
+        let cap = descriptor_for(&cfg).capabilities;
+        assert_eq!(cap.max_context_tokens, g::MAX_POSITION_EMBEDDINGS);
+        assert!(
+            cap.supports_vision
+                && cap.supports_video
+                && cap.supports_tools
+                && cap.supports_commentary
+                && cap.always_on_reasoning
+        );
+        assert_eq!(cfg.rope_theta, g::ROPE_THETA as f32);
+        assert_eq!(
+            cfg.final_logit_softcap,
+            Some(g::FINAL_LOGIT_SOFTCAPPING as f32)
+        );
+        for i in 0..cfg.num_layers {
+            let layer = cfg.layer_attention(i);
+            assert_eq!(layer.num_kv_heads, 2);
+            assert_eq!(layer.head_dim, 128);
+            assert_eq!(
+                layer.sliding_window,
+                contract.attention(i).unwrap().rope_theta().map(|_| 2048)
+            );
+        }
+        assert_eq!(
+            kv_bytes(&cfg, 1 << 20, 2),
+            Some((13 * (1 << 20) + 39 * 2048) * 1024)
+        );
+        assert_eq!(
+            kv_bytes(&cfg, 16384, 2),
+            Some((13 * 16384 + 39 * 2048) * 1024)
+        );
+        assert_eq!(kv_bytes(&cfg, u64::MAX, 2), None);
+        let geometry = LlmMemoryGeometry {
+            query_heads: 32,
+            kv_heads: 2,
+            head_dim: 128,
+            layers: 52,
+            element_bytes: 2,
+            score_element_bytes: EAGER_SCORE_ELEMENT_BYTES,
+            hidden_size: 6656,
+            intermediate_size: 19968,
+            vocab_size: 202048,
+            recurrent_bytes: 0,
+        };
+        let request = request_bytes(&cfg, 16384, 64, geometry, 0, 0).unwrap();
+        assert!(request > kv_bytes(&cfg, 16448, 2).unwrap());
+        assert!(request_bytes(&cfg, 16384, 64, geometry, 1 << 30, 0).unwrap() > request);
+        assert!(request_bytes(&cfg, 16384, 64, geometry, u64::MAX, 0).is_none());
+        assert!(
+            validate_context_window(cap.max_context_tokens, cap.max_context_tokens - 1, 1).is_ok()
+        );
+        assert!(
+            validate_context_window(cap.max_context_tokens, cap.max_context_tokens - 1, 2).is_err()
+        );
+    }
+}
