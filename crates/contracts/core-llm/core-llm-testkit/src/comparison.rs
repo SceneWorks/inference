@@ -184,6 +184,7 @@ fn measure_case_inner(
     let mut events = Vec::new();
     let mut text = String::new();
     let mut thinking = String::new();
+    let mut commentary = String::new();
     let mut terminal = Vec::new();
     let mut event_order_valid = true;
     let mut previous_index = None;
@@ -194,7 +195,7 @@ fn measure_case_inner(
                 event_order_valid &= terminal.is_empty() && previous_index.is_none_or(|previous| index > previous);
                 previous_index = Some(index);
                 first_token.get_or_insert(seconds);
-                match channel { Channel::Content => text.push_str(&delta), Channel::Thinking => thinking.push_str(&delta) }
+                match channel { Channel::Content => text.push_str(&delta), Channel::Thinking => thinking.push_str(&delta), Channel::Commentary => commentary.push_str(&delta) }
                 events.push(json!({"event":"token","seconds":seconds,"id":id,"index":index,
                     "channel":format!("{channel:?}"),"text":delta}));
             }
@@ -250,6 +251,7 @@ fn measure_case_inner(
             record["events"] = json!(events);
             let stream_ok = event_order_valid
                 && text == output.text
+                && commentary == output.commentary.as_deref().unwrap_or("")
                 && thinking == output.thinking.as_deref().unwrap_or("")
                 && terminal.len() == 1
                 && Some(terminal[0].0) == output.finish_reason

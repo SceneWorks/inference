@@ -1479,6 +1479,7 @@ fn verify_27b_reasoning_efforts(
             .generate_with_execution_report(&req, &mut |ev| {
                 if let StreamEvent::Token { text, channel, .. } = ev {
                     match channel {
+                        Channel::Commentary => panic!("unexpected commentary channel"),
                         Channel::Thinking => {
                             thinking_tokens += 1;
                             thinking_stream.push_str(&text);

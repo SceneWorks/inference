@@ -4,7 +4,7 @@ use crate::cancel::CancelFlag;
 use crate::constraint::Constraint;
 use crate::message::Message;
 
-/// Reasoning budgets the official Qwen chat templates accept. Qwen3.8 takes `xhigh` (its default),
+/// Reasoning budgets for Glimmer 1.5 (all four levels) and Qwen. Qwen3.8 takes `xhigh` (its default),
 /// `medium` and `low`; Qwen4 takes `xhigh`, `high` (its default) and `low`. Which of them a loaded
 /// model offers is [`reasoning_efforts`](crate::TextLlmCapabilities::reasoning_efforts), and its
 /// template refuses the others.

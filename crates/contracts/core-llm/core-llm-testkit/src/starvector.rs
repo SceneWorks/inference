@@ -321,6 +321,9 @@ mod tests {
                 tree_verify: None,
                 prefix_checkpoints: None,
                 supports_lora_adapter: false,
+                supports_developer: false,
+                supports_commentary: false,
+                always_on_reasoning: false,
                 image_soft_token_budgets: Vec::new(),
             },
         };
@@ -394,6 +397,7 @@ mod tests {
                 decode: None,
                 finish_reason: Some(core_llm::FinishReason::Stop),
                 kv_cache: None,
+                commentary: None,
                 policy_trace: None,
             })
         }

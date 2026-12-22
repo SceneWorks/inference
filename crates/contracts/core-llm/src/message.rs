@@ -8,8 +8,12 @@
 /// The author of a message turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// System / developer instructions.
+    /// System instructions.
     System,
+    /// Developer instructions, distinct from later system messages.
+    Developer,
+    /// A prior intermediate assistant update.
+    Commentary,
     /// An end-user turn.
     User,
     /// A model turn (prior assistant output, for multi-turn context).
@@ -23,6 +27,8 @@ impl Role {
     pub fn as_str(self) -> &'static str {
         match self {
             Role::System => "system",
+            Role::Developer => "developer",
+            Role::Commentary => "assistant",
             Role::User => "user",
             Role::Assistant => "assistant",
             Role::Tool => "tool",

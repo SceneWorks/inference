@@ -1,0 +1,8 @@
+{
+  "quant_method": "fractional_q4",
+  "format": "packed",
+  "bits": 4,
+  "group_size": 256,
+  "vision_encoder": "int4_affine gs=32 + int8_symmetric gs=32",
+  "packed_layout": "see packed_quant_config.json"
+}

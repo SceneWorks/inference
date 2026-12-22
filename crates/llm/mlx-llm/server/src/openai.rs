@@ -6,8 +6,8 @@
 //! ([`crate::main`]) wires them to a TCP socket + a loaded `core_llm::TextLlm` provider.
 
 use mlx_llm::core_llm::{
-    Constraint, Content, DecodeReport, KvCacheReport, KvCompressionPolicy, Message, Role, Sampling,
-    Speculative, SpeculativeVerify, TextLlmRequest,
+    Channel, Constraint, Content, DecodeReport, KvCacheReport, KvCompressionPolicy, Message, Role,
+    Sampling, Speculative, SpeculativeVerify, TextLlmRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -141,7 +141,11 @@ fn role_of(s: &str) -> Role {
 impl ChatRequest {
     /// Build the backend-neutral [`TextLlmRequest`]. Returns an error string for an empty
     /// conversation. Sampling starts from the engine's chat defaults; provided fields override.
+    #[cfg(test)]
     pub fn into_text_llm_request(self) -> Result<TextLlmRequest, String> {
+        self.into_provider_request(false)
+    }
+    pub fn into_provider_request(self, supports_developer: bool) -> Result<TextLlmRequest, String> {
         if self.messages.is_empty() {
             return Err("`messages` must not be empty".into());
         }
@@ -149,7 +153,11 @@ impl ChatRequest {
             .messages
             .into_iter()
             .map(|m| Message {
-                role: role_of(&m.role),
+                role: if supports_developer && m.role == "developer" {
+                    Role::Developer
+                } else {
+                    role_of(&m.role)
+                },
                 content: vec![Content::Text(m.content.into_text())],
                 // This OpenAI shim does not yet accept prior-turn reasoning or assistant tool calls
                 // on input; default both to the contract's "absent" values (no behavior change).
@@ -238,8 +246,21 @@ pub fn role_chunk(id: &str, model: &str, created: u64) -> String {
 }
 
 /// A content SSE chunk carrying the next text delta.
-pub fn content_chunk(id: &str, model: &str, created: u64, delta: &str) -> String {
-    chunk(id, model, created, json!({ "content": delta }), Value::Null)
+pub fn content_chunk(
+    id: &str,
+    model: &str,
+    created: u64,
+    separate_channels: bool,
+    channel: Channel,
+    delta: &str,
+) -> String {
+    let field = match channel {
+        Channel::Content => "content",
+        Channel::Commentary => "commentary",
+        Channel::Thinking if separate_channels => "reasoning_content",
+        Channel::Thinking => "content",
+    };
+    chunk(id, model, created, json!({ (field): delta }), Value::Null)
 }
 
 /// The terminal SSE chunk: an empty delta plus the finish reason, the request's decode report as
@@ -433,7 +454,8 @@ pub fn completion(
     id: &str,
     model: &str,
     created: u64,
-    text: &str,
+    output: &mlx_llm::core_llm::TextLlmOutput,
+    separate_channels: bool,
     finish: &str,
     usage: CompletionUsage,
     decode: Option<&DecodeReport>,
@@ -450,7 +472,7 @@ pub fn completion(
         "model": model,
         "choices": [{
             "index": 0,
-            "message": { "role": "assistant", "content": text },
+            "message": { "role": "assistant", "content": output.text },
             "finish_reason": finish,
         }],
         "usage": {
@@ -459,6 +481,15 @@ pub fn completion(
             "total_tokens": prompt_tokens + completion_tokens,
         },
     });
+    let message = &mut v["choices"][0]["message"];
+    if let Some(commentary) = &output.commentary {
+        message["commentary"] = json!(commentary);
+    }
+    if separate_channels {
+        if let Some(reasoning) = &output.thinking {
+            message["reasoning_content"] = json!(reasoning);
+        }
+    }
     if let Some(report) = decode {
         v["x_decode"] = x_decode(report);
     }
@@ -627,8 +658,15 @@ mod tests {
         assert_eq!(role["choices"][0]["delta"]["role"], "assistant");
         assert_eq!(role["choices"][0]["finish_reason"], Value::Null);
 
-        let content =
-            serde_json::from_str::<Value>(&content_chunk("id1", "m", 100, "hello")).unwrap();
+        let content = serde_json::from_str::<Value>(&content_chunk(
+            "id1",
+            "m",
+            100,
+            false,
+            Channel::Content,
+            "hello",
+        ))
+        .unwrap();
         assert_eq!(content["choices"][0]["delta"]["content"], "hello");
 
         let fin =
@@ -663,7 +701,8 @@ mod tests {
             "id",
             "m",
             1,
-            "x",
+            &Default::default(),
+            false,
             "stop",
             CompletionUsage {
                 prompt_tokens: 1,
@@ -694,19 +733,54 @@ mod tests {
     }
 
     #[test]
+    fn developer_role_and_streamed_channels_are_distinct() {
+        for (supported, expected) in [(false, Role::System), (true, Role::Developer)] {
+            let req = parse(r#"{"messages":[{"role":"developer","content":"hi"}]}"#);
+            assert_eq!(
+                req.into_provider_request(supported).unwrap().messages[0].role,
+                expected
+            );
+        }
+        for (channel, field) in [
+            (Channel::Commentary, "commentary"),
+            (Channel::Thinking, "reasoning_content"),
+        ] {
+            let chunk: Value =
+                serde_json::from_str(&content_chunk("id", "m", 1, true, channel, "update"))
+                    .unwrap();
+            let delta = &chunk["choices"][0]["delta"];
+            assert_eq!(delta[field], "update");
+            assert!(delta.get("content").is_none());
+        }
+    }
+
+    #[test]
     fn completion_body_carries_usage_and_message() {
         let usage = CompletionUsage {
             prompt_tokens: 3,
             completion_tokens: 2,
         };
         let v = serde_json::from_str::<Value>(&completion(
-            "id", "m", 1, "hi there", "stop", usage, None, None,
+            "id",
+            "m",
+            1,
+            &mlx_llm::core_llm::TextLlmOutput {
+                text: "hi there".into(),
+                commentary: Some("checking".into()),
+                ..Default::default()
+            },
+            true,
+            "stop",
+            usage,
+            None,
+            None,
         ))
         .unwrap();
         assert!(v.get("kv_cache").is_none());
         assert!(v.get("x_decode").is_none());
         assert_eq!(v["object"], "chat.completion");
         assert_eq!(v["choices"][0]["message"]["content"], "hi there");
+        assert_eq!(v["choices"][0]["message"]["commentary"], "checking");
         assert_eq!(v["choices"][0]["finish_reason"], "stop");
         assert_eq!(v["usage"]["prompt_tokens"], 3);
         assert_eq!(v["usage"]["completion_tokens"], 2);

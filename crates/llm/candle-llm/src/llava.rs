@@ -858,6 +858,7 @@ fn caption_output(
         decode,
         finish_reason: Some(finish),
         kv_cache: Some(core_llm::KvCacheReport::without_table_family(policy)),
+        commentary: None,
         policy_trace: None,
     }
 }
@@ -907,6 +908,9 @@ pub fn descriptor() -> TextLlmDescriptor {
             tree_verify: None,
             prefix_checkpoints: None,
             supports_lora_adapter: false,
+            supports_developer: false,
+            supports_commentary: false,
+            always_on_reasoning: false,
             image_soft_token_budgets: Vec::new(),
         },
     }

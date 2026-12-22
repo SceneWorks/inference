@@ -110,6 +110,9 @@ pub(super) fn provider_descriptor_on(backend: core_llm::DecodeBackend) -> TextLl
                 supports_hybrid_boundaries: true,
             }),
             supports_lora_adapter: true,
+            supports_developer: false,
+            supports_commentary: false,
+            always_on_reasoning: false,
             image_soft_token_budgets: Vec::new(),
         },
     }

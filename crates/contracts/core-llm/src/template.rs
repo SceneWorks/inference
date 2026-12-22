@@ -265,6 +265,16 @@ impl JinjaChatTemplate {
         }
     }
 
+    /// Override JSON formatting for a family whose publisher uses the Python
+    /// separators. Keep this local to that template's environment.
+    pub(crate) fn with_json_filter(
+        mut self,
+        filter: fn(Value) -> std::result::Result<String, minijinja::Error>,
+    ) -> Self {
+        Arc::make_mut(&mut self.environment).add_filter("tojson", filter);
+        self
+    }
+
     /// Read a standalone checkpoint `chat_template.jinja`.
     pub fn from_template_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let source = crate::__model_input_reader!(
@@ -370,6 +380,15 @@ impl JinjaChatTemplate {
     /// As with the text chat interface, the caller supplies template options and the runner
     /// enforces its instruction and output limits.
     pub fn render_structured(&self, messages: &[Json], opts: &RenderOptions<'_>) -> Result<String> {
+        self.render_with_context(messages, opts, &[])
+    }
+
+    pub(crate) fn render_with_context(
+        &self,
+        messages: &[Json],
+        opts: &RenderOptions<'_>,
+        extra: &[(&str, Json)],
+    ) -> Result<String> {
         if let Some(error) = &self.template_error {
             return Err(Error::Msg(error.clone()));
         }
@@ -405,6 +424,9 @@ impl JinjaChatTemplate {
         if !opts.tools.is_empty() {
             let tools: Vec<Json> = opts.tools.iter().map(|t| t.to_template_json()).collect();
             ctx.insert("tools", Value::from_serialize(&tools));
+        }
+        for (key, value) in extra {
+            ctx.insert(key, Value::from_serialize(value));
         }
         // Render through a byte-capped sink (sc-27407): the fuel budget bounds instructions, the
         // cap bounds what a hostile template can emit with them.
@@ -540,7 +562,7 @@ pub fn with_template_clock<R>(unix_seconds: i64, f: impl FnOnce() -> R) -> R {
 
 /// `strftime_now(fmt)`: format the current UTC date. Supports the specifiers HF templates use
 /// (`%Y %y %m %d %e %b %B %%`).
-fn strftime_now(fmt: String) -> std::result::Result<Value, minijinja::Error> {
+pub(crate) fn strftime_now(fmt: String) -> std::result::Result<Value, minijinja::Error> {
     #[cfg(any(test, feature = "test-clock"))]
     if let Some(secs) = CLOCK_OVERRIDE.with(|c| c.get()) {
         let (y, m, d) = civil_from_days(secs.div_euclid(86_400));

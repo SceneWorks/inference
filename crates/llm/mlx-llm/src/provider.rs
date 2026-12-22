@@ -4517,6 +4517,9 @@ impl<'a> TextPipeline<'a> {
             Some(seg) => {
                 for span in seg.push_token(&delta, structural) {
                     match span.channel {
+                        Channel::Commentary => {
+                            unreachable!("ThinkingSegmenter only emits reasoning and answer text")
+                        }
                         Channel::Thinking => {
                             self.thinking_buf.push_str(&span.text);
                             self.last_id = id;
@@ -4578,6 +4581,9 @@ impl<'a> TextPipeline<'a> {
         if let Some(seg) = self.segmenter.as_mut() {
             for span in seg.flush() {
                 match span.channel {
+                    Channel::Commentary => {
+                        unreachable!("ThinkingSegmenter only emits reasoning and answer text")
+                    }
                     Channel::Thinking => {
                         self.thinking_buf.push_str(&span.text);
                         on_event(CoreEvent::Token {
@@ -5824,6 +5830,7 @@ impl LlamaProvider {
                         decode: Some(decode_report),
                         kv_cache: None,
                         finish_reason: Some(finish),
+                        commentary: None,
                         policy_trace: None,
                     },
                     BatchExecutionMeta {
@@ -6242,6 +6249,7 @@ impl LlamaProvider {
                         decode: Some(decode_report),
                         kv_cache,
                         finish_reason: Some(finish),
+                        commentary: None,
                         policy_trace: None,
                     },
                     BatchExecutionMeta {
@@ -7084,6 +7092,7 @@ impl LlamaProvider {
                         decode: Some(decode_report),
                         kv_cache: kv_report,
                         finish_reason: Some(finish),
+                        commentary: None,
                         policy_trace: None,
                     },
                     BatchExecutionMeta {
@@ -9922,6 +9931,7 @@ impl LlamaProvider {
             decode: (!observed).then_some(report),
             finish_reason: Some(finish),
             kv_cache: kv_report,
+            commentary: None,
             policy_trace,
         };
         Ok(StrictTextLlmOutput {
@@ -11228,6 +11238,9 @@ pub fn provider_descriptor() -> TextLlmDescriptor {
                 supports_hybrid_boundaries: true,
             }),
             supports_lora_adapter: true,
+            supports_developer: false,
+            supports_commentary: false,
+            always_on_reasoning: false,
             image_soft_token_budgets: Vec::new(),
         },
     }

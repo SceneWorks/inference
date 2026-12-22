@@ -56,6 +56,9 @@ fn stub_caps() -> TextLlmCapabilities {
         tree_verify: None,
         prefix_checkpoints: None,
         supports_lora_adapter: false,
+        supports_developer: false,
+        supports_commentary: false,
+        always_on_reasoning: false,
         image_soft_token_budgets: Vec::new(),
     }
 }
@@ -137,6 +140,7 @@ impl TextLlm for StubTextLlm {
                     decode: None,
                     finish_reason: Some(FinishReason::Cancelled),
                     kv_cache: None,
+                    commentary: None,
                     policy_trace: None,
                 });
             }
@@ -180,6 +184,7 @@ impl TextLlm for StubTextLlm {
             decode: None,
             finish_reason: Some(FinishReason::Length),
             kv_cache: None,
+            commentary: None,
             policy_trace: None,
         })
     }
@@ -211,6 +216,13 @@ fn thinking_capable_stub_passes_thinking() {
     // produces no reasoning, and the (here empty) reasoning channel stays consistent with output.
     let mut s = good();
     s.descriptor.capabilities.supports_thinking = true;
+    check_thinking(&s, &TextLlmProfile::cheap()).unwrap();
+}
+
+#[test]
+fn mandatory_reasoning_uses_its_own_validation() {
+    let mut s = good();
+    s.descriptor.capabilities.always_on_reasoning = true;
     check_thinking(&s, &TextLlmProfile::cheap()).unwrap();
 }
 

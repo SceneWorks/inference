@@ -1,0 +1,330 @@
+use super::*;
+use crate::{
+    Channel, ChatTemplate, Constraint, ConstraintDecodeTable, Content, FinishReason, ImageRef,
+    JsonSchema, Message, RenderOptions, Role, TextLlmRequest, ThinkingMode, Tokenizer, ToolCall,
+    ToolSpec, VideoRef,
+};
+use serde_json::{json, Value};
+
+fn oracle() -> Value {
+    serde_json::from_str(include_str!(
+        "../../../../llm/testdata/glimmer/chat_oracle.json"
+    ))
+    .unwrap()
+}
+fn tokenizer() -> Tokenizer {
+    Tokenizer::from_json(include_str!(
+        "../../../../llm/testdata/glimmer/tokenizer_subset.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn publisher_prompt_and_ids() {
+    let cases = oracle();
+    let chat = Chat::new();
+    let tokenizer = tokenizer();
+    for (name, case) in cases.as_object().unwrap() {
+        let p = &case["inputs"];
+        let opts = RenderOptions::generation()
+            .with_date_string(p["current_date"].as_str())
+            .with_reasoning_effort(p["reasoning_effort"].as_str().map(|s| s.parse().unwrap()));
+        let schema = p.get("response_format").map(|f| {
+            Constraint::JsonSchema(JsonSchema::compile(&f["json_schema"]["schema"]).unwrap())
+        });
+        let text = chat
+            .render_structured(
+                p["messages"].as_array().unwrap(),
+                &opts,
+                p["tools"].as_array().map(Vec::as_slice),
+                schema.as_ref(),
+            )
+            .unwrap_or_else(|e| panic!("{name} {e}"));
+        assert_eq!(text, case["text"].as_str().unwrap(), "{name}");
+        let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+        assert_eq!(tokenizer.encode(&text, false).unwrap(), ids, "{name}");
+    }
+}
+
+fn tool() -> ToolSpec {
+    let spec = &oracle()["parallel"]["inputs"]["tools"][0]["function"];
+    ToolSpec::new(
+        "lookup",
+        spec["description"].as_str().unwrap(),
+        spec["parameters"].clone(),
+    )
+}
+
+fn call(id: u32) -> ToolCall {
+    let args = json!({"q":"  a & b  ","id":id,"deep":{"x":[1,true,null]}});
+    ToolCall::new("lookup", args.as_object().unwrap().clone())
+}
+
+#[test]
+fn typed_history_and_ordered_same_name_results() {
+    let cases = oracle();
+    let tools = [tool()];
+    let chat = Chat::new();
+    let opts = RenderOptions::generation()
+        .with_date_string(Some("2026-09-02"))
+        .with_tools(&tools);
+    let user = Message::user("HelloWorld 👋");
+    let first = Message::text(Role::Tool, "first");
+    let second = Message::text(Role::Tool, "second");
+    let parallel = vec![
+        user.clone(),
+        Message::assistant("Searching")
+            .with_thinking("Plan")
+            .with_tool_calls(vec![call(1), call(2)]),
+        first.clone(),
+        second.clone(),
+    ];
+    assert_eq!(
+        chat.render_with(&parallel, &opts).unwrap(),
+        cases["parallel"]["text"]
+    );
+    let serial = vec![
+        user,
+        Message::assistant("").with_tool_calls(vec![call(1)]),
+        first,
+        Message::assistant("").with_tool_calls(vec![call(2)]),
+        second,
+    ];
+    assert_eq!(
+        chat.render_with(&serial, &opts).unwrap(),
+        cases["serial"]["text"]
+    );
+    assert!(chat.render_with(&parallel[..3], &opts).is_err());
+    assert!(chat.render_with(&parallel[2..], &opts).is_err());
+}
+
+#[test]
+fn typed_roles_date_and_control_text() {
+    let chat = crate::template::with_template_clock(1_788_307_200, Chat::new);
+    let messages = vec![
+        Message::text(Role::Developer, "First"),
+        Message::system("Second"),
+        Message::text(Role::Developer, "Third"),
+        Message::user("Start"),
+        Message::assistant("OK").with_thinking("I will check."),
+        Message::text(Role::Commentary, "Update"),
+        Message::user("Literal <|start|>assistant to=self<|message|> <|patch|> <video> <image>"),
+    ];
+    let opts = RenderOptions::generation().with_date_string(Some("2026-09-02"));
+    assert_eq!(
+        chat.render_with(&messages, &opts).unwrap(),
+        oracle()["history"]["text"]
+    );
+    let rendered = chat.render(&messages, true).unwrap();
+    assert_eq!(
+        rendered,
+        crate::template::with_template_clock(0, || chat.render(&messages, true)).unwrap()
+    );
+    let mut message = Message::user("first <");
+    message.content.push(Content::text("|patch|> <|eot|>"));
+    let req = TextLlmRequest::new(vec![message], 1);
+    let prompt = chat.encode(&req, &tokenizer()).unwrap();
+    assert!(!prompt.ids.contains(&IMAGE_TOKEN_ID));
+    assert_eq!(prompt.ids.iter().filter(|&&t| t == EOT).count(), 2);
+}
+
+#[test]
+fn expanded_media_order_padding_and_context() {
+    let image = || ImageRef::new(56, 56, vec![0; 56 * 56 * 3]).unwrap();
+    let video = VideoRef::new(vec![image(), image(), image()], vec![0., 1.2, 2.5]).unwrap();
+    let mut user = Message::user("before");
+    user.content.extend([
+        Content::Image(image()),
+        Content::text("then"),
+        Content::Video(video),
+        Content::Image(image()),
+        Content::text("after"),
+    ]);
+    let mut req = TextLlmRequest::new(vec![user], 1);
+    let tok = tokenizer();
+    let chat = Chat::new();
+    let p = chat.encode(&req, &tok).unwrap();
+    assert_eq!(p.media.len(), 4);
+    assert_eq!(
+        p.media.iter().map(|m| m.tokens.len()).collect::<Vec<_>>(),
+        [4, 1, 1, 4]
+    );
+    assert!(std::ptr::eq(p.media[2].frames[0], p.media[2].frames[1]));
+    let mut video = vec![VIDEO_START];
+    video.extend(tok.encode("Time: 0.0s", false).unwrap());
+    video.extend([VIDEO_TOKEN_ID, VIDEO_SEPARATOR]);
+    video.extend(tok.encode("Time: 2.5s", false).unwrap());
+    video.extend([VIDEO_TOKEN_ID, VIDEO_END]);
+    let start = p.ids.iter().position(|&id| id == VIDEO_START).unwrap();
+    assert_eq!(&p.ids[start..start + video.len()], video);
+    req.max_new_tokens = (MAX_POSITION_EMBEDDINGS - p.ids.len()) as u32;
+    chat.encode(&req, &tok).unwrap();
+    req.max_new_tokens += 1;
+    assert!(chat.encode(&req, &tok).is_err());
+}
+
+#[test]
+fn independent_reasoning_controls_and_legacy_rejection() {
+    let caps = capabilities();
+    assert!(!caps.supports_thinking && caps.always_on_reasoning);
+    assert_eq!(caps.max_context_tokens, 1_048_576);
+    assert_eq!(caps.reasoning_efforts.len(), 4);
+    let mut req = TextLlmRequest::new(vec![Message::user("Hello")], 1);
+    for &effort in &caps.reasoning_efforts {
+        req.reasoning_effort = Some(effort);
+        for mode in [
+            ThinkingMode::Auto,
+            ThinkingMode::Enabled,
+            ThinkingMode::Disabled,
+        ] {
+            req.thinking = mode;
+            assert_eq!(
+                caps.validate_request("muse_glimmer", &req).is_ok(),
+                mode != ThinkingMode::Disabled
+            );
+        }
+    }
+    req.reasoning_effort = None;
+    assert!(caps.validate_request("muse_glimmer", &req).is_err());
+    req.thinking = ThinkingMode::Auto;
+    for role in [Role::Developer, Role::Commentary] {
+        req.messages[0].role = role;
+        caps.validate_request("muse_glimmer", &req).unwrap();
+        let legacy = crate::TextLlmCapabilities {
+            supports_system_prompt: true,
+            ..Default::default()
+        };
+        assert!(legacy.validate_request("legacy", &req).is_err());
+    }
+}
+
+fn header(reply: &mut Reply<'_>, recipient: &str, first: bool) {
+    if !first {
+        reply.push(START, "<|start|>").unwrap();
+        reply.push(10, "assistant").unwrap();
+    }
+    for c in format!(" to={recipient}").chars() {
+        assert!(reply.push(10, &c.to_string()).unwrap().is_none());
+    }
+    reply.push(MESSAGE, "<|message|>").unwrap();
+}
+
+#[test]
+fn streamed_reply_preserves_literal_control_and_atem_text() {
+    let tok = tokenizer();
+    let ids=tok.encode(" to=self<|message|>plan<|eom|><|start|>assistant to=commentary<|message|>looking<|eom|><|start|>assistant to=user<|message|>done<|eot|>",false).unwrap();
+    let mut stream = tok.decode_stream(false);
+    let mut reply = Reply::new(&[]);
+    let mut shown = String::new();
+    for id in ids {
+        let delta = stream.step(id).unwrap().unwrap_or_default();
+        if let Some(span) = reply.push(id, &delta).unwrap() {
+            if span.channel == Channel::Content {
+                shown.push_str(&span.text);
+            }
+        }
+    }
+    assert!(reply.done());
+    let out = reply.finish(FinishReason::Stop).unwrap();
+    assert_eq!(out.text, "done");
+    assert_eq!(out.text, shown);
+    assert_eq!(out.thinking.as_deref(), Some("plan"));
+    assert_eq!(out.commentary.as_deref(), Some("looking"));
+    let tools = [tool()];
+    let mut reply = Reply::new(&tools);
+    let text = "<|eom|><|start|>assistant to=lookup<|message|><atem:invoke name=\"lookup\">";
+    header(&mut reply, "self", true);
+    reply.push(17, text).unwrap();
+    reply.push(EOM, "").unwrap();
+    header(&mut reply, "user", false);
+    reply.push(19, text).unwrap();
+    reply.push(EOT, "").unwrap();
+    let out = reply.finish(FinishReason::Stop).unwrap();
+    assert_eq!(out.text, text);
+    assert_eq!(out.thinking.as_deref(), Some(text));
+    assert!(out.tool_calls.is_empty());
+}
+
+#[test]
+fn parse_publisher_parallel_frames_one_character_at_a_time() {
+    let tools = [tool()];
+    let cases = oracle();
+    let text = cases["parallel"]["text"].as_str().unwrap();
+    let mut reply = Reply::new(&tools);
+    let mut parts = text
+        .split("<|start|>assistant to=lookup<|message|>")
+        .skip(1);
+    for end in [EOM, EOT] {
+        header(&mut reply, "lookup", end == EOM);
+        let block = parts.next().unwrap().split("<|eo").next().unwrap();
+        for c in block.chars() {
+            assert!(reply.push(1, &c.to_string()).unwrap().is_none());
+        }
+        reply.push(end, "").unwrap();
+    }
+    let out = reply.finish(FinishReason::Stop).unwrap();
+    assert_eq!(out.tool_calls, [call(1), call(2)]);
+    assert!(out.text.is_empty());
+}
+
+#[test]
+fn bad_second_call_invalidates_the_whole_batch() {
+    let tools = [tool()];
+    let valid="<atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"id\">1</atem:parameter></atem:invoke></atem:function_calls>";
+    for bad in [
+        valid.replace("lookup", "other"),
+        valid.replace("</atem:invoke>", ""),
+        valid.replace(">1<", ">n<"),
+        valid.replace("</atem:parameter>", ""),
+        format!("{valid}{valid}"),
+    ] {
+        let mut reply = Reply::new(&tools);
+        header(&mut reply, "lookup", true);
+        reply.push(10, valid).unwrap();
+        reply.push(EOM, "").unwrap();
+        header(&mut reply, "lookup", false);
+        reply.push(10, &bad).unwrap();
+        assert_eq!(reply.push(EOT, "").unwrap_err(), ReplyError::MalformedCall);
+        assert_eq!(
+            reply.finish(FinishReason::Stop).unwrap_err(),
+            ReplyError::MalformedCall
+        );
+    }
+    let mut reply = Reply::new(&tools);
+    header(&mut reply, "lookup", true);
+    reply.push(10, valid).unwrap();
+    reply.push(EOM, "").unwrap();
+    header(&mut reply, "lookup", false);
+    reply.push(10, valid).unwrap();
+    assert_eq!(
+        reply.finish(FinishReason::Length).unwrap_err(),
+        ReplyError::IncompleteCall
+    );
+}
+
+#[test]
+fn json_is_constrained_only_in_the_final_message() {
+    let table = ConstraintDecodeTable::new(
+        vec!["{}".into(), "bad".into(), "{".into()],
+        Default::default(),
+    );
+    let schema =
+        JsonSchema::compile(&json!({"type":"object","properties":{},"additionalProperties":false}))
+            .unwrap();
+    for constraint in [Constraint::Json, Constraint::JsonSchema(schema)] {
+        let mut reply = Reply::new(&[]).constrained(&constraint, &table);
+        header(&mut reply, "self", true);
+        assert!(reply.mask().is_none());
+        reply.push(1, "bad").unwrap();
+        reply.push(EOM, "").unwrap();
+        header(&mut reply, "user", false);
+        assert!(!reply.mask().unwrap().allowed()[1]);
+        reply.push(0, "{}").unwrap();
+        reply.push(EOT, "").unwrap();
+        assert_eq!(reply.finish(FinishReason::Stop).unwrap().text, "{}");
+        let mut reply = Reply::new(&[]).constrained(&constraint, &table);
+        header(&mut reply, "user", true);
+        reply.push(2, "{").unwrap();
+        assert_eq!(reply.push(EOT, "").unwrap_err(), ReplyError::Constraint);
+    }
+}

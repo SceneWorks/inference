@@ -56,12 +56,11 @@ pub enum FinishReason {
     ContentFilter,
 }
 
-/// Which channel a streamed token belongs to: the model's reasoning trace or its final answer.
+/// Which channel a streamed token belongs to.
 ///
-/// Only reasoning ("thinking") models emit [`Thinking`](Channel::Thinking) spans; every token from a
-/// non-thinking model — and every token outside a `<think>…</think>` block — is
-/// [`Content`](Channel::Content). The provider classifies tokens with a
-/// [`ThinkingSegmenter`](crate::ThinkingSegmenter).
+/// Only [`Content`](Channel::Content) contributes to the final answer. A
+/// [`ThinkingSegmenter`](crate::ThinkingSegmenter) can also report private
+/// reasoning. Glimmer distinguishes both from user-visible intermediate updates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Channel {
     /// Part of the final answer.
@@ -70,6 +69,8 @@ pub enum Channel {
     /// Part of the model's reasoning trace (the contents of a `<think>…</think>` block); the
     /// markers themselves are stripped and not emitted.
     Thinking,
+    /// A user-visible update before a tool call or the final answer.
+    Commentary,
 }
 
 /// An event emitted as a generation streams.
@@ -84,7 +85,7 @@ pub enum StreamEvent {
         text: String,
         /// 0-based index among generated tokens.
         index: usize,
-        /// Whether this token is reasoning or final-answer text. Always
+        /// Whether this token is reasoning, commentary or final-answer text. Always
         /// [`Channel::Content`] for non-thinking providers.
         channel: Channel,
     },
@@ -217,6 +218,8 @@ pub struct TextLlmOutput {
     /// request, or a model with no reasoning mode. Mirrors OpenAI's `reasoning_content` vs
     /// `content` split.
     pub thinking: Option<String>,
+    /// User-visible intermediate updates, separate from reasoning and the final answer.
+    pub commentary: Option<String>,
     /// Tool / function calls the model emitted, parsed from its `<tool_call>` blocks (empty if none,
     /// or if the request offered no tools). The raw call markup is excluded from [`text`](Self::text)
     /// — it is structure, not answer content. Carry these back on an assistant

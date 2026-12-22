@@ -69,6 +69,7 @@ pub mod detok;
 pub mod error;
 pub mod execution_identity;
 pub mod gemma4;
+pub mod glimmer;
 pub mod json_schema;
 pub mod kv_compression;
 /// Shared request-local I/O progress contract (`sceneworks-load-progress`, XL-2 axis 3).
