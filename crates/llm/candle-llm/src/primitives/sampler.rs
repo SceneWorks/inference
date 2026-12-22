@@ -959,6 +959,110 @@ fn nucleus_weights(v: &[f32], params: &SamplingParams) -> Vec<(usize, f32)> {
     weights
 }
 
+/// The nucleus weights (temperature, then top-k, then top-p) with a min-p filter between top-k
+/// and top-p: the order ComfyUI and Hugging Face use. Min-p drops every candidate whose
+/// probability is below `min_p` times the most likely candidate's; weights are relative to the
+/// row maximum, so that is a weight below `min_p * max_weight`. `min_p <= 0` gives the plain
+/// nucleus weights.
+pub fn min_p_weights(v: &[f32], params: &SamplingParams, min_p: f32) -> Vec<(usize, f32)> {
+    if min_p <= 0.0 {
+        return nucleus_weights(v, params);
+    }
+    let mut weights = nucleus_weights(
+        v,
+        &SamplingParams {
+            top_p: 1.0,
+            ..*params
+        },
+    );
+    let max_weight = weights.iter().map(|x| x.1).fold(0.0f32, f32::max);
+    let cutoff = min_p * max_weight;
+    weights.retain(|x| x.1 >= cutoff);
+    if params.top_p < 1.0 {
+        weights = nucleus_select(&weights, params.top_p);
+    }
+    weights
+}
+
+/// A seeded host sampler with a min-p filter, for the engine's token-at-a-time loop
+/// ([`generate_with_sampler`](crate::decode::generate_with_sampler)). The device sampler has no
+/// min-p threshold, so every stochastic draw reads its logits row on the host
+/// ([`HostSampleReason::MinP`]); greedy (`temperature <= 0`) after the penalties stays the argmax.
+/// The draw is [`sample_host`]'s inverse-CDF walk over [`min_p_weights`].
+#[derive(Clone, Debug)]
+pub struct MinPSampler {
+    params: SamplingParams,
+    min_p: f32,
+    rng: SplitMix64,
+}
+
+impl MinPSampler {
+    /// `params` shape the row as everywhere else; `min_p` in `[0, 1]` filters after top-k.
+    pub fn new(params: SamplingParams, min_p: f32, seed: u64) -> Result<Self> {
+        if !(0.0..=1.0).contains(&min_p) {
+            return Err(Error::Msg(format!("min_p {min_p} is outside [0, 1]")));
+        }
+        Ok(Self {
+            params,
+            min_p,
+            rng: SplitMix64::new(seed),
+        })
+    }
+
+    /// Draw one token from a `[vocab]`, `[1, vocab]` or `[1, 1, vocab]` logits row.
+    pub fn draw(&mut self, logits: &Tensor, history: &[i32]) -> Result<i32> {
+        let mut v = read_logits_rows(&logits.flatten_all()?.unsqueeze(0)?)?
+            .pop()
+            .unwrap_or_default();
+        penalize_host(&mut v, history, &self.params, None);
+        if self.params.temperature <= 0.0 {
+            return Ok(argmax_host(&v));
+        }
+        let weights = min_p_weights(&v, &self.params, self.min_p);
+        let total: f32 = weights.iter().map(|x| x.1).sum();
+        if total <= 0.0 || !total.is_finite() {
+            let _ = self.rng.next_f32();
+            return Ok(argmax_host(&v));
+        }
+        let mut target = self.rng.next_f32() * total;
+        for (i, w) in &weights {
+            target -= *w;
+            if target <= 0.0 {
+                return Ok(*i as i32);
+            }
+        }
+        Ok(weights.last().map(|x| x.0).unwrap_or(0) as i32)
+    }
+}
+
+impl crate::decode::TokenSampler for MinPSampler {
+    fn begin_generation(&mut self, prompt_len: usize, generated_only: bool) -> Result<()> {
+        self.params.presence_penalty_prompt_len = prompt_len;
+        self.params.presence_penalty_generated_only = generated_only;
+        core_llm::token_execution::observe_token_prompt_boundary(prompt_len);
+        Ok(())
+    }
+
+    fn sample(
+        &mut self,
+        logits: &Tensor,
+        history: &[i32],
+        allowed: Option<&[bool]>,
+    ) -> Result<(i32, SamplerPath)> {
+        if allowed.is_some() {
+            return Err(Error::Msg(
+                "MinPSampler does not take a constraint mask".into(),
+            ));
+        }
+        let path = if self.params.temperature <= 0.0 {
+            SamplerPath::Host(host_row_reason(&self.params, false))
+        } else {
+            SamplerPath::Host(HostSampleReason::MinP)
+        };
+        Ok((self.draw(logits, history)?, path))
+    }
+}
+
 fn sparse_penalized_candidates(
     candidates: &[i32],
     scores: &[f32],
@@ -2289,6 +2393,69 @@ mod tests {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
         ((z >> 40) as f32) / ((1u64 << 24) as f32)
+    }
+
+    fn plain(temperature: f32, top_p: f32) -> SamplingParams {
+        SamplingParams {
+            temperature,
+            top_p,
+            top_k: 0,
+            repetition_penalty: 1.0,
+            repetition_context: 64,
+            presence_penalty: 0.0,
+            presence_penalty_generated_only: false,
+            presence_penalty_prompt_len: 0,
+        }
+    }
+
+    fn kept(weights: &[(usize, f32)]) -> Vec<usize> {
+        let mut ids: Vec<usize> = weights.iter().map(|w| w.0).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// ComfyUI's order: temperature, top-k, then min-p relative to the most likely token, then
+    /// top-p over what min-p kept.
+    #[test]
+    fn min_p_filters_relative_to_the_top_token_before_top_p() {
+        // Relative probabilities 1, e^-1, e^-3, e^-8.
+        let v = [3.0f32, 2.0, 0.0, -5.0];
+        assert_eq!(
+            min_p_weights(&v, &plain(1.0, 1.0), 0.0),
+            nucleus_weights(&v, &plain(1.0, 1.0))
+        );
+        assert_eq!(kept(&min_p_weights(&v, &plain(1.0, 1.0), 0.1)), vec![0, 1]);
+        assert_eq!(
+            kept(&min_p_weights(&v, &plain(1.0, 1.0), 0.04)),
+            vec![0, 1, 2]
+        );
+        // Of the three min-p kept, the top token alone holds ~70.5% >= 0.7.
+        assert_eq!(kept(&min_p_weights(&v, &plain(1.0, 0.7), 0.04)), vec![0]);
+        // Top-k runs first: with k = 1 min-p has nothing left to filter.
+        let top1 = SamplingParams {
+            top_k: 1,
+            ..plain(1.0, 1.0)
+        };
+        assert_eq!(kept(&min_p_weights(&v, &top1, 0.0001)), vec![0]);
+    }
+
+    #[test]
+    fn min_p_sampler_is_seeded_greedy_at_zero_and_stays_in_the_kept_set() {
+        let row = logits(&[3.0, 2.0, 0.0, -5.0]);
+        assert!(MinPSampler::new(plain(1.0, 1.0), 1.5, 0).is_err());
+        assert!(MinPSampler::new(plain(1.0, 1.0), -0.1, 0).is_err());
+        let mut greedy = MinPSampler::new(plain(0.0, 1.0), 0.05, 1).unwrap();
+        assert_eq!(greedy.draw(&row, &[]).unwrap(), 0);
+        let draws = |seed| {
+            let mut sampler = MinPSampler::new(plain(1.0, 1.0), 0.1, seed).unwrap();
+            (0..200)
+                .map(|_| sampler.draw(&row, &[]).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let first = draws(7);
+        assert_eq!(first, draws(7), "one seed, one stream");
+        assert!(first.iter().all(|&t| t == 0 || t == 1));
+        assert!(first.contains(&1), "the second token survives min-p 0.1");
     }
 
     /// sc-27398: the contract mapping is the exact inverse of `to_core` for a prompt-free lane.

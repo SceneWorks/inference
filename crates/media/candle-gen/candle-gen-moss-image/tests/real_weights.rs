@@ -523,3 +523,165 @@ fn comparison_initialization(
         "claim_limit":"content/configuration witnesses; not a claim of whole checkpoint bytes or tensor equality from source flags"
     }));
 }
+
+/// The in-job prompt enhancer on the published SFT checkpoint: one plain render, one enhanced
+/// render (head attach + caption + render), the same enhanced render again (warm head, same seed,
+/// same caption), a replay that encodes the recorded caption without generating, and the enhanced
+/// render again with staged residency (the warm weights drop and the head loads again). Every
+/// render's sampled device peak must stay under the admission estimate for it. Writes the PNGs,
+/// receipts, caption, timings and peaks to `MODEL_PROOF_OUTPUT_DIR`.
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn moss_prompt_enhancer_real_weights() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    let sft = required("MOSS_SFT_SNAPSHOT");
+    let head = required("MOSS_ENHANCER_HEAD_SNAPSHOT").join(PROMPT_ENHANCER_HEAD_FILE);
+    let output = PathBuf::from(
+        std::env::var_os("MODEL_PROOF_OUTPUT_DIR").expect("manual executor output directory"),
+    )
+    .join("prompt_enhancer");
+    std::fs::create_dir_all(&output).unwrap();
+    let mut spec = LoadSpec::new(WeightsSource::Dir(sft.clone()));
+    spec.components.insert(
+        MOSS_SHARED_SNAPSHOT_COMPONENT.into(),
+        WeightsSource::Dir(sft.clone()),
+    );
+    spec.components.insert(
+        PROMPT_ENHANCER_HEAD_COMPONENT.into(),
+        WeightsSource::File(head.clone()),
+    );
+    let mut paths: BTreeSet<PathBuf> = SNAPSHOT_FILES
+        .iter()
+        .filter(|p| **p != "LICENSE")
+        .map(|p| sft.join(p))
+        .collect();
+    paths.insert(head);
+    spec.prepare_with_file_pins(
+        paths
+            .into_iter()
+            .map(|p| PinnedWeightsFile::pin(p).unwrap()),
+    )
+    .unwrap();
+    let gpu = candle_gen::testkit::probe_gpu();
+    let used = || candle_gen::testkit::used_mib(gpu).expect("nvidia-smi reports the GPU");
+    let before_mib = used();
+    let device = Device::new_cuda(0).unwrap();
+    let generator =
+        MossImageGenerator::load_on_device(MossImageVariant::Sft, &spec, device).unwrap();
+    let reports = Arc::new(Mutex::new(Vec::<PromptEnhancementReport>::new()));
+    let sink_reports = reports.clone();
+    let plain = GenerationRequest {
+        prompt: "a red fox curled up asleep in fresh snow at dusk".into(),
+        width: 1024,
+        height: 1024,
+        steps: Some(28),
+        seed: Some(20261221),
+        prompt_enhancement: PromptEnhancementSink::new(move |r| {
+            sink_reports.lock().unwrap().push(r)
+        }),
+        ..Default::default()
+    };
+    let enhanced = GenerationRequest {
+        enhance_prompt: true,
+        ..plain.clone()
+    };
+    let mut timings = serde_json::Map::new();
+    let mut peaks = serde_json::Map::new();
+    let mut run = |name: &str, req: &GenerationRequest| {
+        reports.lock().unwrap().clear();
+        let estimate = generator
+            .estimated_peak_bytes(req, MossImageAdvancedInputs::default())
+            .unwrap();
+        let sampler = candle_gen::testkit::PeakSampler::start(gpu);
+        let started = Instant::now();
+        let completed = generator
+            .generate_with_report(req, &mut |p| eprintln!("{name} {p:?}"))
+            .unwrap();
+        let seconds = started.elapsed().as_secs_f64();
+        let observed = sampler.stop().saturating_sub(before_mib) * 1024 * 1024;
+        eprintln!("{name}: peak {observed} of estimated {estimate}");
+        assert!(
+            observed > 0 && observed <= estimate,
+            "{name}: observed {observed} bytes, admission priced {estimate}"
+        );
+        peaks.insert(
+            name.into(),
+            serde_json::json!({ "observedBytes": observed, "estimatedBytes": estimate }),
+        );
+        let report = completed.moss_image_report().cloned().unwrap();
+        let images = images(completed.output.unwrap());
+        save(&output, name, &images, &report);
+        timings.insert(name.into(), serde_json::json!(seconds));
+        eprintln!("{name}: {seconds:.2}s");
+        (images, report, reports.lock().unwrap().clone())
+    };
+    let (_, plain_report, plain_reports) = run("plain-warmup", &plain);
+    assert!(plain_report.data().prompt_enhancement.is_none());
+    assert_eq!(plain_reports.len(), 1);
+    let _ = run("plain", &plain);
+    let (first, first_report, first_reports) = run("enhanced-cold-head", &enhanced);
+    let (second, second_report, _) = run("enhanced-warm-head", &enhanced);
+    let receipt = first_report.data().prompt_enhancement.clone().unwrap();
+    assert_eq!(receipt.source, MossPromptEnhancementSource::Generated);
+    assert_eq!(
+        second_report
+            .data()
+            .prompt_enhancement
+            .as_ref()
+            .unwrap()
+            .captions[0]
+            .caption_sha256,
+        receipt.captions[0].caption_sha256,
+        "one seed, one caption"
+    );
+    let caption = first_reports[0].effective_prompt.clone();
+    assert_ne!(caption, plain.prompt, "the enhancer rewrote the prompt");
+    std::fs::write(output.join("caption.txt"), &caption).unwrap();
+    let mut replay = enhanced.clone();
+    replay.extensions.moss_image_mut().options = Some(MossImageOptions {
+        prompt_enhancer: Some(MossPromptEnhancer {
+            captions: vec![caption.clone()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (replayed, replay_report, _) = run("replay-recorded-caption", &replay);
+    assert_eq!(
+        replay_report
+            .data()
+            .prompt_enhancement
+            .as_ref()
+            .unwrap()
+            .source,
+        MossPromptEnhancementSource::Recorded
+    );
+    assert_eq!(
+        first, second,
+        "the warm head reproduces the cold-head render"
+    );
+    assert_eq!(
+        first, replayed,
+        "replay reproduces the render without generating"
+    );
+    let staged = GenerationRequest {
+        memory: Some(GenerationMemory {
+            stage_residency: true,
+            ..Default::default()
+        }),
+        ..enhanced.clone()
+    };
+    let (staged_images, _, _) = run("enhanced-staged-after-warm", &staged);
+    assert_eq!(first, staged_images, "staging changes memory, not pixels");
+    std::fs::write(
+        output.join("metrics.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "seconds": timings,
+            "peaks": peaks,
+            "receipt": receipt,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED real_weights::moss_prompt_enhancer_real_weights");
+}

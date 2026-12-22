@@ -100854,6 +100854,98 @@
   },
   {
     "package": "candle-gen-moss-image",
+    "target": "integration",
+    "target_kind": "test",
+    "fqn": "real_weights::moss_prompt_enhancer_real_weights",
+    "source": "crates/media/candle-gen/candle-gen-moss-image/tests/real_weights.rs",
+    "cargo_target_metadata": {
+      "name": "integration",
+      "kind": [
+        "test"
+      ],
+      "crate_types": [
+        "bin"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "cargo_profile": "release",
+    "fixture_identity": "Published MOSS-Image SFT and the stock Qwen3.5-9B lm_head shard at their product pins; one 1024x1024 28-step prompt at a fixed seed.",
+    "configuration_source": "crates/media/candle-gen/candle-gen-moss-image/tests/real_weights.rs::real_weights::moss_prompt_enhancer_real_weights",
+    "required_environment": [
+      "MOSS_SFT_SNAPSHOT",
+      "MOSS_ENHANCER_HEAD_SNAPSHOT"
+    ],
+    "hub_snapshots": [
+      {
+        "environment": "MOSS_SFT_SNAPSHOT",
+        "pin": "OpenMOSS-Team/MOSS-Image-SFT@fc5de0d56fc910cbca6f6625a70f5f582b26deb1"
+      },
+      {
+        "environment": "MOSS_ENHANCER_HEAD_SNAPSHOT",
+        "pin": "Qwen/Qwen3.5-9B@c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+      }
+    ],
+    "device_witness": "Successful learned native Tensor boundary records actual candle-cuda, separately from host/default identity.",
+    "output_contract": "Six complete renders: plain twice, enhanced with a cold and a warm head, a recorded-caption replay, and enhanced again staged after warm. One seed gives one caption; cold, warm, replayed and staged pixels are identical; every sampled device peak stays under its admission estimate.",
+    "output_artifacts": [
+      "prompt_enhancer/plain-0.png",
+      "prompt_enhancer/enhanced-cold-head-0.png",
+      "prompt_enhancer/enhanced-warm-head-0.png",
+      "prompt_enhancer/replay-recorded-caption-0.png",
+      "prompt_enhancer/enhanced-staged-after-warm-0.png",
+      "prompt_enhancer/caption.txt",
+      "prompt_enhancer/metrics.json"
+    ],
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/media/candle-gen/candle-gen-moss-image/tests/real_weights.rs::real_weights::moss_prompt_enhancer_real_weights",
+      "requirements": [
+        {
+          "slot": "moss-actual-native-model-files",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen-moss-image::loader::load_weights_cancellable"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "moss-enhancer-head-shard",
+          "role": "model-weights",
+          "readers": [
+            "candle-gen-moss-image::loader::enhancer_head_weight"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "moss-actual-parsed-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "candle-gen-moss-image::text_encoder::tokenizer"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        }
+      ]
+    }
+  },
+  {
+    "package": "candle-gen-moss-image",
     "target": "candle_gen_moss_image",
     "target_kind": "lib",
     "fqn": "transformer::edit::tests::nag_guides_video_rows_and_shares_references_with_both_branches",
@@ -160794,6 +160886,39 @@
     "input_contract": {
       "fixture_kind": "source-defined",
       "source_identity": "crates/llm/candle-llm/src/models/qwen35.rs::models::qwen35::tests::headless_checked_callback_cancels_between_layers_and_resets_cache",
+      "requirements": []
+    },
+    "expected_devices": [
+      "candle-cpu"
+    ]
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "fqn": "models::qwen35::tests::attached_lm_head_matches_the_published_head",
+    "source": "crates/llm/candle-llm/src/models/qwen35.rs",
+    "fixture_identity": "crates/llm/candle-llm/src/models/qwen35.rs::models::qwen35::tests::attached_lm_head_matches_the_published_head; source-defined synthetic decoder weights and original assertions",
+    "configuration_source": "crates/llm/candle-llm/src/models/qwen35.rs::models::qwen35::tests::attached_lm_head_matches_the_published_head",
+    "required_environment": [],
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/models/qwen35.rs::models::qwen35::tests::attached_lm_head_matches_the_published_head",
       "requirements": []
     },
     "expected_devices": [

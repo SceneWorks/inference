@@ -17,6 +17,14 @@ pub struct MossImageAssetIdentity {
 
 /// Complete approved 35-file ordinary/mixed bundle plus six full-FP32 files.
 pub const MOSS_IMAGE_ASSETS: &[MossImageAssetIdentity] = &[
+    // The prompt enhancer's head source (stock Qwen3.5-9B; `lm_head.weight` is read from it).
+    MossImageAssetIdentity {
+        repository: "Qwen/Qwen3.5-9B",
+        revision: "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+        relative_path: "model.safetensors-00001-of-00004.safetensors",
+        bytes: 5276436216,
+        sha256: "db6f444b43d318c92f360a13a25561a6a65b10c0631b8ed305a426dbaa6c380e",
+    },
     MossImageAssetIdentity {
         repository: "OpenMOSS-Team/MOSS-Image-Base",
         revision: "1ceede80badddd6a7812069619edaa5633587192",
@@ -482,13 +490,14 @@ mod tests {
     use super::*;
     use crate::moss_image::{
         BASE_DMD_REPO, BASE_DMD_REVISION, BASE_REPO, BASE_REVISION, DMD2_REPO, DMD2_REVISION,
-        DMD_REPO, DMD_REVISION, SFT_REPO, SFT_REVISION, TURBO4_REPO, TURBO4_REVISION,
+        DMD_REPO, DMD_REVISION, PROMPT_ENHANCER_HEAD_REPO, PROMPT_ENHANCER_HEAD_REVISION, SFT_REPO,
+        SFT_REVISION, TURBO4_REPO, TURBO4_REVISION,
     };
     use std::collections::BTreeSet;
 
     #[test]
     fn complete_unique_manifest_has_only_exact_frozen_sources() {
-        assert_eq!(MOSS_IMAGE_ASSETS.len(), 60);
+        assert_eq!(MOSS_IMAGE_ASSETS.len(), 61);
         let mut unique = BTreeSet::new();
         for a in MOSS_IMAGE_ASSETS {
             assert!(unique.insert((a.repository, a.revision, a.relative_path)));
@@ -503,7 +512,8 @@ mod tests {
                 (DMD_REPO, DMD_REVISION),
                 (BASE_DMD_REPO, BASE_DMD_REVISION),
                 (DMD2_REPO, DMD2_REVISION),
-                (TURBO4_REPO, TURBO4_REVISION)
+                (TURBO4_REPO, TURBO4_REVISION),
+                (PROMPT_ENHANCER_HEAD_REPO, PROMPT_ENHANCER_HEAD_REVISION)
             ]
             .contains(&(a.repository, a.revision)));
         }

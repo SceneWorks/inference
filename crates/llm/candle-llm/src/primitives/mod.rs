@@ -86,11 +86,11 @@ pub use projection::{
 pub use quant::QuantizedLinear;
 pub use rope::{apply_rope, rms_norm_rope, Rope};
 pub use sampler::{
-    argmax_masked_rows_device, device_sampler_available, sample, sample_device, sample_host,
-    sample_sparse_candidates, sample_with_packed_mask, sampler_path, shape_sparse_candidates,
-    shaped_candidates, uniform_device, verify_linear_device, verify_tree_device,
-    with_reference_sampler, DeviceDraftDist, HostSampleReason, PackedMaskSlice, SamplerPath,
-    SamplingParams, SplitMix64, TokenRng,
+    argmax_masked_rows_device, device_sampler_available, min_p_weights, sample, sample_device,
+    sample_host, sample_sparse_candidates, sample_with_packed_mask, sampler_path,
+    shape_sparse_candidates, shaped_candidates, uniform_device, verify_linear_device,
+    verify_tree_device, with_reference_sampler, DeviceDraftDist, HostSampleReason, MinPSampler,
+    PackedMaskSlice, SamplerPath, SamplingParams, SplitMix64, TokenRng,
 };
 pub use step_kv_cache::{KvLayout, LayerKvShape, SendStaticStepKvCache, StepKvCache};
 pub use switch::{ProcessSwitch, SwitchGuard};

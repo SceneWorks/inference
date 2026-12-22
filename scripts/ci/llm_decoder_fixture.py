@@ -28,6 +28,7 @@ CASES = {
     "candle": (
         "models::qwen35::tests::headless_decoder_preserves_normalized_hidden_and_hybrid_cache",
         "models::qwen35::tests::headless_checked_callback_cancels_between_layers_and_resets_cache",
+        "models::qwen35::tests::attached_lm_head_matches_the_published_head",
     ),
     "mlx": ("models::qwen35::tests::headless_decoder_preserves_normalized_hidden_and_hybrid_cache_on_cpu",),
 }

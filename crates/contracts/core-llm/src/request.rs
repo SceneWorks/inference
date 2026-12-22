@@ -571,6 +571,8 @@ pub enum HostSampleReason {
     SpeculativeDistribution,
     /// The caller forced the host reference sampler (parity checks and benchmarks).
     Reference,
+    /// A min-p filter shapes the row; the device sampler has no min-p threshold.
+    MinP,
 }
 
 impl HostSampleReason {
@@ -583,6 +585,7 @@ impl HostSampleReason {
             HostSampleReason::DegenerateTemperature => "degenerate_temperature",
             HostSampleReason::SpeculativeDistribution => "speculative_distribution",
             HostSampleReason::Reference => "reference",
+            HostSampleReason::MinP => "min_p",
         }
     }
 }

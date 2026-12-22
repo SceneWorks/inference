@@ -1,4 +1,5 @@
 //! Structural costs only; no native calibration or optimized-fit measurement is claimed.
+use crate::enhancer::MemoryDemand;
 use crate::loader::Sources;
 use candle_gen::gen_core::attention::AttentionBudget;
 use candle_gen::gen_core::{self, *};
@@ -17,6 +18,8 @@ pub const DECODE_TILE_EDGE: u32 = 768;
 pub const DECODE_OVERLAP: u32 = 128;
 pub const ATTENTION_CHUNK_SIZE: u32 = 67_108_864;
 pub const TRANSFORMER_WINDOW_SIZE: u32 = 1;
+/// Allocator and runtime overhead every estimate carries on top of weights and scratch.
+const FIXED_OVERHEAD_BYTES: u64 = 512 * 1024 * 1024;
 pub const BASE_CALIBRATION_FINGERPRINT: &str = "moss-image-base-candle-v1";
 pub const SFT_CALIBRATION_FINGERPRINT: &str = "moss-image-sft-candle-v1";
 
@@ -134,18 +137,32 @@ pub(crate) fn contract_sources(
     )
 }
 /// Conservative request-scaled upper bound from authenticated tensor headers, never a measurement.
+/// It covers the whole request from cold, including the prompt enhancer's head and decode, so
+/// static, loaded-provider and execution-time admission agree; callers credit residency on top.
+/// `on_cpu` is the device the request runs on; only the enhancer's cost depends on it.
 pub(crate) fn estimate(
     s: &Sources,
     r: &MossImageResolved,
     req: &GenerationRequest,
     images: usize,
     staged: bool,
+    on_cpu: bool,
 ) -> gen_core::Result<u64> {
-    estimate_with_attention(s, r, req, images, staged, inference_attention_budget())
+    let enhancer = crate::enhancer::memory_demand(&s.text_config, req, on_cpu)?;
+    estimate_with_attention(
+        s,
+        r,
+        req,
+        images,
+        staged,
+        inference_attention_budget(),
+        enhancer,
+    )
 }
 
 // Edit's BF16-rounded eager attention is not query-chunked. Its reference scratch also
 // subtracts the dense body allowance, so both edit admission paths must retain that allowance.
+// Edit requests refuse prompt enhancement, so they never carry its memory.
 pub(crate) fn edit_estimate(
     s: &Sources,
     r: &MossImageResolved,
@@ -153,7 +170,7 @@ pub(crate) fn edit_estimate(
     images: usize,
     staged: bool,
 ) -> gen_core::Result<u64> {
-    estimate_with_attention(s, r, req, images, staged, AttentionBudget::UNBOUNDED)
+    estimate_with_attention(s, r, req, images, staged, AttentionBudget::UNBOUNDED, None)
 }
 
 fn inference_attention_budget() -> AttentionBudget {
@@ -167,9 +184,10 @@ fn estimate_with_attention(
     images: usize,
     staged: bool,
     attention: AttentionBudget,
+    enhancer: Option<MemoryDemand>,
 ) -> gen_core::Result<u64> {
-    let f = selected_facts(s, r.acceleration)?;
-    let w = workspace(
+    let f = request_facts(s, r.acceleration, enhancer)?;
+    let mut w = workspace(
         req.width,
         req.height,
         images,
@@ -177,7 +195,11 @@ fn estimate_with_attention(
         branches(r),
         attention,
     )?;
-    let owned = owned_shard_bytes(s, r.acceleration)?;
+    if let Some(enhancer) = enhancer {
+        // Captions decode before the prompts encode, on the same stream, so the phases share.
+        w.text = w.text.max(enhancer.workspace);
+    }
+    let owned = request_owned_shard_bytes(s, r.acceleration, enhancer)?;
     let resident = if staged {
         f.conditioning_bytes
             .saturating_add(w.text)
@@ -193,7 +215,7 @@ fn estimate_with_attention(
             .saturating_add(w.denoise.max(w.text).max(w.decode))
     };
     Ok(resident
-        .saturating_add(512 * 1024 * 1024)
+        .saturating_add(FIXED_OVERHEAD_BYTES)
         .saturating_add(owned))
 }
 
@@ -275,6 +297,20 @@ fn selected_facts(s: &Sources, mode: MossImageAcceleration) -> gen_core::Result<
     })
 }
 
+/// `selected_facts` plus the enhancer head this request attaches to the text encoder.
+fn request_facts(
+    s: &Sources,
+    mode: MossImageAcceleration,
+    enhancer: Option<MemoryDemand>,
+) -> gen_core::Result<MemoryAssetFacts> {
+    let mut facts = selected_facts(s, mode)?;
+    if let Some(enhancer) = enhancer {
+        facts.conditioning_bytes = facts.conditioning_bytes.saturating_add(enhancer.head);
+        facts.base_bytes = facts.base_bytes.saturating_add(enhancer.head);
+    }
+    Ok(facts)
+}
+
 /// Authenticated residency for only the explicitly selected source closure, without device creation.
 /// Conditioning is conservatively priced at FP32; optional files do not enable or affect OFF.
 pub fn selected_asset_facts(
@@ -286,6 +322,9 @@ pub fn selected_asset_facts(
 }
 
 /// One-call static admission facts. Workspace excludes the separately reported owned-shard buffer.
+/// For a request that generates captions, the asset facts carry the enhancer head with the text
+/// encoder it attaches to, the workspace covers the caption decode, and the owned-shard buffer the
+/// head's source file.
 #[derive(Clone, Debug)]
 pub struct SelectedPreloadEstimate {
     pub asset_facts: MemoryAssetFacts,
@@ -324,28 +363,52 @@ pub fn selected_preload_estimate_with_check(
     crate::checked_host_elements(request, images)?;
     check_request(spec, request)?;
     let s = Sources::selected_with_check(variant, spec, r.acceleration, &request.cancel, check)?;
-    let asset_facts = selected_facts(&s, r.acceleration)?;
-    let branches = branches(&r);
-    let workspace_bytes = request_workspace_bytes(
-        request.width,
-        request.height,
-        images,
-        r.max_sequence_length,
-        branches,
-    )?;
-    let owned_shard_transient_bytes = owned_shard_bytes(&s, r.acceleration)?;
     let mem_opts = resolve_request_memory_options(spec, request)?;
-    let peak_bytes = estimate(&s, &r, request, images, mem_opts.stage_residency)?;
+    let result = preload_estimate(
+        &s,
+        &r,
+        request,
+        images,
+        mem_opts.stage_residency,
+        default_device_is_cpu(),
+    )?;
     if request.cancel.is_cancelled() {
         return Err(gen_core::Error::Canceled);
     }
     check_request(spec, request)?;
     check()?;
+    Ok(result)
+}
+
+/// Whether the registered loader's `candle_gen::default_device` is a CPU. The build decides that,
+/// so preload admission knows it without creating the device; `default_dtype` is FP32 only there.
+fn default_device_is_cpu() -> bool {
+    candle_gen::default_dtype() == candle_gen::candle_core::DType::F32
+}
+
+/// The admission facts of already authenticated `s`; its peak is [`estimate`]'s.
+pub(crate) fn preload_estimate(
+    s: &Sources,
+    r: &MossImageResolved,
+    request: &GenerationRequest,
+    images: usize,
+    staged: bool,
+    on_cpu: bool,
+) -> gen_core::Result<SelectedPreloadEstimate> {
+    let enhancer = crate::enhancer::memory_demand(&s.text_config, request, on_cpu)?;
+    let workspace_bytes = request_workspace_bytes(
+        request.width,
+        request.height,
+        images,
+        r.max_sequence_length,
+        branches(r),
+    )?
+    .max(enhancer.map_or(0, |e| e.workspace.saturating_add(FIXED_OVERHEAD_BYTES)));
     Ok(SelectedPreloadEstimate {
-        asset_facts,
+        asset_facts: request_facts(s, r.acceleration, enhancer)?,
         workspace_bytes,
-        owned_shard_transient_bytes,
-        peak_bytes,
+        owned_shard_transient_bytes: request_owned_shard_bytes(s, r.acceleration, enhancer)?,
+        peak_bytes: estimate(s, r, request, images, staged, on_cpu)?,
     })
 }
 
@@ -376,6 +439,17 @@ fn owned_shard_bytes(s: &Sources, mode: MossImageAcceleration) -> gen_core::Resu
     }
     s.ensure_unchanged()?;
     Ok(largest)
+}
+/// The largest file this request stages: the enhancer head's source is read whole like any other.
+fn request_owned_shard_bytes(
+    s: &Sources,
+    mode: MossImageAcceleration,
+    enhancer: Option<MemoryDemand>,
+) -> gen_core::Result<u64> {
+    let head = enhancer
+        .and(s.enhancer_head.as_ref())
+        .map_or(0, |head| head.pin.target_fingerprint().size);
+    Ok(owned_shard_bytes(s, mode)?.max(head))
 }
 struct Workspace {
     denoise: u64,
@@ -446,7 +520,7 @@ pub fn request_workspace_bytes(
     Ok(w.denoise
         .max(w.text)
         .max(w.decode)
-        .saturating_add(512 * 1024 * 1024))
+        .saturating_add(FIXED_OVERHEAD_BYTES))
 }
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MossMemoryOptions {
@@ -780,7 +854,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            estimate(&sources, &resolved, &request, 1, false).unwrap(),
+            estimate(&sources, &resolved, &request, 1, false, true).unwrap(),
             facts.base_bytes + workspace + 64
         );
         std::fs::write(imported_path, vec![0; 65]).unwrap();
@@ -928,6 +1002,16 @@ mod tests {
         );
     }
     #[test]
+    fn preload_admission_prices_the_device_the_registered_loader_creates() {
+        let accelerated = cfg!(any(feature = "cuda", feature = "metal"));
+        assert_eq!(default_device_is_cpu(), !accelerated);
+        // A build for an accelerator may run on a machine without one.
+        if let Ok(device) = candle_gen::default_device() {
+            assert_eq!(default_device_is_cpu(), device.is_cpu());
+        }
+    }
+
+    #[test]
     fn static_workspace_is_shared_with_runtime_and_excludes_shard_once() {
         let s = crate::tests::synthetic_sources();
         let request = GenerationRequest::default();
@@ -940,7 +1024,7 @@ mod tests {
             branches(&r),
         )
         .unwrap();
-        assert_eq!(estimate(&s, &r, &request, 1, false).unwrap(), scratch);
+        assert_eq!(estimate(&s, &r, &request, 1, false, true).unwrap(), scratch);
         assert!(request_workspace_bytes(0, 16, 1, 1, 1).is_err());
         assert!(request_workspace_bytes(16, 16, 1, 0, 1).is_err());
         assert!(request_workspace_bytes(16, 16, 0, 1, 1).is_err());
@@ -963,7 +1047,7 @@ mod tests {
         let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
         assert_eq!(resolved.max_sequence_length, 4096);
         assert_eq!(branches(&resolved), 1);
-        let bounded = estimate(&s, &resolved, &request, 1, false).unwrap();
+        let bounded = estimate(&s, &resolved, &request, 1, false, true).unwrap();
         let facts = selected_facts(&s, resolved.acceleration).unwrap();
         let assets = facts.base_bytes + facts.overlay_bytes;
         let dense = edit_estimate(&s, &resolved, &request, 1, false).unwrap();
@@ -979,7 +1063,7 @@ mod tests {
             bounded,
             assets + request_workspace_bytes(2048, 2048, 1, 4096, 1).unwrap()
         );
-        assert!(estimate(&s, &resolved, &request, 2, false).unwrap() > bounded);
+        assert!(estimate(&s, &resolved, &request, 2, false, true).unwrap() > bounded);
     }
 
     #[test]
@@ -1111,7 +1195,7 @@ mod tests {
             .unwrap();
             let shard = owned_shard_bytes(&s, mode).unwrap();
             assert_eq!(
-                estimate(&s, &r, &request, 1, false).unwrap(),
+                estimate(&s, &r, &request, 1, false, true).unwrap(),
                 f.base_bytes + f.overlay_bytes + workspace + shard
             );
         }
@@ -1121,6 +1205,7 @@ mod tests {
             &request,
             1,
             false,
+            true,
         )
         .unwrap();
         for a in s.full.iter().flatten().chain(s.mixed.iter().flatten()) {
@@ -1132,7 +1217,8 @@ mod tests {
                 &MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap(),
                 &request,
                 1,
-                false
+                false,
+                true
             )
             .unwrap(),
             off

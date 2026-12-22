@@ -470,6 +470,7 @@ mod tests {
             component_dtypes,
             adapter_reports: vec![],
             pag: pag_exec.clone(),
+            prompt_enhancement: None,
         })
         .unwrap();
         MossImageEditExecutionReport {

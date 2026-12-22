@@ -25,7 +25,7 @@ pub(crate) fn digest_f32(values: &[f32], mask: Option<&[u8]>) -> String {
     }
     format!("{:x}", d.finalize())
 }
-fn tokenizer(sources: &Sources, limit: u32) -> Result<TextTokenizer> {
+pub(crate) fn tokenizer(sources: &Sources, limit: u32) -> Result<TextTokenizer> {
     let bytes = sources.tokenizer.authenticated_bytes()?;
     let json =
         std::str::from_utf8(&bytes).map_err(|e| candle_gen::CandleError::Msg(e.to_string()))?;

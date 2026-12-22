@@ -246,6 +246,115 @@ impl<'de> Deserialize<'de> for MossSkipLayerGuidance {
     }
 }
 
+/// ComfyUI's MOSS-Image prompt-enhancer system prompt (the `Text (System prompt)` node of the
+/// MOSS templates): it turns a short idea into the long finished-image captions MOSS-Image was
+/// trained on.
+pub const MOSS_PROMPT_ENHANCER_SYSTEM_PROMPT: &str = "You turn a user's image idea into one detailed caption for a text-to-image model. The model learned from captions that describe finished images, so write the caption as a description of the image itself, not as instructions.\n\nKeep the request\n- Keep everything the user specified: subjects, counts, actions, relationships, medium, style, mood, colors and anything they excluded. Never contradict or drop it.\n- Fill in what they left open with concrete visual choices: setting, composition and framing, viewpoint, lighting, materials and textures, color palette, and the artistic medium.\n- Describe only what can be seen. Leave out sounds, smells, backstory and intentions.\n- Do not invent real-world facts the user did not give, such as specific dates, prices, names or specifications.\n\nText in the image\n- Quote every piece of visible text exactly, in double quotes. Keep the user's wording, language, spelling, capitalization, punctuation and line breaks; never translate it.\n- If the user asks for a designed image (poster, cover, menu, label, sign, infographic) without giving its text, write short, specific copy that fits instead of placeholders.\n- Describe where each text sits and how it looks: position, reading order, alignment, line breaks, relative size, font style, color and spacing.\n- Do not mention watermarks or artist signatures.\n\nWriting\n- Write in English, in plain prose: one to three paragraphs, usually 80 to 200 words, longer only when there is a lot of text to place.\n- Open with the medium and the main subject, then the setting and composition, then lighting, colors and finer details.\n- Give positions with words such as left, right, top, bottom, foreground and background. No coordinates, lists, headings, JSON or Markdown.\n- No quality keywords such as \"masterpiece\", \"best quality\", \"8k\" or \"highly detailed\", and no negative prompt.\n\nReply with the caption only: no title, introduction, explanation or surrounding quotes.";
+/// ComfyUI's MOSS template sampling (its `TextGenerate` node): temperature `0.7`, top-k `64`,
+/// top-p `0.95`, min-p `0.05`, no repetition or presence penalty, a `4096`-token budget.
+pub const MOSS_PROMPT_ENHANCER_TEMPERATURE: f32 = 0.7;
+pub const MOSS_PROMPT_ENHANCER_TOP_K: u32 = 64;
+pub const MOSS_PROMPT_ENHANCER_TOP_P: f32 = 0.95;
+pub const MOSS_PROMPT_ENHANCER_MIN_P: f32 = 0.05;
+pub const MOSS_PROMPT_ENHANCER_MAX_TOKENS: u32 = 4096;
+/// The largest generation budget a request may ask for (ComfyUI's `max_length` range).
+pub const MOSS_PROMPT_ENHANCER_MAX_TOKENS_LIMIT: u32 = 32768;
+
+/// MOSS's own prompt-enhancer knobs. Switching it on, its temperature and its token budget are
+/// the shared request fields (`enhance_prompt`, `enhance_temperature`, `enhance_max_tokens`);
+/// these are the rest of ComfyUI's `TextGenerate` settings, every one editable, plus the
+/// recorded captions that replay a finished render without generating again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MossPromptEnhancer {
+    /// Captions an earlier render wrote, one per prompt. When present the job encodes them as
+    /// they are and generates nothing (replay); empty generates new ones.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub captions: Vec<String>,
+    /// `None` is [`MOSS_PROMPT_ENHANCER_SYSTEM_PROMPT`]; an empty string sends no system turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    /// `false` decodes greedily (ComfyUI's sampling mode `off`).
+    pub sampling: bool,
+    /// `0` keeps every token.
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub presence_penalty: f32,
+    /// `None` derives the sampling seed from the render's seed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    /// Let the model reason in a `<think>` block first; only the text after it is the caption.
+    pub thinking: bool,
+}
+impl Default for MossPromptEnhancer {
+    fn default() -> Self {
+        Self {
+            captions: Vec::new(),
+            system_prompt: None,
+            sampling: true,
+            top_k: MOSS_PROMPT_ENHANCER_TOP_K,
+            top_p: MOSS_PROMPT_ENHANCER_TOP_P,
+            min_p: MOSS_PROMPT_ENHANCER_MIN_P,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            seed: None,
+            thinking: false,
+        }
+    }
+}
+impl MossPromptEnhancer {
+    pub fn first_nonfinite_float(&self) -> Option<(&'static str, f32)> {
+        [
+            ("moss_image.prompt_enhancer.top_p", self.top_p),
+            ("moss_image.prompt_enhancer.min_p", self.min_p),
+            (
+                "moss_image.prompt_enhancer.repetition_penalty",
+                self.repetition_penalty,
+            ),
+            (
+                "moss_image.prompt_enhancer.presence_penalty",
+                self.presence_penalty,
+            ),
+        ]
+        .into_iter()
+        .find(|(_, v)| !v.is_finite())
+    }
+    /// Structural limits only: a probability outside `[0, 1]` or a non-positive repetition
+    /// divisor has no meaning; every value inside them is the user's to try.
+    pub fn validate(&self) -> Result<()> {
+        require(
+            self.first_nonfinite_float().is_none(),
+            "nonfinite MOSS prompt-enhancer control",
+        )?;
+        require(
+            (0.0..=1.0).contains(&self.top_p),
+            "prompt_enhancer.top_p must be in 0..=1",
+        )?;
+        require(
+            (0.0..=1.0).contains(&self.min_p),
+            "prompt_enhancer.min_p must be in 0..=1",
+        )?;
+        require(
+            self.repetition_penalty > 0.0,
+            "prompt_enhancer.repetition_penalty must be positive",
+        )?;
+        require(
+            self.captions.iter().all(|c| !c.trim().is_empty()),
+            "prompt_enhancer.captions must not be blank",
+        )
+    }
+    /// The system turn this request sends, if any.
+    pub fn effective_system_prompt(&self) -> Option<&str> {
+        match self.system_prompt.as_deref() {
+            None => Some(MOSS_PROMPT_ENHANCER_SYSTEM_PROMPT),
+            Some("") => None,
+            Some(prompt) => Some(prompt),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct MossImageOptions {
     pub acceleration: MossImageAcceleration,
@@ -259,6 +368,8 @@ pub struct MossImageOptions {
     pub slg: Option<MossSkipLayerGuidance>,
     pub pag: Option<PagConfig>,
     pub training_shift: Option<f32>,
+    /// The prompt enhancer's own knobs; `None` is every default.
+    pub prompt_enhancer: Option<MossPromptEnhancer>,
 }
 impl Default for MossImageOptions {
     fn default() -> Self {
@@ -271,6 +382,7 @@ impl Default for MossImageOptions {
             slg: None,
             pag: None,
             training_shift: None,
+            prompt_enhancer: None,
         }
     }
 }
@@ -295,6 +407,13 @@ impl MossImageOptions {
                     return Some((name, value));
                 }
             }
+        }
+        if let Some(x) = self
+            .prompt_enhancer
+            .as_ref()
+            .and_then(MossPromptEnhancer::first_nonfinite_float)
+        {
+            return Some(x);
         }
         if let Some(pag) = &self.pag {
             let PagConfig {
@@ -344,6 +463,9 @@ impl MossImageOptions {
         if let Some(slg) = &self.slg {
             slg.validate()?;
         }
+        if let Some(enhancer) = &self.prompt_enhancer {
+            enhancer.validate()?;
+        }
         if let Some(pag) = &self.pag {
             moss_image_pag_capability()
                 .resolve(Some(pag))
@@ -378,6 +500,8 @@ impl Serialize for MossImageOptions {
             #[serde(skip_serializing_if = "Option::is_none")]
             pag: &'a Option<PagConfig>,
             training_shift: Option<f32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            prompt_enhancer: &'a Option<MossPromptEnhancer>,
         }
         Wire {
             acceleration: self.acceleration,
@@ -388,6 +512,7 @@ impl Serialize for MossImageOptions {
             slg: &self.slg,
             pag: &self.pag,
             training_shift: self.training_shift,
+            prompt_enhancer: &self.prompt_enhancer,
         }
         .serialize(serializer)
     }
@@ -418,6 +543,8 @@ impl<'de> Deserialize<'de> for MossImageOptions {
             pag: Option<PagConfig>,
             #[serde(default)]
             training_shift: Option<f32>,
+            #[serde(default)]
+            prompt_enhancer: Option<MossPromptEnhancer>,
         }
         let wire = Wire::deserialize(deserializer)?;
         let value = Self {
@@ -429,6 +556,7 @@ impl<'de> Deserialize<'de> for MossImageOptions {
             slg: wire.slg,
             pag: wire.pag,
             training_shift: wire.training_shift,
+            prompt_enhancer: wire.prompt_enhancer,
         };
         MossImageResolved::resolve(
             MossImageVariant::Sft,
@@ -744,6 +872,7 @@ impl MossImageResolved {
                     slg: self.slg.clone(),
                     pag: None,
                     training_shift: ordinary.then_some(self.training_shift),
+                    prompt_enhancer: None,
                 }),
                 ..Default::default()
             },

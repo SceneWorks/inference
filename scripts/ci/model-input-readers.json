@@ -3723,6 +3723,12 @@
         "reader-binding"
       ]
     },
+    "candle-gen-moss-image::loader::enhancer_head_weight": {
+      "role": "model-weights",
+      "grades": [
+        "reader-binding"
+      ]
+    },
     "candle-gen-moss-image::text_encoder::tokenizer": {
       "role": "tokenizer",
       "grades": [
