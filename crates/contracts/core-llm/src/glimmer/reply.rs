@@ -35,6 +35,18 @@ enum Phase<'a> {
     Done,
 }
 
+pub(super) fn recipient(header: &str) -> Result<&str, ReplyError> {
+    let raw = header
+        .strip_prefix("assistant")
+        .unwrap_or(header)
+        .trim_start();
+    if raw.is_empty() {
+        Ok("self")
+    } else {
+        raw.strip_prefix("to=").ok_or(ReplyError::Framing)
+    }
+}
+
 /// Consume every sampled ID including EOS and EOT, using incremental decode
 /// with special tokens retained. Only *dedicated IDs* change recipient. A
 /// literal marker encoded as ordinary text remains part of the current body.
@@ -131,16 +143,7 @@ impl<'a> Reply<'a> {
             return Ok(span);
         }
         if id == MESSAGE && self.phase == Phase::Header {
-            let raw = self
-                .header
-                .strip_prefix("assistant")
-                .unwrap_or(&self.header)
-                .trim_start();
-            let recipient = if raw.is_empty() {
-                "self"
-            } else {
-                raw.strip_prefix("to=").ok_or(Framing)?
-            };
+            let recipient = recipient(&self.header)?;
             self.phase = match recipient {
                 "self" => Phase::Text(Channel::Thinking),
                 "commentary" => Phase::Text(Channel::Commentary),
