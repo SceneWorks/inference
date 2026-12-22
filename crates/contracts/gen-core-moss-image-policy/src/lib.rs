@@ -898,17 +898,20 @@ fn validate_layers(layers: &[u32]) -> Result<()> {
 }
 
 /// Apply the author's edit defaults to a copy of the request. Other request fields remain intact.
+///
+/// The author's edit settings (ordinary sampling, 30 steps, CFG 4, shift 5, Euler on the training
+/// grid, every layer in the unconditional branch, no SLG) are only defaults. The edit sampler runs
+/// the same flow schedule as text-to-image, so every flow control stays adjustable: the 4-step,
+/// 8-step and DMD2 LoRAs (with their own step count, CFG and shift defaults), any sampler and
+/// scheduler, skip-layer guidance and unconditional skipped layers.
 pub fn apply_edit_defaults(input: &MossPolicyRequest) -> Result<MossPolicyRequest> {
     let mut request = input.clone();
     let options = request.moss_image.get_or_insert_with(Default::default);
+    // Structural: DMD's fixed step codes sample through its latent-mix dataspace, a recurrence the
+    // edit sampler has no branch for. It walks a flow schedule only.
     require(
-        options.acceleration == MossImageAcceleration::Off
-            && options.slg.is_none()
-            && options
-                .uncond_skip_layers
-                .as_ref()
-                .is_none_or(Vec::is_empty),
-        "MOSS edit requires ordinary Base/SFT, full-layer CFG, and no SLG; edit+DMD is unvalidated",
+        !matches!(options.acceleration, MossImageAcceleration::Dmd(_)),
+        "MOSS edit samples a flow schedule; DMD's fixed step codes have no edit sampler",
     )?;
     require(
         !input.conditioning_present,
@@ -919,17 +922,13 @@ pub fn apply_edit_defaults(input: &MossPolicyRequest) -> Result<MossPolicyReques
             .resolve(Some(cfg))
             .map_err(|e| MossPolicyError(Cow::Owned(e.to_string())))?;
     }
-    require(
-        input.sampler.as_deref().is_none_or(|s| s == "euler")
-            && input
-                .scheduler
-                .as_deref()
-                .is_none_or(|s| s == "moss_training_grid"),
-        "MOSS edit supports only Euler with the MOSS training grid",
-    )?;
-    options.uncond_skip_layers = Some(vec![]);
-    request.steps.get_or_insert(30);
-    request.guidance.get_or_insert(4.0);
-    request.scheduler_shift.get_or_insert(5.0);
+    // Edit guides with every layer unless asked otherwise, in every mode.
+    options.uncond_skip_layers.get_or_insert_with(Vec::new);
+    if options.acceleration == MossImageAcceleration::Off {
+        request.steps.get_or_insert(30);
+        request.guidance.get_or_insert(4.0);
+        request.scheduler_shift.get_or_insert(5.0);
+    }
+    // An accelerated edit keeps its LoRA's own steps, CFG and shift when the request sets none.
     Ok(request)
 }

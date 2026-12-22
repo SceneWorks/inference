@@ -367,6 +367,8 @@ fn cfg_euler_step(
         delta,
     )
 }
+/// The reference CFG/PAG Euler step the sampler's guided velocity reproduces exactly.
+#[cfg(test)]
 fn cfg_pag_euler_step(
     current: &Tensor,
     conditional: &Tensor,
@@ -505,8 +507,115 @@ pub(crate) struct EditSampling<'a> {
     pub images_per_prompt: usize,
     /// Active NAG; CFG and PAG are off with it.
     pub nag: Option<&'a candle_gen::gen_core::NagConfig>,
+    /// Seed of a stochastic sampler's fresh noise: the first image's.
+    pub seed: u64,
 }
 impl EditSampling<'_> {
+    /// The guided FP32 velocity of every image at `sigma`: the conditional prediction (or NAG's),
+    /// then CFG against the negative caption (without the unconditional skipped layers while
+    /// skipping is active), skip-layer guidance and PAG, in the text-to-image order.
+    #[allow(clippy::too_many_arguments)]
+    fn velocities(
+        &self,
+        latents: &Tensor,
+        index: usize,
+        total_steps: usize,
+        sigma: f32,
+        cache: Option<&crate::transformer::EditCache>,
+        cancel: &CancelFlag,
+        mut trace: impl FnMut(&Tensor, &Tensor, Option<&Tensor>, &Tensor),
+    ) -> Result<Tensor> {
+        let ops = CandleLatentOps;
+        let pag_scale = self.resolved.pag_step_scale(index, total_steps);
+        let pag_layers = self
+            .resolved
+            .pag
+            .as_ref()
+            .map_or(&[][..], |pag| pag.step_layers(index, total_steps));
+        let skipping = self.resolved.skipping_active(index, total_steps);
+        let slg = self
+            .resolved
+            .slg
+            .as_ref()
+            .filter(|slg| !slg.layers.is_empty() && slg.scale > 0.0 && skipping);
+        // The unconditional skip keeps its own window (else SLG's, else the whole run), as in text
+        // to image.
+        let uncond_skip = if self.resolved.uncond_skipping_active(index, total_steps) {
+            self.resolved.uncond_skip_layers.as_slice()
+        } else {
+            &[]
+        };
+        let mut outputs = Vec::new();
+        for sample in 0..latents.dim(0)? {
+            check(cancel)?;
+            let row = sample / self.images_per_prompt;
+            let current = latents.narrow(0, sample, 1)?;
+            let predict = |context: &Tensor, skip: &[u32], layers: &[u32]| {
+                self.transformer.forward_edit_with_pag(
+                    &current,
+                    sigma,
+                    crate::transformer::EditConditioning {
+                        context,
+                        references: self.references,
+                        cache,
+                    },
+                    skip,
+                    layers,
+                    cancel,
+                )
+            };
+            let prediction = match self.nag {
+                Some(config) => self.transformer.forward_edit_nag(
+                    &current,
+                    sigma,
+                    crate::transformer::EditConditioning {
+                        context: &self.positive[row],
+                        references: self.references,
+                        cache,
+                    },
+                    crate::transformer::NagText {
+                        negative: self.negative.get(row).ok_or_else(|| {
+                            Error::Msg("MOSS NAG negative conditioning is missing".into())
+                        })?,
+                        config,
+                    },
+                    cancel,
+                )?,
+                None => predict(&self.positive[row], &[], &[])?,
+            };
+            let negative = if self.resolved.guidance != 1. {
+                Some(predict(&self.negative[row], uncond_skip, &[])?)
+            } else {
+                None
+            };
+            let cond = prediction.to_dtype(DType::F32)?;
+            let mut velocity = cond.clone();
+            if let Some(negative) = &negative {
+                velocity = guidance_cfg(
+                    &ops,
+                    &velocity,
+                    &negative.to_dtype(DType::F32)?,
+                    self.resolved.guidance,
+                )?;
+            }
+            if let Some(slg) = slg {
+                let skipped =
+                    predict(&self.positive[row], &slg.layers, &[])?.to_dtype(DType::F32)?;
+                if self.resolved.guidance == 1.0 {
+                    velocity = skipped.clone();
+                }
+                velocity = pag_apply(&ops, &velocity, &cond, &skipped, slg.scale)?;
+            }
+            if pag_scale > 0.0 {
+                let perturbed =
+                    predict(&self.positive[row], &[], pag_layers)?.to_dtype(DType::F32)?;
+                velocity = pag_apply(&ops, &velocity, &cond, &perturbed, pag_scale)?;
+            }
+            trace(&current, &prediction, negative.as_ref(), &velocity);
+            outputs.push(velocity);
+        }
+        Ok(Tensor::cat(&outputs, 0)?)
+    }
     pub(crate) fn run(
         &self,
         noise: &Tensor,
@@ -521,94 +630,77 @@ impl EditSampling<'_> {
         } else {
             None
         };
-        let sigmas = moss_image_schedule(
-            self.resolved.steps,
-            self.resolved.shift,
-            self.resolved.training_shift,
-        )?;
+        let sigmas = self.resolved.sigmas()?;
         let total_steps = sigmas.len() - 1;
         let latents = noise.to_dtype(DType::F32)?;
+        if let Some(sampler) = self.resolved.sampler.as_deref() {
+            // The same flow samplers as text-to-image (DMD2's `lcm` among them), over the guided
+            // edit velocity.
+            // Guidance windows count schedule steps, not Heun or DPM++ SDE evaluations.
+            let mut next_step =
+                candle_gen::gen_core::moss_image::moss_flow_step_counter(sampler, total_steps);
+            let out = candle_gen::sampler::run_flow_sampler(
+                Some(sampler),
+                candle_gen::gen_core::sampling::TimestepConvention::Sigma,
+                &sigmas,
+                latents,
+                self.seed,
+                cancel,
+                progress,
+                None,
+                |input, sigma| {
+                    let step = next_step();
+                    let velocity = self.velocities(
+                        input,
+                        step,
+                        total_steps,
+                        sigma,
+                        cache.as_ref(),
+                        cancel,
+                        |_, _, _, _| {},
+                    )?;
+                    Ok(velocity)
+                },
+            )?;
+            check(cancel)?;
+            return Ok(out);
+        }
         let driver = MossEditDriver::new(sigmas, |latents, index, sigma, next_sigma, cancel| {
-            let pag_scale = self.resolved.pag_step_scale(index, total_steps);
-            let pag_layers = self
-                .resolved
-                .pag
-                .as_ref()
-                .map_or(&[][..], |pag| pag.step_layers(index, total_steps));
-            let mut outputs = Vec::new();
-            for sample in 0..latents.dim(0)? {
-                check(cancel)?;
-                let row = sample / self.images_per_prompt;
-                let current = latents.narrow(0, sample, 1)?;
-                let predict = |context: &Tensor, layers: &[u32]| {
-                    self.transformer.forward_edit_with_pag(
-                        &current,
-                        sigma,
-                        crate::transformer::EditConditioning {
-                            context,
-                            references: self.references,
-                            cache: cache.as_ref(),
-                        },
-                        layers,
-                        cancel,
-                    )
-                };
-                let prediction = match self.nag {
-                    Some(config) => self.transformer.forward_edit_nag(
-                        &current,
-                        sigma,
-                        crate::transformer::EditConditioning {
-                            context: &self.positive[row],
-                            references: self.references,
-                            cache: cache.as_ref(),
-                        },
-                        crate::transformer::NagText {
-                            negative: self.negative.get(row).ok_or_else(|| {
-                                Error::Msg("MOSS NAG negative conditioning is missing".into())
-                            })?,
-                            config,
-                        },
-                        cancel,
-                    )?,
-                    None => predict(&self.positive[row], &[])?,
-                };
-                let negative = if self.resolved.guidance != 1. {
-                    Some(predict(&self.negative[row], &[])?)
-                } else {
-                    None
-                };
-                let perturbed = if pag_scale > 0.0 {
-                    Some(predict(&self.positive[row], pag_layers)?)
-                } else {
-                    None
-                };
-                let next = cfg_pag_euler_step(
-                    &current,
-                    &prediction,
-                    negative.as_ref(),
-                    perturbed.as_ref(),
-                    self.resolved.guidance,
-                    pag_scale,
-                    next_sigma - sigma,
-                )?;
-                #[cfg(test)]
-                SAMPLING_TRACE.with(|trace| {
-                    if let Some(trace) = trace.borrow_mut().as_mut() {
+            let mut traced = Vec::new();
+            let velocity = self.velocities(
+                latents,
+                index,
+                total_steps,
+                sigma,
+                cache.as_ref(),
+                cancel,
+                |current, prediction, negative, _| {
+                    if cfg!(test) {
+                        traced.push((current.clone(), prediction.clone(), negative.cloned()));
+                    }
+                },
+            )?;
+            // Source CFG and Euler use FP32 even when network predictions are BF16.
+            let next = latents
+                .to_dtype(DType::F32)?
+                .add(&(velocity * f64::from(next_sigma - sigma))?)?;
+            #[cfg(test)]
+            SAMPLING_TRACE.with(|trace| {
+                if let Some(trace) = trace.borrow_mut().as_mut() {
+                    for (sample, (current, prediction, negative)) in traced.iter().enumerate() {
+                        let prediction = prediction.to_dtype(DType::F32).unwrap();
                         trace.push([
                             current.clone(),
-                            prediction.to_dtype(DType::F32).unwrap(),
+                            prediction.clone(),
                             negative
                                 .as_ref()
-                                .unwrap_or(&prediction)
-                                .to_dtype(DType::F32)
-                                .unwrap(),
-                            next.clone(),
+                                .map_or(prediction.clone(), |n| n.to_dtype(DType::F32).unwrap()),
+                            next.narrow(0, sample, 1).unwrap(),
                         ]);
                     }
-                });
-                outputs.push(next);
-            }
-            Ok(Tensor::cat(&outputs, 0)?)
+                }
+            });
+            Ok(next)
         });
         let mut run_state = DriverRunState::new();
         let mut on_materialize = |_info: &DriverStepInfo, lat: &Tensor| {

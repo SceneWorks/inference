@@ -244,9 +244,8 @@ impl MossImageEditExecutionReport {
             || self.edit_contract != EDIT_CONTRACT
             || self.applied_projections != 252
             || self.adapter_path.as_os_str().is_empty()
-            || r.acceleration != MossImageAcceleration::Off
-            || !r.uncond_skip_layers.is_empty()
-            || r.slg.is_some()
+            // Edit samples a flow schedule in every mode but DMD's fixed step codes.
+            || matches!(r.acceleration, MossImageAcceleration::Dmd(_))
             || !(1..=4).contains(&self.references.len())
         {
             return Err(Error::Unsupported(
@@ -361,19 +360,25 @@ mod tests {
 
     use super::*;
     use crate::moss_image::{
-        moss_image_schedule, MossImageAssetReceipt, MossImageAssetRole,
-        MossImageConditioningInputReceipt, MossImageConditioningReceipt,
-        MossImageConditioningSource, MossImageDtype, MossImageExecutionData,
-        MossImageExecutionDevice, MossImageOptions, MossImageOutputKind, MossImageResolved,
-        MossImageSampleReceipt, MossImageSamplingReceipt, MossImageVariant, SFT_REPO, SFT_REVISION,
-        SNAPSHOT_FILES,
+        MossImageAssetReceipt, MossImageAssetRole, MossImageConditioningInputReceipt,
+        MossImageConditioningReceipt, MossImageConditioningSource, MossImageDtype,
+        MossImageExecutionData, MossImageExecutionDevice, MossImageOptions, MossImageOutputKind,
+        MossImageResolved, MossImageSampleReceipt, MossImageSamplingReceipt, MossImageVariant,
+        SFT_REPO, SFT_REVISION, SNAPSHOT_FILES,
     };
     use crate::{GenerationRequest, PagConfig};
 
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     fn build_edit_report(pag: Option<PagConfig>) -> MossImageEditExecutionReport {
-        let req = GenerationRequest {
+        build_edit_report_with(pag, |_| {})
+    }
+
+    fn build_edit_report_with(
+        pag: Option<PagConfig>,
+        adjust: impl FnOnce(&mut GenerationRequest),
+    ) -> MossImageEditExecutionReport {
+        let mut req = GenerationRequest {
             steps: Some(30),
             guidance: Some(4.0),
             features: crate::FeatureParams {
@@ -389,9 +394,14 @@ mod tests {
             },
             ..Default::default()
         };
+        adjust(&mut req);
         let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &req).unwrap();
-        let sigmas = moss_image_schedule(resolved.steps, resolved.shift, resolved.training_shift)
-            .expect("schedule");
+        let sampling = resolved.ordinary_sampling_receipt().expect("schedule");
+        let (MossImageSamplingReceipt::Euler { sigmas }
+        | MossImageSamplingReceipt::Curated { sigmas, .. }) = &sampling
+        else {
+            unreachable!("edit samples a flow schedule")
+        };
         let actual_steps = (sigmas.len() - 1) as u32;
         let pag_exec = resolved
             .pag
@@ -445,7 +455,7 @@ mod tests {
             selected_stream_device: None,
             resolved,
             assets,
-            sampling: MossImageSamplingReceipt::Euler { sigmas },
+            sampling,
             samples: vec![MossImageSampleReceipt {
                 seed: Some(7),
                 noise_sha256: HASH.into(),
@@ -539,6 +549,37 @@ mod tests {
         assert!(matches!(
             differing_edit_pag.validate(),
             Err(Error::Unsupported(_))
+        ));
+    }
+    #[test]
+    fn edit_reports_accept_every_flow_control() {
+        // SLG, unconditional skipped layers, another sampler and scheduler: all ran by the edit
+        // sampler, so all are valid edit evidence.
+        let report = build_edit_report_with(None, |req| {
+            req.sampler = Some("er_sde".into());
+            req.scheduler = Some("simple".into());
+            req.scheduler_shift = Some(3.0);
+            let options = req
+                .extensions
+                .moss_image
+                .as_mut()
+                .and_then(|ext| ext.options.as_mut())
+                .expect("MOSS options");
+            options.uncond_skip_layers = Some(vec![22]);
+            options.slg = Some(crate::moss_image::MossSkipLayerGuidance {
+                layers: vec![7, 8, 9],
+                scale: 2.0,
+                start: 0.01,
+                stop: 0.5,
+            });
+        });
+        report.validate().unwrap();
+        let r = &report.base.data().resolved;
+        assert_eq!(r.uncond_skip_layers, vec![22]);
+        assert!(r.slg.is_some());
+        assert!(matches!(
+            report.base.data().sampling,
+            MossImageSamplingReceipt::Curated { ref sampler, .. } if sampler == "er_sde"
         ));
     }
 }

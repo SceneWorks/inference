@@ -600,8 +600,9 @@ pub fn edit_request_peak(
     crate::transformer::check_cancel(&request.cancel)?;
     let edit = crate::edit::extra_peak(inputs, &request)?;
     crate::edit::EditAssets::prepare(spec)?;
+    // An accelerated edit loads its distillation LoRA (or merged transformer) under the adapter.
     let sources =
-        Sources::selected_with_cancel(variant, spec, MossImageAcceleration::Off, &request.cancel)?;
+        Sources::selected_with_cancel(variant, spec, resolved.acceleration, &request.cancel)?;
     edit_estimate(
         &sources,
         &resolved,

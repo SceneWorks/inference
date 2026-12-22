@@ -693,7 +693,8 @@ pub(crate) fn sample_graph(
         let total_steps = sigmas.len() - 1;
         let receipt = resolved.ordinary_sampling_receipt()?;
         let x = if let Some(sampler) = resolved.sampler.as_deref() {
-            let mut step = 0;
+            // Guidance windows count schedule steps, not Heun or DPM++ SDE evaluations.
+            let mut next_step = gen_core::moss_image::moss_flow_step_counter(sampler, total_steps);
             candle_gen::sampler::run_flow_sampler(
                 Some(sampler),
                 gen_core::sampling::TimestepConvention::Sigma,
@@ -704,9 +705,9 @@ pub(crate) fn sample_graph(
                 on_progress,
                 None,
                 |input, sigma| {
+                    let step = next_step();
                     let prediction =
                         eval_batch(input, sigma * 1000.0, step, total_steps, false, &req.cancel)?;
-                    step += 1;
                     Ok(prediction)
                 },
             )?
@@ -868,6 +869,7 @@ pub(crate) fn sample_edit(
         use_cache: inputs.use_kv_cache,
         images_per_prompt: req.count as usize,
         nag: req.active_nag(),
+        seed: samples.first().and_then(|sample| sample.seed).unwrap_or(0),
     }
     .run(&noise, &req.cancel, progress)?;
     if tensor_f32(&latents)?.iter().any(|v| !v.is_finite()) {
@@ -876,9 +878,7 @@ pub(crate) fn sample_edit(
     Ok(Sampling {
         latents,
         samples,
-        sampling: MossImageSamplingReceipt::Euler {
-            sigmas: moss_image_schedule(resolved.steps, resolved.shift, resolved.training_shift)?,
-        },
+        sampling: resolved.ordinary_sampling_receipt()?,
     })
 }
 

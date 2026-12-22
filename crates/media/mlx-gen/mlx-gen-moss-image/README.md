@@ -115,8 +115,13 @@ The weights license is unspecified; the upstream code's GPL license does not lic
 (default 512), a cache toggle (default true), and the existing advanced embedding,
 mask, negative-batch, FP32 noise and latent-output inputs. Keep generic conditioning
 empty to avoid supplying a reference twice. Edit defaults are 30 steps, CFG 4,
-shift 5 and full-layer unconditional CFG. Width/height remain explicit request fields
-(the product default is 512x512). Nonempty skip layers, SLG and edit+DMD are rejected.
+shift 5, Euler on the MOSS training grid and full-layer unconditional CFG; they are
+defaults, not limits. Edit runs the text-to-image flow sampler, so it takes any MOSS
+sampler and scheduler, skip-layer guidance, unconditional skipped layers and the 4-step,
+8-step and DMD2 LoRAs (each with its own step, CFG and shift defaults). The edit adapter
+sits in its own low-rank slot beside a distillation LoRA. Width/height remain explicit
+request fields (the product default is 512x512). Only DMD's fixed step codes are
+rejected: the edit sampler has no step-code branch.
 Ordinary generation and both existing DMD policies retain their prior behavior.
 
 Reference pixels use the frozen Pillow Lanczos/no-crop/aligned resize, deterministic

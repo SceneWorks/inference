@@ -99499,6 +99499,40 @@
     "package": "candle-gen-moss-image",
     "target": "candle_gen_moss_image",
     "target_kind": "lib",
+    "fqn": "transformer::edit::tests::edit_sampler_runs_every_flow_control_and_stacks_on_a_distillation_lora",
+    "source": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_gen_moss_image",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cpu",
+    "expected_devices": [
+      "candle-cpu"
+    ],
+    "cargo_features": [
+      "model-inference-proof"
+    ],
+    "fixture_identity": "Committed MOSS tiny_edit multi oracle fixture plus source-built miniature Transformer and edit adapter; crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs::transformer::edit::tests::edit_sampler_runs_every_flow_control_and_stacks_on_a_distillation_lora",
+    "configuration_source": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs::transformer::edit::tests::edit_sampler_runs_every_flow_control_and_stacks_on_a_distillation_lora",
+    "required_environment": [],
+    "device_witness": "Successful learned Transformer edit output observed in forward_edit",
+    "output_contract": "Finite edit outputs for SLG, unconditional skipped layers, er_sde/simple, lcm/beta and Euler/simple, each matching with and without the reference K/V cache and differing from the default edit, plus the edit adapter stacked on a distillation LoRA; one successful libtest summary, one late exact BODY and actual learned DEVICE set",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs::transformer::edit::tests::edit_sampler_runs_every_flow_control_and_stacks_on_a_distillation_lora",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-gen-moss-image",
+    "target": "candle_gen_moss_image",
+    "target_kind": "lib",
     "fqn": "transformer::edit::tests::frozen_edit_strict_f32_sampler_cuda",
     "source": "crates/media/candle-gen/candle-gen-moss-image/src/transformer/edit/tests.rs",
     "cargo_target_metadata": {
