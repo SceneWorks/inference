@@ -480,3 +480,69 @@ fn validate_complete_arguments_and_nullable_unions_before_releasing_calls() {
         ReplyError::UnsupportedToolSchema
     );
 }
+
+#[test]
+fn stream_stops_only_inside_the_answer_and_keeps_ordered_history() {
+    use crate::StreamEvent;
+    let tok = tokenizer();
+    let mut req = TextLlmRequest::new(vec![Message::user("Hello")], 100);
+    req.stop.push("done".into());
+    for (end, expected) in [("doneignored", "OK"), ("<|eot|>", "OK")] {
+        let mut stream = ReplyStream::new(&tok, &req, None).unwrap();
+        let mut channels = Vec::new();
+        let mut emit = |e| {
+            if let StreamEvent::Token { channel, index, .. } = e {
+                assert_eq!(index, channels.len());
+                channels.push(channel);
+            }
+        };
+        let text = format!(" to=self<|message|>done<|eom|><|start|>assistant to=commentary<|message|>looking<|eom|><|start|>assistant to=user<|message|>OK{end}");
+        let ids = tok.encode(&text, false).unwrap();
+        assert!(ids.iter().any(|&id| stream.push(id, &mut emit)));
+        let out = stream.finish(FinishReason::Stop, &mut emit).unwrap();
+        channels.dedup();
+        assert_eq!(
+            channels,
+            [Channel::Thinking, Channel::Commentary, Channel::Content]
+        );
+        assert_eq!(out.text, expected);
+        assert_eq!(out.thinking.as_deref(), Some("done"));
+        assert_eq!(
+            out.assistant_messages.last(),
+            Some(&Message::assistant(expected))
+        );
+    }
+}
+
+#[test]
+fn mask_rewinds_the_final_header_and_the_grammar_independently() {
+    let tok = tokenizer();
+    let mut req = TextLlmRequest::new(vec![Message::user("Hello")], 100);
+    req.constraint = Some(Constraint::Json);
+    let table = ConstraintDecodeTable::new(
+        vec!["{}".into(), "bad".into(), "{".into()],
+        Default::default(),
+    );
+    let mut mask = Mask::new(&tok, &req, &table);
+    for id in tok
+        .encode(
+            " to=self<|message|>plan<|eom|><|start|>assistant to=user",
+            false,
+        )
+        .unwrap()
+    {
+        mask.accept(id as i32);
+    }
+    let header = mask.checkpoint();
+    assert!(mask.allowed()[1]);
+    mask.accept(MESSAGE as i32);
+    let answer = mask.checkpoint();
+    assert!(!mask.allowed()[1]);
+    assert_eq!(mask.allowed_packed_cached(3).0[0], 5);
+    mask.accept(0);
+    assert!(!mask.allowed()[0]);
+    mask.rewind(answer);
+    assert!(mask.allowed()[0]);
+    mask.rewind(header);
+    assert!(mask.allowed()[1]);
+}

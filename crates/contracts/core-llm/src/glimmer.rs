@@ -10,12 +10,14 @@ mod config;
 mod geometry_tests;
 mod media;
 mod reply;
+mod stream;
 #[cfg(test)]
 mod tests;
 pub use chat::{load_tokenizer, Chat, TEMPLATE_SHA256, TOKENIZER_CONFIG_SHA256, TOKENIZER_SHA256};
 pub use config::*;
 pub use media::*;
 pub use reply::*;
+pub use stream::*;
 
 use crate::{
     ConstraintKind, ModelSamplingDefaults, ReasoningEffort, Sampling, TextLlmCapabilities,
