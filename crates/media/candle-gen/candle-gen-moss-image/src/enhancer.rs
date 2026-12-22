@@ -137,6 +137,7 @@ pub(crate) fn request_prompts(req: &GenerationRequest) -> &[String] {
 pub(crate) fn memory_demand(
     text: &Qwen35Config,
     req: &GenerationRequest,
+    on_cpu: bool,
 ) -> gen_core::Result<Option<MemoryDemand>> {
     let prompts = request_prompts(req);
     let Some(Plan::Generate(settings)) = plan(req, prompts.len())? else {
@@ -152,10 +153,12 @@ pub(crate) fn memory_demand(
         (text.num_kv_heads.max(0) as u64) * (text.head_dim.max(0) as u64),
         (template as u64).saturating_add(longest as u64),
         u64::from(settings.max_new_tokens),
+        on_cpu,
     )))
 }
 
-/// The head and everything here is BF16, the encoder's compute dtype on an accelerator.
+/// `on_cpu` sets the width of the head and the decode: the encoder computes in FP32 on a CPU and in
+/// BF16 on an accelerator, as `Sources::text_cancellable` and `Sources::enhancer_head_weight` load.
 fn generation_demand(
     vocab: u64,
     hidden: u64,
@@ -163,17 +166,19 @@ fn generation_demand(
     kv_width: u64,
     prompt_tokens: u64,
     max_new_tokens: u64,
+    on_cpu: bool,
 ) -> MemoryDemand {
+    let element = if on_cpu { 4 } else { 2 };
     // K and V per full-attention layer and position, allocated once for the prompt and budget.
-    let kv = (full_layers * 2 * kv_width * 2)
+    let kv = (full_layers * 2 * kv_width * element)
         .saturating_mul(prompt_tokens.saturating_add(max_new_tokens));
     // The prompt runs through the encoder's own body, so its activations take the same per-token
-    // envelope as `memory_strategy`'s text workspace, at this dtype's width.
-    let prefill = prompt_tokens.saturating_mul(hidden * 2 * 32);
+    // envelope as `memory_strategy`'s text workspace.
+    let prefill = prompt_tokens.saturating_mul(hidden * element * 32);
     // Logits in the compute dtype and as the host sampler's f32 row, twice for the step outputs.
-    let logits = vocab * (2 + 4) * 2;
+    let logits = vocab * (element + 4) * 2;
     MemoryDemand {
-        head: vocab * hidden * 2,
+        head: vocab * hidden * element,
         // The slack covers the fixed-size Gated DeltaNet states and the step temporaries.
         workspace: kv
             .saturating_add(prefill)
@@ -587,15 +592,18 @@ mod tests {
 
     #[test]
     fn generation_demand_prices_head_kv_prefill_and_logits() {
-        // Qwen3.5-9B: 8 full-attention layers, 4 KV heads x 256.
-        let demand = generation_demand(248_320, 4096, 8, 4 * 256, 500, 4096);
-        assert_eq!(demand.head, 248_320 * 4096 * 2);
-        let kv = 8 * 2 * 4 * 256 * 2 * (500 + 4096);
-        let prefill = 500 * 4096 * 2 * 32;
-        assert_eq!(
-            demand.workspace,
-            kv + prefill + 248_320 * 6 * 2 + (256 << 20)
-        );
+        // Qwen3.5-9B: 8 full-attention layers, 4 KV heads x 256. BF16 on an accelerator, FP32 on a
+        // CPU; the sampler's logits row is f32 on both.
+        for (on_cpu, element, head) in [(false, 2, 2_034_237_440), (true, 4, 4_068_474_880)] {
+            let demand = generation_demand(248_320, 4096, 8, 4 * 256, 500, 4096, on_cpu);
+            assert_eq!(demand.head, head);
+            let kv = 8 * 2 * 4 * 256 * element * (500 + 4096);
+            let prefill = 500 * 4096 * element * 32;
+            assert_eq!(
+                demand.workspace,
+                kv + prefill + 248_320 * (element + 4) * 2 + (256 << 20)
+            );
+        }
     }
 
     #[test]
@@ -607,7 +615,7 @@ mod tests {
                 prompt_batch: batch.iter().map(|p| (*p).into()).collect(),
                 ..request(true, None)
             };
-            memory_demand(&text, &req).unwrap().unwrap()
+            memory_demand(&text, &req, false).unwrap().unwrap()
         };
         let long = "a long prompt ".repeat(100);
         // A one-entry batch replaces the prompt, so it sets the size in both directions.
@@ -620,7 +628,10 @@ mod tests {
     #[test]
     fn only_a_generating_request_has_memory_demand() {
         let text = crate::tests::synthetic_sources().text_config;
-        assert_eq!(memory_demand(&text, &request(false, None)).unwrap(), None);
+        assert_eq!(
+            memory_demand(&text, &request(false, None), false).unwrap(),
+            None
+        );
         let recorded = request(
             true,
             Some(MossPromptEnhancer {
@@ -628,10 +639,13 @@ mod tests {
                 ..Default::default()
             }),
         );
-        assert_eq!(memory_demand(&text, &recorded).unwrap(), None);
+        assert_eq!(memory_demand(&text, &recorded, false).unwrap(), None);
         // An invalid plan refuses at admission instead of being priced as no enhancement.
-        assert!(
-            memory_demand(&text, &request(false, Some(MossPromptEnhancer::default()))).is_err()
-        );
+        assert!(memory_demand(
+            &text,
+            &request(false, Some(MossPromptEnhancer::default())),
+            false
+        )
+        .is_err());
     }
 }

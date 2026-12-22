@@ -898,8 +898,8 @@ fn static_loaded_and_runtime_admission_agree_on_an_enhanced_request() {
             ..enhanced.clone()
         };
         let r = MossImageResolved::resolve(MossImageVariant::Sft, &enhanced).unwrap();
-        let runtime = memory_strategy::estimate(s, &r, &enhanced, 1, staged).unwrap();
-        let preload = memory_strategy::preload_estimate(s, &r, &enhanced, 1, staged).unwrap();
+        let runtime = memory_strategy::estimate(s, &r, &enhanced, 1, staged, true).unwrap();
+        let preload = memory_strategy::preload_estimate(s, &r, &enhanced, 1, staged, true).unwrap();
         assert_eq!(preload.peak_bytes, runtime);
         assert_eq!(
             generator
@@ -907,11 +907,11 @@ fn static_loaded_and_runtime_admission_agree_on_an_enhanced_request() {
                 .unwrap(),
             runtime
         );
-        let demand = enhancer::memory_demand(&s.text_config, &enhanced)
+        let demand = enhancer::memory_demand(&s.text_config, &enhanced, true)
             .unwrap()
             .unwrap();
-        assert_eq!(demand.head, 32 * 4096 * 2);
-        let bare = memory_strategy::preload_estimate(s, &r, &plain, 1, staged).unwrap();
+        assert_eq!(demand.head, 32 * 4096 * 4);
+        let bare = memory_strategy::preload_estimate(s, &r, &plain, 1, staged, true).unwrap();
         assert_eq!(
             preload.asset_facts.conditioning_bytes,
             bare.asset_facts.conditioning_bytes + demand.head
@@ -919,6 +919,9 @@ fn static_loaded_and_runtime_admission_agree_on_an_enhanced_request() {
         if !staged {
             // The render holds the head too, so the resident peak grows by exactly the head.
             assert_eq!(runtime, bare.peak_bytes + demand.head);
+            // An accelerator attaches the head at BF16, and nothing else depends on the device.
+            let gpu = memory_strategy::estimate(s, &r, &enhanced, 1, staged, false).unwrap();
+            assert_eq!(gpu, bare.peak_bytes + demand.head / 2);
         }
         // A budget long enough to outgrow the render shows in every estimate.
         let long = GenerationRequest {
@@ -926,7 +929,7 @@ fn static_loaded_and_runtime_admission_agree_on_an_enhanced_request() {
             prompt_batch: vec!["a long prompt ".repeat(20_000)],
             ..enhanced.clone()
         };
-        let long = memory_strategy::preload_estimate(s, &r, &long, 1, staged).unwrap();
+        let long = memory_strategy::preload_estimate(s, &r, &long, 1, staged, true).unwrap();
         assert!(long.workspace_bytes > preload.workspace_bytes);
         assert!(long.peak_bytes > preload.peak_bytes);
     }
@@ -961,7 +964,12 @@ fn a_warm_enhancer_head_is_credited_once_and_priced_again_when_staging() {
         .unwrap();
     let held = text.weight_census().total().resident_bytes;
     let head = held - body;
-    assert!(head > 0, "the census counts the attached head");
+    // The peak prices the head a CPU load attaches, FP32, so the credit below never subtracts more
+    // head than the peak carries.
+    let priced = enhancer::memory_demand(&generator.sources.text_config, &resident, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(priced.head, head);
     candle_gen::lock_recover(&generator.state).text = Some(text);
 
     // The second enhanced request has the same peak, less everything held, the head once.
@@ -981,15 +989,15 @@ fn architecture_facts_and_structural_cost_scale_batch_context_and_guidance() {
     let s = synthetic_sources();
     let request = GenerationRequest::default();
     let r = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
-    let resident = memory_strategy::estimate(&s, &r, &request, 1, false).unwrap();
-    let batch = memory_strategy::estimate(&s, &r, &request, 3, false).unwrap();
+    let resident = memory_strategy::estimate(&s, &r, &request, 1, false, true).unwrap();
+    let batch = memory_strategy::estimate(&s, &r, &request, 3, false, true).unwrap();
     assert!(batch > resident);
     let mut short = r.clone();
     short.max_sequence_length = 1;
-    assert!(memory_strategy::estimate(&s, &short, &request, 1, false).unwrap() < resident);
+    assert!(memory_strategy::estimate(&s, &short, &request, 1, false, true).unwrap() < resident);
     let mut no_cfg = r.clone();
     no_cfg.guidance = 1.0;
-    assert!(memory_strategy::estimate(&s, &no_cfg, &request, 1, false).unwrap() < resident);
+    assert!(memory_strategy::estimate(&s, &no_cfg, &request, 1, false, true).unwrap() < resident);
     let c = memory_strategy::contract_sources(MossImageVariant::Sft, &s).unwrap();
     assert_eq!(
         c.architecture_facts.attention_heads,
@@ -2403,7 +2411,7 @@ fn warm_prepared_sources_are_reused_across_geometry_and_sampling_changes() {
         ..Default::default()
     };
     let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
-    memory_strategy::estimate(&second, &resolved, &request, 1, false).unwrap();
+    memory_strategy::estimate(&second, &resolved, &request, 1, false, true).unwrap();
     let third = generator
         .selected_sources(&mut state, resolved.acceleration, &cancel)
         .unwrap();

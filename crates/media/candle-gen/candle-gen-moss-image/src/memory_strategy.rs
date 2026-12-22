@@ -139,14 +139,16 @@ pub(crate) fn contract_sources(
 /// Conservative request-scaled upper bound from authenticated tensor headers, never a measurement.
 /// It covers the whole request from cold, including the prompt enhancer's head and decode, so
 /// static, loaded-provider and execution-time admission agree; callers credit residency on top.
+/// `on_cpu` is the device the request runs on; only the enhancer's cost depends on it.
 pub(crate) fn estimate(
     s: &Sources,
     r: &MossImageResolved,
     req: &GenerationRequest,
     images: usize,
     staged: bool,
+    on_cpu: bool,
 ) -> gen_core::Result<u64> {
-    let enhancer = crate::enhancer::memory_demand(&s.text_config, req)?;
+    let enhancer = crate::enhancer::memory_demand(&s.text_config, req, on_cpu)?;
     estimate_with_attention(
         s,
         r,
@@ -362,13 +364,26 @@ pub fn selected_preload_estimate_with_check(
     check_request(spec, request)?;
     let s = Sources::selected_with_check(variant, spec, r.acceleration, &request.cancel, check)?;
     let mem_opts = resolve_request_memory_options(spec, request)?;
-    let result = preload_estimate(&s, &r, request, images, mem_opts.stage_residency)?;
+    let result = preload_estimate(
+        &s,
+        &r,
+        request,
+        images,
+        mem_opts.stage_residency,
+        default_device_is_cpu(),
+    )?;
     if request.cancel.is_cancelled() {
         return Err(gen_core::Error::Canceled);
     }
     check_request(spec, request)?;
     check()?;
     Ok(result)
+}
+
+/// Whether the registered loader's `candle_gen::default_device` is a CPU. The build decides that,
+/// so preload admission knows it without creating the device; `default_dtype` is FP32 only there.
+fn default_device_is_cpu() -> bool {
+    candle_gen::default_dtype() == candle_gen::candle_core::DType::F32
 }
 
 /// The admission facts of already authenticated `s`; its peak is [`estimate`]'s.
@@ -378,8 +393,9 @@ pub(crate) fn preload_estimate(
     request: &GenerationRequest,
     images: usize,
     staged: bool,
+    on_cpu: bool,
 ) -> gen_core::Result<SelectedPreloadEstimate> {
-    let enhancer = crate::enhancer::memory_demand(&s.text_config, request)?;
+    let enhancer = crate::enhancer::memory_demand(&s.text_config, request, on_cpu)?;
     let workspace_bytes = request_workspace_bytes(
         request.width,
         request.height,
@@ -392,7 +408,7 @@ pub(crate) fn preload_estimate(
         asset_facts: request_facts(s, r.acceleration, enhancer)?,
         workspace_bytes,
         owned_shard_transient_bytes: request_owned_shard_bytes(s, r.acceleration, enhancer)?,
-        peak_bytes: estimate(s, r, request, images, staged)?,
+        peak_bytes: estimate(s, r, request, images, staged, on_cpu)?,
     })
 }
 
@@ -838,7 +854,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            estimate(&sources, &resolved, &request, 1, false).unwrap(),
+            estimate(&sources, &resolved, &request, 1, false, true).unwrap(),
             facts.base_bytes + workspace + 64
         );
         std::fs::write(imported_path, vec![0; 65]).unwrap();
@@ -986,6 +1002,16 @@ mod tests {
         );
     }
     #[test]
+    fn preload_admission_prices_the_device_the_registered_loader_creates() {
+        let accelerated = cfg!(any(feature = "cuda", feature = "metal"));
+        assert_eq!(default_device_is_cpu(), !accelerated);
+        // A build for an accelerator may run on a machine without one.
+        if let Ok(device) = candle_gen::default_device() {
+            assert_eq!(default_device_is_cpu(), device.is_cpu());
+        }
+    }
+
+    #[test]
     fn static_workspace_is_shared_with_runtime_and_excludes_shard_once() {
         let s = crate::tests::synthetic_sources();
         let request = GenerationRequest::default();
@@ -998,7 +1024,7 @@ mod tests {
             branches(&r),
         )
         .unwrap();
-        assert_eq!(estimate(&s, &r, &request, 1, false).unwrap(), scratch);
+        assert_eq!(estimate(&s, &r, &request, 1, false, true).unwrap(), scratch);
         assert!(request_workspace_bytes(0, 16, 1, 1, 1).is_err());
         assert!(request_workspace_bytes(16, 16, 1, 0, 1).is_err());
         assert!(request_workspace_bytes(16, 16, 0, 1, 1).is_err());
@@ -1021,7 +1047,7 @@ mod tests {
         let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
         assert_eq!(resolved.max_sequence_length, 4096);
         assert_eq!(branches(&resolved), 1);
-        let bounded = estimate(&s, &resolved, &request, 1, false).unwrap();
+        let bounded = estimate(&s, &resolved, &request, 1, false, true).unwrap();
         let facts = selected_facts(&s, resolved.acceleration).unwrap();
         let assets = facts.base_bytes + facts.overlay_bytes;
         let dense = edit_estimate(&s, &resolved, &request, 1, false).unwrap();
@@ -1037,7 +1063,7 @@ mod tests {
             bounded,
             assets + request_workspace_bytes(2048, 2048, 1, 4096, 1).unwrap()
         );
-        assert!(estimate(&s, &resolved, &request, 2, false).unwrap() > bounded);
+        assert!(estimate(&s, &resolved, &request, 2, false, true).unwrap() > bounded);
     }
 
     #[test]
@@ -1169,7 +1195,7 @@ mod tests {
             .unwrap();
             let shard = owned_shard_bytes(&s, mode).unwrap();
             assert_eq!(
-                estimate(&s, &r, &request, 1, false).unwrap(),
+                estimate(&s, &r, &request, 1, false, true).unwrap(),
                 f.base_bytes + f.overlay_bytes + workspace + shard
             );
         }
@@ -1179,6 +1205,7 @@ mod tests {
             &request,
             1,
             false,
+            true,
         )
         .unwrap();
         for a in s.full.iter().flatten().chain(s.mixed.iter().flatten()) {
@@ -1190,7 +1217,8 @@ mod tests {
                 &MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap(),
                 &request,
                 1,
-                false
+                false,
+                true
             )
             .unwrap(),
             off

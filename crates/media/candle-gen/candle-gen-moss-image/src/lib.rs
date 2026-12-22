@@ -238,6 +238,7 @@ impl MossImageGenerator {
             request,
             images,
             self.staged(request),
+            self.device.is_cpu(),
         )
     }
     /// Incremental structural demand above the caller's committed budget snapshot. Only this
@@ -493,12 +494,13 @@ impl MossImageGenerator {
         let edit_assets = edit
             .map(|_| edit::EditAssets::prepare(&self.sources.spec))
             .transpose()?;
-        let estimate = if edit.is_some() {
-            memory_strategy::edit_estimate
+        let peak = if edit.is_some() {
+            memory_strategy::edit_estimate(&sources, &r, req, images, staged)?
         } else {
-            memory_strategy::estimate
+            let on_cpu = self.device.is_cpu();
+            memory_strategy::estimate(&sources, &r, req, images, staged, on_cpu)?
         };
-        let peak = estimate(&sources, &r, req, images, staged)?
+        let peak = peak
             .checked_add(
                 edit.map(|e| edit::extra_peak(e, req))
                     .transpose()?
