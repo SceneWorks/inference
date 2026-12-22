@@ -325,6 +325,13 @@ impl KvCache for ContiguousKvCache {
         values: &Tensor,
     ) -> Result<()> {
         let block = self.retention[layer].as_ref().map(|r| r.block);
+        if first > 0
+            && self.retention[layer].as_ref().is_some_and(|r| {
+                keys.dims().get(SEQ_AXIS).copied().unwrap_or_default() < r.window.saturating_sub(1)
+            })
+        {
+            return Err(Error::Msg("incomplete local KV prefix".into()));
+        }
         self.seed_offset(layer, first)?;
         restore_rows(self, layer, keys, values, block)
     }
@@ -595,6 +602,23 @@ impl StaticKvCache {
         Ok(())
     }
 
+    /// Compact a host-positioned bounded batch. The caller excludes device
+    /// positions/graphs, which require stable storage addresses.
+    pub(super) fn compact_rows(&mut self, keep: &[i32]) -> Result<()> {
+        let rows = keep
+            .iter()
+            .map(|&i| u32::try_from(i).map_err(|_| Error::Msg("negative KV row".into())))
+            .collect::<Result<Vec<_>>>()?;
+        for buf in self.k.iter_mut().chain(&mut self.v) {
+            if rows.iter().any(|&row| row as usize >= buf.dims()[0]) {
+                return Err(Error::Msg("KV row outside batch".into()));
+            }
+            let index = Tensor::from_slice(&rows, rows.len(), buf.device())?;
+            *buf = buf.index_select(&index, 0)?;
+        }
+        Ok(())
+    }
+
     /// Positions the buffers can hold.
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -756,6 +780,13 @@ impl KvCache for StaticKvCache {
         values: &Tensor,
     ) -> Result<()> {
         let block = self.retention.as_ref().map(|r| r.block);
+        if first > 0
+            && self.retention.as_ref().is_some_and(|r| {
+                keys.dims().get(SEQ_AXIS).copied().unwrap_or_default() < r.window.saturating_sub(1)
+            })
+        {
+            return Err(Error::Msg("incomplete local KV prefix".into()));
+        }
         self.seed_offset(first)?;
         restore_rows(self, layer, keys, values, block)
     }

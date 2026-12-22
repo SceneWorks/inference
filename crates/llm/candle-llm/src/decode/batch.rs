@@ -179,6 +179,7 @@ pub fn generate_batch(
         &[],
         cancel,
         on_event,
+        &mut [],
     )?
     .outputs)
 }
@@ -204,6 +205,26 @@ pub fn generate_embeds_batch_with_cancels(
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(usize, StreamEvent),
 ) -> Result<BatchedEmbedsOutcome> {
+    generate_controlled_batch(model, requests, cancels, cancel, on_event, &mut [])
+}
+
+/// Per-row state kept in original order, even when an earlier row retires.
+pub(crate) struct LaneControl<'a> {
+    pub halt: &'a std::cell::Cell<bool>,
+    pub mask: Option<&'a mut dyn crate::decode::ConstraintMask>,
+}
+
+pub(crate) fn generate_controlled_batch(
+    model: &CausalLm,
+    requests: &[EmbedsBatchRequest],
+    cancels: &[CancelFlag],
+    cancel: &CancelFlag,
+    on_event: &mut dyn FnMut(usize, StreamEvent),
+    controls: &mut [LaneControl<'_>],
+) -> Result<BatchedEmbedsOutcome> {
+    if !controls.is_empty() && controls.len() != requests.len() {
+        return Err(Error::Msg("invalid batch controls".into()));
+    }
     if requests.is_empty() {
         return Err(Error::Msg("generate_embeds_batch: no requests".into()));
     }
@@ -271,6 +292,83 @@ pub fn generate_embeds_batch_with_cancels(
         })
         .collect();
 
+    if model.config().architecture == core_llm::model_config::Architecture::Glimmer {
+        let capacity = mp
+            + requests
+                .iter()
+                .map(|r| r.request.max_new_tokens)
+                .max()
+                .unwrap_or_default();
+        let mut cache = model.new_static_cache_batched(n, capacity)?;
+        // Build just the current rows, with the diagonal always open in
+        // padding. Bound the host additive mask independently of context.
+        let block = (32usize << 20)
+            .checked_div(n * mp)
+            .unwrap_or(1)
+            .clamp(1, crate::models::llama::GLIMMER_BLOCK);
+        let mut last = None;
+        for start in (0..mp).step_by(block) {
+            if cancel.is_cancelled()
+                || (!cancels.is_empty() && cancels.iter().all(CancelFlag::is_cancelled))
+            {
+                return Err(Error::Canceled);
+            }
+            let end = (start + block).min(mp);
+            let len = end - start;
+            let mut rows = Vec::with_capacity(n);
+            let mut positions = Vec::with_capacity(n * len);
+            let mut mask = Vec::with_capacity(n * len * end);
+            for (lane, r) in lanes.iter().zip(requests) {
+                let pad = lane.pad_len as usize;
+                let zeros = pad.saturating_sub(start).min(len);
+                let real = len - zeros;
+                let row = if real == 0 {
+                    Tensor::zeros((len, hidden), dtype, &device)?
+                } else {
+                    let row = r.embeds.narrow(0, start.saturating_sub(pad), real)?;
+                    if zeros == 0 {
+                        row
+                    } else {
+                        Tensor::cat(&[Tensor::zeros((zeros, hidden), dtype, &device)?, row], 0)?
+                    }
+                };
+                rows.push(row);
+                for q in start..end {
+                    positions.push(q.saturating_sub(pad) as i32);
+                    mask.extend((0..end).map(|k| {
+                        if k == q || (k >= pad && k <= q) {
+                            0.
+                        } else {
+                            MASK_NEG
+                        }
+                    }));
+                }
+            }
+            let tables = model.rope_tables(&positions, n as i32, len as i32)?;
+            let mask = Tensor::from_vec(mask, (n, 1, len, end), &device)?.to_dtype(dtype)?;
+            last = Some(model.decode_logits_from_embeds_vision(
+                &Tensor::stack(&rows, 0)?,
+                &mut cache,
+                &tables,
+                AttnMask::Additive(&mask),
+                None,
+            )?);
+        }
+        let mut outcome = finish_batch_from_prefill(
+            model,
+            &mut sched,
+            seq_ids,
+            lanes,
+            Box::new(cache),
+            &last.unwrap(),
+            cancels,
+            cancel,
+            on_event,
+            controls,
+        )?;
+        outcome.prefill_forwards.fill(mp.div_ceil(block) as u64);
+        return Ok(outcome);
+    }
     let mut cache: Box<dyn KvCache> = Box::new(model.new_cache());
 
     // Build padded [B, mp, hidden] embeddings, per-row RoPE positions, full causal mask, and
@@ -308,7 +406,7 @@ pub fn generate_embeds_batch_with_cancels(
     )?;
 
     finish_batch_from_prefill(
-        model, &mut sched, seq_ids, lanes, cache, &logits, cancels, cancel, on_event,
+        model, &mut sched, seq_ids, lanes, cache, &logits, cancels, cancel, on_event, controls,
     )
 }
 
@@ -323,6 +421,7 @@ fn finish_batch_from_prefill(
     cancels: &[CancelFlag],
     cancel: &CancelFlag,
     on_event: &mut dyn FnMut(usize, StreamEvent),
+    controls: &mut [LaneControl<'_>],
 ) -> Result<BatchedEmbedsOutcome> {
     let n = lanes.len();
     let device = model.device().clone();
@@ -355,8 +454,12 @@ fn finish_batch_from_prefill(
             );
             continue;
         }
-        let tok = sample_row(logits, ri, &mut lane)?;
-        if let LaneStep::Continue = apply_token(sched, &mut lane, tok, on_event) {
+        let tok = sample_row(logits, ri, &mut lane, controls)?;
+        if matches!(
+            apply_token(sched, &mut lane, tok, on_event),
+            LaneStep::Continue
+        ) && !controls.get(lane.seq.0).is_some_and(|c| c.halt.get())
+        {
             keep.push(ri as i32);
             active.push(lane);
         }
@@ -431,8 +534,12 @@ fn finish_batch_from_prefill(
         let mut next_keep: Vec<i32> = Vec::new();
         let mut next_active: Vec<Lane> = Vec::new();
         for (row, mut lane) in std::mem::take(&mut active).into_iter().enumerate() {
-            let tok = sample_row(&step_logits, row, &mut lane)?;
-            if let LaneStep::Continue = apply_token(sched, &mut lane, tok, on_event) {
+            let tok = sample_row(&step_logits, row, &mut lane, controls)?;
+            if matches!(
+                apply_token(sched, &mut lane, tok, on_event),
+                LaneStep::Continue
+            ) && !controls.get(lane.seq.0).is_some_and(|c| c.halt.get())
+            {
                 next_keep.push(row as i32);
                 next_active.push(lane);
             }
@@ -451,11 +558,15 @@ fn finish_batch_from_prefill(
         .iter()
         .map(|&seq| GenerationOutput {
             tokens: sched.generated(seq).to_vec(),
-            finish_reason: match sched.finish_reason(seq) {
-                Some(CoreFinish::Stop) => FinishReason::StopToken,
-                Some(CoreFinish::Length) => FinishReason::MaxTokens,
-                // `None` ⇒ still active when a cancel broke the loop.
-                _ => FinishReason::Cancelled,
+            finish_reason: if controls.get(seq.0).is_some_and(|c| c.halt.get()) {
+                FinishReason::StopToken
+            } else {
+                match sched.finish_reason(seq) {
+                    Some(CoreFinish::Stop) => FinishReason::StopToken,
+                    Some(CoreFinish::Length) => FinishReason::MaxTokens,
+                    // `None` ⇒ still active when a cancel broke the loop.
+                    _ => FinishReason::Cancelled,
+                }
             },
         })
         .collect();
@@ -514,9 +625,27 @@ fn decode_mask(active: &[Lane], k_total: i32, dtype: DType, device: &Device) -> 
 
 /// Sample the token for batch row `row` of a `[b, vocab]` logits tensor, using the lane's own sampler
 /// state (identical call to the single-sequence path ⇒ identical token for identical logits).
-fn sample_row(logits: &Tensor, row: usize, lane: &mut Lane) -> Result<i32> {
+fn sample_row(
+    logits: &Tensor,
+    row: usize,
+    lane: &mut Lane,
+    controls: &mut [LaneControl<'_>],
+) -> Result<i32> {
     let lg = logits.narrow(0, row, 1)?; // [1, vocab]
-    sample(&lg, &lane.history, &lane.params, &mut lane.rng, None)
+    let mask = controls.get_mut(lane.seq.0).and_then(|c| c.mask.as_mut());
+    if let Some(mask) = mask {
+        let token = sample(
+            &lg,
+            &lane.history,
+            &lane.params,
+            &mut lane.rng,
+            Some(mask.allowed()),
+        )?;
+        mask.accept(token);
+        Ok(token)
+    } else {
+        sample(&lg, &lane.history, &lane.params, &mut lane.rng, None)
+    }
 }
 
 /// Record `tok` for `lane` through the scheduler and emit its stream events, mirroring the

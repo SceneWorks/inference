@@ -412,7 +412,12 @@ impl KvCache for StepKvCache {
     }
 
     fn retain_sequences(&mut self, keep: &[i32]) -> Result<()> {
+        let bounded = self.positions.is_none() && self.block().is_some();
         match &mut self.backing {
+            Backing::Static(layers) if bounded => layers
+                .iter_mut()
+                .flatten()
+                .try_for_each(|l| l.compact_rows(keep)),
             Backing::Growing(c) => c.retain_sequences(keep),
             Backing::Paged(c) => c.retain_sequences(keep),
             Backing::Static(_) => Err(Error::Unsupported(
@@ -771,6 +776,58 @@ mod tests {
     }
 
     #[test]
+    fn glimmer_batch_compaction_after_wrap_preserves_absolute_offset_and_rows() {
+        let mut layout = layout();
+        layout.layers.truncate(2);
+        layout.layers[0].as_mut().unwrap().retention = Some((5, 3));
+        let mut cache = StepKvCache::preallocated_batched(&layout, 3, 29).unwrap();
+        for start in (0..12).step_by(3) {
+            for (layer, heads, d) in [(0, 2, 4), (1, 1, 8)] {
+                let vals = (0..3)
+                    .flat_map(|b| (start..start + 3).map(move |i| (100 * b + i) as f32))
+                    .collect::<Vec<_>>();
+                let t = Tensor::from_vec(vals, (3, 1, 3, 1), &Device::Cpu)
+                    .unwrap()
+                    .broadcast_as((3, heads, 3, d))
+                    .unwrap()
+                    .contiguous()
+                    .unwrap();
+                cache.update(layer, &t, &t).unwrap();
+            }
+        }
+        cache.retain_sequences(&[2, 0]).unwrap();
+        assert_eq!(cache.offset(), 12);
+        assert_eq!(cache.batch_size(), 2);
+        for layer in 0..2 {
+            let (k, v) = cache.layer_kv(layer).unwrap().unwrap();
+            let first = if layer == 0 { 5 } else { 0 };
+            for t in [k, v] {
+                let got = t
+                    .narrow(1, 0, 1)
+                    .unwrap()
+                    .narrow(3, 0, 1)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                assert_eq!(
+                    got,
+                    [2, 0]
+                        .into_iter()
+                        .flat_map(|b| (first..12).map(move |i| (100 * b + i) as f32))
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        let t = Tensor::zeros((1, 2, 3, 4), DType::F32, &Device::Cpu).unwrap();
+        assert!(StepKvCache::preallocated(&layout, 29)
+            .unwrap()
+            .restore_layer(0, 9, &t, &t)
+            .is_err());
+    }
+
+    #[test]
     fn glimmer_retention_wrap_rollback_and_exact_prefix() {
         use crate::decode::PrefixSnapshot;
         let mut layout = layout();
@@ -778,7 +835,7 @@ mod tests {
         layout.layers[0].as_mut().unwrap().retention = Some((5, 3));
         let bytes = (7 + 29) * 8 * 2 * 4;
         assert_eq!(layout.static_bytes(29), bytes);
-        let write = |cache: &mut StepKvCache, start, n| {
+        let write = |cache: &mut StepKvCache, start: usize, n: usize| {
             for (layer, h, d) in [(0, 2, 4), (1, 1, 8)] {
                 let t = Tensor::arange(start as u32, (start + n) as u32, &Device::Cpu)
                     .unwrap()

@@ -962,6 +962,14 @@ pub(crate) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors>
 pub(crate) fn snapshot_tensor_headers_for_shards(
     shards: &[std::path::PathBuf],
 ) -> CoreResult<SnapshotTensors> {
+    tensor_headers(shards, false)
+}
+
+pub(super) fn snapshot_tensor_headers_strict(dir: &Path) -> CoreResult<SnapshotTensors> {
+    tensor_headers(&snapshot_shards(dir)?, true)
+}
+
+fn tensor_headers(shards: &[std::path::PathBuf], strict: bool) -> CoreResult<SnapshotTensors> {
     let mut tensors = SnapshotTensors::new();
     for shard in shards {
         let malformed = || {
@@ -971,7 +979,7 @@ pub(crate) fn snapshot_tensor_headers_for_shards(
             ))
         };
         for (name, entry) in safetensors_header(shard).ok_or_else(malformed)? {
-            if name == "__metadata__" || core_llm::qwen4::is_table_tensor(&name) {
+            if name == "__metadata__" || (!strict && core_llm::qwen4::is_table_tensor(&name)) {
                 continue;
             }
             let dtype = entry.get("dtype").and_then(Value::as_str);
@@ -986,6 +994,9 @@ pub(crate) fn snapshot_tensor_headers_for_shards(
             let (Some(dtype), Some(shape)) = (dtype, shape) else {
                 return Err(malformed());
             };
+            if strict && tensors.contains_key(&name) {
+                return Err(CoreError::Load(format!("duplicate tensor {name}")));
+            }
             tensors.insert(
                 name,
                 TensorHeader {

@@ -13,6 +13,14 @@ pub(super) fn resolve_chat_template(
     arch: Architecture,
     qwen4: Option<&Qwen4Moe>,
 ) -> ResolvedChatTemplate {
+    if arch == Architecture::Glimmer {
+        return ResolvedChatTemplate {
+            template: Box::new(core_llm::glimmer::Chat::new()),
+            supports_tools: true,
+            supports_reasoning_effort: true,
+            ..ResolvedChatTemplate::llama3_default()
+        };
+    }
     ResolvedChatTemplate::builtin(arch, qwen4).unwrap_or_else(|| load_chat_template(dir))
 }
 

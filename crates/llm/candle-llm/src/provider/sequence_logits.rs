@@ -136,6 +136,51 @@ impl LlamaProvider {
         continuation: &[u32],
         on_row: &mut dyn FnMut(&[f32]),
     ) -> CoreResult<SequenceInputs> {
+        if self.architecture == Architecture::Glimmer {
+            let _scope = crate::decode::cancel::cancel_scope(&req.cancel);
+            let mut p = core_llm::glimmer::Chat::new().encode(req, &self.tokenizer)?;
+            if continuation
+                .iter()
+                .any(|&id| id >= core_llm::glimmer::VOCAB_SIZE as u32)
+            {
+                return Err(CoreError::InvalidRequest(
+                    "Glimmer continuation outside vocabulary".into(),
+                ));
+            }
+            p.ids.extend_from_slice(continuation);
+            self.admit_glimmer_inspection(model, &p, req)?;
+            let row = self.glimmer_embeds(model, &p, req)?;
+            let mut pixels = Vec::new();
+            let mut image_features = Vec::new();
+            for media in &p.media {
+                pixels.extend(media.patches()?.values);
+                image_features.extend(values(
+                    &row.narrow(0, media.tokens.start, media.tokens.len())
+                        .map_err(|e| to_core(e.into()))?,
+                )?);
+            }
+            let mut cache = model.new_static_cache(p.ids.len()).map_err(to_core)?;
+            for start in (0..p.ids.len()).step_by(16) {
+                crate::decode::cancel::check_canceled().map_err(to_core)?;
+                let chunk = row
+                    .narrow(0, start, 16.min(p.ids.len() - start))
+                    .and_then(|t| t.unsqueeze(0))
+                    .map_err(|e| to_core(e.into()))?;
+                let logits = model
+                    .decode_logits_all_from_embeds_vision(&chunk, &mut cache, None)
+                    .map_err(to_core)?;
+                for logits in values(&logits)?.chunks_exact(model.config().vocab_size as usize) {
+                    on_row(logits);
+                }
+            }
+            let pos: Vec<_> = (0..p.ids.len() as i32).collect();
+            return Ok(SequenceInputs {
+                ids: p.ids.into_iter().map(|i| i as i32).collect(),
+                positions: [pos.clone(), pos.clone(), pos],
+                pixels,
+                image_features,
+            });
+        }
         let images = collect_images(&req.messages);
         let videos = collect_videos(&req.messages);
         let has_media = !images.is_empty() || !videos.is_empty();
@@ -208,7 +253,7 @@ fn narrow(rows: &Tensor, position: usize) -> CoreResult<Tensor> {
     rows.narrow(1, position, 1).map_err(|e| to_core(e.into()))
 }
 
-fn values(tensor: &Tensor) -> CoreResult<Vec<f32>> {
+pub(super) fn values(tensor: &Tensor) -> CoreResult<Vec<f32>> {
     tensor
         .flatten_all()
         .and_then(|t| t.to_dtype(DType::F32))

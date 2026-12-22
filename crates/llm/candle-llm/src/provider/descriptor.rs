@@ -135,6 +135,13 @@ pub(super) fn descriptor_for(cfg: &ModelConfig, device: &Device) -> TextLlmDescr
     let mut d = provider_descriptor_on(crate::device::decode_backend(device));
     d.family = cfg.architecture.family().to_string();
     d.capabilities.max_context_tokens = cfg.max_position_embeddings.max(0) as usize;
+    if cfg.architecture == Architecture::Glimmer {
+        d.capabilities = TextLlmCapabilities {
+            prefix_checkpoints: d.capabilities.prefix_checkpoints,
+            speculative: d.capabilities.speculative,
+            ..core_llm::glimmer::capabilities()
+        };
+    }
     d.capabilities.supports_lora_adapter = false;
     sync_gemma4_vision_budgets(&mut d, cfg);
     d
@@ -272,6 +279,13 @@ pub fn can_load_vision(spec: &LoadSpec) -> bool {
     let Some(v) = probe_config(spec) else {
         return false;
     };
+    if core_llm::glimmer::Config::recognizes(&v) {
+        return cfg!(feature = "cuda")
+            && spec.projector_source.is_none()
+            && spec.quantize.is_none()
+            && core_llm::glimmer::Config::parse(&v)
+                .is_ok_and(|c| c.tier() == core_llm::glimmer::Tier::Bf16);
+    }
     if v.get("model_type").and_then(Value::as_str) == Some("prism_hadamard_qwen35") {
         return spec.projector_source.is_none()
             && v.get("vision_config").is_some()
@@ -384,6 +398,13 @@ pub fn can_load(spec: &LoadSpec) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
         return false;
     };
+    if core_llm::glimmer::Config::recognizes(&v) {
+        return cfg!(feature = "cuda")
+            && spec.projector_source.is_none()
+            && spec.quantize.is_none()
+            && core_llm::glimmer::Config::parse(&v)
+                .is_ok_and(|c| c.tier() == core_llm::glimmer::Tier::Bf16);
+    }
     if v.get("model_type").and_then(Value::as_str) == Some("prism_hadamard_qwen35") {
         return spec.projector_source.is_none();
     }

@@ -213,6 +213,40 @@ pub fn sdpa_gqa_causal(
     sdpa_gqa(queries, keys, values, scale, AttnMask::Causal)
 }
 
+/// Compute the score and probability products in FP32 and round once
+/// when returning the attended values. The resident cache stays BF16.
+pub(crate) fn sdpa_gqa_f32(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    mask: AttnMask<'_>,
+) -> Result<Tensor> {
+    let m;
+    let mask = match mask {
+        AttnMask::Additive(t) => {
+            m = t.to_dtype(DType::F32)?;
+            AttnMask::Additive(&m)
+        }
+        AttnMask::AdditiveSliding { additive, window } => {
+            m = additive.to_dtype(DType::F32)?;
+            AttnMask::AdditiveSliding {
+                additive: &m,
+                window,
+            }
+        }
+        other => other,
+    };
+    Ok(sdpa_gqa(
+        &q.to_dtype(DType::F32)?,
+        &k.to_dtype(DType::F32)?,
+        &v.to_dtype(DType::F32)?,
+        scale,
+        mask,
+    )?
+    .to_dtype(q.dtype())?)
+}
+
 /// Zero-copy grouped-query attention under an explicit `mask` (`sc-19373`, `sc-24132`).
 pub fn sdpa_gqa(
     queries: &Tensor,
