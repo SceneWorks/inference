@@ -5218,6 +5218,7 @@ pub(crate) fn kv_layout_for_config(
             let device = dev.clone();
             if let Some(mla) = cfg.mla.filter(|_| cfg.is_mla()) {
                 return Some(LayerKvShape {
+                    retention: None,
                     kv_heads: cfg.num_heads.max(0) as usize,
                     key_dim: mla.q_head_dim().max(0) as usize,
                     value_dim: mla.v_head_dim.max(0) as usize,
@@ -5229,6 +5230,7 @@ pub(crate) fn kv_layout_for_config(
             }
             let la = cfg.layer_attention(i);
             Some(LayerKvShape {
+                retention: None,
                 kv_heads: la.num_kv_heads.max(0) as usize,
                 key_dim: la.head_dim.max(0) as usize,
                 value_dim: la.head_dim.max(0) as usize,

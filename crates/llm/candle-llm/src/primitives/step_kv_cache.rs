@@ -27,13 +27,16 @@ use crate::error::{Error, Result};
 use crate::primitives::decode_cache::{tensor_bytes, CacheMemory, DecodeCache};
 use crate::primitives::device_positions::DevicePositions;
 use crate::primitives::kv_cache::{
-    ContiguousKvCache, IndexedKv, KvCache, KvCacheKind, StaticKvCache,
+    ContiguousKvCache, IndexedKv, KvCache, KvCacheKind, Retention, StaticKvCache,
 };
 use crate::primitives::paged_kv_cache::PagedKvCache;
 
 /// One layer's cached key/value geometry.
 #[derive(Clone, Debug)]
 pub struct LayerKvShape {
+    /// Causal window (including this token) and largest provisional block.
+    /// None keeps the entire history.
+    pub retention: Option<(usize, usize)>,
     /// Cached K/V heads (the un-expanded GQA count; the full head count for MLA).
     pub kv_heads: usize,
     /// Key head width.
@@ -42,6 +45,13 @@ pub struct LayerKvShape {
     pub value_dim: usize,
     /// The device the layer (and so its cache) lives on — per layer for a pipeline-sharded model.
     pub device: Device,
+}
+
+impl LayerKvShape {
+    fn rows(&self, capacity: usize) -> usize {
+        self.retention
+            .map_or(capacity, |r| Retention::new(r).capacity().min(capacity))
+    }
 }
 
 /// A decoder's per-layer KV geometry: what a preallocation allocates and what admission prices.
@@ -76,7 +86,7 @@ impl KvLayout {
                 l.kv_heads,
                 l.key_dim,
                 l.value_dim,
-                capacity,
+                l.rows(capacity),
                 self.dtype,
             ))
         })
@@ -141,7 +151,7 @@ impl StepKvCache {
     /// An empty cache on the growing ([`ContiguousKvCache`]) backing.
     pub fn growing(layout: &KvLayout) -> Self {
         Self {
-            backing: Backing::Growing(ContiguousKvCache::new(layout.layers.len())),
+            backing: Backing::Growing(ContiguousKvCache::with_layout(layout)),
             rope_delta: 0,
             bytes_per_position: layout.bytes_per_position(),
             positions: None,
@@ -175,10 +185,11 @@ impl StepKvCache {
                             l.kv_heads,
                             l.key_dim,
                             l.value_dim,
-                            capacity,
+                            l.rows(capacity),
                             layout.dtype,
                             &l.device,
                         )
+                        .map(|cache| cache.retained(capacity, l.retention.map(Retention::new)))
                     })
                     .transpose()
             })
@@ -198,6 +209,11 @@ impl StepKvCache {
     /// caching layer's device (the decoder refuses the path for a pipeline-sharded stack). A
     /// growing or paged backing is [`Error::Msg`].
     pub fn with_device_positions(mut self) -> Result<Self> {
+        if self.block().is_some() {
+            return Err(Error::Unsupported(
+                "windowed KV needs absolute host positions".into(),
+            ));
+        }
         let Backing::Static(layers) = &self.backing else {
             return Err(Error::Msg(
                 "StepKvCache: device positions need the static (preallocated) backing".into(),
@@ -288,6 +304,14 @@ impl StepKvCache {
         }
     }
 
+    pub(crate) fn block(&self) -> Option<usize> {
+        match &self.backing {
+            Backing::Static(layers) => layers.iter().flatten().filter_map(|l| l.block()).min(),
+            Backing::Growing(cache) => cache.block(),
+            Backing::Paged(_) => None,
+        }
+    }
+
     fn first_static(layers: &[Option<StaticKvCache>]) -> Option<&StaticKvCache> {
         layers.iter().flatten().next()
     }
@@ -329,6 +353,24 @@ pub(crate) fn gather_tree_branch(
 }
 
 impl KvCache for StepKvCache {
+    fn restore_layer(
+        &mut self,
+        layer: usize,
+        first: usize,
+        keys: &Tensor,
+        values: &Tensor,
+    ) -> Result<()> {
+        match &mut self.backing {
+            Backing::Static(layers) => {
+                let l = layers[layer]
+                    .as_mut()
+                    .ok_or_else(|| Error::Msg("missing KV slot".into()))?;
+                l.restore_layer(0, first, keys, values)
+            }
+            Backing::Growing(c) => c.restore_layer(layer, first, keys, values),
+            Backing::Paged(_) => Err(Error::Unsupported("paged KV restore".into())),
+        }
+    }
     fn update(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<(Tensor, Tensor)> {
         match &mut self.backing {
             Backing::Growing(c) => c.update(layer, keys, values),
@@ -384,6 +426,9 @@ impl KvCache for StepKvCache {
             Backing::Growing(c) => c.truncate(len),
             Backing::Paged(c) => c.truncate(len),
             Backing::Static(layers) => {
+                for l in layers.iter().flatten() {
+                    l.check_rollback(len.max(0) as usize)?;
+                }
                 for l in layers.iter_mut().flatten() {
                     l.truncate(len)?;
                 }
@@ -435,6 +480,10 @@ impl KvCache for StepKvCache {
 }
 
 impl DecodeCache for StepKvCache {
+    fn can_take_back(&self, n: usize) -> bool {
+        self.block().is_none_or(|block| n <= block)
+    }
+
     fn len(&self) -> i32 {
         KvCache::offset(self)
     }
@@ -536,6 +585,9 @@ impl DecodeCache for StepKvCache {
     /// The static and growing backings keep any branch (gather, then rewrite in place / append);
     /// a paged backing's blocks may be shared with other sequences and are not rewritten.
     fn tree_unsupported(&self) -> Option<&'static str> {
+        if self.block().is_some() {
+            return Some("retained KV needs a linear branch");
+        }
         match self.backing {
             Backing::Paged(_) => Some("a paged KV cache cannot keep an arbitrary tree branch"),
             Backing::Static(_) | Backing::Growing(_) => None,
@@ -703,6 +755,7 @@ mod tests {
     fn layout() -> KvLayout {
         let shape = |kv_heads, key_dim, value_dim| {
             Some(LayerKvShape {
+                retention: None,
                 kv_heads,
                 key_dim,
                 value_dim,
@@ -714,6 +767,80 @@ mod tests {
         KvLayout {
             layers: vec![shape(2, 4, 4), shape(1, 8, 8), shape(3, 6, 4), None],
             dtype: DType::F32,
+        }
+    }
+
+    #[test]
+    fn glimmer_retention_wrap_rollback_and_exact_prefix() {
+        use crate::decode::PrefixSnapshot;
+        let mut layout = layout();
+        layout.layers.truncate(2);
+        layout.layers[0].as_mut().unwrap().retention = Some((5, 3));
+        let bytes = (7 + 29) * 8 * 2 * 4;
+        assert_eq!(layout.static_bytes(29), bytes);
+        let write = |cache: &mut StepKvCache, start, n| {
+            for (layer, h, d) in [(0, 2, 4), (1, 1, 8)] {
+                let t = Tensor::arange(start as u32, (start + n) as u32, &Device::Cpu)
+                    .unwrap()
+                    .to_dtype(DType::F32)
+                    .unwrap()
+                    .reshape((1, 1, n, 1))
+                    .unwrap()
+                    .broadcast_as((1, h, n, d))
+                    .unwrap()
+                    .contiguous()
+                    .unwrap();
+                let (k, v) = cache.update(layer, &t, &t).unwrap();
+                for t in [k, v] {
+                    let got = t
+                        .narrow(1, 0, 1)
+                        .unwrap()
+                        .narrow(3, 0, 1)
+                        .unwrap()
+                        .flatten_all()
+                        .unwrap()
+                        .to_vec1::<f32>()
+                        .unwrap();
+                    let end = start + n;
+                    let first = if layer == 0 { end.saturating_sub(7) } else { 0 };
+                    assert_eq!(got, (first..end).map(|i| i as f32).collect::<Vec<_>>());
+                }
+            }
+        };
+        for growing in [false, true] {
+            let new_cache = || {
+                if growing {
+                    StepKvCache::growing(&layout)
+                } else {
+                    StepKvCache::preallocated(&layout, 29).unwrap()
+                }
+            };
+            let mut cache = new_cache();
+            if !growing {
+                assert_eq!(cache.memory().live_bytes, bytes);
+                assert_eq!(cache.kv_capacity(), Some(29));
+            }
+            assert!(cache.graph_support().is_err());
+            assert!(cache.tree_unsupported().is_some());
+            assert!(cache.can_take_back(3));
+            assert!(!cache.can_take_back(4));
+            for start in (0..21).step_by(3) {
+                write(&mut cache, start, 3);
+            }
+            assert!(cache.rollback_to(17).is_err());
+            assert_eq!(DecodeCache::len(&cache), 21);
+            cache.rollback_to(18).unwrap();
+            write(&mut cache, 18, 3);
+            let snap = cache.snapshot(21).unwrap();
+            assert!(cache.snapshot(20).is_err());
+            assert!(new_cache().restore(&snap, 20).is_err());
+            write(&mut cache, 21, 3);
+            let mut restored = new_cache();
+            restored.restore(&snap, 21).unwrap();
+            assert_eq!(DecodeCache::len(&restored), 21);
+            write(&mut restored, 21, 3);
+            restored.rollback_to(0).unwrap();
+            write(&mut restored, 0, 1);
         }
     }
 
@@ -830,6 +957,7 @@ mod tests {
     fn widest_layer_is_one_layers_geometry() {
         let shape = |kv_heads, dim| {
             Some(LayerKvShape {
+                retention: None,
                 kv_heads,
                 key_dim: dim,
                 value_dim: dim,
@@ -1007,6 +1135,7 @@ mod tests {
         let uniform = KvLayout {
             layers: vec![
                 Some(LayerKvShape {
+                    retention: None,
                     kv_heads: 2,
                     key_dim: 4,
                     value_dim: 4,
@@ -1050,6 +1179,7 @@ mod tests {
         let uniform = KvLayout {
             layers: vec![
                 Some(LayerKvShape {
+                    retention: None,
                     kv_heads: 2,
                     key_dim: 4,
                     value_dim: 4,

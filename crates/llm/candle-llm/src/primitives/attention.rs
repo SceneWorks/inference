@@ -270,7 +270,6 @@ pub(crate) fn try_flash_attn_varlen(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::Error;
 
     fn arange4(b: usize, h: usize, s: usize, d: usize) -> Tensor {
         let n = (b * h * s * d) as f32;
@@ -375,7 +374,7 @@ mod tests {
     /// sc-19373: the folded grouped-query path under an explicit additive mask — head-broadcast
     /// (`[b, 1, q, k]`, including a narrowed view of a wider preallocated mask) and per-head
     /// (`[b, H, q, k]`) — agrees with `repeat_kv` + eager `sdpa` under the same mask, over narrowed
-    /// K/V views, without materializing K/V; `None` is bidirectional; sliding masks are refused.
+    /// K/V views, without materializing K/V; `None` is bidirectional; sliding masks agree with expanded attention.
     #[test]
     fn gqa_additive_matches_repeat_kv_sdpa_without_materializing() {
         use crate::primitives::kv_cache::kv_materialize_count;
@@ -463,11 +462,20 @@ mod tests {
             bits(&sdpa_gqa(&q, &k, &v, 0.5, AttnMask::Causal).unwrap()),
             bits(&sdpa_gqa_causal(&q, &k, &v, 0.5).unwrap())
         );
-        // Sliding masks and a mis-shaped mask head axis are refused.
-        assert!(matches!(
-            sdpa_gqa(&q, &k, &v, 0.5, AttnMask::SlidingCausal { window: 4 }),
-            Err(Error::Unsupported(_))
-        ));
+        // Sliding masks use the same bottom-right alignment as expanded attention.
+        let sliding = AttnMask::SlidingCausal { window: 4 };
+        let folded = sdpa_gqa(&q, &k, &v, 0.5, sliding).unwrap();
+        let expanded = sdpa(
+            &q,
+            &repeat_kv(&k, h / hkv).unwrap(),
+            &repeat_kv(&v, h / hkv).unwrap(),
+            0.5,
+            None,
+            sliding,
+        )
+        .unwrap();
+        assert!(max_abs_diff(&folded, &expanded) <= 1e-6);
+        assert_eq!(candle_layers::attention::gqa_tile_rows(1, 32, 1 << 20), 1);
         let bad = build(1, 5, 9).repeat((1, 2, 1, 1)).unwrap();
         assert!(sdpa_gqa(&q, &k, &v, 0.5, AttnMask::Additive(&bad)).is_err());
     }
