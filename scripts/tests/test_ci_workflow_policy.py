@@ -5554,5 +5554,159 @@ class ActionPinConsistencyTests(unittest.TestCase):
         self.assertTrue(windows_bash_selection_errors("probe", job))
 
 
+
+DEV_HOST_SLOT_STEP = "Use the dev-host build slot"
+DEV_HOST_SLOT_SCRIPT = WORKFLOW.parents[2] / "scripts" / "ci" / "dev-host-slot.ps1"
+# Self-hosted Windows jobs with no dev-host slot step, each with the reason. Every other
+# self-hosted Windows job builds Rust and must take its build folder from `dev-host env`.
+WINDOWS_JOBS_WITHOUT_A_SLOT_STEP = {
+    ("ci.yml", "windows-gpu-diagnostic"): "reads GPU state; builds no Rust",
+    ("ltx25-quant-promotion.yml", "promote"): "promotes published tiers; builds no Rust",
+    ("windows-gpu0-adapter-diagnostic.yml", "gpu0-adapter"): "reads GPU state; builds no Rust",
+    ("yue2-precision-proof.yml", "cuda_diagnostic"): "read-only device probe; builds no Rust",
+    ("model-inference-proofs.yml", "inventory"): "inventories installed assets; builds no Rust",
+    ("qwen4-runtime-consumer.yml", "consumer"): (
+        "cleanup-runner-storage `build-slot` exports DEV_HOST_BUILD_SLOT from `dev-host env`, and "
+        "the consumer passes it to `cargo build --target-dir`"
+    ),
+    # Accepted exception (SW-F409 review): this job, like the paired-proof scripts the
+    # model-inference-proofs `prove` job runs after its slot step, builds in a run-scoped RUNNER_TEMP
+    # target so each proof runs the binary it built; the runner wipes RUNNER_TEMP after every job.
+    ("real-weights.yml", "sensenova-loop-reference"): (
+        "scripts/ci/sensenova_loop_assets.py builds its one example into its own run-scoped target "
+        "so the binary it runs is the one it built"
+    ),
+}
+
+
+def windows_self_hosted_jobs():
+    """(workflow file, job name, job) for every job that can run on a self-hosted Windows runner.
+
+    A matrix-selected runner counts when one of the job's steps is gated on `runner.os == 'Windows'`.
+    `real-weights.yml` is read inlined, with its called workflows' jobs, as the runner executes it."""
+    for path in sorted(WORKFLOW.parent.glob("*.y*ml")):
+        if path in REAL_WEIGHTS_CALLED_WORKFLOWS:
+            continue
+        text = real_weights_inline_text() if path == REAL_WEIGHTS_WORKFLOW else path.read_text(encoding="utf-8")
+        for name, job in (yaml.safe_load(text).get("jobs") or {}).items():
+            runs_on = json.dumps(job.get("runs-on", "")).lower()
+            matrix_windows = "matrix." in runs_on and any(
+                "runner.os == 'windows'" in str(step.get("if", "")).lower() for step in job.get("steps") or []
+            )
+            if ("self-hosted" in runs_on and "windows" in runs_on) or matrix_windows:
+                yield path.name, name, job
+
+
+def windows_dev_host_slot_errors(name: str, job: dict) -> list[str]:
+    """SW-F409 E4: what keeps `job` from building in a dev-host slot under DEV_HOST_ROOT."""
+    errors = []
+    steps = job.get("steps") or []
+    slots = [
+        index
+        for index, step in enumerate(steps)
+        if step.get("name") == DEV_HOST_SLOT_STEP and step.get("shell") == "powershell"
+    ]
+    if len(slots) != 1:
+        return [f"{name}: needs exactly one Windows `{DEV_HOST_SLOT_STEP}` step, found {len(slots)}"]
+    slot = steps[slots[0]]
+    run = slot.get("run", "")
+    if "scripts/ci/dev-host-slot.ps1" not in run and "env --format github --project" not in run:
+        errors.append(f"{name}: the slot step must ask `dev-host env` (scripts/ci/dev-host-slot.ps1)")
+    if "macos" in str(slot.get("if", "")).lower():
+        errors.append(f"{name}: the Windows slot step must not be gated to macOS")
+    if "CARGO_TARGET_DIR" in (job.get("env") or {}):
+        errors.append(f"{name}: a job-level CARGO_TARGET_DIR would stand in for the slot")
+    for index, step in enumerate(steps):
+        label = step.get("name") or step.get("uses", "")
+        if "CARGO_TARGET_DIR" in (step.get("env") or {}):
+            errors.append(f"{name}: {label!r} overrides the slot with a step-level CARGO_TARGET_DIR")
+        if index == slots[0]:
+            continue
+        body = str(step.get("run", ""))
+        if re.search(r"CARGO_TARGET_DIR\s*=|\$env:CARGO_TARGET_DIR\s*=", body):
+            errors.append(f"{name}: {label!r} sets its own CARGO_TARGET_DIR")
+        toolchain = "dtolnay/rust-toolchain@" in str(step.get("uses", "")) or step.get("uses") == "./.github/actions/setup-rust"
+        if toolchain and index > slots[0]:
+            errors.append(f"{name}: the slot step must follow the toolchain step (dev-host keys slots by toolchain)")
+        if index < slots[0] and re.search(r"(?m)^\s*cargo\s+(?:build|test|clippy|doc|run)\b", body):
+            errors.append(f"{name}: {label!r} builds Rust before the slot step")
+        if "Swatinem/rust-cache@" in str(step.get("uses", "")) and (step.get("with") or {}).get("cache-targets") != "false":
+            errors.append(f"{name}: rust-cache must keep cache-targets off; the slot is the build folder")
+    return errors
+
+
+class WindowsDevHostSlotTests(unittest.TestCase):
+    """SW-F409 E4: self-hosted Windows Rust builds land in dev-host build slots under DEV_HOST_ROOT."""
+
+    def test_every_self_hosted_windows_rust_job_builds_in_a_dev_host_slot(self) -> None:
+        seen = set()
+        for workflow, name, job in windows_self_hosted_jobs():
+            seen.add((workflow, name))
+            if (workflow, name) in WINDOWS_JOBS_WITHOUT_A_SLOT_STEP:
+                continue
+            with self.subTest(workflow=workflow, job=name):
+                self.assertEqual(windows_dev_host_slot_errors(name, job), [])
+        # Every exemption names a job that still exists, so a stale entry cannot hide a new one.
+        self.assertLessEqual(set(WINDOWS_JOBS_WITHOUT_A_SLOT_STEP), seen)
+        self.assertGreaterEqual(len(seen) - len(WINDOWS_JOBS_WITHOUT_A_SLOT_STEP), 50)
+
+    def test_a_job_without_its_slot_step_or_with_its_own_target_is_refused(self) -> None:
+        job = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["windows-cuda-check"]
+        self.assertEqual(windows_dev_host_slot_errors("windows-cuda-check", job), [])
+        mutations = {
+            "no slot step": lambda j: j["steps"].remove(
+                next(s for s in j["steps"] if s.get("name") == DEV_HOST_SLOT_STEP)
+            ),
+            "job target": lambda j: j["env"].update(CARGO_TARGET_DIR="${{ github.workspace }}/target"),  # dev-host: allow-path refused mutant
+            "step target": lambda j: j["steps"][-2].setdefault("env", {}).update(CARGO_TARGET_DIR="x"),  # dev-host: allow-path refused mutant
+            "script target": lambda j: j["steps"][-2].update(run='echo CARGO_TARGET_DIR=x>>"%GITHUB_ENV%"'),  # dev-host: allow-path refused mutant
+            "target cache": lambda j: next(
+                s for s in j["steps"] if "Swatinem/rust-cache@" in str(s.get("uses", ""))
+            )["with"].pop("cache-targets"),
+            "slot before toolchain": lambda j: j["steps"].insert(
+                0, j["steps"].pop(next(i for i, s in enumerate(j["steps"]) if s.get("name") == DEV_HOST_SLOT_STEP))
+            ),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(mutation=label):
+                mutant = copy.deepcopy(job)
+                mutate(mutant)
+                self.assertTrue(windows_dev_host_slot_errors("windows-cuda-check", mutant))
+
+    def test_windows_only_workflows_keep_no_workflow_level_build_folder(self) -> None:
+        """The workflow-level CARGO_TARGET_DIR is a fallback for macOS and hosted jobs only."""
+        for path in sorted(WORKFLOW.parent.glob("*.y*ml")):
+            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            if "CARGO_TARGET_DIR" not in (workflow.get("env") or {}):
+                continue
+            with self.subTest(workflow=path.name):
+                runners = [json.dumps(job.get("runs-on", "")).lower() for job in workflow["jobs"].values()]
+                self.assertTrue(any("windows" not in runner for runner in runners))
+
+    def test_the_slot_script_fails_without_dev_host_and_never_falls_back(self) -> None:
+        source = DEV_HOST_SLOT_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("$ErrorActionPreference = 'Stop'", source)
+        self.assertIn("if (-not $env:DEV_HOST_ROOT) { throw", source)
+        self.assertIn("if (-not $devHost) { throw", source)
+        self.assertIn("env --format github --project $Project --worktree $Worktree --session $session)", source)
+        moss = yaml.safe_load(WORKFLOW.with_name("moss-native-terminal-windows.yml").read_text(encoding="utf-8"))
+        inline = next(
+            step["run"] for step in moss["jobs"]["native"]["steps"] if step.get("name") == DEV_HOST_SLOT_STEP
+        )
+        for body in (source, inline):
+            with self.subTest(source="inline" if body is inline else "script"):
+                # The CLI the job-started hook and cleanup-runner-storage use comes first; PATH can
+                # hold another dev-host with a different slot registry and layout.
+                order = [body.find(probe) for probe in ("$env:DEV_HOST_BIN", "dev-host-tools", "Get-Command dev-host")]
+                self.assertTrue(-1 not in order and order == sorted(order), order)
+                self.assertIn("if (-not $devHost) { throw", body)
+                # Every caller on the host must use the same slot cap, the host's dev-host.conf.
+                self.assertNotIn("--slots", body)
+        self.assertIn('if ($LASTEXITCODE -ne 0) { throw', source)
+        self.assertIn("if (-not $slot) { throw", source)
+        self.assertIn("Out-File -FilePath $env:GITHUB_ENV -Append", source)
+        self.assertNotRegex(source, r"(?i)GITHUB_WORKSPACE[^\n]*target")
+
+
 if __name__ == "__main__":
     unittest.main()

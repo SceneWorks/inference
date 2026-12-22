@@ -206,8 +206,10 @@ impl Transformer {
             .into_iter()
             .zip(["q", "k", "v", "o", "ffn_up_gate", "ffn_down"])
             {
-                if p.low_rank.is_some() {
-                    return Err(CandleError::Msg("MOSS edit cannot compose with DMD".into()));
+                if p.edit_low_rank.is_some() {
+                    return Err(CandleError::Msg(
+                        "MOSS edit adapter is already installed".into(),
+                    ));
                 }
                 let a = format!("layers.{i}.proj.{name}.lora_A");
                 let b = format!("layers.{i}.proj.{name}.lora_B");
@@ -226,12 +228,12 @@ impl Transformer {
                 }
                 self.resident_bytes += ((down.elem_count() + up.elem_count()) * 2) as u64;
                 consumed.extend([a, b]);
-                p.low_rank = Some(LowRank {
+                // Its own slot: a distillation LoRA in `low_rank` (8-step, 4-step, DMD2) stays.
+                p.edit_low_rank = Some(LowRank {
                     down,
                     up,
                     scale: 1.0,
                 });
-                p.low_rank_in_base_dtype = true;
             }
         }
         if weights.keys().any(|key| !consumed.contains(key)) {
@@ -341,17 +343,21 @@ impl Transformer {
         conditioning: EditConditioning<'_>,
         cancel: &CancelFlag,
     ) -> Result<Tensor> {
-        self.forward_edit_with_pag(latent, time, conditioning, &[], cancel)
+        self.forward_edit_with_pag(latent, time, conditioning, &[], &[], cancel)
     }
+    /// One edit forward that skips the body update of the `skip` layers (skip-layer guidance and
+    /// the unconditional skipped layers) and perturbs the attention of the `pag_layers`. The
+    /// reference prefix still runs every layer: later layers read its keys and values.
     pub(crate) fn forward_edit_with_pag(
         &self,
         latent: &Tensor,
         time: f32,
         conditioning: EditConditioning<'_>,
+        skip: &[u32],
         pag_layers: &[u32],
         cancel: &CancelFlag,
     ) -> Result<Tensor> {
-        self.forward_edit_inner(latent, time, conditioning, pag_layers, None, cancel)
+        self.forward_edit_inner(latent, time, conditioning, skip, pag_layers, None, cancel)
     }
     /// One conditional edit forward under normalized attention guidance against `nag.negative`.
     /// The body packs `[positive text, video, negative text]`; the reference keys and values are
@@ -364,13 +370,15 @@ impl Transformer {
         nag: NagText<'_>,
         cancel: &CancelFlag,
     ) -> Result<Tensor> {
-        self.forward_edit_inner(latent, time, conditioning, &[], Some(nag), cancel)
+        self.forward_edit_inner(latent, time, conditioning, &[], &[], Some(nag), cancel)
     }
+    #[allow(clippy::too_many_arguments)]
     fn forward_edit_inner(
         &self,
         latent: &Tensor,
         time: f32,
         conditioning: EditConditioning<'_>,
+        skip: &[u32],
         pag_layers: &[u32],
         nag: Option<NagText<'_>>,
         cancel: &CancelFlag,
@@ -391,6 +399,7 @@ impl Transformer {
             || h == 0
             || w == 0
             || cache.is_some_and(|c| c.keys_values.len() != self.layers.len())
+            || skip.iter().any(|i| *i as usize >= self.layers.len())
             || pag_layers.iter().any(|i| *i as usize >= self.layers.len())
             || nag.is_some_and(|n| {
                 n.negative.dims3().map_or(true, |(nb, rows, width)| {
@@ -402,9 +411,9 @@ impl Transformer {
                 "MOSS edit latent/context/cache shape mismatch".into(),
             ));
         }
-        if nag.is_some() && !pag_layers.is_empty() {
+        if nag.is_some() && (!pag_layers.is_empty() || !skip.is_empty()) {
             return Err(CandleError::Unsupported(
-                "MOSS NAG cannot be combined with PAG".into(),
+                "MOSS NAG cannot be combined with skip-layer guidance or PAG".into(),
             ));
         }
         let negative_len = nag.map_or(0, |n| n.negative.dim(1).unwrap_or(0));
@@ -494,6 +503,9 @@ impl Transformer {
                 temporary = kv;
                 &temporary
             };
+            if skip.contains(&(index as u32)) {
+                continue;
+            }
             body = block.edit_body(
                 &body,
                 kv,

@@ -460,7 +460,7 @@ impl Sampling<'_> {
             let mut prediction = conditional.clone();
             let active = r.skipping_active(step, actual);
             if r.guidance != 1.0 {
-                let skip = if active {
+                let skip = if r.uncond_skipping_active(step, actual) {
                     r.uncond_skip_layers.as_slice()
                 } else {
                     &[]
@@ -500,7 +500,9 @@ impl Sampling<'_> {
             Ok(prediction)
         };
         if let Some(sampler) = r.sampler.as_deref() {
-            let mut step = 0;
+            // Guidance windows count schedule steps, not Heun or DPM++ SDE evaluations.
+            let mut next_step =
+                mlx_gen::gen_core::moss_image::moss_flow_step_counter(sampler, sigmas.len() - 1);
             return mlx_gen::sampler::run_flow_sampler(
                 mlx_gen::sampler::SamplerRun {
                     sampler_name: Some(sampler),
@@ -512,8 +514,8 @@ impl Sampling<'_> {
                 mlx_gen::gen_core::sampling::TimestepConvention::Sigma,
                 noise.clone(),
                 |latent, sigma| {
+                    let step = next_step();
                     let prediction = predict(latent, step, sigma, cancel)?;
-                    step += 1;
                     Ok(prediction)
                 },
             );

@@ -197,9 +197,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      # All CUDA listeners share one Windows build volume: remove this job's cold target afterwards
-      # and wait for room before building it, exactly like ci.yml's CUDA compile lanes.
+      # All CUDA listeners share one Windows build volume: build in this checkout's warm dev-host slot
+      # under DEV_HOST_ROOT and wait for room on its drive, exactly like ci.yml's CUDA compile lanes.
       - uses: ./.github/actions/cleanup-runner-storage
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Wait for Windows CUDA build space
         shell: powershell
         timeout-minutes: 11

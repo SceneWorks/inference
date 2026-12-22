@@ -79,7 +79,7 @@ pub fn edit_request_peak(
             request.height,
             count,
             resolved.max_sequence_length,
-            1 + u32::from(resolved.guidance != 1.0),
+            crate::model::request_branches(&resolved),
         )
         .map_err(Error::from)?;
     workspace

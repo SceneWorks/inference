@@ -70,12 +70,21 @@ SC26691_STEP_DIGESTS = {
 # synthetic-w4a8-mlx job (SW-F366 E4); with it removed every reviewed receipt still holds.
 SW7134_SLOT_STEP = 'Use the dev-host build slot'
 SW7134_SLOT_JOBS = {'synthetic-w4a8-mlx'}
+# SW-7254 adds the same step to the two Windows CUDA jobs (SW-F409 E4) and sets
+# `cache-targets: "false"` on their rust-cache, which the receipts compare with that key removed:
+# synthetic-w4a8-cuda still equals its SW-7096 receipt. moss-edit-cuda also drops its "Reserve an
+# exclusive target" step and the rust-cache `workspaces` line that pointed at that target, because
+# the slot is now its build folder; SW7254_STEP_DIGESTS is that reviewed list.
+SW7254_SLOT_JOBS = {'synthetic-w4a8-cuda', 'moss-edit-cuda'}
+SW7254_STEP_DIGESTS = {
+    'moss-edit-cuda': 'fa046399ec7390d90b181aa401af97f4f458cdb2a5bee09c388fa4763bbba042',
+}
 SW7096_STEP_DIGESTS = {
     'synthetic-w4a8-cuda': '400dd184c3b84ae920831355200f189d7a04aaef52c931ef149f82cf7e479f45',
 }
 CURRENT_STEP_DIGESTS = {
     **STEP_DIGESTS, **REPAIRED_H3_STEP_DIGESTS, **REVIEWED_STORAGE_STEP_DIGESTS, **SC26691_STEP_DIGESTS,
-    **SW7096_STEP_DIGESTS,
+    **SW7096_STEP_DIGESTS, **SW7254_STEP_DIGESTS,
 }
 
 # sc-27365 repins only the receipt-upload action of these jobs from the drifted v7.0.1 SHA to
@@ -110,6 +119,23 @@ def receipt_markers(steps):
     return steps
 
 
+def receipt_cache_targets(steps):
+    """Copy of `steps` with SW-7254's rust-cache `cache-targets` setting removed."""
+    steps = copy.deepcopy(steps)
+    for step in steps:
+        if step.get('uses', '').startswith('Swatinem/rust-cache@'):
+            step.get('with', {}).pop('cache-targets', None)
+    return steps
+
+
+WINDOWS_SLOT_STEP = {'name': SW7134_SLOT_STEP, 'shell': 'powershell', 'run': './scripts/ci/dev-host-slot.ps1'}
+
+
+def receipt_windows_slot(steps):
+    """Copy of `steps` without SW-7254's exact Windows slot step and rust-cache `cache-targets`."""
+    return receipt_cache_targets([step for step in steps if step != WINDOWS_SLOT_STEP])
+
+
 # Reviewed Dependabot upgrades change only action identities. Keep the frozen
 # command receipts and normalize only these exact pins; inputs and commands still
 # participate in the digest, and unknown pins must fail closed.
@@ -131,6 +157,8 @@ def receipt_action_pins(steps):
 
 def receipt_steps(name, steps):
     steps = receipt_action_pins(receipt_markers(steps))
+    if name in SW7254_SLOT_JOBS:
+        steps = receipt_cache_targets(steps)
     return receipt_upload_pin(steps) if name in REPINNED_UPLOAD_ARTIFACT else steps
 
 def digest(value):
@@ -180,7 +208,7 @@ class ManualModelWorkflowRelocationTests(unittest.TestCase):
         for name in MOVED:
             steps = copy.deepcopy(self.manual['jobs'][name]['steps'])
             slot = [step for step in steps if step.get('name') == SW7134_SLOT_STEP]
-            self.assertEqual(len(slot), 1 if name in SW7134_SLOT_JOBS else 0, name)
+            self.assertEqual(len(slot), 1 if name in SW7134_SLOT_JOBS | SW7254_SLOT_JOBS else 0, name)
             steps = [step for step in steps if step.get('name') != SW7134_SLOT_STEP]
             if name == 'moss-edit-metal':
                 # Same reviewed interpreter convention as every macOS real-weight job.

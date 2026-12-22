@@ -255,12 +255,17 @@ jobs:
         with:
           toolchain: 1.96.0
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # No `save-if: main`, for the reason given on `windows-cuda`; cache-bin is off for the same
       # persistent-runner rustup.exe reason.
       - name: Cache Cargo and CUDA objects
         uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           cache-bin: "false"
+          # The dev-host slot is the build folder (SW-F409); rust-cache would restore an unused <workspace>/target.
+          cache-targets: "false"
       - name: Compile the MOSS lib test binary (no GPU execution)
         shell: cmd
         run: |

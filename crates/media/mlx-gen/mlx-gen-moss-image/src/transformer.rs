@@ -138,6 +138,9 @@ pub(crate) struct Projection {
     /// four-step loaders do. Distillation modes choose through
     /// `MossImageAcceleration::rounds_lora_residual`; otherwise the sum is promoted to FP32.
     low_rank_in_base_dtype: bool,
+    /// The frozen edit adapter, stacked on any published distillation LoRA in `adapter`. Its delta
+    /// is always rounded to the base dtype and added there, as the published edit loader does.
+    edit_adapter: Option<(Array, Array)>,
     edit_fused_bias: bool,
 }
 impl Projection {
@@ -157,6 +160,7 @@ impl Projection {
             residuals_in_base_dtype: !p.starts_with("layers."),
             custom: native.unwrap_or_else(|| AdaptableLinear::dense(weight, None)),
             low_rank_in_base_dtype: false,
+            edit_adapter: None,
             edit_fused_bias: false,
         })
     }
@@ -200,25 +204,10 @@ impl Projection {
         };
         let mut base = base;
         if let Some((down, up, scale)) = &self.adapter {
-            if self.low_rank_in_base_dtype {
-                let residual = if down.dtype() == Dtype::Float32 {
-                    // FP32 factors must not enter the NAX TF32 GEMM path.
-                    linear_fp32(&linear_fp32(&x.as_dtype(Dtype::Float32)?, down)?, up)?
-                } else {
-                    x.as_dtype(down.dtype())?.matmul(down.t())?.matmul(up.t())?
-                };
-                base = add(
-                    &base,
-                    self::scale(&residual, *scale)?.as_dtype(base.dtype())?,
-                )?;
-            } else {
-                // The original input's FP32 values feed the residual; only the backbone is narrowed.
-                let residual = linear_fp32(&linear_fp32(&x.as_dtype(Dtype::Float32)?, down)?, up)?;
-                base = add(
-                    base.as_dtype(Dtype::Float32)?,
-                    self::scale(&residual, *scale)?,
-                )?;
-            }
+            base = add_low_rank(x, base, down, up, *scale, self.low_rank_in_base_dtype)?;
+        }
+        if let Some((down, up)) = &self.edit_adapter {
+            base = add_low_rank(x, base, down, up, 1.0, true)?;
         }
         let base_dtype = base.dtype();
         for adapter in self.custom.adapters() {
@@ -338,6 +327,36 @@ impl Projection {
         self.adapter = Some((down, up, values[0] / rank as f32));
         Ok(())
     }
+}
+/// `base` plus one low-rank delta of `x`: rounded to the base dtype and added there when
+/// `in_base_dtype`, otherwise computed and summed in FP32.
+fn add_low_rank(
+    x: &Array,
+    base: Array,
+    down: &Array,
+    up: &Array,
+    scale: f32,
+    in_base_dtype: bool,
+) -> Result<Array> {
+    Ok(if in_base_dtype {
+        let residual = if down.dtype() == Dtype::Float32 {
+            // FP32 factors must not enter the NAX TF32 GEMM path.
+            linear_fp32(&linear_fp32(&x.as_dtype(Dtype::Float32)?, down)?, up)?
+        } else {
+            x.as_dtype(down.dtype())?.matmul(down.t())?.matmul(up.t())?
+        };
+        add(
+            &base,
+            self::scale(&residual, scale)?.as_dtype(base.dtype())?,
+        )?
+    } else {
+        // The original input's FP32 values feed the residual; only the backbone is narrowed.
+        let residual = linear_fp32(&linear_fp32(&x.as_dtype(Dtype::Float32)?, down)?, up)?;
+        add(
+            base.as_dtype(Dtype::Float32)?,
+            self::scale(&residual, scale)?,
+        )?
+    })
 }
 fn qk_norm(x: &Array, norm: &Norm, g: &Geometry) -> Result<Array> {
     let s = x.shape();
@@ -1567,6 +1586,9 @@ impl Transformer {
                 if let Some((down, up, _)) = &projection.adapter {
                     arrays.extend([down, up]);
                 }
+                if let Some((down, up)) = &projection.edit_adapter {
+                    arrays.extend([down, up]);
+                }
             }
         }
         arrays
@@ -2220,8 +2242,8 @@ impl Transformer {
                         "MOSS edit requires BF16 A/B tensors".into(),
                     ));
                 }
-                projection.adapter = Some((a, b, 1.0));
-                projection.low_rank_in_base_dtype = true;
+                // Its own slot: a distillation LoRA in `adapter` (8-step, 4-step, DMD2) stays.
+                projection.edit_adapter = Some((a, b));
             }
         }
         Ok(())
@@ -2338,17 +2360,21 @@ impl Transformer {
         conditioning: EditConditioning<'_>,
         cancel: &CancelFlag,
     ) -> Result<Array> {
-        self.forward_edit_with_pag(latent, time, conditioning, &[], cancel)
+        self.forward_edit_with_pag(latent, time, conditioning, &[], &[], cancel)
     }
+    /// One edit forward that skips the body update of the `skip` layers (skip-layer guidance and
+    /// the unconditional skipped layers) and perturbs the attention of the `pag_layers`. The
+    /// reference prefix still runs every layer: later layers read its keys and values.
     pub(crate) fn forward_edit_with_pag(
         &self,
         latent: &Array,
         time: f32,
         conditioning: EditConditioning<'_>,
+        skip: &[u32],
         pag_layers: &[u32],
         cancel: &CancelFlag,
     ) -> Result<Array> {
-        self.forward_edit_inner(latent, time, conditioning, pag_layers, None, cancel)
+        self.forward_edit_inner(latent, time, conditioning, skip, pag_layers, None, cancel)
     }
     /// One conditional edit forward under normalized attention guidance against `negative`. The
     /// body packs `[positive text, video, negative text]`; the reference keys and values are
@@ -2367,15 +2393,18 @@ impl Transformer {
             time,
             conditioning,
             &[],
+            &[],
             Some((negative, config)),
             cancel,
         )
     }
+    #[allow(clippy::too_many_arguments)]
     fn forward_edit_inner(
         &self,
         latent: &Array,
         time: f32,
         conditioning: EditConditioning<'_>,
+        skip: &[u32],
         pag_layers: &[u32],
         nag: Option<(&Array, &NagConfig)>,
         cancel: &CancelFlag,
@@ -2395,11 +2424,12 @@ impl Transformer {
             || context.shape()[0] != 1
             || context.shape()[1] < 1
             || context.shape()[2] != g.text
+            || skip.iter().any(|i| *i as usize >= self.blocks.len())
             || pag_layers.iter().any(|i| *i as usize >= self.blocks.len())
             || nag.is_some_and(|(n, _)| {
                 n.ndim() != 3 || n.shape()[0] != 1 || n.shape()[1] < 1 || n.shape()[2] != g.text
             })
-            || (nag.is_some() && !pag_layers.is_empty())
+            || (nag.is_some() && !(pag_layers.is_empty() && skip.is_empty()))
         {
             return Err(Error::Unsupported(
                 "MOSS edit latent/context shape mismatch".into(),
@@ -2488,6 +2518,9 @@ impl Transformer {
                 temporary = kv;
                 &temporary
             };
+            if skip.contains(&(index as u32)) {
+                continue;
+            }
 
             body = block.edit_body(
                 &body,

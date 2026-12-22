@@ -80,9 +80,6 @@ concurrency:
   group: inference-real-weights-physical-host
   cancel-in-progress: false
 
-env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
-
 jobs:
   # `timeout-minutes: 180` is a runaway guard for a lane that has never executed: a cold
   # `--features cuda` release build plus a one-time ~24 GB fetch, then three one-segment renders.
@@ -135,6 +132,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
         with:
           toolchain: 1.96.0
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # The runner service's global RUSTC_WRAPPER=sccache resets mid-build on heavy Candle/CUDA
       # graphs (see `candle-qwen-image-2-1` in real-weights.yml), so this job clears it.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
@@ -338,6 +338,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
         with:
           toolchain: 1.96.0
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # The runner service's global RUSTC_WRAPPER=sccache resets mid-build on heavy Candle/CUDA
       # graphs (see `candle-qwen-image-2-1` in real-weights.yml), so this job clears it.
       - name: Disable unstable sccache wrapper for the heavy Candle lane

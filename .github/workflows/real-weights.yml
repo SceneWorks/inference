@@ -261,8 +261,8 @@ concurrency:
 # `runner.workspace` would read better here but the `runner` context is step-level only, and a
 # job-level twin would have to be repeated across all 37 jobs.
 #
-# Deliberately workflow-level, so the Windows CUDA real-weight jobs get the same treatment: the
-# mechanism is `clean: true` plus a persistent runner, which is exactly their situation too.
+# Now only a fallback: the self-hosted macOS and Windows jobs replace it with a dev-host build slot
+# (SW-F366 on macOS, SW-F409 on Windows), and the Windows jobs require one.
 # Cargo keys artifacts by profile and features, so the weekly `--release` lane and any debug
 # build coexist here rather than evicting each other. The cost is a persistent tens-of-GB
 # directory per box; `nax-macos` was at 247 GiB free when this landed. If a box ever runs short,
@@ -273,7 +273,7 @@ concurrency:
 # margin; re-sizing them from the first weekly run that executes with a warm target directory is
 # sc-17057's scope, and they stay unchanged here rather than being guessed down (sc-16981).
 env:
-  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host; macOS fallback without DEV_HOST_ROOT
+  CARGO_TARGET_DIR: ${{ github.workspace }}/../cargo-target # dev-host: allow-path fallback without DEV_HOST_ROOT (macOS and hosted jobs); Windows jobs take a dev-host build slot
   # rust-lang/rust#157750: a fresh macOS build strips host proc-macro dylibs into E0463
   # ("can't find crate for `*_derive`"), so keep every profile and its build overrides unstripped.
   CARGO_PROFILE_DEV_STRIP: none
@@ -885,6 +885,9 @@ jobs:
       - name: Install reviewed CPython 3.12
         shell: cmd
         run: call scripts\ci\real-weights\starvector-terminal-candle\install-reviewed-cpython-3-12.cmd
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Materialize exact native snapshots in the runner cache
         shell: cmd
         run: call scripts\ci\real-weights\starvector-terminal-candle\materialize-exact-native-snapshots-in-the-runner-cache.cmd
@@ -1080,6 +1083,9 @@ jobs:
       - name: Install reviewed CPython 3.12
         shell: cmd
         run: call scripts\ci\real-weights\qwen38-bonsai-candle\install-reviewed-cpython-3-12.cmd
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Validate exclusive qualification phase
         shell: cmd
         run: '"%REVIEWED_PYTHON%" scripts/release/qwen38_bonsai_terminal.py validate-phase --preflight-only "${{ inputs.qwen38_bonsai_preflight_only }}" --provision-only "${{ inputs.qwen38_bonsai_provision_only }}" || exit /b 1'
@@ -3124,6 +3130,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Toolchain and hardware versions
         shell: cmd
         run: |
@@ -3174,6 +3183,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Toolchain and hardware versions
         shell: cmd
         run: |
@@ -3227,6 +3239,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Toolchain and hardware versions
         shell: cmd
         run: |
@@ -3293,6 +3308,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Toolchain and hardware versions
         shell: cmd
         run: |
@@ -3377,6 +3395,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Toolchain and hardware versions
         shell: cmd
         run: |
@@ -3438,6 +3459,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Toolchain and hardware versions
         shell: cmd
         run: |
@@ -3485,6 +3509,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Materialize and verify immutable snapshots
         shell: cmd
         run: call scripts\ci\real-weights\candle-llm\materialize-and-verify-immutable-snapshots.cmd
@@ -3538,6 +3565,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Provision the exact public shared bf16 package
         shell: powershell
         run: . ./scripts/ci/real-weights/candle-scail2-shared/provision-the-exact-public-shared-bf16-package.ps1
@@ -3591,6 +3621,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Require reviewed CPython 3.12
         shell: cmd
         run: |
@@ -3645,6 +3678,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Configure runner-local SDXL validation paths
         shell: cmd
         run: call scripts\ci\real-weights\candle-sdxl\configure-runner-local-sdxl-validation-paths.cmd
@@ -3718,6 +3754,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Configure runner-local MMAudio output paths
         shell: cmd
         run: call scripts\ci\real-weights\candle-mmaudio\configure-runner-local-mmaudio-output-paths.cmd
@@ -3902,6 +3941,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Require operator-provided MiniMax-H3 snapshot
         shell: cmd
         run: |
@@ -4172,11 +4214,14 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # The runner service exports RUSTC_WRAPPER=sccache globally (it appears nowhere in this repo);
       # its daemon resets mid-build on heavy Candle/CUDA graphs ("An existing connection was forcibly
       # closed by the remote host (os error 10054)" with zero rustc diagnostics -- run 35898072912
       # lost this lane to it 4 minutes in). Same step as SceneWorks' windows-candle.yml heavy lane:
-      # clear the wrapper for this job only; registry/git/target caches stay intact.
+      # clear the wrapper for this job only; the registry/git cache and the job's warm slot stay intact.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell
         run: |
@@ -4280,6 +4325,9 @@ jobs:
           if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
           echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # The runner service exports RUSTC_WRAPPER=sccache globally; its daemon resets mid-build on heavy
       # Candle/CUDA graphs — see `candle-qwen-image-2-1`. Clear it for this job only.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
@@ -4359,6 +4407,9 @@ jobs:
           if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
           echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell
         run: |
@@ -4529,6 +4580,9 @@ jobs:
           if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
           echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # The runner service exports RUSTC_WRAPPER=sccache, whose daemon resets mid-build on heavy
       # Candle/CUDA graphs — see `candle-qwen-image-2-1`. Clear it for this job only.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
@@ -4612,6 +4666,9 @@ jobs:
           if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
           echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # The runner service exports RUSTC_WRAPPER=sccache, whose daemon resets mid-build on heavy
       # Candle/CUDA graphs — see `candle-qwen-image-2-1`. Clear it for this job only.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
@@ -5463,6 +5520,9 @@ jobs:
           if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
           echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # The runner service exports RUSTC_WRAPPER=sccache, whose daemon resets mid-build on heavy
       # Candle/CUDA graphs — see `candle-qwen-image-2-1`. Clear it for this job only.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
@@ -5538,6 +5598,9 @@ jobs:
           if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
           echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # As `candle-iris`: clear the unstable sccache wrapper for this heavy Candle/CUDA lane.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell
@@ -5618,6 +5681,9 @@ jobs:
           if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
           echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
       - uses: ./.github/actions/setup-rust
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # As `candle-iris`: clear the unstable sccache wrapper for this heavy Candle/CUDA lane.
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell
@@ -5685,6 +5751,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Claim physical GPU with free-memory headroom, build/lint exact source, and execute bounded S3 gates
         shell: cmd
         run: '"%REVIEWED_PYTHON%" scripts\release\veda_s3_cuda.py'
@@ -5840,6 +5909,10 @@ jobs:
           # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
           env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
             --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
+      - name: Use the dev-host build slot
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Report actual host and pinned toolchain (no model execution)
         shell: bash
         run: source scripts/ci/real-weights/model-proof-execute/host.sh
@@ -6108,7 +6181,6 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'synthetic-w4a8-cuda' || inputs.profile == 'synthetic-w4a8-both')
     runs-on: [self-hosted, windows, cuda]
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target # dev-host: allow-path Windows build folder until SW-F409 moves it to D:\dev-host
       CARGO_BUILD_JOBS: "12"
       CUDA_COMPUTE_CAP: "80"
       CUDA_PATH: "C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.9"
@@ -6118,7 +6190,7 @@ jobs:
       # The runner service exports RUSTC_WRAPPER=sccache globally (it appears nowhere in the repo's
       # CI config); its daemon resets mid-build on heavy Candle/CUDA graphs ("os error 10054" with
       # zero rustc diagnostics). Clear the wrapper for THIS job only; sibling jobs keep sccache and
-      # the registry/git/target caches stay intact. Same step as windows-candle.yml's heavy lane.
+      # the registry/git cache and the job's warm slot stay intact. Same step as windows-candle.yml's heavy lane.
       - uses: ./.github/actions/cleanup-runner-storage
       - name: Disable unstable sccache wrapper for the heavy Candle lane
         shell: powershell
@@ -6146,6 +6218,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable branch
         with:
           toolchain: 1.96.0
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       # Manual lane: no `save-if: main`; `cache-bin: "false"` per the persistent-box rustup note on
       # `windows-cuda`.
       - name: Bind H3 synthetic proof to physical GPU0 by UUID
@@ -6155,6 +6230,7 @@ jobs:
         uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           cache-bin: "false"
+          cache-targets: "false"
       - name: Prove W4A8 native arithmetic against the external fixture
         shell: cmd
         # Redirect instead of piping (cmd has no pipefail), then fail on Cargo's own status and on
@@ -6226,13 +6302,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
         with:
           toolchain: 1.96.0
-      - name: Reserve an exclusive target for this run and attempt
+      - name: Use the dev-host build slot
         shell: powershell
-        run: . ./scripts/ci/real-weights/moss-edit-cuda/reserve-an-exclusive-target-for-this-run-and-attempt.ps1
+        run: ./scripts/ci/dev-host-slot.ps1
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           cache-bin: "false"
-          workspaces: ". -> ${{ runner.temp }}/moss-edit-target-${{ github.run_id }}-${{ github.run_attempt }}"
+          cache-targets: "false"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: "0.12.3"
@@ -6383,6 +6459,9 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           components: rustfmt, clippy
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1
       - name: Require reviewed CPython 3.12
         shell: cmd
         run: |

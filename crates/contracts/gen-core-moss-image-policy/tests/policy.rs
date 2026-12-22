@@ -8,7 +8,7 @@ mod support;
 
 #[test]
 fn published_native_and_wasm_corpus() {
-    assert_eq!(support::run(), 28);
+    assert_eq!(support::run(), 31);
 }
 
 // These cases preserve gen-core's existing MOSS resolver and edit_request behavior. The same
@@ -196,6 +196,7 @@ fn edit_defaults_preserve_other_fields_and_reject_incompatible_modes() {
             conditioning_present: true,
             ..request.clone()
         },
+        // Structural: the edit sampler has no branch for DMD's fixed step codes.
         MossPolicyRequest {
             moss_image: Some(MossImageOptions {
                 acceleration: MossImageAcceleration::Dmd(Default::default()),
@@ -203,28 +204,30 @@ fn edit_defaults_preserve_other_fields_and_reject_incompatible_modes() {
             }),
             ..request.clone()
         },
-        MossPolicyRequest {
-            moss_image: Some(MossImageOptions {
-                uncond_skip_layers: Some(vec![22]),
-                ..Default::default()
-            }),
-            ..request.clone()
-        },
-        MossPolicyRequest {
-            moss_image: Some(MossImageOptions {
-                slg: Some(MossSkipLayerGuidance {
-                    layers: vec![],
-                    scale: 1.0,
-                    start: 0.0,
-                    stop: 1.0,
-                }),
-                ..Default::default()
-            }),
-            ..request.clone()
-        },
     ] {
         assert!(apply_edit_defaults(&invalid).is_err());
     }
+    // Every flow control is an adjustable default in edit: explicit skipped layers and SLG pass
+    // through, and resolve as given.
+    let slg = MossSkipLayerGuidance {
+        layers: vec![7, 8, 9],
+        scale: 2.0,
+        start: 0.01,
+        stop: 0.5,
+    };
+    let guided = apply_edit_defaults(&MossPolicyRequest {
+        moss_image: Some(MossImageOptions {
+            uncond_skip_layers: Some(vec![22]),
+            slg: Some(slg.clone()),
+            ..Default::default()
+        }),
+        ..request.clone()
+    })
+    .unwrap();
+    let resolved = MossImageResolved::resolve(MossImageVariant::Sft, &guided).unwrap();
+    assert_eq!(resolved.uncond_skip_layers, vec![22]);
+    assert_eq!(resolved.slg, Some(slg));
+    assert_eq!((resolved.steps, resolved.guidance), (30, 4.0));
     let wire: Value = serde_json::to_value(preserved).unwrap();
     assert_eq!(wire["moss_image"]["uncond_skip_layers"], json!([]));
 }

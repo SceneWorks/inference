@@ -161,13 +161,13 @@ fn edit_peak_prices_reference_context_and_refuses_before_assets() {
         .options
         .as_mut()
         .unwrap()
-        .uncond_skip_layers = Some(vec![22]);
+        .acceleration = MossImageAcceleration::Dmd(MossDmdPrecision::UnmergedBf16);
     for variant in [MossImageVariant::Base, MossImageVariant::Sft] {
         let error = crate::memory_strategy::edit_request_peak(variant, &spec, &request, inputs)
             .unwrap_err()
             .to_string();
         assert!(
-            error.contains("full-layer CFG"),
+            error.contains("no edit sampler"),
             "control refusal must precede asset access: {error}"
         );
     }
