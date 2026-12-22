@@ -1254,7 +1254,7 @@ impl PeftLoraConfig {
                 Vec::new()
             }
         };
-        Ok(Self {
+        let cfg = Self {
             rank_pattern_order: pattern_order("rank_pattern"),
             alpha_pattern_order: pattern_order("alpha_pattern"),
             peft_type: peft_type.to_string(),
@@ -1270,7 +1270,11 @@ impl PeftLoraConfig {
             target_module_regex,
             rank_pattern,
             alpha_pattern,
-        })
+        };
+        if family == Family::Glimmer && root["init_lora_weights"] == "orthogonal" {
+            glimmer::validate_orthogonal_ranks(&cfg)?;
+        }
+        Ok(cfg)
     }
 
     fn resolve_pattern_override<T: Copy, P: Projection>(

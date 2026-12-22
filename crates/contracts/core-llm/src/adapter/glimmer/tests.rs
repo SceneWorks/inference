@@ -154,6 +154,12 @@ fn strict_config_and_tensor_validation_refuse_partial_or_foreign_inputs() {
     assert!(PeftLoraConfig::parse_for_family(&c, false).is_err());
     assert!(PeftLoraConfig::parse_for_family(&c, true).is_err());
     for (field, value) in [
+        ("peft_version", json!("bogus")),
+        ("peft_version", Value::Null),
+        ("scaling_mode", json!("foreign")),
+        ("unrecognized", Value::Null),
+        ("init_lora_weights", json!("Orthogonal")),
+        ("init_lora_weights", json!("orthogonal")),
         ("revision", Value::Null),
         ("revision", json!(Tier::Nvfp4.revision())),
         ("base_model_name_or_path", json!("foreign")),
@@ -422,4 +428,29 @@ fn independent_peft_payloads_round_trip_native_export_and_sealed_reload() {
     fs::write(dest.join("adapter_config.json"), "{}").unwrap();
     assert!(reloaded.geometry.ensure_unchanged().is_err());
     assert!(validate_peft_dir_for_base(&dest, &base).is_err());
+}
+
+#[test]
+fn orthogonal_checks_the_effective_rank_of_every_projection() {
+    let mut c = config();
+    c["init_lora_weights"] = json!("orthogonal");
+    c["r"] = json!(2);
+    c["rank_pattern"] = json!({"self_attn.gate_proj":3});
+    assert!(PeftLoraConfig::from_json_value(&c).is_err());
+    c["r"] = json!(1);
+    c["rank_pattern"] = json!({".*":2});
+    PeftLoraConfig::from_json_value(&c).unwrap();
+}
+
+#[test]
+fn relative_adapter_returns_the_absolute_paths_of_its_seals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (build, load) = snapshot(tmp.path(), Variant::Bf16, None);
+    let base = build.verify(&load).unwrap();
+    let relative = Path::new("../../llm/testdata/glimmer/peft/bf16");
+    let adapter = validate_peft_dir_for_base(relative, &base).unwrap();
+    let seals = adapter.geometry.adapter.as_ref().unwrap();
+    assert!(adapter.weights_path.is_absolute() && adapter.config_path.is_absolute());
+    assert_eq!(adapter.config_path, seals[0].loader_path());
+    assert_eq!(adapter.weights_path, seals[1].loader_path());
 }

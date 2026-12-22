@@ -1765,6 +1765,7 @@ fn modelopt_refusal(dir: &Path) -> CoreResult<()> {
     let Some(config) = read_json(dir, "config.json") else {
         return Ok(());
     };
+    crate::config::reject_generic_glimmer(&config).map_err(to_core)?;
     match core_llm::modelopt::modelopt_nvfp4(&config) {
         Ok(None) => Ok(()),
         Ok(Some(_)) => Err(CoreError::Unsupported(
@@ -11398,7 +11399,7 @@ fn prompt_opens_thinking(prompt: &str) -> bool {
 }
 
 /// Read and parse a JSON file from a snapshot dir, or `None` if missing/invalid.
-fn read_json(dir: &Path, name: &str) -> Option<serde_json::Value> {
+pub(crate) fn read_json(dir: &Path, name: &str) -> Option<serde_json::Value> {
     let text = crate::__model_input_reader!(
         std::fs::read_to_string(dir.join(name)),
         "crates/llm/mlx-llm/src/provider.rs::read_json::std::fs::read_to_string@234545",
@@ -12384,7 +12385,7 @@ fn can_load_value(v: &serde_json::Value) -> bool {
     if v.get("vision_config").is_some() && crate::joycaption::can_load_value(v) {
         return false;
     }
-    Architecture::from_config(v).is_ok()
+    Architecture::from_config(v).is_ok_and(|arch| arch != Architecture::Glimmer)
         && Qwen4Moe::from_config(v).is_ok()
         && crate::sensenova_snapshot::tier(v).is_ok()
 }

@@ -86,6 +86,60 @@ pub(super) fn validate_config(root: &Value) -> Result<Tier> {
             "Glimmer PEFT requires the exact publisher repository and revision".into(),
         ));
     }
+    // The frozen PEFT 0.22.0 schema has no extension mechanism for extra
+    // scaling modes or tuner options. Unknown fields cannot be ignored.
+    const FIELDS: &[&str] = &[
+        "alora_invocation_tokens",
+        "alpha_pattern",
+        "arrow_config",
+        "astra_config",
+        "auto_mapping",
+        "base_model_name_or_path",
+        "bias",
+        "corda_config",
+        "ensure_weight_tying",
+        "eva_config",
+        "exclude_modules",
+        "fan_in_fan_out",
+        "inference_mode",
+        "init_lora_weights",
+        "kasa_config",
+        "layer_replication",
+        "layers_pattern",
+        "layers_to_transform",
+        "loftq_config",
+        "lora_alpha",
+        "lora_bias",
+        "lora_dropout",
+        "lora_ga_config",
+        "megatron_config",
+        "megatron_core",
+        "modules_to_save",
+        "monteclora_config",
+        "peft_type",
+        "peft_version",
+        "qalora_group_size",
+        "r",
+        "rank_pattern",
+        "revision",
+        "target_modules",
+        "target_parameters",
+        "task_type",
+        "trainable_token_indices",
+        "use_bdlora",
+        "use_dora",
+        "use_qalora",
+        "use_rslora",
+        "velora_config",
+    ];
+    if let Some(key) = root
+        .as_object()
+        .and_then(|obj| obj.keys().find(|name| !FIELDS.contains(&name.as_str())))
+    {
+        return Err(Error::Unsupported(format!(
+            "unknown Glimmer PEFT field {key}"
+        )));
+    }
     for key in ["rank_pattern", "alpha_pattern"] {
         if root[key]
             .as_object()
@@ -102,12 +156,16 @@ pub(super) fn validate_config(root: &Value) -> Result<Tier> {
             || root["lora_dropout"]
                 .as_f64()
                 .is_some_and(|p| (0.0..=1.0).contains(&p)))
-        || !(root["peft_version"].is_null()
-            || root["peft_version"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty()))
+        || root["peft_version"] != "0.22.0"
         || !root["auto_mapping"].is_null()
-        || !root["modules_to_tie"].is_null()
+        || !root["astra_config"].is_null()
+        || root.get("init_lora_weights").is_some_and(|v| {
+            !v.is_boolean() && !matches!(v.as_str(), Some("gaussian" | "orthogonal"))
+        })
+        || root.get("megatron_core").is_some_and(|v| !v.is_string())
+        || root
+            .get("qalora_group_size")
+            .is_some_and(|v| v.as_u64().unwrap_or(0) == 0)
     {
         return Err(Error::Unsupported(
             "unsupported Glimmer PEFT metadata".into(),
@@ -137,6 +195,57 @@ static MODULES: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
     modules
 });
 
+/// PEFT's orthogonal initializer rejects odd ranks after resolving
+/// per-target overrides. An odd default can still be completely overridden.
+pub(super) fn validate_orthogonal_ranks(cfg: &PeftLoraConfig) -> Result<()> {
+    let targets = declared_targets(cfg)?;
+    let actual = cfg.resolve_rank_and_alpha_for_targets(true, &targets)?;
+    if actual.values().any(|(rank, _)| rank % 2 != 0) {
+        return Err(Error::Unsupported(
+            "Glimmer orthogonal initialization requires even LoRA ranks".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn declared_targets(cfg: &PeftLoraConfig) -> Result<BTreeSet<(usize, Projection)>> {
+    let regex = cfg
+        .target_module_regex
+        .as_deref()
+        .map(peft::module_regex)
+        .transpose()?;
+    let mut out = BTreeSet::new();
+    let mut matched = BTreeSet::new();
+    for module in MODULES.iter() {
+        let mut selected = regex.as_ref().is_some_and(|re| re.is_match(module));
+        for name in &cfg.target_modules {
+            if peft::matches_name(module, name) {
+                matched.insert(name);
+                selected = true;
+            }
+        }
+        if !selected {
+            continue;
+        }
+        let target = module
+            .strip_prefix("model.language_model.layers.")
+            .and_then(|s| s.split_once('.'))
+            .and_then(|(layer, suffix)| {
+                Some((layer.parse().ok()?, Projection::from_suffix(suffix)?))
+            })
+            .ok_or_else(|| {
+                Error::Unsupported(format!("unsupported Glimmer target module {module}"))
+            })?;
+        out.insert(target);
+    }
+    if out.is_empty() || matched.len() != cfg.target_modules.len() {
+        return Err(Error::Unsupported(
+            "unmatched or duplicate Glimmer target_modules".into(),
+        ));
+    }
+    Ok(out)
+}
+
 impl Geometry for Variant {
     type Target = Projection;
     fn family(&self) -> Family {
@@ -154,41 +263,7 @@ impl Geometry for Variant {
                 "Glimmer adapter does not match {self:?} origin"
             )));
         }
-        let regex = cfg
-            .target_module_regex
-            .as_deref()
-            .map(peft::module_regex)
-            .transpose()?;
-        let mut out = BTreeSet::new();
-        let mut matched = BTreeSet::new();
-        for module in MODULES.iter() {
-            let mut selected = regex.as_ref().is_some_and(|re| re.is_match(module));
-            for name in &cfg.target_modules {
-                if peft::matches_name(module, name) {
-                    matched.insert(name);
-                    selected = true;
-                }
-            }
-            if !selected {
-                continue;
-            }
-            let target = module
-                .strip_prefix("model.language_model.layers.")
-                .and_then(|s| s.split_once('.'))
-                .and_then(|(layer, suffix)| {
-                    Some((layer.parse().ok()?, Projection::from_suffix(suffix)?))
-                })
-                .ok_or_else(|| {
-                    Error::Unsupported(format!("unsupported Glimmer target module {module}"))
-                })?;
-            out.insert(target);
-        }
-        if out.is_empty() || matched.len() != cfg.target_modules.len() {
-            return Err(Error::Unsupported(
-                "unmatched or duplicate Glimmer target_modules".into(),
-            ));
-        }
-        Ok(out)
+        declared_targets(cfg)
     }
 
     fn tensor_projection(
@@ -262,11 +337,12 @@ fn bind(
             "Glimmer adapter or base changed during validation".into(),
         ));
     }
+    let [config_path, weights_path] = seals.each_ref().map(|s| s.loader_path().to_owned());
     base.add_adapter(seals)?;
     Ok(ValidatedLlmAdapter {
         identity: adapter.identity,
-        weights_path: adapter.weights_path,
-        config_path: adapter.config_path,
+        weights_path,
+        config_path,
         geometry: base,
         projections: adapter.projections,
     })
