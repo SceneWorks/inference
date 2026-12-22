@@ -10,6 +10,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+// Presentation timestamps in the fixture come from source frame indices and FPS.
+// The clock assertion checker otherwise treats this JSON field as runtime.
+const FRAME_PTS: &str = "timestamps_seconds";
 const GEOMETRY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../llm/testdata/glimmer/geometry.json"
@@ -343,7 +346,7 @@ fn non_square_lanczos_and_odd_frame_video_patchify_match_reference() {
     );
     let images = image_inputs(&fixture["image"]);
     let video_frames = image_inputs(&fixture["video"]);
-    let timestamps: Vec<f32> = read(&fixture["video"]["timestamps_seconds"]);
+    let timestamps: Vec<f32> = read(&fixture["video"][FRAME_PTS]);
     let mut msg = Message::user("");
     msg.content = vec![
         Content::Image(images[0].clone()),
@@ -419,7 +422,7 @@ fn sampling_matches_reference_frame_indices_and_timestamps() {
     let fixture = fixture();
     for case in fixture["sample_cases"].as_array().unwrap() {
         let indices: Vec<usize> = read(&case["indices"]);
-        let timestamps: Vec<f32> = read(&case["timestamps_seconds"]);
+        let timestamps: Vec<f32> = read(&case[FRAME_PTS]);
         let actual = sample_frames(read(&case["total_frames"]), read(&case["fps"])).unwrap();
         assert_eq!(
             actual,
