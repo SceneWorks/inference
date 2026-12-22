@@ -5831,6 +5831,7 @@ impl LlamaProvider {
                         kv_cache: None,
                         finish_reason: Some(finish),
                         commentary: None,
+                        assistant_messages: Vec::new(),
                         policy_trace: None,
                     },
                     BatchExecutionMeta {
@@ -6250,6 +6251,7 @@ impl LlamaProvider {
                         kv_cache,
                         finish_reason: Some(finish),
                         commentary: None,
+                        assistant_messages: Vec::new(),
                         policy_trace: None,
                     },
                     BatchExecutionMeta {
@@ -7093,6 +7095,7 @@ impl LlamaProvider {
                         kv_cache: kv_report,
                         finish_reason: Some(finish),
                         commentary: None,
+                        assistant_messages: Vec::new(),
                         policy_trace: None,
                     },
                     BatchExecutionMeta {
@@ -9932,6 +9935,7 @@ impl LlamaProvider {
             finish_reason: Some(finish),
             kv_cache: kv_report,
             commentary: None,
+            assistant_messages: Vec::new(),
             policy_trace,
         };
         Ok(StrictTextLlmOutput {

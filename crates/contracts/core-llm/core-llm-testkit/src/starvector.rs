@@ -398,6 +398,7 @@ mod tests {
                 finish_reason: Some(core_llm::FinishReason::Stop),
                 kv_cache: None,
                 commentary: None,
+                assistant_messages: Vec::new(),
                 policy_trace: None,
             })
         }

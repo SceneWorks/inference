@@ -666,6 +666,7 @@ pub fn svg_text_output(
             request.kv_compression,
         )),
         commentary: None,
+        assistant_messages: Vec::new(),
         policy_trace: None,
     })
 }

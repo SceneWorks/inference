@@ -220,6 +220,11 @@ pub struct TextLlmOutput {
     pub thinking: Option<String>,
     /// User-visible intermediate updates, separate from reasoning and the final answer.
     pub commentary: Option<String>,
+    /// Completed assistant messages in wire order for providers with interleaved
+    /// reasoning, commentary and calls. Append these before the ordered tool
+    /// results instead of reconstructing a turn from the flattened fields.
+    /// Empty for providers without segmented replay.
+    pub assistant_messages: Vec<crate::Message>,
     /// Tool / function calls the model emitted, parsed from its `<tool_call>` blocks (empty if none,
     /// or if the request offered no tools). The raw call markup is excluded from [`text`](Self::text)
     /// — it is structure, not answer content. Carry these back on an assistant

@@ -363,3 +363,120 @@ fn pinned_tokenizer_and_template_are_required() {
     }
     assert!(!Config::recognizes(&json!({"model_type":"qwen4_moe"})));
 }
+
+fn decode(text: &str, tools: &[ToolSpec]) -> Result<(crate::TextLlmOutput, String), ReplyError> {
+    let tok = tokenizer();
+    let mut stream = tok.decode_stream(false);
+    let mut reply = Reply::new(tools);
+    let mut visible = String::new();
+    for id in tok.encode(text, false).unwrap() {
+        let delta = stream.step(id).unwrap().unwrap_or_default();
+        if let Some(span) = reply.push(id, &delta)? {
+            if span.channel == Channel::Content {
+                visible.push_str(&span.text);
+            }
+        }
+    }
+    Ok((reply.finish(FinishReason::Stop)?, visible))
+}
+
+#[test]
+fn structural_ids_flush_text_before_parsing_the_marker() {
+    let tok = tokenizer();
+    assert_eq!(tok.encode("�", false).unwrap(), [4468]);
+    let mut stream = tok.decode_stream(false);
+    assert_eq!(stream.step(4468).unwrap(), None);
+    assert_eq!(stream.step(EOT).unwrap().as_deref(), Some("�<|eot|>"));
+    let (out, visible) = decode(" to=user<|message|>done�<|eot|>", &[]).unwrap();
+    assert_eq!(out.text, "done�");
+    assert_eq!(out.text, visible);
+    let valid = r#" to=lookup<|message|><atem:function_calls><atem:invoke name="lookup"></atem:invoke></atem:function_calls>"#;
+    let text = format!("{valid}<|eom|><|start|>assistant{valid}�<|eot|>");
+    assert_eq!(
+        decode(&text, &[tool()]).unwrap_err(),
+        ReplyError::MalformedCall
+    );
+}
+
+#[test]
+fn ordered_messages_replay_commentary_between_calls() {
+    let cases = oracle();
+    let original = cases["interleaved"]["text"].as_str().unwrap();
+    let tools = [tool()];
+    let turn = original
+        .split_once("<|start|>assistant")
+        .unwrap()
+        .1
+        .split_once("<|start|>tool lookup")
+        .unwrap()
+        .0;
+    let (out, visible) = decode(turn, &tools).unwrap();
+    assert!(visible.is_empty());
+    assert_eq!(out.commentary.as_deref(), Some("Searching"));
+    assert_eq!(out.tool_calls, [call(1), call(2)]);
+    assert_eq!(out.assistant_messages.len(), 4);
+    assert_eq!(out.assistant_messages[2].role, Role::Commentary);
+    let mut messages = vec![Message::user("HelloWorld 👋")];
+    messages.extend(out.assistant_messages);
+    messages.extend([
+        Message::text(Role::Tool, "first"),
+        Message::text(Role::Tool, "second"),
+    ]);
+    let opts = RenderOptions::generation()
+        .with_date_string(Some("2026-09-02"))
+        .with_tools(&tools);
+    assert_eq!(Chat::new().render_with(&messages, &opts).unwrap(), original);
+}
+
+#[test]
+fn validate_complete_arguments_and_nullable_unions_before_releasing_calls() {
+    let tools = [ToolSpec::new(
+        "lookup",
+        "",
+        json!({
+            "type":"object",
+            "properties":{
+                "pick":{"type":"string","enum":["one","two"]},
+                "opt":{"type":["integer","null"]},
+                "data":{"type":"object","required":["nested"],"properties":{
+                    "nested":{"type":"array","items":{"type":"string","enum":["ok"]},"minItems":1}
+                }}
+            },
+            "required":["pick","data","opt"]
+        }),
+    )];
+    let good = r#" to=lookup<|message|><atem:function_calls><atem:invoke name="lookup"><atem:parameter name="opt">null</atem:parameter><atem:parameter name="pick">one</atem:parameter><atem:parameter name="data">{"nested":["ok"]}</atem:parameter></atem:invoke></atem:function_calls>"#;
+    let (out, _) = decode(&format!("{good}<|eot|>"), &tools).unwrap();
+    assert_eq!(out.tool_calls[0].arguments["opt"], Value::Null);
+    assert_eq!(out.tool_calls[0].arguments.keys().next().unwrap(), "opt");
+    for bad in [
+        good.replace(">one<", ">wrong<"),
+        good.replace("[\"ok\"]", "[\"bad\"]"),
+        good.replace("[\"ok\"]", "[]"),
+        good.replace("nested", "other"),
+        good.replace(">null<", ">true<"),
+    ] {
+        let text = format!("{good}<|eom|><|start|>assistant{bad}<|eot|>");
+        assert_eq!(
+            decode(&text, &tools).unwrap_err(),
+            ReplyError::MalformedCall
+        );
+    }
+    let mut ambiguous = tools.clone();
+    ambiguous[0].parameters["properties"]["opt"] =
+        json!({"oneOf":[{"type":"number"},{"type":"integer"}]});
+    let multiple = good.replace(">null<", ">1<");
+    assert_eq!(
+        decode(&format!("{multiple}<|eot|>"), &ambiguous).unwrap_err(),
+        ReplyError::MalformedCall
+    );
+    let mut req = TextLlmRequest::new(vec![Message::user("Hello")], 1);
+    req.tools = tools.to_vec();
+    req.tools[0].parameters["properties"]["data"]["properties"]["nested"]["uniqueItems"] =
+        json!(true);
+    assert!(Chat::new().encode(&req, &tokenizer()).is_err());
+    assert_eq!(
+        decode(&format!("{good}<|eot|>"), &req.tools).unwrap_err(),
+        ReplyError::UnsupportedToolSchema
+    );
+}

@@ -24,6 +24,16 @@ pub fn load_tokenizer(dir: &std::path::Path) -> Result<Tokenizer> {
 /// Match transformers' tojson: UTF-8, insertion order and Python separators.
 struct Separators;
 impl serde_json::ser::Formatter for Separators {
+    fn write_f64<W: ?Sized + Write>(&mut self, w: &mut W, value: f64) -> io::Result<()> {
+        // Python prints a sign and at least two digits in scientific exponents.
+        let digits = format!("{value:?}");
+        if let Some((fraction, exponent)) = digits.split_once('e') {
+            let exponent: i32 = exponent.parse().expect("Rust float exponent");
+            write!(w, "{fraction}e{exponent:+03}")
+        } else {
+            w.write_all(digits.as_bytes())
+        }
+    }
     fn begin_array_value<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
         if first {
             Ok(())
@@ -55,10 +65,14 @@ fn history(messages: &[Message], require_results: bool) -> Result<Vec<Value>> {
     let mut pending = VecDeque::new();
     let mut result = Vec::with_capacity(messages.len());
     for m in messages {
-        if m.role != Role::Tool
-            && !pending.is_empty()
-            && (m.role != Role::Assistant || m.tool_calls.is_empty())
-        {
+        let intermediate = m.role == Role::Commentary
+            || (m.role == Role::Assistant
+                && (!m.tool_calls.is_empty()
+                    || (m.thinking.is_some()
+                        && m.content
+                            .iter()
+                            .all(|p| matches!(p, Content::Text(t) if t.is_empty())))));
+        if !pending.is_empty() && m.role != Role::Tool && !intermediate {
             return Err(Error::InvalidRequest(
                 "Glimmer missing ordered tool result".into(),
             ));
@@ -142,6 +156,12 @@ impl Chat {
                 "namespace(name=tcid if tcid else '')",
                 "namespace(name=(tcid if tcid else ''))",
             )
+            // Scalar numeric ATEM arguments use Python str, which has the
+            // same finite numeric representation as its JSON serializer.
+            .replace(
+                "{{- esc(v) -}}",
+                "{{- esc(v | tojson) if v is number else esc(v) -}}",
+            )
             .replace("{%- generation %}", "{#- generation #}")
             .replace("{%- endgeneration %}", "{#- endgeneration #}");
         Self {
@@ -166,6 +186,7 @@ impl Chat {
         tools: Option<&[Value]>,
         constraint: Option<&Constraint>,
     ) -> Result<String> {
+        super::reply::compile_tools(opts.tools)?;
         if opts.enable_thinking == Some(false) || opts.preserve_thinking.is_some() {
             return Err(Error::InvalidRequest(
                 "Glimmer reasoning and prior reasoning are always enabled".into(),

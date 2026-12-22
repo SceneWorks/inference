@@ -859,6 +859,7 @@ fn caption_output(
         finish_reason: Some(finish),
         kv_cache: Some(core_llm::KvCacheReport::without_table_family(policy)),
         commentary: None,
+        assistant_messages: Vec::new(),
         policy_trace: None,
     }
 }

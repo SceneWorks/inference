@@ -1,13 +1,15 @@
 use super::{EOM, EOS_IDS, EOT, MESSAGE, START};
 use crate::tool::{schema_type, typed_value};
 use crate::{
-    Channel, Constraint, ConstraintDecodeTable, FinishReason, JsonConstraint, TextLlmOutput,
-    ThinkingSpan, ToolCall, ToolSpec,
+    Channel, Constraint, ConstraintDecodeTable, FinishReason, JsonConstraint, JsonSchema, Message,
+    Role, TextLlmOutput, ThinkingSpan, ToolCall, ToolSpec,
 };
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ReplyError {
+    #[error("Glimmer unsupported tool schema")]
+    UnsupportedToolSchema,
     #[error("Glimmer malformed assistant message")]
     Framing,
     #[error("Glimmer malformed or unoffered tool call")]
@@ -38,6 +40,7 @@ enum Phase<'a> {
 /// literal marker encoded as ordinary text remains part of the current body.
 pub struct Reply<'a> {
     tools: &'a [ToolSpec],
+    schemas: Vec<JsonSchema>,
     phase: Phase<'a>,
     header: String,
     body: String,
@@ -48,13 +51,15 @@ pub struct Reply<'a> {
 
 impl<'a> Reply<'a> {
     pub fn new(tools: &'a [ToolSpec]) -> Self {
+        let schemas = compile_tools(tools);
         Self {
             tools,
+            error: schemas.as_ref().err().copied(),
+            schemas: schemas.unwrap_or_default(),
             phase: Phase::Header,
             header: String::new(),
             body: String::new(),
             output: TextLlmOutput::default(),
-            error: None,
             constraint: None,
         }
     }
@@ -99,9 +104,31 @@ impl<'a> Reply<'a> {
         if self.done() {
             return Err(Framing);
         }
+        // DecodeStream can withhold a trailing replacement character until
+        // the next token. A structural delta therefore includes any pending
+        // text before its marker. Those earlier IDs already advanced the mask.
+        let marker = match id {
+            START => "<|start|>",
+            MESSAGE => "<|message|>",
+            EOM => "<|eom|>",
+            EOT => "<|eot|>",
+            200001 => "<|end_of_text|>",
+            _ if id >= 200000 => return Err(Framing),
+            _ => return self.append(Some(id), delta),
+        };
+        let buffered = if delta.is_empty() {
+            ""
+        } else {
+            delta.strip_suffix(marker).ok_or(Framing)?
+        };
+        let span = if buffered.is_empty() {
+            None
+        } else {
+            self.append(None, buffered)?
+        };
         if id == START && self.phase == Phase::Next {
             self.phase = Phase::Header;
-            return Ok(None);
+            return Ok(span);
         }
         if id == MESSAGE && self.phase == Phase::Header {
             let raw = self
@@ -117,8 +144,8 @@ impl<'a> Reply<'a> {
             self.phase = match recipient {
                 "self" => Phase::Text(Channel::Thinking),
                 "commentary" => Phase::Text(Channel::Commentary),
-                "user" => Phase::Text(Channel::Content),
-                "developer" => return Err(Framing),
+                "user" if self.output.tool_calls.is_empty() => Phase::Text(Channel::Content),
+                "user" | "developer" => return Err(Framing),
                 name if name == "tool" || self.tools.iter().any(|t| t.name == name) => {
                     Phase::Invoke(
                         self.tools
@@ -130,7 +157,7 @@ impl<'a> Reply<'a> {
                 _ => return Err(MalformedCall),
             };
             self.header.clear();
-            return Ok(None);
+            return Ok(span);
         }
         if id == EOM || EOS_IDS.contains(&id) {
             match self.phase {
@@ -138,9 +165,12 @@ impl<'a> Reply<'a> {
                     if id != EOT && id != EOM {
                         return Err(IncompleteCall);
                     }
+                    let call = parse_atem(&self.body, recipient, self.tools, &self.schemas)
+                        .ok_or(MalformedCall)?;
                     self.output
-                        .tool_calls
-                        .push(parse_atem(&self.body, recipient, self.tools).ok_or(MalformedCall)?);
+                        .assistant_messages
+                        .push(Message::assistant("").with_tool_calls(vec![call.clone()]));
+                    self.output.tool_calls.push(call);
                     self.body.clear();
                 }
                 Phase::Text(Channel::Content) => {
@@ -154,19 +184,30 @@ impl<'a> Reply<'a> {
                 Phase::Text(_) if id == EOM => {}
                 _ => return Err(Framing),
             }
+            if let Phase::Text(channel) = self.phase {
+                let text = std::mem::take(&mut self.body);
+                self.output.assistant_messages.push(match channel {
+                    Channel::Thinking => Message::assistant("").with_thinking(text),
+                    Channel::Commentary => Message::text(Role::Commentary, text),
+                    Channel::Content => Message::assistant(text),
+                });
+            }
             self.phase = if id == EOM { Phase::Next } else { Phase::Done };
-            return Ok(None);
+            return Ok(span);
         }
-        if id >= 200000 {
-            return Err(Framing);
-        }
+        Err(Framing)
+    }
+
+    fn append(&mut self, id: Option<u32>, delta: &str) -> Result<Option<ThinkingSpan>, ReplyError> {
+        use ReplyError::*;
         match self.phase {
             Phase::Header => self.header.push_str(delta),
             Phase::Invoke(_) => self.body.push_str(delta),
             Phase::Text(channel) => {
+                self.body.push_str(delta);
                 match channel {
                     Channel::Content => {
-                        if let Some(mask) = self.mask() {
+                        if let (Some(id), Some(mask)) = (id, self.mask()) {
                             if mask
                                 .allowed_packed()
                                 .get(id as usize / 32)
@@ -252,7 +293,12 @@ fn attribute<'a>(text: &'a str, open: &str) -> Option<(String, &'a str)> {
     ))
 }
 
-fn parse_atem(body: &str, recipient: &str, tools: &[ToolSpec]) -> Option<ToolCall> {
+fn parse_atem(
+    body: &str,
+    recipient: &str,
+    tools: &[ToolSpec],
+    schemas: &[JsonSchema],
+) -> Option<ToolCall> {
     let inner = body
         .trim()
         .strip_prefix("<atem:function_calls>")?
@@ -262,7 +308,7 @@ fn parse_atem(body: &str, recipient: &str, tools: &[ToolSpec]) -> Option<ToolCal
     if recipient != "tool" && recipient != name {
         return None;
     }
-    let tool = tools.iter().find(|t| t.name == name)?;
+    let (tool, compiled) = tools.iter().zip(schemas).find(|(t, _)| t.name == name)?;
     let mut args = args.trim_end().strip_suffix("</atem:invoke>")?.trim();
     let mut values = Map::new();
     while !args.is_empty() {
@@ -277,20 +323,133 @@ fn parse_atem(body: &str, recipient: &str, tools: &[ToolSpec]) -> Option<ToolCal
         if schema.is_null() && tool.parameters["additionalProperties"] != true {
             return None;
         }
-        let value = match ty.as_deref() {
-            Some("string") => Value::String(raw.to_owned()),
-            None => typed_value(raw, None).unwrap_or_else(|| Value::String(raw.to_owned())),
-            ty => typed_value(raw, ty)?,
+        let value = if raw.trim() == "null" && allows_null(schema) {
+            Value::Null
+        } else {
+            let parsed = match ty.as_deref() {
+                Some("string") => None,
+                Some("integer") => {
+                    typed_value(raw, Some("integer")).or_else(|| typed_value(raw, None))
+                }
+                _ => typed_value(raw, None),
+            };
+            parsed.unwrap_or_else(|| Value::String(raw.to_owned()))
         };
         values.insert(key, value);
         args = tail.trim_start();
     }
-    if let Some(required) = tool.parameters["required"].as_array() {
-        for key in required {
-            if !values.contains_key(key.as_str()?) {
-                return None;
+    let arguments = Value::Object(values);
+    let ordered = for_validation(&tool.parameters, &arguments, true)?;
+    if !compiled.accepts(&ordered.to_string()) {
+        return None;
+    }
+    let Value::Object(values) = arguments else {
+        unreachable!()
+    };
+    Some(ToolCall::new(name, values))
+}
+
+fn allows_null(schema: &Value) -> bool {
+    schema["type"] == "null"
+        || schema["type"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|t| t == "null"))
+        || ["anyOf", "oneOf"].iter().any(|key| {
+            schema[key]
+                .as_array()
+                .is_some_and(|branches| branches.iter().any(allows_null))
+        })
+}
+
+/// The publisher closes the top-level argument object unless the tool opts
+/// out. Nested open objects may carry arbitrary undeclared properties. Validate
+/// their declared properties through the shared closed-object grammar.
+fn closed(schema: &Value) -> Result<JsonSchema, ReplyError> {
+    fn prepare(node: &mut Value) {
+        if node["type"] == "object"
+            && node
+                .get("additionalProperties")
+                .is_none_or(Value::is_boolean)
+        {
+            node["additionalProperties"] = Value::Bool(false);
+        }
+        if let Some(properties) = node.get_mut("properties").and_then(Value::as_object_mut) {
+            for child in properties.values_mut() {
+                prepare(child);
+            }
+        }
+        if let Some(items) = node.get_mut("items") {
+            prepare(items);
+        }
+        for key in ["anyOf", "oneOf"] {
+            if let Some(branches) = node.get_mut(key).and_then(Value::as_array_mut) {
+                for child in branches {
+                    prepare(child);
+                }
             }
         }
     }
-    Some(ToolCall::new(name, values))
+    let mut schema = schema.clone();
+    prepare(&mut schema);
+    JsonSchema::compile(&schema).map_err(|_| ReplyError::UnsupportedToolSchema)
+}
+
+pub(super) fn compile_tools(tools: &[ToolSpec]) -> Result<Vec<JsonSchema>, ReplyError> {
+    tools
+        .iter()
+        .map(|tool| {
+            if tool.parameters == serde_json::json!({}) {
+                return closed(&serde_json::json!({"type":"object"}));
+            }
+            if tool.parameters["type"] != "object" {
+                return Err(ReplyError::UnsupportedToolSchema);
+            }
+            closed(&tool.parameters)
+        })
+        .collect()
+}
+
+/// JSON Schema decoding expects declaration order. Project a validation copy
+/// without changing the arguments or their order for continuation.
+fn for_validation(schema: &Value, value: &Value, root: bool) -> Option<Value> {
+    for key in ["anyOf", "oneOf"] {
+        if let Some(branches) = schema[key].as_array() {
+            let mut valid = branches.iter().filter_map(|branch| {
+                let ordered = for_validation(branch, value, false)?;
+                closed(branch)
+                    .ok()?
+                    .accepts(&ordered.to_string())
+                    .then_some(ordered)
+            });
+            let first = valid.next()?;
+            if key == "oneOf" && valid.next().is_some() {
+                return None;
+            }
+            return Some(first);
+        }
+    }
+    match value {
+        Value::Object(values) => {
+            let properties = &schema["properties"];
+            let deny_unknown = schema["additionalProperties"].as_bool().unwrap_or(root);
+            if deny_unknown && values.keys().any(|key| properties.get(key).is_none()) {
+                return None;
+            }
+            let mut ordered = Map::new();
+            if let Some(props) = properties.as_object() {
+                for (key, child) in props {
+                    if let Some(v) = values.get(key) {
+                        ordered.insert(key.clone(), for_validation(child, v, false)?);
+                    }
+                }
+            }
+            Some(Value::Object(ordered))
+        }
+        Value::Array(values) => values
+            .iter()
+            .map(|v| for_validation(&schema["items"], v, false))
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
+        _ => Some(value.clone()),
+    }
 }

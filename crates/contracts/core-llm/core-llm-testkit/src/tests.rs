@@ -141,6 +141,7 @@ impl TextLlm for StubTextLlm {
                     finish_reason: Some(FinishReason::Cancelled),
                     kv_cache: None,
                     commentary: None,
+                    assistant_messages: Vec::new(),
                     policy_trace: None,
                 });
             }
@@ -185,6 +186,7 @@ impl TextLlm for StubTextLlm {
             finish_reason: Some(FinishReason::Length),
             kv_cache: None,
             commentary: None,
+            assistant_messages: Vec::new(),
             policy_trace: None,
         })
     }
