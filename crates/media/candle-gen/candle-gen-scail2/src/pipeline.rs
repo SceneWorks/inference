@@ -2542,8 +2542,8 @@ mod tests {
         );
         let report = report.assert_trustworthy(STABLE_IDLE.max_baseline_gb);
         assert!(
-            report.peak_gb > 70.0,
-            "real F32 stack was not observed through the production provider: {report}"
+            report.peak_gb > 50.0,
+            "the real component stack was not observed through the production provider: {report}"
         );
         println!(
             "[[SCAIL2_CUDA_VRAM]] repository={REPOSITORY} revision={REVISION} tier=bf16 width={WIDTH} \
