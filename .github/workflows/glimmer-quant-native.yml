@@ -66,7 +66,6 @@ jobs:
       actions: read
     env:
       GLIMMER_QUANT_NATIVE_CWD: ${{ format('glimmer-quant-native-src-{0}-{1}', github.run_id, github.run_attempt) }}
-      MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
     steps:
       - name: Select Git Bash on Windows
         if: runner.os == 'Windows'
@@ -131,6 +130,7 @@ jobs:
         env:
           MODEL_PROOF_REQUEST: ${{ inputs.request }}
           GLIMMER_QUANT_NATIVE_PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           GH_TOKEN: ${{ github.token }}
         run: |
           VENV="$RUNNER_TEMP/glimmer-quant-native-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -144,6 +144,7 @@ jobs:
         env:
           MODEL_PROOF_REQUEST: ${{ inputs.request }}
           GLIMMER_QUANT_NATIVE_PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set "VENV=%RUNNER_TEMP%\glimmer-quant-native-venv-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"

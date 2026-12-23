@@ -97,6 +97,12 @@ class NativeQuantTests(unittest.TestCase):
             self.assertFalse(automatic_jobs(caller,event).get(ctrl.SELECTION,True))
         self.assertNotIn('concurrency',workflow)
         self.assertEqual(workflow['jobs']['native']['runs-on'],'${{ fromJSON(needs.plan.outputs.runner) }}')
+        native_job = workflow['jobs']['native']
+        self.assertNotIn('MODEL_PROOF_RUNNER_ENVIRONMENT', native_job.get('env', {}))
+        executions = [step for step in native_job['steps'] if step.get('name', '').startswith('Execute exact')]
+        self.assertEqual(len(executions), 2)
+        for step in executions:
+            self.assertEqual(step['env']['MODEL_PROOF_RUNNER_ENVIRONMENT'], '${{ runner.environment }}')
         self.assertTrue(all(job['if']=="github.event_name == 'workflow_dispatch'" for job in workflow['jobs'].values()))
         generic = json.loads((ctrl.ROOT / 'scripts/ci/model-inference-proofs.json').read_text())
         registered = {row['fqn'] for row in ctrl.registry()}
