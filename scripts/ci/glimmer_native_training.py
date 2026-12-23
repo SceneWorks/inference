@@ -1,0 +1,397 @@
+"""Manual native Glimmer training only. Receivers keep all raw draws, state and logs."""
+from __future__ import annotations
+
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from scripts.ci import glimmer_bridge_proof as bridge, glimmer_quant_native as guard
+from scripts.ci import glimmer_reference as bf16, glimmer_training_artifact as artifact
+from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
+from scripts.ci.glimmer_quant_reference import mapping_block, verify_source_bytes
+from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
+from scripts.ci.model_proof_resources import metadata_policy_payload
+from scripts.ci.sensenova_loop_assets import check_source_disk, digest, guarded, offline_environment, write
+from scripts.media_campaign_supervisor import canonical, load_policy, run_guarded
+from scripts.release.ensure_model_snapshot import runner_cache_snapshot, runner_hub_cache
+
+NAME = 'glimmer-native-training'
+FIELD = 'glimmer_qualification_request'
+REGISTRY = 'scripts/ci/glimmer-native-training-proofs.json'
+WORKFLOW = '.github/workflows/glimmer-native-training.yml'
+CONSUMER = ROOT / 'bridge-devworks'
+CAPTURE = 'crates/devworks-engine/examples/glimmer_bridge/capture.rs'
+PROOFS = {
+    'mlx': ('mlx-llm', 'models::qwen35::training::glimmer::qualification::proof', 'campaign', 'mlx-metal'),
+    'candle-cuda': ('candle-llm', 'models::llama::glimmer_training::proof', 'cuda', 'candle-cuda'),
+}
+POLICIES = {
+    'gpu0': bridge.POLICIES['glimmer-bridge-cuda'],
+    'gpu1': dict(bridge.POLICIES['glimmer-bridge-cuda'], cudaDeviceUuid=guard.oracle.GPU1),
+    'mlx-nax': bridge.POLICIES['glimmer-bridge-mlx'],
+    'mlx-nax-cv-validation': bridge.POLICIES['glimmer-bridge-mlx'],
+}
+# The initial DW-688 proof revision predates serving adapted Glimmer policies.
+UNADAPTED = 'f70a1b67b52e2147c4de82368aa14e2b99130374'
+
+
+def registry(root=ROOT):
+    doc = artifact.document((root / REGISTRY).read_bytes())
+    rows = doc['proofs']
+    if (set(doc) != {'proofs', 'schema_version'} or doc['schema_version'] != 1 or len(rows) != 2
+            or {r['backend'] for r in rows} != set(PROOFS)):
+        raise ValueError('expected two dedicated training proof declarations')
+    for row in rows:
+        package, module, feature, device = PROOFS[row['backend']]
+        fqn = module + '::native_glimmer_training'
+        source = 'crates/llm/' + package + '/src/' + module.replace('::', '/') + '.rs'
+        target = package.replace('-', '_')
+        expected = dict(backend=row['backend'], package=package, target=target, target_kind='lib',
+                        execution_role='direct', source=source, fqn=fqn, expected_devices=[device],
+                        cargo_profile='release', cargo_features=[feature, 'model-inference-proof'],
+                        cargo_target_metadata=dict(name=target, kind=['lib'], crate_types=['lib']))
+        if row['backend'] == 'mlx':
+            expected['deployment_target'] = '26.2'
+        contract = validate_contract(row, required=True)
+        if (row != dict(expected, input_contract=contract) or contract['source_identity'] != source + '::' + fqn
+                or [r['slot'] for r in contract['requirements']] != [
+                    'sealed-model-shards', 'model-tokenizer', 'model-config', 'training-reference']):
+            raise ValueError('native training registration differs from the exact proof body')
+    return rows
+
+
+def exact_request(request, source):
+    keys = {'selection', 'source_sha', 'policy', 'backend', 'mode', 'training_reference', 'download_missing'}
+    if (not isinstance(request, dict) or request.get('selection') != NAME or request.get('download_missing') is not True
+            or request.get('source_sha') != bridge.exact_sha(source)
+            or request.get('mode') not in ('numerical', 'supervised', 'grpo')
+            or set(request) != (keys | {'devworks_sha', 'runtime_sha'} if request['mode'] == 'grpo' else keys)):
+        raise ValueError('expected a single exact native training selection and source')
+    policy = request['policy']
+    if policy not in POLICIES or request['backend'] != ('mlx' if policy.startswith('mlx-') else 'candle-cuda'):
+        raise ValueError('wrong native device policy')
+    if request['mode'] == 'grpo':
+        bridge.exact_sha(request['devworks_sha'])
+        if request['runtime_sha'] != source or source == UNADAPTED or policy == 'gpu1':
+            raise ValueError('live GRPO requires exact current adapted runtime and the registered draw device')
+    ref = request['training_reference']
+    if (not isinstance(ref, dict) or set(ref) != {'source_sha','run_id','run_attempt','artifact_id','artifact_sha256','gpu'}
+            or type(ref['gpu']) is not int or ref['gpu'] not in (0, 1)
+            or any(type(ref[k]) is not int or not 0 < ref[k] < 2**63 for k in ('run_id','run_attempt','artifact_id'))):
+        raise ValueError('exact supervised reference artifact binding required')
+    bridge.exact_sha(ref['source_sha'])
+    bridge.exact_sha(ref['artifact_sha256'], 64)
+    return POLICIES[policy]
+
+
+def caller(text):
+    profile = mapping_block(text, '      profile:')
+    options, = [s.strip() for s in profile if s.strip().startswith('options: [')]
+    field = mapping_block(text, f'      {FIELD}:')
+    call = mapping_block(text, f'  {NAME}:')
+    queue = mapping_block(text, 'concurrency:')
+    select = f"github.event_name == 'workflow_dispatch' && inputs.profile == '{NAME}'"
+    clause = '        ' + select + ' &&'
+    if (options[10:-1].split(', ').count(NAME) != 1 or queue.count(clause) != 1
+            or queue[queue.index(clause)+1] != "        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||"
+            or '  cancel-in-progress: false' not in queue
+            or not {'        type: string', '        required: false', "        default: '{}'"} <= set(field)
+            or call != [f'  {NAME}:', '    needs: validate-selection', '    if: ' + select, '    permissions:',
+                        '      contents: read', '      actions: read', '    uses: ./' + WORKFLOW,
+                        '    with:', '      request: ${{ inputs.' + FIELD + ' }}']):
+        raise ValueError('unregistered native training caller')
+    return dict(field=field, call=call, queue=queue[queue.index(clause):queue.index(clause)+2])
+
+
+def require_caller(env, request, source):
+    ref = env['GITHUB_REF']
+    event = artifact.document(Path(env['GITHUB_EVENT_PATH']).read_bytes())['inputs']
+    if (env['GITHUB_ACTIONS'] != 'true' or env['GITHUB_EVENT_NAME'] != 'workflow_dispatch'
+            or env['GITHUB_REPOSITORY'].lower() != 'sceneworks/inference'
+            or not ref.startswith(('refs/heads/', 'refs/tags/')) or env['GITHUB_WORKFLOW_SHA'] != source
+            or env['GITHUB_SHA'] != source or env['GITHUB_WORKFLOW_REF'] != f'SceneWorks/inference/{oracle.CALLER}@{ref}'
+            or event['profile'] != NAME or canonical(artifact.document(event[FIELD])) != canonical(request)):
+        raise ValueError('native training requires the exact registered public caller')
+
+
+def plan(request, source):
+    policy = exact_request(request, source)
+    identity = native.repository_identity(source)
+    proof, = [row for row in registry() if row['backend'] == request['backend']]
+    old = request['training_reference']['source_sha']
+    bridge.require_ancestor(ROOT, old, source)
+    subprocess.run(['git','diff','--quiet',old,source,'--',*bf16.CLOSURE,*oracle.CLOSURE], cwd=ROOT, check=True)
+    old_route = subprocess.check_output(['git','show',old + ':' + oracle.CALLER], cwd=ROOT).decode()
+    route = (ROOT / oracle.CALLER).read_text(encoding='utf-8')
+    files, model = oracle.closure()
+    if (oracle.caller_route(old_route) != oracle.caller_route(route)
+            or bf16.pinned_build(json.loads(subprocess.check_output(['git','show',old+':'+bf16.MODEL_FILES], cwd=ROOT))) != model):
+        raise ValueError('training reference caller or BF16 pin changed')
+    draw = None
+    if request['mode'] == 'grpo':
+        native.unlinked_path(CONSUMER, ROOT)
+        route_name = 'glimmer-bridge-' + ('mlx' if request['backend'] == 'mlx' else 'cuda')
+        draw = bridge.plan(route_name, dict(source_sha=source, runtime_sha=source, devworks_sha=request['devworks_sha'],
+                           model_manifest_sha256=digest(ROOT / bridge.MANIFEST), policy=bridge.POLICY_ID), source, CONSUMER)
+    paths = [REGISTRY, WORKFLOW, proof['source'], 'scripts/ci/glimmer_native_training.py',
+             'scripts/ci/glimmer_quant_native.py', 'scripts/ci/glimmer_bridge_proof.py',
+             'scripts/ci/model-input-readers.json', 'scripts/ci/model_proof_inputs.py',
+             'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml']
+    runner = guard.RUNNERS[request['backend']]
+    if request['policy'] == 'mlx-nax-cv-validation':
+        runner = [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
+    return dict(schema='glimmer-native-training-plan-v1', request=request, source=identity, proof=proof,
+                caller=caller(route), runner=runner, model=model, reference_files=files, policy=policy,
+                native_files={path:digest(ROOT / path) for path in paths}, draw=draw)
+
+
+def metadata(argv, cwd, env, policy, work, label):
+    # Compiler discovery only. Grant no accelerator claim to the metadata build.
+    limit = dict(metadata_policy_payload(policy), stdoutCapBytes=64 << 20, stderrCapBytes=16 << 20)
+    path = work / f'{label}-policy.json'
+    write(path, limit)
+    stdout = work / f'{label}.stdout'
+    process = run_guarded(argv, cwd=cwd, env=dict(env, CUDA_VISIBLE_DEVICES=''), policy=load_policy(path),
+                          stdout_path=stdout, stderr_path=work / f'{label}.stderr', event_path=work / f'{label}.events',
+                          require_gpu_sample=False, reap_metadata_descendants=os.name == 'nt')
+    guard.verify_process(asdict(process), limit)
+    write(work / f'{label}.json', dict(argv=argv, process=asdict(process)))
+    return stdout
+
+
+def compile_draw(doc, work):
+    draw = doc['draw']
+    env = offline_environment()
+    env.update(RUSTUP_TOOLCHAIN=bridge.TOOLCHAIN, RUSTC_WRAPPER='', CARGO_BUILD_JOBS='4')
+    if os.name == 'nt':
+        root = Path(env.get('RUSTUP_HOME') or str(Path(env['USERPROFILE']) / '.rustup'))
+        env['MODEL_PROOF_RUST_BIN'] = str(root / 'toolchains' / (bridge.TOOLCHAIN + '-x86_64-pc-windows-msvc') / 'bin')
+    tools = native.verified_toolchain(env, root=CONSUMER)
+    write(work / 'draw-rust.json', tools)
+    cargo = tools['binaries']['cargo']
+    if os.name == 'nt':
+        built = bridge.build_cuda_capture(draw, cargo, CONSUMER, env, work)
+        path = Path(bridge.check_compiled_capture(built, env))
+    else:
+        env, _ = bridge.setup_mlx_native(draw, CONSUMER, env, work)
+        log = metadata([cargo, *bridge.CUDA_BUILD_CLI], CONSUMER, env, doc['policy'], work, 'draw-build')
+        records = [artifact.document(line) for line in log.read_bytes().splitlines()]
+        row, = [r for r in records if r.get('reason') == 'compiler-artifact' and r['target']['name'] == 'glimmer_bridge']
+        path = Path(row['executable'])
+        native.unlinked_path(path, Path(env['CARGO_TARGET_DIR']))
+        if (not path.is_absolute() or path.name != 'glimmer_bridge' or row['target']['kind'] != ['example']
+                or row['target']['crate_types'] != ['bin'] or row['profile']['test'] is not False
+                or 'glimmer-proof' not in row['features'] or not row['package_id'].startswith('path+file://')
+                or Path(row['target']['src_path']).resolve() != (CONSUMER / bridge.BRIDGE_EXAMPLE_SOURCE).resolve()
+                or subprocess.check_output(['lipo','-archs',str(path)],text=True).strip() != 'arm64'):
+            raise ValueError('expected one exact native DevWorks Metal draw executable')
+    return dict(executable=str(path), executable_sha256=digest(path), producer=draw['consumer_files'][CAPTURE],
+                runtime=draw['runtime_sha'], backend=draw['target_backend'],
+                device='metal' if draw['target_backend'] == 'mlx-llama' else 'cuda:0')
+
+
+def tagged(value):
+    if not isinstance(value, str) or not re.fullmatch('sha256:[0-9a-f]{64}', value):
+        raise ValueError('invalid sealed digest')
+    return value
+
+
+def audit_groups(doc, out, job_id, steps):
+    if not isinstance(steps, list) or len(steps) != 2:
+        raise ValueError('two committed current-policy updates required')
+    previous, total, seen = None, 0, set()
+    draw = doc['draw']
+    for index, step in enumerate(steps):
+        if set(step) != {'frozen','checkpoint','adapter','draws','flat','bundles'}:
+            raise ValueError('incomplete committed policy')
+        tagged(step['checkpoint'])
+        tagged(step['adapter'])
+        bridge.exact_sha(step['frozen'].removeprefix('sha256:'),64)
+        if (previous == step['adapter'] or type(step['draws']) is not int or type(step['flat']) is not int
+                or not isinstance(step['bundles'], list) or not 1 <= len(step['bundles']) <= 8):
+            raise ValueError('stale policy or exhausted draw allowance')
+        for ordinal, digest_id in enumerate(step['bundles'],1):
+            total += 1
+            if tagged(digest_id) in seen:
+                raise ValueError('reused rollout')
+            seen.add(digest_id)
+            directory, = [p for p in out.glob(f'g-{job_id}-{total}-*') if p.is_dir()]
+            if not re.fullmatch(f'g-{re.escape(job_id)}-{total}-[0-9a-f]{{16}}',directory.name):
+                raise ValueError('wrong draw cursor')
+            files = bridge.capture_inventory(directory)
+            job, receipt, rollout, witness = [bridge.load_artifact(directory / (key+'.json'))
+                                              for key in ('job','receipt','rollout','witnesses')]
+            bridge.validate_job_and_scope(job, receipt, rollout, witness, draw, job_id,
+                                          bridge.witness_scope_digest(directory/'witnesses.json'),
+                                          'sha256:' + files['witnesses.json']['sha256'])
+            cuda = draw['target_backend'] == 'candle-llama'
+            device = dict(backend='candle-cuda' if cuda else 'mlx', device='cuda:0' if cuda else 'metal',
+                          compute_capability=[12,0] if cuda else None, observations=2,
+                          source='cuda-current-context' if cuda else 'mlx-selected-stream')
+            tokens = sum(bridge.validate_trace(row['trace'], receipt['policy']) for row in witness['samplers'])
+            if (receipt['trainable_tokens'] != tokens or receipt['flat_reward'] is not (ordinal < len(step['bundles']))
+                    or receipt['bundle_digest'] != digest_id or receipt['mode'] != 'draw' or receipt['run_id'] != job_id
+                    or receipt['backend'] != draw['target_backend'] or receipt['device'] != device
+                    or witness['device'] != device or receipt['runtime_commit'] != draw['runtime_sha']
+                    or receipt['policy'].get('adapter_digest') != previous
+                    or receipt['policy']['policy_version'] != ('base' if index == 0 else 'base-step-1')
+                    or len(rollout['episodes']) != 2 or any(ep['group_id'] != directory.name for ep in rollout['episodes'])):
+                raise ValueError('wrong draw process, group, receipt, device or policy')
+        if step['draws'] != total or step['flat'] != total - index - 1:
+            raise ValueError('incomplete draw progress')
+        previous = step['adapter']
+    return dict(updates=2, draws=total, flat_groups=total-2, adapter=previous, checkpoint=steps[-1]['checkpoint'])
+
+
+def child_result(doc, out, context, reference, expected):
+    request = doc['request']
+    mode = request['mode']
+    coordinate = request['training_reference']
+    child = bridge.load_artifact(out / 'receipt.json')
+    details = child['details']
+    if child != dict(schema='native-glimmer-training-v1', source=request['source_sha'], mode=mode,
+                     manifest=context['manifest'], details=details):
+        raise ValueError('child completion lacks exact source, mode or reference')
+    data = None
+    if mode == 'numerical':
+        binary = out / 'native.f32le'
+        native.unlinked_path(binary, out)
+        if (not binary.is_file() or binary.stat().st_nlink != 1 or binary.stat().st_size != artifact.WIDTH
+                or details != {'native':digest(binary)}):
+            raise ValueError('native tensor file inventory mismatch')
+        data = binary.read_bytes()
+        status = dict(comparison='verified', native_sha256=details['native'])
+    elif mode == 'supervised':
+        if (set(details) != {'frozen','step1','step2','control','optimizer','adapter','draws'}
+                or type(details['draws']) is not int or details['draws'] != 2 or details['step1'] == details['step2']
+                or details['step2'] != details['control']):
+            raise ValueError('supervised resume/control checkpoint mismatch')
+        bridge.exact_sha(details['optimizer'],64)
+        bridge.exact_sha(details['frozen'].removeprefix('sha256:'),64)
+        tagged(details['step1'])
+        status = dict(updates=2, cancellation='verified', resumed='verified',
+                      adapter=tagged(details['adapter']), checkpoint=tagged(details['step2']))
+    else:
+        status = audit_groups(doc, out, context['job_id'], details['steps'])
+    report = artifact.checked_result(reference, coordinate['source_sha'], coordinate['run_id'],
+                                     coordinate['run_attempt'], coordinate['gpu'], native=data)
+    if report['receipt_sha256'] != expected or digest(reference/'manifest.json') != context['manifest']:
+        raise ValueError('reference changed during native execution')
+    write(out / 'comparison.json', report)
+    return dict(status, comparison_sha256=bridge.sha(report), child_sha256=bridge.sha(child))
+
+
+def execute(doc):
+    request, proof, policy = doc['request'], doc['proof'], doc['policy']
+    backend, source = request['backend'], request['source_sha']
+    run, attempt = oracle.checkout(os.environ, ROOT, Path.cwd())
+    native.require_host(backend, os.environ, route='nax' if backend == 'mlx' else 'hosted')
+    if ((backend == 'candle-cuda') != (os.name == 'nt')
+            or os.environ['GLIMMER_NATIVE_TRAINING_PLAN_SHA256'] != bridge.sha(doc)):
+        raise ValueError('native plan or host differs from hosted binding')
+    name = f'{NAME}-{run}-{attempt}'
+    root = Path(os.environ['DEV_HOST_ROOT']).resolve(strict=True)
+    slot = Path(os.environ['CARGO_TARGET_DIR']).resolve(strict=True)
+    if not slot.is_relative_to(root) or slot == root:
+        raise ValueError('a managed dev-host build slot is required')
+    work = native.owned_output(root / 'campaigns' / 'inference' / 'sw-f411' / name, root)
+    if os.name != 'nt':
+        work.chmod(0o700)
+    child = native.owned_output(work / 'training', work)
+    reference = work / 'reference'
+    write(work / 'plan.json', doc)
+    expected = artifact.fetch(request['training_reference'], reference, source)
+    model = doc['model']
+    hub = runner_hub_cache({}).resolve()
+    build, = [row for row in bridge.load_artifact(ROOT / bridge.MANIFEST)['builds'] if row['build']=='bf16']
+    check_source_disk(runner_cache_snapshot(build, hub), build, work / 'disk.json')
+    snapshot = bf16.stage(model)
+    context = dict(source=source, manifest=digest(reference/'manifest.json'), job_id=f'train-{run}-{attempt}',
+                   available_bytes=policy.get('childGpuCapBytes',policy['childFootprintCapBytes']))
+    if doc['draw']:
+        context.update(compile_draw(doc, work))
+    env = offline_environment()
+    for key in ('PYTHONPATH', 'MODEL_INFERENCE_CASE_FQN', 'SCENEWORKS_METAL_EXECUTION_LOCK_FD', 'CANDLE_LLM_DEVICE'):
+        env.pop(key, None)
+    env.update(RUSTC_WRAPPER='', CARGO_BUILD_JOBS='4', CUDA_DEVICE_ORDER='PCI_BUS_ID',
+               CUBLAS_WORKSPACE_CONFIG=':4096:8', NVIDIA_TF32_OVERRIDE='0', CANDLE_LLM_CUDA_STREAM='own')
+    tools = native.verified_toolchain(env, root=ROOT)
+    preparation = native.prepare_build(proof, env)
+    write(work / 'toolchain.json', dict(tools=tools, preparation=preparation))
+    discovery = metadata(native.command(proof, True), ROOT, env, policy, work, 'discovery')
+    compiled = native.verify_discovery(proof, discovery.read_text(encoding='utf-8'))
+    binary = Path(compiled['executable'])
+    native.unlinked_path(binary,slot)
+    if (not set(proof['cargo_features']) <= set(compiled['features']) or not binary.is_absolute()
+            or not binary.is_file() or not binary.resolve().is_relative_to(slot)):
+        raise ValueError('unverified test compiler output')
+    binary_sha = digest(binary)
+    env.update(MODEL_INFERENCE_CASE_FQN=proof['fqn'], GLIMMER_BF16_DIR=str(snapshot),
+               GLIMMER_TRAINING_MODE=request['mode'], GLIMMER_TRAINING_OUTPUT_DIR=str(child),
+               GLIMMER_TRAINING_CONTEXT=json.dumps(context), GLIMMER_TRAINING_REFERENCE_DIR=str(reference))
+    write(work/'policy.json', policy)
+    argv = [str(binary),proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1']
+    supervision = guarded(argv, backend, load_policy(work/'policy.json'), work, env, label='training')
+    guard.verify_supervision(doc, supervision, argv)
+    output = '\n'.join((work / ('training.' + file)).read_text(encoding='utf-8') for file in ('stdout.log','stderr.log'))
+    executed = native.verify_execution(proof, output)
+    inputs = assess_inputs(proof, output)
+    guard.verify_loaded_shards(doc, inputs, str(snapshot))
+    manifest, = [item for row in inputs['actual_inputs'] if row['role'] == 'reference' for item in row['items']]
+    if (manifest['provenance']['kind'] != 'same-read-buffer' or manifest['provenance']['sha256'] != context['manifest']
+            or Path(manifest['absolute_lexical_path']['display']) != reference / 'manifest.json'):
+        raise ValueError('training inputs do not bind selected manifest')
+    verify_source_bytes(snapshot, model, hub)
+    if (digest(binary) != binary_sha or plan(request, source) != doc or
+            (doc['draw'] and digest(Path(context['executable'])) != context['executable_sha256'])):
+        raise ValueError('source, native executable or draw producer changed')
+    result = child_result(doc, child, context, reference, expected)
+    evidence = dict(supervision=supervision, inputs=inputs, execution=executed,
+                    compiled=compiled, context=context, result=result)
+    write(work/'evidence.json', evidence)
+    # Never upload file names, command lines, draw grants, prompts, transcripts,
+    # weights, generated tensors or child stdout/stderr. Publish only a constructed
+    # digest/status projection of evidence validated in the receiver's directory.
+    receipt = dict(schema='glimmer-native-training-receipt-v1',accepted=True,run_id=run,run_attempt=attempt,
+                   source=doc['source'],plan_sha256=bridge.sha(doc),request=request,proof=proof['fqn'],
+                   execution=executed,executable_sha256=binary_sha,draw_sha256=context.get('executable_sha256'),
+                   reference_receipt_sha256=expected,evidence_sha256=digest(work/'evidence.json'),
+                   supervision_sha256=bridge.sha(supervision),inputs_sha256=bridge.sha(inputs),
+                   policy_sha256=bridge.sha(policy),result=result)
+    temp = Path(os.environ['RUNNER_TEMP'])
+    out = native.owned_output(temp / name, temp)
+    write(out / 'receipt.json', receipt)
+    print(json.dumps(dict(accepted=True, mode=request['mode'], backend=backend, receipt_sha256=digest(out/'receipt.json'))))
+
+
+def main():
+    phase, = sys.argv[1:]
+    source = os.environ['GITHUB_SHA']
+    request = artifact.document(os.environ['MODEL_PROOF_REQUEST'])
+    exact_request(request, source)
+    require_caller(os.environ, request, source)
+    if phase == 'request':
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            print('devworks=' + request.get('devworks_sha',''),file=output)
+        return
+    doc = plan(request, source)
+    if phase == 'plan':
+        print(json.dumps(doc, allow_nan=False))
+    elif phase == 'execute':
+        try:
+            execute(doc)
+        except Exception as error:
+            # Native diagnostics stay in the owned campaign even on failure.
+            raise SystemExit(f'native training unaccepted ({type(error).__name__})') from None
+    else:
+        raise ValueError('unknown training phase')
+
+
+if __name__ == '__main__':
+    main()

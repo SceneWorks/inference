@@ -131,6 +131,12 @@ impl Inputs {
         let manifest: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(manifest["contract"]["schema"], "glimmer-training-v1");
         assert_eq!(manifest["layout"].as_object().unwrap().len(), 143);
+        let root = PathBuf::from(env("GLIMMER_BF16_DIR"));
+        let config_path = root.join("config.json");
+        let config = fs::read(&config_path).unwrap();
+        let config_digest = sha256_bytes_hex(&config);
+        assert_eq!(manifest["contract"]["base"]["config_sha256"], config_digest);
+        core_llm::glimmer::Config::parse(&serde_json::from_slice(&config).unwrap()).unwrap();
         #[cfg(feature = "model-inference-proof")]
         {
             use core_llm::model_input_proof::{
@@ -144,11 +150,20 @@ impl Inputs {
                 InputRole::Reference,
                 &[input],
             );
+            record_inputs(
+                "llm::test-support::glimmer_training::Inputs::load/config",
+                InputRole::ArtifactInput,
+                &[InputIdentity::same_read_buffer(
+                    Some(&config_path),
+                    sha256_from_hex(&config_digest).unwrap(),
+                )
+                .with_source_origin(SourceOrigin::ExternalSelected)],
+            );
         }
         let (sft, data, authority) = supervised();
         let available_bytes = context["available_bytes"].as_u64().unwrap();
         Self {
-            root: PathBuf::from(env("GLIMMER_BF16_DIR")),
+            root,
             out,
             mode,
             available_bytes,
@@ -379,6 +394,9 @@ fn validate_draw(
         let attempt = format!("{group}-draw-{i}");
         let seed = u64::from_str_radix(&sha256_bytes_hex(attempt.as_bytes())[..16], 16).unwrap();
         assert_eq!(sampler["seed"], seed);
+        assert!(matches!(text(sampler, "path"), "reference" | "step_model"));
+        let kind = text(sampler, "sampler");
+        assert!(kind == "device" || kind.starts_with("host:"));
         assert_eq!(ep.episode_id, format!("{group}-episode-{i}"));
         assert_eq!(ep.attempt_id, format!("{group}-attempt-{i}"));
         assert_eq!(ep.group_id, group);
@@ -386,6 +404,8 @@ fn validate_draw(
         assert_eq!(ep.task, task.to_task_identity());
         assert_eq!(ep.turns.len(), 1);
         assert_eq!(ep.turns[0].sampling_support, support());
+        assert_eq!(ep.turns[0].attempt_id, attempt);
+        assert_eq!(ep.turns[0].finish_reason, core_llm::FinishReason::Stop);
         let trace: PolicySampleTrace = serde_json::from_value(sampler["trace"].clone()).unwrap();
         assert_eq!(
             trace.to_rollout_turn_from_context(Some(policy)).unwrap(),
@@ -400,6 +420,36 @@ fn validate_draw(
         assert_eq!(json!(reward), witness["rewards"][i]);
         assert_eq!(ep.reward, reward.to_reward_record());
     }
+}
+
+fn live_grant(bytes: &[u8]) -> Option<Value> {
+    let parsed: Value = serde_json::from_slice(bytes).ok()?;
+    let fields = parsed.as_object()?;
+    // The bridge sends exactly one compact struct on its pipe. Reject
+    // duplicate fields, appended output, unknown fields and partial replies.
+    (fields.len() == 5
+        && [
+            "manifest",
+            "bundle_digest",
+            "job_digest",
+            "policy",
+            "permissions",
+        ]
+        .iter()
+        .all(|key| fields.contains_key(*key))
+        && serde_json::to_vec(&parsed).ok()? == bytes)
+        .then_some(parsed)
+}
+
+#[test]
+fn glimmer_training_requires_one_direct_grant() {
+    let packet =
+        br#"{"manifest":"m","bundle_digest":"b","job_digest":"j","policy":{},"permissions":{}}"#;
+    assert!(live_grant(packet).is_some());
+    assert!(live_grant(&[packet.as_slice(), packet.as_slice()].concat()).is_none());
+    assert!(live_grant(&packet[1..]).is_none());
+    assert!(live_grant(br#"{"manifest":"a","manifest":"m","bundle_digest":"b","job_digest":"j","policy":{},"permissions":{}}"#).is_none());
+    assert!(live_grant(SUPERVISED).is_none());
 }
 
 struct Published {
@@ -435,6 +485,10 @@ impl Inputs {
                 .arg(&p.adapter);
         }
         let mut child = cmd
+            .env_remove("MODEL_INFERENCE_CASE_FQN")
+            .env_remove("GLIMMER_TRAINING_CONTEXT")
+            .env_remove("GLIMMER_TRAINING_REFERENCE_DIR")
+            .env_remove("GLIMMER_TRAINING_OUTPUT_DIR")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(fs::File::create_new(self.out.join(format!("{group}.stderr"))).unwrap())
@@ -450,7 +504,7 @@ impl Inputs {
             .unwrap();
         assert!(child.wait().unwrap().success() && bytes.len() <= 65536);
         assert_eq!(file_digest(exe), key("executable_sha256"));
-        let grant: Value = serde_json::from_slice(&bytes).unwrap();
+        let grant = live_grant(&bytes).expect("single canonical producer grant");
         let actual: NativeTrainingJobSpec =
             serde_json::from_slice(&read(&output.join("job.json"))).unwrap();
         let bundle: RolloutInterchangeBundle =
@@ -470,6 +524,14 @@ impl Inputs {
             })
         );
         assert_eq!(grant["permissions"], json!(bundle.permissions));
+        for key in ["policy", "job_digest", "bundle_digest"] {
+            assert_eq!(receipt[key], grant[key]);
+        }
+        assert_eq!(
+            receipt["permission_digest"],
+            grant["permissions"]["permission_digest"]
+        );
+        assert_eq!(receipt["dataset_manifest_digest"], grant["manifest"]);
         assert_eq!(receipt["schema_version"], "devworks.glimmer_bridge.v1");
         assert_eq!(receipt["mode"], "draw");
         assert_eq!(receipt["run_id"], key("job_id"));
