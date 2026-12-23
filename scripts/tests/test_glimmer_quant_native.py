@@ -4,10 +4,12 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+import struct
 import sys
 import tempfile
 import unittest
 from unittest import mock
+from types import SimpleNamespace
 
 import yaml
 
@@ -169,10 +171,63 @@ class NativeQuantTests(unittest.TestCase):
         self.assertEqual(len([k for k in sizes if '/predictor.' in k]), 52)
         self.assertEqual(sizes['schema.current/37.mlp_gate.codes'], 215 * 6656 // 2)
         self.assertEqual(sizes['schema.current/37.down.scales'], 215 * 19968 // 16)
-        self.assertLess(sum(sizes.values()) + 16384, comp.MAX_SCRATCH)
+        self.assertLess(sum(comp.inventory(215).values()) + 16384, comp.MAX_SCRATCH)
         with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
             with self.assertRaises(ValueError):
-                comp.verify_scratch(Path(tmp))
+                comp.verify_scratch(scratch)
+            directory = scratch / 'schema.current'
+            directory.mkdir()
+            path = directory / 'chunks.u32le'
+            row = [206] + [1] * 9
+            encoded = struct.pack('<10I', *row)
+            path.write_bytes(encoded * comp.TEXT_LAYERS)
+            self.assertEqual(comp.chunk_schedule(scratch), row)
+            path.write_bytes(encoded * (comp.TEXT_LAYERS - 1) + struct.pack('<10I', 205, *([1] * 8), 2))
+            with self.assertRaisesRegex(ValueError, 'different layer chunks'):
+                comp.chunk_schedule(scratch)
+            path.write_bytes(struct.pack('<10I', 205, *([1] * 8), 2) * comp.TEXT_LAYERS)
+            with self.assertRaisesRegex(ValueError, 'wrong native prompt/forced schedule'):
+                comp.chunk_schedule(scratch)
+            path.write_bytes(encoded)
+            with self.assertRaisesRegex(ValueError, 'byte length'):
+                comp.chunk_schedule(scratch)
+
+    def test_nvfp4_chunked_reference_scopes_and_restores_schedule(self):
+        calls = []
+
+        class Rows:
+            def __init__(self, n):
+                self.shape = (n, 6656)
+
+            def split(self, lengths, dim):
+                assert dim == 0
+                if isinstance(lengths, int):
+                    lengths = [lengths] * self.shape[0]
+                return [Rows(n) for n in lengths]
+
+        def linear(x, w, b):
+            calls.append(('linear', x.shape[0], w, b))
+            return x
+
+        def rms(x, eps, weight, offset):
+            calls.append(('rms', x.shape[0], eps, weight, offset))
+            return x
+
+        attention = object()
+        module = SimpleNamespace(torch=SimpleNamespace(cat=lambda rows, dim: [x.shape[0] for x in rows]),
+                                 F=SimpleNamespace(linear=linear), rms=rms, causal_attention=attention)
+        chunks = [206] + [1] * 9
+        with self.assertRaisesRegex(ValueError, 'foreign independent'):
+            with ctrl.nvfp4_components.schedule.chunked_reference(module, chunks, 10):
+                self.assertEqual(module.F.linear(Rows(215), 'w', 'b'), chunks)
+                self.assertEqual(module.rms(Rows(10), 1e-5, 'w', 1), [1] * 10)
+                self.assertIsNot(module.causal_attention, attention)
+                module.F.linear(Rows(214), 'w', 'b')
+        self.assertIs(module.F.linear, linear)
+        self.assertIs(module.rms, rms)
+        self.assertIs(module.causal_attention, attention)
+        self.assertEqual(len(calls), 20)
 
     def test_nvfp4_diagnostic_binds_pack_and_all_predictor_rows(self):
         comp = ctrl.nvfp4_components
@@ -184,11 +239,11 @@ class NativeQuantTests(unittest.TestCase):
         scalar_bits = {}
         globals_ = '0000803f' * 2
 
-        def metrics(n, width):
+        def metrics(n, width, actual='b', expected='c'):
             def witness(row):
                 return dict(row=row, col=0, actual=0., expected=0.)
-            return dict(shape=[n, width], actual_sha256='b'*64, expected_sha256='c'*64,
-                        actual_predictor_sha256='b'*64, expected_predictor_sha256='c'*64,
+            return dict(shape=[n, width], actual_sha256=actual*64, expected_sha256=expected*64,
+                        actual_predictor_sha256=actual*64, expected_predictor_sha256=expected*64,
                         mismatched_rows=0, mismatched_values=0, first=None, worst=witness(0),
                         max_abs=0., rmse=0., predictor_errors=[0]*comp.PREDICTORS,
                         predictor_max_abs=[0.]*comp.PREDICTORS, predictor_rmse=[0.]*comp.PREDICTORS,
@@ -198,6 +253,8 @@ class NativeQuantTests(unittest.TestCase):
             scratch = Path(tmp)
             folder = scratch / 'schema.current'
             folder.mkdir()
+            chunks = [206] + [1] * 9
+            (folder / 'chunks.u32le').write_bytes(struct.pack('<10I', *chunks) * comp.TEXT_LAYERS)
             report = dict(schema=comp.SCHEMA, accepted=False, plan_sha256='a'*64,
                           torch='2.11.0+cu130', device_uuid=plan['policy']['cudaDeviceUuid'],
                           peak_allocated_bytes=4, peak_reserved_bytes=8,
@@ -205,11 +262,21 @@ class NativeQuantTests(unittest.TestCase):
                           quant_reference_receipt_sha256='c'*64,
                           sealed={key: 'c'*64 for key in comp.SEALED}, scratch=scratch_hashes,
                           predictors={str(i): metrics(comp.PREDICTORS, comp.TEXT_WIDTH)
-                                      for i in range(comp.TEXT_LAYERS)}, layers={})
+                                      for i in range(comp.TEXT_LAYERS)}, layers={}, chunks=chunks,
+                          chunked_predictors={str(i): {
+                              'native_vs_chunked': metrics(comp.PREDICTORS, comp.TEXT_WIDTH, 'b', 'd'),
+                              'chunked_vs_full': metrics(comp.PREDICTORS, comp.TEXT_WIDTH, 'd', 'c')}
+                              for i in range(comp.TEXT_LAYERS)},
+                          chunked_logits=metrics(comp.PREDICTORS, 202048, 'd', 'c'),
+                          layer0_rms_reductions={})
             for i in comp.LAYERS:
                 layer = dict(observed={key: metrics(comp.ROWS, width) for key, width in comp.WIDTHS.items()},
                              same_input={key: metrics(comp.ROWS, width) for key, width in comp.WIDTHS.items()
-                                         if key != 'input'}, packs={})
+                                         if key != 'input'}, packs={},
+                             same_input_chunked={key: metrics(comp.ROWS, width, 'b', 'd')
+                                                 for key, width in comp.WIDTHS.items() if key != 'input'},
+                             chunk_effect={key: metrics(comp.ROWS, width, 'd', 'c')
+                                           for key, width in comp.WIDTHS.items() if key != 'input'})
                 for name, k in comp.PACKS.items():
                     (folder / f'{i}.{name}.globals').write_bytes(bytes.fromhex(globals_))
                     scalar_bits.update({key: '0000803f' for key in comp.scalar_keys(i, name)})
@@ -217,12 +284,24 @@ class NativeQuantTests(unittest.TestCase):
                                                 scales=metrics(comp.ROWS, k//16),
                                                 same_packed_projection=metrics(comp.ROWS, comp.WIDTHS[name]))
                 report['layers'][str(i)] = layer
+            for _, after, _ in comp.shared.RMS:
+                width = comp.WIDTHS[after]
+                groups = width//128 if after in ('q_norm', 'k_norm') else 1
+                report['layer0_rms_reductions'][after] = {
+                    'native_vs_vendor': metrics(comp.ROWS, width, 'b', 'd'),
+                    'vendor_vs_full': metrics(comp.ROWS, width, 'd', 'c'),
+                    'vendor_mean_mul_vs_full': metrics(comp.ROWS, width, 'e', 'c'),
+                    'vector_vs_full': metrics(comp.ROWS, width, 'f', 'c'),
+                    'mean_factor_effect': metrics(comp.ROWS, groups),
+                    'sum_order_effect': metrics(comp.ROWS, groups),
+                }
             with mock.patch.object(comp, 'case', return_value=frozen), \
                     mock.patch.object(comp, 'scratch_hashes', return_value=scratch_hashes), \
                     mock.patch.object(ctrl.artifact, 'file_digest', return_value='c'*64), \
                     mock.patch.object(ctrl.artifact, 'read_json', return_value={'nvfp4_scalar_bits': scalar_bits}):
                 comp.verify_report(plan, report, 'a'*64, Path('quant'), scratch)
-                for mutation in ('accepted', 'predictor', 'pack_globals', 'pack_projection', 'tap'):
+                for mutation in ('accepted', 'predictor', 'pack_globals', 'pack_projection', 'tap',
+                                 'chunks', 'chunked_predictor', 'chunked_component', 'rms_probe'):
                     changed = deepcopy(report)
                     if mutation == 'accepted':
                         changed['accepted'] = True
@@ -232,8 +311,16 @@ class NativeQuantTests(unittest.TestCase):
                         changed['layers']['37']['packs']['down']['globals'] = '0'*16
                     elif mutation == 'pack_projection':
                         changed['layers']['37']['packs']['down']['same_packed_projection']['actual_sha256'] = 'd'*64
-                    else:
+                    elif mutation == 'tap':
                         changed['layers']['37']['observed']['tap']['expected_predictor_sha256'] = 'd'*64
+                    elif mutation == 'chunks':
+                        changed['chunks'][0] -= 1
+                    elif mutation == 'chunked_predictor':
+                        changed['chunked_predictors']['37']['chunked_vs_full']['expected_sha256'] = '0'*64
+                    elif mutation == 'chunked_component':
+                        changed['layers']['37']['same_input_chunked']['norm']['actual_sha256'] = '0'*64
+                    else:
+                        changed['layer0_rms_reductions']['norm']['vendor_vs_full']['actual_sha256'] = '0'*64
                     with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                         comp.verify_report(plan, changed, 'a'*64, Path('quant'), scratch)
 
