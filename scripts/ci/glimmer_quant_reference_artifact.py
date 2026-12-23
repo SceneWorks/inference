@@ -166,6 +166,19 @@ def verify_native_rows(observed, root, case, key, shape, bf16_root):
     The calling native proof still owns device, source, input and output
     attribution. Recompute limits from the independent rows, never candidate values.
     """
+    if not isinstance(case, dict):
+        raise ValueError("native output must name an exact frozen reference case")
+    matching = [frozen for frozen in cases() if frozen["name"] == case.get("name")]
+    if len(matching) != 1 or fmt.canonical(case) != fmt.canonical(matching[0]):
+        raise ValueError("native output does not match the exact frozen reference case")
+    case, = matching
+    shapes = matrix_shapes(case)
+    if not isinstance(key, str) or key not in shapes:
+        raise ValueError("native output key is not a frozen reference matrix")
+    if (not isinstance(shape, (list, tuple)) or any(type(n) is not int for n in shape)
+            or list(shape) != shapes[key]):
+        raise ValueError("native output shape does not match the frozen reference matrix")
+    shape = shapes[key]
     name = case["name"]
     primary = root / f"{name}.{key}.primary.f32le"
     shadow = root / f"{name}.{key}.shadow.f32le"

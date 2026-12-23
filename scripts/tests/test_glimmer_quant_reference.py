@@ -509,10 +509,12 @@ class QuantFormatMetadataTests(unittest.TestCase):
             (bf16 / "small.logits.bf16.f32le").write_bytes(raw)
             native = Path(directory) / "native.f32le"
             native.write_bytes(raw)
-            self.assertEqual(artifact.verify_native_rows(native, root, case, "logits", shape, bf16)["stable_top_ids"], 2)
-            native.write_bytes(struct.pack("<10f", *([1.,2.,3.,4.,6.] * 2)))
-            with self.assertRaises(ValueError):
-                artifact.verify_native_rows(native, root, case, "logits", shape, bf16)
+            with mock.patch.object(artifact, "cases", return_value=[case]), \
+                    mock.patch.object(artifact, "matrix_shapes", return_value={"logits": shape}):
+                self.assertEqual(artifact.verify_native_rows(native, root, case, "logits", shape, bf16)["stable_top_ids"], 2)
+                native.write_bytes(struct.pack("<10f", *([1.,2.,3.,4.,6.] * 2)))
+                with self.assertRaisesRegex(ValueError, "native row"):
+                    artifact.verify_native_rows(native, root, case, "logits", shape, bf16)
 
             witnesses = formats.operator_expected("int4")
             device = dict(operator_witnesses=witnesses, compute_capability=[12,0])
@@ -549,6 +551,26 @@ class QuantFormatMetadataTests(unittest.TestCase):
                 (root / "foreign").write_bytes(b"unexpected")
                 with self.assertRaisesRegex(ValueError, "unexpected or incomplete"):
                     artifact.verify_directory(root, source, 41, 1, bf16)
+
+    def test_native_rows_reject_unfrozen_case_matrix_key_and_same_byte_count_shape(self):
+        case = next(c for c in artifact.cases() if c["name"] == "image")
+        projection = artifact.matrix_shapes(case)["projection"]
+        self.assertEqual(projection, [2, 6656])
+        altered = deepcopy(case)
+        altered["forced_ids"][0] += 1
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Byte count alone cannot distinguish a single concatenated row
+            # from the two frozen projection rows. Refuse before reading rows
+            # or recomputing the numerical bounds.
+            with mock.patch.object(artifact, "matrix_record") as record:
+                with self.assertRaisesRegex(ValueError, "exact frozen reference case"):
+                    artifact.verify_native_rows(root / "native", root, altered, "projection", projection, root)
+                with self.assertRaisesRegex(ValueError, "not a frozen reference matrix"):
+                    artifact.verify_native_rows(root / "native", root, case, "tap0", projection, root)
+                with self.assertRaisesRegex(ValueError, "shape does not match the frozen reference matrix"):
+                    artifact.verify_native_rows(root / "native", root, case, "projection", [1, 13312], root)
+                record.assert_not_called()
 
 
 if __name__ == "__main__":
