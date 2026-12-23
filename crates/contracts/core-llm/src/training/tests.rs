@@ -1117,6 +1117,27 @@ fn write_test_peft_and_resume(
 }
 
 #[test]
+fn checkpoint_output_pair_requires_two_new_disjoint_paths() {
+    let root = tempfile::tempdir().unwrap();
+    let peft = root.path().join("peft");
+    let resume = root.path().join("resume");
+    ensure_new_checkpoint_dirs(&peft, &resume).unwrap();
+    assert!(!peft.exists() && !resume.exists());
+    assert!(ensure_new_checkpoint_dirs(&peft, &peft.join("resume")).is_err());
+    std::fs::create_dir(&resume).unwrap();
+    assert!(ensure_new_checkpoint_dirs(&peft, &resume).is_err());
+    assert!(!peft.exists());
+    std::fs::remove_dir(&resume).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.path().join("missing"), &resume).unwrap();
+        assert!(ensure_new_checkpoint_dirs(&peft, &resume).is_err());
+        assert!(resume.symlink_metadata().unwrap().is_symlink());
+        assert!(!peft.exists());
+    }
+}
+
+#[test]
 fn resume_refuses_overlapping_or_nested_peft_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let job = sample_job_spec(TrainingBaseFamily::Qwen4Moe);
