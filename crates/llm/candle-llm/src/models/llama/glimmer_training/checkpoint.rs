@@ -137,8 +137,8 @@ impl Trainer {
             step,
             optimizer_step: step,
             metrics,
-            policy_state: self.policy.clone(),
-            rng_state: self.rng.state(),
+            policy_state: self.progress.policy.clone(),
+            rng_state: self.progress.rng.state(),
             optimizer_state_safetensors: bytes,
         };
         let payloads: Vec<_> = self

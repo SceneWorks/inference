@@ -24,6 +24,8 @@ use core_llm::{
 use std::{collections::BTreeMap, path::Path};
 mod checkpoint;
 mod graph;
+mod progress;
+use progress::Progress;
 
 type Pair = ResolvedTrainingTarget<Target>;
 type Params = BTreeMap<String, Var>;
@@ -193,8 +195,7 @@ pub(crate) struct Trainer {
     targets: Vec<Pair>,
     params: Params,
     optimizer: CandleAdamW,
-    rng: TrainingRngCursor,
-    policy: PolicyResumeState,
+    progress: Progress,
     adapter_digest: Option<String>,
     metrics: Option<TrainingMetricsSnapshot>,
     // A failed write to a device Var must never become a publishable step.
@@ -349,8 +350,7 @@ impl Trainer {
             targets,
             params,
             optimizer,
-            rng,
-            policy,
+            progress: Progress::new(rng, policy),
             adapter_digest,
             metrics,
             usable: true,
@@ -359,7 +359,8 @@ impl Trainer {
 
     fn check(&self, stage: &str) -> Result<()> {
         self.cancel.check(stage)?;
-        if !self.usable {
+        if !self.usable || self.progress.rng.step_cursor() != u64::from(self.optimizer.step_count())
+        {
             return Err(invalid(
                 "optimizer commit failed, reload last committed state",
             ));
@@ -378,6 +379,7 @@ impl Trainer {
     fn update(
         &mut self,
         grads: &Gradients,
+        progress: Progress,
         mut metrics: TrainingMetricsSnapshot,
     ) -> Result<TrainingMetricsSnapshot> {
         metrics.validate()?;
@@ -386,14 +388,17 @@ impl Trainer {
         let updated =
             self.optimizer
                 .apply_step_cancellable(&self.params, grads, Some(&self.cancel))?;
-        self.usable = true;
-        self.rng.set_step_cursor(u64::from(updated.optimizer_step));
+        if progress.rng.step_cursor() != u64::from(updated.optimizer_step) {
+            return Err(invalid("Glimmer optimizer and staged RNG disagree"));
+        }
+        self.progress = progress;
         self.adapter_digest = None;
         metrics.grad_norm = updated.grad_norm;
         metrics.tokens_processed = metrics
             .tokens_processed
             .saturating_add(self.metrics.as_ref().map_or(0, |m| m.tokens_processed));
         self.metrics = Some(metrics.clone());
+        self.usable = true;
         Ok(metrics)
     }
 
@@ -403,14 +408,14 @@ impl Trainer {
             return Err(invalid("expected supervised job"));
         };
         let count = self.job.optimizer.grad_accum_steps as usize;
-        let mut rng = self.rng.clone();
+        let mut progress = self.progress.clone();
         let mut grads = Gradients::new();
         let mut loss = 0.;
         let mut tokens = 0;
         with_op_mode(OpMode::Composable, || -> Result<()> {
             for _ in 0..count {
                 self.cancel.check("Glimmer microbatch")?;
-                let idx = rng.next_usize_bound(plan.sequences.len());
+                let idx = progress.rng.next_usize_bound(plan.sequences.len());
                 let batch = shared::supervised::sequence_to_candle_batch(&plan.sequences[idx])?;
                 let (active, mask_sum) =
                     batch.validate_for_model(g::VOCAB_SIZE, Some(self.job.max_seq_len))?;
@@ -428,8 +433,12 @@ impl Trainer {
             }
             Ok(())
         })?;
-        let metrics = self.update(
+        let step = self.optimizer.step_count() + 1;
+        progress.rng.set_step_cursor(u64::from(step));
+        progress.policy.policy_version = format!("supervised-step-{step}");
+        self.update(
             &grads,
+            progress,
             TrainingMetricsSnapshot {
                 loss,
                 mean_reward: None,
@@ -437,12 +446,7 @@ impl Trainer {
                 grad_norm: 0.,
                 tokens_processed: tokens,
             },
-        )?;
-        let step = self.optimizer.step_count();
-        rng.set_step_cursor(u64::from(step));
-        self.rng = rng;
-        self.policy.policy_version = format!("supervised-step-{step}");
-        Ok(metrics)
+        )
     }
 
     pub(crate) fn behavior_policy(&self) -> Result<PolicyIdentity> {
@@ -453,34 +457,41 @@ impl Trainer {
         current_policy(
             &self.job,
             self.optimizer.step_count(),
-            &self.policy.policy_version,
+            &self.progress.policy.policy_version,
             self.adapter_digest.as_deref(),
         )
     }
 
-    /// None means a fully validated flat-reward group. No update, no policy advance.
+    /// Sample one fresh group. None means a validated flat reward. Its
+    /// draws are included in the next accepted update's checkpoint.
     pub(crate) fn grpo_step(
         &mut self,
-        bundle: &RolloutInterchangeBundle,
+        next_group: impl FnOnce(
+            &PolicyIdentity,
+            &mut TrainingRngCursor,
+            u32,
+        ) -> Result<RolloutInterchangeBundle>,
     ) -> Result<Option<TrainingMetricsSnapshot>> {
         let expected = self.behavior_policy()?;
-        let Objective::Grpo { initial, authority } = &self.objective else {
-            return Err(invalid("expected GRPO job"));
-        };
         let config = validate_grpo_job_spec(&self.job)?;
-        let (valid, eligibility) =
-            validate_grpo_job_and_bundle(&self.job, bundle, &expected, authority)?;
+        let (progress, bundle, tokens, eligibility) = self.progress.stage_group(
+            &self.job,
+            &self.objective,
+            &expected,
+            &self.cancel,
+            next_group,
+        )?;
         let GrpoGroupEligibility::Eligible {
             advantages,
             mean_reward,
-            group_id,
             ..
         } = eligibility
         else {
-            self.policy.flat_reward_groups += 1;
+            self.check("Glimmer flat group commit")?;
+            self.progress = progress;
             return Ok(None);
         };
-        let denom = valid.trainable_token_count as f64;
+        let denom = tokens as f64;
         let mut grads = Gradients::new();
         let mut loss = 0.;
         let mut kl = 0.;
@@ -528,25 +539,17 @@ impl Trainer {
             }
             Ok(())
         })?;
-        let next = next_grpo_policy_version(initial, self.optimizer.step_count() + 1);
         let metrics = self.update(
             &grads,
+            progress,
             TrainingMetricsSnapshot {
                 loss,
                 mean_reward: Some(mean_reward),
                 kl_divergence: Some((kl / denom).max(0.)),
                 grad_norm: 0.,
-                tokens_processed: valid.trainable_token_count as u64,
+                tokens_processed: tokens as u64,
             },
         )?;
-        self.policy.policy_version = next;
-        self.policy.accepted_groups += 1;
-        self.policy.last_committed_group_ids = vec![group_id];
-        self.policy.last_committed_episode_ids = bundle
-            .episodes
-            .iter()
-            .map(|e| e.episode_id.clone())
-            .collect();
         Ok(Some(metrics))
     }
 }
