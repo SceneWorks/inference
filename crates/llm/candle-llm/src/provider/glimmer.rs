@@ -123,7 +123,13 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
         .static_kv_bytes(total)
         .checked_add(scratch.checked_mul(4)?)?
         .checked_add(wrapped)?;
-    Some(bytes as u64)
+    // Factors stay resident even as base layers stream. Only the largest
+    // per-projection scratch is live, once per concurrent row.
+    (bytes as u64).checked_add(
+        model
+            .glimmer_lora_workspace_per_row
+            .checked_mul(rows as u64)?,
+    )
 }
 
 impl LlamaProvider {
