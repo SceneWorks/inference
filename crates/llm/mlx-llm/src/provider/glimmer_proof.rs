@@ -721,6 +721,19 @@ fn glimmer_final_rms_rounds_after_scale() {
     assert_eq!(bf(bf(third) * 1.375), 1.5);
 }
 
+#[test]
+fn glimmer_attention_rounds_after_value_product() {
+    // Equal logits yield p=1/3. A single value of 5 puts p*5 on
+    // opposite sides of a BF16 midpoint depending on when p is rounded.
+    let bf = |x| half::bf16::from_f32(x).to_f32();
+    assert_eq!(bf(5. / 3.), 213. / 128.);
+    assert_eq!(bf(5. * bf(1. / 3.)), 214. / 128.);
+    // For this normalized exponent, TF32 and f16 both have 10 fraction bits.
+    let low = half::f16::from_f32(1. / 9.).to_f32();
+    assert_eq!(bf(1.0703125 / 9.), 244. / 2048.);
+    assert_eq!(bf(1.0703125 * low), 243. / 2048.);
+}
+
 /// Check rounding on the proof device before reading any learned weights.
 /// These are exact BF16 bins, independent of the oracle tolerances.
 pub(super) fn verify_rounding() -> crate::Result<()> {
@@ -737,6 +750,31 @@ pub(super) fn verify_rounding() -> crate::Result<()> {
         assert_eq!(to_f32_host(&value)?, vec![expected; value.size()]);
         Ok(())
     };
+    // Exercise both Glimmer ViT head widths and a partial final query
+    // tile on the registered proof device. Uniform scores make the expected
+    // output independent of transcendental approximation.
+    for d in [16, 96] {
+        // The 9-row case also distinguishes FP32 from a TF32 probability
+        // product on NAX. Exercise a full 8-row tile and its 1-row tail.
+        for (n, first, expected) in [(3, 5., 213. / 128.), (9, 1.0703125, 244. / 2048.)] {
+            let shape = [1, 1, n, d];
+            let q = bf(0., &shape)?;
+            let mut v = vec![0f32; (n * d) as usize];
+            v[..d as usize].fill(first);
+            let values = Array::from_slice(&v, &shape).as_dtype(Dtype::Bfloat16)?;
+            let precision = crate::primitives::attention::BidirectionalPrecision::F32PostScale;
+            let scale = (d as f64).powf(-0.5) as f32;
+            let budget = Some((n * n) as usize);
+            check(precision.attend(&q, &q, &values, scale, budget)?, expected)?;
+            let cancel = core_llm::CancelFlag::new();
+            cancel.cancel();
+            let _watch = crate::decode::cancel::watch_prefill(&cancel);
+            assert!(matches!(
+                precision.attend(&q, &q, &values, scale, budget),
+                Err(crate::error::Error::Canceled)
+            ));
+        }
+    }
     let repeated = |width: usize| {
         Array::from_slice(&[1f32, 2., 3., 4.].repeat(width / 4), &[1, width as i32])
             .as_dtype(Dtype::Bfloat16)
