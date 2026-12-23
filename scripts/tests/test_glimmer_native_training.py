@@ -1,5 +1,6 @@
 """Metadata and failure paths only. No model import, staging or child execution."""
 from copy import deepcopy
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -35,12 +36,16 @@ class NativeTrainingTests(unittest.TestCase):
         return document
 
     def test_all_native_modes_bind_complete_inventory_and_exact_readers(self):
-        def item(path):
-            return dict(absolute_lexical_path=dict(display=str(path), os_encoded_hex=str(path).encode().hex()))
+        def item(path, sha=None):
+            packet = dict(display=str(path), os_encoded_hex=str(path).encode().hex())
+            provenance = (dict(kind='same-read-buffer', content_integrity='same-buffer-sha256', sha256=sha)
+                          if sha else dict(kind='successful-reader-binding', content_integrity='not_attested'))
+            return dict(absolute_lexical_path=packet, literal_path=packet.copy(), os_encoding='rust-osstr-encoded',
+                        provenance=provenance)
         reference = ctrl.ROOT / 'reference'
         for backend, policy in (('mlx','mlx-nax'), ('candle-cuda','gpu0')):
             for req in (self.request, dict(self.request, mode='supervised'), self.draw):
-                with self.subTest(backend=backend, mode=req['mode']):
+                with self.subTest(backend=backend, mode=req['mode']), tempfile.TemporaryDirectory() as tmp:
                     doc = self.training_plan(dict(req, backend=backend, policy=policy))
                     staged = ctrl.snapshots.bf16_inventory(doc)
                     self.assertNotIn('build', doc['request'])
@@ -50,16 +55,69 @@ class NativeTrainingTests(unittest.TestCase):
                     root = 'D:/hub/snapshot' if backend == 'candle-cuda' else '/hub/snapshot'
                     shards = [item(root+'/'+name) for name in staged['sha256'] if name.endswith('.safetensors')]
                     self.assertEqual(len(shards), 12)
-                    rows = [dict(role='model-weights', items=shards),
-                            dict(role='tokenizer', items=[item(root+'/tokenizer.json')]),
-                            dict(role='artifact-input', items=[item(root+'/config.json')]),
-                            dict(role='reference', items=[dict(item(reference/'manifest.json'),
-                                 provenance=dict(kind='same-read-buffer',sha256='d'*64))])]
+                    proof = doc['proof']
+                    requirements = proof['input_contract']['requirements']
+                    rows = [dict(reader=r['readers'][0], role=r['role'], items=items) for r, items in zip(
+                        requirements, [shards, [item(root+'/tokenizer.json')],
+                                       [item(root+'/config.json', staged['sha256']['config.json'])],
+                                       [item(reference/'manifest.json', 'd'*64)]], strict=True)]
+                    out = Path(tmp).resolve()
+                    checkpoint = 'resumed' if req['mode'] == 'supervised' else 'step-2'
+                    directory = out/checkpoint/'peft'
+                    adapter = dict(reader=proof['package']+'::primitives::Weights::from_file', role='model-weights',
+                                   items=[item(directory/'adapter_model.safetensors')])
+                    result = {}
+                    if req['mode'] != 'numerical':
+                        directory.mkdir(parents=True)
+                        for name in ctrl.peft.FILES:
+                            (directory/name).write_bytes(name.encode())
+                        result['adapter'] = ctrl.peft.adapter_digest({f:ctrl.digest(directory/f) for f in ctrl.peft.FILES})
+                        rows.insert(1, adapter)
                     def verify(value):
-                        ctrl.verify_readers(doc, dict(actual_inputs=value), root, reference, 'd'*64)
-                    verify(rows)
+                        ctrl.verify_readers(doc, dict(actual_inputs=value), root, reference, 'd'*64, out, result)
+                    text = '\n'.join('MODEL_INFERENCE_INPUT_USED '+proof['fqn']+' '+
+                                     json.dumps(dict(row, schema_version=1, complete=True)) for row in rows)
+                    observed = ctrl.assess_inputs(proof, text)
+                    verify(observed['actual_inputs'])
+                    self.assertEqual(len(observed['actual_inputs']),len(rows))
+                    with self.assertRaises(ValueError):
+                        verify(rows + [adapter])
+                    if req['mode'] != 'numerical':
+                        with patch.dict(result, adapter='sha256:'+'e'*64), self.assertRaises(ValueError):
+                            verify(rows)
+                        for update in (dict(reader='foreign'), dict(role='reference'),
+                                       dict(items=[item(out/'interrupted'/'peft'/'adapter_model.safetensors')]),
+                                       dict(items=[dict(adapter['items'][0], provenance={})]),
+                                       dict(items=[dict(adapter['items'][0], literal_path={})])):
+                            with self.assertRaises(ValueError):
+                                verify([dict(r, **update) if r is adapter else r for r in rows])
+                        with self.assertRaises(ValueError):
+                            verify([r for r in rows if r is not adapter])
+                        extra = directory/'extra'
+                        extra.touch()
+                        with self.assertRaises(ValueError):
+                            verify(rows)
+                        extra.unlink()
+                        for name in ctrl.peft.FILES:
+                            path = directory/name
+                            with path.open('wb') as stream:
+                                stream.truncate((8 << 20) + 1)
+                            with self.assertRaisesRegex(ValueError, 'unsafe serving'):
+                                verify(rows)
+                            path.write_bytes(b'mutated')
+                            with self.assertRaises(ValueError):
+                                verify(rows)
+                            path.unlink()
+                            with self.assertRaises(ValueError):
+                                verify(rows)
+                            path.write_bytes(name.encode())
+                            link = out/name
+                            link.hardlink_to(path)
+                            with self.assertRaises(ValueError):
+                                verify(rows)
+                            link.unlink()
                     with_sidecar = deepcopy(rows)
-                    with_sidecar[2]['items'].append(item(root+'/tokenizer_config.json'))
+                    with_sidecar[-2]['items'].append(item(root+'/tokenizer_config.json'))
                     verify(with_sidecar)
                     for index in range(len(rows)):
                         bad = deepcopy(rows)
@@ -78,6 +136,19 @@ class NativeTrainingTests(unittest.TestCase):
                     rows[-1]['items'][0]['provenance']['sha256'] = '0'*64
                     with self.assertRaisesRegex(ValueError, 'selected manifest'):
                         verify(rows)
+
+    def test_native_failure_phase_never_exposes_child_diagnostics(self):
+        def fail(_):
+            ctrl.phase('reader-binding')
+            raise ValueError('private child output')
+        with patch.object(ctrl.sys, 'argv', ['proof','execute']), patch.dict(ctrl.os.environ, GITHUB_SHA=self.source,
+                MODEL_PROOF_REQUEST=json.dumps(self.request)), patch.object(ctrl,'require_caller'), \
+                patch.object(ctrl,'plan'), patch.object(ctrl,'execute', side_effect=fail), \
+                patch.object(ctrl.sys, 'stderr', new_callable=io.StringIO) as log:
+            with self.assertRaises(SystemExit) as error:
+                ctrl.main()
+        self.assertEqual(str(error.exception),'native training unaccepted (ValueError)')
+        self.assertEqual(log.getvalue(),'native training phase=reader-binding\n')
 
     def test_cold_snapshot_uses_every_sealed_file_and_rejects_plan_drift(self):
         doc = self.training_plan(self.request)
