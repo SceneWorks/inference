@@ -63,11 +63,107 @@ class NativeQuantTests(unittest.TestCase):
                 ctrl.verify_directory(None, doc, None, None, 1, 1)
         workflow = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text())
         publish = [s for s in workflow['jobs']['native']['steps'] if s.get('name', '').startswith('Publish')]
-        self.assertEqual([s['if'] for s in publish], ["needs.plan.outputs.components == 'true'",
-                                                    "needs.plan.outputs.components == 'false'"])
-        self.assertIn('glimmer-w4a8-components-', publish[0]['with']['name'])
-        self.assertEqual(len(publish[0]['with']['path'].splitlines()), 2)
-        self.assertNotIn('rows', publish[0]['with']['path'])
+        self.assertEqual([s['if'] for s in publish], [
+            "needs.plan.outputs.components == 'true' && needs.plan.outputs.nvfp4_components == 'false'",
+            "needs.plan.outputs.components == 'true' && needs.plan.outputs.nvfp4_components == 'true'",
+            "needs.plan.outputs.components == 'false'",
+        ])
+        for step, name in zip(publish[:2], ('glimmer-w4a8-components-', 'glimmer-nvfp4-components-'), strict=True):
+            self.assertIn(name, step['with']['name'])
+            self.assertEqual(len(step['with']['path'].splitlines()), 2)
+            self.assertNotIn('rows', step['with']['path'])
+
+    def test_nvfp4_component_policy_and_bounded_geometry(self):
+        comp = ctrl.nvfp4_components
+        for i in (0, 1):
+            request = dict(self.request, backend='candle-cuda', build='nvfp4', mode='mixed-bf16kv',
+                           policy=f'glimmer-nvfp4-components-gpu{i}-v1')
+            doc = self.document(request)
+            self.assertIs(ctrl.component_controller(request), comp)
+            self.assertEqual(doc['policy'], ctrl.POLICIES[f'glimmer-quant-native-gpu{i}-v1'])
+            for patch in (dict(backend='mlx'), dict(build='int4', mode='w4a8-bf16kv'),
+                          dict(mode='mixed-nvfp4kv'), dict(layer_residency='sequential'),
+                          dict(offload_policy='sequential')):
+                with self.assertRaises(ValueError):
+                    self.document(dict(request, **patch))
+            with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+                ctrl.verify_child(doc, None, None, None, None, None)
+            with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+                ctrl.verify_directory(None, doc, None, None, 1, 1)
+        self.assertIsNone(ctrl.component_controller(self.request))
+        self.assertEqual(comp.case()['position_ids'], list(range(215)))
+        self.assertEqual((len(comp.case()['input_ids']), len(comp.case()['forced_ids'])), (206, 9))
+        sizes = comp.inventory()
+        self.assertEqual(len([k for k in sizes if '/predictor.' in k]), 52)
+        self.assertEqual(sizes['schema.current/37.mlp_gate.codes'], 215 * 6656 // 2)
+        self.assertEqual(sizes['schema.current/37.down.scales'], 215 * 19968 // 16)
+        self.assertLess(sum(sizes.values()) + 16384, comp.MAX_SCRATCH)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                comp.verify_scratch(Path(tmp))
+
+    def test_nvfp4_diagnostic_binds_pack_and_all_predictor_rows(self):
+        comp = ctrl.nvfp4_components
+        request = dict(self.request, backend='candle-cuda', build='nvfp4', mode='mixed-bf16kv',
+                       policy='glimmer-nvfp4-components-gpu1-v1')
+        plan = self.document(request)
+        frozen = comp.case()
+        scratch_hashes = dict(runtime='e'*64)
+        scalar_bits = {}
+        globals_ = '0000803f' * 2
+
+        def metrics(n, width):
+            def witness(row):
+                return dict(row=row, col=0, actual=0., expected=0.)
+            return dict(shape=[n, width], actual_sha256='b'*64, expected_sha256='c'*64,
+                        actual_predictor_sha256='b'*64, expected_predictor_sha256='c'*64,
+                        mismatched_rows=0, mismatched_values=0, first=None, worst=witness(0),
+                        max_abs=0., rmse=0., predictor_errors=[0]*comp.PREDICTORS,
+                        predictor_max_abs=[0.]*comp.PREDICTORS, predictor_rmse=[0.]*comp.PREDICTORS,
+                        predictor_worst=[witness(i) for i in range(n-comp.PREDICTORS, n)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            folder = scratch / 'schema.current'
+            folder.mkdir()
+            report = dict(schema=comp.SCHEMA, accepted=False, plan_sha256='a'*64,
+                          torch='2.11.0+cu130', device_uuid=plan['policy']['cudaDeviceUuid'],
+                          peak_allocated_bytes=4, peak_reserved_bytes=8,
+                          case_sha256=hashlib.sha256(canonical(frozen)).hexdigest(),
+                          quant_reference_receipt_sha256='c'*64,
+                          sealed={key: 'c'*64 for key in comp.SEALED}, scratch=scratch_hashes,
+                          predictors={str(i): metrics(comp.PREDICTORS, comp.TEXT_WIDTH)
+                                      for i in range(comp.TEXT_LAYERS)}, layers={})
+            for i in comp.LAYERS:
+                layer = dict(observed={key: metrics(comp.ROWS, width) for key, width in comp.WIDTHS.items()},
+                             same_input={key: metrics(comp.ROWS, width) for key, width in comp.WIDTHS.items()
+                                         if key != 'input'}, packs={})
+                for name, k in comp.PACKS.items():
+                    (folder / f'{i}.{name}.globals').write_bytes(bytes.fromhex(globals_))
+                    scalar_bits.update({key: '0000803f' for key in comp.scalar_keys(i, name)})
+                    layer['packs'][name] = dict(globals=globals_, codes=metrics(comp.ROWS, k),
+                                                scales=metrics(comp.ROWS, k//16),
+                                                same_packed_projection=metrics(comp.ROWS, comp.WIDTHS[name]))
+                report['layers'][str(i)] = layer
+            with mock.patch.object(comp, 'case', return_value=frozen), \
+                    mock.patch.object(comp, 'scratch_hashes', return_value=scratch_hashes), \
+                    mock.patch.object(ctrl.artifact, 'file_digest', return_value='c'*64), \
+                    mock.patch.object(ctrl.artifact, 'read_json', return_value={'nvfp4_scalar_bits': scalar_bits}):
+                comp.verify_report(plan, report, 'a'*64, Path('quant'), scratch)
+                for mutation in ('accepted', 'predictor', 'pack_globals', 'pack_projection', 'tap'):
+                    changed = deepcopy(report)
+                    if mutation == 'accepted':
+                        changed['accepted'] = True
+                    elif mutation == 'predictor':
+                        del changed['predictors']['51']
+                    elif mutation == 'pack_globals':
+                        changed['layers']['37']['packs']['down']['globals'] = '0'*16
+                    elif mutation == 'pack_projection':
+                        changed['layers']['37']['packs']['down']['same_packed_projection']['actual_sha256'] = 'd'*64
+                    else:
+                        changed['layers']['37']['observed']['tap']['expected_predictor_sha256'] = 'd'*64
+                    with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                        comp.verify_report(plan, changed, 'a'*64, Path('quant'), scratch)
 
     @mock.patch.object(ctrl.artifact, 'file_digest', return_value='c' * 64)
     def test_component_report_binds_both_arms_to_same_teacher(self, _digest):

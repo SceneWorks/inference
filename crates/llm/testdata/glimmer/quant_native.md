@@ -57,3 +57,40 @@ artifact. Neither the native base proof nor the reference artifacts qualify
 adapter, draft or training behavior; those require their separately registered
 device proofs. Native generation across task types, lifecycle, memory and
 performance evidence remain part of the tier qualification.
+
+## NVFP4 schema component diagnostic
+
+The policies `glimmer-nvfp4-components-gpu0-v1` and
+`glimmer-nvfp4-components-gpu1-v1` select the existing explicit manual route
+for the resident Candle CUDA `nvfp4` package with `mixed-bf16kv` only.
+They use the same GPU and host guard as the ordinary native proof. They are
+diagnostic policies and cannot produce an accepted native receipt.
+
+The diagnostic runs the exact frozen schema case (206 prompt tokens, nine
+forced tokens) through the normal provider prefill and one-token decode steps.
+It observes the ten predictor rows from every one of the 52 decoder layers,
+and all component boundaries at layers 0, 1, 3, 13, 25 and 37. Layer 3 is full
+attention without RoPE. The other selected layers use sliding attention and
+RoPE. The native W4A4 MLP projections record the actual E2M1 activation
+nibbles, local E4M3 scale bytes and both global FP32 scalar bit patterns before
+the existing cuBLASLt call. Native W4A16 text projections retain their ordinary
+path. MXFP8 serves the vision tower and has no operation on this text-only case.
+
+The separately guarded independent stage uses the selected official checkpoint,
+unchanged quantized equations and exact frozen primary logits and five taps.
+It compares each native component with the full independent forward and with
+the independent operation using the same observed native input. In addition,
+it compares the exact activation pack and recomputes each W4A4 projection from
+the observed activation planes and independent checkpoint weights. This
+distinguishes activation packing from projection arithmetic and accumulated
+difference across layers. The report includes per-predictor RMSE, maximum
+absolute error, the worst channel and exact row hashes. These observations do
+not change the frozen native proof limits.
+
+The job verifies the exact scratch file inventory, geometry, native multipliers
+and independent reference digests. The diagnostic scratch cap is 420 MiB,
+and the comparison report cap is 4 MiB. The guarded job uploads only the
+sealed plan and compact `glimmer-nvfp4-components-<sha>-<run>-<attempt>`
+diagnostic report, explicitly `accepted=false`. It does not publish activation
+planes or weights. The full ordinary native qualification must independently
+pass all frozen cases against the same limits.
