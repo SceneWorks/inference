@@ -127,10 +127,86 @@ fn reply(
     Ok((out, record))
 }
 
+/// Exercise the published jobs before any device work. Zero steps must fail at
+/// contract validation, without asking for a grant, fetching a draw or loading.
+fn training_contract(engine: DecodeBackend, cases: &Path, output: &Path) -> Result<Value> {
+    use runtime::core_llm::{adapter::SafetensorsDType, training::*, Error};
+    use runtime::llm::glimmer_training;
+
+    glimmer::qualification::require_training(engine)?;
+    let invalid = |name: &str| -> Result<NativeTrainingJobSpec> {
+        let mut job: NativeTrainingJobSpec = serde_json::from_slice(&fs::read(cases.join(name))?)?;
+        job.validate()?;
+        job.base
+            .check_compatible(&TrainingBaseSpec::official_glimmer())?;
+        job.max_steps = 0;
+        Ok(job)
+    };
+    let denied = TrustedRolloutPermissionAuthority::new(|_, _| panic!("unexpected grant lookup"));
+    let dataset = SupervisedDatasetBundle {
+        schema_version: ROLLOUT_INTERCHANGE_SCHEMA_VERSION.into(),
+        producer_repo: String::new(),
+        producer_revision: String::new(),
+        dataset_manifest_digest: String::new(),
+        fixture_digest: String::new(),
+        split: DatasetSplitKind::Training,
+        permissions: DataPermissionBinding {
+            training_authorized: false,
+            derived_data_authorized: false,
+            destination: TrainingDestinationKind::LocalNativeTraining,
+            external_use_approved: false,
+            permission_digest: String::new(),
+            denied_or_quarantined: true,
+        },
+        examples: vec![],
+    };
+    let options = SupervisedJobOptions {
+        peft_output_dir: output.with_extension("peft"),
+        resume_output_dir: output.with_extension("resume"),
+        resume_from: None,
+        checkpoint_every_steps: 1,
+        export_dtype: SafetensorsDType::F32,
+        cancel: TrainingCancelFlag::new(),
+    };
+    let path = output.with_extension("unavailable");
+    let sft = glimmer_training::supervised_job(
+        &path,
+        &invalid("supervised_job.json")?,
+        &dataset,
+        &denied,
+        &options,
+        1,
+    );
+    let grpo = GrpoJobOptions {
+        permission_authority: denied,
+        peft_output_dir: options.peft_output_dir,
+        resume_output_dir: options.resume_output_dir,
+        resume_from: None,
+        checkpoint_every_steps: 1,
+        export_dtype: SafetensorsDType::F32,
+        cancel: TrainingCancelFlag::new(),
+        initial_policy_version: "base".into(),
+    };
+    let update =
+        glimmer_training::grpo_update(&path, &invalid("grpo_job.json")?, &grpo, 1, 1, |_, _, _| {
+            panic!("unexpected live draw")
+        });
+    if !matches!(sft, Err(Error::InvalidRequest(reason)) if reason.contains("max_steps"))
+        || !matches!(update, Err(Error::InvalidRequest(reason)) if reason.contains("max_steps"))
+        || grpo.peft_output_dir.exists()
+        || grpo.resume_output_dir.exists()
+    {
+        return Err("public trainer failed to reject the invalid job before allocation".into());
+    }
+    Ok(
+        json!({"base":TrainingBaseSpec::official_glimmer(), "supervised":"invalid_steps", "grpo":"invalid_steps"}),
+    )
+}
+
 fn main() -> Result<()> {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    let [snapshot, build, adapter, digest, output] = args.as_slice() else {
-        return Err("expected SNAPSHOT BUILD ADAPTER DIGEST OUTPUT".into());
+    let [snapshot, build, adapter, digest, cases, output] = args.as_slice() else {
+        return Err("expected SNAPSHOT BUILD ADAPTER DIGEST CASES OUTPUT".into());
     };
     let root = Path::new(snapshot);
     let package = Package::parse(&serde_json::from_slice(&fs::read(
@@ -140,6 +216,7 @@ fn main() -> Result<()> {
     let (backend, engine) = ("mlx", DecodeBackend::Mlx);
     #[cfg(target_os = "windows")]
     let (backend, engine) = ("candle", DecodeBackend::CandleCuda);
+    let training = training_contract(engine, Path::new(cases), Path::new(output))?;
     let mode = package.select(engine, None)?;
     let mut spec = LoadSpec::dense(snapshot);
     spec.prefix_cache_bytes = Some(1 << 30);
@@ -305,7 +382,7 @@ fn main() -> Result<()> {
     let receipt = json!({"passed":true,"pid":std::process::id(),"provider":d.id,"backend":d.backend,
         "source":{"repository":origin.repository(), "revision":origin.revision()},
         "mode":mode,"family":d.family,"build":base.variant(),"adapter":load.adapter,
-        "load":report,
+        "load":report, "training":training,
         "tokenizer_sha256":glimmer::TOKENIZER_SHA256,"template_sha256":glimmer::TEMPLATE_SHA256,
         "settings":{"reasoning_effort":"low","sampling":"greedy","speculative":"off","max_new_tokens":2048,"prefix_cache_bytes":load.prefix_cache_bytes},
         "call":call,"continuation":continuation});

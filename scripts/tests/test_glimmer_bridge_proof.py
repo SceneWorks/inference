@@ -357,6 +357,7 @@ class BridgeAcceptanceTests(unittest.TestCase):
         permissions = 'sha256:' + hashlib.sha256(f'dw-688/disposable/v1/{scope_digest}'.encode()).hexdigest()
         self.job = dict(frozen, job_id=f'glimmer-{self.run_id}', dataset_digest=scope_digest,
                         producer_revision=producer, max_seq_len=4096)
+        self.job['lora']['alpha_pattern'] = {r'mlp\.gate_proj': 3.0}
         self.rollout = {'schema_version': 'devworks.rollout_interchange.v1', 'producer_repo': 'SceneWorks/DevWorks',
                         'producer_revision': producer, 'split': 'training', 'dataset_manifest_digest': scope_digest,
                         'fixture_digest': 'sha256:'+'d'*64,
@@ -395,6 +396,12 @@ class BridgeAcceptanceTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'complete persisted job'):
                 self.job = dict(original, **{field: original[field] + 1})
                 self.check_job_and_scope()
+
+    def test_integer_override_cannot_replace_serialized_f64(self):
+        self.check_job_and_scope()
+        self.job['lora']['alpha_pattern'] = {r'mlp\.gate_proj': 3}
+        with self.assertRaisesRegex(ValueError, 'complete persisted job'):
+            self.check_job_and_scope()
 
     def test_mutated_dataset_scope_or_witness_bytes_fail(self):
         self.check_job_and_scope()

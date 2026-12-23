@@ -17,6 +17,7 @@ SUPPLEMENT = snapshots.SUPPLEMENT
 DRAFTS = "release/glimmer-draft-manifest.json"
 EVIDENCE = "release/glimmer-evidence.json"
 PEFT = "crates/llm/testdata/glimmer/peft"
+CASES = "crates/llm/testdata/glimmer/training"
 ORIGINS = snapshots.ORIGINS
 BUILDS = ORIGINS | {"mlx_q8", "candle_q8"}
 PROVIDERS = {"mlx": "mlx-llama", "candle": "candle-llama"}
@@ -52,9 +53,10 @@ def files_by_name(rows):
 def inventory(root: Path):
     doc = read(root / EVIDENCE)
     require(set(doc) == {"schema_version", "license", "base_manifest_sha256", "draft_manifest_sha256",
-                         "supplemental_manifest_sha256", "hub_attributes", "publisher_docs", "adapters", "qualifications"}
+                         "supplemental_manifest_sha256", "hub_attributes", "publisher_docs", "adapters", "qualifications", "training_qualifications"}
             and type(doc["schema_version"]) is int and doc["schema_version"] == 1
             and doc["license"] == "Apache-2.0" and isinstance(doc["qualifications"], list)
+            and isinstance(doc["training_qualifications"], list)
             and doc["base_manifest_sha256"] == file_sha(root / OFFICIAL)
             and doc["draft_manifest_sha256"] == file_sha(root / DRAFTS)
             and doc["supplemental_manifest_sha256"] == file_sha(root / SUPPLEMENT) == snapshots.SUPPLEMENT_SHA256,
@@ -73,6 +75,9 @@ def inventory(root: Path):
             and doc["hub_attributes"]["path"] == ".gitattributes", "wrong Glimmer publisher inventory")
     sidecars = files_by_name(supplement["publisher_sidecars"])
     sealed = {name: (root / name).read_bytes() for name in (DRAFTS, SUPPLEMENT, EVIDENCE, PROBE)}
+    from scripts.ci import glimmer_training_contract as training
+    for name in ("supervised_job.json", "grpo_job.json"):
+        sealed[f"{CASES}/{name}"] = training.read_input(f"training/{name}", root)
     for tier, draft in assistants.items():
         expected = builds[tier]["repository"] + "-assistant"
         licenses = files_by_name(draft["license_and_usage_files"])
@@ -146,11 +151,15 @@ def invocation(root, binary, snapshot, build, output):
         require(key == "int4", "unexpected Glimmer consumer tier")
         adapter = str(root / PEFT / key)
         digest = build["adapter"]["digest"]
-    return [str(binary), str(snapshot), key, adapter, digest, str(output)]
+    return [str(binary), str(snapshot), key, adapter, digest, str(root / CASES), str(output)]
 
 
 def verify_model_receipt(model, build, hardware):
+    from scripts.ci import glimmer_training_contract as training
     rows = files_by_name(build["files"])
+    expected = dict(base=training.contract()["base"], supervised="invalid_steps", grpo="invalid_steps")
+    require(json.dumps(model.get("training"), sort_keys=True) == json.dumps(expected, sort_keys=True),
+            "missing release trainer eligibility and refusal proof")
     require(model["passed"] is True and positive(model["pid"])
             and model["provider"] == build["provider"] and model["backend"] == build["backend"]
             and model["source"] == build["source"] and model["mode"] == build["mode"]

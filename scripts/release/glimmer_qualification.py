@@ -45,7 +45,7 @@ def check_revision(sha):
     return source_identity(sha, formats.ROOT)
 
 
-def artifact(link, workflow, prefix, receipt_name, raw=()):
+def artifact(link, workflow, prefix, receipt_name, raw=(), *, receipt_only=False):
     source, run, attempt, aid = (link[k] for k in ("source_sha", "run_id", "run_attempt", "artifact_id"))
     job = actions.api(f"runs/{run}/attempts/{attempt}")
     item = actions.api(f"artifacts/{aid}")
@@ -62,6 +62,9 @@ def artifact(link, workflow, prefix, receipt_name, raw=()):
     require(hashlib.sha256(data).hexdigest() == link["artifact_sha256"], "Actions ZIP digest mismatch")
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         # Only read named entries, never extract a path supplied by the archive.
+        if receipt_only:
+            require(archive.namelist() == [receipt_name] and archive.getinfo(receipt_name).file_size <= 65536,
+                    "unexpected or oversized status archive member")
         include_receipt = raw is None
         if include_receipt:
             # The model proof verifier below checks all mandatory and optional
@@ -281,11 +284,15 @@ def _replay(result, builds, assistants):
 
 def validate(doc, builds, assistants, *, online):
     """The release path always requires memory and grants no offline qualification."""
+    from scripts.release import glimmer_training as training
     result, required = _select_rows(doc, assistants, candidate=False)
     if not online:
+        training.select(doc, result, complete=False)
         return dict.fromkeys(result)
     require(result.keys() == required, f"unqualified Glimmer release, missing {len(required - result.keys())} combinations")
+    trainers = training.select(doc, result, complete=True)
     _replay(result, builds, assistants)
+    training.replay(trainers, result, assistants)
     return result
 
 
@@ -300,14 +307,18 @@ def verify_candidate(expected, path):
             and proposed["qualifications"], "empty Glimmer candidate evidence")
     # Compare JSON types as well as values (true must never stand in for 1).
     def inventory_bytes(value):
-        return json.dumps(value | {"qualifications": []}, sort_keys=True, allow_nan=False)
+        return json.dumps(value | {"qualifications": [], "training_qualifications": []}, sort_keys=True, allow_nan=False)
     require(inventory_bytes(proposed) == inventory_bytes(doc), "candidate changed the sealed Glimmer inventory")
+    from scripts.release import glimmer_training as training
     rows, _ = _select_rows(proposed, assistants, candidate=True)
+    trainers = training.select(proposed, rows, complete=False)
     _replay(rows, builds, assistants)
+    training.replay(trainers, rows, assistants)
     require(repository_identity(expected) == source and path.read_bytes() == data,
             "candidate evidence or source changed during proof replay")
     return {"source": source, "candidate_sha256": hashlib.sha256(data).hexdigest(),
-            "verified_rows": list(rows.values())}
+            "verified_rows": list(rows.values()),
+            **({"verified_training": list(trainers.values())} if trainers else {})}
 
 
 def verify_release(expected):
@@ -316,7 +327,8 @@ def verify_release(expected):
     doc, builds, assistants, _ = inventory(formats.ROOT)
     rows = validate(doc, builds, assistants, online=True)
     require(repository_identity(expected) == source, "release source changed during proof replay")
-    return {"source": source, "verified_combinations": len(rows)}
+    return {"source": source, "verified_combinations": len(rows),
+            "verified_training_backends": sorted(DEVICES)}
 
 
 if __name__ == "__main__":

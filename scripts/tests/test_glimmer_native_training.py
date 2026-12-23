@@ -427,6 +427,7 @@ class NativeTrainingTests(unittest.TestCase):
                 trace=dict(prompt_token_ids=[1],sampled_token_ids=[2],processed_logprobs=[-1.],
                            action_mask=[0,1],policy_identity=policy)
                 receipt=dict(trainable_tokens=2,flat_reward=i==1,bundle_digest=digest(i),mode='draw',run_id='job',
+                             job_digest=digest(7),permission_digest=digest(8),dataset_manifest_digest=digest(9),
                              backend='mlx-llama',device=device,runtime_commit=self.source,policy=policy)
                 witness=dict(scope={},samplers=[dict(trace=trace)]*2,device=device)
                 for name,data in (('receipt',receipt),('witnesses',witness),('job',{}),
@@ -434,6 +435,13 @@ class NativeTrainingTests(unittest.TestCase):
                     (path/(name+'.json')).write_text(json.dumps(data,separators=(',',':')))
             status=ctrl.audit_groups(doc,root,'job',steps)
             self.assertEqual((status['updates'],status['draws'],status['flat_groups']),(2,3,1))
+            self.assertEqual(status['grant']['permission_digest'],digest(8))
+            self.assertEqual(status['commits'][1]['policy_adapter'],status['commits'][0]['adapter'])
+            self.assertEqual(status['commits'][1]['bundles'],[digest(3)])
+            (path/'receipt.json').write_text(json.dumps(dict(receipt,job_digest=digest(8))))
+            with self.assertRaisesRegex(ValueError,'permission scope'):
+                ctrl.audit_groups(doc,root,'job',steps)
+            (path/'receipt.json').write_text(json.dumps(receipt))
             for change in (dict(adapter=digest(4)),dict(draws=2),dict(bundles=[]),dict(bundles=[digest(1)]),dict(flat=0)):
                 with self.assertRaises(ValueError):
                     ctrl.audit_groups(doc,root,'job',[steps[0],dict(steps[1],**change)])
