@@ -958,6 +958,26 @@ impl LlamaProvider {
         } else {
             route.drafts()
         };
+        let adaptive_ceiling = if glimmer.is_some() {
+            let (fitted, limit) = glimmer::fit_decode_route(
+                route,
+                adaptive_ceiling,
+                admitted_prompt,
+                req.max_new_tokens,
+            );
+            if limit < adaptive_ceiling {
+                fallbacks.push(format!(
+                    "Glimmer context limits speculative decoding to {limit} drafts"
+                ));
+                if limit == 0 {
+                    adaptive_plan = None;
+                }
+            }
+            route = fitted;
+            limit
+        } else {
+            adaptive_ceiling
+        };
         let admission_route = match route {
             DecodeRoute::Engine { proposer, drafts } if drafts > 0 => DecodeRoute::Engine {
                 proposer,

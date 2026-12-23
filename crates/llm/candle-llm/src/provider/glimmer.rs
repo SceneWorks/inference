@@ -35,6 +35,34 @@ pub(super) fn validate_snapshot(
     Ok(cfg)
 }
 
+/// The static cache reserves the requested generation plus the whole
+/// speculative overrun. Leave room for the anchor in a local verification
+/// block, and never reject a valid context just to reserve optional drafts.
+pub(super) fn fit_decode_route(
+    route: DecodeRoute,
+    ceiling: u32,
+    prompt: usize,
+    max_new: u32,
+) -> (DecodeRoute, u32) {
+    let DecodeRoute::Engine { proposer, drafts } = route else {
+        return (route, 0);
+    };
+    let spare = g::MAX_POSITION_EMBEDDINGS
+        .saturating_sub(prompt.saturating_add(max_new as usize))
+        .min(GLIMMER_BLOCK - 1);
+    let limit = ceiling.min(spare as u32);
+    if limit == 0 || drafts == 0 {
+        return (DecodeRoute::PLAIN_ENGINE, 0);
+    }
+    (
+        DecodeRoute::Engine {
+            proposer,
+            drafts: drafts.min(limit),
+        },
+        limit,
+    )
+}
+
 /// A conservative upper bound on one live block. Folded GQA clamps the
 /// score tile independently of context. Its mask is built on the host in f32,
 /// then cast; count four f32 score-sized buffers for mask, scores and softmax.

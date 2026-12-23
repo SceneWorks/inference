@@ -11,6 +11,24 @@ fn config() -> ModelConfig {
 }
 
 #[test]
+fn glimmer_keeps_drafts_within_context_and_local_block() {
+    let lookup = |drafts| DecodeRoute::Engine {
+        proposer: ProposerKind::PromptLookup,
+        drafts,
+    };
+    let fit = |room| fit_decode_route(lookup(5), 9, g::MAX_POSITION_EMBEDDINGS - 32 - room, 32);
+    assert_eq!(fit(0), (DecodeRoute::PLAIN_ENGINE, 0));
+    assert_eq!(fit(2), (lookup(2), 2));
+    assert_eq!(fit(7), (lookup(5), 7));
+    assert_eq!(fit(9), (lookup(5), 9));
+    let block = GLIMMER_BLOCK as u32;
+    assert_eq!(
+        fit_decode_route(lookup(block), block, 1, 32),
+        (lookup(block - 1), block - 1)
+    );
+}
+
+#[test]
 fn glimmer_published_layout_and_block_capacity() {
     let cfg = config();
     assert_eq!(cfg.architecture, Architecture::Glimmer);
