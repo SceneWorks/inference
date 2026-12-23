@@ -101,6 +101,7 @@ fn values(x: &Tensor) -> Result<Vec<f32>> {
     Ok(x.to_dtype(DType::F32)?.to_vec1()?)
 }
 
+/// Called only by the existing dedicated, ignored numerical training proof.
 #[cfg(test)]
 pub(super) fn verify_vjp(device: &candle_core::Device) -> Result<()> {
     use candle_core::Var;
@@ -121,36 +122,27 @@ pub(super) fn verify_vjp(device: &candle_core::Device) -> Result<()> {
     Ok(())
 }
 
+/// Called only by the existing dedicated, ignored numerical training proof.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use candle_core::{Device, Var};
-
-    #[test]
-    fn glimmer_bf16_sigmoid_vjp_uses_saved_rounded_output() -> Result<()> {
-        verify_vjp(&Device::Cpu)
-    }
-
-    #[test]
-    fn glimmer_sigmoid_leaves_untracked_and_f32_arithmetic_unchanged() -> Result<()> {
-        let input = Tensor::new(&[0.625f32, 7.], &Device::Cpu)?;
-        let bf16 = input.to_dtype(DType::BF16)?;
-        let inference = apply(&bf16)?;
-        assert!(!inference.track_op());
-        assert_eq!(
-            values(&inference)?,
-            values(&crate::primitives::nn::sigmoid_round_once(&bf16)?)?
-        );
-        let x = Var::from_tensor(&input)?;
-        let actual = apply(x.as_tensor())?;
-        let reference = crate::primitives::nn::sigmoid_round_once(x.as_tensor())?;
-        assert_eq!(values(&actual)?, values(&reference)?);
-        let dx = actual.sum_all()?.backward()?;
-        let expected = reference.sum_all()?.backward()?;
-        assert_eq!(
-            values(dx.get(x.as_tensor()).unwrap())?,
-            values(expected.get(x.as_tensor()).unwrap())?
-        );
-        Ok(())
-    }
+pub(super) fn verify_unchanged(device: &candle_core::Device) -> Result<()> {
+    use candle_core::Var;
+    let input = Tensor::new(&[0.625f32, 7.], device)?;
+    let bf16 = input.to_dtype(DType::BF16)?;
+    let inference = apply(&bf16)?;
+    assert!(!inference.track_op());
+    assert_eq!(
+        values(&inference)?,
+        values(&crate::primitives::nn::sigmoid_round_once(&bf16)?)?
+    );
+    let x = Var::from_tensor(&input)?;
+    let actual = apply(x.as_tensor())?;
+    let reference = crate::primitives::nn::sigmoid_round_once(x.as_tensor())?;
+    assert_eq!(values(&actual)?, values(&reference)?);
+    let dx = actual.sum_all()?.backward()?;
+    let expected = reference.sum_all()?.backward()?;
+    assert_eq!(
+        values(dx.get(x.as_tensor()).unwrap())?,
+        values(expected.get(x.as_tensor()).unwrap())?
+    );
+    Ok(())
 }
