@@ -84,6 +84,9 @@ use crate::primitives::{
 };
 use crate::residency::WeightsSource;
 
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod glimmer_components;
+
 /// Cached decode runs in bf16 (matching the reference engines).
 const COMPUTE_DTYPE: Dtype = Dtype::Bfloat16;
 
@@ -4426,6 +4429,8 @@ impl LlamaLayer {
         capture_gemma4: bool,
     ) -> Result<(Array, Option<Gemma4LayerTrace>)> {
         let (cos, sin) = ropes.get(self.rope_slot);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_components::enter(layer_idx, x);
         let normed = self.block_norm(x, &self.input_ln, self.eps)?;
         let attn = self
             .attn
@@ -4453,7 +4458,10 @@ impl LlamaLayer {
     /// after the multiply so the residual stream remains BF16.
     fn block_norm(&self, x: &Array, weight: &Array, eps: f32) -> Result<Array> {
         if matches!(&self.attn,Attention::Gqa(a) if a.glimmer_gate.is_some()) {
-            Ok(mlx_layers::norm::rms_norm_f32(x, weight, eps)?)
+            let y = mlx_layers::norm::rms_norm_f32(x, weight, eps)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            glimmer_components::norm(x, weight, eps, &y);
+            Ok(y)
         } else {
             rms_norm(x, weight, eps)
         }
@@ -4524,6 +4532,8 @@ impl LlamaLayer {
             Some(s) => multiply(&out, &s.as_dtype(out.dtype())?)?,
             None => out,
         };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_components::exit(&out);
         if let Some(ref mut t) = trace {
             t.layer_output = out.clone();
         }
@@ -4716,6 +4726,8 @@ impl LlamaAttention {
         }
         if self.glimmer_gate.is_some() {
             q = rms_norm_unscaled(&q, self.eps)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            glimmer_components::heads("q_norm", &q);
             q = multiply(
                 q.as_dtype(Dtype::Float32)?,
                 Array::from_f32(glimmer::QK_SCALE_FACTOR as f32),
@@ -4763,6 +4775,8 @@ impl LlamaAttention {
 
         if self.glimmer_gate.is_some() {
             k = rms_norm_unscaled(&k, self.eps)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            glimmer_components::heads("k_norm", &k);
         }
         let k = self.rotate(&k, cos, sin)?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
@@ -5020,6 +5034,8 @@ impl LlamaAttention {
         // GQA-shaped K/V go straight to the fused kernel (native GQA); Gemma-2's score soft-cap forces
         // the eager path. `sdpa_capped` dispatches on `softcap` + head dims.
         let out = sdpa_capped(&q, &k_all, &v_all, self.scale, self.softcap, mask)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_components::attention(&q, &k_all, &v_all, &out);
         self.output(&out, x)
     }
 

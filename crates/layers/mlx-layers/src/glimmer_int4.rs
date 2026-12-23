@@ -95,6 +95,21 @@ pub struct Packed {
     bias: Option<Array>,
 }
 
+/// A manual proof can inspect the *actual* W4A8 GEMM inputs and output.
+/// Nothing is read back in ordinary inference.
+#[cfg(feature = "model-inference-proof")]
+pub type W4A8Observer = fn(&Packed, &Array, &Array, &Array, &Array);
+
+#[cfg(feature = "model-inference-proof")]
+thread_local! {
+    static W4A8_OBSERVER: std::cell::Cell<Option<W4A8Observer>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "model-inference-proof")]
+pub fn observe_w4a8(observer: Option<W4A8Observer>) {
+    W4A8_OBSERVER.with(|slot| slot.set(observer));
+}
+
 impl Packed {
     pub(crate) fn load(
         w: &(impl MlxWeightSource + ?Sized),
@@ -242,7 +257,16 @@ impl Packed {
             y.eval()?;
             parts.push(y);
         }
-        Ok(concatenate_axis(&parts, -1)?)
+        let output = concatenate_axis(&parts, -1)?;
+        #[cfg(feature = "model-inference-proof")]
+        if let Some(s) = &scale {
+            W4A8_OBSERVER.with(|slot| {
+                if let Some(observe) = slot.get() {
+                    observe(self, x, &input, s, &output);
+                }
+            });
+        }
+        Ok(output)
     }
 }
 
