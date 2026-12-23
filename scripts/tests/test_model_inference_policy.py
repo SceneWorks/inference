@@ -43,6 +43,24 @@ def output(value, count=1, devices=('mlx-cpu',), parent=False):
     return text
 
 
+class DedicatedProofCoverage(unittest.TestCase):
+    def test_manual_registry_is_verified_without_extending_generic_selection(self):
+        ordinary = (row(),)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / 'scripts/ci'
+            folder.mkdir(parents=True)
+            self.assertEqual(policy.coverage_rows(root, ordinary), list(ordinary))
+            file = 'glimmer-quant-native-proofs.json'
+            shutil.copyfile(ROOT / 'scripts/ci' / file, folder / file)
+            rows = policy.coverage_rows(root, ordinary)
+            self.assertEqual(len(ordinary), 1)
+            self.assertEqual(rows[1:], json.loads((folder / file).read_bytes())['proofs'])
+            (folder / file).write_text('{}')
+            with self.assertRaises(ValueError):
+                policy.coverage_rows(root, ordinary)
+
+
 class RustPolicyParsing(unittest.TestCase):
     def test_canonical_prefix_keeps_prior_prerequisite_reason(self):
         source = '#[test]\n#[ignore = "' + policy.CANONICAL + '; requires a fixture"]\nfn model_case() { }'

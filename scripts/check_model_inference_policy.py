@@ -1954,6 +1954,16 @@ def workflow_errors(workflow: dict, name: str, root: Path = ROOT, evidence: list
                 errors.append(name + ': model proof execution cannot replace pending dispatches through workflow concurrency')
     return list(dict.fromkeys(errors))
 
+def coverage_rows(root: Path, ordinary: tuple[dict, ...]) -> list[dict]:
+    """Add dedicated manual routes to source coverage only, never to generic selection."""
+    rows = list(ordinary)
+    for name in ('quant-native', 'native-training', 'adapter-native', 'draft-native'):
+        if (root / f'scripts/ci/glimmer-{name}-proofs.json').is_file():
+            controller = importlib.import_module('scripts.ci.glimmer_' + name.replace('-', '_'))
+            rows.extend(controller.registry(root))
+    return rows
+
+
 def check(root: Path = ROOT) -> list[str]:
     import yaml
     registry = root / 'scripts/ci/model-inference-proofs.json'
@@ -1963,13 +1973,7 @@ def check(root: Path = ROOT) -> list[str]:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     try:
-        rows = module.load_registry(registry)
-        # The Glimmer packed provider has a separate explicit manual route.
-        # Include its exact source declarations in ignored-body coverage only;
-        # the generic runner never receives these independently selected rows.
-        if (root / 'scripts/ci/glimmer-quant-native-proofs.json').is_file():
-            from scripts.ci.glimmer_quant_native import registry as glimmer_quant_native_registry
-            rows.extend(glimmer_quant_native_registry(root))
+        rows = coverage_rows(root, module.load_registry(registry))
     except (ValueError, OSError) as error:
         return [str(error)]
     legacy_path = root / 'scripts/ci/ios-selected-captures.json'
