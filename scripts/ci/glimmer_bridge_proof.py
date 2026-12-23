@@ -656,7 +656,8 @@ def build_cuda_capture(document, cargo, devworks, env, diagnostic):
     stdout = diagnostic / 'cuda-build.stdout.jsonl'
     result = run_guarded(command, cwd=devworks, env=dict(env, CUDA_VISIBLE_DEVICES=''), policy=metadata,
                          stdout_path=stdout, stderr_path=diagnostic / 'cuda-build.stderr.log',
-                         event_path=diagnostic / 'cuda-build.events.jsonl', require_gpu_sample=False)
+                         event_path=diagnostic / 'cuda-build.events.jsonl', require_gpu_sample=False,
+                         reap_metadata_descendants=True)
     if result.returncode != 0:
         raise ValueError('standalone CUDA bridge build failed')
     process = asdict(result)

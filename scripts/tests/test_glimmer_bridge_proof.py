@@ -496,6 +496,19 @@ class BridgeAcceptanceTests(unittest.TestCase):
                 with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                     bridge.validate_capture_supervision(process, claim, 'candle-cuda', policy, wddm=dict(wddm, **mutation))
 
+    def test_only_standalone_windows_compilation_reaps_completed_cargo_helpers(self):
+        document = dict(self.document, cuda_build=bridge.cuda_build_plan())
+        with patch.object(bridge, 'run_guarded', side_effect=RuntimeError('unverified Job')) as run:
+            with self.assertRaisesRegex(RuntimeError, 'unverified Job'):
+                bridge.build_cuda_capture(document, 'cargo', self.root, {}, self.diagnostic)
+        args, kwargs = run.call_args
+        self.assertEqual(args[0], ['cargo', *bridge.CUDA_BUILD_CLI])
+        self.assertEqual(kwargs['env']['CUDA_VISIBLE_DEVICES'], '')
+        self.assertEqual(kwargs['policy'].backend, 'windows-cpu')
+        self.assertIs(kwargs['require_gpu_sample'], False)
+        self.assertIs(kwargs['reap_metadata_descendants'], True)
+        self.assertFalse((self.diagnostic / 'cuda-build.json').exists())
+
     def test_standalone_cuda_example_identity_rejects_wrong_artifact_and_changed_binary(self):
         target = self.root / 'target'
         executable = target / 'release' / 'examples' / 'glimmer_bridge.exe'
@@ -644,6 +657,7 @@ class BridgeAcceptanceTests(unittest.TestCase):
             self.assertIs(kwargs['probe'], probe)
             self.assertIs(kwargs['on_spawn'], probe.bind_root)
             self.assertTrue(kwargs['require_gpu_sample'])
+            self.assertFalse(kwargs.get('reap_metadata_descendants', False))
             self.assertTrue(kwargs['retain_owned_completion'])
             self.assertEqual(kwargs['policy'].child_gpu_cap_bytes, 80*bridge.GIB)
             self.assertEqual(kwargs['policy'].gpu_free_reserve_bytes, 6*bridge.GIB)
