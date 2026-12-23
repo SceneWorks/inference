@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       runner: ${{ steps.plan.outputs.runner }}
+      softmax: ${{ steps.plan.outputs.softmax }}
       local_snapshot: ${{ steps.plan.outputs.local_snapshot }}
       components: ${{ steps.plan.outputs.components }}
       component_stem: ${{ steps.plan.outputs.component_stem }}
@@ -60,6 +61,7 @@ jobs:
               print('nvfp4_components=' + str('scripts/ci/glimmer_nvfp4_components.py' in plan['native_files']).lower(), file=output)
               stem = 'glimmer-w8a16-components' if 'scripts/ci/glimmer_w8a16_components.py' in plan['native_files'] else 'glimmer-nvfp4-components'
               print('component_stem=' + stem, file=output)
+              print('softmax=' + str('scripts/ci/glimmer_softmax_components.py' in plan['native_files']).lower(), file=output)
               print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
               print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
           PYTHON
@@ -168,6 +170,13 @@ jobs:
             uv pip install --no-config --only-binary=:all: --require-hashes --python "%PYTHON%" -r .github/requirements/real-weights-huggingface-hub-windows-x64-py312.txt || exit /b 1
           )
           "%PYTHON%" -I scripts\ci\glimmer_quant_native.py --execute --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
+      - name: Publish bounded nonqualifying softmax controls
+        if: success() && needs.plan.outputs.softmax == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-softmax-components-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-quant-native-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
       - name: Publish only the component diagnostic
         id: components
         if: needs.plan.outputs.components == 'true' && needs.plan.outputs.nvfp4_components == 'false'
@@ -189,7 +198,7 @@ jobs:
           if-no-files-found: error
       - name: Publish sealed complete native proof
         id: proof
-        if: needs.plan.outputs.components == 'false'
+        if: needs.plan.outputs.components == 'false' && needs.plan.outputs.softmax == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-quant-native-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}

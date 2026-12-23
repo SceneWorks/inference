@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       runner: ${{ steps.plan.outputs.runner }}
+      softmax: ${{ steps.plan.outputs.softmax }}
       sha256: ${{ steps.plan.outputs.sha256 }}
       image: ${{ steps.plan.outputs.image }}
     steps:
@@ -53,6 +54,7 @@ jobs:
           canonical = (json.dumps(plan, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               print('image=' + str(plan['request']['policy'] == 'glimmer-adapter-native-mlx-nax-cv-validation-image-v1').lower(), file=output)
+              print('softmax=' + str('scripts/ci/glimmer_softmax_components.py' in plan['native_files']).lower(), file=output)
               print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
               print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
           PYTHON
@@ -157,6 +159,13 @@ jobs:
           uv venv --no-config --python "%REVIEWED_PYTHON%" "%VENV%" || exit /b 1
           uv pip install --no-config --only-binary=:all: --require-hashes --python "%PYTHON%" -r .github/requirements/real-weights-huggingface-hub-windows-x64-py312.txt || exit /b 1
           "%PYTHON%" -I scripts\ci\glimmer_adapter_native.py --execute --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
+      - name: Publish bounded nonqualifying softmax controls
+        if: success() && needs.plan.outputs.softmax == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-softmax-components-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-adapter-native-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
       - name: Publish only bounded image diagnostic
         if: success() && needs.plan.outputs.image == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -167,7 +176,7 @@ jobs:
             ${{ runner.temp }}/glimmer-adapter-native-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic.json
           if-no-files-found: error
       - name: Publish sealed complete native proof
-        if: success() && needs.plan.outputs.image == 'false'
+        if: success() && needs.plan.outputs.image == 'false' && needs.plan.outputs.softmax == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-adapter-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
