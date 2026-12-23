@@ -81,7 +81,7 @@ pub(super) fn check_profiles(
             "mlx_q8",
             Variant::MlxQ8,
             dense.len() + affine,
-            70_839_929_720,
+            70_847_131_512,
             66,
         ),
         ("int4", Variant::Int4, int4.len(), 45_778_080_840, 56),
@@ -222,7 +222,7 @@ pub(super) fn check_profiles(
             )
             .unwrap();
             let staged_peak = peak - load + staged_load;
-            assert_eq!(staged_peak, 35_907_296_120);
+            assert_eq!(staged_peak, 35_914_497_912);
             assert!(staged_peak <= 34 << 30);
         }
     }

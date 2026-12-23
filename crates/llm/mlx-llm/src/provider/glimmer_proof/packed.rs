@@ -576,10 +576,10 @@ fn q8_components(
 pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
     use mlx_layers::attention::{AttentionOp, AttnMask};
     let bf = |v: &[f32], shape: &[i32]| Array::from_slice(v, shape).as_dtype(Dtype::Bfloat16);
-    // Codes 0,1 give 1 and 1 + 1/256, identical after early BF16 rounding.
+    // Codes 0,1 give 1 and 1 + 2^-12, identical after BF16 or TF32 rounding.
     let matrix = mlx_layers::QuantizedLinear::from_stored(
         Array::from_slice(&vec![0x100u32; 256 * 128], &[256, 128]),
-        bf(&vec![1. / 256.; 256 * 16], &[256, 16])?,
+        bf(&vec![1. / 4096.; 256 * 16], &[256, 16])?,
         bf(&vec![1.; 256 * 16], &[256, 16])?,
         32,
         8,
@@ -588,10 +588,10 @@ pub(in crate::provider) fn verify_q8_rounding() -> crate::Result<()> {
     )?;
     let mut x = [0.; 512];
     x[..2].copy_from_slice(&[1., -1.]);
-    for rows in [1, 2, 16] {
+    for rows in [1, 2, 128, mlx_layers::glimmer_q8::VECTOR_ROWS as usize + 1] {
         let input = bf(&x.repeat(rows), &[1, rows as i32, 512])?;
         let y = mlx_layers::glimmer_q8::decoder_affine(&matrix, &input)?;
-        assert_eq!(to_f32_host(&y)?, vec![-1. / 256.; rows * 256]);
+        assert_eq!(to_f32_host(&y)?, vec![-1. / 4096.; rows * 256]);
     }
 
     // Two batches with opposite signs. Group zero sees the first key,
