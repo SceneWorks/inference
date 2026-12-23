@@ -45,6 +45,7 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
                        dict(source_sha="main"),
                        dict(download_missing=False), dict(download_missing=1), dict(build="bf16"),
                        dict(mode="native-bf16kv"), dict(build="nvfp4", mode="w4a8-q4kv"),
+                       dict(build="candle_q8", mode="native-bf16kv"), dict(build="mlx_q8", mode="w8a16-bf16kv"),
                        dict(build="mlx_q8", mode="mixed-bf16kv"), dict(mode=[]), dict(build=[]),
                        dict(extra=True), dict(bf16_reference=None),
                        dict(bf16_reference=dict(self.ref, run_id=True)),
@@ -603,6 +604,13 @@ class QuantFormatMetadataTests(unittest.TestCase):
                 formats.verify_q8_documents(build, malformed, receipt, cfg, base, selected)
 
     def test_exact_shape_inventory_and_operator_equation_digests(self):
+        self.assertEqual(formats.MODES["candle_q8"], ("w8a16-bf16kv",))
+        witness, = formats.operator_expected("candle_q8")
+        self.assertEqual(witness["name"], "ggml_q8_0_w8a16")
+        fixture = witness["fixture"]
+        self.assertEqual(fixture["input"][2:5], [127., .125, .5])
+        self.assertEqual(fixture["stored_fp16_scale"], 1025 / 4096)
+        self.assertEqual(fixture["dot"], 15.9375)
         observed = artifact.cases()
         self.assertEqual(sum(artifact.matrix_shapes(c)["logits"][0] for c in observed), 48)
         for c in observed:

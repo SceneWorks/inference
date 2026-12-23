@@ -17,7 +17,7 @@ MODES = {
     "int4": ("w4a8-q4kv", "w4a8-bf16kv", "w4a16-q4kv", "w4a16-bf16kv"),
     "nvfp4": ("mixed-bf16kv", "mixed-nvfp4kv"),
     "mlx_q8": ("native-bf16kv",),
-    "candle_q8": ("native-bf16kv",),
+    "candle_q8": ("w8a16-bf16kv",),
 }
 PAYLOAD = {"int4": 16019885056, "nvfp4": 17401086400, "mlx_q8": 33564436480,
            "candle_q8": 46594820096}
@@ -65,7 +65,7 @@ OPERATOR_WITNESSES = {
     "int4": ("fractional_q4", "vision_affine_q4", "vision_signed_q8", "per_token_int8", "global_q4kv"),
     "nvfp4": ("fp4_e2m1_e4m3", "static_w4a4", "mxfp8_e8m0", "global_nvfp4kv"),
     "mlx_q8": ("mlx_affine_q8",),
-    "candle_q8": ("ggml_q8_0", "ggml_q8_1_activation"),
+    "candle_q8": ("ggml_q8_0_w8a16",),
 }
 
 
@@ -108,11 +108,11 @@ def operator_expected(build):
         "mlx_affine_q8": {"codes": [0, 1, 127, 255], "word_le": 4286513408,
                           "stored_bf16_scale": .25, "stored_bf16_bias": -1.,
                           "values": [-1., -.75, 30.75, 62.75], "k": 64, "dot": 30.75},
-        "ggml_q8_0": {"codes": [-127, -1, 0, 1, 127, 2, -2, 4], "stored_fp16_scale": .25,
-                      "values": [-31.75, -.25, 0., .25, 31.75, .5, -.5, 1.], "k": 32, "dot": 127.},
-        "ggml_q8_1_activation": {"input": [-127., -2.5, -1.5, -.5, 0., .5, 1.5, 2.5, 127.] + [0.] * 23,
-                                  "codes": [-127, -3, -2, -1, 0, 1, 2, 3, 127] + [0] * 23,
-                                  "stored_fp16_scale": 1.},
+        # The zero-code lane forces Q8_1 to round the sub-unit inputs.
+        # Pre-rounding the decoded weights to BF16 would instead yield 15.875.
+        "ggml_q8_0_w8a16": {"codes": [-127, -1, 0, 1, 127, 2, -2, 4], "stored_fp16_scale": 1025 / 4096,
+                            "values": [q * (1025 / 4096) for q in [-127, -1, 0, 1, 127, 2, -2, 4]],
+                            "input": [0., 0., 127., .125, .5] + [0.] * 27, "k": 32, "dot": 15.9375},
     }
     selected = []
     for name in OPERATOR_WITNESSES[build]:

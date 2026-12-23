@@ -63,6 +63,8 @@ class AdapterReferenceTests(unittest.TestCase):
                 fmt.binding(build,"bf16",fmt.FIXTURE_DIGESTS["bf16"],self.manifest)
 
     def test_wrong_pair_mode_coordinate_and_artifact_refused_before_execution(self):
+        with self.assertRaises(ValueError):
+            ctrl.exact_request(self.request("candle_q8", "native-bf16kv"), self.source)
         original=self.request("int4","w4a8-bf16kv")
         for change in (dict(selection="all"),dict(policy="unbounded"),dict(source_sha="main"),dict(download_missing=1),dict(extra=True),
                        dict(mode="mixed-bf16kv"),dict(adapter_origin="bf16",adapter_digest=fmt.FIXTURE_DIGESTS["bf16"]),
@@ -182,7 +184,7 @@ class AdapterReferenceTests(unittest.TestCase):
                 item[matrix] = dict(adapted_bf16_fidelity=values)
             item["logits"]["unadapted_delta"] = {"max_relative_abs": .1}
         with self.assertRaisesRegex(ValueError, "adapted Q8 fidelity") as error:
-            artifact.decisions(self.request("candle_q8"), matrices)
+            artifact.decisions(self.request("candle_q8", "w8a16-bf16kv"), matrices)
         message = str(error.exception)
         self.assertLess(len(message.encode()), 7000)
         self.assertEqual(json.loads(message.split(" failed ")[1]), expected)

@@ -11,7 +11,6 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 import torch
-from torch.nn import functional as F
 
 from scripts.ci import glimmer_adapter_reference_model as peft
 from scripts.ci import glimmer_q8_diagnostic as contract
@@ -20,28 +19,13 @@ from scripts.ci.sensenova_loop_assets import write
 
 
 class WeightOnly(quant.QuantReference):
-    """Override only the 104 stored gate/up projections, keeping the exact Q8_0 decode."""
+    """Observe the selected stored projections in each diagnostic pass."""
 
-    def linear(self, value, name, bias=False):
-        if name not in contract.PACKED:
-            if self.weights[name + ".weight"].dtype != torch.bfloat16:
-                raise ValueError("unexpected packed projection outside the v4 MLP expansions")
-            return super().linear(value, name, bias)
-        if (self.build != "candle_q8" or self.mode != contract.MODE or bias or value.dtype != self.dtype
-                or self.weights[name + ".weight"].dtype != torch.uint8):
-            raise ValueError("invalid Candle v4 projection")
-        n, k = self.dense[name + ".weight"][1]
-        flat = value.reshape(-1, k).float()
-        if not bool(flat.isfinite().all().item()):
-            raise ValueError("nonfinite projection input")
-        output = torch.empty((flat.shape[0], n), device=value.device, dtype=self.dtype)
-        for first in range(0, n, quant.ROW_TILE):
-            rows = slice(first, min(first + quant.ROW_TILE, n))
-            # Widen the original BF16 input exactly. Neither operand is rounded
-            # before FP32 accumulation. Round the primary output once.
-            output[:, rows] = F.linear(flat, self.matrix(name, rows)).to(self.dtype)
-        self.projected.add(name)
-        return output.reshape(*value.shape[:-1], n)
+    def matrix(self, name, rows):
+        result = super().matrix(name, rows)
+        if self.weights[name + ".weight"].dtype == torch.uint8:
+            self.projected.add(name)
+        return result
 
 
 class AdaptedWeightOnly(peft.AdaptedReference, WeightOnly):

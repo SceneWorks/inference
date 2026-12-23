@@ -6,9 +6,34 @@ from unittest.mock import patch
 from scripts.ci import glimmer_reference_history as history
 from scripts.ci import glimmer_adapter_reference as adapters, glimmer_draft_reference as drafts
 from scripts.ci import glimmer_training_reference as training
+from scripts.ci import glimmer_quant_history as quant
 
 
 class ReferenceHistory(unittest.TestCase):
+    def test_mlx_v2_only_exact_unaffected_pair_survives_candle_mode_change(self):
+        self.assertEqual(set(quant.HISTORY[quant.MLX_SOURCE]), {("mlx_q8", "native-bf16kv")})
+        self.assertEqual(set(history.MLX_RUNS), {51296599131})
+        self.assertEqual(quant.HISTORY[quant.MLX_SOURCE]["mlx_q8", "native-bf16kv"][0], 51293074369)
+        for build, current in quant.AUDITED.items():
+            self.assertEqual(quant.formats.digest(quant.oracle.closure(build)[0]), current)
+        files, *_ = drafts.closure("mlx_q8", "bf16")
+        files.pop(history.PATH)
+        self.assertEqual(history.fmt.digest(files), history.MLX_CLOSURE[1])
+        with self.assertRaises(ValueError):
+            drafts.fmt.exact_pair("candle-cuda", "candle_q8", "native-bf16kv", "bf16")
+        drafts.fmt.exact_pair("candle-cuda", "candle_q8", "w8a16-bf16kv", "bf16")
+        ref = dict(source_sha=history.MLX_SOURCE, run_id=51296599131, run_attempt=1,
+                   artifact_id=history.MLX_ARCHIVE[0], artifact_sha256=history.MLX_ARCHIVE[1])
+        target = dict(build="mlx_q8", mode="native-bf16kv", backend="mlx")
+        with patch.object(history, "git", return_value=b""):
+            for change in (dict(artifact_sha256="0"*64), dict(artifact_id=1), dict(run_id=1), dict(run_attempt=2)):
+                with self.assertRaises(ValueError):
+                    history.checked_files("draft", files, ref | change, target, "f"*40)
+            with self.assertRaises(ValueError):
+                history.checked_files("adapter", files, ref, target, "f"*40)
+            with self.assertRaises(ValueError):
+                history.receipt_files("draft", files, history.MLX_SOURCE, 51296599131, 1, target)
+
     def test_all_registered_selections_seal_exact_current_inputs(self):
         self.assertEqual(len(history.RUNS), 20)
         self.assertEqual({key[:2] for key, _ in history.RUNS.values()}, set(history.CLOSURES))
