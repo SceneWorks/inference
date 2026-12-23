@@ -80,6 +80,13 @@ class BridgePlanTests(unittest.TestCase):
                 self.assertEqual(document['cli'], bridge.CLI)
                 self.assertEqual(document['verify_cli'], bridge.VERIFY_CLI)
                 self.assertIsNone(document['verify_policy'].get('cudaDeviceUuid'))
+                self.assertEqual(document['load_policy'], bridge.capture_load_policy(profile))
+                if profile == 'glimmer-bridge-mlx':
+                    self.assertEqual(document['mlx_memory']['cli'], bridge.MEMORY_CLI)
+                    self.assertEqual(document['policy']['childFootprintCapBytes'], 96*bridge.GIB)
+                    self.assertEqual(document['policy']['hostFreeReserveBytes'], 8*bridge.GIB)
+                else:
+                    self.assertIsNone(document['mlx_memory'])
                 self.assertEqual(bridge.sha(document), bridge.sha(self.plan(profile)))
 
     def test_requests_fail_closed_before_any_native_compute(self):
@@ -296,12 +303,18 @@ class BridgeAcceptanceTests(unittest.TestCase):
     def test_raw_capture_and_logs_are_retained_only_on_the_receiver(self):
         document = dict(self.document, route='glimmer-bridge-mlx', source={'revision': '4'*40},
                         model=bridge.pinned_build(json.loads((bridge.ROOT / bridge.MANIFEST).read_bytes())),
-                        policy=bridge.POLICIES['glimmer-bridge-mlx'], toolchain=bridge.TOOLCHAIN)
+                        policy=bridge.POLICIES['glimmer-bridge-mlx'], toolchain=bridge.TOOLCHAIN,
+                        load_policy=bridge.capture_load_policy('glimmer-bridge-mlx'))
         document['verify_policy'] = bridge.verification_policy(document['policy'])
+        document['mlx_memory'] = bridge.mlx_memory_plan(json.loads((bridge.ROOT / bridge.MANIFEST).read_bytes()))
+        header = self.header(document)
+        estimate = bridge.mlx_allocation_estimate(header, document)
         device = dict(backend='mlx', device='metal', compute_capability=None,
                       source='mlx-selected-stream', observations=6)
         self.receipt.update(schema_version='devworks.glimmer_bridge.v1', backend='mlx-llama', device=device,
-                            trainable_tokens=2, attempts=['a','b'], targets=list(range(8)), flat_reward=False)
+                            trainable_tokens=2, attempts=['a','b'], targets=list(range(8)), flat_reward=False,
+                            load_policy=document['load_policy'], settled_prefix_cache_bytes=bridge.GIB,
+                            stream_observation=dict(passes=2,layers_per_pass=52,layers_materialized=104,view_drains=104,vision_encoder_loaded=False))
         self.witnesses['samplers'] = [{'answer':'RAW_DISPOSABLE_ANSWER'}]
         self.put('receipt.json', self.receipt)
         self.put('witnesses.json', self.witnesses)
@@ -316,6 +329,10 @@ class BridgeAcceptanceTests(unittest.TestCase):
                              host_free_at_launch=1, gpu_free_at_launch=None, elapsed_seconds=1,
                              samples=(), admission={})
         def fake_capture(command, *, stdout_path, stderr_path, **kwargs):
+            self.assertEqual(kwargs['static_floor_host_bytes'], estimate['host_estimate_bytes'])
+            self.assertEqual(kwargs['host_estimate_source'], estimate['estimate_source'])
+            self.assertEqual(kwargs['policy'].child_footprint_cap_bytes, 96*bridge.GIB)
+            self.assertEqual(kwargs['policy'].host_free_reserve_bytes, 8*bridge.GIB)
             output = Path(command[-2])
             shutil.copytree(self.output, output)
             stdout_path.write_text('RAW_DISPOSABLE_ANSWER')
@@ -326,7 +343,8 @@ class BridgeAcceptanceTests(unittest.TestCase):
             return dict(command=['cargo', 'verify'], verdict=verdict, verdict_sha256='9'*64,
                         policy_sha256='1'*64, supervision={'pid':1, 'returncode':0, 'elapsed_seconds':1,
                                                           'peak_host_bytes':1, 'peak_gpu_bytes':None})
-        with patch.dict(os.environ, env, clear=True),                 patch.object(bridge.platform, 'system', return_value='Darwin'),                 patch.object(bridge.platform, 'machine', return_value='arm64'),                 patch.object(bridge.shutil, 'disk_usage', return_value=type('Disk', (), {'free':100*bridge.GIB})()),                 patch.object(bridge, 'verified_toolchain', return_value={'binaries':{'cargo':'cargo'}}),                 patch.object(bridge, 'check_source_disk'), patch.object(bridge, 'stage', return_value=self.root),                 patch.object(bridge, 'execution_claim', return_value=nullcontext({'post_execution_verified':True})),                 patch.object(bridge, 'run_guarded', side_effect=fake_capture),                 patch.object(bridge, 'validate_capture_supervision'),                 patch.object(bridge, 'validate_capture', side_effect=lambda output, *args: bridge.capture_inventory(output)),                 patch.object(bridge, 'verify_persisted_capture', side_effect=fake_verifier):
+        with patch.dict(os.environ, env, clear=True),                 patch.object(bridge.platform, 'system', return_value='Darwin'),                 patch.object(bridge.platform, 'machine', return_value='arm64'),                 patch.object(bridge.shutil, 'disk_usage', return_value=type('Disk', (), {'free':100*bridge.GIB})()),                 patch.object(bridge, 'verified_toolchain', return_value={'binaries':{'cargo':'cargo'}}),                 patch.object(bridge, 'check_source_disk'), patch.object(bridge, 'stage', return_value=self.root),                 patch.object(bridge, 'probe_mlx_memory', return_value=estimate), \
+                patch.object(bridge, 'execution_claim', return_value=nullcontext({'post_execution_verified':True})),                 patch.object(bridge, 'run_guarded', side_effect=fake_capture),                 patch.object(bridge, 'validate_capture_supervision'),                 patch.object(bridge, 'validate_capture', side_effect=lambda output, *args: bridge.capture_inventory(output)),                 patch.object(bridge, 'verify_persisted_capture', side_effect=fake_verifier):
             bridge.execute(document, self.root)
         run_id = 'glimmer-bridge-mlx-987-1'
         uploaded = temporary / run_id
@@ -340,8 +358,88 @@ class BridgeAcceptanceTests(unittest.TestCase):
         retained = Path(public['retained_local_capture'])
         self.assertTrue(retained.is_relative_to(target.parent/'campaigns'))
         self.assertEqual(public['capture_files'], bridge.capture_inventory(retained))
+        self.assertEqual(public['admission_estimate'], estimate)
         self.assertIn('RAW_DISPOSABLE_ANSWER', (retained/'witnesses.json').read_text())
         self.assertIn('RAW_DRIVER_LOG', (retained.parent/'diagnostics'/'capture.stderr.log').read_text())
+
+
+    def mlx_document(self):
+        profile = 'glimmer-bridge-mlx'
+        return dict(self.document, route=profile, load_policy=bridge.capture_load_policy(profile),
+                    policy=bridge.POLICIES[profile],
+                    mlx_memory=bridge.mlx_memory_plan(json.loads((bridge.ROOT / bridge.MANIFEST).read_bytes())))
+
+    def header(self, document):
+        return dict(schema_version=bridge.MEMORY_SCHEMA, runtime_commit=document['runtime_sha'],
+                    backend='mlx-llama', required_bytes=7_492_763_096, working_room_bytes=0,
+                    load_policy=document['load_policy'])
+
+    def test_staged_memory_recipe_uses_native_header_and_keeps_live_guard_cap_and_reserve(self):
+        document = self.mlx_document()
+        header = self.header(document)
+        estimate = bridge.mlx_allocation_estimate(header, document)
+        self.assertEqual(estimate['host_estimate_bytes'], 30_959_673_880)
+        self.assertEqual(estimate['host_estimate_bytes'] + document['policy']['hostFreeReserveBytes'], 39_549_608_472)
+        self.assertEqual(document['policy']['childFootprintCapBytes'], 96*bridge.GIB)
+        self.assertEqual(document['policy']['hostFreeReserveBytes'], 8*bridge.GIB)
+        self.assertEqual(document['mlx_memory']['metadata_policy']['childFootprintCapBytes'], 32*bridge.GIB)
+        self.assertEqual(document['mlx_memory']['metadata_policy']['hostFreeReserveBytes'], 8*bridge.GIB)
+        for update in ({'runtime_commit':'b'*40}, {'required_bytes':1}, {'required_bytes':96*bridge.GIB},
+                       {'working_room_bytes':-1}, {'backend':'cpu'}, {'load_policy':bridge.capture_load_policy('glimmer-bridge-cuda')}):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                bridge.mlx_allocation_estimate(dict(header, **update), document)
+
+    def test_memory_probe_runs_header_only_cli_and_validates_actual_packet(self):
+        document = self.mlx_document()
+        header = self.header(document)
+        def fake_metadata(command, *, policy, stdout_path, require_gpu_sample, **kwargs):
+            self.assertEqual(command, ['cargo', *bridge.MEMORY_CLI, str(self.root)])
+            self.assertFalse(require_gpu_sample)
+            self.assertEqual(policy.child_footprint_cap_bytes, 32*bridge.GIB)
+            self.assertEqual(policy.host_free_reserve_bytes, 8*bridge.GIB)
+            stdout_path.write_text(json.dumps(header))
+            return RunResult(pid=1, returncode=0, peak_host_bytes=1, peak_gpu_bytes=None, host_free_at_launch=1,
+                             gpu_free_at_launch=None, elapsed_seconds=1, samples=(), admission={})
+        with patch.object(bridge, 'validate_admission'), patch.object(bridge, 'run_guarded', side_effect=fake_metadata):
+            result = bridge.probe_mlx_memory(document, 'cargo', self.root, self.root, {}, self.diagnostic)
+        self.assertEqual(result, bridge.mlx_allocation_estimate(header, document))
+        self.assertTrue((self.diagnostic/'memory-estimate.json').exists())
+
+    def test_capture_evidence_requires_staged_decoder_vision_and_settled_prefix_budget(self):
+        document = self.mlx_document()
+        stream = dict(passes=3, layers_materialized=156, layers_per_pass=52, view_drains=156, vision_encoder_loaded=False)
+        receipt = dict(load_policy=document['load_policy'], settled_prefix_cache_bytes=bridge.GIB, stream_observation=stream)
+        bridge.validate_load_observation(receipt, receipt, document)
+        for change in ({'stream_observation':None}, {'stream_observation':dict(stream, passes=4)},
+                       {'stream_observation':dict(stream, view_drains=155)}, {'stream_observation':dict(stream, vision_encoder_loaded=True)},
+                       {'settled_prefix_cache_bytes':bridge.GIB+1}, {'load_policy':bridge.capture_load_policy('glimmer-bridge-cuda')}):
+            changed = dict(receipt, **change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bridge.validate_load_observation(changed, changed, document)
+        cuda = dict(document, route='glimmer-bridge-cuda', load_policy=bridge.capture_load_policy('glimmer-bridge-cuda'))
+        resident = dict(load_policy=cuda['load_policy'], settled_prefix_cache_bytes=bridge.GIB, stream_observation=None)
+        bridge.validate_load_observation(resident, resident, cuda)
+        with self.assertRaises(ValueError):
+            bridge.validate_load_observation(dict(resident, stream_observation=stream), resident, cuda)
+
+    def test_mlx_supervision_requires_the_same_admitted_estimate(self):
+        document = self.mlx_document()
+        estimate = bridge.mlx_allocation_estimate(self.header(document), document)
+        path = self.root/'policy.json'
+        path.write_text(json.dumps(document['policy']))
+        policy = load_policy(path)
+        admission = dict(staticFloorHostBytes=estimate['host_estimate_bytes'], hostEstimateBytes=estimate['host_estimate_bytes'],
+                         hostEstimateSource=estimate['estimate_source'])
+        process = dict(returncode=0, admission=admission)
+        claim = dict(post_execution_verified=True)
+        with patch.object(bridge, 'validate_admission'):
+            bridge.validate_capture_supervision(process, claim, 'mlx', policy, estimate)
+            with self.assertRaises(ValueError):
+                bridge.validate_capture_supervision(process, claim, 'mlx', policy)
+            for key in admission:
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    bridge.validate_capture_supervision(dict(process, admission=dict(admission, **{key:'other'})),
+                                                        claim, 'mlx', policy, estimate)
 
 
 if __name__ == '__main__':
