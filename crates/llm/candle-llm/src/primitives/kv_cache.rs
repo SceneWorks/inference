@@ -291,6 +291,13 @@ impl ContiguousKvCache {
         self.layers.get(layer).and_then(|s| s.as_ref())
     }
 
+    /// The absolute append position, including evicted local rows.
+    pub(super) fn layer_offset(&self, layer: usize) -> usize {
+        self.peek(layer).map_or(0, |(k, _)| {
+            k.dims()[SEQ_AXIS] + self.retention[layer].as_ref().map_or(0, |r| r.first)
+        })
+    }
+
     /// Construct a cache pre-populated with per-layer `(keys, values)` — the seam the prefix cache
     /// (story 7256) reuses a shared prefix's KV through. Each entry is `[batch, n_kv_heads, seq,
     /// head_dim]` (keys already-RoPE'd); the cache then reports [`KvCache::offset`] equal to that
@@ -371,13 +378,7 @@ impl KvCache for ContiguousKvCache {
     }
 
     fn offset(&self) -> i32 {
-        self.layers
-            .first()
-            .and_then(|s| s.as_ref())
-            .map(|(k, _)| {
-                (k.dims()[SEQ_AXIS] + self.retention[0].as_ref().map_or(0, |r| r.first)) as i32
-            })
-            .unwrap_or(0)
+        self.layer_offset(0) as i32
     }
 
     fn batch_size(&self) -> i32 {

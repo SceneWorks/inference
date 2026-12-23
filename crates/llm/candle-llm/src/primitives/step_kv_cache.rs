@@ -404,7 +404,7 @@ impl KvCache for StepKvCache {
         values: &Tensor,
     ) -> Result<()> {
         if self.is_glimmer_int4() {
-            glimmer_int4::check_pair(keys, values, self.glimmer_global(layer)?)?;
+            self.check_glimmer_write(layer, Some(first), keys, values)?;
         } else if Self::packed_glimmer_slot(keys, values) {
             return Err(Error::Msg(
                 "cannot restore packed Glimmer KV to a dense cache".into(),
@@ -428,7 +428,7 @@ impl KvCache for StepKvCache {
                     "use append_glimmer_global for packed global KV".into(),
                 ));
             }
-            glimmer_int4::check_pair(keys, values, false)?;
+            self.check_glimmer_write(layer, None, keys, values)?;
         }
         self.append_storage(layer, keys, values)
     }

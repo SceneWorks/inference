@@ -3,7 +3,7 @@
 //! buffer and interleaved FP16 (scale, offset) pairs. The existing cache
 //! owns both buffers so rollbacks, batch compaction and prefix restores
 //! always move complete groups. No dense tail is retained.
-use super::{KvLayout, StepKvCache};
+use super::{Backing, KvLayout, StepKvCache};
 use crate::error::{Error, Result};
 use candle_core::{DType, Tensor};
 use candle_layers::glimmer_int4::{decode_fractional, round_ties_even};
@@ -115,7 +115,6 @@ impl StepKvCache {
                 .as_ref()
                 .ok_or_else(|| Error::Msg("missing Glimmer INT4 prefix layer".into()))?;
             let global = self.glimmer_global(layer)?;
-            check_pair(k, v, global)?;
             let (b, _, rows, _) = k.dims4()?;
             let min_rows = if global {
                 len
@@ -125,6 +124,61 @@ impl StepKvCache {
             if !(min_rows..=len).contains(&rows) || batch.replace(b).is_some_and(|n| n != b) {
                 return Err(Error::Msg("inconsistent Glimmer INT4 prefix".into()));
             }
+            self.check_glimmer_write(layer, Some(len - rows), k, v)?;
+        }
+        Ok(())
+    }
+
+    /// An append starts at this layer's absolute end, which may differ
+    /// from layer zero during a step. A restore seeds a new origin and
+    /// must fit the destination before changing any ring cursor.
+    pub(super) fn check_glimmer_write(
+        &self,
+        layer: usize,
+        restore_first: Option<usize>,
+        k: &Tensor,
+        v: &Tensor,
+    ) -> Result<()> {
+        let global = self.glimmer_global(layer)?;
+        check_pair(k, v, global && restore_first.is_some())?;
+        let (prior, capacity) = match &self.backing {
+            Backing::Growing(cache) => (cache.layer_offset(layer), MAX_POSITION_EMBEDDINGS),
+            Backing::Static(slots) => {
+                let slot = slots[layer]
+                    .as_ref()
+                    .ok_or_else(|| Error::Msg("missing Glimmer KV slot".into()))?;
+                if restore_first.is_some() {
+                    // batch_size() reports zero before the first write. Inspect
+                    // the actual empty buffers, including their device.
+                    let (keys, values) = slot.views(0)?;
+                    for (src, dst) in [(k, keys), (v, values)] {
+                        if src.dims()[..2] != dst.dims()[..2]
+                            || src.dims()[3] != dst.dims()[3]
+                            || src.dtype() != dst.dtype()
+                            || !src.device().same_device(dst.device())
+                        {
+                            return Err(Error::Msg(format!(
+                                "Glimmer prefix does not fit layer {layer}"
+                            )));
+                        }
+                    }
+                }
+                (
+                    slot.layer_offset(0),
+                    slot.capacity().min(MAX_POSITION_EMBEDDINGS),
+                )
+            }
+            Backing::Paged(_) => return Err(Error::Unsupported("paged Glimmer INT4 KV".into())),
+        };
+        if restore_first.is_some_and(|first| prior != 0 || (global && first != 0)) {
+            return Err(Error::Msg("invalid Glimmer prefix origin".into()));
+        }
+        let requested = restore_first.unwrap_or(prior).saturating_add(k.dims()[2]);
+        if requested > capacity {
+            return Err(Error::KvCapacityExceeded {
+                requested,
+                capacity,
+            });
         }
         Ok(())
     }
@@ -147,19 +201,7 @@ impl StepKvCache {
         if !self.glimmer_global(layer)? {
             return Err(Error::Msg("Glimmer local layers require BF16 KV".into()));
         }
-        check_pair(normalized_k, projected_v, false)?;
-        // Check the budget before allocating any packing scratch.
-        let prior = self
-            .layer_kv(layer)?
-            .map_or(0, |(codes, _)| codes.dims()[2]);
-        let capacity = self.kv_capacity().unwrap_or(MAX_POSITION_EMBEDDINGS);
-        let requested = prior.saturating_add(normalized_k.dims()[2]);
-        if requested > capacity {
-            return Err(Error::KvCapacityExceeded {
-                requested,
-                capacity,
-            });
-        }
+        self.check_glimmer_write(layer, None, normalized_k, projected_v)?;
         let (codes, metadata) = pack(normalized_k, projected_v)?;
         let (codes, metadata) = self.append_storage(layer, &codes, &metadata)?;
         Ok(GlimmerPackedKv {
@@ -170,7 +212,7 @@ impl StepKvCache {
     }
 }
 
-pub(super) fn check_pair(k: &Tensor, v: &Tensor, packed: bool) -> Result<()> {
+fn check_pair(k: &Tensor, v: &Tensor, packed: bool) -> Result<()> {
     let (batch, heads, tokens, dim) = k.dims4()?;
     let ((kd, kt), (vd, vt)) = if packed {
         STORAGE
@@ -346,6 +388,82 @@ mod tests {
         assert_eq!(host(&values), vec![-45.; 256]);
         assert!(packed.decode_tile(0..2).is_err());
         assert!(packed.decode_tile(1..1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn long_prefix_checks_target_batch_before_seeding_any_absolute_offset() -> Result<()> {
+        let (cfg, layout) = fixture();
+        let len = SLIDING_WINDOW + 256;
+        let prefix = |batch| -> Result<crate::decode::PrefixEntry> {
+            // Share storage across layers. Each local prefix has a nonzero
+            // starting position after the first eviction from the ring.
+            let local = Tensor::zeros(
+                (batch, KV_HEADS, len - 1, HEAD_DIM),
+                DType::BF16,
+                &Device::Cpu,
+            )?;
+            let codes = Tensor::zeros((batch, KV_HEADS, len, HEAD_DIM), DType::U8, &Device::Cpu)?;
+            let metadata = Tensor::ones(
+                (batch, KV_HEADS, len, KV_METADATA),
+                DType::F16,
+                &Device::Cpu,
+            )?;
+            Ok(crate::decode::PrefixEntry::Kv {
+                layers: (0..NUM_LAYERS)
+                    .map(|i| {
+                        Some(if i % 4 == 3 {
+                            (codes.clone(), metadata.clone())
+                        } else {
+                            (local.clone(), local.clone())
+                        })
+                    })
+                    .collect(),
+                block_draft: None,
+            })
+        };
+        let mut target = StepKvCache::glimmer_int4_preallocated(cfg, &layout, 2, len)?;
+        assert!(target.restore(&prefix(1)?, len).is_err());
+        assert_eq!(target.offset(), 0);
+        target.restore(&prefix(2)?, len)?;
+        assert_eq!(target.offset(), len as i32);
+        assert_eq!(
+            target.layer_kv(51)?.unwrap().0.dims(),
+            &[2, KV_HEADS, len, HEAD_DIM]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_restore_and_append_stop_at_absolute_position_limit() -> Result<()> {
+        let (cfg, layout) = fixture();
+        let mut cache = StepKvCache::glimmer_int4_growing(cfg, &layout)?;
+        let retained = SLIDING_WINDOW - 1;
+        let tail = Tensor::zeros((1, KV_HEADS, retained, HEAD_DIM), DType::BF16, &Device::Cpu)?;
+        let one = tail.narrow(2, 0, 1)?;
+        let limit = MAX_POSITION_EMBEDDINGS;
+        for first in [limit - retained + 1, usize::MAX] {
+            assert!(cache.restore_layer(0, first, &tail, &tail).is_err());
+            assert_eq!(cache.offset(), 0);
+        }
+        for layer in [0, 1] {
+            cache.restore_layer(layer, limit - retained - 1, &tail, &tail)?;
+            cache.update(layer, &one, &one)?;
+            assert_eq!(cache.offset(), limit as i32);
+            assert!(
+                matches!(cache.update(layer,&one,&one),Err(Error::KvCapacityExceeded{requested,capacity}) if requested==limit+1 && capacity==limit)
+            );
+            assert_eq!(cache.offset(), limit as i32);
+        }
+        cache.rollback_to((limit - 1) as i32)?;
+        cache.update(0, &one, &one)?;
+        assert_eq!(cache.offset(), limit as i32);
+        let mut bounded = StepKvCache::glimmer_int4_preallocated(cfg, &layout, 1, 1)?;
+        assert!(bounded.restore_layer(0, 0, &tail, &tail).is_err());
+        assert_eq!(bounded.offset(), 0);
+        bounded.update(0, &one, &one)?;
+        assert!(bounded.update(0, &one, &one).is_err());
+        assert_eq!(bounded.offset(), 1);
         Ok(())
     }
 
