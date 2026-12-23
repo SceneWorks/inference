@@ -52,6 +52,12 @@ impl TrainingCancelFlag {
         }
     }
 
+    /// Share this job's cancellation signal with the ordinary model loader.
+    /// Install it for the duration of loading via [`crate::install_load_cancel`].
+    pub fn as_load_cancel(&self) -> crate::CancelFlag {
+        crate::CancelFlag::from_arc(Arc::clone(&self.cancelled))
+    }
+
     /// Signal cooperative cancellation to any running job holding a clone of this flag.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
@@ -1398,6 +1404,20 @@ mod tests {
         );
         let core_err: crate::Error = err.into();
         assert!(matches!(core_err, crate::Error::Canceled));
+    }
+
+    #[test]
+    fn training_and_loading_share_the_same_cancel_signal() {
+        let flag = TrainingCancelFlag::new();
+        let loader = flag.as_load_cancel();
+        assert!(Arc::ptr_eq(loader.as_arc(), &flag.cancelled));
+        let _guard = crate::install_load_cancel(Some(loader));
+        crate::check_load_canceled().unwrap();
+        flag.cancel();
+        assert!(matches!(
+            crate::check_load_canceled(),
+            Err(crate::Error::Canceled)
+        ));
     }
 
     #[test]

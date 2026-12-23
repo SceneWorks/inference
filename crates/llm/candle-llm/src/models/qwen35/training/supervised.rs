@@ -20,8 +20,8 @@ use core_llm::training::{
     write_peft_adapter, AdamWMomentEntry, CommittedResumeReceipt, NativeTrainingJobSpec,
     OptimizerSpec, PeftExportConfig, PeftExportReceipt, PolicyResumeState, ResumeWriteInput,
     RngResumeState, SupervisedDatasetBundle, SupervisedJobOptions, SupervisedJobPlan,
-    SupervisedJobReport, SupervisedJobStatus, SupervisedStepRecord, TrainingContractError,
-    TrainingMetricsSnapshot, TrainingRngCursor, ValidatedSupervisedSequence,
+    SupervisedJobReport, SupervisedJobStatus, SupervisedStepRecord, TrainingCancelFlag,
+    TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor, ValidatedSupervisedSequence,
     RESUME_OPTIMIZER_FILENAME,
 };
 
@@ -81,6 +81,15 @@ impl CandleAdamW {
         spec: OptimizerSpec,
         device: &Device,
     ) -> TrainingResult<Self> {
+        Self::from_shapes_cancellable(shapes, spec, device, None)
+    }
+
+    pub(crate) fn from_shapes_cancellable(
+        shapes: &BTreeMap<String, Vec<usize>>,
+        spec: OptimizerSpec,
+        device: &Device,
+        cancel: Option<&TrainingCancelFlag>,
+    ) -> TrainingResult<Self> {
         spec.validate()?;
         if shapes.is_empty() {
             return Err(QwenTrainingError::InvalidBatch {
@@ -90,6 +99,9 @@ impl CandleAdamW {
         let mut m = BTreeMap::new();
         let mut v = BTreeMap::new();
         for (key, shape) in shapes {
+            if let Some(flag) = cancel {
+                flag.check("AdamW initialize")?;
+            }
             m.insert(
                 key.clone(),
                 Tensor::zeros(shape.as_slice(), DType::F32, device)?.detach(),
@@ -141,6 +153,15 @@ impl CandleAdamW {
         params: &BTreeMap<String, Var>,
         grads: &BTreeMap<String, Tensor>,
     ) -> TrainingResult<CandleAdamWStepOutcome> {
+        self.apply_step_cancellable(params, grads, None)
+    }
+
+    pub(crate) fn apply_step_cancellable(
+        &mut self,
+        params: &BTreeMap<String, Var>,
+        grads: &BTreeMap<String, Tensor>,
+        cancel: Option<&TrainingCancelFlag>,
+    ) -> TrainingResult<CandleAdamWStepOutcome> {
         if params.len() != self.m.len() || grads.len() != self.m.len() {
             return Err(QwenTrainingError::InvalidBatch {
                 reason: format!(
@@ -154,6 +175,9 @@ impl CandleAdamW {
 
         let mut total_sq = 0.0f64;
         for (key, var) in params {
+            if let Some(flag) = cancel {
+                flag.check("AdamW staging")?;
+            }
             let g = grads
                 .get(key)
                 .ok_or_else(|| QwenTrainingError::InvalidBatch {
@@ -217,6 +241,9 @@ impl CandleAdamW {
         let mut next_v = BTreeMap::new();
 
         for (key, var) in params {
+            if let Some(flag) = cancel {
+                flag.check("AdamW staging")?;
+            }
             let m_prev = self
                 .m
                 .get(key)
@@ -274,6 +301,10 @@ impl CandleAdamW {
             next_v.insert(key.clone(), v_new);
         }
 
+        // Never observe cancellation between updates of individual parameters.
+        if let Some(flag) = cancel {
+            flag.check("AdamW commit")?;
+        }
         for (var, p_new) in staged_updates {
             var.set(&p_new)?;
         }
@@ -292,7 +323,7 @@ impl CandleAdamW {
 
     /// Serialize F32 AdamW moments into deterministic `optimizer_state.safetensors` bytes.
     pub fn to_safetensors_bytes(&self) -> TrainingResult<Vec<u8>> {
-        let entries = self.collect_moment_entries()?;
+        let entries = self.collect_moment_entries(None)?;
         Ok(encode_adamw_state_safetensors(self.step, &entries)?)
     }
 
@@ -303,7 +334,6 @@ impl CandleAdamW {
         &self,
         lora: &QwenTrainableLora,
     ) -> TrainingResult<Vec<u8>> {
-        let entries = self.collect_moment_entries()?;
         let mut master_params = BTreeMap::new();
         for (target, (key_a, key_b)) in lora.targets().iter().zip(lora.peft_keys()) {
             for (key, var) in [(key_a, &target.lora_a), (key_b, &target.lora_b)] {
@@ -316,16 +346,31 @@ impl CandleAdamW {
                 master_params.insert(key, vals);
             }
         }
+        self.encode_with_master_map(&master_params, None)
+    }
+
+    pub(crate) fn encode_with_master_map(
+        &self,
+        master_params: &MasterParamMap,
+        cancel: Option<&TrainingCancelFlag>,
+    ) -> TrainingResult<Vec<u8>> {
+        let entries = self.collect_moment_entries(cancel)?;
         Ok(encode_adamw_state_with_master_params_safetensors(
             self.step,
             &entries,
-            Some(&master_params),
+            Some(master_params),
         )?)
     }
 
-    fn collect_moment_entries(&self) -> TrainingResult<Vec<AdamWMomentEntry>> {
+    fn collect_moment_entries(
+        &self,
+        cancel: Option<&TrainingCancelFlag>,
+    ) -> TrainingResult<Vec<AdamWMomentEntry>> {
         let mut entries = Vec::with_capacity(self.m.len());
         for (key, m_tensor) in &self.m {
+            if let Some(flag) = cancel {
+                flag.check("AdamW export")?;
+            }
             let v_tensor = self
                 .v
                 .get(key)
@@ -391,6 +436,7 @@ impl CandleAdamW {
             device,
             bytes,
             expected_step,
+            None,
         )
     }
 
@@ -408,22 +454,27 @@ impl CandleAdamW {
             device,
             bytes,
             expected_step,
+            None,
         )?;
         Ok(opt)
     }
 
-    fn from_safetensors_bytes_with_shapes_and_master(
+    pub(crate) fn from_safetensors_bytes_with_shapes_and_master(
         expected_shapes: &BTreeMap<String, Vec<usize>>,
         spec: OptimizerSpec,
         device: &Device,
         bytes: &[u8],
         expected_step: u32,
+        cancel: Option<&TrainingCancelFlag>,
     ) -> TrainingResult<(Self, Option<MasterParamMap>)> {
         spec.validate()?;
         let decoded = decode_adamw_state_safetensors(bytes, expected_shapes, Some(expected_step))?;
         let mut m = BTreeMap::new();
         let mut v = BTreeMap::new();
         for (key, moment) in decoded.moments {
+            if let Some(flag) = cancel {
+                flag.check("AdamW restore")?;
+            }
             let m_t = Tensor::from_vec(moment.m, moment.shape.as_slice(), device)?.detach();
             let v_t = Tensor::from_vec(moment.v, moment.shape.as_slice(), device)?.detach();
             m.insert(key.clone(), m_t);
@@ -1049,7 +1100,9 @@ fn compute_frozen_base_digest(model: &Qwen35Model) -> TrainingResult<String> {
     Ok(format!("sha256:{hex}"))
 }
 
-fn sequence_to_candle_batch(seq: &ValidatedSupervisedSequence) -> TrainingResult<TrainingBatch> {
+pub(crate) fn sequence_to_candle_batch(
+    seq: &ValidatedSupervisedSequence,
+) -> TrainingResult<TrainingBatch> {
     let mask_f32: Vec<f32> = seq
         .loss_mask
         .iter()
