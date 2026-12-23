@@ -80,6 +80,11 @@ fn experiment(model: &CausalLm, run: impl Fn(&'static str)) -> serde_json::Value
     // Only the ignored proof test creates and uses this model. All clones
     // share the freshly constructed handle and no other work runs on it.
     let dev = model.device().as_cuda_device().unwrap();
+    assert_eq!(
+        dev.matmul_workspace_bytes(),
+        0,
+        "historical A/B/A requires the original unbound matmul handle"
+    );
     let stream = dev.cuda_stream();
     stream.context().bind_to_thread().unwrap();
     assert!(proof_pool::snapshot(stream.context().ordinal())

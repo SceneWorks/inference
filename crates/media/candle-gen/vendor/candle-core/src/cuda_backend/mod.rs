@@ -20,6 +20,7 @@ mod error;
 mod im2col_launch;
 pub mod proof_pool;
 mod utils;
+mod workspace;
 pub use device::{CudaDevice, CudaH2dStagingSink, DeviceId};
 pub use error::{CudaError, WrapErr};
 pub use utils::{Map1, Map1Any, Map2, Map2Any, Map2InPlace, Map3, S};
@@ -2265,17 +2266,26 @@ impl BackendStorage for CudaStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
-        proof_pool::bind_cublas_workspace(&self.device.cuda_stream(), &self.device.blas)?;
         let elem_count = b * m * n;
         let dev = &self.device;
+        // A single cuBLAS call can enqueue several kernels using the same
+        // workspace. Serialize dispatch across clones, then stream order
+        // protects reuse without a device synchronization per GEMM.
+        let guard;
+        let blas = if let Some(workspace) = &dev.matmul {
+            guard = workspace.lock()?;
+            &*guard
+        } else {
+            proof_pool::bind_cublas_workspace(&dev.cuda_stream(), &dev.blas)?;
+            dev.blas.as_ref()
+        };
         let slice = match (&self.slice, &rhs.slice) {
             (CudaStorageSlice::BF16(lhs), CudaStorageSlice::BF16(rhs)) => {
                 let lhs = &lhs.slice(lhs_l.start_offset()..);
                 let rhs = &rhs.slice(rhs_l.start_offset()..);
                 let cfg = gemm_config(bf16::ONE, bf16::ZERO, (b, m, n, k), lhs_l, rhs_l)?;
                 let mut out = unsafe { dev.alloc::<bf16>(elem_count)? };
-                unsafe { gemm_strided_batched_bf16(&self.device.blas, cfg, rhs, lhs, &mut out) }
-                    .w()?;
+                unsafe { gemm_strided_batched_bf16(blas, cfg, rhs, lhs, &mut out) }.w()?;
                 CudaStorageSlice::BF16(out)
             }
             (CudaStorageSlice::F16(lhs), CudaStorageSlice::F16(rhs)) => {
@@ -2283,8 +2293,7 @@ impl BackendStorage for CudaStorage {
                 let rhs = &rhs.slice(rhs_l.start_offset()..);
                 let cfg = gemm_config(f16::ONE, f16::ZERO, (b, m, n, k), lhs_l, rhs_l)?;
                 let mut out = unsafe { dev.alloc::<f16>(elem_count)? };
-                unsafe { gemm_strided_batched_f16(&self.device.blas, cfg, rhs, lhs, &mut out) }
-                    .w()?;
+                unsafe { gemm_strided_batched_f16(blas, cfg, rhs, lhs, &mut out) }.w()?;
                 CudaStorageSlice::F16(out)
             }
             (CudaStorageSlice::F32(lhs), CudaStorageSlice::F32(rhs)) => {
@@ -2292,8 +2301,7 @@ impl BackendStorage for CudaStorage {
                 let rhs = &rhs.slice(rhs_l.start_offset()..);
                 let cfg = gemm_config(1., 0., (b, m, n, k), lhs_l, rhs_l)?;
                 let mut out = unsafe { dev.alloc::<f32>(elem_count)? };
-                unsafe { gemm_strided_batched_f32(&self.device.blas, cfg, rhs, lhs, &mut out) }
-                    .w()?;
+                unsafe { gemm_strided_batched_f32(blas, cfg, rhs, lhs, &mut out) }.w()?;
                 CudaStorageSlice::F32(out)
             }
             (CudaStorageSlice::F64(lhs), CudaStorageSlice::F64(rhs)) => {
@@ -2301,12 +2309,7 @@ impl BackendStorage for CudaStorage {
                 let rhs = &rhs.slice(rhs_l.start_offset()..);
                 let cfg = gemm_config(1., 0., (b, m, n, k), lhs_l, rhs_l)?;
                 let mut out = unsafe { dev.alloc::<f64>(elem_count)? };
-                unsafe {
-                    self.device
-                        .blas
-                        .gemm_strided_batched(cfg, rhs, lhs, &mut out)
-                }
-                .w()?;
+                unsafe { blas.gemm_strided_batched(cfg, rhs, lhs, &mut out) }.w()?;
                 CudaStorageSlice::F64(out)
             }
             _ => Err(CudaError::InternalError("dtype mismatch in matmul op"))?,

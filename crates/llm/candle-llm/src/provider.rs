@@ -2452,11 +2452,11 @@ impl LlamaProvider {
         spec: &LoadSpec,
         validated_adapter: Option<ValidatedAdapter>,
         cuda_graphs: bool,
-        devices: Vec<Device>,
+        mut devices: Vec<Device>,
         packed: Option<&std::sync::Arc<PackedGlimmer>>,
         selected: Option<GlimmerMode>,
     ) -> CoreResult<Self> {
-        let device = devices[0].clone();
+        let mut device = devices[0].clone();
         let tp2 = devices.len() == 2;
         let source_path = spec.source_path();
         // NVFP4 (sc-24135): the capability floor is settled first — before the accelerator gate,
@@ -2678,6 +2678,13 @@ impl LlamaProvider {
             Some(Quantize::Q8) => Some(ProjectionFormat::from(QuantSpec::q8())),
             Some(Quantize::Nvfp4) => nvfp4,
         };
+        // Price the workspace before allocating it. Only the load-failure
+        // fence still has the original device on the same stream. Every
+        // model tensor (including staged layers) inherits the private handle.
+        if selected == Some(GlimmerMode::CandleQ8W8A16) {
+            crate::device::install_w8a16_workspace(&mut device).map_err(to_core)?;
+            devices[0] = device.clone();
+        }
         let mut provider = if crate::gguf::is_gguf_file_path(source_path) {
             Self::load_gguf(
                 source_path,
@@ -4171,6 +4178,17 @@ impl LlamaProvider {
         #[cfg(feature = "cuda")]
         if device.is_cuda() && core_llm::glimmer::Config::recognizes(&cfg_value) {
             crate::device::require_glimmer_math(device).map_err(to_core)?;
+            if packed.is_some_and(|p| p.plan.mode() == GlimmerMode::CandleQ8W8A16)
+                && device
+                    .as_cuda_device()
+                    .map_err(CoreError::backend)?
+                    .matmul_workspace_bytes()
+                    != crate::device::W8A16_WORKSPACE_BYTES
+            {
+                return Err(CoreError::Unsupported(
+                    "missing Glimmer W8A16 workspace".into(),
+                ));
+            }
         }
         let (glimmer_config, glimmer_base) = if let Some(source) = packed {
             source.plan.base().ensure_unchanged()?;
