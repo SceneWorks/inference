@@ -1260,7 +1260,12 @@ fn glimmer_packed_native_provider() {
             #[cfg(feature = "model-inference-proof")]
             if diagnostic {
                 for candidate in [false, true] {
-                    crate::models::llama::glimmer_components::run(&case.name, candidate, run);
+                    crate::models::llama::glimmer_components::run(
+                        &proof.output,
+                        &case.name,
+                        candidate,
+                        run,
+                    );
                 }
                 continue;
             }
@@ -1284,10 +1289,8 @@ fn glimmer_packed_native_provider() {
         if let Some(generation) = generation {
             proof.finish(runtime, generation).unwrap();
         } else {
-            let out =
-                std::path::PathBuf::from(std::env::var_os("GLIMMER_QUANT_NATIVE_OUTPUT").unwrap());
             std::fs::write(
-                out.join("runtime.json"),
+                proof.output.join("runtime.json"),
                 serde_json::to_vec(&runtime).unwrap(),
             )
             .unwrap();

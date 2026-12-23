@@ -59,7 +59,7 @@ pub struct NativeProof {
     pub request: Value,
     pub model_path: PathBuf,
     pub reference: Reference,
-    output: PathBuf,
+    pub(crate) output: PathBuf,
     plan_sha256: String,
     reference_sha256: String,
     bf16_sha256: String,

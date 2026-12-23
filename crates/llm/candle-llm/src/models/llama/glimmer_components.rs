@@ -18,11 +18,10 @@ thread_local! {
     static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
 }
 
-pub(crate) fn run(name: &str, candidate: bool, forward: impl FnOnce()) {
+pub(crate) fn run(output: &std::path::Path, name: &str, candidate: bool, forward: impl FnOnce()) {
     assert!(matches!(name, "short" | "tool" | "image"));
     let arm = if candidate { "rsqrt" } else { "current" };
-    let root = PathBuf::from(std::env::var_os("GLIMMER_QUANT_NATIVE_OUTPUT").unwrap())
-        .join(format!("{name}.{arm}"));
+    let root = output.join(format!("{name}.{arm}"));
     std::fs::create_dir(&root).unwrap();
     TRACE.with(|slot| {
         assert!(slot
