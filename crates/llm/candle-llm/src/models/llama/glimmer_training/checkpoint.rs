@@ -46,6 +46,39 @@ fn check_masters(peft: &[u8], shapes: &Shapes, masters: &MasterParamMap) -> Resu
     Ok(())
 }
 
+// Once PEFT publishing begins, finish the matching resume before observing
+// cooperative cancellation. A cancelled return must never strand an adapter
+// that occupies the destination of the caller's next retry.
+fn publish_pair<P, R>(
+    peft: &Path,
+    resume: &Path,
+    cancel: &TrainingCancelFlag,
+    write_peft: impl FnOnce() -> Result<P>,
+    write_resume: impl FnOnce(&P) -> Result<R>,
+) -> Result<(P, R)> {
+    ensure_new_checkpoint_dirs(peft, resume)?;
+    cancel.check("Glimmer checkpoint publication")?;
+    let adapter = write_peft()?;
+    let receipt = write_resume(&adapter)?;
+    Ok((adapter, receipt))
+}
+
+pub(super) fn read_sealed(path: &Path, cap: u64, hash: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let limit = cap
+        .checked_add(1)
+        .ok_or_else(|| invalid("Glimmer checkpoint size overflow"))?;
+    let mut file = std::fs::File::open(path)
+        .map_err(crate::Error::from)?
+        .take(limit);
+    file.read_to_end(&mut bytes).map_err(crate::Error::from)?;
+    if bytes.len() as u64 > cap || sha256_bytes_hex(&bytes) != hash {
+        return Err(invalid("oversized or changed Glimmer checkpoint"));
+    }
+    Ok(bytes)
+}
+
 pub(super) fn restore(
     job: &NativeTrainingJobSpec,
     src: &ResumeSource,
@@ -61,17 +94,8 @@ pub(super) fn restore(
         .map(|dims| dims.iter().product::<usize>() as u64 * 4)
         .sum::<u64>();
     let read = |path: &Path, cap: u64, hash: &str| -> Result<Vec<u8>> {
-        use std::io::Read;
         cancel.check("Glimmer checkpoint read")?;
-        let mut bytes = Vec::new();
-        let mut file = std::fs::File::open(path)
-            .map_err(crate::Error::from)?
-            .take(cap + 1);
-        file.read_to_end(&mut bytes).map_err(crate::Error::from)?;
-        if bytes.len() as u64 > cap || sha256_bytes_hex(&bytes) != hash {
-            return Err(invalid("oversized or changed Glimmer checkpoint"));
-        }
-        Ok(bytes)
+        read_sealed(path, cap, hash)
     };
     let entry = &bundle.manifest.files[RESUME_OPTIMIZER_FILENAME];
     let opt = read(
@@ -106,7 +130,7 @@ impl Trainer {
         dtype: SafetensorsDType,
     ) -> Result<(PeftExportReceipt, CommittedResumeReceipt)> {
         self.check("Glimmer checkpoint")?;
-        ensure_disjoint_artifact_dirs(peft, resume)?;
+        ensure_new_checkpoint_dirs(peft, resume)?;
         let step = self.optimizer.step_count();
         if step == 0
             || self.adapter_digest.is_some()
@@ -156,9 +180,22 @@ impl Trainer {
             })
             .collect();
         self.check("Glimmer PEFT export")?;
-        let adapter = peft_export::write_glimmer_peft_adapter(peft, &self.job.lora, &payloads)?;
-        self.check("Glimmer resume commit")?;
-        let receipt = write_committed_resume(resume, &self.job, &adapter, &input)?;
+        let (adapter, receipt) = publish_pair(
+            peft,
+            resume,
+            &self.cancel,
+            || {
+                Ok(peft_export::write_glimmer_peft_adapter(
+                    peft,
+                    &self.job.lora,
+                    &payloads,
+                )?)
+            },
+            |adapter| {
+                self.base.ensure_unchanged().map_err(source_error)?;
+                Ok(write_committed_resume(resume, &self.job, adapter, &input)?)
+            },
+        )?;
         self.adapter_digest = Some(adapter.adapter_digest.clone());
         Ok((adapter, receipt))
     }
@@ -167,6 +204,58 @@ impl Trainer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_pair_preflights_collision_and_finishes_after_publication_cancel() {
+        let root = tempfile::tempdir().unwrap();
+        let peft = root.path().join("peft");
+        let resume = root.path().join("resume");
+        let cancel = TrainingCancelFlag::new();
+        std::fs::create_dir(&resume).unwrap();
+        let result = publish_pair(
+            &peft,
+            &resume,
+            &cancel,
+            || -> Result<()> { panic!("PEFT written despite existing resume destination") },
+            |_: &()| -> Result<()> { panic!("resume overwritten") },
+        );
+        assert!(result.is_err());
+        assert!(!peft.exists());
+        std::fs::remove_dir(&resume).unwrap();
+        let (adapter, receipt) = publish_pair(
+            &peft,
+            &resume,
+            &cancel,
+            || {
+                std::fs::create_dir(&peft).map_err(crate::Error::from)?;
+                cancel.cancel();
+                Ok(7)
+            },
+            |adapter| {
+                assert_eq!(*adapter, 7);
+                assert!(cancel.is_cancelled());
+                std::fs::create_dir(&resume).map_err(crate::Error::from)?;
+                Ok(11)
+            },
+        )
+        .unwrap();
+        assert_eq!((adapter, receipt), (7, 11));
+        assert!(peft.is_dir() && resume.is_dir());
+        let later_peft = root.path().join("later-peft");
+        let later_resume = root.path().join("later-resume");
+        let result = publish_pair(
+            &later_peft,
+            &later_resume,
+            &cancel,
+            || -> Result<()> { panic!("PEFT written after pre-publication cancellation") },
+            |_| -> Result<()> { panic!("resume written after pre-publication cancellation") },
+        );
+        assert!(matches!(
+            result.map_err(to_core),
+            Err(core_llm::Error::Canceled)
+        ));
+        assert!(!later_peft.exists() && !later_resume.exists());
+    }
 
     #[test]
     fn exact_master_must_match_serving_bytes_at_the_export_precision() {

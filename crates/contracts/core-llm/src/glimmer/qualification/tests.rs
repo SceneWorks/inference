@@ -44,6 +44,60 @@ fn row(backend: &str, build: Variant, mode: &str, draft: bool, adapter: bool) ->
 }
 
 #[test]
+fn training_requires_all_three_exact_backend_receipts() {
+    let mut doc = inventory(vec![
+        row("mlx", Variant::Bf16, "native-bf16kv", false, true),
+        row("mlx", Variant::Bf16, "native-bf16kv", false, false),
+    ]);
+    let proof = |id| {
+        json!({"source_sha":"4".repeat(40),"run_id":id,"run_attempt":1,
+        "artifact_id":id,"artifact_sha256":"5".repeat(64),"receipt_sha256":"6".repeat(64)})
+    };
+    doc["training_qualifications"] = json!([{
+        "backend":"mlx", "base":crate::training::TrainingBaseSpec::official_glimmer(),
+        "reference_receipt_sha256":"7".repeat(64),
+        "proofs":{"numerical":proof(101),"supervised":proof(102),"grpo":proof(103)}
+    }]);
+    assert_eq!(
+        parse_training(&doc.to_string()),
+        Some(vec![DecodeBackend::Mlx])
+    );
+    for (pointer, value) in [
+        ("/training_qualifications/0/backend", json!("candle-cuda")),
+        ("/training_qualifications/0/base/proof_base", json!(true)),
+        (
+            "/training_qualifications/0/reference_receipt_sha256",
+            json!("bad"),
+        ),
+        ("/training_qualifications/0/proofs/grpo", Value::Null),
+        (
+            "/training_qualifications/0/proofs/grpo/source_sha",
+            json!("8".repeat(40)),
+        ),
+        (
+            "/training_qualifications/0/proofs/supervised/artifact_id",
+            json!(101),
+        ),
+    ] {
+        let mut bad = doc.clone();
+        *bad.pointer_mut(pointer).unwrap() = value;
+        assert!(parse_training(&bad.to_string()).is_none());
+    }
+    let mut bad = doc.clone();
+    bad["training_qualifications"]
+        .as_array_mut()
+        .unwrap()
+        .push(doc["training_qualifications"][0].clone());
+    assert!(parse_training(&bad.to_string()).is_none());
+    for backend in [DecodeBackend::Mlx, DecodeBackend::CandleCuda] {
+        // Empty checked-in evidence must deny even when the proof feature is built.
+        if parse_training(EVIDENCE).unwrap().is_empty() {
+            assert!(require_training(backend).is_err());
+        }
+    }
+}
+
+#[test]
 fn candle_q8_only_admits_weight_only_evidence() {
     for draft in [false, true] {
         for adapter in [false, true] {

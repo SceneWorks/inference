@@ -314,6 +314,114 @@ fn glimmer_requires_exact_trusted_data_and_current_policy() {
 }
 
 #[test]
+fn glimmer_serial_grpo_stages_and_replays_the_exact_fresh_draw() {
+    let job: NativeTrainingJobSpec = fixture("grpo_job");
+    let bundle: RolloutInterchangeBundle = fixture("rollout");
+    let options = options();
+    let expected = bundle.episodes[0].policy.clone();
+    let mut control_rng = TrainingRngCursor::new(job.seed);
+    let mut count = 0;
+    let mut stage = stage_glimmer_grpo_update(&job, &options, 3, |policy, rng, ordinal| {
+        count += 1;
+        assert_eq!(ordinal, 1);
+        assert_eq!(policy, &expected);
+        assert_eq!(rng.next_u64(), control_rng.next_u64());
+        Ok(Some(bundle.clone()))
+    })
+    .unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(stage.prior_step(), 0);
+    assert_eq!(stage.groups_drawn(), 1);
+    assert_eq!(stage.flat_groups(), 0);
+    assert!(stage.has_eligible_group());
+    let mut replay_rng = TrainingRngCursor::new(job.seed);
+    assert!(stage.next(&expected, &mut replay_rng, 2).is_err());
+    assert!(stage.next(&expected, &mut replay_rng, 1).unwrap().is_some());
+    assert_eq!(replay_rng, control_rng);
+    assert!(stage.is_empty());
+    assert!(stage.next(&expected, &mut replay_rng, 2).unwrap().is_none());
+    assert!(
+        stage_glimmer_grpo_update(&job, &options, 1, |_, _, _| Ok(Some(bundle.clone()))).is_err()
+    );
+    let empty = stage_glimmer_grpo_update(&job, &options, 1, |_, _, _| Ok(None)).unwrap();
+    assert!(!empty.has_eligible_group());
+    assert_eq!(empty.groups_drawn(), 0);
+    options.cancel.cancel();
+    let stopped =
+        stage_glimmer_grpo_update(&job, &options, 1, |_, _, _| panic!("cancelled draw")).unwrap();
+    assert!(stopped.is_cancelled());
+    assert!(stopped.is_empty());
+}
+
+#[test]
+fn glimmer_staging_discards_flat_and_cancelled_draws_without_a_commit() {
+    let job: NativeTrainingJobSpec = fixture("grpo_job");
+    let eligible: RolloutInterchangeBundle = fixture("rollout");
+    let mut flat = eligible.clone();
+    for ep in &mut flat.episodes {
+        ep.reward.score = 1.;
+    }
+    let manifest = flat.dataset_manifest_digest.clone();
+    let flat_digest = flat.canonical_digest().unwrap();
+    let eligible_digest = eligible.canonical_digest().unwrap();
+    let approval: Value = fixture("test_authority");
+    let permissions: DataPermissionBinding =
+        serde_json::from_value(approval["permissions"].clone()).unwrap();
+    let mut opts = options();
+    let grant_cancel = opts.cancel.clone();
+    let auth_manifest = manifest.clone();
+    let auth_permissions = permissions.clone();
+    let auth_digest = eligible_digest.clone();
+    opts.permission_authority = TrustedRolloutPermissionAuthority::new(move |m, d| {
+        if m == auth_manifest && d == auth_digest {
+            grant_cancel.cancel();
+            Ok(Some(auth_permissions.clone()))
+        } else {
+            Ok(None)
+        }
+    });
+    let cancelled = stage_glimmer_grpo_update(&job, &opts, 1, |_, rng, _| {
+        rng.next_u64();
+        Ok(Some(eligible.clone()))
+    })
+    .unwrap();
+    assert!(cancelled.is_cancelled());
+    assert_eq!(cancelled.groups_drawn(), 1);
+    assert_eq!(cancelled.flat_groups(), 0);
+    assert!(!cancelled.has_eligible_group());
+    assert!(cancelled.is_empty());
+
+    let mut opts = options();
+    opts.permission_authority = TrustedRolloutPermissionAuthority::new(move |m, d| {
+        Ok((m == manifest && d == flat_digest).then(|| permissions.clone()))
+    });
+    let capped = stage_glimmer_grpo_update(&job, &opts, 1, |_, rng, _| {
+        rng.next_u64();
+        Ok(Some(flat.clone()))
+    })
+    .unwrap();
+    assert!(!capped.is_cancelled());
+    assert!(!capped.has_eligible_group());
+    assert_eq!(capped.groups_drawn(), 1);
+    assert_eq!(capped.flat_groups(), 1);
+    assert!(capped.is_empty());
+    let cancelled = stage_glimmer_grpo_update(&job, &opts, 2, |_, rng, ordinal| {
+        if ordinal == 1 {
+            rng.next_u64();
+            Ok(Some(flat.clone()))
+        } else {
+            opts.cancel.cancel();
+            Ok(None)
+        }
+    })
+    .unwrap();
+    assert!(cancelled.is_cancelled());
+    assert_eq!(cancelled.groups_drawn(), 1);
+    assert_eq!(cancelled.flat_groups(), 1);
+    assert!(cancelled.is_empty());
+}
+
+#[test]
 fn glimmer_base_template_and_target_map_are_not_interchangeable_with_qwen() {
     let job: NativeTrainingJobSpec = fixture("grpo_job");
     let mut all = job.lora.clone();
