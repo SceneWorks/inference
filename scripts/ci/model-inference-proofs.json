@@ -316435,7 +316435,7 @@
         "pin": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
       }
     ],
-    "output_contract": "Verified native BF16 generation, streaming, tools, constrained JSON, mixed image/video batch, checkpoint reuse, cancellation and oracle cases on MLX Metal. Exactly one late BODY.",
+    "output_contract": "Verified native BF16 generation, one-layer sequential decoding with observed drains and staged vision, streaming, tools, constrained JSON, mixed image/video batch, checkpoint reuse, cancellation and oracle cases on MLX Metal. Exactly one late BODY.",
     "input_contract": {
       "fixture_kind": "external",
       "source_identity": "crates/llm/mlx-llm/src/provider/glimmer_proof.rs::provider::glimmer_proof::bf16_native_reference_and_generation",
@@ -316452,13 +316452,24 @@
           "scope": "case"
         },
         {
-          "slot": "bf16-weights",
+          "slot": "bf16-trunk-and-split-layers",
           "role": "model-weights",
           "readers": [
             "mlx-llm::primitives::Weights::from_dir"
           ],
-          "minimum_collections": 1,
-          "minimum_items": 12,
+          "minimum_collections": 8,
+          "minimum_items": 2,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "bf16-single-shard-layers-and-vision",
+          "role": "model-weights",
+          "readers": [
+            "mlx-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 11,
+          "minimum_items": 1,
           "required_grade": "reader-binding",
           "scope": "case"
         },

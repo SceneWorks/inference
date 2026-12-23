@@ -3583,9 +3583,12 @@ impl LlamaProvider {
     }
 
     /// Whether a vision-capable provider's vision encoder weights are currently resident in memory.
-    /// `None` when this provider has no Qwen-VL vision tower.
+    /// `None` when this provider has no Qwen-VL or Glimmer vision tower.
     pub fn vision_encoder_loaded(&self) -> Option<bool> {
-        self.vision.as_ref().map(|v| v.tower.is_loaded())
+        self.glimmer
+            .as_ref()
+            .map(|r| r.encoder_resident())
+            .or_else(|| self.vision.as_ref().map(|v| v.tower.is_loaded()))
     }
 
     /// Assemble a provider from already-loaded parts with a default Llama-3 template (used by tests

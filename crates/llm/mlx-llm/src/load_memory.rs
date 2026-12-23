@@ -1384,6 +1384,42 @@ fn gguf_tensor_bytes(n: u64, width: u64, kind: u32, projector: bool) -> Result<(
     }
 }
 
+/// Metadata-only Glimmer load fixture. No model files or MLX arrays.
+#[cfg(test)]
+fn glimmer_inventory() -> SnapshotFacts {
+    let config = serde_json::from_str(include_str!(
+        "../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    let tensors = core_llm::glimmer::Config::parse(&config).unwrap().tensors();
+    let mut header = serde_json::Map::new();
+    let mut payload = 0;
+    for (key, (dtype, shape)) in tensors {
+        payload += 2 * shape.iter().product::<usize>() as u64;
+        header.insert(key, serde_json::json!({"dtype":dtype, "shape":shape}));
+    }
+    assert_eq!(payload, 59_553_253_376);
+    SnapshotFacts {
+        config,
+        headers: vec![Value::Object(header)],
+        payload,
+        tokenizer_bytes: 28_129_897, // Pinned tokenizer.json (verified by glimmer::load_tokenizer).
+        source_load_extra: 0,
+    }
+}
+
+/// Resident load, streamed load including one live layer, and the incremental
+/// staged vision arrays. Both use the loader's actual header-based estimator.
+#[cfg(test)]
+pub(crate) fn glimmer_proof_load_bytes() -> (u64, u64, u64) {
+    let mut facts = glimmer_inventory();
+    let resident = facts.required(None).unwrap();
+    facts.drop_vision_tensors().unwrap();
+    let encoder = resident - facts.required(None).unwrap();
+    facts.keep_largest_decoder_layer_window(1).unwrap();
+    (resident, facts.required(None).unwrap(), encoder)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1445,25 +1481,8 @@ mod tests {
 
     #[test]
     fn glimmer_admission_prices_the_frozen_inventory_and_only_the_active_staged_layers() {
-        let config = serde_json::from_str(include_str!(
-            "../../../contracts/core-llm/src/glimmer/config.json"
-        ))
-        .unwrap();
-        let tensors = core_llm::glimmer::Config::parse(&config).unwrap().tensors();
-        let mut header = serde_json::Map::new();
-        let mut payload = 0;
-        for (key, (dtype, shape)) in tensors {
-            payload += 2 * shape.iter().product::<usize>() as u64;
-            header.insert(key, json!({"dtype":dtype, "shape":shape}));
-        }
-        assert_eq!(payload, 59_553_253_376);
-        let mut facts = SnapshotFacts {
-            config,
-            headers: vec![Value::Object(header)],
-            payload,
-            tokenizer_bytes: 0,
-            source_load_extra: 0,
-        };
+        let mut facts = glimmer_inventory();
+        let payload = facts.payload;
         let resident = facts.required(None).unwrap();
         assert!(resident > payload + H && resident < 2 * payload);
         facts.drop_vision_tensors().unwrap();

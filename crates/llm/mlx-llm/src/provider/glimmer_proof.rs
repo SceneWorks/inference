@@ -128,12 +128,114 @@ fn small(root: &Path) {
     }
 }
 
+const PREFIX_BYTES: u64 = 1 << 30;
+const GENERATION: u32 = 2048;
+
+fn proof_spec(dir: &Path) -> LoadSpec {
+    let mut spec = LoadSpec::dense(dir.display().to_string())
+        .with_layer_residency(core_llm::LayerResidency::Sequential)
+        .with_offload_policy(core_llm::OffloadPolicy::Sequential);
+    spec.prefix_cache_bytes = Some(PREFIX_BYTES);
+    spec
+}
+
+/// Header-only estimates, in bytes of unified memory. The synthetic model
+/// drops before loading BF16. The batch owns three caches, one weight window
+/// and at most one staged tower: its image/video prefills are serial.
+#[test]
+fn glimmer_sequential_proof_memory() {
+    let spec = proof_spec(Path::new("glimmer"));
+    assert!(spec.layer_residency.is_sequential() && spec.offload_policy.is_sequential());
+    let (resident, streamed, tower) = crate::load_memory::glimmer_proof_load_bytes();
+    let raw = serde_json::from_str(include_str!(
+        "../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    let cfg = ModelConfig::from_json(&raw).unwrap();
+    let inputs: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../testdata/glimmer/reference_inputs.json"
+    ))
+    .unwrap();
+    let case = |name| {
+        inputs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap()
+    };
+    let prompt = |name| case(name)["input_ids"].as_array().unwrap().len();
+    let request = |prompt, generation| {
+        glimmer::request_bytes(&cfg, prompt, generation, glimmer::proof_geometry(), 0, 0).unwrap()
+    };
+    let media = |name| {
+        let hw = &case(name)["media"][0]["input_hw"];
+        let h = hw[0].as_u64().unwrap() as u32;
+        let w = hw[1].as_u64().unwrap() as u32;
+        let frame = ImageRef::new(w, h, vec![0u8; (w * h * 3) as usize]).unwrap();
+        let grid = g::Grid::new(h, w, name == "video").unwrap();
+        let group = g::Media {
+            frames: [&frame; 2],
+            grid,
+            tokens: 0..grid.tokens(),
+        };
+        glimmer::vision_workspace(&[group]).unwrap()
+    };
+    let long = request(
+        prompt("long"),
+        case("long")["forced_ids"].as_array().unwrap().len() as u32,
+    );
+    let batch = request(prompt("schema"), GENERATION)
+        + request(prompt("image"), GENERATION)
+        + media("image")
+        + request(prompt("video"), GENERATION)
+        + media("video");
+    let layer = crate::load_memory::glimmer_decoder_layer_bytes(g::Config::parse(&raw).unwrap());
+    assert!(streamed > layer && streamed + tower < resident);
+    // A split physical layer can have two source views live at once. Even
+    // though they open lazily, reserve both whole largest files here.
+    let manifest: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../release/glimmer-official-manifest.json"
+    ))
+    .unwrap();
+    let build = manifest["builds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["build"] == "bf16")
+        .unwrap();
+    let largest = build["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["size"].as_u64().unwrap())
+        .max()
+        .unwrap();
+    // The 192 MiB artifact limit applies before expansion into f32 arrays.
+    // Budget both copies plus scoring's projection tiles. The extra 4 GiB
+    // covers unmeasured CPU, driver, allocator and cargo overhead. This is
+    // a dispatch estimate, never a measured device peak or profile anchor.
+    let oracle = 2 * (192 << 20);
+    let scoring = 4 * 4 * CausalLm::SCORE_ROWS as u64 * g::VOCAB_SIZE as u64;
+    let estimate = streamed
+        + tower
+        + batch.max(long)
+        + PREFIX_BYTES
+        + 2 * largest
+        + oracle
+        + scoring
+        + (4 << 30);
+    println!("Glimmer resident load {resident} streamed load {streamed} active layer {layer} staged vision {tower} long {long} batch {batch} estimated process {estimate}");
+    assert!(estimate <= 32 << 30);
+    assert!(resident + long > 32 << 30);
+}
+
 fn request(reference: &Reference, name: &str) -> TextLlmRequest {
     let mut req = reference.case(name).unwrap().request().unwrap();
     req.seed = Some(1);
     req.sampling = Sampling::greedy();
     req.speculative = Some(Speculative::Off);
-    req.max_new_tokens = 2048;
+    req.max_new_tokens = GENERATION;
     req
 }
 
@@ -440,6 +542,12 @@ fn serving(provider: LlamaProvider, reference: &Reference) {
             );
         }
     }
+    assert_eq!(provider.vision_encoder_loaded(), Some(false));
+    let stages = provider.glimmer.as_ref().unwrap().staged_loads.get();
+    // Two oracle prefills, two generated media requests, two scored replays
+    // and the two media slots in continuous batching all used staged vision.
+    assert!(stages >= 8);
+    println!("Glimmer staged vision loads {stages}, resident after batch false");
     let mut oversized = request(reference, "image");
     oversized.max_new_tokens = g::MAX_POSITION_EMBEDDINGS as u32;
     assert!(matches!(
@@ -480,9 +588,14 @@ fn bf16_native_reference_and_generation() {
         small(&root.join("tiny"));
         mlx_rs::memory::clear_cache();
         let reference = Reference::load(&root, &dir).unwrap();
-        let mut spec = LoadSpec::dense(dir.display().to_string());
-        spec.prefix_cache_bytes = Some(1 << 30);
+        let spec = proof_spec(&dir);
+        let estimate = LlamaProvider::load_memory_estimate(&spec).unwrap();
+        println!("Glimmer sequential admission estimate {estimate:?}");
+        mlx_rs::memory::reset_peak_memory();
         let provider = LlamaProvider::load(&spec).unwrap();
+        assert_eq!(provider.prefix_cache_budget(), PREFIX_BYTES);
+        assert_eq!(provider.vision_encoder_loaded(), Some(false));
+        let stream = provider.stream_observation().unwrap().clone();
         assert!(!provider.is_quantized());
         let base = provider.glimmer_base().unwrap();
         assert_eq!(base.variant(), core_llm::adapter::glimmer::Variant::Bf16);
@@ -504,13 +617,35 @@ fn bf16_native_reference_and_generation() {
             panic!("Glimmer must resolve the causal provider")
         };
         assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
+        assert_eq!(model.stream_window_size(), Some(1));
         let runtime = provider.glimmer.as_ref().unwrap();
         for case in &reference.cases {
             let req = case.request().unwrap();
             let prompt = g::Chat::new().encode(&req, &provider.tokenizer).unwrap();
+            let before = runtime.staged_loads.get();
+            let needs_encoder = !prompt.media.is_empty();
             compare(model, runtime, case, prompt);
+            assert_eq!(
+                runtime.staged_loads.get() - before,
+                usize::from(needs_encoder)
+            );
+            assert_eq!(provider.vision_encoder_loaded(), Some(false));
+            mlx_rs::memory::clear_cache();
         }
+        let oracle_passes = stream.passes();
+        assert!(oracle_passes >= reference.cases.len());
         serving(provider, &reference);
+        assert!(stream.passes() > oracle_passes);
+        assert_eq!(stream.layers_in_last_pass(), g::NUM_LAYERS);
+        assert_eq!(
+            stream.layers_materialized(),
+            g::NUM_LAYERS * stream.passes()
+        );
+        assert_eq!(stream.view_drains(), stream.layers_materialized());
+        println!(
+            "Glimmer sequential BF16 {stream:?}, observed MLX peak allocation {} bytes",
+            mlx_rs::memory::get_peak_memory()
+        );
     });
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
