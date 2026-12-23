@@ -156,7 +156,7 @@ impl Trainer {
             let Attention::Gqa(a) = &layer.attn else {
                 return Err(invalid("expected GQA"));
             };
-            let x = rms_norm(&h, &layer.input_ln, layer.eps)?;
+            let x = layer.norm(&h, &layer.input_ln, layer.eps)?;
             let attended = self.attention(a, &a.project(&x, cos, sin)?)?;
             let next = layer.combine_ffn(&h, &a.output(&x, &attended)?)?.detach();
             if !reference {
@@ -196,7 +196,7 @@ impl Trainer {
                 return Err(invalid("expected GQA"));
             };
             let h = Var::from_tensor(&input)?;
-            let normed = rms_norm(&h, &layer.input_ln, layer.eps)?;
+            let normed = layer.norm(&h, &layer.input_ln, layer.eps)?;
             let x = Var::from_tensor(&normed.detach())?;
             let qkv = a.project(&x, cos, sin)?;
             let attended = Var::from_tensor(&self.attention(a, &qkv)?)?;

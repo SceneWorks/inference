@@ -1,8 +1,8 @@
 //! Manual CUDA diagnostic only. Record both actual decoder layers over
 //! the ordinary cache chunks, including the one-token forced steps.
 //! Scratch rows stay inside the guarded job and cannot qualify a model.
+use super::glimmer_rms;
 use super::{DType, Result, Tensor};
-use crate::primitives::nn;
 use half::{bf16, f16};
 use std::{cell::RefCell, fs::OpenOptions, io::Write, path::PathBuf};
 
@@ -108,7 +108,7 @@ pub(super) fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> 
     TRACE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(trace) = slot.as_mut().filter(|t| t.layer.is_some()) else {
-            return nn::rms_norm(x, weight, eps);
+            return glimmer_rms::apply(x, weight, eps);
         };
         let (input, output) = [
             ("input", "norm"),
@@ -120,7 +120,7 @@ pub(super) fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> 
         let y = if trace.candidate {
             candle_layers::norm::rms_norm_f32(x, weight, eps)?
         } else {
-            nn::rms_norm(x, weight, eps)?
+            glimmer_rms::apply(x, weight, eps)?
         };
         save(trace, input, x);
         save(trace, output, &y);
@@ -133,11 +133,11 @@ pub(super) fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> 
     })
 }
 
-pub(super) fn rms_norm_unscaled(x: &Tensor, eps: f64) -> Result<Tensor> {
+pub(super) fn rms_norm_unscaled(x: &Tensor, scale: &Tensor, eps: f64) -> Result<Tensor> {
     TRACE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(trace) = slot.as_mut() else {
-            return nn::rms_norm_unscaled(x, eps);
+            return glimmer_rms::apply(x, scale, eps);
         };
         let dim = x.dim(candle_core::D::Minus1)?;
         // Embedding normalization precedes the stack. Vision keeps the
@@ -148,7 +148,7 @@ pub(super) fn rms_norm_unscaled(x: &Tensor, eps: f64) -> Result<Tensor> {
             let unit = Tensor::ones(dim, DType::F32, x.device())?;
             candle_layers::norm::rms_norm_f32(x, &unit, eps)?
         } else {
-            nn::rms_norm_unscaled(x, eps)?
+            glimmer_rms::apply(x, scale, eps)?
         };
         if trace.layer.is_some() {
             let (input, output) = [("q", "q_norm"), ("k", "k_norm")][trace.unscaled];

@@ -9,7 +9,6 @@ use crate::models::qwen35::training::{
     self as shared, supervised::CandleAdamW, QwenTrainingError as Failure, TrainingMemoryBudget,
     TrainingResult as Result,
 };
-use crate::primitives::nn::rms_norm;
 use candle_core::{DType, Device, Tensor, Var};
 use candle_layers::op_mode::{with_op_mode, OpMode};
 use core_llm::{
