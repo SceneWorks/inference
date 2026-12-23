@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import shutil
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import subprocess
@@ -24,7 +25,7 @@ from scripts.ci import glimmer_adapter_reference as adapter_ctrl, glimmer_adapte
 from scripts.ci import glimmer_adapter_reference_formats as adapter_fmt
 from scripts.ci import glimmer_draft_reference as draft_ctrl, glimmer_draft_reference_artifact as draft_art
 from scripts.ci import glimmer_draft_reference_formats as draft_fmt
-from scripts.ci import glimmer_model_snapshot as snapshots
+from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as image
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
 from scripts.ci import glimmer_quant_reference_artifact as quant_art, glimmer_reference_artifact as bf16_art
 from scripts.ci import glimmer_reference_history as history
@@ -99,6 +100,7 @@ BF16_DRAFT_ROUTES = {
     for kind in KINDS for route in ('nax', 'nax-cv-validation')
 }
 BF16_ADAPTER_ROUTES = {
+    image.POLICY: 'glimmer-quant-native-mlx-nax-cv-validation-v1',
     'glimmer-adapter-native-mlx-nax-bf16-adapter-v1': 'glimmer-quant-native-mlx-nax-v1',
     'glimmer-adapter-native-mlx-nax-cv-validation-bf16-adapter-v1': 'glimmer-quant-native-mlx-nax-cv-validation-v1',
 }
@@ -264,6 +266,8 @@ def plan(kind,request,source,*,replay=False):
             f'scripts/ci/glimmer_{kind}_native.py',workflow(kind),registry_path(kind),proof['source'],
             'crates/llm/test-support/glimmer_native.rs','crates/llm/test-support/glimmer_reference.rs',
             'scripts/ci/model-input-readers.json','scripts/ci/model_proof_inputs.py','rust-toolchain.toml','Cargo.lock']
+    if request['policy']==image.POLICY:
+        common.extend(image.SOURCES)
     files={name:digest(ROOT/name) for name in common}
     # The same full release closure includes shared layers, kernels, vendor,
     # checkpoint readers, Cargo patches, workflows, guards and supervisors.
@@ -815,6 +819,11 @@ def verify_runtime(document,runtime,generation):
         settled=runtime.get('settled_load_footprint_bytes')
         if type(settled) is not int or not 0 < settled <= BF16_DRAFT_SETTLED_MAX:
             raise ValueError('insufficient verified room after MLX BF16 draft load')
+    verify_pair(document,runtime)
+
+
+def verify_pair(document,runtime):
+    request=document['request']
     expected=dict(draft_revision=document['draft']['revision'] if document['draft'] else None,
                   draft_sha256=document['draft']['sha256']['model.safetensors'] if document['draft'] else None,
                   draft_precision=request['draft_tier'],adapter_digest=request['adapter_digest'],adapter_origin=request['adapter_origin'],
@@ -864,6 +873,8 @@ def adapter_bound_failures(output,oracle,rows,receipt_sha):
 
 
 def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None,diagnostics=None):
+    if document['request']['policy']==image.POLICY:
+        raise ValueError('image diagnostics cannot qualify an adapter')
     value=quant_art.read_json(output/'native.json')
     expected=dict(schema=selection(kind)+'-child-v1',request=document['request'],source=document['source'],model=document['model'],
                   proof=document['proof'],plan_sha256=plan_sha,bindings=bindings)
@@ -904,12 +915,16 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
     return dict(runtime=value['runtime'],generation=generation,target=target,draft=draft)
 
 
-def verify_loaded(document,assessment,paths):
+def verify_loaded(document,assessment,paths,*,tiny=None):
     path_type=PureWindowsPath if document['request']['backend']=='candle-cuda' else PurePosixPath
     if set(paths)!={'model','draft','adapter'} or not all(path is None or isinstance(path,str) and path_type(path).is_absolute() for path in paths.values()) or paths['model'] is None:
         raise ValueError('native proof reader paths must be the exact absolute component locations')
     model=path_type(paths['model'])
     expected={model/name for name in document['staged_model']['sha256'] if name.endswith('.safetensors')}
+    if tiny is not None:
+        if document['request']['policy']!=image.POLICY:
+            raise ValueError('unexpected tiny reader on native qualification')
+        expected.add(tiny/'model.safetensors')
     for component,name in [('draft','model.safetensors'),('adapter','adapter_model.safetensors')]:
         if document[component] is not None:
             if not isinstance(paths[component],str):
@@ -993,7 +1008,8 @@ def execute(kind,document):
     prefix=selection(kind)
     work=native.owned_output(root/f'{prefix}-work-{run}-{attempt}',root)
     out=native.owned_output(root/f'{prefix}-{run}-{attempt}',root)
-    child=out/'rows';child.mkdir()
+    image_only=request['policy']==image.POLICY
+    child=(work if image_only else out)/'rows';child.mkdir()
     diagnostic=root/f'{prefix}-diagnostic-{run}-{attempt}'/'unaccepted.json'
     diagnostics={}
     try:
@@ -1046,10 +1062,24 @@ def execute(kind,document):
         text=(out/'body.stdout.log').read_text(encoding='utf-8')+'\n'+(out/'body.stderr.log').read_text(encoding='utf-8')
         execution=native.verify_execution(proof,text)
         inputs=assess_inputs(proof,text)
-        verify_loaded(document,inputs,paths)
+        verify_loaded(document,inputs,paths,tiny=roots['bf16_reference']/'tiny' if image_only else None)
         verify_source_bytes(document,paths)
         if reference_binding(document,roots)!=bindings or plan(kind,request,source)!=document or digest(executable)!=executable_sha:
             raise ValueError('native source, compiled test or paired reference changed during execution')
+        if image_only:
+            observed=quant_art.read_json(child/'runtime.json')
+            quant_native.verify_identity(document,observed)
+            verify_pair(document,observed)
+            comparison=image.compare(document,roots,child)
+            if reference_binding(document,roots)!=bindings or digest(plan_path)!=plan_sha:
+                raise ValueError('image diagnostic inputs changed')
+            write(out/'diagnostic.json',dict(schema=image.SCHEMA,accepted=False,source=document['source'],request=request,
+                  proof=proof,run_id=run,run_attempt=attempt,plan_sha256=plan_sha,bindings=bindings,compiled=compiled,
+                  executable_sha256=executable_sha,body_argv=argv,supervision=supervision,discovery=discovery,
+                  runtime=observed,execution=execution,input_assessment=inputs,paths=paths,comparison=comparison))
+            shutil.rmtree(child)
+            print(json.dumps(dict(accepted=False,diagnostic=image.SCHEMA,source=source,run_id=run)))
+            return
         result=verify_child(kind,document,child,roots,bindings,plan_sha,out/'selector-codebooks.json',draft_snapshot=draft,diagnostics=diagnostics)
         files=proof_files(out)
         receipt=dict(**acceptance(kind,document,result,run,attempt,execution),source=document['source'],request=request,proof=proof,model=document['model'],

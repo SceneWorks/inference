@@ -1,4 +1,4 @@
-//! Manual MLX W4A8 tool diagnostic. Replay each operation on its actual
+//! Manual MLX W4A8 tool and adapted BF16 image diagnostics. Replay each operation on its actual
 //! inputs, never on a previous replay value. Host FP32 reductions are a
 //! diagnostic comparator, not the independent CUDA oracle or a release gate.
 use crate::primitives::nn::{contiguous, to_f32_host};
@@ -17,6 +17,7 @@ const KV: usize = g::KV_HEADS * D;
 
 #[derive(Default)]
 struct Trace {
+    image: bool,
     positions: usize,
     active: bool,
     projections: usize,
@@ -30,6 +31,19 @@ thread_local! {
 }
 
 pub(crate) fn capture(forward: impl FnOnce()) -> (Value, Vec<u8>) {
+    capture_at(false, forward)
+}
+
+pub(crate) fn capture_image(forward: impl FnOnce()) -> (Value, Vec<u8>) {
+    capture_at(true, forward)
+}
+
+fn capture_at(image: bool, forward: impl FnOnce()) -> (Value, Vec<u8>) {
+    let (case, layer, prompt, projections) = if image {
+        ("image", 25, 159, 0)
+    } else {
+        ("tool", LAYER, PROMPT, 8)
+    };
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -37,12 +51,22 @@ pub(crate) fn capture(forward: impl FnOnce()) -> (Value, Vec<u8>) {
             TRACE.with(|slot| slot.take());
         }
     }
-    TRACE.with(|slot| assert!(slot.replace(Some(Trace::default())).is_none()));
+    TRACE.with(|slot| {
+        assert!(slot
+            .replace(Some(Trace {
+                image,
+                ..Trace::default()
+            }))
+            .is_none())
+    });
     let _reset = Reset;
     forward();
     let t = TRACE.with(|slot| slot.take().unwrap());
     assert!(!t.active);
-    assert_eq!((t.positions, t.projections, t.norms), (PROMPT + 5, 8, 4));
+    assert_eq!(
+        (t.positions, t.projections, t.norms),
+        (prompt + 5, projections, 4)
+    );
     // Select the channel only after comparing the captured tap with the
     // independent predictor. Keep these four rows in guarded scratch.
     let adds = ["input", "post_attn", "residual", "post_ff"]
@@ -50,7 +74,7 @@ pub(crate) fn capture(forward: impl FnOnce()) -> (Value, Vec<u8>) {
         .flat_map(|key| t.rows[key].iter().flat_map(|x| x.to_le_bytes()))
         .collect();
     (
-        json!({"case":"tool","position":PROMPT-1,"layer":LAYER,"kv_rows":PROMPT,
+        json!({"case":case,"position":prompt-1,"layer":layer,"kv_rows":prompt,
         "input_sha256":digest(&t.rows["input"]), "key_sha256":digest(&t.rows["keys"]),"value_sha256":digest(&t.rows["values"]),
         "metrics":t.metrics}),
         adds,
@@ -66,17 +90,22 @@ fn active(f: impl FnOnce(&mut Trace)) {
 }
 
 pub(super) fn enter(index: usize, x: &Array) {
-    if index != LAYER {
+    if !matches!(index, LAYER | 25) {
         return;
     }
     TRACE.with(|slot| {
         if let Some(t) = slot.borrow_mut().as_mut() {
+            if index != if t.image { 25 } else { LAYER } {
+                return;
+            }
             assert!(!t.active);
             t.positions += x.shape()[1] as usize;
-            if t.positions == PROMPT {
+            if t.positions == if t.image { 159 } else { PROMPT } {
                 assert_eq!(x.shape()[0], 1);
                 t.active = true;
-                observe_w4a8(Some(projection));
+                if !t.image {
+                    observe_w4a8(Some(projection));
+                }
             }
         }
     });
@@ -181,7 +210,7 @@ pub(super) fn norm(input: &Array, weight: &Array, eps: f32, out: &Array) {
                 &x,
                 &combine(&t.rows["input"], &t.rows["post_attn"], false),
             );
-        } else if matches!(before, "o" | "down") {
+        } else if !t.image && matches!(before, "o" | "down") {
             assert_eq!(x, t.rows[before]);
         }
         let scale = to_f32_host(weight).unwrap();
@@ -197,20 +226,22 @@ pub(super) fn heads(key: &'static str, x: &Array) {
     active(|t| {
         let (name, width) = if key == "q_norm" { ("q", Q) } else { ("k", KV) };
         let y = last(x, width);
-        let expected = rms(&t.rows[name], D, g::RMS_NORM_EPS as f32, None);
-        t.check(key, &y, &expected);
+        if !t.image {
+            let expected = rms(&t.rows[name], D, g::RMS_NORM_EPS as f32, None);
+            t.check(key, &y, &expected);
+        }
         t.rows.insert(key, y);
     });
 }
 
-fn rotate(x: &[f32]) -> Vec<f32> {
+fn rotate(x: &[f32], prompt: usize) -> Vec<f32> {
     let mut out = vec![0.; x.len()];
     for (input, output) in x.chunks_exact(D).zip(out.chunks_exact_mut(D)) {
         for j in 0..D / 2 {
             let inv = (g::ROPE_THETA as f32)
                 .powf((2 * j) as f32 / D as f32)
                 .recip();
-            let (s, c) = (inv * (PROMPT - 1) as f32).sin_cos();
+            let (s, c) = (inv * (prompt - 1) as f32).sin_cos();
             let (a, b) = (input[j], input[j + D / 2]);
             output[j] = bf(a * c - b * s);
             output[j + D / 2] = bf(b * c + a * s);
@@ -220,11 +251,11 @@ fn rotate(x: &[f32]) -> Vec<f32> {
 }
 
 // Single final causal query, grouped heads. No other positions or requests.
-fn attend(q: &[f32], keys: &[f32], values: &[f32]) -> Vec<f32> {
+fn attend(q: &[f32], keys: &[f32], values: &[f32], prompt: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(Q);
     for (head, query) in q.chunks_exact(D).enumerate() {
-        let start = (head / (g::NUM_HEADS / g::KV_HEADS)) * PROMPT * D;
-        let range = start..start + PROMPT * D;
+        let start = (head / (g::NUM_HEADS / g::KV_HEADS)) * prompt * D;
+        let range = start..start + prompt * D;
         let mut scores: Vec<_> = keys[range.clone()]
             .chunks_exact(D)
             .map(|k| {
@@ -248,7 +279,8 @@ fn attend(q: &[f32], keys: &[f32], values: &[f32]) -> Vec<f32> {
 
 pub(super) fn attention(q: &Array, k: &Array, v: &Array, out: &Array) {
     active(|t| {
-        let shape = [1, g::KV_HEADS as i32, PROMPT as i32, D as i32];
+        let prompt = t.positions;
+        let shape = [1, g::KV_HEADS as i32, prompt as i32, D as i32];
         assert_eq!(k.shape(), shape);
         assert_eq!(v.shape(), shape);
         let token = |a: &Array| {
@@ -260,12 +292,18 @@ pub(super) fn attention(q: &Array, k: &Array, v: &Array, out: &Array) {
             .iter()
             .map(|v| bf(v * g::QK_SCALE_FACTOR as f32))
             .collect();
-        t.check("q_rope", &query, &rotate(&scaled));
-        t.check("k_rope", &token(k), &rotate(&t.rows["k_norm"]));
-        assert_eq!(token(v), t.rows["v"]);
+        t.check("q_rope", &query, &rotate(&scaled, prompt));
+        t.check("k_rope", &token(k), &rotate(&t.rows["k_norm"], prompt));
+        if !t.image {
+            assert_eq!(token(v), t.rows["v"]);
+        }
         let (keys, values) = (to_f32_host(k).unwrap(), to_f32_host(v).unwrap());
         let result = token(out);
-        t.check("attention", &result, &attend(&query, &keys, &values));
+        t.check(
+            "attention",
+            &result,
+            &attend(&query, &keys, &values, prompt),
+        );
         t.rows.insert("attention", result);
         t.rows.insert("keys", keys);
         t.rows.insert("values", values);

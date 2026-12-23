@@ -40,6 +40,7 @@ impl Capture {
     }
 }
 pub(crate) fn peft_observe(target: &str, plane: &str, data: &Array) {
+    super::image::peft(target, plane, data);
     active(|c| {
         let name = format!("{target}.{plane}");
         if !c.rows.contains_key(&name) {

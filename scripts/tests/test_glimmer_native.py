@@ -82,6 +82,47 @@ class NativeGlimmerMetadata(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     controller.exact_request('adapter', dict(value, **change), SOURCE)
 
+    def test_image_diagnostic_is_bound_to_cv_bf16_and_cannot_pass_as_native(self):
+        value=request('adapter','mlx','bf16','native-bf16kv',with_draft=False)
+        value.update(policy=controller.image.POLICY,offload_policy='sequential')
+        _,policy,runner=controller.exact_request('adapter',value,SOURCE)
+        self.assertEqual(policy,controller.MLX_BF16_ADAPTER_POLICY)
+        self.assertIn('cv-validation',runner)
+        for change in (dict(build='mlx_q8'),dict(backend='candle-cuda'),dict(offload_policy='resident'),
+                       dict(layer_residency='sequential'),dict(draft_tier='bf16',draft_reference=COORD),
+                       dict(adapter_digest='sha256:'+'0'*64)):
+            with self.assertRaises(ValueError):
+                controller.exact_request('adapter',dict(value,**change),SOURCE)
+        with self.assertRaisesRegex(ValueError,'cannot qualify'):
+            controller.verify_child('adapter',dict(request=value),None,None,None,None,None)
+
+    def test_image_diagnostic_requires_complete_bounded_scratch_and_immutable_rows(self):
+        image=controller.image
+        sizes=image.inventory()
+        self.assertEqual((len(sizes),sum(sizes.values())),(210,7484928))
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            for key,size in sizes.items():
+                path=root/key
+                path.parent.mkdir(exist_ok=True,parents=True)
+                with path.open('xb') as stream:
+                    stream.truncate(size)
+            image.check_files(root)
+            (root/'native'/'tap25.f32le').write_bytes(b'x')
+            with self.assertRaises(ValueError):
+                image.check_files(root)
+            reference=root/'primary'
+            actual=root/'observed'
+            reference.write_bytes(struct.pack('<4f',1,2,1,2))
+            actual.write_bytes(struct.pack('<4f',1,2,1,3))
+            record=dict(file='primary',shape=[2,2],dtype='f32le',sha256=controller.digest(reference),
+                        limits=dict(max_abs=.5))
+            bound=image.matrix(actual,root,record,[2,2])
+            self.assertEqual((bound['rows'][1]['channel'],bound['rows'][1]['errors']['max_abs'],bound['limits']['max_abs']),(1,1.,.5))
+            reference.write_bytes(actual.read_bytes())
+            with self.assertRaises(ValueError):
+                image.matrix(actual,root,record,[2,2])
+
     def test_bf16_draft_phase_policy_and_footprint(self):
         for route in ('nax', 'nax-cv-validation'):
             for kind,with_adapter in (('draft', False), ('draft', True), ('adapter', True)):

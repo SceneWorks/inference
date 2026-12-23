@@ -64,13 +64,17 @@ def verify_scratch(root):
                         'peak_allocated_bytes', 'config_sha256', 'device', 'local_kv', 'global_kv',
                         'activation', 'layer_residency', 'offload_policy'}:
         raise ValueError('unexpected MLX diagnostic runtime fields')
+    return verify_trace(root, TAP, ('tool', 37, 723, 724), METRICS)
+
+
+def verify_trace(root, tap, geometry, metrics):
     data = artifact.read_json(root / 'components.json')
     if (set(data) != {'case', 'layer', 'position', 'kv_rows', 'input_sha256', 'key_sha256', 'value_sha256', 'metrics'}
-            or (data['case'], data['layer'], data['position'], data['kv_rows']) != ('tool', 37, 723, 724)
+            or (data['case'], data['layer'], data['position'], data['kv_rows']) != geometry
             or not all(digest(data[k]) for k in ('input_sha256', 'key_sha256', 'value_sha256'))
-            or data['metrics'].keys() != METRICS.keys()):
+            or data['metrics'].keys() != metrics.keys()):
         raise ValueError('unexpected MLX tool cache, layer or metric inventory')
-    for key, width in METRICS.items():
+    for key, width in metrics.items():
         row = data['metrics'][key]
         if (set(row) != {'elements', 'channel', 'different', 'max_abs', 'rmse', 'actual', 'host',
                         'actual_sha256', 'host_sha256'}
@@ -83,7 +87,7 @@ def verify_scratch(root):
                 or (row['different'] == 0) != (row['max_abs'] == 0)
                 or abs(row['actual'] - row['host']) != row['max_abs']):
             raise ValueError('invalid MLX tool component metrics: ' + key)
-    if hashlib.sha256((root / TAP).read_bytes()[:4 * WIDTH]).hexdigest() != data['metrics']['tap']['actual_sha256']:
+    if hashlib.sha256((root / tap).read_bytes()[:4 * WIDTH]).hexdigest() != data['metrics']['tap']['actual_sha256']:
         raise ValueError('observed block output differs from native tool predictor tap')
     with (root / ADDS).open('rb') as stream:
         for name in RESIDUALS:
