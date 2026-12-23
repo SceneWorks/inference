@@ -17,6 +17,18 @@ pub(crate) fn is_vision(name: &str) -> bool {
         || name == "model.vision_projection.weight"
 }
 
+// The largest biased projection is fc1. The temporary FP32 cast of its
+// matrix and bias dies before the next projection. Unbiased patch, adapter
+// and final projection matrices stay in their checkpoint dtype throughout.
+pub(crate) const PROJECTION_SCRATCH_BYTES: u64 =
+    (4 * (g::VISION_HIDDEN_SIZE + 1) * g::VISION_INTERMEDIATE_SIZE) as u64;
+
+// PyTorch's exact CUDA GELU computes the normal CDF and product in FP32.
+// Candle's BF16 CUDA kernel rounds the CDF before multiplying by x.
+fn gelu_round_once(x: &Tensor) -> Result<Tensor> {
+    Ok(gelu_erf(&x.to_dtype(DType::F32)?)?.to_dtype(x.dtype())?)
+}
+
 struct Affine {
     w: Tensor,
     b: Option<Tensor>,
@@ -32,7 +44,18 @@ impl Affine {
         })
     }
     fn project(&self, x: &Tensor) -> Result<Tensor> {
-        linear(x, &self.w, self.b.as_ref())
+        let Some(bias) = &self.b else {
+            return linear(x, &self.w, None);
+        };
+        // F.linear on the two-dimensional vision rows adds bias to the
+        // accumulator (addmm). Candle's Linear broadcasts bias after matmul,
+        // so retain FP32 through both operations and round only their sum.
+        Ok(linear(
+            &x.to_dtype(DType::F32)?,
+            &self.w.to_dtype(DType::F32)?,
+            Some(&bias.to_dtype(DType::F32)?),
+        )?
+        .to_dtype(x.dtype())?)
     }
     fn norm(&self, x: &Tensor) -> Result<Tensor> {
         layer_norm(
@@ -121,7 +144,7 @@ impl Block {
         let y = y.transpose(1, 2)?.contiguous()?.reshape((n, width))?;
         let residual = (x + self.out.project(&y)?)?;
         let ff = self.fc1.project(&self.norm2.norm(&residual)?)?;
-        Ok((&residual + self.fc2.project(&gelu_erf(&ff)?)?)?)
+        Ok((&residual + self.fc2.project(&gelu_round_once(&ff)?)?)?)
     }
 }
 
@@ -253,11 +276,8 @@ impl Vision {
             }
             let h = self.post.norm(&h.index_select(&layout.inverse, 0)?)?;
             let shuffled = downsample(&h, grid)?;
-            let adapter = gelu_erf(
-                &self
-                    .fc2
-                    .project(&gelu_erf(&self.fc1.project(&shuffled)?)?)?,
-            )?;
+            let first = gelu_round_once(&self.fc1.project(&shuffled)?)?;
+            let adapter = gelu_round_once(&self.fc2.project(&first)?)?;
             rms_norm_unscaled(&self.projection.project(&adapter)?, g::RMS_NORM_EPS)
         };
         encode().map_err(crate::error::to_core)
@@ -283,9 +303,56 @@ fn downsample(x: &Tensor, grid: Grid) -> Result<Tensor> {
         .reshape((grid.tokens(), 4 * width))?)
 }
 
+/// Exercise the production leaves on the same CUDA device as the manual
+/// model proof. The inputs distinguish the rounding boundaries exactly,
+/// independent of the learned checkpoint or its calibration.
+#[cfg(test)]
+pub(crate) fn verify_opmath(device: &Device) -> Result<()> {
+    use half::bf16;
+    let value = bf16::from_f32(1. + 1. / 128.);
+    let affine = Affine {
+        w: Tensor::full(value, (16, 16), device)?,
+        b: Some(Tensor::full(bf16::from_f32(-16.25), 16, device)?),
+    };
+    let x = Tensor::full(value, (32, 16), device)?;
+    let output = affine.project(&x)?;
+    assert_eq!(output.dtype(), DType::BF16);
+    // 16 * (129 / 128)^2 - 16.25 = 1 / 1024. Rounding the
+    // dot product to BF16 before adding the bias would yield zero.
+    assert!(output
+        .flatten_all()?
+        .to_vec1::<bf16>()?
+        .iter()
+        .all(|v| v.to_f32() == 1. / 1024.));
+    let gelu = gelu_round_once(&Tensor::full(bf16::from_f32(1.125), 16, device)?)?;
+    // 1.125 * Phi(1.125) rounds to 0.9765625, versus 0.98046875
+    // if the CDF itself is rounded first.
+    assert!(gelu
+        .to_vec1::<bf16>()?
+        .iter()
+        .all(|v| v.to_f32() == 0.9765625));
+    println!("Glimmer CUDA vision BF16 addmm and exact GELU single rounding verified");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glimmer_vision_rounding_witnesses_and_peak_projection_scratch() {
+        let bf = |v| half::bf16::from_f32(v).to_f32();
+        let dot = 16.0 * (129.0 / 128.0) * (129.0 / 128.0);
+        assert_eq!(bf(dot - 16.25), 1.0 / 1024.);
+        assert_eq!(bf(bf(dot) - 16.25), 0.);
+        // Bracket Phi(1.125) tightly enough that both endpoints
+        // independently select the same pair of BF16 bins.
+        for cdf in [0.86970, 0.86971] {
+            assert_eq!(bf(1.125 * cdf), 0.9765625);
+            assert_eq!(bf(1.125 * bf(cdf)), 0.98046875);
+        }
+        assert_eq!(PROJECTION_SCRATCH_BYTES, 4 * (1536 + 1) * 8960);
+    }
+
     #[test]
     fn glimmer_row_order_and_temporal_pool_before_shuffle() {
         let grid = Grid {

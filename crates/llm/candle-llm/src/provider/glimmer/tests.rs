@@ -640,6 +640,7 @@ fn glimmer_bf16_cuda_reference() {
         {
             let device = select_device().unwrap();
             assert!(device.is_cuda(), "CUDA is mandatory");
+            crate::models::glimmer_vision::verify_opmath(&device).unwrap();
             check_tiny(&root.join("tiny"), &device);
             sync_device(&device).unwrap();
         }

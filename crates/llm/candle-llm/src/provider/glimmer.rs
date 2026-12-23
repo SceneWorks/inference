@@ -146,6 +146,9 @@ impl LlamaProvider {
             .ok_or_else(|| CoreError::Load("Glimmer missing vision encoder".into()))?;
         // One pair at a time, including both FP32 bilinear gather tensors
         // [patches,4,D], projection and expansion, and the bounded score tile.
+        // Four FP32 expansion rows cover the BF16 residual intermediates,
+        // FP32 GELU input/output, and matmul plus bias (these run serially).
+        // Include the largest temporary FP32 weight/bias once per tower.
         let scores = (n * g::VISION_HEADS * n.min(GLIMMER_BLOCK)).min(32 << 20);
         let elements = n
             * (16 * g::VISION_HIDDEN_SIZE
@@ -154,6 +157,7 @@ impl LlamaProvider {
                 + g::HIDDEN_SIZE);
         Ok(tower
             .load_bytes()
+            .saturating_add(crate::models::glimmer_vision::PROJECTION_SCRATCH_BYTES)
             .saturating_add(request_media_workspace_bytes(&req.messages)?)
             .saturating_add(((elements + 4 * scores) * 4) as u64))
     }
