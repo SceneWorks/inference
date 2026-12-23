@@ -16,6 +16,16 @@ mod shared;
 type Rows = BTreeMap<String, Vec<f32>>;
 type ProofResult<T> = Result<T, QwenTrainingError>;
 
+// Only the ignored RMS experiment emits progress. A closed output pipe
+// must not replace the original assertion or transform failure.
+fn rms_stage(enabled: bool, stage: &'static str) {
+    if enabled {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "\nGLIMMER_MLX_RMS_STAGE {stage}").and_then(|_| out.flush());
+    }
+}
+
 fn metal() {
     let kind = mlx_rs::Stream::task_local_or_default()
         .get_device()
@@ -117,6 +127,8 @@ fn supervised_rows(
     probe: &shared::Probe,
     rows: &mut Rows,
 ) -> ProofResult<()> {
+    let rms = inputs.rms_diagnostic();
+    rms_stage(rms, "sft-plan");
     let params = primals(session, &probe.initial);
     let plan = SupervisedJobPlan::build_authorized(&probe.sft, &inputs.data, &inputs.authority)?;
     let [example] = plan.sequences.as_slice() else {
@@ -127,20 +139,24 @@ fn supervised_rows(
     // Capture the active logits with the same classifier shape as the CE
     // tail. Only the real microbatch supplies the loss and gradients.
     let logits = with_op_mode(OpMode::Composable, || -> ProofResult<Vec<f32>> {
+        rms_stage(rms, "sft-stash");
         let mut tape = session.stash(&batch.input_ids[0], Some(&params))?;
         let h = tape.saved.pop().unwrap();
         let span = core_llm::training::glimmer_objective::active_span(&batch.loss_mask[0]).unwrap();
         assert_eq!(span, 154..169);
         assert!(span.len() <= session.tail_chunk_tokens());
+        rms_stage(rms, "sft-head");
         let selected =
             session.logits(&h.try_index((.., span.start as i32..span.end as i32, ..))?)?;
         assert_eq!(selected.shape(), [1, 15, g::VOCAB_SIZE as i32]);
         Ok(to_f32_host(&selected)?)
     })?;
     rows.insert("sft.logits".into(), logits);
+    rms_stage(rms, "sft-backward");
     let output = session.microbatch(&batch, &params)?;
     assert_eq!(output.mask_weight_sum, 15.);
     rows.insert("sft.loss".into(), vec![output.loss]);
+    rms_stage(rms, "sft-optimizer");
     optimizer_rows(session, &probe.sft, params, output.grads, "sft", rows)
 }
 
@@ -212,7 +228,13 @@ fn turn_diagnostics(
 
 /// Keep each one-token action distinct at the common prompt. All four
 /// losses contribute to one projection and decoder backward.
-fn group_rows(session: &Session, probe: &shared::Probe, rows: &mut Rows) -> ProofResult<()> {
+fn group_rows(
+    session: &Session,
+    probe: &shared::Probe,
+    rows: &mut Rows,
+    rms: bool,
+) -> ProofResult<()> {
+    rms_stage(rms, "grpo-base");
     let job = &probe.grpo;
     let cfg = job.grpo.as_ref().unwrap();
     let params = primals(session, &probe.initial);
@@ -231,6 +253,7 @@ fn group_rows(session: &Session, probe: &shared::Probe, rows: &mut Rows) -> Proo
             Ok(logits)
         };
         rows.insert("grpo.base".into(), to_f32_host(&last_logits(None)?)?);
+        rms_stage(rms, "grpo-adapted");
         let logits = last_logits(Some(&params))?;
         rows.insert("grpo.logits".into(), to_f32_host(&logits)?);
         Ok(logits)
@@ -259,7 +282,9 @@ fn group_rows(session: &Session, probe: &shared::Probe, rows: &mut Rows) -> Proo
             group_token_denom: probe.sampled.len() as f32,
         })
         .collect::<Vec<_>>();
+    rms_stage(rms, "grpo-backward");
     let (outputs, grads) = session.grpo_history_value_and_grad(&mut turns, &params)?;
+    rms_stage(rms, "grpo-consistency");
     assert_eq!(outputs.len(), 4);
     let mut loss = 0.0f64;
     for (turn, output) in turns.iter().zip(&outputs) {
@@ -274,22 +299,29 @@ fn group_rows(session: &Session, probe: &shared::Probe, rows: &mut Rows) -> Proo
         loss += output.total_loss_contrib;
     }
     rows.insert("grpo.loss".into(), vec![loss as f32]);
+    rms_stage(rms, "grpo-optimizer");
     optimizer_rows(session, job, params, grads, "grpo", rows)
 }
 
 fn numerical(inputs: &shared::Inputs) -> ProofResult<()> {
+    let rms = inputs.rms_diagnostic();
+    rms_stage(rms, "numerical");
     let probe = inputs.numerical();
     for job in [&probe.sft, &probe.grpo] {
         admit(estimate_training_memory(job, inputs.available_bytes)?)?;
     }
     assert_eq!(probe.sft.lora, probe.grpo.lora);
+    rms_stage(rms, "session");
     let session = Session::open(&inputs.root, &probe.sft, &TrainingCancelFlag::new())?;
     let before = session.digest()?;
     let mut rows = Rows::new();
     supervised_rows(&session, inputs, &probe, &mut rows)?;
+    rms_stage(rms, "sft-digest");
     assert_eq!(before, session.digest()?);
-    group_rows(&session, &probe, &mut rows)?;
+    group_rows(&session, &probe, &mut rows, rms)?;
+    rms_stage(rms, "grpo-digest");
     assert_eq!(before, session.digest()?);
+    rms_stage(rms, "write");
     println!("Glimmer numerical immutable BF16 {before}");
     inputs.write_numerical(rows);
     Ok(())
@@ -300,18 +332,21 @@ fn rms_diagnostic(mut inputs: shared::Inputs) {
     let root = inputs.out.clone();
     let mut controls = Vec::new();
     for (name, saved) in [("vector", false), ("saved", true)] {
+        rms_stage(true, name);
         inputs.out = root.join(name);
         fs::create_dir(&inputs.out).unwrap();
         let (counts, changed) =
             diagnostic_rms::measure(saved, || numerical(&inputs).unwrap()).unwrap();
         // No previous weights, activations, audit graphs or allocator pool may
         // remain live at the next pass. Use the proof's existing release gate.
+        rms_stage(true, "arm-release");
         release(inputs.available_bytes);
         controls.push(counts);
         if !changed {
             break;
         }
     }
+    rms_stage(true, "controls");
     fs::write(
         root.join("controls.json"),
         serde_json::to_vec(&controls).unwrap(),
@@ -765,8 +800,12 @@ fn native_glimmer_training() {
         Ok(CASE)
     );
     let mut inputs = shared::Inputs::load();
+    let rms_experiment = inputs.rms_diagnostic();
+    rms_stage(rms_experiment, "metal");
     metal();
+    rms_stage(rms_experiment, "precision");
     crate::models::llama::glimmer_training_attention::verify_precision().unwrap();
+    rms_stage(rms_experiment, "allocation");
     let baseline = crate::primitives::weights::footprint::current();
     assert!(baseline > 0);
     let memory = estimate_training_memory(&inputs.sft, inputs.available_bytes).unwrap();
@@ -791,7 +830,6 @@ fn native_glimmer_training() {
     }
     mlx_rs::memory::reset_peak_memory();
     let available = inputs.available_bytes;
-    let rms_experiment = inputs.rms_diagnostic();
     match inputs.mode.as_str() {
         "numerical" if rms_experiment => rms_diagnostic(inputs),
         "numerical" => numerical(&inputs).unwrap(),
@@ -799,7 +837,9 @@ fn native_glimmer_training() {
         "grpo" => fresh_training(&inputs),
         _ => panic!("unknown MLX training proof mode"),
     }
+    rms_stage(rms_experiment, "final-release");
     release(available);
+    rms_stage(rms_experiment, "device-witness");
     crate::model_inference_device::record_model_inference_device();
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::training::glimmer::qualification::proof::native_glimmer_training");
 }

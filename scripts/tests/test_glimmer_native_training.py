@@ -150,6 +150,69 @@ class NativeTrainingTests(unittest.TestCase):
         self.assertEqual(str(error.exception),'native training unaccepted (ValueError)')
         self.assertEqual(log.getvalue(),'native training phase=reader-binding\n')
 
+    def test_mlx_rms_progress_accepts_only_ordered_complete_markers(self):
+        rms = ctrl.rms
+        def marker(name):
+            return b'GLIMMER_MLX_RMS_STAGE ' + name.encode() + b'\n'
+        release = (b'MLX training peak=90 active_after_release=2 budget=100\n'
+                   b'MLX post-drop process footprint=29 limit=30\n')
+        for sequence in rms._MLX_PATHS:
+            log = b'ignored test preamble\n'
+            for step in sequence:
+                log += marker(step)
+                progress = rms.mlx_progress(log, 100)
+                self.assertEqual(progress['stage'], step)
+                if step in ('arm-release','final-release'):
+                    log += release
+                    self.assertEqual(rms.mlx_progress(log,100)['release'],
+                                     dict(peak_bytes=90,active_bytes=2,footprint_bytes=29,limit_bytes=30))
+                if step == 'sft-stash':
+                    self.assertEqual(progress['arm'], 'saved' if marker('saved') in log else 'vector')
+            self.assertIsNone(rms.mlx_progress(log + marker('controls'), 100))
+
+        start = b''.join(marker(name) for name in rms._START)
+        refused = start + release.replace(b'footprint=29', b'footprint=31')
+        self.assertEqual(rms.mlx_progress(refused,100)['release']['footprint_bytes'],31)
+        self.assertEqual(rms.mlx_progress(start + release.splitlines(True)[0],100)['release'],
+                         dict(peak_bytes=90,active_bytes=2))
+        for bad in (b'', refused + marker('controls'), marker('precision'), marker('metal')*2, marker('metal')+marker('allocation'),
+                    marker('metal '), marker('metal')[:-1], b'private '+marker('metal'), start + marker('saved'),
+                    start + release + marker('vector'), start + release*2, start + release.splitlines(True)[1],
+                    start + release.replace(b'peak=90', b'peak=101'),
+                    start + release.replace(b'budget=100', b'budget=101'),
+                    start + release.replace(b'limit=30', b'limit=030'),
+                    start + release.replace(b'peak=90', b'peak=1234567890123456'),
+                    start + release.replace(b'footprint=29', b'footprint=29 private')):
+            with self.subTest(bad=bad):
+                self.assertIsNone(rms.mlx_progress(bad,100))
+
+    def test_failed_child_keeps_only_mlx_rms_progress(self):
+        request = dict(self.request, backend='mlx', mode=ctrl.rms.MODE, policy=ctrl.rms.POLICIES['mlx'],
+                       training_reference=ctrl.rms.REFERENCE)
+        for case in ('valid', 'wrong-mode', 'discovery', 'wrong-reason', 'missing', 'malformed'):
+            req = dict(request, mode='numerical') if case=='wrong-mode' else request
+            doc = dict(request=req, source=dict(revision=self.source), policy=ctrl.POLICIES[req['policy']])
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, patch.dict(ctrl.os.environ,
+                    GLIMMER_NATIVE_TRAINING_PLAN_SHA256=ctrl.bridge.sha(doc), RUNNER_TEMP=tmp):
+                work=Path(tmp).resolve()
+                if case!='missing':
+                    log=b'private\nGLIMMER_MLX_RMS_STAGE metal\npanic: private\n'
+                    (work/'training.stdout.log').write_bytes(log*2 if case=='malformed' else log)
+                e=ctrl.SupervisionError('deadline' if case=='wrong-reason' else 'child-exit','private')
+                e.pid=999
+                stage='discovery' if case=='discovery' else 'guarded-execution'
+                with self.assertRaises(ctrl.SupervisionError) as caught:
+                    with ctrl.guarded_stage(doc,10,1,work/'marker',stage,work=work):
+                        raise e
+                self.assertIs(caught.exception,e)
+                packet=json.loads((work/'glimmer-native-training-refusal-10-1/refusal.json').read_bytes())
+                self.assertNotIn('private',json.dumps(packet))
+                self.assertEqual(packet['reason'],e.reason)
+                if case=='valid':
+                    self.assertEqual(packet['rms_progress'],dict(stage='metal', arm=None, release=None))
+                else:
+                    self.assertNotIn('rms_progress', packet)
+
     def test_guard_refusal_has_typed_metadata_only(self):
         request = dict(self.request, backend='mlx', mode=ctrl.rms.MODE, policy=ctrl.rms.POLICIES['mlx'],
                        training_reference=ctrl.rms.REFERENCE)

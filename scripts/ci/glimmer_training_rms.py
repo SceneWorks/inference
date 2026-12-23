@@ -29,6 +29,63 @@ SOURCES = {
 }
 
 
+# Only the guarded MLX RMS experiment emits these fixed --nocapture markers.
+# A failed process can stop after any prefix of either legitimate arm sequence.
+_MLX_ARM = (
+    'numerical', 'session', 'sft-plan', 'sft-stash', 'sft-head', 'sft-backward',
+    'sft-optimizer', 'sft-digest', 'grpo-base', 'grpo-adapted', 'grpo-backward',
+    'grpo-consistency', 'grpo-optimizer', 'grpo-digest', 'write', 'arm-release',
+)
+_START = ('metal', 'precision', 'allocation', 'vector', *_MLX_ARM)
+_END = ('controls', 'final-release', 'device-witness')
+_MLX_PATHS = (_START + _END, _START + ('saved', *_MLX_ARM) + _END)
+_MARKER = b'GLIMMER_MLX_RMS_STAGE'
+_NUMBER = rb'(0|[1-9][0-9]{0,14})'
+_PEAK = re.compile(rb'MLX training peak=' + _NUMBER + rb' active_after_release=' + _NUMBER + rb' budget=' + _NUMBER)
+_DROP = re.compile(rb'MLX post-drop process footprint=' + _NUMBER + rb' limit=' + _NUMBER)
+
+
+def mlx_progress(raw, budget):
+    """Report the last complete proof marker, never a panic or inferred failure."""
+    seen = []
+    arm = None
+    release = None
+    if not raw.endswith(b'\n'):
+        return None
+    for line in raw.split(b'\n'):
+        if _MARKER in line:
+            # Compare bytes against the next literal. No child-provided text
+            # is decoded, interpolated or included in the public projection.
+            step = next((path[len(seen)] for path in _MLX_PATHS
+                         if len(seen) < len(path) and path[:len(seen)] == tuple(seen)
+                         and line == _MARKER + b' ' + path[len(seen)].encode()), None)
+            if step is None or (release is not None and
+                                not 0 < release.get('footprint_bytes', 0) <= release['limit_bytes']):
+                return None
+            seen.append(step)
+            if step in ('vector', 'saved'):
+                arm = step
+            elif step == 'controls':
+                arm = None
+            release = {} if step in ('arm-release', 'final-release') else None
+        elif b'MLX training peak' in line:
+            match = _PEAK.fullmatch(line)
+            if release != {} or not match or int(match[3]) != budget:
+                return None
+            release.update(peak_bytes=int(match[1]), active_bytes=int(match[2]))
+        elif b'MLX post-drop process footprint' in line:
+            match = _DROP.fullmatch(line)
+            # release() reaches the post-drop check only after its peak
+            # and 128 MiB active-allocation assertions both passed.
+            if (not release or 'footprint_bytes' in release or not match or not 0 < int(match[2]) <= budget
+                    or not 0 < release['peak_bytes'] <= budget or release['active_bytes'] > 128 << 20):
+                return None
+            release.update(footprint_bytes=int(match[1]), limit_bytes=int(match[2]))
+    if seen:
+        return dict(stage=seen[-1], arm=arm, release=release or None)
+    return None
+
+
 def mlx_estimate(short, policy):
     # Six RMS sites in a single recomputed layer. Price 32 additional live
     # FP32 arrays per site at the widest shape, plus reductions and alignment.

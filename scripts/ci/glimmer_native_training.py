@@ -637,7 +637,7 @@ def refusal(doc, stage, run, attempt, error):
 
 
 @contextmanager
-def guarded_stage(doc, run, attempt, github_output, stage):
+def guarded_stage(doc, run, attempt, github_output, stage, *, work=None):
     try:
         yield
     except SupervisionError as error:
@@ -645,6 +645,16 @@ def guarded_stage(doc, run, attempt, github_output, stage):
             report = refusal(doc, stage, run, attempt, error)
             if report['plan_sha256'] != os.environ['GLIMMER_NATIVE_TRAINING_PLAN_SHA256']:
                 raise ValueError('hosted plan changed')
+            if (stage == 'guarded-execution' and report['backend'] == 'mlx' and report['mode'] == rms.MODE
+                    and report['reason'] == 'child-exit' and report['spawned'] and work is not None):
+                try:
+                    log = rms.read(work / 'training.stdout.log', work, doc['policy']['stdoutCapBytes'])
+                    progress = rms.mlx_progress(log, doc['policy']['childFootprintCapBytes'])
+                    if progress is not None:
+                        report['rms_progress'] = progress
+                except Exception:
+                    # Missing progress must not erase an authenticated guard refusal.
+                    pass
             temp = Path(os.environ['RUNNER_TEMP'])
             output = native.owned_output(temp / f'{NAME}-refusal-{run}-{attempt}', temp)
             write(output / 'refusal.json', report)
@@ -722,7 +732,7 @@ def execute(doc):
     scope = forward.disposable(root, child) if request['mode'] == forward.MODE else nullcontext(guarded)
     with scope as run_child:
         phase('guarded-execution')
-        with stage('guarded-execution'):
+        with stage('guarded-execution', work=work):
             supervision = run_child(argv, backend, load_policy(work/'policy.json'), work, env, label='training')
         phase('supervision')
         guard.verify_supervision(doc, supervision, argv)
