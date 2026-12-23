@@ -95,9 +95,11 @@ jobs:
           plan = json.loads((Path(os.environ["RUNNER_TEMP"]) / "model-proof-plan.json").read_text())
           setup = plan["asset_setup"]
           paired = setup in ("wan-curated-tier1", "mochi-tier1", "scail2-tier1")
-          fresh_source = paired or plan.get("protocol") == "scail2-plural-fit-v1"
-          canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() if fresh_source else b""
-          row = {"runner": plan["runner"], "asset_setup": setup, "glimmer": "glimmer_reference" in plan, "paired_source": paired, "fresh_source": fresh_source,
+          glimmer = "glimmer_reference" in plan
+          video = paired or plan.get("protocol") == "scail2-plural-fit-v1"
+          canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"), allow_nan=False).encode() if video else b""
+          row = {"runner": plan["runner"], "asset_setup": setup, "glimmer": glimmer, "paired_source": paired,
+                 "fresh_source": video or glimmer,
                  "video_plan_sha256": hashlib.sha256(canonical).hexdigest() if canonical else ""}
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print("matrix=" + json.dumps({"include": [row]}, separators=(",", ":")), file=output)
@@ -161,8 +163,8 @@ jobs:
       max-parallel: 1
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
-      # A reused listener can lack blobs from earlier partial fetches. Use a fresh
-      # repository for the video proofs that clone a second isolated build tree.
+      # A reused listener may lack blobs from earlier partial fetches. Native Glimmer
+      # and video proofs need an independent checkout for their Git history checks.
       VIDEO_TIER1_PLAN_SHA256: ${{ matrix.video_plan_sha256 }}
       MODEL_PROOF_CWD: ${{ matrix.fresh_source && format('paired-src-{0}-{1}', github.run_id, github.run_attempt) || '.' }}
       FLUX1_HUB: ${{ inputs.backend == 'mlx' && vars.MLX_GEN_MODELS_ROOT || vars.CANDLE_GEN_MODELS_ROOT }}
@@ -195,7 +197,7 @@ jobs:
         with:
           path: ${{ env.MODEL_PROOF_CWD }}
           ref: ${{ github.sha }}
-          # Paired video proofs verify their migration base as an ancestor before building.
+          # Both paired video and native Glimmer verify an ancestor from a fresh full-history checkout.
           fetch-depth: ${{ (matrix.paired_source || matrix.glimmer) && '0' || (env.MODEL_PROOF_SCRIPT == 'sga_adapter_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_terminal_comparison.py' || env.MODEL_PROOF_SCRIPT == 'sga_dec1_pilot_comparison.py') && '128' || '1' }}
           persist-credentials: false
       - name: Own disposable Windows proof storage
@@ -307,6 +309,7 @@ jobs:
         shell: powershell
         run: . ./scripts/ci/real-weights/model-proof-execute/windows-rust.ps1
       - name: Use the dev-host build slot
+        working-directory: ${{ env.MODEL_PROOF_CWD }}
         if: runner.os == 'macOS'
         # Inline (not a local action) so a checkout of an older source SHA still runs it; after the
         # toolchain steps because dev-host keys the slot by toolchain (SW-F366 E4).
@@ -316,14 +319,14 @@ jobs:
           dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI, independent of launchd PATH
           # Ask without an inherited CARGO_TARGET_DIR: dev-host refuses one outside DEV_HOST_ROOT, and the
           # GITHUB_ENV value it writes then replaces the workflow/job fallback for later steps.
-          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$GITHUB_WORKSPACE" \
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$PWD" \
             --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Use the dev-host build slot
         if: runner.os == 'Windows'
         # The Windows run step keeps TEMP/TMP in the storage action's DEV_HOST_JOB_ROOT; take only the slot.
         working-directory: ${{ env.MODEL_PROOF_CWD }}
         shell: powershell
-        run: ./scripts/ci/dev-host-slot.ps1 -SlotOnly
+        run: ./scripts/ci/dev-host-slot.ps1 -Worktree $PWD.Path -SlotOnly
       - name: Report actual host and pinned toolchain (no model execution)
         working-directory: ${{ env.MODEL_PROOF_CWD }}
         shell: bash
@@ -429,6 +432,7 @@ jobs:
           >>"%GITHUB_ENV%" echo MINIMAX_H3_REFMOD_DIT=%MINIMAX_H3_REFMOD_DIT%
           >>"%GITHUB_ENV%" echo MINIMAX_H3_REFMOD_TE=%MINIMAX_H3_REFMOD_TE%
       - name: Verify exact Glimmer reference source and successful artifact
+        working-directory: ${{ env.MODEL_PROOF_CWD }}
         if: matrix.glimmer
         shell: bash
         env:

@@ -123,7 +123,7 @@ class GlimmerReference(unittest.TestCase):
                 return git("commit-tree", git("write-tree"), *parents, "-m", "fixture")
 
             git("init", "-q", "-b", "fixture")
-            guarded = ["scripts/media_campaign_windows.py", "scripts/release/veda_cuda_guard.py",
+            guarded = [artifact.WORKFLOW, "scripts/media_campaign_windows.py", "scripts/release/veda_cuda_guard.py",
                        "scripts/ci/glimmer_reference_artifact.py", "scripts/ci/model_inference_proofs.py"]
             for path in guarded:
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
