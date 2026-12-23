@@ -147,6 +147,64 @@ class NativeQuantTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'inventory'):
                 comp.verify_scratch(scratch)
 
+    def test_mlx_rope_diagnostic_exact_resident_tool_route(self):
+        comp = ctrl.mlx_rope_components
+        req = dict(self.request, policy=comp.POLICY, build='int4', mode='w4a8-bf16kv')
+        plan = self.document(req)
+        self.assertIs(ctrl.component_controller(req), comp)
+        self.assertEqual(plan['policy'], ctrl.MLX_PACKED_POLICY)
+        self.assertIn('scripts/ci/glimmer_w4a8_components.py', comp.SOURCES)
+        self.assertEqual(comp.CHUNKS, (724, 1, 1, 1, 1, 1))
+        self.assertLess(sum(comp.inventory().values()) + 32768, comp.MAX_SCRATCH)
+        for patch in (dict(backend='candle-cuda'), dict(build='mlx_q8', mode='native-bf16kv'),
+                      dict(mode='w4a8-q4kv'), dict(mode='w4a16-bf16kv'),
+                      dict(layer_residency='sequential'), dict(offload_policy='sequential')):
+            with self.assertRaises(ValueError):
+                self.document(dict(req, **patch))
+        with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+            ctrl.verify_child(plan, None, None, None, None, None)
+        with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+            ctrl.verify_directory(None, plan, None, None, 1, 1)
+
+    def test_mlx_rope_diagnostic_preserves_baseline_and_fixed_reference(self):
+        comp = ctrl.mlx_rope_components
+        req = dict(self.request, policy=comp.POLICY, build='int4', mode='w4a8-bf16kv')
+        plan = self.document(req)
+        bits = [struct.unpack('<I', struct.pack('<f', 1. / (i+1)))[0] for i in range(64)]
+        frequencies = dict(host_bits=bits, device_bits=bits, **{
+            key: dict(host_sha256='a'*64, device_sha256='a'*64, changed=0, max_abs=0., first=None)
+            for key in ('cos', 'sin')})
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(comp, 'WIDTHS', {'tap37': 2}):
+            root = Path(temp)
+            scratch, quant = root / 'scratch', root / 'quant-reference'
+            scratch.mkdir()
+            quant.mkdir()
+            (scratch / 'runtime.json').write_bytes(b'{}')
+            (scratch / 'frequencies.json').write_bytes(canonical(frequencies))
+            native = struct.pack('<2f', 1., 2.) * comp.ROWS
+            alternate = struct.pack('<2f', 1., 4.) * comp.ROWS
+            for arm, values in [('host', native), ('device', alternate)]:
+                folder = scratch / arm
+                folder.mkdir()
+                (folder / 'tool.tap37.native.f32le').write_bytes(values)
+            for precision in ('primary', 'shadow'):
+                (quant / f'tool.tap37.{precision}.f32le').write_bytes(alternate)
+            report = comp.comparison(plan, 'a'*64, quant, scratch)
+            self.assertFalse(report['accepted'])
+            self.assertFalse(report['earlier_tap37_reproduced'])
+            row = report['matrices']['tap37']['arms']
+            self.assertEqual(row['host']['rows'][0]['errors']['max_abs'], 2.)
+            self.assertFalse(row['host']['rows'][0]['within_frozen_limits'])
+            self.assertTrue(row['device']['rows'][0]['within_frozen_limits'])
+            comp.verify_report(plan, report, 'a'*64, quant, scratch)
+            with self.assertRaisesRegex(ValueError, 'exact guarded scratch'):
+                comp.verify_report(plan, dict(report, accepted=True), 'a'*64, quant, scratch)
+            broken = deepcopy(frequencies)
+            broken['cos']['changed'] = 1
+            (scratch / 'frequencies.json').write_bytes(canonical(broken))
+            with self.assertRaisesRegex(ValueError, 'trigonometric comparison'):
+                comp.verify_scratch(scratch)
+
     def test_nvfp4_component_policy_and_bounded_geometry(self):
         comp = ctrl.nvfp4_components
         for i in (0, 1):

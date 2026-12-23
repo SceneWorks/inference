@@ -86,6 +86,8 @@ use crate::residency::WeightsSource;
 
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_components;
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod glimmer_rope_diagnostic;
 
 /// Cached decode runs in bf16 (matching the reference engines).
 const COMPUTE_DTYPE: Dtype = Dtype::Bfloat16;

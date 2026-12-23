@@ -121,7 +121,7 @@ def verify_report(plan, report, plan_sha, quant_root, scratch):
         raise ValueError('MLX tool diagnostic differs from sealed predictor and scratch')
 
 
-def main(plan_path, snapshot, quant_root, scratch, report_path):
+def guarded_comparison(plan_path, snapshot, quant_root, scratch, report_path, compare):
     from scripts.ci import glimmer_quant_native as native
     plan = artifact.read_json(plan_path)
     req = plan['request']
@@ -138,9 +138,13 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
         raise ValueError('wrong MLX diagnostic source, request or owner')
     # The registered controller re-verifies the snapshot, both reference digests
     # and the guarded binary before and after this bounded comparison.
-    result = comparison(plan, plan_sha, quant_root, scratch)
+    result = compare(plan, plan_sha, quant_root, scratch)
     with report_path.open('xb') as out:
         out.write(canonical(result))
+
+
+def main(plan_path, snapshot, quant_root, scratch, report_path):
+    guarded_comparison(plan_path, snapshot, quant_root, scratch, report_path, comparison)
 
 
 if __name__ == '__main__':
