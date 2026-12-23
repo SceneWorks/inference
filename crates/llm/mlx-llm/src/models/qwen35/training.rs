@@ -2263,6 +2263,9 @@ pub struct MlxGrpoLossTensors {
     pub policy_loss_sum: Array,
     pub kl_sum: Array,
     pub clipped_count: Array,
+    /// Exact graph intermediates for the independent, manual arithmetic comparison.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    probe: (Array, Array, Array),
 }
 
 /// Differentiable MLX GRPO clipped surrogate + optional Schulman k3 KL loss over `[B, G, V]`
@@ -2385,6 +2388,8 @@ pub fn mlx_grpo_surrogate_and_kl_loss_tensors(
         policy_loss_sum,
         kl_sum,
         clipped_count,
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        probe: (cur_lp, ratio, clipped_ratio_det),
     })
 }
 

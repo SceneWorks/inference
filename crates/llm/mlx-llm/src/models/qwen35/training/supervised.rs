@@ -1156,7 +1156,7 @@ pub(super) fn compute_frozen_base_digest(
     }
 }
 
-fn sequence_to_mlx_batch(
+pub(super) fn sequence_to_mlx_batch(
     seq: &ValidatedSupervisedSequence,
 ) -> Result<QwenTrainingBatch, QwenTrainingError> {
     let mut tokens = Vec::with_capacity(seq.token_ids.len());
