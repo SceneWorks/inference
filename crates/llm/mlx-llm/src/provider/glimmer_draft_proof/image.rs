@@ -53,7 +53,7 @@ pub(super) fn peft(target: &str, plane: &str, data: &Array) {
     });
 }
 
-fn projection(root: &Path, file: &str, width: usize) -> Array {
+pub(in crate::provider) fn projection(root: &Path, file: &str, width: usize) -> Array {
     let path = root.join(file);
     let bytes = width * 2 * 4;
     assert_eq!(fs::symlink_metadata(&path).unwrap().len(), bytes as u64);
@@ -70,7 +70,13 @@ fn projection(root: &Path, file: &str, width: usize) -> Array {
     features
 }
 
-fn swap(model: &CausalLm, ids: &[i32], x: &Array, teacher: &Array, output: &Path) -> Array {
+pub(in crate::provider) fn swap(
+    model: &CausalLm,
+    ids: &[i32],
+    x: &Array,
+    teacher: &Array,
+    output: &Path,
+) -> Array {
     assert_eq!(ids.len(), N);
     assert_eq!(x.shape()[1], N as i32);
     let h = x.shape()[2] as usize;

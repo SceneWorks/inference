@@ -1,4 +1,4 @@
-//! Manual MLX W4A8 tool and adapted BF16 image diagnostics. Replay each operation on its actual
+//! Manual MLX W4A8 and adapted BF16 diagnostics. Replay each operation on its actual
 //! inputs, never on a previous replay value. Host FP32 reductions are a
 //! diagnostic comparator, not the independent CUDA oracle or a release gate.
 use crate::primitives::nn::{contiguous, to_f32_host};
@@ -18,6 +18,7 @@ const KV: usize = g::KV_HEADS * D;
 #[derive(Default)]
 struct Trace {
     image: bool,
+    packed: bool,
     positions: usize,
     active: bool,
     projections: usize,
@@ -31,18 +32,22 @@ thread_local! {
 }
 
 pub(crate) fn capture(forward: impl FnOnce()) -> (Value, Vec<u8>) {
-    capture_at(false, forward)
+    capture_at(false, true, forward)
 }
 
 pub(crate) fn capture_image(forward: impl FnOnce()) -> (Value, Vec<u8>) {
-    capture_at(true, forward)
+    capture_at(true, false, forward)
 }
 
-fn capture_at(image: bool, forward: impl FnOnce()) -> (Value, Vec<u8>) {
-    let (case, layer, prompt, projections) = if image {
-        ("image", 25, 159, 0)
+pub(crate) fn capture_packed_image(forward: impl FnOnce()) -> (Value, Vec<u8>) {
+    capture_at(true, true, forward)
+}
+
+fn capture_at(image: bool, packed: bool, forward: impl FnOnce()) -> (Value, Vec<u8>) {
+    let (case, layer, prompt) = if image {
+        ("image", 25, 159)
     } else {
-        ("tool", LAYER, PROMPT, 8)
+        ("tool", LAYER, PROMPT)
     };
     struct Reset;
     impl Drop for Reset {
@@ -55,6 +60,7 @@ fn capture_at(image: bool, forward: impl FnOnce()) -> (Value, Vec<u8>) {
         assert!(slot
             .replace(Some(Trace {
                 image,
+                packed,
                 ..Trace::default()
             }))
             .is_none())
@@ -65,7 +71,7 @@ fn capture_at(image: bool, forward: impl FnOnce()) -> (Value, Vec<u8>) {
     assert!(!t.active);
     assert_eq!(
         (t.positions, t.projections, t.norms),
-        (prompt + 5, projections, 4)
+        (prompt + 5, if packed { 8 } else { 0 }, 4)
     );
     // Select the channel only after comparing the captured tap with the
     // independent predictor. Keep these four rows in guarded scratch.
@@ -90,6 +96,13 @@ fn active(f: impl FnOnce(&mut Trace)) {
 }
 
 pub(super) fn enter(index: usize, x: &Array) {
+    if index == 0 && x.shape().get(1) == Some(&159) {
+        TRACE.with_borrow(|slot| {
+            if slot.as_ref().is_some_and(|t| t.image && t.packed) {
+                observe_w4a8(Some(first_query));
+            }
+        });
+    }
     if !matches!(index, LAYER | 25) {
         return;
     }
@@ -103,7 +116,7 @@ pub(super) fn enter(index: usize, x: &Array) {
             if t.positions == if t.image { 159 } else { PROMPT } {
                 assert_eq!(x.shape()[0], 1);
                 t.active = true;
-                if !t.image {
+                if t.packed {
                     observe_w4a8(Some(projection));
                 }
             }
@@ -210,7 +223,7 @@ pub(super) fn norm(input: &Array, weight: &Array, eps: f32, out: &Array) {
                 &x,
                 &combine(&t.rows["input"], &t.rows["post_attn"], false),
             );
-        } else if !t.image && matches!(before, "o" | "down") {
+        } else if t.packed && matches!(before, "o" | "down") {
             assert_eq!(x, t.rows[before]);
         }
         let scale = to_f32_host(weight).unwrap();
@@ -226,7 +239,7 @@ pub(super) fn heads(key: &'static str, x: &Array) {
     active(|t| {
         let (name, width) = if key == "q_norm" { ("q", Q) } else { ("k", KV) };
         let y = last(x, width);
-        if !t.image {
+        if t.packed {
             let expected = rms(&t.rows[name], D, g::RMS_NORM_EPS as f32, None);
             t.check(key, &y, &expected);
         }
@@ -294,7 +307,7 @@ pub(super) fn attention(q: &Array, k: &Array, v: &Array, out: &Array) {
             .collect();
         t.check("q_rope", &query, &rotate(&scaled, prompt));
         t.check("k_rope", &token(k), &rotate(&t.rows["k_norm"], prompt));
-        if !t.image {
+        if t.packed {
             assert_eq!(token(v), t.rows["v"]);
         }
         let (keys, values) = (to_f32_host(k).unwrap(), to_f32_host(v).unwrap());
@@ -342,6 +355,36 @@ fn dot(weight: &Packed, codes: &[f32], scale: f32) -> Vec<f32> {
     result
 }
 
+fn check_activation(t: &mut Trace, name: &str, input: &[f32], actual: &[f32], signed: &[f32]) {
+    let amax = input.iter().map(|v| v.abs()).fold(0., f32::max);
+    let scale = f16::from_f32((amax / 127.).max(g::int4::MIN_SCALE)).to_f32();
+    t.check(&format!("{name}.scale"), actual, &[scale]);
+    let quantized: Vec<_> = input
+        .iter()
+        .map(|v| (v / actual[0]).round_ties_even().clamp(-127., 127.))
+        .collect();
+    t.check(&format!("{name}.codes"), signed, &quantized);
+}
+
+// Layer zero's query projection is the first dynamic quantization after
+// splicing. Token 158 is an unchanged text control before attention mixes rows.
+fn first_query(weight: &Packed, x: &Array, codes: &Array, s: &Array, _: &Array) {
+    observe_w4a8(None);
+    assert_eq!(weight.shape(), [Q as i32, H as i32]);
+    assert_eq!(x.dtype(), Dtype::Bfloat16);
+    TRACE.with_borrow_mut(|slot| {
+        let t = slot.as_mut().unwrap();
+        assert!(t.image && t.packed && t.positions == 0);
+        for pos in [150_i32, 151, 158] {
+            let row = |a: &Array| {
+                let data = a.reshape(&[159, -1]).unwrap();
+                to_f32_host(&data.try_index(pos).unwrap()).unwrap()
+            };
+            check_activation(t, &format!("layer0.{pos}.q"), &row(x), &row(s), &row(codes));
+        }
+    });
+}
+
 fn projection(weight: &Packed, x: &Array, codes: &Array, s: &Array, y: &Array) {
     active(|t| {
         let (name, k, n) = [
@@ -380,16 +423,9 @@ fn projection(weight: &Packed, x: &Array, codes: &Array, s: &Array, y: &Array) {
             };
             assert_eq!(input, t.rows[key]);
         }
-        let amax = input.iter().map(|v| v.abs()).fold(0., f32::max);
-        let scale = f16::from_f32((amax / 127.).max(g::int4::MIN_SCALE)).to_f32();
         let actual = last(s, 1);
-        t.check(&format!("{name}.scale"), &actual, &[scale]);
-        let quantized: Vec<_> = input
-            .iter()
-            .map(|v| (v / actual[0]).round_ties_even().clamp(-127., 127.))
-            .collect();
         let signed = last(codes, k);
-        t.check(&format!("{name}.codes"), &signed, &quantized);
+        check_activation(t, name, &input, &actual, &signed);
         let output = last(y, n);
         t.check(name, &output, &dot(weight, &signed, actual[0]));
         t.rows.insert(name, output);

@@ -143,6 +143,25 @@ diagnostic report, explicitly `accepted=false`. It does not publish activation
 planes or weights. The full ordinary native qualification must independently
 pass all frozen cases against the same limits.
 
+### MLX W4A8 image projection diagnostic
+
+The manual `glimmer-w4a8-image-mlx-v1` policy requires resident INT4
+`w4a8-bf16kv` and `verified-local-int4-v1`. It uses the 56 GiB child limit,
+8 GiB reserve and original independent BF16 and W4A8 references. Both passes
+run the normal vision tower and start with an empty decoder cache. In the
+second pass the test replaces only image rows 150 and 151 with the independent
+BF16 projection. Both passes record the native tower output.
+
+The controller verifies the seven original image matrix hashes and the
+layer 25 maximum error of 11 on predictor zero before comparing all six
+predictors against the frozen limits. The report includes the layer zero
+query activation codes and scales as digests and error summaries, along with
+the layer 25 projections, normalization, attention and residual comparisons
+on each pass's own inputs. The controller bounds private comparison files
+to 12 MiB and removes them even on failure. Only a plan and a diagnostic
+report up to 256 KiB for the comparison are published on success. The report
+always records `accepted=false`.
+
 ### MLX Glimmer text rotary frequencies
 
 The guarded W4A8 tool diagnostic on source `3714524b6634c081b9bc4e8733bf07886282a118`

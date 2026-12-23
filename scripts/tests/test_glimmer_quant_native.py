@@ -176,10 +176,15 @@ class NativeQuantTests(unittest.TestCase):
                 comp.verify_scratch(scratch)
 
     def test_mlx_rms_diagnostic_requires_original_refs_and_private_snapshot(self):
-        comp = ctrl.mlx_rms_components
+        self.check_private_w4a8(ctrl.mlx_rms_components)
+
+    def test_mlx_projection_diagnostic_requires_original_refs_and_private_snapshot(self):
+        self.check_private_w4a8(ctrl.mlx_projection)
+
+    def check_private_w4a8(self, comp):
         req = dict(self.request, policy=comp.POLICY, build='int4', mode='w4a8-bf16kv',
                    materialization=ctrl.local_int4.POLICY)
-        for key, (run, digest) in comp.REFERENCE.items():
+        for key, (run, digest) in ctrl.mlx_rms_components.REFERENCE.items():
             req[key] = dict(req[key], run_id=run, artifact_sha256=digest)
         plan = self.document(req)
         self.assertIs(ctrl.component_controller(req), comp)
@@ -198,6 +203,59 @@ class NativeQuantTests(unittest.TestCase):
             ctrl.verify_child(plan, None, None, None, None, None)
         with self.assertRaisesRegex(ValueError, 'cannot qualify'):
             ctrl.verify_directory(None, plan, None, None, 1, 1)
+
+    def test_mlx_projection_control_binds_all_predictors_injection_and_original_failure(self):
+        comp = ctrl.mlx_projection
+        files = comp.inventory()
+        self.assertEqual(len(files), 17)
+        self.assertLess(sum(files.values()) + 2 * 65536 + 16384, comp.MAX_SCRATCH)
+        self.assertEqual(files[comp.INJECTED], 2 * 6656 * 4)
+        self.assertEqual(files['stock/image.logits.native.f32le'], 6 * 202048 * 4)
+        self.assertTrue(all(k in comp.METRICS for k in ('q.codes', 'q.scale', 'down.codes', 'down.scale',
+                                                       'layer0.150.q.codes', 'layer0.151.q.scale')))
+        traces = {arm: {'metrics': {key: 1 for key in comp.METRICS}} for arm in comp.ARMS}
+        traces['teacher']['metrics']['layer0.150.q.codes'] = 2
+        comp.check_text_control(traces)
+        traces['teacher']['metrics']['layer0.158.q.codes'] = 2
+        with self.assertRaisesRegex(ValueError, 'text row'):
+            comp.check_text_control(traces)
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            for arm in comp.ARMS:
+                (scratch / arm).mkdir()
+                (scratch / arm / 'components.json').write_bytes(b'{}')
+            (scratch / 'runtime.json').write_bytes(b'{}')
+            for name, size in files.items():
+                with (scratch / name).open('xb') as f:
+                    f.truncate(size)
+            with self.assertRaisesRegex(ValueError, 'runtime'):
+                comp.verify_scratch(scratch)
+            (scratch / comp.INJECTED).write_bytes(b'bad')
+            with self.assertRaisesRegex(ValueError, 'size'):
+                comp.verify_scratch(scratch)
+            (scratch / 'teacher/components.json').write_bytes(bytes(65537))
+            with self.assertRaisesRegex(ValueError, 'unbounded'):
+                comp.verify_scratch(scratch)
+
+        arms = {arm: dict(sha256='a'*64, rows=[dict(errors={'max_abs': 11.}, within_frozen_limits=False)])
+                for arm in comp.ARMS}
+        matrices = {'image.'+k: dict(arms=deepcopy(arms), reference_sha256='b'*64, limits={'max_abs': 7.})
+                    for k in comp.artifact.matrix_shapes(comp.case())}
+        hashes = {k+'.native.f32le': 'a'*64 for k in matrices}
+        with self.assertRaisesRegex(ValueError, 'stock arm'):
+            comp.require_control(matrices, 'b'*64)
+        with mock.patch.dict(comp.EARLIER, matrices_sha256=hashlib.sha256(canonical(hashes)).hexdigest()):
+            comp.require_control(matrices, 'b'*64)
+            with self.assertRaisesRegex(ValueError, 'injection'):
+                comp.require_control(matrices, 'f'*64)
+            for key, arm in [('image.logits', 'stock'), ('image.projection', 'teacher')]:
+                changed = deepcopy(matrices)
+                changed[key]['arms'][arm]['sha256'] = 'f'*64
+                with self.assertRaises(ValueError):
+                    comp.require_control(changed, 'b'*64)
+            matrices['image.tap25']['arms']['stock']['rows'][0]['errors']['max_abs'] = 10.
+            with self.assertRaisesRegex(ValueError, 'reproduce'):
+                comp.require_control(matrices, 'b'*64)
 
     def test_mlx_rms_bound_closed_normal_arm_and_controls(self):
         comp = ctrl.mlx_rms_components
