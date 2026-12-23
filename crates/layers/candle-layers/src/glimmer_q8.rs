@@ -7,6 +7,9 @@ use core_llm::{adapter::glimmer::Variant, glimmer::q8::Matrix};
 
 mod weight_only;
 
+pub(crate) const W8A8_FORMAT: &str = "glimmer-q8-0";
+pub(crate) const W8A16_FORMAT: &str = "glimmer-q8-0-w8a16";
+
 /// Explicit activation contract. Both modes import the same stored Q8_0 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Execution {
@@ -232,8 +235,8 @@ impl candle_nn::linear::NativeLinearWeight for Packed {
     }
     fn format_id(&self) -> &'static str {
         match &self.weight {
-            Binding::W8A8(_) => "glimmer-q8-0",
-            Binding::W8A16(_) => "glimmer-q8-0-w8a16",
+            Binding::W8A8(_) => W8A8_FORMAT,
+            Binding::W8A16(_) => W8A16_FORMAT,
         }
     }
     fn resident_bytes(&self) -> u64 {
