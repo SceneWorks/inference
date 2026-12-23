@@ -158343,6 +158343,41 @@
     "package": "candle-llm",
     "target": "candle_llm",
     "target_kind": "lib",
+    "fqn": "modelopt::glimmer::tests::nvfp4_embedding_retry_and_projection_views",
+    "source": "crates/llm/candle-llm/src/modelopt/glimmer.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": "candle-cuda",
+    "expected_devices": [
+      "candle-cuda"
+    ],
+    "cargo_features": [
+      "cuda",
+      "model-inference-proof"
+    ],
+    "fixture_identity": "crates/llm/candle-llm/src/modelopt/glimmer.rs::modelopt::glimmer::tests::nvfp4_embedding_retry_and_projection_views; ModelOpt NVFP4 [16,32] alternating unit/double rows, unit scales, U32 token rejection and retry, strided and misaligned BF16 [2,1025,32] projections",
+    "configuration_source": "crates/llm/candle-llm/src/modelopt/glimmer.rs::modelopt::glimmer::tests::nvfp4_embedding_retry_and_projection_views",
+    "required_environment": [],
+    "device_witness": "Successful embedding and W4A16 output tensors on CUDA Blackwell sm_120+ before host readback",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "input_contract": {
+      "fixture_kind": "source-defined",
+      "source_identity": "crates/llm/candle-llm/src/modelopt/glimmer.rs::modelopt::glimmer::tests::nvfp4_embedding_retry_and_projection_views",
+      "requirements": []
+    }
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
     "fqn": "models::block_draft::tests::the_dspine_table_is_the_reference_refinement_under_every_head_access",
     "source": "crates/llm/candle-llm/src/models/block_draft/tests.rs",
     "cargo_target_metadata": {

@@ -262,7 +262,13 @@ extern "C" __global__ void __launch_bounds__(MMA_THREADS) nvfp4_gemv_bf16(
     float gs,
     int vec_x,
     int m_rows) {
-    nvfp4_gemv_core(packed, scales, x, y, n_rows, k, cols_padded, num_k_atoms, gs, vec_x, m_rows);
+    // W4A16 prefill and vision keep the same 8-token MMA tile. The
+    // ordinary decode launch has gridDim.y == gridDim.z == 1.
+    const size_t start = ((size_t)blockIdx.z * gridDim.y + blockIdx.y) * 8;
+    if (start >= (size_t)m_rows) return;
+    nvfp4_gemv_core(packed, scales, x + start * k, y + start * n_rows,
+                    n_rows, k, cols_padded, num_k_atoms, gs, vec_x,
+                    min(8, m_rows - (int)start));
 }
 
 // The indexed MoE GEMV (sc-24440): task `blockIdx.y` (= token * slots + slot) multiplies ONE
@@ -297,4 +303,30 @@ extern "C" __global__ void __launch_bounds__(MMA_THREADS) nvfp4_gemv_indexed_bf1
     nvfp4_gemv_core((const unsigned char*)packed_tab[e], (const unsigned char*)scales_tab[e],
                     x + (size_t)row * (size_t)k, y + (size_t)task * (size_t)n_rows, n_rows, k,
                     cols_padded, num_k_atoms, gs_tab[e], vec_x, 1);
+}
+
+// One CTA per requested vocabulary row. Decode directly into the final
+// BF16 activation, with no full-table or intermediate row expansion.
+extern "C" __global__ void nvfp4_embedding_bf16(
+    const unsigned char* __restrict__ packed, const unsigned char* __restrict__ scales,
+    const u32* __restrict__ ids, bf16_t* __restrict__ y,
+    u32* __restrict__ invalid_id, u32 vocab, u32 k, u32 cols_padded, float gs) {
+    const u32 id = ids[blockIdx.x];
+    if (id >= vocab) {
+        // Never read the table or poison the context on a malformed request.
+        // Rust discards the entire output before exposing it to the caller.
+        if (threadIdx.x == 0) atomicMax(invalid_id, id);
+        return;
+    }
+    const unsigned char* row = packed + (size_t)id * (cols_padded / 2);
+    const size_t base = (size_t)(id / 128) * ((cols_padded + 63) / 64) * 512
+                        + (id % 32) * 16 + ((id % 128) / 32) * 4;
+    bf16_t* out = y + (size_t)blockIdx.x * k;
+    for (u32 c = 2 * threadIdx.x; c < k; c += 2 * blockDim.x) {
+        const u32 b = c / 16;
+        const float scale = e4m3_to_f32(scales[base + (b / 4) * 512 + b % 4]) * gs;
+        const u32 pair = row[c / 2];
+        out[c] = f32_to_bf16(e2m1_to_f32(pair & 15) * scale);
+        if (c + 1 < k) out[c+1] = f32_to_bf16(e2m1_to_f32(pair >> 4) * scale);
+    }
 }

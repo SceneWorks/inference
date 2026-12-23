@@ -117,6 +117,50 @@ __global__ void flux3_fp8_rowwise_epilogue(
     else ((unsigned short*)out)[idx] = f3_bf16_bits(scaled);
 }
 
+// ModelOpt NVFP4, vLLM db427dc2 csrc/quantization/fp4/nvfp4_utils.cuh.
+// Preserve the operation order and the GPU approximate reciprocal even at
+// block and element midpoints. The calibrated multiplier has no BFL clamp.
+#if __CUDA_ARCH__ >= 890
+__device__ __forceinline__ float modelopt_rcp(float v) {
+    float out;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(out) : "f"(v));
+    return out;
+}
+
+__global__ void modelopt_nvfp4_static_pack_f32(
+    const float* __restrict__ x, unsigned char* __restrict__ packed,
+    unsigned char* __restrict__ scales, int m, int k, int n_blocks,
+    int cols_padded, int sf_cols, float inverse_global)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned)m * n_blocks) return;
+    const int row = i / n_blocks;
+    const int block = i % n_blocks;
+    const float* in = x + row * k + 16 * block;
+    float amax = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(in[j]));
+    const float sf = inverse_global * (amax * modelopt_rcp(6.f));
+    unsigned short pair;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(pair) : "f"(0.f), "f"(sf));
+    const unsigned code = pair & 255;
+    const unsigned exp = code >> 3, mantissa = code & 7;
+    const float decoded = exp
+        ? __uint_as_float(((exp + 120u) << 23) | (mantissa << 20))
+        : (float)mantissa * 0.001953125f;
+    const float factor = decoded == 0.f ? 0.f : modelopt_rcp(decoded * modelopt_rcp(inverse_global));
+    unsigned char* out = packed + row * (cols_padded / 2) + block * 8;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned lo = f3_e2m1_code(in[2*j] * factor);
+        const unsigned hi = f3_e2m1_code(in[2*j+1] * factor);
+        out[j] = (unsigned char)(lo | (hi << 4));
+    }
+    const int atom = (row / 128) * (sf_cols / 4) + block / 4;
+    scales[atom * 512 + (row % 32) * 16 + ((row % 128) / 32) * 4 + block % 4] = (unsigned char)code;
+}
+#endif
+
 // ---- NVFP4 static activation pack: one thread per (row, 16-block). `packed` and `scales` must be
 // pre-zeroed so K padding and the 128x4 atom padding stay 0. Scale bytes are scattered into the
 // cuBLASLt / FlashInfer row-major-atom layout (K atoms fastest).
