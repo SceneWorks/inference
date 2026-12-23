@@ -692,11 +692,32 @@ fn serving(provider: LlamaProvider, reference: &Reference) {
     ));
 }
 
+// A repeated [1,2,3,4] row has exact mean 2.5 and variance 1.25.
+// With unit scale and bias, narrowing before the affine addition changes
+// the first BF16 bin. This scalar regression does not run a model.
+#[test]
+fn glimmer_vision_affine_rounds_after_bias() {
+    let bf = |x| half::bf16::from_f32(x).to_f32();
+    let first = -1.5 * (1.25 + g::VISION_NORM_EPS as f32).sqrt().recip();
+    assert_eq!(bf(first + 1.), -175. / 512.);
+    assert_eq!(bf(bf(first) + 1.), -0.34375);
+}
+
+#[test]
+fn glimmer_final_rms_rounds_after_scale() {
+    // The same row has mean square 7.5. A direct learned weight of 11/8
+    // distinguishes a single rounding from narrowing before multiplication.
+    let bf = |x| half::bf16::from_f32(x).to_f32();
+    let third = 3. * (7.5 + g::RMS_NORM_EPS as f32).sqrt().recip();
+    assert_eq!(bf(third * 1.375), 193. / 128.);
+    assert_eq!(bf(bf(third) * 1.375), 1.5);
+}
+
 /// Check rounding on the proof device before reading any learned weights.
 /// These are exact BF16 bins, independent of the oracle tolerances.
-fn verify_rounding() -> crate::Result<()> {
+pub(super) fn verify_rounding() -> crate::Result<()> {
     use crate::primitives::{
-        nn::{gelu_fp32, linear_addmm, silu_times_fp32},
+        nn::{gelu_fp32, layer_norm_fp32, linear_addmm, silu_times_fp32},
         Projection,
     };
     let bf = |value: f32, shape: &[i32]| {
@@ -708,6 +729,30 @@ fn verify_rounding() -> crate::Result<()> {
         assert_eq!(to_f32_host(&value)?, vec![expected; value.size()]);
         Ok(())
     };
+    let repeated = |width: usize| {
+        Array::from_slice(&[1f32, 2., 3., 4.].repeat(width / 4), &[1, width as i32])
+            .as_dtype(Dtype::Bfloat16)
+    };
+    let input = repeated(g::VISION_HIDDEN_SIZE)?;
+    let unit = bf(1., &[g::VISION_HIDDEN_SIZE as i32])?;
+    let norm = layer_norm_fp32(&input, &unit, &unit, g::VISION_NORM_EPS as f32)?;
+    assert_eq!(norm.dtype(), Dtype::Bfloat16);
+    assert!(to_f32_host(&norm)?
+        .iter()
+        .step_by(4)
+        .all(|&x| x == -175. / 512.));
+    let norm = mlx_layers::norm::rms_norm_f32(
+        &repeated(g::HIDDEN_SIZE)?,
+        &bf(1.375, &[g::HIDDEN_SIZE as i32])?,
+        g::RMS_NORM_EPS as f32,
+    )?;
+    assert_eq!(norm.dtype(), Dtype::Bfloat16);
+    assert!(to_f32_host(&norm)?
+        .iter()
+        .skip(2)
+        .step_by(4)
+        .all(|&x| x == 193. / 128.));
+    println!("Glimmer MLX vision LayerNorm and final RMSNorm FP32 affine rounding verified");
     let rows = bf(129. / 128., &[32, 16])?;
     let projection = Projection::Dense {
         weight: bf(129. / 128., &[16, 16])?,

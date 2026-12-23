@@ -88,6 +88,7 @@ fn run(selection: &str) {
             .and_then(|d| d.get_type()),
         Ok(mlx_rs::DeviceType::Gpu)
     ));
+    super::glimmer_proof::verify_rounding().unwrap();
     mlx_rs::memory::reset_peak_memory();
     let provider = if mode == Mode::Bf16 {
         LlamaProvider::load(&spec)

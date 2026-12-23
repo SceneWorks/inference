@@ -2993,7 +2993,7 @@ impl CausalLm {
         let mut out = Vec::with_capacity(self.loaded_layers() + 1);
         self.run_decoder_stack_collecting(&embeds, cache, &ropes, mask, Some(&mut out))?;
         if let Some(last) = out.last_mut() {
-            *last = rms_norm(last, norm, self.cfg.rms_norm_eps)?;
+            *last = self.final_norm(last, norm)?;
         }
         Ok(out)
     }
@@ -3055,7 +3055,7 @@ impl CausalLm {
         let mut out = Vec::with_capacity(self.loaded_layers() + 1);
         self.run_decoder_stack_collecting(input_embeds, cache, &ropes, mask, Some(&mut out))?;
         if let Some(last) = out.last_mut() {
-            *last = rms_norm(last, norm, self.cfg.rms_norm_eps)?;
+            *last = self.final_norm(last, norm)?;
         }
         Ok(out)
     }
@@ -3368,7 +3368,7 @@ impl CausalLm {
                 let norm = final_norm.ok_or_else(|| {
                     Error::Msg("tap plan requested final norm without loaded norm weight".into())
                 })?;
-                state = rms_norm(&state, norm, self.cfg.rms_norm_eps)?;
+                state = self.final_norm(&state, norm)?;
             }
             outputs.push(state);
         }
@@ -3686,10 +3686,24 @@ impl CausalLm {
         )
     }
 
+    fn final_norm(&self, hidden: &Array, weight: &Array) -> Result<Array> {
+        if self.cfg.architecture == Architecture::Glimmer {
+            // The output scale is learned directly. Apply it in FP32 before
+            // narrowing, without the four block norms' unit offset.
+            Ok(mlx_layers::norm::rms_norm_f32(
+                hidden,
+                weight,
+                self.cfg.rms_norm_eps,
+            )?)
+        } else {
+            rms_norm(hidden, weight, self.cfg.rms_norm_eps)
+        }
+    }
+
     /// Apply the loaded final RMSNorm (`model.norm`) to `hidden` `[batch, seq, hidden]`.
     pub fn apply_final_norm(&self, hidden: &Array) -> Result<Array> {
         let norm = self.require_norm()?;
-        rms_norm(hidden, norm, self.cfg.rms_norm_eps)
+        self.final_norm(hidden, norm)
     }
 
     /// Cache-free forward pass capturing layer-0 Gemma 4 MoE routing & branch intermediates
@@ -3736,7 +3750,7 @@ impl CausalLm {
     fn project_hidden_and_logits(&self, h: &Array) -> Result<(Array, Array)> {
         let norm = self.require_norm()?;
         let lm_head = self.require_lm_head()?;
-        let normed = rms_norm(h, norm, self.cfg.rms_norm_eps)?;
+        let normed = self.final_norm(h, norm)?;
         let logits = if self.upcast_projections {
             lm_head.forward_upcast(&normed)?
         } else {

@@ -278,6 +278,7 @@ pub(super) fn run() {
             .and_then(|d| d.get_type()),
         Ok(mlx_rs::DeviceType::Gpu)
     ));
+    super::verify_rounding().unwrap();
     mlx_rs::memory::reset_peak_memory();
     let provider = LlamaProvider::load_glimmer(&spec, *mode).unwrap();
     let base = provider.glimmer_base().unwrap();

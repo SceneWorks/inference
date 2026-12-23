@@ -3,7 +3,7 @@
 use super::qwen35_vision::{load_vision_projection, VisionBlock};
 use crate::error::{Error, Result};
 use crate::primitives::{
-    nn::{gelu_fp32, layer_norm, rms_norm_unscaled},
+    nn::{gelu_fp32, layer_norm_fp32, rms_norm_unscaled},
     Projection, Weights,
 };
 use core_llm::glimmer::{self as g, Attention, Grid, Media};
@@ -16,7 +16,7 @@ use mlx_rs::{
 struct Norm(Array, Array);
 impl Norm {
     fn forward(&self, x: &Array) -> Result<Array> {
-        layer_norm(x, Some(&self.0), Some(&self.1), g::VISION_NORM_EPS as f32)
+        layer_norm_fp32(x, &self.0, &self.1, g::VISION_NORM_EPS as f32)
     }
 }
 
