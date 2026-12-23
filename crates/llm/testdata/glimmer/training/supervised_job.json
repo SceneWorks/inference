@@ -1,0 +1,59 @@
+{
+  "schema_version": "sceneworks.llm_lora_job.v1",
+  "job_id": "glimmer-reference-supervised_lora",
+  "objective": "supervised_lora",
+  "base": {
+    "family": "glimmer",
+    "repo_id": "meta-models/Muse-Glimmer-1.5-30B",
+    "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+    "config_sha256": "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e",
+    "build_dtype": "bf16",
+    "proof_base": false
+  },
+  "lora": {
+    "rank": 1,
+    "alpha": 2.0,
+    "use_rslora": true,
+    "target_modules": [
+      "model.language_model.layers.0.self_attn.q_proj",
+      "model.language_model.layers.0.self_attn.k_proj",
+      "model.language_model.layers.0.self_attn.gate_proj",
+      "model.language_model.layers.51.self_attn.v_proj",
+      "model.language_model.layers.51.self_attn.o_proj",
+      "model.language_model.layers.51.mlp.gate_proj",
+      "model.language_model.layers.51.mlp.up_proj",
+      "model.language_model.layers.51.mlp.down_proj"
+    ],
+    "target_parameters": [],
+    "rank_pattern": {
+      "self_attn\\.gate_proj": 2
+    },
+    "alpha_pattern": {
+      "mlp\\.gate_proj": 3
+    },
+    "init_seed": 1234
+  },
+  "template": {
+    "tokenizer_sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+    "chat_template_sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+    "renderer_id": "core_llm::glimmer::Chat.v1",
+    "renderer_revision": "sha256:77599afc48a3b531f8d45080fee86b1d7c180b99e56b0b71165c1e6db494dd8a@2026-09-02"
+  },
+  "dataset_digest": "sha256:abfa32d09ad9e28d46f611d839d2a13db0f4845fc737c6e8d4fb7e25dc255d2e",
+  "interchange_schema_version": "devworks.rollout_interchange.v1",
+  "producer_revision": "sw-7604-contract-v1",
+  "optimizer": {
+    "lr": 0.0001,
+    "beta1": 0.9,
+    "beta2": 0.999,
+    "eps": 1e-08,
+    "weight_decay": 0.0,
+    "max_grad_norm": 1.0,
+    "grad_accum_steps": 1
+  },
+  "grpo": null,
+  "seed": 20260902,
+  "max_steps": 2,
+  "max_seq_len": 512,
+  "memory_budget_bytes": 103079215104
+}

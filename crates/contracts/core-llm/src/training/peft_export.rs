@@ -221,6 +221,11 @@ pub fn write_peft_adapter(
     geometry: &QwenAdapterGeometry,
     payloads: &[PeftTensorPayload],
 ) -> Result<PeftExportReceipt, TrainingContractError> {
+    if config.base_family == TrainingBaseFamily::Glimmer {
+        return Err(TrainingContractError::PeftExportFailed {
+            reason: "Glimmer requires write_glimmer_peft_adapter".into(),
+        });
+    }
     let base_model = require_non_empty(
         "peft_export.base_model_name_or_path",
         &config.base_model_name_or_path,
@@ -256,37 +261,26 @@ pub fn write_glimmer_peft_adapter(
     lora: &LoraTrainingSpec,
     payloads: &[PeftTensorPayload<glimmer::Projection>],
 ) -> Result<PeftExportReceipt, TrainingContractError> {
+    lora.validate_fields(TrainingBaseFamily::Glimmer)?;
     let tier = Variant::Bf16.origin();
     write_adapter(
         peft_dir,
         &Variant::Bf16,
         tier.repository(),
         Some(tier.revision()),
-        lora,
+        &lora.normalized(),
         payloads,
     )
 }
 
-fn write_adapter<G: Geometry>(
-    peft_dir: &Path,
-    geometry: &G,
+pub(super) fn adapter_config(
+    family: Family,
     base_model: &str,
     revision: Option<&str>,
     lora: &LoraTrainingSpec,
-    payloads: &[PeftTensorPayload<G::Target>],
-) -> Result<PeftExportReceipt, TrainingContractError> {
-    let parent = validated_output_parent(peft_dir, "peft_dir")?;
-    if peft_dir.exists() {
-        return Err(TrainingContractError::PeftExportFailed {
-            reason: format!(
-                "refusing to overwrite existing PEFT directory `{}`",
-                peft_dir.display()
-            ),
-        });
-    }
-
+) -> Value {
     let mut config_obj = Map::new();
-    if geometry.family() == Family::Glimmer {
+    if family == Family::Glimmer {
         config_obj.insert("peft_version".into(), json!("0.22.0"));
     }
     config_obj.insert("peft_type".into(), json!("LORA"));
@@ -310,7 +304,57 @@ fn write_adapter<G: Geometry>(
     if !lora.alpha_pattern.is_empty() {
         config_obj.insert("alpha_pattern".into(), json!(lora.alpha_pattern));
     }
-    let config_value = Value::Object(config_obj);
+    Value::Object(config_obj)
+}
+
+fn encode_config(config_value: &Value) -> Result<Vec<u8>, TrainingContractError> {
+    serde_json::to_vec_pretty(config_value).map_err(|e| TrainingContractError::PeftExportFailed {
+        reason: format!("failed to serialize adapter_config.json: {e}"),
+    })
+}
+
+// A self-consistent adapter receipt can belong to a different job. Bind the
+// exact native PEFT config (including overrides and scaling) to the job too.
+pub(super) fn check_training_config(
+    job: &super::NativeTrainingJobSpec,
+    found: &str,
+) -> Result<(), TrainingContractError> {
+    if job.base.family == TrainingBaseFamily::Glimmer {
+        let tier = Variant::Bf16.origin();
+        let config = adapter_config(
+            Family::Glimmer,
+            tier.repository(),
+            Some(tier.revision()),
+            &job.lora.normalized(),
+        );
+        let expected = sha256_bytes_hex(&encode_config(&config)?);
+        let found = super::normalize_sha256_hex("peft_config_sha256", found)?;
+        if found != expected {
+            return Err(TrainingContractError::ConflictingAdapterDigest { expected, found });
+        }
+    }
+    Ok(())
+}
+
+fn write_adapter<G: Geometry>(
+    peft_dir: &Path,
+    geometry: &G,
+    base_model: &str,
+    revision: Option<&str>,
+    lora: &LoraTrainingSpec,
+    payloads: &[PeftTensorPayload<G::Target>],
+) -> Result<PeftExportReceipt, TrainingContractError> {
+    let parent = validated_output_parent(peft_dir, "peft_dir")?;
+    if peft_dir.exists() {
+        return Err(TrainingContractError::PeftExportFailed {
+            reason: format!(
+                "refusing to overwrite existing PEFT directory `{}`",
+                peft_dir.display()
+            ),
+        });
+    }
+
+    let config_value = adapter_config(geometry.family(), base_model, revision, lora);
     let peft_cfg = PeftLoraConfig::parse(&config_value, Some(geometry.family())).map_err(|e| {
         TrainingContractError::PeftExportFailed {
             reason: format!("generated adapter_config.json failed PEFT validation: {e}"),
@@ -420,11 +464,7 @@ fn write_adapter<G: Geometry>(
         });
     }
 
-    let config_bytes = serde_json::to_vec_pretty(&config_value).map_err(|e| {
-        TrainingContractError::PeftExportFailed {
-            reason: format!("failed to serialize adapter_config.json: {e}"),
-        }
-    })?;
+    let config_bytes = encode_config(&config_value)?;
     let mut metadata = BTreeMap::new();
     metadata.insert("format".to_string(), "pt".to_string());
     let weights_bytes = encode_safetensors(&entries, &metadata)?;

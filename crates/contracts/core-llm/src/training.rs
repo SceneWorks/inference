@@ -1,5 +1,5 @@
 //! Tensor-free native LoRA training, rollout interchange, GRPO group validation, PEFT export,
-//! and atomic committed resume contracts for Qwen4-35B-A3B and Qwen3.8-27B (`SW-7294`).
+//! and atomic committed resume contracts for Qwen4-35B-A3B, Qwen3.8-27B and Muse Glimmer 1.5 (`SW-7294`).
 //!
 //! This module is strictly tensor-free and `gen-ai`-free so both `mlx-llm` and `candle-llm`
 //! (and DevWorks interchange producers) share one deterministic contract for:
@@ -20,6 +20,8 @@ pub mod peft_export;
 pub mod runtime;
 pub mod sampling;
 
+#[cfg(test)]
+pub(crate) mod glimmer_tests;
 #[cfg(test)]
 mod tests;
 
@@ -79,9 +81,10 @@ pub use runtime::{
 };
 pub use sampling::{
     apply_penalties_and_mask, build_action_mask, build_grpo_filtered_support_plan,
-    config_has_persisted_quantization, default_policy_version, observe_snapshot_policy_base,
-    processed_log_probs_f64, processed_token_logprob_f64, sample_processed_with_logprob,
-    tensor_key_indicates_quantization, GrpoFilteredSupportPlan, ObservedBasePolicy,
+    config_has_persisted_quantization, default_policy_version, observe_glimmer_policy_base,
+    observe_glimmer_policy_base_for_chat, observe_snapshot_policy_base, processed_log_probs_f64,
+    processed_token_logprob_f64, sample_processed_with_logprob, tensor_key_indicates_quantization,
+    GrpoFilteredSupportPlan, ObservedBasePolicy,
 };
 
 /// Schema version of the DevWorks rollout and supervised interchange format (`DW-475`).

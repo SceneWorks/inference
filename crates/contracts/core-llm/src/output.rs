@@ -174,7 +174,7 @@ impl PolicySampleTrace {
             tool_receipts,
             finish_reason: self.finish_reason,
         };
-        turn.validate(&policy.policy_version)?;
+        turn.validate_for_policy(policy)?;
         Ok(turn)
     }
 
