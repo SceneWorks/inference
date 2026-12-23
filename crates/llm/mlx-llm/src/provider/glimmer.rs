@@ -4,30 +4,100 @@ use crate::models::{glimmer_vision::Tower, qwen35::qwen4};
 use core_llm::glimmer as g;
 use mlx_rs::ops::indexing::TryIndexOp;
 
+use core_llm::adapter::glimmer::{verify_base, Base, Variant};
+use std::path::PathBuf;
+
+pub(crate) fn is_vision(name: &str) -> bool {
+    [
+        "model.vision_tower",
+        "model.vision_adapter",
+        "model.vision_projection",
+    ]
+    .iter()
+    .any(|prefix| is_vision_tensor_for(name, prefix))
+}
+
+pub(crate) fn verify(spec: &LoadSpec) -> CoreResult<Base> {
+    let base = verify_base(spec, Variant::Bf16)?;
+    let read = |name| {
+        read_json(spec.source_path(), name)
+            .ok_or_else(|| CoreError::Load(format!("Glimmer requires valid {name}")))
+    };
+    g::Config::validate_processor(&read("processor_config.json")?)?;
+    g::Config::validate_generation(&read("generation_config.json")?)?;
+    Ok(base)
+}
+
+enum Encoder {
+    Resident(Box<Tower>),
+    Staged {
+        config: g::Config,
+        shards: Vec<PathBuf>,
+        bytes: u64,
+    },
+}
+
 pub(super) struct Runtime {
-    pub(super) chat: g::Chat,
-    pub(super) tower: Tower,
+    encoder: Encoder,
+    pub(super) source: Option<Base>,
     pub(super) visual_ids: [i32; 2],
 }
 
 impl Runtime {
     pub(super) fn load(
-        dir: &Path,
+        base: Base,
         cfg: &serde_json::Value,
         weights: &Weights,
+        stage: bool,
     ) -> CoreResult<Box<Self>> {
-        let config = g::Config::parse(cfg)?;
-        let read = |name| {
-            read_json(dir, name)
-                .ok_or_else(|| CoreError::Load(format!("Glimmer requires valid {name}")))
+        let config = crate::config::glimmer_bf16(cfg).map_err(to_core)?;
+        let encoder = if stage {
+            let (shards, tensors) = vision_tower::vision_shards(
+                base.shards().map(Path::to_owned).collect(),
+                is_vision,
+            )?;
+            Encoder::Staged {
+                config,
+                shards,
+                bytes: tensors.values().sum(),
+            }
+        } else {
+            Encoder::Resident(Box::new(Tower::load(weights, config).map_err(to_core)?))
         };
-        g::Config::validate_processor(&read("processor_config.json")?)?;
-        g::Config::validate_generation(&read("generation_config.json")?)?;
+        base.ensure_unchanged()?;
         Ok(Box::new(Self {
-            chat: g::Chat::new(),
+            encoder,
+            source: Some(base),
             visual_ids: [g::IMAGE_TOKEN_ID as i32, g::VIDEO_TOKEN_ID as i32],
-            tower: Tower::load(weights, config).map_err(to_core)?,
         }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn tiny(tower: Tower) -> Self {
+        Self {
+            encoder: Encoder::Resident(Box::new(tower)),
+            source: None,
+            visual_ids: [254, 255],
+        }
+    }
+
+    /// Staged decoder layers and the on-demand tower use only the sealed
+    /// shard inventory. Recheck file identity before and after reading.
+    pub(super) fn check_source(&self) -> CoreResult<()> {
+        if let Some(base) = &self.source {
+            base.ensure_unchanged()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn vision_workspace(&self, media: &[g::Media<'_>]) -> CoreResult<u64> {
+        let bytes = match &self.encoder {
+            Encoder::Staged { bytes, .. } if !media.is_empty() => *bytes,
+            _ => 0,
+        };
+        vision_workspace(media)?
+            .checked_add(bytes)
+            .ok_or_else(|| CoreError::InvalidRequest("Glimmer staged encoder size overflow".into()))
     }
 
     /// Materialize one bounded decoder tile at a time. A large image can
@@ -55,6 +125,17 @@ impl Runtime {
         if media.is_empty() {
             return model.decode_logits(&input_ids(&ids[start..]), cache, start as i32);
         }
+        let staged;
+        let tower = match &self.encoder {
+            Encoder::Resident(t) => t.as_ref(),
+            Encoder::Staged { config, shards, .. } => {
+                let weights = Weights::from_selected_shards(shards, is_vision)?;
+                staged = Tower::load(&weights, *config)?;
+                self.check_source()
+                    .map_err(|e| crate::Error::Msg(e.to_string()))?;
+                &staged
+            }
+        };
         let mut cursor = 0;
         let mut current = None;
         let mut logits = None;
@@ -71,7 +152,7 @@ impl Runtime {
                 let encoded = match current.take() {
                     Some(a) => a,
                     None => {
-                        let a = self.tower.encode(item)?;
+                        let a = tower.encode(item)?;
                         observe(&a)?;
                         a
                     }

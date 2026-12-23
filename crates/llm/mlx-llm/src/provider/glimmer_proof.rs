@@ -82,11 +82,7 @@ fn small(root: &Path) {
     let w = Weights::from_dir(root).unwrap();
     let model = CausalLm::from_weights(&w, "", cfg).unwrap();
     let tower = Tower::tiny(&w, g::Config::parse(&real).unwrap()).unwrap();
-    let runtime = glimmer::Runtime {
-        chat: g::Chat::new(),
-        tower,
-        visual_ids: [254, 255],
-    };
+    let runtime = glimmer::Runtime::tiny(tower);
     for case in &reference.cases {
         let inputs: Vec<_> = case.media.iter().map(|m| m.content().unwrap()).collect();
         let mut media = Vec::new();
@@ -195,6 +191,43 @@ fn generate(provider: &LlamaProvider, req: &TextLlmRequest) -> TextLlmOutput {
         .unwrap()
         .output;
     check_stream(&out, &events);
+    if req.capture_policy_trace {
+        let trace = out.policy_trace.as_ref().unwrap();
+        let prompt = g::Chat::new().encode(req, &provider.tokenizer).unwrap();
+        let drawn = trace.sampled_token_ids.len();
+        assert_eq!(trace.prompt_token_ids, prompt.ids);
+        assert_eq!(
+            trace.action_mask,
+            core_llm::build_action_mask(prompt.ids.len(), drawn)
+        );
+        assert_eq!(drawn, out.usage.generated_tokens as usize);
+        assert!(g::EOS_IDS.contains(trace.sampled_token_ids.last().unwrap()));
+        assert_eq!(trace.processed_logprobs.len(), drawn);
+        assert!(trace
+            .processed_logprobs
+            .iter()
+            .all(|p| p.is_finite() && *p <= 0.));
+        assert_eq!(
+            trace.sampling_support,
+            core_llm::SamplingSupport::from_sampling(
+                &req.sampling,
+                req.constraint
+                    .as_ref()
+                    .map(core_llm::Constraint::digest_sha256)
+            )
+        );
+        let mut replay = g::ReplyStream::new(
+            &provider.tokenizer,
+            req,
+            req.constraint.as_ref().map(|_| provider.constraint_table()),
+        )
+        .unwrap();
+        for (i, &id) in trace.sampled_token_ids.iter().enumerate() {
+            assert_eq!(replay.push(id, &mut |_| {}), i + 1 == drawn);
+        }
+        let result = replay.finish(CoreFinish::Stop, &mut |_| {}).unwrap();
+        assert_eq!(result.assistant_messages, out.assistant_messages);
+    }
     out
 }
 
@@ -207,7 +240,9 @@ fn serving(provider: &LlamaProvider, reference: &Reference) {
     let next = generate(provider, &req);
     assert!(next.decode.as_ref().unwrap().prefix_hit_tokens > 0);
     assert!(!next.text.trim().is_empty());
-    let output = generate(provider, &request(reference, "schema"));
+    let mut schema = request(reference, "schema");
+    schema.capture_policy_trace = true;
+    let output = generate(provider, &schema);
     let result: serde_json::Value = serde_json::from_str(&output.text).unwrap();
     assert_eq!(result["value"], "OK");
     let mut tool = request(reference, "tool");
@@ -222,6 +257,7 @@ fn serving(provider: &LlamaProvider, reference: &Reference) {
     assert!(after.text.contains("42"));
     tool.messages=vec![Message::user("First send me a brief commentary update. Then call lookup twice in parallel, for record 7 and record 8. Do not answer before both calls.")];
     tool.reasoning_effort = Some(ReasoningEffort::Medium);
+    tool.capture_policy_trace = true;
     let parallel = generate(provider, &tool);
     assert!(parallel.commentary.is_some_and(|s| !s.is_empty()));
     assert!(parallel.thinking.is_some_and(|s| !s.is_empty()));
@@ -280,6 +316,11 @@ fn bf16_native_reference_and_generation() {
         spec.prefix_cache_bytes = Some(1 << 30);
         let provider = LlamaProvider::load(&spec).unwrap();
         assert!(!provider.is_quantized());
+        let base = provider.glimmer_base().unwrap();
+        assert_eq!(base.variant(), core_llm::adapter::glimmer::Variant::Bf16);
+        assert_eq!(base.repository(), g::Tier::Bf16.repository());
+        assert_eq!(base.revision(), g::Tier::Bf16.revision());
+        base.ensure_unchanged().unwrap();
         let Decoder::Causal(model) = &provider.model else {
             panic!("Glimmer must resolve the causal provider")
         };
@@ -287,7 +328,7 @@ fn bf16_native_reference_and_generation() {
         let runtime = provider.glimmer.as_ref().unwrap();
         for case in &reference.cases {
             let req = case.request().unwrap();
-            let prompt = runtime.chat.encode(&req, &provider.tokenizer).unwrap();
+            let prompt = g::Chat::new().encode(&req, &provider.tokenizer).unwrap();
             compare(model, runtime, case, prompt);
         }
         serving(&provider, &reference);

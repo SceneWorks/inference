@@ -87,7 +87,7 @@ impl Tower {
             .unzip();
         let selected = self
             .table
-            .take_axis(&Array::from_slice(&indices, &[4 * n]), 0)?
+            .take_axis(Array::from_slice(&indices, &[4 * n]), 0)?
             .reshape(&[n, 4, self.table.shape()[1]])?;
         Ok(
             multiply(&selected, Array::from_slice(&weights, &[n, 4, 1]))?
@@ -118,7 +118,7 @@ impl Tower {
         for (i, &pos) in order.iter().enumerate() {
             inverse[pos as usize] = i as i32;
         }
-        let mut x = hidden.take_axis(&Array::from_slice(&order, &[n]), 0)?;
+        let mut x = hidden.take_axis(Array::from_slice(&order, &[n]), 0)?;
         let dim = self.table.shape()[1] / self.heads;
         let (cos, sin) = rope(grid, &order, dim)?;
         let exec = MlxExecPolicy::new();
@@ -144,7 +144,7 @@ impl Tower {
         }
         let x = self
             .post
-            .forward(&x.take_axis(&Array::from_slice(&inverse, &[n]), 0)?)?;
+            .forward(&x.take_axis(Array::from_slice(&inverse, &[n]), 0)?)?;
         let merged = merge(&x, grid)?;
         let x = gelu(&self.fc1.forward(&merged)?)?;
         let x = gelu(&self.fc2.forward(&x)?)?;

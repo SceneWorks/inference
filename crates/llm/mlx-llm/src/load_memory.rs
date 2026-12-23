@@ -59,6 +59,9 @@ pub(crate) fn without_qwen4_head_with_adapter(
         ));
     }
     let mut facts = SnapshotFacts::read(path)?;
+    if spec.quantize.is_some() {
+        crate::config::reject_generic_glimmer(&facts.config).map_err(crate::error::to_core)?;
+    }
     if spec.offload_policy.is_sequential() {
         facts.drop_vision_tensors()?;
     }
@@ -120,6 +123,9 @@ pub(crate) fn required_bytes_with_adapter(
     }
     let quant = spec.quantize.map(crate::provider::quant_spec).transpose()?;
     let mut facts = SnapshotFacts::read(path)?;
+    if spec.quantize.is_some() {
+        crate::config::reject_generic_glimmer(&facts.config).map_err(crate::error::to_core)?;
+    }
     if spec.offload_policy.is_sequential() {
         facts.drop_vision_tensors()?;
     }
@@ -295,13 +301,7 @@ impl SnapshotFacts {
             headers.push(header);
         }
         if core_llm::glimmer::Config::recognizes(&config) {
-            let desc = core_llm::glimmer::Config::parse(&config)?;
-            if desc.tier() != core_llm::glimmer::Tier::Bf16 {
-                return Err(Error::Unsupported(format!(
-                    "Glimmer {:?} requires its own packed weight loader",
-                    desc.tier()
-                )));
-            }
+            let desc = crate::config::glimmer_bf16(&config).map_err(crate::error::to_core)?;
             let mut entries = Vec::new();
             for header in &headers {
                 for t in header_tensors(header)? {
@@ -376,8 +376,12 @@ impl SnapshotFacts {
     /// Forget deferred VLM vision-tower tensors (`model.visual.*` / `vision_tower.*`) when
     /// sequential residency stages them on demand (`SW-7429` / `OPT-2`).
     fn drop_vision_tensors(&mut self) -> Result<()> {
-        let is_vision =
-            |name: &str| name.starts_with("model.visual.") || name.starts_with("vision_tower.");
+        let glimmer = core_llm::glimmer::Config::recognizes(&self.config);
+        let is_vision = |name: &str| {
+            name.starts_with("model.visual.")
+                || name.starts_with("vision_tower.")
+                || (glimmer && crate::provider::glimmer::is_vision(name))
+        };
         for header in &mut self.headers {
             for tensor in header_tensors(header)? {
                 if is_vision(tensor.name) {

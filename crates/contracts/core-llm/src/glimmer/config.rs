@@ -36,6 +36,14 @@ pub enum Tier {
 }
 
 impl Tier {
+    pub const fn repository(self) -> &'static str {
+        match self {
+            Self::Bf16 => "meta-models/Muse-Glimmer-1.5-30B",
+            Self::Int4 => "meta-models/Muse-Glimmer-1.5-30B-INT4",
+            Self::Nvfp4 => "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+        }
+    }
+
     pub const fn revision(self) -> &'static str {
         match self {
             Self::Bf16 => "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
