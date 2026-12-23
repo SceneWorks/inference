@@ -49,6 +49,29 @@ class NativeQuantTests(unittest.TestCase):
                     proof=row, model=model, policy=policy, runner=ctrl.runner_for(request),
                     staged_model=ctrl.snapshots.staged_model(request["build"]))
 
+    def test_w4a16_projection_diagnostic_exact_reference_and_nonqualifying_route(self):
+        diagnostic = ctrl.w4a16_components
+        req = diagnostic.request(self.source)
+        doc = self.document(req)
+        self.assertIs(ctrl.component_controller(req), diagnostic)
+        self.assertEqual(doc['policy'], ctrl.POLICIES['glimmer-quant-native-gpu0-v1'])
+        self.assertEqual(len(diagnostic.inventory()), 182)
+        self.assertLess(sum(diagnostic.inventory().values()), diagnostic.MAX_SCRATCH)
+        for patch in (dict(mode='w4a8-bf16kv'), dict(mode='w4a16-q4kv'), dict(layer_residency='sequential'),
+                      dict(offload_policy='sequential'), dict(quant_reference=dict(req['quant_reference'], run_id=1))):
+            with self.assertRaises(ValueError):
+                self.document(dict(req, **patch))
+        with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+            ctrl.verify_directory(None, doc, None, None, 1, 1)
+        self.assertIsNone(ctrl.component_controller(dict(req, policy='glimmer-quant-native-gpu0-v1')))
+        with tempfile.TemporaryDirectory() as temporary:
+            bits = Path(temporary) / 'bits'
+            bits.write_bytes(struct.pack('<4H', 0x3f80, 0xbf80, 0, 0x8000))
+            self.assertEqual(diagnostic.predictor_digest(bits), hashlib.sha256(struct.pack('<4f', 1., -1., 0., -0.)).hexdigest())
+        diagnostic.verify_metrics(dict(elements=4, differing=1, max_abs=1., rmse=.5), 4)
+        with self.assertRaises(ValueError):
+            diagnostic.verify_metrics(dict(elements=4, differing=5, max_abs=1., rmse=.5), 4)
+
     def test_materialization_only_for_explicit_int4_native_or_diagnostic(self):
         req = dict(self.request, policy='glimmer-quant-native-mlx-nax-packed-resident-v1',
                    build='int4', mode='w4a8-bf16kv')
