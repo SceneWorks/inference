@@ -2410,6 +2410,8 @@ impl LlamaProvider {
         let _cuda_graphs_scope = crate::decode::cuda_graphs_scope(Some(cuda_graphs));
         let devices = if tp_size > 1 {
             crate::device::select_cuda_devices(tp_size).map_err(to_core)?
+        } else if selected.is_some() {
+            vec![crate::device::select_glimmer_device().map_err(to_core)?]
         } else {
             vec![select_device().map_err(to_core)?]
         };
@@ -4164,6 +4166,12 @@ impl LlamaProvider {
         let tp2 = devices.len() == 2;
         let cfg_value = read_json(dir, "config.json")
             .ok_or_else(|| CoreError::Load(format!("read config.json in {}", dir.display())))?;
+        // A standalone draft can borrow another model's device here.
+        // Reject an incompatible handle without changing the owner's mode.
+        #[cfg(feature = "cuda")]
+        if device.is_cuda() && core_llm::glimmer::Config::recognizes(&cfg_value) {
+            crate::device::require_glimmer_math(device).map_err(to_core)?;
+        }
         let (glimmer_config, glimmer_base) = if let Some(source) = packed {
             source.plan.base().ensure_unchanged()?;
             crate::models::glimmer_source::qualified_mode(

@@ -195,8 +195,6 @@ fn glimmer_strict_headers_and_sequential_staging_use_the_same_tensor_set() {
     assert!(validate_snapshot(&config, dir, true, false).is_err());
 }
 
-#[cfg(feature = "model-inference-proof")]
-mod bf16_reduction;
 #[path = "../../../../test-support/glimmer_native.rs"]
 mod glimmer_native;
 mod native;
@@ -211,23 +209,16 @@ fn verify_forward(case: &Case, model: &CausalLm, vision: &Vision, p: &g::Prompt<
     verify_rows(case, model, vision, p, None)
 }
 
-const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
-
-struct ObservedRows {
-    observed: Vec<f32>,
-    tapped: [Vec<f32>; 5],
-    features: Vec<Tensor>,
-    positions: Vec<u32>,
-    ranges: Vec<[usize; 2]>,
-}
-
-fn observe_rows(
+fn verify_rows(
     case: &Case,
     model: &CausalLm,
     vision: &Vision,
     p: &g::Prompt<'_>,
-    capture_taps: bool,
-) -> ObservedRows {
+    proof: Option<native::Rows<'_>>,
+) {
+    #[cfg(feature = "cuda")]
+    crate::device::require_glimmer_math(model.device()).unwrap();
+    const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
     let mut tapped: [Vec<f32>; 5] = Default::default();
     let mut observe = |hidden: Tensor| {
         assert!(hidden.device().is_cuda());
@@ -255,7 +246,7 @@ fn observe_rows(
     let mut positions = Vec::with_capacity(n);
     // Retain exactly the last natural text chunk for the tapped forward.
     // The preceding text and media run through ordinary bounded prefill.
-    let split = if capture_taps {
+    let split = if proof.is_some() {
         let first = p.media.last().map_or(0, |m| m.tokens.end);
         assert!(first < ids.len());
         first + (ids.len() - first - 1) / GLIMMER_BLOCK * GLIMMER_BLOCK
@@ -278,7 +269,7 @@ fn observe_rows(
         .unwrap()
         .0
     });
-    let logits = if capture_taps {
+    let logits = if proof.is_some() {
         assert_eq!(
             cache.glimmer_packed_tier(),
             model.packed_glimmer_cache().map(|c| c.tier())
@@ -309,7 +300,7 @@ fn observe_rows(
         positions.push(cache.offset() as u32);
         let token = [id as i32];
         let req = StepRequest::last(&token);
-        let step = if capture_taps {
+        let step = if proof.is_some() {
             let step = model
                 .forward_step_tapped(&mut cache, req.with_hidden(true), Some((&TAPS, Some(1))))
                 .unwrap();
@@ -322,29 +313,6 @@ fn observe_rows(
     }
     assert_eq!(cache.offset() as usize, n);
     case.verify_inputs(&p.ids, &positions, &ranges).unwrap();
-    ObservedRows {
-        observed,
-        tapped,
-        features,
-        positions,
-        ranges,
-    }
-}
-
-fn verify_rows(
-    case: &Case,
-    model: &CausalLm,
-    vision: &Vision,
-    p: &g::Prompt<'_>,
-    proof: Option<native::Rows<'_>>,
-) {
-    let ObservedRows {
-        observed,
-        tapped,
-        features,
-        positions,
-        ranges,
-    } = observe_rows(case, model, vision, p, proof.is_some());
     #[cfg(feature = "model-inference-proof")]
     if crate::models::llama::glimmer_components::active() {
         return;
@@ -368,14 +336,7 @@ fn verify_rows(
         }
     } else {
         case.verify_projection(&projected).unwrap();
-        let verdict = case.verify_logits(&observed);
-        #[cfg(feature = "model-inference-proof")]
-        if case.name == "tool" && model.config().vocab_size as usize == g::VOCAB_SIZE {
-            bf16_reduction::on_failure(&verdict, || {
-                bf16_reduction::diagnose(case, model, vision, p, &observed);
-            });
-        }
-        verdict.unwrap();
+        case.verify_logits(&observed).unwrap();
     }
 }
 
@@ -898,7 +859,7 @@ fn glimmer_bf16_cuda_reference() {
             std::env::var_os("GLIMMER_REFERENCE_DIR").expect("required independent reference"),
         );
         {
-            let device = select_device().unwrap();
+            let device = crate::device::select_glimmer_device().unwrap();
             assert!(device.is_cuda(), "CUDA is mandatory");
             crate::models::glimmer_vision::verify_opmath(&device).unwrap();
             check_tiny(&root.join("tiny"), &device);
