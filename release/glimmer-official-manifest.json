@@ -306,6 +306,133 @@
       ],
       "repository": "SceneWorks/muse-glimmer-1.5-30b-candle-q8",
       "revision": "6210c3f4a1ad303e88f0bba91265046c515268a8"
+    },
+    {
+      "build": "mlx_q8",
+      "files": [
+        {
+          "path": "LICENSE",
+          "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+          "size": 11358
+        },
+        {
+          "path": "PRECISION.json",
+          "sha256": "52ad80fd06d3c3862db76c0bb3a410d168db57fce0593a790acb216d96b7312d",
+          "size": 358986
+        },
+        {
+          "path": "README.md",
+          "sha256": "c1b71205b0132499bc291c0115e64b445791ee2aeb4df3566aeb5fe98dc14aff",
+          "size": 1034
+        },
+        {
+          "path": "SOURCE_REVISION.json",
+          "sha256": "379e3e36b22e0a2aaad0f3fc18a218ea6fb959940399c338e41cc328e5cc4568",
+          "size": 6080
+        },
+        {
+          "path": "USAGE_POLICY.md",
+          "sha256": "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af",
+          "size": 5238
+        },
+        {
+          "path": "chat_template.jinja",
+          "sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+          "size": 17034
+        },
+        {
+          "path": "config.json",
+          "sha256": "1bffe7473010071318aabfd9d1357836eac5ae37d14490b7a3a5127bde183563",
+          "size": 3763
+        },
+        {
+          "path": "generation_config.json",
+          "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+          "size": 178
+        },
+        {
+          "path": "model-00001-of-00012.safetensors",
+          "sha256": "a6ec46742151c63a3d685c81c8c41e6ef7fc11ff511b9c97973ec4d8c1e36129",
+          "size": 1428883744
+        },
+        {
+          "path": "model-00002-of-00012.safetensors",
+          "sha256": "c64192aa45f48d93071593f80ac26b888d36393575638517e8307dee490ece32",
+          "size": 2739764576
+        },
+        {
+          "path": "model-00003-of-00012.safetensors",
+          "sha256": "4b59ba88e17107d86c2d9d42ee956d98006f561b936d4ed1819b5cab994f7a1d",
+          "size": 2802889256
+        },
+        {
+          "path": "model-00004-of-00012.safetensors",
+          "sha256": "fe3db0b89b86969d77069039b130430805695ea4fd13c48cb031c8f36024b720",
+          "size": 2712312000
+        },
+        {
+          "path": "model-00005-of-00012.safetensors",
+          "sha256": "cc2062e13523380e677c220a9673b90caf3bac104ff296ab22a04154acf1cf63",
+          "size": 2712312056
+        },
+        {
+          "path": "model-00006-of-00012.safetensors",
+          "sha256": "8d5d0c197fdcc68ff19a813f4bf5a7a55ca87a21f5fc75b2a381bf668a336d5a",
+          "size": 2802889416
+        },
+        {
+          "path": "model-00007-of-00012.safetensors",
+          "sha256": "a7e763c3fc1468317413270354ae2e266c758bcd981af702a7f7b4c3098aee83",
+          "size": 2712312056
+        },
+        {
+          "path": "model-00008-of-00012.safetensors",
+          "sha256": "49c2fb47f7bffbd6a1c5bd98ee8c811b9a11e3ba7902bd43e046b5316b9d39f4",
+          "size": 2712312056
+        },
+        {
+          "path": "model-00009-of-00012.safetensors",
+          "sha256": "f782c2a319ff0e2ecb3f0a37b75444381d045087a696f3f8e9e91f043310d627",
+          "size": 2802889416
+        },
+        {
+          "path": "model-00010-of-00012.safetensors",
+          "sha256": "849c10d8ef9466b69695cb8c85a14daf7005e9bef8abcd56d3c633d4bf3b921a",
+          "size": 2712312056
+        },
+        {
+          "path": "model-00011-of-00012.safetensors",
+          "sha256": "e7564aa0076cc31439cbf9a5f6c2aaf172876ffaec68d111c64bb39f1437846a",
+          "size": 2712312056
+        },
+        {
+          "path": "model-00012-of-00012.safetensors",
+          "sha256": "b3f09b4b0e91e3d6b0fd71ed0b7d4d3bb2989d451718ccd6553acf6f9fae8413",
+          "size": 2857263320
+        },
+        {
+          "path": "model.safetensors.index.json",
+          "sha256": "ab055fea6c7b36490f4295b3f9a0db61ca0817f1b49604545e7300edb81a32ff",
+          "size": 266944
+        },
+        {
+          "path": "processor_config.json",
+          "sha256": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8",
+          "size": 1119
+        },
+        {
+          "path": "tokenizer.json",
+          "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+          "size": 28129897
+        },
+        {
+          "path": "tokenizer_config.json",
+          "sha256": "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f",
+          "size": 79967
+        }
+      ],
+      "repository": "SceneWorks/muse-glimmer-1.5-30b-mlx-q8",
+      "revision": "82a06f6bf3a94b4ae049dec2e063f344c4c41996"
     }
   ]
 }
