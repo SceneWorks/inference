@@ -204,6 +204,20 @@ pub fn scaled_lora(
     }
 }
 
+/// Add transposed FP32 PEFT factors to a completed logical projection.
+/// Preserve the base kernel's rounding, scale after B and narrow the sum once.
+pub fn add_peft_lora(
+    x: &Tensor,
+    base: Tensor,
+    a_t: &Tensor,
+    b_t: &Tensor,
+    scale: f64,
+) -> candle_core::Result<Tensor> {
+    let dtype = base.dtype();
+    let residual = scaled_lora(&x.to_dtype(DType::F32)?, a_t, b_t, 1.0)?;
+    (base.to_dtype(DType::F32)? + (residual * scale)?)?.to_dtype(dtype)
+}
+
 /// A dense projection with a frozen FP32 PEFT LoRA. PEFT adds the FP32 residual to the rounded
 /// base output at FP32 precision and narrows the sum once. Retaining a forward-time operand keeps
 /// both rounding boundaries intact and keeps the unadapted weights reusable.
@@ -252,8 +266,7 @@ impl candle_nn::linear::NativeLinearWeight for PeftLoraLinear {
             bias.map(|bias| bias.to_dtype(dtype)).transpose()?,
         )
         .forward(x)?;
-        let residual = scaled_lora(&x.to_dtype(DType::F32)?, &self.a_t, &self.b_t, 1.0)?;
-        (base.to_dtype(DType::F32)? + (residual * self.scale)?)?.to_dtype(dtype)
+        add_peft_lora(x, base, &self.a_t, &self.b_t, self.scale)
     }
 
     fn dense_weight(&self) -> candle_core::Result<Tensor> {

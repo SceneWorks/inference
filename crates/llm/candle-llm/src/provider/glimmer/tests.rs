@@ -91,6 +91,7 @@ fn glimmer_published_layout_and_block_capacity() {
             && !cap.supports_thinking
     );
     assert_eq!(cap.max_context_tokens, ctx);
+    assert!(!cap.supports_lora_adapter);
 }
 
 #[test]
@@ -117,6 +118,12 @@ fn glimmer_strict_headers_and_sequential_staging_use_the_same_tensor_set() {
     ] {
         std::fs::write(dir.join(name), text).unwrap();
     }
+    let load = LoadSpec::dense(dir.display().to_string())
+        .with_adapter_spec(core_llm::LlmAdapterSpec::from_source("unused"));
+    assert!(matches!(
+        admission::validated_adapter_for_load(&load),
+        Err(CoreError::Unsupported(_))
+    ));
     let write_header = |name: &str, header: &Value| {
         let mut bytes = serde_json::to_vec(header).unwrap();
         let mut data = (bytes.len() as u64).to_le_bytes().to_vec();

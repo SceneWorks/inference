@@ -69,6 +69,9 @@ use crate::primitives::rope::{apply_rope, rms_norm_rope, Rope};
 use crate::primitives::step_kv_cache::{KvLayout, LayerKvShape, StepKvCache};
 use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, Weights};
 
+mod glimmer_lora;
+use core_llm::adapter::glimmer::Projection as GlimmerProjection;
+
 /// One prefill tile and the longest rollback that a local KV backing admits.
 pub(crate) const GLIMMER_BLOCK: usize = candle_layers::attention::EAGER_ATTN_QUERY_CHUNK_SIZE;
 
@@ -872,6 +875,7 @@ fn build_llama_layer(
             *loaded_any_quantized = true;
         }
         Attention::Gqa(LlamaAttention {
+            glimmer_lora: Default::default(),
             qkv,
             o,
             glimmer_gate: None,
@@ -1001,6 +1005,7 @@ fn build_llama_layer(
             }
         };
         Attention::Gqa(LlamaAttention {
+            glimmer_lora: Default::default(),
             qkv,
             o: proj_b(lp("self_attn.o_proj.weight"), Some(qd))?,
             glimmer_gate: glimmer
@@ -1112,6 +1117,7 @@ fn build_llama_layer(
             }
         };
         Ok(LlamaMlp {
+            glimmer_lora: Default::default(),
             gate_up,
             down: proj(lp("mlp.down_proj.weight"), Some(inter))?,
             gelu: gemma,
@@ -1170,6 +1176,7 @@ fn build_llama_layer(
         )?);
         let down = proj_b(lp("mlp.dense_4h_to_h.weight"), Some(inter))?;
         Ffn::Dense(LlamaMlp {
+            glimmer_lora: Default::default(),
             gate_up,
             down,
             gelu: false,
@@ -1421,6 +1428,7 @@ enum Stack {
 }
 
 struct LlamaSequentialStack {
+    glimmer_lora: Vec<glimmer_lora::Layer>,
     shard_plan: crate::residency::ShardPlan,
     decoder_root: String,
     num_layers: usize,
@@ -1455,7 +1463,7 @@ impl LlamaSequentialStack {
         layer_idx: usize,
     ) -> Result<LlamaLayer> {
         let mut loaded_any_quantized = false;
-        build_llama_layer(
+        let mut layer = build_llama_layer(
             view,
             &self.decoder_root,
             cfg,
@@ -1468,7 +1476,13 @@ impl LlamaSequentialStack {
             layer_idx,
             &mut loaded_any_quantized,
             None,
-        )
+        )?;
+        if let Some(factors) = self.glimmer_lora.get(layer_idx) {
+            let (attention, mlp) = layer.glimmer_slots()?;
+            *attention = factors.clone();
+            *mlp = factors.clone();
+        }
+        Ok(layer)
     }
 }
 
@@ -1573,6 +1587,7 @@ impl Stack {
 
 /// A loaded causal decoder.
 pub struct CausalLm {
+    pub(crate) glimmer_lora_workspace_per_row: u64,
     embed_tokens: TokenEmbedding,
     stack: Stack,
     norm: Option<Tensor>,
@@ -2010,6 +2025,11 @@ impl CausalLm {
     /// layer window, rebuilding device RoPE caches and migrating final norm / optional `lm_head`
     /// onto `device` while keeping layers host-resident.
     pub fn prepare_host_streamed(&mut self, device: &Device, window: usize) -> Result<()> {
+        if self.glimmer_lora_workspace_per_row != 0 && !self.device.same_device(device) {
+            return Err(Error::Unsupported(
+                "cannot move a Glimmer adapter to a different device".into(),
+            ));
+        }
         let layers = match std::mem::replace(&mut self.stack, Stack::Resident(Vec::new())) {
             Stack::Resident(layers) | Stack::HostStreamed { layers, .. } => layers,
             Stack::Sequential(s) => {
@@ -2053,6 +2073,11 @@ impl CausalLm {
     /// `device` and move embeddings, norms, already-quantized projections, and optional `lm_head`
     /// onto `device` (CPU-staged quantize-onto-GPU path, e.g. FLUX.2).
     pub fn quantize_onto(&mut self, quant: QuantSpec, device: &Device) -> Result<()> {
+        if self.glimmer_lora_workspace_per_row != 0 {
+            return Err(Error::Unsupported(
+                "cannot requantize an adapted Glimmer base".into(),
+            ));
+        }
         if let TokenEmbedding::Dense(w) = &mut self.embed_tokens {
             *w = w.to_device(device)?;
         }
@@ -2410,6 +2435,7 @@ impl CausalLm {
         let (stack, layer_devices) = if let Some((source, window_size)) = sequential_source {
             let shard_plan = source.resolve_shard_plan()?;
             let stack = Stack::Sequential(Box::new(LlamaSequentialStack {
+                glimmer_lora: Vec::new(),
                 shard_plan,
                 decoder_root,
                 num_layers: num_layers_to_load,
@@ -2476,6 +2502,7 @@ impl CausalLm {
         let device_positions =
             !host_streamed && !sequential && crate::primitives::device_positions_default(&device);
         Ok(Self {
+            glimmer_lora_workspace_per_row: 0,
             embed_tokens,
             stack,
             norm,
@@ -2632,6 +2659,10 @@ impl CausalLm {
         if let Some(layers) = self.stack.resident_layers() {
             for layer in layers {
                 layer.record(&mut census);
+            }
+        } else if let Stack::Sequential(stack) = &self.stack {
+            for factors in &stack.glimmer_lora {
+                factors.record(&mut census);
             }
         }
         census
@@ -5930,6 +5961,8 @@ impl LlamaLayer {
                     }
                     QkvWeights::Fused(qkv) => census.projections.record(qkv),
                 }
+                // Attention and MLP share the same per-layer factor allocation.
+                a.glimmer_lora.record(census);
                 census.projections.record(&a.o);
                 if let Some(gate) = &a.glimmer_gate {
                     census.projections.record(gate);
@@ -6309,6 +6342,7 @@ impl QkvWeights {
 }
 
 struct LlamaAttention {
+    glimmer_lora: glimmer_lora::Layer,
     qkv: QkvWeights,
     glimmer_gate: Option<Projection>,
     o: Projection,
@@ -6349,6 +6383,7 @@ struct LlamaAttention {
 impl LlamaAttention {
     fn copy_to_device(&self, device: &Device) -> Result<Self> {
         Ok(Self {
+            glimmer_lora: self.glimmer_lora.clone(),
             qkv: self.qkv.copy_to_device(device)?,
             glimmer_gate: self
                 .glimmer_gate
@@ -6427,6 +6462,15 @@ impl LlamaAttention {
                 )
             }
         };
+        let q = self
+            .glimmer_lora
+            .add(GlimmerProjection::SelfAttnQProj, x, q)?;
+        let raw_k = self
+            .glimmer_lora
+            .add(GlimmerProjection::SelfAttnKProj, x, raw_k)?;
+        let raw_v = self
+            .glimmer_lora
+            .add(GlimmerProjection::SelfAttnVProj, x, raw_v)?;
         let mut q = q.reshape((b, s, nh, hd))?;
         let mut k = raw_k.reshape((b, s, nkv, hd))?;
         let v = raw_v.reshape((b, s, nkv, hd))?;
@@ -6572,12 +6616,21 @@ impl LlamaAttention {
                 .contiguous()?
                 .reshape((b, s, self.num_heads * self.head_dim))?;
         let out = if let Some(gate) = &self.glimmer_gate {
-            let gate = crate::primitives::nn::sigmoid_round_once(&self.proj_forward(gate, x)?)?;
+            let gate = self.glimmer_lora.add(
+                GlimmerProjection::SelfAttnGateProj,
+                x,
+                self.proj_forward(gate, x)?,
+            )?;
+            let gate = crate::primitives::nn::sigmoid_round_once(&gate)?;
             (gate * out)?
         } else {
             out
         };
-        self.proj_forward(&self.o, &out)
+        self.glimmer_lora.add(
+            GlimmerProjection::SelfAttnOProj,
+            &out,
+            self.proj_forward(&self.o, &out)?,
+        )
     }
 
     fn forward(
@@ -7093,6 +7146,7 @@ impl GateUp {
 }
 
 struct LlamaMlp {
+    glimmer_lora: glimmer_lora::Layer,
     gate_up: GateUp,
     down: Projection,
     gelu: bool,
@@ -7102,6 +7156,7 @@ struct LlamaMlp {
 impl LlamaMlp {
     fn copy_to_device(&self, device: &Device) -> Result<Self> {
         Ok(Self {
+            glimmer_lora: self.glimmer_lora.clone(),
             gate_up: self.gate_up.copy_to_device(device)?,
             down: self.down.copy_to_device(device)?,
             gelu: self.gelu,
@@ -7140,6 +7195,10 @@ impl LlamaMlp {
                 )
             }
         };
+        let g = self
+            .glimmer_lora
+            .add(GlimmerProjection::MlpGateProj, x, g)?;
+        let up = self.glimmer_lora.add(GlimmerProjection::MlpUpProj, x, up)?;
         // SwiGLU is one fused launch on the fused path (sc-24137), bit-identical to `silu · up`;
         // the Gemma GeGLU keeps its op chain.
         let gated = if self.gelu {
@@ -7147,7 +7206,11 @@ impl LlamaMlp {
         } else {
             swiglu(&g, &up)?
         };
-        self.proj_forward(&self.down, &gated)
+        self.glimmer_lora.add(
+            GlimmerProjection::MlpDownProj,
+            &gated,
+            self.proj_forward(&self.down, &gated)?,
+        )
     }
 }
 
