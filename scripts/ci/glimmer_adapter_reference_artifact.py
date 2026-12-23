@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import math
 from pathlib import Path
 import struct
@@ -56,12 +57,21 @@ def decisions(request, matrices):
         raise ValueError("pinned PEFT fixture made no actual adapted logit change")
     fidelity = None
     if request["build"].endswith("_q8"):
-        fidelity = all(entry["adapted_bf16_fidelity"][key] <= limit
-                       for item in matrices for matrix in matrix_shapes(item)
-                       for entry in [item[matrix]] for key, limit in fmt.Q8_FIDELITY.items()
-                       if key in entry["adapted_bf16_fidelity"])
-        if not fidelity:
-            raise ValueError("adapted Q8 fidelity to exact independently adapted BF16 failed")
+        # Retain the case and matrix for every failed limit in the controller's
+        # bounded stderr tail. The failed run never publishes an accepted receipt.
+        failures = {}
+        for item in matrices:
+            for matrix in matrix_shapes(item):
+                values = item[matrix]["adapted_bf16_fidelity"]
+                for key, limit in fmt.Q8_FIDELITY.items():
+                    if key in values and not values[key] <= limit:
+                        value = values[key]
+                        group = failures.setdefault(key, dict(limit=limit, observed={}))
+                        group["observed"][f"{item['name']}.{matrix}"] = value if math.isfinite(value) else str(value)
+        if failures:
+            detail = json.dumps(failures, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            raise ValueError(f"adapted Q8 fidelity to exact independently adapted BF16 failed {detail}")
+        fidelity = True
     return dict(actual_unadapted_logit_delta=changed,
                 adapted_bf16_fidelity=dict(method="same-origin-adapted-q8-v1" if fidelity is not None else "not-applicable",
                                            limits=fmt.Q8_FIDELITY if fidelity is not None else None, passed=fidelity))

@@ -38,13 +38,13 @@ RUNS = {
 # fixtures). The new history module has no old blob and is hashed separately.
 CLOSURES = {
     ("adapter", "bf16"): ("e36d3d89e22e8663c9c407d4341ee69983878f3461a80a77f073875ca629acd8",
-            "a78d03ecb8932cee218fca7dc23126de110110dc88e4e25bc4d25cab0bd2014f"),
+            "252c5574f320a02d296a858af23f452d873026672ab89296b9848c8416aac802"),
     ("adapter", "int4"): ("31657d1bbda5a99f120a8509fc5e7610ea833532121bab7d6538ffd68eb32bd8",
-            "075524d22b14fc65b676513cab3aa1c39e80737b14fe9027cfc5ea65841e2f92"),
+            "5f80969d6bc5348b55b96af97da2033af4b789ada85d888e3a2d8d56889c5d05"),
     ("adapter", "mlx_q8"): ("82c21b412fc81f8b49bd1927d22422bf36fbab951c1c063bd9157401b3519df6",
-            "2257fc5d20f85a26d21a9818ad692a6a74caca25b4a70ab0667a95a8409ef6be"),
+            "f706ddbccce0a2388f7f8a37a222fe30fa02106899cbec9fa48b325fc55cd483"),
     ("adapter", "nvfp4"): ("18197a6d6ff96ffbd596a1a118ff55b4944bd778bd80e887f51044541c6f0ec8",
-            "86bfd4d774c28cc04bc56604396bfb55c171e49993917bfe2c26de12490db47e"),
+            "baf3d14691f16b8c78148fa241c7a8556d94df0ef2a878a3b8a85a7e11b2e063"),
     ("draft", "bf16"): ("22d748dc1a03389961471cc61776a460334fb43b4ae9244d613684505be66f68",
             "38ffe05a70ba71c44493b4811521e1b438379cfe30ab289ceb837d036fd7a43e"),
     ("draft", "int4"): ("270477cd5711e3df7d91e3f47b1d0a2ee5466c31ace979da063a58081f7c41ab",
@@ -60,6 +60,7 @@ CHANGED = {
     "scripts/ci/glimmer_quant_reference_formats.py", "scripts/ci/glimmer_quant_history.py",
     "scripts/tests/test_glimmer_quant_reference.py", "crates/llm/testdata/glimmer/quant_reference.md",
     "scripts/ci/glimmer_adapter_reference.py", "scripts/ci/glimmer_adapter_reference_artifact.py",
+    "scripts/tests/test_glimmer_adapter_reference.py",
     "scripts/ci/glimmer_draft_reference.py", "scripts/ci/glimmer_draft_reference_artifact.py",
     "scripts/ci/glimmer_training_reference.py", "scripts/ci/glimmer_training_artifact.py",
 }
