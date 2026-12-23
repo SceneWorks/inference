@@ -1215,6 +1215,13 @@ def manifest_environment_wiring_errors(models: list[dict], workflows: str) -> li
 
 
 class CiWorkflowPolicyTests(unittest.TestCase):
+    def test_glimmer_manual_workflows_read_runner_context_only_at_step_scope(self) -> None:
+        for path in sorted(REAL_WEIGHTS_WORKFLOW.parent.glob('glimmer-*.yml')):
+            workflow = yaml.safe_load(path.read_text(encoding='utf-8'))
+            for name, job in workflow['jobs'].items():
+                with self.subTest(workflow=path.name, job=name):
+                    self.assertFalse(any('runner.' in str(value) for value in job.get('env', {}).values()))
+
     def test_simulator_sana_is_manual_reusable_route_with_exact_binding(self) -> None:
         workflow = yaml.safe_load(REAL_WEIGHTS_WORKFLOW.read_text(encoding="utf-8"))
         dispatch = workflow.get("on", workflow.get(True))["workflow_dispatch"]["inputs"]
