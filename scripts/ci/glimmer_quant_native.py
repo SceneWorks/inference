@@ -32,7 +32,7 @@ from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_referenc
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
 from scripts.ci import model_inference_proofs as native
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
-from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, metadata_policy_payload, validate_shared_release_record
+from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, metadata_policy_payload, shared_owned_completion, validate_shared_release_record
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
 from scripts.media_campaign_supervisor import SupervisionError, canonical, load_policy, run_guarded, validate_admission, write_unaccepted_record
 from scripts.release.ensure_model_snapshot import runner_hub_cache
@@ -146,7 +146,9 @@ def exact_request(request, source):
         mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY,
         mlx_projection.POLICY: MLX_PACKED_POLICY,
         mlx_rms_components.POLICY: MLX_PACKED_POLICY, mlx_q8_components.POLICY: MLX_Q8_POLICY}
-    if (not isinstance(request, dict) or set(request) not in (FIELDS, FIELDS | {'materialization'})
+    projection = isinstance(request, dict) and request.get('policy') == mlx_projection.POLICY
+    shapes = (FIELDS | {'materialization', 'prior_failure'},) if projection else (FIELDS, FIELDS | {'materialization'})
+    if (not isinstance(request, dict) or set(request) not in shapes
             or request['selection'] != SELECTION
             or not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source)
             or request['source_sha'] != source or request['download_missing'] is not True
@@ -246,6 +248,8 @@ def plan_for_source(request, source):
     extra = {}
     if controller is mlx_q8_components:
         extra['q8_control'] = controller.bind(model, reference_files)
+    elif controller is mlx_projection:
+        extra['projection_control'] = controller.bind(request, model, reference_files)
     return dict(schema=SCHEMA, source=source, request=request, proof=proof, model=model, policy=policy, **extra,
                 staged_model=snapshots.staged_model(request['build']),
                 runner=runner_for(request), reference_files=reference_files,
@@ -512,6 +516,87 @@ def execution_owner(document):
     return run, attempt
 
 
+class PrivateRows:
+    """Own only registered private scratch, even if a supervised arm fails."""
+
+    def __init__(self, root, controller):
+        native.unlinked_path(root, root.parent)
+        if root.name != 'rows' or not root.is_dir() or any(root.iterdir()):
+            raise ValueError('expected a fresh diagnostic scratch directory')
+        self.root = root
+        self.owner = root.stat()
+        self.terminal = True  # No request admitted yet.
+        self.sizes = {'runtime.json': 16384}
+        if controller is w8a16_components:
+            self.sizes.update({'window.current/' + k: n for k, n in controller.inventory().items()})
+            self.sizes.update(controller.workspace.inventory())
+            self.sizes.update({f'{case}.handle.json': 1024 for case in controller.workspace.CASES})
+        elif controller in (mlx_projection, mlx_q8_components):
+            self.sizes.update(controller.inventory())
+            if controller is mlx_projection:
+                self.sizes.update({f'{arm}/components.json': 65536 for arm in controller.ARMS})
+        else:
+            raise ValueError('unsupported private scratch controller')
+
+    def supervise(self, document, argv, policy, work, env, label):
+        def admitted(_policy):
+            self.terminal = False
+            return argv
+        try:
+            result = guarded(admitted, document['request']['backend'], policy, work, env, label=label)
+        except SupervisionError as error:
+            observed = getattr(error, 'owned_completion', None)
+            if (shared_owned_completion({'owned_execution_completion': observed})
+                    and observed['scope'] == 'supervisor-no-child-created'):
+                self.terminal = True
+            raise
+        verify_supervision(document, result, argv)
+        self.terminal = True
+        return result
+
+    def discard(self):
+        if not self.terminal:
+            raise ValueError('diagnostic completion or release unverified')
+        root = self.root
+        native.unlinked_path(root, root.parent)
+        if not os.path.samestat(self.owner, root.stat()):
+            raise ValueError('diagnostic scratch owner changed')
+        # A partial arm may contain a subset of the bounded inventory. Validate
+        # the entire subset before unlinking a single file. Never follow links.
+        directories = {root / key.split('/')[0] for key in self.sizes if '/' in key}
+        files, found = [], []
+
+        def inspect(path):
+            key = path.relative_to(root).as_posix()
+            info = path.lstat()
+            if (native.linked(path) or key not in self.sizes or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1 or info.st_size > self.sizes[key]):
+                raise ValueError('foreign diagnostic scratch entry')
+            files.append(path)
+
+        for path in root.iterdir():
+            if path in directories and not native.linked(path) and path.is_dir():
+                found.append(path)
+                for entry in path.iterdir():
+                    inspect(entry)
+            else:
+                inspect(path)
+        for path in files:
+            path.unlink()
+        for path in found:
+            path.rmdir()
+        root.rmdir()
+
+    def on_error(self, error):
+        try:
+            self.discard()
+        except Exception:
+            message = ('private diagnostic scratch retained: completion or release unverified'
+                       if not self.terminal else 'private diagnostic scratch cleanup refused or incomplete')
+            error.add_note(message)
+            print(message, file=sys.stderr)
+
+
 def execute(document):
     request, proof, policy = document['request'], document['proof'], document['policy']
     backend, source = request['backend'], request['source_sha']
@@ -523,11 +608,12 @@ def execute(document):
     diagnostic = controller is not None
     child = (work if diagnostic and controller is not softmax else out) / 'rows'
     child.mkdir()
+    private = PrivateRows(child, controller) if controller in (w8a16_components, mlx_q8_components, mlx_projection) else None
     quant_root, bf16_root = work / 'quant-reference', work / 'bf16-reference'
     error_path = root / f'glimmer-quant-native-diagnostic-{run}-{attempt}' / 'unaccepted.json'
     try:
         bref, qref = request['bf16_reference'], request['quant_reference']
-        if controller is mlx_q8_components:
+        if controller in (mlx_q8_components, mlx_projection):
             controller.verify_prior(document)
         bf16.fetch(bref, bf16_root)
         artifact.fetch(qref, quant_root, bf16_root, request['build'], request['mode'], source)
@@ -585,8 +671,11 @@ def execute(document):
         argv = [compiled['executable'], proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1']
         if controller is mlx_q8_components:
             env.update(controller.CONTROL['environment'])
-        supervision = guarded(argv, backend, load_policy(work / 'policy.json'), work, env, label='body')
-        verify_supervision(document, supervision, argv)
+        if private:
+            supervision = private.supervise(document, argv, load_policy(work / 'policy.json'), work, env, 'body')
+        else:
+            supervision = guarded(argv, backend, load_policy(work / 'policy.json'), work, env, label='body')
+            verify_supervision(document, supervision, argv)
         copy_native_logs(work, out, policy)
         text = (out / 'body.stdout.log').read_text(encoding='utf-8') + '\n' + (out / 'body.stderr.log').read_text(encoding='utf-8')
         execution = native.verify_execution(proof, text)
@@ -613,14 +702,19 @@ def execute(document):
                 env.pop(key, None)
             env.update(PYTORCH_ALLOC_CONF='backend:native', CUBLAS_WORKSPACE_CONFIG=':4096:8', NVIDIA_TF32_OVERRIDE='0',
                        GLIMMER_QUANT_NATIVE_PLAN_SHA256=plan_sha)
-            independent = guarded(command, backend, load_policy(work / 'policy.json'), work, env, label='components')
-            verify_supervision(document, independent, command)
+            if private:
+                independent = private.supervise(document, command, load_policy(work / 'policy.json'), work, env, 'components')
+            else:
+                independent = guarded(command, backend, load_policy(work / 'policy.json'), work, env, label='components')
+                verify_supervision(document, independent, command)
             comparison = artifact.read_json(work / 'comparison.json')
             if controller in (nvfp4_components, w8a16_components, mlx_components, mlx_rope_components,
                               mlx_rms_components, mlx_projection, mlx_q8_components):
                 controller.verify_report(document, comparison, plan_sha, quant_root, child)
             else:
                 controller.verify_report(document, comparison, plan_sha, quant_root)
+            if controller is mlx_projection:
+                controller.verify_prior(document)
             diagnostic_details = {}
             if controller is w8a16_components:
                 # CPU-only replay of original gates before deleting private scratch.
@@ -636,7 +730,10 @@ def execute(document):
                 compiled=compiled, executable_sha256=executable_sha, discovery=discovery, body_argv=argv,
                 supervision=supervision, execution=execution, input_assessment=input_assessment,
                 independent_argv=command, independent_supervision=independent, comparison=comparison, **diagnostic_details, **staging))
-            shutil.rmtree(child)
+            if private:
+                private.discard()
+            else:
+                shutil.rmtree(child)
             print(json.dumps(dict(accepted=False, diagnostic=controller.SCHEMA, source=source, run_id=run)))
             return
         result = verify_child(document, child, quant_root, bf16_root, bindings, plan_sha)
@@ -651,7 +748,11 @@ def execute(document):
         write(out / 'receipt.json', receipt)
         verify_directory(out, document, quant_root, bf16_root, run, attempt)
         print(json.dumps(dict(accepted=True, source=source, run_id=run, run_attempt=attempt, build=request['build'], mode=request['mode'], backend=backend)))
-    except Exception as error:
+    except BaseException as error:
+        if private:
+            private.on_error(error)
+        if not isinstance(error, Exception):
+            raise
         # A failed final replay must not leave any accepted candidate receipt.
         (out / 'receipt.json').unlink(missing_ok=True)
         error_path.parent.mkdir(parents=True, exist_ok=True)
@@ -663,14 +764,13 @@ def execute(document):
         if diagnostic:
             for log in ('components.stdout.log', 'components.stderr.log'):
                 if (work / log).is_file():
-                    copy_native_log(work / log, error_path.parent, policy)
+                    try:
+                        copy_native_log(work / log, error_path.parent, policy)
+                    except (OSError, ValueError):
+                        if not private:
+                            raise
+                        error.add_note('Unsafe private diagnostic log omitted')
         raise
-    finally:
-        # The W8A16 probe holds over a GiB of raw intermediates. Never
-        # retain them on a failed independent arm or include them in logs.
-        if (controller in (w8a16_components, mlx_q8_components, mlx_projection) and child.is_dir()
-                and not native.linked(work) and not native.linked(child)):
-            shutil.rmtree(child)
 
 
 def verify_directory(out, document, quant_root, bf16_root, run, attempt):
@@ -769,12 +869,16 @@ if __name__ == '__main__':
     require_caller(os.environ, request, args.expected_sha)
     document = plan(request, args.expected_sha)
     if args.plan:
+        if component_controller(request) is mlx_projection:
+            mlx_projection.verify_prior(document)
         print(json.dumps(document, allow_nan=False))
     elif args.cleanup:
         if request.get('materialization') != local_int4.POLICY:
             raise ValueError('no private INT4 snapshot requested')
         run, attempt = execution_owner(document)
         work = Path(os.environ['RUNNER_TEMP']) / f'glimmer-quant-native-work-{run}-{attempt}'
+        if component_controller(request) is mlx_projection and os.path.lexists(work / 'rows'):
+            raise ValueError('retain local source while private diagnostic scratch is unresolved')
         local_int4.cleanup(document['staged_model'], work, run, attempt, args.expected_sha)
     else:
         execute(document)

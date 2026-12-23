@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import json
+import zipfile
 import math
 import os
 from pathlib import Path
@@ -12,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts.ci import glimmer_quant_reference_artifact as artifact
+from scripts.ci import glimmer_reference_artifact as bf16, model_inference_proofs as native
 from scripts.ci import glimmer_w4a8_components as shared
 from scripts.ci.model_inference_proofs import linked
 from scripts.media_campaign_supervisor import canonical
@@ -32,6 +36,44 @@ METRICS = {k: v for k, v in shared.WIDTHS.items() if k not in ('input', 'codes',
 for output, (_, src) in shared.PROJECTIONS.items():
     METRICS[output + '.codes'] = shared.WIDTHS[src]
     METRICS[output + '.scale'] = 1
+
+
+def verify_failed_run(plan, earlier, size, matrix):
+    """The failed run published logs only. Authenticate the failure, never use it as an oracle."""
+    if earlier['run_attempt'] != 1:
+        raise ValueError('wrong original native attempt')
+    run, job, item = (bf16.api(f'runs/{earlier["run_id"]}/attempts/1'),
+                      bf16.api(f'jobs/{earlier["job_id"]}'), bf16.api(f'artifacts/{earlier["artifact_id"]}'))
+    rid, source = earlier['run_id'], earlier['source_sha']
+    if (run['id'] != rid or run['event'] != 'workflow_dispatch' or run['path'] != '.github/workflows/real-weights.yml'
+            or run['head_repository']['full_name'].lower() != 'sceneworks/inference'
+            or any((s['head_sha'], s['run_attempt'], s['status'], s['conclusion']) != (source, 1, 'completed', 'failure')
+                   for s in (run, job)) or job['id'] != earlier['job_id'] or job['run_id'] != rid
+            or job['labels'] != plan['runner'] or item['id'] != earlier['artifact_id'] or item['expired'] is not False
+            or item['name'] != f'glimmer-quant-native-diagnostic-{source}-{rid}-1'
+            or item['workflow_run']['id'] != rid or item['workflow_run']['head_sha'] != source
+            or item['size_in_bytes'] != size or item['digest'] != 'sha256:' + earlier['artifact_sha256']):
+        raise ValueError('wrong original failed native MLX job or artifact')
+    raw = bf16.api(f'artifacts/{item["id"]}/zip', archive=True)
+    if len(raw) != size or hashlib.sha256(raw).hexdigest() != earlier['artifact_sha256']:
+        raise ValueError('original MLX diagnostic changed')
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        expected = {'unaccepted.json'} | {stage + '.' + suffix for stage in ('discovery', 'body')
+                                          for suffix in ('stdout.log', 'stderr.log', 'events.jsonl')}
+        if (set(archive.namelist()) != expected or len(archive.infolist()) != len(expected)
+                or sum(item.file_size for item in archive.infolist()) > 4 * 1024**2):
+            raise ValueError('wrong prior native log inventory')
+        refusal = dict(accepted=False, failure='ValueError', kind='glimmer-quant-native',
+                       run_attempt=1, run_id=rid, source_sha=source)
+        if canonical(json.loads(archive.read('unaccepted.json'))) != canonical(refusal):
+            raise ValueError('wrong original refusal')
+        text = (archive.read('body.stdout.log') + b'\n' + archive.read('body.stderr.log')).decode()
+        native.verify_execution(plan['proof'], text)
+    mark = f"ValueError: {matrix} native row 0: max_abs {earlier['max_abs']} > {earlier['limit']}"
+    logs = bf16.api(f'jobs/{job["id"]}/logs', archive=True)
+    if logs.count(mark.encode()) != 1:
+        raise ValueError('wrong original native error or limit')
+    return job, text, logs
 
 
 def validate_request(request):

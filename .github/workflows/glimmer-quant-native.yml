@@ -20,6 +20,9 @@ env:
 
 jobs:
   plan:
+    permissions:
+      contents: read
+      actions: read
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
@@ -44,6 +47,7 @@ jobs:
         id: plan
         shell: bash
         env:
+          GH_TOKEN: ${{ fromJSON(inputs.request).policy == 'glimmer-w4a8-image-mlx-v1' && github.token || '' }}
           MODEL_PROOF_REQUEST: ${{ inputs.request }}
         run: |
           uv python install 3.12.10 --managed-python --no-bin --no-config

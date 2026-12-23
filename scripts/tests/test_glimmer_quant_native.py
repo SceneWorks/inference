@@ -1,6 +1,8 @@
 """Metadata-only and refusal tests for the independent packed-provider proof route."""
 from copy import deepcopy
 import hashlib
+import io
+import zipfile
 import json
 from pathlib import Path
 import subprocess
@@ -181,11 +183,19 @@ class NativeQuantTests(unittest.TestCase):
     def test_mlx_projection_diagnostic_requires_original_refs_and_private_snapshot(self):
         self.check_private_w4a8(ctrl.mlx_projection)
 
-    def check_private_w4a8(self, comp):
+    def private_request(self, comp):
         req = dict(self.request, policy=comp.POLICY, build='int4', mode='w4a8-bf16kv',
                    materialization=ctrl.local_int4.POLICY)
         for key, (run, digest) in ctrl.mlx_rms_components.REFERENCE.items():
             req[key] = dict(req[key], run_id=run, artifact_sha256=digest)
+        req['quant_reference'].update(artifact_id=17623731206, source_sha='a4e510aa24d74e8b14cc9a9db7ab29c5624908ef')
+        req['bf16_reference'].update(artifact_id=17614912489, source_sha='b8025f7f5ead38930859bd1f0ae575ce833af110')
+        if comp is ctrl.mlx_projection:
+            req['prior_failure'] = dict(comp.OWNER, artifact_id=1, archive_bytes=1, artifact_sha256='a'*64)
+        return req
+
+    def check_private_w4a8(self, comp):
+        req = self.private_request(comp)
         plan = self.document(req)
         self.assertIs(ctrl.component_controller(req), comp)
         self.assertEqual(plan['policy'], ctrl.MLX_PACKED_POLICY)
@@ -203,6 +213,158 @@ class NativeQuantTests(unittest.TestCase):
             ctrl.verify_child(plan, None, None, None, None, None)
         with self.assertRaisesRegex(ValueError, 'cannot qualify'):
             ctrl.verify_directory(None, plan, None, None, 1, 1)
+
+    def test_projection_requires_authentic_prior_failure_archive_and_device(self):
+        comp = ctrl.mlx_projection
+        req = self.private_request(comp)
+        plan = self.document(req)
+        source, rid = comp.OWNER['source_sha'], comp.OWNER['run_id']
+        body = b'Glimmer MLX FP32 vector RMS reduction and BF16 rounding verified'
+        refusal = dict(accepted=False, failure='ValueError', kind=ctrl.SELECTION,
+                       run_attempt=1, run_id=rid, source_sha=source)
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, 'w') as archive:
+            archive.writestr('unaccepted.json', canonical(refusal))
+            for stage in ('body', 'discovery'):
+                for suffix in ('stdout.log', 'stderr.log', 'events.jsonl'):
+                    archive.writestr(stage+'.'+suffix, body if (stage, suffix) == ('body', 'stdout.log') else b'')
+        raw = data.getvalue()
+        sha = hashlib.sha256(raw).hexdigest()
+        run = dict(id=rid, event='workflow_dispatch', path='.github/workflows/real-weights.yml',
+                   head_repository=dict(full_name='SceneWorks/inference'), head_sha=source,
+                   run_attempt=1, status='completed', conclusion='failure')
+        job = dict(run, id=comp.OWNER['job_id'], run_id=rid, labels=plan['runner'], steps=[
+            dict(name='Execute exact MLX proof with independent oracle', conclusion='failure'),
+            dict(name="Remove only this attempt's private INT4 snapshot after evidence upload", conclusion='success')])
+        item = dict(id=1, expired=False, name=f'glimmer-quant-native-diagnostic-{source}-{rid}-1',
+                    workflow_run=run, size_in_bytes=len(raw), digest='sha256:' + sha)
+        log = b'ValueError: image.tap25 native row 0: max_abs 11.0 > 7.039306640625'
+        req['prior_failure'].update(archive_bytes=len(raw), artifact_sha256=sha)
+        prior = comp.validate_request(req)
+        log += (f"\nGLIMMER_QUANT_NATIVE_PLAN_SHA256: {prior['plan_sha256']}"
+                f"\nSHA256 digest of uploaded artifact is {sha}"
+                f"\nFinal size is {len(raw)} bytes. Artifact ID is 1").encode()
+        plan.update(reference_files={}, projection_control=prior)
+        with (mock.patch.object(comp, 'bind', return_value=prior),
+              mock.patch.object(ctrl.bf16, 'api') as api, mock.patch.object(ctrl.native, 'verify_execution') as verify,
+              mock.patch.object(ctrl, 'assess_inputs'), mock.patch.object(ctrl, 'verify_loaded_shards') as readers):
+            api.side_effect = [run, job, item, raw, log]
+            comp.verify_prior(plan)
+            verify.assert_called_once()
+            readers.assert_called_once()
+            for index, changed in enumerate((dict(run, head_sha='b'*40), dict(job, run_attempt=2),
+                                             dict(item, expired=True), raw+b'x', log+b'\n'+log)):
+                responses = [run, job, item, raw, log]
+                responses[index] = changed
+                api.side_effect = responses
+                with self.assertRaises(ValueError):
+                    comp.verify_prior(plan)
+            api.side_effect = [run, job, item, raw, log.replace(sha.encode(), b'a'*64)]
+            with self.assertRaisesRegex(ValueError, 'artifact upload'):
+                comp.verify_prior(plan)
+            for failed in (dict(job, conclusion='success'), dict(job, steps=[])):
+                api.side_effect = [run, failed, item, raw, log]
+                with self.assertRaises(ValueError):
+                    comp.verify_prior(plan)
+            with self.assertRaises(ValueError):
+                comp.verify_prior(dict(plan, projection_control=dict(prior, run_attempt=2)))
+        with self.assertRaises(ValueError):
+            comp.bind(req, plan['model'], {})
+        with self.assertRaises(ValueError):
+            self.document(dict(req, quant_reference=dict(req['quant_reference'], artifact_id=9)))
+
+        for change in (dict(source_sha='b'*40), dict(run_attempt=2), dict(job_id=True), dict(run_id=0),
+                       dict(artifact_id=False), dict(artifact_sha256='A'*64), dict(archive_bytes=0), dict(extra=True)):
+            with self.assertRaises(ValueError):
+                self.document(dict(req, prior_failure=dict(req['prior_failure'], **change)))
+        for policy in ('glimmer-quant-native-mlx-nax-packed-resident-v1', ctrl.mlx_q8_components.POLICY):
+            with self.assertRaises(ValueError):
+                self.document(dict(req, policy=policy))
+        with self.assertRaises(ValueError):
+            self.document({k: v for k, v in req.items() if k != 'prior_failure'})
+
+    def test_private_scratch_cleanup_requires_both_supervised_releases(self):
+        plan = self.document(self.private_request(ctrl.mlx_projection))
+
+        def incomplete(command, *args, **kwargs):
+            command(None)
+            raise RuntimeError('comparison failed')
+
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            root = work / 'rows'
+            root.mkdir()
+            owner = ctrl.PrivateRows(root, ctrl.mlx_projection)
+            file = root / 'runtime.json'
+            file.write_text('{}')
+            with (mock.patch.object(ctrl, 'guarded', side_effect=lambda cmd, *a, **kw: cmd(None)),
+                  mock.patch.object(ctrl, 'verify_supervision')):
+                owner.supervise(plan, ['proof'], None, work, {}, 'body')
+            with mock.patch.object(ctrl, 'guarded', side_effect=incomplete):
+                with self.assertRaisesRegex(RuntimeError, 'comparison failed') as seen:
+                    owner.supervise(plan, ['compare'], None, work, {}, 'components')
+            with mock.patch('sys.stderr', io.StringIO()):
+                owner.on_error(seen.exception)
+            self.assertTrue(file.exists())
+            self.assertIn('completion or release unverified', seen.exception.__notes__[0])
+            with self.assertRaisesRegex(ValueError, 'unverified'):
+                owner.discard()
+
+    def test_private_scratch_rejects_bad_claim_and_cleans_confirmed_no_child(self):
+        plan = self.document(self.private_request(ctrl.mlx_projection))
+        for comp in (ctrl.mlx_projection, ctrl.mlx_q8_components, ctrl.w8a16_components):
+            with self.subTest(controller=comp.POLICY), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp) / 'rows'
+                root.mkdir()
+                owner = ctrl.PrivateRows(root, comp)
+                for name in owner.sizes:
+                    path = root / name
+                    path.parent.mkdir(exist_ok=True)
+                    path.touch()
+                uncreated = ctrl.SupervisionError('denied', 'test')
+                uncreated.owned_completion = dict(scope='supervisor-no-child-created', creation_attempted=False)
+
+                def denied(command, *args, **kwargs):
+                    command(None)
+                    raise uncreated
+
+                with mock.patch.object(ctrl, 'guarded', side_effect=denied):
+                    with self.assertRaises(ctrl.SupervisionError):
+                        owner.supervise(plan, ['proof'], None, root.parent, {}, 'body')
+                owner.on_error(uncreated)
+                self.assertFalse(root.exists())
+                root.mkdir()
+                owner = ctrl.PrivateRows(root, comp)
+                def no_release(command, *args, **kwargs):
+                    command(None)
+                    return dict(process={}, device_claim={'post_execution_verified': False})
+
+                with mock.patch.object(ctrl, 'guarded', side_effect=no_release), mock.patch.object(ctrl, 'verify_process'):
+                    with self.assertRaisesRegex(ValueError, 'lease'):
+                        owner.supervise(plan, ['proof'], None, root.parent, {}, 'body')
+                self.assertFalse(owner.terminal)
+
+    def test_private_scratch_preserves_foreign_entry_and_owner_replacement(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'rows'
+            root.mkdir()
+            owner = ctrl.PrivateRows(root, ctrl.mlx_projection)
+            file = root / 'runtime.json'
+            file.write_text('{}')
+            (root / 'foreign').touch()
+            with self.assertRaises(ValueError):
+                owner.discard()
+            self.assertTrue(file.is_file())
+            (root / 'foreign').unlink()
+            if sys.platform != 'win32':
+                (root / 'teacher').symlink_to(root.parent, target_is_directory=True)
+                with self.assertRaises(ValueError):
+                    owner.discard()
+                (root / 'teacher').unlink()
+            root.rename(root.parent / 'old')
+            root.mkdir()
+            with self.assertRaisesRegex(ValueError, 'owner changed'):
+                owner.discard()
 
     def test_mlx_projection_control_binds_all_predictors_injection_and_original_failure(self):
         comp = ctrl.mlx_projection
@@ -239,7 +401,7 @@ class NativeQuantTests(unittest.TestCase):
 
         arms = {arm: dict(sha256='a'*64, rows=[dict(errors={'max_abs': 11.}, within_frozen_limits=False)])
                 for arm in comp.ARMS}
-        matrices = {'image.'+k: dict(arms=deepcopy(arms), reference_sha256='b'*64, limits={'max_abs': 7.})
+        matrices = {'image.'+k: dict(arms=deepcopy(arms), reference_sha256='b'*64, limits={'max_abs': comp.EARLIER['limit']})
                     for k in comp.artifact.matrix_shapes(comp.case())}
         hashes = {k+'.native.f32le': 'a'*64 for k in matrices}
         with self.assertRaisesRegex(ValueError, 'stock arm'):
@@ -253,6 +415,10 @@ class NativeQuantTests(unittest.TestCase):
                 changed[key]['arms'][arm]['sha256'] = 'f'*64
                 with self.assertRaises(ValueError):
                     comp.require_control(changed, 'b'*64)
+            changed = deepcopy(matrices)
+            changed['image.tap25']['limits']['max_abs'] = 8.
+            with self.assertRaisesRegex(ValueError, 'reproduce'):
+                comp.require_control(changed, 'b'*64)
             matrices['image.tap25']['arms']['stock']['rows'][0]['errors']['max_abs'] = 10.
             with self.assertRaisesRegex(ValueError, 'reproduce'):
                 comp.require_control(matrices, 'b'*64)
