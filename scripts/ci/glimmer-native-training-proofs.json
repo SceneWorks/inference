@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "proofs": [
+    {
+      "backend": "mlx",
+      "package": "mlx-llm",
+      "target": "mlx_llm",
+      "target_kind": "lib",
+      "execution_role": "direct",
+      "fqn": "models::qwen35::training::glimmer::qualification::proof::native_glimmer_training",
+      "source": "crates/llm/mlx-llm/src/models/qwen35/training/glimmer/qualification/proof.rs",
+      "cargo_features": [
+        "campaign",
+        "model-inference-proof"
+      ],
+      "expected_devices": [
+        "mlx-metal"
+      ],
+      "cargo_target_metadata": {
+        "name": "mlx_llm",
+        "kind": [
+          "lib"
+        ],
+        "crate_types": [
+          "lib"
+        ]
+      },
+      "input_contract": {
+        "fixture_kind": "external",
+        "source_identity": "crates/llm/mlx-llm/src/models/qwen35/training/glimmer/qualification/proof.rs::models::qwen35::training::glimmer::qualification::proof::native_glimmer_training",
+        "requirements": [
+          {
+            "slot": "sealed-model-shards",
+            "role": "model-weights",
+            "readers": [
+              "mlx-llm::primitives::Weights::from_dir"
+            ],
+            "minimum_collections": 1,
+            "minimum_items": 1,
+            "required_grade": "reader-binding",
+            "scope": "case"
+          },
+          {
+            "slot": "model-tokenizer",
+            "role": "tokenizer",
+            "readers": [
+              "core-llm::tokenizer::Tokenizer::from_file"
+            ],
+            "minimum_collections": 1,
+            "minimum_items": 1,
+            "required_grade": "reader-binding",
+            "scope": "case"
+          },
+          {
+            "slot": "model-config",
+            "role": "artifact-input",
+            "readers": [
+              "llm::test-support::glimmer_training::Inputs::load/config"
+            ],
+            "minimum_collections": 1,
+            "minimum_items": 1,
+            "required_grade": "content",
+            "scope": "case",
+            "expected_sha256": [
+              "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e"
+            ]
+          },
+          {
+            "slot": "training-reference",
+            "role": "reference",
+            "readers": [
+              "llm::test-support::glimmer_training::Inputs::load/reference"
+            ],
+            "minimum_collections": 1,
+            "minimum_items": 1,
+            "required_grade": "content",
+            "scope": "case"
+          }
+        ]
+      },
+      "cargo_profile": "release",
+      "deployment_target": "26.2"
+    },
+    {
+      "backend": "candle-cuda",
+      "package": "candle-llm",
+      "target": "candle_llm",
+      "target_kind": "lib",
+      "execution_role": "direct",
+      "fqn": "models::llama::glimmer_training::proof::native_glimmer_training",
+      "source": "crates/llm/candle-llm/src/models/llama/glimmer_training/proof.rs",
+      "cargo_features": [
+        "cuda",
+        "model-inference-proof"
+      ],
+      "expected_devices": [
+        "candle-cuda"
+      ],
+      "cargo_target_metadata": {
+        "name": "candle_llm",
+        "kind": [
+          "lib"
+        ],
+        "crate_types": [
+          "lib"
+        ]
+      },
+      "input_contract": {
+        "fixture_kind": "external",
+        "source_identity": "crates/llm/candle-llm/src/models/llama/glimmer_training/proof.rs::models::llama::glimmer_training::proof::native_glimmer_training",
+        "requirements": [
+          {
+            "slot": "sealed-model-shards",
+            "role": "model-weights",
+            "readers": [
+              "candle-llm::primitives::Weights::from_dir"
+            ],
+            "minimum_collections": 1,
+            "minimum_items": 1,
+            "required_grade": "reader-binding",
+            "scope": "case"
+          },
+          {
+            "slot": "model-tokenizer",
+            "role": "tokenizer",
+            "readers": [
+              "core-llm::tokenizer::Tokenizer::from_file"
+            ],
+            "minimum_collections": 1,
+            "minimum_items": 1,
+            "required_grade": "reader-binding",
+            "scope": "case"
+          },
+          {
+            "slot": "model-config",
+            "role": "artifact-input",
+            "readers": [
+              "llm::test-support::glimmer_training::Inputs::load/config"
+            ],
+            "minimum_collections": 1,
+            "minimum_items": 1,
+            "required_grade": "content",
+            "scope": "case",
+            "expected_sha256": [
+              "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e"
+            ]
+          },
+          {
+            "slot": "training-reference",
+            "role": "reference",
+            "readers": [
+              "llm::test-support::glimmer_training::Inputs::load/reference"
+            ],
+            "minimum_collections": 1,
+            "minimum_items": 1,
+            "required_grade": "content",
+            "scope": "case"
+          }
+        ]
+      },
+      "cargo_profile": "release"
+    }
+  ]
+}

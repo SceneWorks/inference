@@ -200,6 +200,10 @@ pub(crate) struct Trainer {
     metrics: Option<TrainingMetricsSnapshot>,
     // A failed write to a device Var must never become a publishable step.
     usable: bool,
+    #[cfg(test)]
+    audit: Option<std::cell::RefCell<proof::Audit>>,
+    #[cfg(test)]
+    cancel_after_head: bool,
 }
 
 impl Trainer {
@@ -354,6 +358,10 @@ impl Trainer {
             adapter_digest,
             metrics,
             usable: true,
+            #[cfg(test)]
+            audit: None,
+            #[cfg(test)]
+            cancel_after_head: false,
         })
     }
 
@@ -390,6 +398,10 @@ impl Trainer {
                 .apply_step_cancellable(&self.params, grads, Some(&self.cancel))?;
         if progress.rng.step_cursor() != u64::from(updated.optimizer_step) {
             return Err(invalid("Glimmer optimizer and staged RNG disagree"));
+        }
+        #[cfg(test)]
+        if let Some(audit) = &mut self.audit {
+            audit.get_mut().update(grads, &updated)?;
         }
         self.progress = progress;
         self.adapter_digest = None;
@@ -473,7 +485,7 @@ impl Trainer {
         ) -> Result<RolloutInterchangeBundle>,
     ) -> Result<Option<TrainingMetricsSnapshot>> {
         let expected = self.behavior_policy()?;
-        let config = validate_grpo_job_spec(&self.job)?;
+
         let (progress, bundle, tokens, eligibility) = self.progress.stage_group(
             &self.job,
             &self.objective,
@@ -491,55 +503,71 @@ impl Trainer {
             self.progress = progress;
             return Ok(None);
         };
+        let turns = bundle
+            .episodes
+            .iter()
+            .zip(advantages)
+            .flat_map(|(ep, adv)| ep.turns.iter().map(move |turn| (turn, adv)));
+        self.optimize_group(progress, tokens, mean_reward, turns)
+            .map(Some)
+    }
+
+    fn optimize_group<'a>(
+        &mut self,
+        progress: Progress,
+        tokens: usize,
+        mean_reward: f64,
+        turns: impl Iterator<Item = (&'a RolloutTurn, f64)>,
+    ) -> Result<TrainingMetricsSnapshot> {
+        let config = validate_grpo_job_spec(&self.job)?;
         let denom = tokens as f64;
         let mut grads = Gradients::new();
         let mut loss = 0.;
         let mut kl = 0.;
         with_op_mode(OpMode::Composable, || -> Result<()> {
-            for (episode, &advantage) in bundle.episodes.iter().zip(&advantages) {
-                for turn in &episode.turns {
-                    let (ids, mask) = shared::grpo::build_turn_inputs(turn);
-                    let prompt_len = turn.prompt_token_ids.len();
-                    let reference = if config.kl_beta > 0. {
-                        let base = self.stash(&ids, true)?;
-                        Some(shared::chunked_reference_logprobs(
-                            self,
-                            &base.output,
-                            prompt_len,
-                            &turn.sampled_token_ids,
-                            &turn.sampling_support,
-                        )?)
-                    } else {
-                        None
-                    };
-                    let input = shared::CandleGrpoTurnInput {
-                        input_ids: &ids,
-                        prompt_len,
-                        sampled_ids: &turn.sampled_token_ids,
-                        behavior_logprobs: &turn.processed_logprobs,
-                        ref_logprobs: reference.as_deref(),
-                        sampled_action_mask: &mask,
-                        sampling_support: &turn.sampling_support,
-                        advantage,
-                        clip_eps_low: config.clip_eps_low,
-                        clip_eps_high: config.clip_eps_high,
-                        kl_beta: config.kl_beta,
-                        group_token_denom: denom,
-                    };
-                    let states = self.stash(&ids, false)?;
-                    let head = shared::chunked_grpo_loss_and_cotangent(
+            for (turn, advantage) in turns {
+                let (ids, mask) = shared::grpo::build_turn_inputs(turn);
+                let prompt_len = turn.prompt_token_ids.len();
+                let reference = if config.kl_beta > 0. {
+                    let base = self.stash(&ids, true)?;
+                    Some(shared::chunked_reference_logprobs(
                         self,
-                        states.output.clone(),
-                        &input,
-                    )?;
-                    loss += head.total_loss_contrib;
-                    kl += head.kl_sum;
-                    self.backward(states, head.cot, &mut grads, 1.)?;
+                        &base.output,
+                        prompt_len,
+                        &turn.sampled_token_ids,
+                        &turn.sampling_support,
+                    )?)
+                } else {
+                    None
+                };
+                let input = shared::CandleGrpoTurnInput {
+                    input_ids: &ids,
+                    prompt_len,
+                    sampled_ids: &turn.sampled_token_ids,
+                    behavior_logprobs: &turn.processed_logprobs,
+                    ref_logprobs: reference.as_deref(),
+                    sampled_action_mask: &mask,
+                    sampling_support: &turn.sampling_support,
+                    advantage,
+                    clip_eps_low: config.clip_eps_low,
+                    clip_eps_high: config.clip_eps_high,
+                    kl_beta: config.kl_beta,
+                    group_token_denom: denom,
+                };
+                let states = self.stash(&ids, false)?;
+                let head =
+                    shared::chunked_grpo_loss_and_cotangent(self, states.output.clone(), &input)?;
+                loss += head.total_loss_contrib;
+                kl += head.kl_sum;
+                #[cfg(test)]
+                if let Some(audit) = &self.audit {
+                    audit.borrow_mut().turn(&input, &head)?;
                 }
+                self.backward(states, head.cot, &mut grads, 1.)?;
             }
             Ok(())
         })?;
-        let metrics = self.update(
+        self.update(
             &grads,
             progress,
             TrainingMetricsSnapshot {
@@ -549,8 +577,7 @@ impl Trainer {
                 grad_norm: 0.,
                 tokens_processed: tokens as u64,
             },
-        )?;
-        Ok(Some(metrics))
+        )
     }
 }
 
@@ -742,3 +769,6 @@ mod tests {
         assert!(matches!(to_core(fault), core_llm::Error::Canceled));
     }
 }
+
+#[cfg(test)]
+mod proof;

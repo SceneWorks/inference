@@ -20,6 +20,14 @@ from scripts.media_campaign_supervisor import canonical, load_policy, runtime_gu
 
 
 class NativeQuantTests(unittest.TestCase):
+    def test_portable_controller_does_not_import_the_posix_metal_lock(self):
+        script = ("import sys; sys.modules['scripts.ci.metal_execution_lock'] = None; "
+                  "from scripts.ci import glimmer_quant_native")
+        subprocess.run([sys.executable, '-c', script], cwd=ctrl.ROOT, check=True)
+        if sys.platform != 'win32':
+            from scripts.ci.metal_execution_lock import PROTOCOL
+            self.assertEqual(ctrl.METAL_PROTOCOL, PROTOCOL)
+
     def setUp(self):
         self.source = 'a' * 40
         ref = dict(source_sha='b'*40, run_id=7, run_attempt=1, artifact_id=8, artifact_sha256='c'*64)

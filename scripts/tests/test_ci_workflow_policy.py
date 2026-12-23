@@ -350,7 +350,7 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                     "eng16-chained-denoise-mlx", "eng16-chained-denoise-cuda",
                     "dflash2-distill", "candle-tp2-proof", "glimmer-bridge-mlx", "glimmer-bridge-cuda", "glimmer-q8",
                     "glimmer-quant-reference", "glimmer-training-reference", "glimmer-quant-native",
-                    "glimmer-draft-reference", "glimmer-memory-terminal", "glimmer-native-training",
+                    "glimmer-draft-reference", "glimmer-native-training",
                     "glimmer-adapter-reference", "glimmer-draft-native", "glimmer-adapter-native"}
                 expected = "inference-real-weights-qwen21-primary-mac" if primary else "inference-real-weights-physical-host"
                 # SW-7202: the full-tier conversions serialize per backend, outside the shared group.
@@ -370,6 +370,8 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                 for run_id, sha, phase in variants:
                     if proof_dispatch:
                         expected = f"inference-model-proof-{run_id}-1"
+                    if event == "workflow_dispatch" and profile == "glimmer-memory-terminal":
+                        expected = f"inference-glimmer-memory-{run_id}-1"
                     values = {"github.event_name": event, "inputs.profile": profile,
                               "inputs.qwen_image_2_1_lora_runner": runner,
                               "inputs.qwen_image_2_1_lora_phase": phase,
@@ -1213,6 +1215,13 @@ def manifest_environment_wiring_errors(models: list[dict], workflows: str) -> li
 
 
 class CiWorkflowPolicyTests(unittest.TestCase):
+    def test_glimmer_manual_workflows_read_runner_context_only_at_step_scope(self) -> None:
+        for path in sorted(REAL_WEIGHTS_WORKFLOW.parent.glob('glimmer-*.yml')):
+            workflow = yaml.safe_load(path.read_text(encoding='utf-8'))
+            for name, job in workflow['jobs'].items():
+                with self.subTest(workflow=path.name, job=name):
+                    self.assertFalse(any('runner.' in str(value) for value in job.get('env', {}).values()))
+
     def test_simulator_sana_is_manual_reusable_route_with_exact_binding(self) -> None:
         workflow = yaml.safe_load(REAL_WEIGHTS_WORKFLOW.read_text(encoding="utf-8"))
         dispatch = workflow.get("on", workflow.get(True))["workflow_dispatch"]["inputs"]

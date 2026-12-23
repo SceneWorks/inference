@@ -1,0 +1,153 @@
+"""Metadata and failure paths only. No model import, staging or child execution."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+from scripts.ci import glimmer_native_training as ctrl
+from scripts.check_model_inference_policy import automatic_jobs
+
+
+class NativeTrainingTests(unittest.TestCase):
+    def setUp(self):
+        self.source = 'a'*40
+        self.ref = dict(source_sha='b'*40, artifact_id=13, artifact_sha256='c'*64, gpu=0, run_id=6, run_attempt=1)
+        self.request = dict(selection=ctrl.NAME, source_sha=self.source, training_reference=self.ref,
+                            policy='gpu1', backend='candle-cuda', mode='numerical', download_missing=True)
+        self.draw = dict(self.request, policy='gpu0', mode='grpo', devworks_sha='e'*40, runtime_sha=self.source)
+
+    def test_only_source_pinned_execution_at_registered_devices(self):
+        for mode in ('numerical','supervised'):
+            for policy in ctrl.POLICIES:
+                backend = 'mlx' if policy.startswith('mlx') else 'candle-cuda'
+                request = dict(self.request, backend=backend, mode=mode, policy=policy)
+                self.assertEqual(ctrl.exact_request(request, self.source),ctrl.POLICIES[policy])
+        for bad in (dict(mode='grpo'),dict(selection='all'),dict(backend='mlx'),dict(source_sha='1'*40),
+                    dict(download_missing=1),dict(executable='other'),dict(artifact='saved'),dict(mode='training')):
+            with self.assertRaises(ValueError):
+                ctrl.exact_request(dict(self.request, **bad),self.source)
+        for bad in (dict(run_id=True),dict(gpu=False),dict(artifact_sha256='x'),dict(run_attempt=0),dict(archive='/tmp')):
+            with self.assertRaises(ValueError):
+                ctrl.exact_request(dict(self.request,training_reference=dict(self.ref,**bad)),self.source)
+        ctrl.exact_request(self.draw,self.source)
+        ctrl.exact_request(dict(self.draw,backend='mlx',policy='mlx-nax'),self.source)
+        for bad in (dict(policy='gpu1'),dict(runtime_sha=ctrl.UNADAPTED),dict(mode='supervised'),
+                    dict(devworks_sha='HEAD'),dict(grant='persisted'),dict(reuse_raw_capture=True)):
+            with self.assertRaises(ValueError):
+                ctrl.exact_request(dict(self.draw, **bad),self.source)
+        with self.assertRaises(ValueError):
+            ctrl.exact_request(dict(self.draw, runtime_sha=ctrl.UNADAPTED, source_sha=ctrl.UNADAPTED),ctrl.UNADAPTED)
+
+    def test_explicit_dispatch_and_exact_isolated_registry(self):
+        text=(ctrl.ROOT / ctrl.oracle.CALLER).read_text()
+        ctrl.caller(text)
+        ctrl.oracle.caller_route(text)
+        ctrl.guard.caller_fragment(text)
+        ctrl.guard.oracle.caller_route_fragment(text)
+        for old in ('      glimmer_qualification_request:',"inputs.profile == 'glimmer-native-training' &&",
+                    'uses: ./.github/workflows/glimmer-native-training.yml'):
+            with self.assertRaises(ValueError):
+                ctrl.caller(text.replace(old,'wrong'))
+        caller = yaml.safe_load(text)
+        self.assertLessEqual(len(caller[True]['workflow_dispatch']['inputs']),25)
+        active = automatic_jobs(caller,'workflow_dispatch',{'inputs.profile':{ctrl.NAME}})
+        self.assertEqual({name for name,value in active.items() if value},{'validate-selection',ctrl.NAME})
+        for event in ('push','pull_request','schedule'):
+            self.assertFalse(automatic_jobs(caller,event)[ctrl.NAME])
+        workflow = yaml.safe_load((ctrl.ROOT/ctrl.WORKFLOW).read_bytes())
+        self.assertEqual(set(workflow[True]),{'workflow_call'})
+        self.assertTrue(all(job['if']=="github.event_name == 'workflow_dispatch'" for job in workflow['jobs'].values()))
+        uploads = [step for step in workflow['jobs']['native']['steps'] if 'actions/upload-artifact' in step.get('uses','')]
+        self.assertEqual(len(uploads),1)
+        self.assertEqual(uploads[0]['with']['path'],'${{ runner.temp }}/glimmer-native-training-${{ github.run_id }}-${{ github.run_attempt }}')
+        generic = {r['fqn'] for r in json.loads((ctrl.ROOT/'scripts/ci/model-inference-proofs.json').read_bytes())}
+        for row in ctrl.registry():
+            self.assertNotIn(row['fqn'],generic)
+            self.assertIn('MODEL_INFERENCE_BODY_COMPLETED '+row['fqn'],(ctrl.ROOT / row['source']).read_text())
+            self.assertTrue({'--release','--ignored','--exact','--list','--locked'} <= set(ctrl.native.command(row,True)))
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/ctrl.REGISTRY
+            path.parent.mkdir(parents=True)
+            rows=ctrl.registry()
+            rows[0]['fqn']='models::stale'
+            path.write_text(json.dumps(dict(schema_version=1,proofs=rows)))
+            with self.assertRaises(ValueError):
+                ctrl.registry(Path(tmp))
+
+    def test_numerical_result_requires_fixed_layout_and_reader_replay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            child = dict(schema='native-glimmer-training-v1',mode='numerical',source=self.source,
+                         manifest='a'*64,details={'native':'d'*64})
+            (out/'receipt.json').write_text(json.dumps(child))
+            (out/'native.f32le').write_bytes(b'wrong')
+            with patch.object(ctrl.artifact,'checked_result') as check:
+                with self.assertRaises(ValueError):
+                    ctrl.child_result(dict(request=self.request),out,dict(manifest=child['manifest']),out,'d'*64)
+                check.assert_not_called()
+            layout = ctrl.artifact.spec.layout()
+            self.assertEqual((len(layout),ctrl.artifact.WIDTH),(143,18_113_912))
+            for name in ('sft','grpo'):
+                for key in ('gradient','m','v','updated'):
+                    self.assertEqual(sum(n.startswith(name+'.'+key+'.') for n in layout),16)
+
+    def test_supervised_commit_and_resumption_must_agree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out/'manifest.json').write_bytes(b'{}')
+            context = dict(manifest=ctrl.digest(out/'manifest.json'))
+            details=dict(frozen='b'*64, step1='sha256:'+'1'*64,step2='sha256:'+'2'*64,
+                         control='sha256:'+'2'*64, optimizer='3'*64,adapter='sha256:'+'4'*64,draws=2)
+            request=dict(self.request,mode='supervised')
+            def result(details):
+                packet=dict(schema='native-glimmer-training-v1',mode='supervised',source=self.source,
+                            manifest=context['manifest'],details=details)
+                (out/'receipt.json').write_text(json.dumps(packet))
+                return ctrl.child_result(dict(request=request),out,context,out,'e'*64)
+            with patch.object(ctrl.artifact,'checked_result',return_value=dict(receipt_sha256='e'*64)) as check:
+                self.assertEqual(result(details)['updates'],2)
+                self.assertEqual(check.call_count,1)
+                for update in (dict(draws=1),dict(control=details['step1']),dict(adapter='fake'),dict(raw='forbidden')):
+                    with self.assertRaises(ValueError):
+                        result(dict(details,**update))
+                check.return_value = dict(receipt_sha256='0'*64)
+                with self.assertRaises(ValueError):
+                    result(details)
+
+    def test_flat_groups_advance_cursor_but_only_accepted_policy_can_resume(self):
+        def digest(n):
+            return 'sha256:'+str(n)*64
+        steps=[dict(frozen='1'*64,adapter=digest(4),checkpoint=digest(6),flat=1,draws=2,bundles=[digest(1),digest(2)]),
+               dict(frozen='1'*64,adapter=digest(5),checkpoint=digest(7),flat=1,draws=3,bundles=[digest(3)])]
+        device=dict(backend='mlx',device='metal',compute_capability=None,observations=2,source='mlx-selected-stream')
+        doc=dict(draw=dict(runtime_sha=self.source,target_backend='mlx-llama'))
+        with tempfile.TemporaryDirectory() as temp, patch.object(ctrl.bridge,'validate_job_and_scope'):
+            root=Path(temp)
+            for i in range(1,4):
+                path=root/f'g-job-{i}-000000000000000{i}'
+                path.mkdir()
+                policy=dict(policy_version='base' if i<3 else 'base-step-1',adapter_digest=None if i<3 else digest(4))
+                trace=dict(prompt_token_ids=[1],sampled_token_ids=[2],processed_logprobs=[-1.],
+                           action_mask=[0,1],policy_identity=policy)
+                receipt=dict(trainable_tokens=2,flat_reward=i==1,bundle_digest=digest(i),mode='draw',run_id='job',
+                             backend='mlx-llama',device=device,runtime_commit=self.source,policy=policy)
+                witness=dict(scope={},samplers=[dict(trace=trace)]*2,device=device)
+                for name,data in (('receipt',receipt),('witnesses',witness),('job',{}),
+                                  ('rollout',dict(episodes=[dict(group_id=path.name)]*2))):
+                    (path/(name+'.json')).write_text(json.dumps(data,separators=(',',':')))
+            status=ctrl.audit_groups(doc,root,'job',steps)
+            self.assertEqual((status['updates'],status['draws'],status['flat_groups']),(2,3,1))
+            for change in (dict(adapter=digest(4)),dict(draws=2),dict(bundles=[]),dict(bundles=[digest(1)]),dict(flat=0)):
+                with self.assertRaises(ValueError):
+                    ctrl.audit_groups(doc,root,'job',[steps[0],dict(steps[1],**change)])
+            receipt['policy']['adapter_digest']=None
+            (path/'receipt.json').write_text(json.dumps(receipt))
+            with self.assertRaises(ValueError):
+                ctrl.audit_groups(doc,root,'job',steps)
+
+
+if __name__ == '__main__':
+    unittest.main()
