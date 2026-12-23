@@ -311,12 +311,16 @@ class NativeQuantTests(unittest.TestCase):
     def test_w8a16_exact_gpu1_window_components_never_qualify(self):
         comp = ctrl.w8a16_components
         req = dict(self.request, backend='candle-cuda', policy=comp.POLICY,
-                   build='candle_q8', mode='w8a16-bf16kv')
+                   build='candle_q8', mode='w8a16-bf16kv', **comp.REFERENCES)
         doc = self.document(req)
         self.assertIs(ctrl.component_controller(req), comp)
         self.assertEqual(doc['policy'], ctrl.POLICIES['glimmer-quant-native-gpu1-v1'])
         self.assertNotIn(comp.POLICY, ctrl.POLICIES)
+        self.assertIn(comp.blas.SCRIPT, comp.SOURCES)
         for patch in (dict(policy=comp.POLICY.replace('gpu1', 'gpu0')), dict(mode='native-bf16kv'),
+                      dict(policy='glimmer-w8a16-components-gpu1-v1'),
+                      dict(quant_reference=self.request['quant_reference']),
+                      dict(bf16_reference=self.request['bf16_reference']),
                       dict(build='int4', mode='w4a8-bf16kv'), dict(layer_residency='sequential'),
                       dict(offload_policy='sequential'), dict(backend='mlx')):
             with self.assertRaises(ValueError):
@@ -375,7 +379,7 @@ class NativeQuantTests(unittest.TestCase):
     def test_w8a16_diagnostic_binds_predictors_source_and_same_input(self):
         comp = ctrl.w8a16_components
         doc = self.document(dict(self.request, backend='candle-cuda', policy=comp.POLICY,
-                                 build='candle_q8', mode='w8a16-bf16kv'))
+                                 build='candle_q8', mode='w8a16-bf16kv', **comp.REFERENCES))
         def measure(n, width):
             def witness(i):
                 return dict(row=i, col=0, actual=0., expected=0.)
@@ -396,7 +400,16 @@ class NativeQuantTests(unittest.TestCase):
                 group: {key: measure(comp.ROWS, w) for key, w in comp.WIDTHS.items()
                         if key != 'input' or group == 'observed'}
                 for group in ('observed', 'same_input', 'same_input_chunked', 'chunk_effect')}
+        result = {}
+        for name in comp.shared.PROJECTIONS:
+            packed = name in comp.PACKED
+            result[name] = {dtype: {label: {arm: measure(comp.DIRECT if packed else comp.ROWS, comp.WIDTHS[name])
+                                            for arm in ('delta', 'matched', 'full')}
+                                    for label in comp.blas.settings(packed)}
+                            for dtype in (('bf16', 'fp32') if packed else ('bf16',))}
+        report['blas'] = dict(version=130000, settings=comp.blas_settings(), results=result)
         with (tempfile.TemporaryDirectory() as tmp,
+              mock.patch.object(comp, 'BASELINE', hashlib.sha256(canonical({})).hexdigest()),
               mock.patch.object(comp, 'case', return_value=comp.case()),
               mock.patch.object(comp, 'scratch_hashes', return_value={}),
               mock.patch.object(comp, 'bf16_hashes', return_value=('a'*64, 'a'*64)),
@@ -415,6 +428,12 @@ class NativeQuantTests(unittest.TestCase):
             comp.verify_report(doc, report, 'b'*64, Path('quant'), scratch)
             for path, bad in [('accepted', True), ('producer', {}), ('layers.1.observed.tap.actual_predictor_sha256','0'*64),
                               ('predictors.37.expected_sha256','0'*64), ('packed.mlp_gate.tiles','ff'*640),
+                              ('blas.settings.fp32.workspace', []),
+                              ('blas.results.q.bf16.single.delta.expected_sha256', '0'*64),
+                              ('blas.results.k.bf16.full.matched.expected_predictor_sha256', '0'*64),
+                              ('blas.results.mlp_gate.fp32.sgemm.full.actual_sha256', '0'*64),
+                              ('blas.results.up.bf16.strided.matched.expected_predictor_sha256', '0'*64),
+                              ('blas.results.up.fp32.default_math.delta.expected_sha256', '0'*64),
                               ('packed.up.tiled_vs_chunked.actual_sha256','0'*64),
                               ('packed.up.rounded.actual_predictor_sha256','0'*64),
                               ('layers.0.same_input_chunked.attention.actual_sha256','0'*64)]:
@@ -444,6 +463,48 @@ class NativeQuantTests(unittest.TestCase):
                     pack['rounded']['expected_predictor_sha256'] = 'b'*64
                 with self.assertRaisesRegex(ValueError, 'substituted W8A16 operand', msg=plane):
                     comp.verify_report(doc, changed, 'b'*64, Path('quant'), scratch)
+
+    def test_w8a16_projection_controls_change_one_variable_and_bind_stock(self):
+        comp = ctrl.w8a16_components
+        scratch = {'window.current/logits.f32le': 'a'*64}
+        with mock.patch.object(comp, 'BASELINE', hashlib.sha256(canonical(scratch)).hexdigest()):
+            comp.baseline(dict(scratch, **{'runtime.json': 'b'*64}))
+            with self.assertRaisesRegex(ValueError, 'stock trace'):
+                comp.baseline({'window.current/logits.f32le': 'b'*64})
+        for packed in (False, True):
+            settings = list(comp.blas.settings(packed).values())
+            self.assertEqual(settings[0], ('cublasGemmStridedBatchedEx', 0, 16, 'chunks'))
+            self.assertEqual(settings[-1], ('cublasSgemm_v2' if packed else 'cublasGemmEx',
+                                            32 << 20, 0 if packed else 16, 'full'))
+            for prev, current in zip(settings, settings[1:]):
+                self.assertEqual(sum(x != y for x,y in zip(prev,current)), 1)
+            if not packed:
+                self.assertTrue(all(mode == 16 for _, _, mode, _ in settings))
+
+    def test_w8a16_projection_api_layout_without_cuda(self):
+        # Verify scalar and stride arguments only. No library call or tensor allocation.
+        b = ctrl.w8a16_components.blas
+        def operand(shape, ptr):
+            return SimpleNamespace(shape=shape, data_ptr=lambda:ptr)
+        for api, packed in [(b.STRIDED, True), (b.STRIDED, False), (b.SINGLE, False),
+                            (b.SINGLE, True), (b.FP32, True)]:
+            k, m, n = 6656, (1024 if packed else 256), 57
+            with mock.patch.object(b, '_call') as call:
+                b._gemm(None, 'handle', api, operand((n,k), 1), operand((m,k), 2), operand((n,m), 3), packed)
+            _, name, types, *args = call.call_args.args
+            self.assertEqual(len(types),len(args))
+            self.assertEqual(name,api)
+            self.assertEqual(args[:6], ['handle',1,0,m,n,k])
+            dtype = 0 if packed else 14
+            if api == b.STRIDED:
+                self.assertEqual(args[7:15], [2,dtype,k,m*k,1,dtype,k,n*k])
+                self.assertEqual(args[16:], [3,dtype,m,n*m,1,68,99])
+            elif api == b.SINGLE:
+                self.assertEqual(args[7:13], [2,dtype,k,1,dtype,k])
+                self.assertEqual(args[14:], [3,dtype,m,68,99])
+            else:
+                self.assertEqual(args[7:11], [2,k,1,k])
+                self.assertEqual(args[12:], [3,m])
 
     def test_w8a16_native_hash_replay_reorders_tiles_and_substitutes_only_decode(self):
         comp = ctrl.w8a16_components
