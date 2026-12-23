@@ -1,0 +1,56 @@
+{
+  "checkpoint_digest": "sha256:641badbb7b563f477ad78735886d67491db3022727f8be043dee022b363f6718",
+  "policy_state": {
+    "policy_version": "glimmer-fixture-v1-step-1",
+    "accepted_groups": 1,
+    "rejected_groups": 0,
+    "flat_reward_groups": 0,
+    "last_committed_group_ids": [
+      "reply-v1"
+    ],
+    "last_committed_episode_ids": [
+      "episode-0",
+      "episode-1"
+    ]
+  },
+  "state": {
+    "schema_version": "sceneworks.llm_lora_resume.v1",
+    "status": "committed",
+    "job_identity_digest": "sha256:a958c8085805622283bd2f2a220e2122188aa2259f14051db79ccbdcf47652c9",
+    "base": {
+      "family": "glimmer",
+      "repo_id": "meta-models/muse-glimmer-1.5-30b",
+      "revision": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+      "config_sha256": "31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e",
+      "build_dtype": "bf16",
+      "proof_base": false
+    },
+    "template": {
+      "tokenizer_sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+      "chat_template_sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+      "renderer_id": "core_llm::glimmer::Chat.v1",
+      "renderer_revision": "sha256:77599afc48a3b531f8d45080fee86b1d7c180b99e56b0b71165c1e6db494dd8a@2026-09-02"
+    },
+    "dataset_digest": "sha256:b52fb84432ec3a98a2d1f707af056f7a17e5f3e7ab612aaecb8dd57d794ab9b2",
+    "step": 1,
+    "optimizer_step": 1,
+    "policy_version": "glimmer-fixture-v1-step-1",
+    "adapter_digest": "sha256:53e883629cbd13ee31eb6e5662cb0cab9849e0313b82724df13b86bcbb3df555",
+    "peft_weights_sha256": "fd1fa88c9dda057794d0b80716c65e8885448916b99a3fc880de486b89ede667",
+    "peft_config_sha256": "c1c26a57816463aef86669f3392f406f9f150c60ec92e09a01c72a167b0a9d86",
+    "rng_state": {
+      "seed": 20260902,
+      "step_cursor": 1,
+      "draw_counter": 1,
+      "stream_version": "splitmix64-v1"
+    },
+    "metrics": {
+      "loss": 0.125,
+      "mean_reward": 0.5,
+      "kl_divergence": 0.0625,
+      "grad_norm": 0.25,
+      "tokens_processed": 30
+    }
+  },
+  "optimizer_sha256": "578898f6a4cb87f8ea5eb8f66f315d2a5b6f2a47b36d5e25e888547878b525e1"
+}

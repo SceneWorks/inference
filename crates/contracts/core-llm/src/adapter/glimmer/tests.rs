@@ -506,3 +506,122 @@ fn relative_adapter_returns_the_absolute_paths_of_its_seals() {
     assert_eq!(adapter.config_path, seals[0].loader_path());
     assert_eq!(adapter.weights_path, seals[1].loader_path());
 }
+
+#[test]
+fn glimmer_training_checkpoint_matches_python_and_resumes_only_committed_exports() {
+    use crate::training::{glimmer_tests::fixture as read, *};
+    let job: NativeTrainingJobSpec = read("grpo_job");
+    let bundle: RolloutInterchangeBundle = read("rollout");
+    let expected: Value = read("checkpoint");
+    let state: ResumeState = serde_json::from_value(expected["state"].clone()).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (build, load) = snapshot(tmp.path(), Variant::Bf16, None);
+    let base = build.verify(&load).unwrap();
+    job.base.validate_against_glimmer(&base).unwrap();
+    let reference = validate_peft_dir_for_base(&fixture("bf16"), &base).unwrap();
+    assert_eq!(
+        bundle.episodes[0].policy.adapter_digest.as_ref(),
+        Some(&reference.identity.adapter_digest)
+    );
+    let data = payloads(&fixture("bf16"), &reference.projections);
+    let peft = tmp.path().join("adapter");
+    let receipt = write_glimmer_peft_adapter(&peft, &job.lora, &data).unwrap();
+    assert_eq!(receipt.config_sha256, state.peft_config_sha256);
+    assert_eq!(receipt.weights_sha256, state.peft_weights_sha256);
+    assert_eq!(receipt.adapter_digest, state.adapter_digest);
+    let reloaded = validate_peft_dir_for_base(&peft, &base).unwrap();
+    assert_eq!(reloaded.projections, reference.projections);
+    let mut masters = std::collections::BTreeMap::new();
+    let mut moments = Vec::new();
+    let mut shapes = std::collections::BTreeMap::new();
+    for (target, payload) in reloaded.projections.iter().zip(&data) {
+        for (name, raw, shape) in [
+            (
+                &target.lora_a_key,
+                &payload.lora_a_bytes,
+                vec![target.rank as usize, target.in_features],
+            ),
+            (
+                &target.lora_b_key,
+                &payload.lora_b_bytes,
+                vec![target.out_features, target.rank as usize],
+            ),
+        ] {
+            let values: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            moments.push(AdamWMomentEntry {
+                param_key: name.clone(),
+                shape: shape.clone(),
+                m: vec![-0.125; values.len()],
+                v: vec![0.25; values.len()],
+            });
+            shapes.insert(name.clone(), shape);
+            masters.insert(name.clone(), values);
+        }
+    }
+    let bytes =
+        encode_adamw_state_with_master_params_safetensors(1, &moments, Some(&masters)).unwrap();
+    assert_eq!(sha256_bytes_hex(&bytes), expected["optimizer_sha256"]);
+    let mut rng = TrainingRngCursor::new(job.seed);
+    rng.next_u64();
+    rng.set_step_cursor(1);
+    let input = ResumeWriteInput {
+        step: 1,
+        optimizer_step: 1,
+        rng_state: rng.state(),
+        metrics: state.metrics.clone(),
+        policy_state: serde_json::from_value(expected["policy_state"].clone()).unwrap(),
+        optimizer_state_safetensors: bytes,
+    };
+    let resume = tmp.path().join("resume");
+    let mut wrong = job.clone();
+    wrong.lora.use_rslora = false;
+    assert!(matches!(
+        write_committed_resume(&resume, &wrong, &receipt, &input),
+        Err(TrainingContractError::ConflictingAdapterDigest { .. })
+    ));
+    let checkpoint = write_committed_resume(&resume, &job, &receipt, &input).unwrap();
+    assert_eq!(checkpoint.checkpoint_digest, expected["checkpoint_digest"]);
+    let read_back = read_and_validate_resume_with_pins(
+        &resume,
+        &job,
+        Some(&checkpoint.checkpoint_digest),
+        Some(&receipt.adapter_digest),
+    )
+    .unwrap();
+    assert_eq!(read_back.state, state);
+    let initial = &bundle.episodes[0].policy.policy_version;
+    validate_grpo_resume_invariants(&read_back, &job, initial).unwrap();
+    assert!(validate_grpo_resume_invariants(&read_back, &job, "stale").is_err());
+    assert_eq!(
+        verify_resume_peft_binding(&peft, &read_back).unwrap(),
+        receipt
+    );
+    assert_eq!(
+        TrainingRngCursor::from_resume(&read_back.state.rng_state)
+            .unwrap()
+            .next_u64(),
+        rng.next_u64()
+    );
+    let stored = fs::read(resume.join(RESUME_OPTIMIZER_FILENAME)).unwrap();
+    let decoded = decode_adamw_state_safetensors(&stored, &shapes, Some(1)).unwrap();
+    assert_eq!(decoded.master_params.as_ref(), Some(&masters));
+    for moment in &moments {
+        assert_eq!(decoded.moments[&moment.param_key], *moment);
+    }
+    assert!(decode_adamw_state_safetensors(&stored, &shapes, Some(2)).is_err());
+    assert!(read_and_validate_resume(&resume, &wrong).is_err());
+    let cancelled = tmp.path().join("cancelled");
+    write_cancelled_resume(&cancelled, &job, &receipt, &input).unwrap();
+    assert!(matches!(
+        read_and_validate_resume(&cancelled, &job),
+        Err(TrainingContractError::NonResumableCheckpointStatus { .. })
+    ));
+    fs::remove_file(resume.join(RESUME_COMPLETE_FILENAME)).unwrap();
+    assert!(matches!(
+        read_and_validate_resume(&resume, &job),
+        Err(TrainingContractError::IncompleteCheckpoint { .. })
+    ));
+}
