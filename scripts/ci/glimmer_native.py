@@ -90,6 +90,14 @@ def registry(kind, root=ROOT):
 # The adapter-only profile runs no assistant. Keep its placement and runner
 # mapping separate from the packed-target and combined-profile policies.
 MLX_BF16_ADAPTER_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=80*1024**3)
+# Only after the assistant groups have been materialized and the measured
+# process has left room for the complete serving phase (including vision).
+MLX_BF16_DRAFT_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=85 << 30)
+BF16_DRAFT_SETTLED_MAX = 63_255_717_056
+BF16_DRAFT_ROUTES = {
+    f'glimmer-{kind}-native-mlx-{route}-bf16-draft-v1': f'glimmer-quant-native-mlx-{route}-v1'
+    for kind in KINDS for route in ('nax', 'nax-cv-validation')
+}
 BF16_ADAPTER_ROUTES = {
     'glimmer-adapter-native-mlx-nax-bf16-adapter-v1': 'glimmer-quant-native-mlx-nax-v1',
     'glimmer-adapter-native-mlx-nax-cv-validation-bf16-adapter-v1': 'glimmer-quant-native-mlx-nax-cv-validation-v1',
@@ -101,6 +109,11 @@ def policy_for(kind, request):
     value = request['policy']
     if not isinstance(value,str) or not value.startswith(prefix):
         raise ValueError('native Glimmer policy must bind the selected profile and physical device')
+    if value in BF16_DRAFT_ROUTES:
+        if (request['build'] != 'bf16' or request['draft_tier'] != 'bf16'
+                or (request['layer_residency'], request['offload_policy']) != ('resident', 'sequential')):
+            raise ValueError('the 85 GiB MLX policy requires BF16 target and draft, resident decoder and staged vision')
+        return MLX_BF16_DRAFT_POLICY, quant_native.runner_for(dict(request,policy=BF16_DRAFT_ROUTES[value]))
     if value in BF16_ADAPTER_ROUTES:
         if (kind != 'adapter' or request['build'] != 'bf16' or request['draft_tier'] is not None
                 or (request['layer_residency'], request['offload_policy']) != ('resident', 'sequential')):
@@ -797,6 +810,10 @@ def verify_runtime(document,runtime,generation):
     common=dict(case='short',**{k:short[k] for k in ('token_ids','text','finish_reason','done_events','prompt_tokens','generated_tokens','target_forwards')},
                 long_prompt_tokens=long['prompt_tokens'],long_generated_tokens=long['generated_tokens'],long_text=long['text'],long_finish_reason=long['finish_reason'])
     quant_native.verify_runtime(document,runtime,common)
+    if request['policy'] in BF16_DRAFT_ROUTES:
+        settled=runtime.get('settled_load_footprint_bytes')
+        if type(settled) is not int or not 0 < settled <= BF16_DRAFT_SETTLED_MAX:
+            raise ValueError('insufficient verified room after MLX BF16 draft load')
     expected=dict(draft_revision=document['draft']['revision'] if document['draft'] else None,
                   draft_sha256=document['draft']['sha256']['model.safetensors'] if document['draft'] else None,
                   draft_precision=request['draft_tier'],adapter_digest=request['adapter_digest'],adapter_origin=request['adapter_origin'],

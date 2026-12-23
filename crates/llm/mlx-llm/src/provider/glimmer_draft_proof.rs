@@ -139,6 +139,7 @@ fn run(selection: &str) {
         draft.is_some()
     );
     let mut estimate = runtime.admission.unwrap().required_bytes;
+    let mut settled = None;
     if let Some(verified) = draft {
         let block = &provider.block_draft.as_ref().unwrap().model;
         assert_eq!(block.glimmer_identity(), Some(verified.identity()));
@@ -149,6 +150,22 @@ fn run(selection: &str) {
                 .unwrap()
                 .is_some()
         );
+        if proof.plan["policy"]["childFootprintCapBytes"] == 85_u64 << 30 {
+            use super::glimmer_proof::BF16_DRAFT_SETTLED_MAX;
+            use crate::primitives::weights::{footprint, process_footprint_bytes};
+            assert_eq!(mode, Mode::Bf16);
+            assert_eq!(verified.plan().tier(), DraftTier::Bf16);
+            assert!(!layers.is_sequential() && vision.is_sequential());
+            // Don't assume that Metal has already returned the two temporary
+            // source windows. Verify disjoint phases before the first forward.
+            provider.synchronize_before_release().unwrap();
+            mlx_rs::memory::clear_cache();
+            footprint::wait_until_at_most(&mut process_footprint_bytes, BF16_DRAFT_SETTLED_MAX);
+            let bytes = process_footprint_bytes();
+            println!("Glimmer BF16 draft settled load footprint {bytes} bytes, maximum {BF16_DRAFT_SETTLED_MAX}");
+            assert!((1..=BF16_DRAFT_SETTLED_MAX).contains(&bytes));
+            settled = Some(bytes);
+        }
         body::draft(&proof, model, block);
         mlx_rs::memory::clear_cache();
     }
@@ -233,7 +250,7 @@ fn run(selection: &str) {
     });
     proof.finish(json!({"build":build,"mode":name,"repo":base.repository(),"revision":base.revision(),
         "load_required_bytes":estimate,"working_room_bytes":runtime.admission.unwrap().working_room_bytes,
-        "peak_allocated_bytes":mlx_rs::memory::get_peak_memory(),
+        "peak_allocated_bytes":mlx_rs::memory::get_peak_memory(),"settled_load_footprint_bytes":settled,
         "config_sha256":base.config_sha256(),"device":"mlx-metal","local_kv":"bf16","global_kv":global,
         "activation":activation,"layer_residency":placement(layers.is_sequential()),"offload_policy":placement(vision.is_sequential()),
         "draft_precision":precision,"draft_sha256":weights,"draft_revision":draft.map(|d|&d.plan().tier().artifact().revision),
