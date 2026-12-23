@@ -23,6 +23,7 @@ use core_llm::{
 use std::{collections::BTreeMap, path::Path};
 mod checkpoint;
 mod graph;
+mod objective;
 mod progress;
 use progress::Progress;
 
@@ -111,7 +112,8 @@ fn estimate(
     let p = params * 4;
     // Detached BF16 boundaries plus the live reverse layer. Count retained
     // projections, RMSNorm intermediates, FP32 PEFT residuals and their VJPs.
-    let saved = (layers + 1) * n * h * 2;
+    // A grouped GRPO forward also retains the frozen final hidden state.
+    let saved = (layers + 2) * n * h * 2;
     let rank_rows = targets
         .iter()
         .map(|t| u128::from(t.rank))
@@ -124,7 +126,9 @@ fn estimate(
     // Chunked, soft-capped CE or filtered GRPO. The host copy and support
     // plan are charged independently of the corresponding GPU arrays.
     let logits = n.min(shared::LOSS_LM_HEAD_CHUNK_TOKENS as u128) * g::VOCAB_SIZE as u128;
-    let activation = saved + (layer + score).max(16 * 4 * logits);
+    // One extra reference projection, accumulated FP32 logit gradient
+    // and its reduction temporaries, independent of the number of turns.
+    let activation = saved + (layer + score).max(20 * 4 * logits);
     // Masters, accumulated gradients and moments coexist with staged AdamW
     // outputs. Live transposes and one layer of gradients fit that same bound.
     let update = 3 * p + 10 * largest;
@@ -431,13 +435,7 @@ impl Trainer {
                 let (active, mask_sum) =
                     batch.validate_for_model(g::VOCAB_SIZE, Some(self.job.max_seq_len))?;
                 let states = self.stash(&batch.input_ids[0], false)?;
-                let (value, cot) = shared::chunked_head_loss_and_cotangent(
-                    self,
-                    &states.output,
-                    &batch.target_ids,
-                    &batch.loss_mask,
-                    mask_sum,
-                )?;
+                let (value, cot) = self.supervised_head(&states.output, &batch, mask_sum)?;
                 self.backward(states, cot, &mut grads, 1. / count as f64)?;
                 tokens += active as u64;
                 loss += f64::from(value) / count as f64;
@@ -521,48 +519,27 @@ impl Trainer {
         let config = validate_grpo_job_spec(&self.job)?;
         let denom = tokens as f64;
         let mut grads = Gradients::new();
-        let mut loss = 0.;
-        let mut kl = 0.;
+        let mut totals = objective::Totals::default();
         with_op_mode(OpMode::Composable, || -> Result<()> {
-            for (turn, advantage) in turns {
-                let (ids, mask) = shared::grpo::build_turn_inputs(turn);
-                let prompt_len = turn.prompt_token_ids.len();
+            for group in objective::histories(turns)? {
+                self.cancel.check("Glimmer group history")?;
+                let (ids, _) = shared::grpo::build_turn_inputs(group[0].0);
                 let reference = if config.kl_beta > 0. {
-                    let base = self.stash(&ids, true)?;
-                    Some(shared::chunked_reference_logprobs(
-                        self,
-                        &base.output,
-                        prompt_len,
-                        &turn.sampled_token_ids,
-                        &turn.sampling_support,
-                    )?)
+                    Some(self.stash(&ids, true)?.output)
                 } else {
                     None
                 };
-                let input = shared::CandleGrpoTurnInput {
-                    input_ids: &ids,
-                    prompt_len,
-                    sampled_ids: &turn.sampled_token_ids,
-                    behavior_logprobs: &turn.processed_logprobs,
-                    ref_logprobs: reference.as_deref(),
-                    sampled_action_mask: &mask,
-                    sampling_support: &turn.sampling_support,
-                    advantage,
-                    clip_eps_low: config.clip_eps_low,
-                    clip_eps_high: config.clip_eps_high,
-                    kl_beta: config.kl_beta,
-                    group_token_denom: denom,
-                };
                 let states = self.stash(&ids, false)?;
-                let head =
-                    shared::chunked_grpo_loss_and_cotangent(self, states.output.clone(), &input)?;
-                loss += head.total_loss_contrib;
-                kl += head.kl_sum;
-                #[cfg(test)]
-                if let Some(audit) = &self.audit {
-                    audit.borrow_mut().turn(&input, &head)?;
-                }
-                self.backward(states, head.cot, &mut grads, 1.)?;
+                let cot = self.group_head(
+                    &states.output,
+                    reference.as_ref(),
+                    &group,
+                    config,
+                    denom,
+                    &mut totals,
+                )?;
+                drop(reference);
+                self.backward(states, cot, &mut grads, 1.)?;
             }
             Ok(())
         })?;
@@ -570,9 +547,9 @@ impl Trainer {
             &grads,
             progress,
             TrainingMetricsSnapshot {
-                loss,
+                loss: totals.loss,
                 mean_reward: Some(mean_reward),
-                kl_divergence: Some((kl / denom).max(0.)),
+                kl_divergence: Some((totals.kl / denom).max(0.)),
                 grad_norm: 0.,
                 tokens_processed: tokens as u64,
             },

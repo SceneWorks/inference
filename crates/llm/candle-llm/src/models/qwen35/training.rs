@@ -3276,7 +3276,6 @@ pub(crate) fn chunked_reference_logprobs(
     sampled_ids: &[u32],
     sampling_support: &SamplingSupport,
 ) -> TrainingResult<Vec<f32>> {
-    let temperature = grpo_logprob_temperature(sampling_support);
     let g = sampled_ids.len();
     let vocab = model.vocab();
     let tail_start = prompt_len - 1;
@@ -3292,25 +3291,43 @@ pub(crate) fn chunked_reference_logprobs(
         let logits = model.project(&h_chunk)?;
         let logits_f32 = logits.reshape((len, vocab))?.to_dtype(DType::F32)?;
         let chunk_ids = &sampled_ids[offset..offset + len];
-        let plan = if grpo_support_requires_filtering(sampling_support) {
-            let host_logits = logits_f32
-                .detach()
-                .to_device(&Device::Cpu)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            let rows: Vec<&[f32]> = host_logits.chunks_exact(vocab).collect();
-            build_grpo_filtered_support_plan(&rows, chunk_ids, sampling_support)?
-        } else {
-            None
-        };
-        let scaled = (&logits_f32 * (1.0 / temperature))?;
-        let picked = candle_processed_selected_logprobs(&scaled, chunk_ids, plan.as_ref())?
-            .to_device(&Device::Cpu)?
-            .to_vec1::<f32>()?;
+        let picked = reference_logprobs_for_chunk(&logits_f32, chunk_ids, sampling_support)?;
         out.extend_from_slice(&picked);
         offset += len;
     }
     Ok(out)
+}
+
+/// Projected, detached FP32 reference rows may be shared by actions with
+/// identical teacher-forced inputs. Each action keeps its own support.
+pub(crate) fn reference_logprobs_for_chunk(
+    logits_f32: &Tensor,
+    chunk_ids: &[u32],
+    sampling_support: &SamplingSupport,
+) -> TrainingResult<Vec<f32>> {
+    let temperature = grpo_logprob_temperature(sampling_support);
+    let (n, vocab) = logits_f32.dims2()?;
+    if n == 0 || n != chunk_ids.len() || vocab == 0 || logits_f32.dtype() != DType::F32 {
+        return Err(QwenTrainingError::InvalidBatch {
+            reason: "expected one FP32 reference row per GRPO action".into(),
+        });
+    }
+    let plan = if grpo_support_requires_filtering(sampling_support) {
+        let host_logits = logits_f32
+            .detach()
+            .to_device(&Device::Cpu)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let rows: Vec<&[f32]> = host_logits.chunks_exact(vocab).collect();
+        build_grpo_filtered_support_plan(&rows, chunk_ids, sampling_support)?
+    } else {
+        None
+    };
+    let scaled = (logits_f32 * (1.0 / temperature))?;
+    let picked = candle_processed_selected_logprobs(&scaled, chunk_ids, plan.as_ref())?
+        .to_device(&Device::Cpu)?
+        .to_vec1::<f32>()?;
+    Ok(picked)
 }
 
 /// Manual per-layer segmented VJP gradient-checkpointed GRPO forward + backward over one rollout
@@ -3366,7 +3383,6 @@ pub(crate) fn grpo_turn_forward_and_backward_checkpointed(
             kl_sum,
             clipped_tokens,
             cot,
-            ..
         } = chunked_grpo_loss_and_cotangent(model, h_last, turn)?;
         // 3. Reverse per-layer checkpointed VJP using per-expert leaf `Var`s.
         let master = backward_layers_checkpointed(layers, states, &prep, lora, cot, &model.device)?;
@@ -3382,8 +3398,6 @@ pub(crate) fn grpo_turn_forward_and_backward_checkpointed(
 }
 
 pub(crate) struct GrpoHeadOutput {
-    #[cfg(test)]
-    pub(crate) processed: Vec<f32>,
     pub total_loss_contrib: f64,
     pub policy_loss_sum: f64,
     pub kl_sum: f64,
@@ -3414,8 +3428,6 @@ pub(crate) fn chunked_grpo_loss_and_cotangent(
     let mut kl_sum = 0.0f64;
     let mut clipped_tokens = 0usize;
 
-    #[cfg(test)]
-    let mut processed = Vec::new();
     let mut offset = 0usize;
     while offset < g {
         model.check_chunk()?;
@@ -3454,8 +3466,6 @@ pub(crate) fn chunked_grpo_loss_and_cotangent(
         let chunk_grads = breakdown.total_loss.backward()?;
         let g_chunk = model.chunk_gradient(&chunk_grads, &h_chunk_var)?;
         drop(chunk_grads);
-        #[cfg(test)]
-        processed.extend_from_slice(&breakdown.processed);
         drop(breakdown);
         drop(logits_2d);
         drop(logits);
@@ -3474,8 +3484,6 @@ pub(crate) fn chunked_grpo_loss_and_cotangent(
     drop(cot_chunks);
 
     Ok(GrpoHeadOutput {
-        #[cfg(test)]
-        processed,
         total_loss_contrib,
         policy_loss_sum,
         kl_sum,
