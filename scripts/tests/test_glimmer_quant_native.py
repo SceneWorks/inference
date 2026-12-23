@@ -61,7 +61,7 @@ class NativeQuantTests(unittest.TestCase):
                       dict(policy=ctrl.mlx_components.POLICY), dict(policy='glimmer-quant-native-mlx-nax-v1'),
                       dict(policy='glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1'),
                       dict(policy='glimmer-quant-native-gpu0-v1', backend='candle-cuda'),
-                      dict(policy='glimmer-quant-native-mlx-nax-q8-resident-v2', build='mlx_q8', mode='native-bf16kv')):
+                      dict(policy='glimmer-quant-native-mlx-nax-q8-resident-v3', build='mlx_q8', mode='native-bf16kv')):
             with self.assertRaises(ValueError):
                 self.document(dict(local, **patch))
         steps = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text())['jobs']['native']['steps']
@@ -639,8 +639,8 @@ class NativeQuantTests(unittest.TestCase):
         for route in ('nax', 'nax-cv-validation'):
             for build in ('mlx_q8', 'int4'):
                 for mode in formats.MODES[build]:
-                    suffix, wrong, cap = (('q8-resident-v2','packed-resident-v1',58) if build=='mlx_q8'
-                                          else ('packed-resident-v1','q8-resident-v2',56))
+                    suffix, wrong, cap = (('q8-resident-v3','packed-resident-v1',66) if build=='mlx_q8'
+                                          else ('packed-resident-v1','q8-resident-v3',56))
                     request = dict(self.request, build=build, mode=mode,
                                    policy=f'glimmer-quant-native-mlx-{route}-{suffix}')
                     _, policy = ctrl.exact_request(request, self.source)
@@ -681,8 +681,21 @@ class NativeQuantTests(unittest.TestCase):
                 ctrl.exact_request(dict(self.request, **changed), self.source)
 
     def test_staged_policy_and_explicit_cv_runner_preserve_admission(self):
+        for route in ('nax', 'nax-cv-validation'):
+            prefix = f'glimmer-quant-native-mlx-{route}'
+            q8 = dict(self.request, layer_residency='sequential', offload_policy='sequential',
+                      policy=prefix+'-q8-staged-v3')
+            _, policy = ctrl.exact_request(q8, self.source)
+            self.assertEqual(policy, dict(ctrl.MLX_STAGED_POLICY, childFootprintCapBytes=34 << 30))
+            self.assertEqual(ctrl.runner_for(q8), ctrl.runner_for(dict(q8, policy=prefix+'-v1')))
+            for change in (dict(policy=prefix+'-staged-v1'), dict(layer_residency='resident'),
+                           dict(offload_policy='resident'), dict(build='int4', mode='w4a8-q4kv')):
+                with self.assertRaises(ValueError):
+                    ctrl.exact_request(dict(q8, **change), self.source)
+            with self.assertRaises(ValueError):
+                ctrl.exact_request(dict(self.request, policy=prefix+'-q8-resident-v2'), self.source)
         staged = dict(self.request, layer_residency='sequential', offload_policy='sequential',
-                      policy='glimmer-quant-native-mlx-nax-cv-validation-staged-v1')
+                      build='int4', mode='w4a8-q4kv', policy='glimmer-quant-native-mlx-nax-cv-validation-staged-v1')
         row, policy = ctrl.exact_request(staged, self.source)
         self.assertEqual(row['backend'], 'mlx')
         self.assertEqual(policy['childFootprintCapBytes'], 32*1024**3)

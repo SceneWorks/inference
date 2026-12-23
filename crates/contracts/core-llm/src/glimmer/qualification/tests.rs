@@ -15,7 +15,9 @@ fn row(backend: &str, build: Variant, mode: &str, draft: bool, adapter: bool) ->
     link["receipt_sha256"] = json!("3".repeat(64));
     let mut proofs = json!({"native":link});
     if build != Variant::Bf16 {
-        let policy = if backend == "mlx" {
+        let policy = if backend == "mlx" && build == Variant::MlxQ8 {
+            "glimmer-quant-native-mlx-nax-q8-staged-v3"
+        } else if backend == "mlx" {
             "glimmer-quant-native-mlx-nax-staged-v1"
         } else {
             "glimmer-quant-native-gpu0-v1"
@@ -63,7 +65,7 @@ fn packed_mlx_cap_only_admits_two_resident_components() {
             (Variant::MlxQ8, "native-bf16kv"),
             (Variant::Int4, "w4a8-q4kv"),
         ] {
-            let suffixes = ["packed-resident-v1", "q8-resident-v2"];
+            let suffixes = ["packed-resident-v1", "q8-resident-v3"];
             let index = usize::from(build == Variant::MlxQ8);
             let policy = json!(format!(
                 "glimmer-quant-native-mlx-{route}-{}",
@@ -76,6 +78,16 @@ fn packed_mlx_cap_only_admits_two_resident_components() {
             request["offload_policy"] = json!("resident");
             let accepts = |r: Value| parse(&inventory(vec![r]).to_string()).is_some();
             assert!(accepts(r.clone()));
+            let mut staged = row("mlx", build, mode, false, false);
+            for (suffix, admitted) in [
+                ("q8-staged-v3", build == Variant::MlxQ8),
+                ("staged-v1", build == Variant::Int4),
+                ("q8-resident-v2", false),
+            ] {
+                staged["proofs"]["native"]["request"]["policy"] =
+                    json!(format!("glimmer-quant-native-mlx-{route}-{suffix}"));
+                assert_eq!(accepts(staged.clone()), admitted);
+            }
             let mut other = r.clone();
             other["proofs"]["native"]["request"]["policy"] = json!(format!(
                 "glimmer-quant-native-mlx-{route}-{}",
@@ -133,7 +145,7 @@ fn local_copy_requires_explicit_resident_mlx_int4_proof() {
             "mlx",
             Variant::MlxQ8,
             "native-bf16kv",
-            "glimmer-quant-native-mlx-nax-q8-resident-v2",
+            "glimmer-quant-native-mlx-nax-q8-resident-v3",
         ),
         (
             "candle-cuda",

@@ -867,6 +867,26 @@ pub(crate) fn glimmer_projection(
     let invalid = || Error::Config(format!("missing native Glimmer projection {key}"));
     match plan.weights() {
         Format::Q8(p) => {
+            if p.base().variant() != core_llm::adapter::glimmer::Variant::MlxQ8 {
+                return Err(invalid());
+            }
+            if let Some(target) = core_llm::glimmer::q8::mlx_retained_projection(base) {
+                let (n, k) = target.shape();
+                let weight = w.require(&format!("{base}.weight"))?;
+                if p.matrix(base).is_some()
+                    || weight.dtype() != mlx_rs::Dtype::Bfloat16
+                    || weight.shape() != [n as i32, k as i32]
+                    || ["scales", "biases", "bias"]
+                        .iter()
+                        .any(|suffix| w.peek(&format!("{base}.{suffix}")).is_some())
+                {
+                    return Err(invalid());
+                }
+                return Ok(Projection::Dense {
+                    weight: weight.clone(),
+                    bias: None,
+                });
+            }
             let matrix = p.matrix(base).ok_or_else(invalid)?;
             match glimmer_q8::load(matrix, w)? {
                 glimmer_q8::Weight::Projection(proj) => Ok(proj),

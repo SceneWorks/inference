@@ -1,7 +1,7 @@
 //! Exact, prepared Glimmer Q8 layouts. The serving providers still choose which
 //! builds are qualified. A generic load-time quantizer cannot select this path.
 use super::{Config, Tier};
-use crate::adapter::glimmer::{Base, Variant};
+use crate::adapter::glimmer::{Base, Projection, Variant};
 use crate::{Error, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -10,9 +10,27 @@ use std::{collections::BTreeMap, path::Path};
 /// Tensor payloads, excluding headers and sidecars. Candle v4 packs only
 /// the two MLP expansion projections in each decoder layer.
 pub const CANDLE_PAYLOAD_BYTES: u64 = 46_594_820_096;
-/// Native affine group width for the exact MLX v2 source.
+/// Native affine group width for the exact MLX v3 source.
 pub const MLX_GROUP_SIZE: usize = 32;
-pub const MLX_PAYLOAD_BYTES: u64 = 33_564_436_480;
+pub const MLX_PAYLOAD_BYTES: u64 = 40_852_170_752;
+
+/// Only the two decoder residual writers retain the original BF16 weight in
+/// MLX v3. Match an exact, in-range projection stem without the weight suffix.
+pub fn mlx_retained_projection(stem: &str) -> Option<Projection> {
+    let (index, suffix) = stem
+        .strip_prefix("model.language_model.layers.")?
+        .split_once('.')?;
+    let layer = index.parse::<usize>().ok()?;
+    if layer >= super::NUM_LAYERS
+        || index.starts_with('+')
+        || (index.starts_with('0') && index.len() != 1)
+    {
+        return None;
+    }
+    [Projection::SelfAttnOProj, Projection::MlpDownProj]
+        .into_iter()
+        .find(|target| target.peft_suffix() == suffix)
+}
 
 // SHA-256 of the converter's canonical PRECISION.json and index, computed
 // from the BF16 precision map and pinned 12-shard assignment. Independent
@@ -37,8 +55,8 @@ fn recipe(variant: Variant) -> Result<Recipe> {
         Variant::MlxQ8 => Ok(Recipe {
             backend: "mlx",
             descriptor: json!({"bits":8, "group_size":MLX_GROUP_SIZE}),
-            precision: "1e553cd47338be56dc94f06e61400f162a0251f7ae6644f3f19d31cdd7a29c90",
-            index: "6ad4bacfeb774392042f2ee8061ad262455b9b9251cf17e256238cd400ab1be9",
+            precision: "1364ee18042986e3da21b8fa2723eeddb3507ff1a7bec4331b04982f0db2d933",
+            index: "29d74bd8fdc44e467063ed821607df84013bceec825a465993e4b04af28f8367",
             payload: MLX_PAYLOAD_BYTES,
         }),
         _ => Err(invalid("variant")),
@@ -215,7 +233,13 @@ impl Layout {
             );
             let layer = key.starts_with("model.language_model.layers.");
             let packed = if variant == Variant::MlxQ8 {
-                vocabulary || layer || key.starts_with("model.vision_tower.layers.")
+                vocabulary
+                    || (layer
+                        && key
+                            .strip_suffix(".weight")
+                            .and_then(mlx_retained_projection)
+                            .is_none())
+                    || key.starts_with("model.vision_tower.layers.")
             } else {
                 layer
                     && (key.ends_with(".mlp.gate_proj.weight")
@@ -382,7 +406,9 @@ mod tests {
             "to nearest, ties away from zero. Use inverse zero for d=0."
         );
         let mlx = concat!(
-            "MLX CPU affine Q8 v2. Each row group of 32 uses FP32 intermediates. Set ",
+            "MLX CPU affine Q8 v3. Retain the original BF16 attention output and MLP down ",
+            "projection weights in all 52 decoder layers. Pack every other v2 packed matrix ",
+            "on the same affine grid. Each row group of 32 uses FP32 intermediates. Set ",
             "s=max((max-min)/255,1e-7). If abs(min)>abs(max), edge=min, else edge=max ",
             "and negate s. For q=RNE(edge/s), if q is nonzero set s=edge/q and b=edge, ",
             "else b=0. Store clamp(RNE((x-b)/s),0,255) low byte first in U32, four codes ",
@@ -390,7 +416,7 @@ mod tests {
         );
         for (variant, count, text) in [
             (Variant::CandleQ8, 1436, candle),
-            (Variant::MlxQ8, 2872, mlx),
+            (Variant::MlxQ8, 2664, mlx),
         ] {
             let spec = recipe(variant).unwrap();
             let mut config: Value = serde_json::from_str(include_str!("config.json")).unwrap();
@@ -441,14 +467,14 @@ mod tests {
             let layout = Layout::derive(cfg, variant).unwrap();
             let matrices = &layout.matrices;
             let mlx = variant == Variant::MlxQ8;
-            assert_eq!(matrices.len(), if mlx { 718 } else { 104 });
+            assert_eq!(matrices.len(), if mlx { 614 } else { 104 });
             assert_eq!(
                 matrices.values().filter(|m| m.biased()).count(),
                 if mlx { 300 } else { 0 }
             );
             assert_eq!(
                 matrices.values().map(Matrix::packed_bytes).sum::<u64>(),
-                if mlx { 33_414_193_152 } else { 14_686_224_384 }
+                if mlx { 24_044_249_088 } else { 14_686_224_384 }
             );
             if mlx {
                 assert_eq!(matrices["lm_head"].dims(), (202048, 6656));
@@ -468,10 +494,25 @@ mod tests {
                 matrices.contains_key("model.language_model.layers.51.self_attn.gate_proj"),
                 mlx
             );
-            assert_eq!(
-                matrices.contains_key("model.language_model.layers.51.mlp.down_proj"),
-                mlx
-            );
+            for i in 0..crate::glimmer::NUM_LAYERS {
+                for t in [Projection::SelfAttnOProj, Projection::MlpDownProj] {
+                    let stem = format!("model.language_model.layers.{i}.{}", t.peft_suffix());
+                    assert_eq!(mlx_retained_projection(&stem), Some(t));
+                    assert!(!matrices.contains_key(&stem));
+                    let key = format!("{stem}.weight");
+                    let record = &layout.tensors[&key];
+                    let (n, k) = t.shape();
+                    assert!(record.retained);
+                    assert_eq!(record.stored.len(), 1);
+                    assert_eq!(record.stored[&key], ("BF16".into(), vec![n, k]));
+                }
+            }
+            for i in ["52", "00", "+1", "-1"] {
+                assert!(mlx_retained_projection(&format!(
+                    "model.language_model.layers.{i}.mlp.down_proj"
+                ))
+                .is_none());
+            }
             for key in ["gate_proj", "up_proj"] {
                 assert!(matrices.contains_key(&format!("model.language_model.layers.51.mlp.{key}")));
             }
@@ -520,11 +561,21 @@ mod tests {
                 bytes.vision,
                 if mlx { 2_226_590_720 } else { 3_843_691_520 }
             );
-            let layer = if mlx { 544_460_800 } else { 718_688_256 };
+            let layer = if mlx { 684_609_536 } else { 718_688_256 };
             assert_eq!(bytes.layers, [layer; crate::glimmer::NUM_LAYERS]);
             assert!(check(&entries, &json!("wrong rounding")).is_err());
             assert!(check(&entries[1..], recipe).is_err());
             if mlx {
+                let mut v2 = entries.clone();
+                let prior = v2
+                    .iter_mut()
+                    .find(|h| h.name == "model.language_model.layers.0.self_attn.o_proj.weight")
+                    .unwrap();
+                assert_eq!((prior.dtype, prior.shape), ("BF16", &[6656, 4096][..]));
+                prior.dtype = "U32";
+                prior.shape = &[6656, 1024];
+                prior.bytes = 6656 * 1024 * 4;
+                assert!(check(&v2, recipe).is_err());
                 let mut v1 = entries.clone();
                 let scales = v1.iter_mut().find(|h| h.name == "lm_head.scales").unwrap();
                 assert_eq!(scales.shape, &[202048, 208]);

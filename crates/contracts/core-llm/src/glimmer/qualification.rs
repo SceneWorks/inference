@@ -123,7 +123,15 @@ fn packed_request(link: &Value, row: &Row) -> bool {
             }
             "glimmer-quant-native-mlx-nax-staged-v1"
             | "glimmer-quant-native-mlx-nax-cv-validation-staged-v1" => {
-                r["layer_residency"] == "sequential" && r["offload_policy"] == "sequential"
+                row.build != Variant::MlxQ8
+                    && r["layer_residency"] == "sequential"
+                    && r["offload_policy"] == "sequential"
+            }
+            "glimmer-quant-native-mlx-nax-q8-staged-v3"
+            | "glimmer-quant-native-mlx-nax-cv-validation-q8-staged-v3" => {
+                row.build == Variant::MlxQ8
+                    && r["layer_residency"] == "sequential"
+                    && r["offload_policy"] == "sequential"
             }
             "glimmer-quant-native-mlx-nax-packed-resident-v1"
             | "glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1" => {
@@ -131,8 +139,8 @@ fn packed_request(link: &Value, row: &Row) -> bool {
                     && r["layer_residency"] == "resident"
                     && r["offload_policy"] == "resident"
             }
-            "glimmer-quant-native-mlx-nax-q8-resident-v2"
-            | "glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v2" => {
+            "glimmer-quant-native-mlx-nax-q8-resident-v3"
+            | "glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3" => {
                 row.build == Variant::MlxQ8
                     && r["layer_residency"] == "resident"
                     && r["offload_policy"] == "resident"

@@ -55,12 +55,21 @@ class NativeGlimmerMetadata(unittest.TestCase):
                         for combined in (False, True):
                             value = request(kind, 'mlx', build, mode, kind == 'draft' or combined,
                                             kind == 'adapter' or combined)
-                            suffix, wrong, cap = (('-q8-resident-v2','-packed-resident-v1',58) if build=='mlx_q8'
-                                                  else ('-packed-resident-v1','-q8-resident-v2',56))
+                            suffix, wrong, cap = (('-q8-resident-v3','-packed-resident-v1',66) if build=='mlx_q8'
+                                                  else ('-packed-resident-v1','-q8-resident-v3',56))
                             value['policy'] = prefix + suffix
                             _, policy, runner = controller.exact_request(kind, value, SOURCE)
                             self.assertEqual(policy, dict(controller.quant_native.MLX_POLICY, childFootprintCapBytes=cap << 30))
                             self.assertEqual(runner, controller.exact_request(kind, dict(value, policy=prefix+'-v1'), SOURCE)[2])
+                            if build == 'mlx_q8':
+                                staged = dict(value, layer_residency='sequential', offload_policy='sequential',
+                                              policy=prefix+'-q8-staged-v3')
+                                _, staged_policy, route_labels = controller.exact_request(kind, staged, SOURCE)
+                                self.assertEqual(route_labels, runner)
+                                self.assertEqual(staged_policy, dict(controller.quant_native.MLX_STAGED_POLICY,
+                                                                     childFootprintCapBytes=34 << 30))
+                                with self.assertRaises(ValueError):
+                                    controller.exact_request(kind, dict(staged, policy=prefix+'-staged-v1'), SOURCE)
                             for change in (dict(layer_residency='sequential'), dict(offload_policy='sequential'),
                                            dict(backend='candle-cuda'), dict(policy=prefix+wrong),
                                            dict(policy=prefix+'-bf16-adapter-v1')):

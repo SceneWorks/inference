@@ -524,6 +524,9 @@ class GlimmerReleaseTests(unittest.TestCase):
                 if build["build"] == "candle_q8":
                     load.update(projection=dict(kind="ggml", count=104, params=13_822_328_832, resident_bytes=14_686_228_544),
                                 retained=dict(kind="dense", count=313, params=12_686_229_504, resident_bytes=25_372_459_008))
+                elif build["build"] == "mlx_q8":
+                    load.update(projection=dict(kind="mlx_q8", count=313, params=18_179_719_168, resident_bytes=20_452_184_064),
+                                retained=dict(kind="dense", count=104, params=8_328_839_168, resident_bytes=16_657_678_336))
                 model = dict(passed=True, pid=43, provider=build["provider"], backend=backend, family="muse_glimmer", load=load,
                              source=build["source"], mode=build["mode"],
                              build=build["build"], adapter=loaded, tokenizer_sha256=rows["tokenizer.json"]["sha256"],
@@ -535,9 +538,14 @@ class GlimmerReleaseTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         release.verify_model_receipt(model | {"mode": "native-bf16kv"},
                                                      build | {"mode": "native-bf16kv"}, hw)
+                if build["build"].endswith("_q8"):
+                    uniform = {k: v for k, v in load.items() if k != "retained"}
+                    uniform["projection"] = load["projection"] | {"count": 417}
+                    with self.assertRaises(ValueError):
+                        release.verify_model_receipt(model | {"load": uniform}, build, hw)
                     for key in ("projection", "retained"):
                         census = load[key]
-                        for bad in [None, census | {"kind": "mlx_q8"},
+                        for bad in [None, census | {"kind": "wrong"},
                                     *(census | {k: census[k] + 1} for k in ("count", "params", "resident_bytes"))]:
                             with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
                                 release.verify_model_receipt(model | {"load": load | {key: bad}}, build, hw)

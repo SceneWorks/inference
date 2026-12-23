@@ -81,8 +81,8 @@ pub(super) fn check_profiles(
             "mlx_q8",
             Variant::MlxQ8,
             dense.len() + affine,
-            62_040_663_536,
-            58,
+            70_679_759_736,
+            66,
         ),
         ("int4", Variant::Int4, int4.len(), 45_778_080_840, 56),
     ] {
@@ -106,7 +106,7 @@ pub(super) fn check_profiles(
             .with_offload_policy(core_llm::OffloadPolicy::Resident);
         let (mut load, _, _) = load_memory::packed_glimmer_allocation_bytes(
             &spec,
-            shards.sum(),
+            shards.clone().sum(),
             [count, 0, 0],
             28_129_897,
         )
@@ -162,8 +162,8 @@ pub(super) fn check_profiles(
             )
             .unwrap(),
             Variant::MlxQ8 => {
-                assert_eq!(load, 34_774_785_872);
-                assert_eq!(views, 6_033_293_856);
+                assert_eq!(load, 42_062_493_576);
+                assert_eq!(views, 7_384_682_352);
                 assert_eq!(glimmer::affine_vision_bytes(), 3_476_480);
                 2 * glimmer::affine_vision_bytes()
             }
@@ -173,5 +173,40 @@ pub(super) fn check_profiles(
         println!("Glimmer {build} load {load} views {views} workspace {workspace} capture {capture} PEFT {factors} draft {draft} packed {extra} estimated bytes {peak}");
         assert_eq!(peak, expected);
         assert!(peak <= cap << 30);
+        if variant == Variant::MlxQ8 {
+            // Sequential keeps one active decoder layer. Conservatively keep
+            // every shard header, allocation rounding and the full vision tower.
+            let layer_bytes = dense
+                .iter()
+                .filter(|(key, _)| key.starts_with("model.language_model.layers.0."))
+                .map(|(key, (_, shape))| {
+                    let elements = shape.iter().product::<usize>() as u64;
+                    if shape.len() == 2
+                        && key
+                            .strip_suffix(".weight")
+                            .and_then(g::q8::mlx_retained_projection)
+                            .is_none()
+                    {
+                        elements + elements / g::q8::MLX_GROUP_SIZE as u64 * 4
+                    } else {
+                        elements * 2
+                    }
+                })
+                .sum::<u64>();
+            assert_eq!(layer_bytes, 684_609_536);
+            let staged = spec
+                .with_layer_residency(core_llm::LayerResidency::Sequential)
+                .with_offload_policy(core_llm::OffloadPolicy::Sequential);
+            let (staged_load, _, _) = load_memory::packed_glimmer_allocation_bytes(
+                &staged,
+                shards.sum::<u64>() - (g::NUM_LAYERS - 1) as u64 * layer_bytes,
+                [count, 0, 0],
+                28_129_897,
+            )
+            .unwrap();
+            let staged_peak = peak - load + staged_load;
+            assert_eq!(staged_peak, 35_747_126_136);
+            assert!(staged_peak <= 34 << 30);
+        }
     }
 }
