@@ -18,6 +18,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from scripts.ci import glimmer_model_snapshot as snapshots
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
 from scripts.ci import model_inference_proofs as native
@@ -163,10 +164,12 @@ def plan(request, expected):
     verify_reference_ancestry(request, expected)
     reference_files, model = oracle.closure(request['build'])
     route = caller_fragment((ROOT / CALLER).read_text(encoding='utf-8'))
-    paths = (SCRIPT, WORKFLOW, REGISTRY, proof['source'], 'crates/llm/test-support/glimmer_quant_native.rs',
+    paths = (SCRIPT, WORKFLOW, REGISTRY, snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py',
+             proof['source'], 'crates/llm/test-support/glimmer_quant_native.rs',
              'crates/llm/test-support/glimmer_reference.rs', 'scripts/ci/model-input-readers.json',
              'scripts/ci/model_proof_inputs.py', 'rust-toolchain.toml', 'Cargo.lock')
     return dict(schema=SCHEMA, source=source, request=request, proof=proof, model=model, policy=policy,
+                staged_model=snapshots.staged_model(request['build']),
                 runner=runner_for(request), reference_files=reference_files,
                 native_files={name: digest(ROOT / name) for name in paths}, caller_route_sha256=hashlib.sha256(canonical(route)).hexdigest())
 
@@ -325,7 +328,10 @@ def verify_loaded_shards(document, assessment, snapshot):
     # pre/postflight is separate exact content verification of those files.
     path_type = PureWindowsPath if document['request']['backend'] == 'candle-cuda' else PurePosixPath
     root = path_type(snapshot)
-    expected = {root / name for name in document['model']['sha256'] if name.endswith('.safetensors')}
+    staged = document['staged_model']
+    if staged != snapshots.staged_model(document['request']['build']):
+        raise ValueError('native reader inventory differs from the sealed snapshot')
+    expected = {root / name for name in staged['sha256'] if name.endswith('.safetensors')}
 
     def paths(role):
         result = set()
@@ -366,7 +372,7 @@ def execute(document):
         bf16.fetch(bref, bf16_root)
         artifact.fetch(qref, quant_root, bf16_root, request['build'], request['mode'], source)
         bindings = reference_binding(document, quant_root, bf16_root)
-        snapshot = oracle.stage(document['model'])
+        snapshot = snapshots.stage(document['staged_model'])
         plan_path = out / 'plan.json'
         plan_path.write_bytes(canonical(document))
         plan_sha = digest(plan_path)
@@ -411,13 +417,14 @@ def execute(document):
         execution = native.verify_execution(proof, text)
         input_assessment = assess_inputs(proof, text)
         verify_loaded_shards(document, input_assessment, str(snapshot))
-        oracle.verify_source_bytes(snapshot, document['model'], runner_hub_cache({}).resolve())
+        oracle.verify_source_bytes(snapshot, document['staged_model'], runner_hub_cache({}).resolve())
         if reference_binding(document, quant_root, bf16_root) != bindings or plan(request, source) != document or digest(executable) != executable_sha:
             raise ValueError('native proof inputs, source or compiled test changed during execution')
         result = verify_child(document, child, quant_root, bf16_root, bindings, plan_sha)
         files = {p.relative_to(out).as_posix(): digest(p) for p in sorted(out.rglob('*')) if p.is_file()}
         receipt = dict(schema='glimmer-quant-native-receipt-v1', accepted=True, source=document['source'], run_id=run, run_attempt=attempt,
                        plan_sha256=plan_sha, request=request, proof=proof, policy=policy, model=document['model'],
+                       staged_model=document['staged_model'],
                        **bindings, compiled=compiled, executable_sha256=executable_sha, toolchain=toolchain,
                        build_preparation=preparation, model_path=str(snapshot), discovery=discovery, discovery_argv=discovery_argv,
                        body_argv=argv, supervision=supervision, execution=execution, input_assessment=input_assessment,
@@ -444,7 +451,8 @@ def execute(document):
 def verify_directory(out, document, quant_root, bf16_root, run, attempt):
     receipt = artifact.read_json(out / 'receipt.json')
     expected = dict(schema='glimmer-quant-native-receipt-v1', accepted=True, source=document['source'], run_id=run, run_attempt=attempt,
-                    request=document['request'], proof=document['proof'], model=document['model'], policy=document['policy'])
+                    request=document['request'], proof=document['proof'], model=document['model'], policy=document['policy'],
+                    staged_model=document['staged_model'])
     fields = {'plan_sha256', 'quant_reference_receipt_sha256', 'bf16_reference_receipt_sha256', 'compiled',
               'executable_sha256', 'toolchain', 'build_preparation', 'model_path', 'discovery', 'discovery_argv',
               'body_argv', 'supervision', 'execution', 'input_assessment', 'result', 'files'}
