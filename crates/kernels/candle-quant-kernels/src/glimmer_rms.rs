@@ -1,0 +1,319 @@
+//! Deterministic CUDA RMS for the pinned Glimmer text widths. Match the
+//! full-schema independent FP32 row reduction (four contiguous accumulators
+//! per lane) without tying native row arithmetic to prefill/decode batch size.
+//! The independent framework can choose other reduction trees for shorter
+//! output counts, such as a final predictor-only RMS. The fixed row order is
+//! mathematically the same reduction on those calls, not a claim of byte
+//! equivalence to every reference layout.
+
+use candle_core::{DType, Device, Result, Tensor};
+use core_llm::glimmer::{HEAD_DIM, HIDDEN_SIZE};
+
+pub const GLIMMER_RMS_SRC: crate::KernelSource = crate::KernelSource {
+    name: "candle_quant_kernels_glimmer_text_rms",
+    src: include_str!("glimmer_rms.cu"),
+    cc_floor: (8, 0),
+};
+
+#[cfg(any(test, feature = "cuda"))]
+const THREADS: usize = 128;
+const ROWS_PER_BLOCK: usize = 4;
+
+/// Only the pinned vectorized row geometries are served. Tiny/nonvector
+/// Glimmer configurations keep the existing generic RMS implementation.
+pub fn supports(width: usize, dtype: DType) -> bool {
+    matches!(width, HIDDEN_SIZE | HEAD_DIM) && matches!(dtype, DType::BF16 | DType::F32)
+}
+
+#[derive(Debug, PartialEq)]
+#[cfg_attr(not(any(test, feature = "cuda")), allow(dead_code))]
+struct Plan {
+    rows: u32,
+    width: u32,
+    count: usize,
+    blocks: u32,
+    mean_factor: f32,
+    eps: f32,
+}
+
+fn plan(
+    dims: &[usize],
+    weight_dims: &[usize],
+    dtype: DType,
+    weight_dtype: DType,
+    eps: f64,
+) -> Result<Plan> {
+    let Some((&width, rows_dims)) = dims.split_last() else {
+        candle_core::bail!("expected a Glimmer text RMS row")
+    };
+    if !supports(width, dtype) || weight_dims != [width] || weight_dtype != DType::F32 {
+        candle_core::bail!("unsupported Glimmer text RMS width, dtype or weight")
+    }
+    let rows = rows_dims
+        .iter()
+        .try_fold(1usize, |rows, dim| rows.checked_mul(*dim))
+        .filter(|rows| *rows > 0 && u32::try_from(*rows).is_ok())
+        .ok_or_else(|| candle_core::Error::Msg("invalid Glimmer text RMS rows".into()))?;
+    let count = rows
+        .checked_mul(width)
+        .ok_or_else(|| candle_core::Error::Msg("Glimmer text RMS shape overflow".into()))?;
+    let blocks = rows.div_ceil(ROWS_PER_BLOCK);
+    if !crate::cuda_grid_fits([blocks, 1, 1])
+        || !eps.is_finite()
+        || eps < 0.
+        || !(eps as f32).is_finite()
+    {
+        candle_core::bail!("invalid Glimmer text RMS grid or epsilon")
+    }
+    Ok(Plan {
+        rows: rows as u32,
+        width: width as u32,
+        count,
+        blocks: blocks as u32,
+        mean_factor: 1f32 / width as f32,
+        eps: eps as f32,
+    })
+}
+
+/// Resolve both dtype entry points on the admitted CUDA device before
+/// reading weights. The fixed-width native path never falls back on failure.
+pub fn require(device: &Device) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(dev) = device {
+        return cuda::functions(dev).map(|_| ());
+    }
+    let _ = device;
+    candle_core::bail!("Glimmer text RMS requires native CUDA")
+}
+
+/// Apply the exact Glimmer text reduction to a logical row, with FP32 weight
+/// and a single final narrowing to the input dtype.
+pub fn normalize(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    let p = plan(x.dims(), weight.dims(), x.dtype(), weight.dtype(), eps)?;
+    if !x.device().same_device(weight.device()) {
+        candle_core::bail!("Glimmer text RMS operands must share a device")
+    }
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(dev) = x.device() {
+        return cuda::normalize(dev, &p, x, weight);
+    }
+    let _ = p;
+    candle_core::bail!("Glimmer text RMS requires native CUDA")
+}
+
+#[cfg(feature = "cuda")]
+mod cuda {
+    use super::*;
+    use candle_core::cuda_backend::{
+        cudarc::driver::{CudaFunction, DeviceRepr, LaunchConfig, PushKernelArg},
+        CudaDType,
+    };
+    use candle_core::{op::BackpropOp, CudaDevice, CudaStorage, Storage};
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+
+    type Functions = (CudaFunction, CudaFunction);
+
+    pub(super) fn functions(dev: &CudaDevice) -> Result<Functions> {
+        static TABLE: OnceLock<Mutex<HashMap<usize, Functions>>> = OnceLock::new();
+        let cache = TABLE.get_or_init(Default::default);
+        let ordinal = dev.cuda_stream().context().ordinal();
+        if let Some(pair) = crate::lock_recover(cache).get(&ordinal) {
+            return Ok(pair.clone());
+        }
+        let module = GLIMMER_RMS_SRC
+            .compiled(dev)
+            .map_err(candle_core::Error::wrap)?;
+        let pair = (
+            module
+                .function("glimmer_rms_bf16")
+                .map_err(candle_core::Error::wrap)?,
+            module
+                .function("glimmer_rms_f32")
+                .map_err(candle_core::Error::wrap)?,
+        );
+        Ok(crate::lock_recover(cache)
+            .entry(ordinal)
+            .or_insert(pair)
+            .clone())
+    }
+
+    pub(super) fn normalize(
+        dev: &CudaDevice,
+        p: &Plan,
+        x: &Tensor,
+        weight: &Tensor,
+    ) -> Result<Tensor> {
+        let functions = functions(dev)?;
+        let x = x.contiguous()?;
+        let weight = weight.contiguous()?;
+        match x.dtype() {
+            DType::BF16 => launch::<half::bf16>(dev, p, &functions.0, &x, &weight),
+            DType::F32 => launch::<f32>(dev, p, &functions.1, &x, &weight),
+            _ => candle_core::bail!("invalid Glimmer text RMS dtype"),
+        }
+    }
+
+    fn launch<T: CudaDType + DeviceRepr>(
+        dev: &CudaDevice,
+        p: &Plan,
+        function: &CudaFunction,
+        x: &Tensor,
+        weight: &Tensor,
+    ) -> Result<Tensor> {
+        let (xs, xl) = x.storage_and_layout();
+        let (ws, wl) = weight.storage_and_layout();
+        let (Storage::Cuda(xs), Storage::Cuda(ws)) = (&*xs, &*ws) else {
+            candle_core::bail!("expected CUDA Glimmer text RMS storage")
+        };
+        let values = xs.as_cuda_slice::<T>()?.slice(xl.start_offset()..);
+        let scale = ws.as_cuda_slice::<f32>()?.slice(wl.start_offset()..);
+        let mut out = unsafe { dev.alloc::<T>(p.count) }?;
+        // Every live warp writes one complete pinned-width row, on the
+        // same stream as its inputs.
+        unsafe {
+            dev.cuda_stream()
+                .launch_builder(function)
+                .arg(&values)
+                .arg(&scale)
+                .arg(&mut out)
+                .arg(&p.rows)
+                .arg(&p.width)
+                .arg(&p.mean_factor)
+                .arg(&p.eps)
+                .launch(LaunchConfig {
+                    grid_dim: (p.blocks, 1, 1),
+                    block_dim: (THREADS as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                })
+        }
+        .map_err(candle_core::Error::wrap)?;
+        Ok(Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())),
+            x.shape().clone(),
+            BackpropOp::none(),
+            false,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glimmer_rms_only_pinned_rows_and_exact_fp32_weight() {
+        for (shape, rows, width) in [
+            (vec![1, 206, HIDDEN_SIZE], 206, HIDDEN_SIZE),
+            (vec![1, 1, 32, HEAD_DIM], 32, HEAD_DIM),
+            (vec![1, 1, HIDDEN_SIZE], 1, HIDDEN_SIZE),
+        ] {
+            for dtype in [DType::BF16, DType::F32] {
+                let p = plan(&shape, &[width], dtype, DType::F32, 1e-5).unwrap();
+                assert_eq!(p.rows as usize, rows);
+                assert_eq!(p.width as usize, width);
+                assert_eq!(p.blocks as usize, rows.div_ceil(ROWS_PER_BLOCK));
+                assert_eq!(p.count, rows * width);
+                assert_eq!(p.mean_factor, 1f32 / width as f32);
+            }
+        }
+        for width in [0, 16, 96, 129, 256] {
+            assert!(!supports(width, DType::BF16));
+            assert!(plan(&[3, width], &[width], DType::BF16, DType::F32, 1e-5).is_err());
+        }
+        assert!(plan(
+            &[0, HIDDEN_SIZE],
+            &[HIDDEN_SIZE],
+            DType::BF16,
+            DType::F32,
+            1e-5
+        )
+        .is_err());
+        assert!(plan(
+            &[1, HIDDEN_SIZE],
+            &[HEAD_DIM],
+            DType::BF16,
+            DType::F32,
+            1e-5
+        )
+        .is_err());
+        assert!(plan(
+            &[1, HIDDEN_SIZE],
+            &[HIDDEN_SIZE],
+            DType::BF16,
+            DType::BF16,
+            1e-5
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn glimmer_rms_mean_factor_distinguishes_non_power_of_two_width() {
+        // The synthetic BF16 row with one 1.25 and all other entries zero
+        // has exact sum-of-squares 1.5625. A rounded mean multiplier is
+        // one FP32 ULP different from division at width 6656.
+        let sum = 1.25f32 * 1.25f32;
+        let factor = 1f32 / HIDDEN_SIZE as f32;
+        assert_eq!((sum / HIDDEN_SIZE as f32).to_bits(), 0x39762762);
+        assert_eq!((sum * factor).to_bits(), 0x39762763);
+        assert_eq!(THREADS / ROWS_PER_BLOCK, 32);
+    }
+
+    #[test]
+    fn glimmer_rms_vector_accumulation_distinguishes_strided_order() {
+        fn warp_sum(mut row: [f32; 32]) -> f32 {
+            for half in [16, 8, 4, 2, 1] {
+                for i in 0..half {
+                    row[i] += row[i + half];
+                }
+            }
+            row[0]
+        }
+        // Synthetic BF16-exact values, unrelated to the checkpoint. Different
+        // partial-sum trees give adjacent FP32 bits despite equivalent math.
+        let squares = (0..HIDDEN_SIZE)
+            .map(|i| {
+                let value = if i % 32 == 0 { 32f32 } else { 1f32 / 64. };
+                value * value
+            })
+            .collect::<Vec<_>>();
+        let mut vector = [0f32; 32];
+        for (lane, output) in vector.iter_mut().enumerate() {
+            let mut sums = [0f32; 4];
+            for start in (lane * 4..HIDDEN_SIZE).step_by(128) {
+                for j in 0..4 {
+                    sums[j] += squares[start + j];
+                }
+            }
+            *output = ((sums[0] + sums[1]) + sums[2]) + sums[3];
+        }
+        let mut strided = [0f32; 1024];
+        for (i, square) in squares.into_iter().enumerate() {
+            strided[i % 1024] += square;
+        }
+        let warps =
+            std::array::from_fn(|i| warp_sum(strided[i * 32..(i + 1) * 32].try_into().unwrap()));
+        assert_eq!(warp_sum(vector).to_bits(), 0x48500064);
+        assert_eq!(warp_sum(warps).to_bits(), 0x48500065);
+    }
+
+    #[test]
+    fn glimmer_rms_kernel_uses_vector_order_and_is_registered() {
+        assert!(crate::NVRTC_SOURCES.contains(&GLIMMER_RMS_SRC));
+        let source = GLIMMER_RMS_SRC.src;
+        for required in [
+            "__global__ void glimmer_rms_bf16(",
+            "__global__ void glimmer_rms_f32(",
+            "i = lane * 4",
+            "i += 128",
+            "__fadd_rn(__fadd_rn(__fadd_rn(sum0, sum1), sum2), sum3)",
+            "__shfl_down_sync(0xffffffff, sum, step)",
+            "__fmul_rn(__shfl_sync(0xffffffff, sum, 0), mean_factor)",
+            "rsqrtf(__fadd_rn(mean, eps))",
+        ] {
+            assert!(source.contains(required), "missing {required}");
+        }
+    }
+}

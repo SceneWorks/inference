@@ -106,7 +106,13 @@ independent FP32 vectorized mean reduction on the captured BF16 operands.
 This compares the native reduction order and divide, the same sum with a
 rounded reciprocal mean multiplier, and the independent vector reduction
 against the full-reference operation. The reduction reconstructions are
-diagnostic calculations, not captured native intermediate sums.
+diagnostic calculations, not captured native intermediate sums. The native
+Glimmer CUDA text RMS uses the vectorized row order at the two pinned text
+widths, 128 and 6656, independent of the number of rows in a prefill or decode
+launch. The report compares native rows directly against both reconstructions.
+The fixed row schedule matches the observed full-schema reference geometry.
+Tiny/nonvector shapes retain generic RMS, and composable training retains
+the differentiable path.
 The independent mean order follows [PyTorch 2.11 Reduce.cuh](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/Reduce.cuh)
 and its [MeanOps factor and projection](https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/SharedReduceOps.h#L154-L180).
 

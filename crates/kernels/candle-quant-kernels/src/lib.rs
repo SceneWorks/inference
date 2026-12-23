@@ -88,6 +88,7 @@ pub mod fused_path;
 pub mod gated_delta;
 pub mod gdn_prep;
 pub mod gdn_tree_kernels;
+pub mod glimmer_rms;
 pub mod int8_gemm;
 pub mod media_rope;
 pub mod moe_gemv;
@@ -218,6 +219,7 @@ pub const NVRTC_SOURCES: &[KernelSource] = &[
     GATED_DELTA_SRC,
     GDN_PREP_SRC,
     GDN_TREE_KERNELS_SRC,
+    glimmer_rms::GLIMMER_RMS_SRC,
     MOE_GEMV_SRC,
     yue2_stable_conv::YUE2_STABLE_CONV_SRC,
     veda_int8::SOURCE,

@@ -14,7 +14,15 @@ pub(super) fn head_unit(unit: &Tensor, head_dim: usize, device: &Device) -> Resu
 
 pub(super) fn apply(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     if x.device().is_cuda() && !candle_layers::op_mode::any_composable(&[x, weight]) {
-        // CUDA's FP32 reduction uses rsqrtf and multiplies by the scale.
+        let width = x.dims().last().copied().unwrap_or(0);
+        if candle_quant_kernels::glimmer_rms::supports(width, x.dtype()) {
+            return Ok(candle_quant_kernels::glimmer_rms::normalize(
+                x,
+                &weight.to_dtype(DType::F32)?,
+                eps,
+            )?);
+        }
+        // Tiny/nonvector fixtures retain the generic FP32 normalization.
         return Ok(candle_layers::norm::rms_norm_f32(x, weight, eps)?);
     }
 

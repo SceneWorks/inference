@@ -347,6 +347,7 @@ class NativeQuantTests(unittest.TestCase):
                 groups = width//128 if after in ('q_norm', 'k_norm') else 1
                 report['layer0_rms_reductions'][after] = {
                     'native_vs_vendor': metrics(comp.ROWS, width, 'b', 'd'),
+                    'native_vs_vector': metrics(comp.ROWS, width, 'b', 'f'),
                     'vendor_vs_full': metrics(comp.ROWS, width, 'd', 'c'),
                     'vendor_mean_mul_vs_full': metrics(comp.ROWS, width, 'e', 'c'),
                     'vector_vs_full': metrics(comp.ROWS, width, 'f', 'c'),
@@ -359,7 +360,7 @@ class NativeQuantTests(unittest.TestCase):
                     mock.patch.object(ctrl.artifact, 'read_json', return_value={'nvfp4_scalar_bits': scalar_bits}):
                 comp.verify_report(plan, report, 'a'*64, Path('quant'), scratch)
                 for mutation in ('accepted', 'predictor', 'pack_globals', 'pack_projection', 'tap',
-                                 'chunks', 'chunked_predictor', 'chunked_component', 'rms_probe'):
+                                 'chunks', 'chunked_predictor', 'chunked_component', 'rms_probe', 'rms_vector'):
                     changed = deepcopy(report)
                     if mutation == 'accepted':
                         changed['accepted'] = True
@@ -377,8 +378,10 @@ class NativeQuantTests(unittest.TestCase):
                         changed['chunked_predictors']['37']['chunked_vs_full']['expected_sha256'] = '0'*64
                     elif mutation == 'chunked_component':
                         changed['layers']['37']['same_input_chunked']['norm']['actual_sha256'] = '0'*64
-                    else:
+                    elif mutation == 'rms_probe':
                         changed['layer0_rms_reductions']['norm']['vendor_vs_full']['actual_sha256'] = '0'*64
+                    else:
+                        changed['layer0_rms_reductions']['norm']['native_vs_vector']['expected_sha256'] = '0'*64
                     with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                         comp.verify_report(plan, changed, 'a'*64, Path('quant'), scratch)
 
