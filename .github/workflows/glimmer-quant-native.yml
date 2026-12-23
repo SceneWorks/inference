@@ -66,6 +66,8 @@ jobs:
               stem = 'glimmer-w8a16-components' if 'scripts/ci/glimmer_w8a16_components.py' in plan['native_files'] else 'glimmer-nvfp4-components'
               if 'scripts/ci/glimmer_nvfp4_components.py' not in plan['native_files']:
                   stem = 'glimmer-mlx-q8-components' if 'scripts/ci/glimmer_mlx_q8_components.py' in plan['native_files'] else 'glimmer-w4a8-components'
+              if 'scripts/ci/glimmer_w4a16_components.py' in plan['native_files']:
+                  stem = 'glimmer-w4a16-components'
               print('component_stem=' + stem, file=output)
               print('softmax=' + str('scripts/ci/glimmer_softmax_components.py' in plan['native_files']).lower(), file=output)
               print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)

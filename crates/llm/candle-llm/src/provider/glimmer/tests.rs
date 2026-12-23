@@ -327,7 +327,8 @@ fn verify_rows(
     assert_eq!(cache.offset() as usize, n);
     case.verify_inputs(&p.ids, &positions, &ranges).unwrap();
     #[cfg(feature = "model-inference-proof")]
-    if workspace::record(case, &observed, TAPS, &tapped)
+    if crate::models::llama::glimmer_components::record_w4a16(&observed, TAPS, &tapped)
+        || workspace::record(case, &observed, TAPS, &tapped)
         || softmax::record(case, &observed, TAPS, &tapped)
     {
         return;
@@ -1234,7 +1235,8 @@ fn glimmer_packed_native_provider() {
         let proof = quant_native::NativeProof::load("candle-cuda").unwrap();
         let w8a16_diagnostic = proof.request["policy"] == "glimmer-w8a16-components-gpu1-v3";
         let softmax_diagnostic = proof.request["policy"] == "glimmer-w8a16-softmax-gpu1-v2";
-        if w8a16_diagnostic || softmax_diagnostic {
+        let w4a16_diagnostic = proof.request["policy"] == "glimmer-w4a16-components-gpu0-v1";
+        if w8a16_diagnostic || softmax_diagnostic || w4a16_diagnostic {
             assert_eq!(
                 std::env::var("CANDLE_LLM_CUDA_STREAM").as_deref(),
                 Ok("own")
@@ -1267,6 +1269,26 @@ fn glimmer_packed_native_provider() {
         assert!(
             estimate.device_required_bytes.unwrap() <= policy["childGpuCapBytes"].as_u64().unwrap()
         );
+        if w4a16_diagnostic {
+            // The F32 reference tiles are at most 1024 x 19968. Charge
+            // 512 MiB of additional transient headroom for decoding,
+            // widening, and the bounded same-input witness before loading.
+            const EXTRA: u64 = 512 << 20;
+            assert!(
+                estimate
+                    .device_required_bytes
+                    .unwrap()
+                    .checked_add(EXTRA)
+                    .unwrap()
+                    <= policy["childGpuCapBytes"].as_u64().unwrap()
+            );
+            assert!(
+                estimate.host_required_bytes.checked_add(EXTRA).unwrap()
+                    <= policy["childFootprintCapBytes"].as_u64().unwrap()
+            );
+            #[cfg(feature = "cuda")]
+            assert!(!candle_core::cuda::gemm_reduced_precision_f32());
+        }
         let provider = LlamaProvider::load_glimmer(&spec, requested).unwrap();
         let Decoder::Causal(model) = &provider.model else {
             panic!("wrong decoder")
@@ -1302,8 +1324,11 @@ fn glimmer_packed_native_provider() {
             proof.request["policy"].as_str(),
             Some("glimmer-nvfp4-components-gpu0-v1" | "glimmer-nvfp4-components-gpu1-v1")
         );
-        let diagnostic =
-            w4a8_diagnostic || nvfp4_diagnostic || w8a16_diagnostic || softmax_diagnostic;
+        let diagnostic = w4a8_diagnostic
+            || nvfp4_diagnostic
+            || w8a16_diagnostic
+            || softmax_diagnostic
+            || w4a16_diagnostic;
         assert!(!diagnostic || cfg!(feature = "model-inference-proof"));
         if diagnostic {
             assert_eq!(
@@ -1312,6 +1337,8 @@ fn glimmer_packed_native_provider() {
                     ("candle_q8", "w8a16-bf16kv")
                 } else if nvfp4_diagnostic {
                     ("nvfp4", "mixed-bf16kv")
+                } else if w4a16_diagnostic {
+                    ("int4", "w4a16-bf16kv")
                 } else {
                     ("int4", "w4a8-bf16kv")
                 }
@@ -1325,6 +1352,7 @@ fn glimmer_packed_native_provider() {
             if ((softmax_diagnostic || w8a16_diagnostic)
                 && !matches!(case.name.as_str(), "short" | "window" | "tool"))
                 || (nvfp4_diagnostic && case.name != "schema")
+                || (w4a16_diagnostic && case.name != "tool")
             {
                 continue;
             }
@@ -1347,6 +1375,13 @@ fn glimmer_packed_native_provider() {
                     Some(native::Rows::Quant(&proof)),
                 )
             };
+            #[cfg(feature = "model-inference-proof")]
+            if w4a16_diagnostic {
+                assert_eq!((case.input_ids.len(), case.forced_ids.len()), (724, 5));
+                assert!(case.media.is_empty());
+                crate::models::llama::glimmer_components::run_w4a16(&proof.output, run);
+                continue;
+            }
             #[cfg(feature = "model-inference-proof")]
             if softmax_diagnostic {
                 softmax::run_w8a16(&proof.output, case, run);

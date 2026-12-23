@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.ci import glimmer_local_int4 as local_int4
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_w4a8_components as components
+from scripts.ci import glimmer_w4a16_components as w4a16_components
 from scripts.ci import glimmer_nvfp4_components as nvfp4_components
 from scripts.ci import glimmer_w8a16_components as w8a16_components, glimmer_softmax_components as softmax
 from scripts.ci import glimmer_mlx_components as mlx_components
@@ -119,6 +120,8 @@ def check_placement(request, policy):
 
 
 def component_controller(request):
+    if request['policy'] == w4a16_components.POLICY:
+        return w4a16_components
     if request['policy'] == mlx_q8_components.POLICY:
         return mlx_q8_components
     if request['policy'] == softmax.QUANT:
@@ -143,7 +146,7 @@ def component_controller(request):
 
 
 def exact_request(request, source):
-    policies = POLICIES | components.POLICIES | nvfp4_components.POLICIES | w8a16_components.POLICIES | {
+    policies = POLICIES | components.POLICIES | nvfp4_components.POLICIES | w8a16_components.POLICIES | w4a16_components.POLICIES | {
         softmax.QUANT: POLICIES['glimmer-quant-native-gpu1-v1'],
         mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY,
         mlx_projection.POLICY: MLX_PACKED_POLICY, mlx_vision.POLICY: MLX_PACKED_POLICY,
@@ -252,6 +255,12 @@ def plan_for_source(request, source):
         extra['q8_control'] = controller.bind(model, reference_files)
     elif controller in (mlx_projection, mlx_vision):
         extra['projection_control'] = controller.bind(request, model, reference_files)
+    elif controller is w4a16_components:
+        subprocess.run(['git', 'merge-base', '--is-ancestor', controller.PRIOR['source_sha'], expected], cwd=ROOT, check=True)
+        extra['w4a16_control'] = dict(prior=controller.PRIOR, first_failure=controller.MISS,
+                                    prior_assertion=controller.PRIOR_ASSERTION,
+                                    arms=list(controller.ARMS), scratch_cap=controller.MAX_SCRATCH,
+                                    report_cap=controller.MAX_REPORT)
     return dict(schema=SCHEMA, source=source, request=request, proof=proof, model=model, policy=policy, **extra,
                 staged_model=snapshots.staged_model(request['build']),
                 runner=runner_for(request), reference_files=reference_files,
@@ -533,7 +542,7 @@ class PrivateRows:
             self.sizes.update({'window.current/' + k: n for k, n in controller.inventory().items()})
             self.sizes.update(controller.workspace.inventory())
             self.sizes.update({f'{case}.handle.json': 1024 for case in controller.workspace.CASES})
-        elif controller in (mlx_projection, mlx_vision, mlx_q8_components):
+        elif controller in (mlx_projection, mlx_vision, mlx_q8_components, w4a16_components):
             self.sizes.update(controller.inventory())
             if controller is mlx_projection:
                 self.sizes.update({f'{arm}/components.json': 65536 for arm in controller.ARMS})
@@ -610,11 +619,13 @@ def execute(document):
     diagnostic = controller is not None
     child = (work if diagnostic and controller is not softmax else out) / 'rows'
     child.mkdir()
-    private = PrivateRows(child, controller) if controller in (w8a16_components, mlx_q8_components, mlx_projection, mlx_vision) else None
+    private = PrivateRows(child, controller) if controller in (w8a16_components, mlx_q8_components, mlx_projection, mlx_vision, w4a16_components) else None
     quant_root, bf16_root = work / 'quant-reference', work / 'bf16-reference'
     error_path = root / f'glimmer-quant-native-diagnostic-{run}-{attempt}' / 'unaccepted.json'
     try:
         bref, qref = request['bf16_reference'], request['quant_reference']
+        if controller is w4a16_components:
+            controller.verify_prior(document)
         if controller in (mlx_q8_components, mlx_projection, mlx_vision):
             controller.verify_prior(document)
         bf16.fetch(bref, bf16_root)
@@ -710,7 +721,7 @@ def execute(document):
                 independent = guarded(command, backend, load_policy(work / 'policy.json'), work, env, label='components')
                 verify_supervision(document, independent, command)
             comparison = artifact.read_json(work / 'comparison.json')
-            if controller in (nvfp4_components, w8a16_components, mlx_components, mlx_rope_components,
+            if controller in (nvfp4_components, w8a16_components, w4a16_components, mlx_components, mlx_rope_components,
                               mlx_rms_components, mlx_projection, mlx_vision, mlx_q8_components):
                 controller.verify_report(document, comparison, plan_sha, quant_root, child)
             else:

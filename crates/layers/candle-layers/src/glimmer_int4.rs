@@ -89,10 +89,68 @@ pub fn activation_witness(x: &Tensor) -> Result<(Tensor, Tensor)> {
     quantize_activation(x)
 }
 
+// Explicit numerical proof scope only. A normal packed operand has no
+// activation override, and W4A8 and the vision operands never use this scope.
+#[cfg(feature = "model-inference-proof")]
+pub mod w4a16_proof {
+    use super::Tensor;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Arm {
+        Stock,
+        F32NativeTiles,
+        F32ReferenceTiles,
+    }
+
+    pub type Witness = fn(&str, usize, &Tensor, &Tensor, &Tensor);
+    thread_local! {
+        static CONTROL: Cell<Option<(Arm, Witness)>> = const { Cell::new(None) };
+    }
+
+    pub fn run(arm: Arm, witness: Witness, f: impl FnOnce()) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CONTROL.set(None);
+            }
+        }
+        assert!(CONTROL.get().is_none());
+        CONTROL.set(Some((arm, witness)));
+        let _reset = Reset;
+        f();
+    }
+
+    pub(super) fn control() -> Option<(Arm, Witness)> {
+        CONTROL.get()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn scope_restores_control_after_unwind() {
+        fn witness(_: &str, _: usize, _: &Tensor, _: &Tensor, _: &Tensor) {}
+        assert!(control().is_none());
+        let failed = std::panic::catch_unwind(|| {
+            run(Arm::F32NativeTiles, witness, || {
+                assert!(matches!(control(), Some((Arm::F32NativeTiles, _))));
+                panic!("proof interruption");
+            });
+        });
+        assert!(failed.is_err());
+        assert!(control().is_none());
+        run(Arm::Stock, witness, || {
+            assert!(matches!(control(), Some((Arm::Stock, _))));
+        });
+        assert!(control().is_none());
+    }
+}
+
 /// A checkpoint-native projection or embedding. Install the returned
 /// operand under `<module>.weight` in `Weights::from_map_with_native`.
 pub struct Packed {
     matrix: Matrix,
+    #[cfg(feature = "model-inference-proof")]
+    module: String,
     codes: Tensor,
     scales: Tensor,
     shift: Option<Tensor>,
@@ -133,6 +191,8 @@ impl Packed {
         };
         Ok(Self {
             matrix,
+            #[cfg(feature = "model-inference-proof")]
+            module: module.to_owned(),
             codes: load(format.codes(), DType::U8, matrix.code_width())?,
             scales: load("weight_scale", DType::F16, matrix.groups())?,
             shift: format
@@ -167,19 +227,33 @@ impl NativeLinearWeight for Packed {
         let mut output_shape = x.dims().to_vec();
         *output_shape.last_mut().unwrap() = rows;
         let x = x.reshape(((), cols))?.contiguous()?;
+        #[cfg(feature = "model-inference-proof")]
+        let control = (self.matrix.format() == Format::FractionalQ4
+            && !self.matrix.dynamic_input()
+            && bias.is_none())
+        .then(w4a16_proof::control)
+        .flatten();
+        #[cfg(feature = "model-inference-proof")]
+        let widen = control.is_some_and(|(arm, _)| arm != w4a16_proof::Arm::Stock);
+        #[cfg(not(feature = "model-inference-proof"))]
+        let widen = false;
         let (x, scale) = if self.matrix.dynamic_input() {
             let (codes, scale) = quantize_activation(&x)?;
             (codes, Some(scale.to_dtype(DType::F32)?))
-        } else if bias.is_some() {
+        } else if bias.is_some() || widen {
             // Match the vision addmm epilogue: one BF16 round after bias.
             (x.to_dtype(DType::F32)?, None)
         } else {
             (x, None)
         };
         let mut parts = Vec::new();
-        for tile in self.matrix.tiles(rows) {
+        let mut append = |tile: Range<usize>| -> Result<()> {
             let w = self.rows(|t| t.narrow(0, tile.start, tile.len()))?;
             let mut y = x.matmul(&w.to_dtype(x.dtype())?.t()?)?;
+            #[cfg(feature = "model-inference-proof")]
+            if let Some((w4a16_proof::Arm::Stock, witness)) = control {
+                witness(&self.module, tile.start, &x, &w, &y);
+            }
             if let Some(s) = &scale {
                 y = y.broadcast_mul(s)?;
             }
@@ -187,6 +261,21 @@ impl NativeLinearWeight for Packed {
                 y = y.broadcast_add(&b.narrow(0, tile.start, tile.len())?.to_dtype(DType::F32)?)?;
             }
             parts.push(y.to_dtype(DType::BF16)?);
+            Ok(())
+        };
+        #[cfg(feature = "model-inference-proof")]
+        let reference_tiles =
+            control.is_some_and(|(arm, _)| arm == w4a16_proof::Arm::F32ReferenceTiles);
+        #[cfg(not(feature = "model-inference-proof"))]
+        let reference_tiles = false;
+        if reference_tiles {
+            for first in (0..rows).step_by(1024) {
+                append(first..(first + 1024).min(rows))?;
+            }
+        } else {
+            for tile in self.matrix.tiles(rows) {
+                append(tile)?;
+            }
         }
         Tensor::cat(&parts, 1)?.reshape(output_shape)
     }

@@ -39,6 +39,119 @@ struct Trace {
 thread_local! {
     static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
     static PHYSICAL_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static W4A16: RefCell<Option<W4a16Trace>> = const { RefCell::new(None) };
+}
+
+const TOOL_ROWS: usize = 729;
+const TOOL_FIRST: usize = 723;
+const TOOL_CHUNKS: [usize; 8] = [256, 256, 212, 1, 1, 1, 1, 1];
+
+struct W4a16Trace {
+    root: PathBuf,
+    layer: Option<usize>,
+    rows: [usize; TEXT_LAYERS],
+    chunks: [usize; TEXT_LAYERS],
+}
+
+pub(crate) fn run_w4a16(output: &std::path::Path, forward: impl Fn()) {
+    use candle_layers::glimmer_int4::w4a16_proof::{self, Arm};
+    for (name, arm) in [
+        ("stock", Arm::Stock),
+        ("f32-native-tiles", Arm::F32NativeTiles),
+        ("f32-reference-tiles", Arm::F32ReferenceTiles),
+    ] {
+        let root = output.join(name);
+        std::fs::create_dir(&root).unwrap();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                W4A16.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+            }
+        }
+        assert!(W4A16.with(|slot| slot
+            .replace(Some(W4a16Trace {
+                root,
+                layer: None,
+                rows: [0; TEXT_LAYERS],
+                chunks: [0; TEXT_LAYERS],
+            }))
+            .is_none()));
+        let _reset = Reset;
+        w4a16_proof::run(arm, w4a16_witness, &forward);
+        W4A16.with(|slot| {
+            let state = slot.borrow_mut().take().unwrap();
+            assert!(state.layer.is_none());
+            assert_eq!(state.rows, [TOOL_ROWS; TEXT_LAYERS]);
+            assert_eq!(state.chunks, [TOOL_CHUNKS.len(); TEXT_LAYERS]);
+        });
+    }
+}
+
+// Same input and exact first native output tile, on the actual first forced
+// token. Preserve the original stock output, and replay that tile in FP32.
+fn w4a16_witness(module: &str, first: usize, x: &Tensor, w: &Tensor, y: &Tensor) {
+    let (layer, name) = match module {
+        "model.language_model.layers.0.mlp.gate_proj" => (0, "gate0"),
+        "model.language_model.layers.13.self_attn.q_proj" => (13, "q13"),
+        _ => return,
+    };
+    if first != 0 {
+        return;
+    }
+    W4A16.with(|slot| {
+        let state = slot.borrow();
+        let state = state.as_ref().unwrap();
+        if state.layer != Some(layer) || state.rows[layer] != TOOL_FIRST + 1 {
+            return;
+        }
+        let tile = (4 * 1024 * 1024) / TEXT_WIDTH;
+        assert_eq!(x.dims(), [1, TEXT_WIDTH]);
+        assert_eq!(w.dims(), [tile, TEXT_WIDTH]);
+        assert_eq!(y.dims(), [1, tile]);
+        assert_eq!(x.dtype(), DType::BF16);
+        assert_eq!(w.dtype(), DType::BF16);
+        assert_eq!(y.dtype(), DType::BF16);
+        let candidate = x
+            .to_dtype(DType::F32)
+            .unwrap()
+            .matmul(&w.to_dtype(DType::F32).unwrap().t().unwrap())
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap();
+        for (key, tensor) in [
+            ("input", x),
+            ("weight", w),
+            ("stock", y),
+            ("candidate", &candidate),
+        ] {
+            save_tensor(
+                state.root.join(format!("{name}.{key}")),
+                tensor,
+                tensor.elem_count() * 2,
+            );
+        }
+    });
+}
+
+pub(crate) fn record_w4a16(logits: &[f32], taps: [usize; 5], values: &[Vec<f32>; 5]) -> bool {
+    W4A16.with(|slot| {
+        let state = slot.borrow();
+        let Some(state) = state.as_ref() else {
+            return false;
+        };
+        let written = |name: &str, rows: &[f32], width: usize| {
+            assert_eq!(rows.len(), (TOOL_ROWS - TOOL_FIRST) * width);
+            let bytes: Vec<u8> = rows.iter().copied().flat_map(f32::to_le_bytes).collect();
+            save_bytes(state.root.join(name), &bytes, bytes.len());
+        };
+        written("logits.f32le", logits, core_llm::glimmer::VOCAB_SIZE);
+        for (layer, rows) in taps.into_iter().zip(values) {
+            written(&format!("tap{layer}.f32le"), rows, TEXT_WIDTH);
+        }
+        true
+    })
 }
 
 // Reproduce the original masked ring geometry only inside the manual
@@ -151,6 +264,11 @@ pub(crate) fn active() -> bool {
 
 pub(super) fn start(index: usize) {
     crate::glimmer_parity::components::start_layer(index);
+    W4A16.with(|slot| {
+        if let Some(state) = &mut *slot.borrow_mut() {
+            assert!(index < TEXT_LAYERS && state.layer.replace(index).is_none());
+        }
+    });
     TRACE.with(|slot| {
         if let Some(trace) = &mut *slot.borrow_mut() {
             trace.layer = if let Some(capture) = &mut trace.chunks {
@@ -182,6 +300,28 @@ pub(super) fn start(index: usize) {
 pub(super) fn end(output: &Tensor) {
     observe(&[("tap", output)]);
     crate::glimmer_parity::components::end_layer();
+    W4A16.with(|slot| {
+        if let Some(state) = &mut *slot.borrow_mut() {
+            let layer = state.layer.take().unwrap();
+            let output = output.reshape(((), TEXT_WIDTH)).unwrap();
+            let chunk = output.dim(0).unwrap();
+            assert_eq!(chunk, TOOL_CHUNKS[state.chunks[layer]]);
+            let old = state.rows[layer];
+            let new = old + chunk;
+            assert!(new <= TOOL_ROWS);
+            state.rows[layer] = new;
+            state.chunks[layer] += 1;
+            let start = old.max(TOOL_FIRST);
+            if start < new {
+                let predictors = output.narrow(0, start - old, new - start).unwrap();
+                save_tensor(
+                    state.root.join(format!("predictor.{layer}")),
+                    &predictors,
+                    (TOOL_ROWS - TOOL_FIRST) * TEXT_WIDTH * 2,
+                );
+            }
+        }
+    });
     TRACE.with(|slot| {
         if let Some(trace) = &mut *slot.borrow_mut() {
             if let Some(layer) = trace.layer.take() {
