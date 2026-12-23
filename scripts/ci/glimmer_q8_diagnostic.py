@@ -1,4 +1,4 @@
-"""Manual diagnostic only. Compare Candle v4 with unquantized activations to both BF16 anchors."""
+"""Manual diagnostics only. Candle v4 fidelity or explicitly selected static CUDA schedule replay."""
 from __future__ import annotations
 
 import argparse
@@ -15,6 +15,7 @@ from scripts.ci import glimmer_adapter_reference_artifact as peft
 from scripts.ci import glimmer_quant_reference as quant
 from scripts.ci import glimmer_quant_reference_artifact as raw
 from scripts.ci import glimmer_reference_artifact as bf16
+from scripts.ci import glimmer_schedule_diagnostic as schedule
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
 from scripts.media_campaign_supervisor import canonical, load_policy, SupervisionError, write_unaccepted_record
 from scripts.release.ensure_model_snapshot import runner_hub_cache
@@ -55,20 +56,36 @@ def require_caller(env, req, source):
 
 
 def plan(req, source):
-    if not isinstance(req, dict) or canonical(req) != canonical(request(source, req.get("policy"))):
-        raise ValueError("requires the exact Candle v4 weight-only diagnostic and BF16 references")
+    if not isinstance(req, dict):
+        raise ValueError("requires an exact diagnostic request")
+    matched = "diagnostic" in req
+    expected = (schedule.request(source, req.get("policy"), req.get("build")) if matched
+                else request(source, req.get("policy")))
+    if canonical(req) != canonical(expected):
+        raise ValueError("requires the exact diagnostic, CUDA policy and reference coordinates")
     identity = quant.repository_identity(source)
     bf16.verify_ancestry(BF16["source_sha"], source)
-    original = dict(build="bf16", mode="native-bf16kv", adapter_origin="bf16", adapter_digest=req["adapter_digest"])
-    adapter.replay.checked_files("adapter", adapter.closure(original)[0], ADAPTED, original, source)
+    if matched:
+        adapter.verify_ancestor(schedule.NATIVE_SOURCE, source)
     quant.validate_inputs()
-    files, model, factors = adapter.closure(req)
-    if (model["repo"] != "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v4"
+    if matched and req["build"] == "candle_q8":
+        adapter.history.verify_ancestry(schedule.Q8, req["build"], req["mode"], source)
+        files, model = quant.closure(req["build"])
+        files.update({key: digest(ROOT / key) for key in adapter.CLOSURE})
+        factors = None
+    else:
+        original = dict(build="bf16", mode="native-bf16kv", adapter_origin="bf16", adapter_digest=req["adapter_digest"])
+        adapter.replay.checked_files("adapter", adapter.closure(original)[0], ADAPTED, original, source)
+        files, model, factors = adapter.closure(req)
+    if req["build"] == "candle_q8" and (
+            model["repo"] != "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v4"
             or model["revision"] != "0237c16133b18089684244e36e506f8c9d8c8c7d"
             or files[adapter.fmt.MODEL_FILES+"#candle_q8"] != BUILD_SHA256):
         raise ValueError("diagnostic requires the selected immutable Candle v4 package")
     for path in (adapter.CALLER, WORKFLOW, CHILD, "scripts/ci/glimmer_q8_diagnostic.py",
-                 "scripts/tests/test_glimmer_q8_diagnostic.py"):
+                 "scripts/ci/glimmer_schedule_diagnostic.py", "scripts/ci/glimmer_nvfp4_schedule.py",
+                 "scripts/tests/test_glimmer_schedule_diagnostic.py", "scripts/tests/test_glimmer_q8_diagnostic.py",
+                 "scripts/ci/glimmer_quant_native.py"):
         files[path] = digest(ROOT / path)
     policy = quant.policy_for(adapter.POLICY_IDS[POLICIES[req["policy"]]])
     return dict(source=identity, request=req, model=model, adapter=factors, policy=policy,
@@ -106,6 +123,8 @@ def inventory():
 
 def report(root, doc, run, attempt, supervision, base, adapted):
     """Rebuild every comparison from raw files, including failed diagnostic rows."""
+    if "diagnostic" in doc.get("request", {}):
+        return schedule.report(root, doc, run, attempt, supervision, base, adapted)
     entries = list(root.rglob("*"))
     if (any(p.is_symlink() or getattr(p, "is_junction", lambda: False)() for p in entries)
             or any(p.stat().st_nlink != 1 for p in entries if p.is_file())
@@ -158,13 +177,18 @@ def execute(doc):
     failure = temp/f"{NAME}-failure-{run}-{attempt}"/"unaccepted.json"
     work.mkdir()
     out.mkdir()
-    base, adapted = work/"bf16", work/"adapted"
+    base, anchor = work/"bf16", work/"anchor"
     try:
         original = bf16.fetch(BF16, base)
-        modified = peft.fetch(ADAPTED, adapted, base, base, None, source,
-                              ("bf16", "native-bf16kv", "bf16", req["adapter_digest"]))
-        if ANCHORS != dict(bf16=original, adapted=modified):
-            raise ValueError("wrong BF16 anchor receipts")
+        if "diagnostic" in req and req["build"] == "candle_q8":
+            modified = raw.fetch(schedule.Q8, anchor, base, req["build"], req["mode"], source)
+            if original != ANCHORS["bf16"] or modified != schedule.Q8_RECEIPT:
+                raise ValueError("wrong W8A16 anchor receipts")
+        else:
+            modified = peft.fetch(ADAPTED, anchor, base, base, None, source,
+                                  ("bf16", "native-bf16kv", "bf16", req["adapter_digest"]))
+            if ANCHORS != dict(bf16=original, adapted=modified):
+                raise ValueError("wrong BF16 anchor receipts")
         snapshot = quant.stage(doc["model"])
         write(work/"plan.json", doc)
         write(work/"policy.json", doc["policy"])
@@ -176,7 +200,7 @@ def execute(doc):
         command = [sys.executable, "-I", str(ROOT/CHILD), str(work/"plan.json"), str(snapshot), str(out)]
         supervision = guarded(command, quant.BACKEND, load_policy(work/"policy.json"), work, env, label="reference")
         quant.verify_source_bytes(snapshot, doc["model"], runner_hub_cache({}).resolve())
-        result = report(out, doc, run, attempt, supervision, base, adapted)
+        result = report(out, doc, run, attempt, supervision, base, anchor)
         if plan(req, source) != doc:
             raise ValueError("diagnostic inputs changed")
         write(out/"diagnostic.json", result)

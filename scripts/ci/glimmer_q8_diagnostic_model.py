@@ -16,6 +16,7 @@ from scripts.ci import glimmer_adapter_reference_model as peft
 from scripts.ci import glimmer_q8_diagnostic as contract
 from scripts.ci import glimmer_quant_reference_model as quant
 from scripts.ci.sensenova_loop_assets import write
+from scripts.ci.glimmer_nvfp4_schedule import chunked_reference
 
 
 class WeightOnly(quant.QuantReference):
@@ -70,6 +71,52 @@ def phase(out, request, cfg, weights, scalars, factors, slots):
                 operator_witnesses=sorted(primary.used_slots if slots else primary.projected))
 
 
+def schedule_phase(out, anchor, doc, cfg, weights, scalars, execution, info, uuid):
+    """Run all unchanged teacher rows first, then replay only their row geometry."""
+    request, adapter = doc["request"], doc["adapter"]
+    build = request["build"]
+    cases = contract.schedule.cases(build)
+    factors, slots = {}, {}
+    if adapter:
+        factors, slots = peft.load_factors(request, adapter, peft.fmt.DATA / "peft" / "bf16")
+    loaded = torch.cuda.memory_allocated()
+    expected = {key for key in weights if key.startswith(("model.language_model.", "lm_head."))}
+    passes = []
+    for phase_name in contract.schedule.PASSES:
+        for case in cases:
+            geom = contract.schedule.geometry(case)
+            for tag, dtype in (("primary", torch.bfloat16), ("shadow", torch.float32)):
+                args = (cfg, weights, dtype, build, request["mode"], scalars)
+                reference = peft.AdaptedReference(*args, slots) if slots else WeightOnly(*args)
+                reference.projected = set()
+                print(phase_name, case["name"], tag, flush=True)
+                if phase_name == "full":
+                    result = reference.forward(case)
+                else:
+                    with chunked_reference(quant, geom["chunks"], len(geom["head_rows"]), static_attention=True):
+                        result = reference.forward(case)
+                witnesses = sorted(reference.used_slots if slots else reference.projected)
+                if (reference.used != expected or witnesses != (sorted(slots) if slots else contract.PACKED)
+                        or set(result) != set(contract.raw.matrix_shapes(case))):
+                    raise ValueError("incomplete schedule operands or outputs")
+                for key, shape in contract.raw.matrix_shapes(case).items():
+                    name = f"{case['name']}.{key}.{tag}.f32le"
+                    peft.write_matrix(out / f"{phase_name}.{name}", result[key], shape)
+                    if phase_name == "full" and result[key].tobytes() != (anchor / name).read_bytes():
+                        raise ValueError("full teacher is not byte-identical to frozen anchor: " + name)
+                passes.append([phase_name, case["name"], tag])
+    torch.cuda.synchronize()
+    execution.update(uuid=uuid, ordinal=torch.cuda.current_device(), visible=torch.cuda.device_count(),
+                     name=info.name, total_bytes=info.total_memory, cuda=torch.version.cuda, passes=passes,
+                     reduced_bf16=torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+                     loaded_bytes=loaded, peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                     peak_reserved_bytes=torch.cuda.max_memory_reserved(), operator_witnesses=witnesses,
+                     tensor_count=len(weights), live_tensor_bytes=sum(t.numel()*t.element_size() for t in weights.values()),
+                     adapter_tensor_count=len(factors),
+                     adapter_live_tensor_bytes=sum(t.numel()*t.element_size() for t in factors.values()))
+    write(out / "execution.json", execution)
+
+
 @torch.inference_mode()
 def main(plan_path, snapshot, out):
     if os.name != "nt" or sys.byteorder != "little":
@@ -93,9 +140,11 @@ def main(plan_path, snapshot, out):
     torch.cuda.set_per_process_memory_fraction(policy["childGpuCapBytes"] / info.total_memory, peft.bf16.DEVICE)
     torch.cuda.reset_peak_memory_stats()
     base = peft.fmt.bf16.pinned_build(contract.raw.read_json(ROOT / peft.fmt.MODEL_FILES))
-    cfg, weights, scalars, _, producer = quant.checkpoint(snapshot, doc["model"], base, source)
+    cfg, weights, scalars, _, producer = peft.checkpoint(snapshot, doc["model"], base, source)
     execution = dict(producer=producer, mode=request["mode"], torch=str(torch.__version__),
                      tf32=torch.backends.cuda.matmul.allow_tf32, deterministic=torch.are_deterministic_algorithms_enabled())
+    if "diagnostic" in request:
+        return schedule_phase(out, plan_path.parent/"anchor", doc, cfg, weights, scalars, execution, info, uuid)
     for step in ("base", "adapted"):
         factors = slots = None
         if step == "adapted":
