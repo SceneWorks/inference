@@ -210,18 +210,16 @@ fn generation(provider: &LlamaProvider, reference: &Reference) -> Value {
     }
     let ids = &out.policy_trace.as_ref().unwrap().sampled_token_ids;
     assert_eq!(ids.len(), out.usage.generated_tokens as usize);
-    let receipt = json!({"case":"short","token_ids":ids,"text":out.text,"finish_reason":out.finish_reason,
-        "done_events":events.iter().filter(|e|matches!(e,CoreEvent::Done{..})).count(),
-        "prompt_tokens":out.usage.prompt_tokens,"generated_tokens":out.usage.generated_tokens,
-        "target_forwards":out.decode.as_ref().unwrap().target_forwards});
     req.capture_policy_trace = false;
     req.messages.extend(out.assistant_messages);
     req.messages.push(Message::user("Repeat the answer."));
     assert!(generate(provider, &req).decode.unwrap().prefix_hit_tokens > 0);
-    assert!(!generate(provider, &request(reference, "long"))
-        .text
-        .trim()
-        .is_empty());
+    let frozen = reference.case("long").unwrap();
+    let long = generate(provider, &request(reference, "long"));
+    assert_eq!(long.usage.prompt_tokens as usize, frozen.input_ids.len());
+    assert!(frozen.input_ids.len() > g::SLIDING_WINDOW);
+    assert_eq!(long.finish_reason, Some(CoreFinish::Stop));
+    assert!(!long.text.trim().is_empty() && long.usage.generated_tokens > 0);
     let mut tool = request(reference, "tool");
     tool.messages = vec![Message::user(
         "Use the lookup tool once to look up record 7.",
@@ -231,7 +229,12 @@ fn generation(provider: &LlamaProvider, reference: &Reference) -> Value {
     assert_eq!(result.tool_calls[0].name, "lookup");
     assert_eq!(result.tool_calls[0].arguments["id"], 7);
     media_batch(provider, reference);
-    receipt
+    json!({"case":"short","token_ids":ids,"text":out.text,"finish_reason":out.finish_reason,
+        "done_events":events.iter().filter(|e|matches!(e,CoreEvent::Done{..})).count(),
+        "prompt_tokens":out.usage.prompt_tokens,"generated_tokens":out.usage.generated_tokens,
+        "target_forwards":out.decode.as_ref().unwrap().target_forwards,
+        "long_prompt_tokens":long.usage.prompt_tokens,"long_generated_tokens":long.usage.generated_tokens,
+        "long_text":long.text,"long_finish_reason":long.finish_reason})
 }
 
 pub(super) fn run() {
