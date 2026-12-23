@@ -756,7 +756,10 @@ mod qualification {
             let n = ids.len() as i32;
             let (cos, sin) = self.decoder.rope_tables_seq(n, 0)?;
             let rope = RopeTables::uniform(cos.clone(), sin.clone());
-            let mut h = self.decoder.embed(&Array::from_slice(ids, &[1, n]))?;
+            // Match the differentiable block path, including the frozen
+            // reference pass. Serving uses a distinct full-row Metal kernel.
+            let raw = self.decoder.embed_raw(&Array::from_slice(ids, &[1, n]))?;
+            let mut h = crate::primitives::nn::rms_norm_unscaled(&raw, self.cfg.rms_norm_eps)?;
             let policy = MlxExecPolicy::new();
             policy
                 .materialize_all([&cos, &sin, &h])
