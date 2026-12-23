@@ -307,13 +307,20 @@ impl Variant {
     }
 }
 
-/// Weightless routing check. Only the full validation can attest the bytes.
+/// Check PEFT routing without opening the base. Inspect the declared tensor
+/// geometry even for dynamic adapters. Hash the factors only for an explicit
+/// content pin or the exact small QAD reference required by the package.
 pub fn probe_adapter(spec: &LlmAdapterSpec, variant: Variant) -> Result<()> {
-    let (_, _, cfg, _) = adapter_metadata(&variant, variant.build()?.digest("config.json")?, spec)?;
-    variant.declared_targets(&cfg)?;
-    if let Some(expected) = spec.expected_digest.as_deref() {
-        let digest = normalize_sha256_ref(expected, "expected_digest")?;
-        if variant.origin() != Tier::Bf16 && digest != variant.reference_adapter()? {
+    let base_config = variant.build()?.digest("config.json")?;
+    if variant.origin() == Tier::Bf16 && spec.expected_digest.is_none() {
+        let (_, path, cfg, _) = adapter_metadata(&variant, base_config, spec)?;
+        let header = inspect_header(&path, true)?;
+        resolve_projections(&variant, &cfg, &header)?;
+    } else {
+        let adapter = resolve_adapter(spec, variant, base_config, None)?;
+        if variant.origin() != Tier::Bf16
+            && adapter.identity.adapter_digest != variant.reference_adapter()?
+        {
             return Err(Error::Unsupported(
                 "unqualified Glimmer QAD adapter digest".into(),
             ));

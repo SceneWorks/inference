@@ -256,11 +256,36 @@ fn parse(raw: &str) -> Option<Vec<Key>> {
         }
     }
     let rows: Vec<Row> = serde_json::from_value(doc.get_mut("qualifications")?.take()).ok()?;
+    // The release checker replays a native proof per arithmetic mode,
+    // memory per loaded weight set, and components per exact combination.
+    // Reusing a paired receipt for both components is valid only on that row.
+    #[derive(PartialEq)]
+    enum Scope {
+        Native(DecodeBackend, Mode),
+        Memory(DecodeBackend, Variant, bool, bool),
+        Combination(Key),
+    }
+    let mut artifacts = std::collections::HashMap::new();
     let mut keys = Vec::new();
-    for row in rows {
+    for row in &rows {
         let key = row.key()?;
         if keys.contains(&key) {
             return None;
+        }
+        for (kind, link) in &row.proofs {
+            let scope = match kind.as_str() {
+                "native" => Scope::Native(key.backend, key.mode),
+                "memory" => Scope::Memory(key.backend, row.build, key.draft, key.adapter),
+                _ => Scope::Combination(key),
+            };
+            let id = link["artifact_id"].as_i64()?;
+            if artifacts
+                .get(&id)
+                .is_some_and(|(prior, data)| prior != &scope || *data != link)
+            {
+                return None;
+            }
+            artifacts.insert(id, (scope, link));
         }
         keys.push(key);
     }

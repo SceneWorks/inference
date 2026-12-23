@@ -91,10 +91,7 @@ fn three_exact_peft_sources_and_qad_admission_are_distinct() {
             .with_expected_base_model(variant.origin().repository());
         probe_adapter(&spec, variant).unwrap();
         let alternate = spec.clone().with_expected_digest("a".repeat(64));
-        assert_eq!(
-            probe_adapter(&alternate, variant).is_ok(),
-            variant == Variant::Bf16
-        );
+        assert!(probe_adapter(&alternate, variant).is_err());
         let adapter = resolve_adapter(&spec, variant, sha, None).unwrap();
         assert!(digests.insert(adapter.identity.adapter_digest.clone()));
         assert!(tensors.insert(adapter.identity.weights_sha256.clone()));
@@ -741,4 +738,35 @@ fn glimmer_training_checkpoint_matches_python_and_resumes_only_committed_exports
         read_and_validate_resume(&resume, &job),
         Err(TrainingContractError::IncompleteCheckpoint { .. })
     ));
+}
+
+#[test]
+fn metadata_probe_rejects_truncated_factors_and_unpinned_qad_substitution() {
+    for (tier, variant) in [
+        ("bf16", Variant::Bf16),
+        ("int4", Variant::Int4),
+        ("nvfp4", Variant::Nvfp4),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::copy(
+            fixture(tier).join("adapter_config.json"),
+            tmp.path().join("adapter_config.json"),
+        )
+        .unwrap();
+        let path = tmp.path().join("adapter_model.safetensors");
+        let spec = LlmAdapterSpec::from_source(tmp.path().display().to_string());
+        let mut bytes = fs::read(fixture(tier).join("adapter_model.safetensors")).unwrap();
+        for data in [b"junk".as_slice(), &bytes[..bytes.len() - 1]] {
+            fs::write(&path, data).unwrap();
+            assert!(probe_adapter(&spec, variant).is_err());
+        }
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            probe_adapter(&spec, variant).is_ok(),
+            variant == Variant::Bf16
+        );
+        let pinned = spec.with_expected_digest(variant.reference_adapter().unwrap());
+        assert!(probe_adapter(&pinned, variant).is_err());
+    }
 }

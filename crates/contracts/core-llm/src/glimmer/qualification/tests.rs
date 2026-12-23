@@ -71,9 +71,18 @@ fn release_combinations_are_exact_and_non_transitive() {
             }
         }
     }
+    let mut id = 100;
+    for r in &mut rows {
+        for link in r["proofs"].as_object_mut().unwrap().values_mut() {
+            id += 1;
+            link["artifact_id"] = json!(id);
+        }
+    }
     assert_eq!(parse(&inventory(rows).to_string()).unwrap().len(), 56);
     let draft = row("mlx", Variant::MlxQ8, "native-bf16kv", true, false);
     let adapter = row("mlx", Variant::MlxQ8, "native-bf16kv", false, true);
+    let mut draft = draft;
+    draft["proofs"]["draft"]["artifact_id"] = json!(40);
     let keys = parse(&inventory(vec![draft, adapter]).to_string()).unwrap();
     assert!(!keys.contains(&Key {
         backend: DecodeBackend::Mlx,
@@ -162,4 +171,26 @@ fn embedded_qualification_and_proof_build_are_distinct() {
             }
         }
     }
+}
+
+#[test]
+fn artifact_reuse_matches_exact_release_scope() {
+    let plain = row("mlx", Variant::Bf16, "native-bf16kv", false, false);
+    let other = row("candle-cuda", Variant::Bf16, "native-bf16kv", false, false);
+    assert!(parse(&inventory(vec![plain.clone(), other]).to_string()).is_none());
+    let mut paired = row("mlx", Variant::Bf16, "native-bf16kv", true, true);
+    paired["proofs"]["draft"] = paired["proofs"]["adapter"].clone();
+    let separate = row("mlx", Variant::Bf16, "native-bf16kv", false, true);
+    assert!(parse(&inventory(vec![plain.clone(), paired.clone()]).to_string()).is_some());
+    assert!(parse(&inventory(vec![separate, paired]).to_string()).is_none());
+    let mut a = row("mlx", Variant::Int4, "w4a16-bf16kv", false, false);
+    let mut b = row("mlx", Variant::Int4, "w4a8-q4kv", false, false);
+    let mut memory = plain["proofs"]["native"].clone();
+    memory["artifact_id"] = json!(101);
+    a["proofs"]["memory"] = memory.clone();
+    b["proofs"]["memory"] = memory;
+    b["proofs"]["native"]["artifact_id"] = json!(102);
+    assert!(parse(&inventory(vec![a.clone(), b.clone()]).to_string()).is_some());
+    b["proofs"]["memory"]["receipt_sha256"] = json!("a".repeat(64));
+    assert!(parse(&inventory(vec![a, b]).to_string()).is_none());
 }
