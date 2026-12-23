@@ -223,17 +223,33 @@ fn adapter_required_bytes(
     };
     // Two payloads cover original factors plus derived arrays while materializing,
     // including the contiguous B bank gathered by each routed Qwen4 projection.
-    let tensor_bytes = validated
-        .identity
-        .adapter_weight_bytes
-        .checked_mul(2)
-        .ok_or_else(overflow)?;
-    let rounding = u64::try_from(validated.identity.tensor_count)
+    adapter_resident_bytes(
+        validated.identity.adapter_weight_bytes,
+        validated.identity.tensor_count,
+    )?
+    .checked_mul(2)
+    .ok_or_else(overflow)
+}
+
+/// Live factor storage including one allocator page per tensor.
+pub(crate) fn adapter_resident_bytes(bytes: u64, tensors: usize) -> Result<u64> {
+    let rounding = u64::try_from(tensors)
         .map_err(|_| overflow())?
-        .checked_mul(2)
-        .and_then(|count| count.checked_mul(ALLOCATION_ROUNDING))
+        .checked_mul(ALLOCATION_ROUNDING)
         .ok_or_else(overflow)?;
-    tensor_bytes.checked_add(rounding).ok_or_else(overflow)
+    bytes.checked_add(rounding).ok_or_else(overflow)
+}
+
+/// FP32 upper bound for a PEFT input cast, rank activation, projection,
+/// scaled residual and promoted sum at one logical projection.
+pub(crate) fn adapter_row_bytes<P>(
+    target: &core_llm::adapter::ResolvedLoraProjection<P>,
+) -> Option<u64> {
+    let row = target
+        .in_features
+        .checked_add(target.rank as usize)?
+        .checked_add(target.out_features.checked_mul(3)?)?;
+    u64::try_from(row.checked_mul(4)?).ok()
 }
 
 /// Everything [`required_bytes`] reads from a safetensors snapshot — header-only: its

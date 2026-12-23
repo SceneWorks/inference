@@ -379,6 +379,8 @@ pub struct CausalLm {
     /// The identity of the weight files this decoder was loaded from ([`Self::with_weights_identity`];
     /// empty when the caller named none).
     weights_identity: String,
+    // Keep the seal through lazy materialization even after the source map drops.
+    glimmer_adapter: Option<Box<(String, core_llm::adapter::glimmer::Base)>>,
     /// Gemma scales token embeddings by √hidden; `None` ⇒ no scaling.
     embed_scale: Option<f32>,
     /// Gemma-2 final-logit soft-cap; `None` ⇒ no cap.
@@ -757,7 +759,16 @@ impl CausalLm {
 
     /// Evaluate every parameter group currently resident in this decoder.
     pub fn materialize_weights(&self) -> Result<()> {
-        crate::primitives::weights::eval_groups(&self.param_groups())
+        let check_source = || {
+            if let Some((_, base)) = self.glimmer_adapter.as_deref() {
+                base.ensure_unchanged()
+                    .map_err(|e| Error::Config(e.to_string()))?;
+            }
+            Ok(())
+        };
+        check_source()?;
+        crate::primitives::weights::eval_groups(&self.param_groups())?;
+        check_source()
     }
 
     /// Whether a forward's activations are wider than its weights: a Gemma GeGLU whose role the
@@ -872,6 +883,21 @@ impl CausalLm {
             .resolve_num_layers(cfg.num_layers)
             .map_err(|e| Error::Config(e.to_string()))?;
 
+        if let Some(factors) = w.glimmer_lora.as_ref() {
+            factors.ensure_unchanged()?;
+            if cfg.architecture != Architecture::Glimmer
+                || num_layers_to_load != glimmer::NUM_LAYERS
+                || !prefix.is_empty()
+                || options != &EncoderLoadOptions::full()
+                || quant.is_some()
+                || weight_dtype != Dtype::Bfloat16
+                || compute_dtype != Dtype::Bfloat16
+                || w.has_peft_bindings()
+                || stream_source.as_ref().map(|(source, _)| source) != factors.source()
+            {
+                return Err(Error::Unsupported("Glimmer adapter requires the matching full frozen decoder and sealed layer source".into()));
+            }
+        }
         let bindings_before = w.native_bindings();
         let layout = resolve_checkpoint_layout(w, prefix, &cfg, options);
         let upcast_projections = compute_dtype != weight_dtype;
@@ -985,13 +1011,14 @@ impl CausalLm {
             }
         };
 
-        let plan = LayerPlan::new(
+        let mut plan = LayerPlan::new(
             &cfg,
             layout.layers_root,
             weight_dtype,
             compute_dtype,
             upcast_projections,
         );
+        plan.glimmer_lora = w.glimmer_lora.clone();
         let (stack, sequential_native_projections) = match stream_source {
             None => {
                 let mut layers = Vec::with_capacity(num_layers_to_load);
@@ -1045,6 +1072,10 @@ impl CausalLm {
                 || sequential_native_projections,
             load_quant: quant,
             weights_identity: String::new(),
+            glimmer_adapter: w
+                .glimmer_lora
+                .as_ref()
+                .map(|f| Box::new((f.bank.cache_identity(), f.base.clone()))),
             embed_scale: gemma.then(|| (cfg.hidden_size as f32).sqrt()),
             final_softcap: cfg.final_logit_softcap,
             compute_dtype,
@@ -1187,6 +1218,11 @@ impl CausalLm {
         quantize_embeddings: bool,
         cast_embed_to_bf16: bool,
     ) -> Result<()> {
+        if self.glimmer_adapter.is_some() {
+            return Err(Error::Unsupported(
+                "cannot requantize a sealed Glimmer adapter base".into(),
+            ));
+        }
         if quantize_embeddings {
             let scale_dtype = if cast_embed_to_bf16 {
                 Dtype::Bfloat16
@@ -1505,6 +1541,9 @@ impl CausalLm {
             self.load_quant,
             self.weights_identity
         );
+        if let Some((identity, _)) = self.glimmer_adapter.as_deref() {
+            described.push_str(&format!("|glimmer_lora={identity}"));
+        }
         // Preserve the exact legacy fingerprint when the frequency values are F32.
         if let Some(storage) = self.training_frequency_storage {
             if storage != Dtype::Float32 {
@@ -5249,6 +5288,7 @@ fn join(prefix: &str, suffix: &str) -> String {
 /// before, and a streamed layer replays the identical `quant`, so the two are byte-identical —
 /// the property `residency`'s parity test pins.
 pub(crate) struct LayerPlan {
+    glimmer_lora: Option<Box<crate::primitives::glimmer_lora::Factors>>,
     weight_dtype: Dtype,
     compute_dtype: Dtype,
     upcast: bool,
@@ -5288,6 +5328,7 @@ impl LayerPlan {
             }
         }
         Self {
+            glimmer_lora: None,
             weight_dtype,
             compute_dtype,
             upcast,
@@ -5302,6 +5343,27 @@ impl LayerPlan {
             kv_shared_from,
             kv_store_at,
         }
+    }
+
+    pub(crate) fn check_adapter_source(&self) -> Result<()> {
+        if let Some(factors) = &self.glimmer_lora {
+            factors.ensure_unchanged()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_adapter_shards(
+        &self,
+        plan: &crate::residency::ShardPlan,
+        i: usize,
+    ) -> Result<()> {
+        if let Some(factors) = &self.glimmer_lora {
+            crate::primitives::glimmer_lora::check_shards(
+                factors.base.seals(),
+                plan.shards_for_layer(i)?,
+            )?;
+        }
+        Ok(())
     }
 
     /// Build decoder layer `i` out of `w`.
@@ -5348,13 +5410,22 @@ impl LayerPlan {
         // loaded from `weight`/`scales`/`biases` as-is (inferring `(bits, group_size)` from tensor
         // shapes whenever `config.json` omits `quantization`). Otherwise the dense weight is loaded
         // in `weight_dtype` (and quantized on the fly if `quantize_on_load` is `Some`).
+        let bindings = self
+            .glimmer_lora
+            .as_ref()
+            .map(|f| f.bank.for_layer(i))
+            .transpose()?;
+        let bind = |projection: Projection, key: &str| match &bindings {
+            Some(layer) => layer.bind(key, projection),
+            None => projection.with_source_peft_lora(w, key),
+        };
         let load_proj_opt = |key: &str,
                              bias: Option<Array>,
                              expected_in_dim: Option<i32>,
                              quantize_on_load: Option<QuantSpec>|
          -> Result<Projection> {
             if let Some(native) = Projection::native(w, key, bias.is_some())? {
-                return native.with_source_peft_lora(w, key);
+                return bind(native, key);
             }
             let base = key.strip_suffix(".weight").unwrap_or(key);
             let scales_key = format!("{base}.scales");
@@ -5386,7 +5457,7 @@ impl LayerPlan {
                     quantize_on_load,
                 )?
             };
-            projection.with_source_peft_lora(w, key)
+            bind(projection, key)
         };
         let load_proj =
             |key: &str, bias: Option<Array>, expected_in_dim: Option<i32>| -> Result<Projection> {
@@ -5740,6 +5811,9 @@ impl LayerPlan {
             .then(|| req_compute(scalar_key))
             .transpose()?;
 
+        if let Some(layer) = bindings {
+            layer.finish()?;
+        }
         Ok(LlamaLayer {
             input_ln: norm_w(lp("input_layernorm.weight"))?,
             post_ln: norm_w(lp(&format!("{post_attn_key}.weight")))?,

@@ -860,7 +860,10 @@ impl SequentialStack {
 
     /// Open a fresh [`PassView`] for `layers_executed` layers (capped at `max_layers`).
     pub(crate) fn open_pass(&self, layers_executed: usize) -> Result<PassView<'_>> {
-        PassView::open(&self.shard_plan, layers_executed.min(self.max_layers))
+        self.plan.check_adapter_source()?;
+        let pass = PassView::open(&self.shard_plan, layers_executed.min(self.max_layers))?;
+        self.plan.check_adapter_source()?;
+        Ok(pass)
     }
 
     /// Materialize layer `i` through `pass`, run it over `h`, drop the layer, and drain its tensors.
@@ -878,12 +881,15 @@ impl SequentialStack {
         shared: &mut SharedKv,
         flush_window: bool,
     ) -> Result<Array> {
+        self.plan.check_adapter_shards(&self.shard_plan, i)?;
         pass.run_layer(
             i,
             &self.observation,
             flush_window,
             |view| self.plan.load(view, cfg, self.quant, i),
             |layer| {
+                // PassView has now materialized and verified this physical layer.
+                self.plan.check_adapter_shards(&self.shard_plan, i)?;
                 let out = layer.forward(h, ropes, mask, narrowing, cache, i, shared)?;
                 let carry = vec![out.clone()];
                 Ok((out, carry))
@@ -903,12 +909,15 @@ impl SequentialStack {
         caches: &mut [&mut dyn KvCache],
         flush_window: bool,
     ) -> Result<Array> {
+        self.plan.check_adapter_shards(&self.shard_plan, i)?;
         pass.run_layer(
             i,
             &self.observation,
             flush_window,
             |view| self.plan.load(view, cfg, self.quant, i),
             |layer| {
+                // PassView has now materialized and verified this physical layer.
+                self.plan.check_adapter_shards(&self.shard_plan, i)?;
                 let out = layer.forward_per_seq(h, ropes, caches, i)?;
                 let carry = vec![out.clone()];
                 Ok((out, carry))
@@ -919,8 +928,11 @@ impl SequentialStack {
     /// Open a fresh lazy view of the source covering only layers `0..layers_executed` (capped at
     /// `max_layers`). Called once per stack pass.
     pub(crate) fn open_for(&self, layers_executed: usize) -> Result<Weights> {
+        self.plan.check_adapter_source()?;
         let limit = layers_executed.min(self.max_layers);
-        self.shard_plan.open_for_layers(limit)
+        let view = self.shard_plan.open_for_layers(limit)?;
+        self.plan.check_adapter_source()?;
+        Ok(view)
     }
 
     /// Materialize layer `i` out of `view`, run it over `h`, drop the layer, and drain the view of
@@ -941,11 +953,13 @@ impl SequentialStack {
         flush_window: bool,
     ) -> Result<Array> {
         let out = {
+            self.plan.check_adapter_shards(&self.shard_plan, i)?;
             let layer = self.plan.load(view, cfg, self.quant, i)?;
             // Hazard 3 (sc-22414): the layer's buffers are freshly loaded on every pass, and the
             // GPU's view of a fresh buffer can lag the CPU's. Force them resident and hold until
             // the GPU reads the same bytes before the forward consumes them.
             view.verify_accessed_gpu_view()?;
+            self.plan.check_adapter_shards(&self.shard_plan, i)?;
             self.observation.record_layer();
             let out = layer.forward(h, ropes, mask, narrowing, cache, i, shared)?;
             if flush_window {

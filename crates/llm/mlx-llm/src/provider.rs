@@ -72,6 +72,7 @@ use mlx_rs::ops::concatenate_axis;
 use mlx_rs::{Array, Dtype};
 
 pub(crate) mod glimmer;
+pub use glimmer::GlimmerLoraPlan;
 #[cfg(test)]
 mod glimmer_proof;
 #[cfg(feature = "model-inference-proof")]
@@ -2972,22 +2973,20 @@ impl LlamaProvider {
         } else {
             None
         };
-        let mut weights = if let Some(source) = stream_source.as_ref() {
+        let mut weights = if let Some(shards) = glimmer_shards {
+            glimmer::open_weights(&shards, stream_source.as_ref(), stage_glimmer)?
+        } else if let Some(source) = stream_source.as_ref() {
             let vision_prefix = staged_layout.prefix();
             let skip_vision = staged_vision.is_some();
             let mut w = source
                 .open_non_layer_excluding(|name| {
-                    (skip_vision && is_vision_tensor_for(name, vision_prefix))
-                        || (stage_glimmer && glimmer::is_vision(name))
+                    skip_vision && is_vision_tensor_for(name, vision_prefix)
                 })
                 .map_err(to_core)?;
             if is_qwen4 {
                 w.lookup_dir = Some(dir.to_path_buf());
             }
             w
-        } else if let Some(shards) = glimmer_shards {
-            Weights::from_selected_shards(&shards, |key| !stage_glimmer || !glimmer::is_vision(key))
-                .map_err(to_core)?
         } else if staged_vision.is_some() {
             let prefix = staged_layout.prefix();
             Weights::from_configured_dir_without(dir, &cfg_value, |name| {
