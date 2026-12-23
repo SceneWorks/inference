@@ -14,6 +14,7 @@ import yaml
 from scripts.ci import glimmer_quant_native as ctrl
 from scripts.ci import glimmer_quant_reference_formats as formats
 from scripts.ci import glimmer_quant_reference as oracle
+from scripts.ci import glimmer_quant_history as history
 from scripts.check_model_inference_policy import automatic_jobs
 from scripts.media_campaign_supervisor import canonical, load_policy, runtime_guarded_admission
 
@@ -113,7 +114,7 @@ class NativeQuantTests(unittest.TestCase):
         model = formats.pinned_model(self.request['build'], self.manifest)
         with mock.patch.object(ctrl.native,'repository_identity',return_value=source), \
                 mock.patch.object(ctrl.bf16,'verify_ancestry') as bf16, \
-                mock.patch.object(ctrl.history,'verify_ancestry',return_value={'receipt':'f'*64}) as ancestry, \
+                mock.patch.object(history,'verify_ancestry',return_value={'receipt':'f'*64}) as ancestry, \
                 mock.patch.object(ctrl.oracle,'closure',return_value=({'receipt':'f'*64},model)), \
                 mock.patch.object(ctrl.oracle,'stage') as stage:
             # Isolated controller branch intentionally gets backend test functions only when merged.
@@ -124,7 +125,7 @@ class NativeQuantTests(unittest.TestCase):
             self.assertEqual(result['model'],model)
             self.assertEqual(result['staged_model'],model)
             self.assertEqual(result['native_files'][ctrl.snapshots.SUPPLEMENT],ctrl.snapshots.SUPPLEMENT_SHA256)
-            self.assertEqual(result['native_files'][ctrl.history.SCRIPT],ctrl.digest(ctrl.ROOT / ctrl.history.SCRIPT))
+            self.assertEqual(result['native_files'][ctrl.artifact.HISTORY],ctrl.digest(ctrl.ROOT / ctrl.artifact.HISTORY))
             self.assertEqual(result['policy'],ctrl.MLX_POLICY)
         for name in ('torch','numpy','safetensors','mlx'):
             self.assertNotIn(name,sys.modules)
@@ -283,7 +284,6 @@ class NativeQuantTests(unittest.TestCase):
             stage.assert_not_called()
 
     def test_historical_reference_accepts_only_the_reviewed_pair(self):
-        history = ctrl.history
         build, mode = "mlx_q8", "native-bf16kv"
         ref = dict(source_sha=history.SOURCE, run_id=51236009369, run_attempt=1)
         current = {name: "a"*64 for name in history.CHANGED}
@@ -316,6 +316,14 @@ class NativeQuantTests(unittest.TestCase):
             diff.return_value = delta + "\n" + oracle.SCRIPT
             with self.assertRaisesRegex(ValueError, "source change"):
                 history.verify_ancestry(ref, build, mode, self.source, current)
+
+    def test_reference_history_is_bound_by_consumers_only(self):
+        from scripts.ci import glimmer_adapter_reference as adapter
+        self.assertIn(ctrl.artifact.HISTORY, adapter.CLOSURE)
+        self.assertNotIn(ctrl.artifact.HISTORY, oracle.CLOSURE)
+        script = ("import sys; sys.modules['scripts.ci.glimmer_quant_history'] = None; "
+                  "from scripts.ci import glimmer_quant_native, glimmer_quant_reference, glimmer_quant_reference_artifact")
+        subprocess.run([sys.executable, "-B", "-c", script], cwd=ctrl.ROOT, check=True)
 
     def test_native_loaded_shards_are_exact_not_just_reader_count(self):
         document=self.document()

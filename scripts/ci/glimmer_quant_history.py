@@ -6,7 +6,6 @@ import subprocess
 
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_formats as formats
 
-SCRIPT = "scripts/ci/glimmer_quant_history.py"
 SOURCE = "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
 # These exact successful run attempts used the same BF16 reference and the
 # unchanged builds below. Never admit the failed Candle v1 fidelity result.

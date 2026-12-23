@@ -18,7 +18,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_quant_history as history
+from scripts.ci import glimmer_model_snapshot as snapshots
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
 from scripts.ci import model_inference_proofs as native
@@ -145,6 +145,8 @@ def require_caller(env, request, source):
 
 
 def verify_reference_ancestry(request, source):
+    # Training and memory reuse this module's guards without consuming an oracle.
+    from scripts.ci import glimmer_quant_history as history
     bf16.verify_ancestry(request['bf16_reference']['source_sha'], source)
     files, model = oracle.closure(request['build'])
     return history.verify_ancestry(request['quant_reference'], request['build'], request['mode'], source, files), model
@@ -160,7 +162,7 @@ def plan_for_source(request, source):
     proof, policy = exact_request(request, expected)
     reference_files, model = verify_reference_ancestry(request, expected)
     route = caller_fragment((ROOT / CALLER).read_text(encoding='utf-8'))
-    paths = (SCRIPT, WORKFLOW, REGISTRY, history.SCRIPT, snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py',
+    paths = (SCRIPT, WORKFLOW, REGISTRY, artifact.HISTORY, snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py',
              proof['source'], 'crates/llm/test-support/glimmer_quant_native.rs',
              'crates/llm/test-support/glimmer_reference.rs', 'scripts/ci/model-input-readers.json',
              'scripts/ci/model_proof_inputs.py', 'rust-toolchain.toml', 'Cargo.lock')

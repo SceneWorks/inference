@@ -29,7 +29,7 @@ WORKFLOW = f".github/workflows/{SELECTION}.yml"
 CHILD = "scripts/ci/glimmer_adapter_reference_model.py"
 SCRIPT = "scripts/ci/glimmer_adapter_reference.py"
 CLOSURE = [WORKFLOW, CHILD, SCRIPT, "scripts/ci/glimmer_adapter_reference_formats.py", "scripts/ci/glimmer_adapter_reference_artifact.py",
-           "scripts/tests/test_glimmer_adapter_reference.py", oracle.DATA+"adapter_reference.md", history.SCRIPT, *oracle.CLOSURE]
+           "scripts/tests/test_glimmer_adapter_reference.py", oracle.DATA+"adapter_reference.md", quant_artifact.HISTORY, *oracle.CLOSURE]
 POLICY_IDS = {"glimmer-adapter-reference-gpu0-v1": oracle.POLICY_ID, "glimmer-adapter-reference-gpu1-v1": oracle.GPU1_POLICY_ID}
 FIELDS = {"selection", "source_sha", "policy", "build", "mode", "adapter_origin", "adapter_digest", "download_missing",
           "bf16_reference", "base_reference", "adapted_bf16_reference"}

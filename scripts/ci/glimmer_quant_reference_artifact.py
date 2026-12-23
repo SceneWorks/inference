@@ -17,6 +17,7 @@ from scripts.ci import glimmer_quant_reference_formats as fmt
 from scripts.ci import glimmer_reference_artifact as bf16_artifact
 
 MAX_BYTES = 192 * 1024**2
+HISTORY = "scripts/ci/glimmer_quant_history.py"
 SCHEMA = "glimmer-quant-reference-v1"
 METRICS = ("max_abs", "rmse", "cosine_distance")
 
