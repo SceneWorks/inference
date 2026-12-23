@@ -37,6 +37,7 @@ PRECISIONS = ("primary", "shadow")
 ARMS = ("residual-writers", "attention-down", "gate-up-only")
 Q8_IDENTITY = ("SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v2", "e3bad25f4329cdedd02ab6c79bff30987279315f", 33_564_436_480)
 MAX_BYTES = 192 * 1024**2
+MAX_REPORT_BYTES = 16 * 1024**2
 # The pinned CUBLAS_WORKSPACE_CONFIG permits persistent CUDA allocator workspaces.
 # This residual bound is independent of the unchanged external GPU/host caps.
 RELEASE_WORKSPACE_BYTES = 64 * 1024**2
@@ -203,7 +204,8 @@ def verify_execution(document, device, supervision):
     uuid = policy["cudaDeviceUuid"]
     claim, process = supervision["device_claim"], supervision["process"]
     owned = process["owned_completion"]
-    if (claim["device_uuid"] != uuid or claim["physical_index"] != REGISTERED_CUDA_CARDS[uuid]
+    if (claim["device_uuid"] != uuid or type(claim["physical_index"]) is not int
+            or claim["physical_index"] != REGISTERED_CUDA_CARDS[uuid]
             or claim["lease_released"] is not True or claim["post_execution_verified"] is not True
             or not shared_owned_completion(claim) or claim["owned_execution_completion"] != owned
             or owned["scope"] != "supervisor-owned-windows-job" or owned["root_pid"] != process["pid"]
@@ -217,39 +219,94 @@ def verify_execution(document, device, supervision):
             or process["host_free_at_launch"] != admission["hostAvailableBytes"]
             or process["gpu_free_at_launch"] != admission["gpuAvailableBytes"]):
         raise ValueError("diagnostic lacks bounded host admission")
-    if not any(s.get("phase") == "process-sample" and type(s.get("peak_bytes")) is int
-               and 0 <= s["peak_bytes"] <= process["peak_host_bytes"] for s in process["samples"]):
+    host_samples = [s for s in process["samples"] if s.get("phase") == "process-sample"]
+    if (not host_samples or any(type(s.get("peak_bytes")) is not int
+                                or not 0 <= s["peak_bytes"] <= process["peak_host_bytes"] for s in host_samples)):
         raise ValueError("diagnostic lacks actual process memory samples")
     gpu_peak = process["peak_gpu_bytes"]
     global_samples = [s for s in process["samples"] if s.get("phase") == "cuda-global-used-upper-bound-sample"]
     if ((gpu_peak is None and not global_samples) or (gpu_peak is not None and (type(gpu_peak) is not int or not 0 < gpu_peak <= policy["childGpuCapBytes"]))
-            or any(s["cudaDeviceUuid"] != uuid or s["gpuFreeBytes"] < policy["gpuFreeReserveBytes"]
-                   or not 0 <= s["childGlobalUsedGrowthBytes"] <= policy["childGpuCapBytes"] for s in global_samples)):
+            or any(s["cudaDeviceUuid"] != uuid or type(s["gpuFreeBytes"]) is not int
+                   or s["gpuFreeBytes"] < policy["gpuFreeReserveBytes"]
+                   or type(s["childGlobalUsedGrowthBytes"]) is not int
+                   or not 0 <= s["childGlobalUsedGrowthBytes"] <= policy["childGpuCapBytes"]
+                   or type(s["globalUsedUpperBoundBytes"]) is not int or s["globalUsedUpperBoundBytes"] < 0
+                   for s in global_samples)):
         raise ValueError("diagnostic lacks bounded selected-device measurements")
     if ((device["uuid"], device["ordinal"], device["visible"], device["torch"], device["allocator"]) != (uuid, 0, 1, "2.11.0+cu130", "native")
-            or device["tf32"] is not False or not isinstance(device["cuda"], str) or not device["cuda"]
+            or device["tf32"] is not False or device["deterministic_algorithms"] is not True
+            or device["bf16_reduced_precision_reduction"] is not False
+            or not isinstance(device["cuda"], str) or not device["cuda"]
+            or not isinstance(device["name"], str) or not device["name"]
+            or not isinstance(device["compute_capability"], list) or len(device["compute_capability"]) != 2
+            or any(type(n) is not int or n < 0 for n in device["compute_capability"])
             or any(type(device[key]) is not int for key in ("ordinal", "visible", "peak_allocated_bytes", "peak_reserved_bytes", "total_bytes", "adapter_tensor_count", "adapter_live_bytes", "idle_allocated"))):
         raise ValueError("diagnostic used the wrong CUDA device or Torch")
     if (not 0 < device["peak_allocated_bytes"] <= device["peak_reserved_bytes"] <= min(device["total_bytes"], policy["childGpuCapBytes"])
             or device["adapter_tensor_count"] != document["adapter"]["tensor_count"]
             or device["adapter_live_bytes"] != document["adapter"]["live_tensor_bytes"]
-            or device["passes"] != {"bf16": 8, "q8": 8, "retained": 8}):
+            or device["passes"] != {"bf16": 8, "q8": 8, "retained": 8}
+            or set(device["stages"]) != {"bf16", "q8"}):
         raise ValueError("diagnostic allocator, factor or execution count differs")
     for name, model in (("bf16", document["bf16_model"]), ("q8", document["model"])):
         stage = device["stages"][name]
-        if ((stage["tensor_count"], stage["live_bytes"]) != (model["tensor_count"], model["live_tensor_bytes"])
+        if (set(stage) != {"tensor_count", "live_bytes", "allocated", "peak_allocated_bytes", "peak_reserved_bytes", "after_release"}
+                or any(type(v) is not int for v in stage.values())
+                or (stage["tensor_count"], stage["live_bytes"]) != (model["tensor_count"], model["live_tensor_bytes"])
                 or not stage["live_bytes"] + device["adapter_live_bytes"] <= stage["allocated"] <= stage["peak_allocated_bytes"]
                 <= stage["peak_reserved_bytes"] <= device["peak_reserved_bytes"]
                 or not 0 <= stage["after_release"] <= device["idle_allocated"] + RELEASE_WORKSPACE_BYTES):
             raise ValueError("diagnostic did not load and serially release exactly one full checkpoint")
     retained_peak = device["retained_peak"]
-    if (not device["stages"]["q8"]["allocated"] <= retained_peak["peak_allocated_bytes"] <= retained_peak["peak_reserved_bytes"] <= device["peak_reserved_bytes"]
+    if (set(retained_peak) != {"peak_allocated_bytes", "peak_reserved_bytes"}
+            or any(type(v) is not int for v in retained_peak.values())
+            or not device["stages"]["q8"]["allocated"] <= retained_peak["peak_allocated_bytes"] <= retained_peak["peak_reserved_bytes"] <= device["peak_reserved_bytes"]
             or any(device[key] != max(stage[key] for stage in (*device["stages"].values(), retained_peak))
                    for key in ("peak_allocated_bytes", "peak_reserved_bytes"))):
         raise ValueError("diagnostic phase peak measurements are inconsistent")
     text_retained = sorted(key for key in document["retained_tensors"] if key.startswith(fmt.LANGUAGE) or key in ("lm_head.weight", "model.language_model.embed_tokens.weight"))
     if device["retained_text_tensors"] != text_retained:
         raise ValueError("diagnostic did not observe the whole predeclared decoder family")
+
+
+def diagnostic_record(document, run, attempt, rows, bf16_root, q8_root, adapted_root, supervision):
+    """Generate the same nonqualifying record during production and offline replay."""
+    hashes = verify_rows(rows)
+    device = quant_artifact.read_json(rows/"device.json")
+    verify_execution(document, device, supervision)
+    references = adapted_artifact.reference_bindings(ordinary_request(document["request"]), q8_root, bf16_root, adapted_root)
+    return dict(schema=SCHEMA, accepted=False, run_id=run, run_attempt=attempt, plan=document,
+                references=references, device=device, supervision=supervision, row_sha256=hashes,
+                baseline_replay=baseline_replay(rows, bf16_root, q8_root, adapted_root), comparisons=comparisons(rows))
+
+
+def verify_directory(root, request, source, run, attempt, bf16_root, q8_root, adapted_root):
+    """Replay a downloaded diagnostic against the exact dispatch and authenticated references.
+
+    The raw rows are never a qualifying reference. The caller supplies the producing
+    source checkout, dispatch request, run/attempt and independently verified roots.
+    """
+    if (type(run) is not int or type(attempt) is not int or min(run, attempt) < 1
+            or linked(root) or not root.is_dir()):
+        raise ValueError("invalid diagnostic artifact coordinate or directory")
+    rows, path = root/"rows", root/"diagnostic.json"
+    if (set(root.iterdir()) != {rows, path} or linked(rows) or not rows.is_dir() or linked(path)
+            or not path.is_file() or path.stat().st_nlink != 1 or not 0 < path.stat().st_size <= MAX_REPORT_BYTES):
+        raise ValueError("unexpected diagnostic artifact inventory")
+    receipt = quant_artifact.read_json(path)
+    if not isinstance(receipt, dict) or "supervision" not in receipt:
+        raise ValueError("diagnostic receipt lacks guard evidence")
+    document = plan(request, source)
+    recorded = diagnostic_record(document, run, attempt, rows, bf16_root, q8_root, adapted_root, receipt["supervision"])
+    # Preserve all exact metadata (including types and the accepted=false flag).
+    # Recomputed float metrics use only the established cross-host libm allowance.
+    observed = dict(receipt)
+    observed_metrics = observed.pop("comparisons", None)
+    replayed_metrics = recorded.pop("comparisons")
+    if (canonical(observed) != canonical(recorded)
+            or not quant_artifact.equivalent(observed_metrics, replayed_metrics)):
+        raise ValueError("diagnostic receipt differs from complete raw replay")
+    return digest(path)
 
 
 def execute(document):
@@ -283,20 +340,15 @@ def execute(document):
         env.update(PYTORCH_ALLOC_CONF="backend:native", CUBLAS_WORKSPACE_CONFIG=":4096:8", NVIDIA_TF32_OVERRIDE="0")
         command = [sys.executable, "-I", str(ROOT/CHILD), str(plan_path), str(bf16_snapshot), str(q8_snapshot), str(raw)]
         supervision = guarded(command, "candle-cuda", load_policy(work/"policy.json"), work, env, label="diagnostic")
-        hashes = verify_rows(raw)
-        device = quant_artifact.read_json(raw/"device.json")
-        verify_execution(document, device, supervision)
-        replays = baseline_replay(raw, bf16_root, q8_root, adapted_root)
-        results = comparisons(raw)
+        record = diagnostic_record(document, run, attempt, raw, bf16_root, q8_root, adapted_root, supervision)
         hub = runner_hub_cache({}).resolve()
         oracle.verify_source_bytes(bf16_snapshot, document["bf16_model"], hub)
         oracle.verify_source_bytes(q8_snapshot, document["model"], hub)
-        if (adapted_artifact.reference_bindings(converted, q8_root, bf16_root, adapted_root) != refs or plan(request, source) != document):
+        if (record["references"] != refs or plan(request, source) != document):
             raise ValueError("diagnostic source or authenticated references changed during execution")
         raw.rename(out/"rows")
-        write(out/"diagnostic.json", dict(schema=SCHEMA, accepted=False, run_id=run, run_attempt=attempt,
-                                          plan=document, references=refs, device=device, supervision=supervision,
-                                          row_sha256=hashes, baseline_replay=replays, comparisons=results))
+        write(out/"diagnostic.json", record)
+        verify_directory(out, request, source, run, attempt, bf16_root, q8_root, adapted_root)
     except Exception as error:
         failure = out/"unaccepted.json"
         if isinstance(error, SupervisionError):

@@ -1,5 +1,7 @@
 """Pure metadata and family-selection checks; no Torch or model execution."""
 from pathlib import Path
+import copy
+import tempfile
 import unittest
 from unittest import mock
 
@@ -71,7 +73,9 @@ class GlimmerMlxQ8RetentionTests(unittest.TestCase):
                      peak_allocated_bytes=550*1024**2, peak_reserved_bytes=600*1024**2,
                      after_release=idle+diag.RELEASE_WORKSPACE_BYTES)
         peak = {key: stage[key] for key in ("peak_allocated_bytes", "peak_reserved_bytes")}
-        device = dict(uuid=uuid, ordinal=0, visible=1, torch="2.11.0+cu130", cuda="13.0", allocator="native", tf32=False,
+        device = dict(uuid=uuid, ordinal=0, visible=1, name="reviewed CUDA device", compute_capability=[12, 0],
+                      torch="2.11.0+cu130", cuda="13.0", allocator="native", tf32=False,
+                      deterministic_algorithms=True, bf16_reduced_precision_reduction=False,
                       total_bytes=policy["childGpuCapBytes"], adapter_tensor_count=16, adapter_live_bytes=1024,
                       passes={"bf16": 8, "q8": 8, "retained": 8}, idle_allocated=idle,
                       stages={"bf16": dict(stage), "q8": dict(stage)}, retained_peak=peak,
@@ -90,6 +94,72 @@ class GlimmerMlxQ8RetentionTests(unittest.TestCase):
             device["stages"]["bf16"]["after_release"] += 1
             with self.assertRaisesRegex(ValueError, "serially release"):
                 diag.verify_execution(document, device, supervision)
+            device["stages"]["bf16"]["after_release"] -= 1
+            malformed = copy.deepcopy(supervision)
+            malformed["device_claim"]["physical_index"] = False
+            with self.assertRaisesRegex(ValueError, "Windows Job"):
+                diag.verify_execution(document, device, malformed)
+            malformed = copy.deepcopy(supervision)
+            malformed["process"]["samples"].append({"phase": "process-sample", "peak_bytes": -1})
+            with self.assertRaisesRegex(ValueError, "process memory samples"):
+                diag.verify_execution(document, device, malformed)
+            wddm = {"phase": "cuda-global-used-upper-bound-sample", "cudaDeviceUuid": uuid,
+                    "gpuFreeBytes": policy["gpuFreeReserveBytes"], "childGlobalUsedGrowthBytes": 650*1024**2,
+                    "globalUsedUpperBoundBytes": 700*1024**2}
+            supervision["process"]["samples"].append(wddm)
+            supervision["process"]["peak_gpu_bytes"] = None
+            diag.verify_execution(document, device, supervision)
+            for key, invalid in (("cudaDeviceUuid", "wrong"), ("gpuFreeBytes", 0), ("gpuFreeBytes", float(wddm["gpuFreeBytes"])),
+                                 ("childGlobalUsedGrowthBytes", False), ("globalUsedUpperBoundBytes", -1),
+                                 ("globalUsedUpperBoundBytes", 0.0)):
+                with self.subTest(key=key, invalid=invalid):
+                    malformed = copy.deepcopy(supervision)
+                    malformed["process"]["samples"][-1][key] = invalid
+                    with self.assertRaisesRegex(ValueError, "selected-device measurements"):
+                        diag.verify_execution(document, device, malformed)
+            for key, value in (("deterministic_algorithms", False), ("bf16_reduced_precision_reduction", True), ("tf32", True)):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "wrong CUDA device or Torch"):
+                    diag.verify_execution(document, {**device, key: value}, supervision)
+
+    def test_complete_download_replay(self):
+        request = self.request()
+        document = {"request": request, "source": {"revision": "a"*40}}
+        inputs = map(Path, ("bf16", "q8", "adapted"))
+        bf16, q8, adapted = inputs
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = root/"rows"
+            rows.mkdir()
+            raw = rows/"long.tap49.f32le"
+            raw.write_bytes(b"ABCD")
+            diag.write(rows/"device.json", {"uuid": "diagnostic-test"})
+            supervision = {"process": {"test": True}}
+            receipt_path = root/"diagnostic.json"
+            with (mock.patch.object(diag, "plan", return_value=document),
+                  mock.patch.object(diag, "matrix_inventory", return_value={raw: 4}),
+                  mock.patch.object(diag, "verify_execution"),
+                  mock.patch.object(diag.adapted_artifact, "reference_bindings", return_value={"base": "sealed"}),
+                  mock.patch.object(diag, "baseline_replay", return_value={"known-row": True}),
+                  mock.patch.object(diag, "comparisons", return_value={"long": {"tap49": 0.0123456789}})):
+                record = diag.diagnostic_record(document, 123, 1, rows, bf16, q8, adapted, supervision)
+                receipt_path.write_bytes(diag.canonical(record))
+                def replay():
+                    return diag.verify_directory(root, request, "a"*40, 123, 1, bf16, q8, adapted)
+                self.assertEqual(replay(), diag.digest(receipt_path))
+                # Cross-host libm rounding is allowed only for recomputed comparison metrics.
+                receipt_path.write_bytes(diag.canonical({**record, "comparisons": {"long": {"tap49": 0.012345678900001}}}))
+                self.assertEqual(replay(), diag.digest(receipt_path))
+                for changes in ({"accepted": 0}, {"accepted": True}, {"run_id": 124}, {"run_attempt": 2}, {"extra": True},
+                                {"plan": {"wrong": True}}, {"references": {"base": "altered"}}, {"device": {"uuid": "altered"}},
+                                {"row_sha256": {}}, {"baseline_replay": {"known-row": False}},
+                                {"comparisons": {"long": {"tap49": 0.02}}}):
+                    with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "receipt differs"):
+                        receipt_path.write_bytes(diag.canonical({**record, **changes}))
+                        replay()
+                receipt_path.write_bytes(diag.canonical(record))
+                raw.write_bytes(b"WXYZ")
+                with self.assertRaisesRegex(ValueError, "receipt differs"):
+                    replay()
 
     def test_baseline_replay_requires_every_published_digest(self):
         root, bf, q8, adapted = map(Path, ("rows", "bf16", "q8", "adapted"))

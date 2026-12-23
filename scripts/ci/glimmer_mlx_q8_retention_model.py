@@ -159,6 +159,8 @@ def main(plan_path, original, packed, raw):
                                  name=info.name, total_bytes=info.total_memory, torch=str(torch.__version__), cuda=torch.version.cuda,
                                  compute_capability=list(torch.cuda.get_device_capability(quant.DEVICE)), allocator=torch.cuda.get_allocator_backend(),
                                  tf32=torch.backends.cuda.matmul.allow_tf32,
+                                 deterministic_algorithms=torch.are_deterministic_algorithms_enabled(),
+                                 bf16_reduced_precision_reduction=torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
                                  peak_allocated_bytes=max(x["peak_allocated_bytes"] for x in (*stages.values(), retained_peak)),
                                  peak_reserved_bytes=max(x["peak_reserved_bytes"] for x in (*stages.values(), retained_peak)), retained_peak=retained_peak,
                                  adapter_tensor_count=len(factors), adapter_live_bytes=sum(t.numel()*t.element_size() for t in factors.values()),
