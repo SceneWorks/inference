@@ -312,7 +312,7 @@ fn scratch(proof: &NativeProof, name: &str) -> std::fs::File {
 struct DiagnosticArm<'a> {
     proof: &'a NativeProof,
     name: &'a str,
-    chunks: [usize; 6],
+    chunks: &'a [usize],
     output: std::path::PathBuf,
 }
 
@@ -334,10 +334,11 @@ impl TargetProof for DiagnosticArm<'_> {
     fn row(&self, case: &Case, key: &str, values: &[f32]) {
         use std::io::Write;
         assert_eq!(case.name, self.name);
+        let predictors = case.forced_ids.len() + 1;
         let expected = match key {
-            "logits" => 6 * g::VOCAB_SIZE,
+            "logits" => predictors * g::VOCAB_SIZE,
             "projection" if self.name == "image" => 2 * g::HIDDEN_SIZE,
-            "tap1" | "tap13" | "tap25" | "tap37" | "tap49" => 6 * g::HIDDEN_SIZE,
+            "tap1" | "tap13" | "tap25" | "tap37" | "tap49" => predictors * g::HIDDEN_SIZE,
             _ => panic!("unexpected MLX diagnostic matrix"),
         };
         assert_eq!(values.len(), expected);
@@ -381,7 +382,7 @@ fn tool_rope_components(
                 proof,
                 output,
                 name: "tool",
-                chunks: diagnostic::CHUNKS,
+                chunks: &diagnostic::CHUNKS,
             },
             case,
             model,
@@ -415,11 +416,64 @@ fn rms_components(
                 proof,
                 output: output.clone(),
                 name,
-                chunks: [n, 1, 1, 1, 1, 1],
+                chunks: &[n, 1, 1, 1, 1, 1],
             };
             glimmer_rms_diagnostic::run(n, controls, || {
                 observe(&rows, case, model, runtime, prompt)
             });
+        }
+    }
+}
+
+fn q8_components(
+    proof: &NativeProof,
+    tokenizer: &core_llm::Tokenizer,
+    model: &CausalLm,
+    runtime: &glimmer::Runtime,
+) {
+    use crate::models::llama::glimmer_q8_diagnostic;
+    use std::io::Write;
+    const CASES: [(&str, &[usize]); 2] = [
+        ("short", &[156, 1, 1, 1, 1, 1]),
+        ("window", &[2048, 313, 1, 1, 1, 1, 1, 1]),
+    ];
+    let estimate = runtime.admission.unwrap();
+    let extra = proof.plan["q8_control"]["extra_bytes"].as_u64().unwrap();
+    assert_eq!(extra, 1 << 30);
+    assert!(
+        estimate.required_bytes + estimate.working_room_bytes + extra
+            <= proof.plan["policy"]["childFootprintCapBytes"]
+                .as_u64()
+                .unwrap()
+    );
+    for (arm, widened) in [("stock", false), ("wide", true)] {
+        let output = proof.output.join(arm);
+        std::fs::create_dir(&output).unwrap();
+        for (name, chunks) in CASES {
+            let case = proof.reference.case(name).unwrap();
+            let request = case.request().unwrap();
+            let prompt = g::Chat::for_request(&request)
+                .unwrap()
+                .encode(&request, tokenizer)
+                .unwrap();
+            assert!(prompt.media.is_empty());
+            let rows = DiagnosticArm {
+                proof,
+                output: output.clone(),
+                name,
+                chunks,
+            };
+            let controls = glimmer_q8_diagnostic::run(chunks, widened, || {
+                observe(&rows, case, model, runtime, prompt)
+            });
+            if widened {
+                assert!(controls.is_empty());
+            } else {
+                scratch(proof, &format!("{name}.projections"))
+                    .write_all(&controls)
+                    .unwrap();
+            }
+            mlx_rs::memory::clear_cache();
         }
     }
 }
@@ -489,6 +543,11 @@ pub(super) fn run() {
     let runtime = provider.glimmer.as_ref().unwrap();
     let diagnostic = req["policy"] == "glimmer-w4a8-components-mlx-v1";
     let generated = if rope_diagnostic {
+        None
+    } else if req["policy"] == "glimmer-q8-affine-mlx-cv-v1" {
+        assert_eq!((*build, *name), ("mlx_q8", "native-bf16kv"));
+        assert!(!layers.is_sequential() && !vision.is_sequential());
+        q8_components(&proof, &provider.tokenizer, model, runtime);
         None
     } else if req["policy"] == "glimmer-w4a8-rms-mlx-v1" {
         assert_eq!(req["materialization"], "verified-local-int4-v1");

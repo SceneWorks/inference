@@ -104,6 +104,14 @@ impl NativeProof {
                     .is_none(),
             "wrong native proof plan, backend or output directory",
         )?;
+        if request["policy"] == "glimmer-q8-affine-mlx-cv-v1" {
+            require(
+                backend == "mlx"
+                    && plan["q8_control"]["environment"]["MLX_ENABLE_TF32"] == "0"
+                    && std::env::var("MLX_ENABLE_TF32").as_deref() == Ok("0"),
+                "Q8 diagnostic requires FP32 Metal arithmetic from launch",
+            )?;
+        }
         let quant = read(&quant_root.join("receipt.json"))?;
         let bf16 = read(&bf16_root.join("receipt.json"))?;
         for (receipt, coordinate) in [

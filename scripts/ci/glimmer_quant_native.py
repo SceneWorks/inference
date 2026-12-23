@@ -24,6 +24,7 @@ from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_w4a8_compone
 from scripts.ci import glimmer_nvfp4_components as nvfp4_components
 from scripts.ci import glimmer_w8a16_components as w8a16_components, glimmer_softmax_components as softmax
 from scripts.ci import glimmer_mlx_components as mlx_components
+from scripts.ci import glimmer_mlx_q8_components as mlx_q8_components
 from scripts.ci import glimmer_mlx_rms_components as mlx_rms_components
 from scripts.ci import glimmer_mlx_rope_components as mlx_rope_components
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
@@ -73,7 +74,7 @@ RUNNERS = {'mlx': [*native.NAX_ROUTES['nax']['labels'], 'real-weights'], 'candle
 
 
 def runner_for(request):
-    if request['policy'] in ('glimmer-quant-native-mlx-nax-cv-validation-v1',
+    if request['policy'] in (mlx_q8_components.POLICY, 'glimmer-quant-native-mlx-nax-cv-validation-v1',
                              'glimmer-quant-native-mlx-nax-cv-validation-staged-v1',
                              'glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3',
                              'glimmer-quant-native-mlx-nax-cv-validation-q8-staged-v3',
@@ -117,6 +118,8 @@ def check_placement(request, policy):
 
 
 def component_controller(request):
+    if request['policy'] == mlx_q8_components.POLICY:
+        return mlx_q8_components
     if request['policy'] == softmax.QUANT:
         return softmax
     if request['policy'] == mlx_rms_components.POLICY:
@@ -138,7 +141,7 @@ def exact_request(request, source):
     policies = POLICIES | components.POLICIES | nvfp4_components.POLICIES | w8a16_components.POLICIES | {
         softmax.QUANT: POLICIES['glimmer-quant-native-gpu1-v1'],
         mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY,
-        mlx_rms_components.POLICY: MLX_PACKED_POLICY}
+        mlx_rms_components.POLICY: MLX_PACKED_POLICY, mlx_q8_components.POLICY: MLX_Q8_POLICY}
     if (not isinstance(request, dict) or set(request) not in (FIELDS, FIELDS | {'materialization'})
             or request['selection'] != SELECTION
             or not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source)
@@ -236,7 +239,10 @@ def plan_for_source(request, source):
         paths += controller.SOURCES
     if 'materialization' in request:
         paths += (local_int4.SCRIPT,)
-    return dict(schema=SCHEMA, source=source, request=request, proof=proof, model=model, policy=policy,
+    extra = {}
+    if controller is mlx_q8_components:
+        extra['q8_control'] = controller.bind(model, reference_files)
+    return dict(schema=SCHEMA, source=source, request=request, proof=proof, model=model, policy=policy, **extra,
                 staged_model=snapshots.staged_model(request['build']),
                 runner=runner_for(request), reference_files=reference_files,
                 native_files={name: digest(ROOT / name) for name in paths}, caller_route_sha256=hashlib.sha256(canonical(route)).hexdigest())
@@ -286,8 +292,9 @@ def verify_identity(document, observed):
     policy = document['policy']
     if request['backend'] == 'mlx':
         required, working, peak = (observed.get(key) for key in ('load_required_bytes', 'working_room_bytes', 'peak_allocated_bytes'))
+        extra = mlx_q8_components.EXTRA_BYTES if request['policy'] == mlx_q8_components.POLICY else 0
         if (any(type(value) is not int for value in (required, working, peak)) or required <= 0 or working < 0
-                or required + working > policy['childFootprintCapBytes'] or not 0 < peak <= policy['childFootprintCapBytes']):
+                or required + working + extra > policy['childFootprintCapBytes'] or not 0 < peak <= policy['childFootprintCapBytes']):
             raise ValueError('MLX estimated load/request and measured allocation must fit the selected host guard')
     else:
         host, device = (observed.get(key) for key in ('host_required_bytes', 'device_required_bytes'))
@@ -516,6 +523,8 @@ def execute(document):
     error_path = root / f'glimmer-quant-native-diagnostic-{run}-{attempt}' / 'unaccepted.json'
     try:
         bref, qref = request['bf16_reference'], request['quant_reference']
+        if controller is mlx_q8_components:
+            controller.verify_prior(document)
         bf16.fetch(bref, bf16_root)
         artifact.fetch(qref, quant_root, bf16_root, request['build'], request['mode'], source)
         bindings = reference_binding(document, quant_root, bf16_root)
@@ -570,6 +579,8 @@ def execute(document):
                    GLIMMER_QUANT_NATIVE_BF16_SHA256=bindings['bf16_reference_receipt_sha256'])
         write(work / 'policy.json', policy)
         argv = [compiled['executable'], proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1']
+        if controller is mlx_q8_components:
+            env.update(controller.CONTROL['environment'])
         supervision = guarded(argv, backend, load_policy(work / 'policy.json'), work, env, label='body')
         verify_supervision(document, supervision, argv)
         copy_native_logs(work, out, policy)
@@ -587,9 +598,9 @@ def execute(document):
                          body_argv=argv, execution=execution, input_assessment=input_assessment)
             return
         if diagnostic:
+            controller.verify_scratch(child)
             runtime = artifact.read_json(child / 'runtime.json')
             verify_identity(document, runtime)
-            controller.verify_scratch(child)
             command = [sys.executable, '-I', str(ROOT / controller.SCRIPT), str(plan_path), str(snapshot),
                        str(quant_root), str(child), str(work / 'comparison.json')]
             env = offline_environment()
@@ -601,7 +612,7 @@ def execute(document):
             independent = guarded(command, backend, load_policy(work / 'policy.json'), work, env, label='components')
             verify_supervision(document, independent, command)
             comparison = artifact.read_json(work / 'comparison.json')
-            if controller in (nvfp4_components, w8a16_components, mlx_components, mlx_rope_components, mlx_rms_components):
+            if controller in (nvfp4_components, w8a16_components, mlx_components, mlx_rope_components, mlx_rms_components, mlx_q8_components):
                 controller.verify_report(document, comparison, plan_sha, quant_root, child)
             else:
                 controller.verify_report(document, comparison, plan_sha, quant_root)
@@ -652,7 +663,7 @@ def execute(document):
     finally:
         # The W8A16 probe holds over a GiB of raw intermediates. Never
         # retain them on a failed independent arm or include them in logs.
-        if (controller is w8a16_components and child.is_dir()
+        if (controller in (w8a16_components, mlx_q8_components) and child.is_dir()
                 and not native.linked(work) and not native.linked(child)):
             shutil.rmtree(child)
 
