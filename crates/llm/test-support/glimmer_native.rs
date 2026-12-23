@@ -440,6 +440,7 @@ impl NativeProof {
 
     /// Bind every stock matrix before an arithmetic diagnostic can execute its
     /// alternatives. Names, file digests and exact axes are sorted by BTreeMap.
+    #[allow(dead_code)]
     pub fn draft_stock_digest(&self) -> Result<String> {
         let rows = self.rows.borrow();
         require(
@@ -454,6 +455,7 @@ impl NativeProof {
         Ok(core_llm::sha256_bytes_hex(text.as_bytes()))
     }
 
+    #[allow(dead_code)]
     pub fn finish_draft_arithmetic(&self, runtime: Value, generation: Value) -> Result<()> {
         require(
             self.request["backend"] == "candle-cuda"
