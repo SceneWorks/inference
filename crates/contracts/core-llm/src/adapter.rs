@@ -784,11 +784,6 @@ impl PeftLoraConfig {
         Self::parse(root, None)
     }
 
-    /// Parse `adapter_config.json` with an explicit Qwen4 vs dense Qwen3.8 family flag.
-    pub(crate) fn parse_for_family(root: &Value, is_qwen4: bool) -> Result<Self> {
-        Self::parse(root, Some(Family::qwen(is_qwen4)))
-    }
-
     /// Resolve `(rank, lora_alpha)` for every `(layer, projection)` in `declared_targets` using the
     /// exact serving / PEFT 0.22 pattern-matching rules (Qwen4 and Glimmer regex + first-match order; Qwen3.8
     /// longest-match + ambiguity refusal) and reject empty target sets or any unmatched

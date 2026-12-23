@@ -1,5 +1,5 @@
 //! Tensor-free native LoRA training, rollout interchange, GRPO group validation, PEFT export,
-//! and atomic committed resume contracts for Qwen4-35B-A3B and Qwen3.8-27B (`SW-7294`).
+//! and atomic committed resume contracts for Qwen4-35B-A3B, Qwen3.8-27B and Muse Glimmer 1.5 (`SW-7294`).
 //!
 //! This module is strictly tensor-free and `gen-ai`-free so both `mlx-llm` and `candle-llm`
 //! (and DevWorks interchange producers) share one deterministic contract for:
