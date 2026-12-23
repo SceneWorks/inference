@@ -239,7 +239,7 @@ fn finish_status(
     }
 }
 
-/// Accumulate each completed turn in FP32, in rollout order, before clipping.
+/// Accumulate each completed history in FP32 before clipping.
 pub(super) fn accumulate_turn_grads(
     accum_grads: &mut Option<QwenLoraParams>,
     grads: QwenLoraParams,
@@ -462,64 +462,67 @@ where
                 let mut kl_sum = 0.0f64;
                 let mut clipped_tokens = 0usize;
 
-                'episodes: for (ep, &adv) in bundle.episodes.iter().zip(advantages.iter()) {
-                    for turn in &ep.turns {
-                        if options.cancel.is_cancelled() {
-                            stopped = true;
-                            break 'episodes;
+                let actions = bundle
+                    .episodes
+                    .iter()
+                    .zip(&advantages)
+                    .flat_map(|(episode, &adv)| episode.turns.iter().map(move |turn| (turn, adv)));
+                let histories = if job.base.family == super::TrainingBaseFamily::Glimmer {
+                    core_llm::training::glimmer_objective::histories(actions).map_err(|reason| {
+                        QwenTrainingError::InvalidBatch {
+                            reason: reason.into(),
                         }
-                        let MlxTurnArrays {
-                            input_ids,
-                            sampled_ids,
-                            sampled_mask,
-                        } = build_turn_arrays(turn)?;
-
-                        let ref_lps = if grpo.kl_beta > 0.0 {
-                            let Some(logprobs) = super::completed_work(
-                                session.grpo_turn_ref_logprobs(
-                                    &input_ids,
-                                    turn.prompt_token_ids.len(),
-                                    &sampled_ids,
-                                    &turn.sampling_support,
-                                ),
-                                &options.cancel,
-                            )?
-                            else {
-                                stopped = true;
-                                break 'episodes;
-                            };
-                            Some(logprobs)
-                        } else {
-                            None
-                        };
-
-                        let turn_in = MlxGrpoTurnInput {
-                            input_ids: &input_ids,
+                    })?
+                } else {
+                    // Preserve Qwen order and its original per-turn projection VJP.
+                    actions.map(|one| vec![one]).collect()
+                };
+                for history in histories {
+                    if options.cancel.is_cancelled() {
+                        stopped = true;
+                        break;
+                    }
+                    let arrays = history
+                        .iter()
+                        .map(|(turn, _)| build_turn_arrays(turn))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut inputs = history
+                        .iter()
+                        .zip(&arrays)
+                        .map(|(&(turn, adv), values)| MlxGrpoTurnInput {
+                            input_ids: &values.input_ids,
                             prompt_len: turn.prompt_token_ids.len(),
-                            sampled_ids: &sampled_ids,
+                            sampled_ids: &values.sampled_ids,
                             behavior_logprobs: &turn.processed_logprobs,
-                            ref_logprobs: ref_lps.as_deref(),
-                            sampled_action_mask: &sampled_mask,
+                            ref_logprobs: None,
+                            sampled_action_mask: &values.sampled_mask,
                             sampling_support: &turn.sampling_support,
                             advantage: adv as f32,
                             clip_eps_low: grpo.clip_eps_low as f32,
                             clip_eps_high: grpo.clip_eps_high as f32,
-                            kl_beta: grpo.kl_beta as f32,
+                            kl_beta: grpo.kl_beta,
                             group_token_denom: group_denom_f32,
-                        };
-                        let Some(turn_out) = super::completed_work(
-                            session.grpo_turn_value_and_grad(&turn_in, &params),
-                            &options.cancel,
-                        )?
-                        else {
-                            stopped = true;
-                            break 'episodes;
-                        };
+                        })
+                        .collect::<Vec<_>>();
+                    let Some((outputs, grads)) = super::completed_work(
+                        session.grpo_history_value_and_grad(&mut inputs, &params),
+                        &options.cancel,
+                    )?
+                    else {
+                        stopped = true;
+                        break;
+                    };
+                    for ((turn, _), turn_out) in history.iter().zip(outputs) {
                         if !turn_out.total_loss_contrib.is_finite() {
+                            let episode = bundle
+                                .episodes
+                                .iter()
+                                .find(|e| e.turns.iter().any(|other| std::ptr::eq(other, *turn)))
+                                .expect("turn belongs to the validated bundle");
                             return Err(QwenTrainingError::InvalidBatch {
                                 reason: format!(
                                     "non-finite GRPO loss ({}) on group `{group_id}` episode `{}` turn {}",
-                                    turn_out.total_loss_contrib, ep.episode_id, turn.turn_index
+                                    turn_out.total_loss_contrib, episode.episode_id, turn.turn_index
                                 ),
                             });
                         }
@@ -527,9 +530,8 @@ where
                         policy_loss_sum += turn_out.policy_loss_sum;
                         kl_sum += turn_out.kl_sum;
                         clipped_tokens = clipped_tokens.saturating_add(turn_out.clipped_tokens);
-
-                        accumulate_turn_grads(&mut accum_grads, turn_out.grads)?;
                     }
+                    accumulate_turn_grads(&mut accum_grads, grads)?;
                 }
 
                 if stopped || options.cancel.is_cancelled() {

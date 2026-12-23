@@ -129,11 +129,11 @@ fn supervised_rows(
     let logits = with_op_mode(OpMode::Composable, || -> ProofResult<Vec<f32>> {
         let mut tape = session.stash(&batch.input_ids[0], Some(&params))?;
         let h = tape.saved.pop().unwrap();
-        let chunk = session.tail_chunk_tokens() as i32;
-        let start = 154 / chunk * chunk;
-        let selected = session
-            .logits(&h.try_index((.., start..169, ..))?)?
-            .try_index((.., 154 - start.., ..))?;
+        let span = core_llm::training::glimmer_objective::active_span(&batch.loss_mask[0]).unwrap();
+        assert_eq!(span, 154..169);
+        assert!(span.len() <= session.tail_chunk_tokens());
+        let selected =
+            session.logits(&h.try_index((.., span.start as i32..span.end as i32, ..))?)?;
         assert_eq!(selected.shape(), [1, 15, g::VOCAB_SIZE as i32]);
         Ok(to_f32_host(&selected)?)
     })?;
@@ -163,14 +163,14 @@ fn turn_diagnostics(
         logits,
         &Array::from_slice(turn.sampled_ids, &[1, 1]),
         &single(turn.behavior_logprobs),
-        Some(&single(turn.ref_logprobs.unwrap())),
+        Some(&single(turn.ref_logprobs.as_deref().unwrap())),
         &single(turn.sampled_action_mask),
         turn.sampling_support,
         Some(&filter),
         turn.advantage,
         turn.clip_eps_low,
         turn.clip_eps_high,
-        turn.kl_beta,
+        turn.kl_beta as f32,
         turn.group_token_denom,
     )?;
     let (lp, ratio, clamped) = result.probe;
@@ -210,8 +210,8 @@ fn turn_diagnostics(
     Ok(())
 }
 
-/// Each action is a separate one-token turn. Never combine cotangents at
-/// the BF16 hidden state, even when the four prompts happen to be equal.
+/// Keep each one-token action distinct at the common prompt. All four
+/// losses contribute to one projection and decoder backward.
 fn group_rows(session: &Session, probe: &shared::Probe, rows: &mut Rows) -> ProofResult<()> {
     let job = &probe.grpo;
     let cfg = job.grpo.as_ref().unwrap();
@@ -236,38 +236,45 @@ fn group_rows(session: &Session, probe: &shared::Probe, rows: &mut Rows) -> Proo
         Ok(logits)
     })?;
     assert_eq!(probe.sampled.len(), 4);
-    let mut loss = 0.0f64;
-    let mut grads = None;
-    for (index, &sampled) in probe.sampled.iter().enumerate() {
-        let action = [i32::try_from(sampled).unwrap()];
-        let reference = session.grpo_turn_ref_logprobs(&ids, ids.len(), &action, &probe.support)?;
-        assert_eq!(reference.len(), 1);
-        rows.entry("grpo.reference".into())
-            .or_default()
-            .push(reference[0]);
-        let turn = MlxGrpoTurnInput {
+    let actions: Vec<_> = probe
+        .sampled
+        .iter()
+        .map(|&id| i32::try_from(id).unwrap())
+        .collect();
+    let mut turns = actions
+        .iter()
+        .enumerate()
+        .map(|(index, action)| MlxGrpoTurnInput {
             input_ids: &ids,
             prompt_len: ids.len(),
-            sampled_ids: &action,
+            sampled_ids: std::slice::from_ref(action),
             behavior_logprobs: &probe.behavior[index..=index],
-            ref_logprobs: Some(&reference),
+            ref_logprobs: None,
             sampled_action_mask: &[1.0],
             sampling_support: &probe.support,
             advantage: probe.advantages[index] as f32,
             clip_eps_low: cfg.clip_eps_low as f32,
             clip_eps_high: cfg.clip_eps_high as f32,
-            kl_beta: cfg.kl_beta as f32,
+            kl_beta: cfg.kl_beta,
             group_token_denom: probe.sampled.len() as f32,
-        };
-        let output = session.grpo_turn_value_and_grad(&turn, &params)?;
+        })
+        .collect::<Vec<_>>();
+    let (outputs, grads) = session.grpo_history_value_and_grad(&mut turns, &params)?;
+    assert_eq!(outputs.len(), 4);
+    let mut loss = 0.0f64;
+    for (turn, output) in turns.iter().zip(&outputs) {
+        let reference = turn.ref_logprobs.as_deref().unwrap();
+        assert_eq!(reference.len(), 1);
+        rows.entry("grpo.reference".into())
+            .or_default()
+            .push(reference[0]);
         with_op_mode(OpMode::Composable, || {
-            turn_diagnostics(&current, &turn, &output, rows)
+            turn_diagnostics(&current, turn, output, rows)
         })?;
         loss += output.total_loss_contrib;
-        grpo::accumulate_turn_grads(&mut grads, output.grads)?;
     }
     rows.insert("grpo.loss".into(), vec![loss as f32]);
-    optimizer_rows(session, job, params, grads.unwrap(), "grpo", rows)
+    optimizer_rows(session, job, params, grads, "grpo", rows)
 }
 
 fn numerical(inputs: &shared::Inputs) -> ProofResult<()> {
