@@ -211,9 +211,10 @@ fn preflight_supervised_outputs(
         0
     };
     let cadence = options.checkpoint_every_steps;
-    if cadence > 0 {
-        let first = (prior / cadence + 1)
-            .checked_mul(cadence)
+    if let Some(previous_cadence) = prior.checked_div(cadence) {
+        let first = previous_cadence
+            .checked_add(1)
+            .and_then(|next| next.checked_mul(cadence))
             .unwrap_or(job.max_steps);
         for step in (first..job.max_steps).step_by(cadence as usize) {
             options.cancel.check("Glimmer checkpoint destinations")?;
