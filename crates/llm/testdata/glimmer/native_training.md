@@ -60,6 +60,28 @@ identical forward logits. The receiver publishes only `diagnostic.json`
 with `accepted=false`, counts, digests and 145 row ratios for each pass.
 No tensors or prompts leave the host.
 
+The manual CUDA `forward-diagnostic` mode accepts only `gpu1` and the
+same original training reference. The native process must reproduce
+the exact stock numerical bytes, first scalar failure and all 25 matrix
+rejections from [51353110466/1](https://github.com/SceneWorks/inference/actions/runs/51353110466).
+It records 350,691,968 private bytes of BF16 residual and head operands
+for the supervised history and both GRPO histories. The controller
+reserves an additional 1 GiB of free disk plus the native numerical packet.
+
+Only after native process completion, device release and input verification
+does the controller acquire a separate GPU lease under the same 80 GiB
+device and 96 GiB host limits. A pinned PyTorch child must reproduce every
+original logit bit for all 17 rows. It compares the native values against
+the full teacher, then against the teacher operating on the corresponding
+native input. Each pair counts differing elements in those two comparisons.
+Keys 0 through 52 denote embedding and decoder outputs. The final three
+keys denote normalization, BF16 projection and soft-capped logits.
+Only bounded counts, status, digests and 145 matrix ratios appear in
+`diagnostic.json`. It always carries `accepted=false`. After the last
+owned process tree exits, the controller removes its private boundary
+files even if verification fails. Missing process completion evidence
+prevents cleanup while a child could still be reading those files.
+
 MLX records changed BF16 outputs and input derivatives separately for
 the 32-lane block and head reductions and the 64- and 512-lane predictor
 reductions (15 supervised rows and one GRPO row). The controller charges

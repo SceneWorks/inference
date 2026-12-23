@@ -166,6 +166,14 @@ jobs:
           uv venv --no-config --python "$REVIEWED_PYTHON" "$VENV"
           uv pip install --no-config --only-binary=:all: --require-hashes --python "$VENV/bin/python" -r .github/requirements/real-weights-huggingface-hub-macos-arm64-py312.txt
           "$VENV/bin/python" -I scripts/ci/glimmer_native_training.py execute
+      - name: Install pinned independent teacher for the forward comparison only
+        if: runner.os == 'Windows' && fromJSON(inputs.request).mode == 'forward-diagnostic'
+        working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
+        shell: cmd
+        run: |
+          set "VENV=%RUNNER_TEMP%\glimmer-forward-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          uv venv --no-config --python "%REVIEWED_PYTHON%" "%VENV%" || exit /b 1
+          uv pip install --no-config --index https://download.pytorch.org/whl/cu130 --index-strategy unsafe-first-match --only-binary=:all: --require-hashes --python "%VENV%\Scripts\python.exe" -r .github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt || exit /b 1
       - name: Execute exact Candle CUDA proof with independent oracle
         if: runner.os == 'Windows'
         working-directory: ${{ env.GLIMMER_TRAINING_CWD }}

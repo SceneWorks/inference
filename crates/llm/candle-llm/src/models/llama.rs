@@ -5446,6 +5446,8 @@ impl CausalLm {
             lm_head.projection.forward(&normed)?
         };
         let logits = if self.cfg.architecture == Architecture::Glimmer {
+            #[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
+            glimmer_training::forward::head(&normed, &logits);
             logits
                 .to_dtype(DType::F32)?
                 .affine(core_llm::glimmer::OUTPUT_MULTIPLIER, 0.)?

@@ -274,6 +274,8 @@ impl Trainer {
         }
         let ids = Tensor::from_slice(ids, (1, tokens), &self.model.device)?;
         let mut h = self.model.embed(&ids)?.detach();
+        #[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
+        super::forward::boundary(0, reference, tokens, &h);
         let rope = self.model.rope_tables_seq(tokens as i32, 0)?;
         let (cos, sin) = &rope.primary;
         let mut inputs = Vec::new();
@@ -286,6 +288,8 @@ impl Trainer {
             let x = layer.norm(&h, &layer.input_ln, layer.eps)?;
             let attended = self.attention(a, &a.project(&x, cos, sin)?)?;
             let next = layer.combine_ffn(&h, &a.output(&x, &attended)?)?.detach();
+            #[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
+            super::forward::boundary(i + 1, reference, tokens, &next);
             if !reference {
                 inputs.push(h);
             }

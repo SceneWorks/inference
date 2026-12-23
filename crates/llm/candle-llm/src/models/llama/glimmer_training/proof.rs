@@ -397,6 +397,10 @@ fn native_glimmer_training() {
     match i.mode.as_str() {
         #[cfg(all(feature = "model-inference-proof", feature = "cuda"))]
         "numerical" if i.rms_diagnostic() => rms_diagnostic(i),
+        #[cfg(all(feature = "model-inference-proof", feature = "cuda"))]
+        "numerical" if i.context["forward_diagnostic"].as_bool() == Some(true) => {
+            forward::capture(&i.out, || numerical(&i));
+        }
         "numerical" => numerical(&i),
         "supervised" => supervised(&i),
         "grpo" => grpo(&i),
