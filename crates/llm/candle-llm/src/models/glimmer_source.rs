@@ -54,22 +54,19 @@ pub(crate) fn check_device(mode: Mode, device: &Device) -> CoreResult<()> {
         };
         resolve(&k::CAST, &["cast_f32_bf16", "cast_bf16_f32"])?;
         resolve(&k::REDUCE, &["fast_max_f32", "fast_sum_f32"])?;
-        if matches!(mode, Mode::CandleQ8 | Mode::Int4 { .. }) {
+        if matches!(mode, Mode::Int4 { .. }) {
             resolve(&k::CAST, &["cast_u8_f32", "cast_f16_f32"])?;
             resolve(
                 &k::INDEXING,
                 &["is_i64_u8", "is_i64_f16", "is_u32_u8", "is_u32_f16"],
             )?;
-        }
-        if matches!(mode, Mode::Int4 { .. }) {
             resolve(&k::UNARY, &["ufloor_f32"])?;
             resolve(&k::CAST, &["cast_f32_f16", "cast_f32_u8"])?;
             resolve(&k::REDUCE, &["fast_min_f32"])?;
         }
-        // These native MMVQ/MMQ launches are statically linked. Never opt
-        // into the process's alternate dequantize-and-multiply policy.
-        if mode == Mode::CandleQ8 {
-            candle_core::quantized::cuda::require_q8_0_kernels(dev)
+        if mode == Mode::CandleQ8W8A16 {
+            candle_layers::glimmer_q8::Execution::W8A16
+                .require(device)
                 .map_err(|e| CoreError::Unsupported(e.to_string()))?;
         }
         if matches!(
@@ -305,13 +302,16 @@ impl Source {
                 .ok_or_else(|| Error::MissingTensor(name.clone()))?
                 .0;
             let op: Arc<dyn candle_nn::linear::NativeLinearWeight> = match self.plan.weights() {
-                Storage::Q8(map) => {
+                Storage::Q8(map) if self.plan.mode() == Mode::CandleQ8W8A16 => {
                     let matrix = map
                         .matrix(stem)
                         .ok_or_else(|| Error::MissingTensor(name.clone()))?;
                     let blocks = shard.load(name, &Device::Cpu)?;
-                    Arc::new(candle_layers::glimmer_q8::Packed::load(
-                        matrix, &blocks, device,
+                    Arc::new(candle_layers::glimmer_q8::Packed::load_with_execution(
+                        matrix,
+                        &blocks,
+                        device,
+                        candle_layers::glimmer_q8::Execution::W8A16,
                     )?)
                 }
                 Storage::Int4(map) => Arc::new(candle_layers::glimmer_int4::Packed::load(

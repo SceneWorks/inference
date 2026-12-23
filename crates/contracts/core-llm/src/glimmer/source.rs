@@ -104,8 +104,8 @@ pub enum Mode {
     Bf16,
     /// Group-32 affine weights and BF16 inputs.
     MlxQ8,
-    /// Q8_0 weights and native Q8_1 projection inputs.
-    CandleQ8,
+    /// Candle v4 Q8_0 gate/up weights with BF16 inputs and FP32 accumulation.
+    CandleQ8W8A16,
     Int4 {
         activation: int4::Execution,
         kv: Kv,
@@ -164,7 +164,7 @@ impl Package {
         let default = match self.variant {
             Variant::Bf16 => Mode::Bf16,
             Variant::MlxQ8 => Mode::MlxQ8,
-            Variant::CandleQ8 => Mode::CandleQ8,
+            Variant::CandleQ8 => Mode::CandleQ8W8A16,
             Variant::Int4 => Mode::Int4 {
                 activation: int4::Execution::W4A8,
                 kv: Kv::Int4,
@@ -314,7 +314,7 @@ impl Plan {
         let config = package.config;
         base.ensure_unchanged()?;
         // Q8 reconstructs and hashes its own exact index in q8::Plan.
-        if !matches!(mode, Mode::MlxQ8 | Mode::CandleQ8) {
+        if !matches!(mode, Mode::MlxQ8 | Mode::CandleQ8W8A16) {
             let index = base.metadata("model.safetensors.index.json")?;
             check_shards(&index, &base.shards().collect::<Vec<_>>(), headers)?;
         }
@@ -324,7 +324,7 @@ impl Plan {
                 config.validate_tensors(entries)?;
                 Weights::Bf16
             }
-            Mode::MlxQ8 | Mode::CandleQ8 => Weights::Q8(q8::Plan::new(
+            Mode::MlxQ8 | Mode::CandleQ8W8A16 => Weights::Q8(q8::Plan::new(
                 base,
                 package.variant,
                 headers.iter().copied(),

@@ -164,13 +164,24 @@ def verify_model_receipt(model, build, hardware):
     storage = (("mlx_q8" if mlx else "ggml") if build["build"].endswith("_q8") else
                ("glimmer-int4-w4a8" if mlx else "glimmer_int4"))
     load = model["load"]
-    projection = load["projection"]
+    projection = load.get("projection")
+    require(isinstance(projection, dict), "missing decoder projection census")
     require(load["repository"] == build["repository"] and load["revision"] == build["revision"]
             and load["config_sha256"] == rows["config.json"]["sha256"]
             and load["fallbacks"] == [] and (load["cuda_graphs"] is None if mlx else load["cuda_graphs"] is False)
-            and projection["kind"] == storage and positive(projection["count"]) and projection["count"] >= 52 * 8 + 1
+            and projection["kind"] == storage and positive(projection["count"])
             and positive(projection["params"]) and positive(projection["resident_bytes"]),
             "unverified source, load fallback or mismatched native projection format")
+    if build["build"] == "candle_q8":
+        retained = load.get("retained")
+        require(not mlx and model["mode"] == "w8a16-bf16kv"
+                and projection == dict(kind="ggml", count=104, params=13_822_328_832, resident_bytes=14_686_228_544)
+                and retained == dict(kind="dense", count=313, params=12_686_229_504, resident_bytes=25_372_459_008)
+                and all(positive(retained[key]) for key in ("count", "params", "resident_bytes")),
+                "wrong Candle W8A16 decoder projection census")
+    else:
+        require("retained" not in load and projection["count"] >= 52 * 8 + 1,
+                "incomplete or substituted Glimmer projection census")
     adapter, expected = model["adapter"], build["adapter"]
     if expected:
         require(adapter and adapter["adapter_digest"] == expected["digest"]

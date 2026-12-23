@@ -29,7 +29,7 @@ const CAPS: [&str; 5] = [
 const MODES: &[(Variant, &str, Mode)] = &[
     (Variant::Bf16, "native-bf16kv", Mode::Bf16),
     (Variant::MlxQ8, "native-bf16kv", Mode::MlxQ8),
-    (Variant::CandleQ8, "native-bf16kv", Mode::CandleQ8),
+    (Variant::CandleQ8, "w8a16-bf16kv", Mode::CandleQ8W8A16),
     (
         Variant::Int4,
         "w4a8-q4kv",

@@ -218,7 +218,7 @@ mod tests {
             assert!(crate::config::glimmer_bf16(source).is_err());
             for wrong in [
                 Mode::Bf16,
-                Mode::CandleQ8,
+                Mode::CandleQ8W8A16,
                 Mode::Int4 {
                     activation: W4A8,
                     kv: Kv::Nvfp4,

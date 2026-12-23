@@ -53,7 +53,7 @@ fn endpoint_mode(build: Variant, optimized: bool) -> Mode {
     match build {
         Variant::Bf16 => Mode::Bf16,
         Variant::MlxQ8 => Mode::MlxQ8,
-        Variant::CandleQ8 => Mode::CandleQ8,
+        Variant::CandleQ8 => Mode::CandleQ8W8A16,
         Variant::Int4 if optimized => Mode::Int4 {
             activation: Execution::W4A8,
             kv: Kv::Int4,
@@ -69,7 +69,8 @@ fn endpoint_mode(build: Variant, optimized: bool) -> Mode {
 
 fn mode_label(mode: Mode) -> &'static str {
     match mode {
-        Mode::Bf16 | Mode::MlxQ8 | Mode::CandleQ8 => "native-bf16kv",
+        Mode::Bf16 | Mode::MlxQ8 => "native-bf16kv",
+        Mode::CandleQ8W8A16 => "w8a16-bf16kv",
         Mode::Int4 {
             activation: Execution::W4A8,
             kv: Kv::Int4,

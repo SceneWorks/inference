@@ -954,9 +954,9 @@ fn native_modes() -> [(&'static str, &'static str, GlimmerMode, &'static str); 7
     [
         (
             "candle_q8",
-            "native-bf16kv",
-            GlimmerMode::CandleQ8,
-            "native",
+            "w8a16-bf16kv",
+            GlimmerMode::CandleQ8W8A16,
+            "w8a16",
         ),
         (
             "int4",
@@ -1100,6 +1100,25 @@ fn glimmer_admission_binds_exact_mode_draft_and_adapter_before_weights() {
             }
         }
     }
+}
+
+#[test]
+fn glimmer_w8a16_prices_resident_blocks_and_bounds_one_staged_layer() {
+    let projections = 2 * g::NUM_LAYERS;
+    let values = g::HIDDEN_SIZE * g::INTERMEDIATE_SIZE;
+    let packed = values / 32 * 34;
+    assert_eq!(projections * packed, 14_686_224_384);
+    assert_eq!(w8a16_overhead(projections), 60_736);
+    let staged = LAYER_BYTES - 4 * values + 2 * packed + w8a16_overhead(2) as usize;
+    assert!(staged < LAYER_BYTES);
+    let (_, name, mode, activation) = native_modes()
+        .into_iter()
+        .find(|(build, ..)| *build == "candle_q8")
+        .unwrap();
+    assert_eq!(
+        (name, mode, activation),
+        ("w8a16-bf16kv", GlimmerMode::CandleQ8W8A16, "w8a16")
+    );
 }
 
 #[test]

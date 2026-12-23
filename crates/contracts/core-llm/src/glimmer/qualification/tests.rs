@@ -42,6 +42,21 @@ fn row(backend: &str, build: Variant, mode: &str, draft: bool, adapter: bool) ->
 }
 
 #[test]
+fn candle_q8_only_admits_weight_only_evidence() {
+    for draft in [false, true] {
+        for adapter in [false, true] {
+            let accepts = |mode| {
+                let evidence = row("candle-cuda", Variant::CandleQ8, mode, draft, adapter);
+                parse(&inventory(vec![evidence]).to_string()).is_some()
+            };
+            assert!(accepts("w8a16-bf16kv"));
+            assert!(!accepts("native-bf16kv"));
+            assert!(!accepts("w8a8-bf16kv"));
+        }
+    }
+}
+
+#[test]
 fn packed_mlx_cap_only_admits_two_resident_components() {
     for route in ["nax", "nax-cv-validation"] {
         for (build, mode) in [

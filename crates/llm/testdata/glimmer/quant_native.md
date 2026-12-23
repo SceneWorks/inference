@@ -9,7 +9,10 @@ policy. It is excluded from generic proof selection and ordinary CI.
 {"selection":"glimmer-quant-native","source_sha":"<full git SHA>","backend":"mlx","policy":"glimmer-quant-native-mlx-nax-staged-v1","build":"mlx_q8","mode":"native-bf16kv","layer_residency":"sequential","offload_policy":"sequential","download_missing":true,"quant_reference":{"source_sha":"<quant reference SHA>","run_id":123,"run_attempt":1,"artifact_id":456,"artifact_sha256":"<bare SHA-256>"},"bf16_reference":{"source_sha":"<BF16 reference SHA>","run_id":321,"run_attempt":1,"artifact_id":654,"artifact_sha256":"<bare SHA-256>"}}
 ```
 
-Select `mlx_q8` on MLX or `candle_q8` on Candle CUDA with `native-bf16kv`.
+Select `mlx_q8` on MLX with `native-bf16kv` or `candle_q8` on Candle CUDA
+with `w8a16-bf16kv`. Candle v4 retains the original BF16 input to each
+Q8_0 gate and up projection, multiplies in FP32 and rounds the output to BF16.
+Earlier Candle Q8_1 activation receipts do not qualify this mode.
 Both providers accept the exact official `int4` package with `w4a8-q4kv`,
 `w4a8-bf16kv`, `w4a16-q4kv` or `w4a16-bf16kv`. Candle CUDA alone accepts
 `nvfp4` with `mixed-bf16kv` or `mixed-nvfp4kv`. Each run selects exactly one

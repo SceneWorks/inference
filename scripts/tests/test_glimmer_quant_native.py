@@ -416,6 +416,10 @@ class NativeQuantTests(unittest.TestCase):
                         else:
                             with self.assertRaises(ValueError):
                                 ctrl.exact_request(request, self.source)
+        for prior in ('native-bf16kv', 'w8a8-bf16kv'):
+            with self.assertRaises(ValueError):
+                ctrl.exact_request(dict(self.request, backend='candle-cuda', build='candle_q8', mode=prior,
+                                        policy='glimmer-quant-native-gpu0-v1'), self.source)
         for changed in (dict(selection='all'),dict(backend='candle-cpu'),dict(policy='unbounded'),dict(policy=[]),
                         dict(source_sha='main'),dict(build='bf16'),dict(mode='mixed-nvfp4kv'),dict(download_missing=1),
                         dict(layer_residency='auto'),dict(offload_policy=False),dict(extra=True),
