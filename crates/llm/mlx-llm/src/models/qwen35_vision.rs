@@ -32,7 +32,7 @@ use mlx_rs::ops::{add, concatenate_axis, multiply, split, sum_axis};
 use mlx_rs::{Array, Dtype};
 
 use crate::error::{Error, Result};
-use crate::primitives::attention::sdpa_bidirectional_within;
+use crate::primitives::attention::BidirectionalPrecision;
 #[cfg(test)]
 use crate::primitives::attention::{sdpa, AttnMask};
 use crate::primitives::nn::{
@@ -376,8 +376,15 @@ impl VisionBlock {
         let q = q.transpose_axes(&[0, 2, 1, 3])?;
         let k = k.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
-        let scale = (head_dim as f32).powf(-0.5);
-        let out = vision_sdpa(&q, &k, &v, scale, cu_seqlens, attention_scores)?;
+        let (scale, precision) = if self.glimmer {
+            (
+                (head_dim as f64).powf(-0.5) as f32,
+                BidirectionalPrecision::F32PostScale,
+            )
+        } else {
+            ((head_dim as f32).powf(-0.5), BidirectionalPrecision::Native)
+        };
+        let out = vision_sdpa(&q, &k, &v, scale, cu_seqlens, attention_scores, precision)?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[n, hidden])?;
         self.project(&self.proj, &out)
     }
@@ -925,9 +932,10 @@ fn vision_sdpa(
     scale: f32,
     cu: &[i32],
     attention_scores: Option<usize>,
+    precision: BidirectionalPrecision,
 ) -> Result<Array> {
     if cu.len() <= 2 {
-        return sdpa_bidirectional_within(q, k, v, scale, attention_scores);
+        return precision.attend(q, k, v, scale, attention_scores);
     }
 
     let mut outputs = Vec::with_capacity(cu.len() - 1);
@@ -936,13 +944,7 @@ fn vision_sdpa(
         let q_frame = q.try_index((.., .., start..end, ..))?;
         let k_frame = k.try_index((.., .., start..end, ..))?;
         let v_frame = v.try_index((.., .., start..end, ..))?;
-        outputs.push(sdpa_bidirectional_within(
-            &q_frame,
-            &k_frame,
-            &v_frame,
-            scale,
-            attention_scores,
-        )?);
+        outputs.push(precision.attend(&q_frame, &k_frame, &v_frame, scale, attention_scores)?);
     }
     let refs: Vec<&Array> = outputs.iter().collect();
     Ok(concatenate_axis(&refs, 2)?)
@@ -1075,7 +1077,8 @@ mod tests {
         let mask = Array::from_slice(&dense, &[1, 1, n, n]);
         let scale = (dim as f32).powf(-0.5);
 
-        let segmented = vision_sdpa(&q, &k, &v, scale, &cu, None).unwrap();
+        let segmented =
+            vision_sdpa(&q, &k, &v, scale, &cu, None, BidirectionalPrecision::Native).unwrap();
         let reference = sdpa(&q, &k, &v, scale, AttnMask::Additive(&mask)).unwrap();
         let got = segmented.as_slice::<f32>();
         let expected = reference.as_slice::<f32>();

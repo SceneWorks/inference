@@ -21,6 +21,10 @@ EXTRA_BYTES = 256 * 1024**2
 CACHE_BYTES = 128 * 1024**2
 LOGIT_BYTES = 3 * (DEPTH + 1) * draft.VOCAB * 4
 ARCHIVE_BYTES = 32 * 1024**2
+SOURCES = ('scripts/ci/glimmer_nvfp4_draft_parity.py',
+           'crates/llm/candle-llm/src/glimmer_parity.rs',
+           'crates/llm/candle-llm/src/provider/glimmer/tests/native/parity.rs',
+           'crates/llm/candle-llm/src/decode/engine.rs')
 
 
 def coordinate(source, run, artifact, sha):
@@ -173,6 +177,8 @@ def row_values(path, rows):
             scalar=dict(position=record['position'],top_ids=top,top_values=[row[i] for i in top],margin=row[top[0]]-row[top[1]])
             for kind in ('batched_argmax','ordinary_argmax'):
                 token=record[kind]
+                if row[token]!=row[top[0]]:
+                    raise ValueError('NVFP4 parity actual device selector did not choose a maximal raw score')
                 scalar[kind]=dict(id=token,score=row[token],maximal=row[token]==row[top[0]],stable=token==top[0])
             values.append((row,scalar))
     return values
@@ -185,7 +191,8 @@ RUN_KEYS = {'token_ids','finish_reason','done_events','prompt_tokens','generated
 
 def verify_run(run, prompt, generated, *, selected):
     exact_keys(run,RUN_KEYS,'generation summary')
-    if (run['prompt_token_ids']!=prompt or run['token_ids']!=generated or not ids(generated,1,MAX_TOKENS)
+    if (run['prompt_token_ids']!=prompt or any(type(token) is not int for token in run['prompt_token_ids'])
+            or run['token_ids']!=generated or not ids(generated,1,MAX_TOKENS) or not ids(run['token_ids'],1,MAX_TOKENS)
             or not integer(run['prompt_tokens'],len(prompt),len(prompt))
             or not integer(run['generated_tokens'],len(generated),len(generated))
             or not integer(run['done_events'],1,1) or run['finish_reason'] not in ('stop','length')
@@ -213,7 +220,7 @@ def verify_run(run, prompt, generated, *, selected):
 def verify_steps(steps, initial, generated, prompt, mode, *, selected):
     exact_keys(initial, ('row','token_id','target_after','cache'), 'initial decision')
     verify_row(initial['row'],len(prompt)-1)
-    if (generated[0]!=initial['row']['ordinary_argmax'] or initial['token_id']!=generated[0]
+    if (generated[0]!=initial['row']['ordinary_argmax'] or not integer(initial['token_id'],generated[0],generated[0])
             or not integer(initial['target_after'],len(prompt),len(prompt))):
         raise ValueError('NVFP4 parity initial generated token differs from ordinary row selection')
     verify_cache(initial['cache'],mode,len(prompt))
@@ -226,14 +233,14 @@ def verify_steps(steps, initial, generated, prompt, mode, *, selected):
         exact_keys(step, ('base','history','draft_ids','considered_draft_ids','committed_ids','accepted','target_before','target_after','draft_before','draft_after','rows','cache_before','cache_after'), 'step')
         base=len(prompt)+len(history)-1
         proposed=step['draft_ids']; considered=step['considered_draft_ids']; committed=step['committed_ids']; accepted=step['accepted']
-        if (step['history']!=history or not integer(step['base'],base,base) or not integer(step['target_before'],base,base)
+        if (step['history']!=history or not ids(step['history'],1,MAX_TOKENS) or not integer(step['base'],base,base) or not integer(step['target_before'],base,base)
                 or not ids(proposed,0,DEPTH if selected else 0) or not ids(committed,1,DEPTH+1)
                 or not ids(considered,0,len(proposed)) or proposed[:len(considered)]!=considered
                 or not integer(accepted,0,len(considered)) or not isinstance(step['rows'],list)
                 or len(step['rows'])!=len(proposed)+1 or not integer(step['target_after'],base+1+accepted,base+1+accepted)):
             raise ValueError('wrong NVFP4 parity positions, actual proposal or committed step extent')
         if selected:
-            if step['draft_before']!=base or step['draft_after']!=step['target_after']:
+            if not integer(step['draft_before'],base,base) or not integer(step['draft_after'],step['target_after'],step['target_after']):
                 raise ValueError('NVFP4 parity target and draft cache positions differ')
         elif step['draft_before'] is not None or step['draft_after'] is not None:
             raise ValueError('ordinary NVFP4 parity step has a draft cache')
@@ -303,12 +310,14 @@ def verify_control(control, difference, generation, output, mode):
     step_index=difference['step']; mismatch=difference['row']
     selected=generation['steps'][step_index]
     before=selected['base']
-    if (control['step']!=step_index or control['cache_before']!=selected['cache_before']
+    if (not integer(control['step'],step_index,step_index) or control['cache_before']!=selected['cache_before']
             or control['clone_before']!=control['cache_before'] or control['clone_after_rollback']!=control['clone_before']
             or control['block_rows']!=selected['rows'] or len(control['serial_rows'])!=len(selected['rows'])
             or len(control['ordinary_rows'])!=mismatch+1):
         raise ValueError('NVFP4 parity did not replay actual block with identical pre-step cache and exact rollback')
     snapshot=verify_cache(control['clone_before'],mode,before)
+    verify_cache(control['cache_before'],mode,before)
+    verify_cache(control['clone_after_rollback'],mode,before)
     if (not integer(control['snapshot_bytes'],snapshot,snapshot)
             or not integer(control['mirror_bytes'],snapshot,CACHE_BYTES-snapshot)):
         raise ValueError('NVFP4 parity trial snapshot and mirror exceed their bounded geometry')
@@ -377,6 +386,8 @@ def verify_child(document, output, bindings, plan_sha):
     difference=first_difference(baseline,selected,diagnostic_steps)
     if generation['first_difference']!=difference:
         raise ValueError('NVFP4 parity did not identify the first actual greedy token mismatch')
+    if difference is not None and any(type(value) is not int for value in generation['first_difference'].values()):
+        raise ValueError('NVFP4 parity mismatch coordinate is not exact integer metadata')
     control=generation['control']
     if difference is None:
         if control is not None or generation['replay'] is not None:
@@ -393,7 +404,8 @@ def verify_child(document, output, bindings, plan_sha):
     for name,shape in inventory.items():
         path=output/name
         if (native.linked(path) or not path.is_file() or path.stat().st_nlink!=1 or path.stat().st_size!=4*math.prod(shape)
-                or child['rows'][name]!=dict(shape=shape,sha256=digest(path))):
+                or child['rows'][name]!=dict(shape=shape,sha256=digest(path))
+                or any(type(n) is not int for n in child['rows'][name]['shape'])):
             raise ValueError('NVFP4 parity raw matrix differs from sealed native inventory')
     comparisons=verify_control(control,difference,generation,output,mode) if control is not None else None
     ordinary_cache={step['base']:step['cache_before'] for step in generation['baseline_steps']}
@@ -405,3 +417,98 @@ def verify_child(document, output, bindings, plan_sha):
     return dict(accepted=False,case=geometry['case'],runtime=runtime,first_difference=difference,
                 generation=dict(baseline_tokens=len(baseline),selected_tokens=len(selected),verified_steps=len(diagnostic_steps)),
                 cache_discontinuities=continuity,matched_history_cache=matched,comparisons=comparisons)
+
+
+def evidence(out, document, roots, bindings, plan_sha):
+    from scripts.ci import glimmer_native as g
+
+    if g.reference_binding(document,roots)!=bindings or (out/'plan.json').read_bytes()!=canonical(document) or digest(out/'plan.json')!=plan_sha:
+        raise ValueError('NVFP4 parity independent inputs or exact plan changed')
+    if (out/'receipt.json').exists():
+        raise ValueError('NVFP4 parity diagnostic may never publish a native qualification receipt')
+    result=verify_child(document,out/'rows',bindings,plan_sha)
+    child=raw.read_json(out/'rows/native.json')
+    expected=g.BASE_OUTPUTS|{'rows/'+name for name in raw_inventory(child['generation']['control'])}
+    files=g.proof_files(out)
+    files.pop('diagnostic.json',None)
+    if set(files)!=expected or sum((out/name).stat().st_size for name in files)>ARCHIVE_BYTES:
+        raise ValueError('NVFP4 parity diagnostic evidence exceeds raw inventory or extent')
+    return dict(source=document['source'],request=document['request'],proof=document['proof'],model=document['model'],
+                staged_model=document['staged_model'],draft=document['draft'],policy=document['policy'],
+                plan_sha256=plan_sha,bindings=bindings,files=files,result=result)
+
+
+def seal(out,document,roots,run,attempt,*,prior,bindings,plan_sha,**execution):
+    from scripts.ci.sensenova_loop_assets import write
+
+    result=evidence(out,document,roots,bindings,plan_sha)
+    record=dict(schema=SCHEMA,accepted=False,run_id=run,run_attempt=attempt,prior_failure=prior,**result,**execution)
+    path=out/'diagnostic.json'
+    write(path,record)
+    try:
+        replay(out,document,roots,run,attempt,prior=prior)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    print(canonical(dict(accepted=False,diagnostic=SCHEMA,run_id=run,source=document['source']['revision'])).decode().strip())
+
+
+def replay(out,document,roots,run,attempt,*,prior=None):
+    from scripts.ci import glimmer_native as g
+
+    if prior is None:
+        prior=check_prior(document['request'])
+    path=out/'diagnostic.json'
+    if path.stat().st_size>8*1024**2 or (out/'rows/native.json').stat().st_size>8*1024**2:
+        raise ValueError('NVFP4 parity diagnostic receipt or child metadata is oversized')
+    report=raw.read_json(path)
+    expected=dict(schema=SCHEMA,accepted=False,run_id=run,run_attempt=attempt,prior_failure=prior,
+                  **evidence(out,document,roots,report['bindings'],report['plan_sha256']))
+    remaining={'paths','compiled','executable_sha256','toolchain','build_preparation','discovery','discovery_argv',
+               'supervision','body_argv','execution','input_assessment'}
+    if (report.get('accepted') is not False or set(report)!=set(expected)|remaining or not raw.equivalent({key:report[key] for key in expected},expected)
+            or sum((out/name).stat().st_size for name in report['files'])+path.stat().st_size>ARCHIVE_BYTES):
+        raise ValueError('NVFP4 parity replay differs from exact diagnostic evidence')
+    _,_,_,inputs=g.replay_execution(out,document,report)
+    g.verify_loaded(document,inputs,report['paths'])
+    return dict(accepted=False,source=document['source'],request=document['request'],run_id=run,run_attempt=attempt,
+                receipt_sha256=digest(path),prior_failure=prior,result=expected['result'])
+
+
+def fetch(coordinate,out,document,roots):
+    """Authenticate the manual diagnostic producer and replay its bounded raw evidence."""
+    from scripts.ci import glimmer_native as g
+
+    g.adapter_ctrl.validate_coordinate(coordinate)
+    source,run,attempt,aid=(coordinate[k] for k in ('source_sha','run_id','run_attempt','artifact_id'))
+    if document.get(FIELD) is None or document!=g.plan('draft',document['request'],source):
+        raise ValueError('wrong exact NVFP4 parity diagnostic source or request')
+    actual=g.bf16_art.api(f'runs/{run}/attempts/{attempt}')
+    meta=g.bf16_art.api(f'artifacts/{aid}')
+    if ((actual['id'],actual['run_attempt'],actual['head_sha'],actual['event'],actual['path'],actual['status'],actual['conclusion'])
+            != (run,attempt,source,'workflow_dispatch',g.CALLER,'completed','success')
+            or actual['head_repository']['full_name'].lower()!='sceneworks/inference'
+            or meta['id']!=aid or meta['expired'] is not False or meta['workflow_run']['id']!=run
+            or meta['workflow_run']['head_sha']!=source or meta['name']!=f'glimmer-nvfp4-draft-parity-{source}-{run}-{attempt}'
+            or meta['digest']!='sha256:'+coordinate['artifact_sha256']
+            or not integer(meta['size_in_bytes'],1,ARCHIVE_BYTES)):
+        raise ValueError('wrong NVFP4 parity diagnostic artifact provenance or extent')
+    data=g.archive_bytes(aid)
+    if len(data)>ARCHIVE_BYTES or hashlib.sha256(data).hexdigest()!=coordinate['artifact_sha256']:
+        raise ValueError('NVFP4 parity diagnostic archive digest or size differs')
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        entries=archive.infolist()
+        if (len(entries)!=len(set(archive.namelist())) or sum(entry.file_size for entry in entries)>ARCHIVE_BYTES
+                or archive.getinfo('rows/native.json').file_size>8*1024**2 or archive.getinfo('diagnostic.json').file_size>8*1024**2):
+            raise ValueError('unbounded or duplicate NVFP4 parity archive members')
+        import json
+
+        child=json.loads(archive.read('rows/native.json'))
+        names=g.BASE_OUTPUTS|{'diagnostic.json'}|{'rows/'+name for name in raw_inventory(child['generation']['control'])}
+        if set(archive.namelist())!=names:
+            raise ValueError('unexpected NVFP4 parity diagnostic archive inventory')
+        out.mkdir();(out/'rows').mkdir()
+        for entry in entries:
+            with (out/entry.filename).open('xb') as stream:
+                stream.write(archive.read(entry))
+    return replay(out,document,roots,run,attempt)

@@ -388,13 +388,31 @@ mod tests {
             assert_eq!(covered, n);
         }
     }
+}
 
-    #[test]
-    fn training_attention_groups_tokens_inside_each_kv_head() -> Result<()> {
+/// Called only by the dedicated ignored native numerical training proof.
+#[cfg(test)]
+pub(super) fn verify_attention_witnesses(device: &Device) -> Result<()> {
+    assert!(device.is_cuda());
+    attention_witnesses::verify(device)
+}
+
+#[cfg(test)]
+mod attention_witnesses {
+    use super::*;
+
+    pub(super) fn verify(device: &Device) -> Result<()> {
+        groups_tokens_inside_each_kv_head(device)?;
+        masks_absolute_prefix_and_accumulates_grouped_values(device)?;
+        backpropagates_saved_probabilities(device)?;
+        rounds_each_tile_before_overlapping_value_adjoint(device)
+    }
+
+    fn groups_tokens_inside_each_kv_head(device: &Device) -> Result<()> {
         let inputs = Tensor::from_vec(
             (0..12).map(|i| i as f32).collect::<Vec<_>>(),
             (1, 4, 3, 1),
-            &Device::Cpu,
+            device,
         )?
         .to_dtype(DType::BF16)?;
         let grouped = group_queries(&inputs, 2)?;
@@ -410,16 +428,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn training_attention_masks_absolute_prefix_and_accumulates_grouped_values() -> Result<()> {
-        let q = Tensor::zeros((1, 4, 4, 1), DType::BF16, &Device::Cpu)?;
-        let k = Tensor::zeros((1, 2, 4, 1), DType::BF16, &Device::Cpu)?;
-        let v = Tensor::from_slice(
-            &[0f32, 2., 4., 8., 0., 10., 20., 40.],
-            (1, 2, 4, 1),
-            &Device::Cpu,
-        )?
-        .to_dtype(DType::BF16)?;
+    fn masks_absolute_prefix_and_accumulates_grouped_values(device: &Device) -> Result<()> {
+        let q = Tensor::zeros((1, 4, 4, 1), DType::BF16, device)?;
+        let k = Tensor::zeros((1, 2, 4, 1), DType::BF16, device)?;
+        let v = Tensor::from_slice(&[0f32, 2., 4., 8., 0., 10., 20., 40.], (1, 2, 4, 1), device)?
+            .to_dtype(DType::BF16)?;
         let tile = AttentionTile::new(&(q, k, v), &(2..4), &(1..4), Some(2), 1.)?;
         let output = tile.forward(DType::BF16)?;
         let values = |x: &Tensor| x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
@@ -431,11 +444,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn training_attention_backpropagates_saved_probabilities() -> Result<()> {
+    fn backpropagates_saved_probabilities(device: &Device) -> Result<()> {
         let operand = |values: &[f32]| {
-            Tensor::from_slice(values, (1, 1, values.len() / 2, 2), &Device::Cpu)?
-                .to_dtype(DType::BF16)
+            Tensor::from_slice(values, (1, 1, values.len() / 2, 2), device)?.to_dtype(DType::BF16)
         };
         let q = operand(&[0., 0., 1., 0.])?;
         let k = operand(&[1., 1., 1., 3.])?;
@@ -449,16 +460,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn training_attention_rounds_each_tile_before_overlapping_value_adjoint() -> Result<()> {
+    fn rounds_each_tile_before_overlapping_value_adjoint(device: &Device) -> Result<()> {
         // Row 2 supplies 1/3 for key zero. Row 128 supplies 1/1024.
         // Rounding each tile to BF16 before adding gives 0.3359375,
         // whereas adding both unrounded FP32 contributions gives 0.333984375.
-        let z = Tensor::zeros((1, 1, 129, 1), DType::BF16, &Device::Cpu)?;
+        let z = Tensor::zeros((1, 1, 129, 1), DType::BF16, device)?;
         let mut values = vec![0f32; 129];
         values[2] = 1.;
         values[128] = 129. / 1024.;
-        let dy = Tensor::from_vec(values, (1, 1, 129, 1), &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let dy = Tensor::from_vec(values, (1, 1, 129, 1), device)?.to_dtype(DType::BF16)?;
         let (_, _, dv) = attention_adjoint(
             &(z.clone(), z.clone(), z),
             &dy,

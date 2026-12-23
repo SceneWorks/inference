@@ -12,6 +12,7 @@
 //!   `policy_state.json`, `complete.json` SHA-256 manifest).
 
 pub mod checkpoint;
+pub mod glimmer_objective;
 pub mod grpo;
 pub mod grpo_runtime;
 pub mod interchange;

@@ -379,6 +379,41 @@ pub mod qualification {
             Ok(grads)
         }
 
+        fn supervised_tail(
+            &self,
+            hidden: &Array,
+            batch: &ValidatedBatch,
+            mask: &[f32],
+        ) -> Result<(f32, Array), QwenTrainingError> {
+            let span = core_llm::training::glimmer_objective::active_span(mask)
+                .map_err(|_| QwenTrainingError::EmptyLossMask)?;
+            let active = span.start as i32..span.end as i32;
+            let slice = |x: &Array| x.try_index((.., active.clone()));
+            let targets = ValidatedBatch {
+                seq_len: active.end - active.start,
+                input_ids_arr: slice(&batch.input_ids_arr)?,
+                target_ids_arr: slice(&batch.target_ids_arr)?,
+                loss_mask_arr: slice(&batch.loss_mask_arr)?,
+                mask_weight_sum: batch.mask_weight_sum,
+            };
+            let (loss, grad) =
+                self.tail_loss_and_vjp(&hidden.try_index((.., active.clone(), ..))?, &targets)?;
+            // Preserve every causal position for the decoder backward.
+            let mut parts = Vec::new();
+            let zeros = |n| zeros_dtype(&[1, n, hidden.shape()[2]], hidden.dtype());
+            if active.start > 0 {
+                parts.push(zeros(active.start)?);
+            }
+            parts.push(grad);
+            if active.end < batch.seq_len {
+                parts.push(zeros(batch.seq_len - active.end)?);
+            }
+            Ok((
+                loss,
+                concatenate_axis(&parts.iter().collect::<Vec<_>>(), 1)?,
+            ))
+        }
+
         fn microbatch(
             &self,
             batch: &QwenTrainingBatch,
@@ -393,7 +428,7 @@ pub mod qualification {
             with_op_mode(OpMode::Composable, || {
                 let mut tape = self.stash(&batch.input_ids[0], Some(params))?;
                 let h = tape.saved.pop().expect("saved contains h_L");
-                let (loss, cotangent) = self.tail_loss_and_vjp(&h, &valid)?;
+                let (loss, cotangent) = self.supervised_tail(&h, &valid, &batch.loss_mask[0])?;
                 let grads = self.backward(tape, params, cotangent)?;
                 Ok(QwenStepOutput {
                     loss,
@@ -504,6 +539,70 @@ mod tests {
             "../../../../../testdata/glimmer/training/supervised_job.json"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn shared_history_rechecks_prompt_boundary_and_each_teacher_forced_token() {
+        let support = SamplingSupport::from_sampling(&core_llm::Sampling::default(), None);
+        let other = SamplingSupport {
+            temperature: 2.,
+            ..support.clone()
+        };
+        let turn = || MlxGrpoTurnInput {
+            input_ids: &[1, 2, 3],
+            prompt_len: 2,
+            sampled_ids: &[3, 4],
+            behavior_logprobs: &[-2., -1.],
+            ref_logprobs: None,
+            sampled_action_mask: &[1., 1.],
+            sampling_support: &support,
+            advantage: 1.,
+            clip_eps_low: 0.2,
+            clip_eps_high: 0.2,
+            kl_beta: 0.1,
+            group_token_denom: 3.,
+        };
+        let second = MlxGrpoTurnInput {
+            sampled_ids: &[3, 5],
+            sampled_action_mask: &[0., 1.],
+            sampling_support: &other,
+            advantage: -1.,
+            ..turn()
+        };
+        validate_history(&[turn(), second], 6).unwrap();
+        validate_history(&[turn()], 6).unwrap();
+        assert!(validate_history(&[], 6).is_err());
+        for invalid in [
+            MlxGrpoTurnInput {
+                input_ids: &[2, 2, 3],
+                ..turn()
+            },
+            MlxGrpoTurnInput {
+                sampled_ids: &[4, 3],
+                ..turn()
+            },
+            MlxGrpoTurnInput {
+                sampled_ids: &[3, 6],
+                ..turn()
+            },
+            MlxGrpoTurnInput {
+                sampled_action_mask: &[1.],
+                ..turn()
+            },
+            MlxGrpoTurnInput {
+                group_token_denom: 2.,
+                ..turn()
+            },
+            MlxGrpoTurnInput {
+                prompt_len: 3,
+                sampled_ids: &[4],
+                sampled_action_mask: &[1.],
+                behavior_logprobs: &[-1.],
+                ..turn()
+            },
+        ] {
+            assert!(validate_history(&[turn(), invalid], 6).is_err());
+        }
     }
 
     #[test]

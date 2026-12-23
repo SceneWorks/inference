@@ -1552,7 +1552,28 @@ impl AttentionOp {
     /// Keeps `N = 1` per query row so Metal dispatches float-accumulating GEMV rather than NAX
     /// TF32 GEMM, and stays differentiable with zero intermediate `eval` calls.
     pub fn attend_gemv_fp32_bhsd(q: &Array, k: &Array, v: &Array, scale: f32) -> Result<Array> {
-        let out_dtype = v.dtype();
+        Self::gemv_fp32_bhsd(q, k, v, scale, false)
+    }
+
+    /// Same vector products, but scale the completed QK dots before softmax.
+    /// Restore the query dtype so a caller can share widened K/V across tiles.
+    pub fn attend_gemv_fp32_post_scale_bhsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+    ) -> Result<Array> {
+        Self::gemv_fp32_bhsd(q, k, v, scale, true)
+    }
+
+    fn gemv_fp32_bhsd(
+        q: &Array,
+        k: &Array,
+        v: &Array,
+        scale: f32,
+        post_scale: bool,
+    ) -> Result<Array> {
+        let out_dtype = if post_scale { q.dtype() } else { v.dtype() };
         let q = if q.dtype() == Dtype::Float32 {
             q.clone()
         } else {
@@ -1568,11 +1589,19 @@ impl AttentionOp {
         } else {
             v.as_dtype(Dtype::Float32)?
         };
-        let scaled = multiply(&q, Array::from_slice(&[scale], &[1]))?;
+        let scale = Array::from_slice(&[scale], &[1]);
+        let q = if post_scale { q } else { multiply(&q, &scale)? };
+        // Broadcast over queries without expanding K/V. Both matmuls keep
+        // N=1 even when the query tile contains multiple rows.
         let scores = k
             .expand_dims(2)?
-            .matmul(&scaled.expand_dims(-1)?)?
+            .matmul(&q.expand_dims(-1)?)?
             .squeeze_axes(&[-1])?;
+        let scores = if post_scale {
+            multiply(&scores, &scale)?
+        } else {
+            scores
+        };
         let probs = softmax_axis(&scores, -1, true)?;
         let out = v
             .transpose_axes(&[0, 1, 3, 2])?

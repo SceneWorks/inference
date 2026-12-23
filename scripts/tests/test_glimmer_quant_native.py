@@ -92,11 +92,13 @@ class NativeQuantTests(unittest.TestCase):
         workflow = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text())
         publish = [s for s in workflow['jobs']['native']['steps'] if s.get('name', '').startswith('Publish')]
         self.assertEqual([s['if'] for s in publish], [
+            "success() && needs.plan.outputs.softmax == 'true'",
             "needs.plan.outputs.components == 'true' && needs.plan.outputs.nvfp4_components == 'false'",
             "needs.plan.outputs.components == 'true' && needs.plan.outputs.nvfp4_components == 'true'",
-            "needs.plan.outputs.components == 'false'",
+            "needs.plan.outputs.components == 'false' && needs.plan.outputs.softmax == 'false'",
         ])
-        for step, name in zip(publish[:2], ('glimmer-w4a8-components-', '${{ needs.plan.outputs.component_stem }}-'), strict=True):
+        self.assertTrue(publish[0]['with']['name'].startswith('glimmer-softmax-components-'))
+        for step, name in zip(publish[1:3], ('glimmer-w4a8-components-', '${{ needs.plan.outputs.component_stem }}-'), strict=True):
             self.assertIn(name, step['with']['name'])
             self.assertEqual(len(step['with']['path'].splitlines()), 2)
             self.assertNotIn('rows', step['with']['path'])

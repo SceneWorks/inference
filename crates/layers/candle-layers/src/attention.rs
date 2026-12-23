@@ -2139,6 +2139,41 @@ fn composable_softmax(scores: &Tensor) -> candle_core::Result<Tensor> {
     }
 }
 
+/// Scoped to the dedicated native Glimmer softmax diagnostic. The ordinary
+/// weights always run first, on exactly the same masked scores.
+#[cfg(feature = "model-inference-proof")]
+pub mod gqa_diagnostic {
+    use super::Tensor;
+    use std::cell::Cell;
+
+    type Probe = fn(&Tensor, &Tensor) -> Tensor;
+    thread_local! {
+        static PROBE: Cell<Option<Probe>> = const { Cell::new(None) };
+    }
+
+    pub fn run(probe: Probe, forward: impl FnOnce()) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PROBE.set(None);
+            }
+        }
+        assert!(PROBE.get().is_none());
+        PROBE.set(Some(probe));
+        let _reset = Reset;
+        forward();
+    }
+
+    pub(super) fn observe(scores: &Tensor, stock: Tensor, composable: bool) -> Tensor {
+        if let Some(probe) = PROBE.get() {
+            assert!(!composable);
+            probe(scores, &stock)
+        } else {
+            stock
+        }
+    }
+}
+
 #[inline]
 fn select_softmax(scores: &Tensor, composable: bool) -> candle_core::Result<Tensor> {
     if composable {
@@ -3592,6 +3627,8 @@ impl AttentionOp {
                     .reshape((b, hkv, groups * query_len, k_len))?,
             };
             let weights = select_softmax(&scores, composable)?;
+            #[cfg(feature = "model-inference-proof")]
+            let weights = gqa_diagnostic::observe(&scores, weights, composable);
             chunks.push(weights.matmul(&values)?.reshape((b, h, query_len, d))?);
         }
         if chunks.len() == 1 {
