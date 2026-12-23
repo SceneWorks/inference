@@ -81,8 +81,8 @@ pub(super) fn check_profiles(
             "mlx_q8",
             Variant::MlxQ8,
             dense.len() + affine,
-            59_862_111_408,
-            56,
+            62_040_663_536,
+            58,
         ),
         ("int4", Variant::Int4, int4.len(), 45_778_080_840, 56),
     ] {
@@ -162,9 +162,10 @@ pub(super) fn check_profiles(
             )
             .unwrap(),
             Variant::MlxQ8 => {
-                2 * 4
-                    * (2 * g::VISION_HIDDEN_SIZE * g::VISION_INTERMEDIATE_SIZE / 64
-                        + g::VISION_INTERMEDIATE_SIZE) as u64
+                assert_eq!(load, 34_774_785_872);
+                assert_eq!(views, 6_033_293_856);
+                assert_eq!(glimmer::affine_vision_bytes(), 3_476_480);
+                2 * glimmer::affine_vision_bytes()
             }
             _ => 0,
         };

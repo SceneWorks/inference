@@ -309,12 +309,12 @@ impl Bindings<'_> {
             (Variant::MlxQ8, Projection::Quantized(q)) => {
                 q.bias.is_none()
                     && q.bits == 8
-                    && q.group_size == 64
+                    && q.group_size == mlx_layers::glimmer_q8::GROUP_SIZE
                     && q.weight.dtype() == Dtype::Uint32
                     && q.weight.shape() == [n, k / 4]
                     && [&q.scales, &q.biases]
                         .into_iter()
-                        .all(|x| x.dtype() == Dtype::Bfloat16 && x.shape() == [n, k / 64])
+                        .all(|x| x.dtype() == Dtype::Bfloat16 && x.shape() == [n, k / q.group_size])
             }
             (Variant::Int4, Projection::Native(mlx_layers::NativeProjection::GlimmerInt4(p))) => {
                 matches!(p.format_id(), "glimmer-int4-w4a8" | "glimmer-int4-w4a16")
@@ -604,8 +604,8 @@ mod tests {
                 })
             };
             let bindings = factors.for_layer(t.layer).unwrap();
-            assert!(bindings.bind(&key(t), packed(32)).is_err());
-            let bound = bindings.bind(&key(t), packed(64)).unwrap();
+            assert!(bindings.bind(&key(t), packed(64)).is_err());
+            let bound = bindings.bind(&key(t), packed(32)).unwrap();
             assert!(bound.is_quantized());
             assert_eq!(bound.adapter_count(), 1);
             bindings.finish().unwrap();

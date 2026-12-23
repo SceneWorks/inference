@@ -55,12 +55,15 @@ class NativeGlimmerMetadata(unittest.TestCase):
                         for combined in (False, True):
                             value = request(kind, 'mlx', build, mode, kind == 'draft' or combined,
                                             kind == 'adapter' or combined)
-                            value['policy'] = prefix + '-packed-resident-v1'
+                            suffix, wrong, cap = (('-q8-resident-v2','-packed-resident-v1',58) if build=='mlx_q8'
+                                                  else ('-packed-resident-v1','-q8-resident-v2',56))
+                            value['policy'] = prefix + suffix
                             _, policy, runner = controller.exact_request(kind, value, SOURCE)
-                            self.assertEqual(policy, dict(controller.quant_native.MLX_POLICY, childFootprintCapBytes=56 << 30))
+                            self.assertEqual(policy, dict(controller.quant_native.MLX_POLICY, childFootprintCapBytes=cap << 30))
                             self.assertEqual(runner, controller.exact_request(kind, dict(value, policy=prefix+'-v1'), SOURCE)[2])
                             for change in (dict(layer_residency='sequential'), dict(offload_policy='sequential'),
-                                           dict(backend='candle-cuda'), dict(policy=prefix+'-bf16-adapter-v1')):
+                                           dict(backend='candle-cuda'), dict(policy=prefix+wrong),
+                                           dict(policy=prefix+'-bf16-adapter-v1')):
                                 with self.assertRaises(ValueError):
                                     controller.exact_request(kind, dict(value, **change), SOURCE)
                 dense = request(kind, 'mlx', 'bf16', 'native-bf16kv')

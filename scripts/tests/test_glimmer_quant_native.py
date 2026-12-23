@@ -228,14 +228,17 @@ class NativeQuantTests(unittest.TestCase):
         for route in ('nax', 'nax-cv-validation'):
             for build in ('mlx_q8', 'int4'):
                 for mode in formats.MODES[build]:
+                    suffix, wrong, cap = (('q8-resident-v2','packed-resident-v1',58) if build=='mlx_q8'
+                                          else ('packed-resident-v1','q8-resident-v2',56))
                     request = dict(self.request, build=build, mode=mode,
-                                   policy=f'glimmer-quant-native-mlx-{route}-packed-resident-v1')
+                                   policy=f'glimmer-quant-native-mlx-{route}-{suffix}')
                     _, policy = ctrl.exact_request(request, self.source)
-                    self.assertEqual(policy, dict(ctrl.MLX_POLICY, childFootprintCapBytes=56 << 30))
+                    self.assertEqual(policy, dict(ctrl.MLX_POLICY, childFootprintCapBytes=cap << 30))
                     self.assertEqual(ctrl.runner_for(request),
                                      ctrl.runner_for(dict(request, policy=f'glimmer-quant-native-mlx-{route}-v1')))
                     for change in (dict(layer_residency='sequential'), dict(offload_policy='sequential'),
-                                   dict(backend='candle-cuda'), dict(build='bf16')):
+                                   dict(backend='candle-cuda'), dict(build='bf16'),
+                                   dict(policy=f'glimmer-quant-native-mlx-{route}-{wrong}')):
                         with self.assertRaises(ValueError):
                             ctrl.exact_request(dict(request, **change), self.source)
 

@@ -324,8 +324,7 @@ impl Runtime {
         // vision_workspace already counts FP32 inputs and outputs. Affine
         // projection also upcasts scale, offset and additive bias per group.
         let affine = if !media.is_empty() && self.mode() == g::source::Mode::MlxQ8 {
-            4 * (2 * g::VISION_HIDDEN_SIZE * g::VISION_INTERMEDIATE_SIZE / 64
-                + g::VISION_INTERMEDIATE_SIZE) as u64
+            affine_vision_bytes()
         } else {
             0
         };
@@ -479,6 +478,11 @@ impl RewindableConstraintMask for g::Mask<'_> {
     fn forced_tokens(&mut self, len: usize) -> Vec<i32> {
         self.forced_tokens(len)
     }
+}
+
+pub(super) fn affine_vision_bytes() -> u64 {
+    4 * (2 * g::VISION_HIDDEN_SIZE * g::VISION_INTERMEDIATE_SIZE / g::q8::MLX_GROUP_SIZE
+        + g::VISION_INTERMEDIATE_SIZE) as u64
 }
 
 pub(super) fn vision_workspace(media: &[g::Media<'_>]) -> CoreResult<u64> {

@@ -249,7 +249,7 @@ impl VisionBlock {
                 w,
                 &format!("{}.weight", stem(key)),
             ),
-            None => load_vision_projection(w, &stem(key), 64),
+            None => load_vision_projection(w, &stem(key), mlx_layers::glimmer_q8::GROUP_SIZE),
         };
         Ok(Self {
             frozen_hf_bf16: true,

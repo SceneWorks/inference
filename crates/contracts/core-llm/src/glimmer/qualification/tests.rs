@@ -48,8 +48,11 @@ fn packed_mlx_cap_only_admits_two_resident_components() {
             (Variant::MlxQ8, "native-bf16kv"),
             (Variant::Int4, "w4a8-q4kv"),
         ] {
+            let suffixes = ["packed-resident-v1", "q8-resident-v2"];
+            let index = usize::from(build == Variant::MlxQ8);
             let policy = json!(format!(
-                "glimmer-quant-native-mlx-{route}-packed-resident-v1"
+                "glimmer-quant-native-mlx-{route}-{}",
+                suffixes[index]
             ));
             let mut r = row("mlx", build, mode, false, false);
             let request = &mut r["proofs"]["native"]["request"];
@@ -58,6 +61,12 @@ fn packed_mlx_cap_only_admits_two_resident_components() {
             request["offload_policy"] = json!("resident");
             let accepts = |r: Value| parse(&inventory(vec![r]).to_string()).is_some();
             assert!(accepts(r.clone()));
+            let mut other = r.clone();
+            other["proofs"]["native"]["request"]["policy"] = json!(format!(
+                "glimmer-quant-native-mlx-{route}-{}",
+                suffixes[1 - index]
+            ));
+            assert!(!accepts(other));
             for field in ["layer_residency", "offload_policy"] {
                 let mut bad = r.clone();
                 bad["proofs"]["native"]["request"][field] = json!("sequential");

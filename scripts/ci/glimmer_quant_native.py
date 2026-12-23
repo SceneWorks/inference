@@ -48,6 +48,7 @@ MLX_STAGED_POLICY = dict(MLX_POLICY, childFootprintCapBytes=32*1024**3, deadline
 # Published packed targets only. The MLX proof's header-only memory test
 # prices the original assistant and exact PEFT fixture together.
 MLX_PACKED_POLICY = dict(MLX_POLICY, childFootprintCapBytes=56*1024**3)
+MLX_Q8_POLICY = dict(MLX_POLICY, childFootprintCapBytes=58*1024**3)
 POLICIES = {
     'glimmer-quant-native-gpu0-v1': oracle.policy_for(oracle.POLICY_ID),
     'glimmer-quant-native-gpu1-v1': oracle.policy_for(oracle.GPU1_POLICY_ID),
@@ -55,6 +56,8 @@ POLICIES = {
     'glimmer-quant-native-mlx-nax-cv-validation-v1': MLX_POLICY,
     'glimmer-quant-native-mlx-nax-staged-v1': MLX_STAGED_POLICY,
     'glimmer-quant-native-mlx-nax-cv-validation-staged-v1': MLX_STAGED_POLICY,
+    'glimmer-quant-native-mlx-nax-q8-resident-v2': MLX_Q8_POLICY,
+    'glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v2': MLX_Q8_POLICY,
     'glimmer-quant-native-mlx-nax-packed-resident-v1': MLX_PACKED_POLICY,
     'glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1': MLX_PACKED_POLICY,
 }
@@ -64,6 +67,7 @@ RUNNERS = {'mlx': [*native.NAX_ROUTES['nax']['labels'], 'real-weights'], 'candle
 def runner_for(request):
     if request['policy'] in ('glimmer-quant-native-mlx-nax-cv-validation-v1',
                              'glimmer-quant-native-mlx-nax-cv-validation-staged-v1',
+                             'glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v2',
                              'glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1'):
         return [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
     return RUNNERS[request['backend']]
@@ -95,9 +99,10 @@ def check_placement(request, policy):
         raise ValueError('Candle sequential layers stage vision; select sequential offload explicitly')
     if policy == MLX_STAGED_POLICY and placement != ('sequential', 'sequential'):
         raise ValueError('the 32 GiB MLX policy requires both decoder and vision staging')
-    if policy == MLX_PACKED_POLICY and (request['build'] not in ('mlx_q8', 'int4')
-                                        or placement != ('resident', 'resident')):
-        raise ValueError('the 56 GiB MLX policy requires a resident Q8 or INT4 decoder and vision tower')
+    if policy == MLX_PACKED_POLICY and (request['build'] != 'int4' or placement != ('resident', 'resident')):
+        raise ValueError('the 56 GiB MLX policy requires a resident INT4 decoder and vision tower')
+    if policy == MLX_Q8_POLICY and (request['build'] != 'mlx_q8' or placement != ('resident', 'resident')):
+        raise ValueError('the 58 GiB MLX policy requires a resident MLX Q8 decoder and vision tower')
 
 
 def component_controller(request):

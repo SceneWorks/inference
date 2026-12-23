@@ -1507,21 +1507,28 @@ impl CausalLm {
                 let [rows, cols] = p.shape();
                 (p.format_id(), rows as u64 * cols as u64, p.nbytes())
             };
-            let entry =
-                match projection {
-                    Projection::Quantized(q) if q.bits == 8 && q.group_size == 64 => {
-                        Some(affine(&q.weight, &q.scales, &q.biases))
+            let entry = match projection {
+                Projection::Quantized(q)
+                    if q.bits == 8 && q.group_size == mlx_layers::glimmer_q8::GROUP_SIZE =>
+                {
+                    Some(affine(&q.weight, &q.scales, &q.biases))
+                }
+                Projection::Native(NativeProjection::GlimmerInt4(p)) => Some(int4(p)),
+                Projection::Adapted(a) => match &a.base {
+                    LinearBase::GlimmerInt4(p) => Some(int4(p)),
+                    LinearBase::Quantized(q)
+                        if q.bits == 8 && q.group_size == mlx_layers::glimmer_q8::GROUP_SIZE =>
+                    {
+                        Some(affine(
+                            &q.inner.weight.value,
+                            &q.scales.value,
+                            &q.biases.value,
+                        ))
                     }
-                    Projection::Native(NativeProjection::GlimmerInt4(p)) => Some(int4(p)),
-                    Projection::Adapted(a) => match &a.base {
-                        LinearBase::GlimmerInt4(p) => Some(int4(p)),
-                        LinearBase::Quantized(q) if q.bits == 8 && q.group_size == 64 => Some(
-                            affine(&q.inner.weight.value, &q.scales.value, &q.biases.value),
-                        ),
-                        _ => None,
-                    },
                     _ => None,
-                };
+                },
+                _ => None,
+            };
             if let Some((kind, params, bytes)) = entry {
                 if report.count == 0 {
                     report.kind = kind.into();
