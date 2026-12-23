@@ -17,6 +17,7 @@ from scripts.ci import glimmer_adapter_reference_formats as fmt, glimmer_quant_h
 from scripts.ci import glimmer_adapter_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as quant_artifact
 from scripts.ci import glimmer_reference_artifact as bf16_artifact
+from scripts.ci import glimmer_reference_history as replay
 from scripts.ci.model_inference_proofs import RUNNERS, repository_identity
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
 from scripts.media_campaign_supervisor import SupervisionError, canonical, load_policy, write_unaccepted_record
@@ -28,7 +29,7 @@ FIELD = "glimmer_qualification_request"
 WORKFLOW = f".github/workflows/{SELECTION}.yml"
 CHILD = "scripts/ci/glimmer_adapter_reference_model.py"
 SCRIPT = "scripts/ci/glimmer_adapter_reference.py"
-CLOSURE = [WORKFLOW, CHILD, SCRIPT, "scripts/ci/glimmer_adapter_reference_formats.py", "scripts/ci/glimmer_adapter_reference_artifact.py",
+CLOSURE = [WORKFLOW, CHILD, SCRIPT, replay.PATH, "scripts/ci/glimmer_adapter_reference_formats.py", "scripts/ci/glimmer_adapter_reference_artifact.py",
            "scripts/tests/test_glimmer_adapter_reference.py", oracle.DATA+"adapter_reference.md", quant_artifact.HISTORY, *oracle.CLOSURE]
 POLICY_IDS = {"glimmer-adapter-reference-gpu0-v1": oracle.POLICY_ID, "glimmer-adapter-reference-gpu1-v1": oracle.GPU1_POLICY_ID}
 FIELDS = {"selection", "source_sha", "policy", "build", "mode", "adapter_origin", "adapter_digest", "download_missing",
@@ -111,9 +112,9 @@ def verify_references_ancestry(request, source):
         history.verify_ancestry(request["base_reference"], request["build"], request["mode"], source)
     if request["adapted_bf16_reference"] is not None:
         ancestor = request["adapted_bf16_reference"]["source_sha"]
-        verify_ancestor(ancestor, source)
-        files = [*CLOSURE, *(oracle.DATA+"peft/bf16/"+name for name in fmt.FILES)]
-        subprocess.run(["git", "diff", "--exit-code", "--quiet", ancestor, source, "--", *files], cwd=ROOT, check=True)
+        adapted = dict(build="bf16", mode="native-bf16kv", adapter_origin="bf16", adapter_digest=request["adapter_digest"])
+        files, _, _ = closure(adapted)
+        replay.checked_files("adapter", files, request["adapted_bf16_reference"], adapted, source)
         prior_caller = subprocess.check_output(["git", "show", f"{ancestor}:{CALLER}"], cwd=ROOT, text=True, encoding="utf-8")
         if caller_route(prior_caller) != caller_route((ROOT/CALLER).read_text(encoding="utf-8")):
             raise ValueError("adapted BF16 reference caller changed")

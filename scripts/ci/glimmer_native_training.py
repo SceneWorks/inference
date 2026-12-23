@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_bridge_proof as bridge, glimmer_quant_native as guard
 from scripts.ci import glimmer_reference as bf16, glimmer_training_artifact as artifact
+from scripts.ci import glimmer_reference_history as history
 from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
 from scripts.ci.glimmer_quant_reference import mapping_block, verify_source_bytes
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
@@ -125,11 +126,11 @@ def plan(request, source):
     identity = native.repository_identity(source)
     proof, = [row for row in registry() if row['backend'] == request['backend']]
     old = request['training_reference']['source_sha']
-    bridge.require_ancestor(ROOT, old, source)
-    subprocess.run(['git','diff','--quiet',old,source,'--',*bf16.CLOSURE,*oracle.CLOSURE], cwd=ROOT, check=True)
+    files, model = oracle.closure()
+    ref = request['training_reference']
+    files = history.checked_files('training', files, ref, ref, source)
     old_route = subprocess.check_output(['git','show',old + ':' + oracle.CALLER], cwd=ROOT).decode()
     route = (ROOT / oracle.CALLER).read_text(encoding='utf-8')
-    files, model = oracle.closure()
     if (oracle.caller_route(old_route) != oracle.caller_route(route)
             or bf16.pinned_build(json.loads(subprocess.check_output(['git','show',old+':'+bf16.MODEL_FILES], cwd=ROOT))) != model):
         raise ValueError('training reference caller or BF16 pin changed')
@@ -139,7 +140,7 @@ def plan(request, source):
         route_name = 'glimmer-bridge-' + ('mlx' if request['backend'] == 'mlx' else 'cuda')
         draw = bridge.plan(route_name, dict(source_sha=source, runtime_sha=source, devworks_sha=request['devworks_sha'],
                            model_manifest_sha256=digest(ROOT / bridge.MANIFEST), policy=bridge.POLICY_ID), source, CONSUMER)
-    paths = [REGISTRY, WORKFLOW, proof['source'], 'scripts/ci/glimmer_native_training.py',
+    paths = [REGISTRY, WORKFLOW, proof['source'], 'scripts/ci/glimmer_native_training.py', history.PATH,
              'scripts/ci/glimmer_quant_native.py', 'scripts/ci/glimmer_bridge_proof.py',
              'scripts/ci/model-input-readers.json', 'scripts/ci/model_proof_inputs.py',
              'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml']

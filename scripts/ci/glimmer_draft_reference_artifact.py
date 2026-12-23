@@ -148,6 +148,7 @@ def verify_directory(root, source, run_id, attempt, request):
     from scripts.ci import glimmer_draft_reference as ctrl
     ctrl.exact_request(request, source)
     files, target, draft, _ = ctrl.closure(request["build"], request["draft_tier"])
+    files = ctrl.replay.receipt_files("draft", files, source, run_id, attempt, request)
     names = inventory()
     if {p.name for p in root.iterdir()} != names or any(not (root / name).is_file() or (root / name).is_symlink() for name in names):
         raise ValueError("unexpected draft reference directory inventory")

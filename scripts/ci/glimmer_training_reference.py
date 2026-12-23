@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts.ci import glimmer_reference as bf16, glimmer_training_contract as spec
+from scripts.ci import glimmer_reference_history as replay
 from scripts.ci.glimmer_quant_reference import mapping_block, plan_sha256, verify_source_bytes
 from scripts.ci.model_inference_proofs import RUNNERS, repository_identity
 from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, shared_owned_completion
@@ -27,7 +28,7 @@ CALLER = ".github/workflows/real-weights.yml"
 FIELD = "glimmer_training_reference_request"
 WORKFLOW = f".github/workflows/{NAME}.yml"
 CHILD = "scripts/ci/glimmer_training_model.py"
-CLOSURE = [WORKFLOW, CHILD, "scripts/ci/glimmer_training_reference.py", "scripts/ci/glimmer_training_contract.py",
+CLOSURE = [WORKFLOW, CHILD, replay.PATH, "scripts/ci/glimmer_training_reference.py", "scripts/ci/glimmer_training_contract.py",
            "scripts/ci/glimmer_training_artifact.py", "scripts/ci/glimmer_quant_reference.py",
            "scripts/ci/glimmer_quant_reference_artifact.py", "scripts/ci/glimmer_quant_reference_formats.py",
            "scripts/tests/test_glimmer_training_reference.py", "scripts/check_model_inference_policy.py",

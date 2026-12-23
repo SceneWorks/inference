@@ -27,6 +27,7 @@ from scripts.ci import glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_model_snapshot as snapshots
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
 from scripts.ci import glimmer_quant_reference_artifact as quant_art, glimmer_reference_artifact as bf16_art
+from scripts.ci import glimmer_reference_history as history
 from scripts.ci import model_inference_proofs as native
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
@@ -191,12 +192,6 @@ def git(*args):
     return subprocess.check_output(['git',*args],cwd=ROOT,text=True,encoding='utf-8').strip()
 
 
-def unchanged_files(ancestor, source, files):
-    adapter_ctrl.verify_ancestor(ancestor,source)
-    paths=sorted(k for k in files if '#' not in k)
-    subprocess.run(['git','diff','--exit-code','--quiet',ancestor,source,'--',*paths],cwd=ROOT,check=True)
-
-
 def metadata(request,source):
     manifest=quant_art.read_json(ROOT/quant_ctrl.MODEL_FILES)
     model=draft_fmt.target_model(request['build'],manifest)
@@ -208,7 +203,7 @@ def metadata(request,source):
     if request['draft_tier'] is not None:
         files,target,draft,_=draft_ctrl.closure(request['build'],request['draft_tier'])
         ancestor=request['draft_reference']['source_sha']
-        unchanged_files(ancestor,source,files)
+        files=history.checked_files('draft',files,request['draft_reference'],request,source)
         previous=quant_art.read_json(ROOT/draft_fmt.DRAFT_MANIFEST)
         old_manifest=json.loads(git('show',f'{ancestor}:{draft_fmt.DRAFT_MANIFEST}'))
         old_target=json.loads(git('show',f'{ancestor}:{quant_ctrl.MODEL_FILES}'))
@@ -221,7 +216,7 @@ def metadata(request,source):
     if request['adapter_origin'] is not None:
         files,adapted_model,adapter=adapter_ctrl.closure(request)
         ancestor=request['adapter_reference']['source_sha']
-        unchanged_files(ancestor,source,files)
+        files=history.checked_files('adapter',files,request['adapter_reference'],request,source)
         old_target=json.loads(git('show',f'{ancestor}:{quant_ctrl.MODEL_FILES}'))
         if adapter_fmt.model_for(request['build'],old_target)!=adapted_model or adapter_ctrl.caller_route(git('show',f'{ancestor}:{CALLER}'))!=adapter_ctrl.caller_route((ROOT/CALLER).read_text()):
             raise ValueError('native adapter reference source, pairing or selected caller changed')
@@ -240,7 +235,7 @@ def plan(kind,request,source,*,replay=False):
     if not replay and exact!=identity:
         raise ValueError('native producer identity differs from the shared release source closure')
     bound=metadata(request,current if replay else source)
-    common=['scripts/ci/glimmer_native.py','scripts/ci/glimmer_quant_native.py',quant_art.HISTORY,'scripts/ci/glimmer_model_snapshot.py',
+    common=['scripts/ci/glimmer_native.py','scripts/ci/glimmer_quant_native.py',quant_art.HISTORY,history.PATH,'scripts/ci/glimmer_model_snapshot.py',
             f'scripts/ci/glimmer_{kind}_native.py',workflow(kind),registry_path(kind),proof['source'],
             'crates/llm/test-support/glimmer_native.rs','crates/llm/test-support/glimmer_reference.rs',
             'scripts/ci/model-input-readers.json','scripts/ci/model_proof_inputs.py','rust-toolchain.toml','Cargo.lock']

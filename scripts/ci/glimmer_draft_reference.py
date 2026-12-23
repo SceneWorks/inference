@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_draft_reference_formats as fmt
 from scripts.ci import glimmer_quant_reference as quant
 from scripts.ci import glimmer_reference as bf16
+from scripts.ci import glimmer_reference_history as replay
 from scripts.ci.model_inference_proofs import RUNNERS, repository_identity
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
 from scripts.media_campaign_supervisor import SupervisionError, canonical, load_policy, write_unaccepted_record
@@ -33,7 +34,7 @@ POLICIES = {f"glimmer-draft-gpu{index}-v1": dict(base, childGpuCapBytes=32 * bf1
             childFootprintCapBytes=48 * bf16.GIB) for index, base in enumerate(
             (quant.POLICIES[quant.POLICY_ID], quant.POLICIES[quant.GPU1_POLICY_ID]))}
 FIELDS = {"selection", "policy", "source_sha", "download_missing", "backend", "build", "mode", "draft_tier"}
-CLOSURE = [WORKFLOW, "scripts/ci/glimmer_draft_reference.py", SCRIPT,
+CLOSURE = [WORKFLOW, "scripts/ci/glimmer_draft_reference.py", SCRIPT, replay.PATH,
            "scripts/ci/glimmer_draft_reference_formats.py", "scripts/ci/glimmer_draft_reference_artifact.py",
            "scripts/tests/test_glimmer_draft_reference.py", "crates/llm/testdata/glimmer/draft/reference.md"]
 
