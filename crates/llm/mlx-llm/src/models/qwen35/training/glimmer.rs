@@ -258,6 +258,41 @@ pub mod qualification {
                 &mut SharedKv::default(),
             )
         }
+
+        fn supervised_tail(
+            &self,
+            hidden: &Array,
+            batch: &ValidatedBatch,
+            mask: &[f32],
+        ) -> Result<(f32, Array), QwenTrainingError> {
+            let span = core_llm::training::glimmer_objective::active_span(mask)
+                .map_err(|_| QwenTrainingError::EmptyLossMask)?;
+            let active = span.start as i32..span.end as i32;
+            let slice = |x: &Array| x.try_index((.., active.clone()));
+            let targets = ValidatedBatch {
+                seq_len: active.end - active.start,
+                input_ids_arr: slice(&batch.input_ids_arr)?,
+                target_ids_arr: slice(&batch.target_ids_arr)?,
+                loss_mask_arr: slice(&batch.loss_mask_arr)?,
+                mask_weight_sum: batch.mask_weight_sum,
+            };
+            let (loss, grad) =
+                self.tail_loss_and_vjp(&hidden.try_index((.., active.clone(), ..))?, &targets)?;
+            // Preserve every causal position for the decoder backward.
+            let mut parts = Vec::new();
+            let zeros = |n| zeros_dtype(&[1, n, hidden.shape()[2]], hidden.dtype());
+            if active.start > 0 {
+                parts.push(zeros(active.start)?);
+            }
+            parts.push(grad);
+            if active.end < batch.seq_len {
+                parts.push(zeros(batch.seq_len - active.end)?);
+            }
+            Ok((
+                loss,
+                concatenate_axis(&parts.iter().collect::<Vec<_>>(), 1)?,
+            ))
+        }
     }
 
     impl NativeSession for Session {
@@ -393,41 +428,6 @@ pub mod qualification {
                 .map_err(source_error)?;
             self.check_cancel()?;
             Ok(grads)
-        }
-
-        fn supervised_tail(
-            &self,
-            hidden: &Array,
-            batch: &ValidatedBatch,
-            mask: &[f32],
-        ) -> Result<(f32, Array), QwenTrainingError> {
-            let span = core_llm::training::glimmer_objective::active_span(mask)
-                .map_err(|_| QwenTrainingError::EmptyLossMask)?;
-            let active = span.start as i32..span.end as i32;
-            let slice = |x: &Array| x.try_index((.., active.clone()));
-            let targets = ValidatedBatch {
-                seq_len: active.end - active.start,
-                input_ids_arr: slice(&batch.input_ids_arr)?,
-                target_ids_arr: slice(&batch.target_ids_arr)?,
-                loss_mask_arr: slice(&batch.loss_mask_arr)?,
-                mask_weight_sum: batch.mask_weight_sum,
-            };
-            let (loss, grad) =
-                self.tail_loss_and_vjp(&hidden.try_index((.., active.clone(), ..))?, &targets)?;
-            // Preserve every causal position for the decoder backward.
-            let mut parts = Vec::new();
-            let zeros = |n| zeros_dtype(&[1, n, hidden.shape()[2]], hidden.dtype());
-            if active.start > 0 {
-                parts.push(zeros(active.start)?);
-            }
-            parts.push(grad);
-            if active.end < batch.seq_len {
-                parts.push(zeros(batch.seq_len - active.end)?);
-            }
-            Ok((
-                loss,
-                concatenate_axis(&parts.iter().collect::<Vec<_>>(), 1)?,
-            ))
         }
 
         fn microbatch(
