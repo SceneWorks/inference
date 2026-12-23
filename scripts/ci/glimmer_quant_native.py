@@ -605,6 +605,11 @@ def execute(document):
                 controller.verify_report(document, comparison, plan_sha, quant_root, child)
             else:
                 controller.verify_report(document, comparison, plan_sha, quant_root)
+            diagnostic_details = {}
+            if controller is w8a16_components:
+                # CPU-only replay of original gates before deleting private scratch.
+                diagnostic_details['workspace_gates'] = controller.workspace.gates(
+                    child, quant_root, bf16_root, comparison['scratch'])
             verify_snapshot()
             if (reference_binding(document, quant_root, bf16_root) != bindings
                     or plan(request, source) != document or digest(plan_path) != plan_sha):
@@ -614,7 +619,7 @@ def execute(document):
                 run_id=run, run_attempt=attempt, plan_sha256=plan_sha, **bindings, runtime=runtime,
                 compiled=compiled, executable_sha256=executable_sha, discovery=discovery, body_argv=argv,
                 supervision=supervision, execution=execution, input_assessment=input_assessment,
-                independent_argv=command, independent_supervision=independent, comparison=comparison, **staging))
+                independent_argv=command, independent_supervision=independent, comparison=comparison, **diagnostic_details, **staging))
             shutil.rmtree(child)
             print(json.dumps(dict(accepted=False, diagnostic=controller.SCHEMA, source=source, run_id=run)))
             return

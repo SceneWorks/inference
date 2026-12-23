@@ -319,6 +319,7 @@ class NativeQuantTests(unittest.TestCase):
         self.assertIn(comp.blas.SCRIPT, comp.SOURCES)
         for patch in (dict(policy=comp.POLICY.replace('gpu1', 'gpu0')), dict(mode='native-bf16kv'),
                       dict(policy='glimmer-w8a16-components-gpu1-v1'),
+                      dict(policy='glimmer-w8a16-components-gpu1-v2'),
                       dict(quant_reference=self.request['quant_reference']),
                       dict(bf16_reference=self.request['bf16_reference']),
                       dict(build='int4', mode='w4a8-bf16kv'), dict(layer_residency='sequential'),
@@ -360,9 +361,9 @@ class NativeQuantTests(unittest.TestCase):
             scales.write_bytes(bytes(640))
             with self.assertRaisesRegex(ValueError, 'inventory'):
                 comp.verify_scratch(root)
-            with mock.patch.object(comp, 'inventory', return_value={
-                'chunks.u32le': len(encoded), 'up.sha256': 640,
-            }):
+            with (mock.patch.object(comp, 'inventory', return_value={
+                    'chunks.u32le': len(encoded), 'up.sha256': 640}),
+                  mock.patch.object(comp.workspace, 'verify_root', return_value=[])):
                 self.assertEqual(len(comp.verify_scratch(root)), 3)
                 chunks.write_bytes(encoded[:-1] + bytes([1]))
                 with self.assertRaisesRegex(ValueError, 'schedule'):
@@ -393,7 +394,7 @@ class NativeQuantTests(unittest.TestCase):
                       device_uuid=doc['policy']['cudaDeviceUuid'], torch='2.11.0+cu130',
                       peak_allocated_bytes=1, peak_reserved_bytes=2, quant_reference_receipt_sha256='a'*64,
                       case_sha256=hashlib.sha256(canonical(comp.case())).hexdigest(), producer={'id': 'v4'},
-                      chunks=comp.CHUNKS, scratch={}, layers={}, packed={}, logits=measure(7, comp.VOCAB),
+                      chunks=comp.CHUNKS, scratch={}, layers={}, packed={}, handle={}, workspace={}, logits=measure(7, comp.VOCAB),
                       predictors={str(i): measure(7, comp.HIDDEN) for i in range(52)})
         for i in ('0', '1'):
             report['layers'][i] = {
@@ -412,6 +413,9 @@ class NativeQuantTests(unittest.TestCase):
               mock.patch.object(comp, 'BASELINE', hashlib.sha256(canonical({})).hexdigest()),
               mock.patch.object(comp, 'case', return_value=comp.case()),
               mock.patch.object(comp, 'scratch_hashes', return_value={}),
+              mock.patch.object(comp, 'handle', return_value={}),
+              mock.patch.object(comp.workspace, 'verify_projections'),
+              mock.patch.object(comp.workspace, 'inventory', return_value=comp.workspace.inventory()),
               mock.patch.object(comp, 'bf16_hashes', return_value=('a'*64, 'a'*64)),
               mock.patch.object(comp, 'packed_hashes', return_value={k: ('a'*64, 'a'*64) for k in
                                 ('native', 'tiled', 'rounded_native', 'rounded_tiled')}),
@@ -426,7 +430,8 @@ class NativeQuantTests(unittest.TestCase):
                     key: measure(comp.DIRECT, comp.MLP)
                     for key in ('full', 'chunked', 'effect', 'gemv_vs_tiled', 'tiled_vs_chunked', 'rounded')})
             comp.verify_report(doc, report, 'b'*64, Path('quant'), scratch)
-            for path, bad in [('accepted', True), ('producer', {}), ('layers.1.observed.tap.actual_predictor_sha256','0'*64),
+            for path, bad in [('accepted', True), ('producer', {}), ('handle', {'math': 0}),
+                              ('layers.1.observed.tap.actual_predictor_sha256','0'*64),
                               ('predictors.37.expected_sha256','0'*64), ('packed.mlp_gate.tiles','ff'*640),
                               ('blas.settings.fp32.workspace', []),
                               ('blas.results.q.bf16.single.delta.expected_sha256', '0'*64),
@@ -463,6 +468,118 @@ class NativeQuantTests(unittest.TestCase):
                     pack['rounded']['expected_predictor_sha256'] = 'b'*64
                 with self.assertRaisesRegex(ValueError, 'substituted W8A16 operand', msg=plane):
                     comp.verify_report(doc, changed, 'b'*64, Path('quant'), scratch)
+
+    def test_w8a16_native_workspace_inventory_handle_and_restoration(self):
+        comp = ctrl.w8a16_components
+        ws = comp.workspace
+        sizes = ws.inventory()
+        self.assertEqual((len(sizes), sum(sizes.values())), (84, 102158592))
+        self.assertEqual(sum(comp.inventory().values()) + sum(sizes.values()) + 3*1024 + 16384, 1541325312)
+        self.assertEqual(sizes['restored.up.f32'], 57 * 19968 * 4)
+        self.assertEqual(sizes['workspace.tool.logits.f32le'], 6 * 202048 * 4)
+        self.assertEqual(sizes['stock.window.tap37.f32le'], 7 * 6656 * 4)
+        self.assertEqual(list(range(2367))[ws.TAIL], list(range(2304, 2361)))
+        self.assertEqual(list(range(319))[ws.TAIL], list(range(256, 313)))
+        state = dict(stream='own', config=None, tf32_override=None, math=16, version=120901,
+                     workspace_bytes=32 << 20, proof_pool=False, restored=True)
+        ws.verify_handle(state)
+        ws.verify_handle(dict(state, config=':4096:8', tf32_override='0'))
+        for key, bad in [('stream','legacy'), ('config',':16:8'), ('tf32_override','1'), ('math',0),
+                         ('version',130000), ('workspace_bytes', 0), ('proof_pool',True),
+                         ('restored',False), ('restored',1), ('foreign',True)]:
+            with self.assertRaisesRegex(ValueError, 'workspace settings'):
+                ws.verify_handle(dict(state, **{key:bad}))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ws, 'inventory', return_value={'stock.x': 4}):
+            root = Path(tmp)
+            (root / 'runtime.json').write_text('{}')
+            (root / 'window.current').mkdir()
+            for case in ws.CASES:
+                (root / f'{case}.handle.json').write_bytes(canonical(state))
+            with self.assertRaisesRegex(ValueError, 'inventory'):
+                ws.verify_root(root)
+            (root / 'stock.x').write_bytes(bytes(4))
+            self.assertEqual(len(ws.verify_root(root)), 4)
+            self.assertEqual(comp.handle(root), state)
+            (root / 'tool.handle.json').write_bytes(canonical(dict(state, version=120900)))
+            with self.assertRaisesRegex(ValueError, 'across cases'):
+                comp.handle(root)
+            (root / 'stock.x').write_bytes(bytes(5))
+            with self.assertRaisesRegex(ValueError, 'wrong-sized'):
+                ws.verify_root(root)
+        rows = {'stock.short.tap1.f32le':'a'*64, 'stock.o.bf16':'b'*64,
+                'restored.short.tap1.f32le':'a'*64, 'restored.o.bf16':'b'*64}
+        with mock.patch.object(ws, 'STOCK', hashlib.sha256(canonical({'short.tap1':'a'*64})).hexdigest()):
+            ws.verify_baseline(rows)
+            rows['restored.o.bf16'] = 'c'*64
+            with self.assertRaisesRegex(ValueError, 'restored'):
+                ws.verify_baseline(rows)
+            rows['restored.o.bf16'] = 'b'*64
+            rows['restored.short.tap1.f32le'] = rows['stock.short.tap1.f32le'] = 'd'*64
+            with self.assertRaisesRegex(ValueError, 'preserved'):
+                ws.verify_baseline(rows)
+
+    def test_w8a16_native_workspace_binds_direct_prefill_and_operand_hashes(self):
+        comp = ctrl.w8a16_components
+        ws = comp.workspace
+        with (tempfile.TemporaryDirectory() as tmp, mock.patch.object(ws,'PLANES',{'up.bf16':1, 'up.f32':1}),
+              mock.patch.object(ws.metrics,'verify_metrics')):
+            root = Path(tmp)
+            (root / 'window.current').mkdir()
+            values = struct.pack('<57f', *range(57))
+            bits = b''.join(values[i+2:i+4] for i in range(0, len(values), 4))
+            (root / 'window.current/0.up').write_bytes(bytes(2304*2)+bits)
+            summary = {}
+            for suffix, data in [('bf16',bits), ('f32', values)]:
+                summary['up.' + suffix] = {}
+                for arm in ('stock', 'workspace'):
+                    (root / f'{arm}.up.{suffix}').write_bytes(data)
+                    summary['up.' + suffix][arm] = {
+                        geometry: dict(actual_sha256=hashlib.sha256(values).hexdigest(),
+                                       actual_predictor_sha256=hashlib.sha256(values[-4:]).hexdigest(),
+                                       expected_sha256='a'*64, expected_predictor_sha256='b'*64)
+                        for geometry in ('full','matched')}
+            def verify():
+                ws.verify_projections(root, summary, comp.widened, comp.round_bf16)
+            verify()
+            for key in ('actual_sha256','actual_predictor_sha256','expected_sha256','expected_predictor_sha256'):
+                row = summary['up.f32']['workspace']['matched']
+                old = row[key]
+                row[key] = 'c'*64
+                with self.assertRaisesRegex(ValueError, 'substituted'):
+                    verify()
+                row[key] = old
+            (root / 'workspace.up.f32').write_bytes(bytes(len(values)))
+            with self.assertRaisesRegex(ValueError, 'BF16 cast'):
+                verify()
+            (root / 'stock.up.bf16').write_bytes(bytes(len(bits)))
+            with self.assertRaisesRegex(ValueError, 'actual window prefill'):
+                verify()
+
+    def test_native_workspace_preserves_original_numerical_miss_and_hard_refusals(self):
+        ws = ctrl.w8a16_components.workspace
+        case = {'name': 'window'}
+        shape = [7, 6656]
+        limits = dict(max_abs=1.)
+        miss = 'window.tap37 native row 0: max_abs 5.0 > 1.0'
+        files = {f'{arm}.window.tap37.f32le':'a'*64 for arm in ws.ARMS}
+        with (mock.patch.object(ws,'cases',return_value=[case]),
+              mock.patch.object(ws.raw,'matrix_shapes',return_value={'tap37':shape}),
+              mock.patch.object(ws.raw,'analyze_matrix',return_value=(limits,)),
+              mock.patch.object(ws.raw,'file_digest',return_value='a'*64),
+              mock.patch.object(ws.raw,'verify_native_rows',side_effect=[ValueError(miss),dict(limits=limits)]) as gate,
+              mock.patch.object(ws.schedule,'compare',return_value=[])):
+            roots = Path('rows'),Path('quant'),Path('bf16')
+            matrix = ws.gates(*roots,files)['window.tap37']
+            self.assertEqual(matrix['stock']['native_gate'], dict(failure=miss))
+            self.assertEqual(matrix['workspace']['native_gate'], dict(limits=limits))
+            gate.assert_called_with(Path('rows/workspace.window.tap37.f32le'), roots[1], case,
+                                    'tap37', shape, roots[2])
+            gate.side_effect = ValueError('wrong shape')
+            with self.assertRaisesRegex(ValueError,'wrong shape'):
+                ws.gates(*roots,files)
+            files['stock.window.tap37.f32le'] = 'b'*64
+            with self.assertRaisesRegex(ValueError,'changed workspace matrix'):
+                ws.gates(*roots,files)
 
     def test_w8a16_projection_controls_change_one_variable_and_bind_stock(self):
         comp = ctrl.w8a16_components

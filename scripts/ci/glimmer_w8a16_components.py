@@ -14,13 +14,13 @@ from scripts.ci import glimmer_nvfp4_components as metrics
 from scripts.ci import glimmer_nvfp4_schedule as schedule
 from scripts.ci import glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_w4a8_components as shared
-from scripts.ci import glimmer_w8a16_blas as blas
+from scripts.ci import glimmer_w8a16_blas as blas, glimmer_w8a16_workspace as workspace
 from scripts.ci.model_inference_proofs import linked
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-w8a16-components-v2'
+SCHEMA = 'glimmer-w8a16-components-v3'
 SCRIPT = 'scripts/ci/glimmer_w8a16_components.py'
-SOURCES = (*shared.SOURCES, SCRIPT, blas.SCRIPT, metrics.SCRIPT, 'scripts/ci/glimmer_nvfp4_schedule.py',
+SOURCES = (*shared.SOURCES, *workspace.SOURCES, SCRIPT, blas.SCRIPT, metrics.SCRIPT, 'scripts/ci/glimmer_nvfp4_schedule.py',
            'crates/layers/candle-layers/src/glimmer_q8.rs',
            'crates/layers/candle-layers/src/glimmer_q8/weight_only.rs',
            'crates/layers/candle-layers/src/attention.rs',
@@ -38,7 +38,7 @@ SOURCES = (*shared.SOURCES, SCRIPT, blas.SCRIPT, metrics.SCRIPT, 'scripts/ci/gli
            'crates/media/candle-gen/vendor/candle-nn/src/linear.rs',
            'crates/media/candle-gen/vendor/candle-core/src/quantized/cuda.rs',
            'crates/media/candle-gen/vendor/candle-kernels/src/quantized.cu')
-POLICY = 'glimmer-w8a16-components-gpu1-v2'
+POLICY = 'glimmer-w8a16-components-gpu1-v3'
 POLICIES = {POLICY: shared.POLICIES['glimmer-w4a8-components-gpu1-v1']}
 CHUNKS = [256] * 9 + [57] + [1] * 6
 ROWS, PREDICTORS = sum(CHUNKS), 7
@@ -65,7 +65,7 @@ REFERENCES = {
 
 
 def baseline(hashes):
-    raw = {name: digest for name, digest in hashes.items() if name != 'runtime.json'}
+    raw = {name: digest for name, digest in hashes.items() if name.startswith('window.current/')}
     if hashlib.sha256(canonical(raw)).hexdigest() != BASELINE:
         raise ValueError('native W8A16 stock trace differs from GPU1 baseline')
 
@@ -95,7 +95,7 @@ def inventory():
     for name in PACKED:
         files.update({name + '.sha256': 32 * len(TILES), name + '.tiles': 4 * MLP * DIRECT,
                       name + '.gemv': 4 * MLP * (PREDICTORS - 1)})
-    if sum(files.values()) + 16384 > MAX_SCRATCH:
+    if sum(files.values()) + sum(workspace.inventory().values()) + 3 * 1024 + 16384 > MAX_SCRATCH:
         raise ValueError('W8A16 component scratch exceeds the fixed diagnostic cap')
     return files
 
@@ -105,7 +105,6 @@ def verify_scratch(root):
     files = inventory()
     if (linked(root) or linked(runtime) or linked(rows) or not runtime.is_file() or not rows.is_dir()
             or runtime.stat().st_nlink != 1 or not 0 < runtime.stat().st_size <= 16384
-            or {p.name for p in root.iterdir()} != {'runtime.json', rows.name}
             or {p.name for p in rows.iterdir()} != set(files)):
         raise ValueError('wrong W8A16 scratch inventory')
     for name, size in files.items():
@@ -114,11 +113,22 @@ def verify_scratch(root):
             raise ValueError('linked or wrong-sized W8A16 component')
     if (rows / 'chunks.u32le').read_bytes() != struct.pack(f'<{len(CHUNKS)}I', *CHUNKS) * TEXT_LAYERS:
         raise ValueError('wrong W8A16 decoder chunk schedule')
-    return [runtime, *(rows / name for name in files)]
+    return [runtime, *(rows / name for name in files), *workspace.verify_root(root)]
 
 
 def scratch_hashes(root):
-    return {p.relative_to(root).as_posix(): artifact.file_digest(p) for p in verify_scratch(root)}
+    hashes = {p.relative_to(root).as_posix(): artifact.file_digest(p) for p in verify_scratch(root)}
+    workspace.verify_baseline(hashes)
+    return hashes
+
+
+def handle(root):
+    states = [artifact.read_json(root / f'{case}.handle.json') for case in workspace.CASES]
+    for state in states:
+        workspace.verify_handle(state)
+        if state != states[0]:
+            raise ValueError('workspace changes across cases')
+    return states[0]
 
 
 def widened(raw):
@@ -228,7 +238,7 @@ def verify_report(plan, report, plan_sha, quant_root, scratch):
     validate_request(plan['request'])
     fields = {'schema', 'accepted', 'plan_sha256', 'device_uuid', 'torch', 'peak_allocated_bytes',
               'peak_reserved_bytes', 'case_sha256', 'quant_reference_receipt_sha256', 'producer',
-              'scratch', 'chunks', 'predictors', 'logits', 'layers', 'packed', 'blas'}
+              'scratch', 'chunks', 'predictors', 'logits', 'layers', 'packed', 'blas', 'handle', 'workspace'}
     if (not isinstance(report, dict) or set(report) != fields or len(canonical(report)) > metrics.MAX_REPORT
             or report['schema'] != SCHEMA or report['accepted'] is not False or report['plan_sha256'] != plan_sha
             or report['device_uuid'] != plan['policy']['cudaDeviceUuid'] or report['torch'] != '2.11.0+cu130'
@@ -237,6 +247,7 @@ def verify_report(plan, report, plan_sha, quant_root, scratch):
             or report['case_sha256'] != hashlib.sha256(canonical(case())).hexdigest()
             or report['quant_reference_receipt_sha256'] != artifact.file_digest(quant_root / 'receipt.json')
             or report['producer'] != artifact.read_json(quant_root / 'manifest.json')['q8_producer_identity']
+            or canonical(report['handle']) != canonical(handle(scratch))
             or report['scratch'] != scratch_hashes(scratch) or report['chunks'] != CHUNKS
             or set(report['predictors']) != {str(i) for i in range(TEXT_LAYERS)}
             or set(report['layers']) != {str(i) for i in LAYERS} or set(report['packed']) != set(PACKED)):
@@ -292,9 +303,10 @@ def verify_report(plan, report, plan_sha, quant_root, scratch):
                     or sum(pack[key]['predictor_errors']) != pack[key]['mismatched_values']):
                 raise ValueError('singleton replay changed W8A16 prefill rows')
     verify_blas(report)
+    workspace.verify_projections(scratch, report['workspace'], widened, round_bf16)
 
 
-def projection(q, ref, folder, name, actual, full, chunked, owned):
+def projection(q, ref, folder, name, actual, full, chunked, owned, native):
     """Replay the captured FP32 tiles and the independent full and chunked geometries."""
     torch = q.torch
     prefix = 'model.language_model.layers.0.' + shared.PROJECTIONS[name][0]
@@ -326,6 +338,9 @@ def projection(q, ref, folder, name, actual, full, chunked, owned):
                        for n, part in zip(CAPTURE, tiles.split([m * MLP for m in CAPTURE]), strict=True)])
     gemv = metrics.read_tensor(q, folder / f'{name}.gemv', torch.float32, MLP)
     original = torch.cat((tiled[:1 - PREDICTORS], gemv))
+    direct = metrics.read_tensor(q, folder.parent / f'stock.{name}.f32', torch.float32, MLP)
+    if not torch.equal(direct.view(torch.int32), original[workspace.TAIL].view(torch.int32)):
+        raise ValueError('stock FP32 workspace replay differs from actual native prefill')
     for before, after in ((original, actual), (teacher, full), (blocked, chunked)):
         if not torch.equal(before.bfloat16().view(torch.int16), selected(after[name]).view(torch.int16)):
             raise ValueError('W8A16 pre-cast witness differs from observed BF16 result')
@@ -333,6 +348,7 @@ def projection(q, ref, folder, name, actual, full, chunked, owned):
     def compare(a, b):
         return metrics.compare(torch, a, b, DIRECT, MLP, PREDICTORS)
 
+    native[name + '.f32'] = workspace.compare(q, folder.parent, name + '.f32', teacher, blocked)
     result = dict(fp32=blas.comparisons(torch, tiled, blocked, teacher, controls, PREDICTORS),
                   bf16=blas.comparisons(torch, tiled.bfloat16(), blocked.bfloat16(), teacher.bfloat16(),
                                         {k: v.bfloat16() for k, v in controls.items()}, PREDICTORS))
@@ -361,7 +377,7 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
                     for i, expected in predictors.items()}
         logits = metrics.compare(torch, metrics.read_tensor(q, folder / 'logits.f32le', torch.float32, VOCAB),
                                  torch.from_numpy(result['logits']).to(q.DEVICE), PREDICTORS, VOCAB, PREDICTORS)
-        layers, packed = {}, {}
+        layers, packed, native = {}, {}, {}
         for i, expected in teacher.items():
             actual = {k: metrics.read_tensor(q, folder / f'{i}.{k}', torch.bfloat16, width)
                       for k, width in WIDTHS.items()}
@@ -377,8 +393,10 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
                 with blas.handles(q) as (owned, version):
                     results = {}
                     for name, (suffix, source) in shared.PROJECTIONS.items():
+                        native[name + '.bf16'] = workspace.compare(q, scratch, name + '.bf16',
+                                                                     full[name], chunked[name])
                         if name in PACKED:
-                            results[name], packed[name] = projection(q, ref, folder, name, actual, full, chunked, owned)
+                            results[name], packed[name] = projection(q, ref, folder, name, actual, full, chunked, owned, native)
                         else:
                             weight = ref.weight(f'model.language_model.layers.0.{suffix}.weight')
                             fixed = actual[source].reshape(ROWS, -1).contiguous()
@@ -394,7 +412,7 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
                   quant_reference_receipt_sha256=artifact.file_digest(quant_root / 'receipt.json'),
                   producer=producer, scratch=hashes, chunks=CHUNKS, layers=layers,
                   blas=dict(version=version, settings=blas_settings(), results=results),
-                  predictors=compared, packed=packed, logits=logits)
+                  predictors=compared, packed=packed, logits=logits, handle=handle(scratch), workspace=native)
     verify_report(plan, report, plan_sha, quant_root, scratch)
     report_path.write_bytes(canonical(report))
 

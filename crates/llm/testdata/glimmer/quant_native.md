@@ -169,7 +169,7 @@ native gates.
 
 ## Candle W8A16 window diagnostic
 
-Select `glimmer-w8a16-components-gpu1-v2` on the manual native route with
+Select `glimmer-w8a16-components-gpu1-v3` on the manual native route with
 `candle_q8`, `w8a16-bf16kv`, resident layers and resident vision. The existing
 GPU1 guard runs the normal native provider and the independent comparison in
 separate, consecutive processes. Both use the same pinned v4 checkpoint.
@@ -193,7 +193,7 @@ replay runs the tiled path on the same singleton inputs without feeding the
 replay into the decoder. The report includes the GEMV difference before
 and after rounding.
 
-Version 2 requires the exact reference coordinates and raw trace digest
+Version 3 retains the exact reference coordinates and raw trace digest
 from GPU1 diagnostic 51322152381, attempt 1. The independent child creates
 its own nonblocking CUDA stream and cuBLAS handle. It replays each layer 0
 projection on the captured inputs. Starting with a strided batch of one,
@@ -211,6 +211,23 @@ the separate tiled replay of the six singletons. The independent process's
 default workspace may differ from Candle's. Check this first comparison
 before attributing a difference to the API. For gate and up, the job also
 compares the results after BF16 rounding. The controls never feed the model.
+
+Version 3 adds a separate experiment on the normal provider’s owned CUDA
+stream and handle. It refuses a preinstalled proof pool. For each of short,
+window and tool, it runs the original handle, binds 32 MiB on that stream,
+then synchronizes and resets the handle to its original stream and default
+workspace pool before the third run. Each arm uses a fresh cache. The report
+records the native cuBLAS version, ambient workspace and TF32 settings,
+verified math mode and stream ownership.
+
+The original 104 hashes must match. All 18 stock logits and tap matrices
+must reproduce the preserved outputs from GPU1 run 51312923254, attempt 1.
+The original frozen gates score both arms. The job also replays every
+layer 0 projection on the original final 57 prefill inputs and compares the
+outputs with the matched and full independent geometries. This includes the
+FP32 output before BF16 rounding for each packed expansion. The restored
+handle must reproduce every original output and projection byte for byte.
+Earlier diagnostic versions remain replayable only at their original source.
 
 The job caps scratch at 1.5 GiB and checks the exact inventory before
 comparison. Only the plan and compact `accepted=false` diagnostic are
