@@ -44,7 +44,8 @@ EXTRA = {
 }
 QUANT = {"candle": {"bits": 8, "storage": "ggml"}, "mlx": {"bits": 8, "group_size": 64}}
 RECIPE = {
-    "candle": "Candle CPU Q8_0. Each row block of 32 values stores a little-endian FP16 scale "
+    "candle": "Candle CPU Q8_0 v2. Keep the untied token embedding and output head in BF16. "
+              "Each packed row block of 32 values stores a little-endian FP16 scale "
               "followed by 32 signed bytes. Compute d=max(abs(x))/127 in FP32. Round x*(1/d) "
               "to nearest, ties away from zero. Use inverse zero for d=0.",
     "mlx": "MLX CPU affine Q8. Each row group of 64 uses FP32 intermediates. Set s=max((max-min)/255,1e-7). "
@@ -53,12 +54,14 @@ RECIPE = {
            "low byte first in U32, four codes per word, then BF16 scales s and biases b. "
            "RNE rounds to nearest with ties to even.",
 }
-PAYLOAD_BYTES = 31_708_092_416
+REPOSITORIES = {"candle": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v2",
+                "mlx": "SceneWorks/muse-glimmer-1.5-30b-mlx-q8"}
+PAYLOAD_BYTES = {"candle": 34_229_651_456, "mlx": 31_708_092_416}
 # One streamed candidate, no shard-sized scratch copies. The 64 MiB allowance
 # covers the 28,244,791 bytes of publisher sidecars, <2 MiB for shard headers,
 # index, config, card and records, temporary JSON writes and filesystem padding.
 # The Hub stager accounts for its own volume independently.
-OUTPUT_BYTES = PAYLOAD_BYTES + 64 * 1024**2
+OUTPUT_BYTES = {backend: size + 64 * 1024**2 for backend, size in PAYLOAD_BYTES.items()}
 
 
 def unique(pairs):
@@ -102,6 +105,10 @@ def precision(backend):
         keep = int4.get(key) == dense[key]
         if keep != (nv.get(key) == dense[key]) or dtype != "BF16":
             raise ValueError(f"inconsistent publisher precision for {key}")
+        # Candle's two vocabulary matrices are especially sensitive to error.
+        # Retain their original bytes, as in candle-llm's plain prepare tiers.
+        if backend == "candle" and key in {"model.language_model.embed_tokens.weight", "lm_head.weight"}:
+            keep = True
         count = 1 if "{}" not in key else 50 if ".vision_tower." in key else 52
         for layer in range(count):
             name = key.format(layer)
@@ -123,7 +130,9 @@ def precision(backend):
                 else:
                     parts = {name: ["U8", [rows, cols // 32, 34]]}
             result[name] = dict(source=[dtype, shape], retained=keep, stored=parts)
-    if (packed, retained, packed_values, retained_values) != (718, 718, 29_701_505_024, 75_121_664):
+    census = {"candle": (716, 720, 27_011_842_048, 2_764_784_640),
+              "mlx": (718, 718, 29_701_505_024, 75_121_664)}
+    if (packed, retained, packed_values, retained_values) != census[backend]:
         raise ValueError("wrong Glimmer Q8 precision census")
     return dict(backend=backend, recipe=RECIPE[backend], packed=packed, retained=retained,
                 packed_values=packed_values, retained_values=retained_values, tensors=result)
@@ -164,11 +173,11 @@ def inventory(root, expected, shards, size):
     return seen
 
 
-def verify_data(snapshot, folder, records, shards):
+def verify_data(snapshot, folder, records, shards, backend):
     dense = {name: row["source"] for name, row in records.items()}
     stored = {part: form for row in records.values() for part, form in row["stored"].items()}
     source = inventory(snapshot, dense, shards, sum(math.prod(shape)*2 for _, shape in dense.values()))
-    result = inventory(folder, stored, shards, PAYLOAD_BYTES)
+    result = inventory(folder, stored, shards, PAYLOAD_BYTES[backend])
     for name, row in records.items():
         if any(result[part]["file"] != source[name]["file"] for part in row["stored"]):
             raise ValueError(f"Glimmer shard changed for {name}")
@@ -182,7 +191,7 @@ def documents(folder, snapshot, backend, document):
     shards = {key for key in model["sha256"] if key.endswith(".safetensors")}
     if {p.name for p in folder.iterdir()} != shards | {INDEX} or any(p.is_symlink() for p in folder.iterdir()):
         raise ValueError("unexpected Glimmer Q8 preparer output")
-    verify_data(snapshot, folder, spec["tensors"], shards)
+    verify_data(snapshot, folder, spec["tensors"], shards, backend)
     for name, sha in EXTRA.items():
         shutil.copyfile(snapshot / name, folder / name)
         if publisher.file_digests(folder / name)[1] != sha:
@@ -237,7 +246,7 @@ def check_destination(repo, head, digests):
 
 def publish(backend, folder, digests):
     from huggingface_hub import HfApi
-    repo = f"SceneWorks/muse-glimmer-1.5-30b-{backend}-q8"
+    repo = REPOSITORIES[backend]
     head = publisher.repository_head(HfApi(), repo)
     if check_destination(repo, head, digests):
         # A prior run might have committed successfully but lost its readback.
@@ -326,8 +335,9 @@ def main():
         # Cargo and the Hub may use other volumes. Check this output directory
         # after the build and again for the next candidate after cleanup.
         free = shutil.disk_usage(scratch).free
-        if free < OUTPUT_BYTES:
-            raise ValueError(f"{backend} Glimmer Q8 needs {OUTPUT_BYTES} bytes in {scratch}, only {free} free")
+        required = OUTPUT_BYTES[backend]
+        if free < required:
+            raise ValueError(f"{backend} Glimmer Q8 needs {required} bytes in {scratch}, only {free} free")
         with tempfile.TemporaryDirectory(dir=scratch, prefix="glimmer-q8-") as work:
             folder = Path(work) / "candidate"
             subprocess.run([binary, snapshot, folder], cwd=ROOT, check=True, timeout=7200, env=build_env)
