@@ -27,6 +27,7 @@ from scripts.ci import glimmer_adapter_reference_formats as adapter_fmt
 from scripts.ci import glimmer_draft_reference as draft_ctrl, glimmer_draft_reference_artifact as draft_art
 from scripts.ci import glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as image
+from scripts.ci import glimmer_nvfp4_draft_components as components
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
 from scripts.ci import glimmer_quant_reference_artifact as quant_art, glimmer_reference_artifact as bf16_art
@@ -115,6 +116,9 @@ def policy_for(kind, request):
         raise ValueError('native Glimmer policy must bind the selected profile and physical device')
     if parity.route(kind,request) is not None:
         key=f"glimmer-quant-native-gpu{parity.POLICIES[value]['card']}-v1"
+        return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
+    if components.route(kind,request) is not None:
+        key=f'glimmer-quant-native-gpu{components.card(request)}-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if value == softmax.ADAPTER:
         softmax.validate_request(request)
@@ -281,6 +285,10 @@ def plan(kind,request,source,*,replay=False):
     if parity_case is not None:
         bound[parity.FIELD]=parity_case
         common.extend(parity.SOURCES)
+    component_case=components.route(kind,request)
+    if component_case is not None:
+        bound[components.FIELD]=component_case
+        common.extend(components.SOURCES)
     if request['policy']==softmax.ADAPTER:
         common.extend(softmax.SOURCES)
     files={name:digest(ROOT/name) for name in common}
@@ -957,6 +965,8 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         raise ValueError('image diagnostics cannot qualify an adapter')
     if parity.FIELD in document:
         raise ValueError('NVFP4 draft parity diagnostics cannot qualify a native proof')
+    if components.FIELD in document:
+        raise ValueError('NVFP4 draft component diagnostics cannot qualify a native proof')
     value=quant_art.read_json(output/'native.json')
     expected=dict(schema=selection(kind)+'-child-v1',request=document['request'],source=document['source'],model=document['model'],
                   proof=document['proof'],plan_sha256=plan_sha,bindings=bindings)
@@ -1096,6 +1106,7 @@ def execute(kind,document):
     diagnostics={}
     try:
         prior=parity.check_prior(request) if parity.FIELD in document else None
+        previous=components.authenticate_prior(request) if components.FIELD in document else None
         roots,bindings=get_references(document,work,source)
         model=snapshots.stage(document['staged_model'])
         draft=quant_ctrl.stage(document['draft']) if document['draft'] else None
@@ -1154,6 +1165,12 @@ def execute(kind,document):
                         compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,build_preparation=preparation,
                         discovery=discovery,discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
                         execution=execution,input_assessment=inputs)
+            return
+        if previous is not None:
+            components.seal(out,document,roots,run,attempt,previous=previous,bindings=bindings,plan_sha=plan_sha,paths=paths,
+                            compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,build_preparation=preparation,
+                            discovery=discovery,discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
+                            execution=execution,input_assessment=inputs)
             return
         if request['policy']==softmax.ADAPTER:
             softmax.seal(out, document, run, attempt, bindings=bindings, paths=paths,
@@ -1218,6 +1235,8 @@ def replay_execution(out,document,receipt):
 def verify_directory(kind,out,document,roots,run,attempt):
     if parity.FIELD in document:
         raise ValueError('NVFP4 draft parity diagnostics cannot qualify a native proof')
+    if components.FIELD in document:
+        raise ValueError('NVFP4 draft component diagnostics cannot qualify a native proof')
     receipt=quant_art.read_json(out/'receipt.json')
     files=proof_files(out)
     names=expected_names(document,quant_art.read_json(out/'rows/native.json'))
@@ -1288,6 +1307,8 @@ def fetch_verified_receipt(kind,coordinate,out):
         document=plan(actual_kind,request,source,replay=True)
         if parity.FIELD in document:
             raise ValueError('NVFP4 draft parity diagnostic cannot be replayed as a qualification')
+        if components.FIELD in document:
+            raise ValueError('NVFP4 draft component diagnostic cannot be replayed as a qualification')
         if kind!=actual_kind and (document['draft'] is None or document['adapter'] is None):
             raise ValueError('standalone native proof cannot substitute for the other profile')
         if sealed_plan!=document:
