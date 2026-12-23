@@ -231,7 +231,7 @@ fn serve(i: &Inputs, peft: &PeftExportReceipt) {
     let mut load =
         LoadSpec::from_weights_source(WeightsSource::from_path(&i.root)).with_adapter_spec(adapter);
     load.prefix_cache_bytes = Some(1 << 30);
-    let provider = crate::LlamaProvider::load(&load).unwrap();
+    let provider = crate::LlamaProvider::load_glimmer(&load, g::source::Mode::Bf16).unwrap();
     let mut req = TextLlmRequest::new(vec![Message::user("What is 7 + 5?")], 16);
     req.sampling.temperature = 0.;
     req.capture_policy_trace = true;
@@ -362,7 +362,9 @@ fn native_glimmer_training() {
     let mut load = LoadSpec::from_weights_source(WeightsSource::from_path(&i.root));
     load.prefix_cache_bytes = Some(0);
     load.cuda_graphs = Some(false);
-    let price = crate::LlamaProvider::load_memory_estimate(&load, true).unwrap();
+    let price =
+        crate::LlamaProvider::glimmer_load_memory_estimate(&load, g::source::Mode::Bf16, true)
+            .unwrap();
     let estimate = estimate(&resolve(&i.sft).unwrap(), max, &price).unwrap();
     assert!(estimate.total_device_bytes <= i.available_bytes);
     match i.mode.as_str() {

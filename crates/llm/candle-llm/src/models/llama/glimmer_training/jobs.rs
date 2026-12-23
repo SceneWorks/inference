@@ -449,6 +449,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn glimmer_grpo_refuses_packed_source_before_device_or_draw() {
+        let job: NativeTrainingJobSpec = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/grpo_job.json"
+        ))
+        .unwrap();
+        let geometry: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/geometry.json"
+        ))
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("config.json"),
+            geometry["publisher"]["int4"]["config"].to_string(),
+        )
+        .unwrap();
+        let options = GrpoJobOptions {
+            permission_authority: TrustedRolloutPermissionAuthority::new(|_, _| Ok(None)),
+            peft_output_dir: root.path().join("unused-peft"),
+            resume_output_dir: root.path().join("unused-resume"),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+            initial_policy_version: "base".into(),
+        };
+        let error = run_grpo_update(root.path(), &job, &options, u64::MAX, 1, |_, _, _| {
+            panic!("non-BF16 source must not reach a draw")
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&error, core_llm::Error::Unsupported(reason) if reason.contains("invalid Glimmer Bf16 for Int4")),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn native_glimmer_public_jobs_validate_before_loading_or_drawing() {
         let mut job: NativeTrainingJobSpec = serde_json::from_str(include_str!(
             "../../../../../testdata/glimmer/training/supervised_job.json"

@@ -71,6 +71,7 @@ fn job_error(error: Failure, max_seq_len: usize) -> core_llm::Error {
 fn source_error(error: core_llm::Error) -> Failure {
     match error {
         core_llm::Error::Canceled => Failure::Engine(crate::Error::Canceled),
+        core_llm::Error::Unsupported(reason) => Failure::Engine(crate::Error::Unsupported(reason)),
         other => Failure::Checkpoint(other.to_string()),
     }
 }
@@ -221,6 +222,9 @@ fn admit_training(
     if !dir.is_dir() || crate::ModelConfig::from_dir(dir)?.architecture != Architecture::Glimmer {
         return Err(invalid("expected a Glimmer training snapshot"));
     }
+    let load =
+        crate::LlamaProvider::glimmer_load_memory_estimate(spec, g::source::Mode::Bf16, true)
+            .map_err(source_error)?;
     let device = crate::select_device()?;
     if !device.is_cuda() {
         return Err(Failure::Engine(crate::Error::Unsupported(
@@ -229,7 +233,6 @@ fn admit_training(
     }
     let budget =
         TrainingMemoryBudget::probe(&device, job.memory_budget_bytes.min(available_bytes))?;
-    let load = crate::LlamaProvider::load_memory_estimate(spec, true).map_err(source_error)?;
     shared::check_training_budget(estimate(targets, job.max_seq_len, &load)?, budget)
 }
 
@@ -329,7 +332,7 @@ impl Trainer {
         cancel.check("Glimmer resume admission")?;
         let memory = admit_training(dir, &spec, job, &targets, available_bytes)?;
         cancel.check("Glimmer decoder load")?;
-        let (model, base) = crate::LlamaProvider::load(&spec)
+        let (model, base) = crate::LlamaProvider::load_glimmer(&spec, g::source::Mode::Bf16)
             .and_then(crate::LlamaProvider::into_glimmer_training_base)
             .map_err(source_error)?;
         job.base.validate_against_glimmer(&base)?;
