@@ -63,7 +63,7 @@ use crate::primitives::projection::{
     QuantizedMode, WeightCensus,
 };
 use crate::primitives::quant::{from_ggml_block_tensor, is_ggml_block_tensor};
-use crate::primitives::rope::{apply_rope, rms_norm_rope, Rope};
+use crate::primitives::rope::{apply_glimmer_rope, apply_rope, rms_norm_rope, Rope};
 use crate::primitives::step_kv_cache::{KvLayout, LayerKvShape, StepKvCache};
 use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, Weights};
 
@@ -2559,6 +2559,10 @@ impl CausalLm {
             Some(g) => (
                 g.for_type(LayerAttentionType::Sliding).build_rope(),
                 Some(g.for_type(LayerAttentionType::Full).build_rope()),
+            ),
+            None if cfg.architecture == Architecture::Glimmer => (
+                Rope::glimmer(cfg.head_dim as usize, cfg.rope_theta, &device)?,
+                None,
             ),
             None => (cfg.build_rope(), None),
         };
@@ -6642,12 +6646,8 @@ impl LlamaAttention {
             q = glimmer_scale_query(&rms_norm_unscaled(&q, self.eps)?)?;
             k = rms_norm_unscaled(&k, self.eps)?;
             if self.sliding_window.is_some() {
-                let rotate = |x: &Tensor| -> Result<Tensor> {
-                    Ok(apply_rope(&x.to_dtype(DType::F32)?, cos, sin, false)?
-                        .to_dtype(x.dtype())?)
-                };
-                q = rotate(&q)?;
-                k = rotate(&k)?;
+                q = apply_glimmer_rope(&q, cos, sin)?;
+                k = apply_glimmer_rope(&k, cos, sin)?;
             }
         } else {
             q = self.norm_rope(&q, self.q_norm.as_ref(), cos, sin)?;
