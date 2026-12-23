@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -107,7 +108,7 @@ class GlimmerQ8(unittest.TestCase):
                 hashes = {p.name: q.publisher.file_digests(p)[1] for p in source.iterdir()}
                 doc = dict(model=dict(repo="publisher/base", revision=SHA, sha256=hashes),
                            source=dict(revision=SHA, tree=SHA))
-                digests = q.documents(output, source, backend, doc, "b"*64)
+                digests = q.documents(output, source, backend, doc)
                 origin = q.read(output / q.ORIGIN)
                 self.assertEqual(origin["backend"], backend)
                 self.assertEqual(origin["build"], backend + "_q8")
@@ -147,7 +148,7 @@ class GlimmerQ8(unittest.TestCase):
         target = "SceneWorks/muse-glimmer-1.5-30b-mlx-q8"
         files = {NAME: (123, "f"*64, "b"*40)}
         row = SimpleNamespace(rfilename=NAME, size=123, lfs={"sha256": "f"*64})
-        head = SimpleNamespace(id=target, private=False, gated=False, siblings=[row])
+        head = SimpleNamespace(id=target, sha=SHA, private=False, gated=False, siblings=[row])
         q.check_destination(target, head, files)
         for extra in [dict(id=target.lower()), dict(private=True), dict(gated=True),
                       dict(siblings=[SimpleNamespace(rfilename="other")])]:
@@ -163,3 +164,90 @@ class GlimmerQ8(unittest.TestCase):
             remote[NAME]["lfs"]["sha256"] = "e"*64
             with self.assertRaisesRegex(ValueError, "published"):
                 q.publish("mlx", Path("candidate"), files)
+
+    def test_check_local_scratch_after_build_and_recover_committed_upload(self):
+        """Replay a manual run with a cached Hub, synthetic packer and simulated Hub commit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cache, scratch, target = root / "cache", root / "host/tmp", root / "host/build"
+            scratch.mkdir(parents=True)
+            binary = target / "release/examples/prepare_glimmer_mlx_q8"
+            binary.parent.mkdir(parents=True)
+            snapshot(cache, BF16)
+            q.write(cache / "config.json", {"model_type": "muse_glimmer"})
+            hashes = {p.name: q.publisher.file_digests(p)[1] for p in cache.iterdir()}
+            doc = dict(model=dict(repo="publisher/base", revision=SHA, sha256=hashes), backend="mlx",
+                       publish=True, source=dict(revision=SHA, tree=SHA))
+            staged = {q.SLOT: dict(repository="publisher/base", revision=SHA, subfolder="", path=str(cache),
+                                   status="hub_content_verified", file_versions=dict(q.hub.snapshot_versions(cache, hashes)))}
+            env = dict(DEV_HOST_ROOT=str(root / "host"), CARGO_TARGET_DIR=str(target), TMPDIR=str(scratch),
+                       MODEL_PROOF_HUB_ROOT=str(cache), RUNNER_TEMP=str(root), GITHUB_RUN_ID="1")
+            packed = {W: ["U32", [2, 16]], "lm_head.scales": ["BF16", [2, 1]], "lm_head.biases": ["BF16", [2, 1]]}
+            records = {W: dict(source=BF16[W], retained=False, stored=packed),
+                       BIAS: dict(source=BF16[BIAS], retained=True, stored={BIAS: BF16[BIAS]})}
+            repo = "SceneWorks/muse-glimmer-1.5-30b-mlx-q8"
+            head = SimpleNamespace(id=repo, private=False, gated=False, siblings=[], sha="c"*40)
+            remote = {}
+            events = []
+
+            def run(command, **kwargs):
+                if command[0] == "cargo":
+                    events.append("build")
+                    binary.write_bytes(f"metallib slot {os.environ['GITHUB_RUN_ATTEMPT']}".encode())
+                else:
+                    events.append("pack")
+                    self.assertEqual(command[:2], [binary, cache])
+                    snapshot(command[-1], {**packed, BIAS: BF16[BIAS]})
+
+            def commit(destination, local, prefixes, message, **kwargs):
+                self.assertEqual(destination, repo)
+                for name, (size, digest, _) in kwargs["digests"].items():
+                    remote[name] = dict(size=size, lfs=dict(size=size, sha256=digest))
+                    head.siblings.append(SimpleNamespace(rfilename=name, **remote[name]))
+                return dict(revision=head.sha)
+
+            def capacity(path):
+                if path == cache:
+                    return SimpleNamespace(free=1024**4)
+                self.assertEqual(path, scratch)
+                events.append("space")
+                required = 140 + 64*1024**2 + 20*1024**3
+                return SimpleNamespace(free=required - (os.environ["GITHUB_RUN_ATTEMPT"] == "1"))
+
+            with mock.patch.dict(os.environ, env), mock.patch.object(q, "plan", return_value=doc), \
+                    mock.patch.object(q, "runner_hub_cache", return_value=cache), \
+                    mock.patch.object(q.hub, "stage", return_value=staged), \
+                    mock.patch.object(q.shutil, "disk_usage", side_effect=capacity), \
+                    mock.patch.object(q.subprocess, "run", side_effect=run), \
+                    mock.patch.object(q, "precision", return_value=dict(tensors=records)), \
+                    mock.patch.object(q, "PAYLOAD_BYTES", 140), mock.patch.object(q, "EXTRA", {}), \
+                    mock.patch.dict(sys.modules, {"huggingface_hub": mock.Mock()}), \
+                    mock.patch.object(q.publisher, "repository_head", return_value=head), \
+                    mock.patch.object(q.publisher, "publish", side_effect=commit) as upload, \
+                    mock.patch.object(q, "pinned_manifest", side_effect=[OSError("offline"), ("", b"", remote)]) as readback:
+                os.environ["GITHUB_RUN_ATTEMPT"] = "1"
+                with self.assertRaisesRegex(ValueError, "Glimmer Q8 needs"):
+                    q.main()
+                self.assertEqual(events, ["build", "space"])
+                upload.assert_not_called()
+                os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+                with self.assertRaisesRegex(OSError, "offline"):
+                    q.main()
+                first = root / "glimmer-q8-1-2/mlx"
+                self.assertFalse((first / "build.json").exists())
+                os.environ["GITHUB_RUN_ATTEMPT"] = "3"
+                with mock.patch("builtins.print"):
+                    q.main()
+                retry = root / "glimmer-q8-1-3/mlx"
+                self.assertNotEqual(q.read(first / "candidate.json")["producer_sha256"],
+                                    q.read(retry / "candidate.json")["producer_sha256"])
+                self.assertEqual((first / q.ORIGIN).read_bytes(), (retry / q.ORIGIN).read_bytes())
+                self.assertEqual(q.read(retry / "build.json")["revision"], head.sha)
+                self.assertEqual(readback.call_args_list, [mock.call(repo, head.sha)] * 2)
+                self.assertEqual(events[2:], ["build", "space", "pack"] * 2)
+                head.siblings[0].size += 1
+                os.environ["GITHUB_RUN_ATTEMPT"] = "4"
+                with self.assertRaisesRegex(ValueError, "refusing to overwrite"):
+                    q.main()
+                upload.assert_called_once()
+                self.assertEqual(list(scratch.iterdir()), [])

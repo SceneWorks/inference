@@ -54,6 +54,11 @@ RECIPE = {
            "RNE rounds to nearest with ties to even.",
 }
 PAYLOAD_BYTES = 31_708_092_416
+# One streamed candidate, no shard-sized scratch copies. The 64 MiB allowance
+# covers the 28,244,791 bytes of publisher sidecars, <2 MiB for shard headers,
+# index, config, card and records, temporary JSON writes and filesystem padding.
+# Leave the same 20 GiB of free space as the shared snapshot stager.
+METADATA_BYTES = 64 * 1024**2
 
 
 def unique(pairs):
@@ -171,7 +176,7 @@ def verify_data(snapshot, folder, records, shards):
             raise ValueError(f"retained BF16 bytes changed for {name}")
 
 
-def documents(folder, snapshot, backend, document, binary):
+def documents(folder, snapshot, backend, document):
     model = document["model"]
     spec = precision(backend)
     shards = {key for key in model["sha256"] if key.endswith(".safetensors")}
@@ -207,7 +212,7 @@ See the [license](LICENSE) and Meta's [usage policy](USAGE_POLICY.md). Verify qu
                   source_config_sha256=model["sha256"]["config.json"], source_index_sha256=model["sha256"][INDEX],
                   source_files=model["sha256"], backend=backend, tier="q8", build=backend+"_q8",
                   producer="SceneWorks/inference", producer_revision=document["source"]["revision"],
-                  producer_tree=document["source"]["tree"], producer_sha256=binary,
+                  producer_tree=document["source"]["tree"],
                   cargo_lock_sha256=hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
                   command=f"prepare_glimmer_{backend}_q8 <source> <output>", recipe=RECIPE[backend],
                   license="Apache-2.0", usage_policy="USAGE_POLICY.md", files=files(digests))
@@ -227,16 +232,20 @@ def check_destination(repo, head, digests):
     if remote and (remote.keys() != digests.keys() or
                    any(not publisher.matches(remote[k], *v) for k, v in digests.items())):
         raise ValueError(f"refusing to overwrite existing contents of {repo}")
+    return bool(remote)
 
 
 def publish(backend, folder, digests):
     from huggingface_hub import HfApi
     repo = f"SceneWorks/muse-glimmer-1.5-30b-{backend}-q8"
     head = publisher.repository_head(HfApi(), repo)
-    check_destination(repo, head, digests)
-    local = {key: folder / key for key in digests}
-    receipt = publisher.publish(repo, local, [], "Publish Glimmer 1.5 Q8 from Meta BF16", digests=digests, head=head)
-    revision = receipt["revision"]
+    if check_destination(repo, head, digests):
+        # A prior run might have committed successfully but lost its readback.
+        revision = head.sha
+    else:
+        local = {key: folder / key for key in digests}
+        receipt = publisher.publish(repo, local, [], "Publish Glimmer 1.5 Q8 from Meta BF16", digests=digests, head=head)
+        revision = receipt["revision"]
     # Read anonymously at the immutable commit, including files omitted by a wildcard download.
     _, _, remote = pinned_manifest(repo, revision)
     if set(remote) - {".gitattributes"} != digests.keys():
@@ -279,16 +288,24 @@ def main():
         digest = publisher.file_digests(binary)[1]
         evidence = out / backend
         evidence.mkdir()
+        # Cargo and the Hub may use other volumes. Check this output directory
+        # after the build and again for the next candidate after cleanup.
+        required = PAYLOAD_BYTES + METADATA_BYTES + hub.DISK_RESERVE_BYTES
+        free = shutil.disk_usage(scratch).free
+        if free < required:
+            raise ValueError(f"{backend} Glimmer Q8 needs {required} bytes in {scratch}, only {free} free")
         with tempfile.TemporaryDirectory(dir=scratch, prefix="glimmer-q8-") as work:
             folder = Path(work) / "candidate"
             subprocess.run([binary, snapshot, folder], cwd=ROOT, check=True, timeout=7200)
-            digests = documents(folder, snapshot, backend, doc, digest)
+            digests = documents(folder, snapshot, backend, doc)
             if (dict(hub.snapshot_versions(snapshot, staged["file_versions"])) != staged["file_versions"]
                     or publisher.file_digests(binary)[1] != digest or plan(env) != doc):
                 raise ValueError("Glimmer Q8 producer or source changed")
             for name in (ORIGIN, PRECISION, INDEX, "config.json", "README.md"):
                 shutil.copyfile(folder / name, evidence / name)
-            write(evidence / "candidate.json", dict(command=cargo, files=files(digests)))
+            # MLX embeds slot-local paths. The executable digest belongs to
+            # this run. The published receipt binds the stable source and lock.
+            write(evidence / "candidate.json", dict(command=cargo, producer_sha256=digest, files=files(digests)))
             if doc["publish"]:
                 release = publish(backend, folder, digests)
                 write(evidence / "build.json", release)
