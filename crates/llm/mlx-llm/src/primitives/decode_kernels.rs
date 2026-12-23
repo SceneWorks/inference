@@ -271,6 +271,9 @@ pub(crate) fn rms_norm_f32(x: &Array, weight: &Array, eps: f32) -> Result<Option
     Ok(out.pop())
 }
 
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod vision_welford;
+
 // One SIMD group owns a whole row, just as one warp owns a contiguous
 // FP32 row in the full Glimmer teacher. A simd_sum would change the order.
 // The shared header disables contraction, so square and add round separately.

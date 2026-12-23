@@ -31,7 +31,6 @@ impl Rope {
     /// geometries and CPU fixtures.
     pub(crate) fn glimmer(head_dim: i32, theta: f32) -> Result<Self> {
         use core_llm::glimmer as g;
-        use mlx_rs::ops::{divide_device, power_device};
         if head_dim != g::HEAD_DIM as i32 || theta != g::ROPE_THETA as f32 {
             return Ok(Self::standard(head_dim, theta));
         }
@@ -45,9 +44,33 @@ impl Rope {
             .step_by(2)
             .map(|i| i as f32 / head_dim as f32)
             .collect();
-        let exponent = Array::from_slice(&exponents, &[head_dim / 2]);
-        let powers = power_device(Array::from_f32(theta), exponent, &stream)?;
-        let inv = divide_device(Array::from_f32(1.), powers, &stream)?;
+        Self::glimmer_table(head_dim, theta, &exponents, &stream)
+    }
+
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(crate) fn vision_axis_probe() -> Result<Self> {
+        let stream = Stream::task_local_or_default();
+        assert!(matches!(stream.get_device()?.get_type()?, DeviceType::Gpu));
+        // CUDA scalar division multiplies by a rounded FP32 reciprocal.
+        let exponents: [f32; 24] = std::array::from_fn(|i| (2 * i) as f32 * (1.0f32 / 48.0));
+        Self::glimmer_table(
+            48,
+            core_llm::glimmer::VISION_ROPE_THETA as f32,
+            &exponents,
+            &stream,
+        )
+    }
+
+    fn glimmer_table(
+        head_dim: i32,
+        theta: f32,
+        exponents: &[f32],
+        stream: &Stream,
+    ) -> Result<Self> {
+        use mlx_rs::ops::{divide_device, power_device};
+        let exponent = Array::from_slice(exponents, &[head_dim / 2]);
+        let powers = power_device(Array::from_f32(theta), exponent, stream)?;
+        let inv = divide_device(Array::from_f32(1.), powers, stream)?;
         if inv.dtype() != Dtype::Float32 {
             return Err(crate::Error::Config(
                 "Glimmer RoPE requires FP32 frequencies".into(),

@@ -407,8 +407,8 @@ fn tool_rope_components(
     serde_json::to_writer(scratch(proof, "frequencies.json"), &witness).unwrap();
 }
 
-// Both arms run the native vision tower, ordered text RMS and six predictor
-// rows. Only the second arm rewrites the two projected image features.
+// All arms run the native vision tower, ordered text RMS and six predictor
+// rows. Only the separate projection-swap policy reads teacher features.
 fn image_components(
     proof: &NativeProof,
     tokenizer: &core_llm::Tokenizer,
@@ -421,22 +421,41 @@ fn image_components(
     use std::io::Write;
     let case = proof.reference.case("image").unwrap();
     let input = case.request().unwrap();
-    // The comparison controller pins both sibling directories to this job.
-    let root = proof.output.parent().unwrap().join("quant-reference");
-    let projection = image::projection(&root, "image.projection.primary.f32le", g::HIDDEN_SIZE);
-    for (arm, teacher) in [("stock", None), ("teacher", Some(&projection))] {
+    let prepare = |arm: &str| {
         let prompt = g::Chat::for_request(&input)
             .unwrap()
             .encode(&input, tokenizer)
             .unwrap();
         let rows = DiagnosticArm {
             proof,
-            teacher,
+            teacher: None,
             output: proof.output.join(arm),
             name: "image",
             chunks: &[159, 1, 1, 1, 1, 1],
         };
         std::fs::create_dir(&rows.output).unwrap();
+        (prompt, rows)
+    };
+    if proof.request["policy"] == "glimmer-w4a8-vision-mlx-v1" {
+        use crate::models::glimmer_vision::probe::{capture, Arm};
+        for (name, arm) in [
+            ("stock", Arm::Stock),
+            ("device", Arm::Device),
+            ("welford", Arm::Welford),
+        ] {
+            let (prompt, rows) = prepare(name);
+            let output = File::create_new(rows.output.join("vision.bin")).unwrap();
+            capture(arm, output, || observe(&rows, case, model, runtime, prompt));
+            mlx_rs::memory::clear_cache();
+        }
+        return;
+    }
+    // The comparison controller pins both sibling directories to this job.
+    let root = proof.output.parent().unwrap().join("quant-reference");
+    let projection = image::projection(&root, "image.projection.primary.f32le", g::HIDDEN_SIZE);
+    for (arm, teacher) in [("stock", None), ("teacher", Some(&projection))] {
+        let (prompt, mut rows) = prepare(arm);
+        rows.teacher = teacher;
         let (trace, adds) = glimmer_components::capture_packed_image(|| {
             observe(&rows, case, model, runtime, prompt)
         });
@@ -611,7 +630,9 @@ pub(super) fn run() {
         assert!(!layers.is_sequential() && !vision.is_sequential());
         q8_components(&proof, &provider.tokenizer, model, runtime);
         None
-    } else if req["policy"] == "glimmer-w4a8-image-mlx-v1" {
+    } else if req["policy"] == "glimmer-w4a8-image-mlx-v1"
+        || req["policy"] == "glimmer-w4a8-vision-mlx-v1"
+    {
         assert_eq!(req["materialization"], "verified-local-int4-v1");
         assert_eq!((*build, *name), ("int4", "w4a8-bf16kv"));
         assert!(!layers.is_sequential() && !vision.is_sequential());

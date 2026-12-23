@@ -35,7 +35,7 @@ EARLIER = dict(max_abs=11., limit=7.039306640625,
                matrices_sha256='c297931ac2ec40ffd535aa61d3b42c0cfa03d9c9c81456fe63d128b6edecdf46')
 
 
-def validate_request(request):
+def validate_request(request, policy=POLICY):
     prior = dict(request, policy='glimmer-quant-native-mlx-nax-packed-resident-v1',
                  source_sha=OWNER['source_sha'])
     failure = prior.pop('prior_failure', None)
@@ -45,24 +45,24 @@ def validate_request(request):
             or type(failure['archive_bytes']) is not int or not 0 < failure['archive_bytes'] <= 4 * 1024**2
             or not isinstance(failure['artifact_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', failure['artifact_sha256'])):
         raise ValueError('wrong W4A8 prior failure coordinate')
-    if (request['policy'] != POLICY or hashlib.sha256(canonical(prior)).hexdigest() !=
+    if (request['policy'] != policy or hashlib.sha256(canonical(prior)).hexdigest() !=
             '7710ac6535032d760bad1fca6918eab79f2bd961d21b4093c7d166f9c2a6dd35'):
         raise ValueError('wrong original W4A8 image request or references')
     return dict(EARLIER, **failure)
 
 
-def bind(request, model, reference_files):
+def bind(request, model, reference_files, policy=POLICY):
     if (hashlib.sha256(canonical(model)).hexdigest() != '4950abe78910b04c7d3a9b9ba1c0cf3769f177de9161bec8fb7d4882a4f13c30'
             or hashlib.sha256(canonical(reference_files)).hexdigest() != 'a43dcd6e476f886ba7eac4b0cbbb4543d9dd640ca5133412367b8712f4aaf8e7'):
         raise ValueError('wrong original W4A8 image model or oracle closure')
-    return validate_request(request)
+    return validate_request(request, policy)
 
 
-def verify_prior(plan):
+def verify_prior(plan, policy=POLICY):
     # Both online stages authenticate the original refusal. The independent
     # comparison remains offline and receives the same sealed plan.
     from scripts.ci import glimmer_quant_native as native
-    earlier = bind(plan['request'], plan['model'], plan['reference_files'])
+    earlier = bind(plan['request'], plan['model'], plan['reference_files'], policy)
     if canonical(plan['projection_control']) != canonical(earlier):
         raise ValueError('wrong original W4A8 image coordinate')
     job, text, logs = shared.verify_failed_run(plan, earlier, earlier['archive_bytes'], 'image.tap25')
@@ -122,18 +122,22 @@ def check_text_control(traces):
             raise ValueError('unchanged pre-attention text row differs across projection arms')
 
 
-def require_control(matrices, injected):
+def require_stock(matrices):
     digests = {f'{name}.native.f32le': item['arms']['stock']['sha256'] for name, item in matrices.items()}
     if hashlib.sha256(canonical(digests)).hexdigest() != EARLIER['matrices_sha256']:
         raise ValueError('W4A8 stock arm differs from the observed seven image matrices')
-    projection = matrices['image.projection']
-    if (injected != projection['reference_sha256']
-            or projection['arms']['stock']['sha256'] != projection['arms']['teacher']['sha256']):
-        raise ValueError('changed native tower or wrong teacher injection')
     failure = matrices['image.tap25']['arms']['stock']['rows'][0]
     if (failure['within_frozen_limits'] or failure['errors']['max_abs'] != EARLIER['max_abs']
             or matrices['image.tap25']['limits']['max_abs'] != EARLIER['limit']):
         raise ValueError('W4A8 image control did not reproduce the observed error')
+
+
+def require_control(matrices, injected):
+    require_stock(matrices)
+    projection = matrices['image.projection']
+    if (injected != projection['reference_sha256']
+            or projection['arms']['stock']['sha256'] != projection['arms']['teacher']['sha256']):
+        raise ValueError('changed native tower or wrong teacher injection')
 
 
 def comparison(plan, plan_sha, quant_root, scratch):

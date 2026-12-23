@@ -183,6 +183,125 @@ class NativeQuantTests(unittest.TestCase):
     def test_mlx_projection_diagnostic_requires_original_refs_and_private_snapshot(self):
         self.check_private_w4a8(ctrl.mlx_projection)
 
+    def test_mlx_vision_only_diagnostic_requires_verified_prior_and_no_teacher_arm(self):
+        comp = ctrl.mlx_vision
+        self.check_private_w4a8(comp)
+        req = self.private_request(comp)
+        with self.assertRaises(ValueError):
+            ctrl.mlx_projection.validate_request(req)
+        with self.assertRaises(ValueError):
+            comp.validate_request(dict(req, policy=ctrl.mlx_projection.POLICY))
+        for key in ('prior_failure', 'materialization'):
+            with self.assertRaises(ValueError):
+                self.document({k: v for k, v in req.items() if k != key})
+        req['prior_failure']['run_attempt'] += 1
+        with self.assertRaises(ValueError):
+            self.document(req)
+        sizes = comp.inventory()
+        self.assertEqual(len(list(comp.stages())), 516)
+        self.assertEqual(len(sizes), 24)
+        self.assertEqual({p.split('/')[0] for p in sizes}, {'stock', 'device', 'welford'})
+        self.assertEqual(sum(sizes.values()) + 16384, 92607784)
+        self.assertLess(sum(sizes.values()) + 16384, comp.MAX_SCRATCH)
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp) / "rows"
+            scratch.mkdir()
+            owner = ctrl.PrivateRows(scratch, comp)
+            for arm in comp.ARMS:
+                (scratch / arm).mkdir()
+                (scratch / arm / 'vision.bin').touch()
+            (scratch / 'teacher').mkdir()
+            with self.assertRaises(ValueError):
+                owner.discard()
+            (scratch / 'teacher').rmdir()
+            owner.terminal = False
+            with self.assertRaisesRegex(ValueError, 'completion'):
+                owner.discard()
+            self.assertTrue((scratch / 'stock/vision.bin').exists())
+            owner.terminal = True
+            owner.discard()
+            self.assertFalse(scratch.exists())
+
+    def test_mlx_vision_stage_controls_and_counters(self):
+        comp = ctrl.mlx_vision
+        labels = ('input', 'pre', 'frequencies', 'layer0.q', 'layer0.q_rope', 'features')
+        def streams(changed=None):
+            files = {}
+            for arm in comp.ARMS:
+                out = bytearray()
+                for name in labels:
+                    x = 1.0
+                    if (arm, name) in (('device', 'frequencies'), ('welford', 'pre')):
+                        x = 2.0
+                    if changed and (arm, name) == changed[:2]:
+                        x = changed[2]
+                    out.extend(comp.HEADER.pack(name.split('.')[-1].encode(), 1))
+                    out.extend(struct.pack('<f', x))
+                out.extend(comp.TRAILER.pack(*comp.COUNTS[arm]))
+                files[arm] = io.BytesIO(out)
+            return files
+        with mock.patch.object(comp, 'stages', return_value=[(name, 1) for name in labels]):
+            report = comp.stage_comparison(streams())
+            self.assertEqual(report['first_change'], dict(device='frequencies', welford='pre'))
+            self.assertEqual(report['stages']['pre']['vs_stock']['welford'], dict(different=1, max_abs=1.0))
+            for mutation in [('device', 'layer0.q', 3), ('welford', 'input', 3), ('welford', 'frequencies', 3),
+                             ('stock', 'pre', float('nan'))]:
+                with self.assertRaises(ValueError):
+                    comp.stage_comparison(streams(mutation))
+            for pos in (0, -1):
+                files = streams()
+                raw = bytearray(files['stock'].getvalue())
+                raw[pos] ^= 1
+                files['stock'] = io.BytesIO(raw)
+                with self.assertRaises(ValueError):
+                    comp.stage_comparison(files)
+
+    def test_mlx_vision_report_requires_the_recorded_projection_and_only_original_failure(self):
+        comp = ctrl.mlx_vision
+        request = self.private_request(comp)
+        plan = dict(request=request, projection_control=comp.validate_request(request))
+        geometry = ctrl.mlx_projection.case()
+        shapes = ctrl.artifact.matrix_shapes(geometry)
+        self.assertEqual(sum(n for n, _ in shapes.values()), 38)
+        sha = 'd'*64
+        fake = {arm: sha for arm in comp.ARMS}
+        features = {'stages': {'features': {'sha256': fake}}}
+        hashes = {f'image.{key}.native.f32le': sha for key in shapes}
+        earlier = hashlib.sha256(canonical(hashes)).hexdigest()
+        failures = {'tap25'}
+        def compare(_, __, key, shape, ___, arms):
+            rows = [dict(within_frozen_limits=True) for _ in range(shape[0])]
+            if key in failures:
+                rows[0] = dict(within_frozen_limits=False, errors=dict(max_abs=11.))
+            return dict(arms={a: dict(sha256=sha, rows=rows) for a in arms}, limits=dict(max_abs=7.039306640625))
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(comp, 'verify_scratch'),
+            mock.patch.object(comp, 'stage_comparison', return_value=features),
+            mock.patch.object(comp.paired, 'compare_matrix', side_effect=compare) as paired,
+            mock.patch.dict(ctrl.mlx_projection.EARLIER, matrices_sha256=earlier),
+        ):
+            root = Path(tmp)
+            for arm in comp.ARMS:
+                (root / arm).mkdir()
+                (root / arm / 'vision.bin').touch()
+            (root / 'runtime.json').touch()
+            plan['projection_control'] = comp.validate_request(request)
+            report = comp.comparison(plan, sha, root, root)
+            self.assertFalse(report['accepted'])
+            self.assertEqual(paired.call_count, 14)
+            self.assertEqual(set(report['comparisons']), {'device', 'welford'})
+            report['accepted'] = True
+            with self.assertRaisesRegex(ValueError, 'report differs'):
+                comp.verify_report(plan, report, sha, root, root)
+            fake['device'] = 'a'*64
+            with self.assertRaisesRegex(ValueError, 'features differ'):
+                comp.comparison(plan, sha, root, root)
+            fake['device'] = sha
+            failures.add('tap1')
+            with self.assertRaisesRegex(ValueError, 'failure set'):
+                comp.comparison(plan, sha, root, root)
+
     def private_request(self, comp):
         req = dict(self.request, policy=comp.POLICY, build='int4', mode='w4a8-bf16kv',
                    materialization=ctrl.local_int4.POLICY)
@@ -190,8 +309,8 @@ class NativeQuantTests(unittest.TestCase):
             req[key] = dict(req[key], run_id=run, artifact_sha256=digest)
         req['quant_reference'].update(artifact_id=17623731206, source_sha='a4e510aa24d74e8b14cc9a9db7ab29c5624908ef')
         req['bf16_reference'].update(artifact_id=17614912489, source_sha='b8025f7f5ead38930859bd1f0ae575ce833af110')
-        if comp is ctrl.mlx_projection:
-            req['prior_failure'] = dict(comp.OWNER, artifact_id=1, archive_bytes=1, artifact_sha256='a'*64)
+        if comp in (ctrl.mlx_projection, ctrl.mlx_vision):
+            req['prior_failure'] = dict(ctrl.mlx_projection.OWNER, artifact_id=1, archive_bytes=1, artifact_sha256='a'*64)
         return req
 
     def check_private_w4a8(self, comp):
