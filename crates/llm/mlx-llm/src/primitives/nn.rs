@@ -47,6 +47,15 @@ pub fn linear(x: &Array, weight: &Array, bias: Option<&Array>) -> Result<Array> 
     }
 }
 
+/// Like PyTorch linear on vision rows, add bias to the accumulator before
+/// rounding to the output dtype. A separate BF16 matmul loses the low bits.
+pub(crate) fn linear_addmm(x: &Array, weight: &Array, bias: Option<&Array>) -> Result<Array> {
+    match bias {
+        Some(b) => Ok(mlx_rs::ops::addmm(b, x, weight.t(), 1.0, 1.0)?),
+        None => linear(x, weight, None),
+    }
+}
+
 /// RMSNorm via MLX's fused kernel: `x / rms(x) * weight` (delegated to [`mlx_layers::norm::rms_norm`]).
 pub fn rms_norm(x: &Array, weight: &Array, eps: f32) -> Result<Array> {
     Ok(mlx_layers::norm::rms_norm(x, weight, eps)?)
@@ -80,6 +89,15 @@ pub fn silu_fp32(x: &Array) -> Result<Array> {
     Ok(silu(&x.as_dtype(Dtype::Float32)?)?.as_dtype(x.dtype())?)
 }
 
+/// SiLU rounds once before the product with the up projection. Keep the
+/// same boundary in the fused Metal kernel and the composable path.
+pub(crate) fn silu_times_fp32(gate: &Array, up: &Array) -> Result<Array> {
+    match super::decode_kernels::silu_times(gate, Some(up))? {
+        Some(out) => Ok(out),
+        None => Ok(mlx_rs::ops::multiply(&silu_fp32(gate)?, up)?),
+    }
+}
+
 /// The sigmoid of `x`, computed in f32 and rounded once as [`silu_fp32`] is.
 pub fn sigmoid_fp32(x: &Array) -> Result<Array> {
     Ok(mlx_rs::ops::sigmoid(x.as_dtype(Dtype::Float32)?)?.as_dtype(x.dtype())?)
@@ -88,6 +106,11 @@ pub fn sigmoid_fp32(x: &Array) -> Result<Array> {
 /// Exact (erf) GELU — the LLaVA projector variant.
 pub fn gelu(x: &Array) -> Result<Array> {
     Ok(mlx_rs::nn::gelu(x)?)
+}
+
+/// FP32 exact GELU, narrowed once before the next projection.
+pub(crate) fn gelu_fp32(x: &Array) -> Result<Array> {
+    Ok(gelu(&x.as_dtype(Dtype::Float32)?)?.as_dtype(x.dtype())?)
 }
 
 /// Tanh-approximate GELU, in the dtype its [`ActivationRole`] calls for (the policy:

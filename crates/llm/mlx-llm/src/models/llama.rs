@@ -68,7 +68,9 @@ use crate::primitives::moe::{
     GateUp as MoeGateUp, GateUpActivation, Gemma4Moe, Gemma4RouterTrace, MoeRouting, SparseMoe,
     SwiGlu, SwitchLinear,
 };
-use crate::primitives::nn::{embed, gelu_tanh, rms_norm, rms_norm_unscaled, silu, soft_cap};
+use crate::primitives::nn::{
+    embed, gelu_tanh, rms_norm, rms_norm_unscaled, silu, silu_times_fp32, soft_cap,
+};
 use crate::primitives::paged_packed_kv::paged_attention_batch;
 use crate::primitives::projection::{
     infer_mlx_affine_geometry, KvProjection, Projection, QuantSpec,
@@ -5154,13 +5156,17 @@ enum GateUp {
     Fused(Projection),
 }
 
-/// A gated MLP: SwiGLU (`silu`) by default, or GeGLU (tanh GELU, the Gemma activation) when `gelu`.
+#[derive(Debug)]
+enum DenseActivation {
+    Silu,
+    SiluFp32,
+    Gelu(ActivationRole),
+}
 #[derive(Debug)]
 struct LlamaMlp {
     gate_up: GateUp,
     down: Projection,
-    /// GeGLU (Gemma) for this role — the activation-dtype policy's key; `None` ⇒ SwiGLU.
-    gelu: Option<ActivationRole>,
+    activation: DenseActivation,
     /// When `true`, upcast compact weights/scales transiently to `x.dtype()` per matmul.
     upcast: bool,
 }
@@ -5208,11 +5214,12 @@ impl LlamaMlp {
                 (parts[0].clone(), parts[1].clone())
             }
         };
-        let g = match self.gelu {
-            Some(role) => gelu_tanh(&g, role)?,
-            None => silu(&g)?,
+        let gated = match self.activation {
+            DenseActivation::Gelu(role) => multiply(&gelu_tanh(&g, role)?, &up)?,
+            DenseActivation::Silu => multiply(&silu(&g)?, &up)?,
+            DenseActivation::SiluFp32 => silu_times_fp32(&g, &up)?,
         };
-        self.proj_forward(&self.down, &multiply(&g, &up)?)
+        self.proj_forward(&self.down, &gated)
     }
 }
 
@@ -5584,7 +5591,13 @@ impl LayerPlan {
             Ok(LlamaMlp {
                 gate_up,
                 down: proj(lp("mlp.down_proj.weight"), Some(down_in))?,
-                gelu: gemma.then_some(cfg.activation_role),
+                activation: if glimmer {
+                    DenseActivation::SiluFp32
+                } else if gemma {
+                    DenseActivation::Gelu(cfg.activation_role)
+                } else {
+                    DenseActivation::Silu
+                },
                 upcast,
             })
         };
@@ -5690,7 +5703,7 @@ impl LayerPlan {
             Ffn::Dense(LlamaMlp {
                 gate_up,
                 down,
-                gelu: None,
+                activation: DenseActivation::Silu,
                 upcast,
             })
         } else {
