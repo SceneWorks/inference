@@ -1,0 +1,315 @@
+//! Runtime admission for the release inventory. The binary trusts only the
+//! checked-in file. The release process authenticates the linked runs and
+//! replays their receipts before publication. A candidate can run the exact
+//! verified combination to collect its memory anchors, so only that link may
+//! be absent here. The final online release gate still requires all anchors.
+
+use super::{
+    draft::DraftTier,
+    int4::Execution::{W4A16, W4A8},
+    source::{Kv, Mode},
+};
+use crate::{
+    adapter::{glimmer::Variant, peft},
+    DecodeBackend, Error, Result,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
+
+const EVIDENCE: &str = include_str!("../../../../../release/glimmer-evidence.json");
+const CAPS: [&str; 5] = [
+    "image",
+    "video",
+    "atem",
+    "continuation",
+    "always_on_reasoning",
+];
+const MODES: &[(Variant, &str, Mode)] = &[
+    (Variant::Bf16, "native-bf16kv", Mode::Bf16),
+    (Variant::MlxQ8, "native-bf16kv", Mode::MlxQ8),
+    (Variant::CandleQ8, "native-bf16kv", Mode::CandleQ8),
+    (
+        Variant::Int4,
+        "w4a8-q4kv",
+        Mode::Int4 {
+            activation: W4A8,
+            kv: Kv::Int4,
+        },
+    ),
+    (
+        Variant::Int4,
+        "w4a8-bf16kv",
+        Mode::Int4 {
+            activation: W4A8,
+            kv: Kv::Bf16,
+        },
+    ),
+    (
+        Variant::Int4,
+        "w4a16-q4kv",
+        Mode::Int4 {
+            activation: W4A16,
+            kv: Kv::Int4,
+        },
+    ),
+    (
+        Variant::Int4,
+        "w4a16-bf16kv",
+        Mode::Int4 {
+            activation: W4A16,
+            kv: Kv::Bf16,
+        },
+    ),
+    (Variant::Nvfp4, "mixed-bf16kv", Mode::Nvfp4 { kv: Kv::Bf16 }),
+    (
+        Variant::Nvfp4,
+        "mixed-nvfp4kv",
+        Mode::Nvfp4 { kv: Kv::Nvfp4 },
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Key {
+    backend: DecodeBackend,
+    mode: Mode,
+    draft: bool,
+    adapter: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row {
+    backend: String,
+    build: Variant,
+    mode: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    draft: Option<DraftTier>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    adapter_digest: Option<String>,
+    capabilities: Vec<String>,
+    proofs: serde_json::Map<String, Value>,
+}
+
+fn hex(value: &Value, len: usize) -> bool {
+    value.as_str().is_some_and(|v| {
+        v.len() == len
+            && v.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
+}
+
+fn coordinate(link: &Value, receipt: bool, packed: bool) -> bool {
+    link.as_object()
+        .is_some_and(|obj| obj.len() == 5 + usize::from(receipt) + usize::from(packed))
+        && ["run_id", "run_attempt", "artifact_id"]
+            .iter()
+            .all(|k| link[k].as_i64().is_some_and(|n| n > 0))
+        && hex(&link["artifact_sha256"], 64)
+        && hex(&link["source_sha"], 40)
+        && (!receipt || hex(&link["receipt_sha256"], 64))
+        && (!packed || link["request"].is_object())
+}
+
+fn packed_request(link: &Value, row: &Row) -> bool {
+    let r = &link["request"];
+    let placement = |name: &str| matches!(r[name].as_str(), Some("sequential" | "resident"));
+    let policy = r["policy"].as_str().unwrap_or_default();
+    let placement_ok = match row.backend.as_str() {
+        "mlx" => {
+            matches!(
+                policy,
+                "glimmer-quant-native-mlx-nax-v1" | "glimmer-quant-native-mlx-nax-cv-validation-v1"
+            ) || matches!(
+                policy,
+                "glimmer-quant-native-mlx-nax-staged-v1"
+                    | "glimmer-quant-native-mlx-nax-cv-validation-staged-v1"
+            ) && r["layer_residency"] == "sequential"
+                && r["offload_policy"] == "sequential"
+        }
+        "candle-cuda" => {
+            matches!(
+                policy,
+                "glimmer-quant-native-gpu0-v1" | "glimmer-quant-native-gpu1-v1"
+            ) && (r["layer_residency"] != "sequential" || r["offload_policy"] == "sequential")
+        }
+        _ => false,
+    };
+    r.as_object().is_some_and(|o| o.len() == 11)
+        && r["selection"] == "glimmer-quant-native"
+        && r["download_missing"] == true
+        && r["source_sha"] == link["source_sha"]
+        && r["backend"] == row.backend
+        && r["mode"] == row.mode
+        && r["build"] == serde_json::to_value(row.build).expect("variant")
+        && placement("layer_residency")
+        && placement("offload_policy")
+        && placement_ok
+        && coordinate(&r["bf16_reference"], false, false)
+        && coordinate(&r["quant_reference"], false, false)
+}
+
+impl Row {
+    fn key(&self) -> Option<Key> {
+        let backend = match self.backend.as_str() {
+            "mlx" => DecodeBackend::Mlx,
+            "candle-cuda" => DecodeBackend::CandleCuda,
+            _ => return None,
+        };
+        let (_, _, mode) = MODES
+            .iter()
+            .find(|(v, name, _)| *v == self.build && *name == self.mode)?;
+        let origin = DraftTier::for_target(self.build, backend).ok()?;
+        if self.draft.is_some_and(|tier| tier != origin)
+            || self
+                .adapter_digest
+                .as_deref()
+                .is_some_and(|d| self.build.reference_adapter().ok() != Some(d))
+        {
+            return None;
+        }
+        let adapter = self.adapter_digest.is_some();
+        let draft = self.draft.is_some();
+        let optional = [("adapter", adapter), ("draft", draft)];
+        if !self.capabilities.iter().map(String::as_str).eq(CAPS
+            .into_iter()
+            .chain(optional.iter().filter_map(|(k, v)| v.then_some(*k))))
+            || !self.proofs.contains_key("native")
+            || optional
+                .iter()
+                .any(|(k, v)| self.proofs.contains_key(*k) != *v)
+        {
+            return None;
+        }
+        for (kind, link) in &self.proofs {
+            let packed = kind == "native" && self.build != Variant::Bf16;
+            if !matches!(kind.as_str(), "native" | "adapter" | "draft" | "memory")
+                || !coordinate(link, true, packed)
+                || packed && !packed_request(link, self)
+            {
+                return None;
+            }
+        }
+        Some(Key {
+            backend,
+            mode: *mode,
+            draft,
+            adapter,
+        })
+    }
+}
+
+fn parse(raw: &str) -> Option<Vec<Key>> {
+    peft::check_unique(raw).ok()?;
+    let mut doc: Value = serde_json::from_str(raw).ok()?;
+    if doc["schema_version"] != 1 || doc["license"] != "Apache-2.0" {
+        return None;
+    }
+    for (key, bytes) in [
+        (
+            "base_manifest_sha256",
+            include_str!("../../../../../release/glimmer-official-manifest.json"),
+        ),
+        (
+            "draft_manifest_sha256",
+            include_str!("../../../../../release/glimmer-draft-manifest.json"),
+        ),
+        (
+            "supplemental_manifest_sha256",
+            include_str!("../../../../../release/glimmer-supplemental-manifest.json"),
+        ),
+    ] {
+        if doc[key] != format!("{:x}", Sha256::digest(bytes.as_bytes())) {
+            return None;
+        }
+    }
+    for (tier, variant) in [
+        ("bf16", Variant::Bf16),
+        ("int4", Variant::Int4),
+        ("nvfp4", Variant::Nvfp4),
+    ] {
+        let adapter = &doc["adapters"][tier];
+        let files = adapter["files"].as_array()?;
+        if files.len() != 2 || adapter["digest"] != variant.reference_adapter().ok()? {
+            return None;
+        }
+        for (file, name) in files
+            .iter()
+            .zip(["adapter_config.json", "adapter_model.safetensors"])
+        {
+            if file["path"] != format!("crates/llm/testdata/glimmer/peft/{tier}/{name}")
+                || !hex(&file["sha256"], 64)
+                || file["size"].as_u64().unwrap_or_default() == 0
+            {
+                return None;
+            }
+        }
+        if crate::adapter::canonical_adapter_digest(
+            files[0]["sha256"].as_str()?,
+            files[1]["sha256"].as_str()?,
+        )
+        .ok()?
+            != adapter["digest"]
+        {
+            return None;
+        }
+    }
+    let rows: Vec<Row> = serde_json::from_value(doc.get_mut("qualifications")?.take()).ok()?;
+    let mut keys = Vec::new();
+    for row in rows {
+        let key = row.key()?;
+        if keys.contains(&key) {
+            return None;
+        }
+        keys.push(key);
+    }
+    Some(keys)
+}
+static QUALIFIED: LazyLock<Option<Vec<Key>>> = LazyLock::new(|| parse(EVIDENCE));
+
+/// Require the exact loaded combination. Source verification must still bind
+/// the original draft and adapter bytes. BF16-origin adapters can be dynamic,
+/// QAD uses only its exact reference digest. Evidence never transfers from
+/// an unadapted row or a different draft configuration.
+pub fn require(backend: DecodeBackend, mode: Mode, draft: bool, adapter: bool) -> Result<()> {
+    let (variant, _, _) = MODES
+        .iter()
+        .find(|(_, _, m)| *m == mode)
+        .ok_or_else(|| Error::Unsupported(format!("invalid Glimmer mode {mode:?}")))?;
+    variant.check_backend(backend)?;
+    // The already-supported plain BF16 route also captures training data.
+    if cfg!(feature = "model-inference-proof") || (mode == Mode::Bf16 && !draft && !adapter) {
+        return Ok(());
+    }
+    let key = Key {
+        backend,
+        mode,
+        draft,
+        adapter,
+    };
+    let rows = QUALIFIED.as_ref().ok_or_else(|| {
+        Error::Unsupported("invalid embedded Glimmer qualification evidence".into())
+    })?;
+    if !rows.contains(&key) {
+        return Err(Error::Unsupported(format!("Glimmer {backend:?} {mode:?} draft={draft} adapter={adapter} requires native qualification")));
+    }
+    Ok(())
+}
+
+/// Source validation runs without a backend. Providers must additionally call
+/// require for their exact mode and combination before allocating the model.
+pub(crate) fn has_adapter(variant: Variant) -> bool {
+    cfg!(feature = "model-inference-proof")
+        || QUALIFIED.as_ref().is_some_and(|rows| {
+            rows.iter().any(|key| {
+                key.adapter
+                    && MODES
+                        .iter()
+                        .any(|(v, _, m)| *v == variant && *m == key.mode)
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests;

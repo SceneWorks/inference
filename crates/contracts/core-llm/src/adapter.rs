@@ -1907,13 +1907,13 @@ fn validate_adapter_inner(
     )
 }
 
-fn validate_against_geometry<G: Geometry>(
-    geometry: G,
-    base_config_sha256: String,
+/// Shared weightless PEFT checks. The full load also verifies the tensor header,
+/// data digest and declared logical projections before binding.
+fn adapter_metadata<G: Geometry>(
+    geometry: &G,
+    base_config_sha256: &str,
     adapter_spec: &LlmAdapterSpec,
-    load: Option<&LoadSpec>,
-    verify_base: impl FnOnce(&G, &PeftLoraConfig, &str) -> Result<()>,
-) -> Result<ValidatedLlmAdapter<G, G::Target>> {
+) -> Result<(PathBuf, PathBuf, PeftLoraConfig, String)> {
     if let Some(expected_base_sha) = adapter_spec.expected_base_config_sha256.as_deref() {
         let normalized_expected =
             normalize_sha256_hex(expected_base_sha, "expected_base_config_sha256")?;
@@ -1959,6 +1959,18 @@ fn validate_against_geometry<G: Geometry>(
         }
     }
 
+    Ok((config_path, weights_path, peft_cfg, config_sha256))
+}
+
+fn validate_against_geometry<G: Geometry>(
+    geometry: G,
+    base_config_sha256: String,
+    adapter_spec: &LlmAdapterSpec,
+    load: Option<&LoadSpec>,
+    verify_base: impl FnOnce(&G, &PeftLoraConfig, &str) -> Result<()>,
+) -> Result<ValidatedLlmAdapter<G, G::Target>> {
+    let (config_path, weights_path, peft_cfg, config_sha256) =
+        adapter_metadata(&geometry, &base_config_sha256, adapter_spec)?;
     let header = inspect_header(&weights_path, geometry.family() == Family::Glimmer)?;
     let (projections, total_weight_bytes) = resolve_projections(&geometry, &peft_cfg, &header)?;
     verify_base(&geometry, &peft_cfg, &base_config_sha256)?;

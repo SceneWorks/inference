@@ -12,6 +12,7 @@ mod geometry_tests;
 pub mod int4;
 mod media;
 pub mod q8;
+pub mod qualification;
 mod reply;
 pub mod source;
 mod stream;

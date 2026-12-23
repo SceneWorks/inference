@@ -89,6 +89,12 @@ fn three_exact_peft_sources_and_qad_admission_are_distinct() {
             .with_expected_digest(digest)
             .with_expected_base_config_sha256(sha)
             .with_expected_base_model(variant.origin().repository());
+        probe_adapter(&spec, variant).unwrap();
+        let alternate = spec.clone().with_expected_digest("a".repeat(64));
+        assert_eq!(
+            probe_adapter(&alternate, variant).is_ok(),
+            variant == Variant::Bf16
+        );
         let adapter = resolve_adapter(&spec, variant, sha, None).unwrap();
         assert!(digests.insert(adapter.identity.adapter_digest.clone()));
         assert!(tensors.insert(adapter.identity.weights_sha256.clone()));
@@ -119,7 +125,7 @@ fn three_exact_peft_sources_and_qad_admission_are_distinct() {
             assert_eq!(p.lora_alpha, alpha);
             assert_eq!(p.scale, alpha / (rank as f64).sqrt());
         }
-        let permitted = variant == Variant::Bf16 || cfg!(feature = "model-inference-proof");
+        let permitted = variant == Variant::Bf16 || model::qualification::has_adapter(variant);
         assert_eq!(check_pairing(variant, digest).is_ok(), permitted);
         for other in [Variant::Bf16, Variant::Int4, Variant::Nvfp4] {
             if other != variant {
