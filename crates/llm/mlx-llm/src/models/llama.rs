@@ -404,7 +404,7 @@ pub(crate) struct RopeTables {
 
 impl RopeTables {
     /// A single shared table for every layer — the uniform-architecture pass.
-    fn uniform(cos: Array, sin: Array) -> Self {
+    pub(crate) fn uniform(cos: Array, sin: Array) -> Self {
         Self {
             primary: (cos, sin),
             full: None,
@@ -3592,7 +3592,7 @@ impl CausalLm {
         Ok((normed, logits))
     }
 
-    fn project_logits(&self, h: &Array) -> Result<Array> {
+    pub(crate) fn project_logits(&self, h: &Array) -> Result<Array> {
         self.project_hidden_and_logits(h).map(|(_, logits)| logits)
     }
 }
@@ -5377,6 +5377,22 @@ impl LayerPlan {
         quant: Option<QuantSpec>,
         i: usize,
     ) -> Result<LlamaLayer> {
+        let bindings = self
+            .glimmer_lora
+            .as_ref()
+            .map(|f| f.bank.for_layer(i))
+            .transpose()?;
+        self.load_with_bindings(w, cfg, quant, i, bindings)
+    }
+
+    pub(crate) fn load_with_bindings(
+        &self,
+        w: &(impl mlx_layers::MlxWeightSource + ?Sized),
+        cfg: &ModelConfig,
+        quant: Option<QuantSpec>,
+        i: usize,
+        bindings: Option<crate::primitives::glimmer_lora::Bindings<'_>>,
+    ) -> Result<LlamaLayer> {
         let decoder_root: &str = self.decoder_root.as_str();
         let num_heads = self.num_heads;
         let scale = self.scale;
@@ -5410,11 +5426,6 @@ impl LayerPlan {
         // loaded from `weight`/`scales`/`biases` as-is (inferring `(bits, group_size)` from tensor
         // shapes whenever `config.json` omits `quantization`). Otherwise the dense weight is loaded
         // in `weight_dtype` (and quantized on the fly if `quantize_on_load` is `Some`).
-        let bindings = self
-            .glimmer_lora
-            .as_ref()
-            .map(|f| f.bank.for_layer(i))
-            .transpose()?;
         let bind = |projection: Projection, key: &str| match &bindings {
             Some(layer) => layer.bind(key, projection),
             None => projection.with_source_peft_lora(w, key),

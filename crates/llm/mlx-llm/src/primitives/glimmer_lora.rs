@@ -88,12 +88,15 @@ impl Memory {
     }
 }
 
-fn key(item: &Item) -> String {
+fn projection_key(layer: usize, target: Target) -> String {
     format!(
-        "model.language_model.layers.{}.{}.weight",
-        item.layer,
-        item.projection.peft_suffix()
+        "model.language_model.layers.{layer}.{}.weight",
+        target.peft_suffix()
     )
+}
+
+fn key(item: &Item) -> String {
+    projection_key(item.layer, item.projection)
 }
 
 type Layer = HashMap<String, Pair>;
@@ -224,6 +227,63 @@ impl Bank {
             layer,
             bound: std::cell::Cell::new(0),
         })
+    }
+}
+
+/// Functional views of this layer's FP32 primals. Creating these views inside
+/// the VJP keeps gradients connected to canonical PEFT A and B parameters.
+#[cfg(feature = "model-inference-proof")]
+#[derive(Default)]
+pub(crate) struct TrainingFactors(Layer);
+
+#[cfg(feature = "model-inference-proof")]
+impl TrainingFactors {
+    pub(crate) fn insert(
+        &mut self,
+        layer: usize,
+        target: Target,
+        a: &Array,
+        b: &Array,
+        scale: f32,
+    ) -> Result<()> {
+        let (n, k) = target.shape();
+        let rank = a.shape().first().copied().unwrap_or(0);
+        if rank <= 0
+            || a.shape() != [rank, k as i32]
+            || b.shape() != [n as i32, rank]
+            || a.dtype() != Dtype::Float32
+            || b.dtype() != Dtype::Float32
+            || !scale.is_finite()
+            || scale == 0.0
+        {
+            return Err(Error::Config("invalid Glimmer training primals".into()));
+        }
+        if self
+            .0
+            .insert(
+                projection_key(layer, target),
+                Pair {
+                    target,
+                    a_t: a.t(),
+                    b_t: b.t(),
+                    scale,
+                },
+            )
+            .is_some()
+        {
+            return Err(Error::Config(
+                "duplicate Glimmer training projection".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bindings(&self) -> Bindings<'_> {
+        Bindings {
+            variant: Variant::Bf16,
+            layer: &self.0,
+            bound: std::cell::Cell::new(0),
+        }
     }
 }
 
@@ -403,6 +463,46 @@ mod tests {
             ),
             bias: None,
         }
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    #[test]
+    fn glimmer_training_primals_preserve_fp32_peft_orientation_for_every_target() {
+        on_cpu(|| {
+            let items = fixture();
+            for i in [0, 51] {
+                let mut factors = TrainingFactors::default();
+                for t in items.iter().filter(|t| t.layer == i) {
+                    let (r, n, k) = (t.rank as i32, t.out_features as i32, t.in_features as i32);
+                    let a = view(Dtype::Float32, r, k);
+                    let b = view(Dtype::Float32, n, r);
+                    for (wrong_a, wrong_b) in [
+                        (view(Dtype::Bfloat16, r, k), b.clone()),
+                        (a.clone(), view(Dtype::Float16, n, r)),
+                        (view(Dtype::Float32, r + 1, k), b.clone()),
+                        (a.clone(), view(Dtype::Float32, n + 1, r)),
+                    ] {
+                        assert!(factors
+                            .insert(i, t.projection, &wrong_a, &wrong_b, t.scale as f32)
+                            .is_err());
+                    }
+                    factors
+                        .insert(i, t.projection, &a, &b, t.scale as f32)
+                        .unwrap();
+                    let pair = &factors.0[&key(t)];
+                    assert_eq!(pair.a_t.shape(), [k, r]);
+                    assert_eq!(pair.b_t.shape(), [r, n]);
+                }
+                let bindings = factors.bindings();
+                for t in items.iter().filter(|t| t.layer == i) {
+                    assert!(matches!(
+                        bindings.bind(&key(t), dense(t)).unwrap(),
+                        Projection::Adapted(_)
+                    ));
+                }
+                bindings.finish().unwrap();
+            }
+        });
     }
 
     #[test]

@@ -25,6 +25,85 @@ use crate::primitives::{input_ids, Weights};
 const DUMMY_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const QWEN4_PREFIX: &str = "model.language_model";
 
+// Exercise the real checkpoint and marker codecs without a model or optimizer.
+pub(super) fn glimmer_boundary_commit(
+    job: &NativeTrainingJobSpec,
+    dir: &Path,
+    cancel: &core_llm::training::TrainingCancelFlag,
+) -> (
+    core_llm::training::PeftExportReceipt,
+    core_llm::training::CommittedResumeReceipt,
+    core_llm::training::ResumeWriteInput,
+) {
+    use core_llm::training::{
+        encode_adamw_state_safetensors, write_committed_resume, AdamWMomentEntry,
+        PeftExportReceipt, ResumeState, ResumeWriteInput,
+    };
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../../testdata/glimmer/training/checkpoint.json"
+    ))
+    .unwrap();
+    let state: ResumeState = serde_json::from_value(fixture["state"].clone()).unwrap();
+    let receipt = PeftExportReceipt {
+        peft_dir: dir.join("peft"),
+        config_sha256: state.peft_config_sha256,
+        weights_sha256: state.peft_weights_sha256,
+        adapter_digest: state.adapter_digest,
+    };
+    let input = ResumeWriteInput {
+        step: state.step,
+        optimizer_step: state.optimizer_step,
+        policy_state: serde_json::from_value(fixture["policy_state"].clone()).unwrap(),
+        rng_state: state.rng_state,
+        metrics: state.metrics,
+        optimizer_state_safetensors: encode_adamw_state_safetensors(
+            1,
+            &[AdamWMomentEntry {
+                param_key: "boundary".into(),
+                shape: vec![1],
+                m: vec![0.0],
+                v: vec![0.0],
+            }],
+        )
+        .unwrap(),
+    };
+    assert_eq!(job.max_steps, input.step);
+    assert!(!cancel.is_cancelled());
+    cancel.cancel(); // The update is already final, but the resume has yet to publish.
+    let committed = write_committed_resume(&dir.join("resume"), job, &receipt, &input).unwrap();
+    (receipt, committed, input)
+}
+
+pub(super) fn verify_glimmer_boundary_marker(
+    marker: &Path,
+    job: &NativeTrainingJobSpec,
+    committed: &core_llm::training::CommittedResumeReceipt,
+) {
+    use core_llm::training::{
+        read_and_validate_resume, CheckpointStatus, ResumeState, RESUME_OPTIMIZER_FILENAME,
+        RESUME_STATE_FILENAME,
+    };
+    let original = read_and_validate_resume(&committed.resume_dir, job).unwrap();
+    assert_eq!(
+        original.manifest.checkpoint_digest,
+        committed.checkpoint_digest
+    );
+    let state: ResumeState =
+        serde_json::from_slice(&std::fs::read(marker.join(RESUME_STATE_FILENAME)).unwrap())
+            .unwrap();
+    assert_eq!(state.status, CheckpointStatus::Cancelled);
+    assert_eq!(state.step, committed.step);
+    assert_eq!(state.optimizer_step, committed.optimizer_step);
+    assert_eq!(state.job_identity_digest, committed.job_identity_digest);
+    assert_eq!(state.adapter_digest, committed.adapter_digest);
+    assert_eq!(state.rng_state, original.state.rng_state);
+    assert_eq!(
+        std::fs::read(marker.join(RESUME_OPTIMIZER_FILENAME)).unwrap(),
+        std::fs::read(committed.resume_dir.join(RESUME_OPTIMIZER_FILENAME)).unwrap()
+    );
+    assert!(read_and_validate_resume(marker, job).is_err());
+}
+
 fn tiny_qwen4_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/qwen4/tiny")
 }

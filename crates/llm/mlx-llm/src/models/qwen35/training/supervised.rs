@@ -1,6 +1,8 @@
 //! Native MLX supervised LoRA training runner, decoupled F32 AdamW optimizer, cooperative
 //! cancellation, committed checkpoint resume, and PEFT export (`SW-7297`, `SW-F383` E4).
 
+#[cfg(test)]
+use core_llm::training::write_peft_adapter;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
@@ -14,12 +16,11 @@ use core_llm::training::{
     encode_adamw_state_with_master_params_safetensors, read_and_validate_resume, sha256_bytes_hex,
     validate_supervised_resume_invariants, verify_master_matches_peft_values,
     verify_resume_peft_binding, write_cancelled_resume_unique, write_committed_resume,
-    write_peft_adapter, AdamWMomentEntry, CommittedResumeReceipt, NativeTrainingJobSpec,
-    OptimizerSpec, PeftExportConfig, PeftExportReceipt, PolicyResumeState, ResumeWriteInput,
-    RngResumeState, SupervisedDatasetBundle, SupervisedJobOptions, SupervisedJobPlan,
-    SupervisedJobReport, SupervisedJobStatus, SupervisedStepRecord, TrainingContractError,
-    TrainingMetricsSnapshot, TrainingRngCursor, ValidatedSupervisedSequence,
-    RESUME_OPTIMIZER_FILENAME,
+    AdamWMomentEntry, CommittedResumeReceipt, NativeTrainingJobSpec, OptimizerSpec,
+    PeftExportConfig, PeftExportReceipt, PolicyResumeState, ResumeWriteInput, RngResumeState,
+    SupervisedDatasetBundle, SupervisedJobOptions, SupervisedJobPlan, SupervisedJobReport,
+    SupervisedJobStatus, SupervisedStepRecord, TrainingContractError, TrainingMetricsSnapshot,
+    TrainingRngCursor, ValidatedSupervisedSequence, RESUME_OPTIMIZER_FILENAME,
 };
 use mlx_layers::exec_policy::MlxExecPolicy;
 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
@@ -41,7 +42,7 @@ use super::{
 /// Threshold above which frozen-base verification switches from full-byte SHA-256 to head+tail
 /// sampled SHA-256 across every frozen tensor so 35B/27B bf16 checkpoints finish in < 1s.
 const FULL_DIGEST_MAX_LAYERS: usize = 8;
-const SAMPLED_DIGEST_ELEMS_PER_END: usize = 128;
+pub(super) const SAMPLED_DIGEST_ELEMS_PER_END: usize = 128;
 
 /// Lossless F32 master LoRA parameter payloads keyed by PEFT safetensors name.
 pub type MasterParamMap = BTreeMap<String, Vec<f32>>;
@@ -65,7 +66,10 @@ pub struct MlxAdamW {
 
 impl MlxAdamW {
     /// Initialize zero F32 AdamW moments for every parameter key in `plan`.
-    pub fn new(plan: &QwenLoraTargetPlan, spec: OptimizerSpec) -> Result<Self, QwenTrainingError> {
+    pub fn new<P: Copy, G>(
+        plan: &QwenLoraTargetPlan<P, G>,
+        spec: OptimizerSpec,
+    ) -> Result<Self, QwenTrainingError> {
         spec.validate()?;
         let mut m = HashMap::with_capacity(plan.entries().len() * 2);
         let mut v = HashMap::with_capacity(plan.entries().len() * 2);
@@ -101,9 +105,9 @@ impl MlxAdamW {
     /// Apply one decoupled F32 AdamW update with global L2 gradient-norm clipping to `params`,
     /// materializing updated `params`, `m`, and `v` together via [`MlxExecPolicy`] so MLX lazy
     /// graphs never accumulate across steps.
-    pub fn apply_step(
+    pub fn apply_step<P: Copy, G>(
         &mut self,
-        plan: &QwenLoraTargetPlan,
+        plan: &QwenLoraTargetPlan<P, G>,
         params: &mut QwenLoraParams,
         grads: &QwenLoraParams,
     ) -> Result<MlxAdamWStepOutcome, QwenTrainingError> {
@@ -256,9 +260,9 @@ impl MlxAdamW {
     }
 
     /// Serialize F32 AdamW moments into deterministic `optimizer_state.safetensors` bytes.
-    pub fn to_safetensors_bytes(
+    pub fn to_safetensors_bytes<P: Copy, G>(
         &self,
-        plan: &QwenLoraTargetPlan,
+        plan: &QwenLoraTargetPlan<P, G>,
     ) -> Result<Vec<u8>, QwenTrainingError> {
         let entries = self.collect_moment_entries(plan)?;
         Ok(encode_adamw_state_safetensors(self.step, &entries)?)
@@ -267,9 +271,9 @@ impl MlxAdamW {
     /// Serialize F32 AdamW moments together with lossless F32 master LoRA parameters
     /// (`master.<key>`) into deterministic `optimizer_state.safetensors` bytes so resuming from
     /// a `BF16` PEFT serving export preserves exact F32 master precision.
-    pub fn to_safetensors_bytes_with_master_params(
+    pub fn to_safetensors_bytes_with_master_params<P: Copy, G>(
         &self,
-        plan: &QwenLoraTargetPlan,
+        plan: &QwenLoraTargetPlan<P, G>,
         params: &QwenLoraParams,
     ) -> Result<Vec<u8>, QwenTrainingError> {
         plan.validate_params(params)?;
@@ -296,9 +300,9 @@ impl MlxAdamW {
         )?)
     }
 
-    fn collect_moment_entries(
+    fn collect_moment_entries<P: Copy, G>(
         &self,
-        plan: &QwenLoraTargetPlan,
+        plan: &QwenLoraTargetPlan<P, G>,
     ) -> Result<Vec<AdamWMomentEntry>, QwenTrainingError> {
         let mut entries = Vec::with_capacity(plan.entries().len() * 2);
         for entry in plan.entries() {
@@ -341,8 +345,8 @@ impl MlxAdamW {
     }
 
     /// Fail-closed restore of AdamW moments from `optimizer_state.safetensors` bytes.
-    pub fn from_safetensors_bytes(
-        plan: &QwenLoraTargetPlan,
+    pub fn from_safetensors_bytes<P: Copy, G>(
+        plan: &QwenLoraTargetPlan<P, G>,
         spec: OptimizerSpec,
         bytes: &[u8],
         expected_step: u32,
@@ -354,8 +358,8 @@ impl MlxAdamW {
 
     /// Fail-closed restore of AdamW moments and optional lossless F32 master LoRA parameters
     /// (`master.<key>`) from `optimizer_state.safetensors` bytes.
-    pub fn from_safetensors_bytes_with_master_params(
-        plan: &QwenLoraTargetPlan,
+    pub fn from_safetensors_bytes_with_master_params<P: Copy, G>(
+        plan: &QwenLoraTargetPlan<P, G>,
         spec: OptimizerSpec,
         bytes: &[u8],
         expected_step: u32,
@@ -414,14 +418,30 @@ impl MlxAdamW {
 /// values into `params`. When `master.<key>` is absent (legacy moment-only checkpoint), fails
 /// closed unless every serving PEFT tensor is already lossless `F32`.
 pub(super) fn restore_lora_params_and_optimizer_from_resume(
-    plan: &QwenLoraTargetPlan,
+    session: &impl super::NativeSession,
     spec: OptimizerSpec,
     peft_dir: &Path,
     opt_path: &Path,
     opt_bytes: &[u8],
-    expected_step: u32,
+    bundle: &core_llm::training::ValidatedResumeBundle,
 ) -> Result<(QwenLoraParams, MlxAdamW), QwenTrainingError> {
-    let mut params = load_lora_params_from_peft_dir(plan, peft_dir)?;
+    let plan = session.targets();
+    if bundle
+        .manifest
+        .files
+        .get(RESUME_OPTIMIZER_FILENAME)
+        .is_none_or(|file| {
+            file.size_bytes != opt_bytes.len() as u64 || file.sha256 != sha256_bytes_hex(opt_bytes)
+        })
+    {
+        return Err(TrainingContractError::CorruptCheckpoint {
+            path: opt_path.display().to_string(),
+            reason: "optimizer changed after committed resume validation".into(),
+        }
+        .into());
+    }
+    let expected_step = bundle.state.optimizer_step;
+    let mut params = session.resume_params(peft_dir, &bundle.state.adapter_digest)?;
     let (optimizer, master_params) =
         MlxAdamW::from_safetensors_bytes_with_master_params(plan, spec, opt_bytes, expected_step)?;
     let weights_path = peft_dir.join("adapter_model.safetensors");
@@ -493,7 +513,6 @@ pub fn load_lora_params_from_peft_dir(
     plan: &QwenLoraTargetPlan,
     peft_dir: &Path,
 ) -> Result<QwenLoraParams, QwenTrainingError> {
-    let weights_path = peft_dir.join("adapter_model.safetensors");
     let dummy_base_sha = "0".repeat(64);
     let validated = validate_qwen_peft_dir_for_geometry(peft_dir, &plan.geometry, &dummy_base_sha)
         .map_err(|e| {
@@ -502,6 +521,20 @@ pub fn load_lora_params_from_peft_dir(
                 reason: format!("PEFT adapter directory validation failed: {e}"),
             })
         })?;
+    load_validated_params(
+        plan,
+        &validated,
+        core_llm::adapter::QwenLoraProjection::peft_suffix,
+    )
+}
+
+pub(super) fn load_validated_params<P: Copy + Ord, G>(
+    plan: &QwenLoraTargetPlan<P, G>,
+    validated: &core_llm::adapter::ValidatedLlmAdapter<G, P>,
+    suffix: fn(P) -> &'static str,
+) -> Result<QwenLoraParams, QwenTrainingError> {
+    let weights_path = &validated.weights_path;
+    let peft_dir = weights_path.parent().unwrap_or(weights_path);
     if validated.identity.use_rslora != plan.use_rslora {
         return Err(QwenTrainingError::Contract(
             TrainingContractError::CorruptCheckpoint {
@@ -525,7 +558,7 @@ pub fn load_lora_params_from_peft_dir(
             },
         ));
     }
-    let expected_by_key: BTreeMap<(usize, core_llm::adapter::QwenLoraProjection), _> = plan
+    let expected_by_key: BTreeMap<(usize, P), _> = plan
         .entries()
         .iter()
         .map(|entry| ((entry.layer, entry.projection), entry))
@@ -539,7 +572,7 @@ pub fn load_lora_params_from_peft_dir(
                     reason: format!(
                         "duplicate PEFT target layer {} `{}`",
                         proj.layer,
-                        proj.projection.peft_suffix()
+                        suffix(proj.projection)
                     ),
                 },
             ));
@@ -551,7 +584,7 @@ pub fn load_lora_params_from_peft_dir(
                     reason: format!(
                         "unexpected PEFT target layer {} `{}` not in training plan",
                         proj.layer,
-                        proj.projection.peft_suffix()
+                        suffix(proj.projection)
                     ),
                 },
             ));
@@ -569,7 +602,7 @@ pub fn load_lora_params_from_peft_dir(
                         "PEFT target layer {} `{}` disagrees with training plan \
                          (rank={} vs {}, lora_alpha={} vs {}, scale={} vs {}, keys=({}, {}) vs ({}, {}))",
                         proj.layer,
-                        proj.projection.peft_suffix(),
+                        suffix(proj.projection),
                         proj.rank,
                         expected.rank,
                         proj.lora_alpha,
@@ -586,7 +619,7 @@ pub fn load_lora_params_from_peft_dir(
         }
     }
 
-    let raw_tensors = Array::load_safetensors(&weights_path).map_err(|e| {
+    let raw_tensors = Array::load_safetensors(weights_path).map_err(|e| {
         QwenTrainingError::Contract(TrainingContractError::Io {
             path: weights_path.display().to_string(),
             reason: e.to_string(),
@@ -798,13 +831,51 @@ fn run_supervised_lora_job_on_model_with_hook(
     diff_options: QwenDifferentiableOptions,
     enforce_bf16_base: bool,
     memory_estimate_device_bytes: u64,
-    mut on_microbatch_complete: Option<&mut dyn FnMut(u32, usize)>,
+    on_microbatch_complete: Option<&mut dyn FnMut(u32, usize)>,
 ) -> Result<SupervisedJobReport, QwenTrainingError> {
     options.validate()?;
     let job_plan = SupervisedJobPlan::build(job, dataset)?;
 
     let session = QwenTrainingSession::new_inner(model, job, diff_options, enforce_bf16_base)?;
-    let frozen_base_digest_before = compute_frozen_base_digest(&session, model)?;
+    run_session(
+        &session,
+        job,
+        job_plan,
+        options,
+        memory_estimate_device_bytes,
+        on_microbatch_complete,
+    )
+}
+
+fn finish_status(
+    options: &SupervisedJobOptions,
+    job: &NativeTrainingJobSpec,
+    stopped: bool,
+    last_committed: Option<&LastCommittedSnapshot>,
+) -> Result<SupervisedJobStatus, QwenTrainingError> {
+    // Glimmer also observes a stop raised while publishing the terminal step.
+    // Existing Qwen jobs retain their pre-update cancellation boundaries.
+    if stopped
+        || (job.base.family == super::TrainingBaseFamily::Glimmer && options.cancel.is_cancelled())
+    {
+        Ok(SupervisedJobStatus::Cancelled {
+            last_committed_step: last_committed.map_or(0, |snap| snap.step),
+            cancelled_resume_dir: record_cancelled_marker(options, job, last_committed)?,
+        })
+    } else {
+        Ok(SupervisedJobStatus::Completed)
+    }
+}
+
+pub(super) fn run_session(
+    session: &impl super::NativeSession,
+    job: &NativeTrainingJobSpec,
+    job_plan: SupervisedJobPlan,
+    options: &SupervisedJobOptions,
+    memory_estimate_device_bytes: u64,
+    mut on_microbatch_complete: Option<&mut dyn FnMut(u32, usize)>,
+) -> Result<SupervisedJobReport, QwenTrainingError> {
+    let frozen_base_digest_before = session.digest()?;
 
     // Fresh initialization OR strictly validated committed resume.
     let (mut params, mut optimizer, mut rng, start_step, mut total_tokens, mut last_committed) =
@@ -821,12 +892,12 @@ fn run_supervised_lora_job_on_model_with_hook(
             })?;
             let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
             let (params, optimizer) = restore_lora_params_and_optimizer_from_resume(
-                session.plan(),
+                session,
                 job.optimizer.clone(),
                 &src.peft_dir,
                 &opt_path,
                 &opt_bytes,
-                bundle.state.optimizer_step,
+                &bundle,
             )?;
             let rng = TrainingRngCursor::from_resume(&bundle.state.rng_state)?;
             let receipt = CommittedResumeReceipt {
@@ -855,8 +926,8 @@ fn run_supervised_lora_job_on_model_with_hook(
                 Some(committed),
             )
         } else {
-            let params = session.init_params(Dtype::Float32)?;
-            let optimizer = MlxAdamW::new(session.plan(), job.optimizer.clone())?;
+            let params = session.targets().init_params(Dtype::Float32)?;
+            let optimizer = MlxAdamW::new(session.targets(), job.optimizer.clone())?;
             let rng = TrainingRngCursor::new(job.seed);
             (params, optimizer, rng, 0u32, 0u64, None)
         };
@@ -871,15 +942,11 @@ fn run_supervised_lora_job_on_model_with_hook(
     let grad_accum_steps = job.optimizer.grad_accum_steps as usize;
     let inv_accum_arr = Array::from_f32(1.0f32 / (grad_accum_steps as f32));
     let mut step_records = Vec::with_capacity((job.max_steps - start_step) as usize);
-    let mut status = SupervisedJobStatus::Completed;
+    let mut stopped = false;
 
     for step_idx in start_step..job.max_steps {
         if options.cancel.is_cancelled() {
-            let cancelled_dir = record_cancelled_marker(options, job, last_committed.as_ref())?;
-            status = SupervisedJobStatus::Cancelled {
-                last_committed_step: last_committed.as_ref().map_or(0, |s| s.step),
-                cancelled_resume_dir: cancelled_dir,
-            };
+            stopped = true;
             break;
         }
 
@@ -888,16 +955,20 @@ fn run_supervised_lora_job_on_model_with_hook(
         let mut accum_grads: Option<QwenLoraParams> = None;
         let mut loss_sum = 0.0f64;
         let mut step_tokens = 0u64;
-        let mut cancelled_mid_step = false;
 
         for (micro_idx, &seq_idx) in selected_indices.iter().enumerate() {
             if options.cancel.is_cancelled() {
-                cancelled_mid_step = true;
+                stopped = true;
                 break;
             }
             let seq = &job_plan.sequences[seq_idx];
             let batch = sequence_to_mlx_batch(seq)?;
-            let micro = session.value_and_grad(&batch, &params)?;
+            let Some(micro) =
+                super::completed_work(session.microbatch(&batch, &params), &options.cancel)?
+            else {
+                stopped = true;
+                break;
+            };
             if !micro.loss.is_finite() {
                 return Err(QwenTrainingError::InvalidBatch {
                     reason: format!(
@@ -947,19 +1018,17 @@ fn run_supervised_lora_job_on_model_with_hook(
             }
         }
 
-        if cancelled_mid_step || options.cancel.is_cancelled() {
-            let cancelled_dir = record_cancelled_marker(options, job, last_committed.as_ref())?;
-            status = SupervisedJobStatus::Cancelled {
-                last_committed_step: last_committed.as_ref().map_or(0, |s| s.step),
-                cancelled_resume_dir: cancelled_dir,
-            };
+        if stopped || options.cancel.is_cancelled() {
+            stopped = true;
             break;
         }
 
         let grads = accum_grads.ok_or_else(|| QwenTrainingError::InvalidBatch {
             reason: "grad_accum_steps produced zero accumulated gradients".to_string(),
         })?;
-        let opt_out = optimizer.apply_step(session.plan(), &mut params, &grads)?;
+        // A stop arriving during the update must see the completed PEFT and
+        // resume pair. Do not poll between optimizer mutation and publication.
+        let opt_out = optimizer.apply_step(session.targets(), &mut params, &grads)?;
         drop(grads);
         mlx_rs::memory::clear_cache();
 
@@ -995,17 +1064,14 @@ fn run_supervised_lora_job_on_model_with_hook(
                 completed_step,
                 job.max_steps,
             )?;
-            let payloads = session.export_peft_payloads(&params, options.export_dtype)?;
-            let peft_receipt = write_peft_adapter(
-                &peft_dir,
-                &peft_export_config,
-                &session.plan().geometry,
-                &payloads,
-            )?;
+            let payloads = session
+                .targets()
+                .export_peft_payloads(&params, options.export_dtype)?;
+            let peft_receipt = session.write_adapter(&peft_dir, &peft_export_config, &payloads)?;
             drop(payloads);
             mlx_rs::memory::clear_cache();
             let opt_bytes =
-                optimizer.to_safetensors_bytes_with_master_params(session.plan(), &params)?;
+                optimizer.to_safetensors_bytes_with_master_params(session.targets(), &params)?;
             let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
             let committed_rng_state = rng.state();
             let committed_optimizer_step = optimizer.step_count();
@@ -1040,7 +1106,8 @@ fn run_supervised_lora_job_on_model_with_hook(
         }
     }
 
-    let frozen_base_digest_after = compute_frozen_base_digest(&session, model)?;
+    let status = finish_status(options, job, stopped, last_committed.as_ref())?;
+    let frozen_base_digest_after = session.digest()?;
     if frozen_base_digest_after != frozen_base_digest_before {
         return Err(QwenTrainingError::Unsupported {
             reason: format!(
@@ -1078,7 +1145,7 @@ fn run_supervised_lora_job_on_model_with_hook(
     })
 }
 
-fn compute_frozen_base_digest(
+pub(super) fn compute_frozen_base_digest(
     session: &QwenTrainingSession<'_>,
     model: &Qwen35Model,
 ) -> Result<String, QwenTrainingError> {
@@ -1405,6 +1472,56 @@ mod tests {
     // ---------------------------------------------------------------------------------------------
     // Normal CI unit tests (ZERO learned forward/backward/training/generation compute!)
     // ---------------------------------------------------------------------------------------------
+
+    #[test]
+    fn glimmer_supervised_stop_during_final_commit_reports_exact_snapshot() {
+        use super::super::tests::{glimmer_boundary_commit, verify_glimmer_boundary_marker};
+        let dir = tempfile::tempdir().unwrap();
+        let mut job: NativeTrainingJobSpec = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/supervised_job.json"
+        ))
+        .unwrap();
+        job.max_steps = 1;
+        let options = SupervisedJobOptions {
+            peft_output_dir: dir.path().join("peft"),
+            resume_output_dir: dir.path().join("resume"),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+        };
+        assert_eq!(
+            finish_status(&options, &job, false, None).unwrap(),
+            SupervisedJobStatus::Completed
+        );
+        let (peft_receipt, resume_receipt, input) =
+            glimmer_boundary_commit(&job, dir.path(), &options.cancel);
+        let snapshot = LastCommittedSnapshot {
+            step: input.step,
+            optimizer_step: input.optimizer_step,
+            peft_receipt,
+            resume_receipt,
+
+            rng_state: input.rng_state,
+            metrics: input.metrics,
+            optimizer_state_sha256: sha256_bytes_hex(&input.optimizer_state_safetensors),
+        };
+        let SupervisedJobStatus::Cancelled {
+            last_committed_step: 1,
+            cancelled_resume_dir: Some(marker),
+        } = finish_status(&options, &job, false, Some(&snapshot)).unwrap()
+        else {
+            panic!("stop must report the just-published snapshot")
+        };
+        verify_glimmer_boundary_marker(&marker, &job, &snapshot.resume_receipt);
+        assert_eq!(
+            finish_status(&options, &job, true, None).unwrap(),
+            SupervisedJobStatus::Cancelled {
+                last_committed_step: 0,
+                cancelled_resume_dir: None,
+            }
+        );
+    }
 
     #[test]
     fn mlx_adamw_matches_analytical_f64_parity_and_gradient_clipping() {
