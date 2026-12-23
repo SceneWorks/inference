@@ -467,20 +467,29 @@ impl DraftLayer {
     ) -> Result<(Tensor, Tensor)> {
         let (kv, hd, s) = (cfg.num_key_value_heads, cfg.head_dim, x.dim(1)?);
         let eps = f64::from(cfg.rms_norm_eps);
-        let k = rms_norm(
-            &self.k_proj.forward(x)?.reshape((1, s, kv, hd))?,
-            &self.k_norm,
-            eps,
-        )?;
+        let projected = self.k_proj.forward(x)?.reshape((1, s, kv, hd))?;
         #[cfg(test)]
-        witness::record("k_norm", &k);
+        witness::draft_operand("k_proj", &projected);
+        let k = rms_norm(&projected, &self.k_norm, eps)?;
+        drop(projected);
+        #[cfg(test)]
+        {
+            witness::record("k_norm", &k);
+            witness::draft_operand("k_norm", &k);
+        }
         let k = Self::rotate(cfg.verifier_family, &k, cos, sin)?;
         #[cfg(test)]
-        witness::record("k_rope", &k);
+        {
+            witness::record("k_rope", &k);
+            witness::draft_operand("k_rope", &k);
+        }
         let k = k.transpose(1, 2)?.contiguous()?;
         let v = self.v_proj.forward(x)?.reshape((1, s, kv, hd))?;
         #[cfg(test)]
-        witness::record("v", &v);
+        {
+            witness::record("v", &v);
+            witness::draft_operand("v_proj", &v);
+        }
         Ok((k, v.transpose(1, 2)?.contiguous()?))
     }
 
@@ -530,12 +539,20 @@ impl DraftLayer {
         let (cos, sin) = rope;
         let (nq, hd, t) = (cfg.num_attention_heads, cfg.head_dim, x.dim(1)?);
         let q = self.q_proj.forward(x)?.reshape((1, t, nq, hd))?;
+        #[cfg(test)]
+        witness::draft_operand("q_proj", &q);
         let q = rms_norm(&q, &self.q_norm, f64::from(cfg.rms_norm_eps))?;
         #[cfg(test)]
-        witness::record("q_norm", &q);
+        {
+            witness::record("q_norm", &q);
+            witness::draft_operand("q_norm", &q);
+        }
         let q = Self::rotate(cfg.verifier_family, &q, cos, sin)?;
         #[cfg(test)]
-        witness::record("q_rope", &q);
+        {
+            witness::record("q_rope", &q);
+            witness::draft_operand("q_rope", &q);
+        }
         let q = q.transpose(1, 2)?.contiguous()?;
         let (k, v) = self.key_values(cfg, x, cos, sin)?;
         let spec = DFlashAttnSpec {
@@ -543,10 +560,23 @@ impl DraftLayer {
             window: cfg.sliding_window,
             causal,
         };
+        #[cfg(test)]
+        if witness::draft_same_input_active() {
+            assert_eq!(state.to_vec1::<u32>()?[0], 11);
+            for (key, tensor) in [("context_k", ctx_k), ("context_v", ctx_v)] {
+                let valid = tensor.narrow(2, 0, 11)?.transpose(1, 2)?.contiguous()?;
+                witness::draft_operand(key, &valid);
+            }
+        }
         let attn = dflash_block_attention(&q, ctx_k, ctx_v, &k, &v, state, spec)?
             .transpose(1, 2)?
             .reshape((1, t, nq * hd))?;
-        self.o_proj.forward(&attn)
+        #[cfg(test)]
+        witness::draft_operand("attention", &attn);
+        let output = self.o_proj.forward(&attn)?;
+        #[cfg(test)]
+        witness::draft_operand("o_proj", &output);
+        Ok(output)
     }
 
     fn activate_gate(family: Option<core_llm::BlockDraftFamily>, gate: &Tensor) -> Result<Tensor> {
@@ -559,6 +589,21 @@ impl DraftLayer {
 
     /// The SwiGLU MLP over already-normalized rows.
     pub(crate) fn mlp(&self, cfg: &BlockDraftConfig, normed: &Tensor) -> Result<Tensor> {
+        #[cfg(test)]
+        if witness::draft_same_input_active() {
+            let raw_gate = self.gate_proj.forward(normed)?;
+            witness::draft_operand("gate_proj", &raw_gate);
+            let gate = Self::activate_gate(cfg.verifier_family, &raw_gate)?;
+            drop(raw_gate);
+            witness::draft_operand("gate_activated", &gate);
+            let up = self.up_proj.forward(normed)?;
+            witness::draft_operand("up_proj", &up);
+            let product = (gate * up)?;
+            witness::draft_operand("gate_up", &product);
+            let output = self.down_proj.forward(&product)?;
+            witness::draft_operand("down_proj", &output);
+            return Ok(output);
+        }
         let gate = Self::activate_gate(cfg.verifier_family, &self.gate_proj.forward(normed)?)?;
         self.down_proj
             .forward(&(gate * self.up_proj.forward(normed)?)?)
@@ -1918,6 +1963,8 @@ impl DynamicConv {
             self.kernel_projection
                 .forward(hidden)?
                 .reshape((1, t, 2, taps, h / group_size))?;
+        #[cfg(test)]
+        witness::draft_operand("dynamic", &dynamic);
         if taps == 2 && matches!(hidden.dtype(), DType::F32 | DType::BF16) {
             let base = self.base_kernel.get(0)?;
             let out = convolve2(hidden, &base, &dynamic, group_size, 0)?;
@@ -2071,13 +2118,18 @@ impl DFlash2Draft {
             x = (x * f64::from(self.embedding_scale))?;
         }
         for (i, layer) in self.layers.iter().enumerate() {
-            let normed = rms_norm(&x, &layer.body.input_layernorm, eps)?;
-            let (h, second) = layer.attention_conv.prepare(&normed, taps, groups)?;
             #[cfg(test)]
             {
                 witness::layer(i, false);
-                witness::record("attn_pre", &h);
+                witness::draft_phase("attn");
+                witness::draft_operand("input", &x);
             }
+            let normed = rms_norm(&x, &layer.body.input_layernorm, eps)?;
+            #[cfg(test)]
+            witness::draft_operand("norm", &normed);
+            let (h, second) = layer.attention_conv.prepare(&normed, taps, groups)?;
+            #[cfg(test)]
+            witness::record("attn_pre", &h);
             let attn = layer.body.attend_dflash_ring(
                 &body.cfg,
                 &h,
@@ -2091,7 +2143,14 @@ impl DFlash2Draft {
             #[cfg(test)]
             witness::record("attn_post", &update);
             x = (&x + update)?;
+            #[cfg(test)]
+            {
+                witness::draft_phase("mlp");
+                witness::draft_operand("input", &x);
+            }
             let normed = rms_norm(&x, &layer.body.post_attention_layernorm, eps)?;
+            #[cfg(test)]
+            witness::draft_operand("norm", &normed);
             let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
             #[cfg(test)]
             witness::record("mlp_pre", &h);

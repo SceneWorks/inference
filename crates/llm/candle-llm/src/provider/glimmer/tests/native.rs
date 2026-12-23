@@ -63,7 +63,12 @@ fn write(proof: &NativeProof, name: &str, t: &Tensor) {
 
 // The frozen independent tap fixture exercises a full block, a shortened
 // final block and a rolled window. No reference activations enter the body.
-fn draft_rows(proof: &NativeProof, draft: &crate::models::BlockDraft, target: &CausalLm) {
+fn draft_rows(
+    proof: &NativeProof,
+    draft: &crate::models::BlockDraft,
+    target: &CausalLm,
+    same_input: bool,
+) {
     let root = proof.draft_reference_path.as_ref().unwrap();
     let device = target.device();
     for (name, end, t, anchor) in [
@@ -71,6 +76,9 @@ fn draft_rows(proof: &NativeProof, draft: &crate::models::BlockDraft, target: &C
         ("budget", 37, 5, 51),
         ("window", 2060, 16, 200008),
     ] {
+        if same_input && name != "short" {
+            continue;
+        }
         let cfg = draft.config();
         let kept = end.min(cfg.context_rows().unwrap());
         let start = end - kept;
@@ -94,7 +102,10 @@ fn draft_rows(proof: &NativeProof, draft: &crate::models::BlockDraft, target: &C
             .unwrap();
         let mut ctx = draft.checked_context(start as i32).unwrap();
         let (block, observed) = capture(|| {
-            update(|c| c.draft = true);
+            update(|c| {
+                c.draft = true;
+                c.draft_same_input = same_input;
+            });
             draft.append_context(&mut ctx, &taps).unwrap();
             assert_eq!(ctx.next_position(), end as i32);
             draft.test_dflash2_block_rows(&ctx, &embeddings).unwrap()
@@ -816,6 +827,7 @@ pub(super) fn run(selection: &str) {
             assert_eq!(req["layer_residency"], "resident");
             assert_eq!(req["offload_policy"], "resident");
         }
+        let same_input_diagnostic = proof.plan.get("nvfp4_draft_same_input").is_some();
         let body_diagnostic = proof.plan.get("nvfp4_draft_body_components").is_some();
         let components_diagnostic = proof.plan.get("nvfp4_draft_components").is_some();
         let parity_diagnostic =
@@ -823,7 +835,7 @@ pub(super) fn run(selection: &str) {
         assert!(!parity_diagnostic || !softmax_diagnostic(&proof));
         assert!(!body_diagnostic || (!parity_diagnostic && !softmax_diagnostic(&proof)));
         #[cfg(not(feature = "model-inference-proof"))]
-        assert!(!parity_diagnostic && !body_diagnostic);
+        assert!(!parity_diagnostic && !body_diagnostic && !same_input_diagnostic);
         if body_diagnostic {
             assert_eq!(selection, "glimmer-draft-native");
             assert_eq!(req["build"], "nvfp4");
@@ -836,6 +848,21 @@ pub(super) fn run(selection: &str) {
             assert_eq!(
                 proof.plan["nvfp4_draft_body_components"],
                 json!({"mode":"mixed-nvfp4kv","cases":["short","budget","window"],"raw_bytes":64usize << 20})
+            );
+        }
+        if same_input_diagnostic {
+            assert!(!parity_diagnostic && !body_diagnostic && !softmax_diagnostic(&proof));
+            assert_eq!(selection, "glimmer-draft-native");
+            assert_eq!(req["build"], "nvfp4");
+            assert_eq!(req["mode"], "mixed-nvfp4kv");
+            assert_eq!(
+                req["policy"],
+                "glimmer-draft-native-nvfp4-same-input-gpu1-v1"
+            );
+            assert!(proof.draft_path.is_some() && proof.adapter_path.is_none());
+            assert_eq!(
+                proof.plan["nvfp4_draft_same_input"],
+                json!({"mode":"mixed-nvfp4kv","case":"short","context_rows":11,"block_rows":16,"layers":[0,1],"raw_bytes":64usize << 20})
             );
         }
         if parity_diagnostic {
@@ -880,6 +907,8 @@ pub(super) fn run(selection: &str) {
         #[cfg(feature = "model-inference-proof")]
         let extra = if parity_diagnostic {
             crate::glimmer_parity::EXTRA_BYTES as u64
+        } else if same_input_diagnostic {
+            64u64 << 20
         } else {
             0
         };
@@ -934,12 +963,14 @@ pub(super) fn run(selection: &str) {
             let id = b.model.glimmer_identity().unwrap();
             assert_eq!(id.target, base.variant());
             if !parity_diagnostic {
-                draft_rows(&proof, &b.model, model);
+                draft_rows(&proof, &b.model, model, same_input_diagnostic);
             }
             b.glimmer.as_ref().unwrap().ensure_unchanged().unwrap();
             id
         });
-        let generation = if body_diagnostic {
+        let generation = if same_input_diagnostic {
+            Some(json!({"accepted":false,"cases":["short"],"layers":[0,1]}))
+        } else if body_diagnostic {
             Some(json!({"accepted":false,"cases":["short","budget","window"]}))
         } else if parity_diagnostic {
             #[cfg(feature = "model-inference-proof")]
@@ -992,7 +1023,21 @@ pub(super) fn run(selection: &str) {
             }),
             "adapter_base_revision":adapter.map(|_|base.origin().revision())
         });
-        if body_diagnostic {
+        if same_input_diagnostic {
+            provider
+                .block_draft
+                .as_ref()
+                .unwrap()
+                .glimmer
+                .as_ref()
+                .unwrap()
+                .ensure_unchanged()
+                .unwrap();
+            runtime["same_input_extra_bytes"] = json!(extra);
+            proof
+                .finish_draft_same_input(runtime, generation.unwrap())
+                .unwrap();
+        } else if body_diagnostic {
             provider
                 .block_draft
                 .as_ref()

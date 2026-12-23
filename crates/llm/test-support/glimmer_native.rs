@@ -418,6 +418,26 @@ impl NativeProof {
         self.finish_child(runtime, generation)
     }
 
+    #[allow(dead_code)]
+    pub fn finish_draft_same_input(&self, runtime: Value, generation: Value) -> Result<()> {
+        require(
+            self.request["backend"] == "candle-cuda"
+                && self.request["selection"] == "glimmer-draft-native"
+                && self.request["build"] == "nvfp4"
+                && self.request["mode"] == "mixed-nvfp4kv"
+                && self.request["policy"] == "glimmer-draft-native-nvfp4-same-input-gpu1-v1"
+                && self.plan["nvfp4_draft_same_input"].is_object()
+                && self.plan.get("nvfp4_draft_parity").is_none()
+                && self.plan.get("nvfp4_draft_components").is_none()
+                && self.plan.get("nvfp4_draft_body_components").is_none()
+                && generation == json!({"accepted":false,"cases":["short"],"layers":[0,1]})
+                && self.inputs.borrow().is_empty()
+                && !self.rows.borrow().is_empty(),
+            "wrong nonqualifying NVFP4 draft same-input diagnostic",
+        )?;
+        self.finish_child(runtime, generation)
+    }
+
     fn finish_child(&self, runtime: Value, generation: Value) -> Result<()> {
         let receipt = json!({"schema":format!("{}-child-v1",self.request["selection"].as_str().ok_or("missing selection")?),
             "request":self.request,"source":self.plan["source"],"proof":self.plan["proof"],"model":self.plan["model"],
