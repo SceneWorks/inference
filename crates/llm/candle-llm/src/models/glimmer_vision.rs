@@ -2,7 +2,7 @@
 //! published window order through every block (including global attention)
 //! then invert it before pooling and pixel shuffle.
 use crate::primitives::{
-    attention::sdpa_gqa_f32,
+    attention::sdpa_gqa,
     nn::{gelu_erf, layer_norm, linear, rms_norm_unscaled},
     rope::{apply_glimmer_rope, Rope},
     AttnMask, Weights,
@@ -70,6 +70,20 @@ impl Affine {
     }
 }
 
+// The vision encoder attends over full heads within each window. Use the
+// standard FP32 normalization here. The decoder's direct-division kernel
+// changes the BF16 residuals accumulated over the vision tower.
+fn attend_window(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> Result<Tensor> {
+    Ok(sdpa_gqa(
+        &q.to_dtype(DType::F32)?,
+        &k.to_dtype(DType::F32)?,
+        &v.to_dtype(DType::F32)?,
+        scale,
+        AttnMask::None,
+    )?
+    .to_dtype(q.dtype())?)
+}
+
 struct Block {
     q: Affine,
     k: Affine,
@@ -123,12 +137,11 @@ impl Block {
             project(&self.v, false)?,
         );
         let attend = |start: usize, len: usize| -> Result<Tensor> {
-            sdpa_gqa_f32(
+            attend_window(
                 &q.narrow(2, start, len)?,
                 &k.narrow(2, start, len)?,
                 &v.narrow(2, start, len)?,
                 (d as f32).powf(-0.5),
-                AttnMask::None,
             )
         };
         let y = if self.global || layout.windows.len() == 1 {
@@ -357,6 +370,33 @@ mod tests {
             assert_eq!(bf(1.125 * bf(cdf)), 0.98046875);
         }
         assert_eq!(PROJECTION_SCRATCH_BYTES, 4 * (1536 + 1) * 8960);
+    }
+
+    #[test]
+    fn glimmer_vision_window_keeps_probabilities_in_fp32_until_the_value_product() {
+        // Each head sees two keys in a noncontiguous slice. The first value
+        // nearly cancels the second, exposing any early BF16 probability cast.
+        let window = |data: [f32; 6]| {
+            Tensor::from_slice(&data, (1, 2, 3, 1), &Device::Cpu)
+                .unwrap()
+                .to_dtype(DType::BF16)
+                .unwrap()
+                .narrow(2, 1, 2)
+                .unwrap()
+        };
+        let q = window([0., 1., 0., 0., 1., 0.]);
+        let k = window([99., 0., 1., 99., 0., 1.]);
+        let v = window([99., -174., 64., 99., 174., -64.]);
+        let result = attend_window(&q, &k, &v, 1.).unwrap();
+        assert_eq!(result.dtype(), DType::BF16);
+        let rows = result
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<half::bf16>()
+            .unwrap();
+        let rounded = half::bf16::from_f32;
+        let first = rounded((-174. + 64. * 1f32.exp()) / (1. + 1f32.exp()));
+        assert_eq!(rows, [first, rounded(-55.), -first, rounded(55.)]);
     }
 
     #[test]

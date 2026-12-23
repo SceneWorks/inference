@@ -221,7 +221,7 @@ pub fn sdpa_gqa_causal(
     sdpa_gqa(queries, keys, values, scale, AttnMask::Causal)
 }
 
-/// Glimmer text and vision compute both attention products in FP32, rounding once
+/// The Glimmer decoder computes both attention products in FP32, rounding once
 /// when returning the attended values. The resident cache stays BF16.
 pub(crate) fn sdpa_gqa_f32(
     q: &Tensor,

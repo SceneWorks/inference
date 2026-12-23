@@ -3548,7 +3548,7 @@ impl AttentionOp {
         )
     }
 
-    /// FP32 Glimmer text and vision scores. The training tile owns an explicit
+    /// FP32 Glimmer decoder scores. The training tile owns an explicit
     /// attention adjoint and calls this same forward on detached operands.
     pub fn glimmer_softmax(scores: &Tensor) -> candle_core::Result<Tensor> {
         if scores.device().is_cuda() {
