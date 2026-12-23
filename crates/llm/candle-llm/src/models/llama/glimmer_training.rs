@@ -521,7 +521,7 @@ impl Trainer {
         let mut grads = Gradients::new();
         let mut totals = objective::Totals::default();
         with_op_mode(OpMode::Composable, || -> Result<()> {
-            for group in objective::histories(turns)? {
+            for group in glimmer_objective::histories(turns).map_err(invalid)? {
                 self.cancel.check("Glimmer group history")?;
                 let (ids, _) = shared::grpo::build_turn_inputs(group[0].0);
                 let reference = if config.kl_beta > 0. {
