@@ -1,8 +1,9 @@
 """Manual native Glimmer training only. Receivers keep all raw draws, state and logs."""
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
+from functools import partial
 import hashlib
 import json
 import os
@@ -23,7 +24,7 @@ from scripts.ci.glimmer_quant_reference import mapping_block
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
-from scripts.media_campaign_supervisor import canonical, load_policy, run_guarded
+from scripts.media_campaign_supervisor import SupervisionError, canonical, load_policy, run_guarded
 
 NAME = 'glimmer-native-training'
 FIELD = 'glimmer_qualification_request'
@@ -271,9 +272,13 @@ def plan_for_source(request, identity, *, replay_consumer=None):
                 native_files=native_files, draw=draw, **extra)
 
 
+def metadata_policy(policy):
+    return dict(metadata_policy_payload(policy), stdoutCapBytes=64 << 20, stderrCapBytes=16 << 20)
+
+
 def metadata(argv, cwd, env, policy, work, label):
     # Compiler discovery only. Grant no accelerator claim to the metadata build.
-    limit = dict(metadata_policy_payload(policy), stdoutCapBytes=64 << 20, stderrCapBytes=16 << 20)
+    limit = metadata_policy(policy)
     path = work / f'{label}-policy.json'
     write(path, limit)
     stdout = work / f'{label}.stdout'
@@ -573,6 +578,84 @@ def phase(name):
     print(f'native training phase={name}', file=sys.stderr, flush=True)
 
 
+# The supervisor's private error can contain commands, paths, process trees,
+# sampled trajectories and runner diagnostics. Never serialize the exception.
+REFUSAL_REASONS = {
+    'child-exit', 'child-footprint', 'cleanup-failure', 'deadline', 'device-memory', 'event-cap',
+    'event-path', 'host-memory', 'invalid-admission', 'invalid-command', 'invalid-log', 'invalid-policy',
+    'log-cap', 'preflight-memory', 'probe-failure', 'spawn-failure', 'unguarded-policy', 'unsupported-host',
+}
+
+
+def refusal(doc, stage, run, attempt, error):
+    request, source = doc['request'], doc['source']['revision']
+    policy = exact_request(request, source)
+    if (not isinstance(error, SupervisionError) or type(error.reason) is not str
+            or error.reason not in REFUSAL_REASONS or type(stage) is not str
+            or stage not in ('draw-build', 'discovery', 'guarded-execution', 'teacher')
+            or (stage == 'teacher' and request['mode'] != forward.MODE)
+            or (stage == 'draw-build' and request['mode'] != 'grpo')
+            or any(type(n) is not int or not 0 < n < 2**63 for n in (run, attempt))
+            or canonical(policy) != canonical(doc['policy'])):
+        raise ValueError('unknown training refusal')
+    limit = policy
+    if stage in ('draw-build', 'discovery'):
+        limit = (bridge.cuda_build_plan()['policy'] if stage == 'draw-build' and request['backend'] == 'candle-cuda'
+                 else metadata_policy(policy))
+    policy_sha = bridge.sha(limit)
+    if error.admission is not None and error.admission['policySha256'] != policy_sha:
+        raise ValueError('refusal policy changed')
+
+    def number(record, key):
+        value = record.get(key) if record is not None else None
+        if value is not None and (type(value) is not int or not 0 <= value < 2**53):
+            raise ValueError('invalid guard measurement')
+        return value
+
+    device = error.watchdog_device_memory
+    basis = None if device is None else device['gpuUsageBasis']
+    if device is not None:
+        if (type(basis) is not str or basis not in ('global-used-upper-bound', 'owned-process-attributed')
+                or limit['backend'] != 'windows-cuda' or device['cudaDeviceUuid'] != limit['cudaDeviceUuid']
+                or (basis == 'global-used-upper-bound' and device.get('ownedGpuBytes') is not None)
+                or (basis == 'owned-process-attributed' and device.get('childGlobalUsedGrowthBytes') is not None)):
+            raise ValueError('foreign device observation')
+    # A missing watchdog measurement is unknown, never an observed zero.
+    return dict(schema='glimmer-native-training-refusal-v1', accepted=False, source_sha=source,
+                plan_sha256=bridge.sha(doc), policy_sha256=policy_sha, run_id=run, run_attempt=attempt,
+                mode=request['mode'], backend=request['backend'], phase=stage, reason=error.reason,
+                spawned=error.pid is not None,
+                admission={k: number(error.admission, k) for k in ('hostAvailableBytes', 'gpuAvailableBytes')},
+                limits={k: number(limit, k) for k in ('childFootprintCapBytes', 'hostFreeReserveBytes',
+                                                    'childGpuCapBytes','gpuFreeReserveBytes','deadlineSeconds')},
+                watchdog=dict(hostAvailableBytes=number(error.watchdog_host_memory, 'availableBytes'),
+                              footprintBytes=number(error.watchdog_child_footprint, 'footprintBytes'),
+                              elapsedMillis=number(error.watchdog_child_footprint, 'elapsedMillis'),
+                              gpuUsageBasis=basis, gpuFreeBytes=number(device, 'gpuFreeBytes'),
+                              ownedGpuBytes=number(device, 'ownedGpuBytes'),
+                              childGlobalUsedGrowthBytes=number(device, 'childGlobalUsedGrowthBytes')))
+
+
+@contextmanager
+def guarded_stage(doc, run, attempt, github_output, stage):
+    try:
+        yield
+    except SupervisionError as error:
+        try:
+            report = refusal(doc, stage, run, attempt, error)
+            if report['plan_sha256'] != os.environ['GLIMMER_NATIVE_TRAINING_PLAN_SHA256']:
+                raise ValueError('hosted plan changed')
+            temp = Path(os.environ['RUNNER_TEMP'])
+            output = native.owned_output(temp / f'{NAME}-refusal-{run}-{attempt}', temp)
+            write(output / 'refusal.json', report)
+            with open(github_output, 'a', encoding='utf-8') as stream:
+                print('guard_refusal=true', file=stream)
+        except Exception:
+            # Failure to report must never replace the original guard failure.
+            pass
+        raise
+
+
 def execute(doc):
     phase('receiver')
     request, proof, policy = doc['request'], doc['proof'], doc['policy']
@@ -582,6 +665,9 @@ def execute(doc):
     if ((backend == 'candle-cuda') != (os.name == 'nt')
             or os.environ['GLIMMER_NATIVE_TRAINING_PLAN_SHA256'] != bridge.sha(doc)):
         raise ValueError('native plan or host differs from hosted binding')
+    # Only the receiver can mark the upload ready, after writing the exact
+    # projection. Keep the step output channel out of every guarded child.
+    stage = partial(guarded_stage, doc, run, attempt, os.environ.pop('GITHUB_OUTPUT', None))
     name = f'{NAME}-{run}-{attempt}'
     root = Path(os.environ['DEV_HOST_ROOT']).resolve(strict=True)
     slot = Path(os.environ['CARGO_TARGET_DIR']).resolve(strict=True)
@@ -607,7 +693,8 @@ def execute(doc):
         context['rms_diagnostic'] = True
     phase('build')
     if doc['draw']:
-        context.update(compile_draw(doc, work))
+        with stage('draw-build'):
+            context.update(compile_draw(doc, work))
         if 'staged_grpo' in doc:
             context['staged_grpo'] = doc['staged_grpo']
     env = offline_environment()
@@ -618,7 +705,8 @@ def execute(doc):
     tools = native.verified_toolchain(env, root=ROOT)
     preparation = native.prepare_build(proof, env)
     write(work / 'toolchain.json', dict(tools=tools, preparation=preparation))
-    discovery = metadata(native.command(proof, True), ROOT, env, policy, work, 'discovery')
+    with stage('discovery'):
+        discovery = metadata(native.command(proof, True), ROOT, env, policy, work, 'discovery')
     compiled = native.verify_discovery(proof, discovery.read_text(encoding='utf-8'))
     binary = Path(compiled['executable'])
     native.unlinked_path(binary,slot)
@@ -634,7 +722,8 @@ def execute(doc):
     scope = forward.disposable(root, child) if request['mode'] == forward.MODE else nullcontext(guarded)
     with scope as run_child:
         phase('guarded-execution')
-        supervision = run_child(argv, backend, load_policy(work/'policy.json'), work, env, label='training')
+        with stage('guarded-execution'):
+            supervision = run_child(argv, backend, load_policy(work/'policy.json'), work, env, label='training')
         phase('supervision')
         guard.verify_supervision(doc, supervision, argv)
         phase('execution')
@@ -653,7 +742,8 @@ def execute(doc):
         verify_readers(doc, inputs, snapshot, reference, context['manifest'], child, result)
         if request['mode'] == forward.MODE:
             phase('teacher')
-            forward.teacher(doc, work, snapshot, result, run_child)
+            with stage('teacher'):
+                forward.teacher(doc, work, snapshot, result, run_child)
             if (plan(request, source) != doc or artifact.verify_directory(
                     reference, rms.REFERENCE['source_sha'], rms.REFERENCE['run_id'],
                     rms.REFERENCE['run_attempt'], rms.REFERENCE['gpu']) != expected):

@@ -150,6 +150,91 @@ class NativeTrainingTests(unittest.TestCase):
         self.assertEqual(str(error.exception),'native training unaccepted (ValueError)')
         self.assertEqual(log.getvalue(),'native training phase=reader-binding\n')
 
+    def test_guard_refusal_has_typed_metadata_only(self):
+        request = dict(self.request, backend='mlx', mode=ctrl.rms.MODE, policy=ctrl.rms.POLICIES['mlx'],
+                       training_reference=ctrl.rms.REFERENCE)
+        policy = ctrl.POLICIES[request['policy']]
+        doc = dict(request=request, source=dict(revision=self.source), policy=policy)
+        e = ctrl.SupervisionError('child-footprint', '/private command and output')
+        e.admission = dict(policySha256=ctrl.bridge.sha(policy), hostAvailableBytes=80<<30, detail='private')
+        e.pid = 12345
+        e.watchdog_child_footprint = dict(footprintBytes=57<<30, elapsedMillis=100, processes=['private'])
+        report = ctrl.refusal(doc, 'guarded-execution', 1, 2, e)
+        self.assertEqual(report['schema'], 'glimmer-native-training-refusal-v1')
+        self.assertIs(report['accepted'], False)
+        self.assertTrue(report['spawned'])
+        self.assertEqual(report['plan_sha256'], ctrl.bridge.sha(doc))
+        self.assertEqual(report['policy_sha256'], ctrl.bridge.sha(policy))
+        self.assertEqual(report['admission']['hostAvailableBytes'], 80<<30)
+        self.assertEqual(report['limits']['childFootprintCapBytes'], 56<<30)
+        self.assertEqual(report['watchdog']['footprintBytes'], 57<<30)
+        self.assertEqual(report['watchdog']['elapsedMillis'], 100)
+        self.assertIsNone(report['watchdog']['hostAvailableBytes'])
+        self.assertNotIn('private', json.dumps(report))
+        self.assertNotIn('pid', json.dumps(report))
+        for bad in (True, -1, 1<<53, float('nan'), float('inf'), '/private'):
+            e.watchdog_child_footprint['footprintBytes'] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ctrl.refusal(doc, 'guarded-execution', 1, 2, e)
+        e.watchdog_child_footprint = None
+        e.reason = 'host-memory'
+        e.watchdog_host_memory = dict(availableBytes=6<<30, metric='private')
+        self.assertEqual(ctrl.refusal(doc,'guarded-execution',1,2,e)['watchdog']['hostAvailableBytes'], 6<<30)
+        e.admission['policySha256'] = '0'*64
+        with self.assertRaises(ValueError):
+            ctrl.refusal(doc,'guarded-execution',1,2,e)
+
+    def test_device_refusal_keeps_global_and_owned_charges_distinct(self):
+        policy = ctrl.POLICIES['gpu1']
+        doc = dict(request=self.request, source=dict(revision=self.source), policy=policy)
+        e = ctrl.SupervisionError('device-memory', 'private')
+        e.watchdog_device_memory = dict(cudaDeviceUuid=policy['cudaDeviceUuid'], gpuFreeBytes=1,
+                                        gpuUsageBasis='global-used-upper-bound', childGlobalUsedGrowthBytes=2)
+        w = ctrl.refusal(doc, 'guarded-execution',1,2,e)['watchdog']
+        self.assertEqual(w['childGlobalUsedGrowthBytes'],2)
+        self.assertIsNone(w['ownedGpuBytes'])
+        e.watchdog_device_memory['ownedGpuBytes'] = 2
+        with self.assertRaises(ValueError):
+            ctrl.refusal(doc,'guarded-execution',1,2,e)
+        del e.watchdog_device_memory['ownedGpuBytes']
+        e.watchdog_device_memory['gpuUsageBasis']='private'
+        with self.assertRaises(ValueError):
+            ctrl.refusal(doc,'guarded-execution',1,2,e)
+        e.watchdog_device_memory = None
+        e.reason = 'deadline'
+        self.assertEqual(ctrl.refusal(doc,'discovery',1,2,e)['policy_sha256'],
+                         ctrl.bridge.sha(ctrl.metadata_policy(policy)))
+        for phase, reason in (('unknown','deadline'), ('teacher','deadline'), ('draw-build','deadline'),
+                              ('guarded-execution','private')):
+            e.reason = reason
+            with self.assertRaises(ValueError):
+                ctrl.refusal(doc,phase,1,2,e)
+
+    def test_guard_refusal_only_publishes_after_complete_write_and_always_reraises(self):
+        doc = dict(request=self.request, source=dict(revision=self.source), policy=ctrl.POLICIES['gpu1'])
+        e = ctrl.SupervisionError('preflight-memory','private')
+        for outcome in ('success','refusal','failed-write','changed-plan'):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as root, patch.dict(ctrl.os.environ,
+                    GLIMMER_NATIVE_TRAINING_PLAN_SHA256=ctrl.bridge.sha(doc) if outcome!='changed-plan' else '0'*64,
+                    RUNNER_TEMP=root):
+                marker=Path(root)/'marker'
+                path=Path(root)/'glimmer-native-training-refusal-10-1/refusal.json'
+                if outcome=='success':
+                    with ctrl.guarded_stage(doc,10,1,marker,'guarded-execution'):
+                        pass
+                else:
+                    with patch.object(ctrl,'write', wraps=ctrl.write,
+                                      side_effect=OSError('private') if outcome=='failed-write' else None), \
+                            self.assertRaises(ctrl.SupervisionError) as error:
+                        with ctrl.guarded_stage(doc,10,1,marker,'guarded-execution'):
+                            raise e
+                    self.assertIs(error.exception,e)
+                self.assertEqual(marker.exists(),outcome=='refusal')
+                self.assertEqual(path.exists(),outcome=='refusal')
+                if outcome=='refusal':
+                    self.assertEqual(marker.read_text(),'guard_refusal=true\n')
+                    self.assertFalse(json.loads(path.read_bytes())['spawned'])
+
     def test_cold_snapshot_uses_every_sealed_file_and_rejects_plan_drift(self):
         doc = self.training_plan(self.request)
         snapshots = ctrl.snapshots
@@ -306,7 +391,17 @@ class NativeTrainingTests(unittest.TestCase):
         self.assertEqual(set(workflow[True]),{'workflow_call'})
         self.assertTrue(all(job['if']=="github.event_name == 'workflow_dispatch'" for job in workflow['jobs'].values()))
         uploads = [step for step in workflow['jobs']['native']['steps'] if 'actions/upload-artifact' in step.get('uses','')]
-        self.assertEqual(len(uploads),1)
+        self.assertEqual(len(uploads),2)
+        failure = uploads[1]
+        self.assertIn('failure()', failure['if'])
+        self.assertTrue(failure['continue-on-error'])
+        for backend in ('mlx', 'cuda'):
+            self.assertIn(f"steps.{backend}_execution.outcome == 'failure'", failure['if'])
+            self.assertIn(f"steps.{backend}_execution.outputs.guard_refusal == 'true'", failure['if'])
+        self.assertEqual(failure['with']['name'],
+                         'glimmer-native-training-refusal-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}')
+        self.assertEqual(failure['with']['path'],
+                         '${{ runner.temp }}/glimmer-native-training-refusal-${{ github.run_id }}-${{ github.run_attempt }}/refusal.json')
         self.assertEqual(uploads[0]['with']['path'],'${{ runner.temp }}/glimmer-native-training-${{ github.run_id }}-${{ github.run_attempt }}')
         generic = {r['fqn'] for r in json.loads((ctrl.ROOT/'scripts/ci/model-inference-proofs.json').read_bytes())}
         for row in ctrl.registry():

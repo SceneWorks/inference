@@ -153,6 +153,7 @@ jobs:
           env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$PWD" \
             --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Execute exact MLX proof with independent oracle
+        id: mlx_execution
         if: runner.os == 'macOS'
         working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
         shell: bash
@@ -175,6 +176,7 @@ jobs:
           uv venv --no-config --python "%REVIEWED_PYTHON%" "%VENV%" || exit /b 1
           uv pip install --no-config --index https://download.pytorch.org/whl/cu130 --index-strategy unsafe-first-match --only-binary=:all: --require-hashes --python "%VENV%\Scripts\python.exe" -r .github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt || exit /b 1
       - name: Execute exact Candle CUDA proof with independent oracle
+        id: cuda_execution
         if: runner.os == 'Windows'
         working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
         shell: cmd
@@ -197,4 +199,15 @@ jobs:
         with:
           name: glimmer-native-training-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-native-training-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+      - name: Publish only a typed supervisor refusal
+        if: >-
+          failure() && (
+            (steps.mlx_execution.outcome == 'failure' && steps.mlx_execution.outputs.guard_refusal == 'true') ||
+            (steps.cuda_execution.outcome == 'failure' && steps.cuda_execution.outputs.guard_refusal == 'true'))
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-native-training-refusal-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-native-training-refusal-${{ github.run_id }}-${{ github.run_attempt }}/refusal.json
           if-no-files-found: error
