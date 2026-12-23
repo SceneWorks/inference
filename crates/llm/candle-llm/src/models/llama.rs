@@ -56,10 +56,7 @@ use crate::primitives::kv_cache::{KvCache, KvCacheKind};
 #[cfg(test)]
 use crate::primitives::moe::Gemma4MoeTrace;
 use crate::primitives::moe::{ExpertBank, Gemma4Moe, MoeRouting, SparseMoe, SwiGlu};
-use crate::primitives::nn::{
-    embed, gelu, rms_norm, rms_norm_residual, rms_norm_unscaled, soft_cap, swiglu,
-    swiglu_round_once,
-};
+use crate::primitives::nn::{embed, gelu, rms_norm_residual, soft_cap, swiglu, swiglu_round_once};
 use crate::primitives::paged_kv_cache::ThroughputGather;
 use crate::primitives::projection::{
     infer_mlx_affine_geometry, KvProjection, Projection, ProjectionFormat, QuantSpec,
@@ -70,6 +67,12 @@ use crate::primitives::rope::{apply_rope, rms_norm_rope, Rope};
 use crate::primitives::step_kv_cache::{KvLayout, LayerKvShape, StepKvCache};
 use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, Weights};
 
+#[cfg(not(all(test, feature = "model-inference-proof")))]
+use crate::primitives::nn::{rms_norm, rms_norm_unscaled};
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod glimmer_components;
+#[cfg(all(test, feature = "model-inference-proof"))]
+use glimmer_components::{rms_norm, rms_norm_unscaled};
 mod glimmer_lora;
 #[cfg_attr(
     not(test),
@@ -5192,7 +5195,11 @@ impl CausalLm {
                 step,
                 narrowing,
             };
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            glimmer_components::start(i);
             h = layer.forward(&h, cos_d, sin_d, layer_mask, &mut state)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            glimmer_components::end(&h);
             if let Some(sink) = collect.as_deref_mut() {
                 sink.push(h.clone());
             }
@@ -6646,6 +6653,8 @@ impl LlamaAttention {
             q = self.norm_rope(&q, self.q_norm.as_ref(), cos, sin)?;
             k = self.norm_rope(&k, self.k_norm.as_ref(), cos, sin)?;
         }
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_components::observe(&[("q_rope", &q), ("k_rope", &k), ("v", &v)]);
         let q = q.transpose(1, 2)?.contiguous()?;
         let k = k.transpose(1, 2)?.contiguous()?;
         let v = v.transpose(1, 2)?.contiguous()?;
@@ -6771,11 +6780,15 @@ impl LlamaAttention {
                 x,
                 self.proj_forward(gate, x)?,
             )?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            glimmer_components::observe(&[("attention", &out), ("gate", &gate)]);
             let gate = crate::primitives::nn::sigmoid_round_once(&gate)?;
             (gate * out)?
         } else {
             out
         };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_components::observe(&[("o_in", &out)]);
         self.glimmer_lora.add(
             GlimmerProjection::SelfAttnOProj,
             &out,
@@ -7385,6 +7398,8 @@ impl LlamaMlp {
             .add(GlimmerProjection::MlpGateProj, x, g)?;
         let up = self.glimmer_lora.add(GlimmerProjection::MlpUpProj, x, up)?;
         let gated = Self::gated(self.architecture, &g, &up)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_components::observe(&[("mlp_gate", &g), ("up", &up), ("down_in", &gated)]);
         self.glimmer_lora.add(
             GlimmerProjection::MlpDownProj,
             &gated,

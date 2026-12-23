@@ -83,6 +83,12 @@ fn quantize_activation(x: &Tensor) -> Result<(Tensor, Tensor)> {
     Ok((round_ties_even(&ratio)?.clamp(-127f32, 127f32)?, scale))
 }
 
+/// Observe the same activation quantizer on a captured diagnostic input.
+#[cfg(feature = "model-inference-proof")]
+pub fn activation_witness(x: &Tensor) -> Result<(Tensor, Tensor)> {
+    quantize_activation(x)
+}
+
 /// A checkpoint-native projection or embedding. Install the returned
 /// operand under `<module>.weight` in `Weights::from_map_with_native`.
 pub struct Packed {
