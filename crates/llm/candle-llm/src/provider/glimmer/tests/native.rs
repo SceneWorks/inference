@@ -344,7 +344,8 @@ fn sampled(provider: &LlamaProvider, model: &CausalLm, proof: &NativeProof, shor
         "presence_penalty":policy.presence_penalty,"presence_penalty_generated_only":policy.presence_penalty_generated_only,
         "repetition_penalty":policy.repetition_penalty,"repetition_context":policy.repetition_context
     },
-        "prompt_token_ids":prompt,"committed_token_ids":observed.tokens,"rows":n,"distribution_path":"actual_verify",
+        "prompt_token_ids":prompt,"committed_token_ids":observed.tokens,"rows":n,
+        "distribution_path":if provider.block_draft.is_some() {"actual_verify"} else {"actual_ordinary"},
         "decision_rows":&observed.decision_rows[..n],"baseline_rows":baseline_rows})
 }
 
