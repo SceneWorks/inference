@@ -47,6 +47,22 @@ runs only its registered ignored test under the physical device lease.
   require `gpu0`. Both backends require adapter serving. The procedure
   accepts no saved grant, imported group, or user-selected command.
 
+For the fixed 512-token `numerical` and `supervised` jobs only, select
+`mlx-nax-bf16-512-v1` or `mlx-nax-cv-validation-bf16-512-v1` to use the
+same respective MLX routes with a 56 GiB process cap for both compilation
+and execution. Both phases require 64 GiB free at launch including the
+unchanged 8 GiB reserve. A live GRPO draw still requires the original policy.
+
+The plan records estimates for two separate phases. Training costs
+15,057,157,120 bytes plus two largest shard mappings and 4 GiB of process
+overhead. The supervised proof releases the trainer before serving the
+export with one staged layer, a staged vision tower, 1 GiB prefix cache and
+four generated tokens. The 32 GiB staged proof bound includes process and
+mapping allowances. Adding PEFT load and workspace (1,677,283,328 bytes)
+and post-release slack (4,299,161,600 bytes) gives 40,336,183,296 bytes
+for serving. The controller checks the larger estimate against the cap.
+The supervisor measures actual usage and enforces the cap independently.
+
 The live receiver derives each group ID from the run attempt and the staged
 training RNG. It reads only a successful direct child's approval pipe,
 regrades the two episodes and validates the current policy before training.

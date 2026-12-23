@@ -134,6 +134,46 @@ class NativeTrainingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ctrl.exact_request(dict(self.draw, runtime_sha=ctrl.UNADAPTED, source_sha=ctrl.UNADAPTED),ctrl.UNADAPTED)
 
+    def test_bounded_mlx_routes_only_admit_fixed_staged_probes(self):
+        for route in ('mlx-nax', 'mlx-nax-cv-validation'):
+            selected = route + '-bf16-512-v1'
+            for mode in ('numerical', 'supervised'):
+                with self.subTest(policy=selected, mode=mode):
+                    request = dict(self.request, mode=mode, backend='mlx', policy=selected)
+                    doc = self.training_plan(request)
+                    original = self.training_plan(dict(request, policy=route))
+                    self.assertIsNone(doc['draw'])
+                    self.assertEqual(doc['runner'], original['runner'])
+                    self.assertEqual(doc['proof'], original['proof'])
+                    self.assertEqual(doc['reference_files'], original['reference_files'])
+                    self.assertNotIn('mlx_512_estimate', original)
+                    self.assertEqual(original['policy']['childFootprintCapBytes'], 96 << 30)
+                    self.assertEqual(doc['policy'], dict(original['policy'], childFootprintCapBytes=56 << 30))
+                    for policy in (doc['policy'], ctrl.metadata_policy_payload(doc['policy'])):
+                        self.assertEqual(policy['childFootprintCapBytes'], 56 << 30)
+                        self.assertEqual(policy['hostFreeReserveBytes'], 8 << 30)
+                    self.assertEqual(doc['mlx_512_estimate'], dict(
+                        max_seq_len=512, largest_source_bytes=5_275_714_656, training_bytes=29_903_553_728,
+                        post_drop_allowance_bytes=4_299_161_600, staged_serving_bytes=40_336_183_296,
+                        estimated_peak_bytes=40_336_183_296))
+            live = dict(self.draw, backend='mlx', policy=route)
+            self.assertEqual(ctrl.exact_request(live, self.source)['childFootprintCapBytes'], 96 << 30)
+            for invalid in (dict(live, policy=selected), dict(self.request, policy=selected),
+                            dict(request, max_seq_len=512), dict(request, policy=selected + '-other')):
+                with self.assertRaises(ValueError):
+                    ctrl.exact_request(invalid, self.source)
+
+    def test_bounded_mlx_estimate_fails_closed(self):
+        staged = ctrl.snapshots.staged_model('bf16')
+        policy = ctrl.POLICIES['mlx-nax-bf16-512-v1']
+        with self.assertRaisesRegex(ValueError, 'exceeds policy'):
+            ctrl.mlx_512_estimate(staged, dict(policy, childFootprintCapBytes=40_336_183_295))
+        with self.assertRaisesRegex(ValueError, 'exceeds policy'):
+            ctrl.mlx_512_estimate(dict(staged, file_sizes={'large.safetensors': 32 << 30}), policy)
+        with patch.object(ctrl.oracle.spec, 'read_input', return_value=b'{"max_seq_len":4096}'):
+            with self.assertRaisesRegex(ValueError, 'geometry'):
+                ctrl.mlx_512_estimate(staged, policy)
+
     def test_explicit_dispatch_and_exact_isolated_registry(self):
         text=(ctrl.ROOT / ctrl.oracle.CALLER).read_text()
         ctrl.caller(text)
