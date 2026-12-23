@@ -275,14 +275,10 @@ pub fn flush() -> Result<()> {
         for row in std::mem::take(&mut audit.pending) {
             let counts = &mut audit.counts[row.geom.group];
             counts.rows += row.geom.rows as u64;
-            MlxExecPolicy::new()
-                .materialize(&row.outputs)
-                .map_err(Error::from)?;
+            MlxExecPolicy::new().materialize(&row.outputs)?;
             counts.outputs_changed += u64::from(row.outputs.item::<u32>());
             if let Some(cotangents) = row.cotangents {
-                MlxExecPolicy::new()
-                    .materialize(&cotangents)
-                    .map_err(Error::from)?;
+                MlxExecPolicy::new().materialize(&cotangents)?;
                 counts.backward_rows += row.geom.rows as u64;
                 counts.cotangents_changed += u64::from(cotangents.item::<u32>());
             }
