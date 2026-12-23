@@ -80,6 +80,22 @@ fn differences(expected: &[f32], actual: &[f32], width: usize) -> Vec<Value> {
         .collect()
 }
 
+pub(super) fn on_failure(verdict: &Result<(), String>, diagnostic: impl FnOnce()) {
+    let Err(error) = verdict else { return };
+    println!(
+        "GLIMMER_BF16_PRIMARY_REJECTION {}",
+        json!({"accepted":false, "error":error})
+    );
+    // The replay owns no shared provider or mutable test state. On unwind
+    // Restore resets the private handle, then the original verdict still fails.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(diagnostic)).is_err() {
+        println!(
+            "GLIMMER_BF16_REDUCTION_FAILED {}",
+            json!({"accepted":false,"reason":"diagnostic_unwind"})
+        );
+    }
+}
+
 pub(super) fn diagnose(
     case: &Case,
     model: &CausalLm,
@@ -109,15 +125,30 @@ pub(super) fn diagnose(
     let after = math_mode(device, None).unwrap();
     assert_eq!(after, before);
     let restored = replay(false);
+    let restored_taps = replay(true);
+    assert_eq!(math_mode(device, None).unwrap(), before);
     assert_eq!(digest(&restored.observed), digest(primary));
+    assert_eq!(digest(&restored_taps.observed), digest(primary));
     assert_eq!(digest(&trial.observed), digest(&ordinary.observed));
 
     // Only the unadapted logits have a frozen BF16 reference. Compare taps
     // between the two native arms without treating either as a teacher.
-    let taps = TAPS.iter().enumerate().map(|(i, layer)| {
-        assert_eq!(baseline.tapped[i].len(), (case.forced_ids.len()+1) * g::HIDDEN_SIZE);
-        json!({"layer":layer,"rows":differences(&baseline.tapped[i],&trial.tapped[i],g::HIDDEN_SIZE)})
-    }).collect::<Vec<_>>();
+    let taps = TAPS
+        .iter()
+        .enumerate()
+        .map(|(i, layer)| {
+            assert_eq!(
+                baseline.tapped[i].len(),
+                (case.forced_ids.len() + 1) * g::HIDDEN_SIZE
+            );
+            let baseline_hash = digest(&baseline.tapped[i]);
+            let restored_hash = digest(&restored_taps.tapped[i]);
+            assert_eq!(baseline_hash, restored_hash);
+            json!({"layer":layer, "baseline_sha256":baseline_hash, "restored_sha256":restored_hash,
+               "strict_sha256":digest(&trial.tapped[i]),
+               "rows":differences(&baseline.tapped[i],&trial.tapped[i],g::HIDDEN_SIZE)})
+        })
+        .collect::<Vec<_>>();
     let frozen = &case.logits.values;
     println!(
         "GLIMMER_BF16_REDUCTION_DIAGNOSTIC {}",
@@ -132,6 +163,20 @@ pub(super) fn diagnose(
             "tap_deltas":taps,
         })
     );
+}
+
+#[test]
+fn reduction_replay_only_observes_failed_verdicts() {
+    let mut attempts = 0;
+    on_failure(&Ok(()), || attempts += 1);
+    assert_eq!(attempts, 0);
+    let primary = Err("original rejection".to_string());
+    on_failure(&primary, || {
+        attempts += 1;
+        panic!("secondary diagnostic failure");
+    });
+    assert_eq!(attempts, 1);
+    assert_eq!(primary, Err("original rejection".to_string()));
 }
 
 #[test]

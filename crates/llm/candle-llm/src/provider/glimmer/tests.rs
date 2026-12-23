@@ -370,11 +370,10 @@ fn verify_rows(
         case.verify_projection(&projected).unwrap();
         let verdict = case.verify_logits(&observed);
         #[cfg(feature = "model-inference-proof")]
-        if verdict.is_err()
-            && case.name == "tool"
-            && model.config().vocab_size as usize == g::VOCAB_SIZE
-        {
-            bf16_reduction::diagnose(case, model, vision, p, &observed);
+        if case.name == "tool" && model.config().vocab_size as usize == g::VOCAB_SIZE {
+            bf16_reduction::on_failure(&verdict, || {
+                bf16_reduction::diagnose(case, model, vision, p, &observed);
+            });
         }
         verdict.unwrap();
     }
