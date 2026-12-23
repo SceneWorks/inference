@@ -93,6 +93,8 @@ mod generate;
 mod glimmer;
 use crate::models::glimmer_source::Source as PackedGlimmer;
 use core_llm::glimmer::source::{Mode as GlimmerMode, Package as GlimmerPackage};
+#[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
+pub(crate) use glimmer::training_workspace;
 #[cfg(any(feature = "test-kv-arm", feature = "model-inference-proof"))]
 mod sensenova_proof;
 mod sequence_logits;

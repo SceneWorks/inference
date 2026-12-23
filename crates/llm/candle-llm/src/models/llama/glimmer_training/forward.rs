@@ -1,4 +1,4 @@
-//! Passive observation in the single-threaded CUDA proof. The independent
+//! Observe stock tensors and run detached controls on the single training thread. The independent
 //! teacher runs only after this process has exited and released its lease.
 use candle_core::{DType, Tensor};
 use std::{
@@ -7,6 +7,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+
+mod controls;
+pub(super) use controls::projections;
+pub(crate) use controls::rms;
 
 struct Trace {
     root: PathBuf,
@@ -44,6 +48,10 @@ fn record(path: &Path, x: &Tensor, rows: usize, width: usize) {
         .unwrap()
         .to_vec1::<half::bf16>()
         .unwrap();
+    write_bf16(path, &values);
+}
+
+fn write_bf16(path: &Path, values: &[half::bf16]) {
     let mut bytes = Vec::with_capacity(values.len() * 2);
     for value in values {
         assert!(value.is_finite());

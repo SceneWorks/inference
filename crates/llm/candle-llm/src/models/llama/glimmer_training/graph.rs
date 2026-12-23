@@ -294,7 +294,10 @@ impl Trainer {
             let attended = self.attention(a, &a.project(&x, cos, sin)?)?;
             let next = layer.combine_ffn(&h, &a.output(&x, &attended)?)?.detach();
             #[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
-            super::forward::boundary(i + 1, reference, tokens, &next);
+            {
+                super::forward::projections(&self.model, a, &x);
+                super::forward::boundary(i + 1, reference, tokens, &next);
+            }
             if !reference {
                 inputs.push(h);
             }

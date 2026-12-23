@@ -25,7 +25,23 @@ def layer_zero(teacher, decoder, positions, x, full, observed, load):
             or cfg['sliding_window'] != 2048 or x.shape != (159, 6656)):
         raise ValueError('wrong frozen block geometry')
     eps, post = cfg['rms_norm_eps'], cfg['post_norm_eps']
-    comparison = {}
+    comparison, primitive = {}, {}
+
+    def difference(a, b):
+        if (a.device != teacher.DEVICE or b.device != teacher.DEVICE or a.dtype != b.dtype
+                or a.shape != b.shape or not torch.isfinite(a).all().item() or not torch.isfinite(b).all().item()):
+            raise ValueError('invalid block component')
+        bits = torch.int16 if a.dtype == torch.bfloat16 else torch.int32
+        count = torch.count_nonzero(a.view(bits) != b.view(bits)).item()
+        # Bounded symmetric L2 error, counting signed-zero bit drift too.
+        norm = torch.linalg.vector_norm
+        a, b = a.double(), b.double()
+        return [count, (norm(a-b) / (norm(a)+norm(b)).clamp_min(1.e-30)).item()]
+
+    def compare(key, expected):
+        actual = load(key, expected)
+        primitive[key] = difference(actual, expected)
+        return actual
 
     def replay(inject):
         def site(name, result):
@@ -39,32 +55,46 @@ def layer_zero(teacher, decoder, positions, x, full, observed, load):
                 a, b = actual[legal], result[legal]
             else:
                 a, b = actual, result
-            if (a.device != teacher.DEVICE or b.device != teacher.DEVICE or a.dtype != b.dtype
-                    or not torch.isfinite(a).all().item() or not torch.isfinite(b).all().item()):
-                raise ValueError('invalid block component')
-            bits = torch.int16 if a.dtype == torch.bfloat16 else torch.int32
-            count = torch.count_nonzero(a.view(bits) != b.view(bits)).item()
+            delta = difference(a, b)
             if inject:
-                # Bounded symmetric L2 error. Count signed-zero bit drift
-                # even when the arithmetic error is exactly zero.
-                norm = torch.linalg.vector_norm
-                a, b = a.double(), b.double()
-                ratio = (norm(a-b) / (norm(a)+norm(b)).clamp_min(1.e-30)).item()
-                comparison[name].extend([count, ratio])
+                comparison[name].extend(delta)
                 return actual
-            comparison[name] = [count]
+            comparison[name] = delta[:1]
             return result
 
         def weighted(key, value, name, epsilon):
-            return site(key, teacher.rms(value, epsilon, decoder.weight(layer+name+'_layernorm.weight'), 1))
+            weight = decoder.weight(layer+name+'_layernorm.weight') if name else None
+            frozen = teacher.rms(value, epsilon, weight, 1)
+            actual = site(key, frozen)
+            if inject:
+                scale = torch.rsqrt(value.float().square().mean(dim=-1, keepdim=True) + epsilon)
+                weighted_value = value.float() * scale
+                if weight is not None:
+                    weighted_value *= weight.float() + 1
+                def same_store(fp, bf):
+                    if not torch.equal(fp.bfloat16().view(torch.int16), bf.view(torch.int16)):
+                        raise ValueError('weighted output changed at BF16 narrowing')
+                same_store(weighted_value, frozen)
+                for arm in ('stock', 'vector'):
+                    prefix = f'rms.{key}.{arm}.'
+                    compare(prefix+'scale', scale)
+                    fp = compare(prefix+'weighted', weighted_value)
+                    bf = actual if arm == 'stock' else compare(prefix+'bf16', frozen)
+                    same_store(fp, bf)
+            return actual
 
         def linear(key, value, projection):
-            return site(key, decoder.linear(value, layer+projection+'_proj'))
+            frozen = decoder.linear(value, layer+projection+'_proj')
+            if inject and key in control.PROJECTIONS:
+                for arm in ('stock', 'workspace'):
+                    for api in ('strided', 'single'):
+                        compare(f'gemm.{arm}.{api}.{key}', frozen)
+            return site(key, frozen)
 
         y = weighted('norm', x, 'input', eps)
         q, k, v = [linear(key, y, 'self_attn.'+key).view(159, -1, 128) for key in 'qkv']
-        q = site('q_scaled', site('q_norm', teacher.rms(q, eps))*cfg['qk_scale_factor'])
-        k = site('k_norm', teacher.rms(k, eps))
+        q = site('q_scaled', weighted('q_norm', q, None, eps)*cfg['qk_scale_factor'])
+        k = weighted('k_norm', k, None, eps)
         angles = teacher.frequencies(positions, 128, cfg['layer_rope_theta'][0])
         q, k = site('q_rope', teacher.neox(q, angles)), site('k_rope', teacher.neox(k, angles))
         attended = torch.empty_like(q)
@@ -96,8 +126,8 @@ def layer_zero(teacher, decoder, positions, x, full, observed, load):
     if not torch.equal(replay(False).view(torch.int16), full.view(torch.int16)):
         raise ValueError('decomposed teacher differs from original layer zero')
     replay(True)
-    control.check_layer_zero(comparison)
-    return comparison
+    control.check_comparison(comparison, primitive)
+    return comparison, primitive
 
 
 def compare(work, snapshot, plan):
@@ -140,7 +170,7 @@ def compare(work, snapshot, plan):
 
         def load(self, key, like):
             name = f'{self.case}.{key}'
-            expected = torch.float32 if key.removeprefix('l0.') in control.FP32 else torch.bfloat16
+            expected = torch.float32 if key.removeprefix('l0.') in control.FP32 or key in control.RMS32 else torch.bfloat16
             size = like.numel() * like.element_size()
             raw = rms.read(out/'boundaries'/name, out, size)
             if len(raw) != size or artifact.sha(raw) != hashes[name] or like.dtype != expected:
@@ -188,7 +218,7 @@ def compare(work, snapshot, plan):
                 self.measure('head', self.raw, raw, self.replay.linear(normalized, name))
             return raw
 
-    controls, components = {}, None
+    controls, components, primitive = {}, None, None
     with torch.no_grad():
         for case, (tokens, active, field) in control.CASES.items():
             probe = Probe(case)
@@ -202,12 +232,12 @@ def compare(work, snapshot, plan):
             probe.measure('logits', native, logits, same)
             controls[case] = dict(teacher_logits_sha256=artifact.sha(observed), comparisons=probe.comparisons)
             if case == 'base':
-                components = probe.layer_zero
+                components, primitive = probe.layer_zero
             del probe
     if any(w.requires_grad or w.grad is not None or w._version != frozen[k] for k,w in weights.items()):
         raise ValueError('teacher base mutated')
     torch.cuda.synchronize()
-    teacher.write(work / 'teacher.json', dict(controls=controls, hashes=hashes, layer_zero=components,
+    teacher.write(work / 'teacher.json', dict(controls=controls, hashes=hashes, layer_zero=components, primitive=primitive,
                   device=dict(uuid=uid, ordinal=torch.cuda.current_device(), visible=torch.cuda.device_count(),
                               torch=str(torch.__version__), cuda=torch.version.cuda,
                               peak_bytes=torch.cuda.max_memory_reserved(device))))

@@ -205,7 +205,7 @@ mod reference;
 #[cfg(feature = "model-inference-proof")]
 mod softmax;
 #[cfg(feature = "model-inference-proof")]
-mod workspace;
+pub(super) mod workspace;
 use crate::models::glimmer_vision::Vision;
 use reference::{Case, Reference};
 

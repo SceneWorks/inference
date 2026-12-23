@@ -14,7 +14,7 @@ from scripts.ci.model_proof_resources import shared_owned_completion
 from scripts.media_campaign_supervisor import canonical, load_policy
 
 MODE = 'forward-diagnostic'
-SCHEMA = 'glimmer-training-forward-diagnostic-v2'
+SCHEMA = 'glimmer-training-forward-diagnostic-v3'
 TEACHER = 'scripts/ci/glimmer_training_forward_teacher.py'
 SOURCES = [
     TEACHER, 'scripts/ci/glimmer_training_forward.py', rms.SCRIPT,
@@ -26,6 +26,16 @@ SOURCES = [
         'glimmer_training/objective.rs', 'glimmer_rms.rs', 'glimmer_sigmoid.rs')),
     'crates/kernels/candle-quant-kernels/src/glimmer_softmax.cu',
     'crates/llm/candle-llm/src/glimmer_parity/components.rs',
+    'scripts/ci/glimmer_w8a16_workspace.py',
+    *('crates/kernels/candle-quant-kernels/src/' + f for f in (
+        'glimmer_rms.cu', 'glimmer_rms.rs', 'glimmer_rms_diagnostic.cu')),
+    *('crates/llm/candle-llm/src/' + f for f in (
+        'device.rs', 'provider.rs', 'provider/glimmer.rs', 'provider/glimmer/tests.rs',
+        'provider/glimmer/tests/workspace.rs', 'models/llama/glimmer_rms/diagnostic.rs',
+        'models/llama/glimmer_training/forward/controls.rs')),
+    'crates/media/candle-gen/vendor/candle-core/src/cuda_backend/mod.rs',
+    'crates/media/candle-gen/vendor/candle-nn/src/linear.rs',
+    'crates/layers/candle-layers/src/llm_projection.rs',
     'crates/llm/candle-llm/src/primitives/nn.rs',
 ]
 # Original GPU1 numerical execution 51353110466/1, stock direct-division path.
@@ -62,14 +72,67 @@ def _original():
     return {f'{case}.{key}': n * 2 for case in CASES for key, n in elements(case).items()}
 
 
-def _members():
+def _layer_zero():
     return _original() | {f'base.l0.{k}': n * width for width, fields in ((2, BF16), (4, FP32))
                           for k, n in fields.items()}
 
 
+# CUDA 51374272577/1 reproduced every original row and pinned the
+# first block's real operands. No interpretation if that stock run drifts.
+LAYER_BOUNDARIES = '4631297e1f86203713f931b6442255367e8930458e4247cbe5a13ad7642e53db'
+LAYER_COMPARISONS = '955495bb0879f42907ba4d7eb6b5337b9f9400b89efa86494ae498f99d6bfa5e'
+PROJECTIONS = ('q', 'k', 'v', 'gate')
+RMS_ROWS = dict(norm=159, post_attn=159, pre_ff=159, post_ff=159, q_norm=159*32, k_norm=159*2)
+GEMM = {f'gemm.{arm}.{api}.{key}': BF16[key] for key in PROJECTIONS
+        for arm in ('stock', 'workspace', 'restored') for api in ('strided', 'single')}
+RMS32 = {f'rms.{key}.{arm}.{field}': rows if field == 'scale' else BF16[key]
+         for key, rows in RMS_ROWS.items() for arm in ('stock', 'vector') for field in ('scale', 'weighted')}
+RMS16 = {f'rms.{key}.vector.bf16': BF16[key] for key in RMS_ROWS}
+HANDLE = 'base.handle.json'
+
+
+def _members():
+    return _layer_zero() | {HANDLE: 1024} | {
+        'base.'+key: count * size for size, fields in ((2, GEMM | RMS16), (4, RMS32))
+        for key, count in fields.items()}
+
+
+def check_native(hashes, state):
+    from scripts.ci.glimmer_w8a16_workspace import verify_handle
+    verify_handle(state)
+    if state['config'] != ':4096:8' or state['tf32_override'] != '0':
+        raise ValueError('unexpected training cuBLAS environment')
+    if artifact.sha(canonical({k: hashes[k] for k in _layer_zero()})) != LAYER_BOUNDARIES:
+        raise ValueError('original first block operands changed')
+    for key in PROJECTIONS:
+        if hashes[f'base.gemm.stock.strided.{key}'] != hashes[f'base.l0.{key}']:
+            raise ValueError('stock BF16 projection replay changed')
+        for api in ('strided', 'single'):
+            if hashes[f'base.gemm.stock.{api}.{key}'] != hashes[f'base.gemm.restored.{api}.{key}']:
+                raise ValueError('restored BF16 projection changed')
+
+
+def check_comparison(layer, comparisons):
+    check_layer_zero(layer)
+    if artifact.sha(canonical(layer)) != LAYER_COMPARISONS:
+        raise ValueError('original first block comparison changed')
+    expected = {key: count for key, count in (GEMM | RMS32 | RMS16).items()
+                if not key.startswith('gemm.restored.')}
+    if not isinstance(comparisons, dict) or comparisons.keys() != expected.keys():
+        raise ValueError('missing source controls')
+    for key, count in expected.items():
+        row = comparisons[key]
+        if (not isinstance(row, list) or len(row) != 2 or type(row[0]) is not int or not 0 <= row[0] <= count
+                or type(row[1]) is not float or not math.isfinite(row[1]) or not 0 <= row[1] <= 1
+                or (not row[0] and row[1] != 0.)):
+            raise ValueError('invalid primitive comparison')
+    if any(comparisons[f'gemm.stock.strided.{name}'] != layer[name][1:] for name in PROJECTIONS):
+        raise ValueError('stock strided projection comparison changed')
+
+
 def preflight(out):
     size = sum(_members().values())
-    if size != 409_714_560 or shutil.disk_usage(out).free < (1 << 30) + size + artifact.WIDTH:
+    if size != 475_622_992 or shutil.disk_usage(out).free < (1 << 30) + size + artifact.WIDTH:
         raise ValueError('insufficient disk for private native traces')
 
 
@@ -175,7 +238,7 @@ def inventory(out):
     hashes = {}
     for name, size in files.items():
         raw = rms.read(trace / name, out, size)
-        if len(raw) != size:
+        if name != HANDLE and len(raw) != size:
             raise ValueError('wrong BF16 trace shape')
         hashes[name] = artifact.sha(raw)
     return hashes
@@ -249,6 +312,11 @@ def teacher(doc, work, snapshot, result, run):
     hashes = inventory(out)
     if artifact.sha(canonical({k: hashes[k] for k in _original()})) != PRIOR_BOUNDARIES:
         raise ValueError('original stock residuals changed')
+    state = rms.read(out / 'boundaries' / HANDLE, out, 1024)
+    if artifact.sha(state) != hashes[HANDLE]:
+        raise ValueError('changed device control')
+    state = artifact.document(state)
+    check_native(hashes, state)
     policy = load_policy(work / 'policy.json')
     if policy.sha256 != artifact.sha(canonical(doc['policy'])) or doc['policy']['backend'] != 'windows-cuda':
         raise ValueError('teacher requires the same physical GPU and policy')
@@ -273,7 +341,7 @@ def teacher(doc, work, snapshot, result, run):
         raise ValueError('forward input or source changed')
     packet = artifact.document(rms.read(work/'teacher.json', work, 65536))
     uid = doc['policy']['cudaDeviceUuid']
-    if (packet.keys() != {'device', 'controls', 'hashes', 'layer_zero'} or packet['hashes'] != hashes
+    if (packet.keys() != {'device', 'controls', 'hashes', 'layer_zero', 'primitive'} or packet['hashes'] != hashes
             or canonical(packet['device']) != canonical(dict(uuid=uid, ordinal=0, visible=1,
                     torch=artifact.spec.CONDITIONS['torch'], cuda='13.0', peak_bytes=packet['device']['peak_bytes']))
             or type(packet['device']['peak_bytes']) is not int
@@ -282,7 +350,8 @@ def teacher(doc, work, snapshot, result, run):
     check_controls(packet['controls'], teacher_rows(ref))
     if artifact.sha(canonical(packet['controls'])) != PRIOR_COMPARISONS:
         raise ValueError('original teacher comparisons changed')
-    check_layer_zero(packet['layer_zero'])
+    check_comparison(packet['layer_zero'], packet['primitive'])
     result.update(teacher=packet['controls'], device=packet['device'], base_layer_zero=packet['layer_zero'],
+                  handle=state, primitive=packet['primitive'],
                   boundaries_sha256=artifact.sha(canonical(hashes)),
                   teacher_supervision_sha256=artifact.sha(canonical(watch)))

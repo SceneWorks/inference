@@ -59,7 +59,8 @@ class ForwardComparisonTests(unittest.TestCase):
                     forward.inventory(root)
 
     def test_frozen_layer_zero_bounds_and_refusals(self):
-        sizes = forward._members()
+        sizes = forward._layer_zero()
+        self.assertEqual(sum(forward._members().values()), 475_622_992)
         self.assertEqual(sum(sizes.values()), 409714560)
         self.assertEqual(len(sizes)-len(forward._original()), 29)
         for name, expected in [('mlp_gate', 159*19968*2), ('scores0', 32*128*128*4),
@@ -78,6 +79,48 @@ class ForwardComparisonTests(unittest.TestCase):
         del good['k_rope']
         with self.assertRaises(ValueError):
             forward.check_layer_zero(good)
+
+    def test_native_primitive_stock_and_restoration(self):
+        sizes = forward._members()
+        self.assertEqual(sizes['base.gemm.workspace.single.gate'], 159*4096*2)
+        self.assertEqual(sizes['base.gemm.stock.strided.k'], 159*256*2)
+        self.assertEqual(sizes['base.rms.q_norm.stock.scale'], 159*32*4)
+        self.assertEqual(sizes['base.rms.pre_ff.vector.weighted'], 159*6656*4)
+        self.assertEqual(sizes['base.rms.k_norm.vector.bf16'], 159*256*2)
+        hashes = dict.fromkeys(sizes, '0'*64)
+        state = dict(config=':4096:8', tf32_override='0', math=16, stream='own', version=120900,
+                     workspace_bytes=32 << 20, restored=True, proof_pool=False)
+        with self.assertRaises(ValueError):
+            forward.check_native(hashes, state)
+        digest = forward.artifact.sha(forward.canonical({k: hashes[k] for k in forward._layer_zero()}))
+        with patch.object(forward, 'LAYER_BOUNDARIES', digest):
+            forward.check_native(hashes, state)
+            for change in (dict(math=0), dict(version=130000), dict(config=None), dict(tf32_override=None),
+                           dict(workspace_bytes=0), dict(stream='default'), dict(restored=False), dict(proof_pool=True)):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    forward.check_native(hashes, state | change)
+            for key in ('l0.norm','gemm.stock.strided.v','gemm.restored.single.gate','gemm.restored.strided.q'):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    forward.check_native(hashes | {'base.'+key:'1'*64}, state)
+
+    def test_primitive_comparison_requires_exact_original_and_bounded_metrics(self):
+        layer = {k:[0,0,0.] for k in forward.BF16 | forward.FP32}
+        layer['output'] = [155481,0,0.]
+        values = {k:[0,0.] for k in forward.GEMM | forward.RMS32 | forward.RMS16
+                  if not k.startswith('gemm.restored.')}
+        self.assertEqual(len(values), 46)
+        with self.assertRaises(ValueError):
+            forward.check_comparison(layer, values)
+        with patch.object(forward, 'LAYER_COMPARISONS', forward.artifact.sha(forward.canonical(layer))):
+            forward.check_comparison(layer, values)
+            for key, row in [('unknown',[0,0.]), ('gemm.stock.strided.q',[1,.1]),
+                             ('gemm.workspace.single.v',[159*256+1,.1]), ('rms.q_norm.stock.scale',[159*32+1,.2]),
+                             ('rms.norm.vector.bf16',[False,0.]), ('rms.norm.stock.weighted',[1,float('nan')])]:
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    forward.check_comparison(layer, values | {key:row})
+            del values['gemm.stock.single.k']
+            with self.assertRaises(ValueError):
+                forward.check_comparison(layer, values)
 
     def test_raw_boundaries_removed_after_both_guards_or_terminal_failure(self):
         completed = dict(scope='supervisor-owned-windows-job', root_pid=17, root_returncode=0,

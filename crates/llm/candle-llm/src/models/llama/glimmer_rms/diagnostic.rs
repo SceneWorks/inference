@@ -86,6 +86,7 @@ pub(super) fn apply(
     denom: &Tensor,
     eps: f64,
 ) -> Result<Option<Tensor>> {
+    super::super::glimmer_training::forward::rms(x, weight, xf, denom, eps);
     AUDIT.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(audit) = slot.as_mut() else {

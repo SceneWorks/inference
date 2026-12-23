@@ -67,7 +67,7 @@ fn experiment(_: &CausalLm, _: impl Fn(&'static str)) -> serde_json::Value {
 }
 
 #[cfg(feature = "cuda")]
-fn experiment(model: &CausalLm, run: impl Fn(&'static str)) -> serde_json::Value {
+pub(crate) fn experiment(model: &CausalLm, run: impl Fn(&'static str)) -> serde_json::Value {
     use candle_core::cuda_backend::{
         cudarc::{
             cublas::sys,

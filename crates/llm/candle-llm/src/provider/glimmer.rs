@@ -798,5 +798,7 @@ impl LlamaProvider {
     }
 }
 
+#[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
+pub(crate) use tests::workspace::experiment as training_workspace;
 #[cfg(test)]
 mod tests;
