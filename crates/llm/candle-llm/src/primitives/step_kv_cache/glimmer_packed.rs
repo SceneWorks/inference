@@ -148,9 +148,7 @@ impl StepKvCache {
     /// multimodal requests. Prefix restore consumes the packed bytes verbatim.
     pub fn glimmer_int4_growing(config: Config, layout: &KvLayout) -> Result<Self> {
         layout.glimmer_int4_static_bytes(config, 1, 1)?;
-        let mut cache = Self::growing(layout);
-        cache.glimmer_packed = Some(Format::new(config, layout));
-        Ok(cache)
+        Ok(Self::growing_glimmer_validated(config, layout))
     }
 
     /// Explicit opt-in. Require both native kernels before allocating any
@@ -169,9 +167,15 @@ impl StepKvCache {
     pub fn glimmer_nvfp4_growing(config: Config, layout: &KvLayout) -> Result<Self> {
         layout.glimmer_nvfp4_static_bytes(config, 1, 1)?;
         layout.require_nvfp4_kv()?;
+        Ok(Self::growing_glimmer_validated(config, layout))
+    }
+
+    /// The provider already validated this immutable layout and the
+    /// device kernels at bind time, before creating its first cache.
+    pub(crate) fn growing_glimmer_validated(config: Config, layout: &KvLayout) -> Self {
         let mut cache = Self::growing(layout);
         cache.glimmer_packed = Some(Format::new(config, layout));
-        Ok(cache)
+        cache
     }
 
     pub fn glimmer_packed_tier(&self) -> Option<Tier> {

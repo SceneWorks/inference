@@ -85,9 +85,10 @@ type QuantizeLauncher = unsafe extern "C" fn(
     stream: *mut std::ffi::c_void,
 );
 
-fn quantize_launcher(layout: DsLayout) -> QuantizeLauncher {
+fn quantize_launcher(layout: DsLayout, strict: bool) -> QuantizeLauncher {
     use candle_kernels::ffi;
     match layout {
+        DsLayout::D4 if strict => ffi::launch_mmq_quantize_q8_1_D4_strict,
         DsLayout::D4 => ffi::launch_mmq_quantize_q8_1_D4,
         DsLayout::DS4 => ffi::launch_mmq_quantize_q8_1_DS4,
         DsLayout::D2S6 => ffi::launch_mmq_quantize_q8_1_D2S6,
@@ -357,7 +358,7 @@ pub fn try_fwd(
     let out_ptr = out.device_ptr(&stream).0 as *mut std::ffi::c_void;
 
     unsafe {
-        let quantize = quantize_launcher(ds_layout_for(w_dtype));
+        let quantize = quantize_launcher(ds_layout_for(w_dtype), qstorage.require_q8_1);
         quantize(
             rhs_ptr,
             std::ptr::null(),
@@ -407,4 +408,17 @@ pub fn try_fwd(
         let cast_storage = out_storage.to_dtype(&out_layout, input_dtype)?;
         Ok(Some((cast_storage, out_shape.into())))
     }
+}
+
+#[test]
+fn q8_activation_launcher_is_per_tensor() {
+    let selected = |strict| quantize_launcher(ds_layout_for(GgmlDType::Q8_0), strict);
+    assert!(std::ptr::fn_addr_eq(
+        selected(false),
+        candle_kernels::ffi::launch_mmq_quantize_q8_1_D4 as QuantizeLauncher
+    ));
+    assert!(std::ptr::fn_addr_eq(
+        selected(true),
+        candle_kernels::ffi::launch_mmq_quantize_q8_1_D4_strict as QuantizeLauncher
+    ));
 }

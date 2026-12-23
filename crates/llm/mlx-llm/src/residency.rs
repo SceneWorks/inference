@@ -204,6 +204,7 @@ struct IndexedShardPlan {
 /// or `model.safetensors.index.json` JSON parsing on every layer of every token.
 #[derive(Clone, Debug)]
 pub(crate) struct ShardPlan {
+    pub(crate) glimmer: Option<std::sync::Arc<core_llm::glimmer::source::Plan>>,
     all_shards: Vec<PathBuf>,
     indexed: Option<IndexedShardPlan>,
 }
@@ -254,9 +255,11 @@ impl ShardPlan {
     /// Open only the shard(s) and non-table keys needed for a single physical decoder `layer_idx`.
     pub(crate) fn open_for_layer(&self, layer_idx: usize) -> Result<Weights> {
         let shards = self.shards_for_layer(layer_idx)?;
-        Weights::from_selected_shards(shards, |k| {
-            layer_index_of(k) == Some(layer_idx) && !core_llm::qwen4::is_table_tensor(k)
-        })
+        Weights::from_selected_with_plan(
+            shards,
+            |k| layer_index_of(k) == Some(layer_idx) && !core_llm::qwen4::is_table_tensor(k),
+            self.glimmer.as_ref(),
+        )
     }
 
     /// Open only the shard(s) and non-table keys needed for decoder layers `0..max_layers`.
@@ -265,10 +268,14 @@ impl ShardPlan {
             return Ok(Weights::default());
         }
         let shards = self.shards_for_layers(max_layers)?;
-        Weights::from_selected_shards(&shards, |k| {
-            layer_index_of(k).is_some_and(|idx| idx < max_layers)
-                && !core_llm::qwen4::is_table_tensor(k)
-        })
+        Weights::from_selected_with_plan(
+            &shards,
+            |k| {
+                layer_index_of(k).is_some_and(|idx| idx < max_layers)
+                    && !core_llm::qwen4::is_table_tensor(k)
+            },
+            self.glimmer.as_ref(),
+        )
     }
 
     /// Header-only probe: whether any decoder layer in `0..max_layers` carries native quantized
@@ -371,6 +378,7 @@ impl StreamedWeightsSource {
     pub(crate) fn resolve_shard_plan(&self) -> Result<ShardPlan> {
         match self {
             Self::File(p) => Ok(ShardPlan {
+                glimmer: None,
                 all_shards: vec![p.clone()],
                 indexed: None,
             }),
@@ -451,6 +459,7 @@ impl StreamedWeightsSource {
             None
         };
         Ok(ShardPlan {
+            glimmer: None,
             all_shards: allowed_shards.to_vec(),
             indexed,
         })
@@ -691,10 +700,14 @@ impl<'a> PassView<'a> {
                     // lazy map is live at a time.
                     self.active = None;
                     let max_layers = self.max_layers;
-                    let view = Weights::from_selected_shards(shards, |k| {
-                        layer_index_of(k).is_some_and(|idx| idx < max_layers)
-                            && !core_llm::qwen4::is_table_tensor(k)
-                    })?;
+                    let view = Weights::from_selected_with_plan(
+                        shards,
+                        |k| {
+                            layer_index_of(k).is_some_and(|idx| idx < max_layers)
+                                && !core_llm::qwen4::is_table_tensor(k)
+                        },
+                        self.plan.glimmer.as_ref(),
+                    )?;
                     #[cfg(test)]
                     {
                         self.shard_opens += 1;

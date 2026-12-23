@@ -1,0 +1,319 @@
+//! Manual MLX qualification. The paired oracle controller checks the raw
+//! predictor rows, independently from normal generation on this same load.
+use super::*;
+use core_llm::glimmer::{
+    int4::Execution::{W4A16, W4A8},
+    source::{Kv, Mode},
+};
+use quant_native::NativeProof;
+use serde_json::{json, Value};
+
+const MODES: [(&str, &str, Mode); 5] = [
+    ("mlx_q8", "native-bf16kv", Mode::MlxQ8),
+    (
+        "int4",
+        "w4a8-q4kv",
+        Mode::Int4 {
+            activation: W4A8,
+            kv: Kv::Int4,
+        },
+    ),
+    (
+        "int4",
+        "w4a8-bf16kv",
+        Mode::Int4 {
+            activation: W4A8,
+            kv: Kv::Bf16,
+        },
+    ),
+    (
+        "int4",
+        "w4a16-q4kv",
+        Mode::Int4 {
+            activation: W4A16,
+            kv: Kv::Int4,
+        },
+    ),
+    (
+        "int4",
+        "w4a16-bf16kv",
+        Mode::Int4 {
+            activation: W4A16,
+            kv: Kv::Bf16,
+        },
+    ),
+];
+
+fn observe(
+    proof: &NativeProof,
+    case: &Case,
+    model: &CausalLm,
+    runtime: &glimmer::Runtime,
+    prompt: g::Prompt<'_>,
+) {
+    const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
+    let ids = prompt.ids.iter().map(|&id| id as i32).collect::<Vec<_>>();
+    let ranges = prompt
+        .media
+        .iter()
+        .map(|m| [m.tokens.start, m.tokens.end])
+        .collect::<Vec<_>>();
+    let mut positions = (0..ids.len() as u32).collect::<Vec<_>>();
+    let mut projected = Vec::new();
+    let mut logits = Vec::new();
+    let mut taps = TAPS.map(|_| Vec::new());
+    let mut record = |(hidden, row): (Array, Array)| -> crate::Result<()> {
+        let hidden = to_f32_host(&hidden)?;
+        assert_eq!(hidden.len(), TAPS.len() * g::HIDDEN_SIZE);
+        for (values, chunk) in taps.iter_mut().zip(hidden.chunks_exact(g::HIDDEN_SIZE)) {
+            values.extend_from_slice(chunk);
+        }
+        logits.extend(to_f32_host(&row)?);
+        Ok(())
+    };
+    let mut cache = model.new_cache();
+    runtime
+        .for_each_tile(
+            model,
+            &ids,
+            &prompt.media,
+            0,
+            |_, a| {
+                projected.extend(to_f32_host(a)?);
+                Ok(())
+            },
+            |x, left| {
+                assert_eq!(cache.offset() as usize, left);
+                if left + x.shape()[1] as usize == ids.len() {
+                    record(model.forward_tapped_embeds(
+                        x,
+                        &mut cache,
+                        left as i32,
+                        &TAPS,
+                        Some(1),
+                        false,
+                    )?)?;
+                } else {
+                    model
+                        .decode_logits_from_embeds(x, &mut cache, left as i32)?
+                        .eval()?;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    for &id in &case.forced_ids {
+        let pos = cache.offset();
+        positions.push(pos as u32);
+        record(
+            model
+                .forward_tapped(
+                    &input_ids(&[id as i32]),
+                    &mut cache,
+                    pos,
+                    &TAPS,
+                    Some(1),
+                    false,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+    }
+    proof
+        .record_inputs(case, &prompt.ids, &positions, &ranges)
+        .unwrap();
+    proof.write_rows(case, "logits", &logits).unwrap();
+    if !ranges.is_empty() {
+        proof.write_rows(case, "projection", &projected).unwrap();
+    }
+    for (n, values) in TAPS.into_iter().zip(taps) {
+        proof.write_rows(case, &format!("tap{n}"), &values).unwrap();
+    }
+    let packed = runtime.mode().kv(g::Attention::Global) == Kv::Int4;
+    assert_eq!(cache.is_glimmer_int4(), packed);
+    let (bytes, end, capacity, element_bytes) = cache.retained_snapshot().unwrap().unwrap();
+    assert_eq!(element_bytes, 2);
+    let block = crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64;
+    assert_eq!(end, positions.len() as u64);
+    let mut local = 0;
+    for layer in 0..g::NUM_LAYERS {
+        let (k, v) = cache.peek(layer).unwrap().unwrap();
+        let window = model.config().layer_sliding_window(layer);
+        let rows = window.map_or(end, |w| {
+            local += 1;
+            end.min(w as u64)
+        });
+        assert_eq!(k.shape()[2] as u64, rows);
+        assert_eq!(v.shape()[2] as u64, rows);
+        let types = if window.is_none() && packed {
+            (Dtype::Uint8, Dtype::Float16)
+        } else {
+            (Dtype::Bfloat16, Dtype::Bfloat16)
+        };
+        assert_eq!((k.dtype(), v.dtype()), types);
+    }
+    assert_eq!(local, 39);
+    assert_eq!(capacity, end.div_ceil(block) * block);
+    let global = runtime.mode().kv(g::Attention::Global).row_bytes() as u64;
+    assert_eq!(
+        bytes,
+        13 * capacity * global
+            + 39 * end.min(g::SLIDING_WINDOW as u64) * Kv::Bf16.row_bytes() as u64
+    );
+    if packed && case.name == "window" {
+        // Reject one provisional draw across a full local window, then replay
+        // from the same absolute end. Mask the first global tile entirely,
+        // as happens in a left-padded batch with unequal prompt lengths.
+        let pos = cache.offset();
+        let mut restored = cache.prefix(pos).unwrap();
+        let mut padding = vec![0f32; pos as usize + 1];
+        padding[..g::int4::KV_TILE].fill(f32::NEG_INFINITY);
+        let mask = Array::from_slice(&padding, &[1, 1, 1, pos + 1])
+            .as_dtype(Dtype::Bfloat16)
+            .unwrap();
+        let id = input_ids(&[case.forced_ids[0] as i32]);
+        let step = |c: &mut crate::primitives::ContiguousKvCache| {
+            let row = model
+                .decode_logits_masked_at(&id, c, &[pos], &mask)
+                .unwrap();
+            to_f32_host(&row).unwrap()
+        };
+        restored.begin_speculation().unwrap();
+        let trial = step(&mut restored);
+        assert!(trial.iter().all(|x| x.is_finite()));
+        restored.truncate(pos).unwrap();
+        assert_eq!(trial, step(&mut restored));
+        assert_eq!(cache.offset(), pos);
+        assert_eq!(restored.offset(), pos + 1);
+    }
+    println!(
+        "{} Glimmer KV bytes {bytes}, end {end}, capacity {capacity}",
+        case.name
+    );
+}
+
+fn generation(provider: &LlamaProvider, reference: &Reference) -> Value {
+    let mut req = request(reference, "short");
+    req.capture_policy_trace = true;
+    let mut events = Vec::new();
+    let out = provider
+        .generate_with_strict_tool_completion(&req, &mut |e| events.push(e))
+        .unwrap()
+        .output;
+    check_stream(&out, &events);
+    assert!(out.text.contains("OK"));
+    if provider.glimmer_mode().unwrap().kv(g::Attention::Global) == Kv::Int4 {
+        assert!(
+            out.kv_cache.is_none(),
+            "hybrid Q4 must not be labeled dense or generic K8V8"
+        );
+    }
+    let ids = &out.policy_trace.as_ref().unwrap().sampled_token_ids;
+    assert_eq!(ids.len(), out.usage.generated_tokens as usize);
+    let receipt = json!({"case":"short","token_ids":ids,"text":out.text,"finish_reason":out.finish_reason,
+        "done_events":events.iter().filter(|e|matches!(e,CoreEvent::Done{..})).count(),
+        "prompt_tokens":out.usage.prompt_tokens,"generated_tokens":out.usage.generated_tokens,
+        "target_forwards":out.decode.as_ref().unwrap().target_forwards});
+    req.capture_policy_trace = false;
+    req.messages.extend(out.assistant_messages);
+    req.messages.push(Message::user("Repeat the answer."));
+    assert!(generate(provider, &req).decode.unwrap().prefix_hit_tokens > 0);
+    assert!(!generate(provider, &request(reference, "long"))
+        .text
+        .trim()
+        .is_empty());
+    let mut tool = request(reference, "tool");
+    tool.messages = vec![Message::user(
+        "Use the lookup tool once to look up record 7.",
+    )];
+    let result = generate(provider, &tool);
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].name, "lookup");
+    assert_eq!(result.tool_calls[0].arguments["id"], 7);
+    media_batch(provider, reference);
+    receipt
+}
+
+pub(super) fn run() {
+    let proof = NativeProof::load("mlx").unwrap();
+    let req = &proof.request;
+    let (_, _, mode) = MODES
+        .iter()
+        .find(|(build, name, _)| req["build"] == *build && req["mode"] == *name)
+        .unwrap();
+    let mut spec = proof_spec(&proof.model_path);
+    let placement = |sequential| if sequential { "sequential" } else { "resident" };
+    if req["layer_residency"] == "resident" {
+        spec.layer_residency = core_llm::LayerResidency::Resident;
+    }
+    if req["offload_policy"] == "resident" {
+        spec.offload_policy = core_llm::OffloadPolicy::Resident;
+    }
+    assert_eq!(
+        req["layer_residency"],
+        placement(spec.layer_residency.is_sequential())
+    );
+    assert_eq!(
+        req["offload_policy"],
+        placement(spec.offload_policy.is_sequential())
+    );
+    assert!(matches!(
+        mlx_rs::Stream::task_local_or_default()
+            .get_device()
+            .and_then(|d| d.get_type()),
+        Ok(mlx_rs::DeviceType::Gpu)
+    ));
+    mlx_rs::memory::reset_peak_memory();
+    let provider = LlamaProvider::load_glimmer(&spec, *mode).unwrap();
+    let base = provider.glimmer_base().unwrap();
+    let actual = provider.glimmer_mode().unwrap();
+    assert_eq!(actual, *mode);
+    let (build, name, _) = MODES.iter().find(|(_, _, m)| *m == actual).unwrap();
+    let (layers, vision) = provider.glimmer_residency().unwrap();
+    assert_eq!(
+        (layers, vision),
+        (spec.layer_residency, spec.offload_policy)
+    );
+    let Decoder::Causal(model) = &provider.model else {
+        panic!("expected causal Glimmer")
+    };
+    assert!(provider.is_quantized());
+    assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
+    let runtime = provider.glimmer.as_ref().unwrap();
+    for case in &proof.reference.cases {
+        let input = case.request().unwrap();
+        let prompt = g::Chat::new().encode(&input, &provider.tokenizer).unwrap();
+        let expected = usize::from(!prompt.media.is_empty() && vision.is_sequential());
+        let before = runtime.staged_loads.get();
+        observe(&proof, case, model, runtime, prompt);
+        assert_eq!(runtime.staged_loads.get() - before, expected);
+        mlx_rs::memory::clear_cache();
+    }
+    let generation = generation(&provider, &proof.reference);
+    if let Some(stream) = provider.stream_observation() {
+        assert!(stream.passes() > proof.reference.cases.len());
+        assert_eq!(stream.layers_in_last_pass(), g::NUM_LAYERS);
+    }
+    base.ensure_unchanged().unwrap();
+    let activation = match actual {
+        Mode::MlxQ8 => "native",
+        Mode::Int4 {
+            activation: W4A8, ..
+        } => "w4a8",
+        Mode::Int4 {
+            activation: W4A16, ..
+        } => "w4a16",
+        _ => unreachable!(),
+    };
+    let global = if actual.kv(g::Attention::Global) == Kv::Int4 {
+        "q4"
+    } else {
+        "bf16"
+    };
+    let estimate = runtime.admission.unwrap();
+    proof.finish(json!({"build":build,"mode":name,"repo":base.repository(),"revision":base.revision(),
+        "load_required_bytes":estimate.required_bytes,"working_room_bytes":estimate.working_room_bytes,
+        "peak_allocated_bytes":mlx_rs::memory::get_peak_memory(),
+        "config_sha256":base.config_sha256(),"device":"mlx-metal","local_kv":"bf16","global_kv":global,
+        "activation":activation,"layer_residency":placement(layers.is_sequential()),"offload_policy":placement(vision.is_sequential())}),generation).unwrap();
+}

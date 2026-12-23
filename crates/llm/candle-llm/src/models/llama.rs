@@ -76,6 +76,10 @@ mod glimmer_lora;
 )]
 pub(crate) mod glimmer_training;
 use core_llm::adapter::glimmer::Projection as GlimmerProjection;
+use core_llm::glimmer::{
+    self as glimmer,
+    source::{Kv as GlimmerKv, Mode as GlimmerMode},
+};
 
 /// One prefill tile and the longest rollback that a local KV backing admits.
 pub(crate) const GLIMMER_BLOCK: usize = candle_layers::attention::EAGER_ATTN_QUERY_CHUNK_SIZE;
@@ -1592,6 +1596,8 @@ impl Stack {
 
 /// A loaded causal decoder.
 pub struct CausalLm {
+    glimmer: Option<(glimmer::Config, GlimmerMode)>,
+    pub(crate) glimmer_scratch: u64,
     pub(crate) glimmer_lora_workspace_per_row: u64,
     embed_tokens: TokenEmbedding,
     stack: Stack,
@@ -1984,6 +1990,57 @@ impl CausalLm {
     /// Whether this decoder streams its layers sequentially from disk (`SW-7428` / `OPT-1`).
     pub fn is_sequential(&self) -> bool {
         self.stack.is_sequential()
+    }
+
+    pub(crate) fn bind_glimmer(
+        &mut self,
+        source: &std::sync::Arc<super::glimmer_source::Source>,
+    ) -> Result<()> {
+        let cfg = source.plan.config();
+        let mode = source.plan.mode();
+        let layout = self.kv_layout();
+        match mode.kv(glimmer::Attention::Global) {
+            GlimmerKv::Int4 => {
+                layout.glimmer_int4_static_bytes(cfg, 1, 1)?;
+            }
+            GlimmerKv::Nvfp4 => {
+                layout.glimmer_nvfp4_static_bytes(cfg, 1, 1)?;
+            }
+            GlimmerKv::Bf16 => {}
+        }
+        self.glimmer = Some((cfg, mode));
+        self.glimmer_scratch = match source.plan.weights() {
+            glimmer::source::Weights::Nvfp4(map) => map
+                .matrices()
+                .map(|(_, m)| {
+                    crate::modelopt::glimmer::scratch_bytes(
+                        m,
+                        crate::modelopt::glimmer::MAX_ACTIVATION_ROWS,
+                    ) as u64
+                })
+                .max()
+                .unwrap_or(0),
+            // Each INT4 output-row tile bounds each FP32 temporary to 16 MiB.
+            glimmer::source::Weights::Int4(_) => 12 * (16 << 20),
+            glimmer::source::Weights::Q8(_) => {
+                (GLIMMER_BLOCK * (4 * glimmer::VOCAB_SIZE + 8 * glimmer::INTERMEDIATE_SIZE)) as u64
+            }
+            _ => 0,
+        };
+        if let Stack::Sequential(stack) = &mut self.stack {
+            stack.shard_plan.glimmer = Some(source.clone());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn glimmer_mode(&self) -> GlimmerMode {
+        self.glimmer.map_or(GlimmerMode::Bf16, |(_, mode)| mode)
+    }
+
+    pub(crate) fn packed_glimmer_cache(&self) -> Option<glimmer::Config> {
+        self.glimmer
+            .filter(|(_, mode)| mode.kv(glimmer::Attention::Global) != GlimmerKv::Bf16)
+            .map(|(cfg, _)| cfg)
     }
 
     pub(crate) fn bind_streamed_seals(&mut self, seals: &[core_llm::SourceSeal]) -> Result<()> {
@@ -2508,6 +2565,8 @@ impl CausalLm {
             !host_streamed && !sequential && crate::primitives::device_positions_default(&device);
         Ok(Self {
             glimmer_lora_workspace_per_row: 0,
+            glimmer: None,
+            glimmer_scratch: 0,
             embed_tokens,
             stack,
             norm,
@@ -2850,7 +2909,27 @@ impl CausalLm {
     /// Bytes [`new_static_cache`](Self::new_static_cache) preallocates for `capacity` positions —
     /// the term admission charges for the static KV cache (E6). Saturating.
     pub fn static_kv_bytes(&self, capacity: usize) -> usize {
-        self.kv_layout().static_bytes(capacity)
+        let layout = self.kv_layout();
+        match self.glimmer {
+            Some((
+                cfg,
+                GlimmerMode::Int4 {
+                    kv: GlimmerKv::Int4,
+                    ..
+                },
+            )) => layout
+                .glimmer_int4_static_bytes(cfg, 1, capacity)
+                .unwrap_or(usize::MAX),
+            Some((
+                cfg,
+                GlimmerMode::Nvfp4 {
+                    kv: GlimmerKv::Nvfp4,
+                },
+            )) => layout
+                .glimmer_nvfp4_static_bytes(cfg, 1, capacity)
+                .unwrap_or(usize::MAX),
+            _ => layout.static_bytes(capacity),
+        }
     }
 
     /// A step-seam cache whose caching layers are **preallocated** static KV buffers holding
@@ -2871,7 +2950,23 @@ impl CausalLm {
                 capacity: max_positions,
             });
         }
-        let cache = StepKvCache::preallocated_batched(&self.kv_layout(), batch, capacity)?;
+        let layout = self.kv_layout();
+        let cache = match self.glimmer {
+            Some((
+                cfg,
+                GlimmerMode::Int4 {
+                    kv: GlimmerKv::Int4,
+                    ..
+                },
+            )) => StepKvCache::glimmer_int4_preallocated(cfg, &layout, batch, capacity),
+            Some((
+                cfg,
+                GlimmerMode::Nvfp4 {
+                    kv: GlimmerKv::Nvfp4,
+                },
+            )) => StepKvCache::glimmer_nvfp4_preallocated(cfg, &layout, batch, capacity),
+            _ => StepKvCache::preallocated_batched(&layout, batch, capacity),
+        }?;
         if self.device_positions_active() {
             cache.with_device_positions()
         } else {
@@ -2963,7 +3058,11 @@ impl CausalLm {
 
     /// A step-seam cache on the growing backing — the reference concat, through the seam.
     pub fn new_step_cache(&self) -> StepKvCache {
-        StepKvCache::growing(&self.kv_layout())
+        let layout = self.kv_layout();
+        match self.packed_glimmer_cache() {
+            Some(cfg) => StepKvCache::growing_glimmer_validated(cfg, &layout),
+            None => StepKvCache::growing(&layout),
+        }
     }
 
     /// A step-seam cache on a fresh `block_size`-token paged backing (the continuous-batching /
@@ -4933,6 +5032,18 @@ impl CausalLm {
         additive_gqa: bool,
         indexed: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
+        if self.cfg.architecture == Architecture::Glimmer {
+            let expected = self.packed_glimmer_cache().map(|cfg| cfg.tier());
+            let actual = cache
+                .as_any_mut()
+                .downcast_mut::<StepKvCache>()
+                .and_then(|c| c.glimmer_packed_tier());
+            if expected != actual || (expected.is_some() && indexed) {
+                return Err(Error::Config(
+                    "Glimmer cache does not match the bound execution mode".into(),
+                ));
+            }
+        }
         // A short cached causal step on a model whose static caches stage device positions
         // attends with the length-aware decode attention on every cache (see
         // `StepAttention::Decode`), from the cache's length before the step. A forward from an
@@ -6699,6 +6810,30 @@ impl LlamaAttention {
             }
             None => {
                 let (q, k, v) = self.project(x, cos, sin)?;
+                if self.glimmer_gate.is_some() && self.sliding_window.is_none() {
+                    if let Some(cache) = state
+                        .cache
+                        .as_deref_mut()
+                        .and_then(|c| c.as_any_mut().downcast_mut::<StepKvCache>())
+                        .filter(|c| c.glimmer_packed_tier().is_some())
+                    {
+                        // project() returned normalized NoPE keys and raw projected values.
+                        let kv = cache.append_glimmer_global(state.layer_idx, &k, &v)?;
+                        let out = candle_layers::attention::AttentionOp::attend_llm_gqa_tiled(
+                            &q,
+                            self.num_kv_heads,
+                            kv.positions(),
+                            self.scale,
+                            mask,
+                            glimmer::int4::KV_TILE,
+                            |range| {
+                                crate::decode::cancel::check_canceled()?;
+                                Ok(kv.decode_tile(range)?)
+                            },
+                        )?;
+                        return self.output(x, &out);
+                    }
+                }
                 if self.stores_shared_kv {
                     // Publish **this forward's** full-length K/V for the sharing tail, before the
                     // GQA expansion (the tail layer expands with its own group count).

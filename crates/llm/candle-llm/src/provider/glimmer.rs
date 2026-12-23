@@ -6,6 +6,91 @@ use crate::decode::{PrefixPrefill, PrefixSnapshot, StepRequest};
 use crate::models::llama::GLIMMER_BLOCK;
 use core_llm::glimmer as g;
 
+/// The verified layout contains only source payload. Add CUDA-specific
+/// scale padding, one shared workspace and bounded import copies here.
+pub(super) fn packed_estimate(
+    spec: &LoadSpec,
+    plan: &g::source::Plan,
+    adapter: Option<&core_llm::ValidatedLlmAdapter>,
+) -> CoreResult<LoadMemoryEstimate> {
+    use crate::modelopt::glimmer as nv;
+    use g::source::Weights;
+    let layout = plan.layout();
+    let mut storage = layout.residency(spec, 1)?;
+    if spec.layer_residency.is_sequential() && storage.staged_vision == 0 {
+        storage.resident -= layout.vision;
+        storage.staged_vision = layout.vision;
+    }
+    let (held, extra, copy) = match plan.weights() {
+        Weights::Q8(map) => {
+            let max = map.matrices().map(|m| m.packed_bytes()).max().unwrap_or(0);
+            // Host U8 input, contiguous block copy and QTensor conversion.
+            (3 * max, 0, max)
+        }
+        Weights::Int4(_) => (64 << 20, 0, 64 << 20),
+        Weights::Nvfp4(map) => {
+            let mut padding = 0;
+            for (_, m) in map.matrices() {
+                let (n, k) = m.dims();
+                let raw = match m.format() {
+                    core_llm::modelopt::glimmer::Format::MxFp8 => n * k + n * (k / 32),
+                    _ => n * (k / 2) + n * (k / 16),
+                };
+                padding += nv::resident_bytes(m).saturating_sub(raw) as u64;
+            }
+            (64 << 20, padding + nv::WORKSPACE_BYTES as u64, 64 << 20)
+        }
+        _ => {
+            return Err(CoreError::Unsupported(
+                "expected packed Glimmer weights".into(),
+            ))
+        }
+    };
+    let overflow = || CoreError::Load("Glimmer load size overflow".into());
+    let (host, source, cast) = adapter
+        .map(|a| adapter_load_memory_bytes(a, true))
+        .transpose()?
+        .unwrap_or_default();
+    let staging = plan
+        .base()
+        .shards()
+        .map(|p| {
+            std::fs::metadata(p)
+                .map(|m| m.len())
+                .map_err(CoreError::backend)
+        })
+        .collect::<CoreResult<Vec<_>>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+    let mut working = LoadWorkingSet::resident_payload(
+        (storage.resident + extra)
+            .checked_add(source)
+            .ok_or_else(overflow)?,
+        cast.checked_add((5 * 4 * g::NUM_LAYERS * g::HIDDEN_SIZE) as u64)
+            .ok_or_else(overflow)?,
+        copy,
+        false,
+    );
+    working.held = host.checked_add(held).ok_or_else(overflow)?;
+    let payload = layout.payload_bytes();
+    let (host_required_bytes, device_required_bytes) =
+        load_memory_requirements(payload, staging, 0, true, working).ok_or_else(overflow)?;
+    Ok(LoadMemoryEstimate {
+        payload_bytes: payload,
+        host_required_bytes,
+        device_required_bytes,
+        prefix_cache_bytes: core_llm::requested_prefix_cache_bytes(
+            core_llm::DecodeBackend::CandleCuda,
+            spec.prefix_cache_bytes,
+        ),
+        source_bytes: working.source,
+        cast_copy_bytes: working.cast,
+        quantized_copy_bytes: working.copy,
+        graph_param_cache_bytes: 0,
+    })
+}
+
 pub(super) fn validate_snapshot(
     v: &Value,
     dir: &Path,
@@ -36,6 +121,39 @@ pub(super) fn validate_snapshot(
 }
 
 impl LlamaProvider {
+    /// Verified source identity, including the exact Q8 conversion when present.
+    pub fn glimmer_base(&self) -> Option<&core_llm::adapter::glimmer::Base> {
+        self.glimmer_vision
+            .as_ref()
+            .map(vision_tower::GlimmerTower::base)
+    }
+
+    /// Exact recipe selected by the loaded decoder.
+    pub fn glimmer_mode(&self) -> Option<GlimmerMode> {
+        match &self.model {
+            Decoder::Causal(model) if self.architecture == Architecture::Glimmer => {
+                Some(model.glimmer_mode())
+            }
+            _ => None,
+        }
+    }
+
+    /// Effective layer and vision policies. Streaming the decoder also
+    /// releases the vision tower after media projection.
+    pub fn glimmer_residency(&self) -> Option<(core_llm::LayerResidency, core_llm::OffloadPolicy)> {
+        let Decoder::Causal(model) = &self.model else {
+            return None;
+        };
+        self.glimmer_vision.as_ref()?;
+        Some(if model.is_sequential() {
+            (
+                core_llm::LayerResidency::Sequential,
+                core_llm::OffloadPolicy::Sequential,
+            )
+        } else {
+            (core_llm::LayerResidency::Resident, self.offload_policy)
+        })
+    }
     /// Transfer only the frozen text decoder and the seal that selected its shards.
     /// Drop all serving state before creating training buffers.
     pub(crate) fn into_glimmer_training_base(
@@ -124,14 +242,19 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
         .checked_add(max_new as usize)?
         .checked_add(step - 1)?;
     let rows = prompt.min(GLIMMER_BLOCK).max(step);
+    let keys = if model.packed_glimmer_cache().is_some() {
+        total.min(g::SLIDING_WINDOW - 1 + GLIMMER_BLOCK)
+    } else {
+        total
+    };
     let scores = (rows * g::NUM_HEADS)
-        .checked_mul(total)?
+        .checked_mul(keys)?
         .min((32 << 20).max(total.checked_mul(g::NUM_HEADS)?));
     let scratch = rows
         * (12 * g::HIDDEN_SIZE + 5 * g::INTERMEDIATE_SIZE + 6 * g::NUM_HEADS * g::HEAD_DIM)
         // One layer's FP32 K and V, including a possible contiguous
         // materialization of strided batched views.
-        + total.checked_mul(4 * g::KV_HEADS * g::HEAD_DIM)?
+        + keys.checked_mul(4 * g::KV_HEADS * g::HEAD_DIM)?
         + scores * 4
         + (step + 4) * g::VOCAB_SIZE;
     let wrapped = (g::SLIDING_WINDOW - 1 + GLIMMER_BLOCK) * g::KV_HEADS * g::HEAD_DIM * 2 * 2;
@@ -141,11 +264,13 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
         .checked_add(wrapped)?;
     // Factors stay resident even as base layers stream. Only the largest
     // per-projection scratch is live, once per concurrent row.
-    (bytes as u64).checked_add(
-        model
-            .glimmer_lora_workspace_per_row
-            .checked_mul(rows as u64)?,
-    )
+    (bytes as u64)
+        .checked_add(model.glimmer_scratch)?
+        .checked_add(
+            model
+                .glimmer_lora_workspace_per_row
+                .checked_mul(rows as u64)?,
+        )
 }
 
 impl LlamaProvider {

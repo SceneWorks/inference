@@ -614,7 +614,10 @@ impl Q8RowEmbedding {
         let block_bytes = GgmlDType::Q8_0.type_size();
         let mut codes = Vec::with_capacity(rows * cols);
         let mut scales = Vec::with_capacity(bytes.len() / block_bytes);
-        for block in bytes.chunks_exact(block_bytes) {
+        for (i, block) in bytes.chunks_exact(block_bytes).enumerate() {
+            if i.is_multiple_of(1 << 18) {
+                core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
+            }
             scales.push(half::f16::from_le_bytes([block[0], block[1]]));
             codes.extend(block[2..].iter().map(|&b| b ^ 0x80));
         }
@@ -1179,6 +1182,7 @@ impl ProjectionKind {
             Some("fp8-e4m3-scalar-v1") => Self::Fp8E4m3,
             Some("fp8-e5m2-scalar-v1") => Self::Fp8E5m2,
             Some("mxfp8-v1") => Self::MxFp8,
+            Some("glimmer-q8-0") => Self::Ggml,
             Some("convrot-int8-native") => Self::ConvRot,
             Some("glimmer-nvfp4-w4a4-static" | "glimmer-nvfp4-w4a16") => Self::Nvfp4,
             Some(
@@ -1352,6 +1356,9 @@ impl ProjectionCensus {
                 Some(8) => self.ggml_8bit += 1,
                 _ => {}
             }
+        }
+        if let Projection::Checkpoint(native, ProjectionKind::Ggml) = p {
+            self.ggml_8bit += u64::from(native.layer.native_format_id() == Some("glimmer-q8-0"));
         }
         tally.count += 1;
         tally.params += p.params();

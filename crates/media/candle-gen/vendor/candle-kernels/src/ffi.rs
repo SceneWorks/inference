@@ -2,6 +2,10 @@ use core::ffi::c_void;
 #[allow(dead_code)]
 #[allow(improper_ctypes)]
 extern "C" {
+    pub fn require_mmvq_q8_0() -> i32;
+    pub fn require_mmq_q8_0() -> i32;
+    pub fn require_mmq_q8_1_d4() -> i32;
+
     // for unquntized models
     pub fn moe_gemm_wmma(
         input: *const c_void,         // device pointer [size_m, size_k]
@@ -422,6 +426,21 @@ extern "C" {
 
     // MMQ quantize launchers (f32 -> block_q8_1_mmq, 3 scale layouts)
     pub fn launch_mmq_quantize_q8_1_D4(
+        x: *const c_void,
+        ids: *const i32,
+        vy: *mut c_void,
+        type_x: i32,
+        ne00: i64,
+        s01: i64,
+        s02: i64,
+        s03: i64,
+        ne0: i64,
+        ne1: i64,
+        ne2: i64,
+        ne3: i64,
+        stream: *mut c_void,
+    );
+    pub fn launch_mmq_quantize_q8_1_D4_strict(
         x: *const c_void,
         ids: *const i32,
         vy: *mut c_void,

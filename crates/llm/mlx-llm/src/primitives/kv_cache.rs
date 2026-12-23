@@ -20,6 +20,7 @@
 //! preallocation a layer's buffer changes size once per [`KV_BLOCK_TOKENS`] tokens and the
 //! in-between steps update it in place, so the freed-buffer set stays bounded.
 
+mod glimmer_attention;
 mod glimmer_int4;
 pub use glimmer_int4::GlimmerPackedKv;
 
@@ -423,6 +424,12 @@ impl ContiguousKvCache {
         let mut cache = Self::new(windows.len());
         cache.windows = Some(windows);
         cache
+    }
+
+    pub(crate) fn matches_windows(&self, expected: impl Iterator<Item = Option<i32>>) -> bool {
+        self.windows
+            .as_ref()
+            .is_some_and(|w| w.iter().copied().eq(expected))
     }
 
     pub(crate) fn windowed(&self) -> bool {
@@ -933,6 +940,28 @@ impl ContiguousKvCache {
 }
 
 impl KvCache for ContiguousKvCache {
+    fn try_packed_attention(
+        &mut self,
+        layer: usize,
+        query: &Array,
+        keys: &Array,
+        values: &Array,
+        mask: PackedAttentionMask,
+        scale: f32,
+        retained_for_sharing: bool,
+    ) -> Result<Option<Array>> {
+        self.glimmer_attention(
+            layer,
+            query,
+            keys,
+            values,
+            mask,
+            None,
+            scale,
+            retained_for_sharing,
+        )
+    }
+
     fn update(&mut self, layer: usize, keys: &Array, values: &Array) -> Result<(Array, Array)> {
         if self.glimmer_int4 {
             if self.glimmer_global(layer) {

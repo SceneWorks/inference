@@ -369,15 +369,25 @@ pub fn causal_mask_chunk(
             "causal attention needs k_len >= q_len, got {k_len} keys and {total_query_len} queries"
         ))
     })?;
+    Ok(causal_mask_tile(offset + query_start, 0, query_len, k_len, device)?.to_dtype(dtype)?)
+}
+
+fn causal_mask_tile(
+    first_query: usize,
+    first_key: usize,
+    query_len: usize,
+    k_len: usize,
+    device: &Device,
+) -> Result<Tensor> {
     let mut data = vec![0f32; query_len * k_len];
     for r in 0..query_len {
         for j in 0..k_len {
-            if j > offset + query_start + r {
+            if first_key + j > first_query + r {
                 data[r * k_len + j] = MASK_NEG;
             }
         }
     }
-    Ok(Tensor::from_vec(data, (1, 1, query_len, k_len), device)?.to_dtype(dtype)?)
+    Ok(Tensor::from_vec(data, (1, 1, query_len, k_len), device)?)
 }
 
 /// Build an additive sliding-window causal mask `[1, 1, q_len, k_len]`.
@@ -3591,6 +3601,112 @@ impl AttentionOp {
         }
     }
 
+    /// Causal folded GQA over independently decoded key tiles. Both the
+    /// running softmax normalizer and the value accumulator stay FP32 until
+    /// the final division. Explicit masks already include padded causality.
+    pub fn attend_llm_gqa_tiled(
+        queries: &Tensor,
+        kv_heads: usize,
+        keys: usize,
+        scale: f32,
+        mask: AttnMask<'_>,
+        width: usize,
+        mut decode: impl FnMut(std::ops::Range<usize>) -> Result<(Tensor, Tensor)>,
+    ) -> Result<Tensor> {
+        let (b, h, q, d) = queries.dims4()?;
+        if b == 0
+            || h == 0
+            || kv_heads == 0
+            || h % kv_heads != 0
+            || q == 0
+            || keys < q
+            || width == 0
+        {
+            return Err(CandleError::Msg("invalid tiled causal GQA geometry".into()));
+        }
+        let additive = match mask {
+            AttnMask::Causal => None,
+            AttnMask::None if q == 1 => None,
+            AttnMask::Additive(m) if m.dim(3)? == keys => Some(m),
+            _ => {
+                return Err(CandleError::Msg(
+                    "tiled global GQA requires a causal or padded causal mask".into(),
+                ))
+            }
+        };
+        let groups = h / kv_heads;
+        let chunk = gqa_tile_rows(b, h, width);
+        let mut output = Vec::with_capacity(q.div_ceil(chunk));
+        for start in (0..q).step_by(chunk) {
+            let n = chunk.min(q - start);
+            let query = queries
+                .narrow(2, start, n)?
+                .contiguous()?
+                .to_dtype(DType::F32)?
+                .reshape((b, kv_heads, groups * n, d))?;
+            let first = keys - q + start;
+            let mut running: Option<(Tensor, Tensor, Tensor)> = None;
+            // Additive masks can select non-contiguous padded positions.
+            let end = if additive.is_some() { keys } else { first + n };
+            for left in (0..end).step_by(width) {
+                let count = width.min(end - left);
+                let (k, v) = decode(left..left + count)?;
+                if k.dims() != [b, kv_heads, count, d] || k.dims() != v.dims() {
+                    return Err(CandleError::Msg("invalid decoded GQA tile".into()));
+                }
+                let kt = k.contiguous()?.to_dtype(DType::F32)?.transpose(2, 3)?;
+                let mut scores = (query.matmul(&kt)? * scale as f64)?;
+                // Narrow *before* casting or broadcasting a caller's mask.
+                let tile = if let Some(mask) = additive {
+                    Some(
+                        gqa_additive_tile(
+                            &mask.narrow(3, left, count)?,
+                            start,
+                            n,
+                            q,
+                            (h, kv_heads, groups),
+                        )?
+                        .to_dtype(DType::F32)?,
+                    )
+                } else if left + count > first + 1 {
+                    Some(causal_mask_tile(first, left, n, count, queries.device())?.unsqueeze(2)?)
+                } else {
+                    None
+                };
+                if let Some(tile) = tile {
+                    scores = scores
+                        .reshape((b, kv_heads, groups, n, count))?
+                        .broadcast_add(&tile)?
+                        .reshape((b, kv_heads, groups * n, count))?;
+                }
+                // A tile can be entirely masked (e.g. leading left pads).
+                // Avoid -inf - -inf; its mass is zero once a valid key arrives.
+                let mut peak = scores.max_keepdim(3)?.maximum(MASK_NEG)?;
+                if let Some((ref previous, _, _)) = running {
+                    peak = peak.maximum(previous)?;
+                }
+                let weights = scores.broadcast_sub(&peak)?.exp()?;
+                let mut mass = weights.sum_keepdim(3)?;
+                let mut sum = weights.matmul(&v.contiguous()?.to_dtype(DType::F32)?)?;
+                if let Some((previous, denom, values)) = running {
+                    let adjust = (&previous - &peak)?.exp()?;
+                    mass = (mass + (denom * &adjust)?)?;
+                    sum = (sum + values.broadcast_mul(&adjust)?)?;
+                }
+                running = Some((peak, mass, sum));
+            }
+            let (_, denom, values) =
+                running.ok_or_else(|| CandleError::Msg("empty tiled GQA".into()))?;
+            output.push(
+                values
+                    .broadcast_div(&denom)?
+                    .reshape((b, h, n, d))?
+                    .to_dtype(queries.dtype())?,
+            );
+        }
+        Ok(Tensor::cat(&output, 2)?)
+    }
+
     /// Try FlashAttention-2 for LLM `[B, H, Sq, D]` operands (`head_dim <= 512`, multiple of 8,
     /// `F16 | BF16`, CUDA, dense or causal, no soft-cap).
     #[cfg(feature = "flash-attn")]
@@ -4028,6 +4144,18 @@ where
 mod gqa_fallback_tests {
     use super::*;
     use candle_core::Device;
+
+    #[test]
+    fn causal_tile_uses_absolute_query_and_key_origins() -> Result<()> {
+        // Crossing the key-tile boundary after a prefixed prefill. This
+        // checks mask construction only, without running attention.
+        let mask = causal_mask_tile(255, 256, 3, 3, &Device::Cpu)?;
+        assert_eq!(
+            mask.flatten_all()?.to_vec1::<f32>()?,
+            [MASK_NEG, MASK_NEG, MASK_NEG, 0., MASK_NEG, MASK_NEG, 0., 0., MASK_NEG]
+        );
+        Ok(())
+    }
 
     #[test]
     fn attend_dense_cpu_fallback_handles_grouped_kv_heads() {

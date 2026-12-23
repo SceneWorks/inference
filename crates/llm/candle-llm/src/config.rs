@@ -253,9 +253,16 @@ impl ModelConfig {
         // the loader re-quantizes the projections via Candle's QTensor, so a `LoadSpec::dense` of a
         // prepared Q4/Q8 snapshot yields a genuinely quantized model. A width Candle does not
         // implement loads dense.
-        let quantization = RawQuantization::from_config(top, v)
-            .and_then(|q| QuantSpec::from_bits_and_group_size(q.bits, q.group_size));
-        let stored_overrides = crate::prepare::persisted_ggml_overrides(top)?;
+        let (quantization, stored_overrides) = if architecture == Architecture::Glimmer {
+            // The sealed native map owns all projections, including stored Q8.
+            (None, BTreeMap::new())
+        } else {
+            (
+                RawQuantization::from_config(top, v)
+                    .and_then(|q| QuantSpec::from_bits_and_group_size(q.bits, q.group_size)),
+                crate::prepare::persisted_ggml_overrides(top)?,
+            )
+        };
 
         // Mixture-of-Experts FFN params, YaRN (DeepSeek-V2) and Llama-3 RoPE scaling.
         let moe = MoeConfig::from_json(v, intermediate_size);
