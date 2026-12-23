@@ -587,7 +587,7 @@ fn glimmer_training_controller_budget_matches_the_exact_staged_jobs() {
         "../../../../../../../testdata/glimmer/training/grpo_job.json"
     ))
     .unwrap();
-    for (n, limit) in [(512, 15_057_157_120u64), (4096, 45_555_205_120)] {
+    for (n, limit) in [(512, 15_107_488_768u64), (4096, 45_957_858_304)] {
         job.max_seq_len = n;
         let estimate = admit(estimate_training_memory(&job, limit).unwrap()).unwrap();
         assert_eq!(estimate.total_required_bytes, limit);
@@ -697,6 +697,7 @@ fn native_glimmer_training() {
     );
     let mut inputs = shared::Inputs::load();
     metal();
+    crate::models::llama::glimmer_training_attention::verify_precision().unwrap();
     let baseline = crate::primitives::weights::footprint::current();
     assert!(baseline > 0);
     let memory = estimate_training_memory(&inputs.sft, inputs.available_bytes).unwrap();

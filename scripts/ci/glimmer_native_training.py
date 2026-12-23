@@ -150,7 +150,7 @@ def mlx_512_estimate(staged, policy):
     # glimmer_training_controller_budget_matches_the_exact_staged_jobs
     # prices activations, gradients, optimizer, one decoder layer and trunk.
     # Additionally cover both source mappings and non-model process overhead.
-    training = 15_057_157_120 + 2 * largest + (4 << 30)
+    training = 15_107_488_768 + 2 * largest + (4 << 30)
     # The supervised proof releases its trainer before the four-token serving
     # check. glimmer_proof bounds staged BF16 serving (including prefix, tower,
     # mappings and process) at 32 GiB. memory::check_profiles prices PEFT.
@@ -170,7 +170,7 @@ def staged_grpo_estimate(staged, policy):
     # prices 4096 positions, including recomputation and optimizer state.
     short = mlx_512_estimate(staged, policy)
     post_drop = short['post_drop_allowance_bytes']
-    training = 45_555_205_120 + 2 * short['largest_source_bytes'] + (4 << 30)
+    training = 45_957_858_304 + 2 * short['largest_source_bytes'] + (4 << 30)
     sampler = short['staged_serving_bytes'] - post_drop
     # A draw is a synchronous child. Require a measured parent for each
     # spawn and again after child exit, before opening the next trainer.

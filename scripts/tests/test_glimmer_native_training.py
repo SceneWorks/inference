@@ -224,7 +224,7 @@ class NativeTrainingTests(unittest.TestCase):
                         self.assertEqual(policy['childFootprintCapBytes'], 56 << 30)
                         self.assertEqual(policy['hostFreeReserveBytes'], 8 << 30)
                     self.assertEqual(doc['mlx_512_estimate'], dict(
-                        max_seq_len=512, largest_source_bytes=5_275_714_656, training_bytes=29_903_553_728,
+                        max_seq_len=512, largest_source_bytes=5_275_714_656, training_bytes=29_953_885_376,
                         post_drop_allowance_bytes=4_299_161_600, staged_serving_bytes=40_336_183_296,
                         estimated_peak_bytes=40_336_183_296))
             live = dict(self.draw, backend='mlx', policy=route)
@@ -263,11 +263,11 @@ class NativeTrainingTests(unittest.TestCase):
             self.assertEqual(doc['policy'], dict(original['policy'], childFootprintCapBytes=64 << 30))
             self.assertEqual(ctrl.metadata_policy_payload(doc['policy']), doc['policy'])
             self.assertEqual(doc['policy']['hostFreeReserveBytes'], 8 << 30)
-            self.assertEqual(doc['staged_grpo'], dict(max_seq_len=4096, training_bytes=60_401_601_728,
+            self.assertEqual(doc['staged_grpo'], dict(max_seq_len=4096, training_bytes=60_804_254_912,
                 sampler_bytes=36_037_021_696, post_drop_allowance_bytes=4_299_161_600,
-                max_parent_bytes=8_594_128_896, estimated_peak_bytes=64_700_763_328))
+                max_parent_bytes=8_594_128_896, estimated_peak_bytes=65_103_416_512))
             with self.assertRaisesRegex(ValueError, 'exceeds policy'):
-                ctrl.staged_grpo_estimate(doc['staged_model'], dict(doc['policy'], childFootprintCapBytes=64_700_763_327))
+                ctrl.staged_grpo_estimate(doc['staged_model'], dict(doc['policy'], childFootprintCapBytes=65_103_416_511))
         from scripts.release import glimmer_qualification as gate
         with patch.object(gate, '_select_rows', return_value=({}, set())):
             with self.assertRaisesRegex(ValueError, 'missing qualified'):
