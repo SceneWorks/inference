@@ -223,8 +223,8 @@ def required_identities(doc):
                         yield backend, build, mode, draft, adapter
 
 
-def validate(doc, builds, assistants, *, online):
-    """Validate every advertised row. Offline validation never grants qualification."""
+def _select_rows(doc, assistants, *, candidate):
+    """A pre-insertion candidate may omit memory. Every present link must be verified."""
     result = {}
     required = set(required_identities(doc))
     for row in doc["qualifications"]:
@@ -235,18 +235,23 @@ def validate(doc, builds, assistants, *, online):
         require(identity in required, "unsupported Glimmer release combination")
         draft = assistants[row["draft"]] if row["draft"] else None
         optional = (["adapter"] if row["adapter_digest"] else []) + (["draft"] if draft else [])
-        require(row["capabilities"] == CAPABILITIES + optional and row["proofs"].keys() == {"native", "memory", *optional},
+        links = {"native", *optional}
+        if not candidate or "memory" in row["proofs"]:
+            links.add("memory")
+        require(row["capabilities"] == CAPABILITIES + optional and row["proofs"].keys() == links,
                 "missing qualification or unsupported capability")
         require(identity not in result, "duplicate Glimmer qualification")
         for kind, link in row["proofs"].items():
             coordinate(link, packed=kind == "native" and key != "bf16")
-        result[identity] = row if online else None
-    if not online:
-        return result
-    require(result.keys() == required, f"unqualified Glimmer release, missing {len(required - result.keys())} combinations")
+        result[identity] = row
+    return result, required
+
+
+def _replay(result, builds, assistants):
     sources = {sha: check_revision(sha) for sha in sorted({link["source_sha"] for row in result.values()
                                                          for link in row["proofs"].values()})}
     verified = set()
+    artifacts = {}
     for identity, row in result.items():
         backend, key, mode, tier, adapter = identity
         draft = assistants[tier] if tier else None
@@ -255,7 +260,12 @@ def validate(doc, builds, assistants, *, online):
             # base comparison serves all adapter/draft variants of that mode.
             scope = ((backend, key, mode) if kind == "native" else
                      (backend, key, tier, adapter) if kind == "memory" else identity)
-            proof = (kind, scope, json.dumps(link, sort_keys=True))
+            # Match runtime admission. A paired run can prove both components on
+            # its exact row. No artifact may change coordinates or scope.
+            binding = (scope, json.dumps(link, sort_keys=True, allow_nan=False))
+            require(artifacts.setdefault(link["artifact_id"], binding) == binding,
+                    "Glimmer artifact reused outside its verified scope")
+            proof = (kind, binding)
             if proof in verified:
                 continue
             if kind == "native":
@@ -265,7 +275,37 @@ def validate(doc, builds, assistants, *, online):
             else:
                 combination_receipt(kind, link, row, builds[key], draft)
             verified.add(proof)
+
+
+def validate(doc, builds, assistants, *, online):
+    """The release path always requires memory and grants no offline qualification."""
+    result, required = _select_rows(doc, assistants, candidate=False)
+    if not online:
+        return dict.fromkeys(result)
+    require(result.keys() == required, f"unqualified Glimmer release, missing {len(required - result.keys())} combinations")
+    _replay(result, builds, assistants)
     return result
+
+
+def verify_candidate(expected, path):
+    """Replay a proposed companion file before changing the clean release checkout."""
+    from scripts.ci.model_inference_proofs import repository_identity
+    source = repository_identity(expected)
+    doc, builds, assistants, _ = inventory(formats.ROOT)
+    data = path.read_bytes()
+    proposed = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+    require(isinstance(proposed, dict) and isinstance(proposed.get("qualifications"), list)
+            and proposed["qualifications"], "empty Glimmer candidate evidence")
+    # Compare JSON types as well as values (true must never stand in for 1).
+    def inventory_bytes(value):
+        return json.dumps(value | {"qualifications": []}, sort_keys=True, allow_nan=False)
+    require(inventory_bytes(proposed) == inventory_bytes(doc), "candidate changed the sealed Glimmer inventory")
+    rows, _ = _select_rows(proposed, assistants, candidate=True)
+    _replay(rows, builds, assistants)
+    require(repository_identity(expected) == source and path.read_bytes() == data,
+            "candidate evidence or source changed during proof replay")
+    return {"source": source, "candidate_sha256": hashlib.sha256(data).hexdigest(),
+            "verified_rows": list(rows.values())}
 
 
 def verify_release(expected):
@@ -280,4 +320,8 @@ def verify_release(expected):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expected-sha", required=True)
-    print(json.dumps(verify_release(parser.parse_args().expected_sha)))
+    parser.add_argument("--candidate-evidence", type=Path,
+                        help="Replay proposed rows before insertion. This does not authorize a release.")
+    args = parser.parse_args()
+    print(json.dumps(verify_candidate(args.expected_sha, args.candidate_evidence)
+                     if args.candidate_evidence else verify_release(args.expected_sha)))
