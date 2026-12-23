@@ -118,8 +118,10 @@ __global__ void flux3_fp8_rowwise_epilogue(
 }
 
 // ModelOpt NVFP4, vLLM db427dc2 csrc/quantization/fp4/nvfp4_utils.cuh.
-// Preserve the operation order and the GPU approximate reciprocal even at
-// block and element midpoints. The calibrated multiplier has no BFL clamp.
+// Static Glimmer activations preserve the published mathematical FP32 operation
+// order with correctly rounded reciprocals: approximate reciprocals changed
+// E2M1 midpoint decisions even with identical E4M3 scales on Blackwell.
+// The unit-scale KV pack keeps its existing GPU approximate reciprocal.
 #if __CUDA_ARCH__ >= 890
 __device__ __forceinline__ float modelopt_rcp(float v) {
     float out;
@@ -127,19 +129,33 @@ __device__ __forceinline__ float modelopt_rcp(float v) {
     return out;
 }
 
-// vLLM db427dc2 nvfp4_utils.cuh, also used by the default KV store.
 // The FP8 byte is rounded before taking the reciprocal for E2M1.
-__device__ __forceinline__ float modelopt_block_factor(
-    float amax, float inverse_global, unsigned& code) {
-    const float sf = inverse_global * (amax * modelopt_rcp(6.f));
+__device__ __forceinline__ float modelopt_local_scale(float sf, unsigned& code) {
     unsigned short pair;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(pair) : "f"(0.f), "f"(sf));
     code = pair & 255;
     const unsigned exp = code >> 3, mantissa = code & 7;
-    const float decoded = exp
+    return exp
         ? __uint_as_float(((exp + 120u) << 23) | (mantissa << 20))
         : (float)mantissa * 0.001953125f;
+}
+
+// vLLM db427dc2 nvfp4_utils.cuh, used by the unit-scale KV store.
+__device__ __forceinline__ float modelopt_block_factor(
+    float amax, float inverse_global, unsigned& code) {
+    const float sf = inverse_global * (amax * modelopt_rcp(6.f));
+    const float decoded = modelopt_local_scale(sf, code);
     return decoded == 0.f ? 0.f : modelopt_rcp(decoded * modelopt_rcp(inverse_global));
+}
+
+// The sealed independent static W4A4 equation uses RNE FP32 reciprocals and
+// multiplies, including the reciprocal reconstruction of the input multiplier.
+// Keep this separate from the unit-scale KV and BFL packers.
+__device__ __forceinline__ float modelopt_static_block_factor(
+    float amax, float inverse_global, unsigned& code) {
+    const float sf = __fmul_rn(__fmul_rn(amax, __frcp_rn(6.f)), inverse_global);
+    const float decoded = modelopt_local_scale(sf, code);
+    return decoded == 0.f ? 0.f : __frcp_rn(__fmul_rn(decoded, __frcp_rn(inverse_global)));
 }
 
 // KV stores consecutive 16-channel groups with unit global scale.
@@ -180,12 +196,12 @@ __global__ void modelopt_nvfp4_static_pack_f32(
     #pragma unroll
     for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(in[j]));
     unsigned code;
-    const float factor = modelopt_block_factor(amax, inverse_global, code);
+    const float factor = modelopt_static_block_factor(amax, inverse_global, code);
     unsigned char* out = packed + row * (cols_padded / 2) + block * 8;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const unsigned lo = f3_e2m1_code(in[2*j] * factor);
-        const unsigned hi = f3_e2m1_code(in[2*j+1] * factor);
+        const unsigned lo = f3_e2m1_code(__fmul_rn(in[2*j], factor));
+        const unsigned hi = f3_e2m1_code(__fmul_rn(in[2*j+1], factor));
         out[j] = (unsigned char)(lo | (hi << 4));
     }
     const int atom = (row / 128) * (sf_cols / 4) + block / 4;
