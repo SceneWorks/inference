@@ -136,7 +136,9 @@ impl BidirectionalPrecision {
         let tile = |q: &Array| -> Result<Array> {
             if let Some((k, v)) = &widened {
                 crate::decode::cancel::check_prefill()?;
-                sdpa_eager(q, k, v, scale, None, AttnMask::None)
+                Ok(AttentionOp::attend_gemv_fp32_post_scale_bhsd(
+                    q, k, v, scale,
+                )?)
             } else {
                 sdpa(q, keys, values, scale, AttnMask::None)
             }
@@ -483,6 +485,7 @@ pub fn sdpa_capped(
     )?)
 }
 
+#[cfg(test)]
 fn sdpa_eager(
     queries: &Array,
     keys: &Array,
