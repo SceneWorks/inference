@@ -67,12 +67,14 @@ use crate::primitives::rope::{apply_glimmer_rope, apply_rope, rms_norm_rope, Rop
 use crate::primitives::step_kv_cache::{KvLayout, LayerKvShape, StepKvCache};
 use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, Weights};
 
-#[cfg(not(all(test, feature = "model-inference-proof")))]
 use crate::primitives::nn::{rms_norm, rms_norm_unscaled};
+mod glimmer_rms;
+#[cfg(not(all(test, feature = "model-inference-proof")))]
+use glimmer_rms::{apply as glimmer_norm, apply as glimmer_unscaled};
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_components;
 #[cfg(all(test, feature = "model-inference-proof"))]
-use glimmer_components::{rms_norm, rms_norm_unscaled};
+use glimmer_components::{rms_norm as glimmer_norm, rms_norm_unscaled as glimmer_unscaled};
 mod glimmer_lora;
 #[cfg_attr(
     not(test),
@@ -794,6 +796,7 @@ fn build_llama_layer(
     format: Option<&ProjectionFormat>,
     quant_mode: QuantizedMode,
     layer_target: Option<&Device>,
+    glimmer_qk_unit: Option<&Tensor>,
     upcast_projections: bool,
     i: usize,
     loaded_any_quantized: &mut bool,
@@ -894,6 +897,7 @@ fn build_llama_layer(
             qkv,
             o,
             glimmer_gate: None,
+            glimmer_qk_unit: None,
             q_norm: None,
             k_norm: None,
             v_norm: false,
@@ -1023,6 +1027,7 @@ fn build_llama_layer(
             glimmer_lora: Default::default(),
             qkv,
             o: proj_b(lp("self_attn.o_proj.weight"), Some(qd))?,
+            glimmer_qk_unit: glimmer_qk_unit.cloned(),
             glimmer_gate: glimmer
                 .then(|| {
                     proj(
@@ -1443,6 +1448,7 @@ enum Stack {
 }
 
 struct LlamaSequentialStack {
+    glimmer_qk_unit: Option<Tensor>,
     glimmer_lora: Vec<glimmer_lora::Layer>,
     shard_plan: crate::residency::ShardPlan,
     decoder_root: String,
@@ -1487,6 +1493,7 @@ impl LlamaSequentialStack {
             self.format.as_ref(),
             self.quant_mode,
             Some(&self.device),
+            self.glimmer_qk_unit.as_ref(),
             self.upcast_projections,
             layer_idx,
             &mut loaded_any_quantized,
@@ -1602,6 +1609,7 @@ impl Stack {
 
 /// A loaded causal decoder.
 pub struct CausalLm {
+    glimmer_embedding_unit: Option<Tensor>,
     glimmer: Option<(glimmer::Config, GlimmerMode)>,
     pub(crate) glimmer_scratch: u64,
     pub(crate) glimmer_lora_workspace_per_row: u64,
@@ -2500,9 +2508,19 @@ impl CausalLm {
         }
         let decoder_root = layout.layers_root.clone();
 
+        // Share one FP32 unit vector across embedding and every decoder layer,
+        // including sequential windows. No per-step scale allocations.
+        let glimmer_embedding_unit = (cfg.architecture == Architecture::Glimmer)
+            .then(|| Tensor::ones(cfg.hidden_size as usize, DType::F32, &device))
+            .transpose()?;
+        let glimmer_qk_unit = glimmer_embedding_unit
+            .as_ref()
+            .map(|u| u.narrow(0, 0, cfg.head_dim as usize))
+            .transpose()?;
         let (stack, layer_devices) = if let Some((source, window_size)) = sequential_source {
             let shard_plan = source.resolve_shard_plan()?;
             let stack = Stack::Sequential(Box::new(LlamaSequentialStack {
+                glimmer_qk_unit,
                 glimmer_lora: Vec::new(),
                 shard_plan,
                 decoder_root,
@@ -2530,6 +2548,7 @@ impl CausalLm {
                     format,
                     quant_mode,
                     layer_target,
+                    glimmer_qk_unit.as_ref(),
                     upcast_projections,
                     i,
                     &mut loaded_any_quantized,
@@ -2574,6 +2593,7 @@ impl CausalLm {
         let device_positions =
             !host_streamed && !sequential && crate::primitives::device_positions_default(&device);
         Ok(Self {
+            glimmer_embedding_unit,
             glimmer_lora_workspace_per_row: 0,
             glimmer: None,
             glimmer_scratch: 0,
@@ -3286,7 +3306,7 @@ impl CausalLm {
                             let hidden = if let Some(chunks) = collected {
                                 let norm = self.require_norm()?;
                                 let full_h = Tensor::cat(&chunks, 1)?;
-                                Some(rms_norm(&full_h, norm, self.cfg.rms_norm_eps as f64)?)
+                                Some(self.final_norm(&full_h, norm)?)
                             } else {
                                 None
                             };
@@ -3303,7 +3323,7 @@ impl CausalLm {
             .reshape((b, self.cfg.vocab_size as usize))?;
         let hidden = if want_hidden {
             let norm = self.require_norm()?;
-            Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
+            Some(self.final_norm(&h, norm)?)
         } else {
             None
         };
@@ -3476,7 +3496,7 @@ impl CausalLm {
                 Some(tapped)
             } else {
                 let norm = self.require_norm()?;
-                Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
+                Some(self.final_norm(&h, norm)?)
             }
         } else {
             None
@@ -3582,8 +3602,8 @@ impl CausalLm {
     /// √hidden.
     pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
         let e = self.embed_raw(input_ids)?;
-        if self.cfg.architecture == Architecture::Glimmer {
-            return rms_norm_unscaled(&e, core_llm::glimmer::RMS_NORM_EPS);
+        if let Some(unit) = &self.glimmer_embedding_unit {
+            return glimmer_unscaled(&e, unit, core_llm::glimmer::RMS_NORM_EPS);
         }
         match self.embed_scale {
             Some(s) => Ok(e.affine(s, 0.0)?),
@@ -3785,7 +3805,7 @@ impl CausalLm {
             false,
         )?;
         if let Some(last) = out.last_mut() {
-            *last = rms_norm(last, norm, self.cfg.rms_norm_eps as f64)?;
+            *last = self.final_norm(last, norm)?;
         }
         Ok(out)
     }
@@ -3845,7 +3865,7 @@ impl CausalLm {
             false,
         )?;
         if let Some(last) = out.last_mut() {
-            *last = rms_norm(last, norm, self.cfg.rms_norm_eps as f64)?;
+            *last = self.final_norm(last, norm)?;
         }
         Ok(out)
     }
@@ -4147,7 +4167,7 @@ impl CausalLm {
                 if !state.device().same_device(norm.device()) {
                     state = state.to_device(norm.device())?;
                 }
-                state = rms_norm(&state, norm, self.cfg.rms_norm_eps as f64)?;
+                state = self.final_norm(&state, norm)?;
             }
             outputs.push(state);
         }
@@ -4811,7 +4831,7 @@ impl CausalLm {
             .reshape((b, self.cfg.vocab_size as usize))?;
         let hidden = if want_hidden {
             let norm = self.require_norm()?;
-            Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
+            Some(self.final_norm(&h, norm)?)
         } else {
             None
         };
@@ -4838,7 +4858,7 @@ impl CausalLm {
         let logits = self.project_logits(&h)?;
         let hidden = if want_hidden {
             let norm = self.require_norm()?;
-            Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
+            Some(self.final_norm(&h, norm)?)
         } else {
             None
         };
@@ -5260,13 +5280,22 @@ impl CausalLm {
         Ok((h, tapped))
     }
 
+    fn final_norm(&self, x: &Tensor, norm: &Tensor) -> Result<Tensor> {
+        let eps = f64::from(self.cfg.rms_norm_eps);
+        if self.cfg.architecture == Architecture::Glimmer {
+            glimmer_norm(x, norm, eps)
+        } else {
+            rms_norm(x, norm, eps)
+        }
+    }
+
     /// Final RMSNorm + `lm_head` (+ Gemma-2 logit soft-cap) over hidden states `[batch, n, hidden]`,
     /// giving logits `[batch, n, vocab]`. `n` is `1` for the last-position forward, `seq` for the
     /// all-positions one.
     fn project_logits(&self, h: &Tensor) -> Result<Tensor> {
         let norm = self.require_norm()?;
         let lm_head = self.require_lm_head()?;
-        let normed = rms_norm(h, norm, self.cfg.rms_norm_eps as f64)?;
+        let normed = self.final_norm(h, norm)?;
         // When sharded, the final norm sits on the last shard but the LM head may live elsewhere
         // (tied embeddings stay on the first shard); move the small hidden state to the head's device.
         let normed = normed.to_device(&lm_head.device)?;
@@ -5763,7 +5792,7 @@ impl StepModel for CausalLm {
         };
         let hidden = if request.want_hidden {
             let norm = self.require_norm()?;
-            Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
+            Some(self.final_norm(&h, norm)?)
         } else {
             None
         };
@@ -5807,7 +5836,7 @@ impl StepModel for CausalLm {
         let logits = self.project_logits(&h)?;
         let hidden = if tree.want_hidden {
             let norm = self.require_norm()?;
-            Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
+            Some(self.final_norm(&h, norm)?)
         } else {
             None
         };
@@ -5999,6 +6028,14 @@ enum StepAttention<'a> {
 }
 
 impl LlamaLayer {
+    fn norm(&self, x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+        if matches!(&self.attn, Attention::Gqa(a) if a.glimmer_gate.is_some()) {
+            glimmer_norm(x, weight, eps)
+        } else {
+            rms_norm(x, weight, eps)
+        }
+    }
+
     fn quantize_onto(&mut self, quant: QuantSpec, device: &Device) -> Result<()> {
         let q_proj = |p: &Projection| -> Result<Projection> { p.quantize_onto(quant, device) };
         self.input_ln = self.input_ln.to_device(device)?;
@@ -6159,7 +6196,7 @@ impl LlamaLayer {
         state: &mut LayerState<'_>,
     ) -> Result<Tensor> {
         let attn = self.attn.forward(
-            &rms_norm(x, &self.input_ln, self.eps)?,
+            &self.norm(x, &self.input_ln, self.eps)?,
             cos,
             sin,
             mask,
@@ -6181,7 +6218,7 @@ impl LlamaLayer {
         layer_idx: usize,
     ) -> Result<Tensor> {
         let attn = self.attn.forward_per_seq(
-            &rms_norm(x, &self.input_ln, self.eps)?,
+            &self.norm(x, &self.input_ln, self.eps)?,
             cos,
             sin,
             caches,
@@ -6205,7 +6242,7 @@ impl LlamaLayer {
                 "decode_logits_cfg_device_step requires GQA attention layers".into(),
             ));
         };
-        let normed = rms_norm(x, &self.input_ln, self.eps)?;
+        let normed = self.norm(x, &self.input_ln, self.eps)?;
         let (q, k, v) = attn.project(&normed, cos, sin)?;
         let spec = candle_layers::attention::DecodeAttnSpec {
             scale: attn.scale,
@@ -6278,10 +6315,10 @@ impl LlamaLayer {
             }
             // Gemma-2 / Gemma-3 / GLM-4 / dense Gemma 4 sandwich: post-norm attention & MLP.
             (Some(pre_ff), Some(post_ff), _) => {
-                let attn = rms_norm(attn, &self.post_ln, self.post_eps)?;
+                let attn = self.norm(attn, &self.post_ln, self.post_eps)?;
                 let h = x.broadcast_add(&attn)?;
-                let ffn = self.ffn.forward(&rms_norm(&h, pre_ff, self.eps)?)?;
-                let ffn = rms_norm(&ffn, post_ff, self.post_eps)?;
+                let ffn = self.ffn.forward(&self.norm(&h, pre_ff, self.eps)?)?;
+                let ffn = self.norm(&ffn, post_ff, self.post_eps)?;
                 h.broadcast_add(&ffn)?
             }
             // Llama pre-norm: `post_ln` is the MLP pre-norm. The residual add and the norm are one
@@ -6506,6 +6543,7 @@ struct LlamaAttention {
     glimmer_lora: glimmer_lora::Layer,
     qkv: QkvWeights,
     glimmer_gate: Option<Projection>,
+    glimmer_qk_unit: Option<Tensor>,
     o: Projection,
     q_norm: Option<Tensor>,
     k_norm: Option<Tensor>,
@@ -6546,6 +6584,11 @@ impl LlamaAttention {
         Ok(Self {
             glimmer_lora: self.glimmer_lora.clone(),
             qkv: self.qkv.copy_to_device(device)?,
+            glimmer_qk_unit: self
+                .glimmer_qk_unit
+                .as_ref()
+                .map(|u| u.to_device(device))
+                .transpose()?,
             glimmer_gate: self
                 .glimmer_gate
                 .as_ref()
@@ -6642,9 +6685,9 @@ impl LlamaAttention {
             v
         };
 
-        if self.glimmer_gate.is_some() {
-            q = glimmer_scale_query(&rms_norm_unscaled(&q, self.eps)?)?;
-            k = rms_norm_unscaled(&k, self.eps)?;
+        if let Some(unit) = &self.glimmer_qk_unit {
+            q = glimmer_scale_query(&glimmer_unscaled(&q, unit, self.eps)?)?;
+            k = glimmer_unscaled(&k, unit, self.eps)?;
             if self.sliding_window.is_some() {
                 q = apply_glimmer_rope(&q, cos, sin)?;
                 k = apply_glimmer_rope(&k, cos, sin)?;
