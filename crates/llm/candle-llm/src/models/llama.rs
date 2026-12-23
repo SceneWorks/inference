@@ -77,14 +77,7 @@ pub(crate) mod glimmer_components;
 #[cfg(all(test, feature = "model-inference-proof"))]
 use glimmer_components::{rms_norm as glimmer_norm, rms_norm_unscaled as glimmer_unscaled};
 mod glimmer_lora;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "SW-7606 gates the native job runner on device and bridge qualification"
-    )
-)]
-pub(crate) mod glimmer_training;
+pub mod glimmer_training;
 use core_llm::adapter::glimmer::Projection as GlimmerProjection;
 use core_llm::glimmer::{
     self as glimmer,

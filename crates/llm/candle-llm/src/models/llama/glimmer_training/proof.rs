@@ -1,10 +1,8 @@
 #[path = "../../../../../test-support/glimmer_training.rs"]
 mod inputs;
-use super::super::{Ffn, GateUp, Projection, QkvWeights, TokenEmbedding};
 use super::*;
 use core_llm::{Message, TextLlm, TextLlmRequest};
 use inputs::{Inputs, Probe};
-use sha2::{Digest, Sha256};
 
 type Rows = BTreeMap<String, Vec<f32>>;
 pub(super) struct Audit {
@@ -93,50 +91,7 @@ impl Audit {
 }
 
 fn fingerprint(t: &Trainer) -> String {
-    // Same bounded head + tail audit as resident Qwen training, including
-    // embeddings, LM head, all norms and all eight frozen projections.
-    t.base.ensure_unchanged().unwrap();
-    let mut hash = Sha256::new();
-    let mut add = |x: &Tensor| shared::hash_tensor_bytes(&mut hash, x, Some(4096)).unwrap();
-    let weight = |p: &Projection| match p {
-        Projection::Dense(linear) => linear.weight().clone(),
-        _ => panic!("expected dense frozen weight"),
-    };
-    let TokenEmbedding::Dense(embed) = &t.model.embed_tokens else {
-        panic!("expected BF16 embedding")
-    };
-    add(embed);
-    add(t.model.norm.as_ref().unwrap());
-    add(&weight(&t.model.lm_head.as_ref().unwrap().projection));
-    for layer in t.model.stack.resident_layers().unwrap() {
-        add(&layer.input_ln);
-        add(&layer.post_ln);
-        add(layer.pre_ff_ln.as_ref().unwrap());
-        add(layer.post_ff_ln.as_ref().unwrap());
-        let (Attention::Gqa(a), Ffn::Dense(m)) = (&layer.attn, &layer.ffn) else {
-            panic!("expected dense GQA")
-        };
-        match &a.qkv {
-            QkvWeights::Separate(q, Some(kv)) => {
-                add(&weight(q));
-                add(&weight(kv.key()));
-                add(&weight(kv.value().unwrap()));
-            }
-            QkvWeights::Fused(p) => add(&weight(p)),
-            _ => panic!("missing K/V"),
-        }
-        add(&weight(a.glimmer_gate.as_ref().unwrap()));
-        add(&weight(&a.o));
-        match &m.gate_up {
-            GateUp::Separate(g, u) => {
-                add(&weight(g));
-                add(&weight(u));
-            }
-            GateUp::Fused(p) => add(&weight(p)),
-        }
-        add(&weight(&m.down));
-    }
-    format!("{:x}", hash.finalize())
+    jobs::frozen_digest(t).unwrap()
 }
 
 fn release(t: Trainer) {
@@ -212,6 +167,7 @@ fn numerical(i: &Inputs) {
         &i.authority,
         TrainingCancelFlag::new(),
         None,
+        i.available_bytes,
     )
     .unwrap();
     let mut t = start(t, &p, "sft");
@@ -236,6 +192,7 @@ fn numerical(i: &Inputs) {
                 export_dtype: SafetensorsDType::F32,
                 cancel: TrainingCancelFlag::new(),
             },
+            i.available_bytes,
         )
         .unwrap(),
         &p,
@@ -295,79 +252,96 @@ fn serve(i: &Inputs, peft: &PeftExportReceipt) {
 }
 
 fn supervised(i: &Inputs) {
-    let open = |r: Option<&ResumeSource>| {
-        Trainer::supervised(
+    let options = |name: &str, resume| {
+        let dir = i.out.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        SupervisedJobOptions {
+            peft_output_dir: dir.join("peft"),
+            resume_output_dir: dir.join("resume"),
+            resume_from: resume,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+        }
+    };
+    let run = |options: &SupervisedJobOptions, interrupt| {
+        jobs::run_supervised_job(
             &i.root,
             &i.sft,
             &i.data,
             &i.authority,
-            TrainingCancelFlag::new(),
-            r,
+            options,
+            i.available_bytes,
+            |trainer| trainer.cancel_after_head = interrupt && trainer.optimizer.step_count() == 1,
         )
         .unwrap()
     };
-    let save = |t: &mut Trainer, name: &str| {
-        let dir = i.out.join(name);
-        std::fs::create_dir(&dir).unwrap();
-        t.commit(
-            &dir.join("peft"),
-            &dir.join("resume"),
-            SafetensorsDType::F32,
-        )
-        .unwrap()
+    let interrupted = run(&options("interrupted", None), true);
+    let SupervisedJobStatus::Cancelled {
+        last_committed_step: 1,
+        cancelled_resume_dir: Some(marker),
+    } = &interrupted.status
+    else {
+        panic!("expected actual cancellation after first checkpoint");
     };
-    let mut t = open(None);
-    let before = fingerprint(&t);
-    t.supervised_step().unwrap();
-    let (peft, first) = save(&mut t, "interrupted");
+    assert!(marker.is_dir());
+    assert_eq!(interrupted.optimizer_steps_completed, 1);
+    assert_eq!(
+        interrupted.frozen_base_digest_before,
+        interrupted.frozen_base_digest_after
+    );
+    let first = interrupted.resume_receipt.unwrap();
     let resume = ResumeSource {
-        peft_dir: peft.peft_dir,
+        peft_dir: interrupted.peft_receipt.unwrap().peft_dir,
         resume_dir: first.resume_dir.clone(),
     };
-    t.cancel_after_head = true;
-    let error = t.supervised_step().unwrap_err();
-    assert!(matches!(to_core(error), core_llm::Error::Canceled));
-    assert_eq!(t.optimizer.step_count(), 1);
-    assert_eq!(fingerprint(&t), before);
-    release(t);
-    let mut t = open(Some(&resume));
-    t.supervised_step().unwrap();
-    let (peft, resumed) = save(&mut t, "resumed");
-    let after = fingerprint(&t);
-    release(t);
-    let mut t = open(None);
-    t.supervised_step().unwrap();
-    t.supervised_step().unwrap();
-    let (_, control) = save(&mut t, "control");
-    assert_eq!(fingerprint(&t), before);
-    release(t);
-    serve(i, &peft);
-    i.write_supervised(&first, &resumed, &control, &before, &after);
+    let resumed = run(&options("resumed", Some(resume)), false);
+    let control = run(&options("control", None), false);
+    assert_eq!(resumed.status, SupervisedJobStatus::Completed);
+    assert_eq!(control.status, SupervisedJobStatus::Completed);
+    assert_eq!(
+        resumed.frozen_base_digest_before,
+        interrupted.frozen_base_digest_before
+    );
+    assert_eq!(
+        control.frozen_base_digest_after,
+        interrupted.frozen_base_digest_before
+    );
+    serve(i, &resumed.peft_receipt.unwrap());
+    i.write_supervised(
+        &first,
+        &resumed.resume_receipt.unwrap(),
+        &control.resume_receipt.unwrap(),
+        &interrupted.frozen_base_digest_before,
+        &resumed.frozen_base_digest_after,
+    );
 }
 
 fn grpo(i: &Inputs) {
     i.closed_loop(|job, options, batch| {
-        let mut t = Trainer::grpo(&i.root, job, options).unwrap();
-        let before = fingerprint(&t);
-        while !batch.is_empty() {
-            let update = t
-                .grpo_step(|policy, rng, n| Ok(batch.next(policy, rng, n).unwrap()))
-                .unwrap();
-            assert_eq!(update.is_some(), batch.is_empty());
+        // Existing closed-loop authority stages the direct-child grants. The
+        // same public job implementation consumes them before the trainer load.
+        let report = jobs::run_grpo_update(
+            &i.root,
+            job,
+            options,
+            i.available_bytes,
+            8,
+            |policy, rng, n| Ok(batch.next(policy, rng, n)),
+        )
+        .unwrap();
+        assert!(batch.is_empty());
+        assert_eq!(report.status, GlimmerGrpoUpdateStatus::Committed);
+        let commit = report.commit.unwrap();
+        if commit.resume.step == 2 {
+            serve(i, &commit.peft);
         }
-        let (peft, resume) = t
-            .commit(
-                &options.peft_output_dir,
-                &options.resume_output_dir,
-                options.export_dtype,
-            )
-            .unwrap();
-        let after = fingerprint(&t);
-        release(t);
-        if resume.step == 2 {
-            serve(i, &peft);
-        }
-        (peft, resume, before, after)
+        (
+            commit.peft,
+            commit.resume,
+            commit.frozen_base_digest_before,
+            commit.frozen_base_digest_after,
+        )
     });
 }
 

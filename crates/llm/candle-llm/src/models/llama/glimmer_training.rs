@@ -1,6 +1,6 @@
-//! Internal resident CUDA training primitives for the pinned BF16 text decoder.
-//! The native job/rollout coordinator owns data collection and publication.
-//! This module exposes neither unvalidated token updates nor a serving switch.
+//! Native supervised and serial GRPO LoRA over the pinned BF16 text decoder.
+//! Public job entry points require embedded release qualification and the
+//! existing shared data, resume, and resource contracts.
 use super::{
     glimmer_lora, Architecture, Attention, CausalLm, LlamaAttention, LlamaLayer, RopeTables, Stack,
     GLIMMER_BLOCK,
@@ -23,8 +23,10 @@ use core_llm::{
 use std::{collections::BTreeMap, path::Path};
 mod checkpoint;
 mod graph;
+mod jobs;
 mod objective;
 mod progress;
+pub use jobs::{grpo_update, supervised_job};
 use progress::Progress;
 
 type Pair = ResolvedTrainingTarget<Target>;
@@ -42,7 +44,27 @@ fn invalid(reason: &str) -> Failure {
 pub(crate) fn to_core(error: Failure) -> core_llm::Error {
     match error {
         Failure::Contract(e) => e.into(),
+        Failure::InvalidBatch { reason } | Failure::EmptyLossMask { reason } => {
+            core_llm::Error::InvalidRequest(reason)
+        }
         e => crate::error::to_core(e.into()),
+    }
+}
+
+fn job_error(error: Failure, max_seq_len: usize) -> core_llm::Error {
+    match error {
+        Failure::InsufficientMemory {
+            required_bytes,
+            available_bytes,
+            ..
+        } => core_llm::Error::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+            prompt_tokens: max_seq_len,
+            max_new_tokens: 0,
+            max_context_tokens: max_seq_len,
+            required_bytes,
+            available_bytes,
+        }),
+        other => to_core(other),
     }
 }
 
@@ -181,6 +203,36 @@ fn current_policy(
     })
 }
 
+fn training_spec(dir: &Path, cancel: &TrainingCancelFlag) -> LoadSpec {
+    let mut spec = LoadSpec::from_weights_source(WeightsSource::from_path(dir));
+    spec.cancel = Some(cancel.as_load_cancel());
+    spec.prefix_cache_bytes = Some(0);
+    spec.cuda_graphs = Some(false);
+    spec
+}
+
+fn admit_training(
+    dir: &Path,
+    spec: &LoadSpec,
+    job: &NativeTrainingJobSpec,
+    targets: &[Pair],
+    available_bytes: u64,
+) -> Result<shared::QwenTrainingMemoryEstimate> {
+    if !dir.is_dir() || crate::ModelConfig::from_dir(dir)?.architecture != Architecture::Glimmer {
+        return Err(invalid("expected a Glimmer training snapshot"));
+    }
+    let device = crate::select_device()?;
+    if !device.is_cuda() {
+        return Err(Failure::Engine(crate::Error::Unsupported(
+            "Glimmer training requires CUDA".into(),
+        )));
+    }
+    let budget =
+        TrainingMemoryBudget::probe(&device, job.memory_budget_bytes.min(available_bytes))?;
+    let load = crate::LlamaProvider::load_memory_estimate(spec, true).map_err(source_error)?;
+    shared::check_training_budget(estimate(targets, job.max_seq_len, &load)?, budget)
+}
+
 enum Objective {
     Supervised(SupervisedJobPlan),
     Grpo {
@@ -201,6 +253,8 @@ pub(crate) struct Trainer {
     progress: Progress,
     adapter_digest: Option<String>,
     metrics: Option<TrainingMetricsSnapshot>,
+    last_clipped_grad_norm: f64,
+    memory_estimate_device_bytes: u64,
     // A failed write to a device Var must never become a publishable step.
     usable: bool,
     #[cfg(test)]
@@ -217,16 +271,25 @@ impl Trainer {
         authority: &TrustedRolloutPermissionAuthority,
         cancel: TrainingCancelFlag,
         resume: Option<&ResumeSource>,
+        available_bytes: u64,
     ) -> Result<Self> {
         cancel.check("Glimmer supervised authorization")?;
         let plan = SupervisedJobPlan::build_authorized(job, data, authority)?;
-        Self::load(dir, job, Objective::Supervised(plan), cancel, resume)
+        Self::load(
+            dir,
+            job,
+            Objective::Supervised(plan),
+            cancel,
+            resume,
+            available_bytes,
+        )
     }
 
     pub(crate) fn grpo(
         dir: &Path,
         job: &NativeTrainingJobSpec,
         options: &GrpoJobOptions,
+        available_bytes: u64,
     ) -> Result<Self> {
         options.cancel.check("Glimmer GRPO admission")?;
         options.validate()?;
@@ -240,6 +303,7 @@ impl Trainer {
             },
             options.cancel.clone(),
             options.resume_from.as_ref(),
+            available_bytes,
         )
     }
 
@@ -249,18 +313,12 @@ impl Trainer {
         objective: Objective,
         cancel: TrainingCancelFlag,
         resume: Option<&ResumeSource>,
+        available_bytes: u64,
     ) -> Result<Self> {
         let targets = resolve(job)?;
-        let mut spec = LoadSpec::from_weights_source(WeightsSource::from_path(dir));
-        spec.cancel = Some(cancel.as_load_cancel());
-        spec.prefix_cache_bytes = Some(0);
-        spec.cuda_graphs = Some(false);
+        let spec = training_spec(dir, &cancel);
         let _guard = core_llm::install_load_cancel(spec.cancel.clone());
         cancel.check("Glimmer training admission")?;
-        if !dir.is_dir() || crate::ModelConfig::from_dir(dir)?.architecture != Architecture::Glimmer
-        {
-            return Err(invalid("expected a Glimmer training snapshot"));
-        }
         let initial = match &objective {
             Objective::Supervised(_) => "supervised-step-0".into(),
             Objective::Grpo { initial, .. } => initial.clone(),
@@ -269,17 +327,7 @@ impl Trainer {
             .map(|src| checkpoint::committed(job, src, &initial))
             .transpose()?;
         cancel.check("Glimmer resume admission")?;
-        let budget = {
-            let device = crate::select_device()?;
-            if !device.is_cuda() {
-                return Err(Failure::Engine(crate::Error::Unsupported(
-                    "Glimmer training requires CUDA".into(),
-                )));
-            }
-            TrainingMemoryBudget::probe(&device, job.memory_budget_bytes)?
-        };
-        let load = crate::LlamaProvider::load_memory_estimate(&spec, true).map_err(source_error)?;
-        shared::check_training_budget(estimate(&targets, job.max_seq_len, &load)?, budget)?;
+        let memory = admit_training(dir, &spec, job, &targets, available_bytes)?;
         cancel.check("Glimmer decoder load")?;
         let (model, base) = crate::LlamaProvider::load(&spec)
             .and_then(crate::LlamaProvider::into_glimmer_training_base)
@@ -360,6 +408,8 @@ impl Trainer {
             progress: Progress::new(rng, policy),
             adapter_digest,
             metrics,
+            last_clipped_grad_norm: 0.,
+            memory_estimate_device_bytes: memory.total_device_bytes,
             usable: true,
             #[cfg(test)]
             audit: None,
@@ -409,6 +459,7 @@ impl Trainer {
         self.progress = progress;
         self.adapter_digest = None;
         metrics.grad_norm = updated.grad_norm;
+        self.last_clipped_grad_norm = updated.clipped_grad_norm;
         metrics.tokens_processed = metrics
             .tokens_processed
             .saturating_add(self.metrics.as_ref().map_or(0, |m| m.tokens_processed));

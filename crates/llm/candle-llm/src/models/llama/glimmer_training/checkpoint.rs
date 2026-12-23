@@ -46,6 +46,22 @@ fn check_masters(peft: &[u8], shapes: &Shapes, masters: &MasterParamMap) -> Resu
     Ok(())
 }
 
+pub(super) fn read_sealed(path: &Path, cap: u64, hash: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let limit = cap
+        .checked_add(1)
+        .ok_or_else(|| invalid("Glimmer checkpoint size overflow"))?;
+    let mut file = std::fs::File::open(path)
+        .map_err(crate::Error::from)?
+        .take(limit);
+    file.read_to_end(&mut bytes).map_err(crate::Error::from)?;
+    if bytes.len() as u64 > cap || sha256_bytes_hex(&bytes) != hash {
+        return Err(invalid("oversized or changed Glimmer checkpoint"));
+    }
+    Ok(bytes)
+}
+
 pub(super) fn restore(
     job: &NativeTrainingJobSpec,
     src: &ResumeSource,
@@ -61,17 +77,8 @@ pub(super) fn restore(
         .map(|dims| dims.iter().product::<usize>() as u64 * 4)
         .sum::<u64>();
     let read = |path: &Path, cap: u64, hash: &str| -> Result<Vec<u8>> {
-        use std::io::Read;
         cancel.check("Glimmer checkpoint read")?;
-        let mut bytes = Vec::new();
-        let mut file = std::fs::File::open(path)
-            .map_err(crate::Error::from)?
-            .take(cap + 1);
-        file.read_to_end(&mut bytes).map_err(crate::Error::from)?;
-        if bytes.len() as u64 > cap || sha256_bytes_hex(&bytes) != hash {
-            return Err(invalid("oversized or changed Glimmer checkpoint"));
-        }
-        Ok(bytes)
+        read_sealed(path, cap, hash)
     };
     let entry = &bundle.manifest.files[RESUME_OPTIMIZER_FILENAME];
     let opt = read(

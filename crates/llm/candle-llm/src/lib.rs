@@ -90,6 +90,7 @@ pub use decode::{
 pub use device::{compute_dtype, decode_backend, decode_defaults, select_device};
 pub use error::{Error, Result};
 pub use llava::{LlavaConfig, LlavaModel, LlavaProvider};
+pub use models::llama::glimmer_training;
 pub use models::{
     qwen_training, CausalLm, DeepStackFeatures, Qwen25VisionConfig, Qwen25VisionModel,
     Qwen35VisionConfig, Qwen35VisionModel, Qwen35VisionOutput, Qwen35VisionWeights, TapOutput,
