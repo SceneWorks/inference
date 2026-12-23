@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.ci import glimmer_mlx_components as shared
 from scripts.ci import glimmer_mlx_rope_components as paired
-from scripts.ci import glimmer_quant_reference_artifact as artifact
+from scripts.ci import glimmer_quant_reference_artifact as artifact, glimmer_quant_reference_formats as formats
 from scripts.ci import glimmer_reference_artifact as bf16, model_inference_proofs as native
 from scripts.media_campaign_supervisor import canonical
 
@@ -159,6 +159,13 @@ def comparison(plan, plan_sha, quant_root, scratch):
         controls[name] = probes(scratch / f'{name}.projections', name)
         for key, shape in artifact.matrix_shapes(case).items():
             item = paired.compare_matrix(quant_root, case, key, shape, scratch, ARMS)
+            if key == 'logits':
+                # As in verify_native_rows, compare the actual arm directly with BF16.
+                # Retain even losing arms so this cannot turn into qualification.
+                for arm, result in item['arms'].items():
+                    _, _, _, result['bf16_fidelity'] = artifact.analyze_matrix(
+                        scratch / arm / f'{name}.logits.native.f32le', quant_root / f'{name}.logits.shadow.f32le',
+                        shape, quant_root.parent / 'bf16-reference' / f'{name}.logits.bf16.f32le', case['forced_ids'])
             for group in (item['delta'], *(a['rows'] for a in item['arms'].values())):
                 for row in group:
                     del row['actual'], row['expected']
@@ -171,6 +178,7 @@ def comparison(plan, plan_sha, quant_root, scratch):
                           for row in m['arms']['stock']['rows']))
     report = dict(schema=SCHEMA, accepted=False, plan_sha256=plan_sha, control=CONTROL,
                   original_failure_reproduced=reproduced, chunks=CHUNKS, controls=controls,
+                  bf16_fidelity_limits=formats.Q8_FIDELITY,
                   runtime_sha256=artifact.file_digest(scratch / 'runtime.json'), matrices=matrices)
     if len(canonical(report)) > MAX_REPORT:
         raise ValueError('MLX Q8 diagnostic exceeds report bound')
