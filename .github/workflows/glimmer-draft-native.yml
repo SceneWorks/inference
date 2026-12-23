@@ -152,7 +152,7 @@ jobs:
         run: |
           set "TEACHER=%RUNNER_TEMP%\glimmer-draft-teacher-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
           uv venv --no-config --python "%REVIEWED_PYTHON%" "%TEACHER%" || exit /b 1
-          uv pip install --no-config --index https://download.pytorch.org/whl/cu130 --index-strategy unsafe-first-match --only-binary=:all --require-hashes --python "%TEACHER%\Scripts\python.exe" -r .github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt || exit /b 1
+          uv pip install --no-config --index https://download.pytorch.org/whl/cu130 --index-strategy unsafe-first-match --only-binary=:all: --require-hashes --python "%TEACHER%\Scripts\python.exe" -r .github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt || exit /b 1
       - name: Execute exact Candle CUDA proof with independent oracle
         if: runner.os == 'Windows'
         working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
