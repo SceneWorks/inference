@@ -82,6 +82,7 @@ class BridgePlanTests(unittest.TestCase):
                 document = self.plan(profile)
                 self.assertEqual(document['source']['revision'], self.request['source_sha'])
                 self.assertEqual(document['devworks']['revision'], self.request['devworks_sha'])
+                self.assertEqual(bridge.snapshots.bf16_inventory(document), document['staged_model'])
                 self.assertEqual(document['model']['repo'], 'meta-models/Muse-Glimmer-1.5-30B')
                 self.assertEqual(document['runtime_sha'], self.request['runtime_sha'])
                 self.assertEqual(document['cli'], bridge.CUDA_CAPTURE_ARGS if profile.endswith('cuda') else bridge.CLI)
@@ -522,6 +523,7 @@ class BridgeAcceptanceTests(unittest.TestCase):
     def test_raw_capture_and_logs_are_retained_only_on_the_receiver(self):
         document = dict(self.document, route='glimmer-bridge-mlx', source={'revision': '4'*40},
                         model=bridge.pinned_build(json.loads((bridge.ROOT / bridge.MANIFEST).read_bytes())),
+                        staged_model=bridge.snapshots.staged_model('bf16'),
                         policy=bridge.POLICIES['glimmer-bridge-mlx'], toolchain=bridge.TOOLCHAIN,
                         load_policy=bridge.capture_load_policy('glimmer-bridge-mlx'), model_manifest_sha256='a'*64,
                         model_manifest_binding={'runtime_manifest_sha256':'b'*64,'workflow_manifest_sha256':'a'*64,
@@ -567,9 +569,11 @@ class BridgeAcceptanceTests(unittest.TestCase):
         native_setup = {'prebuilt':'verified existing archive','binding':{'revision':bridge.REVIEWED_MLX_REVISION}}
         def fake_setup(document, devworks, env, diagnostic):
             return dict(env, PMETAL_MLX_PREBUILT_DIR='/verified/mlx', PMETAL_METALLIB_PATH='/verified/mlx/mlx.metallib'), native_setup
-        with patch.dict(os.environ, env, clear=True),                 patch.object(bridge.platform, 'system', return_value='Darwin'),                 patch.object(bridge.platform, 'machine', return_value='arm64'),                 patch.object(bridge.shutil, 'disk_usage', return_value=type('Disk', (), {'free':100*bridge.GIB})()),                 patch.object(bridge, 'verified_toolchain', return_value={'binaries':{'cargo':'cargo'}}),                 patch.object(bridge, 'check_source_disk'), patch.object(bridge, 'stage', return_value=self.root),                 patch.object(bridge, 'setup_mlx_native', side_effect=fake_setup), patch.object(bridge, 'probe_mlx_memory', return_value=estimate), \
+        with patch.dict(os.environ, env, clear=True),                 patch.object(bridge.platform, 'system', return_value='Darwin'),                 patch.object(bridge.platform, 'machine', return_value='arm64'),                 patch.object(bridge.shutil, 'disk_usage', return_value=type('Disk', (), {'free':100*bridge.GIB})()),                 patch.object(bridge, 'verified_toolchain', return_value={'binaries':{'cargo':'cargo'}}),                 patch.object(bridge.snapshots, 'verify_bf16_bytes') as verified, patch.object(bridge.snapshots, 'stage_bf16', return_value=self.root) as staged,                 patch.object(bridge, 'setup_mlx_native', side_effect=fake_setup), patch.object(bridge, 'probe_mlx_memory', return_value=estimate), \
                 patch.object(bridge, 'execution_claim', return_value=nullcontext({'post_execution_verified':True})),                 patch.object(bridge, 'run_guarded', side_effect=fake_capture),                 patch.object(bridge, 'validate_capture_supervision'),                 patch.object(bridge, 'validate_capture', side_effect=lambda output, *args: bridge.capture_inventory(output)),                 patch.object(bridge, 'verify_persisted_capture', side_effect=fake_verifier):
             bridge.execute(document, self.root)
+            staged.assert_called_once()
+            verified.assert_called_once_with(document, self.root)
         run_id = 'glimmer-bridge-mlx-987-1'
         uploaded = temporary / run_id
         diagnostic_upload = temporary / f'{run_id}-diagnostic'
@@ -592,6 +596,7 @@ class BridgeAcceptanceTests(unittest.TestCase):
         profile = 'glimmer-bridge-cuda'
         document = dict(self.document, route=profile, source={'revision':'4'*40},
                         model=bridge.pinned_build(json.loads((bridge.ROOT / bridge.MANIFEST).read_bytes())),
+                        staged_model=bridge.snapshots.staged_model('bf16'),
                         policy=bridge.POLICIES[profile], toolchain=bridge.TOOLCHAIN,
                         load_policy=bridge.capture_load_policy(profile), cuda_build=bridge.cuda_build_plan(),
                         model_manifest_sha256='a'*64, model_manifest_binding={})
@@ -643,8 +648,10 @@ class BridgeAcceptanceTests(unittest.TestCase):
             return dict(command=[executable,'verify'], verdict=self.verdict(files), verdict_sha256='9'*64,
                         policy_sha256='1'*64, supervision={'pid':1, 'returncode':0, 'elapsed_seconds':1,
                                                           'peak_host_bytes':1, 'peak_gpu_bytes':None})
-        with patch.dict(os.environ, env, clear=True), patch.object(bridge.platform, 'system', return_value='Windows'),                 patch.object(bridge.platform, 'machine', return_value='AMD64'),                 patch.object(bridge.shutil, 'disk_usage', return_value=type('Disk', (), {'free':100*bridge.GIB})()),                 patch.object(bridge, 'verified_toolchain', return_value={'binaries':{'cargo':'cargo'}}),                 patch.object(bridge, 'check_source_disk'), patch.object(bridge, 'stage', return_value=self.root),                 patch.object(bridge, 'selected_adapter', return_value=adapter),                 patch.object(bridge, 'build_cuda_capture', return_value=compiled),                 patch.object(bridge, 'check_compiled_capture', return_value=executable),                 patch.object(bridge, 'BridgeCudaProbe', return_value=probe),                 patch.object(bridge, 'execution_claim', return_value=nullcontext(claim)),                 patch.object(bridge, 'run_guarded', side_effect=fake_capture),                 patch.object(bridge, 'validate_admission'),                 patch.object(bridge, 'validate_capture', side_effect=lambda output, *args: bridge.capture_inventory(output)),                 patch.object(bridge, 'verify_persisted_capture', side_effect=fake_verifier):
+        with patch.dict(os.environ, env, clear=True), patch.object(bridge.platform, 'system', return_value='Windows'),                 patch.object(bridge.platform, 'machine', return_value='AMD64'),                 patch.object(bridge.shutil, 'disk_usage', return_value=type('Disk', (), {'free':100*bridge.GIB})()),                 patch.object(bridge, 'verified_toolchain', return_value={'binaries':{'cargo':'cargo'}}),                 patch.object(bridge.snapshots, 'verify_bf16_bytes') as verified, patch.object(bridge.snapshots, 'stage_bf16', return_value=self.root) as staged,                 patch.object(bridge, 'selected_adapter', return_value=adapter),                 patch.object(bridge, 'build_cuda_capture', return_value=compiled),                 patch.object(bridge, 'check_compiled_capture', return_value=executable),                 patch.object(bridge, 'BridgeCudaProbe', return_value=probe),                 patch.object(bridge, 'execution_claim', return_value=nullcontext(claim)),                 patch.object(bridge, 'run_guarded', side_effect=fake_capture),                 patch.object(bridge, 'validate_admission'),                 patch.object(bridge, 'validate_capture', side_effect=lambda output, *args: bridge.capture_inventory(output)),                 patch.object(bridge, 'verify_persisted_capture', side_effect=fake_verifier):
             bridge.execute(document,self.root)
+            staged.assert_called_once()
+            verified.assert_called_once_with(document, self.root)
         public = json.loads((temporary/'glimmer-bridge-cuda-987-1'/'verification.json').read_text())
         self.assertEqual(public['cuda_attribution'], wddm)
         self.assertIsNone(public['supervision']['peak_gpu_bytes'])

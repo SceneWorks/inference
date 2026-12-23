@@ -22,14 +22,14 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.ci.glimmer_bridge_wddm import BASIS as WDDM_BASIS, BridgeCudaProbe, selected_adapter
 from scripts.ci.wddm_process_memory import validate_adapter
-from scripts.ci.glimmer_reference import MODEL_FILES, pinned_build, stage
+from scripts.ci import glimmer_model_snapshot as snapshots
+from scripts.ci.glimmer_reference import MODEL_FILES, pinned_build
 from scripts.ci.model_inference_proofs import owned_output, unlinked_path, verified_toolchain
 from scripts.ci.model_proof_resources import (REGISTERED_CUDA_CARDS, execution_claim, metadata_policy_payload,
                                               shared_owned_completion)
-from scripts.ci.sensenova_loop_assets import check_source_disk, digest, offline_environment, write
+from scripts.ci.sensenova_loop_assets import digest, offline_environment, write
 from scripts.media_campaign_supervisor import (SupervisionError, canonical, load_policy, run_guarded,
                                                validate_admission, write_unaccepted_record)
-from scripts.release.ensure_model_snapshot import runner_cache_snapshot, runner_hub_cache
 
 DEVWORKS_URL = 'https://github.com/SceneWorks/DevWorks'
 INFERENCE_URL = 'https://github.com/SceneWorks/inference'
@@ -307,7 +307,8 @@ def plan(profile, request, expected, devworks, root=ROOT):
     model = pinned_build(manifest)
     return dict(schema='inference.glimmer_bridge_plan.v1', route=profile, source=source,
                 devworks=dev_source, runtime_sha=request['runtime_sha'], request=request,
-                consumer_files=files, model=model, model_manifest_sha256=digest(root / MANIFEST),
+                consumer_files=files, model=model, staged_model=snapshots.staged_model('bf16'),
+                model_manifest_sha256=digest(root / MANIFEST),
                 model_manifest_binding=manifest_binding(root, request['runtime_sha']),
                 candidate_job_sha256=digest(root / CANDIDATE_JOB),
                 cli=CUDA_CAPTURE_ARGS if profile == 'glimmer-bridge-cuda' else CLI, policy=POLICIES[profile],
@@ -876,15 +877,9 @@ def execute(document, devworks):
         if backend == 'mlx':
             phase = 'mlx-native-setup'
             env, mlx_native = setup_mlx_native(document, devworks, env, diagnostic)
-        model = document['model']
-        manifest = json.loads((ROOT / MANIFEST).read_bytes())
-        source, = [entry for entry in manifest['builds'] if entry['build'] == 'bf16']
-        hub = runner_hub_cache({}).resolve()
         phase = 'model-staging'
-        check_source_disk(runner_cache_snapshot({'repository': model['repo'], 'revision': model['revision']}, hub),
-                          source, diagnostic / 'model-disk.json')
-        snapshot = stage(model)
-        write(diagnostic / 'model.json', {'snapshot': str(snapshot), **model})
+        snapshot = snapshots.stage_bf16(document, diagnostic / 'model-disk.json')
+        write(diagnostic / 'model.json', {'snapshot': str(snapshot), **document['staged_model']})
         cargo = toolchain['binaries']['cargo']
         allocation = None
         if backend == 'candle-cuda':
@@ -935,6 +930,8 @@ def execute(document, devworks):
         process = asdict(result)
         write(diagnostic / 'capture-supervision.json', {'command': command, 'process': process, 'device_claim': claim})
         validate_capture_supervision(process, claim, backend, policy, allocation, cuda_evidence)
+        phase = 'model-verification'
+        snapshots.verify_bf16_bytes(document, snapshot)
         phase = 'persisted-verification'
         files = validate_capture(output, document, run_id)
         verification = (verify_persisted_capture(output, files, document, run_id, cargo, devworks, env, diagnostic, compiled)

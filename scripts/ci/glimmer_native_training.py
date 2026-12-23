@@ -12,15 +12,15 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_bridge_proof as bridge, glimmer_quant_native as guard
+from scripts.ci import glimmer_model_snapshot as snapshots
 from scripts.ci import glimmer_reference as bf16, glimmer_training_artifact as artifact
 from scripts.ci import glimmer_reference_history as history
 from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
-from scripts.ci.glimmer_quant_reference import mapping_block, verify_source_bytes
+from scripts.ci.glimmer_quant_reference import mapping_block
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
-from scripts.ci.sensenova_loop_assets import check_source_disk, digest, guarded, offline_environment, write
+from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
 from scripts.media_campaign_supervisor import canonical, load_policy, run_guarded
-from scripts.release.ensure_model_snapshot import runner_cache_snapshot, runner_hub_cache
 
 NAME = 'glimmer-native-training'
 FIELD = 'glimmer_qualification_request'
@@ -142,13 +142,15 @@ def plan(request, source):
                            model_manifest_sha256=digest(ROOT / bridge.MANIFEST), policy=bridge.POLICY_ID), source, CONSUMER)
     paths = [REGISTRY, WORKFLOW, proof['source'], 'scripts/ci/glimmer_native_training.py', history.PATH,
              'scripts/ci/glimmer_quant_native.py', 'scripts/ci/glimmer_bridge_proof.py',
+             snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py',
              'scripts/ci/model-input-readers.json', 'scripts/ci/model_proof_inputs.py',
              'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml']
     runner = guard.RUNNERS[request['backend']]
     if request['policy'] == 'mlx-nax-cv-validation':
         runner = [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
     return dict(schema='glimmer-native-training-plan-v1', request=request, source=identity, proof=proof,
-                caller=caller(route), runner=runner, model=model, reference_files=files, policy=policy,
+                caller=caller(route), runner=runner, model=model, staged_model=snapshots.staged_model('bf16'),
+                reference_files=files, policy=policy,
                 native_files={path:digest(ROOT / path) for path in paths}, draw=draw)
 
 
@@ -288,6 +290,17 @@ def child_result(doc, out, context, reference, expected):
     return dict(status, comparison_sha256=bridge.sha(report), child_sha256=bridge.sha(child))
 
 
+def verify_readers(doc, inputs, snapshot, reference, manifest_sha256):
+    # The training wire has no build override. It always consumes the BF16 publisher snapshot.
+    guard.verify_model_readers(doc['request']['backend'], 'bf16', doc['staged_model'], inputs, snapshot)
+    manifest, = [item for row in inputs['actual_inputs'] if row['role'] == 'reference' for item in row['items']]
+    packet = manifest['absolute_lexical_path']
+    if (manifest['provenance']['kind'] != 'same-read-buffer' or manifest['provenance']['sha256'] != manifest_sha256
+            or bytes.fromhex(packet['os_encoded_hex']).decode('utf-8') != packet['display']
+            or Path(packet['display']) != reference / 'manifest.json'):
+        raise ValueError('training inputs do not bind selected manifest')
+
+
 def execute(doc):
     request, proof, policy = doc['request'], doc['proof'], doc['policy']
     backend, source = request['backend'], request['source_sha']
@@ -308,11 +321,7 @@ def execute(doc):
     reference = work / 'reference'
     write(work / 'plan.json', doc)
     expected = artifact.fetch(request['training_reference'], reference, source)
-    model = doc['model']
-    hub = runner_hub_cache({}).resolve()
-    build, = [row for row in bridge.load_artifact(ROOT / bridge.MANIFEST)['builds'] if row['build']=='bf16']
-    check_source_disk(runner_cache_snapshot(build, hub), build, work / 'disk.json')
-    snapshot = bf16.stage(model)
+    snapshot = snapshots.stage_bf16(doc, work / 'disk.json')
     context = dict(source=source, manifest=digest(reference/'manifest.json'), job_id=f'train-{run}-{attempt}',
                    available_bytes=policy.get('childGpuCapBytes',policy['childFootprintCapBytes']))
     if doc['draw']:
@@ -343,12 +352,8 @@ def execute(doc):
     output = '\n'.join((work / ('training.' + file)).read_text(encoding='utf-8') for file in ('stdout.log','stderr.log'))
     executed = native.verify_execution(proof, output)
     inputs = assess_inputs(proof, output)
-    guard.verify_loaded_shards(doc, inputs, str(snapshot))
-    manifest, = [item for row in inputs['actual_inputs'] if row['role'] == 'reference' for item in row['items']]
-    if (manifest['provenance']['kind'] != 'same-read-buffer' or manifest['provenance']['sha256'] != context['manifest']
-            or Path(manifest['absolute_lexical_path']['display']) != reference / 'manifest.json'):
-        raise ValueError('training inputs do not bind selected manifest')
-    verify_source_bytes(snapshot, model, hub)
+    verify_readers(doc, inputs, snapshot, reference, context['manifest'])
+    snapshots.verify_bf16_bytes(doc, snapshot)
     if (digest(binary) != binary_sha or plan(request, source) != doc or
             (doc['draw'] and digest(Path(context['executable'])) != context['executable_sha256'])):
         raise ValueError('source, native executable or draw producer changed')
