@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -199,8 +200,13 @@ def staged_grpo_admission():
 
 
 def plan(request, source):
+    return plan_for_source(request, native.repository_identity(source))
+
+
+def plan_for_source(request, identity, *, replay_consumer=None):
+    """Reconstruct a receipt using the exact producer tree, including its pre-training inventory."""
+    source = identity['revision']
     policy = exact_request(request, source)
-    identity = native.repository_identity(source)
     proof, = [row for row in registry() if row['backend'] == request['backend']]
     old = request['training_reference']['source_sha']
     files, model = oracle.closure()
@@ -213,10 +219,14 @@ def plan(request, source):
         raise ValueError('training reference caller or BF16 pin changed')
     draw = None
     if request['mode'] == 'grpo':
-        native.unlinked_path(CONSUMER, ROOT)
         route_name = 'glimmer-bridge-' + ('mlx' if request['backend'] == 'mlx' else 'cuda')
-        draw = bridge.plan(route_name, dict(source_sha=source, runtime_sha=source, devworks_sha=request['devworks_sha'],
-                           model_manifest_sha256=digest(ROOT / bridge.MANIFEST), policy=bridge.POLICY_ID), source, CONSUMER)
+        binding = dict(source_sha=source, runtime_sha=source, devworks_sha=request['devworks_sha'],
+                       model_manifest_sha256=digest(ROOT / bridge.MANIFEST), policy=bridge.POLICY_ID)
+        if replay_consumer is None:
+            native.unlinked_path(CONSUMER, ROOT)
+            draw = bridge.plan(route_name, binding, source, CONSUMER)
+        else:
+            draw = bridge.consumer_plan(route_name, binding, identity, replay_consumer, ROOT)
     paths = [REGISTRY, WORKFLOW, proof['source'], 'scripts/ci/glimmer_native_training.py', history.PATH,
              'scripts/ci/glimmer_quant_native.py', 'scripts/ci/glimmer_bridge_proof.py',
              snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py', 'scripts/ci/glimmer_adapter_reference_formats.py',
@@ -228,7 +238,8 @@ def plan(request, source):
     staged = snapshots.staged_model('bf16')
     extra = {}
     if request['policy'] in STAGED_GRPO:
-        staged_grpo_admission()
+        if replay_consumer is None:
+            staged_grpo_admission()
         extra['staged_grpo'] = staged_grpo_estimate(staged, policy)
         paths.extend(('release/glimmer-evidence.json', 'scripts/release/glimmer_qualification.py'))
     if request['policy'] in BOUNDED_MLX:
@@ -237,10 +248,15 @@ def plan(request, source):
         paths.extend('crates/llm/mlx-llm/src/' + name for name in (
             'models/qwen35/training/glimmer.rs', 'load_memory.rs',
             'provider/glimmer_proof.rs', 'provider/glimmer_proof/memory.rs'))
+    native_files = {path:digest(ROOT / path) for path in paths}
+    evidence = 'release/glimmer-evidence.json'
+    if replay_consumer is not None and evidence in native_files:
+        native_files[evidence] = hashlib.sha256(subprocess.check_output(
+            ['git', 'show', f'{source}:{evidence}'], cwd=ROOT)).hexdigest()
     return dict(schema='glimmer-native-training-plan-v1', request=request, source=identity, proof=proof,
                 caller=caller(route), runner=runner, model=model, staged_model=staged,
                 reference_files=files, policy=policy,
-                native_files={path:digest(ROOT / path) for path in paths}, draw=draw, **extra)
+                native_files=native_files, draw=draw, **extra)
 
 
 def metadata(argv, cwd, env, policy, work, label):
@@ -312,6 +328,8 @@ def audit_groups(doc, out, job_id, steps):
     if not isinstance(steps, list) or len(steps) != 2:
         raise ValueError('two committed current-policy updates required')
     previous, total, seen = None, 0, set()
+    grant = None
+    commits = []
     draw = doc['draw']
     staged = doc.get('staged_grpo')
     baseline = None
@@ -343,6 +361,12 @@ def audit_groups(doc, out, job_id, steps):
             bridge.validate_job_and_scope(job, receipt, rollout, witness, draw, job_id,
                                           bridge.witness_scope_digest(directory/'witnesses.json'),
                                           'sha256:' + files['witnesses.json']['sha256'])
+            binding = {key: tagged(receipt[key]) for key in (
+                'job_digest', 'permission_digest', 'dataset_manifest_digest')}
+            binding['job_sha256'] = bridge.sha(job)
+            if grant is not None and binding != grant:
+                raise ValueError('fresh draw changed job or permission scope')
+            grant = binding
             if staged:
                 baseline = audit_preflight(staged, step['preflight'][ordinal-1], directory.name, 'sampler', baseline)
                 bridge.validate_load_observation(receipt, witness, draw)
@@ -363,8 +387,11 @@ def audit_groups(doc, out, job_id, steps):
                 raise ValueError('wrong draw process, group, receipt, device or policy')
         if step['draws'] != total or step['flat'] != total - index - 1:
             raise ValueError('incomplete draw progress')
+        commits.append(dict(policy_version='base' if index == 0 else 'base-step-1', policy_adapter=previous,
+                            adapter=step['adapter'], checkpoint=step['checkpoint'], bundles=step['bundles']))
         previous = step['adapter']
-    return dict(updates=2, draws=total, flat_groups=total-2, adapter=previous, checkpoint=steps[-1]['checkpoint'])
+    return dict(updates=2, draws=total, flat_groups=total-2, adapter=previous, checkpoint=steps[-1]['checkpoint'],
+                grant=grant, commits=commits)
 
 
 def matrix_failures(reference, expected, data):
@@ -600,7 +627,17 @@ def execute(doc):
     # Never upload file names, command lines, draw grants, prompts, transcripts,
     # weights, generated tensors or child stdout/stderr. Publish only a constructed
     # digest/status projection of evidence validated in the receiver's directory.
-    receipt = dict(schema='glimmer-native-training-receipt-v1',accepted=True,run_id=run,run_attempt=attempt,
+    # Copy only the verified device claim and admission status. Never serialize
+    # command arguments, paths, raw samples or a child-controlled metadata object.
+    claim = supervision['device_claim']
+    device = {'post_execution_verified':claim['post_execution_verified']}
+    if backend == 'mlx':
+        device.update(protocol=claim['protocol'], borrowed=claim['borrowed'])
+    else:
+        device.update(device_uuid=claim['device_uuid'], physical_index=claim['physical_index'],
+                      lease_released=claim['lease_released'])
+    receipt = dict(schema='glimmer-native-training-receipt-v2',accepted=True,run_id=run,run_attempt=attempt,
+                   device_claim=device, admission_policy_sha256=supervision['process']['admission']['policySha256'],
                    source=doc['source'],plan_sha256=bridge.sha(doc),request=request,proof=proof['fqn'],
                    execution=executed,executable_sha256=binary_sha,draw_sha256=context.get('executable_sha256'),
                    reference_receipt_sha256=expected,evidence_sha256=digest(work/'evidence.json'),

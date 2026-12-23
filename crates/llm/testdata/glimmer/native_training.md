@@ -99,3 +99,39 @@ rollouts and optimizer state under the run-specific
 directory. Only a verified status and digest receipt may leave that scope.
 A failed run produces no accepted artifact. A successful qualification
 does not promote an adapter or authorize external use of training data.
+
+## Release verification
+
+The release coordinator authenticates a complete training row before adding
+it to `release/glimmer-evidence.json`. Its `training_qualifications` array
+holds one row per backend. Each row has `backend` (`mlx` or `candle-cuda`),
+the exact official BF16 training `base`, `reference_receipt_sha256` and
+`proofs`. Each of `numerical`, `supervised` and `grpo` in `proofs` identifies
+a separate successful Actions artifact by `source_sha`, `run_id`,
+`run_attempt`, `artifact_id`, `artifact_sha256` and `receipt_sha256`.
+
+All three runs use the same source per backend. The producing checkout
+already contains the authenticated standalone BF16 base and adapted
+serving evidence. The release verifier reconstructs plans using that
+commit's inventory and exact public DevWorks checkout. Only data may
+change after the proof within the sealed source closure. The v2 status
+receipt binds the checked device claim, admission policy and the original
+reference. Live GRPO adds the job and local permission digests, distinct
+bundle digests and both committed policy transitions. The native receiver
+checks all raw data in place. The release verifier rechecks the independent
+arithmetic archive, then authenticates each native status through the
+successful pinned workflow, job, archive and receipt.
+
+Run the candidate check on a clean checkout with Actions read access.
+
+```sh
+python3 -I scripts/release/glimmer_qualification.py --expected-sha "$(git rev-parse HEAD)" --candidate-evidence "$PROPOSED_EVIDENCE"
+```
+
+Commit only the bytes matching the returned SHA-256. Serving-only
+candidates can omit training rows. The online Glimmer release and
+promotion checks require both complete trainer rows and all serving and
+memory evidence. The clean tag consumer checks trainer eligibility and
+calls both public APIs with zero steps before loading its serving model.
+It requires the expected invalid-job response without invoking either
+permission lookup or sampling. This check does not authorize a pilot.

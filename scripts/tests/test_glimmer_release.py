@@ -13,7 +13,7 @@ from unittest.mock import patch
 import zipfile
 
 from scripts.ci import glimmer_source_closure as closure
-from scripts.release import cut_release
+from scripts.release import cut_release, glimmer_training as training
 from scripts.release import glimmer_qualification as gate, glimmer_release as release
 from scripts.release import qwen4_runtime_consumer as controller
 
@@ -22,6 +22,13 @@ SHA = "a" * 40
 TAG = "runtime-2026.12.2"
 LINK = dict(run_id=31, run_attempt=2, source_sha=SHA, artifact_id=41, artifact_sha256="f" * 64,
             receipt_sha256="d" * 64)
+
+
+def trainer(backend):
+    offset = 200 if backend == "mlx" else 210
+    return dict(backend=backend, base=training.contract.contract()["base"], reference_receipt_sha256="c"*64,
+                proofs={mode: dict(LINK, artifact_id=i, run_id=i+50)
+                        for i, mode in enumerate(sorted(training.MODES), offset)})
 
 
 def row(backend, key, adapter=None, draft=None, mode=None):
@@ -182,15 +189,22 @@ class GlimmerReleaseTests(unittest.TestCase):
             (r["build"].endswith("_q8") and not r["adapter_digest"]) or
             (r["build"] == "int4" and r["mode"] == "w4a8-q4kv" and r["adapter_digest"]))]
         self.assertEqual(len(consumers), 4)
-        def verify(entries):
-            return gate.validate(self.document | {"qualifications": entries}, self.builds, self.assistants, online=True)
-        with patch.object(gate, "check_revision") as check, patch.object(gate, "native_receipt") as native, \
+        trainers = [trainer(backend) for backend in gate.DEVICES]
+        def verify(entries, evidence=trainers):
+            return gate.validate(self.document | {"qualifications": entries, "training_qualifications": evidence},
+                                 self.builds, self.assistants, online=True)
+        with patch.object(training, "replay") as replay, patch.object(gate, "check_revision") as check, \
+                patch.object(gate, "native_receipt") as native, \
                 patch.object(gate, "memory_receipt") as memory, patch.object(gate, "combination_receipt") as paired:
             for subset in [consumers] + [rows[:i] + rows[i+1:] for i in range(len(rows))]:
                 with self.assertRaisesRegex(ValueError, "unqualified"):
                     verify(subset)
+            for subset in ([], trainers[:1], trainers[1:]):
+                with self.assertRaisesRegex(ValueError, "unqualified"):
+                    verify(rows, subset)
             check.assert_not_called()
             self.assertEqual(set(verify(rows)), identities)
+            self.assertEqual(replay.call_args.args[0].keys(), gate.DEVICES.keys())
             check.assert_called_once_with(SHA)
             self.assertEqual((native.call_count, memory.call_count, paired.call_count), (14, 28, 56))
             memory.side_effect = ValueError("wrong anchors")
@@ -528,12 +542,15 @@ class GlimmerReleaseTests(unittest.TestCase):
                     load.update(projection=dict(kind="mlx_q8", count=313, params=18_179_719_168, resident_bytes=20_452_184_064),
                                 retained=dict(kind="dense", count=104, params=8_328_839_168, resident_bytes=16_657_678_336))
                 model = dict(passed=True, pid=43, provider=build["provider"], backend=backend, family="muse_glimmer", load=load,
+                             training=dict(base=training.contract.contract()["base"], supervised="invalid_steps", grpo="invalid_steps"),
                              source=build["source"], mode=build["mode"],
                              build=build["build"], adapter=loaded, tokenizer_sha256=rows["tokenizer.json"]["sha256"],
                              template_sha256=rows["chat_template.jinja"]["sha256"], call=turn(device, True),
                              continuation=turn(device, False), settings=dict(reasoning_effort="low", sampling="greedy",
                                                                          speculative="off", max_new_tokens=2048, prefix_cache_bytes=1 << 30))
                 release.verify_model_receipt(model, build, hw)
+                with self.assertRaises(ValueError):
+                    release.verify_model_receipt(dict(model, training=None), build, hw)
                 if build["build"] == "candle_q8":
                     with self.assertRaises(ValueError):
                         release.verify_model_receipt(model | {"mode": "native-bf16kv"},

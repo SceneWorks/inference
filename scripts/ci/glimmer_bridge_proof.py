@@ -297,11 +297,20 @@ def mlx_native_binding(root, devworks):
 
 def plan(profile, request, expected, devworks, root=ROOT):
     source = validate_request(profile, request, expected, root)
+    require_ancestor(devworks, request['devworks_sha'], DEVWORKS_BRANCH)
+    return consumer_plan(profile, request, source, devworks, root)
+
+
+def consumer_plan(profile, request, source, devworks, root):
+    """Reconstruct compiler inputs from exact, independently authenticated Git objects.
+
+    Live dispatch also requires both active branches above. Historical release
+    replay resolves the original commit itself, even after feature retirement.
+    """
     dev_source = identity(devworks, request['devworks_sha'])
     origin = git(devworks, 'remote', 'get-url', 'origin')
     if origin.removesuffix('.git').lower() != DEVWORKS_URL.lower():
         raise ValueError('bridge consumer must be the public SceneWorks/DevWorks repository')
-    require_ancestor(devworks, request['devworks_sha'], DEVWORKS_BRANCH)
     files = locked_runtime(devworks, request['runtime_sha'])
     manifest = json.loads((root / MANIFEST).read_bytes())
     model = pinned_build(manifest)
@@ -440,6 +449,11 @@ def validate_load_observation(receipt, witnesses, document):
         raise ValueError('MLX bridge lacks actual sequential layer materialization/drains and staged vision readback')
 
 
+def draw_job(frozen, run_id, scope_digest, producer):
+    return dict(frozen, job_id=f'glimmer-{run_id}', dataset_digest=scope_digest,
+                producer_revision=producer, max_seq_len=4096)
+
+
 def validate_job_and_scope(job, receipt, rollout, witnesses, document, run_id, scope_digest, witness_digest):
     frozen = json.loads((ROOT / CANDIDATE_JOB).read_bytes())
     producer = 'sha256:' + document['consumer_files']['crates/devworks-engine/examples/glimmer_bridge/capture.rs']
@@ -454,8 +468,7 @@ def validate_job_and_scope(job, receipt, rollout, witnesses, document, run_id, s
             or receipt['witness_digest'] != witness_digest
             or rollout['producer_revision'] != producer):
         raise ValueError('capture provenance or dataset scope differs from this exact authorized disposable producer')
-    expected_job = dict(frozen, job_id=f'glimmer-{run_id}', dataset_digest=scope_digest,
-                        producer_revision=producer, max_seq_len=4096)
+    expected_job = draw_job(frozen, run_id, scope_digest, producer)
     if (job != expected_job or job['template'] != policy['template']
             or rollout['schema_version'] != 'devworks.rollout_interchange.v1'
             or rollout['dataset_manifest_digest'] != scope_digest):
