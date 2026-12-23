@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_w4a8_components as components
+from scripts.ci import glimmer_nvfp4_components as nvfp4_components
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
 from scripts.ci import model_inference_proofs as native
@@ -99,20 +100,29 @@ def check_placement(request, policy):
         raise ValueError('the 56 GiB MLX policy requires a resident Q8 or INT4 decoder and vision tower')
 
 
+def component_controller(request):
+    if components.selected(request):
+        return components
+    if nvfp4_components.selected(request):
+        return nvfp4_components
+    return None
+
+
 def exact_request(request, source):
     if (not isinstance(request, dict) or set(request) != FIELDS or request['selection'] != SELECTION
             or not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source)
             or request['source_sha'] != source or request['download_missing'] is not True
             or not isinstance(request['backend'], str) or request['backend'] not in RUNNERS
-            or not isinstance(request['policy'], str) or request['policy'] not in (POLICIES | components.POLICIES)
+            or not isinstance(request['policy'], str) or request['policy'] not in (POLICIES | components.POLICIES | nvfp4_components.POLICIES)
             or not isinstance(request['build'], str) or request['build'] not in formats.MODES
             or not isinstance(request['mode'], str) or request['mode'] not in formats.MODES[request['build']]
             or request['layer_residency'] not in ('resident', 'sequential') or request['offload_policy'] not in ('resident', 'sequential')):
         raise ValueError('expected exact native packed Glimmer selection, source, backend, build, mode and policy')
     proof, = [row for row in registry() if row['backend'] == request['backend']]
-    policy = (POLICIES | components.POLICIES)[request['policy']]
-    if components.selected(request):
-        components.validate_request(request)
+    policy = (POLICIES | components.POLICIES | nvfp4_components.POLICIES)[request['policy']]
+    controller = component_controller(request)
+    if controller is not None:
+        controller.validate_request(request)
     if (request['build'] not in proof['builds']
             or policy['backend'] != native.POLICY_BACKENDS[request['backend']]):
         raise ValueError('wrong native Glimmer build or resource policy for backend')
@@ -185,8 +195,9 @@ def plan_for_source(request, source):
              proof['source'], 'crates/llm/test-support/glimmer_quant_native.rs',
              'crates/llm/test-support/glimmer_reference.rs', 'scripts/ci/model-input-readers.json',
              'scripts/ci/model_proof_inputs.py', 'rust-toolchain.toml', 'Cargo.lock')
-    if components.selected(request):
-        paths += components.SOURCES
+    controller = component_controller(request)
+    if controller is not None:
+        paths += controller.SOURCES
     return dict(schema=SCHEMA, source=source, request=request, proof=proof, model=model, policy=policy,
                 staged_model=snapshots.staged_model(request['build']),
                 runner=runner_for(request), reference_files=reference_files,
@@ -275,7 +286,7 @@ def verify_runtime(document, observed, generation):
 
 
 def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha):
-    if components.selected(document['request']):
+    if component_controller(document['request']) is not None:
         raise ValueError('component diagnostics cannot qualify a native proof')
     value = artifact.read_json(output / 'native.json')
     expected = dict(schema='glimmer-quant-native-child-v1', request=document['request'], source=document['source'],
@@ -446,7 +457,8 @@ def execute(document):
     root = Path(os.environ['RUNNER_TEMP'])
     work = native.owned_output(root / f'glimmer-quant-native-work-{run}-{attempt}', root)
     out = native.owned_output(root / f'glimmer-quant-native-{run}-{attempt}', root)
-    diagnostic = components.selected(request)
+    controller = component_controller(request)
+    diagnostic = controller is not None
     child = (work if diagnostic else out) / 'rows'
     child.mkdir()
     quant_root, bf16_root = work / 'quant-reference', work / 'bf16-reference'
@@ -507,8 +519,8 @@ def execute(document):
         if diagnostic:
             runtime = artifact.read_json(child / 'runtime.json')
             verify_identity(document, runtime)
-            components.verify_scratch(child)
-            command = [sys.executable, '-I', str(ROOT / components.SCRIPT), str(plan_path), str(snapshot),
+            controller.verify_scratch(child)
+            command = [sys.executable, '-I', str(ROOT / controller.SCRIPT), str(plan_path), str(snapshot),
                        str(quant_root), str(child), str(work / 'comparison.json')]
             env = offline_environment()
             for key in ('HF_TOKEN_PATH', 'HF_HOME', 'HF_MODULES_CACHE', 'HF_HUB_CACHE',
@@ -519,19 +531,22 @@ def execute(document):
             independent = guarded(command, backend, load_policy(work / 'policy.json'), work, env, label='components')
             verify_supervision(document, independent, command)
             comparison = artifact.read_json(work / 'comparison.json')
-            components.verify_report(document, comparison, plan_sha, quant_root)
+            if controller is nvfp4_components:
+                controller.verify_report(document, comparison, plan_sha, quant_root, child)
+            else:
+                controller.verify_report(document, comparison, plan_sha, quant_root)
             oracle.verify_source_bytes(snapshot, document['staged_model'], runner_hub_cache({}).resolve())
             if (reference_binding(document, quant_root, bf16_root) != bindings
                     or plan(request, source) != document or digest(plan_path) != plan_sha):
                 raise ValueError('component diagnostic inputs or sources changed during comparison')
             write(out / 'diagnostic.json', dict(
-                schema=components.SCHEMA, accepted=False, source=document['source'], request=request,
+                schema=controller.SCHEMA, accepted=False, source=document['source'], request=request,
                 run_id=run, run_attempt=attempt, plan_sha256=plan_sha, **bindings, runtime=runtime,
                 compiled=compiled, executable_sha256=executable_sha, discovery=discovery, body_argv=argv,
                 supervision=supervision, execution=execution, input_assessment=input_assessment,
                 independent_argv=command, independent_supervision=independent, comparison=comparison))
             shutil.rmtree(child)
-            print(json.dumps(dict(accepted=False, diagnostic=components.SCHEMA, source=source, run_id=run)))
+            print(json.dumps(dict(accepted=False, diagnostic=controller.SCHEMA, source=source, run_id=run)))
             return
         result = verify_child(document, child, quant_root, bf16_root, bindings, plan_sha)
         files = {p.relative_to(out).as_posix(): digest(p) for p in sorted(out.rglob('*')) if p.is_file()}
@@ -562,7 +577,7 @@ def execute(document):
 
 
 def verify_directory(out, document, quant_root, bf16_root, run, attempt):
-    if components.selected(document['request']):
+    if component_controller(document['request']) is not None:
         raise ValueError('component diagnostics cannot qualify a native proof')
     receipt = artifact.read_json(out / 'receipt.json')
     expected = dict(schema='glimmer-quant-native-receipt-v1', accepted=True, source=document['source'], run_id=run, run_attempt=attempt,

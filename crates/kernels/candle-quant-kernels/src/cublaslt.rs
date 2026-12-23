@@ -41,6 +41,25 @@ use candle_core::{DType, Device, Result, Tensor};
 
 use crate::act_quant::{ACT_QUANT_FP8_PATH, ACT_QUANT_INT8_PATH};
 
+// The explicit Glimmer diagnostic observes the very activation packed by the
+// serving kernel. Production builds omit the hook entirely.
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+pub type ModelOptStaticWitness = fn(usize, usize, usize, f32, f32, &[u8], &[u8]) -> Result<()>;
+
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+thread_local! {
+    static MODELOPT_STATIC_WITNESS: std::cell::Cell<Option<ModelOptStaticWitness>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+pub fn modelopt_static_witness(witness: Option<ModelOptStaticWitness>) {
+    MODELOPT_STATIC_WITNESS.with(|slot| {
+        assert_ne!(slot.replace(witness).is_some(), witness.is_some());
+    });
+}
+
 /// Device allocation held by one shared cuBLASLt context, also used by native admission.
 pub const CUBLASLT_WORKSPACE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -3155,6 +3174,29 @@ mod cuda_impl {
                 cols_padded: k,
                 global_scale: input_scale,
             };
+            #[cfg(feature = "model-inference-proof")]
+            if kernel == "modelopt_nvfp4_static_pack_f32" {
+                if let Some(witness) = super::MODELOPT_STATIC_WITNESS.with(std::cell::Cell::get) {
+                    let packed = xq.packed_to_host(self)?;
+                    let scales = xq.scales_to_host(self)?;
+                    let mut row_scales = Vec::with_capacity(m * n_blocks);
+                    for r in 0..m {
+                        for block in 0..n_blocks {
+                            row_scales
+                                .push(scales[Nvfp4Tensor::scale_offset_for(r, block, sf_cols)]);
+                        }
+                    }
+                    witness(
+                        m,
+                        k,
+                        w.rows,
+                        input_scale,
+                        w.global_scale,
+                        &packed[..m * (k / 2)],
+                        &row_scales,
+                    )?;
+                }
+            }
             let y = self.matmul_nvfp4_staged(w, &xq)?;
             Ok(if m_pad != m { y.narrow(0, 0, m)? } else { y })
         }

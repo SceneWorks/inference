@@ -1225,17 +1225,32 @@ fn glimmer_packed_native_provider() {
         );
         let tower = provider.glimmer_vision.as_ref().unwrap();
         let base = tower.base();
-        let diagnostic = matches!(
+        let w4a8_diagnostic = matches!(
             proof.request["policy"].as_str(),
             Some("glimmer-w4a8-components-gpu0-v1" | "glimmer-w4a8-components-gpu1-v1")
         );
+        let nvfp4_diagnostic = matches!(
+            proof.request["policy"].as_str(),
+            Some("glimmer-nvfp4-components-gpu0-v1" | "glimmer-nvfp4-components-gpu1-v1")
+        );
+        let diagnostic = w4a8_diagnostic || nvfp4_diagnostic;
         assert!(!diagnostic || cfg!(feature = "model-inference-proof"));
         if diagnostic {
-            assert_eq!((build, mode), ("int4", "w4a8-bf16kv"));
+            assert_eq!(
+                (build, mode),
+                if nvfp4_diagnostic {
+                    ("nvfp4", "mixed-bf16kv")
+                } else {
+                    ("int4", "w4a8-bf16kv")
+                }
+            );
             assert!(!layers.is_sequential() && !vision.is_sequential());
         }
         for case in &proof.reference.cases {
-            if diagnostic && !matches!(case.name.as_str(), "short" | "image" | "tool") {
+            if w4a8_diagnostic && !matches!(case.name.as_str(), "short" | "image" | "tool") {
+                continue;
+            }
+            if nvfp4_diagnostic && case.name != "schema" {
                 continue;
             }
             let req = case.request().unwrap();
@@ -1258,7 +1273,14 @@ fn glimmer_packed_native_provider() {
                 )
             };
             #[cfg(feature = "model-inference-proof")]
-            if diagnostic {
+            if nvfp4_diagnostic {
+                assert_eq!((case.input_ids.len(), case.forced_ids.len()), (206, 9));
+                assert!(case.media.is_empty());
+                crate::models::llama::glimmer_components::run_nvfp4(&proof.output, run);
+                continue;
+            }
+            #[cfg(feature = "model-inference-proof")]
+            if w4a8_diagnostic {
                 for candidate in [false, true] {
                     crate::models::llama::glimmer_components::run(
                         &proof.output,

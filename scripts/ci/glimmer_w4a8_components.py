@@ -117,7 +117,11 @@ def verify_report(plan, report, plan_sha, quant_root):
 
 
 def compare(torch, actual, reference, case, key):
-    shape = [len(case['position_ids']), WIDTHS[key]]
+    return compare_rows(torch, actual, reference,
+                        [len(case['position_ids']), WIDTHS[key]], len(case['input_ids']) - 1)
+
+
+def compare_rows(torch, actual, reference, shape, n):
     actual, reference = (t.reshape(shape).float() for t in (actual, reference))
     diff = (actual - reference).abs()
     if not torch.isfinite(diff).all().item():
@@ -125,7 +129,6 @@ def compare(torch, actual, reference, case, key):
     wrong = (diff != 0).sum(-1)
     worst = divmod(diff.argmax().item(), shape[1])
     first = (wrong != 0).nonzero()
-    n = len(case['input_ids']) - 1
 
     def witness(row):
         col = diff[row].argmax().item()
@@ -142,23 +145,30 @@ def compare(torch, actual, reference, case, key):
                 predictor_errors=wrong[n:].tolist(), predictor_max_abs=diff[n:].amax(-1).tolist())
 
 
-def teacher(q, ref, case, quant_root):
-    """Observe returns of the unmodified teacher. Clone before in-place gates overwrite values."""
-    layers = [{}, {}]
-    weighted = [0, 0]
+def capture_teacher(q, ref, case, selected):
+    """Observe the unmodified teacher. Retain full rows only for selected layers."""
+    layers = {i: {} for i in selected}
+    weighted = dict.fromkeys(selected, 0)
+    predictors = {}
     names = {v[0]: k for k, v in PROJECTIONS.items()}
     decoder = q.QuantReference.decoder_layer.__code__
+    first = len(case['input_ids']) - 1
 
     def observe(frame, event, value):
         if event != 'return' or not frame.f_back:
             return
         code = frame.f_code
         if code == decoder:
-            layers[int(frame.f_locals['layer'].split('.')[-2])]['tap'] = value.clone()
+            i = int(frame.f_locals['layer'].split('.')[-2])
+            predictors[i] = value[first:].clone()
+            if i in layers:
+                layers[i]['tap'] = value.clone()
             return
         if frame.f_back.f_code != decoder:
             return
         i = int(frame.f_back.f_locals['layer'].split('.')[-2])
+        if i not in layers:
+            return
         rows = layers[i]
         args = frame.f_locals
         if code == q.rms.__code__:
@@ -179,54 +189,65 @@ def teacher(q, ref, case, quant_root):
         result = ref.forward(case)
     finally:
         sys.setprofile(previous)
+    if any(count != len(RMS) for count in weighted.values()):
+        raise ValueError('incomplete independent RMS capture')
+    return layers, predictors, result
+
+
+def teacher(q, ref, case, quant_root):
+    layers, _, result = capture_teacher(q, ref, case, (0, 1))
     # Same full teacher-forced rows, no native chunking in the independent equations.
     frozen = (quant_root / (case['name'] + '.tap1.primary.f32le')).read_bytes()
     if result['tap1'].tobytes() != frozen:
         raise ValueError('instrumented teacher differs from the sealed independent tap1')
-    for layer in layers:
+    for layer in layers.values():
         layer['codes'], layer['scale'] = q.per_token_int8(layer['norm'])
         if set(layer) != set(WIDTHS):
             raise ValueError('incomplete independent diagnostic capture')
-    return layers
+    return list(layers.values())
 
 
-def replay(q, ref, x, case, i):
+def replay(q, ref, x, case, i, *, w4a8=True):
     """Hold each native input fixed to separate local error from accumulated differences."""
     prefix = f'model.language_model.layers.{i}.'
     positions = q.torch.tensor(case['position_ids'], device=q.DEVICE)
     cfg = ref.text
-    angles = q.frequencies(positions, 128, cfg['layer_rope_theta'][i])
+    theta = cfg['layer_rope_theta'][i]
+    angles = q.frequencies(positions, 128, theta) if theta else None
+    window = cfg['sliding_window'] if cfg['layer_types'][i] == 'sliding_attention' else None
     heads = lambda t: t.reshape(len(positions), -1, 128)
     out = {}
     for before, after, name in RMS:
         weight = ref.weight(prefix + name + '.weight') if name else None
         eps = cfg['post_norm_eps' if after.startswith('post_') else 'rms_norm_eps']
         out[after] = q.rms(x[before] if name else heads(x[before]), eps, weight, 1)
-    out['codes'], out['scale'] = q.per_token_int8(x['norm'])
+    if w4a8:
+        out['codes'], out['scale'] = q.per_token_int8(x['norm'])
     for key, (name, before) in PROJECTIONS.items():
         out[key] = ref.linear(x[before], prefix + name)
-    out.update(q_rope=q.neox(heads(x['q_norm']) * cfg['qk_scale_factor'], angles),
-               k_rope=q.neox(heads(x['k_norm']), angles),
+    query, key = heads(x['q_norm']) * cfg['qk_scale_factor'], heads(x['k_norm'])
+    out.update(q_rope=q.neox(query, angles) if theta else query,
+               k_rope=q.neox(key, angles) if theta else key,
                attention=q.causal_attention(heads(x['q_rope']), heads(x['k_rope']), heads(x['v']),
-                                            positions, cfg['sliding_window']),
+                                            positions, window),
                o_in=x['attention'] * x['gate'].sigmoid(), residual=x['input'] + x['post_attn'],
                down_in=q.F.silu(x['mlp_gate']) * x['up'], tap=x['residual'] + x['post_ff'])
     return out
 
 
-def main(plan_path, snapshot, quant_root, scratch, report_path):
+def guarded_reference(plan_path, snapshot, scratch, policies, validate, verify, *, min_cuda_cap=None):
     from scripts.ci import glimmer_quant_native as native
 
     plan = artifact.read_json(plan_path)
     request = plan['request']
-    validate_request(request)
+    validate(request)
     source = request['source_sha']
     native.require_caller(os.environ, request, source)
     plan_sha = hashlib.sha256(canonical(plan)).hexdigest()
     if (os.name != 'nt' or sys.byteorder != 'little' or plan_sha != os.environ['GLIMMER_QUANT_NATIVE_PLAN_SHA256']
-            or plan != native.plan(request, source) or plan['policy'] != POLICIES[request['policy']]):
+            or plan != native.plan(request, source) or plan['policy'] != policies[request['policy']]):
         raise ValueError('wrong component plan, policy or platform')
-    verify_scratch(scratch)
+    verify(scratch)
     from scripts.ci import glimmer_quant_reference_model as q
     torch = q.torch
     if (torch.__version__ != '2.11.0+cu130' or torch.cuda.device_count() != 1
@@ -238,12 +259,24 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
     policy = plan['policy']
     if uuid != policy['cudaDeviceUuid'] or uuid != os.environ['CUDA_VISIBLE_DEVICES']:
         raise ValueError('wrong actual GPU')
+    if min_cuda_cap is not None and tuple(torch.cuda.get_device_capability(q.DEVICE)) < min_cuda_cap:
+        raise ValueError('unsupported CUDA capability for component diagnostic')
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     torch.use_deterministic_algorithms(True)
     torch.cuda.set_per_process_memory_fraction(policy['childGpuCapBytes'] / info.total_memory, q.DEVICE)
     torch.cuda.reset_peak_memory_stats(q.DEVICE)
-    cfg, weights, scalars, _, _ = q.checkpoint(snapshot, plan['model'], None, source)
+    checkpoint = q.checkpoint(snapshot, plan['model'], None, source)
+    return plan, plan_sha, q, uuid, checkpoint
+
+
+def main(plan_path, snapshot, quant_root, scratch, report_path):
+    plan, plan_sha, q, uuid, checkpoint = guarded_reference(
+        plan_path, snapshot, scratch, POLICIES, validate_request, verify_scratch,
+    )
+    request = plan['request']
+    torch = q.torch
+    cfg, weights, scalars, _, _ = checkpoint
     cfg['text_config']['layer_types'] = cfg['text_config']['layer_types'][:2]
     ref = q.QuantReference(cfg, weights, torch.bfloat16, 'int4', request['mode'], scalars)
     results = {}

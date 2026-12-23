@@ -25,6 +25,7 @@ jobs:
     outputs:
       runner: ${{ steps.plan.outputs.runner }}
       components: ${{ steps.plan.outputs.components }}
+      nvfp4_components: ${{ steps.plan.outputs.nvfp4_components }}
       sha256: ${{ steps.plan.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
@@ -53,6 +54,7 @@ jobs:
           canonical = (json.dumps(plan, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               print('components=' + str('scripts/ci/glimmer_w4a8_components.py' in plan['native_files']).lower(), file=output)
+              print('nvfp4_components=' + str('scripts/ci/glimmer_nvfp4_components.py' in plan['native_files']).lower(), file=output)
               print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
               print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
           PYTHON
@@ -162,10 +164,19 @@ jobs:
           )
           "%PYTHON%" -I scripts\ci\glimmer_quant_native.py --execute --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
       - name: Publish only the component diagnostic
-        if: needs.plan.outputs.components == 'true'
+        if: needs.plan.outputs.components == 'true' && needs.plan.outputs.nvfp4_components == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-w4a8-components-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/glimmer-quant-native-${{ github.run_id }}-${{ github.run_attempt }}/plan.json
+            ${{ runner.temp }}/glimmer-quant-native-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic.json
+          if-no-files-found: error
+      - name: Publish only the NVFP4 component diagnostic
+        if: needs.plan.outputs.components == 'true' && needs.plan.outputs.nvfp4_components == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-nvfp4-components-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/glimmer-quant-native-${{ github.run_id }}-${{ github.run_attempt }}/plan.json
             ${{ runner.temp }}/glimmer-quant-native-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic.json
