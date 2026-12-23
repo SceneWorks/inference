@@ -40,7 +40,7 @@ type PermissionLookup = dyn Fn(&str, &str) -> Result<Option<DataPermissionBindin
 /// The lookup receives the validated dataset digest and canonical bundle digest (both
 /// `sha256:<hex>`). It must consult the control plane's independently authorized record
 /// for that exact pair. A missing record, failure, or differing permission binding denies
-/// ingestion. This is runtime configuration, so it cannot be deserialized from a rollout.
+/// ingestion. This is runtime configuration, so it cannot be deserialized from a rollout or supervised bundle.
 #[derive(Clone)]
 pub struct TrustedRolloutPermissionAuthority {
     lookup: Arc<PermissionLookup>,
@@ -65,25 +65,26 @@ impl TrustedRolloutPermissionAuthority {
         }
     }
 
-    fn verify(
+    pub(super) fn verify(
         &self,
-        bundle: &ValidatedRolloutBundle,
+        manifest_digest: &str,
+        bundle_digest: &str,
         declared: &DataPermissionBinding,
     ) -> Result<(), TrainingContractError> {
         let denied = |reason: &str| TrainingContractError::PermissionDenied {
             reason: reason.to_string(),
         };
-        let trusted = (self.lookup)(&bundle.dataset_manifest_digest, &bundle.bundle_digest)
-            .map_err(|_| denied("trusted rollout permission lookup failed"))?
-            .ok_or_else(|| denied("no trusted permission record for this rollout bundle"))?;
+        let trusted = (self.lookup)(manifest_digest, bundle_digest)
+            .map_err(|_| denied("trusted training permission lookup failed"))?
+            .ok_or_else(|| denied("no trusted permission record for this bundle"))?;
         trusted
             .validate()
-            .map_err(|_| denied("trusted rollout permission record denies training"))?;
+            .map_err(|_| denied("trusted training permission record denies training"))?;
         if trusted.destination != TrainingDestinationKind::LocalNativeTraining
             || trusted.canonical()? != declared.canonical()?
         {
             return Err(denied(
-                "rollout permissions differ from the trusted local training record",
+                "permissions differ from the trusted local training record",
             ));
         }
         Ok(())
@@ -424,7 +425,11 @@ pub fn validate_grpo_job_and_bundle(
 ) -> Result<(ValidatedRolloutBundle, GrpoGroupEligibility), TrainingContractError> {
     let (validated, eligibility) =
         validate_grpo_job_and_bundle_structure(job, bundle, expected_policy)?;
-    permission_authority.verify(&validated, &bundle.permissions)?;
+    permission_authority.verify(
+        &validated.dataset_manifest_digest,
+        &validated.bundle_digest,
+        &bundle.permissions,
+    )?;
     Ok((validated, eligibility))
 }
 
