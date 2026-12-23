@@ -1,0 +1,336 @@
+//! Glimmer's ViT works on one independent temporal pair at a time. Keep the
+//! published window order through every block (including global attention)
+//! then invert it before pooling and pixel shuffle.
+use crate::primitives::{
+    attention::sdpa_gqa_f32,
+    nn::{gelu_erf, layer_norm, linear, rms_norm_unscaled},
+    rope::apply_rope,
+    AttnMask, Weights,
+};
+use crate::{Error, Result};
+use candle_core::{DType, Device, Tensor};
+use core_llm::glimmer::{self as g, Grid};
+
+pub(crate) fn is_vision(name: &str) -> bool {
+    name.starts_with("model.vision_tower.")
+        || name.starts_with("model.vision_adapter.")
+        || name == "model.vision_projection.weight"
+}
+
+struct Affine {
+    w: Tensor,
+    b: Option<Tensor>,
+}
+
+impl Affine {
+    fn load(w: &Weights, key: &str, bias: bool) -> Result<Self> {
+        Ok(Self {
+            w: w.require(&format!("{key}.weight"))?.clone(),
+            b: bias
+                .then(|| w.require(&format!("{key}.bias")).cloned())
+                .transpose()?,
+        })
+    }
+    fn project(&self, x: &Tensor) -> Result<Tensor> {
+        linear(x, &self.w, self.b.as_ref())
+    }
+    fn norm(&self, x: &Tensor) -> Result<Tensor> {
+        layer_norm(
+            x,
+            &self.w,
+            self.b.as_ref().expect("affine norm loaded with bias"),
+            g::VISION_NORM_EPS,
+        )
+    }
+}
+
+struct Block {
+    q: Affine,
+    k: Affine,
+    v: Affine,
+    out: Affine,
+    norm1: Affine,
+    norm2: Affine,
+    fc1: Affine,
+    fc2: Affine,
+    global: bool,
+}
+
+impl Block {
+    fn load(w: &Weights, index: usize, global: bool) -> Result<Self> {
+        let load = |suffix: &str| {
+            Affine::load(
+                w,
+                &format!("model.vision_tower.layers.{index}.{suffix}"),
+                true,
+            )
+        };
+        Ok(Self {
+            q: load("attn.q_proj")?,
+            k: load("attn.k_proj")?,
+            v: load("attn.v_proj")?,
+            out: load("attn.proj")?,
+            norm1: load("norm1")?,
+            norm2: load("norm2")?,
+            fc1: load("mlp.fc1")?,
+            fc2: load("mlp.fc2")?,
+            global,
+        })
+    }
+
+    fn forward(&self, x: &Tensor, layout: &Layout, heads: usize) -> Result<Tensor> {
+        let (n, width) = x.dims2()?;
+        let d = width / heads;
+        let z = self.norm1.norm(x)?;
+        let project = |p: &Affine, rotate: bool| -> Result<Tensor> {
+            let y = p.project(&z)?.reshape((1, n, heads, d))?;
+            let y = if rotate {
+                apply_rope(&y.to_dtype(DType::F32)?, &layout.cos, &layout.sin, false)?
+                    .to_dtype(y.dtype())?
+            } else {
+                y
+            };
+            Ok(y.transpose(1, 2)?.contiguous()?)
+        };
+        let (q, k, v) = (
+            project(&self.q, true)?,
+            project(&self.k, true)?,
+            project(&self.v, false)?,
+        );
+        let attend = |start: usize, len: usize| -> Result<Tensor> {
+            sdpa_gqa_f32(
+                &q.narrow(2, start, len)?,
+                &k.narrow(2, start, len)?,
+                &v.narrow(2, start, len)?,
+                (d as f32).powf(-0.5),
+                AttnMask::None,
+            )
+        };
+        let y = if self.global || layout.windows.len() == 1 {
+            attend(0, n)?
+        } else {
+            let mut offset = 0;
+            let mut blocks = Vec::with_capacity(layout.windows.len());
+            for &len in &layout.windows {
+                crate::decode::cancel::check_canceled()?;
+                blocks.push(attend(offset, len)?);
+                offset += len;
+            }
+            Tensor::cat(&blocks, 2)?
+        };
+        let y = y.transpose(1, 2)?.contiguous()?.reshape((n, width))?;
+        let residual = (x + self.out.project(&y)?)?;
+        let ff = self.fc1.project(&self.norm2.norm(&residual)?)?;
+        Ok((&residual + self.fc2.project(&gelu_erf(&ff)?)?)?)
+    }
+}
+
+struct Layout {
+    order: Tensor,
+    inverse: Tensor,
+    windows: Vec<usize>,
+    cos: Tensor,
+    sin: Tensor,
+}
+impl Layout {
+    fn new(grid: Grid, d: usize, device: &Device) -> Result<Self> {
+        let n = grid.height * grid.width;
+        let mut order = Vec::with_capacity(n);
+        let mut inverse = vec![0u32; n];
+        let mut windows = Vec::new();
+        for window in grid.windows() {
+            windows.push(window.len());
+            for pos in window {
+                inverse[pos] = order.len() as u32;
+                order.push(pos as u32);
+            }
+        }
+        let inv: Vec<_> = (0..d / 4)
+            .map(|i| (g::VISION_ROPE_THETA as f32).powf(-(i as f32) / (d / 4) as f32))
+            .collect();
+        let mut angles = Vec::with_capacity(n * d / 2);
+        for &pos in &order {
+            for axis in [pos as usize % grid.width, pos as usize / grid.width] {
+                angles.extend(inv.iter().map(|freq| (axis + 1) as f32 * freq));
+            }
+        }
+        let angles = Tensor::from_vec(angles, (1, n, d / 2), device)?;
+        let full = Tensor::cat(&[&angles, &angles], 2)?;
+        Ok(Self {
+            order: Tensor::from_vec(order, n, device)?,
+            inverse: Tensor::from_vec(inverse, n, device)?,
+            windows,
+            cos: full.cos()?,
+            sin: full.sin()?,
+        })
+    }
+}
+
+pub(crate) struct Vision {
+    patch: Affine,
+    table: Tensor,
+    pre: Affine,
+    post: Affine,
+    blocks: Vec<Block>,
+    heads: usize,
+    fc1: Affine,
+    fc2: Affine,
+    projection: Affine,
+}
+
+impl Vision {
+    pub(crate) fn load(w: &Weights, cfg: g::Config) -> Result<Self> {
+        let global = (0..g::VISION_LAYERS)
+            .map(|i| matches!(cfg.vision_attention(i), Ok(g::Attention::Global)))
+            .collect::<Vec<_>>();
+        Self::from_weights(w, g::VISION_HEADS, &global)
+    }
+
+    pub(crate) fn from_weights(w: &Weights, heads: usize, global: &[bool]) -> Result<Self> {
+        let table = w
+            .require("model.vision_tower.patch_embedder.position_embedding_table.weight")?
+            .clone();
+        let (_, width) = table.dims2()?;
+        if heads == 0 || width % (4 * heads) != 0 {
+            return Err(Error::Config("Glimmer vision invalid head geometry".into()));
+        }
+        Ok(Self {
+            patch: Affine::load(
+                w,
+                "model.vision_tower.patch_embedder.patch_embedding",
+                false,
+            )?,
+            table,
+            pre: Affine::load(w, "model.vision_tower.ln_pre", true)?,
+            post: Affine::load(w, "model.vision_tower.ln_post", true)?,
+            blocks: global
+                .iter()
+                .enumerate()
+                .map(|(i, &global)| Block::load(w, i, global))
+                .collect::<Result<_>>()?,
+            heads,
+            fc1: Affine::load(w, "model.vision_adapter.fc1", false)?,
+            fc2: Affine::load(w, "model.vision_adapter.fc2", false)?,
+            projection: Affine::load(w, "model.vision_projection", false)?,
+        })
+    }
+
+    fn positions(&self, grid: Grid) -> Result<Tensor> {
+        let n = grid.height * grid.width;
+        let device = self.table.device();
+        let mut indices = Vec::with_capacity(4 * n);
+        let mut weights = Vec::with_capacity(4 * n);
+        for (index, weight) in grid.positions().flatten() {
+            indices.push(index as u32);
+            weights.push(weight);
+        }
+        let index = Tensor::from_vec(indices, 4 * n, device)?;
+        let weight = Tensor::from_vec(weights, (n, 4, 1), device)?;
+        let rows = self
+            .table
+            .to_dtype(DType::F32)?
+            .index_select(&index, 0)?
+            .reshape((n, 4, ()))?;
+        Ok(rows
+            .broadcast_mul(&weight)?
+            .sum(1)?
+            .to_dtype(self.table.dtype())?)
+    }
+
+    pub(crate) fn encode(&self, media: &g::Media<'_>) -> core_llm::Result<Tensor> {
+        let rows = media.patches()?;
+        let device = self.table.device();
+        let grid = media.grid;
+        let encode = || -> Result<Tensor> {
+            let x = Tensor::from_vec(rows.values, (rows.rows, rows.features), device)?
+                .to_dtype(self.table.dtype())?;
+            let z = (self.patch.project(&x)? + self.positions(grid)?)?;
+            let layout = Layout::new(grid, z.dim(1)? / self.heads, device)?;
+            let mut h = self.pre.norm(&z)?.index_select(&layout.order, 0)?;
+            for block in &self.blocks {
+                crate::decode::cancel::check_canceled()?;
+                h = block.forward(&h, &layout, self.heads)?;
+            }
+            let h = self.post.norm(&h.index_select(&layout.inverse, 0)?)?;
+            let shuffled = downsample(&h, grid)?;
+            let adapter = gelu_erf(
+                &self
+                    .fc2
+                    .project(&gelu_erf(&self.fc1.project(&shuffled)?)?)?,
+            )?;
+            rms_norm_unscaled(&self.projection.project(&adapter)?, g::RMS_NORM_EPS)
+        };
+        encode().map_err(crate::error::to_core)
+    }
+}
+
+fn downsample(x: &Tensor, grid: Grid) -> Result<Tensor> {
+    let (mut h, mut w) = (grid.height, grid.width);
+    let width = x.dim(1)?;
+    let mut y = x.clone();
+    if grid.video {
+        h /= 2;
+        w /= 2;
+        y = y
+            .to_dtype(DType::F32)?
+            .reshape((h, 2, w, 2, width))?
+            .mean((1, 3))?
+            .to_dtype(x.dtype())?;
+    }
+    Ok(y.reshape((h / 2, 2, w / 2, 2, width))?
+        .permute((0, 2, 4, 1, 3))?
+        .contiguous()?
+        .reshape((grid.tokens(), 4 * width))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn glimmer_row_order_and_temporal_pool_before_shuffle() {
+        let grid = Grid {
+            height: 4,
+            width: 8,
+            video: true,
+        };
+        let x = Tensor::arange(0f32, 32f32, &Device::Cpu)
+            .unwrap()
+            .reshape((32, 1))
+            .unwrap();
+        assert_eq!(
+            downsample(&x, grid).unwrap().to_vec2::<f32>().unwrap(),
+            vec![vec![4.5, 6.5, 20.5, 22.5], vec![8.5, 10.5, 24.5, 26.5]]
+        );
+        // Channel precedes the four spatial subpixels in the flattened adapter input.
+        let two = Tensor::arange(0f32, 8f32, &Device::Cpu)
+            .unwrap()
+            .reshape((4, 2))
+            .unwrap();
+        let image = Grid {
+            height: 2,
+            width: 2,
+            video: false,
+        };
+        assert_eq!(
+            downsample(&two, image).unwrap().to_vec2::<f32>().unwrap(),
+            vec![vec![0., 2., 4., 6., 1., 3., 5., 7.]]
+        );
+        let grid = Grid {
+            height: 36,
+            width: 34,
+            video: false,
+        };
+        let layout = Layout::new(grid, 96, &Device::Cpu).unwrap();
+        assert_eq!(layout.windows, vec![1024, 64, 128, 8]);
+        let x = Tensor::arange(0u32, 1224u32, &Device::Cpu).unwrap();
+        let roundtrip = x
+            .index_select(&layout.order, 0)
+            .unwrap()
+            .index_select(&layout.inverse, 0)
+            .unwrap();
+        assert_eq!(
+            roundtrip.to_vec1::<u32>().unwrap(),
+            x.to_vec1::<u32>().unwrap()
+        );
+    }
+}

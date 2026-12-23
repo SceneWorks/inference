@@ -10,6 +10,7 @@ pub mod deepstack;
 pub mod gemma4_assistant;
 pub mod gemma4_mm;
 pub mod gemma4_vision;
+pub(crate) mod glimmer_vision;
 pub mod llama;
 pub mod qwen25_vision;
 pub mod qwen35;

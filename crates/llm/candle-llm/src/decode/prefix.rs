@@ -86,7 +86,7 @@ impl PrefixEntry {
                 .iter()
                 .flatten()
                 .map(|(k, _)| k.dims()[SEQ_AXIS])
-                .next()
+                .max()
                 .unwrap_or(0),
             PrefixEntry::Hybrid { state, .. } => state.len(),
         }
@@ -246,9 +246,16 @@ fn restore_kv(cache: &mut dyn KvCache, entry: &PrefixEntry, len: usize) -> Resul
             cache.offset()
         )));
     }
+    let end = entry.positions();
     for (layer, kv) in layers.iter().enumerate() {
         if let Some((k, v)) = kv {
-            let (k, v) = if k.dims()[SEQ_AXIS] == len {
+            let first = end - k.dims()[SEQ_AXIS];
+            if first > 0 && len != end {
+                return Err(Error::Msg(
+                    "windowed KV restores only its exact boundary".into(),
+                ));
+            }
+            let (k, v) = if k.dims()[SEQ_AXIS] + first == len {
                 (k.clone(), v.clone())
             } else {
                 (
@@ -256,7 +263,7 @@ fn restore_kv(cache: &mut dyn KvCache, entry: &PrefixEntry, len: usize) -> Resul
                     v.narrow(SEQ_AXIS, 0, len)?.contiguous()?,
                 )
             };
-            cache.update(layer, &k, &v)?;
+            cache.restore_layer(layer, first, &k, &v)?;
         }
     }
     Ok(())
@@ -266,10 +273,15 @@ impl PrefixSnapshot for StepKvCache {
     const REUSE: PrefixReuse = PrefixReuse::AnyPrefix;
 
     fn snapshot(&self, len: usize) -> Result<PrefixEntry> {
+        if self.block().is_some() && len != self.positions() {
+            return Err(Error::Msg(
+                "windowed KV snapshots only its exact boundary".into(),
+            ));
+        }
         (0..KvCache::num_layers(self))
             .map(|layer| {
                 self.layer_kv(layer)?
-                    .map(|(k, v)| copy_kv(&k, &v, len))
+                    .map(|(k, v)| copy_kv(&k, &v, len.min(k.dims()[SEQ_AXIS])))
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()
@@ -292,10 +304,15 @@ impl PrefixSnapshot for ContiguousKvCache {
     const REUSE: PrefixReuse = PrefixReuse::AnyPrefix;
 
     fn snapshot(&self, len: usize) -> Result<PrefixEntry> {
+        if self.block().is_some() && len != self.positions() {
+            return Err(Error::Msg(
+                "windowed KV snapshots only its exact boundary".into(),
+            ));
+        }
         (0..self.num_layers())
             .map(|layer| {
                 self.peek(layer)
-                    .map(|(k, v)| copy_kv(k, v, len))
+                    .map(|(k, v)| copy_kv(k, v, len.min(k.dims()[SEQ_AXIS])))
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()
@@ -1267,7 +1284,15 @@ impl PrefixCache {
         protected: bool,
     ) -> core_llm::PrefixInsertOutcome {
         let bytes = entry.bytes();
-        let reuse = match entry {
+        let reuse = match &entry {
+            PrefixEntry::Kv { layers, .. }
+                if layers
+                    .iter()
+                    .flatten()
+                    .any(|(k, _)| k.dims()[SEQ_AXIS] != tokens.len()) =>
+            {
+                PrefixReuse::WholeEntry
+            }
             PrefixEntry::Kv { .. } => PrefixReuse::AnyPrefix,
             PrefixEntry::Hybrid { .. } => PrefixReuse::WholeEntry,
         };
@@ -1661,6 +1686,7 @@ mod tests {
         let mut pc = PrefixCache::with_budget(1 << 20);
         let layout = crate::primitives::KvLayout {
             layers: vec![Some(crate::primitives::LayerKvShape {
+                retention: None,
                 kv_heads: 1,
                 key_dim: 2,
                 value_dim: 2,
@@ -2120,6 +2146,7 @@ mod tests {
         fn new_cache(&self) -> Self::Cache {
             StepKvCache::growing(&crate::primitives::KvLayout {
                 layers: vec![Some(crate::primitives::LayerKvShape {
+                    retention: None,
                     kv_heads: 1,
                     key_dim: 2,
                     value_dim: 2,

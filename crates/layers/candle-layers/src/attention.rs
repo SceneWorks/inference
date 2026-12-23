@@ -56,6 +56,12 @@ pub const MASK_NEG: f32 = -1e30;
 /// requires shrinking to stay within signed 32-bit element indexing).
 pub const EAGER_ATTN_QUERY_CHUNK_SIZE: usize = 256;
 
+/// Bound the folded GQA score, mask and weight lifetime for both admission and execution.
+pub fn gqa_tile_rows(batch: usize, heads: usize, keys: usize) -> usize {
+    let row = batch.saturating_mul(heads).saturating_mul(keys).max(1);
+    ((32 << 20) / row).clamp(1, EAGER_ATTN_QUERY_CHUNK_SIZE)
+}
+
 /// Max elements in a single attention scores tensor before query rows are chunked (sc-9116).
 pub const ATTN_SCORES_BUDGET: usize = VIDEO_ATTENTION_SCORE_ELEMENTS as usize;
 
@@ -3497,20 +3503,20 @@ impl AttentionOp {
             )));
         }
         match mask {
-            AttnMask::Causal if k_len < q_len => {
+            AttnMask::Causal | AttnMask::SlidingCausal { .. } if k_len < q_len => {
                 return Err(CandleError::Msg(format!(
                     "causal attention needs k_len >= q_len, got {k_len} keys and {q_len} queries"
                 )));
             }
-            AttnMask::SlidingCausal { .. } | AttnMask::AdditiveSliding { .. } => {
-                return Err(CandleError::Unsupported(
-                    "sdpa_gqa: sliding-window masks attend on the expanded path".into(),
-                ));
-            }
+
             _ => {}
         }
         let groups = h / hkv;
         let chunk = i32_safe_query_chunk_rows(b, h, k_len, EAGER_ATTN_QUERY_CHUNK_SIZE)?;
+        // Keep one score tile within 32M elements whenever a single row fits.
+        // A million keys and 32 query heads still need just one row, even
+        // though a 256-row prefill would exceed the device index range.
+        let chunk = chunk.min(gqa_tile_rows(b, h, k_len));
         let keys_t = gemm_rhs_or_contiguous(keys, true, on_kv_materialize)?.transpose(2, 3)?;
         let values = gemm_rhs_or_contiguous(values, false, on_kv_materialize)?;
         let mut chunks = Vec::with_capacity(q_len.div_ceil(chunk));
@@ -3543,8 +3549,29 @@ impl AttentionOp {
                     q_len,
                     (h, hkv, groups),
                 )?),
-                AttnMask::SlidingCausal { .. } | AttnMask::AdditiveSliding { .. } => {
-                    unreachable!("sliding masks are refused before any tile is built")
+                AttnMask::SlidingCausal { window } | AttnMask::AdditiveSliding { window, .. } => {
+                    let band = sliding_causal_mask_chunk(
+                        query_start,
+                        query_len,
+                        q_len,
+                        k_len,
+                        window,
+                        scores.dtype(),
+                        scores.device(),
+                    )?
+                    .unsqueeze(2)?;
+                    Some(if let AttnMask::AdditiveSliding { additive, .. } = mask {
+                        gqa_additive_tile(
+                            additive,
+                            query_start,
+                            query_len,
+                            q_len,
+                            (h, hkv, groups),
+                        )?
+                        .broadcast_add(&band)?
+                    } else {
+                        band
+                    })
                 }
             };
             let scores = match tile {

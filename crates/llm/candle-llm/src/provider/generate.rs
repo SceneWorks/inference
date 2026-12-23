@@ -79,6 +79,7 @@ pub(super) fn emit_content(
 /// generation paths.
 pub(super) struct TextPipeline<'a> {
     tokenizer: &'a Tokenizer,
+    glimmer: Option<core_llm::glimmer::ReplyStream<'a>>,
     segmenter: Option<ThinkingSegmenter>,
     tool_seg: Option<ToolCallSegmenter>,
     stop_matcher: StopMatcher,
@@ -101,6 +102,7 @@ impl<'a> TextPipeline<'a> {
         let stop_active = !stop_matcher.is_empty();
         Self {
             tokenizer,
+            glimmer: None,
             segmenter,
             tool_seg,
             stop_matcher,
@@ -121,6 +123,10 @@ impl<'a> TextPipeline<'a> {
         halt: &std::cell::Cell<bool>,
         on_event: &mut dyn FnMut(CoreEvent),
     ) {
+        if let Some(stream) = &mut self.glimmer {
+            halt.set(stream.push(id, on_event));
+            return;
+        }
         self.acc.push(id);
         let Ok(text) = self.tokenizer.decode(&self.acc, true) else {
             return;
@@ -354,6 +360,11 @@ impl TextLlm for LlamaProvider {
     }
 
     fn validate(&self, req: &TextLlmRequest) -> CoreResult<()> {
+        if self.stream_observation().is_some() {
+            if let Some(tower) = &self.glimmer_vision {
+                tower.ensure_unchanged()?;
+            }
+        }
         if self.descriptor.family == "sensenova_loop" {
             core_llm::sensenova_loop::validate_messages(&req.messages)
                 .map_err(CoreError::InvalidRequest)?;
@@ -662,8 +673,18 @@ impl LlamaProvider {
         if req.cancel.is_cancelled() {
             return Err(CoreError::Canceled); // typed pre-inference cancel
         }
+        let glimmer_chat = (self.architecture == Architecture::Glimmer)
+            .then(|| core_llm::glimmer::Chat::for_request(req))
+            .transpose()?;
+        let glimmer = glimmer_chat
+            .as_ref()
+            .map(|chat| chat.encode(req, &self.tokenizer))
+            .transpose()?;
         let tool_seg = self.tool_segmenter(req);
-        let tool_seg = if !flags.strict_tool_completion {
+        let tool_seg = if glimmer.is_some() {
+            // The shared ATEM parser validates the complete turn before releasing calls.
+            None
+        } else if !flags.strict_tool_completion {
             tool_seg
         } else if req.tools.is_empty() {
             None
@@ -707,7 +728,8 @@ impl LlamaProvider {
         let qwen_mm = self.vision.is_some() && (!images.is_empty() || !videos.is_empty());
         let gemma4_31b_mm =
             self.gemma4_vision.is_some() && (!images.is_empty() || !videos.is_empty());
-        let multimodal = qwen_mm;
+        let glimmer_media = glimmer.as_ref().is_some_and(|p| !p.media.is_empty());
+        let multimodal = qwen_mm || glimmer_media;
         // Gemma 4 multimodal:
         // - `Gemma4Unified` (12B) uses legacy placeholder substitution (`uses_gemma4_placeholder_substitution`).
         // - `Architecture::Gemma4` (31B / 26B-A4B) keeps `Gemma4ChatTemplate` control tokens and
@@ -732,46 +754,51 @@ impl LlamaProvider {
         // auto special tokens. `enable_thinking` flows into the template kwarg so a no-think
         // (Disabled) request injects the model's closed `<think></think>` generation prompt; Auto
         // omits the kwarg (template default).
-        let (_prompt, prompt_ids, opens_thinking) =
-            self.render_request_with_segments(req, messages)?;
+        let (prompt_ids, opens_thinking) = if let Some(p) = &glimmer {
+            (p.ids.iter().map(|&i| i as i32).collect(), false)
+        } else {
+            let (_, ids, opens) = self.render_request_with_segments(req, messages)?;
+            (ids, opens)
+        };
 
         // Price the request before image/video preprocessing or any model forward allocates native
         // tensors. The visual geometry path is pure integer math over request dimensions.
         let mut visual_tokens = 0usize;
-        let (admitted_prompt, vision_workspace) =
-            if let Some(vision) = self.vision.as_ref().filter(|_| qwen_mm) {
-                let (tokens, encoding) = vision.estimate_workspace(&images, &videos)?;
-                visual_tokens = tokens;
-                let vision_ws = encoding
-                    .saturating_add(vision.tower.load_bytes())
-                    .checked_add(request_media_workspace_bytes(&req.messages)?)
-                    .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
-                let replaced = prompt_ids
-                    .iter()
-                    .filter(|&&id| id == vision.image_token_id || id == vision.video_token_id)
-                    .count();
-                let expanded = prompt_ids
-                    .len()
-                    .checked_sub(replaced)
-                    .and_then(|n| n.checked_add(visual_tokens))
-                    .ok_or_else(|| {
-                        CoreError::InvalidRequest("expanded prompt geometry overflow".into())
-                    })?;
-                (expanded, vision_ws)
-            } else if gemma4_31b_mm {
-                let (expanded, g4_ws) = self.estimate_gemma4_31b_media_geometry(
-                    &prompt_ids,
-                    &req.messages,
-                    req.image_soft_token_budget,
-                )?;
-                let vision_ws = g4_ws
-                    .checked_add(request_media_workspace_bytes(&req.messages)?)
-                    .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
-                (expanded, vision_ws)
-            } else {
-                let vision_ws = request_media_workspace_bytes(&req.messages)?;
-                (prompt_ids.len(), vision_ws)
-            };
+        let (admitted_prompt, vision_workspace) = if let Some(p) = &glimmer {
+            (prompt_ids.len(), self.glimmer_workspace(p, req)?)
+        } else if let Some(vision) = self.vision.as_ref().filter(|_| qwen_mm) {
+            let (tokens, encoding) = vision.estimate_workspace(&images, &videos)?;
+            visual_tokens = tokens;
+            let vision_ws = encoding
+                .saturating_add(vision.tower.load_bytes())
+                .checked_add(request_media_workspace_bytes(&req.messages)?)
+                .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
+            let replaced = prompt_ids
+                .iter()
+                .filter(|&&id| id == vision.image_token_id || id == vision.video_token_id)
+                .count();
+            let expanded = prompt_ids
+                .len()
+                .checked_sub(replaced)
+                .and_then(|n| n.checked_add(visual_tokens))
+                .ok_or_else(|| {
+                    CoreError::InvalidRequest("expanded prompt geometry overflow".into())
+                })?;
+            (expanded, vision_ws)
+        } else if gemma4_31b_mm {
+            let (expanded, g4_ws) = self.estimate_gemma4_31b_media_geometry(
+                &prompt_ids,
+                &req.messages,
+                req.image_soft_token_budget,
+            )?;
+            let vision_ws = g4_ws
+                .checked_add(request_media_workspace_bytes(&req.messages)?)
+                .ok_or_else(|| CoreError::InvalidRequest("media workspace overflow".into()))?;
+            (expanded, vision_ws)
+        } else {
+            let vision_ws = request_media_workspace_bytes(&req.messages)?;
+            (prompt_ids.len(), vision_ws)
+        };
         // Pure prompt/visual geometry is known before native preprocessing. Architectural context
         // overflow must win over a transient capacity failure on the current host or CUDA device.
         validate_context_window(
@@ -932,6 +959,26 @@ impl LlamaProvider {
         } else {
             route.drafts()
         };
+        let adaptive_ceiling = if glimmer.is_some() {
+            let (fitted, limit) = glimmer::fit_decode_route(
+                route,
+                adaptive_ceiling,
+                admitted_prompt,
+                req.max_new_tokens,
+            );
+            if limit < adaptive_ceiling {
+                fallbacks.push(format!(
+                    "Glimmer context limits speculative decoding to {limit} drafts"
+                ));
+                if limit == 0 {
+                    adaptive_plan = None;
+                }
+            }
+            route = fitted;
+            limit
+        } else {
+            adaptive_ceiling
+        };
         let admission_route = match route {
             DecodeRoute::Engine { proposer, drafts } if drafts > 0 => DecodeRoute::Engine {
                 proposer,
@@ -1018,24 +1065,35 @@ impl LlamaProvider {
         // pure-text pre-vision prefix strictly before the first `<|vision_start|>` / visual token
         // on Qwen-VL multimodal prompts. Image-at-index-0, Gemma 4 multimodal, and the Reference
         // loop bypass it and say so.
-        let raw_pre_vision_len =
-            if multimodal && !gemma4_mm_request && route != DecodeRoute::Reference {
-                self.vision.as_ref().map_or(0, |v| {
-                    let split = core_llm::pre_vision_split_point(
-                        &prompt_ids,
-                        v.vision_start_token_id,
-                        v.image_token_id,
-                        v.video_token_id,
-                    );
-                    if split > 0 && split < prompt_ids.len() {
-                        split
-                    } else {
-                        0
-                    }
+        let raw_pre_vision_len = if glimmer_media {
+            // Never key a visual state by placeholder IDs. Stop before the
+            // first image/video delimiter, including any frame timestamp.
+            prompt_ids
+                .iter()
+                .position(|&id| {
+                    matches!(
+                        id as u32,
+                        core_llm::glimmer::IMAGE_START | core_llm::glimmer::VIDEO_START
+                    )
                 })
-            } else {
-                0
-            };
+                .unwrap_or(0)
+        } else if multimodal && !gemma4_mm_request && route != DecodeRoute::Reference {
+            self.vision.as_ref().map_or(0, |v| {
+                let split = core_llm::pre_vision_split_point(
+                    &prompt_ids,
+                    v.vision_start_token_id,
+                    v.image_token_id,
+                    v.video_token_id,
+                );
+                if split > 0 && split < prompt_ids.len() {
+                    split
+                } else {
+                    0
+                }
+            })
+        } else {
+            0
+        };
         let mm_prefix_candidate = multimodal && !gemma4_mm_request && raw_pre_vision_len > 0;
         let checkpoint_policy = req.prefix_checkpoints_or(self.prefix_checkpoints_default);
         let mut checkpoint_fallbacks: Vec<String> = Vec::new();
@@ -1110,6 +1168,7 @@ impl LlamaProvider {
             core_llm::prefix::prefix_adapter_key(self.adapter_identity.as_ref());
         let adapter_key = adapter_key_owned.as_deref();
         let reuse_mode = match &self.model {
+            Decoder::Causal(_) if glimmer.is_some() => PrefixReuse::WholeEntry,
             Decoder::Causal(_) => PrefixReuse::AnyPrefix,
             Decoder::Qwen35(_) => PrefixReuse::WholeEntry,
         };
@@ -1447,7 +1506,7 @@ impl LlamaProvider {
 
         // Encode + splice the visuals and compute M-RoPE positions (the placeholder-expanded prompt
         // becomes the effective sequence). `None` on the text-only path.
-        let mm = if multimodal && !gemma4_mm_request {
+        let mm = if qwen_mm && !gemma4_mm_request {
             core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
             Some(self.prepare_multimodal_with(
                 &prompt_ids,
@@ -1545,9 +1604,20 @@ impl LlamaProvider {
             stop_tokens: self.stop_tokens.clone(),
         };
         // Structured-output constraint: build a JSON mask over the cached decode table.
+        let table = req
+            .constraint
+            .as_ref()
+            .filter(|_| glimmer.is_some())
+            .map(|_| self.constraint_table());
+        let mut glimmer_stream = glimmer
+            .as_ref()
+            .map(|_| core_llm::glimmer::ReplyStream::new(&self.tokenizer, req, table))
+            .transpose()?;
+        let mut glimmer_mask = table.map(|t| core_llm::glimmer::Mask::new(&self.tokenizer, req, t));
         let mut json_mask = req
             .constraint
             .as_ref()
+            .filter(|_| glimmer.is_none())
             .map(|constraint| self.json_mask_for_request(constraint, req, opens_thinking));
 
         let stop_matcher = StopMatcher::new(req.stop.iter().cloned());
@@ -1586,11 +1656,16 @@ impl LlamaProvider {
         let out = {
             let mut sink = |ev: StreamEvent| {
                 if let StreamEvent::Token { id, step } = ev {
-                    pipeline.push(id as u32, step, &halt, on_event);
+                    if let Some(stream) = glimmer_stream.as_mut() {
+                        halt.set(stream.push(id as u32, on_event));
+                    } else {
+                        pipeline.push(id as u32, step, &halt, on_event);
+                    }
                 }
             };
             let should_stop = || halt.get();
-            let should_stop_opt = stop_active.then_some(&should_stop as &dyn Fn() -> bool);
+            let should_stop_opt =
+                (stop_active || glimmer.is_some()).then_some(&should_stop as &dyn Fn() -> bool);
             if let (
                 DecodeRoute::Engine {
                     proposer: route_proposer,
@@ -2111,9 +2186,14 @@ impl LlamaProvider {
                     BlockDraftProposer::for_causal(&b.model, model)
                         .with_shadow_head(b.shadow_head.as_ref())
                 });
-                let constraint = json_mask
+                let constraint = glimmer_mask
                     .as_mut()
-                    .map(|m| m as &mut dyn RewindableConstraintMask);
+                    .map(|m| m as &mut dyn RewindableConstraintMask)
+                    .or_else(|| {
+                        json_mask
+                            .as_mut()
+                            .map(|m| m as &mut dyn RewindableConstraintMask)
+                    });
                 // The CUDA-graph runner (sc-24134) wraps the model when the switch is on, as on
                 // the MTP path. With device positions staged (sc-24441, the CUDA default) a dense
                 // llama-family step is capturable and the runner replays it; a decoder on host
@@ -2441,7 +2521,7 @@ impl LlamaProvider {
                                     .restore_with_diagnostic_for_adapter_with_draft(
                                         adapter_key,
                                         &mut cache,
-                                        &prompt_ids,
+                                        lookup_prompt,
                                         false,
                                         Some(draft_id),
                                     )
@@ -2451,7 +2531,7 @@ impl LlamaProvider {
                                     .restore_with_diagnostic_for_adapter(
                                         adapter_key,
                                         &mut cache,
-                                        &prompt_ids,
+                                        lookup_prompt,
                                         false,
                                     )
                                     .map_err(to_core)?
@@ -2467,16 +2547,28 @@ impl LlamaProvider {
                             || draft_proposer
                                 .as_deref()
                                 .is_some_and(Proposer::wants_hidden);
-                        let prefilled = prefill_restored_with_plan(
-                            stepper,
-                            &mut cache,
-                            restore_outcome,
-                            &prompt_ids,
-                            &kept_boundaries,
-                            want_prefill_hidden,
-                            &req.cancel,
-                        )
-                        .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?;
+                        let prefilled = if let Some(p) = &glimmer {
+                            self.glimmer_prefill(
+                                model,
+                                &mut cache,
+                                restore_outcome,
+                                &prompt_ids,
+                                p,
+                                &kept_boundaries,
+                                want_prefill_hidden,
+                            )?
+                        } else {
+                            prefill_restored_with_plan(
+                                stepper,
+                                &mut cache,
+                                restore_outcome,
+                                &prompt_ids,
+                                &kept_boundaries,
+                                want_prefill_hidden,
+                                &req.cancel,
+                            )
+                            .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?
+                        };
                         if let Some(bd) = block_proposer.as_mut() {
                             let b = block.expect("block_proposer implies block");
                             let resumed = prefilled
@@ -2551,7 +2643,20 @@ impl LlamaProvider {
                         phase_prefill = prefill.unwrap_or_else(|| generation_started.elapsed());
                         phase_decode_started =
                             decode_started.unwrap_or_else(std::time::Instant::now);
-                        if keep_prefix {
+                        if glimmer.is_some() {
+                            self.finalize_pre_vision_store(
+                                adapter_key,
+                                prefix_key,
+                                run.output.finish_reason,
+                                prefix_store,
+                                keep_prefix,
+                                prefilled.boundaries,
+                                &[],
+                                &[],
+                                boundary_plan.promote_reused,
+                                &mut checkpoint_telemetry,
+                            );
+                        } else if keep_prefix {
                             let mut captured_draft = block_proposer
                                 .as_mut()
                                 .map_or_else(Vec::new, BlockDraftProposer::take_captured_all);
@@ -2838,7 +2943,7 @@ impl LlamaProvider {
         // rather than surfaced as U+FFFD (sc-12452).
         // Reasoning and tool calls, if the model produced any, are reported separately (their markup
         // excluded from `text`).
-        let text = if stop_active || thinking_active || tools_active {
+        let text = if glimmer.is_some() || stop_active || thinking_active || tools_active {
             streamed
         } else {
             let gen_u32: Vec<u32> = out.tokens.iter().map(|&i| i as u32).collect();
@@ -2859,6 +2964,9 @@ impl LlamaProvider {
             prompt_tokens: prompt_len as u32,
             generated_tokens: out.tokens.len() as u32,
         };
+        let parsed = glimmer_stream
+            .map(|stream| stream.finish(finish, on_event))
+            .transpose()?;
         on_event(CoreEvent::Done {
             finish_reason: finish,
             usage,
@@ -2882,7 +2990,8 @@ impl LlamaProvider {
                     .map(core_llm::Constraint::digest_sha256),
             );
             let ctx = req.policy_trace_context.as_ref();
-            let policy_identity = self.observed_policy_identity(
+            let policy_identity = self.policy_identity_for_chat(
+                glimmer_chat.as_ref(),
                 ctx.and_then(|c| c.policy_version.as_deref()),
                 ctx.and_then(|c| c.template.as_ref()),
             );
@@ -2902,9 +3011,6 @@ impl LlamaProvider {
                 prefill: phase_prefill,
                 decode: phase_decode_started.elapsed(),
             }),
-            text,
-            thinking,
-            tool_calls,
             usage,
             mtp: mtp_stats,
             decode: Some(core_llm::DecodeReport {
@@ -2913,9 +3019,13 @@ impl LlamaProvider {
             }),
             finish_reason: Some(finish),
             kv_cache: Some(kv_cache),
-            commentary: None,
-            assistant_messages: Vec::new(),
             policy_trace,
+            ..parsed.unwrap_or_else(|| TextLlmOutput {
+                text,
+                thinking,
+                tool_calls,
+                ..TextLlmOutput::default()
+            })
         };
         Ok(StrictTextLlmOutput {
             output,
@@ -3478,6 +3588,76 @@ fn clone_core_error(error: &CoreError) -> CoreError {
     }
 }
 
+// Left padding combines maxima from different requests. An incompatible
+// lane stays eligible for the provider's single-request fallback.
+fn padded_dimensions(trial: &[(usize, u32, bool)], cap: usize) -> Option<(usize, u32)> {
+    let prompt = trial.iter().map(|&(p, _, _)| p).max()?;
+    let generation = trial.iter().map(|&(_, g, _)| g).max()?;
+    validate_context_window(cap, prompt, generation).ok()?;
+    Some((prompt, generation))
+}
+
+#[cfg(test)]
+#[test]
+fn glimmer_padded_wave_must_fit_even_if_individual_requests_fit() {
+    let max = core_llm::glimmer::MAX_POSITION_EMBEDDINGS;
+    let long = (max - 128) as u32;
+    let a = (128, long, false);
+    let b = (256, 8, true);
+    assert_eq!(padded_dimensions(&[a], max), Some((128, long)));
+    assert_eq!(padded_dimensions(&[b], max), Some((256, 8)));
+    assert_eq!(padded_dimensions(&[a, b], max), None);
+    assert_eq!(padded_dimensions(&[b, a], max), None);
+    assert_eq!(
+        padded_dimensions(&[b, (128, 16, false)], max),
+        Some((256, 16))
+    );
+}
+
+// Preserve the originating backend error for the first uncanceled
+// request. Clone any typed refusal for the other active lanes.
+fn embedded_lane_errors(
+    error: CoreError,
+    flags: &[crate::decode::CancelFlag],
+) -> impl Iterator<Item = CoreError> + '_ {
+    let copy = clone_core_error(&error);
+    let mut original = Some(error);
+    flags.iter().map(move |flag| {
+        if flag.is_cancelled() {
+            CoreError::Canceled
+        } else {
+            original.take().unwrap_or_else(|| clone_core_error(&copy))
+        }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn glimmer_batch_preserves_all_and_mixed_lane_cancellation() {
+    let flags = [
+        crate::decode::CancelFlag::new(),
+        crate::decode::CancelFlag::new(),
+        crate::decode::CancelFlag::new(),
+    ];
+    flags[0].cancel();
+    let failure = CoreError::Unsupported("source changed".into());
+    let mixed = embedded_lane_errors(failure, &flags).collect::<Vec<_>>();
+    assert!(matches!(
+        mixed.as_slice(),
+        [
+            CoreError::Canceled,
+            CoreError::Unsupported(_),
+            CoreError::Unsupported(_)
+        ]
+    ));
+    flags[1].cancel();
+    flags[2].cancel();
+    assert!(
+        embedded_lane_errors(to_core(crate::Error::Canceled), &flags)
+            .all(|e| matches!(e, CoreError::Canceled))
+    );
+}
+
 pub(super) struct PreparedQwen35Slot {
     orig_index: usize,
     opens_thinking: bool,
@@ -3604,6 +3784,12 @@ impl LlamaProvider {
                     && !model.uses_kv_sharing()
                     && (!multimodal_req || self.gemma4_vision.is_some());
                 let spec = req.speculative_or(self.speculative_default);
+                if self.architecture == Architecture::Glimmer {
+                    return matches!(
+                        spec,
+                        core_llm::Speculative::Auto | core_llm::Speculative::Off
+                    ) && req.speculative_verify == core_llm::SpeculativeVerify::Linear;
+                }
                 let gemma4_auto_plain = gemma4_batchable
                     && spec == core_llm::Speculative::Auto
                     && self.auto_prefers_plain_gemma4_moe_cuda();
@@ -3797,8 +3983,10 @@ impl LlamaProvider {
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
-        if model.config().is_gemma4() && !model.uses_kv_sharing() {
-            return self.generate_gemma4_batch(model, reqs, indices, on_event);
+        if (model.config().is_gemma4() || self.architecture == Architecture::Glimmer)
+            && !model.uses_kv_sharing()
+        {
+            return self.generate_embedded_batch(model, reqs, indices, on_event);
         }
         let mut results = Vec::new();
         let mut admitted: Vec<(usize, bool, Vec<i32>)> = Vec::new();
@@ -4069,16 +4257,17 @@ impl LlamaProvider {
     /// Left-padded batched generation for dense Gemma 4 (`Architecture::Gemma4`) handling mixed
     /// image/video+text and text-only prompts in one batch through
     /// [`crate::decode::generate_embeds_batch_with_cancels`].
-    fn generate_gemma4_batch(
+    fn generate_embedded_batch<'req>(
         &self,
         model: &CausalLm,
-        reqs: &[TextLlmRequest],
+        reqs: &'req [TextLlmRequest],
         indices: &[usize],
         on_event: &mut dyn FnMut(usize, CoreEvent),
     ) -> Vec<(usize, CoreResult<(TextLlmOutput, BatchExecutionMeta)>)> {
         let mut results = Vec::new();
         #[derive(Clone)]
-        struct CandidateGemma4 {
+        struct Candidate<'a> {
+            glimmer: Option<std::sync::Arc<core_llm::glimmer::Prompt<'a>>>,
             orig_index: usize,
             opens_thinking: bool,
             has_media: bool,
@@ -4088,7 +4277,7 @@ impl LlamaProvider {
             vision_ws: u64,
             assistant_plan: Option<(u32, bool)>,
         }
-        struct PreparedGemma4Slot {
+        struct PreparedSlot {
             orig_index: usize,
             opens_thinking: bool,
             multimodal: bool,
@@ -4109,10 +4298,10 @@ impl LlamaProvider {
 
         // Stage 1: cheap pre-flight validation + pure integer geometry ONLY.
         // Never invoke the 27-block ViT encoder before batch admission guarantees `>= 2` rows.
-        let mut candidates: Vec<CandidateGemma4> = Vec::new();
+        let mut candidates: Vec<Candidate> = Vec::new();
         for &i in indices {
             let req = &reqs[i];
-            let res = (|| -> CoreResult<CandidateGemma4> {
+            let res = (|| -> CoreResult<Candidate> {
                 self.validate(req)?;
                 if req.cancel.is_cancelled() {
                     return Err(CoreError::Canceled);
@@ -4120,6 +4309,22 @@ impl LlamaProvider {
                 let _progress = req.install_progress();
                 for video in collect_videos(&req.messages) {
                     video.validate().map_err(CoreError::InvalidRequest)?;
+                }
+                if self.architecture == Architecture::Glimmer {
+                    let p =
+                        core_llm::glimmer::Chat::for_request(req)?.encode(req, &self.tokenizer)?;
+                    validate_context_window(max_context, p.ids.len(), req.max_new_tokens)?;
+                    return Ok(Candidate {
+                        orig_index: i,
+                        opens_thinking: false,
+                        has_media: !p.media.is_empty(),
+                        prompt_ids: p.ids.iter().map(|&i| i as i32).collect(),
+                        admitted_prompt: p.ids.len(),
+                        max_new_tokens: req.max_new_tokens,
+                        vision_ws: self.glimmer_workspace(&p, req)?,
+                        assistant_plan: None,
+                        glimmer: Some(std::sync::Arc::new(p)),
+                    });
                 }
                 let (_prompt, prompt_ids, opens_thinking) =
                     self.render_request_with_segments(req, &req.messages)?;
@@ -4141,7 +4346,8 @@ impl LlamaProvider {
                 };
                 validate_context_window(max_context, admitted_prompt, req.max_new_tokens)?;
                 let assistant_plan = self.gemma4_batch_assistant_plan(req, admitted_prompt);
-                Ok(CandidateGemma4 {
+                Ok(Candidate {
+                    glimmer: None,
                     orig_index: i,
                     opens_thinking,
                     has_media,
@@ -4161,7 +4367,7 @@ impl LlamaProvider {
             return results;
         }
 
-        let (spec_cands, plain_cands): (Vec<CandidateGemma4>, Vec<CandidateGemma4>) = candidates
+        let (spec_cands, plain_cands): (Vec<Candidate>, Vec<Candidate>) = candidates
             .into_iter()
             .partition(|c| c.assistant_plan.is_some());
 
@@ -4170,21 +4376,38 @@ impl LlamaProvider {
                 continue;
             }
 
-            let admit_wave = |cands: &[CandidateGemma4], with_asst: bool| -> Vec<CandidateGemma4> {
-                let mut out: Vec<CandidateGemma4> = Vec::new();
+            let admit_wave = |cands: &[Candidate<'req>], with_asst: bool| -> Vec<Candidate<'req>> {
+                let mut out: Vec<Candidate> = Vec::new();
                 for cand in cands {
                     let mut trial: Vec<(usize, u32, bool)> = out
                         .iter()
                         .map(|c| (c.admitted_prompt, c.max_new_tokens, c.has_media))
                         .collect();
                     trial.push((cand.admitted_prompt, cand.max_new_tokens, cand.has_media));
-                    let trial_mp = trial.iter().map(|&(p, _, _)| p).max().unwrap_or(0);
-                    let trial_gen = trial.iter().map(|&(_, g, _)| g).max().unwrap_or(0);
+                    let padded_cap = if cand.glimmer.is_some() {
+                        max_context
+                    } else {
+                        0
+                    };
+                    let Some((trial_mp, trial_gen)) = padded_dimensions(&trial, padded_cap) else {
+                        continue;
+                    };
                     let trial_vis_ws = out
                         .iter()
                         .map(|c| c.vision_ws)
                         .fold(cand.vision_ws, u64::max);
-                    let required = if with_asst {
+                    let required = if cand.glimmer.is_some() {
+                        let Some(bytes) = glimmer::batch_bytes(
+                            model,
+                            trial_mp,
+                            trial_gen,
+                            trial.len(),
+                            trial_vis_ws,
+                        ) else {
+                            continue;
+                        };
+                        bytes
+                    } else if with_asst {
                         let k = out
                             .iter()
                             .chain(std::iter::once(cand))
@@ -4265,15 +4488,18 @@ impl LlamaProvider {
                 .filter_map(|c| c.assistant_plan.map(|(d, _)| d))
                 .min()
                 .unwrap_or(1) as usize;
-            let mut admitted: Vec<PreparedGemma4Slot> = Vec::with_capacity(uncancelled_cands.len());
+            let mut admitted: Vec<PreparedSlot> = Vec::with_capacity(uncancelled_cands.len());
             for cand in uncancelled_cands {
                 let req = &reqs[cand.orig_index];
-                let prepared = (|| -> CoreResult<PreparedGemma4Slot> {
+                let prepared = (|| -> CoreResult<PreparedSlot> {
                     if req.cancel.is_cancelled() {
                         return Err(CoreError::Canceled);
                     }
                     let _progress = req.install_progress();
-                    let (expanded_ids, embeds, block_ids) = if cand.has_media {
+                    let (expanded_ids, embeds, block_ids) = if let Some(p) = &cand.glimmer {
+                        let row = self.glimmer_embeds(model, p, req)?;
+                        (cand.prompt_ids, row, vec![-1; p.ids.len()])
+                    } else if cand.has_media {
                         let prefill = self.prepare_gemma4_31b(
                             &cand.prompt_ids,
                             &req.messages,
@@ -4293,7 +4519,7 @@ impl LlamaProvider {
                         let n = cand.prompt_ids.len();
                         (cand.prompt_ids, emb, vec![-1i32; n])
                     };
-                    Ok(PreparedGemma4Slot {
+                    Ok(PreparedSlot {
                         orig_index: cand.orig_index,
                         opens_thinking: cand.opens_thinking,
                         multimodal: cand.has_media,
@@ -4323,6 +4549,41 @@ impl LlamaProvider {
                         None,
                         StopMatcher::new(Vec::new()),
                     )
+                })
+                .collect();
+            let is_glimmer = self.architecture == Architecture::Glimmer;
+            let mut masks = Vec::new();
+            if is_glimmer {
+                let initialized = admitted.iter().zip(&mut pipelines).try_for_each(
+                    |(slot, pipeline)| -> CoreResult<()> {
+                        let req = &reqs[slot.orig_index];
+                        let table = req.constraint.as_ref().map(|_| self.constraint_table());
+                        pipeline.glimmer = Some(core_llm::glimmer::ReplyStream::new(
+                            &self.tokenizer,
+                            req,
+                            table,
+                        )?);
+                        masks.push(
+                            table.map(|t| core_llm::glimmer::Mask::new(&self.tokenizer, req, t)),
+                        );
+                        Ok(())
+                    },
+                );
+                if let Err(e) = initialized {
+                    results.extend(
+                        admitted
+                            .iter()
+                            .map(|s| (s.orig_index, Err(CoreError::Msg(e.to_string())))),
+                    );
+                    continue;
+                }
+            }
+            let mut controls: Vec<_> = masks
+                .iter_mut()
+                .zip(&halts)
+                .map(|(mask, halt)| crate::decode::batch::LaneControl {
+                    halt,
+                    mask: mask.as_mut().map(|m| m as &mut dyn ConstraintMask),
                 })
                 .collect();
             let resolved_seeds: Vec<u64> = admitted
@@ -4361,13 +4622,13 @@ impl LlamaProvider {
                     .iter()
                     .map(|slot| reqs[slot.orig_index].progress.clone()),
             );
-            let (outcome, spec_stats) = if run_with_assistant {
+            let decoded = if run_with_assistant {
                 let asst = &self
                     .gemma4_assistant
                     .as_ref()
                     .expect("admitted assistant")
                     .model;
-                match crate::decode::generate_gemma4_speculative_batch(
+                crate::decode::generate_gemma4_speculative_batch(
                     model,
                     asst,
                     &batch,
@@ -4380,25 +4641,15 @@ impl LlamaProvider {
                                 .push(id as u32, step, &halts[b], &mut |e| on_event(index, e));
                         }
                     },
-                ) {
-                    Ok(spec_out) => (
+                )
+                .map(|spec_out| {
+                    (
                         spec_out.batched,
                         Some((spec_out.speculative, spec_out.draft_depth)),
-                    ),
-                    Err(error) => {
-                        let message = error.to_string();
-                        let mut error = Some(to_core(error));
-                        for slot in &admitted {
-                            let err = error
-                                .take()
-                                .unwrap_or_else(|| CoreError::Msg(message.clone()));
-                            results.push((slot.orig_index, Err(err)));
-                        }
-                        continue;
-                    }
-                }
+                    )
+                })
             } else {
-                match crate::decode::batch::generate_embeds_batch_with_cancels(
+                crate::decode::batch::generate_controlled_batch(
                     model,
                     &batch,
                     &cancels,
@@ -4410,19 +4661,18 @@ impl LlamaProvider {
                                 .push(id as u32, step, &halts[b], &mut |e| on_event(index, e));
                         }
                     },
-                ) {
-                    Ok(outcome) => (outcome, None),
-                    Err(error) => {
-                        let message = error.to_string();
-                        let mut error = Some(to_core(error));
-                        for slot in &admitted {
-                            let err = error
-                                .take()
-                                .unwrap_or_else(|| CoreError::Msg(message.clone()));
-                            results.push((slot.orig_index, Err(err)));
-                        }
-                        continue;
+                    &mut controls,
+                )
+                .map(|outcome| (outcome, None))
+            };
+            let (outcome, spec_stats) = match decoded {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let errors = embedded_lane_errors(to_core(error), &cancels);
+                    for (slot, err) in admitted.iter().zip(errors) {
+                        results.push((slot.orig_index, Err(err)));
                     }
+                    continue;
                 }
             };
             let _ = sync_device(self.model.device());
@@ -4453,7 +4703,11 @@ impl LlamaProvider {
                 } else {
                     "batched"
                 },
-                crate::primitives::kv_cache::KvCacheKind::Growing.label(),
+                if is_glimmer {
+                    crate::primitives::kv_cache::KvCacheKind::Static.label()
+                } else {
+                    crate::primitives::kv_cache::KvCacheKind::Growing.label()
+                },
                 pipelines,
                 &halts,
                 outcome.outputs,
@@ -4484,7 +4738,7 @@ impl LlamaProvider {
         let max_batch = slots.len();
         let thinking_active = self.descriptor.capabilities.supports_thinking;
         let mut results = Vec::with_capacity(max_batch);
-        for (((slot, (pipeline, halt)), out), &seed) in slots
+        for (((slot, (mut pipeline, halt)), out), &seed) in slots
             .iter()
             .zip(pipelines.into_iter().zip(halts))
             .zip(outputs)
@@ -4492,9 +4746,20 @@ impl LlamaProvider {
         {
             let index = slot.orig_index;
             let req = &reqs[index];
+            let glimmer = pipeline.glimmer.take();
+            if glimmer.is_some()
+                && (req.cancel.is_cancelled()
+                    || matches!(
+                        out.finish_reason,
+                        crate::decode::stream::FinishReason::Cancelled
+                    ))
+            {
+                results.push((index, Err(CoreError::Canceled)));
+                continue;
+            }
             let (streamed, thinking_buf, _) =
                 pipeline.finish(halt, false, &mut |e| on_event(index, e));
-            let text_res = if thinking_active {
+            let text_res = if glimmer.is_some() || thinking_active {
                 Ok(streamed)
             } else {
                 let ids: Vec<u32> = out.tokens.iter().map(|&t| t as u32).collect();
@@ -4538,7 +4803,7 @@ impl LlamaProvider {
                 ContinuousReportSpec {
                     path: report_path,
                     kv_cache: kv_cache_label,
-                    constrained: false,
+                    constrained: req.constraint.is_some(),
                     prompt_len: slot.prompt_len,
                     generated_tokens: out.tokens.len(),
                     target_forwards: slot.prefill_forwards.saturating_add(slot.decode_steps),
@@ -4558,6 +4823,16 @@ impl LlamaProvider {
                     dropped_for_memory: false,
                 },
             );
+            let parsed = match glimmer
+                .map(|stream| stream.finish(finish, &mut |e| on_event(index, e)))
+                .transpose()
+            {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    results.push((index, Err(e)));
+                    continue;
+                }
+            };
             on_event(
                 index,
                 CoreEvent::Done {
@@ -4569,18 +4844,17 @@ impl LlamaProvider {
                 index,
                 Ok((
                     TextLlmOutput {
-                        text,
-                        thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
-                        tool_calls: Vec::new(),
                         usage,
                         mtp: None,
                         timings: None,
                         decode: Some(decode_report),
                         kv_cache: Some(kv_report),
                         finish_reason: Some(finish),
-                        commentary: None,
-                        assistant_messages: Vec::new(),
-                        policy_trace: None,
+                        ..parsed.unwrap_or_else(|| TextLlmOutput {
+                            text,
+                            thinking: (!thinking_buf.is_empty()).then_some(thinking_buf),
+                            ..TextLlmOutput::default()
+                        })
                     },
                     BatchExecutionMeta {
                         resolved_seed: seed,

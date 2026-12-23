@@ -69,6 +69,9 @@ use crate::primitives::rope::{apply_rope, rms_norm_rope, Rope};
 use crate::primitives::step_kv_cache::{KvLayout, LayerKvShape, StepKvCache};
 use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, Weights};
 
+/// One prefill tile and the longest rollback that a local KV backing admits.
+pub(crate) const GLIMMER_BLOCK: usize = candle_layers::attention::EAGER_ATTN_QUERY_CHUNK_SIZE;
+
 fn dense_tensor(
     w: &Weights,
     key: &str,
@@ -106,7 +109,8 @@ fn dense_tensor(
 /// that quantizes a layer tensor debug-asserts it, so the pricing and the loader cannot drift
 /// apart unnoticed.
 pub(crate) fn quantizes_layer_tensor(suffix: &str) -> bool {
-    const PROJECTIONS: [&str; 25] = [
+    const PROJECTIONS: [&str; 26] = [
+        "self_attn.gate_proj.weight",
         "self_attn.q_proj.weight",
         "self_attn.k_proj.weight",
         "self_attn.v_proj.weight",
@@ -277,7 +281,9 @@ fn resolve_checkpoint_layout_from_keys(
     } else {
         let gemma4_nested =
             cfg.architecture.is_gemma4() && has_key("model.language_model.embed_tokens.weight");
-        let vlm_nested = cfg.architecture.is_qwen3_vl() || gemma4_nested;
+        let vlm_nested = cfg.architecture.is_qwen3_vl()
+            || gemma4_nested
+            || cfg.architecture == Architecture::Glimmer;
         let root = if vlm_nested {
             "model.language_model".to_string()
         } else {
@@ -806,11 +812,15 @@ fn build_llama_layer(
             layer_target,
         )
     };
+    let glimmer = cfg.architecture == Architecture::Glimmer;
     let norm_offset = cfg.architecture.norm_unit_offset();
     let gemma = cfg.architecture.is_gemma();
     let norm_w = |key: String| -> Result<Tensor> {
         let t = req_compute(&key, layer_target)?;
-        if norm_offset {
+        if glimmer {
+            // GemmaRMSNorm folds the offset in FP32 before weighting the FP32 activation.
+            Ok(t.to_dtype(DType::F32)?.affine(1., 1.)?)
+        } else if norm_offset {
             Ok(t.affine(1.0, 1.0)?)
         } else {
             Ok(t)
@@ -864,6 +874,7 @@ fn build_llama_layer(
         Attention::Gqa(LlamaAttention {
             qkv,
             o,
+            glimmer_gate: None,
             q_norm: None,
             k_norm: None,
             v_norm: false,
@@ -992,6 +1003,14 @@ fn build_llama_layer(
         Attention::Gqa(LlamaAttention {
             qkv,
             o: proj_b(lp("self_attn.o_proj.weight"), Some(qd))?,
+            glimmer_gate: glimmer
+                .then(|| {
+                    proj(
+                        lp("self_attn.gate_proj.weight"),
+                        Some(cfg.hidden_size as usize),
+                    )
+                })
+                .transpose()?,
             q_norm,
             k_norm,
             v_norm,
@@ -1379,6 +1398,11 @@ fn build_llama_layer(
         attn,
         ffn,
         eps,
+        post_eps: if glimmer {
+            core_llm::glimmer::POST_NORM_EPS
+        } else {
+            eps
+        },
         layer_scalar,
     })
 }
@@ -1940,6 +1964,15 @@ impl CausalLm {
     /// Whether this decoder streams its layers sequentially from disk (`SW-7428` / `OPT-1`).
     pub fn is_sequential(&self) -> bool {
         self.stack.is_sequential()
+    }
+
+    pub(crate) fn bind_streamed_seals(&mut self, seals: &[core_llm::SourceSeal]) -> Result<()> {
+        let Stack::Sequential(stack) = &mut self.stack else {
+            return Err(Error::Config(
+                "source pins require a sequential stack".into(),
+            ));
+        };
+        stack.shard_plan.bind_seals(seals)
     }
 
     /// Active layer-streaming window size for a sequential decoder, or `None` when not sequential.
@@ -2528,6 +2561,9 @@ impl CausalLm {
                             QkvWeights::Fused(qkv) => push_proj(&mut out, qkv),
                         }
                         push_proj(&mut out, &a.o);
+                        if let Some(gate) = &a.glimmer_gate {
+                            push_proj(&mut out, gate);
+                        }
                     }
                     Attention::Mla(a) => {
                         for p in [&a.q_proj, &a.q_a_proj, &a.q_b_proj].into_iter().flatten() {
@@ -2697,9 +2733,17 @@ impl CausalLm {
         &self.device
     }
 
+    fn prefill_chunk(&self) -> Option<usize> {
+        if self.cfg.architecture == Architecture::Glimmer {
+            Some(GLIMMER_BLOCK)
+        } else {
+            crate::models::qwen35::qwen4::small_prefill_chunk()
+        }
+    }
+
     /// A fresh contiguous KV cache sized for this model.
     pub fn new_cache(&self) -> ContiguousKvCache {
-        ContiguousKvCache::new(self.loaded_layers())
+        ContiguousKvCache::with_layout(&self.kv_layout())
     }
 
     /// A fresh single-sequence [`PagedKvCache`] sized for this model, backed by its own
@@ -2823,6 +2867,9 @@ impl CausalLm {
     /// than [`candle_quant_kernels::DECODE_ATTN_MAX_HEAD_DIM`] and must compile on the device
     /// (`decode_attention_dtype`, `decode_attention_head_dim`, `decode_attention_unavailable`).
     pub fn device_positions_support(&self) -> std::result::Result<(), &'static str> {
+        if self.cfg.architecture == Architecture::Glimmer {
+            return Err("windowed_kv");
+        }
         if self.stack.is_host_streamed() {
             return Err("host_streamed");
         }
@@ -2917,6 +2964,9 @@ impl CausalLm {
     /// no sliding window (Gemma 4) and not MLA; a layer that cannot keeps the `repeat_kv` + `sdpa`
     /// arithmetic, and one such layer makes the request's label [`AttnFormulation::Expanded`].
     pub fn effective_attn_formulation(&self, requested: AttnFormulation) -> AttnFormulation {
+        if self.cfg.architecture == Architecture::Glimmer {
+            return AttnFormulation::Gqa;
+        }
         let gqa_ok = match &self.stack {
             Stack::Resident(layers) | Stack::HostStreamed { layers, .. } => {
                 layers.iter().all(|l| l.attn.gqa_expressible())
@@ -3060,7 +3110,7 @@ impl CausalLm {
             }
             None => {
                 if !self.kv_sharing {
-                    if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+                    if let Some(chunk) = self.prefill_chunk() {
                         if s > chunk {
                             let mut last_h = None;
                             let mut collected = if want_hidden {
@@ -3330,7 +3380,7 @@ impl CausalLm {
     /// `RopeTables` holds exactly the single pair this returned before.
     pub fn rope_tables(&self, positions: &[i32], rows: i32, cols: i32) -> Result<RopeTables> {
         let grid = |rope: &Rope| -> Result<(Tensor, Tensor)> {
-            let (cos, sin) = rope.cos_sin_at(positions, self.dtype, &self.device)?; // [1, rows*cols, hd]
+            let (cos, sin) = rope.cos_sin_at(positions, self.rope_dtype(), &self.device)?; // [1, rows*cols, hd]
             let hd = rope.dim();
             Ok((
                 cos.reshape((rows as usize, cols as usize, hd))?,
@@ -3343,10 +3393,18 @@ impl CausalLm {
         })
     }
 
+    fn rope_dtype(&self) -> DType {
+        if self.cfg.architecture == Architecture::Glimmer {
+            DType::F32
+        } else {
+            self.dtype
+        }
+    }
+
     /// The RoPE tables for `seq_len` contiguous positions starting at `offset` — the single-sequence
     /// forward's tables, one pair per layer type.
     fn rope_tables_seq(&self, seq_len: i32, offset: i32) -> Result<RopeTables> {
-        let at = |rope: &Rope| rope.cos_sin(seq_len, offset, self.dtype, &self.device);
+        let at = |rope: &Rope| rope.cos_sin(seq_len, offset, self.rope_dtype(), &self.device);
         Ok(RopeTables {
             primary: at(&self.rope)?,
             full: self.rope_full.as_ref().map(at).transpose()?,
@@ -3357,6 +3415,9 @@ impl CausalLm {
     /// √hidden.
     pub fn embed(&self, input_ids: &Tensor) -> Result<Tensor> {
         let e = self.embed_raw(input_ids)?;
+        if self.cfg.architecture == Architecture::Glimmer {
+            return rms_norm_unscaled(&e, core_llm::glimmer::RMS_NORM_EPS);
+        }
         match self.embed_scale {
             Some(s) => Ok(e.affine(s, 0.0)?),
             None => Ok(e),
@@ -3436,7 +3497,7 @@ impl CausalLm {
     ) -> Result<Tensor> {
         let s = input_embeds.dim(1)?;
         if !self.kv_sharing {
-            if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+            if let Some(chunk) = self.prefill_chunk() {
                 if s > chunk {
                     for start in (0..s).step_by(chunk) {
                         if start > 0 {
@@ -4125,7 +4186,7 @@ impl CausalLm {
         }
         let h0 = embeds.to_dtype(self.dtype)?;
         let s = h0.dim(1)?;
-        if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
+        if let Some(chunk) = self.prefill_chunk() {
             if s > chunk {
                 if self.stack.is_host_streamed() {
                     return Err(Error::Unsupported(
@@ -5031,6 +5092,13 @@ impl CausalLm {
         } else {
             lm_head.projection.forward(&normed)?
         };
+        let logits = if self.cfg.architecture == Architecture::Glimmer {
+            logits
+                .to_dtype(DType::F32)?
+                .affine(core_llm::glimmer::OUTPUT_MULTIPLIER, 0.)?
+        } else {
+            logits
+        };
         // Gemma-2 soft-caps the final logits.
         match self.final_softcap {
             Some(c) => Ok(soft_cap(&logits, c)?),
@@ -5218,6 +5286,7 @@ pub(crate) fn kv_layout_for_config(
             let device = dev.clone();
             if let Some(mla) = cfg.mla.filter(|_| cfg.is_mla()) {
                 return Some(LayerKvShape {
+                    retention: None,
                     kv_heads: cfg.num_heads.max(0) as usize,
                     key_dim: mla.q_head_dim().max(0) as usize,
                     value_dim: mla.v_head_dim.max(0) as usize,
@@ -5229,6 +5298,10 @@ pub(crate) fn kv_layout_for_config(
             }
             let la = cfg.layer_attention(i);
             Some(LayerKvShape {
+                retention: la
+                    .sliding_window
+                    .filter(|_| cfg.architecture == Architecture::Glimmer)
+                    .map(|window| (window as usize, GLIMMER_BLOCK)),
                 kv_heads: la.num_kv_heads.max(0) as usize,
                 key_dim: la.head_dim.max(0) as usize,
                 value_dim: la.head_dim.max(0) as usize,
@@ -5467,48 +5540,36 @@ impl StepModel for CausalLm {
             ));
         }
         let ids = request.tokens.ids(&self.device)?;
-        let embeds = self.embed(&ids)?;
-        let (b, s, _) = embeds.dims3()?;
+        let (b, s) = ids.dims2()?;
         let _prefill = crate::primitives::prefill_scope(request.prefill);
-        if request.prefill && !self.kv_sharing {
-            if let Some(chunk) = crate::models::qwen35::qwen4::small_prefill_chunk() {
-                if s > chunk {
-                    if request.scope == LogitsScope::Last && !request.want_hidden {
-                        let logits = self.step_prefill_from_embeds(&embeds, cache)?;
-                        return Ok(StepOutput {
-                            logits,
-                            hidden: None,
-                        });
-                    }
-                    let mut pieces = Vec::with_capacity(s.div_ceil(chunk));
-                    for start in (0..s).step_by(chunk) {
-                        if start > 0 {
-                            crate::decode::cancel::check_canceled()?;
-                        }
-                        let len = (s - start).min(chunk);
-                        let piece = embeds.narrow(1, start, len)?;
-                        pieces.push(self.step_hidden(&piece, cache)?);
-                    }
-                    let h = Tensor::cat(&pieces, 1)?;
-                    let logits = match request.scope {
-                        LogitsScope::Last => {
-                            let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
-                            self.project_logits(&last_h)?
-                                .reshape((b, self.cfg.vocab_size as usize))?
-                        }
-                        LogitsScope::All => self.project_logits(&h)?,
-                    };
-                    let hidden = if request.want_hidden {
-                        let norm = self.require_norm()?;
-                        Some(rms_norm(&h, norm, self.cfg.rms_norm_eps as f64)?)
-                    } else {
-                        None
-                    };
-                    return Ok(StepOutput { logits, hidden });
-                }
+        let chunk = if !self.kv_sharing
+            && (request.prefill || self.cfg.architecture == Architecture::Glimmer)
+        {
+            self.prefill_chunk().unwrap_or(s)
+        } else {
+            s
+        };
+        // Slice before the embedding gather. For last-logit prefill the earlier
+        // chunks only populate KV and never remain resident across a chunk.
+        let keep = request.want_hidden || request.scope == LogitsScope::All;
+        let mut pieces = Vec::new();
+        for start in (0..s).step_by(chunk) {
+            if start > 0 {
+                crate::decode::cancel::check_canceled()?;
+            }
+            let len = chunk.min(s - start);
+            let embeds = self.embed(&ids.narrow(1, start, len)?.contiguous()?)?;
+            let h = self.step_hidden(&embeds, cache)?;
+            if keep || start + len == s {
+                pieces.push(h);
             }
         }
-        let h = self.step_hidden(&embeds, cache)?;
+        let h = if pieces.len() == 1 {
+            pieces.pop().expect("nonempty step")
+        } else {
+            Tensor::cat(&pieces, 1)?
+        };
+        let s = h.dim(1)?;
         let logits = match request.scope {
             LogitsScope::Last => {
                 let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
@@ -5673,6 +5734,7 @@ struct LlamaLayer {
     attn: Attention,
     ffn: Ffn,
     eps: f64,
+    post_eps: f64,
     /// Gemma 4's `layer_scalar` (`[1]`): multiplies the block's whole output, residual stream
     /// included, after both residual adds. `None` for every other architecture.
     layer_scalar: Option<Tensor>,
@@ -5787,6 +5849,7 @@ impl LlamaLayer {
                     QkvWeights::Fused(qkv) => QkvWeights::Fused(q_proj(qkv)?),
                 };
                 a.o = q_proj(&a.o)?;
+                a.glimmer_gate = a.glimmer_gate.as_ref().map(q_proj).transpose()?;
                 if let Some(t) = &mut a.q_norm {
                     *t = t.to_device(device)?;
                 }
@@ -5836,6 +5899,7 @@ impl LlamaLayer {
                 .transpose()?,
             attn: self.attn.copy_to_device(device)?,
             ffn: self.ffn.copy_to_device(device)?,
+            post_eps: self.post_eps,
             eps: self.eps,
             layer_scalar: self
                 .layer_scalar
@@ -5867,6 +5931,9 @@ impl LlamaLayer {
                     QkvWeights::Fused(qkv) => census.projections.record(qkv),
                 }
                 census.projections.record(&a.o);
+                if let Some(gate) = &a.glimmer_gate {
+                    census.projections.record(gate);
+                }
                 for t in a.q_norm.iter().chain(a.k_norm.iter()) {
                     census.record_tensor(t);
                 }
@@ -5995,7 +6062,7 @@ impl LlamaLayer {
             spec,
         )?;
         let attended = Tensor::cat(&[&attn_pos, &attn_neg], 0)?;
-        let out = attn.output(&attended)?;
+        let out = attn.output(&normed, &attended)?;
         self.combine_ffn(x, &out)
     }
 
@@ -6013,7 +6080,7 @@ impl LlamaLayer {
                     moe,
                 },
             ) => {
-                let attn = rms_norm(attn, &self.post_ln, self.eps)?;
+                let attn = rms_norm(attn, &self.post_ln, self.post_eps)?;
                 let r = x.broadcast_add(&attn)?;
                 let h1 = rms_norm(
                     &dense.forward(&rms_norm(&r, pre_ff, self.eps)?)?,
@@ -6026,10 +6093,10 @@ impl LlamaLayer {
             }
             // Gemma-2 / Gemma-3 / GLM-4 / dense Gemma 4 sandwich: post-norm attention & MLP.
             (Some(pre_ff), Some(post_ff), _) => {
-                let attn = rms_norm(attn, &self.post_ln, self.eps)?;
+                let attn = rms_norm(attn, &self.post_ln, self.post_eps)?;
                 let h = x.broadcast_add(&attn)?;
                 let ffn = self.ffn.forward(&rms_norm(&h, pre_ff, self.eps)?)?;
-                let ffn = rms_norm(&ffn, post_ff, self.eps)?;
+                let ffn = rms_norm(&ffn, post_ff, self.post_eps)?;
                 h.broadcast_add(&ffn)?
             }
             // Llama pre-norm: `post_ln` is the MLP pre-norm. The residual add and the norm are one
@@ -6243,6 +6310,7 @@ impl QkvWeights {
 
 struct LlamaAttention {
     qkv: QkvWeights,
+    glimmer_gate: Option<Projection>,
     o: Projection,
     q_norm: Option<Tensor>,
     k_norm: Option<Tensor>,
@@ -6282,6 +6350,11 @@ impl LlamaAttention {
     fn copy_to_device(&self, device: &Device) -> Result<Self> {
         Ok(Self {
             qkv: self.qkv.copy_to_device(device)?,
+            glimmer_gate: self
+                .glimmer_gate
+                .as_ref()
+                .map(|p| p.copy_to_device(device))
+                .transpose()?,
             o: self.o.copy_to_device(device)?,
             q_norm: self
                 .q_norm
@@ -6364,8 +6437,21 @@ impl LlamaAttention {
             v
         };
 
-        q = self.norm_rope(&q, self.q_norm.as_ref(), cos, sin)?;
-        k = self.norm_rope(&k, self.k_norm.as_ref(), cos, sin)?;
+        if self.glimmer_gate.is_some() {
+            q = rms_norm_unscaled(&q, self.eps)?.affine(core_llm::glimmer::QK_SCALE_FACTOR, 0.)?;
+            k = rms_norm_unscaled(&k, self.eps)?;
+            if self.sliding_window.is_some() {
+                let rotate = |x: &Tensor| -> Result<Tensor> {
+                    Ok(apply_rope(&x.to_dtype(DType::F32)?, cos, sin, false)?
+                        .to_dtype(x.dtype())?)
+                };
+                q = rotate(&q)?;
+                k = rotate(&k)?;
+            }
+        } else {
+            q = self.norm_rope(&q, self.q_norm.as_ref(), cos, sin)?;
+            k = self.norm_rope(&k, self.k_norm.as_ref(), cos, sin)?;
+        }
         let q = q.transpose(1, 2)?.contiguous()?;
         let k = k.transpose(1, 2)?.contiguous()?;
         let v = v.transpose(1, 2)?.contiguous()?;
@@ -6434,6 +6520,15 @@ impl LlamaAttention {
                 }
             }
             AttnMask::Additive(additive) => {
+                // The provider masks absolute padded positions. A local KV
+                // ring exposes only its chronological suffix.
+                if self.glimmer_gate.is_some() && additive.dim(3)? > k_len {
+                    *buf = Some(additive.narrow(3, additive.dim(3)? - k_len, k_len)?);
+                    return Ok(AttnMask::AdditiveSliding {
+                        additive: buf.as_ref().unwrap(),
+                        window,
+                    });
+                }
                 if symmetric {
                     let band = sliding_bidirectional_mask(
                         q_len,
@@ -6470,12 +6565,18 @@ impl LlamaAttention {
 
     /// Project the attended output `[b, heads, s, head_dim]` back to `[b, s, hidden]` through `o`. The
     /// shared back half of both attention paths.
-    fn output(&self, attn: &Tensor) -> Result<Tensor> {
+    fn output(&self, x: &Tensor, attn: &Tensor) -> Result<Tensor> {
         let (b, _nh, s, _hd) = attn.dims4()?;
         let out =
             attn.transpose(1, 2)?
                 .contiguous()?
                 .reshape((b, s, self.num_heads * self.head_dim))?;
+        let out = if let Some(gate) = &self.glimmer_gate {
+            let gate = crate::primitives::nn::sigmoid_round_once(&self.proj_forward(gate, x)?)?;
+            (gate * out)?
+        } else {
+            out
+        };
         self.proj_forward(&self.o, &out)
     }
 
@@ -6536,7 +6637,7 @@ impl LlamaAttention {
                         window: self.sliding_window.map(|w| w.max(1) as usize),
                     },
                 )?;
-                return self.output(&out);
+                return self.output(x, &out);
             }
             None => {
                 let (q, k, v) = self.project(x, cos, sin)?;
@@ -6564,7 +6665,7 @@ impl LlamaAttention {
                     window: self.sliding_window.map(|w| w.max(1) as usize),
                 },
             )?;
-            return self.output(&out);
+            return self.output(x, &out);
         }
         let mut mask_buf = None;
         let mask = self.layer_mask(mask, state.narrowing, &q, k_all.dim(2)?, &mut mask_buf)?;
@@ -6574,6 +6675,9 @@ impl LlamaAttention {
         // additive mask joins the un-expanded path only on the opt-in `decode_logits_masked_gqa`
         // (a sliding layer's additive mask is `AdditiveSliding` here, so it never matches).
         let out = match (state.formulation.selector(), mask) {
+            _ if self.glimmer_gate.is_some() => {
+                crate::primitives::attention::sdpa_gqa_f32(&q, &k_all, &v_all, self.scale, mask)?
+            }
             (AttnFormulation::Gqa, AttnMask::Causal) if self.softcap.is_none() => {
                 sdpa_gqa_causal(&q, &k_all, &v_all, self.scale)?
             }
@@ -6588,7 +6692,7 @@ impl LlamaAttention {
                 sdpa(&q, &k_all, &v_all, self.scale, self.softcap, mask)?
             }
         };
-        self.output(&out)
+        self.output(x, &out)
     }
 
     /// Per-sequence attention (stories 7347 + 7351 + 7453): the projection is **batched** over all
@@ -6654,7 +6758,7 @@ impl LlamaAttention {
             self.scale,
             self.softcap,
         )? {
-            return self.output(&out);
+            return self.output(x, &out);
         }
 
         // Eager fallback: slice each sequence's rows out of the ragged gather, rebuild head-major
@@ -6683,7 +6787,7 @@ impl LlamaAttention {
         }
         let refs: Vec<&Tensor> = outs.iter().collect();
         let out = Tensor::cat(&refs, 0)?; // [b, heads, s, head_dim]
-        self.output(&out)
+        self.output(x, &out)
     }
 }
 

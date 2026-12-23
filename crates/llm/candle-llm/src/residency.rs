@@ -69,6 +69,7 @@ pub(crate) fn layer_index_of(key: &str) -> Option<usize> {
         || key.starts_with("vision_model.")
         || key.starts_with("visual.")
         || key.starts_with("model.visual.")
+        || key.starts_with("model.vision_tower.")
         || key.starts_with("model.image_encoder.")
         || key.starts_with("model.vision_embedder.")
         || key.starts_with("model.audio_embedder.")
@@ -141,9 +142,35 @@ struct IndexedShardPlan {
 pub(crate) struct ShardPlan {
     all_shards: Vec<PathBuf>,
     indexed: Option<IndexedShardPlan>,
+    pins: Option<core_llm::PreparedSourcePins>,
 }
 
 impl ShardPlan {
+    /// Reuse the exact verified source identities. Re-pinning from paths
+    /// here would trust a replacement between load and the first forward.
+    pub(crate) fn bind_seals(&mut self, seals: &[core_llm::SourceSeal]) -> Result<()> {
+        let pins = core_llm::PreparedSourcePins::from_parts(
+            true,
+            true,
+            seals
+                .iter()
+                .map(|s| (s.loader_path().to_owned(), s.clone()))
+                .collect(),
+        );
+        for shard in &self.all_shards {
+            Self::check_shard(&pins, shard)?;
+        }
+        self.pins = Some(pins);
+        Ok(())
+    }
+
+    fn check_shard(pins: &core_llm::PreparedSourcePins, path: &Path) -> Result<()> {
+        pins.get(path)
+            .ok_or_else(|| Error::Config(format!("missing verified shard {}", path.display())))?
+            .ensure_unchanged()
+            .map_err(|e| Error::Unsupported(e.to_string()))
+    }
+
     /// Resolve the validated shard list needed for physical decoder `layer_idx` from cache.
     pub(crate) fn shards_for_layer(&self, layer_idx: usize) -> Result<&[PathBuf]> {
         if let Some(indexed) = &self.indexed {
@@ -162,10 +189,22 @@ impl ShardPlan {
     /// Open only the shard(s) and non-table tensors belonging to physical decoder `layer_idx` onto
     /// `device` using the pre-resolved shard map.
     pub(crate) fn open_for_layer(&self, layer_idx: usize, device: &Device) -> Result<Weights> {
-        let shards = self.shards_for_layer(layer_idx)?.to_vec();
+        let shards = self.shards_for_layer(layer_idx)?;
+        let check = || -> Result<()> {
+            if let Some(pins) = self.pins.as_ref() {
+                for shard in shards {
+                    Self::check_shard(pins, shard)?;
+                }
+            }
+            Ok(())
+        };
         let keep =
             |k: &str| layer_index_of(k) == Some(layer_idx) && !core_llm::qwen4::is_table_tensor(k);
-        Weights::from_shards_without(shards, device, &|k| !keep(k))
+        check()?;
+        let read = Weights::from_shards_without(shards.to_vec(), device, &|k| !keep(k));
+        // Check even on a read failure, before a layer can update any KV.
+        check()?;
+        read
     }
 }
 
@@ -208,6 +247,7 @@ impl StreamedWeightsSource {
             Self::File(p) => Ok(ShardPlan {
                 all_shards: vec![p.clone()],
                 indexed: None,
+                pins: None,
             }),
             Self::Dir(dir) => {
                 let allowed = direct_safetensors_shards(dir)?;
@@ -288,6 +328,7 @@ impl StreamedWeightsSource {
         Ok(ShardPlan {
             all_shards: allowed_shards.to_vec(),
             indexed,
+            pins: None,
         })
     }
 
@@ -534,6 +575,10 @@ mod tests {
     #[test]
     fn layer_index_of_matches_decoder_layers_and_excludes_vision_and_mtp() {
         assert_eq!(
+            layer_index_of("model.vision_tower.layers.0.attn.q_proj.weight"),
+            None
+        );
+        assert_eq!(
             layer_index_of("model.layers.0.self_attn.q_proj.weight"),
             Some(0)
         );
@@ -600,6 +645,30 @@ mod tests {
         out.extend_from_slice(&header_bytes);
         out.resize(out.len() + offset, 0u8);
         std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn glimmer_streamed_layer_refuses_same_shape_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("model.safetensors");
+        let key = "model.language_model.layers.0.self_attn.q_proj.weight";
+        write_minimal_safetensors(&path, &[(key, "BF16", &[2, 2], 8)]);
+        let mut plan = StreamedWeightsSource::validated_dir(root.path(), vec![path.clone()])
+            .resolve_shard_plan()
+            .unwrap();
+        assert!(plan.bind_seals(&[]).is_err());
+        plan.bind_seals(&[core_llm::SourceSeal::pin(&path).unwrap()])
+            .unwrap();
+        assert!(plan.open_for_layer(0, &Device::Cpu).unwrap().contains(key));
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() = 1;
+        std::fs::rename(&path, root.path().join("old")).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let err = plan.open_for_layer(0, &Device::Cpu).unwrap_err();
+        assert!(matches!(
+            crate::error::to_core(err),
+            core_llm::Error::Unsupported(_)
+        ));
     }
 
     #[test]

@@ -300,6 +300,7 @@ impl StarCoder2 {
     /// The per-layer KV geometry (uniform GQA): what the step seam preallocates and prices.
     pub fn kv_layout(&self) -> KvLayout {
         let shape = LayerKvShape {
+            retention: None,
             kv_heads: self.cfg.kv_heads,
             key_dim: self.cfg.head_dim(),
             value_dim: self.cfg.head_dim(),

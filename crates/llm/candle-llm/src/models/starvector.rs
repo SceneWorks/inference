@@ -764,6 +764,7 @@ impl StarVectorDecoder {
     /// One shared K/V head per layer at `head_dim`, in the stored weights' dtype, on their device.
     pub fn kv_layout(&self) -> KvLayout {
         let shape = LayerKvShape {
+            retention: None,
             kv_heads: 1,
             key_dim: self.geometry.head_dim,
             value_dim: self.geometry.head_dim,

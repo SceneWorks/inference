@@ -644,11 +644,14 @@ impl TensorHeader {
 /// [`core_llm::checkpoint_payload_bytes`] and [`core_llm::checkpoint_staging_bytes`] of a
 /// safetensors snapshot without its vision-encoder tensors (`model.visual.*` / `vision_tower.*`),
 /// which stay on disk until an image/video request needs them under sequential residency.
-pub(super) fn checkpoint_bytes_without_vision(dir: &Path) -> CoreResult<(u64, u64)> {
+pub(super) fn checkpoint_bytes_without_vision(dir: &Path, glimmer: bool) -> CoreResult<(u64, u64)> {
     let mut bytes = (0u64, 0u64);
     for shard in snapshot_shards(dir)? {
-        let read = file_bytes_without(&shard, is_any_vision_tensor)
-            .map_err(|e| CoreError::Load(format!("checkpoint admission: {e}")))?;
+        let read = file_bytes_without(&shard, |name| {
+            is_any_vision_tensor(name)
+                || (glimmer && crate::models::glimmer_vision::is_vision(name))
+        })
+        .map_err(|e| CoreError::Load(format!("checkpoint admission: {e}")))?;
         bytes = (bytes.0.saturating_add(read), bytes.1.max(read));
     }
     Ok(bytes)
@@ -861,6 +864,16 @@ pub(super) fn sequential_window_bytes_for_shards(
     skip_mtp: bool,
     window: usize,
 ) -> CoreResult<(u64, u64)> {
+    window_bytes_filtered(shards, skip_vision, skip_mtp, window, is_any_vision_tensor)
+}
+
+pub(super) fn window_bytes_filtered(
+    shards: &[std::path::PathBuf],
+    skip_vision: bool,
+    skip_mtp: bool,
+    window: usize,
+    is_vision: fn(&str) -> bool,
+) -> CoreResult<(u64, u64)> {
     let mut trunk_bytes = 0u64;
     let mut layer_bytes: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
     let mut max_shard_read = 0u64;
@@ -874,7 +887,7 @@ pub(super) fn sequential_window_bytes_for_shards(
             if name == "__metadata__" || core_llm::qwen4::is_table_tensor(name) {
                 continue;
             }
-            if (skip_vision && is_any_vision_tensor(name)) || (skip_mtp && is_mtp_tensor(name)) {
+            if (skip_vision && is_vision(name)) || (skip_mtp && is_mtp_tensor(name)) {
                 continue;
             }
             let Some([start, end]) = entry
@@ -962,6 +975,14 @@ pub(crate) fn snapshot_tensor_headers(dir: &Path) -> CoreResult<SnapshotTensors>
 pub(crate) fn snapshot_tensor_headers_for_shards(
     shards: &[std::path::PathBuf],
 ) -> CoreResult<SnapshotTensors> {
+    tensor_headers(shards, false)
+}
+
+pub(super) fn snapshot_tensor_headers_strict(dir: &Path) -> CoreResult<SnapshotTensors> {
+    tensor_headers(&snapshot_shards(dir)?, true)
+}
+
+fn tensor_headers(shards: &[std::path::PathBuf], strict: bool) -> CoreResult<SnapshotTensors> {
     let mut tensors = SnapshotTensors::new();
     for shard in shards {
         let malformed = || {
@@ -971,7 +992,7 @@ pub(crate) fn snapshot_tensor_headers_for_shards(
             ))
         };
         for (name, entry) in safetensors_header(shard).ok_or_else(malformed)? {
-            if name == "__metadata__" || core_llm::qwen4::is_table_tensor(&name) {
+            if name == "__metadata__" || (!strict && core_llm::qwen4::is_table_tensor(&name)) {
                 continue;
             }
             let dtype = entry.get("dtype").and_then(Value::as_str);
@@ -986,6 +1007,9 @@ pub(crate) fn snapshot_tensor_headers_for_shards(
             let (Some(dtype), Some(shape)) = (dtype, shape) else {
                 return Err(malformed());
             };
+            if strict && tensors.contains_key(&name) {
+                return Err(CoreError::Load(format!("duplicate tensor {name}")));
+            }
             tensors.insert(
                 name,
                 TensorHeader {
@@ -998,7 +1022,7 @@ pub(crate) fn snapshot_tensor_headers_for_shards(
     Ok(tensors)
 }
 
-fn snapshot_shards(dir: &Path) -> CoreResult<Vec<std::path::PathBuf>> {
+pub(super) fn snapshot_shards(dir: &Path) -> CoreResult<Vec<std::path::PathBuf>> {
     let io_error =
         |error: std::io::Error| CoreError::Load(format!("checkpoint admission: {error}"));
     let mut shards: Vec<_> = if dir.is_file() {

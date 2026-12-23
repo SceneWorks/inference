@@ -8,6 +8,10 @@ use std::sync::Arc;
 use candle_layers::attention::CONSTRAINED_ATTN_SCORES_BUDGET;
 
 use super::*;
+use crate::models::glimmer_vision;
+use core_llm::adapter::glimmer::Base;
+use core_llm::glimmer;
+pub(super) type GlimmerTower = VisionTower<(glimmer::Config, Base), glimmer_vision::Vision>;
 
 /// The module a standard Qwen-VL snapshot stores its vision encoder under.
 const VISION_PREFIX: &str = "model.visual";
@@ -60,12 +64,12 @@ impl VisionTowerLayout {
 }
 
 /// The encoder of a loaded model.
-pub(super) struct VisionTower {
-    config: Qwen35VisionConfig,
+pub(super) struct VisionTower<C = Qwen35VisionConfig, T = Qwen35VisionModel> {
+    config: C,
     attention_scores: usize,
     /// Where the encoder is read from; `None` for one that stays loaded.
     source: Option<TowerSource>,
-    loaded: Mutex<Option<Arc<Qwen35VisionModel>>>,
+    loaded: Mutex<Option<Arc<T>>>,
 }
 
 struct TowerSource {
@@ -191,7 +195,70 @@ impl VisionTower {
         self.load_bytes().checked_add(workspace)
     }
 
-    /// Device bytes [`Self::get`] adds: the encoder's, unless it is loaded.
+    pub(super) fn get(&self) -> CoreResult<Arc<Qwen35VisionModel>> {
+        self.get_or_read(|src| src.read(&self.config))
+    }
+}
+
+impl GlimmerTower {
+    pub(super) fn glimmer(
+        dir: &Path,
+        device: &Device,
+        config: glimmer::Config,
+        base: Base,
+        resident: Option<&Weights>,
+    ) -> CoreResult<Self> {
+        let loaded = resident
+            .map(|weights| glimmer_vision::Vision::load(weights, config).map(Arc::new))
+            .transpose()
+            .map_err(to_core)?;
+        let source = loaded.is_none().then(|| TowerSource {
+            dir: dir.to_owned(),
+            device: device.clone(),
+            layout: VisionTowerLayout::Standard,
+            resident: config
+                .tensors()
+                .into_iter()
+                .filter(|(k, _)| glimmer_vision::is_vision(k))
+                .map(|(_, (_, shape))| shape.iter().product::<usize>() as u64 * 2)
+                .sum(),
+        });
+        Ok(Self {
+            config: (config, base),
+            attention_scores: 0,
+            source,
+            loaded: Mutex::new(loaded),
+        })
+    }
+
+    pub(super) fn get_glimmer(&self) -> CoreResult<Arc<glimmer_vision::Vision>> {
+        self.get_or_read(|src| {
+            let (config, base) = &self.config;
+            let check = || {
+                base.ensure_unchanged()
+                    .map_err(|e| crate::Error::Config(e.to_string()))
+            };
+            check()?;
+            let weights = Weights::from_shards_without(
+                base.shards().map(Path::to_owned).collect(),
+                &src.device,
+                &|name| !glimmer_vision::is_vision(name),
+            )?;
+            check()?;
+            glimmer_vision::Vision::load(&weights, *config)
+        })
+    }
+
+    pub(super) fn base(&self) -> &Base {
+        &self.config.1
+    }
+    pub(super) fn ensure_unchanged(&self) -> CoreResult<()> {
+        self.base().ensure_unchanged()
+    }
+}
+
+impl<C, T> VisionTower<C, T> {
+    /// Additional device bytes needed by an encoder that is not loaded yet.
     pub(super) fn load_bytes(&self) -> u64 {
         match &self.source {
             Some(source) if self.slot().is_none() => source.resident,
@@ -206,15 +273,18 @@ impl VisionTower {
     }
 
     /// The encoder, read from the snapshot unless it is loaded.
-    pub(super) fn get(&self) -> CoreResult<Arc<Qwen35VisionModel>> {
+    fn get_or_read(
+        &self,
+        read: impl FnOnce(&TowerSource) -> crate::Result<T>,
+    ) -> CoreResult<Arc<T>> {
         let mut slot = self.slot();
         if let Some(tower) = &*slot {
             return Ok(tower.clone());
         }
         let source = self.source.as_ref().ok_or_else(|| {
-            CoreError::Load("qwen-vl vision: the encoder has nowhere to load from".into())
+            CoreError::Load("vision: the encoder has nowhere to load from".into())
         })?;
-        let tower = Arc::new(source.read(&self.config).map_err(to_core)?);
+        let tower = Arc::new(read(source).map_err(to_core)?);
         *slot = Some(tower.clone());
         Ok(tower)
     }
@@ -228,7 +298,7 @@ impl VisionTower {
 
     /// RAII guard that synchronizes `device` and frees an on-demand encoder on both success
     /// ([`VisionReleaseGuard::finish`]) and error/unwind (`Drop`).
-    pub(super) fn release_guard<'a>(&'a self, device: &'a Device) -> VisionReleaseGuard<'a> {
+    pub(super) fn release_guard<'a>(&'a self, device: &'a Device) -> VisionReleaseGuard<'a, C, T> {
         VisionReleaseGuard {
             tower: self,
             device,
@@ -236,7 +306,7 @@ impl VisionTower {
         }
     }
 
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<Qwen35VisionModel>>> {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Arc<T>>> {
         self.loaded
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -245,13 +315,13 @@ impl VisionTower {
 
 /// RAII guard that synchronizes `device` and calls [`VisionTower::release`] on both success
 /// ([`Self::finish`]) and error/unwind (`Drop`).
-pub(super) struct VisionReleaseGuard<'a> {
-    tower: &'a VisionTower,
+pub(super) struct VisionReleaseGuard<'a, C, T> {
+    tower: &'a VisionTower<C, T>,
     device: &'a Device,
     disarmed: bool,
 }
 
-impl VisionReleaseGuard<'_> {
+impl<C, T> VisionReleaseGuard<'_, C, T> {
     pub(super) fn finish(mut self) -> CoreResult<()> {
         let sync = sync_device(self.device);
         self.tower.release();
@@ -260,7 +330,7 @@ impl VisionReleaseGuard<'_> {
     }
 }
 
-impl Drop for VisionReleaseGuard<'_> {
+impl<C, T> Drop for VisionReleaseGuard<'_, C, T> {
     fn drop(&mut self) {
         if !self.disarmed {
             let _ = sync_device(self.device);

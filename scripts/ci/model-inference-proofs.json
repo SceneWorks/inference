@@ -162877,6 +162877,140 @@
     "package": "candle-llm",
     "target": "candle_llm",
     "target_kind": "lib",
+    "fqn": "provider::glimmer::tests::glimmer_bf16_cuda_reference",
+    "source": "crates/llm/candle-llm/src/provider/glimmer/tests.rs",
+    "cargo_target_metadata": {
+      "name": "candle_llm",
+      "kind": [
+        "lib"
+      ],
+      "crate_types": [
+        "lib"
+      ]
+    },
+    "execution_role": "direct",
+    "backend": null,
+    "expected_devices": [],
+    "cargo_features": [],
+    "fixture_identity": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa with the independently generated glimmer-reference-v1 artifact, 4 synthetic and 7 publisher cases",
+    "configuration_source": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_bf16_cuda_reference",
+    "required_environment": [
+      "GLIMMER_BF16_DIR",
+      "GLIMMER_REFERENCE_DIR"
+    ],
+    "device_witness": "Actual learned Candle CUDA projection output from the synthetic and publisher BF16 models, followed by full token generation.",
+    "output_contract": "Exactly one successful libtest summary, exactly one late static actual-FQN BODY, exact actual learned DEVICE kind set; source-required missing-work event invalidates proof",
+    "configuration_controls": [
+      "CANDLE_LLM_CUDA_STREAM",
+      "CANDLE_LLM_DEVICE"
+    ],
+    "default_configuration": null,
+    "configurations": {
+      "source-fixed-candle-cuda": {
+        "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_bf16_cuda_reference/source-fixed-candle-cuda",
+        "environment": {
+          "CANDLE_LLM_CUDA_STREAM": "own",
+          "CANDLE_LLM_DEVICE": null
+        },
+        "cargo_features": [
+          "cuda",
+          "model-inference-proof"
+        ],
+        "backend": "candle-cuda",
+        "expected_devices": [
+          "candle-cuda"
+        ],
+        "scope": "Compare teacher-forced logits and visual projections against frozen Glimmer references, then generate through the loaded provider.",
+        "required_work": [
+          "Run all synthetic and publisher cases, including 2361 and 17161 token sequences, image and video.",
+          "Check sampled policy traces with stop IDs, prefix reuse, batch and schema generation, streaming and cancellation."
+        ]
+      }
+    },
+    "configuration_kind": "source-controls",
+    "input_contract": {
+      "fixture_kind": "external",
+      "source_identity": "crates/llm/candle-llm/src/provider/glimmer/tests.rs::provider::glimmer::tests::glimmer_bf16_cuda_reference",
+      "requirements": [
+        {
+          "slot": "target-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 12,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "tiny-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-configurations",
+          "role": "artifact-input",
+          "readers": [
+            "crates/llm/candle-llm/src/provider.rs::read_json::std::fs::read_to_string@267613"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "model-tokenizer",
+          "role": "tokenizer",
+          "readers": [
+            "core-llm::tokenizer::Tokenizer::from_file"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "glimmer-reference",
+          "role": "reference",
+          "readers": [
+            "llm::test-support::glimmer_reference::Reference::load/reference"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 20,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "tiny-reference",
+          "role": "reference",
+          "readers": [
+            "llm::test-support::glimmer_reference::Reference::load/reference"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 14,
+          "required_grade": "content",
+          "scope": "case"
+        }
+      ]
+    },
+    "hub_snapshots": [
+      {
+        "environment": "GLIMMER_BF16_DIR",
+        "pin": "meta-models/Muse-Glimmer-1.5-30B@4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+      }
+    ]
+  },
+  {
+    "package": "candle-llm",
+    "target": "candle_llm",
+    "target_kind": "lib",
     "fqn": "provider::tests::a_companion_head_decodes_mtp_with_the_off_tokens",
     "source": "crates/llm/candle-llm/src/provider/tests.rs",
     "cargo_target_metadata": {
