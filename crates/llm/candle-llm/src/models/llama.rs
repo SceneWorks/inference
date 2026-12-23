@@ -139,9 +139,37 @@ fn glimmer_verify_keys(
 // cuBLAS picks a kernel, and with it a rounding order, from the row count of a
 // GEMM. BF16 text runs every projection and the head through it, W8A16 all but
 // the MLP gate/up GEMV. Their verified rows therefore take the one-row products
-// of ordinary decode. The packed modes keep their batched projections.
+// of ordinary decode.
+//
+// The other modes are not proven row-invariant; they only keep the batched
+// products they were accepted with. INT4 multiplies all rows by each decoded
+// weight tile in one GEMM (`candle_layers::glimmer_int4`), and a LoRA adapter
+// adds two FP32 GEMMs per target in every mode. INT4, and adapted INT4 or
+// NVFP4, can therefore still round a verified block unlike ordinary decode.
 fn glimmer_verify_by_row(mode: GlimmerMode) -> bool {
     matches!(mode, GlimmerMode::Bf16 | GlimmerMode::CandleQ8W8A16)
+}
+
+/// The attention step of a verified block that starts at cache position `base`.
+fn glimmer_verify_attention(mode: GlimmerMode, base: usize) -> StepAttention<'static> {
+    StepAttention::GlimmerVerify {
+        base,
+        by_row: glimmer_verify_by_row(mode),
+    }
+}
+
+/// Logits of every row of `h`. `verify` is the mode of a Glimmer verification
+/// block, whose head takes one row at a time where the layers do.
+fn all_logits(
+    h: &Tensor,
+    verify: Option<GlimmerMode>,
+    project: impl Fn(&Tensor) -> Result<Tensor>,
+) -> Result<Tensor> {
+    if !verify.is_some_and(glimmer_verify_by_row) {
+        return project(h);
+    }
+    let [logits] = each_row(h.dim(1)?, |row| Ok([project(&one_row(h, row)?)?]))?;
+    Ok(logits)
 }
 
 /// Run `step` once per sequence row and join its `[b, 1, ..]` outputs in order.
@@ -3632,11 +3660,10 @@ impl CausalLm {
                 self.project_logits(&last_h)?
                     .reshape((b, self.cfg.vocab_size as usize))?
             }
-            LogitsScope::All if glimmer_verify && glimmer_verify_by_row(self.glimmer_mode()) => {
-                let [logits] = each_row(s, |row| Ok([self.project_logits(&one_row(&h, row)?)?]))?;
-                logits
+            LogitsScope::All => {
+                let verify = glimmer_verify.then(|| self.glimmer_mode());
+                all_logits(&h, verify, |rows| self.project_logits(rows))?
             }
-            LogitsScope::All => self.project_logits(&h)?,
         };
         let hidden = if request.want_hidden {
             if let Some(tapped) = tapped {
@@ -5291,10 +5318,7 @@ impl CausalLm {
             }
             let base = usize::try_from(cache.offset())
                 .map_err(|_| Error::Msg("negative Glimmer verification cache position".into()))?;
-            StepAttention::GlimmerVerify {
-                base,
-                by_row: glimmer_verify_by_row(self.glimmer_mode()),
-            }
+            glimmer_verify_attention(self.glimmer_mode(), base)
         } else {
             match (indexed, &decode_start) {
                 (true, _) => StepAttention::Indexed,
@@ -7827,22 +7851,69 @@ pub(crate) mod tests {
         ));
     }
 
+    /// BF16 and W8A16 verify by row; every other mode keeps its batched products.
+    const GLIMMER_BY_ROW: [(GlimmerMode, bool); 9] = {
+        use glimmer::int4::Execution::{W4A16, W4A8};
+        const fn int4(activation: glimmer::int4::Execution, kv: GlimmerKv) -> (GlimmerMode, bool) {
+            (GlimmerMode::Int4 { activation, kv }, false)
+        }
+        [
+            (GlimmerMode::Bf16, true),
+            (GlimmerMode::CandleQ8W8A16, true),
+            (GlimmerMode::MlxQ8, false),
+            (
+                GlimmerMode::Nvfp4 {
+                    kv: GlimmerKv::Bf16,
+                },
+                false,
+            ),
+            (
+                GlimmerMode::Nvfp4 {
+                    kv: GlimmerKv::Nvfp4,
+                },
+                false,
+            ),
+            int4(W4A8, GlimmerKv::Bf16),
+            int4(W4A8, GlimmerKv::Int4),
+            int4(W4A16, GlimmerKv::Bf16),
+            int4(W4A16, GlimmerKv::Int4),
+        ]
+    };
+
     #[test]
-    fn glimmer_verification_by_row_covers_only_shape_dependent_modes() {
-        assert!(glimmer_verify_by_row(GlimmerMode::Bf16));
-        assert!(glimmer_verify_by_row(GlimmerMode::CandleQ8W8A16));
-        assert!(!glimmer_verify_by_row(GlimmerMode::MlxQ8));
-        for kv in [GlimmerKv::Bf16, GlimmerKv::Nvfp4] {
-            assert!(!glimmer_verify_by_row(GlimmerMode::Nvfp4 { kv }));
+    fn glimmer_verification_step_takes_its_row_choice_from_the_mode() {
+        for (mode, expected) in GLIMMER_BY_ROW {
+            let StepAttention::GlimmerVerify { base, by_row } = glimmer_verify_attention(mode, 7)
+            else {
+                panic!("not a verification step");
+            };
+            assert_eq!((base, by_row), (7, expected), "{mode:?}");
         }
-        for activation in [
-            glimmer::int4::Execution::W4A8,
-            glimmer::int4::Execution::W4A16,
-        ] {
-            for kv in [GlimmerKv::Bf16, GlimmerKv::Int4] {
-                assert!(!glimmer_verify_by_row(GlimmerMode::Int4 { activation, kv }));
-            }
+    }
+
+    #[test]
+    fn glimmer_verification_head_takes_its_row_choice_from_the_mode() -> Result<()> {
+        let h = Tensor::arange(0f32, 12., &Device::Cpu)?.reshape((1, 4, 3))?;
+        let ordinary = std::iter::once((None, false));
+        let verify = GLIMMER_BY_ROW.map(|(mode, by_row)| (Some(mode), by_row));
+        for (mode, by_row) in ordinary.chain(verify) {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let logits = all_logits(&h, mode, |rows| {
+                seen.borrow_mut().push(rows.dims().to_vec());
+                Ok(rows.narrow(2, 0, 2)?)
+            })?;
+            let expected = if by_row {
+                vec![vec![1, 1, 3]; 4]
+            } else {
+                vec![vec![1, 4, 3]]
+            };
+            assert_eq!(seen.into_inner(), expected, "{mode:?}");
+            assert_eq!(
+                logits.to_vec3::<f32>()?,
+                h.narrow(2, 0, 2)?.to_vec3::<f32>()?
+            );
         }
+        Ok(())
     }
 
     #[test]
