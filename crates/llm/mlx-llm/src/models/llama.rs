@@ -95,16 +95,18 @@ pub(crate) mod glimmer_rope_diagnostic;
 
 pub(crate) mod glimmer_training_attention;
 
-/// Native Glimmer uses the contiguous full-teacher reduction shape for
-/// every token, independently of activation precision, cache and tiling.
-/// Tiny 96/16 rows and the differentiable trainer retain their own paths.
-fn glimmer_vector_rms(width: usize, training: bool) -> bool {
-    !training && matches!(width, glimmer::HIDDEN_SIZE | glimmer::HEAD_DIM)
+/// Native Glimmer BF16 activations use the contiguous full-teacher reduction
+/// order across weight formats, caches and tiling. Explicit FP32/FP16 compute,
+/// tiny 96/16 rows and the differentiable trainer keep their original paths.
+fn glimmer_vector_rms(width: usize, dtype: Dtype, training: bool) -> bool {
+    !training
+        && dtype == Dtype::Bfloat16
+        && matches!(width, glimmer::HIDDEN_SIZE | glimmer::HEAD_DIM)
 }
 
 fn glimmer_text_rms(x: &Array, weight: Option<&Array>, eps: f32, training: bool) -> Result<Array> {
     let width = x.shape().last().copied().unwrap_or_default() as usize;
-    if glimmer_vector_rms(width, training) {
+    if glimmer_vector_rms(width, x.dtype(), training) {
         return crate::primitives::nn::rms_norm_vector(x, weight, eps);
     }
     match weight {
@@ -6178,11 +6180,14 @@ mod tests {
     #[test]
     fn glimmer_vector_rms_keeps_tiny_and_training_paths() {
         for width in [glimmer::HEAD_DIM, glimmer::HIDDEN_SIZE] {
-            assert!(glimmer_vector_rms(width, false));
-            assert!(!glimmer_vector_rms(width, true));
+            assert!(glimmer_vector_rms(width, Dtype::Bfloat16, false));
+            assert!(!glimmer_vector_rms(width, Dtype::Bfloat16, true));
+            for dtype in [Dtype::Float16, Dtype::Float32] {
+                assert!(!glimmer_vector_rms(width, dtype, false));
+            }
         }
         for width in [16, 96] {
-            assert!(!glimmer_vector_rms(width, false));
+            assert!(!glimmer_vector_rms(width, Dtype::Bfloat16, false));
         }
     }
 
