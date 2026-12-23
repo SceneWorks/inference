@@ -27,6 +27,7 @@ from scripts.ci import glimmer_adapter_reference_formats as adapter_fmt
 from scripts.ci import glimmer_draft_reference as draft_ctrl, glimmer_draft_reference_artifact as draft_art
 from scripts.ci import glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as image
+from scripts.ci import glimmer_nvfp4_draft_body as draft_body
 from scripts.ci import glimmer_nvfp4_draft_components as components
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
@@ -119,6 +120,9 @@ def policy_for(kind, request):
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if components.route(kind,request) is not None:
         key=f'glimmer-quant-native-gpu{components.card(request)}-v1'
+        return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
+    if draft_body.route(kind,request) is not None:
+        key='glimmer-quant-native-gpu1-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if value == softmax.ADAPTER:
         softmax.validate_request(request)
@@ -289,6 +293,10 @@ def plan(kind,request,source,*,replay=False):
     if component_case is not None:
         bound[components.FIELD]=component_case
         common.extend(components.SOURCES)
+    body_case=draft_body.route(kind,request)
+    if body_case is not None:
+        bound[draft_body.FIELD]=body_case
+        common.extend(draft_body.SOURCES)
     if request['policy']==softmax.ADAPTER:
         common.extend(softmax.SOURCES)
     files={name:digest(ROOT/name) for name in common}
@@ -400,15 +408,21 @@ def target_shapes(document,case):
     return {key:shape for key,shape in shapes.items() if document['adapter'] is not None or document['request']['build']!='bf16' or not key.startswith('tap')}
 
 
+def draft_inventory():
+    values={}
+    for case in draft_fmt.CASES:
+        shapes=draft_fmt.matrix_shapes(case)
+        values.update({draft_art.matrix_file(case,key):shape for key,shape in shapes.items()})
+        axes,scores=draft_art.actual_selector_files(case)
+        values[axes]=[case['block_rows']-1,2,draft_fmt.TOPK]
+        values[scores]=shapes['selector_scores']
+    return values
+
+
 def matrix_inventory(document,sample_rows):
     values={f'target.{case["name"]}.{key}.native.f32le': shape for case in quant_art.cases() for key,shape in target_shapes(document,case).items()}
     if document['draft'] is not None:
-        for case in draft_fmt.CASES:
-            shapes=draft_fmt.matrix_shapes(case)
-            values.update({draft_art.matrix_file(case,key):shape for key,shape in shapes.items()})
-            axes,scores=draft_art.actual_selector_files(case)
-            values[axes]=[case['block_rows']-1,2,draft_fmt.TOPK]
-            values[scores]=shapes['selector_scores']
+        values.update(draft_inventory())
     if document['adapter'] is not None:
         values.update({adapter_art.witness_file(target,plane):shape for target,planes in adapter_fmt.witness_shapes().items() for plane,shape in planes.items()})
     if type(sample_rows) is not int or not 1<=sample_rows<=64:
@@ -967,6 +981,8 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         raise ValueError('NVFP4 draft parity diagnostics cannot qualify a native proof')
     if components.FIELD in document:
         raise ValueError('NVFP4 draft component diagnostics cannot qualify a native proof')
+    if draft_body.FIELD in document:
+        raise ValueError('NVFP4 draft body diagnostics cannot qualify a native proof')
     value=quant_art.read_json(output/'native.json')
     expected=dict(schema=selection(kind)+'-child-v1',request=document['request'],source=document['source'],model=document['model'],
                   proof=document['proof'],plan_sha256=plan_sha,bindings=bindings)
@@ -1101,12 +1117,15 @@ def execute(kind,document):
     work=native.owned_output(root/f'{prefix}-work-{run}-{attempt}',root)
     out=native.owned_output(root/f'{prefix}-{run}-{attempt}',root)
     image_only=request['policy']==image.POLICY
-    child=(work if image_only else out)/'rows';child.mkdir()
+    body_only=draft_body.FIELD in document
+    child=(work if image_only or body_only else out)/'rows';child.mkdir()
     diagnostic=root/f'{prefix}-diagnostic-{run}-{attempt}'/'unaccepted.json'
     diagnostics={}
     try:
         prior=parity.check_prior(request) if parity.FIELD in document else None
         previous=components.authenticate_prior(request) if components.FIELD in document else None
+        if body_only:
+            draft_body.authenticate_prior()
         roots,bindings=get_references(document,work,source)
         model=snapshots.stage(document['staged_model'])
         draft=quant_ctrl.stage(document['draft']) if document['draft'] else None
@@ -1171,6 +1190,13 @@ def execute(kind,document):
                             compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,build_preparation=preparation,
                             discovery=discovery,discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
                             execution=execution,input_assessment=inputs)
+            return
+        if body_only:
+            draft_body.seal(out,child,document,roots,run,attempt,bindings=bindings,plan_sha=plan_sha,draft_snapshot=draft,
+                            paths=paths,compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,
+                            build_preparation=preparation,discovery=discovery,discovery_argv=discovery_argv,
+                            supervision=supervision,body_argv=argv,execution=execution,input_assessment=inputs)
+            shutil.rmtree(child)
             return
         if request['policy']==softmax.ADAPTER:
             softmax.seal(out, document, run, attempt, bindings=bindings, paths=paths,
@@ -1237,6 +1263,8 @@ def verify_directory(kind,out,document,roots,run,attempt):
         raise ValueError('NVFP4 draft parity diagnostics cannot qualify a native proof')
     if components.FIELD in document:
         raise ValueError('NVFP4 draft component diagnostics cannot qualify a native proof')
+    if draft_body.FIELD in document:
+        raise ValueError('NVFP4 draft body diagnostics cannot qualify a native proof')
     receipt=quant_art.read_json(out/'receipt.json')
     files=proof_files(out)
     names=expected_names(document,quant_art.read_json(out/'rows/native.json'))
@@ -1309,6 +1337,8 @@ def fetch_verified_receipt(kind,coordinate,out):
             raise ValueError('NVFP4 draft parity diagnostic cannot be replayed as a qualification')
         if components.FIELD in document:
             raise ValueError('NVFP4 draft component diagnostic cannot be replayed as a qualification')
+        if draft_body.FIELD in document:
+            raise ValueError('NVFP4 draft body diagnostic cannot be replayed as a qualification')
         if kind!=actual_kind and (document['draft'] is None or document['adapter'] is None):
             raise ValueError('standalone native proof cannot substitute for the other profile')
         if sealed_plan!=document:
