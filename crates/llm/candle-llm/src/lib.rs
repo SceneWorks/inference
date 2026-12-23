@@ -47,6 +47,8 @@ pub mod decode;
 pub mod device;
 pub mod error;
 pub mod gguf;
+#[cfg(test)]
+mod glimmer_witness;
 pub mod image;
 pub mod llava;
 pub mod modelopt;

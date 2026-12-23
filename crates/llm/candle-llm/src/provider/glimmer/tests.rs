@@ -122,8 +122,15 @@ fn glimmer_strict_headers_and_sequential_staging_use_the_same_tensor_set() {
         .with_adapter_spec(core_llm::LlmAdapterSpec::from_source("unused"));
     assert!(matches!(
         admission::validated_adapter_for_load(&load),
-        Err(CoreError::Unsupported(_))
+        Err(CoreError::Load(message)) if message.contains("adapter source") && message.contains("does not exist")
     ));
+    let streamed = load
+        .clone()
+        .with_layer_residency(core_llm::LayerResidency::Sequential);
+    admission::validate_sequential_layer_residency(&streamed).unwrap();
+    assert!(
+        matches!(admission::validated_adapter_for_load(&streamed),Err(CoreError::Load(message)) if message.contains("adapter source"))
+    );
     let write_header = |name: &str, header: &Value| {
         let mut bytes = serde_json::to_vec(header).unwrap();
         let mut data = (bytes.len() as u64).to_le_bytes().to_vec();
@@ -184,6 +191,9 @@ fn glimmer_strict_headers_and_sequential_staging_use_the_same_tensor_set() {
     assert!(validate_snapshot(&config, dir, true, false).is_err());
 }
 
+#[path = "../../../../test-support/glimmer_native.rs"]
+mod glimmer_native;
+mod native;
 #[path = "../../../../test-support/glimmer_quant_native.rs"]
 mod quant_native;
 #[path = "../../../../test-support/glimmer_reference.rs"]
@@ -200,7 +210,7 @@ fn verify_rows(
     model: &CausalLm,
     vision: &Vision,
     p: &g::Prompt<'_>,
-    proof: Option<&quant_native::NativeProof>,
+    proof: Option<native::Rows<'_>>,
 ) {
     const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
     let mut tapped: [Vec<f32>; 5] = Default::default();
@@ -248,6 +258,7 @@ fn verify_rows(
             &[],
             false,
             Some(&mut features),
+            None,
         )
         .unwrap()
         .0
@@ -1124,7 +1135,13 @@ fn glimmer_packed_native_provider() {
                 .is_sequential()
                 .then(|| tower.release_guard(model.device()));
             let encoder = tower.get_glimmer().unwrap();
-            verify_rows(case, model, &encoder, &prompt, Some(&proof));
+            verify_rows(
+                case,
+                model,
+                &encoder,
+                &prompt,
+                Some(native::Rows::Quant(&proof)),
+            );
         }
         let generation = native_generation(&provider, &proof.reference);
         provider.synchronize_before_release().unwrap();
@@ -1146,4 +1163,73 @@ fn glimmer_packed_native_provider() {
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_packed_native_provider"
     );
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_dflash_native_provider() {
+    native::run("glimmer-draft-native");
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_dflash_native_provider"
+    );
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_adapter_native_provider() {
+    native::run("glimmer-adapter-native");
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_adapter_native_provider");
+}
+
+#[test]
+fn glimmer_draft_admission_requires_matching_original_config_and_prices_workspace() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../testdata/glimmer/geometry.json")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = LoadSpec::dense("unused").with_block_draft(dir.path().to_str().unwrap());
+    let bf16 = include_str!("../../../../../contracts/core-llm/src/glimmer/draft/bf16.json");
+    let int4 = include_str!("../../../../../contracts/core-llm/src/glimmer/draft/int4.json");
+    let nvfp4 = include_str!("../../../../../contracts/core-llm/src/glimmer/draft/nvfp4.json");
+    for (build, config) in [
+        ("bf16", bf16),
+        ("int4", int4),
+        ("nvfp4", nvfp4),
+        ("candle_q8", bf16),
+    ] {
+        let mut target = fixture["publisher"][build]["config"].clone();
+        if build == "candle_q8" {
+            target = fixture["publisher"]["bf16"]["config"].clone();
+            target["quantization"] = serde_json::json!({"bits":8,"storage":"ggml"});
+        }
+        std::fs::write(dir.path().join("config.json"), config).unwrap();
+        let estimate = draft_estimate(&spec, dir.path(), &target, true).unwrap();
+        let host = estimate.host_required_bytes;
+        assert!(host > estimate.payload_bytes && estimate.payload_bytes > 0);
+        let workspace = if build == "nvfp4" {
+            crate::modelopt::glimmer::WORKSPACE_BYTES as u64
+        } else {
+            0
+        };
+        assert_eq!(estimate.device_required_bytes, Some(host + workspace));
+        assert!(draft_estimate(&spec, dir.path(), &target, false).is_err());
+        for invalid in [
+            spec.clone().with_draft_quantize(Quantize::Q8),
+            spec.clone().with_draft_lm_head_quantize(Quantize::Q4),
+            spec.clone().with_draft("duplicate"),
+        ] {
+            assert!(matches!(
+                draft_estimate(&invalid, dir.path(), &target, true),
+                Err(CoreError::Unsupported(_))
+            ));
+        }
+        std::fs::write(
+            dir.path().join("config.json"),
+            if config == bf16 { int4 } else { bf16 },
+        )
+        .unwrap();
+        assert!(matches!(
+            draft_estimate(&spec, dir.path(), &target, true),
+            Err(CoreError::Unsupported(_))
+        ));
+    }
 }

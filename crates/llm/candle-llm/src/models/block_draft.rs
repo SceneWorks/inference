@@ -28,6 +28,8 @@
 //! over the packed head in place; see [`crate::primitives::head_rows`]). The verifier commits only
 //! the target's tokens, so the draft's rounding moves acceptance, never the output.
 
+#[cfg(test)]
+use crate::glimmer_witness as witness;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -457,10 +459,15 @@ impl DraftLayer {
             &self.k_norm,
             eps,
         )?;
-        let k = apply_rope(&k, cos, sin, false)?
-            .transpose(1, 2)?
-            .contiguous()?;
+        #[cfg(test)]
+        witness::record("k_norm", &k);
+        let k = apply_rope(&k, cos, sin, false)?;
+        #[cfg(test)]
+        witness::record("k_rope", &k);
+        let k = k.transpose(1, 2)?.contiguous()?;
         let v = self.v_proj.forward(x)?.reshape((1, s, kv, hd))?;
+        #[cfg(test)]
+        witness::record("v", &v);
         Ok((k, v.transpose(1, 2)?.contiguous()?))
     }
 
@@ -511,9 +518,12 @@ impl DraftLayer {
         let (nq, hd, t) = (cfg.num_attention_heads, cfg.head_dim, x.dim(1)?);
         let q = self.q_proj.forward(x)?.reshape((1, t, nq, hd))?;
         let q = rms_norm(&q, &self.q_norm, f64::from(cfg.rms_norm_eps))?;
-        let q = apply_rope(&q, cos, sin, false)?
-            .transpose(1, 2)?
-            .contiguous()?;
+        #[cfg(test)]
+        witness::record("q_norm", &q);
+        let q = apply_rope(&q, cos, sin, false)?;
+        #[cfg(test)]
+        witness::record("q_rope", &q);
+        let q = q.transpose(1, 2)?.contiguous()?;
         let (k, v) = self.key_values(cfg, x, cos, sin)?;
         let spec = DFlashAttnSpec {
             scale: (hd as f32).powf(-0.5),
@@ -849,6 +859,25 @@ impl std::hash::Hash for BlockDraftIdentity {
 }
 
 impl BlockDraftIdentity {
+    pub(crate) fn requires_exact_prefix(&self) -> bool {
+        self.official.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glimmer_for_test(tag: u8) -> Self {
+        let mut id = Self::for_test(1);
+        id.official = Some(core_llm::glimmer::draft::DraftIdentity {
+            tier: core_llm::glimmer::draft::DraftTier::Bf16,
+            target: core_llm::adapter::glimmer::Variant::Bf16,
+            backend: core_llm::DecodeBackend::CandleCuda,
+            target_repository: String::new(),
+            target_revision: String::new(),
+            target_config_sha256: String::new(),
+            weight_sha256: [tag; 32],
+        });
+        id
+    }
+
     /// Synthetic distinct identity for non-inference prefix-cache isolation unit tests.
     #[cfg(test)]
     pub(crate) fn for_test(tag: u64) -> Self {
@@ -1177,8 +1206,16 @@ impl DraftBody {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<()> {
-        let x = rms_norm(&self.fc.forward(taps)?, &self.hidden_norm, self.eps())?;
+        let fc = self.fc.forward(taps)?;
+        #[cfg(test)]
+        witness::record("context_fc", &fc);
+        let x = rms_norm(&fc, &self.hidden_norm, self.eps())?;
+        drop(fc);
+        #[cfg(test)]
+        witness::record("context_norm", &x);
         for (i, layer) in layers.iter().enumerate() {
+            #[cfg(test)]
+            witness::layer(i, true);
             let (k, v) = layer.key_values(&self.cfg, &x, cos, sin)?;
             write_ring_rows_at(&ring.keys[i], &k, &ring.state, 2)?;
             write_ring_rows_at(&ring.values[i], &v, &ring.state, 2)?;
@@ -2002,6 +2039,11 @@ impl DFlash2Draft {
         for (i, layer) in self.layers.iter().enumerate() {
             let normed = rms_norm(&x, &layer.body.input_layernorm, eps)?;
             let (h, second) = layer.attention_conv.prepare(&normed, taps, groups)?;
+            #[cfg(test)]
+            {
+                witness::layer(i, false);
+                witness::record("attn_pre", &h);
+            }
             let attn = layer.body.attend_dflash_ring(
                 &body.cfg,
                 &h,
@@ -2011,11 +2053,21 @@ impl DFlash2Draft {
                 (cos, sin),
                 self.causal,
             )?;
-            x = (&x + layer.attention_conv.finish(&attn, &second, groups)?)?;
+            let update = layer.attention_conv.finish(&attn, &second, groups)?;
+            #[cfg(test)]
+            witness::record("attn_post", &update);
+            x = (&x + update)?;
             let normed = rms_norm(&x, &layer.body.post_attention_layernorm, eps)?;
             let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
+            #[cfg(test)]
+            witness::record("mlp_pre", &h);
             let mlp = layer.body.mlp(&h)?;
-            x = (&x + layer.mlp_conv.finish(&mlp, &second, groups)?)?;
+            let update = layer.mlp_conv.finish(&mlp, &second, groups)?;
+            #[cfg(test)]
+            witness::record("mlp_post", &update);
+            x = (&x + update)?;
+            #[cfg(test)]
+            witness::record("residual", &x);
         }
         Ok(rms_norm(&rows_from(&x, 1, 1)?, &body.norm, eps)?.squeeze(0)?)
     }
@@ -2080,7 +2132,6 @@ impl DFlash2Draft {
         anchor_ids: &Tensor,
         head: &dyn TargetHead,
     ) -> Result<(Tensor, Tensor)> {
-        let n = rows.dim(0)?;
         let raw_logits = head.logits(rows)?;
         let (cand, unary) = if self.output_multiplier != 1.0 || self.softcap.is_some() {
             let mut logits = f32(&raw_logits)?;
@@ -2094,16 +2145,28 @@ impl DFlash2Draft {
         } else {
             top_k_ascending_device(&raw_logits, self.body.cfg.head_topk)?
         };
+        let table = self.selector_table(rows, anchor_ids, &cand, &unary)?;
+        Ok((cand, table))
+    }
+
+    fn selector_table(
+        &self,
+        rows: &Tensor,
+        anchor_ids: &Tensor,
+        cand: &Tensor,
+        unary: &Tensor,
+    ) -> Result<Tensor> {
+        let n = rows.dim(0)?;
         let k = cand.dim(1)?;
         let gather = |book: &Tensor, ids: &Tensor| -> Result<Tensor> {
             Ok(f32(&book.index_select(&ids.flatten_all()?, 0)?)?.reshape((n, k, ()))?)
         };
         let hidden = f32(&self.selector.forward(rows)?)?.unsqueeze(1)?;
-        let s_ids = senders_device(anchor_ids, &cand)?;
+        let s_ids = senders_device(anchor_ids, cand)?;
         let weighted = gather(&self.predecessor, &s_ids)?.broadcast_mul(&hidden)?;
-        let edges = weighted.matmul(&gather(&self.successor, &cand)?.transpose(1, 2)?)?;
+        let edges = weighted.matmul(&gather(&self.successor, cand)?.transpose(1, 2)?)?;
         let table = edges.broadcast_add(&unary.unsqueeze(1)?)?;
-        Ok((cand, table))
+        Ok(table)
     }
 
     /// The candidate-path selector's table for the draft `rows` `[n, hidden]`.
@@ -2189,6 +2252,8 @@ impl BlockDraft {
                 "Glimmer Candle draft requires CUDA".into(),
             ));
         }
+        block_draft_kernels_available(device)
+            .map_err(|e| BlockDraftRefusal::Precision(e.to_string()))?;
         verified.ensure_unchanged().map_err(refused)?;
         core_llm::check_load_canceled().map_err(refused)?;
         let source = DraftSource::open_on_device(DraftInput::Glimmer(verified), device)
@@ -2427,7 +2492,7 @@ impl BlockDraft {
                 snap.keys.len()
             )));
         }
-        let mut ctx = self.new_context(snap.next);
+        let mut ctx = self.checked_context(snap.next)?;
         if let Some(ring) = ctx.ring.as_mut() {
             let rows = snap.rows();
             let copy_rows = rows.min(ring.cap);
@@ -2505,6 +2570,15 @@ impl BlockDraft {
             self.config().head,
             BlockDraftHead::DFlash2 { causal: false, .. }
         )
+    }
+
+    /// Official Glimmer requires the CUDA static ring even when allocation fails.
+    pub(crate) fn checked_context(&self, start: i32) -> Result<BlockDraftContext> {
+        if self.glimmer_identity().is_some() {
+            let body = self.body();
+            return BlockDraftContext::new_ring(&body.cfg, &body.device, body.dtype, start);
+        }
+        Ok(self.new_context(start))
     }
 
     /// An empty context at absolute position `start`. DFlash2 on CUDA uses a preallocated static
@@ -2617,6 +2691,32 @@ impl BlockDraft {
             let _ = ctx;
             (0, 0, None)
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn selector_witness(
+        &self,
+        rows: &Tensor,
+        anchor: i32,
+        head: &dyn TargetHead,
+        forced: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor, Tensor)> {
+        let Self::DFlash2(d) = self else {
+            return Err(Error::Msg("expected DFlash2".into()));
+        };
+        let anchor = Tensor::new(&[anchor as u32], rows.device())?;
+        let logits = f32(&head.logits(rows)?)?;
+        let unary = logits.gather(forced, 1)?;
+        let forced_scores = d.selector_table(rows, &anchor, forced, &unary)?;
+        let (ids, actual) = d.table_device(rows, &anchor, head)?;
+        let senders = senders_device(&anchor, &ids)?.reshape(ids.shape())?;
+        Ok((
+            d.selector.forward(rows)?,
+            forced_scores,
+            ids,
+            senders,
+            actual,
+        ))
     }
 
     /// Test-only helper exposing projected + normalized DFlash2 context rows (`[1, n, hidden]`).

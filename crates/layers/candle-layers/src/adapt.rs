@@ -213,9 +213,21 @@ pub fn add_peft_lora(
     b_t: &Tensor,
     scale: f64,
 ) -> candle_core::Result<Tensor> {
-    let dtype = base.dtype();
-    let residual = scaled_lora(&x.to_dtype(DType::F32)?, a_t, b_t, 1.0)?;
-    (base.to_dtype(DType::F32)? + (residual * scale)?)?.to_dtype(dtype)
+    Ok(add_peft_lora_with_residual(x, &base, a_t, b_t, scale)?.0)
+}
+
+/// Return the same rounded projection together with the actual FP32 update
+/// for numerical witnesses. Ordinary callers discard the update immediately.
+pub fn add_peft_lora_with_residual(
+    x: &Tensor,
+    base: &Tensor,
+    a_t: &Tensor,
+    b_t: &Tensor,
+    scale: f64,
+) -> candle_core::Result<(Tensor, Tensor)> {
+    let residual = (scaled_lora(&x.to_dtype(DType::F32)?, a_t, b_t, 1.0)? * scale)?;
+    let adapted = (base.to_dtype(DType::F32)? + &residual)?.to_dtype(base.dtype())?;
+    Ok((adapted, residual))
 }
 
 /// A dense projection with a frozen FP32 PEFT LoRA. PEFT adds the FP32 residual to the rounded

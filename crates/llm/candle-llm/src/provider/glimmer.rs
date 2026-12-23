@@ -5,13 +5,86 @@ use super::*;
 use crate::decode::{PrefixPrefill, PrefixSnapshot, StepRequest};
 use crate::models::llama::GLIMMER_BLOCK;
 use core_llm::glimmer as g;
+use g::draft::{DraftPlan, DraftTier};
+
+pub(super) fn draft_estimate(
+    spec: &LoadSpec,
+    path: &Path,
+    target: &Value,
+    cuda: bool,
+) -> CoreResult<LoadMemoryEstimate> {
+    if !cuda
+        || spec.draft_quantize.is_some()
+        || spec.draft_lm_head_quantize.is_some()
+        || (spec.draft_source.is_some() && spec.block_draft_source.is_some())
+    {
+        return Err(CoreError::Unsupported(
+            "Glimmer requires one original DFlash2 draft on CUDA without requantization or a shadow head".into()
+        ));
+    }
+    let dir = if path.is_file() && path.file_name().is_some_and(|n| n == "model.safetensors") {
+        path.parent().unwrap_or(Path::new("."))
+    } else {
+        path
+    };
+    let raw = read_json(dir, "config.json")
+        .ok_or_else(|| CoreError::Load("Glimmer draft missing config.json".into()))?;
+    let backend = core_llm::DecodeBackend::CandleCuda;
+    let variant = GlimmerPackage::parse(target)?.variant();
+    let tier = DraftTier::for_target(variant, backend)?;
+    let plan = DraftPlan::new(variant, backend, tier, &raw)?;
+    let device = crate::models::BlockDraft::glimmer_load_bytes(&plan)
+        .ok_or_else(|| CoreError::Load("Glimmer draft memory overflow".into()))?;
+    Ok(LoadMemoryEstimate {
+        payload_bytes: plan.payload_bytes(),
+        // The original mapping and at most two copies of one import group.
+        host_required_bytes: plan.load_bytes(),
+        device_required_bytes: Some(device),
+        source_bytes: plan.payload_bytes(),
+        cast_copy_bytes: 0,
+        quantized_copy_bytes: 0,
+        graph_param_cache_bytes: 0,
+        prefix_cache_bytes: 0,
+    })
+}
+
+impl LlamaProvider {
+    pub(super) fn attach_glimmer_draft(&mut self, spec: &LoadSpec, path: &Path, dedicated: bool) {
+        let source = path.to_string_lossy().into_owned();
+        let outcome = (|| -> CoreResult<ResidentBlockDraft> {
+            let base = self
+                .glimmer_base()
+                .ok_or_else(|| CoreError::Load("missing sealed Glimmer source".into()))?;
+            let verified =
+                g::draft::verify_draft(spec, base, core_llm::DecodeBackend::CandleCuda, path)?;
+            let model = crate::models::BlockDraft::load_glimmer(&verified, self.model.device())
+                .map_err(|e| CoreError::Load(e.to_string()))?;
+            let precision = match verified.plan().tier() {
+                DraftTier::Bf16 => "bf16",
+                DraftTier::Int4 => "int4-w4a16",
+                DraftTier::Nvfp4 => "nvfp4-w4a16",
+            };
+            Ok(ResidentBlockDraft {
+                glimmer: Some(verified),
+                model,
+                shadow_head: None,
+                report: core_llm::DecodeDraft {
+                    source: source.clone(),
+                    format: "dflash2".into(),
+                    precision: precision.into(),
+                },
+            })
+        })();
+        self.record_block_draft(source, dedicated, outcome.map_err(|e| e.to_string()));
+    }
+}
 
 /// The verified layout contains only source payload. Add CUDA-specific
 /// scale padding, one shared workspace and bounded import copies here.
 pub(super) fn packed_estimate(
     spec: &LoadSpec,
     plan: &g::source::Plan,
-    adapter: Option<&core_llm::ValidatedLlmAdapter>,
+    adapter: Option<&ValidatedAdapter>,
 ) -> CoreResult<LoadMemoryEstimate> {
     use crate::modelopt::glimmer as nv;
     use g::source::Weights;
@@ -257,11 +330,19 @@ fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) 
         + keys.checked_mul(4 * g::KV_HEADS * g::HEAD_DIM)?
         + scores * 4
         + (step + 4) * g::VOCAB_SIZE;
+    // The five post-layer rows coexist with their concatenation until the
+    // current prefill tile is committed to the draft ring.
+    let tapped = if route.proposer() == ProposerKind::BlockDraft {
+        2 * rows * 5 * g::HIDDEN_SIZE * 2
+    } else {
+        0
+    };
     let wrapped = (g::SLIDING_WINDOW - 1 + GLIMMER_BLOCK) * g::KV_HEADS * g::HEAD_DIM * 2 * 2;
     let bytes = model
         .static_kv_bytes(total)
         .checked_add(scratch.checked_mul(4)?)?
-        .checked_add(wrapped)?;
+        .checked_add(wrapped)?
+        .checked_add(tapped)?;
     // Factors stay resident even as base layers stream. Only the largest
     // per-projection scratch is live, once per concurrent row.
     (bytes as u64)
@@ -319,8 +400,25 @@ impl LlamaProvider {
         prompt: &g::Prompt<'_>,
         planned: &[PlannedBoundary],
         want_hidden: bool,
+        mut draft: Option<&mut BlockDraftProposer<'_>>,
     ) -> CoreResult<PrefixPrefill> {
         let reused = restored.restored.as_ref().map_or(0, |r| r.reused);
+        if let Some(bd) = draft.as_mut() {
+            bd.begin_glimmer_prefill(
+                reused,
+                restored
+                    .restored
+                    .as_ref()
+                    .and_then(|r| r.block_draft.as_ref()),
+            )
+            .map_err(to_core)?;
+        }
+        #[cfg(test)]
+        if let Some(ctx) = draft.as_ref().and_then(|b| b.context()) {
+            crate::glimmer_witness::update(|c| {
+                c.restored = (cache.offset(), ctx.next_position(), ctx.rows())
+            });
+        }
         let tower = if prompt.media.is_empty() {
             None
         } else {
@@ -340,6 +438,7 @@ impl LlamaProvider {
             planned,
             want_hidden,
             None,
+            draft,
         )?;
         drop(vision);
         if let Some(guard) = guard {
@@ -373,6 +472,7 @@ pub(crate) fn prefill(
     planned: &[PlannedBoundary],
     want_hidden: bool,
     mut projections: Option<&mut Vec<Tensor>>,
+    mut draft: Option<&mut BlockDraftProposer<'_>>,
 ) -> CoreResult<(Tensor, Option<Tensor>, Vec<Boundary>, Duration)> {
     core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
     let mut capture = Duration::ZERO;
@@ -392,7 +492,8 @@ pub(crate) fn prefill(
             let vis =
                 vision.ok_or_else(|| CoreError::Load("Glimmer missing perception tower".into()))?;
             let features = vis.encode(m)?;
-            if features.dims() != [m.tokens.len(), model.config().hidden_size as usize]
+            if m.tokens.is_empty()
+                || features.dims() != [m.tokens.len(), model.config().hidden_size as usize]
                 || m.tokens.end > ids.len()
             {
                 return Err(CoreError::InvalidRequest(
@@ -402,15 +503,35 @@ pub(crate) fn prefill(
             if let Some(rows) = projections.as_mut() {
                 rows.push(features.clone());
             }
-            cursor = m.tokens.end;
-            model
-                .step_prefill_from_embeds_vision_with_hidden(
-                    &features.unsqueeze(0).map_err(|e| to_core(e.into()))?,
-                    cache,
-                    None,
-                    want_hidden,
-                )
-                .map_err(to_core)?
+            let embeds = features.unsqueeze(0).map_err(|e| to_core(e.into()))?;
+            if let Some(bd) = draft.as_mut() {
+                let mut logits = None;
+                for start in (0..m.tokens.len()).step_by(GLIMMER_BLOCK) {
+                    crate::decode::cancel::check_canceled().map_err(to_core)?;
+                    let len = GLIMMER_BLOCK.min(m.tokens.len() - start);
+                    let tile = embeds
+                        .narrow(1, start, len)
+                        .map_err(|e| to_core(e.into()))?;
+                    let (next_logits, taps) = model
+                        .prefill_tapped_tile(
+                            &tile,
+                            cache,
+                            bd.tap_layers(),
+                            cursor + len == ids.len(),
+                        )
+                        .map_err(to_core)?;
+                    bd.append_glimmer_tile(cursor, &taps).map_err(to_core)?;
+                    cursor += len;
+                    logits = next_logits;
+                }
+                (logits, None)
+            } else {
+                cursor = m.tokens.end;
+                let (logits, h) = model
+                    .step_prefill_from_embeds_vision_with_hidden(&embeds, cache, None, want_hidden)
+                    .map_err(to_core)?;
+                (Some(logits), h)
+            }
         } else {
             let end = planned
                 .iter()
@@ -424,18 +545,31 @@ pub(crate) fn prefill(
                     "Glimmer overlapping media ranges".into(),
                 ));
             }
-            let result = model
-                .forward_step(
-                    cache,
-                    StepRequest::last(&ids[cursor..end])
-                        .with_hidden(want_hidden)
-                        .as_prefill(),
-                )
-                .map_err(to_core)?;
-            cursor = end;
-            (result.logits, result.hidden)
+            if let Some(bd) = draft.as_mut() {
+                let end = end.min(cursor + GLIMMER_BLOCK);
+                let token_ids = crate::primitives::input_ids(&ids[cursor..end], model.device())
+                    .map_err(to_core)?;
+                let tile = model.embed(&token_ids).map_err(to_core)?;
+                let (logits, taps) = model
+                    .prefill_tapped_tile(&tile, cache, bd.tap_layers(), end == ids.len())
+                    .map_err(to_core)?;
+                bd.append_glimmer_tile(cursor, &taps).map_err(to_core)?;
+                cursor = end;
+                (logits, None)
+            } else {
+                let result = model
+                    .forward_step(
+                        cache,
+                        StepRequest::last(&ids[cursor..end])
+                            .with_hidden(want_hidden)
+                            .as_prefill(),
+                    )
+                    .map_err(to_core)?;
+                cursor = end;
+                (Some(result.logits), result.hidden)
+            }
         };
-        last = Some(logits);
+        last = logits;
         if let Some(h) = h {
             hidden.push(h);
         }
@@ -450,6 +584,9 @@ pub(crate) fn prefill(
                 p.kind,
                 p.protected,
             ));
+            if let Some(bd) = draft.as_mut() {
+                bd.capture_glimmer_boundary().map_err(to_core)?;
+            }
             capture += started.elapsed();
         }
     }

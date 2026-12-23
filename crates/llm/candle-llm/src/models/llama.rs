@@ -3349,6 +3349,28 @@ impl CausalLm {
         Ok((logits, taps))
     }
 
+    /// Tiled causal prompt prefill. Each text or projected-media tile feeds
+    /// the draft immediately. Only the last tile predicts a generated token.
+    pub(crate) fn prefill_tapped_tile(
+        &self,
+        embeds: &Tensor,
+        cache: &mut StepKvCache,
+        layers: &[usize],
+        final_tile: bool,
+    ) -> Result<(Option<Tensor>, Tensor)> {
+        let _prefill = crate::primitives::prefill_scope(true);
+        let (h, taps) = self.step_hidden_tapped(embeds, cache, Some((layers, None)))?;
+        let taps = taps.ok_or_else(|| Error::Msg("missing target prefill taps".into()))?;
+        let logits = final_tile
+            .then(|| self.last_position_logits(&h))
+            .transpose()?;
+        #[cfg(test)]
+        if logits.is_some() {
+            crate::glimmer_witness::update(|c| c.projected_tiles += 1);
+        }
+        Ok((logits, taps))
+    }
+
     /// The decoder stack over `embeds` at the cache's position (length + RoPE delta), in the
     /// cache's formulation: final hidden states `[b, s, hidden]` (pre-norm).
     fn step_hidden(&self, embeds: &Tensor, cache: &mut StepKvCache) -> Result<Tensor> {

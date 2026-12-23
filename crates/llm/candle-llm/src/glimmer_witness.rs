@@ -1,0 +1,182 @@
+//! Test-only taps at the ordinary Candle kernels and request boundaries.
+//! Disabled until an ignored native proof explicitly starts a capture.
+use candle_core::Tensor;
+use std::{cell::RefCell, collections::BTreeMap};
+
+#[derive(Default)]
+pub(crate) struct Capture {
+    pub rows: BTreeMap<String, Tensor>,
+    pub tokens: Vec<i32>,
+    pub prompt: Vec<i32>,
+    pub prefix_key: Vec<i32>,
+    pub adapter_key: Option<String>,
+    pub draft_forwards: u64,
+    pub projected_tiles: usize,
+    pub restored: (i32, i32, usize),
+    pub settled: Option<(i32, i32, usize)>,
+    pub draft_before: i32,
+    pub last_draft: (i32, usize),
+    pub rejected_step: Option<serde_json::Value>,
+    pub cached_ids: Vec<i32>,
+    pub sampled: bool,
+    pub decisions: Vec<f32>,
+    pub decision_rows: Vec<serde_json::Value>,
+    layer: Option<(usize, bool)>,
+    pub draft: bool,
+    pub peft: bool,
+}
+
+thread_local! {
+    static ACTIVE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn capture<T>(run: impl FnOnce() -> T) -> (T, Capture) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ACTIVE.take();
+        }
+    }
+    let _reset = Reset;
+    assert!(ACTIVE.replace(Some(Capture::default())).is_none());
+    (run(), ACTIVE.take().unwrap())
+}
+
+pub(crate) fn update(f: impl FnOnce(&mut Capture)) {
+    ACTIVE.with_borrow_mut(|a| {
+        if let Some(c) = a.as_mut() {
+            f(c)
+        }
+    });
+}
+
+pub(crate) fn layer(i: usize, context: bool) {
+    update(|c| c.layer = Some((i, context)));
+}
+
+pub(crate) fn record(key: &str, t: &Tensor) {
+    update(|c| {
+        if !c.draft {
+            return;
+        }
+        let (name, context) = match c.layer {
+            Some((i, true)) => (format!("layer{i}_context_{key}"), true),
+            Some((i, false)) => (format!("layer{i}_{key}"), false),
+            None => (key.to_owned(), key.starts_with("context_")),
+        };
+        if !context && key == "v" {
+            return;
+        }
+        let n = t.dim(1).unwrap();
+        let t = t.reshape((n, ())).unwrap();
+        let sample = if context {
+            let ids = Tensor::new(&[0u32, (n as u32 - 1) / 2, n as u32 - 1], t.device()).unwrap();
+            t.index_select(&ids, 0).unwrap()
+        } else {
+            t
+        };
+        assert!(c.rows.insert(name, sample).is_none());
+    });
+}
+
+pub(crate) fn adapter(
+    (layer, target): (usize, core_llm::adapter::glimmer::Projection),
+    x: &Tensor,
+    base: &Tensor,
+    residual: &Tensor,
+    adapted: &Tensor,
+) {
+    update(|c| {
+        if !c.peft {
+            return;
+        }
+        for (name, t) in [
+            ("input", x),
+            ("base", base),
+            ("residual", residual),
+            ("adapted", adapted),
+        ] {
+            let key = format!(
+                "witness.model.language_model.layers.{layer}.{}.{name}.f32le",
+                target.peft_suffix()
+            );
+            c.rows.entry(key).or_insert_with(|| {
+                let width = *t.dims().last().unwrap();
+                t.reshape(((), width))
+                    .unwrap()
+                    .narrow(0, 0, 1)
+                    .unwrap()
+                    .force_contiguous()
+                    .unwrap()
+            });
+        }
+    });
+}
+
+/// Score the chosen ID on the actual history at this predictor row.
+pub(crate) fn decision(
+    logits: &[f32],
+    token: i32,
+    history: &[i32],
+    prompt_len: usize,
+    sampling: &core_llm::Sampling,
+    source: &str,
+) -> serde_json::Value {
+    let lp = core_llm::training::processed_token_logprob_f64(
+        logits,
+        token.try_into().unwrap(),
+        history,
+        sampling,
+        prompt_len,
+        None,
+    )
+    .unwrap();
+    serde_json::json!({"token_id":token,"history":&history[prompt_len..],"position":history.len()-1,
+        "processed_logprob":lp,"source":source})
+}
+
+/// The actual target decisions before emission. The chosen row predicts
+/// an accepted candidate or the replacement/bonus token.
+pub(crate) fn decisions(
+    logits: &Tensor,
+    committed: &[i32],
+    history: &[i32],
+    position: i32,
+    sampling: &crate::primitives::SamplingParams,
+    source: &str,
+) {
+    update(|c| {
+        if !c.sampled {
+            return;
+        }
+        let width = core_llm::glimmer::VOCAB_SIZE;
+        let rows = logits
+            .reshape(((), width))
+            .unwrap()
+            .narrow(0, 0, committed.len())
+            .unwrap();
+        assert!(rows.device().is_cuda());
+        let values = rows
+            .flatten_all()
+            .unwrap()
+            .to_dtype(candle_core::DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let mut history = history.to_vec();
+        assert!(history.starts_with(&c.prompt));
+        assert_eq!(position as usize, history.len() - 1);
+        for (row, &token) in values.chunks_exact(width).zip(committed) {
+            c.decision_rows.push(decision(
+                row,
+                token,
+                &history,
+                c.prompt.len(),
+                &sampling.to_core(),
+                source,
+            ));
+            history.push(token);
+        }
+        c.decisions.extend(values);
+    });
+}

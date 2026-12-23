@@ -261,6 +261,23 @@ impl GlimmerTower {
         })
     }
 
+    /// Retain the validated PEFT seals alongside the target seals for staged reads.
+    pub(super) fn bind_adapter_base(&mut self, base: Base) -> CoreResult<()> {
+        let target = self.base();
+        target.ensure_unchanged()?;
+        base.ensure_unchanged()?;
+        if target.variant() != base.variant()
+            || target.config_sha256() != base.config_sha256()
+            || !target.shards().eq(base.shards())
+        {
+            return Err(core_llm::Error::Load(
+                "Glimmer adapter base changed during load".into(),
+            ));
+        }
+        self.config.1 = base;
+        Ok(())
+    }
+
     pub(super) fn base(&self) -> &Base {
         &self.config.1
     }

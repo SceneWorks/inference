@@ -658,12 +658,16 @@ pub(super) fn checkpoint_bytes_without_vision(dir: &Path, glimmer: bool) -> Core
 }
 
 /// Fail-closed pre-allocation guard for `LoadSpec::layer_residency == Sequential` (`SW-7428` /
-/// `OPT-1`): refuses LoRA adapters and single-file GGUF checkpoints before reading any tensor data.
+/// `OPT-1`): refuses unsupported LoRA combinations and GGUF before reading any tensor data.
 pub(super) fn validate_sequential_layer_residency(spec: &LoadSpec) -> CoreResult<()> {
     if !spec.layer_residency.is_sequential() {
         return Ok(());
     }
-    if spec.adapter.is_some() {
+    if spec.adapter.is_some()
+        && !read_json(spec.source_path(), "config.json")
+            .as_ref()
+            .is_some_and(core_llm::glimmer::Config::recognizes)
+    {
         return Err(CoreError::Unsupported(
             "LoRA adapter (`LoadSpec::adapter`) is not supported with sequential layer residency \
              (`LoadSpec::layer_residency == Sequential`)"
@@ -2238,16 +2242,28 @@ pub(super) fn request_available_memory_for_devices(devices: &[Device]) -> CoreRe
     min_avail.ok_or_else(|| CoreError::Load("no devices available for memory admission".into()))
 }
 
-/// Validates the adapter and its base before allocating model tensors. Qwen4 accepts
+/// Keep each adapter bound to its authenticated base before allocation. Qwen4 accepts
 /// dense weights and Candle's prepared GGML tiers. Dense Qwen3.5/3.8 keeps its original
 /// architecture and weight-format restrictions. Shared validation authenticates the
 /// PEFT configuration, projection headers and checkpoint identity.
-pub(super) fn validated_adapter_for_load(
-    spec: &LoadSpec,
-) -> CoreResult<Option<core_llm::ValidatedLlmAdapter>> {
+#[derive(Debug)]
+pub(super) enum ValidatedAdapter {
+    Qwen(Box<core_llm::ValidatedLlmAdapter>),
+    Glimmer(Box<core_llm::adapter::glimmer::Adapter>),
+}
+
+pub(super) fn validated_adapter_for_load(spec: &LoadSpec) -> CoreResult<Option<ValidatedAdapter>> {
     let Some(_) = spec.adapter.as_ref() else {
         return Ok(None);
     };
+    if let Some(raw) =
+        read_json(spec.source_path(), "config.json").filter(core_llm::glimmer::Config::recognizes)
+    {
+        let package = GlimmerPackage::parse(&raw)?;
+        package.select(core_llm::DecodeBackend::CandleCuda, None)?;
+        return core_llm::adapter::glimmer::validate_adapter_load(spec, package.variant())
+            .map(|a| a.map(|a| ValidatedAdapter::Glimmer(Box::new(a))));
+    }
     core_llm::adapter::reject_quantized_adapter_load(spec.quantize)?;
     let source = spec.source_path();
     if crate::gguf::is_gguf_file_path(source) {
@@ -2271,7 +2287,8 @@ pub(super) fn validated_adapter_for_load(
                         ));
                     }
                 }
-                return core_llm::adapter::validate_qwen_adapter_load(spec);
+                return core_llm::adapter::validate_qwen_adapter_load(spec)
+                    .map(|a| a.map(Box::new).map(ValidatedAdapter::Qwen));
             }
             let root_model_type = cfg.get("model_type").and_then(Value::as_str).map(str::trim);
             let text_model_type = cfg
@@ -2335,14 +2352,24 @@ pub(super) fn validated_adapter_for_load(
         }
     }
     core_llm::adapter::validate_qwen_adapter_load(spec)
+        .map(|a| a.map(Box::new).map(ValidatedAdapter::Qwen))
 }
 
 /// Host staging/resident bytes and device `(source_bytes, resident_copy_bytes)` needed by a
 /// validated PEFT LoRA adapter during load.
 pub(super) fn adapter_load_memory_bytes(
-    validated: &core_llm::ValidatedLlmAdapter,
+    validated: &ValidatedAdapter,
     cuda: bool,
 ) -> CoreResult<(u64, u64, u64)> {
+    let validated = match validated {
+        ValidatedAdapter::Glimmer(a) if cuda => return CausalLm::glimmer_lora_load_bytes(a),
+        ValidatedAdapter::Glimmer(_) => {
+            return Err(CoreError::Unsupported(
+                "Glimmer adapters require CUDA".into(),
+            ))
+        }
+        ValidatedAdapter::Qwen(a) => a,
+    };
     let overflow = || CoreError::Load("adapter memory estimate overflow".into());
     let adapter_source = validated.identity.adapter_weight_bytes;
     let adapter_file_len = std::fs::metadata(&validated.weights_path)
