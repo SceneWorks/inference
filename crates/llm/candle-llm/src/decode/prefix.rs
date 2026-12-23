@@ -250,7 +250,7 @@ fn restore_kv(cache: &mut dyn KvCache, entry: &PrefixEntry, len: usize) -> Resul
     if let Some(target) = cache
         .as_any_mut()
         .downcast_mut::<StepKvCache>()
-        .filter(|c| c.is_glimmer_int4())
+        .filter(|c| c.glimmer_packed_tier().is_some())
     {
         target.check_glimmer_prefix(layers, len)?;
     } else if layers
