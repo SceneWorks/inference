@@ -197,15 +197,19 @@ pub fn stage_glimmer_grpo_update(
             break;
         }
         let before = rng.clone();
-        let result = next_group(&stage.policy, &mut rng, ordinal);
-        if matches!(&result, Err(crate::Error::Canceled)) || options.cancel.is_cancelled() {
+        let result = match next_group(&stage.policy, &mut rng, ordinal) {
+            Err(crate::Error::Canceled) => {
+                stage.cancelled = true;
+                break;
+            }
+            Err(error) => return Err(error),
+            Ok(result) => result,
+        };
+        if options.cancel.is_cancelled() {
             stage.cancelled = true;
             break;
         }
-        let Some(bundle) = result? else {
-            break;
-        };
-        options.cancel.check("Glimmer rollout validation")?;
+        let Some(bundle) = result else { break };
         if rng.seed() != before.seed()
             || rng.step_cursor() != before.step_cursor()
             || rng.draw_counter() <= before.draw_counter()
