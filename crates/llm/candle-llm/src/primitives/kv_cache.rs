@@ -511,6 +511,28 @@ impl StaticKvCache {
         dtype: DType,
         device: &Device,
     ) -> Result<Self> {
+        Self::with_storage(
+            num_layers,
+            batch,
+            n_kv_heads,
+            (key_dim, dtype),
+            (value_dim, dtype),
+            capacity,
+            device,
+        )
+    }
+
+    /// Some caches pack both K and V in one code buffer and keep their
+    /// quantization parameters in the other. Both follow the same cursor.
+    pub(super) fn with_storage(
+        num_layers: usize,
+        batch: usize,
+        n_kv_heads: usize,
+        (key_dim, key_dtype): (usize, DType),
+        (value_dim, value_dtype): (usize, DType),
+        capacity: usize,
+        device: &Device,
+    ) -> Result<Self> {
         if capacity == 0 || batch == 0 || n_kv_heads == 0 || key_dim == 0 || value_dim == 0 {
             return Err(Error::Msg(format!(
                 "StaticKvCache: every dimension must be positive (batch {batch}, kv heads \
@@ -522,12 +544,12 @@ impl StaticKvCache {
         for _ in 0..num_layers {
             k.push(Tensor::zeros(
                 (batch, n_kv_heads, capacity, key_dim),
-                dtype,
+                key_dtype,
                 device,
             )?);
             v.push(Tensor::zeros(
                 (batch, n_kv_heads, capacity, value_dim),
-                dtype,
+                value_dtype,
                 device,
             )?);
         }
