@@ -17,6 +17,7 @@ mod body;
 pub(super) mod image;
 mod serving;
 pub(crate) use body::{attention, context, context_layer, layer_row, peft_observe, qk, selector};
+pub(crate) use serving::q8_parity;
 pub(crate) use serving::{
     committed, draft_commit, prompt, raw_tokens, restore, target_commit, target_probabilities,
     verify_rows,
@@ -144,6 +145,7 @@ fn run(selection: &str) {
             .any(|c| c.proposer == SpeculativeProposer::BlockDraft),
         draft.is_some()
     );
+    let parity = proof.plan.get("mlx_q8_parity").is_some();
     let mut estimate = runtime.admission.unwrap().required_bytes;
     let mut settled = None;
     if let Some(verified) = draft {
@@ -172,8 +174,10 @@ fn run(selection: &str) {
             assert!((1..=BF16_DRAFT_SETTLED_MAX).contains(&bytes));
             settled = Some(bytes);
         }
-        body::draft(&proof, model, block);
-        mlx_rs::memory::clear_cache();
+        if !parity {
+            body::draft(&proof, model, block);
+            mlx_rs::memory::clear_cache();
+        }
     }
     if let Some(a) = adapter {
         assert_eq!(a.adapter_digest, req["adapter_digest"]);
@@ -194,7 +198,23 @@ fn run(selection: &str) {
         }
     };
     let diagnostic = req["policy"] == image::POLICY;
-    let generation = if diagnostic {
+    let generation = if parity {
+        assert!(draft.is_some() && mode == Mode::MlxQ8);
+        assert!(!layers.is_sequential() && !vision.is_sequential());
+        assert_eq!(req["policy"], "glimmer-draft-native-mlx-q8-parity-cv-v1");
+        // One additional COW cache (32 MiB max), rowwise replay scratch,
+        // projected taps, two score rows and bounded host observations.
+        let extra = 128_u64 << 20;
+        assert_eq!(proof.plan["mlx_q8_parity"]["extra_bytes"], extra);
+        assert!(
+            estimate + runtime.admission.unwrap().working_room_bytes + extra
+                <= proof.plan["policy"]["childFootprintCapBytes"]
+                    .as_u64()
+                    .unwrap()
+        );
+        q8_parity::diagnostic(&provider, &proof);
+        None
+    } else if diagnostic {
         assert!(adapter.is_some() && draft.is_none() && mode == Mode::Bf16);
         assert!(!layers.is_sequential() && vision.is_sequential());
         image::run(&proof, &provider, model, runtime);

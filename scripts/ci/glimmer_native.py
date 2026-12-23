@@ -30,6 +30,7 @@ from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as
 from scripts.ci import glimmer_nvfp4_draft_body as draft_body
 from scripts.ci import glimmer_nvfp4_draft_same_input as draft_same
 from scripts.ci import glimmer_nvfp4_draft_arithmetic as draft_arithmetic
+from scripts.ci import glimmer_mlx_q8_parity as mlx_parity
 from scripts.ci import glimmer_nvfp4_draft_components as components
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
@@ -126,6 +127,9 @@ def policy_for(kind, request):
     if (draft_body.route(kind,request) is not None or draft_same.route(kind,request) is not None
             or draft_arithmetic.route(kind,request) is not None):
         key='glimmer-quant-native-gpu1-v1'
+        return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
+    if mlx_parity.route(kind,request) is not None:
+        key='glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if value == softmax.ADAPTER:
         softmax.validate_request(request)
@@ -308,6 +312,10 @@ def plan(kind,request,source,*,replay=False):
     if arithmetic_case is not None:
         bound[draft_arithmetic.FIELD]=arithmetic_case
         common.extend(draft_arithmetic.SOURCES)
+    q8_case=mlx_parity.route(kind,request)
+    if q8_case is not None:
+        bound[mlx_parity.FIELD]=mlx_parity.bind(q8_case,bound)
+        common.extend(mlx_parity.SOURCES)
     if request['policy']==softmax.ADAPTER:
         common.extend(softmax.SOURCES)
     files={name:digest(ROOT/name) for name in common}
@@ -998,6 +1006,8 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         raise ValueError('NVFP4 draft same-input diagnostics cannot qualify a native proof')
     if draft_arithmetic.FIELD in document:
         raise ValueError('NVFP4 draft arithmetic diagnostics cannot qualify a native proof')
+    if mlx_parity.FIELD in document:
+        raise ValueError('MLX Q8 parity diagnostics cannot qualify a native proof')
     value=quant_art.read_json(output/'native.json')
     expected=dict(schema=selection(kind)+'-child-v1',request=document['request'],source=document['source'],model=document['model'],
                   proof=document['proof'],plan_sha256=plan_sha,bindings=bindings)
@@ -1135,7 +1145,8 @@ def execute(kind,document):
     body_only=draft_body.FIELD in document
     same_only=draft_same.FIELD in document
     arithmetic_only=draft_arithmetic.FIELD in document
-    child=(work if image_only or body_only or same_only or arithmetic_only else out)/'rows';child.mkdir()
+    q8_only=mlx_parity.FIELD in document
+    child=(work if image_only or body_only or same_only or arithmetic_only or q8_only else out)/'rows';child.mkdir()
     diagnostic=root/f'{prefix}-diagnostic-{run}-{attempt}'/'unaccepted.json'
     diagnostics={'same_input_scratch_retained':True} if same_only else {}
     if arithmetic_only:
@@ -1147,6 +1158,7 @@ def execute(kind,document):
             draft_body.authenticate_prior()
         same_prior=draft_same.authenticate_prior(request) if same_only else None
         arithmetic_prior=draft_arithmetic.authenticate_prior(request) if arithmetic_only else None
+        q8_prior=mlx_parity.authenticate_prior(document) if q8_only else None
         roots,bindings=get_references(document,work,source)
         model=snapshots.stage(document['staged_model'])
         draft=quant_ctrl.stage(document['draft']) if document['draft'] else None
@@ -1215,6 +1227,13 @@ def execute(kind,document):
                             compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,build_preparation=preparation,
                             discovery=discovery,discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
                             execution=execution,input_assessment=inputs)
+            return
+        if q8_only:
+            mlx_parity.seal(out,child,document,run,attempt,prefixes=q8_prior,bindings=bindings,plan_sha=plan_sha,paths=paths,
+                            compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,discovery=discovery,
+                            discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
+                            execution=execution,input_assessment=inputs)
+            shutil.rmtree(child)
             return
         if arithmetic_prior is not None:
             draft_arithmetic.seal(out,child,document,roots,run,attempt,bindings=bindings,plan_sha=plan_sha,draft_snapshot=draft,
@@ -1301,7 +1320,8 @@ def execute(kind,document):
                     error.add_note('Unable to record arithmetic scratch retention metadata')
         else:
             write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__,**diagnostics))
-        quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
+        if not q8_only:
+            quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
         raise
 
 
@@ -1335,6 +1355,8 @@ def verify_directory(kind,out,document,roots,run,attempt):
         raise ValueError('NVFP4 draft same-input diagnostics cannot qualify a native proof')
     if draft_arithmetic.FIELD in document:
         raise ValueError('NVFP4 draft arithmetic diagnostics cannot qualify a native proof')
+    if mlx_parity.FIELD in document:
+        raise ValueError('MLX Q8 parity diagnostics cannot qualify a native proof')
     receipt=quant_art.read_json(out/'receipt.json')
     files=proof_files(out)
     names=expected_names(document,quant_art.read_json(out/'rows/native.json'))
@@ -1413,6 +1435,8 @@ def fetch_verified_receipt(kind,coordinate,out):
             raise ValueError('NVFP4 draft same-input diagnostic cannot be replayed as a qualification')
         if draft_arithmetic.FIELD in document:
             raise ValueError('NVFP4 draft arithmetic diagnostic cannot be replayed as a qualification')
+        if mlx_parity.FIELD in document:
+            raise ValueError('MLX Q8 parity diagnostics cannot qualify a native proof')
         if kind!=actual_kind and (document['draft'] is None or document['adapter'] is None):
             raise ValueError('standalone native proof cannot substitute for the other profile')
         if sealed_plan!=document:

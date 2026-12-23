@@ -38,7 +38,7 @@ for output, (_, src) in shared.PROJECTIONS.items():
     METRICS[output + '.scale'] = 1
 
 
-def verify_failed_run(plan, earlier, size, matrix):
+def failed_archive(plan, earlier, size, profile, *, sidecar=False):
     """The failed run published logs only. Authenticate the failure, never use it as an oracle."""
     if earlier['run_attempt'] != 1:
         raise ValueError('wrong original native attempt')
@@ -50,7 +50,7 @@ def verify_failed_run(plan, earlier, size, matrix):
             or any((s['head_sha'], s['run_attempt'], s['status'], s['conclusion']) != (source, 1, 'completed', 'failure')
                    for s in (run, job)) or job['id'] != earlier['job_id'] or job['run_id'] != rid
             or job['labels'] != plan['runner'] or item['id'] != earlier['artifact_id'] or item['expired'] is not False
-            or item['name'] != f'glimmer-quant-native-diagnostic-{source}-{rid}-1'
+            or item['name'] != f'{profile}-diagnostic-{source}-{rid}-1'
             or item['workflow_run']['id'] != rid or item['workflow_run']['head_sha'] != source
             or item['size_in_bytes'] != size or item['digest'] != 'sha256:' + earlier['artifact_sha256']):
         raise ValueError('wrong original failed native MLX job or artifact')
@@ -60,15 +60,25 @@ def verify_failed_run(plan, earlier, size, matrix):
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         expected = {'unaccepted.json'} | {stage + '.' + suffix for stage in ('discovery', 'body')
                                           for suffix in ('stdout.log', 'stderr.log', 'events.jsonl')}
+        if sidecar:
+            expected.add('unaccepted.json.sha256')
         if (set(archive.namelist()) != expected or len(archive.infolist()) != len(expected)
                 or sum(item.file_size for item in archive.infolist()) > 4 * 1024**2):
             raise ValueError('wrong prior native log inventory')
-        refusal = dict(accepted=False, failure='ValueError', kind='glimmer-quant-native',
-                       run_attempt=1, run_id=rid, source_sha=source)
-        if canonical(json.loads(archive.read('unaccepted.json'))) != canonical(refusal):
-            raise ValueError('wrong original refusal')
+        raw = archive.read('unaccepted.json')
+        if sidecar and archive.read('unaccepted.json.sha256') != (hashlib.sha256(raw).hexdigest()+'  unaccepted.json\n').encode():
+            raise ValueError('wrong prior native refusal hash')
         text = (archive.read('body.stdout.log') + b'\n' + archive.read('body.stderr.log')).decode()
-        native.verify_execution(plan['proof'], text)
+    return job, json.loads(raw), text
+
+
+def verify_failed_run(plan, earlier, size, matrix):
+    job, prior, text = failed_archive(plan, earlier, size, 'glimmer-quant-native')
+    refusal = dict(accepted=False, failure='ValueError', kind='glimmer-quant-native',
+                   run_attempt=1, run_id=earlier['run_id'], source_sha=earlier['source_sha'])
+    if canonical(prior) != canonical(refusal):
+        raise ValueError('wrong original refusal')
+    native.verify_execution(plan['proof'], text)
     mark = f"ValueError: {matrix} native row 0: max_abs {earlier['max_abs']} > {earlier['limit']}"
     logs = bf16.api(f'jobs/{job["id"]}/logs', archive=True)
     if logs.count(mark.encode()) != 1:
