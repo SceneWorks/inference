@@ -1,0 +1,440 @@
+"""Plan and supervise one explicit DevWorks native Glimmer BF16 capture."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from scripts.ci.glimmer_reference import MODEL_FILES, pinned_build, stage
+from scripts.ci.model_inference_proofs import owned_output, unlinked_path, verified_toolchain
+from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, execution_claim, shared_owned_completion
+from scripts.ci.sensenova_loop_assets import check_source_disk, digest, offline_environment, write
+from scripts.media_campaign_supervisor import (SupervisionError, canonical, load_policy, run_guarded,
+                                               validate_admission, write_unaccepted_record)
+from scripts.release.ensure_model_snapshot import runner_cache_snapshot, runner_hub_cache
+
+DEVWORKS_URL = 'https://github.com/SceneWorks/DevWorks'
+INFERENCE_URL = 'https://github.com/SceneWorks/inference'
+DEVWORKS_BRANCH = 'refs/remotes/origin/feature/dw-f28'
+MANIFEST = MODEL_FILES
+CANDIDATE_JOB = 'crates/llm/testdata/glimmer/training/grpo_job.json'
+TOOLCHAIN = '1.98.0'
+POLICY_ID = 'glimmer-bridge-bf16-v1'
+ROUTES = {'glimmer-bridge-mlx': ('mlx', 'Darwin', 'arm64', 'mlx-llama'),
+          'glimmer-bridge-cuda': ('candle-cuda', 'Windows', 'AMD64', 'candle-llama')}
+ARTIFACTS = {'job.json', 'rollout.json', 'receipt.json', 'witnesses.json'}
+CLI = ['run', '--release', '--locked', '-p', 'devworks-engine', '--features', 'glimmer-proof',
+       '--example', 'glimmer_bridge', '--', 'capture']
+GIB = 1024**3
+GPU0 = next(uuid for uuid, index in REGISTERED_CUDA_CARDS.items() if index == 0)
+# Limit the whole owned process tree, including the native build. The BF16 weights are 60GB,
+# before the allocator, one loaded shard and host/driver overhead. Use the same CUDA card
+# and memory ceiling as the Glimmer BF16 reference. No concurrent GPU1 admission for this lane.
+BASE_POLICY = dict(schemaVersion=1, deadlineSeconds=10800, pollMillis=500, termGraceMillis=5000,
+                   hostFreeReserveBytes=8*GIB, childFootprintCapBytes=96*GIB,
+                   stdoutCapBytes=2**20, stderrCapBytes=8*2**20, eventCapBytes=32*2**20)
+POLICIES = {'glimmer-bridge-mlx': dict(BASE_POLICY, backend='darwin-mlx'),
+            'glimmer-bridge-cuda': dict(BASE_POLICY, backend='windows-cuda', cudaDeviceUuid=GPU0,
+                                      gpuFreeReserveBytes=6*GIB, childGpuCapBytes=80*GIB)}
+
+
+def sha(value):
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def exact_sha(value, length=40):
+    if not isinstance(value, str) or not re.fullmatch(rf'[0-9a-f]{{{length}}}', value):
+        raise ValueError('bridge requires exact lowercase hexadecimal source and model digests')
+    return value
+
+
+def git(repo, *argv):
+    return subprocess.run(['git', *argv], cwd=repo, check=True, capture_output=True,
+                          text=True, encoding='utf-8', timeout=60).stdout.strip()
+
+
+def identity(repo, expected):
+    exact_sha(expected)
+    if (Path(git(repo, 'rev-parse', '--show-toplevel')).resolve() != repo.resolve()
+            or git(repo, 'rev-parse', 'HEAD') != expected
+            or git(repo, 'status', '--porcelain', '--untracked-files=no')):
+        raise ValueError('bridge checkout does not match exact clean source')
+    return {'revision': expected, 'tree': git(repo, 'rev-parse', 'HEAD^{tree}')}
+
+
+def require_ancestor(repo, parent, child):
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', parent, child], cwd=repo,
+                      capture_output=True, timeout=60).returncode != 0:
+        raise ValueError('source differs from the required feature ancestry')
+
+
+def proof_path(path):
+    # These are proof-only files allowed between the DevWorks runtime pin and the workflow SHA.
+    return (path in {'.github/workflows/real-weights.yml', '.github/workflows/model-inference-proofs.yml',
+                     'scripts/ci/glimmer_bridge_proof.py', 'scripts/tests/test_glimmer_bridge_proof.py',
+                     'scripts/tests/test_ci_workflow_policy.py'}
+            or path.startswith(('scripts/ci/real-weights/glimmer-bridge-',
+                                'scripts/ci/glimmer_reference', 'scripts/tests/test_glimmer_reference')))
+
+
+def validate_request(profile, request, expected, root=ROOT):
+    if profile not in ROUTES or not isinstance(request, dict) or set(request) != {
+            'source_sha', 'runtime_sha', 'devworks_sha', 'model_manifest_sha256', 'policy'}:
+        raise ValueError('explicit Glimmer bridge request must bind the exact sources, model and policy')
+    if request['policy'] != POLICY_ID or exact_sha(request['source_sha']) != exact_sha(expected):
+        raise ValueError('bridge policy or workflow source differs')
+    runtime = exact_sha(request['runtime_sha'])
+    exact_sha(request['devworks_sha'])
+    source = identity(root, expected)
+    require_ancestor(root, runtime, expected)
+    changed = git(root, 'diff', '--name-only', '--no-renames', runtime, expected).splitlines()
+    if any(not proof_path(path) for path in changed):
+        raise ValueError('runtime pin differs from workflow source in non-bridge runtime files')
+    if digest(root / MANIFEST) != exact_sha(request['model_manifest_sha256'], 64):
+        raise ValueError('Glimmer official model manifest hash differs')
+    return source
+
+
+def locked_runtime(devworks, runtime):
+    """Check every inference dependency, including transitive lock sources, before Cargo runs."""
+    expected_source = f'git+{INFERENCE_URL}?rev={runtime}#{runtime}'
+    required = {'candle-core', 'candle-nn', 'candle-kernels', 'runtime-macos', 'runtime-cuda', 'core-llm'}
+    manifests = {path: tomllib.loads((devworks / path).read_text(encoding='utf-8'))
+                 for path in git(devworks, 'ls-files', '*Cargo.toml').splitlines()}
+    dependencies = set()
+
+    def visit(values):
+        for key, value in values.items():
+            if not isinstance(value, dict):
+                continue
+            url = value.get('git')
+            if isinstance(url, str) and 'sceneworks/inference' in url.lower():
+                if url != INFERENCE_URL or value.get('rev') != runtime or {'branch', 'tag'} & set(value):
+                    raise ValueError('DevWorks manifest inference pin differs from the requested runtime')
+                dependencies.add(value.get('package', key))
+            visit(value)
+
+    for manifest in manifests.values():
+        visit(manifest)
+    if not required <= dependencies:
+        raise ValueError('DevWorks manifest is missing required inference dependencies')
+    lock = tomllib.loads((devworks / 'Cargo.lock').read_text(encoding='utf-8'))
+    packages = [p for p in lock['package'] if 'sceneworks/inference' in p.get('source', '').lower()]
+    if not required <= {p['name'] for p in packages} or any(p['source'] != expected_source for p in packages):
+        raise ValueError('DevWorks Cargo.lock inference pin differs from requested runtime')
+    engine = manifests['crates/devworks-engine/Cargo.toml']
+    example = 'crates/devworks-engine/examples/glimmer_bridge.rs'
+    catalog = 'crates/devworks-adapters/src/local_inference/catalog.rs'
+    capture = 'crates/devworks-engine/examples/glimmer_bridge/capture.rs'
+    consumer_config = 'tools/training-pilot/configs/glimmer-reference.json'
+    if ('glimmer-proof' not in engine['features'] or engine['package']['name'] != 'devworks-engine'
+            or example not in git(devworks, 'ls-files', example).splitlines()
+            or tomllib.loads((devworks / 'rust-toolchain.toml').read_text(encoding='utf-8'))['toolchain']['channel'] != TOOLCHAIN):
+        raise ValueError('DevWorks bridge CLI or reviewed native toolchain differs')
+    declared = re.findall(r'pub const RUNTIME_COMMIT: &str = "([0-9a-f]{40})";', (devworks / catalog).read_text(encoding='utf-8'))
+    config = json.loads((devworks / consumer_config).read_bytes())
+    if declared != [runtime] or config['toolchain']['backend_revision'] != runtime:
+        raise ValueError('DevWorks engine runtime identity or bridge config differs from Cargo pin')
+    paths = sorted({*manifests, 'Cargo.lock', 'rust-toolchain.toml', catalog, example, capture, consumer_config})
+    # Cargo.lock is text without a forced LF checkout in DevWorks; hash committed
+    # bytes so metadata replay is independent of the Windows Git line ending setting.
+    identities = {path: hashlib.sha256(subprocess.check_output(
+        ['git', 'show', f'HEAD:{path}'], cwd=devworks, timeout=60)).hexdigest() for path in paths}
+    if digest(devworks / capture) != identities[capture]:
+        raise ValueError('DevWorks capture source bytes differ from the committed producer')
+    return identities
+
+
+def plan(profile, request, expected, devworks, root=ROOT):
+    source = validate_request(profile, request, expected, root)
+    dev_source = identity(devworks, request['devworks_sha'])
+    origin = git(devworks, 'remote', 'get-url', 'origin')
+    if origin.removesuffix('.git').lower() != DEVWORKS_URL.lower():
+        raise ValueError('bridge consumer must be the public SceneWorks/DevWorks repository')
+    require_ancestor(devworks, request['devworks_sha'], DEVWORKS_BRANCH)
+    files = locked_runtime(devworks, request['runtime_sha'])
+    manifest = json.loads((root / MANIFEST).read_bytes())
+    model = pinned_build(manifest)
+    return dict(schema='inference.glimmer_bridge_plan.v1', route=profile, source=source,
+                devworks=dev_source, runtime_sha=request['runtime_sha'], request=request,
+                consumer_files=files, model=model, model_manifest_sha256=digest(root / MANIFEST),
+                candidate_job_sha256=digest(root / CANDIDATE_JOB), cli=CLI, policy=POLICIES[profile],
+                toolchain=TOOLCHAIN, target_backend=ROUTES[profile][3])
+
+
+def validate_trace(trace, policy):
+    prompt, sample, probabilities = (trace[key] for key in ('prompt_token_ids', 'sampled_token_ids', 'processed_logprobs'))
+    if (not prompt or not sample or len(probabilities) != len(sample)
+            or any(type(token) is not int or not 0 <= token < 202048 for token in prompt + sample)
+            or any(type(p) not in (float, int) or not math.isfinite(p) or p > 0 for p in probabilities)
+            or trace['action_mask'] != [0] * len(prompt) + [1] * len(sample)
+            or trace['policy_identity'] != policy):
+        raise ValueError('bridge did not retain complete native token IDs, masks and processed log probabilities')
+    return len(sample)
+
+
+def validate_capture(output, document, run_id):
+    if output.is_symlink() or not output.is_dir() or {p.name for p in output.iterdir()} != ARTIFACTS:
+        raise ValueError('capture lacks the exact four artifacts')
+    for path in output.iterdir():
+        unlinked_path(path, output)
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= 8*2**20:
+            raise ValueError('capture file exceeds the owned regular JSON evidence boundary')
+    job, rollout, receipt, witnesses = (json.loads((output / name).read_bytes()) for name in
+                                         ('job.json', 'rollout.json', 'receipt.json', 'witnesses.json'))
+    model = document['model']
+    policy = receipt['policy']
+    cuda = document['route'] == 'glimmer-bridge-cuda'
+    expected_device = {'backend': 'candle-cuda' if cuda else 'mlx', 'device': 'cuda:0' if cuda else 'metal'}
+    device = receipt['device']
+    if ((receipt['schema_version'], receipt['mode'], receipt['backend'], receipt['runtime_commit'], receipt['run_id']) !=
+            ('devworks.glimmer_bridge.v1', 'capture', document['target_backend'], document['runtime_sha'], run_id)
+            or any(device[key] != value for key, value in expected_device.items())
+            or (cuda and device['compute_capability'] != [12, 0])
+            or (not cuda and device['compute_capability'] is not None)
+            or (policy['base_family'], policy['base_model_repo'], policy['base_model_revision'],
+                policy['base_config_sha256'], policy['policy_version']) != (
+                    'glimmer', model['repo'], model['revision'], model['sha256']['config.json'], 'base')
+            or policy.get('adapter_digest') is not None):
+        raise ValueError('capture receipt runtime, observed native device or policy identity differs')
+    frozen = json.loads((ROOT / CANDIDATE_JOB).read_bytes())
+    producer = 'sha256:' + document['consumer_files']['crates/devworks-engine/examples/glimmer_bridge/capture.rs']
+    scope = witnesses['scope']
+    if (scope['runtime'] != document['runtime_sha'] or scope['split'] != 'training'
+            or scope['destination'] != 'local_native_training' or scope['template'] != policy['template']
+            or scope['inference_only'] != ['lookup:7=42', 'gray_image_112', 'gray_video_112x2']
+            or rollout['producer_revision'] != producer or job['producer_revision'] != producer):
+        raise ValueError('capture provenance differs from this exact authorized disposable producer')
+    if (job['schema_version'] != 'sceneworks.llm_lora_job.v1' or job['objective'] != 'grpo'
+            or job['base'] != frozen['base'] or job['lora'] != frozen['lora'] or job['job_id'] != f'glimmer-{run_id}'
+            or job['grpo'] != frozen['grpo'] or job['optimizer'] != frozen['optimizer']
+            or job['max_seq_len'] != 4096
+            or job['template'] != policy['template'] or job['template'] != frozen['template']
+            or rollout['schema_version'] != 'devworks.rollout_interchange.v1'
+            or job['dataset_digest'] != rollout['dataset_manifest_digest']):
+        raise ValueError('job and rollout do not bind the frozen BF16/GRPO contract')
+    if (receipt['dataset_manifest_digest'] != rollout['dataset_manifest_digest']
+            or receipt['permission_digest'] != rollout['permissions']['permission_digest']
+            or not rollout['permissions']['training_authorized'] or not rollout['permissions']['derived_data_authorized']
+            or rollout['permissions']['denied_or_quarantined']
+            or rollout['permissions']['destination'] != 'local_native_training'
+            or rollout['permissions']['external_use_approved'] is not False
+            or rollout['producer_repo'] != 'SceneWorks/DevWorks' or rollout['split'] != 'training'):
+        raise ValueError('rollout and receipt digest or permission binding differs')
+    if receipt['permission_digest'] != 'sha256:' + hashlib.sha256(
+            f"dw-688/disposable/v1/{receipt['dataset_manifest_digest']}".encode()).hexdigest():
+        raise ValueError('capture does not carry the built-in disposable permission binding')
+    exact_sha(rollout['fixture_digest'].removeprefix('sha256:'), 64)
+    for field in ('dataset_manifest_digest', 'bundle_digest', 'permission_digest', 'job_digest'):
+        exact_sha(receipt[field].removeprefix('sha256:'), 64)
+        if not receipt[field].startswith('sha256:'):
+            raise ValueError('receipt digest must carry its canonical sha256 prefix')
+    episodes = rollout['episodes']
+    if len(episodes) != 2 or len(witnesses['samplers']) != 2 or len(witnesses['rewards']) != 2:
+        raise ValueError('two independent native sampled and graded episodes are required')
+    total = 0
+    attempts = []
+    scores = []
+    for index, (episode, observation, reward) in enumerate(zip(episodes, witnesses['samplers'], witnesses['rewards'], strict=True)):
+        sampler = observation['trace']
+        if (observation['path'] not in ('reference', 'step_model')
+                or not (observation['sampler'] == 'device' or observation['sampler'].startswith('host:'))
+                or type(observation['seed']) is not int
+                or observation['seed'] != int(hashlib.sha256(f'{run_id}-draw-{index}'.encode()).hexdigest()[:16], 16)):
+            raise ValueError('native decode or sampler path was not observed')
+        if (episode['policy'] != policy or len(episode['turns']) != 1 or episode['attempt_id'] != f'{run_id}-attempt-{index}'
+                or episode['group_id'] != run_id or episode['episode_id'] != f'{run_id}-episode-{index}'
+                or episode['retry_index'] != index or episode['task'] != scope['task']):
+            raise ValueError('bridge episode policy or turn count differs')
+        turn = episode['turns'][0]
+        total += validate_trace(sampler, policy)
+        fields = ('prompt_token_ids', 'sampled_token_ids', 'processed_logprobs', 'sampling_support', 'action_mask', 'finish_reason')
+        support = sampler['sampling_support']
+        if (support['support_kind'] != 'top_k_top_p_filtered' or support['temperature'] != 1.0
+                or abs(support['top_p'] - 0.95) > 1e-7 or support['top_k'] != 64):
+            raise ValueError('native capture sampling distribution differs from the planned stochastic policy')
+        if (any(turn[field] != sampler[field] for field in fields)
+                or sampler['trace_context']['attempt_id'] != turn['attempt_id']
+                or turn['attempt_id'] != f'{run_id}-draw-{index}'
+                or turn['finish_reason'] != 'stop' or not episode['reward']['reproducible']):
+            raise ValueError('rollout observations differ from the actual recorded native sampler')
+        attempts.append(turn['attempt_id'])
+        if (reward['schema_version'] != 'devworks.qualified_task_reward_witness.v1' or not reward['checks']
+                or any(reward[key] != episode['reward'][key] for key in ('score', 'passed', 'grader_digest', 'evidence_digest', 'reproducible', 'outcome_kind'))
+                or any(reward[key] != episode['task'][key] for key in ('task_id', 'case_identity', 'fixture_digest', 'repo_state_digest'))
+                or any(witnesses['task'][key] != episode['task'][key] for key in ('task_id', 'case_identity'))):
+            raise ValueError('rollout reward differs from the independently graded throwaway witness')
+        scores.append(reward['score'])
+    if len(set(entry['seed'] for entry in witnesses['samplers'])) != 2:
+        raise ValueError('independent sampled attempts require distinct observed seed bindings')
+    target_names = []
+    for entry in receipt['targets']:
+        projection, layer = entry['projection'], entry['layer']
+        name = f'model.language_model.layers.{layer}.{projection}'
+        rank = 2 if projection == 'self_attn.gate_proj' else 1
+        alpha = 3.0 if projection == 'mlp.gate_proj' else 2.0
+        dims = {'self_attn.q_proj': (6656, 4096), 'self_attn.k_proj': (6656, 256),
+                'self_attn.gate_proj': (6656, 4096), 'self_attn.v_proj': (6656, 256),
+                'self_attn.o_proj': (4096, 6656), 'mlp.gate_proj': (6656, 19968),
+                'mlp.up_proj': (6656, 19968), 'mlp.down_proj': (19968, 6656)}
+        if ((entry['in_features'], entry['out_features']) != dims.get(projection)
+                or entry['rank'] != rank or entry['alpha'] != alpha
+                or not math.isclose(entry['scale'], alpha/math.sqrt(rank), rel_tol=1e-12)
+                or entry['lora_a_key'] != f'base_model.model.{name}.lora_A.weight'
+                or entry['lora_b_key'] != f'base_model.model.{name}.lora_B.weight'):
+            raise ValueError('native resolved LoRA target differs from frozen Glimmer contract')
+        target_names.append(name)
+    if target_names != frozen['lora']['target_modules']:
+        raise ValueError('native resolved LoRA targets differ from frozen Glimmer modules')
+    if (len(set(attempts)) != 2 or receipt['attempts'] != attempts or receipt['trainable_tokens'] != total
+            or type(receipt['flat_reward']) is not bool or receipt['flat_reward'] != (abs(scores[0]-scores[1])/2 <= job['grpo']['reward_std_eps'])
+            or len(receipt['targets']) != 8
+            or sorted(entry['kind'] for entry in witnesses['continuations']) != ['image', 'tool', 'tool_result', 'video']):
+        raise ValueError('bridge attempts, targets or continuation evidence is incomplete')
+    for entry in witnesses['continuations']:
+        trace = entry['trace']
+        validate_trace(trace, policy)
+        if (trace['trace_context']['attempt_id'] != f"{run_id}-{entry['kind'].replace('_', '-')}"
+                or trace['finish_reason'] != 'stop'):
+            raise ValueError('missing continuation trace for this capture run')
+    return {name: {'sha256': digest(output / name), 'size': (output / name).stat().st_size}
+            for name in sorted(ARTIFACTS)}
+
+
+def execute(document, devworks):
+    profile = document['route']
+    backend, host, machine, _ = ROUTES[profile]
+    if (os.environ.get('GITHUB_EVENT_NAME') != 'workflow_dispatch' or os.environ.get('GITHUB_ACTIONS') != 'true'
+            or os.environ.get('MODEL_PROOF_RUNNER_ENVIRONMENT') != 'self-hosted'
+            or platform.system() != host or platform.machine().lower() != machine.lower()):
+        raise ValueError('bridge execution requires an explicit native registered accelerator runner')
+    run, attempt = os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT']
+    if not (re.fullmatch(r'[1-9][0-9]*', run) and re.fullmatch(r'[1-9][0-9]*', attempt)):
+        raise ValueError('invalid Actions run coordinate')
+    run_id = f'{profile}-{run}-{attempt}'
+    temporary = Path(os.environ['RUNNER_TEMP'])
+    diagnostic = owned_output(temporary / f'{run_id}-diagnostic', temporary)
+    work = owned_output(temporary / f'{run_id}-work', temporary)
+    output = work / 'capture'
+    accepted = temporary / run_id
+    unlinked_path(accepted, temporary)
+    if accepted.exists():
+        raise ValueError('accepted bridge output must be fresh')
+    write(diagnostic / 'plan.json', document)
+    write(diagnostic / 'policy.json', document['policy'])
+    policy = load_policy(diagnostic / 'policy.json')
+    env = offline_environment()
+    env.pop('CANDLE_LLM_DEVICE', None)
+    env.pop('PYTHONPATH', None)
+    env['RUSTC_WRAPPER'] = ''
+    env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
+    if backend == 'candle-cuda':
+        env['CUDA_VISIBLE_DEVICES'] = GPU0
+    target = Path(env['CARGO_TARGET_DIR'])
+    root = Path(env['DEV_HOST_ROOT'])
+    if not target.resolve().is_relative_to(root.resolve()) or not target.is_dir():
+        raise ValueError('DevWorks build must use its dev-host build slot')
+    if shutil.disk_usage(target).free < 20*GIB:
+        raise ValueError('less than 20 GiB available at the DevWorks build slot')
+    toolchain = verified_toolchain(env, root=devworks)
+    write(diagnostic / 'toolchain.json', toolchain)
+    model = document['model']
+    manifest = json.loads((ROOT / MANIFEST).read_bytes())
+    source, = [entry for entry in manifest['builds'] if entry['build'] == 'bf16']
+    hub = runner_hub_cache({}).resolve()
+    check_source_disk(runner_cache_snapshot({'repository': model['repo'], 'revision': model['revision']}, hub),
+                      source, diagnostic / 'model-disk.json')
+    try:
+        snapshot = stage(model)
+        write(diagnostic / 'model.json', {'snapshot': str(snapshot), **model})
+        cargo = toolchain['binaries']['cargo']
+        command = [cargo, *CLI, str(snapshot), str(output), run_id]
+        deadline = time.monotonic() + policy.deadline_seconds
+        options = {'require_owned_completion': True, 'original_deadline_monotonic': deadline,
+                   'constraints': {'required_cuda_device_uuid': GPU0, 'required_cuda_physical_index': 0}} if backend == 'candle-cuda' else {}
+        with execution_claim(backend, policy, diagnostic, env, **options) as claim:
+            kwargs = {'retain_owned_completion': True, 'claim_deadline_monotonic': claim['claim_deadline_monotonic']} if backend == 'candle-cuda' else {}
+            if 'SCENEWORKS_METAL_EXECUTION_LOCK_FD' in env:
+                kwargs['pass_fds'] = (int(env['SCENEWORKS_METAL_EXECUTION_LOCK_FD']),)
+            try:
+                result = run_guarded(command, cwd=devworks, env=env, policy=policy,
+                                     stdout_path=diagnostic/'capture.stdout.log', stderr_path=diagnostic/'capture.stderr.log',
+                                     event_path=diagnostic/'capture.events.jsonl', require_gpu_sample=False, **kwargs)
+            except Exception as error:
+                if backend == 'candle-cuda':
+                    claim['owned_execution_completion'] = getattr(error, 'owned_completion', None)
+                raise
+            if backend == 'candle-cuda':
+                claim['owned_execution_completion'] = result.owned_completion
+            if result.returncode != 0:
+                raise ValueError(f'DevWorks bridge capture exited {result.returncode}')
+        process = asdict(result)
+        validate_admission(process['admission'], policy_sha256=policy.sha256)
+        if (claim['post_execution_verified'] is not True or (backend == 'candle-cuda' and (
+                claim['device_uuid'] != GPU0 or claim['physical_index'] != 0 or not shared_owned_completion(claim)
+                or claim['lease_released'] is not True or process['owned_completion'] != claim['owned_execution_completion']))):
+            raise ValueError('capture lacks its completed and released physical-device supervision')
+        files = validate_capture(output, document, run_id)
+        provenance = dict(schema='inference.glimmer_bridge_capture.v1', accepted=True, plan=document,
+                          plan_sha256=sha(document), run_id=run, run_attempt=attempt, capture_id=run_id,
+                          runner=os.environ.get('RUNNER_NAME'), host=host, machine=machine, toolchain=toolchain,
+                          model_snapshot=str(snapshot), command=command, policy_sha256=policy.sha256,
+                          capture_files=files, supervision={'process': process, 'device_claim': claim})
+        write(output/'provenance.json', provenance)
+        output.rename(accepted)
+    except SupervisionError as error:
+        write_unaccepted_record(diagnostic / 'unaccepted.json', kind='glimmer-bridge', error=error,
+                                coordinate=f"{document['source']['revision']}/{run}/{attempt}")
+        raise
+    except Exception as error:
+        write(diagnostic / 'failure.json', {'accepted': False, 'error': type(error).__name__,
+                                           'message': str(error)[:4096]})
+        raise
+    finally:
+        # The upload paths are disjoint: failed/partial captures never become accepted artifacts.
+        shutil.rmtree(work)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('phase', choices=('request', 'plan', 'verify', 'execute'))
+    parser.add_argument('--devworks', type=Path, default=ROOT / 'bridge-devworks')
+    args = parser.parse_args()
+    profile = os.environ['GLIMMER_BRIDGE_PROFILE']
+    request = json.loads(os.environ['GLIMMER_BRIDGE_REQUEST'])
+    expected = os.environ['GITHUB_SHA']
+    if args.phase == 'request':
+        validate_request(profile, request, expected)
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
+            stream.write(f"devworks_sha={request['devworks_sha']}\n")
+        return
+    document = plan(profile, request, expected, args.devworks)
+    calculated = sha(document)
+    if args.phase == 'plan':
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
+            stream.write(f'plan_sha256={calculated}\n')
+        print(json.dumps(document, indent=2), flush=True)
+        return
+    if calculated != os.environ['GLIMMER_BRIDGE_PLAN_SHA256']:
+        raise ValueError('runner plan differs from the hosted metadata plan')
+    if args.phase == 'execute':
+        execute(document, args.devworks)
+
+
+if __name__ == '__main__':
+    main()

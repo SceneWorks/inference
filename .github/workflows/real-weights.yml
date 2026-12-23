@@ -118,7 +118,7 @@ on:
         default: ""
         # `audio` still runs every audio family. The `audio-*` entries are the per-family split
         # (sc-16981) — dispatch one provider family without taking the Metal runner for the rest.
-        options: ["", eng16-chained-denoise-mlx, eng16-chained-denoise-cuda, synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, decode-quality-kolors, decode-quality-sdxl, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-alternate-decoder, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, dflash2-distill, candle-tp2-proof, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen4-tiers-candle, qwen4-tiers-mlx, gemma4-cuda, gemma4-mlx, gemma4-reference, gemma4-tiers-candle, gemma4-tiers-mlx, gemma4-verify-tiers-candle, gemma4-verify-tiers-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
+        options: ["", eng16-chained-denoise-mlx, eng16-chained-denoise-cuda, glimmer-bridge-mlx, glimmer-bridge-cuda, synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, decode-quality-kolors, decode-quality-sdxl, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-alternate-decoder, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, dflash2-distill, candle-tp2-proof, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen4-tiers-candle, qwen4-tiers-mlx, gemma4-cuda, gemma4-mlx, gemma4-reference, gemma4-tiers-candle, gemma4-tiers-mlx, gemma4-verify-tiers-candle, gemma4-verify-tiers-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
       qwen38_bonsai_preflight_only:
         description: Qualify Qwen/Bonsai host capacity and CUDA operators without provisioning or loading models
         type: boolean
@@ -197,6 +197,11 @@ on:
         type: string
         required: false
         default: "1,2,3"
+      glimmer_bridge_request:
+        description: 'Glimmer bridge only: JSON {source_sha,runtime_sha,devworks_sha,model_manifest_sha256,policy} binding the exact public DevWorks and inference commits and BF16 model.'
+        type: string
+        required: false
+        default: '{}'
       # SW-7385, SW-7383, SW-7414, SW-7416. Untrusted: reaches the jobs as an environment variable
       # and as the label of the Mac an MLX job runs on (`mac_runner`). Carries the JSON request for
       # both `qwen4-*` and `gemma4-*` profiles (GitHub caps `workflow_dispatch` at 25 inputs).
@@ -222,7 +227,7 @@ permissions:
 concurrency:
   group: >-
     ${{ github.event_name == 'workflow_dispatch' &&
-        (inputs.profile == 'model-inference-proofs' || inputs.profile == 'ios-selected-captures' || inputs.profile == 'ios-prequant' || inputs.profile == 'ios-simulator-sana' || inputs.profile == 'synthetic-w4a8-mlx' || inputs.profile == 'synthetic-w4a8-cuda' || inputs.profile == 'synthetic-w4a8-both' || inputs.profile == 'moss-edit-cuda' || inputs.profile == 'moss-edit-metal' || inputs.profile == 'moss-cpu-fixture' || inputs.profile == 'moss-metal-fixture' || inputs.profile == 'llm-decoder-fixture' || inputs.profile == 'moss-cuda-unit' || inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference' || inputs.profile == 'gemma4-cuda' || inputs.profile == 'gemma4-mlx' || inputs.profile == 'gemma4-reference' || inputs.profile == 'gemma4-verify-tiers-candle' || inputs.profile == 'gemma4-verify-tiers-mlx' || inputs.profile == 'eng16-chained-denoise-mlx' || inputs.profile == 'eng16-chained-denoise-cuda' || inputs.profile == 'dflash2-distill' || inputs.profile == 'candle-tp2-proof') &&
+        (inputs.profile == 'model-inference-proofs' || inputs.profile == 'ios-selected-captures' || inputs.profile == 'ios-prequant' || inputs.profile == 'ios-simulator-sana' || inputs.profile == 'synthetic-w4a8-mlx' || inputs.profile == 'synthetic-w4a8-cuda' || inputs.profile == 'synthetic-w4a8-both' || inputs.profile == 'moss-edit-cuda' || inputs.profile == 'moss-edit-metal' || inputs.profile == 'moss-cpu-fixture' || inputs.profile == 'moss-metal-fixture' || inputs.profile == 'llm-decoder-fixture' || inputs.profile == 'moss-cuda-unit' || inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference' || inputs.profile == 'gemma4-cuda' || inputs.profile == 'gemma4-mlx' || inputs.profile == 'gemma4-reference' || inputs.profile == 'gemma4-verify-tiers-candle' || inputs.profile == 'gemma4-verify-tiers-mlx' || inputs.profile == 'eng16-chained-denoise-mlx' || inputs.profile == 'eng16-chained-denoise-cuda' || inputs.profile == 'dflash2-distill' || inputs.profile == 'candle-tp2-proof' || inputs.profile == 'glimmer-bridge-mlx' || inputs.profile == 'glimmer-bridge-cuda') &&
         format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
         github.event_name == 'workflow_dispatch' &&
         inputs.profile == 'qwen-image-2-1-lora-mlx' &&
@@ -6485,5 +6490,154 @@ jobs:
         with:
           name: sw7049-eng16-cuda-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sw7049-eng16-cuda
+          if-no-files-found: error
+          retention-days: 14
+
+  # SW-F411 / DW-688: dedicated public consumer proof, explicitly bound before any native work.
+  glimmer-bridge-plan:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && (inputs.profile == 'glimmer-bridge-mlx' || inputs.profile == 'glimmer-bridge-cuda')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GLIMMER_BRIDGE_PROFILE: ${{ inputs.profile }}
+      GLIMMER_BRIDGE_REQUEST: ${{ inputs.glimmer_bridge_request }}
+    outputs:
+      devworks_sha: ${{ steps.binding.outputs.devworks_sha }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require exact request and workflow source before consumer checkout
+        id: binding
+        run: python3.12 -I scripts/ci/glimmer_bridge_proof.py request
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          repository: SceneWorks/DevWorks
+          ref: ${{ steps.binding.outputs.devworks_sha }}
+          path: bridge-devworks
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind exact consumer feature ancestry, Cargo sources, BF16 manifest and guard policy
+        id: plan
+        run: python3.12 -I scripts/ci/glimmer_bridge_proof.py plan
+
+  glimmer-bridge-mlx:
+    needs: glimmer-bridge-plan
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-bridge-mlx'
+    runs-on: [self-hosted, macOS, ARM64, rw-llm]
+    timeout-minutes: 360
+    env:
+      GLIMMER_BRIDGE_PROFILE: ${{ inputs.profile }}
+      GLIMMER_BRIDGE_REQUEST: ${{ inputs.glimmer_bridge_request }}
+      GLIMMER_BRIDGE_PLAN_SHA256: ${{ needs.glimmer-bridge-plan.outputs.plan_sha256 }}
+      RUSTUP_TOOLCHAIN: '1.98.0'
+      CARGO_BUILD_JOBS: '4'
+      MACOSX_DEPLOYMENT_TARGET: '26.2'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          repository: SceneWorks/DevWorks
+          ref: ${{ needs.glimmer-bridge-plan.outputs.devworks_sha }}
+          path: bridge-devworks
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact hosted plan again before compilation or model provisioning
+        run: python3.12 -I scripts/ci/glimmer_bridge_proof.py verify
+      - name: Select DevWorks pinned native Rust toolchain
+        shell: bash
+        run: source scripts/ci/real-weights/glimmer-bridge-mlx/toolchain.sh
+      - name: Use the dev-host build slot
+        shell: bash
+        run: source scripts/ci/real-weights/glimmer-bridge-mlx/dev-host-slot.sh
+      - name: Capture native MLX bridge under external guards
+        shell: bash
+        env:
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: source scripts/ci/real-weights/glimmer-bridge-mlx/capture.sh
+      - name: Retain bounded bridge diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-bridge-mlx-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-bridge-mlx-${{ github.run_id }}-${{ github.run_attempt }}-diagnostic
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload accepted native MLX bridge capture
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-bridge-mlx-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-bridge-mlx-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 14
+
+  glimmer-bridge-cuda:
+    needs: glimmer-bridge-plan
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-bridge-cuda'
+    runs-on: [self-hosted, windows, cuda, real-weights]
+    timeout-minutes: 360
+    env:
+      GLIMMER_BRIDGE_PROFILE: ${{ inputs.profile }}
+      GLIMMER_BRIDGE_REQUEST: ${{ inputs.glimmer_bridge_request }}
+      GLIMMER_BRIDGE_PLAN_SHA256: ${{ needs.glimmer-bridge-plan.outputs.plan_sha256 }}
+      RUSTUP_TOOLCHAIN: '1.98.0'
+      CARGO_BUILD_JOBS: '4'
+      CUDA_COMPUTE_CAP: '120'
+      CUDA_PATH: 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          repository: SceneWorks/DevWorks
+          ref: ${{ needs.glimmer-bridge-plan.outputs.devworks_sha }}
+          path: bridge-devworks
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Install reviewed CPython 3.12 on Windows
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Verify exact hosted plan again before compilation or model provisioning
+        shell: cmd
+        run: '"%REVIEWED_PYTHON%" -I scripts\ci\glimmer_bridge_proof.py verify'
+      - name: Select DevWorks pinned native Rust toolchain
+        shell: powershell
+        run: . ./scripts/ci/real-weights/glimmer-bridge-cuda/toolchain.ps1
+      - name: Use the dev-host build slot
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1 -Project devworks -Worktree "$env:GITHUB_WORKSPACE\bridge-devworks"
+      - name: Capture native CUDA bridge under external guards
+        shell: cmd
+        env:
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: call scripts\ci\real-weights\glimmer-bridge-cuda\capture.cmd
+      - name: Retain bounded bridge diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-bridge-cuda-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-bridge-cuda-${{ github.run_id }}-${{ github.run_attempt }}-diagnostic
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload accepted native CUDA bridge capture
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-bridge-cuda-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-bridge-cuda-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 14
