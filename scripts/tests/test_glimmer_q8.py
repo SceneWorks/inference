@@ -87,7 +87,8 @@ class GlimmerQ8(unittest.TestCase):
                 self.assertEqual(records[name]["retained"], backend == "candle")
                 if backend == "candle":
                     self.assertEqual(records[name]["stored"], {name: ["BF16", [202048, 6656]]})
-            self.assertFalse(records["model.language_model.layers.51.self_attn.gate_proj.weight"]["retained"])
+            self.assertEqual(records["model.language_model.layers.51.self_attn.gate_proj.weight"]["retained"],
+                             backend == "candle")
             for name in ("model.vision_tower.layers.49.attn.v_proj.weight",
                          "model.vision_tower.layers.49.mlp.fc2.weight"):
                 self.assertEqual(records[name]["retained"], backend == "candle")
@@ -96,17 +97,27 @@ class GlimmerQ8(unittest.TestCase):
                          "model.vision_tower.patch_embedder.patch_embedding.weight"):
                 self.assertTrue(records[name]["retained"])
 
-    def test_only_untied_vocabulary_and_vision_differ_from_mlx_precision_selection(self):
+    def test_exact_candle_expansion_and_mlx_affine_precision_maps(self):
         mlx = q.precision("mlx")
         self.assertEqual(q.QUANT["mlx"], {"bits": 8, "group_size": 32})
         encoded = (json.dumps(mlx, sort_keys=True, separators=(",", ":")) + "\n").encode()
         self.assertEqual(hashlib.sha256(encoded).hexdigest(),
                          "1e553cd47338be56dc94f06e61400f162a0251f7ae6644f3f19d31cdd7a29c90")
-        candle = q.precision("candle")["tensors"]
+        spec = q.precision("candle")
+        encoded = (json.dumps(spec, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        self.assertEqual(hashlib.sha256(encoded).hexdigest(),
+                         "d61c3adac93b40c6a2d9b9184f61a0d6280e18f9610836699db01d8a31db2c83")
+        candle = spec["tensors"]
+        expected = {f"model.language_model.layers.{layer}.mlp.{kind}_proj.weight"
+                    for layer in range(52) for kind in ("gate", "up")}
+        self.assertEqual({k for k, v in candle.items() if not v["retained"]}, expected)
         changed = {k for k, v in mlx["tensors"].items() if v["retained"] != candle[k]["retained"]}
         vision = {k for k in changed if k.startswith("model.vision_tower.layers.")}
         self.assertEqual(len(vision), 300)
-        self.assertEqual(changed - vision, {W, "model.language_model.embed_tokens.weight"})
+        retained = {f"model.language_model.layers.{layer}.{kind}_proj.weight"
+                    for layer in range(52) for kind in ("self_attn.q", "self_attn.k", "self_attn.v",
+                                                         "self_attn.gate", "self_attn.o", "mlp.down")}
+        self.assertEqual(changed - vision, retained | {W, "model.language_model.embed_tokens.weight"})
         for name, spec in mlx["tensors"].items():
             if not spec["retained"]:
                 rows, cols = spec["source"][1]
@@ -122,7 +133,7 @@ class GlimmerQ8(unittest.TestCase):
                 self.assertEqual(spec["stored"], {name: ["U8", [rows, cols // 32, 34]]})
 
     def test_sealed_origin_and_retained_bytes_for_both_native_formats(self):
-        layer = "model.language_model.layers.0.self_attn.q_proj.weight"
+        layer = "model.language_model.layers.0.mlp.gate_proj.weight"
         for backend, head in (
                 ("candle", {W: BF16[W]}),
                 ("mlx", {W: ["U32", [2, 16]], "lm_head.scales": ["BF16", [2, 2]],
@@ -131,9 +142,11 @@ class GlimmerQ8(unittest.TestCase):
                        BIAS: dict(source=BF16[BIAS], retained=True, stored={BIAS: BF16[BIAS]})}
             if backend == "candle":
                 records[layer] = dict(source=BF16[W], retained=False, stored={layer: ["U8", [2, 2, 34]]})
-                vision = "model.vision_tower.layers.0.attn.k_proj.weight"
-                records[vision] = dict(source=BF16[W], retained=True, stored={vision: BF16[W]})
-            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(q, "PAYLOAD_BYTES", {"candle": 652, "mlx": 148}), \
+                for key in ("model.vision_tower.layers.0.attn.k_proj.weight",
+                            "model.language_model.layers.0.self_attn.q_proj.weight",
+                            "model.language_model.layers.51.mlp.down_proj.weight"):
+                    records[key] = dict(source=BF16[W], retained=True, stored={key: BF16[W]})
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(q, "PAYLOAD_BYTES", {"candle": 1164, "mlx": 148}), \
                     mock.patch.object(q, "precision", return_value=dict(tensors=records)), \
                     mock.patch.object(q, "EXTRA", {"LICENSE": hashlib.sha256(b"terms").hexdigest()}):
                 source, output = Path(tmp)/"bf16", Path(tmp)/"q8"
@@ -157,11 +170,13 @@ class GlimmerQ8(unittest.TestCase):
                 self.assertEqual(q.read(output / "config.json")["quantization"], q.QUANT[backend])
                 path = output / NAME
                 data = bytearray(path.read_bytes())
-                # Corrupt the final retained vision byte or bias, and the Candle head.
-                offsets = [-1]
-                if backend == "candle":
-                    offsets.append(8 + int.from_bytes(data[:8], "little"))
-                for offset in offsets:
+                # Corrupt each retained tensor in turn, including attention and MLP down.
+                start = 8 + int.from_bytes(data[:8], "little")
+                header = json.loads(data[8:start])
+                for key, record in records.items():
+                    if not record["retained"]:
+                        continue
+                    offset = start + header[key]["data_offsets"][1] - 1
                     data[offset] ^= 1
                     path.write_bytes(data)
                     with self.assertRaisesRegex(ValueError, "retained BF16"):
@@ -205,11 +220,11 @@ class GlimmerQ8(unittest.TestCase):
                 mock.patch.object(q, "pinned_manifest", return_value=("", b"", remote)):
             self.assertEqual(q.publish("mlx", Path("candidate"), files),
                              dict(build="mlx_q8", repository=target, revision=SHA, files=q.files(files)))
-            for suffix in ("", "-v2"):
+            for suffix in ("", "-v2", "-v3"):
                 head.id = "SceneWorks/muse-glimmer-1.5-30b-candle-q8" + suffix
                 with self.assertRaisesRegex(ValueError, "destination"):
                     q.publish("candle", Path("candidate"), files)
-            head.id = "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v3"
+            head.id = "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v4"
             self.assertEqual(q.publish("candle", Path("candidate"), files),
                              dict(build="candle_q8", repository=head.id, revision=SHA, files=q.files(files)))
             head.id = target
@@ -253,7 +268,7 @@ class GlimmerQ8(unittest.TestCase):
                     q.mlx_environment({}, root)
 
     def test_one_candidate_output_size_includes_only_payload_and_metadata(self):
-        for backend, payload in (("candle", 35_962_259_456), ("mlx", 33_564_436_480)):
+        for backend, payload in (("candle", 46_594_820_096), ("mlx", 33_564_436_480)):
             self.assertEqual(q.OUTPUT_BYTES[backend], payload + 64 * 1024**2)
             self.assertLessEqual(q.OUTPUT_BYTES[backend], 52_250_152_960)  # Free bytes in run 51217479333.
 
