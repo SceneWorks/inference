@@ -521,7 +521,7 @@ def bf16_gib():
 class QuantFormatMetadataTests(unittest.TestCase):
     def test_frozen_exact_header_counts_and_distinct_kv_modes(self):
         expected = {"int4": (2772, 16019885056), "nvfp4": (2778, 17401086400),
-                    "mlx_q8": (2872, 31708092416), "candle_q8": (1436, 34229651456)}
+                    "mlx_q8": (2872, 31708092416), "candle_q8": (1436, 35962259456)}
         for build, (count, payload) in expected.items():
             headers = formats.expected_headers(build)
             self.assertEqual(len(headers), count)
@@ -532,7 +532,8 @@ class QuantFormatMetadataTests(unittest.TestCase):
         candle = formats.expected_headers("candle_q8")
         for name in ("lm_head.weight", "model.language_model.embed_tokens.weight"):
             self.assertEqual(candle[name], ["BF16", [202048, 6656]])
-        self.assertEqual(sum(dt == "U8" for dt, _ in candle.values()), 716)
+        self.assertEqual(sum(dt == "U8" for dt, _ in candle.values()), 416)
+        self.assertTrue(all(dt == "BF16" for key, (dt, _) in candle.items() if key.startswith("model.vision")))
         self.assertEqual(len(formats.MODES["int4"]), 4)
         self.assertIn("mixed-bf16kv", formats.MODES["nvfp4"])
 
@@ -559,17 +560,18 @@ class QuantFormatMetadataTests(unittest.TestCase):
             names = {k for k in base['sha256'] if k.endswith(".safetensors")} | set(formats.SOURCE_SIDECARS) | {
                 "config.json", "model.safetensors.index.json", "PRECISION.json", "SOURCE_REVISION.json", "README.md"}
             rows = [dict(path=name, sha256=formats.SOURCE_SIDECARS.get(name, "a" * 64), size=1) for name in sorted(names)]
-            repo = "candle-q8-v2" if backend == "candle" else "mlx-q8"
+            repo = "candle-q8-v3" if backend == "candle" else "mlx-q8"
             fake = {"builds": [r for r in manifest["builds"] if r["build"] != build] + [
                 dict(build=build, repository=f"SceneWorks/muse-glimmer-1.5-30b-{repo}", revision="b" * 40, files=rows)]}
             selected = formats.pinned_model(build, fake)
             if backend == "candle":
-                fake["builds"][-1]["repository"] = "SceneWorks/muse-glimmer-1.5-30b-candle-q8"
-                with self.assertRaisesRegex(ValueError, "foreign Q8"):
-                    formats.pinned_model(build, fake)
+                for suffix in ("", "-v2"):
+                    fake["builds"][-1]["repository"] = f"SceneWorks/muse-glimmer-1.5-30b-candle-q8{suffix}"
+                    with self.assertRaisesRegex(ValueError, "foreign Q8"):
+                        formats.pinned_model(build, fake)
             cfg = deepcopy(json.loads((formats.DATA / "geometry.json").read_bytes())["publisher"]["bf16"]["config"])
             cfg["quantization"] = {"bits": 8, "group_size": 64} if backend == "mlx" else {"bits": 8, "storage": "ggml"}
-            census = ((716, 720, 27011842048, 2764784640) if backend == "candle" else (718, 718, 29701505024, 75121664))
+            census = ((416, 1020, 25163726848, 4612899840) if backend == "candle" else (718, 718, 29701505024, 75121664))
             precision = dict(backend=backend, recipe=formats.Q8_RECIPES[backend], packed=census[0], retained=census[1],
                              packed_values=census[2], retained_values=census[3], tensors=geometry)
             self.assertEqual(formats.digest(precision), formats.pinned_model(build, manifest)["sha256"]["PRECISION.json"])

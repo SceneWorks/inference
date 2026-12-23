@@ -124,6 +124,21 @@ class NativeGlimmerMetadata(unittest.TestCase):
             shared.source_identity.side_effect=ValueError('changed shared kernel or supervisor closure')
             with self.assertRaises(ValueError):controller.plan('draft',value,SOURCE,replay=True)
 
+    def test_packed_base_recheck_binds_consumer_and_requires_fidelity(self):
+        value=request('draft','mlx','mlx_q8','native-bf16kv',True,False)
+        doc=dict(request=value,source=dict(revision='c'*40),draft=None,adapter=None)
+        roots=dict(bf16_reference=Path('bf16'),base_reference=Path('base'))
+        decision=dict(passed=True)
+        with mock.patch.object(controller.bf16_art,'verify_directory',return_value='bf16'), \
+                mock.patch.object(controller.quant_art,'verify_directory',return_value='packed') as verify, \
+                mock.patch.object(controller.quant_art,'read_json',side_effect=lambda path:
+                                  dict(request=value,bf16_fidelity_decision=decision)):
+            self.assertEqual(controller.reference_binding(doc,roots)['base_receipt_sha256'],'packed')
+            verify.assert_called_once_with(Path('base'),SOURCE,1,1,Path('bf16'),consumer='c'*40)
+            decision['passed']=False
+            with self.assertRaisesRegex(ValueError,'fidelity'):
+                controller.reference_binding(doc,roots)
+
     def test_raw_matrix_inventory_requires_both_components_and_exact_axes(self):
         doc=dict(request=request('draft','mlx','bf16','native-bf16kv'),draft={},adapter={})
         values=controller.matrix_inventory(doc,2)

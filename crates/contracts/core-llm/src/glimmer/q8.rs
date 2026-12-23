@@ -7,9 +7,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 
-/// Tensor payloads, excluding headers and sidecars. Candle v2 retains the
-/// two untied BF16 vocabulary matrices.
-pub const CANDLE_PAYLOAD_BYTES: u64 = 34_229_651_456;
+/// Tensor payloads, excluding headers and sidecars. Candle v3 retains the
+/// entire vision tower and the two untied BF16 vocabulary matrices.
+pub const CANDLE_PAYLOAD_BYTES: u64 = 35_962_259_456;
 pub const MLX_PAYLOAD_BYTES: u64 = 31_708_092_416;
 
 // SHA-256 of the converter's canonical PRECISION.json and index, computed
@@ -28,8 +28,8 @@ fn recipe(variant: Variant) -> Result<Recipe> {
         Variant::CandleQ8 => Ok(Recipe {
             backend: "candle",
             descriptor: json!({"bits":8, "storage":"ggml"}),
-            precision: "48216830bf4acd00c8a29ed439a87ae0db7e8246fda7cadcdd53750816ce2e32",
-            index: "e152814092d163a861c46825ba9376a69d0f2f773f31b87fe04d34d94cf1503a",
+            precision: "19a34f2af28c18aa175dd2a1a80a6bfcf44b3d8ad4a2d76fa65ec05642ba86e8",
+            index: "43898a016687b06892b8546149fd1f34f6f43e41471c8d8e4512015369b30b32",
             payload: CANDLE_PAYLOAD_BYTES,
         }),
         Variant::MlxQ8 => Ok(Recipe {
@@ -207,9 +207,9 @@ impl Layout {
                 "lm_head.weight" | "model.language_model.embed_tokens.weight"
             );
             let retained = !(source.1.len() == 2
-                && ((variant == Variant::MlxQ8 && vocabulary)
-                    || key.starts_with("model.language_model.layers.")
-                    || key.starts_with("model.vision_tower.layers.")));
+                && (key.starts_with("model.language_model.layers.")
+                    || (variant == Variant::MlxQ8
+                        && (vocabulary || key.starts_with("model.vision_tower.layers.")))));
             if retained {
                 stored.insert(key.clone(), source.clone());
             } else {
@@ -362,7 +362,8 @@ mod tests {
     #[test]
     fn glimmer_q8_cross_checks_the_preparers_and_rejects_bad_inventory() {
         let candle = concat!(
-            "Candle CPU Q8_0 v2. Keep the untied token embedding and output head in BF16. ",
+            "Candle CPU Q8_0 v3. Pack only decoder layer matrices. Keep the entire vision tower, ",
+            "untied token embedding and output head in BF16. ",
             "Each packed row block of 32 values stores a little-endian FP16 scale ",
             "followed by 32 signed bytes. Compute d=max(abs(x))/127 in FP32. Round x*(1/d) ",
             "to nearest, ties away from zero. Use inverse zero for d=0."
@@ -427,11 +428,14 @@ mod tests {
             let layout = Layout::derive(cfg, variant).unwrap();
             let matrices = &layout.matrices;
             let mlx = variant == Variant::MlxQ8;
-            assert_eq!(matrices.len(), if mlx { 718 } else { 716 });
-            assert_eq!(matrices.values().filter(|m| m.biased()).count(), 300);
+            assert_eq!(matrices.len(), if mlx { 718 } else { 416 });
+            assert_eq!(
+                matrices.values().filter(|m| m.biased()).count(),
+                if mlx { 300 } else { 0 }
+            );
             assert_eq!(
                 matrices.values().map(Matrix::packed_bytes).sum::<u64>(),
-                if mlx { 31_557_849_088 } else { 28_700_082_176 }
+                if mlx { 31_557_849_088 } else { 26_736_459_776 }
             );
             if mlx {
                 assert_eq!(matrices["lm_head"].dims(), (202048, 6656));
@@ -489,11 +493,24 @@ mod tests {
             let bytes = crate::glimmer::source::Layout::checked(&entries).unwrap();
             assert_eq!(bytes.payload_bytes(), spec.payload);
             assert_eq!(bytes.fixed, if mlx { 2_857_780_224 } else { 5_379_339_264 });
-            assert_eq!(bytes.vision, 2_111_083_520);
+            assert_eq!(
+                bytes.vision,
+                if mlx { 2_111_083_520 } else { 3_843_691_520 }
+            );
             assert_eq!(bytes.layers, [514_215_936; crate::glimmer::NUM_LAYERS]);
             assert!(check(&entries, &json!("wrong rounding")).is_err());
             assert!(check(&entries[1..], recipe).is_err());
             if !mlx {
+                let mut v2 = entries.clone();
+                let vision = v2
+                    .iter_mut()
+                    .find(|h| h.name == "model.vision_tower.layers.0.attn.q_proj.weight")
+                    .unwrap();
+                assert_eq!((vision.dtype, vision.shape), ("BF16", &[1536, 1536][..]));
+                vision.dtype = "U8";
+                vision.shape = &[1536, 48, 34];
+                vision.bytes = 1536 * 48 * 34;
+                assert!(check(&v2, recipe).is_err());
                 let mut v1 = entries.clone();
                 for h in &mut v1 {
                     if matches!(

@@ -240,7 +240,7 @@ def plan(kind,request,source,*,replay=False):
     if not replay and exact!=identity:
         raise ValueError('native producer identity differs from the shared release source closure')
     bound=metadata(request,current if replay else source)
-    common=['scripts/ci/glimmer_native.py','scripts/ci/glimmer_quant_native.py','scripts/ci/glimmer_model_snapshot.py',
+    common=['scripts/ci/glimmer_native.py','scripts/ci/glimmer_quant_native.py',quant_art.HISTORY,'scripts/ci/glimmer_model_snapshot.py',
             f'scripts/ci/glimmer_{kind}_native.py',workflow(kind),registry_path(kind),proof['source'],
             'crates/llm/test-support/glimmer_native.rs','crates/llm/test-support/glimmer_reference.rs',
             'scripts/ci/model-input-readers.json','scripts/ci/model_proof_inputs.py','rust-toolchain.toml','Cargo.lock']
@@ -305,18 +305,16 @@ def reference_binding(document,roots):
     coordinate=request['bf16_reference']
     bref=roots['bf16_reference']
     base=roots['base_reference']
-    bf16_sha=bf16_art.verify_directory(bref,coordinate['source_sha'],coordinate['run_id'],coordinate['run_attempt'])
-    base_sha=bf16_sha
-    if request['build']!='bf16':
-        coordinate=request['base_reference']
-        base_sha=quant_art.verify_directory(base,coordinate['source_sha'],coordinate['run_id'],coordinate['run_attempt'],bref)
-        value=quant_art.read_json(base/'receipt.json')['request']
-        if (value['build'],value['mode'],value['bf16_reference'])!=(request['build'],request['mode'],request['bf16_reference']):
-            raise ValueError('different exact unadapted target reference')
-        if request['build'].endswith('_q8') and quant_art.read_json(base/'manifest.json')['bf16_fidelity_decision']['passed'] is not True:
-            raise ValueError('independent original Q8 fidelity refused')
-    elif base!=bref:
-        raise ValueError('BF16 base and BF16 oracle must be identical')
+    if request['build']=='bf16':
+        if base!=bref:
+            raise ValueError('BF16 base and BF16 oracle must be identical')
+        bf16_sha=base_sha=bf16_art.verify_directory(bref,coordinate['source_sha'],coordinate['run_id'],coordinate['run_attempt'])
+    else:
+        # Recheck the same target, consuming revision and fidelity gate as the packed provider.
+        target=dict(request,quant_reference=request['base_reference'])
+        bound=quant_native.reference_binding(dict(source=document['source'],request=target),base,bref)
+        bf16_sha=bound['bf16_reference_receipt_sha256']
+        base_sha=bound['quant_reference_receipt_sha256']
     draft_sha=None
     if document['draft'] is not None:
         coordinate=request['draft_reference']
