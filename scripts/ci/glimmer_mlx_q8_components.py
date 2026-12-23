@@ -172,12 +172,14 @@ def comparison(plan, plan_sha, quant_root, scratch):
             matrices[f'{name}.{key}'] = item
     window = matrices['window.logits']
     first = window['arms']['stock']['rows'][0]
-    reproduced = (not first['within_frozen_limits'] and first['errors']['max_abs'] == EARLIER['max_abs']
-                  and window['limits']['max_abs'] == EARLIER['limit']
-                  and all(row['within_frozen_limits'] for k, m in matrices.items() if k.startswith('short.')
-                          for row in m['arms']['stock']['rows']))
+    short_ok = all(row['within_frozen_limits'] for k, m in matrices.items() if k.startswith('short.')
+                   for row in m['arms']['stock']['rows'])
+    observed, limit = first['errors']['max_abs'], window['limits']['max_abs']
+    if not short_ok or first['within_frozen_limits'] or observed != EARLIER['max_abs'] or limit != EARLIER['limit']:
+        raise ValueError(f'MLX Q8 stock did not reproduce the original failure: short_ok={short_ok}, '
+                         f'window.logits row 0 max_abs={observed}, limit={limit}')
     report = dict(schema=SCHEMA, accepted=False, plan_sha256=plan_sha, control=CONTROL,
-                  original_failure_reproduced=reproduced, chunks=CHUNKS, controls=controls,
+                  original_failure_reproduced=True, chunks=CHUNKS, controls=controls,
                   bf16_fidelity_limits=formats.Q8_FIDELITY,
                   runtime_sha256=artifact.file_digest(scratch / 'runtime.json'), matrices=matrices)
     if len(canonical(report)) > MAX_REPORT:

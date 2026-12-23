@@ -90,33 +90,36 @@ class Q8Controls(unittest.TestCase):
             def compare(_, geometry, key, shape, scratch, arms):
                 fail = (geometry['name'], key) == ('window', 'logits')
                 def row(a):
-                    miss = a == 'stock' and fail
-                    return dict(errors=dict(max_abs=q8.EARLIER['max_abs'] if miss else 0.),
+                    miss = a == 'stock' and (fail or (fail_short and geometry['name'] == 'short'))
+                    return dict(errors=dict(max_abs=observed if miss else 0.),
                                 within_frozen_limits=not miss, actual=1., expected=2.)
                 return dict(arms={a: dict(rows=[row(a) for _ in range(shape[0])]) for a in arms},
                             limits=dict(max_abs=limit), delta=[row(None)])
             cross = dict(max_case_mean_nll_increase_nats=0.11)
             with (mock.patch.object(q8.paired, 'compare_matrix', compare),
                   mock.patch.object(q8.artifact, 'analyze_matrix', return_value=(None, None, None, cross)) as analyze):
-                for limit in (q8.EARLIER['limit'], 0.):
-                    data = q8.comparison(self.plan, 'a'*64, root/'quant-reference', root)
-                    self.assertIs(data['original_failure_reproduced'], limit > 0)
-                    self.assertIs(data['accepted'], False)
-                    self.assertEqual(len(data['matrices']), 12)
-                    self.assertEqual(data['bf16_fidelity_limits']['max_case_mean_nll_increase_nats'], 0.10)
-                    for name, case in q8.cases().items():
-                        for arm in q8.ARMS:
-                            self.assertEqual(data['matrices'][f'{name}.logits']['arms'][arm]['bf16_fidelity'], cross)
-                            analyze.assert_any_call(root / arm / f'{name}.logits.native.f32le',
-                                                    root / 'quant-reference' / f'{name}.logits.shadow.f32le',
-                                                    [len(case['forced_ids'])+1, 202048],
-                                                    root / 'bf16-reference' / f'{name}.logits.bf16.f32le', case['forced_ids'])
-                    self.assertEqual(len(data['controls']['window']['rows']), 108)
-                    for key in (b'"expected":', b'"actual":'):
-                        self.assertNotIn(key, canonical(data))
+                observed, limit, fail_short = q8.EARLIER['max_abs'], q8.EARLIER['limit'], False
+                data = q8.comparison(self.plan, 'a'*64, root/'quant-reference', root)
+                self.assertIs(data['original_failure_reproduced'], True)
+                self.assertIs(data['accepted'], False)
+                self.assertEqual(len(data['matrices']), 12)
+                self.assertEqual(data['bf16_fidelity_limits']['max_case_mean_nll_increase_nats'], 0.10)
+                for name, case in q8.cases().items():
+                    for arm in q8.ARMS:
+                        self.assertEqual(data['matrices'][f'{name}.logits']['arms'][arm]['bf16_fidelity'], cross)
+                        analyze.assert_any_call(root / arm / f'{name}.logits.native.f32le',
+                                                root / 'quant-reference' / f'{name}.logits.shadow.f32le',
+                                                [len(case['forced_ids'])+1, 202048],
+                                                root / 'bf16-reference' / f'{name}.logits.bf16.f32le', case['forced_ids'])
+                self.assertEqual(len(data['controls']['window']['rows']), 108)
+                for key in (b'"expected":', b'"actual":'):
+                    self.assertNotIn(key, canonical(data))
                 data['accepted'] = True
                 with self.assertRaisesRegex(ValueError, 'differs'):
                     q8.verify_report(self.plan, data, 'a'*64, root/'quant-reference', root)
+                for observed, limit, fail_short in ((0., limit, False), (observed, 0., False), (observed, limit, True)):
+                    with self.assertRaisesRegex(ValueError, 'stock did not reproduce'):
+                        q8.comparison(self.plan, 'a'*64, root/'quant-reference', root)
             (root / 'short.projections').write_bytes(b'')
             with self.assertRaisesRegex(ValueError, 'size'):
                 q8.verify_scratch(root)
