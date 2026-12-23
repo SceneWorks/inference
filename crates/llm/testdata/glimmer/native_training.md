@@ -51,7 +51,7 @@ For the fixed 512-token `numerical` and `supervised` jobs only, select
 `mlx-nax-bf16-512-v1` or `mlx-nax-cv-validation-bf16-512-v1` to use the
 same respective MLX routes with a 56 GiB process cap for both compilation
 and execution. Both phases require 64 GiB free at launch including the
-unchanged 8 GiB reserve. A live GRPO draw still requires the original policy.
+unchanged 8 GiB reserve. These short policies reject live GRPO requests.
 
 The plan records estimates for two separate phases. Training costs
 15,057,157,120 bytes plus two largest shard mappings and 4 GiB of process
@@ -62,6 +62,27 @@ mapping allowances. Adding PEFT load and workspace (1,677,283,328 bytes)
 and post-release slack (4,299,161,600 bytes) gives 40,336,183,296 bytes
 for serving. The controller checks the larger estimate against the cap.
 The supervisor measures actual usage and enforces the cap independently.
+
+For MLX live GRPO only, `mlx-nax-grpo-staged-v1` and
+`mlx-nax-cv-validation-grpo-staged-v1` require committed base and standalone
+adapter qualification, a matching DevWorks pin and the `draw-staged-mlx`
+driver. The 64 GiB cap and unchanged 8 GiB reserve require 72 GiB free at
+admission for each guarded build and the training process tree. Ordinary
+`mlx-nax` and `mlx-nax-cv-validation` retain their original 96 GiB cap.
+
+At 4,096 tokens the native trainer estimate is 45,555,205,120 bytes. The
+controller adds two source mappings and 4 GiB process allowance. Including
+post-release slack, this phase costs at most 64,700,763,328 estimated
+bytes. The synchronous child allowance is 36,037,021,696 bytes for staged
+BF16 and the adapter. Before every child, including retries, and again
+after child exit before each training update, the parent synchronizes
+Metal, clears the cache and records its physical footprint, active MLX
+bytes and available host memory. Baseline must fit 4 GiB. The parent must
+stay within baseline plus post-release slack, with at most 128 MiB active.
+Each phase must fit the remaining process cap and leave the host reserve.
+The receiver and controller check the child's actual device and staged
+layer counters, vision placement and settled prefix budget for both base
+and resumed groups. The raw observations remain on the receiver.
 
 The live receiver derives each group ID from the run attempt and the staged
 training RNG. It reads only a successful direct child's approval pipe,

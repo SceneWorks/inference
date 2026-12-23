@@ -16,10 +16,13 @@ const SFT: &[u8] = include_bytes!("../testdata/glimmer/training/supervised_job.j
 const GRPO: &[u8] = include_bytes!("../testdata/glimmer/training/grpo_job.json");
 const PEFT: &[u8] = include_bytes!("../testdata/glimmer/peft/bf16/adapter_model.safetensors");
 
+type ParentProbe = fn() -> (u64, u64, u64);
+
 pub struct Inputs {
     pub root: PathBuf,
     pub out: PathBuf,
     pub mode: String,
+    pub measure_parent: Option<ParentProbe>,
     pub available_bytes: u64,
     pub sft: NativeTrainingJobSpec,
     pub data: SupervisedDatasetBundle,
@@ -166,6 +169,7 @@ impl Inputs {
             root,
             out,
             mode,
+            measure_parent: None,
             available_bytes,
             sft,
             data,
@@ -452,6 +456,74 @@ fn glimmer_training_requires_one_direct_grant() {
     assert!(live_grant(SUPERVISED).is_none());
 }
 
+fn staged_readback(receipt: &Value, witness: &Value) -> bool {
+    let observation = &receipt["stream_observation"];
+    let layers = observation["passes"]
+        .as_u64()
+        .and_then(|p| p.checked_mul(52));
+    receipt["mode"] == "draw-staged-mlx"
+        && receipt["backend"] == "mlx-llama"
+        && receipt["device"]
+            == json!({"backend":"mlx", "device":"metal",
+            "compute_capability":null, "source":"mlx-selected-stream", "observations":2})
+        && receipt["load_policy"]
+            == json!({"layer_residency":"sequential", "offload_policy":"sequential",
+            "prefix_cache_bytes":1u64<<30, "max_context_tokens":8192, "max_new_tokens":2048, "training_max_seq_len":4096})
+        && receipt["settled_prefix_cache_bytes"]
+            .as_u64()
+            .is_some_and(|n| n <= 1 << 30)
+        && [
+            "device",
+            "load_policy",
+            "stream_observation",
+            "settled_prefix_cache_bytes",
+        ]
+        .iter()
+        .all(|&key| receipt[key] == witness[key])
+        && observation
+            .as_object()
+            .is_some_and(|fields| fields.len() == 5)
+        && layers.is_some_and(|n| n > 0)
+        && observation["layers_per_pass"] == 52
+        && observation["layers_materialized"].as_u64() == layers
+        && observation["view_drains"].as_u64() == layers
+        && observation["vision_encoder_loaded"] == false
+}
+
+#[test]
+fn glimmer_staged_readback_requires_live_counters_and_metal() {
+    let packet = json!({
+        "mode":"draw-staged-mlx","backend":"mlx-llama",
+        "device":{"backend":"mlx","device":"metal","source":"mlx-selected-stream",
+                  "observations":2,"compute_capability":null},
+        "load_policy":{"layer_residency":"sequential","offload_policy":"sequential",
+            "prefix_cache_bytes":1073741824,"max_context_tokens":8192,
+            "max_new_tokens":2048,"training_max_seq_len":4096},
+        "settled_prefix_cache_bytes":1073741824,
+        "stream_observation":{"passes":2,"layers_per_pass":52,"layers_materialized":104,
+                              "view_drains":104,"vision_encoder_loaded":false}
+    });
+    assert!(staged_readback(&packet, &packet));
+    for path in [
+        "/mode",
+        "/device/source",
+        "/load_policy/layer_residency",
+        "/load_policy/offload_policy",
+        "/settled_prefix_cache_bytes",
+        "/stream_observation/passes",
+        "/stream_observation/layers_materialized",
+        "/stream_observation/view_drains",
+        "/stream_observation/vision_encoder_loaded",
+    ] {
+        let mut bad = packet.clone();
+        *bad.pointer_mut(path).unwrap() = Value::Null;
+        assert!(!staged_readback(&bad, &bad), "{path}");
+    }
+    let mut mismatch = packet.clone();
+    mismatch["settled_prefix_cache_bytes"] = json!(1024);
+    assert!(!staged_readback(&packet, &mismatch));
+}
+
 struct Published {
     source: ResumeSource,
     checkpoint: String,
@@ -459,12 +531,44 @@ struct Published {
 }
 
 impl Inputs {
+    pub fn staged(&self) -> bool {
+        self.context.get("staged_grpo").is_some()
+    }
+
+    fn preflight(&self, group: &str, phase: &str, records: &mut Vec<Value>) {
+        if !self.staged() {
+            return;
+        }
+        let estimate = &self.context["staged_grpo"];
+        let (baseline, parent, active) = self.measure_parent.expect("MLX parent observation")();
+        let free = core_llm::available_host_memory_bytes().expect("live host memory");
+        assert_eq!(self.available_bytes, 64 << 30);
+        assert_eq!(estimate["max_seq_len"], 4096);
+        assert!((1..=4 << 30).contains(&baseline));
+        assert!(
+            parent > 0
+                && parent <= baseline + estimate["post_drop_allowance_bytes"].as_u64().unwrap()
+        );
+        assert!(active <= 128 << 20);
+        let needed = estimate[format!("{phase}_bytes")].as_u64().unwrap();
+        assert!(free >= needed + (8 << 30));
+        // Training already budgets 4 GiB for the process. The synchronous
+        // sampler child must fit alongside the entire live parent.
+        let credit = if phase == "training" { 4 << 30 } else { 0 };
+        assert!(needed + parent.saturating_sub(credit) <= self.available_bytes);
+        records.push(
+            json!({"group":group, "phase":phase, "baseline_bytes":baseline,
+            "parent_bytes":parent, "active_bytes":active, "host_available_bytes":free}),
+        );
+    }
+
     fn fresh(
         &self,
         job: &NativeTrainingJobSpec,
         policy: &PolicyIdentity,
         group: &str,
         previous: Option<&Published>,
+        records: &mut Vec<Value>,
     ) -> RolloutInterchangeBundle {
         let key = |k: &str| text(&self.context, k);
         let output = self.out.join(group);
@@ -472,7 +576,12 @@ impl Inputs {
         let exe = Path::new(key("executable"));
         assert_eq!(file_digest(exe), key("executable_sha256"));
         let mut cmd = Command::new(exe);
-        cmd.arg("draw")
+        let mode = if self.staged() {
+            "draw-staged-mlx"
+        } else {
+            "draw"
+        };
+        cmd.arg(mode)
             .arg(&self.root)
             .arg(&output)
             .arg(key("job_id"))
@@ -484,6 +593,7 @@ impl Inputs {
                 .arg(&p.checkpoint)
                 .arg(&p.adapter);
         }
+        self.preflight(group, "sampler", records);
         let mut child = cmd
             .env_remove("MODEL_INFERENCE_CASE_FQN")
             .env_remove("GLIMMER_TRAINING_CONTEXT")
@@ -533,7 +643,10 @@ impl Inputs {
         );
         assert_eq!(receipt["dataset_manifest_digest"], grant["manifest"]);
         assert_eq!(receipt["schema_version"], "devworks.glimmer_bridge.v1");
-        assert_eq!(receipt["mode"], "draw");
+        assert_eq!(receipt["mode"], mode);
+        if self.staged() {
+            assert!(staged_readback(&receipt, &witness));
+        }
         assert_eq!(receipt["run_id"], key("job_id"));
         assert_eq!(receipt["backend"], key("backend"));
         assert_eq!(receipt["device"], witness["device"]);
@@ -583,6 +696,7 @@ impl Inputs {
             };
             let mut grants = BTreeMap::new();
             let mut digests = vec![];
+            let mut records = vec![];
             let accepted = loop {
                 assert!(
                     batch.pending.len() < 8,
@@ -590,7 +704,8 @@ impl Inputs {
                 );
                 let draw = rng.next_u64();
                 let group = format!("g-{}-{}-{draw:016x}", key("job_id"), rng.draw_counter());
-                let bundle = self.fresh(&job, &batch.policy, &group, previous.as_ref());
+                let bundle =
+                    self.fresh(&job, &batch.policy, &group, previous.as_ref(), &mut records);
                 let digest = bundle.canonical_digest().unwrap();
                 digests.push(digest.clone());
                 assert!(grants
@@ -623,6 +738,7 @@ impl Inputs {
                 export_dtype: SafetensorsDType::F32,
                 cancel: TrainingCancelFlag::default(),
             };
+            self.preflight(&accepted, "training", &mut records);
             let (peft, resume, before, after) = train(&job, &options, &mut batch);
             assert!(batch.is_empty());
             assert!(!before.is_empty() && before == after);
@@ -651,8 +767,12 @@ impl Inputs {
                 validate_grpo_resume_invariants(&saved, &job, "base").unwrap();
             }
             rng = TrainingRngCursor::from_resume(&saved.state.rng_state).unwrap();
-            steps.push(json!({"frozen":before,"checkpoint":resume.checkpoint_digest,"adapter":peft.adapter_digest,
-                "draws":rng.draw_counter(),"flat":saved.policy_state.flat_reward_groups,"bundles":digests}));
+            let mut record = json!({"frozen":before,"checkpoint":resume.checkpoint_digest,"adapter":peft.adapter_digest,
+                "draws":rng.draw_counter(),"flat":saved.policy_state.flat_reward_groups,"bundles":digests});
+            if self.staged() {
+                record["preflight"] = Value::Array(records);
+            }
+            steps.push(record);
             previous = Some(Published {
                 source: ResumeSource {
                     peft_dir: peft.peft_dir,
