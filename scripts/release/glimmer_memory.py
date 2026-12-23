@@ -36,7 +36,7 @@ DRAFT_DEPTH = 8
 MODES = {
     "bf16": ("native-bf16kv", "native-bf16kv"),
     "mlx_q8": ("native-bf16kv", "native-bf16kv"),
-    "candle_q8": ("native-bf16kv", "native-bf16kv"),
+    "candle_q8": ("w8a16-bf16kv", "w8a16-bf16kv"),
     "int4": ("w4a16-bf16kv", "w4a8-q4kv"),
     "nvfp4": ("mixed-bf16kv", "mixed-nvfp4kv"),
 }

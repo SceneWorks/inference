@@ -2037,7 +2037,10 @@ impl CausalLm {
             // Each INT4 output-row tile bounds each FP32 temporary to 16 MiB.
             glimmer::source::Weights::Int4(_) => 12 * (16 << 20),
             glimmer::source::Weights::Q8(_) => {
-                (GLIMMER_BLOCK * (4 * glimmer::VOCAB_SIZE + 8 * glimmer::INTERMEDIATE_SIZE)) as u64
+                // Vocabulary and the tiled gate/up GEMMs execute serially.
+                let block =
+                    GLIMMER_BLOCK * (4 * glimmer::VOCAB_SIZE + 8 * glimmer::INTERMEDIATE_SIZE);
+                (block as u64).max(candle_layers::glimmer_q8::W8A16_WORKSPACE_BYTES)
             }
             _ => 0,
         };

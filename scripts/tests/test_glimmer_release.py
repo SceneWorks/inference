@@ -521,6 +521,9 @@ class GlimmerReleaseTests(unittest.TestCase):
                 load = dict(repository=build["repository"], revision=build["revision"], config_sha256=rows["config.json"]["sha256"],
                             fallbacks=[], cuda_graphs=None if backend == "mlx" else False,
                             projection=dict(kind=storage, count=417, params=2500, resident_bytes=1500))
+                if build["build"] == "candle_q8":
+                    load.update(projection=dict(kind="ggml", count=104, params=13_822_328_832, resident_bytes=14_686_228_544),
+                                retained=dict(kind="dense", count=313, params=12_686_229_504, resident_bytes=25_372_459_008))
                 model = dict(passed=True, pid=43, provider=build["provider"], backend=backend, family="muse_glimmer", load=load,
                              source=build["source"], mode=build["mode"],
                              build=build["build"], adapter=loaded, tokenizer_sha256=rows["tokenizer.json"]["sha256"],
@@ -528,6 +531,16 @@ class GlimmerReleaseTests(unittest.TestCase):
                              continuation=turn(device, False), settings=dict(reasoning_effort="low", sampling="greedy",
                                                                          speculative="off", max_new_tokens=2048, prefix_cache_bytes=1 << 30))
                 release.verify_model_receipt(model, build, hw)
+                if build["build"] == "candle_q8":
+                    with self.assertRaises(ValueError):
+                        release.verify_model_receipt(model | {"mode": "native-bf16kv"},
+                                                     build | {"mode": "native-bf16kv"}, hw)
+                    for key in ("projection", "retained"):
+                        census = load[key]
+                        for bad in [None, census | {"kind": "mlx_q8"},
+                                    *(census | {k: census[k] + 1} for k in ("count", "params", "resident_bytes"))]:
+                            with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                                release.verify_model_receipt(model | {"load": load | {key: bad}}, build, hw)
                 for mutation in (dict(revision=SHA), dict(config_sha256="b"*64), dict(fallbacks=["different storage"]),
                                  dict(cuda_graphs=True), *(dict(projection=load["projection"] | change) for change in
                                    [dict(kind="dense"), dict(count=416), dict(resident_bytes=0), dict(params=0)])):

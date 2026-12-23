@@ -145,7 +145,7 @@ fn main() -> Result<()> {
     spec.prefix_cache_bytes = Some(1 << 30);
     spec.cuda_graphs = Some(false);
     let adapted = match (mode, build.as_str()) {
-        (Mode::MlxQ8, "mlx_q8") | (Mode::CandleQ8, "candle_q8")
+        (Mode::MlxQ8, "mlx_q8") | (Mode::CandleQ8W8A16, "candle_q8")
             if adapter == "-" && digest == "-" =>
         {
             false
@@ -221,7 +221,7 @@ fn main() -> Result<()> {
     }
     let (mode, storage) = match actual {
         Mode::MlxQ8 => ("native-bf16kv", "mlx_q8"),
-        Mode::CandleQ8 => ("native-bf16kv", "ggml"),
+        Mode::CandleQ8W8A16 => ("w8a16-bf16kv", "ggml"),
         Mode::Int4 {
             activation: Execution::W4A8,
             kv: Kv::Int4,
@@ -235,16 +235,36 @@ fn main() -> Result<()> {
         ),
         _ => return Err("unexpected native Glimmer mode".into()),
     };
-    let [projection] = load.projections.as_slice() else {
-        return Err("expected one native packed decoder storage kind".into());
-    };
-    // Eight projections per language layer and one vocabulary head.
-    if projection.kind != storage
-        || projection.count < 52 * 8 + 1
-        || projection.resident_bytes == 0
-        || projection.params == 0
-    {
-        return Err("incomplete or substituted Glimmer projection census".into());
+    let projection = |p: &runtime::core_llm::ProjectionReport| json!({"kind":p.kind,"count":p.count,"params":p.params,"resident_bytes":p.resident_bytes});
+    let mut report = json!({"repository":base.repository(),"revision":base.revision(),
+        "config_sha256":base.config_sha256(),"fallbacks":load.fallbacks,"cuda_graphs":load.cuda_graphs});
+    match load.projections.as_slice() {
+        // V4 retains attention, MLP down and vocabulary head. Each packed
+        // gate/up owns a CUDA pointer and eight U32 decode indices.
+        [dense, packed]
+            if actual == Mode::CandleQ8W8A16
+                && dense.kind == "dense"
+                && dense.count == 313
+                && dense.params == 12_686_229_504
+                && dense.resident_bytes == 2 * dense.params
+                && packed.kind == storage
+                && packed.count == 104
+                && packed.params == 13_822_328_832
+                && packed.resident_bytes == packed.params / 32 * 34 + 40 * packed.count =>
+        {
+            report["projection"] = projection(packed);
+            report["retained"] = projection(dense);
+        }
+        [packed]
+            if actual != Mode::CandleQ8W8A16
+                && packed.kind == storage
+                && packed.count >= 52 * 8 + 1
+                && packed.params > 0
+                && packed.resident_bytes > 0 =>
+        {
+            report["projection"] = projection(packed);
+        }
+        _ => return Err("incomplete or substituted Glimmer projection census".into()),
     }
     let (first, call) = reply(model.as_ref(), &tokenizer, &req)?;
     if !matches!(first.tool_calls.as_slice(), [call] if call.name == "lookup" && call.arguments.len() == 1
@@ -269,9 +289,7 @@ fn main() -> Result<()> {
     let receipt = json!({"passed":true,"pid":std::process::id(),"provider":d.id,"backend":d.backend,
         "source":{"repository":origin.repository(), "revision":origin.revision()},
         "mode":mode,"family":d.family,"build":base.variant(),"adapter":load.adapter,
-        "load":{"repository":base.repository(),"revision":base.revision(),"config_sha256":base.config_sha256(),
-            "projection":{"kind":projection.kind,"count":projection.count,"params":projection.params,"resident_bytes":projection.resident_bytes},
-            "fallbacks":load.fallbacks,"cuda_graphs":load.cuda_graphs},
+        "load":report,
         "tokenizer_sha256":glimmer::TOKENIZER_SHA256,"template_sha256":glimmer::TEMPLATE_SHA256,
         "settings":{"reasoning_effort":"low","sampling":"greedy","speculative":"off","max_new_tokens":2048,"prefix_cache_bytes":load.prefix_cache_bytes},
         "call":call,"continuation":continuation});

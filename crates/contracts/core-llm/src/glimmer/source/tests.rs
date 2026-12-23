@@ -19,7 +19,7 @@ fn exact_native_configs_preserve_the_storage_variant() {
             json!({"bits":8,"storage":"ggml"}),
             Variant::CandleQ8,
             CandleCuda,
-            Mode::CandleQ8,
+            Mode::CandleQ8W8A16,
             Mlx,
         ),
     ] {

@@ -23,6 +23,8 @@ class GlimmerMemoryTests(unittest.TestCase):
         self.assertEqual(len({(r["backend"], r["build"], r["adapter"], r["draft"]) for r in rows}), 28)
         for row in rows:
             self.assertEqual(list(row["endpoints"]), ["resident", "optimized"])
+        self.assertEqual(self.plan("candle-cuda", "candle_q8")["endpoints"],
+                         {"resident": "w8a16-bf16kv", "optimized": "w8a16-bf16kv"})
         plan = self.plan("candle-cuda", "int4")
         self.assertEqual(plan["endpoints"], {"resident": "w4a16-bf16kv", "optimized": "w4a8-q4kv"})
         self.assertEqual(plan["adapter"]["origin"], "int4")

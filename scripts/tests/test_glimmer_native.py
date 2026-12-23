@@ -124,6 +124,12 @@ class NativeGlimmerMetadata(unittest.TestCase):
                                 controller.exact_request(kind,dict(value,policy=controller.selection(kind)+'-'+p),SOURCE)
                                 total+=1
         self.assertEqual(total,112)
+        for kind in controller.KINDS:
+            value=request(kind,'candle-cuda','candle_q8','w8a16-bf16kv')
+            controller.exact_request(kind,value,SOURCE)
+            for prior in ('native-bf16kv','w8a8-bf16kv'):
+                with self.assertRaises(ValueError):
+                    controller.exact_request(kind,dict(value,mode=prior),SOURCE)
         value=request('adapter','candle-cuda','int4','w4a16-bf16kv')
         for change in (dict(selection='glimmer-draft-native'),dict(draft_tier='bf16'),dict(adapter_origin='bf16'),
                        dict(adapter_digest=adapter.FIXTURE_DIGESTS['bf16']),dict(policy='glimmer-adapter-native-mlx-nax-v1'),

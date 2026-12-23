@@ -121,6 +121,15 @@ impl LlamaProvider {
     }
 }
 
+/// Every resident v4 gate/up matrix owns its CUDA GGML padding, one
+/// device pointer and the decode indices. The streamed window is priced
+/// separately by wave_bytes at its larger dense BF16 bound.
+fn w8a16_overhead(matrices: usize) -> u64 {
+    let padding = ggml_device_bytes(0, candle_core::quantized::GgmlDType::Q8_0)
+        .expect("fixed CUDA GGML row padding fits u64");
+    matrices as u64 * (padding + candle_layers::glimmer_q8::W8A16_AUX_BYTES)
+}
+
 /// The verified layout contains only source payload. Add CUDA-specific
 /// scale padding, one shared workspace and bounded import copies here.
 pub(super) fn packed_estimate(
@@ -140,7 +149,12 @@ pub(super) fn packed_estimate(
         Weights::Q8(map) => {
             let max = map.matrices().map(|m| m.packed_bytes()).max().unwrap_or(0);
             // Host U8 input, contiguous block copy and QTensor conversion.
-            (3 * max, 0, max)
+            let extra = if spec.layer_residency.is_sequential() {
+                0
+            } else {
+                w8a16_overhead(map.matrices().count())
+            };
+            (3 * max, extra, max)
         }
         Weights::Int4(_) => (64 << 20, 0, 64 << 20),
         Weights::Nvfp4(map) => {
