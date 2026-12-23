@@ -12,7 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_bridge_proof as bridge, glimmer_quant_native as guard
-from scripts.ci import glimmer_model_snapshot as snapshots
+from scripts.ci import glimmer_adapter_reference_formats as peft, glimmer_model_snapshot as snapshots
 from scripts.ci import glimmer_reference as bf16, glimmer_training_artifact as artifact
 from scripts.ci import glimmer_reference_history as history
 from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
@@ -219,7 +219,7 @@ def plan(request, source):
                            model_manifest_sha256=digest(ROOT / bridge.MANIFEST), policy=bridge.POLICY_ID), source, CONSUMER)
     paths = [REGISTRY, WORKFLOW, proof['source'], 'scripts/ci/glimmer_native_training.py', history.PATH,
              'scripts/ci/glimmer_quant_native.py', 'scripts/ci/glimmer_bridge_proof.py',
-             snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py',
+             snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py', 'scripts/ci/glimmer_adapter_reference_formats.py',
              'scripts/ci/model-input-readers.json', 'scripts/ci/model_proof_inputs.py',
              'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml']
     runner = guard.RUNNERS[request['backend']]
@@ -405,9 +405,48 @@ def child_result(doc, out, context, reference, expected):
     return dict(status, comparison_sha256=bridge.sha(report), child_sha256=bridge.sha(child))
 
 
-def verify_readers(doc, inputs, snapshot, reference, manifest_sha256):
-    # The training wire has no build override. It always consumes the BF16 publisher snapshot.
-    guard.verify_model_readers(doc['request']['backend'], 'bf16', doc['staged_model'], inputs, snapshot)
+def verify_served_adapter(out, mode, expected, row):
+    # Resume reads the first checkpoint directly. Only the final serving
+    # reload goes through Weights::from_file in this proof process.
+    directory = out / {'supervised': 'resumed', 'grpo': 'step-2'}[mode] / 'peft'
+    native.unlinked_path(directory, out)
+    if not directory.is_dir() or {file.name for file in directory.iterdir()} != set(peft.FILES):
+        raise ValueError('incomplete or foreign serving adapter inventory')
+    weights = str(directory / 'adapter_model.safetensors')
+    packet = dict(display=weights, os_encoded_hex=weights.encode().hex())
+    item, = row['items']
+    if (row['role'] != 'model-weights' or item['absolute_lexical_path'] != packet or item['literal_path'] != packet
+            or item['provenance'] != dict(kind='successful-reader-binding', content_integrity='not_attested')):
+        raise ValueError('expected exact final serving adapter reader')
+    # The reader attests only the path. The native reload checks the
+    # committed adapter digest, and we separately rehash the owned pair.
+    hashes = {}
+    for name in peft.FILES:
+        path = directory / name
+        native.unlinked_path(path, out)
+        # Use the training fixture's read bound for its fixed eight FP32 targets.
+        if not path.is_file() or path.stat().st_nlink != 1 or not 0 < path.stat().st_size <= 8 << 20:
+            raise ValueError('unsafe serving adapter file')
+        hashes[name] = digest(path)
+    if peft.adapter_digest(hashes) != expected:
+        raise ValueError('serving adapter bytes differ from committed checkpoint')
+
+
+def verify_readers(doc, inputs, snapshot, reference, manifest_sha256, out, result):
+    # No build override. Preserve the exact shared BF16 snapshot check
+    # after accounting for the one independent post-training reload.
+    request = doc['request']
+    reader = doc['proof']['package'] + '::primitives::Weights::from_file'
+    rows = inputs['actual_inputs']
+    serving = [row for row in rows if row['reader'] == reader]
+    if request['mode'] == 'numerical':
+        if serving:
+            raise ValueError('unexpected adapter in numerical proof')
+    else:
+        row, = serving
+        verify_served_adapter(out, request['mode'], result['adapter'], row)
+    base = dict(actual_inputs=[row for row in rows if row['reader'] != reader])
+    guard.verify_model_readers(request['backend'], 'bf16', doc['staged_model'], base, snapshot)
     manifest, = [item for row in inputs['actual_inputs'] if row['role'] == 'reference' for item in row['items']]
     packet = manifest['absolute_lexical_path']
     if (manifest['provenance']['kind'] != 'same-read-buffer' or manifest['provenance']['sha256'] != manifest_sha256
@@ -416,7 +455,13 @@ def verify_readers(doc, inputs, snapshot, reference, manifest_sha256):
         raise ValueError('training inputs do not bind selected manifest')
 
 
+def phase(name):
+    # Fixed stage names only. Paths, child output and exception details stay local.
+    print(f'native training phase={name}', file=sys.stderr, flush=True)
+
+
 def execute(doc):
+    phase('receiver')
     request, proof, policy = doc['request'], doc['proof'], doc['policy']
     backend, source = request['backend'], request['source_sha']
     run, attempt = oracle.checkout(os.environ, ROOT, Path.cwd())
@@ -435,10 +480,13 @@ def execute(doc):
     child = native.owned_output(work / 'training', work)
     reference = work / 'reference'
     write(work / 'plan.json', doc)
+    phase('reference')
     expected = artifact.fetch(request['training_reference'], reference, source)
+    phase('snapshot')
     snapshot = snapshots.stage_bf16(doc, work / 'disk.json')
     context = dict(source=source, manifest=digest(reference/'manifest.json'), job_id=f'train-{run}-{attempt}',
                    available_bytes=policy.get('childGpuCapBytes',policy['childFootprintCapBytes']))
+    phase('build')
     if doc['draw']:
         context.update(compile_draw(doc, work))
         if 'staged_grpo' in doc:
@@ -464,17 +512,25 @@ def execute(doc):
                GLIMMER_TRAINING_CONTEXT=json.dumps(context), GLIMMER_TRAINING_REFERENCE_DIR=str(reference))
     write(work/'policy.json', policy)
     argv = [str(binary),proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1']
+    phase('guarded-execution')
     supervision = guarded(argv, backend, load_policy(work/'policy.json'), work, env, label='training')
+    phase('supervision')
     guard.verify_supervision(doc, supervision, argv)
+    phase('execution')
     output = '\n'.join((work / ('training.' + file)).read_text(encoding='utf-8') for file in ('stdout.log','stderr.log'))
     executed = native.verify_execution(proof, output)
+    phase('inputs')
     inputs = assess_inputs(proof, output)
-    verify_readers(doc, inputs, snapshot, reference, context['manifest'])
+    phase('source-replay')
     snapshots.verify_bf16_bytes(doc, snapshot)
     if (digest(binary) != binary_sha or plan(request, source) != doc or
             (doc['draw'] and digest(Path(context['executable'])) != context['executable_sha256'])):
         raise ValueError('source, native executable or draw producer changed')
+    phase('result-replay')
     result = child_result(doc, child, context, reference, expected)
+    phase('reader-binding')
+    verify_readers(doc, inputs, snapshot, reference, context['manifest'], child, result)
+    phase('receipt')
     evidence = dict(supervision=supervision, inputs=inputs, execution=executed,
                     compiled=compiled, context=context, result=result)
     write(work/'evidence.json', evidence)
