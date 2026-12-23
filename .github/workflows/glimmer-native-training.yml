@@ -175,7 +175,10 @@ jobs:
           GLIMMER_NATIVE_TRAINING_PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
           MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           GH_TOKEN: ${{ github.token }}
+          CUDA_COMPUTE_CAP: "80"
+          CUDA_PATH: 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'
         run: |
+          call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           set "VENV=%RUNNER_TEMP%\glimmer-native-training-venv-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
           set "PYTHON=%VENV%\Scripts\python.exe"
           uv venv --no-config --python "%REVIEWED_PYTHON%" "%VENV%" || exit /b 1
