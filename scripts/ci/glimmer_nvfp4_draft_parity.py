@@ -3,6 +3,7 @@ from pathlib import Path
 import hashlib
 import heapq
 import io
+import json
 import math
 import re
 import zipfile
@@ -39,6 +40,9 @@ FAILED_SOURCE = 'b3e43389e02d3091664df1f5dcae3fba2b888389'
 W8_POLICY = 'glimmer-draft-native-w8a16-parity-gpu1-v1'
 W8_FIELD = 'w8a16_draft_parity'
 W8_MODE = 'w8a16-bf16kv'
+W8_ARCHIVE_BYTES = 23704
+W8_UNACCEPTED = 'f1f9e043ab4ef06800a30543b52024c3b9e09f603af30413829af0ddbef074c7'
+W8_STDERR = '0faded0d4b134b601469883550041351eafaefe50ef67c825df627913136035b'
 W8_SOURCE = '5f0d71480ea49515ab3dafd0852c673e16a7c143'
 POLICIES = {
     'glimmer-draft-native-nvfp4-parity-gpu0-v1': dict(
@@ -130,7 +134,63 @@ def check_prior(request):
             or meta['name'] != f'glimmer-draft-native-diagnostic-{source}-{run}-{attempt}'
             or meta['digest'] != 'sha256:'+prior['artifact_sha256']):
         raise ValueError('CUDA parity diagnostic does not bind its original failed ordinary producer')
+    if request['policy']==W8_POLICY:
+        if not integer(meta['size_in_bytes'],W8_ARCHIVE_BYTES,W8_ARCHIVE_BYTES):
+            raise ValueError('wrong W8A16 failure archive size')
+        return w8_prior(prior,g.archive_bytes(aid,limit=W8_ARCHIVE_BYTES))
     return prior
+
+
+def w8_prior(prior,data):
+    from scripts.ci import glimmer_native as g
+
+    if len(data)!=W8_ARCHIVE_BYTES or hashlib.sha256(data).hexdigest()!=prior['artifact_sha256']:
+        raise ValueError('wrong W8A16 failure archive digest or extent')
+    names=(g.BASE_OUTPUTS-{'plan.json','rows/native.json'})|{'unaccepted.json','unaccepted.json.sha256'}
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        entries=archive.infolist()
+        if (len(entries)!=len(names) or set(archive.namelist())!=names or sum(e.file_size for e in entries)>512*1024
+                or archive.getinfo('unaccepted.json').file_size>4096 or archive.getinfo('unaccepted.json.sha256').file_size>128
+                or archive.getinfo('body.stderr.log').file_size>16*1024):
+            raise ValueError('unexpected W8A16 failure inventory or extent')
+        packet=archive.read('unaccepted.json')
+        seal=archive.read('unaccepted.json.sha256')
+        stderr=archive.read('body.stderr.log')
+    if (hashlib.sha256(packet).hexdigest()!=W8_UNACCEPTED or seal!=f'{W8_UNACCEPTED}  unaccepted.json\r\n'.encode()
+            or hashlib.sha256(stderr).hexdigest()!=W8_STDERR):
+        raise ValueError('wrong sealed W8A16 failure record or stderr digest')
+    record=json.loads(packet)
+    coordinate=f"{prior['source_sha']}/{prior['run_id']}/{prior['run_attempt']}"
+    if (record.get('accepted') is not False or record.get('coordinate')!=coordinate
+            or record.get('kind')!='glimmer-draft-native' or record.get('outcome')!='failed'
+            or record.get('reason')!='child-exit' or record.get('detail')!='child exited with status 101'
+            or record['admission']['cudaDeviceUuid']!=g.quant_native.POLICIES['glimmer-quant-native-gpu1-v1']['cudaDeviceUuid']):
+        raise ValueError('wrong W8A16 failed child identity')
+    return dict(coordinate=prior,unaccepted_sha256=W8_UNACCEPTED,stderr_sha256=W8_STDERR,
+                first31_sha256=w8_assertion(stderr))
+
+
+def w8_assertion(stderr):
+    lines=stderr.decode('utf-8').splitlines()
+    header=r"thread 'provider::glimmer::tests::glimmer_dflash_native_provider' \([1-9][0-9]*\) panicked at "
+    location=r"crates\llm\candle-llm\src\provider\glimmer\tests\native.rs:675:9:"
+    if (len(lines)!=6 or lines[0] or not re.fullmatch(header+re.escape(location),lines[1])
+            or lines[2]!='assertion `left == right` failed: image'
+            or lines[5]!='note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace'):
+        raise ValueError('wrong W8A16 failed image assertion')
+    prefixes=[]
+    for line,header,size in ((lines[3],'  left: Array [',398),(lines[4],' right: Array [',380)):
+        if not line.startswith(header) or not line.endswith(']'):
+            raise ValueError('wrong W8A16 greedy token array')
+        values=line[len(header):-1].split(', ')
+        if len(values)!=size or any(not re.fullmatch(r'Number\((?:0|[1-9][0-9]{0,5})\)',v) for v in values):
+            raise ValueError('wrong W8A16 greedy token array syntax or length')
+        tokens=[int(v[7:-1]) for v in values]
+        if not ids(tokens,size,size):
+            raise ValueError('W8A16 greedy token outside vocabulary')
+        prefixes.append(tokens[:31])
+    verify_w8_prefix(*prefixes)
+    return hashlib.sha256(canonical(prefixes)).hexdigest()
 
 
 def exact_keys(value, fields, label):
@@ -596,8 +656,6 @@ def fetch(coordinate,out,document,roots):
         if (len(entries)!=len(set(archive.namelist())) or sum(entry.file_size for entry in entries)>ARCHIVE_BYTES
                 or archive.getinfo('rows/native.json').file_size>8*1024**2 or archive.getinfo('diagnostic.json').file_size>8*1024**2):
             raise ValueError('unbounded or duplicate CUDA parity archive members')
-        import json
-
         child=json.loads(archive.read('rows/native.json'))
         names=g.BASE_OUTPUTS|{'diagnostic.json'}|{'rows/'+name for name in raw_inventory(child['generation']['control'])}
         if set(archive.namelist())!=names:

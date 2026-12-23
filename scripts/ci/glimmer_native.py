@@ -1360,15 +1360,17 @@ def verify_directory(kind,out,document,roots,run,attempt):
     return receipt
 
 
-def archive_bytes(aid):
+def archive_bytes(aid, *, limit=MAX_ARCHIVE):
     # Native matrices can exceed the smaller independent reference transfer limit.
     # Use the same token handling as the reference artifact API and bounded read.
     import urllib.request
+    if type(limit) is not int or not 1<=limit<=MAX_ARCHIVE:
+        raise ValueError('invalid bounded native artifact transfer limit')
     request=urllib.request.Request(f'https://api.github.com/repos/SceneWorks/inference/actions/artifacts/{aid}/zip')
     request.add_unredirected_header('Authorization','Bearer '+os.environ['GH_TOKEN'])
     with urllib.request.urlopen(request,timeout=180) as response:
-        data=response.read(MAX_ARCHIVE+1)
-    if len(data)>MAX_ARCHIVE:
+        data=response.read(limit+1)
+    if len(data)>limit:
         raise ValueError('native artifact archive exceeds bounded transfer')
     return data
 

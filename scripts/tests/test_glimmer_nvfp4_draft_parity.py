@@ -1,6 +1,8 @@
 """Metadata and bounded raw arithmetic tests only; no model checkpoints or execution."""
 import copy
 import hashlib
+import io
+import zipfile
 import struct
 import tempfile
 import unittest
@@ -183,6 +185,48 @@ class ParityMetadata(unittest.TestCase):
         self.assertEqual(p.verify_cache(cache(202,p.W8_MODE),p.W8_MODE,202),52*2*2*202*128*2)
         with self.assertRaises(ValueError):
             p.verify_cache(cache(203,p.W8_MODE),p.W8_MODE,203)
+
+    def test_prior_w8_image_zip_seal_and_stderr(self):
+        prior=p.POLICIES[p.W8_POLICY]['prior_failure']
+        def arm(values):
+            return 'Array ['+', '.join(f'Number({v})' for v in values)+']'
+        stderr='\n'.join(['',r"thread 'provider::glimmer::tests::glimmer_dflash_native_provider' (12) panicked at crates\llm\candle-llm\src\provider\glimmer\tests\native.rs:675:9:",
+                          'assertion `left == right` failed: image',
+                          '  left: '+arm(p.W8_HISTORY+[63798]+[1]*367),
+                          ' right: '+arm(p.W8_HISTORY+[6954]+[2]*349),
+                          'note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace','']).encode()
+        expected='09a5f06a3cd63bb4d1df621efddf419fc169506e2cce9038bd2f338d384c4250'
+        self.assertEqual(p.w8_assertion(stderr),expected)
+        for before,after in ((b'image',b'video'),(b'63798',b'63799'),(b'Number(328)',b'Number(0)'),
+                             (b'Number(262)',b'Number(02)'),(b'Number(1)',b'Number(202048)'),(b' right:',b'  left:')):
+            with self.assertRaises(ValueError):
+                p.w8_assertion(stderr.replace(before,after,1))
+        packet=dict(accepted=False,kind='glimmer-draft-native',outcome='failed',reason='child-exit',
+                    detail='child exited with status 101',coordinate=f"{prior['source_sha']}/{prior['run_id']}/1",
+                    admission=dict(cudaDeviceUuid=g.quant_native.POLICIES['glimmer-quant-native-gpu1-v1']['cudaDeviceUuid']))
+        def verify(mutation):
+            record=canonical(dict(packet,**mutation))
+            stamp=hashlib.sha256(record).hexdigest()
+            files={name:b'' for name in g.BASE_OUTPUTS-{'plan.json','rows/native.json'}}
+            files['header.txt' if mutation.get('extra') else 'body.stderr.log']=stderr
+            files['unaccepted.json']=record
+            files['unaccepted.json.sha256']=b'wrong' if mutation.get('seal') else f'{stamp}  unaccepted.json\r\n'.encode()
+            buffer=io.BytesIO()
+            with zipfile.ZipFile(buffer,'w') as archive:
+                for name,payload in files.items():
+                    archive.writestr(name,payload)
+            data=buffer.getvalue()
+            with mock.patch.multiple(p,W8_ARCHIVE_BYTES=len(data),W8_UNACCEPTED=stamp,W8_STDERR=hashlib.sha256(stderr).hexdigest()):
+                bound=dict(prior,artifact_sha256=hashlib.sha256(data).hexdigest())
+                with self.assertRaises(ValueError):
+                    p.w8_prior(bound,data[:-1])
+                with self.assertRaises(ValueError):
+                    p.w8_prior(bound,data[::-1])
+                return p.w8_prior(bound,data)
+        self.assertEqual(verify({})['first31_sha256'],expected)
+        for mutation in (dict(seal=True),dict(extra=True),dict(coordinate='wrong'),dict(accepted=True),dict(reason='deadline')):
+            with self.assertRaises(ValueError,msg=mutation):
+                verify(mutation)
 
     def test_first_arithmetic_delta_uses_only_real_same_history_rows(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(p.draft,'VOCAB',8):
