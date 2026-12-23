@@ -273,6 +273,6 @@ fn run(selection: &str) {
     if let Some(generation) = generation {
         proof.finish(observation, generation).unwrap();
     } else {
-        image::finish(&observation);
+        image::finish(&proof, &observation);
     }
 }

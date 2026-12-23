@@ -12,9 +12,6 @@ const POSITIONS: [usize; 3] = [150, 151, 158];
 const N: usize = 159;
 thread_local! { static ACTIVE:RefCell<Option<PathBuf>>=const {RefCell::new(None)}; }
 
-fn output() -> PathBuf {
-    std::env::var_os("GLIMMER_NATIVE_OUTPUT").unwrap().into()
-}
 fn new(path: &Path) -> File {
     File::create_new(path).unwrap()
 }
@@ -73,7 +70,7 @@ fn projection(root: &Path, file: &str, width: usize) -> Array {
     features
 }
 
-fn swap(model: &CausalLm, ids: &[i32], x: &Array, teacher: &Array) -> Array {
+fn swap(model: &CausalLm, ids: &[i32], x: &Array, teacher: &Array, output: &Path) -> Array {
     assert_eq!(ids.len(), N);
     assert_eq!(x.shape()[1], N as i32);
     let h = x.shape()[2] as usize;
@@ -85,7 +82,7 @@ fn swap(model: &CausalLm, ids: &[i32], x: &Array, teacher: &Array) -> Array {
     let actual = to_f32_host(&y).unwrap();
     assert_eq!(actual, expected);
     save(
-        &output().join(format!("teacher.{h}.f32le")),
+        &output.join(format!("teacher.{h}.f32le")),
         &actual[150 * h..152 * h],
     );
     y
@@ -93,6 +90,7 @@ fn swap(model: &CausalLm, ids: &[i32], x: &Array, teacher: &Array) -> Array {
 
 pub(super) fn tiny(proof: &NativeProof) {
     let root = proof.bf16_reference_path.join("tiny");
+    let output = proof.output_dir();
     super::super::glimmer_proof::visit_small(&root, |model, runtime, case, prompt| {
         if case.name != "image" {
             return;
@@ -110,13 +108,13 @@ pub(super) fn tiny(proof: &NativeProof) {
             let logits = if arm == "native" {
                 runtime
                     .prefill_with(model, &mut cache, &ids, &prompt.media, 0, |p| {
-                        save(&output().join("tiny.projection.f32le"), &to_f32_host(p)?);
+                        save(&output.join("tiny.projection.f32le"), &to_f32_host(p)?);
                         Ok(())
                     })
                     .unwrap()
             } else {
                 let x = model.embed_input_ids(&input_ids(&ids)).unwrap();
-                let x = swap(model, &ids, &x, &teacher);
+                let x = swap(model, &ids, &x, &teacher, output);
                 model.decode_logits_from_embeds(&x, &mut cache, 0).unwrap()
             };
             let mut rows = to_f32_host(&logits).unwrap();
@@ -133,7 +131,7 @@ pub(super) fn tiny(proof: &NativeProof) {
                 .unwrap();
             assert_eq!(cache.offset(), 162);
             assert_eq!(rows.len(), 4 * 256);
-            save(&output().join(format!("tiny.{arm}.f32le")), &rows);
+            save(&output.join(format!("tiny.{arm}.f32le")), &rows);
         }
     });
 }
@@ -141,6 +139,7 @@ pub(super) fn tiny(proof: &NativeProof) {
 struct Arm<'a> {
     path: PathBuf,
     teacher: Option<&'a Array>,
+    output: &'a Path,
 }
 impl packed::TargetProof for Arm<'_> {
     fn inputs(&self, case: &reference::Case, ids: &[u32], positions: &[u32], media: &[[usize; 2]]) {
@@ -148,7 +147,8 @@ impl packed::TargetProof for Arm<'_> {
         case.verify_inputs(ids, positions, media).unwrap();
     }
     fn diagnostic_projection(&self, model: &CausalLm, ids: &[i32], fused: &Array) -> Option<Array> {
-        self.teacher.map(|p| swap(model, ids, fused, p))
+        self.teacher
+            .map(|p| swap(model, ids, fused, p, self.output))
     }
     fn row(&self, _: &reference::Case, key: &str, values: &[f32]) {
         if matches!(key, "tap1" | "tap13" | "tap25" | "projection") {
@@ -171,7 +171,7 @@ pub(super) fn run(
     );
     for (name, features) in [("native", None), ("teacher", Some(&teacher))] {
         let (_, prompt) = glimmer::render(&input, &provider.tokenizer).unwrap();
-        let path = output().join(name);
+        let path = proof.output_dir().join(name);
         fs::create_dir(&path).unwrap();
         for pos in POSITIONS {
             fs::create_dir(path.join(pos.to_string())).unwrap();
@@ -179,6 +179,7 @@ pub(super) fn run(
         let arm = Arm {
             path,
             teacher: features,
+            output: proof.output_dir(),
         };
         let before = runtime.staged_loads.get();
         assert!(ACTIVE.replace(Some(arm.path.clone())).is_none());
@@ -193,6 +194,6 @@ pub(super) fn run(
         mlx_rs::memory::clear_cache();
     }
 }
-pub(super) fn finish(runtime: &Value) {
-    serde_json::to_writer(new(&output().join("runtime.json")), runtime).unwrap();
+pub(super) fn finish(proof: &NativeProof, runtime: &Value) {
+    serde_json::to_writer(new(&proof.output_dir().join("runtime.json")), runtime).unwrap();
 }

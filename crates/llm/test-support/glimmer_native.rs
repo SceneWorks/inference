@@ -85,6 +85,10 @@ pub struct NativeProof {
 }
 
 impl NativeProof {
+    pub fn output_dir(&self) -> &Path {
+        &self.output
+    }
+
     pub fn load(backend: &str, selection: &str) -> Result<Self> {
         let plan_path = path("GLIMMER_NATIVE_PLAN")?;
         let model_path = path("GLIMMER_NATIVE_MODEL")?;
