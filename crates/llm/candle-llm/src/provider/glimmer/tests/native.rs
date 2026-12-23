@@ -5,6 +5,9 @@ use crate::glimmer_witness::{capture, update, Capture};
 use glimmer_native::{plain_reason, NativeProof};
 use serde_json::json;
 
+#[cfg(feature = "model-inference-proof")]
+mod parity;
+
 pub(super) enum Rows<'a> {
     Quant(&'a quant_native::NativeProof),
     Component(&'a NativeProof),
@@ -791,6 +794,16 @@ pub(super) fn run(selection: &str) {
     core_llm::template::with_template_clock(1788307200, || {
         let proof = NativeProof::load("candle-cuda", selection).unwrap();
         let req = &proof.request;
+        let parity_diagnostic = proof.plan.get("nvfp4_draft_parity").is_some();
+        #[cfg(not(feature = "model-inference-proof"))]
+        assert!(!parity_diagnostic);
+        if parity_diagnostic {
+            assert_eq!(selection, "glimmer-draft-native");
+            assert_eq!(req["build"], "nvfp4");
+            assert!(proof.draft_path.is_some() && proof.adapter_path.is_none());
+            #[cfg(feature = "model-inference-proof")]
+            parity::validate(&proof);
+        }
         let mut modes = native_modes().to_vec();
         modes.push(("bf16", "native-bf16kv", GlimmerMode::Bf16, "native"));
         let (_, _, requested, _) = modes
@@ -823,8 +836,18 @@ pub(super) fn run(selection: &str) {
         let estimate = LlamaProvider::glimmer_load_memory_estimate(&spec, requested, true).unwrap();
         let host = estimate.host_required_bytes;
         let device = estimate.device_required_bytes.unwrap();
-        assert!(host <= policy["childFootprintCapBytes"].as_u64().unwrap());
-        assert!(device <= policy["childGpuCapBytes"].as_u64().unwrap());
+        #[cfg(feature = "model-inference-proof")]
+        let extra = if parity_diagnostic {
+            crate::glimmer_parity::EXTRA_BYTES as u64
+        } else {
+            0
+        };
+        #[cfg(not(feature = "model-inference-proof"))]
+        let extra = 0;
+        assert!(
+            host.checked_add(extra).unwrap() <= policy["childFootprintCapBytes"].as_u64().unwrap()
+        );
+        assert!(device.checked_add(extra).unwrap() <= policy["childGpuCapBytes"].as_u64().unwrap());
         let provider = LlamaProvider::load_glimmer(&spec, requested).unwrap();
         let Decoder::Causal(model) = &provider.model else {
             panic!("expected causal decoder")
@@ -869,12 +892,23 @@ pub(super) fn run(selection: &str) {
         let draft = provider.block_draft.as_ref().map(|b| {
             let id = b.model.glimmer_identity().unwrap();
             assert_eq!(id.target, base.variant());
-            draft_rows(&proof, &b.model, model);
+            if !parity_diagnostic {
+                draft_rows(&proof, &b.model, model);
+            }
             b.glimmer.as_ref().unwrap().ensure_unchanged().unwrap();
             id
         });
-        target_rows(&proof, &provider, model);
-        let generation = generation(&proof, &provider, model);
+        let generation = if parity_diagnostic {
+            #[cfg(feature = "model-inference-proof")]
+            {
+                parity::run(&proof, &provider)
+            }
+            #[cfg(not(feature = "model-inference-proof"))]
+            unreachable!("dedicated parity diagnostic requires model-inference-proof")
+        } else {
+            target_rows(&proof, &provider, model);
+            generation(&proof, &provider, model)
+        };
         provider.synchronize_before_release().unwrap();
         base.ensure_unchanged().unwrap();
         let global = match model.new_step_cache().glimmer_packed_tier() {
@@ -897,7 +931,7 @@ pub(super) fn run(selection: &str) {
             );
             err.to_string()
         });
-        let runtime = json!({"build":build,"mode":mode,"repo":base.repository(),"revision":base.revision(),
+        let mut runtime = json!({"build":build,"mode":mode,"repo":base.repository(),"revision":base.revision(),
             "config_sha256":base.config_sha256(),"device":"candle-cuda","local_kv":"bf16","global_kv":global,
             "cuda_ordinal":gpu_id,"cuda_visibility":visibility,"host_required_bytes":host,"device_required_bytes":device,
             "activation":activation,"layer_residency":label(layers.is_sequential()),"offload_policy":label(vision.is_sequential()),
@@ -915,6 +949,20 @@ pub(super) fn run(selection: &str) {
             }),
             "adapter_base_revision":adapter.map(|_|base.origin().revision())
         });
-        proof.finish(runtime, generation).unwrap();
+        if parity_diagnostic {
+            provider
+                .block_draft
+                .as_ref()
+                .unwrap()
+                .glimmer
+                .as_ref()
+                .unwrap()
+                .ensure_unchanged()
+                .unwrap();
+            runtime["parity_extra_bytes"] = json!(extra);
+            proof.finish_parity(runtime, generation).unwrap();
+        } else {
+            proof.finish(runtime, generation).unwrap();
+        }
     })
 }
