@@ -1954,14 +1954,38 @@ def workflow_errors(workflow: dict, name: str, root: Path = ROOT, evidence: list
                 errors.append(name + ': model proof execution cannot replace pending dispatches through workflow concurrency')
     return list(dict.fromkeys(errors))
 
+def dedicated_proofs(path: Path) -> list[dict]:
+    """Read only registration data. Do not import an execution controller into CI."""
+    from scripts.ci.model_proof_inputs import validate_contract
+
+    if not path.is_file():
+        return []
+    value = json.loads(path.read_bytes())
+    if (not isinstance(value, dict) or set(value) != {'schema_version', 'proofs'}
+            or value['schema_version'] != 1 or not isinstance(value['proofs'], list) or not value['proofs']):
+        raise ValueError(f'{path.name}: invalid dedicated proof registry')
+    for row in value['proofs']:
+        if (not isinstance(row, dict) or row.get('backend') not in ('mlx', 'candle-cuda')
+                or row.get('execution_role') != 'direct' or row.get('target_kind') != 'lib'
+                or not all(isinstance(row.get(k), str) and row[k] for k in ('package', 'source', 'target', 'fqn'))
+                or row['package'] != ('mlx-llm' if row['backend'] == 'mlx' else 'candle-llm')
+                or row['target'] != row['package'].replace('-', '_')
+                or not row['source'].startswith('crates/llm/' + row['package'] + '/src/')
+                or '..' in Path(row['source']).parts
+                or not re.fullmatch(r'[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+', row['fqn'])
+                or 'parent_only_helper' in row or 'source_function' in row or 'body_completion_marker' in row):
+            raise ValueError(f'{path.name}: invalid dedicated proof declaration')
+        contract = validate_contract(row, required=True)
+        if contract['source_identity'] != row['source'] + '::' + row['fqn']:
+            raise ValueError(f'{path.name}: dedicated proof source mismatch')
+    return value['proofs']
+
+
 def coverage_rows(root: Path, ordinary: tuple[dict, ...]) -> list[dict]:
     """Add dedicated manual routes to source coverage only, never to generic selection."""
-    rows = list(ordinary)
-    for name in ('quant-native', 'native-training', 'adapter-native', 'draft-native'):
-        if (root / f'scripts/ci/glimmer-{name}-proofs.json').is_file():
-            controller = importlib.import_module('scripts.ci.glimmer_' + name.replace('-', '_'))
-            rows.extend(controller.registry(root))
-    return rows
+    names = ('quant-native', 'native-training', 'adapter-native', 'draft-native')
+    return list(ordinary) + [item for name in names for item in
+                            dedicated_proofs(root / f'scripts/ci/glimmer-{name}-proofs.json')]
 
 
 def check(root: Path = ROOT) -> list[str]:
