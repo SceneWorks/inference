@@ -447,7 +447,7 @@ pub struct Case {
     pub current_date: String,
     pub media: Vec<Media>,
     inputs: Value,
-    logits: Rows,
+    pub(super) logits: Rows,
     projection: Option<Rows>,
     top_ids: Vec<u32>,
     margins: Vec<f64>,
@@ -740,9 +740,9 @@ impl Case {
     }
 }
 
-struct Rows {
+pub(super) struct Rows {
     shape: [usize; 2],
-    values: Vec<f32>,
+    pub(super) values: Vec<f32>,
     // Maximum per-row absolute error, RMSE and cosine distance.
     limits: [f64; 3],
 }
@@ -793,7 +793,7 @@ impl CompensatedSum {
     }
 }
 
-fn row_errors(expected: &[f32], observed: &[f32]) -> Result<[f64; 3]> {
+pub(super) fn row_errors(expected: &[f32], observed: &[f32]) -> Result<[f64; 3]> {
     let mut maximum = 0.0f64;
     let mut squared = CompensatedSum::default();
     let mut norm_expected = CompensatedSum::default();
