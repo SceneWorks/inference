@@ -1300,10 +1300,14 @@ impl PrefixCache {
         protected: bool,
     ) -> core_llm::PrefixInsertOutcome {
         let bytes = entry.bytes();
+        // A local layer may retain fewer positions than the global ones.
+        // A uniformly short dense snapshot is still sliceable: PrefixStore
+        // clamps its reuse to the actual state when the key is too long.
+        let held = entry.positions();
         let reuse = match &entry {
             PrefixEntry::Kv { layers, .. }
                 if layers.iter().flatten().any(|(k, v)| {
-                    StepKvCache::packed_glimmer_slot(k, v) || k.dims()[SEQ_AXIS] != tokens.len()
+                    StepKvCache::packed_glimmer_slot(k, v) || k.dims()[SEQ_AXIS] != held
                 }) =>
             {
                 PrefixReuse::WholeEntry
@@ -1670,6 +1674,34 @@ mod tests {
             );
             assert_eq!(report.checkpoints_captured, 0);
         }
+    }
+
+    #[test]
+    fn packed_or_windowed_kv_only_reuses_the_complete_entry() -> Result<()> {
+        let mut cache = ContiguousKvCache::new(2);
+        for (layer, rows) in [(0, 3), (1, 5)] {
+            let t = Tensor::ones((1, 1, rows, 2), DType::F32, &Device::Cpu)?;
+            cache.update(layer, &t, &t)?;
+        }
+        let packed = PrefixEntry::Kv {
+            layers: vec![Some((
+                Tensor::zeros((1, 2, 5, 128), DType::U8, &Device::Cpu)?,
+                Tensor::ones((1, 2, 5, 16), DType::F16, &Device::Cpu)?,
+            ))],
+            block_draft: None,
+        };
+        for entry in [cache.snapshot(5)?, packed] {
+            let mut pc = PrefixCache::with_budget(1 << 20);
+            pc.insert(vec![1, 2, 3, 4, 5], entry);
+            let held = |entry: &PrefixEntry| Some(entry.positions());
+            assert!(pc.store.lookup(&[1, 2, 3, 4, 0], held).is_none());
+            let hit = pc
+                .store
+                .lookup(&[1, 2, 3, 4, 5, 6], held)
+                .expect("complete prefix");
+            assert_eq!(hit.reused, 5);
+        }
+        Ok(())
     }
 
     /// Defence in depth (sc-12455): if an entry's key ever over-states its KV again (the pre-fix
