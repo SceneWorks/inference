@@ -6,7 +6,7 @@ native proof for one target, numerical mode, residency composition and device
 policy. It is excluded from generic proof selection and ordinary CI.
 
 ```json
-{"selection":"glimmer-quant-native","source_sha":"<full git SHA>","backend":"mlx","policy":"glimmer-quant-native-mlx-nax-staged-v1","build":"mlx_q8","mode":"native-bf16kv","layer_residency":"sequential","offload_policy":"sequential","download_missing":true,"quant_reference":{"source_sha":"<quant reference SHA>","run_id":123,"run_attempt":1,"artifact_id":456,"artifact_sha256":"<bare SHA-256>"},"bf16_reference":{"source_sha":"<BF16 reference SHA>","run_id":321,"run_attempt":1,"artifact_id":654,"artifact_sha256":"<bare SHA-256>"}}
+{"selection":"glimmer-quant-native","source_sha":"<full git SHA>","backend":"mlx","policy":"glimmer-quant-native-mlx-nax-q8-staged-v3","build":"mlx_q8","mode":"native-bf16kv","layer_residency":"sequential","offload_policy":"sequential","download_missing":true,"quant_reference":{"source_sha":"<quant reference SHA>","run_id":123,"run_attempt":1,"artifact_id":456,"artifact_sha256":"<bare SHA-256>"},"bf16_reference":{"source_sha":"<BF16 reference SHA>","run_id":321,"run_attempt":1,"artifact_id":654,"artifact_sha256":"<bare SHA-256>"}}
 ```
 
 Select `mlx_q8` on MLX with `native-bf16kv` or `candle_q8` on Candle CUDA
@@ -40,7 +40,14 @@ the diagnostic's exclusion from qualification.
 | `glimmer-quant-native-mlx-nax-staged-v1` | Existing NAX real-weight MLX route | 32 GiB host cap, 8 GiB reserve, 18,000 s |
 | `glimmer-quant-native-mlx-nax-cv-validation-staged-v1` | Existing NAX CV-validation real-weight MLX route | Same fixed staged MLX guard |
 
-The staged policy requires both sequential decoder and vision residency.
+The staged policies require sequential decoder and vision residency. The 32 GiB
+route excludes MLX Q8. For Q8 v3, both NAX routes support the explicit
+`-q8-staged-v3` suffix (34 GiB, 18,000 s) and `-q8-resident-v3` suffix
+(66 GiB, 7,200 s) in place of `-staged-v1`. Both keep the 8 GiB reserve.
+The resident policy requires resident decoder and vision weights.
+The header estimates for combined draft and adapter proofs are 35,747,126,136
+bytes staged and 70,679,759,736 bytes resident. Each includes the full vision
+tower. These estimates do not replace measured memory anchors.
 The policy is explicit. A short-of-memory or busy selected device waits or
 refuses under the existing guard. The controller does not change the selected
 policy or fall back to a different CUDA UUID. The selected MLX route uses

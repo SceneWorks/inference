@@ -302,11 +302,18 @@ impl Bindings<'_> {
         };
         let (output, input) = pair.target.shape();
         let (n, k) = (output as i32, input as i32);
+        let retained = self.variant == Variant::MlxQ8
+            && key
+                .strip_suffix(".weight")
+                .and_then(core_llm::glimmer::q8::mlx_retained_projection)
+                == Some(pair.target);
         let compatible = match (self.variant, &projection) {
-            (Variant::Bf16, Projection::Dense { weight, bias: None }) => {
+            (variant, Projection::Dense { weight, bias: None })
+                if variant == Variant::Bf16 || retained =>
+            {
                 weight.dtype() == Dtype::Bfloat16 && weight.shape() == [n, k]
             }
-            (Variant::MlxQ8, Projection::Quantized(q)) => {
+            (Variant::MlxQ8, Projection::Quantized(q)) if !retained => {
                 q.bias.is_none()
                     && q.bits == 8
                     && q.group_size == mlx_layers::glimmer_q8::GROUP_SIZE
@@ -585,30 +592,38 @@ mod tests {
         use mlx_layers::llm_projection::QuantizedLinear;
         on_cpu(|| {
             let items = fixture();
-            let target = &items[..1];
-            let factors = Bank {
-                layers: read_layers(&bank(target), target).unwrap(),
-                variant: Variant::MlxQ8,
-                digest: "q8".into(),
-            };
-            let t = &target[0];
-            let (n, k) = (t.out_features as i32, t.in_features as i32);
-            let packed = |group_size| {
-                Projection::Quantized(QuantizedLinear {
-                    weight: view(Dtype::Uint32, n, k / 4),
-                    scales: view(Dtype::Bfloat16, n, k / group_size),
-                    biases: view(Dtype::Bfloat16, n, k / group_size),
-                    bias: None,
-                    group_size,
-                    bits: 8,
-                })
-            };
-            let bindings = factors.for_layer(t.layer).unwrap();
-            assert!(bindings.bind(&key(t), packed(64)).is_err());
-            let bound = bindings.bind(&key(t), packed(32)).unwrap();
-            assert!(bound.is_quantized());
-            assert_eq!(bound.adapter_count(), 1);
-            bindings.finish().unwrap();
+            for t in items.iter().filter(|t| t.layer == items[0].layer) {
+                let target = std::slice::from_ref(t);
+                let factors = Bank {
+                    layers: read_layers(&bank(target), target).unwrap(),
+                    variant: Variant::MlxQ8,
+                    digest: "q8".into(),
+                };
+                let (n, k) = (t.out_features as i32, t.in_features as i32);
+                let packed = |group_size| {
+                    Projection::Quantized(QuantizedLinear {
+                        weight: view(Dtype::Uint32, n, k / 4),
+                        scales: view(Dtype::Bfloat16, n, k / group_size),
+                        biases: view(Dtype::Bfloat16, n, k / group_size),
+                        bias: None,
+                        group_size,
+                        bits: 8,
+                    })
+                };
+                let bindings = factors.for_layer(t.layer).unwrap();
+                assert!(bindings.bind(&key(t), packed(64)).is_err());
+                let retained = matches!(t.projection, Target::SelfAttnOProj | Target::MlpDownProj);
+                let bound = if retained {
+                    assert!(bindings.bind(&key(t), packed(32)).is_err());
+                    bindings.bind(&key(t), dense(t)).unwrap()
+                } else {
+                    assert!(bindings.bind(&key(t), dense(t)).is_err());
+                    bindings.bind(&key(t), packed(32)).unwrap()
+                };
+                assert_eq!(bound.is_quantized(), !retained);
+                assert_eq!(bound.adapter_count(), 1);
+                bindings.finish().unwrap();
+            }
         });
     }
 

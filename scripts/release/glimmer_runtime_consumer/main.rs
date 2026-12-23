@@ -255,8 +255,24 @@ fn main() -> Result<()> {
             report["projection"] = projection(packed);
             report["retained"] = projection(dense);
         }
+        // MLX v3 keeps both residual writers dense and stores a BF16
+        // scale and bias for each 32 affine codes in every other matrix.
+        [dense, packed]
+            if actual == Mode::MlxQ8
+                && dense.kind == "dense"
+                && dense.count == 104
+                && dense.params == 8_328_839_168
+                && dense.resident_bytes == 2 * dense.params
+                && packed.kind == storage
+                && packed.count == 313
+                && packed.params == 18_179_719_168
+                && packed.resident_bytes == packed.params + packed.params / 32 * 4 =>
+        {
+            report["projection"] = projection(packed);
+            report["retained"] = projection(dense);
+        }
         [packed]
-            if actual != Mode::CandleQ8W8A16
+            if matches!(actual, Mode::Int4 { .. })
                 && packed.kind == storage
                 && packed.count >= 52 * 8 + 1
                 && packed.params > 0

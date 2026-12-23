@@ -1502,15 +1502,22 @@ impl CausalLm {
     /// The generic source census omits Glimmer affine and fractional matrices.
     /// Inspect the resident decoder operands (including adapted bases) without
     /// materializing a tensor or counting transient staged layers.
-    pub(crate) fn glimmer_projection_report(&self) -> Option<core_llm::ProjectionReport> {
+    pub(crate) fn glimmer_projection_report(&self) -> Vec<core_llm::ProjectionReport> {
         use mlx_layers::{adapters::LinearBase, NativeProjection};
-        let Stack::Resident(layers) = &self.stack else {
-            return None;
+        let (Stack::Resident(layers), Some(plan), Some(head)) =
+            (&self.stack, &self.glimmer_plan, &self.lm_head)
+        else {
+            return Vec::new();
         };
-        self.glimmer_plan.as_ref()?;
-        let mut report = core_llm::ProjectionReport::default();
+        let mut dense = core_llm::ProjectionReport::default();
+        let mut packed = core_llm::ProjectionReport::default();
         let mut valid = true;
         let mut count = |projection: &Projection| {
+            let retained = |weight: &Array| {
+                (matches!(plan.weights(), glimmer::source::Weights::Q8(_))
+                    && weight.dtype() == Dtype::Bfloat16)
+                    .then(|| ("dense", weight.size() as u64, weight.nbytes()))
+            };
             let affine = |w: &Array, scales: &Array, biases: &Array| {
                 (
                     "mlx_q8",
@@ -1523,6 +1530,7 @@ impl CausalLm {
                 (p.format_id(), rows as u64 * cols as u64, p.nbytes())
             };
             let entry = match projection {
+                Projection::Dense { weight, bias: None } => retained(weight),
                 Projection::Quantized(q)
                     if q.bits == 8 && q.group_size == mlx_layers::glimmer_q8::GROUP_SIZE =>
                 {
@@ -1530,6 +1538,7 @@ impl CausalLm {
                 }
                 Projection::Native(NativeProjection::GlimmerInt4(p)) => Some(int4(p)),
                 Projection::Adapted(a) => match &a.base {
+                    LinearBase::Dense(l) if l.bias.value.is_none() => retained(&l.weight.value),
                     LinearBase::GlimmerInt4(p) => Some(int4(p)),
                     LinearBase::Quantized(q)
                         if q.bits == 8 && q.group_size == mlx_layers::glimmer_q8::GROUP_SIZE =>
@@ -1545,6 +1554,11 @@ impl CausalLm {
                 _ => None,
             };
             if let Some((kind, params, bytes)) = entry {
+                let report = if kind == "dense" {
+                    &mut dense
+                } else {
+                    &mut packed
+                };
                 if report.count == 0 {
                     report.kind = kind.into();
                 }
@@ -1559,8 +1573,11 @@ impl CausalLm {
         for layer in layers {
             layer.for_each_projection(&mut count);
         }
-        count(self.lm_head.as_ref()?);
-        valid.then_some(report)
+        count(head);
+        [dense, packed]
+            .into_iter()
+            .filter(|report| valid && report.count > 0)
+            .collect()
     }
 
     pub(crate) fn glimmer_int4(&self) -> bool {

@@ -179,6 +179,13 @@ def verify_model_receipt(model, build, hardware):
                 and retained == dict(kind="dense", count=313, params=12_686_229_504, resident_bytes=25_372_459_008)
                 and all(positive(retained[key]) for key in ("count", "params", "resident_bytes")),
                 "wrong Candle W8A16 decoder projection census")
+    elif build["build"] == "mlx_q8":
+        retained = load.get("retained")
+        require(mlx and model["mode"] == "native-bf16kv"
+                and projection == dict(kind="mlx_q8", count=313, params=18_179_719_168, resident_bytes=20_452_184_064)
+                and retained == dict(kind="dense", count=104, params=8_328_839_168, resident_bytes=16_657_678_336)
+                and all(positive(retained[key]) for key in ("count", "params", "resident_bytes")),
+                "wrong MLX Q8 decoder projection census")
     else:
         require("retained" not in load and projection["count"] >= 52 * 8 + 1,
                 "incomplete or substituted Glimmer projection census")
