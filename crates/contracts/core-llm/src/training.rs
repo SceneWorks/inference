@@ -12,6 +12,7 @@
 //!   `policy_state.json`, `complete.json` SHA-256 manifest).
 
 pub mod checkpoint;
+mod glimmer_update;
 pub mod grpo;
 pub mod grpo_runtime;
 pub mod interchange;
@@ -38,6 +39,10 @@ pub use checkpoint::{
     ResumeState, ResumeWriteInput, RngResumeState, TrainingMetricsSnapshot, ValidatedResumeBundle,
     RESUME_COMPLETE_FILENAME, RESUME_OPTIMIZER_FILENAME, RESUME_POLICY_FILENAME,
     RESUME_STATE_FILENAME,
+};
+pub use glimmer_update::{
+    stage_glimmer_grpo_update, GlimmerGrpoCommit, GlimmerGrpoStage, GlimmerGrpoUpdateReport,
+    GlimmerGrpoUpdateStatus,
 };
 pub use grpo::{
     clipped_surrogate_token_objective, compute_group_advantages,

@@ -322,6 +322,81 @@ fn parse(raw: &str) -> Option<Vec<Key>> {
 }
 static QUALIFIED: LazyLock<Option<Vec<Key>>> = LazyLock::new(|| parse(EVIDENCE));
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrainingRow {
+    backend: String,
+    base: Value,
+    reference_receipt_sha256: Value,
+    proofs: serde_json::Map<String, Value>,
+}
+
+fn parse_training(raw: &str) -> Option<Vec<DecodeBackend>> {
+    let serving = parse(raw)?;
+    let mut doc: Value = serde_json::from_str(raw).ok()?;
+    let expected_base =
+        serde_json::to_value(crate::training::TrainingBaseSpec::official_glimmer()).ok()?;
+    let rows: Vec<TrainingRow> =
+        serde_json::from_value(doc.get_mut("training_qualifications")?.take()).ok()?;
+    let mut artifact_ids = std::collections::HashSet::new();
+    for row in doc["qualifications"].as_array()? {
+        for proof in row["proofs"].as_object()?.values() {
+            artifact_ids.insert(proof["artifact_id"].as_i64()?);
+        }
+    }
+    let mut backends = Vec::new();
+    for row in rows {
+        let backend = match row.backend.as_str() {
+            "mlx" => DecodeBackend::Mlx,
+            "candle-cuda" => DecodeBackend::CandleCuda,
+            _ => return None,
+        };
+        if backends.contains(&backend)
+            || row.base != expected_base
+            || !hex(&row.reference_receipt_sha256, 64)
+            || row.proofs.len() != 3
+            || !serving.contains(&Key {
+                backend,
+                mode: Mode::Bf16,
+                draft: false,
+                adapter: true,
+            })
+        {
+            return None;
+        }
+        let numerical = row.proofs.get("numerical")?;
+        for mode in ["numerical", "supervised", "grpo"] {
+            let proof = row.proofs.get(mode)?;
+            if !coordinate(proof, true, false)
+                || proof["source_sha"] != numerical["source_sha"]
+                || !artifact_ids.insert(proof["artifact_id"].as_i64()?)
+            {
+                return None;
+            }
+        }
+        backends.push(backend);
+    }
+    Some(backends)
+}
+
+static TRAINING_QUALIFIED: LazyLock<Option<Vec<DecodeBackend>>> =
+    LazyLock::new(|| parse_training(EVIDENCE));
+
+/// Admit a native supervised or GRPO Glimmer job only for an exact backend
+/// whose official BF16 training qualification was authenticated at release.
+/// Proof builds use their dedicated internal test entry points.
+pub fn require_training(backend: DecodeBackend) -> Result<()> {
+    if TRAINING_QUALIFIED
+        .as_ref()
+        .is_some_and(|rows| rows.contains(&backend))
+    {
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "Glimmer {backend:?} BF16 training requires native qualification"
+    )))
+}
+
 /// Require the exact loaded combination. Source verification must still bind
 /// the original draft and adapter bytes. BF16-origin adapters can be dynamic,
 /// QAD uses only its exact reference digest. Evidence never transfers from
