@@ -2,8 +2,8 @@
 //! The native job/rollout coordinator owns data collection and publication.
 //! This module exposes neither unvalidated token updates nor a serving switch.
 use super::{
-    glimmer_lora, Architecture, Attention, AttnMask, CausalLm, LlamaAttention, LlamaLayer,
-    RopeTables, Stack, GLIMMER_BLOCK,
+    glimmer_lora, Architecture, Attention, CausalLm, LlamaAttention, LlamaLayer, RopeTables, Stack,
+    GLIMMER_BLOCK,
 };
 use crate::models::qwen35::training::{
     self as shared, supervised::CandleAdamW, QwenTrainingError as Failure, TrainingMemoryBudget,

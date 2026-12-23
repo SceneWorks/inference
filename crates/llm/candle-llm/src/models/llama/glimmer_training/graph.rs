@@ -1,7 +1,6 @@
 //! Recompute one layer and one attention score tile at a time. No inference
 //! cache, graph capture, mutable weight merge or detached serving transpose.
 use super::*;
-use crate::primitives::attention::sdpa_gqa_f32;
 use candle_core::backprop::GradStore;
 use std::ops::Range;
 
@@ -38,32 +37,141 @@ pub(super) struct Boundaries {
 
 type Qkv = (Tensor, Tensor, Tensor);
 
-/// The primitive aligns the causal diagonal to the right edge of the keys.
+// The independent differentiable decoder uses 128 query rows per tile.
+// Keep the larger ordinary prefill tile in the training memory estimate.
+const TRAINING_QUERY_TILE: usize = 128;
+
 /// Sliding layers need exactly W-1 keys preceding the first query in a tile.
 fn key_span(query: &Range<usize>, window: Option<i32>) -> Range<usize> {
     let start = window.map_or(0, |w| query.start.saturating_sub(w as usize - 1));
     start..query.end
 }
 
-fn tiles(tokens: usize) -> impl Iterator<Item = Range<usize>> {
+fn tiles(tokens: usize) -> impl DoubleEndedIterator<Item = Range<usize>> {
     (0..tokens)
-        .step_by(GLIMMER_BLOCK)
-        .map(move |start| start..(start + GLIMMER_BLOCK).min(tokens))
+        .step_by(TRAINING_QUERY_TILE)
+        .map(move |start| start..(start + TRAINING_QUERY_TILE).min(tokens))
 }
 
-fn tile(a: &LlamaAttention, qkv: &Qkv, query: Range<usize>) -> Result<Tensor> {
-    let keys = key_span(&query, a.sliding_window);
-    let mask = match a.sliding_window {
-        Some(window) => AttnMask::SlidingCausal { window },
-        None => AttnMask::Causal,
-    };
-    Ok(sdpa_gqa_f32(
-        &qkv.0.narrow(2, query.start, query.len())?,
-        &qkv.1.narrow(2, keys.start, keys.len())?,
-        &qkv.2.narrow(2, keys.start, keys.len())?,
-        a.scale,
-        mask,
-    )?)
+/// One batch is admitted by the trainer. Pack query rows in token-major
+/// order within each KV head, matching the teacher's batched matmuls.
+fn group_queries(input: &Tensor, kv: usize) -> Result<Tensor> {
+    let (batch, heads, rows, dim) = input.dims4()?;
+    if batch != 1 || kv == 0 || !heads.is_multiple_of(kv) {
+        return Err(invalid("invalid Glimmer training attention shape"));
+    }
+    Ok(input
+        .squeeze(0)?
+        .transpose(0, 1)?
+        .reshape((rows, kv, heads / kv, dim))?
+        .transpose(0, 1)?
+        .contiguous()?
+        .reshape((kv, rows * (heads / kv), dim))?
+        .to_dtype(DType::F32)?)
+}
+
+fn restore_queries(input: &Tensor, rows: usize) -> Result<Tensor> {
+    let (kv, grouped_rows, dim) = input.dims3()?;
+    let groups = grouped_rows / rows;
+    Ok(input
+        .reshape((kv, rows, groups, dim))?
+        .transpose(0, 1)?
+        .contiguous()?
+        .reshape((rows, kv * groups, dim))?
+        .transpose(0, 1)?
+        .unsqueeze(0)?)
+}
+
+/// Recompute precisely one query/key span. Unlike the serving attention
+/// route, this owns the probability tensor for the explicit native
+/// softmax adjoint and uses the same grouping and absolute mask as training.
+struct AttentionTile {
+    queries: Tensor,
+    keys: Tensor,
+    values: Tensor,
+    probabilities: Tensor,
+    blocked: Tensor,
+    rows: usize,
+    scale: f64,
+}
+
+impl AttentionTile {
+    fn new(
+        qkv: &Qkv,
+        query: &Range<usize>,
+        keys: &Range<usize>,
+        window: Option<i32>,
+        scale: f32,
+    ) -> Result<Self> {
+        let (_, heads, _, _) = qkv.0.dims4()?;
+        let kv = qkv.1.dim(1)?;
+        let rows = query.len();
+        let length = keys.len();
+        let queries = group_queries(&qkv.0.narrow(2, query.start, rows)?, kv)?;
+        let key_or_value = |x: &Tensor| -> Result<Tensor> {
+            Ok(x.narrow(2, keys.start, length)?
+                .squeeze(0)?
+                .to_dtype(DType::F32)?)
+        };
+        let key = key_or_value(&qkv.1)?;
+        let values = key_or_value(&qkv.2)?;
+        let scale = f64::from(scale);
+        let scores = (queries.matmul(&key.transpose(1, 2)?)? * scale)?;
+        let mask: Vec<u8> = query
+            .clone()
+            .flat_map(|q| {
+                keys.clone().map(move |k| {
+                    u8::from(k > q || window.is_some_and(|w| q.saturating_sub(k) >= w as usize))
+                })
+            })
+            .collect();
+        let blocked = Tensor::from_vec(mask, (1, rows, 1, length), scores.device())?
+            .broadcast_as((kv, rows, heads / kv, length))?
+            .contiguous()?
+            .reshape(scores.shape())?;
+        let neg_inf =
+            Tensor::new(f32::NEG_INFINITY, scores.device())?.broadcast_as(scores.shape())?;
+        let masked = blocked.where_cond(&neg_inf, &scores)?;
+        let probabilities = candle_nn::ops::softmax_last_dim(&masked.contiguous()?)?;
+        Ok(Self {
+            queries,
+            keys: key,
+            values,
+            probabilities,
+            blocked,
+            rows,
+            scale,
+        })
+    }
+
+    fn forward(&self, dtype: DType) -> Result<Tensor> {
+        Ok(
+            restore_queries(&self.probabilities.matmul(&self.values)?, self.rows)?
+                .to_dtype(dtype)?,
+        )
+    }
+
+    fn vjp(&self, cot: &Tensor, dtype: DType) -> Result<Qkv> {
+        let dy = group_queries(cot, self.keys.dim(0)?)?;
+        let dv = self.probabilities.transpose(1, 2)?.matmul(&dy)?;
+        let dp = dy.matmul(&self.values.transpose(1, 2)?)?;
+        // The native CUDA softmax adjoint uses its saved probabilities:
+        // materialize the weighted gradient, reduce it, then subtract.
+        let weighted = (&dp * &self.probabilities)?;
+        let sum = weighted.sum_keepdim(candle_core::D::Minus1)?;
+        let score_grad = (&weighted - self.probabilities.broadcast_mul(&sum)?)?;
+        let zero = Tensor::new(0f32, score_grad.device())?.broadcast_as(score_grad.shape())?;
+        let score_grad = (self.blocked.where_cond(&zero, &score_grad)? * self.scale)?;
+        let dq = score_grad.matmul(&self.keys)?;
+        let dk = score_grad.transpose(1, 2)?.matmul(&self.queries)?;
+        // Each tile crosses the original BF16 Q/K/V inputs before its
+        // overlapping key/value gradients can accumulate with other tiles.
+        Ok((
+            restore_queries(&dq, self.rows)?.to_dtype(dtype)?,
+            dk.unsqueeze(0)?.to_dtype(dtype)?,
+            dv.unsqueeze(0)?.to_dtype(dtype)?,
+        ))
+    }
 }
 
 fn required(grads: &GradStore, x: &Tensor) -> Result<Tensor> {
@@ -77,33 +185,49 @@ fn dot(out: &Tensor, cot: &Tensor) -> Result<Tensor> {
     Ok((out.to_dtype(DType::F32)? * cot.detach().to_dtype(DType::F32)?)?.sum_all()?)
 }
 
-/// Each tile owns a fresh score graph. Sum overlapping K/V contributions
-/// in FP32 before crossing the single BF16 projection boundary. The narrow
-/// VJP restores absolute offsets, including at the first window wrap.
+/// Recompute tiles in reverse order. The reference slices BF16 operands
+/// before widening for the matmul. Its per-tile K/V adjoints are narrowed
+/// before accumulation into the shared tensors, including at a window wrap.
+fn attention_adjoint(
+    qkv: &Qkv,
+    cot: &Tensor,
+    window: Option<i32>,
+    scale: f32,
+    cancel: &TrainingCancelFlag,
+) -> Result<Qkv> {
+    let leaves = (qkv.0.detach(), qkv.1.detach(), qkv.2.detach());
+    let dtype = leaves.0.dtype();
+    let mut sums = [
+        leaves.0.zeros_like()?,
+        leaves.1.zeros_like()?,
+        leaves.2.zeros_like()?,
+    ];
+    for span in tiles(leaves.0.dim(2)?).rev() {
+        cancel.check("Glimmer attention replay")?;
+        let dy = cot.narrow(2, span.start, span.len())?;
+        let keys = key_span(&span, window);
+        let tile = AttentionTile::new(&leaves, &span, &keys, window, scale)?;
+        let (dq, dk, dv) = tile.vjp(&dy, dtype)?;
+        for (sum, (grad, offset)) in
+            sums.iter_mut()
+                .zip([(dq, span.start), (dk, keys.start), (dv, keys.start)])
+        {
+            let grad = (&sum.narrow(2, offset, grad.dim(2)?)? + grad)?.contiguous()?;
+            sum.slice_set(&grad, 2, offset)?;
+        }
+    }
+    let [dq, dk, dv] = sums;
+    Ok((dq, dk, dv))
+}
+
 fn attention_vjp(
     a: &LlamaAttention,
     qkv: &Qkv,
     cot: &Tensor,
     cancel: &TrainingCancelFlag,
 ) -> Result<Tensor> {
-    let leaf = |x: &Tensor| Var::from_tensor(&x.detach().to_dtype(DType::F32)?);
-    let (q, k, v) = (leaf(&qkv.0)?, leaf(&qkv.1)?, leaf(&qkv.2)?);
-    let leaves = (
-        q.as_tensor().clone(),
-        k.as_tensor().clone(),
-        v.as_tensor().clone(),
-    );
-    let mut sums = [q.zeros_like()?, k.zeros_like()?, v.zeros_like()?];
-    for span in tiles(q.dim(2)?) {
-        cancel.check("Glimmer attention replay")?;
-        let dy = cot.narrow(2, span.start, span.len())?;
-        let out = tile(a, &leaves, span)?;
-        let grads = dot(&out, &dy)?.backward()?;
-        for (sum, x) in sums.iter_mut().zip([&q, &k, &v]) {
-            *sum = (&*sum + required(&grads, x.as_tensor())?)?.detach();
-        }
-    }
-    Ok(((dot(&qkv.0, &sums[0])? + dot(&qkv.1, &sums[1])?)? + dot(&qkv.2, &sums[2])?)?)
+    let (dq, dk, dv) = attention_adjoint(qkv, cot, a.sliding_window, a.scale, cancel)?;
+    Ok(((dot(&qkv.0, &dq)? + dot(&qkv.1, &dk)?)? + dot(&qkv.2, &dv)?)?)
 }
 
 impl Trainer {
@@ -134,7 +258,9 @@ impl Trainer {
         let mut out = Vec::new();
         for span in tiles(qkv.0.dim(2)?) {
             self.cancel.check("Glimmer attention")?;
-            out.push(tile(a, &detached, span)?);
+            let keys = key_span(&span, a.sliding_window);
+            let tile = AttentionTile::new(&detached, &span, &keys, a.sliding_window, a.scale)?;
+            out.push(tile.forward(qkv.0.dtype())?);
         }
         Ok(Tensor::cat(&out, 2)?)
     }
@@ -242,16 +368,17 @@ mod tests {
     use super::*;
     #[test]
     fn causal_tiles_preserve_absolute_positions_across_the_window() {
-        for n in [1, GLIMMER_BLOCK + 1, 2048, 2049, 4127] {
+        assert_eq!(tiles(169).collect::<Vec<_>>(), [0..128, 128..169]);
+        for n in [1, TRAINING_QUERY_TILE + 1, 2048, 2049, 4127] {
             let mut covered = 0;
             for span in tiles(n) {
                 assert_eq!(span.start, covered);
                 covered = span.end;
-                assert!(span.len() <= GLIMMER_BLOCK);
+                assert!(span.len() <= TRAINING_QUERY_TILE);
                 assert_eq!(key_span(&span, None), 0..span.end);
                 let keys = key_span(&span, Some(2048));
                 assert_eq!(keys.end, span.end);
-                assert!(keys.len() <= 2047 + GLIMMER_BLOCK);
+                assert!(keys.len() <= 2047 + TRAINING_QUERY_TILE);
                 for pos in span.clone() {
                     let first = (pos + 1).saturating_sub(2048);
                     assert!(keys.contains(&first));
@@ -260,5 +387,89 @@ mod tests {
             }
             assert_eq!(covered, n);
         }
+    }
+
+    #[test]
+    fn training_attention_groups_tokens_inside_each_kv_head() -> Result<()> {
+        let inputs = Tensor::from_vec(
+            (0..12).map(|i| i as f32).collect::<Vec<_>>(),
+            (1, 4, 3, 1),
+            &Device::Cpu,
+        )?
+        .to_dtype(DType::BF16)?;
+        let grouped = group_queries(&inputs, 2)?;
+        assert_eq!(
+            grouped.flatten_all()?.to_vec1::<f32>()?,
+            [0., 3., 1., 4., 2., 5., 6., 9., 7., 10., 8., 11.]
+        );
+        let original = restore_queries(&grouped, 3)?;
+        assert_eq!(
+            original.flatten_all()?.to_vec1::<f32>()?,
+            (0..12).map(|i| i as f32).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn training_attention_masks_absolute_prefix_and_accumulates_grouped_values() -> Result<()> {
+        let q = Tensor::zeros((1, 4, 4, 1), DType::BF16, &Device::Cpu)?;
+        let k = Tensor::zeros((1, 2, 4, 1), DType::BF16, &Device::Cpu)?;
+        let v = Tensor::from_slice(
+            &[0f32, 2., 4., 8., 0., 10., 20., 40.],
+            (1, 2, 4, 1),
+            &Device::Cpu,
+        )?
+        .to_dtype(DType::BF16)?;
+        let tile = AttentionTile::new(&(q, k, v), &(2..4), &(1..4), Some(2), 1.)?;
+        let output = tile.forward(DType::BF16)?;
+        let values = |x: &Tensor| x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+        assert_eq!(values(&output)?, [3., 6., 3., 6., 15., 30., 15., 30.]);
+        let (dq, dk, dv) = tile.vjp(&output.ones_like()?, DType::BF16)?;
+        assert_eq!(values(&dq)?, [0.; 8]);
+        assert_eq!(values(&dk)?, [0.; 6]);
+        assert_eq!(values(&dv)?, [1., 2., 1., 1., 2., 1.]);
+        Ok(())
+    }
+
+    #[test]
+    fn training_attention_backpropagates_saved_probabilities() -> Result<()> {
+        let operand = |values: &[f32]| {
+            Tensor::from_slice(values, (1, 1, values.len() / 2, 2), &Device::Cpu)?
+                .to_dtype(DType::BF16)
+        };
+        let q = operand(&[0., 0., 1., 0.])?;
+        let k = operand(&[1., 1., 1., 3.])?;
+        let v = operand(&[2., 0., 4., 0.])?;
+        let tile = AttentionTile::new(&(q, k, v), &(1..2), &(0..2), None, 1.)?;
+        let (dq, dk, dv) = tile.vjp(&operand(&[1., 0.])?, DType::BF16)?;
+        let values = |x: &Tensor| x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>();
+        assert_eq!(values(&dq)?, [0., 1.]);
+        assert_eq!(values(&dk)?, [-0.5, 0., 0.5, 0.]);
+        assert_eq!(values(&dv)?, [0.5, 0., 0.5, 0.]);
+        Ok(())
+    }
+
+    #[test]
+    fn training_attention_rounds_each_tile_before_overlapping_value_adjoint() -> Result<()> {
+        // Row 2 supplies 1/3 for key zero. Row 128 supplies 1/1024.
+        // Rounding each tile to BF16 before adding gives 0.3359375,
+        // whereas adding both unrounded FP32 contributions gives 0.333984375.
+        let z = Tensor::zeros((1, 1, 129, 1), DType::BF16, &Device::Cpu)?;
+        let mut values = vec![0f32; 129];
+        values[2] = 1.;
+        values[128] = 129. / 1024.;
+        let dy = Tensor::from_vec(values, (1, 1, 129, 1), &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let (_, _, dv) = attention_adjoint(
+            &(z.clone(), z.clone(), z),
+            &dy,
+            None,
+            1.,
+            &TrainingCancelFlag::new(),
+        )?;
+        assert_eq!(dv.dtype(), DType::BF16);
+        let dv = dv.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(dv[0..3], [0.3359375; 3]);
+        assert_eq!(dv[3..], [1. / 1024.; 126]);
+        Ok(())
     }
 }
