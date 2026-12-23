@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from dataclasses import asdict
 import hashlib
 import heapq
@@ -417,7 +418,7 @@ def verify_bf16_rows(path,root,case,key,shape):
     return dict(errors=dict(zip(quant_art.METRICS,worst,strict=True)),limits=limits,stable_top_ids=stable)
 
 
-def target_comparison(document,output,roots):
+def target_comparison(document,output,roots,*,diagnostics=None,rows=None,bindings=None):
     request=document['request']
     results=[]
     for case in quant_art.cases():
@@ -441,9 +442,23 @@ def target_comparison(document,output,roots):
         # factor bytes, then compare all four observed planes with the separate
         # real short-case adapter oracle. This rules out an arbitrary probe input.
         for name,planes in adapter_fmt.witness_shapes().items():
-            witness[name]['independent_plane_errors']={plane:draft_art.compare_native_matrix(
-                roots['adapter_reference']/adapter_art.witness_file(name,plane),output/adapter_art.witness_file(name,plane),shape,
-                'selector_hidden' if plane=='residual' else 'layer0_residual') for plane,shape in planes.items()}
+            errors={}
+            for plane,shape in planes.items():
+                filename=adapter_art.witness_file(name,plane)
+                key='selector_hidden' if plane=='residual' else 'layer0_residual'
+                try:
+                    errors[plane]=draft_art.compare_native_matrix(roots['adapter_reference']/filename,output/filename,shape,key)
+                except ValueError as error:
+                    if diagnostics is not None:
+                        try:
+                            failure=adapter_witness_failure(output,roots['adapter_reference'],rows,
+                                bindings['adapter_reference_receipt_sha256'],name,plane,error)
+                            diagnostics['adapter_witness_failure']=failure
+                            error.add_note('Independent adapter witness: '+json.dumps(failure,allow_nan=False))
+                        except Exception as diagnostic_error:
+                            error.add_note('Adapter witness diagnostic unavailable: '+type(diagnostic_error).__name__)
+                    raise
+            witness[name]['independent_plane_errors']=errors
         decision=adapter_art.decisions(request,results)
         transfer=document['adapter']['bf16_origin_transfer']
         return dict(cases=results,adapter_witnesses=witness,adapter_decisions=decision,
@@ -872,6 +887,55 @@ def adapter_bound_failures(output,oracle,rows,receipt_sha):
     return failures
 
 
+def adapter_witness_failure(output,oracle,rows,receipt_sha,target,plane,error):
+    """Replay a rejected, single-row independent witness without publishing operands."""
+    shape=adapter_fmt.witness_shapes()[target][plane]
+    key='selector_hidden' if plane=='residual' else 'layer0_residual'
+    prefix=f'native DFlash2 {key} exceeds frozen numerical acceptance: '
+    text=str(error)
+    if shape[0]!=1 or not text.startswith(prefix) or len(text)>512:
+        raise ValueError('not a bounded independent adapter witness rejection')
+    receipt=oracle/'receipt.json'
+    manifest=oracle/'manifest.json'
+    if digest(receipt)!=receipt_sha or digest(manifest)!=quant_art.read_json(receipt)['manifest_sha256']:
+        raise ValueError('adapter oracle changed before witness failure analysis')
+    name=adapter_art.witness_file(target,plane)
+    record=quant_art.read_json(manifest)['witnesses'][target]['planes'][plane]
+    observed=rows[name]
+    reference,candidate=oracle/name,output/name
+    if record['file']!=name or record['shape']!=shape or observed['shape']!=shape:
+        raise ValueError('adapter witness identity changed before failure analysis')
+    for path,expected in ((reference,record['sha256']),(candidate,observed['sha256'])):
+        if (native.linked(path) or not path.is_file() or path.stat().st_nlink!=1
+                or path.stat().st_size!=4*math.prod(shape) or digest(path)!=expected):
+            raise ValueError('adapter witness bytes changed before failure analysis')
+    # Preserve the independent comparator and its frozen decision. Its bounded
+    # error exposes the three scalar metrics, which are exact for this single row.
+    try:
+        draft_art.compare_native_matrix(reference,candidate,shape,key)
+    except ValueError as replay:
+        if str(replay)!=text:
+            raise ValueError('adapter witness rejection changed during replay') from replay
+    else:
+        raise ValueError('adapter witness rejection disappeared during replay')
+    if digest(reference)!=record['sha256'] or digest(candidate)!=observed['sha256']:
+        raise ValueError('adapter witness bytes changed during failure analysis')
+    values=ast.literal_eval(text[len(prefix):])
+    limits=draft_fmt.limits_for(key)
+    if not isinstance(values,dict) or set(values)!=set(limits):
+        raise ValueError('wrong adapter witness diagnostic metric names')
+    metrics={}
+    for metric,limit in limits.items():
+        value=values[metric]
+        if type(value) not in (int,float) or not math.isfinite(value) or value<0 or not math.isfinite(value/limit):
+            raise ValueError('invalid adapter witness diagnostic metric')
+        metrics[metric]=dict(observed=value,limit=limit,ratio=value/limit)
+    if not any(entry['ratio']>1 for entry in metrics.values()):
+        raise ValueError('adapter witness diagnosis lacks a rejected metric')
+    return dict(target=target,plane=plane,row=0,shape=shape,metrics=metrics,
+                reference_receipt_sha256=receipt_sha,reference_sha256=record['sha256'],native_sha256=observed['sha256'])
+
+
 def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None,diagnostics=None):
     if document['request']['policy']==image.POLICY:
         raise ValueError('image diagnostics cannot qualify an adapter')
@@ -897,7 +961,7 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
     verify_runtime(document,value['runtime'],value['generation'])
     generation=verify_generation(document,output,value['generation'])
     try:
-        target=target_comparison(document,output,roots)
+        target=target_comparison(document,output,roots,diagnostics=diagnostics,rows=value['rows'],bindings=bindings)
     except ValueError as error:
         if (diagnostics is not None and document['adapter'] is not None
                 and str(error)=='native adapted numerical row exceeds independent bound'):

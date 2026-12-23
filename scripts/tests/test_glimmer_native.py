@@ -334,6 +334,79 @@ class NativeGlimmerMetadata(unittest.TestCase):
             self.assertIn('diagnostic unavailable',failure.exception.__notes__[0])
             self.assertEqual(diagnostics,{})
 
+    def test_rejected_adapter_plane_names_exact_witness_without_publishing_rows(self):
+        target,planes=next(iter(adapter.witness_shapes().items()))
+        plane='residual'
+        shape=planes[plane]
+        filename=controller.adapter_art.witness_file(target,plane)
+        inventory={filename:shape}
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.object(controller.quant_art,'cases',return_value=[]),
+              mock.patch.object(controller.adapter_fmt,'witness_shapes',return_value={target:{plane:shape}}),
+              mock.patch.object(controller.adapter_art,'verify_witnesses',return_value={target:{}}),
+              mock.patch.object(controller,'matrix_inventory',return_value=inventory),
+              mock.patch.object(controller,'expected_inputs',return_value={}),
+              mock.patch.object(controller,'verify_runtime'),mock.patch.object(controller,'verify_generation')):
+            oracle=Path(folder)
+            output=oracle/'rows';output.mkdir()
+            reference,candidate=oracle/filename,output/filename
+            reference.write_bytes(struct.pack('<f',1.)*shape[1])
+            candidate.write_bytes(struct.pack('<f',1.5)*shape[1])
+            rows={filename:dict(shape=shape,sha256=controller.digest(candidate))}
+            record=dict(file=filename,shape=shape,sha256=controller.digest(reference))
+            controller.write(oracle/'manifest.json',dict(witnesses={target:dict(planes={plane:record})}))
+            controller.write(oracle/'receipt.json',dict(manifest_sha256=controller.digest(oracle/'manifest.json')))
+            bindings=dict(adapter_reference_receipt_sha256=controller.digest(oracle/'receipt.json'))
+            roots=dict(adapter_reference=oracle)
+            for kind in ('adapter','draft'):
+                req=request(kind,'candle-cuda','nvfp4','mixed-bf16kv',with_draft=kind=='draft')
+                doc=dict(request=req,adapter=dict(origin='nvfp4'),source={},model={},proof={})
+                (output/'native.json').write_bytes(controller.canonical(dict(schema=controller.selection(kind)+'-child-v1',request=req,
+                    source={},model={},proof={},plan_sha256='plan',bindings=bindings,inputs={},rows=rows,runtime={},
+                    generation=dict(sampled=dict(rows=1)))))
+                def compare(diagnostics):
+                    return controller.verify_child(kind,doc,output,roots,bindings,'plan',None,diagnostics=diagnostics)
+                with mock.patch.object(controller,'adapter_witness_failure') as diagnostic:
+                    with self.assertRaisesRegex(ValueError,'selector_hidden exceeds frozen') as failure:
+                        compare(None)
+                    original=str(failure.exception)
+                    diagnostic.assert_not_called()
+                diagnostics={}
+                with self.assertRaisesRegex(ValueError,'selector_hidden exceeds frozen') as failure:
+                    compare(diagnostics)
+                self.assertEqual(str(failure.exception),original)
+                observed=diagnostics['adapter_witness_failure']
+                self.assertEqual(set(observed),{'target','plane','row','shape','metrics','reference_receipt_sha256',
+                                                'reference_sha256','native_sha256'})
+                self.assertEqual((observed['target'],observed['plane'],observed['row'],observed['shape']),
+                                 (target,plane,0,shape))
+                self.assertEqual(observed['metrics']['relative_rmse'],dict(observed=.5,limit=.1,ratio=5.))
+                self.assertEqual(observed['reference_sha256'],record['sha256'])
+                self.assertEqual(observed['native_sha256'],rows[filename]['sha256'])
+                self.assertLess(len(json.dumps(observed,allow_nan=False)),2048)
+                # Changed independent witness bytes must not permit diagnostic replay
+                # or replace the primary comparator failure.
+                reference.write_bytes(struct.pack('<f',.75)*shape[1])
+                diagnostics={}
+                with self.assertRaisesRegex(ValueError,'selector_hidden exceeds frozen') as failure:
+                    compare(diagnostics)
+                self.assertIn('diagnostic unavailable',failure.exception.__notes__[0])
+                self.assertEqual(diagnostics,{})
+                reference.write_bytes(struct.pack('<f',1.)*shape[1])
+                receipt=oracle/'receipt.json'
+                sealed=receipt.read_bytes()
+                receipt.write_bytes(sealed+b' ')
+                with self.assertRaisesRegex(ValueError,'selector_hidden exceeds frozen') as failure:
+                    compare(diagnostics)
+                self.assertEqual(str(failure.exception),original)
+                self.assertEqual(diagnostics,{})
+                receipt.write_bytes(sealed)
+                with mock.patch.object(controller,'adapter_witness_failure',side_effect=RuntimeError):
+                    with self.assertRaisesRegex(ValueError,'selector_hidden exceeds frozen') as failure:
+                        compare(diagnostics)
+                    self.assertEqual(str(failure.exception),original)
+                    self.assertEqual(diagnostics,{})
+
     def test_actual_sampled_rows_reject_wrong_same_length_prompt_history_and_source(self):
         doc=dict(request=request('draft','mlx','bf16','native-bf16kv',True,False),draft={},adapter=None)
         prompt=[0]*20
