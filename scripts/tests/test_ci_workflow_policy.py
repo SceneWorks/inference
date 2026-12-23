@@ -349,7 +349,7 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                     "gemma4-verify-tiers-candle", "gemma4-verify-tiers-mlx",
                     "eng16-chained-denoise-mlx", "eng16-chained-denoise-cuda",
                     "dflash2-distill", "candle-tp2-proof", "glimmer-bridge-mlx", "glimmer-bridge-cuda", "glimmer-q8",
-                    "glimmer-quant-reference", "glimmer-training-reference", "glimmer-quant-native",
+                    "glimmer-quant-reference", "glimmer-training-reference", "glimmer-mlx-q8-retention", "glimmer-quant-native",
                     "glimmer-draft-reference", "glimmer-native-training",
                     "glimmer-adapter-reference", "glimmer-q8-diagnostic", "glimmer-draft-native", "glimmer-adapter-native"}
                 expected = "inference-real-weights-qwen21-primary-mac" if primary else "inference-real-weights-physical-host"
