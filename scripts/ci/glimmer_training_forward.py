@@ -2,11 +2,13 @@
 import os
 from pathlib import Path
 import shutil
+from contextlib import contextmanager
 
 from scripts.ci import glimmer_training_artifact as artifact, glimmer_training_rms as rms
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_quant_native as guard
 from scripts.ci import model_inference_proofs as native
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
+from scripts.ci.model_proof_resources import shared_owned_completion
 from scripts.media_campaign_supervisor import canonical, load_policy
 
 MODE = 'forward-diagnostic'
@@ -44,10 +46,70 @@ def preflight(out):
         raise ValueError('insufficient disk for private native traces')
 
 
+def _members():
+    return {f'{case}.{key}': n * 2 for case in CASES for key, n in elements(case).items()}
+
+
+def _discard(root, out, original):
+    trace = out / 'boundaries'
+    native.unlinked_path(trace, root)
+    if not os.path.samestat(out.stat(), original):
+        raise ValueError('training output replaced')
+    if not trace.exists():
+        return
+    # Only the enumerated files created by this run, including partial
+    # writes on a failed child. Never recurse or follow an unknown entry.
+    for name, size in _members().items():
+        path = trace / name
+        native.unlinked_path(path, root)
+        if path.exists():
+            if not path.is_file() or path.stat().st_nlink != 1 or path.stat().st_size > size:
+                raise ValueError('unsafe boundary cleanup')
+            path.unlink()
+    trace.rmdir()  # refuses any unexpected members
+
+
+@contextmanager
+def disposable(root, out):
+    """Own only this attempt's observation files, until both processes are gone."""
+    native.unlinked_path(out, root)
+    if out.name != 'training' or not out.is_dir() or any(out.iterdir()):
+        raise ValueError('expected fresh training output')
+    original = out.stat()
+    terminal = True
+
+    def run(argv, *args, **kwargs):
+        nonlocal terminal
+
+        def on_admission(_policy):
+            nonlocal terminal
+            # guarded resolves the command after the lease is granted.
+            # A refused teacher claim cannot leave an active reader.
+            terminal = False
+            return argv
+
+        try:
+            watch = guarded(on_admission, *args, **kwargs)
+        except BaseException as error:
+            terminal = terminal or shared_owned_completion(
+                {'owned_execution_completion': getattr(error, 'owned_completion', None)})
+            raise
+        terminal = shared_owned_completion(watch['device_claim'])
+        if not terminal:
+            raise ValueError('missing closed CUDA process tree')
+        return watch
+
+    try:
+        yield run
+    finally:
+        if terminal:
+            _discard(root, out, original)
+
+
 def inventory(out):
     trace = out / 'boundaries'
     native.unlinked_path(trace, out)
-    files = {f'{case}.{key}': n * 2 for case in CASES for key, n in elements(case).items()}
+    files = _members()
     if {p.name for p in trace.iterdir()} != files.keys():
         raise ValueError('unexpected forward trace members')
     hashes = {}
@@ -121,7 +183,7 @@ def check_controls(control, targets):
                 raise ValueError('same input control changed a matching operand')
 
 
-def teacher(doc, work, snapshot, result):
+def teacher(doc, work, snapshot, result, run):
     root = artifact.spec.ROOT
     out, ref = work / 'training', work / 'reference'
     hashes = inventory(out)
@@ -140,7 +202,7 @@ def teacher(doc, work, snapshot, result):
     # Native supervision has already verified root exit, process-tree
     # completion and lease release. This child must acquire its own lease.
     audit = native.owned_output(work / 'teacher-audit', work)
-    watch = guarded(argv, 'candle-cuda', policy, audit, env, label='teacher')
+    watch = run(argv, 'candle-cuda', policy, audit, env, label='teacher')
     guard.verify_supervision(doc, watch, argv)
     write(audit / 'supervision.json', watch)
     snapshots.verify_bf16_bytes(doc, snapshot)

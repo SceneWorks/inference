@@ -77,7 +77,10 @@ native input. Each pair counts differing elements in those two comparisons.
 Keys 0 through 52 denote embedding and decoder outputs. The final three
 keys denote normalization, BF16 projection and soft-capped logits.
 Only bounded counts, status, digests and 145 matrix ratios appear in
-`diagnostic.json`. It always carries `accepted=false`.
+`diagnostic.json`. It always carries `accepted=false`. After the last
+owned process tree exits, the controller removes its private boundary
+files even if verification fails. Missing process completion evidence
+prevents cleanup while a child could still be reading those files.
 
 MLX records changed BF16 outputs and input derivatives separately for
 the 32-lane block and head reductions and the 64- and 512-lane predictor

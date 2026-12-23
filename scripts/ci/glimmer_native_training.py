@@ -1,6 +1,7 @@
 """Manual native Glimmer training only. Receivers keep all raw draws, state and logs."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import asdict
 import hashlib
 import json
@@ -630,31 +631,33 @@ def execute(doc):
                GLIMMER_TRAINING_CONTEXT=json.dumps(context), GLIMMER_TRAINING_REFERENCE_DIR=str(reference))
     write(work/'policy.json', policy)
     argv = [str(binary),proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1']
-    phase('guarded-execution')
-    supervision = guarded(argv, backend, load_policy(work/'policy.json'), work, env, label='training')
-    phase('supervision')
-    guard.verify_supervision(doc, supervision, argv)
-    phase('execution')
-    output = '\n'.join((work / ('training.' + file)).read_text(encoding='utf-8') for file in ('stdout.log','stderr.log'))
-    executed = native.verify_execution(proof, output)
-    phase('inputs')
-    inputs = assess_inputs(proof, output)
-    phase('source-replay')
-    snapshots.verify_bf16_bytes(doc, snapshot)
-    if (digest(binary) != binary_sha or plan(request, source) != doc or
-            (doc['draw'] and digest(Path(context['executable'])) != context['executable_sha256'])):
-        raise ValueError('source, native executable or draw producer changed')
-    phase('result-replay')
-    result = child_result(doc, child, context, reference, expected)
-    phase('reader-binding')
-    verify_readers(doc, inputs, snapshot, reference, context['manifest'], child, result)
-    if request['mode'] == forward.MODE:
-        phase('teacher')
-        forward.teacher(doc, work, snapshot, result)
-        if (plan(request, source) != doc or artifact.verify_directory(
-                reference, rms.REFERENCE['source_sha'], rms.REFERENCE['run_id'],
-                rms.REFERENCE['run_attempt'], rms.REFERENCE['gpu']) != expected):
-            raise ValueError('teacher source or original reference changed')
+    scope = forward.disposable(root, child) if request['mode'] == forward.MODE else nullcontext(guarded)
+    with scope as run_child:
+        phase('guarded-execution')
+        supervision = run_child(argv, backend, load_policy(work/'policy.json'), work, env, label='training')
+        phase('supervision')
+        guard.verify_supervision(doc, supervision, argv)
+        phase('execution')
+        output = '\n'.join((work / ('training.' + file)).read_text(encoding='utf-8') for file in ('stdout.log','stderr.log'))
+        executed = native.verify_execution(proof, output)
+        phase('inputs')
+        inputs = assess_inputs(proof, output)
+        phase('source-replay')
+        snapshots.verify_bf16_bytes(doc, snapshot)
+        if (digest(binary) != binary_sha or plan(request, source) != doc or
+                (doc['draw'] and digest(Path(context['executable'])) != context['executable_sha256'])):
+            raise ValueError('source, native executable or draw producer changed')
+        phase('result-replay')
+        result = child_result(doc, child, context, reference, expected)
+        phase('reader-binding')
+        verify_readers(doc, inputs, snapshot, reference, context['manifest'], child, result)
+        if request['mode'] == forward.MODE:
+            phase('teacher')
+            forward.teacher(doc, work, snapshot, result, run_child)
+            if (plan(request, source) != doc or artifact.verify_directory(
+                    reference, rms.REFERENCE['source_sha'], rms.REFERENCE['run_id'],
+                    rms.REFERENCE['run_attempt'], rms.REFERENCE['gpu']) != expected):
+                raise ValueError('teacher source or original reference changed')
     phase('receipt')
     evidence = dict(supervision=supervision, inputs=inputs, execution=executed,
                     compiled=compiled, context=context, result=result)

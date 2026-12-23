@@ -57,6 +57,70 @@ class ForwardComparisonTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     forward.inventory(root)
 
+    def test_raw_boundaries_removed_after_both_guards_or_terminal_failure(self):
+        completed = dict(scope='supervisor-owned-windows-job', root_pid=17, root_returncode=0,
+                         waited_returncode=0, job_member_pids=[], owned_pids=[])
+        for mode in ('success','native-exit','teacher-exit','admission','verify','unknown'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                out = root/'training'
+                out.mkdir()
+                raw = out/'boundaries'/'sft.0'
+                def run(prepare, stage):
+                    if stage == 'teacher' and mode == 'admission':
+                        raise ValueError('preflight')
+                    self.assertEqual(prepare(None), [stage])
+                    if stage == 'native':
+                        raw.parent.mkdir()
+                        raw.write_bytes(b'partial')
+                        (out/'receipt.json').write_bytes(b'local claim')
+                    self.assertTrue(raw.exists())
+                    if mode == stage+'-exit' or mode == 'unknown':
+                        error = ValueError('exit')
+                        if mode != 'unknown':
+                            error.owned_completion = dict(completed, root_returncode=1, waited_returncode=1)
+                        raise error
+                    return dict(device_claim=dict(owned_execution_completion=completed))
+                def execute():
+                    with patch.object(forward, 'guarded', run), forward.disposable(root, out) as guard:
+                        guard(['native'], 'native')
+                        guard(['teacher'], 'teacher')
+                        self.assertTrue(raw.exists())
+                        if mode == 'verify':
+                            raise ValueError('verification failed')
+                if mode == 'success':
+                    execute()
+                else:
+                    with self.assertRaises(ValueError):
+                        execute()
+                self.assertEqual(raw.exists(), mode == 'unknown')
+                self.assertEqual((out/'receipt.json').read_bytes(), b'local claim')
+
+    def test_cleanup_refuses_linked_or_foreign_members(self):
+        for mode in ('directory','file','foreign'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                out = root/'training'
+                out.mkdir()
+                foreign = root/'other'
+                foreign.mkdir()
+                target = foreign/'sft.0'
+                target.write_bytes(b'unrelated')
+                trace = out/'boundaries'
+                with self.assertRaises((ValueError,OSError)):
+                    with forward.disposable(root, out):
+                        if mode == 'directory':
+                            trace.symlink_to(foreign, target_is_directory=True)
+                        else:
+                            trace.mkdir()
+                            if mode == 'file':
+                                (trace/'sft.0').symlink_to(target)
+                            else:
+                                (trace/'other').write_bytes(b'foreign')
+                self.assertEqual(target.read_bytes(), b'unrelated')
+                if mode == 'foreign':
+                    self.assertEqual((trace/'other').read_bytes(), b'foreign')
+
     def test_control_counts_and_identity_are_closed(self):
         targets, report = {}, {}
         for case, (_, _, key) in forward.CASES.items():
