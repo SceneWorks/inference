@@ -5182,7 +5182,8 @@ impl LlamaAttention {
         // GQA-shaped K/V go straight to the fused kernel (native GQA); Gemma-2's score soft-cap forces
         // the eager path. `sdpa_capped` dispatches on `softcap` + head dims.
         #[cfg(all(test, feature = "model-inference-proof"))]
-        if let Some(result) = glimmer_q8_equations::attention(&q, &k_all, &v_all, mask, layer_idx)? {
+        if let Some(result) = glimmer_q8_equations::attention(&q, &k_all, &v_all, mask, layer_idx)?
+        {
             return self.output(&result, x);
         }
         let out = sdpa_capped(&q, &k_all, &v_all, self.scale, self.softcap, mask)?;
