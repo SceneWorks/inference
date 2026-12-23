@@ -396,6 +396,28 @@ impl NativeProof {
         self.finish_child(runtime, generation)
     }
 
+    /// The independent-body diagnostic writes the usual draft-only matrices
+    /// into runner work storage. Its controller publishes only their hashes
+    /// and scalar comparisons, and it cannot be used as a qualification.
+    #[allow(dead_code)]
+    pub fn finish_draft_body(&self, runtime: Value, generation: Value) -> Result<()> {
+        require(
+            self.request["backend"] == "candle-cuda"
+                && self.request["selection"] == "glimmer-draft-native"
+                && self.request["build"] == "nvfp4"
+                && self.request["mode"] == "mixed-nvfp4kv"
+                && self.request["policy"] == "glimmer-draft-native-nvfp4-body-components-gpu1-v1"
+                && self.plan["nvfp4_draft_body_components"].is_object()
+                && self.plan.get("nvfp4_draft_parity").is_none()
+                && self.plan.get("nvfp4_draft_components").is_none()
+                && generation == json!({"accepted":false,"cases":["short","budget","window"]})
+                && self.inputs.borrow().is_empty()
+                && !self.rows.borrow().is_empty(),
+            "wrong nonqualifying NVFP4 draft body diagnostic",
+        )?;
+        self.finish_child(runtime, generation)
+    }
+
     fn finish_child(&self, runtime: Value, generation: Value) -> Result<()> {
         let receipt = json!({"schema":format!("{}-child-v1",self.request["selection"].as_str().ok_or("missing selection")?),
             "request":self.request,"source":self.plan["source"],"proof":self.plan["proof"],"model":self.plan["model"],

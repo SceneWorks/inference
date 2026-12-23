@@ -816,12 +816,28 @@ pub(super) fn run(selection: &str) {
             assert_eq!(req["layer_residency"], "resident");
             assert_eq!(req["offload_policy"], "resident");
         }
+        let body_diagnostic = proof.plan.get("nvfp4_draft_body_components").is_some();
         let components_diagnostic = proof.plan.get("nvfp4_draft_components").is_some();
         let parity_diagnostic =
             proof.plan.get("nvfp4_draft_parity").is_some() || components_diagnostic;
         assert!(!parity_diagnostic || !softmax_diagnostic(&proof));
+        assert!(!body_diagnostic || (!parity_diagnostic && !softmax_diagnostic(&proof)));
         #[cfg(not(feature = "model-inference-proof"))]
-        assert!(!parity_diagnostic);
+        assert!(!parity_diagnostic && !body_diagnostic);
+        if body_diagnostic {
+            assert_eq!(selection, "glimmer-draft-native");
+            assert_eq!(req["build"], "nvfp4");
+            assert_eq!(req["mode"], "mixed-nvfp4kv");
+            assert_eq!(
+                req["policy"],
+                "glimmer-draft-native-nvfp4-body-components-gpu1-v1"
+            );
+            assert!(proof.draft_path.is_some() && proof.adapter_path.is_none());
+            assert_eq!(
+                proof.plan["nvfp4_draft_body_components"],
+                json!({"mode":"mixed-nvfp4kv","cases":["short","budget","window"],"raw_bytes":64usize << 20})
+            );
+        }
         if parity_diagnostic {
             assert_eq!(selection, "glimmer-draft-native");
             assert_eq!(req["build"], "nvfp4");
@@ -923,7 +939,9 @@ pub(super) fn run(selection: &str) {
             b.glimmer.as_ref().unwrap().ensure_unchanged().unwrap();
             id
         });
-        let generation = if parity_diagnostic {
+        let generation = if body_diagnostic {
+            Some(json!({"accepted":false,"cases":["short","budget","window"]}))
+        } else if parity_diagnostic {
             #[cfg(feature = "model-inference-proof")]
             {
                 Some(parity::run(&proof, &provider))
@@ -974,7 +992,20 @@ pub(super) fn run(selection: &str) {
             }),
             "adapter_base_revision":adapter.map(|_|base.origin().revision())
         });
-        if parity_diagnostic {
+        if body_diagnostic {
+            provider
+                .block_draft
+                .as_ref()
+                .unwrap()
+                .glimmer
+                .as_ref()
+                .unwrap()
+                .ensure_unchanged()
+                .unwrap();
+            proof
+                .finish_draft_body(runtime, generation.unwrap())
+                .unwrap();
+        } else if parity_diagnostic {
             provider
                 .block_draft
                 .as_ref()
