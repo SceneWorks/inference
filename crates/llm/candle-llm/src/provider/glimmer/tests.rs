@@ -1233,7 +1233,8 @@ fn glimmer_packed_native_provider() {
     core_llm::template::with_template_clock(1788307200, || {
         let proof = quant_native::NativeProof::load("candle-cuda").unwrap();
         let w8a16_diagnostic = proof.request["policy"] == "glimmer-w8a16-components-gpu1-v3";
-        if w8a16_diagnostic {
+        let softmax_diagnostic = proof.request["policy"] == "glimmer-w8a16-softmax-gpu1-v2";
+        if w8a16_diagnostic || softmax_diagnostic {
             assert_eq!(
                 std::env::var("CANDLE_LLM_CUDA_STREAM").as_deref(),
                 Ok("own")
@@ -1301,7 +1302,6 @@ fn glimmer_packed_native_provider() {
             proof.request["policy"].as_str(),
             Some("glimmer-nvfp4-components-gpu0-v1" | "glimmer-nvfp4-components-gpu1-v1")
         );
-        let softmax_diagnostic = proof.request["policy"] == "glimmer-w8a16-softmax-gpu1-v1";
         let diagnostic =
             w4a8_diagnostic || nvfp4_diagnostic || w8a16_diagnostic || softmax_diagnostic;
         assert!(!diagnostic || cfg!(feature = "model-inference-proof"));
@@ -1322,8 +1322,8 @@ fn glimmer_packed_native_provider() {
             if w4a8_diagnostic && !matches!(case.name.as_str(), "short" | "image" | "tool") {
                 continue;
             }
-            if (softmax_diagnostic && !matches!(case.name.as_str(), "short" | "tool"))
-                || (w8a16_diagnostic && !matches!(case.name.as_str(), "short" | "window" | "tool"))
+            if ((softmax_diagnostic || w8a16_diagnostic)
+                && !matches!(case.name.as_str(), "short" | "window" | "tool"))
                 || (nvfp4_diagnostic && case.name != "schema")
             {
                 continue;
@@ -1349,7 +1349,7 @@ fn glimmer_packed_native_provider() {
             };
             #[cfg(feature = "model-inference-proof")]
             if softmax_diagnostic {
-                softmax::run(&proof.output, case, run);
+                softmax::run_w8a16(&proof.output, case, run);
                 continue;
             }
             #[cfg(feature = "model-inference-proof")]
@@ -1393,6 +1393,15 @@ fn glimmer_packed_native_provider() {
             "config_sha256":base.config_sha256(),"device":"candle-cuda","local_kv":"bf16","global_kv":global,
             "cuda_ordinal":gpu_id,"cuda_visibility":visibility,"host_required_bytes":estimate.host_required_bytes,"device_required_bytes":estimate.device_required_bytes.unwrap(),
             "activation":activation,"layer_residency":policy(layers.is_sequential()),"offload_policy":policy(vision.is_sequential())});
+        #[cfg(feature = "cuda")]
+        let runtime = if softmax_diagnostic {
+            let mut observed = runtime;
+            let cuda = model.device().as_cuda_device().unwrap();
+            observed["workspace_bytes"] = serde_json::json!(cuda.matmul_workspace_bytes());
+            observed
+        } else {
+            runtime
+        };
         if let Some(generation) = generation {
             proof.finish(runtime, generation).unwrap();
         } else {

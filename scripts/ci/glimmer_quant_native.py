@@ -236,7 +236,7 @@ def plan_for_source(request, source):
              'scripts/ci/model_proof_inputs.py', 'rust-toolchain.toml', 'Cargo.lock')
     controller = component_controller(request)
     if controller is not None:
-        paths += controller.SOURCES
+        paths += softmax.QUANT_SOURCES if controller is softmax else controller.SOURCES
     if 'materialization' in request:
         paths += (local_int4.SCRIPT,)
     extra = {}

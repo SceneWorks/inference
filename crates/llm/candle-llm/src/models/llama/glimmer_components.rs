@@ -38,6 +38,25 @@ struct Trace {
 
 thread_local! {
     static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
+    static PHYSICAL_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Reproduce the original masked ring geometry only inside the manual
+// W8A16 diagnostic. No verifier, rollback, or ordinary serving call enters it.
+pub(crate) fn with_physical_mask(forward: impl FnOnce()) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PHYSICAL_MASK.set(false);
+        }
+    }
+    assert!(!PHYSICAL_MASK.replace(true));
+    let _reset = Reset;
+    forward();
+}
+
+pub(crate) fn physical_mask() -> bool {
+    PHYSICAL_MASK.get()
 }
 
 pub(crate) fn run(output: &std::path::Path, name: &str, candidate: bool, forward: impl FnOnce()) {
