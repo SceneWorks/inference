@@ -203,7 +203,7 @@ pub struct StepOutput {
 
 /// All rows belong to one provisional verify: validate the complete span before
 /// writing any of it and recover the caller's original position on every error.
-fn with_provisional_rows<C: DecodeCache, T>(
+pub(crate) fn with_provisional_rows<C: DecodeCache, T>(
     cache: &mut C,
     n: usize,
     run: impl FnOnce(&mut C) -> Result<T>,

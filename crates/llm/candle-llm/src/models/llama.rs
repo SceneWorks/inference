@@ -87,6 +87,55 @@ use core_llm::glimmer::{
 /// One prefill tile and the longest rollback that a local KV backing admits.
 pub(crate) const GLIMMER_BLOCK: usize = candle_layers::attention::EAGER_ATTN_QUERY_CHUNK_SIZE;
 
+// Bounded non-prefill multirow StepRequests on a populated cache include
+// GraphRunner's eager verifier and accepted-prefix replay. Prompt tiles and
+// ordinary one-token steps keep their own entry points; an explicit padded or
+// vision mask is never a verifier. Preserve the cold and long forward routes.
+fn glimmer_verify_step(
+    architecture: Architecture,
+    cached: i32,
+    prefill: bool,
+    rows: usize,
+) -> bool {
+    architecture == Architecture::Glimmer
+        && cached > 0
+        && !prefill
+        && (2..=GLIMMER_BLOCK).contains(&rows)
+}
+
+// The cache returned by a local layer is the chronological retained suffix of
+// the provisional block. Even after ring wrap or a rejected prior block, only
+// W legal keys may influence the singleton products. Full/packed global layers
+// must still expose the whole prefix. Derive each row's absolute interval first
+// and translate into the retained view; fail if any legal predecessor was lost.
+fn glimmer_verify_keys(
+    base: usize,
+    rows: usize,
+    retained: usize,
+    row: usize,
+    window: Option<usize>,
+) -> Result<std::ops::Range<usize>> {
+    let end = base
+        .checked_add(rows)
+        .ok_or_else(|| Error::Msg("Glimmer verification position overflow".into()))?;
+    let first = end
+        .checked_sub(retained)
+        .ok_or_else(|| Error::Msg("invalid Glimmer retained cache extent".into()))?;
+    if row >= rows || window == Some(0) {
+        return Err(Error::Msg(
+            "invalid Glimmer verification query geometry".into(),
+        ));
+    }
+    let query_end = base + row + 1;
+    let query_first = window.map_or(0, |w| query_end.saturating_sub(w));
+    if query_first < first {
+        return Err(Error::Msg(
+            "Glimmer verification cache omitted legal predecessors".into(),
+        ));
+    }
+    Ok(query_first - first..query_end - first)
+}
+
 fn dense_tensor(
     w: &Weights,
     key: &str,
@@ -3395,9 +3444,10 @@ impl CausalLm {
                     formulation,
                     false,
                     false,
+                    false,
                 )?
             }
-            None => self.step_hidden_tapped(embeds, cache, Some((layers, keep)))?,
+            None => self.step_hidden_tapped(embeds, cache, Some((layers, keep)), false)?,
         };
         let taps = taps.ok_or_else(|| {
             Error::Msg("step_prefill_from_embeds_vision_tapped: missing tapped rows".into())
@@ -3419,7 +3469,7 @@ impl CausalLm {
         final_tile: bool,
     ) -> Result<(Option<Tensor>, Tensor)> {
         let _prefill = crate::primitives::prefill_scope(true);
-        let (h, taps) = self.step_hidden_tapped(embeds, cache, Some((layers, None)))?;
+        let (h, taps) = self.step_hidden_tapped(embeds, cache, Some((layers, None)), false)?;
         let taps = taps.ok_or_else(|| Error::Msg("missing target prefill taps".into()))?;
         let logits = final_tile
             .then(|| self.last_position_logits(&h))
@@ -3434,7 +3484,8 @@ impl CausalLm {
     /// The decoder stack over `embeds` at the cache's position (length + RoPE delta), in the
     /// cache's formulation: final hidden states `[b, s, hidden]` (pre-norm).
     fn step_hidden(&self, embeds: &Tensor, cache: &mut StepKvCache) -> Result<Tensor> {
-        self.step_hidden_tapped(embeds, cache, None).map(|(h, _)| h)
+        self.step_hidden_tapped(embeds, cache, None, false)
+            .map(|(h, _)| h)
     }
 
     fn step_hidden_tapped(
@@ -3442,6 +3493,7 @@ impl CausalLm {
         embeds: &Tensor,
         cache: &mut StepKvCache,
         taps: Option<(&[usize], Option<usize>)>,
+        glimmer_verify: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
         self.require_causal_capable("step_hidden")?;
         let s = embeds.dim(1)?;
@@ -3475,6 +3527,7 @@ impl CausalLm {
                 AttnFormulation::Gqa,
                 false,
                 true,
+                glimmer_verify,
             );
         }
         let offset = DecodeCache::len(cache) + cache.rope_delta();
@@ -3493,6 +3546,7 @@ impl CausalLm {
             formulation,
             false,
             false,
+            glimmer_verify,
         )
     }
 
@@ -3505,6 +3559,30 @@ impl CausalLm {
         request: StepRequest<'_>,
         taps: Option<(&[usize], Option<usize>)>,
     ) -> Result<StepOutput> {
+        let rows = request.len()?;
+        let glimmer_verify = glimmer_verify_step(
+            self.cfg.architecture,
+            DecodeCache::len(cache),
+            request.prefill,
+            rows,
+        );
+        if glimmer_verify {
+            // GraphRunner's eager path also enters here for Glimmer. Reserve the complete
+            // provisional span and restore the start if any layer/query/head fails.
+            return crate::decode::step::with_provisional_rows(cache, rows, |cache| {
+                self.forward_step_tapped_inner(cache, request, taps, true)
+            });
+        }
+        self.forward_step_tapped_inner(cache, request, taps, false)
+    }
+
+    fn forward_step_tapped_inner(
+        &self,
+        cache: &mut StepKvCache,
+        request: StepRequest<'_>,
+        taps: Option<(&[usize], Option<usize>)>,
+        glimmer_verify: bool,
+    ) -> Result<StepOutput> {
         if request.is_empty()? {
             return Err(Error::Msg(
                 "CausalLm::forward_step_tapped: empty token slice".into(),
@@ -3515,7 +3593,7 @@ impl CausalLm {
         let (b, s, _) = embeds.dims3()?;
         let _prefill = crate::primitives::prefill_scope(request.prefill);
         let want_taps = request.want_hidden.then_some(taps).flatten();
-        let (h, tapped) = self.step_hidden_tapped(&embeds, cache, want_taps)?;
+        let (h, tapped) = self.step_hidden_tapped(&embeds, cache, want_taps, glimmer_verify)?;
         let logits = match request.scope {
             LogitsScope::Last => {
                 let last_h = h.narrow(1, s - 1, 1)?.contiguous()?;
@@ -5100,6 +5178,7 @@ impl CausalLm {
             formulation,
             additive_gqa,
             indexed,
+            false,
         )
         .map(|(h, _)| h)
     }
@@ -5116,6 +5195,7 @@ impl CausalLm {
         formulation: AttnFormulation,
         additive_gqa: bool,
         indexed: bool,
+        glimmer_verify: bool,
     ) -> Result<(Tensor, Option<Tensor>)> {
         if self.cfg.architecture == Architecture::Glimmer {
             let expected = self.packed_glimmer_cache().map(|cfg| cfg.tier());
@@ -5153,10 +5233,32 @@ impl CausalLm {
             Ok::<_, Error>(Tensor::new(&[start], &self.device)?)
         })
         .transpose()?;
-        let step = match (indexed, &decode_start) {
-            (true, _) => StepAttention::Indexed,
-            (false, Some(start)) => StepAttention::Decode(start),
-            (false, None) => StepAttention::Reference,
+        let step = if glimmer_verify {
+            if self.cfg.architecture != Architecture::Glimmer
+                || indexed
+                || decode_start.is_some()
+                || crate::primitives::in_prefill()
+                || !matches!(
+                    stack_mask,
+                    StackMask::Uniform {
+                        mask: AttnMask::Causal,
+                        ..
+                    }
+                )
+            {
+                return Err(Error::Config(
+                    "Glimmer verification requires a host-position causal step".into(),
+                ));
+            }
+            let base = usize::try_from(cache.offset())
+                .map_err(|_| Error::Msg("negative Glimmer verification cache position".into()))?;
+            StepAttention::GlimmerVerify { base }
+        } else {
+            match (indexed, &decode_start) {
+                (true, _) => StepAttention::Indexed,
+                (false, Some(start)) => StepAttention::Decode(start),
+                (false, None) => StepAttention::Reference,
+            }
         };
         // Gemma 4's KV-sharing tail reads keys/values published **within one forward**. Upstream
         // keeps `shared_kv_states` alive across decode steps (they are the prefill's full-length
@@ -5786,6 +5888,14 @@ impl StepModel for CausalLm {
                 "CausalLm::forward_step: empty token slice".into(),
             ));
         }
+        if glimmer_verify_step(
+            self.cfg.architecture,
+            DecodeCache::len(cache),
+            request.prefill,
+            request.len()?,
+        ) {
+            return self.forward_step_tapped(cache, request, None);
+        }
         let ids = request.tokens.ids(&self.device)?;
         let (b, s) = ids.dims2()?;
         let _prefill = crate::primitives::prefill_scope(request.prefill);
@@ -6060,6 +6170,9 @@ enum StepAttention<'a> {
     /// model whose static caches stage device positions attend with one arithmetic on every
     /// cache, so the reference loop and the static path stay token-identical by construction.
     Decode(&'a Tensor),
+    /// Glimmer's causal multi-token verification uses the ordinary singleton
+    /// attention products for each query, with the block's starting cache position.
+    GlimmerVerify { base: usize },
 }
 
 impl LlamaLayer {
@@ -6846,6 +6959,55 @@ impl LlamaAttention {
         })
     }
 
+    fn attend_glimmer_dense(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        mask: AttnMask<'_>,
+        narrowing: MaskNarrowing,
+    ) -> Result<Tensor> {
+        let mut mask_buf = None;
+        let mask = self.layer_mask(mask, narrowing, q, k.dim(2)?, &mut mask_buf)?;
+        if let AttnMask::SlidingCausal { window } = mask {
+            // Rollback can discard already overwritten, masked ring rows.
+            // Attend the exact same legal suffix in each ordinary singleton
+            // and verifier row, regardless of physical retention.
+            let keys = k.dim(2)?;
+            let count = window.max(1) as usize;
+            if q.dim(2)? == 1 && !crate::primitives::in_prefill() && keys > count {
+                let start = keys - count;
+                let k = k.narrow(2, start, count)?;
+                let v = v.narrow(2, start, count)?;
+                return crate::primitives::attention::sdpa_gqa_f32(q, &k, &v, self.scale, mask);
+            }
+        }
+        crate::primitives::attention::sdpa_gqa_f32(q, k, v, self.scale, mask)
+    }
+
+    // Preserve the batched projections, cache packing/write, and layer output;
+    // only the shape-dependent FP32 attention contractions run per query. The
+    // same singleton kernel and cache interval as ordinary decode are essential
+    // for exact candidate selection and for the committed KV of later layers.
+    fn verify_glimmer_queries(
+        &self,
+        q: &Tensor,
+        base: usize,
+        retained: usize,
+        mut attend: impl FnMut(&Tensor, std::ops::Range<usize>) -> Result<Tensor>,
+    ) -> Result<Tensor> {
+        let rows = q.dim(2)?;
+        let window = self.sliding_window.map(|w| w.max(1) as usize);
+        let mut outputs = Vec::with_capacity(rows);
+        for row in 0..rows {
+            crate::decode::cancel::check_canceled()?;
+            let keys = glimmer_verify_keys(base, rows, retained, row, window)?;
+            let query = q.narrow(2, row, 1)?.contiguous()?;
+            outputs.push(attend(&query, keys)?);
+        }
+        Ok(Tensor::cat(&outputs, 2)?)
+    }
+
     /// Project the attended output `[b, heads, s, head_dim]` back to `[b, s, hidden]` through `o`. The
     /// shared back half of both attention paths.
     fn output(&self, x: &Tensor, attn: &Tensor) -> Result<Tensor> {
@@ -6948,18 +7110,35 @@ impl LlamaAttention {
                     {
                         // project() returned normalized NoPE keys and raw projected values.
                         let kv = cache.append_glimmer_global(state.layer_idx, &k, &v)?;
-                        let out = candle_layers::attention::AttentionOp::attend_llm_gqa_tiled(
-                            &q,
-                            self.num_kv_heads,
-                            kv.positions(),
-                            self.scale,
-                            mask,
-                            glimmer::int4::KV_TILE,
-                            |range| {
-                                crate::decode::cancel::check_canceled()?;
-                                Ok(kv.decode_tile(range)?)
-                            },
-                        )?;
+                        let attend = |query: &Tensor, keys| -> Result<Tensor> {
+                            Ok(candle_layers::attention::AttentionOp::attend_llm_gqa_tiled(
+                                query,
+                                self.num_kv_heads,
+                                keys,
+                                self.scale,
+                                mask,
+                                glimmer::int4::KV_TILE,
+                                |range| {
+                                    crate::decode::cancel::check_canceled()?;
+                                    Ok(kv.decode_tile(range)?)
+                                },
+                            )?)
+                        };
+                        let out = match state.step {
+                            StepAttention::GlimmerVerify { base } => {
+                                self.verify_glimmer_queries(
+                                    &q,
+                                    base,
+                                    kv.positions(),
+                                    |query, keys| {
+                                        // Packed global caches always start at absolute position
+                                        // zero. Each query sees exactly the ordinary final tile.
+                                        attend(query, keys.end)
+                                    },
+                                )?
+                            }
+                            _ => attend(&q, kv.positions())?,
+                        };
                         return self.output(x, &out);
                     }
                 }
@@ -6989,6 +7168,23 @@ impl LlamaAttention {
             )?;
             return self.output(x, &out);
         }
+        if let StepAttention::GlimmerVerify { base } = state.step {
+            if self.glimmer_gate.is_none() {
+                return Err(Error::Config(
+                    "verification layer is not Glimmer attention".into(),
+                ));
+            }
+            let out = self.verify_glimmer_queries(&q, base, k_all.dim(2)?, |query, keys| {
+                let k = k_all.narrow(2, keys.start, keys.len())?;
+                let v = v_all.narrow(2, keys.start, keys.len())?;
+                self.attend_glimmer_dense(query, &k, &v, mask, state.narrowing)
+            })?;
+            return self.output(x, &out);
+        }
+        if self.glimmer_gate.is_some() {
+            let out = self.attend_glimmer_dense(&q, &k_all, &v_all, mask, state.narrowing)?;
+            return self.output(x, &out);
+        }
         let mut mask_buf = None;
         let mask = self.layer_mask(mask, state.narrowing, &q, k_all.dim(2)?, &mut mask_buf)?;
         // [b, heads, s, head_dim]. Un-expanded where the formulation asks for it and the layer can
@@ -6997,9 +7193,6 @@ impl LlamaAttention {
         // additive mask joins the un-expanded path only on the opt-in `decode_logits_masked_gqa`
         // (a sliding layer's additive mask is `AdditiveSliding` here, so it never matches).
         let out = match (state.formulation.selector(), mask) {
-            _ if self.glimmer_gate.is_some() => {
-                crate::primitives::attention::sdpa_gqa_f32(&q, &k_all, &v_all, self.scale, mask)?
-            }
             (AttnFormulation::Gqa, AttnMask::Causal) if self.softcap.is_none() => {
                 sdpa_gqa_causal(&q, &k_all, &v_all, self.scale)?
             }
@@ -7380,6 +7573,9 @@ impl MlaAttention {
                     spec,
                 )?
             }
+            StepAttention::GlimmerVerify { .. } => {
+                return Err(Error::Config("Glimmer verification cannot use MLA".into()));
+            }
             StepAttention::Reference => {
                 let (k_all, v_all) = match state.cache.as_deref_mut() {
                     Some(cache) => cache.update(layer_idx, &k, &v)?,
@@ -7506,6 +7702,90 @@ mod training_precision_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn glimmer_verification_selects_only_causal_continuations() {
+        assert!(glimmer_verify_step(Architecture::Glimmer, 159, false, 4));
+        assert!(!glimmer_verify_step(Architecture::Glimmer, 159, false, 1));
+        assert!(!glimmer_verify_step(Architecture::Glimmer, 159, true, 4));
+        assert!(!glimmer_verify_step(Architecture::Llama, 159, false, 4));
+        assert!(!glimmer_verify_step(Architecture::Glimmer, 0, false, 4));
+        assert!(!glimmer_verify_step(
+            Architecture::Glimmer,
+            159,
+            false,
+            GLIMMER_BLOCK + 1
+        ));
+    }
+
+    #[test]
+    fn glimmer_verification_uses_each_global_prefix_and_final_tile() -> Result<()> {
+        let base = 2 * glimmer::int4::KV_TILE - 2;
+        let rows = 4;
+        for row in 0..rows {
+            assert_eq!(
+                glimmer_verify_keys(base, rows, base + rows, row, None)?,
+                0..base + row + 1,
+            );
+        }
+        assert!(glimmer_verify_keys(base, rows, base + rows - 1, 0, None).is_err());
+        assert!(glimmer_verify_keys(base, rows, base + rows, rows, None).is_err());
+        assert!(glimmer_verify_keys(usize::MAX, rows, rows, 0, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn glimmer_verification_local_ring_preserves_legal_rows_after_wrap_and_rejection() -> Result<()>
+    {
+        let window = glimmer::SLIDING_WINDOW;
+        let capacity = window - 1 + GLIMMER_BLOCK;
+        for base in [
+            0,
+            159,
+            window - 2,
+            window,
+            capacity - 2,
+            capacity + 10,
+            3 * capacity,
+        ] {
+            let rows = 4;
+            // Absolute physical first cursor before and after the provisional
+            // block, including a prior rejection which advanced the cursor.
+            for rejected in [0, 3, GLIMMER_BLOCK - 1] {
+                let first_before = (base + rejected).saturating_sub(capacity);
+                let end = base + rows;
+                let first_after = first_before.max(end.saturating_sub(capacity));
+                for row in 0..rows {
+                    let keys =
+                        glimmer_verify_keys(base, rows, end - first_after, row, Some(window))?;
+                    let absolute_end = base + row + 1;
+                    assert_eq!(
+                        first_after + keys.start,
+                        absolute_end.saturating_sub(window)
+                    );
+                    assert_eq!(first_after + keys.end, absolute_end);
+                }
+                // Keep the anchor alone and discard the remaining candidates.
+                // The physical first cursor stays advanced after rollback, but
+                // the next ordinary singleton and a fresh serial cache see the
+                // same W legal keys despite their different storage extents.
+                let committed = base + 1;
+                let next_end = committed + 1;
+                let retained_first = first_after.max(next_end.saturating_sub(capacity));
+                let fresh_first = next_end.saturating_sub(capacity);
+                let retained =
+                    glimmer_verify_keys(committed, 1, next_end - retained_first, 0, Some(window))?;
+                let fresh =
+                    glimmer_verify_keys(committed, 1, next_end - fresh_first, 0, Some(window))?;
+                assert_eq!(retained_first + retained.start, fresh_first + fresh.start);
+                assert_eq!(retained_first + retained.end, fresh_first + fresh.end);
+                assert_eq!(retained.len(), (next_end - retained_first).min(window));
+                assert_eq!(fresh.len(), (next_end - fresh_first).min(window));
+            }
+        }
+        assert!(glimmer_verify_keys(window, 4, window + 2, 0, Some(window)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn glimmer_opmath_query_scales_after_rms_rounding() -> Result<()> {
