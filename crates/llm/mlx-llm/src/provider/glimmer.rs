@@ -7,6 +7,17 @@ use mlx_rs::ops::indexing::TryIndexOp;
 use core_llm::adapter::glimmer::{verify_base, Base, Variant};
 use std::path::PathBuf;
 
+/// Keep the exact request renderer beside its expanded prompt for the
+/// prefix planner and policy identity, including on dated replay.
+pub(super) fn render<'a>(
+    req: &'a TextLlmRequest,
+    tokenizer: &core_llm::Tokenizer,
+) -> CoreResult<(g::Chat, g::Prompt<'a>)> {
+    let chat = g::Chat::for_request(req)?;
+    let prompt = chat.encode(req, tokenizer)?;
+    Ok((chat, prompt))
+}
+
 pub(crate) fn is_vision(name: &str) -> bool {
     [
         "model.vision_tower",
@@ -361,6 +372,34 @@ pub(super) fn request_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glimmer_serving_and_scoring_render_exact_schema_ids_after_the_clock_changes() {
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../../testdata/glimmer/chat_oracle.json"))
+                .unwrap();
+        let case = &fixtures["schema"];
+        let input = &case["inputs"];
+        let schema = &input["response_format"]["json_schema"]["schema"];
+        let date = input["current_date"].as_str().unwrap();
+        let user = input["messages"][0]["content"].as_str().unwrap();
+        let mut req = TextLlmRequest::new(vec![Message::user(user)], 64);
+        req.constraint = Some(core_llm::Constraint::JsonSchema(
+            core_llm::JsonSchema::compile(schema).unwrap(),
+        ));
+        req.policy_trace_context = Some(core_llm::PolicyTraceContext {
+            template: Some(core_llm::TemplateIdentity::official_glimmer(date).unwrap()),
+            ..Default::default()
+        });
+        let tokenizer = core_llm::Tokenizer::from_json(include_str!(
+            "../../../testdata/glimmer/tokenizer_subset.json"
+        ))
+        .unwrap();
+        let (chat, prompt) =
+            core_llm::template::with_template_clock(0, || render(&req, &tokenizer)).unwrap();
+        assert_eq!(chat.date(), date);
+        assert_eq!(serde_json::json!(prompt.ids), case["ids"]);
+    }
 
     #[test]
     fn glimmer_staged_load_propagates_prefill_cancellation_to_shards_and_verification() {

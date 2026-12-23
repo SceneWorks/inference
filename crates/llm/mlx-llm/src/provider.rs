@@ -5964,8 +5964,7 @@ impl LlamaProvider {
                 let (prompt_ids, opens_thinking, admitted_prompt, vision_ws, multimodal) =
                     if let Some(runtime) = &self.glimmer {
                         runtime.check_source()?;
-                        let p = core_llm::glimmer::Chat::for_request(req)?
-                            .encode(req, &self.tokenizer)?;
+                        let (_, p) = glimmer::render(req, &self.tokenizer)?;
                         stream = Some(core_llm::glimmer::ReplyStream::new(
                             &self.tokenizer,
                             req,
@@ -8089,15 +8088,12 @@ impl LlamaProvider {
             &vision_messages
         };
 
-        let chat = self
+        let (chat, glimmer_prompt) = self
             .glimmer
             .as_ref()
-            .map(|_| core_llm::glimmer::Chat::for_request(req))
-            .transpose()?;
-        let glimmer_prompt = chat
-            .as_ref()
-            .map(|chat| chat.encode(req, &self.tokenizer))
-            .transpose()?;
+            .map(|_| glimmer::render(req, &self.tokenizer))
+            .transpose()?
+            .unzip();
         let glimmer_media = glimmer_prompt
             .as_ref()
             .map_or(&[][..], |p| p.media.as_slice());

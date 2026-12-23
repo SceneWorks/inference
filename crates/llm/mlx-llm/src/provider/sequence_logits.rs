@@ -142,7 +142,7 @@ impl LlamaProvider {
         req.cancel.check()?;
         let _watch = crate::decode::cancel::watch_prefill(&req.cancel);
         runtime.check_source()?;
-        let prompt = g::Chat::for_request(req)?.encode(req, &self.tokenizer)?;
+        let (_, prompt) = glimmer::render(req, &self.tokenizer)?;
         let len = prompt.ids.len();
         let new = u32::try_from(continuation.len()).map_err(|_| {
             CoreError::InvalidRequest("Glimmer continuation length overflow".into())
