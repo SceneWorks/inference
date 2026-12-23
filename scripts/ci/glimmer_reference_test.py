@@ -1,14 +1,18 @@
 """Metadata-only tests. Neither the model script nor a tensor library is imported."""
+import ast
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
 
+from scripts import media_campaign_supervisor as supervisor
 from scripts.ci import glimmer_reference as controller
 from scripts.ci import glimmer_reference_artifact as artifact
 from scripts.ci import model_inference_proofs as proof
@@ -37,11 +41,66 @@ class GlimmerReference(unittest.TestCase):
                     proof.select((row,), selector, backend)
 
     def test_generation_refuses_implicit_source_or_changed_policy_before_execution(self):
-        for change in [dict(download_missing=1), dict(policy="unreviewed"), dict(source_sha="b"*40)]:
-            request = dict(selection="glimmer-reference", policy="glimmer-bf16-gpu0-v1",
+        for change in [dict(download_missing=1), dict(policy="glimmer-bf16-gpu0-v1"), dict(source_sha="b"*40)]:
+            request = dict(selection="glimmer-reference", policy="glimmer-bf16-gpu0-v2",
                            source_sha="a"*40, download_missing=True)
             with self.assertRaises(ValueError):
                 controller.plan("candle-cuda", {**request, **change}, "a"*40)
+
+    def test_bounded_host_tensor_load(self):
+        # Check storage lifetime without importing PyTorch or reading any model.
+        source = ast.parse((controller.ROOT / controller.SCRIPT).read_bytes())
+        loader, = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name == "checkpoint"]
+        storage, = [node for node in ast.walk(loader) if isinstance(node, ast.With)]
+        self.assertIn("backend='pread'", ast.unparse(storage.items[0].context_expr))
+        loop, = storage.body
+        self.assertEqual(ast.unparse(loop.body[-2]), "weights[name] = tensor.to(DEVICE, non_blocking=False)")
+        self.assertEqual(ast.unparse(loop.body[-1]), "del tensor")
+        shapes = json.loads((controller.ROOT / "crates/contracts/core-llm/src/glimmer/bf16.json").read_bytes())
+        self.assertEqual(max(math.prod(shape)*2 for dtype, shape in shapes.values()), 2689662976)
+
+    def test_preflight_rejects_insufficient_physical_headroom_before_creation(self):
+        gib = 1024**3
+        self.assertEqual(controller.POLICY["childFootprintCapBytes"], 96*gib)
+        self.assertEqual(controller.POLICY["hostFreeReserveBytes"], 8*gib)
+        self.assertEqual(controller.POLICY["childGpuCapBytes"], 80*gib)
+        self.assertEqual(controller.POLICY["gpuFreeReserveBytes"], 6*gib)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            controller.write(root / "policy.json", controller.POLICY)
+            policy = controller.load_policy(root / "policy.json")
+            probe = SimpleNamespace(host_admission=lambda: (104*gib - 1, None))
+            with patch.object(supervisor, "os", SimpleNamespace(name="nt")), \
+                    self.assertRaisesRegex(supervisor.SupervisionError, "preflight-memory") as failure:
+                supervisor.run_guarded(["metadata-only"], cwd=root, env={}, policy=policy,
+                                       stdout_path=root / "out", stderr_path=root / "err", probe=probe,
+                                       require_gpu_sample=False, retain_owned_completion=True)
+            self.assertFalse(failure.exception.owned_completion["creation_attempted"])
+            self.assertEqual(failure.exception.admission["hostEstimateBytes"], 96*gib)
+
+    def test_breach_diagnostics_do_not_supply_a_reference(self):
+        error = supervisor.SupervisionError("child-footprint", "owned tree exceeded child cap")
+        error.pid = 321
+        error.watchdog_child_footprint = {"windowsSample": {"jobPeakMemoryUsedBytes": controller.HOST_CAP + 1}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_ACTIONS="true", GITHUB_SHA="a"*40,
+                       RUNNER_TEMP=directory, GITHUB_RUN_ID="1234", GITHUB_RUN_ATTEMPT="1")
+            with patch.object(controller, "os", SimpleNamespace(name="nt", environ=env)), \
+                    patch.object(controller, "stage", return_value=root), \
+                    patch.object(controller, "offline_environment", return_value={}), \
+                    patch.object(controller, "guarded", side_effect=error), patch("builtins.print"), \
+                    self.assertRaisesRegex(supervisor.SupervisionError, "child-footprint"):
+                controller.run(dict(source=dict(revision="a"*40), model={}))
+            report = root / "glimmer-diagnostic-1234-1" / "unaccepted.json"
+            record = json.loads(report.read_bytes())
+            self.assertIs(record["accepted"], False)
+            self.assertEqual(record["watchdogChildFootprint"], error.watchdog_child_footprint)
+            self.assertEqual(report.with_suffix(".json.sha256").read_text().split()[0], controller.digest(report))
+            self.assertFalse((root / "glimmer-reference-1234-1" / "receipt.json").exists())
+            with patch.object(controller, "closure", return_value=({}, {})), \
+                    self.assertRaisesRegex(ValueError, "incomplete reference"):
+                artifact.verify_directory(report.parent, "a"*40, 1234, 1)
 
     def test_reuse_checks_guard_and_controller_changes_between_git_revisions(self):
         # Isolate the Git ancestry check. Keep the checkpoint constant and

@@ -14,14 +14,20 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci.model_inference_proofs import RUNNERS, repository_identity
 from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, shared_owned_completion
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
-from scripts.media_campaign_supervisor import canonical, load_policy, validate_admission
+from scripts.media_campaign_supervisor import (
+    SupervisionError, canonical, load_policy, validate_admission, write_unaccepted_record,
+)
 from scripts.release.ensure_model_snapshot import download_snapshot, ensure_snapshot, runner_cache_snapshot, runner_hub_cache
 
 GIB = 1024**3
 GPU0 = next(uuid for uuid, index in REGISTERED_CUDA_CARDS.items() if index == 0)
+# The Windows guard also charges peak Job commit. Budget possible device
+# backing, one source shard/header + tensor, then runtime/driver overhead.
+DEVICE_CAP = 80 * GIB
+HOST_CAP = DEVICE_CAP + 8 * GIB + 8 * GIB
 POLICY = dict(schemaVersion=1, backend="windows-cuda", cudaDeviceUuid=GPU0, deadlineSeconds=7200,
-              pollMillis=500, termGraceMillis=5000, hostFreeReserveBytes=8*GIB, childFootprintCapBytes=48*GIB,
-              gpuFreeReserveBytes=6*GIB, childGpuCapBytes=80*GIB, stdoutCapBytes=2**20,
+              pollMillis=500, termGraceMillis=5000, hostFreeReserveBytes=8*GIB, childFootprintCapBytes=HOST_CAP,
+              gpuFreeReserveBytes=6*GIB, childGpuCapBytes=DEVICE_CAP, stdoutCapBytes=2**20,
               stderrCapBytes=2**20, eventCapBytes=16*2**20)
 SCRIPT = "scripts/ci/glimmer_reference_model.py"
 DATA = "crates/llm/testdata/glimmer/"
@@ -62,7 +68,7 @@ def closure():
 
 
 def plan(backend, request, expected_sha):
-    required = dict(selection="glimmer-reference", policy="glimmer-bf16-gpu0-v1",
+    required = dict(selection="glimmer-reference", policy="glimmer-bf16-gpu0-v2",
                     source_sha=expected_sha, download_missing=True)
     if (backend != "candle-cuda" or canonical(request) != canonical(required)
             or os.environ.get("FLUX1_PAIR_TIER", "none") != "none"):
@@ -140,6 +146,16 @@ def run(document):
     command = [sys.executable, "-I", str(ROOT / SCRIPT), str(work / "plan.json"), str(snapshot), str(out)]
     try:
         supervision = guarded(command, "candle-cuda", policy, work, env, label="reference")
+    except SupervisionError as error:
+        # Keep refusals out of the oracle tree and preserve the original failure.
+        report = root / f"glimmer-diagnostic-{run_id}-{attempt}" / "unaccepted.json"
+        try:
+            write_unaccepted_record(report, kind="glimmer-reference", error=error,
+                                    coordinate=f"{document['source']['revision']}/{run_id}/{attempt}")
+            print(report.read_text(encoding="utf-8"), flush=True)
+        except OSError as failure:
+            error.add_note(f"Could not retain supervision diagnostics: {failure}")
+        raise
     finally:
         for path in work.glob("reference.*.log"):
             print(path.read_text(encoding="utf-8", errors="replace")[-8000:])
@@ -152,7 +168,8 @@ def run(document):
     write(out / "receipt.json", receipt)
     from scripts.ci.glimmer_reference_artifact import verify_directory
     verify_directory(out, receipt["source_sha"], run_id, attempt)
-    print(json.dumps(device, indent=2))
+    print(json.dumps(dict(device, guarded_host_peak_bytes=supervision["process"]["peak_host_bytes"],
+                          host_free_at_launch=supervision["process"]["host_free_at_launch"]), indent=2))
 
 
 if __name__ == "__main__":

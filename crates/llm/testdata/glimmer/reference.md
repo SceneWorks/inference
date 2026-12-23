@@ -76,7 +76,26 @@ state about 0.43 GiB, and a dense attention score tile at most 0.27 GiB
 output projection after decoder scratch is released. FP32 expands only the
 current linear's weights. These are estimates. The guard requires 80 GiB of
 GPU budget plus 6 GiB free reserve on physical GPU0. The owned Windows Job
-has a 48 GiB host cap, 8 GiB host reserve and 7,200 second deadline.
+has a 96 GiB host cap, 8 GiB host reserve and 7,200 second deadline.
+
+The Windows guard compares peak Job commit with the sum of each owned
+process's larger working-set or private-commit reading. The higher value
+controls admission during execution. [Run 51205397416](https://github.com/SceneWorks/inference/actions/runs/51205397416)
+exceeded the earlier 48 GiB cap before the first real-case log. The failed
+run preserved no counters to distinguish working set from commit.
+Version 2 budgets for possible device backing up to the 80 GiB device cap,
+8 GiB for checkpoint reads and 8 GiB for process and driver overhead.
+The [safetensors 0.8.0 pread backend](https://github.com/huggingface/safetensors/blob/v0.8.0/bindings/python/src/lib.rs)
+uses a temporary header mapping and reads one host tensor at a time. The
+largest shard (4.92 GiB) and largest tensor (2.51 GiB) together fit within
+8 GiB. A blocking CUDA
+copy finishes before the loader releases each tensor. The supervisor still
+requires 104 GiB of available host physical memory at launch and checks
+the free reserve during execution. These are estimates until a successful
+run measures the actual guarded peak. A supervisor rejection publishes only
+a separate `glimmer-diagnostic-*` record with `accepted=false`, admission
+and available watchdog counters. A failed run cannot supply an oracle.
+
 The receipt includes observed device identity, PyTorch allocation peaks,
 pass counts, supervised process results, lease release and actual source hashes.
 This is a correctness run on a shared host. It makes no isolated speed claim.
@@ -85,7 +104,7 @@ For the manual reference select backend `candle-cuda` and `flux1_pair=none`.
 Set `request` to the following object with the dispatched Git SHA.
 
 ```json
-{"selection":"glimmer-reference","source_sha":"<40 lowercase hex>","policy":"glimmer-bf16-gpu0-v1","download_missing":true}
+{"selection":"glimmer-reference","source_sha":"<40 lowercase hex>","policy":"glimmer-bf16-gpu0-v2","download_missing":true}
 ```
 
 A successful run publishes `glimmer-reference-<sha>-<run_id>-<attempt>`.
