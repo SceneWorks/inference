@@ -456,7 +456,11 @@ def child_result(doc, out, context, reference, expected):
                                          coordinate['run_attempt'], coordinate['gpu'], native=data)
     except ValueError as error:
         if data is not None:
-            report_rejection(error, reference, expected, data)
+            try:
+                report_rejection(error, reference, expected, data)
+            except Exception:
+                # Even a failed diagnostic write must preserve the verifier's rejection.
+                pass
         raise
     if report['receipt_sha256'] != expected or digest(reference/'manifest.json') != context['manifest']:
         raise ValueError('reference changed during native execution')

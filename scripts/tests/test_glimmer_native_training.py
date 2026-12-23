@@ -380,6 +380,10 @@ class NativeTrainingTests(unittest.TestCase):
             self.assertEqual(json.loads(reject(ValueError('sft.logits: max abs, RMSE, cosine distance private'))),
                              dict(first_failed_field=0,**stats))
             self.assertEqual(reject(ValueError('private child error')),'')
+            with patch.object(ctrl, 'report_rejection', side_effect=BrokenPipeError('private diagnostic')) as report:
+                primary = ValueError('sft.loss: scalar error private')
+                self.assertEqual(reject(primary), '')
+                report.assert_called_once_with(primary, ref, expected, observed)
             (ref/'bf16.f32le').write_bytes(observed)
             self.assertEqual(json.loads(reject(ValueError('sft.loss: scalar error private'))),
                              dict(first_failed_field=1,unavailable=True))
