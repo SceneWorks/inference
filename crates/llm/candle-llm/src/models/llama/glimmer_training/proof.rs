@@ -197,11 +197,13 @@ fn finish(mut t: Trainer, before: &str, rows: &mut Rows) {
 
 fn numerical(i: &Inputs) {
     {
-        let device = crate::select_device().unwrap();
+        let device = crate::device::select_glimmer_device().unwrap();
         assert!(device.is_cuda());
         super::super::glimmer_sigmoid::verify_vjp(&device).unwrap();
         super::super::glimmer_sigmoid::verify_unchanged(&device).unwrap();
         println!("Glimmer BF16 sigmoid saved-output VJP and unchanged arithmetic verified");
+        graph::verify_attention_witnesses(&device).unwrap();
+        println!("Glimmer training attention tile grouping, mask and BF16 adjoints verified");
     }
     let p = i.numerical();
     let mut rows = Rows::new();
