@@ -1195,6 +1195,19 @@ fn glimmer_official_metadata_refuses_generic_conversion() {
 }
 
 #[test]
+fn glimmer_opmath_draft_silu_rounds_once() -> Result<()> {
+    let gate = Tensor::new(&[0.75f32, -2.], &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let activated = DraftLayer::activate_gate(Some(core_llm::BlockDraftFamily::Glimmer), &gate)?;
+    assert_eq!(activated.dtype(), DType::BF16);
+    // Rounding each intermediate would give [0.51171875, -0.2392578125].
+    assert_eq!(
+        activated.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+        [0.5078125, -0.23828125]
+    );
+    Ok(())
+}
+
+#[test]
 fn glimmer_draft_graph_capture_refusal_keeps_eager_static_ring() {
     // Both append and block call the same selection gate. A ring remains
     // eligible for eager execution even when capture pools are unqualified.

@@ -58,6 +58,7 @@ use crate::primitives::moe::Gemma4MoeTrace;
 use crate::primitives::moe::{ExpertBank, Gemma4Moe, MoeRouting, SparseMoe, SwiGlu};
 use crate::primitives::nn::{
     embed, gelu, rms_norm, rms_norm_residual, rms_norm_unscaled, soft_cap, swiglu,
+    swiglu_round_once,
 };
 use crate::primitives::paged_kv_cache::ThroughputGather;
 use crate::primitives::projection::{
@@ -829,7 +830,6 @@ fn build_llama_layer(
     };
     let glimmer = cfg.architecture == Architecture::Glimmer;
     let norm_offset = cfg.architecture.norm_unit_offset();
-    let gemma = cfg.architecture.is_gemma();
     let norm_w = |key: String| -> Result<Tensor> {
         let t = req_compute(&key, layer_target)?;
         if glimmer {
@@ -1132,7 +1132,7 @@ fn build_llama_layer(
             glimmer_lora: Default::default(),
             gate_up,
             down: proj(lp("mlp.down_proj.weight"), Some(inter))?,
-            gelu: gemma,
+            architecture: cfg.architecture,
             upcast: upcast_projections,
         })
     };
@@ -1191,7 +1191,7 @@ fn build_llama_layer(
             glimmer_lora: Default::default(),
             gate_up,
             down,
-            gelu: false,
+            architecture: cfg.architecture,
             upcast: upcast_projections,
         })
     } else if let Some(g4_moe) = cfg.gemma4_moe().copied() {
@@ -6482,6 +6482,15 @@ impl QkvWeights {
     }
 }
 
+/// The publisher scales the already-rounded Q RMSNorm result. An affine
+/// directly on BF16 would first round the CUDA scalar from 3.87 to 3.875.
+fn glimmer_scale_query(normalized: &Tensor) -> Result<Tensor> {
+    Ok(normalized
+        .to_dtype(DType::F32)?
+        .affine(glimmer::QK_SCALE_FACTOR, 0.)?
+        .to_dtype(normalized.dtype())?)
+}
+
 struct LlamaAttention {
     glimmer_lora: glimmer_lora::Layer,
     qkv: QkvWeights,
@@ -6623,7 +6632,7 @@ impl LlamaAttention {
         };
 
         if self.glimmer_gate.is_some() {
-            q = rms_norm_unscaled(&q, self.eps)?.affine(core_llm::glimmer::QK_SCALE_FACTOR, 0.)?;
+            q = glimmer_scale_query(&rms_norm_unscaled(&q, self.eps)?)?;
             k = rms_norm_unscaled(&k, self.eps)?;
             if self.sliding_window.is_some() {
                 let rotate = |x: &Tensor| -> Result<Tensor> {
@@ -7292,7 +7301,7 @@ impl MlaAttention {
     }
 }
 
-/// A gated MLP: SwiGLU (`silu`) by default, or GeGLU (`gelu`, the Gemma activation) when `gelu`.
+/// The gate and up projections of a dense MLP.
 enum GateUp {
     Separate(Projection, Projection),
     Fused(Projection),
@@ -7314,17 +7323,28 @@ struct LlamaMlp {
     glimmer_lora: glimmer_lora::Layer,
     gate_up: GateUp,
     down: Projection,
-    gelu: bool,
+    architecture: Architecture,
     upcast: bool,
 }
 
 impl LlamaMlp {
+    fn gated(architecture: Architecture, gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+        if architecture == Architecture::Glimmer {
+            // F.silu evaluates in FP32, then rounds before the BF16 up product.
+            swiglu_round_once(gate, up)
+        } else if architecture.is_gemma() {
+            Ok((gelu(gate)? * up)?)
+        } else {
+            swiglu(gate, up)
+        }
+    }
+
     fn copy_to_device(&self, device: &Device) -> Result<Self> {
         Ok(Self {
             glimmer_lora: self.glimmer_lora.clone(),
             gate_up: self.gate_up.copy_to_device(device)?,
             down: self.down.copy_to_device(device)?,
-            gelu: self.gelu,
+            architecture: self.architecture,
             upcast: self.upcast,
         })
     }
@@ -7364,13 +7384,7 @@ impl LlamaMlp {
             .glimmer_lora
             .add(GlimmerProjection::MlpGateProj, x, g)?;
         let up = self.glimmer_lora.add(GlimmerProjection::MlpUpProj, x, up)?;
-        // SwiGLU is one fused launch on the fused path (sc-24137), bit-identical to `silu · up`;
-        // the Gemma GeGLU keeps its op chain.
-        let gated = if self.gelu {
-            (gelu(&g)? * up)?
-        } else {
-            swiglu(&g, &up)?
-        };
+        let gated = Self::gated(self.architecture, &g, &up)?;
         self.glimmer_lora.add(
             GlimmerProjection::MlpDownProj,
             &gated,
@@ -7395,6 +7409,34 @@ mod training_precision_tests;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn glimmer_opmath_query_scales_after_rms_rounding() -> Result<()> {
+        let normalized = Tensor::new(&[1.125f32, -3.25], &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let scaled = glimmer_scale_query(&normalized)?;
+        assert_eq!(scaled.dtype(), DType::BF16);
+        // Rounding the scalar first would instead give [4.375, -12.625].
+        assert_eq!(
+            scaled.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+            [4.34375, -12.5625]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn glimmer_opmath_silu_rounds_before_the_up_product() -> Result<()> {
+        let gate = Tensor::new(&[0.75f32, 1.5, -2.], &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let up = Tensor::new(&[0.625f32, 0.75, 0.625], &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let out = LlamaMlp::gated(Architecture::Glimmer, &gate, &up)?;
+        assert_eq!(out.dtype(), DType::BF16);
+        // The first product is 0.3203125 with BF16 exp/add/div and
+        // 0.318359375 if SiLU remains FP32 through the product.
+        assert_eq!(
+            out.to_dtype(DType::F32)?.to_vec1::<f32>()?,
+            [0.31640625, 0.921875, -0.1484375]
+        );
+        Ok(())
+    }
 
     #[cfg(feature = "cuda")]
     fn assert_moved_embedding_gather(
