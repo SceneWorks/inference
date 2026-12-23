@@ -1426,6 +1426,44 @@ mod tests {
         assert_eq!(derived_bytes(&[one], None).unwrap(), R);
     }
 
+    #[test]
+    fn glimmer_admission_prices_the_frozen_inventory_and_only_the_active_staged_layers() {
+        let config = serde_json::from_str(include_str!(
+            "../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let tensors = core_llm::glimmer::Config::parse(&config).unwrap().tensors();
+        let mut header = serde_json::Map::new();
+        let mut payload = 0;
+        for (key, (dtype, shape)) in tensors {
+            payload += 2 * shape.iter().product::<usize>() as u64;
+            header.insert(key, json!({"dtype":dtype, "shape":shape}));
+        }
+        assert_eq!(payload, 59_553_253_376);
+        let mut facts = SnapshotFacts {
+            config,
+            headers: vec![Value::Object(header)],
+            payload,
+            tokenizer_bytes: 0,
+            source_load_extra: 0,
+        };
+        let resident = facts.required(None).unwrap();
+        assert!(resident > payload + H && resident < 2 * payload);
+        facts.drop_vision_tensors().unwrap();
+        let text = facts.required(None).unwrap();
+        assert!(text < resident && text > facts.payload + H);
+        assert!(!facts.stores("model.vision_adapter.fc1.weight"));
+        assert!(!facts.stores("model.vision_projection.weight"));
+        assert!(!facts.stores("model.vision_tower.layers.0.attn.k_proj.weight"));
+        facts.keep_largest_decoder_layer_window(1).unwrap();
+        assert!(facts.stores("model.language_model.layers.0.self_attn.gate_proj.weight"));
+        assert!(!facts.stores("model.language_model.layers.1.self_attn.gate_proj.weight"));
+        assert!(facts.stores("model.language_model.embed_tokens.weight"));
+        assert!(facts.stores("lm_head.weight"));
+        let streamed = facts.required(None).unwrap();
+        assert!(streamed < text && streamed > facts.payload + H);
+    }
+
     /// A one-file snapshot with zeroed payloads for `tensors` (name, dtype, shape) under
     /// `config`; returns the directory and its payload bytes.
     fn snapshot(config: Value, tensors: &[(&str, &str, &[u64])]) -> (tempfile::TempDir, u64) {
