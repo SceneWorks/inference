@@ -5,6 +5,35 @@ use crate::{from_ggml_block_tensor, Projection, Q8RowEmbedding, QuantizedLinear}
 use candle_core::{quantized::QMatMul, DType, Device, Tensor};
 use core_llm::{adapter::glimmer::Variant, glimmer::q8::Matrix};
 
+mod weight_only;
+
+/// Explicit activation contract. Both modes import the same stored Q8_0 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Execution {
+    W8A8,
+    W8A16,
+}
+
+impl Execution {
+    /// Resolve the selected kernels on the execution device before weight allocation.
+    pub fn require(self, device: &Device) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Device::Cuda(dev) = device {
+            return match self {
+                Self::W8A8 => candle_core::quantized::cuda::require_q8_0_kernels(dev)
+                    .map_err(|e| Error::Unsupported(e.to_string())),
+                Self::W8A16 => weight_only::require(dev),
+            };
+        }
+        Err(Error::Unsupported(format!(
+            "Glimmer {self:?} requires CUDA, got {:?}",
+            device.location()
+        )))
+    }
+}
+
+pub use weight_only::{W8A16_AUX_BYTES, W8A16_WORKSPACE_BYTES};
+
 pub enum Weight {
     Projection(Projection),
     Embedding(Q8RowEmbedding),
@@ -44,13 +73,10 @@ fn bind(
     bias: Option<Tensor>,
     device: &Device,
 ) -> Result<Weight> {
-    if blocks.dtype() != DType::U8
-        || blocks.dims() != [rows, cols / 32, 34]
-        || !blocks.device().is_cpu()
-        || !blocks.is_contiguous()
-        || bias
-            .as_ref()
-            .is_some_and(|b| b.dtype() != DType::BF16 || b.dims() != [rows])
+    validate_blocks(stem, (rows, cols), blocks)?;
+    if bias
+        .as_ref()
+        .is_some_and(|b| b.dtype() != DType::BF16 || b.dims() != [rows])
     {
         return Err(Error::Config(format!(
             "invalid Glimmer Q8 operands for {stem}"
@@ -78,11 +104,29 @@ fn bind(
     })))
 }
 
-/// The provider binds bias separately, just as it does for the other
-/// native projections. Quantize the input with MMVQ/MMQ and retain F32
-/// through the vision bias addition before the one BF16 rounding.
+fn validate_blocks(stem: &str, (rows, cols): (usize, usize), blocks: &Tensor) -> Result<()> {
+    if blocks.dtype() != DType::U8
+        || !cols.is_multiple_of(32)
+        || blocks.dims() != [rows, cols / 32, 34]
+        || !blocks.device().is_cpu()
+        || !blocks.is_contiguous()
+    {
+        return Err(Error::Config(format!(
+            "invalid Glimmer Q8 blocks for {stem}"
+        )));
+    }
+    Ok(())
+}
+
+enum Binding {
+    W8A8(Weight),
+    W8A16(Box<weight_only::Linear>),
+}
+
+/// Bias stays separate. W8A8 uses MMVQ/MMQ and W8A16 keeps the original
+/// BF16 activations through an exact widening to FP32.
 pub struct Packed {
-    weight: Weight,
+    weight: Binding,
     dims: (usize, usize),
     bytes: u64,
     device: Device,
@@ -91,20 +135,40 @@ pub struct Packed {
 
 impl Packed {
     pub fn load(matrix: &Matrix, blocks: &Tensor, device: &Device) -> Result<Self> {
+        Self::load_with_execution(matrix, blocks, device, Execution::W8A8)
+    }
+
+    pub fn load_with_execution(
+        matrix: &Matrix,
+        blocks: &Tensor,
+        device: &Device,
+        execution: Execution,
+    ) -> Result<Self> {
         if matrix.variant() != Variant::CandleQ8 || !device.is_cuda() {
             return Err(Error::Unsupported("Glimmer requires CUDA Q8_0".into()));
         }
-        Ok(Self {
-            weight: bind(
+        let weight = match execution {
+            Execution::W8A8 => Binding::W8A8(bind(
                 matrix.name(),
                 matrix.dims(),
                 matrix.embedding(),
                 blocks,
                 None,
                 device,
-            )?,
+            )?),
+            Execution::W8A16 => {
+                Binding::W8A16(Box::new(weight_only::Linear::load(matrix, blocks, device)?))
+            }
+        };
+        Ok(Self {
+            weight,
             dims: matrix.dims(),
-            bytes: matrix.packed_bytes(),
+            bytes: matrix.packed_bytes()
+                + if execution == Execution::W8A16 {
+                    W8A16_AUX_BYTES
+                } else {
+                    0
+                },
             device: device.clone(),
             biased: matrix.biased(),
         })
@@ -113,9 +177,6 @@ impl Packed {
 
 impl candle_nn::linear::NativeLinearWeight for Packed {
     fn forward(&self, x: &Tensor, bias: Option<&Tensor>) -> candle_core::Result<Tensor> {
-        let Weight::Projection(projection) = &self.weight else {
-            candle_core::bail!("Glimmer embedding does not implement a projection")
-        };
         if x.dtype() != DType::BF16
             || !x.device().same_device(&self.device)
             || self.biased != bias.is_some()
@@ -123,6 +184,13 @@ impl candle_nn::linear::NativeLinearWeight for Packed {
         {
             candle_core::bail!("invalid Glimmer Q8 operand")
         }
+        let projection = match &self.weight {
+            Binding::W8A8(Weight::Projection(projection)) => projection,
+            Binding::W8A8(Weight::Embedding(_)) => {
+                candle_core::bail!("Glimmer embedding does not implement a projection")
+            }
+            Binding::W8A16(linear) => return linear.forward(x),
+        };
         let x = x.contiguous()?;
         let y = projection
             .forward(&if bias.is_some() {
@@ -140,11 +208,11 @@ impl candle_nn::linear::NativeLinearWeight for Packed {
     }
 
     fn supports_embedding_lookup(&self) -> bool {
-        matches!(self.weight, Weight::Embedding(_))
+        matches!(self.weight, Binding::W8A8(Weight::Embedding(_)))
     }
 
     fn embedding_lookup(&self, ids: &Tensor, dtype: DType) -> candle_core::Result<Tensor> {
-        let Weight::Embedding(table) = &self.weight else {
+        let Binding::W8A8(Weight::Embedding(table)) = &self.weight else {
             candle_core::bail!("Glimmer Q8 projection cannot embed")
         };
         if dtype != DType::BF16 {
@@ -163,7 +231,10 @@ impl candle_nn::linear::NativeLinearWeight for Packed {
         self.biased.then_some(DType::BF16)
     }
     fn format_id(&self) -> &'static str {
-        "glimmer-q8-0"
+        match &self.weight {
+            Binding::W8A8(_) => "glimmer-q8-0",
+            Binding::W8A16(_) => "glimmer-q8-0-w8a16",
+        }
     }
     fn resident_bytes(&self) -> u64 {
         self.bytes
