@@ -11,7 +11,6 @@ import math
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
-import shutil
 import subprocess
 import struct
 import sys
@@ -945,6 +944,7 @@ def execute(kind,document):
             env['RUSTC_WRAPPER']='';env['CANDLE_LLM_CUDA_STREAM']='own';env.pop('CANDLE_LLM_DEVICE',None)
         metadata_policy=metadata_policy_payload(policy)
         write(work/'metadata-policy.json',metadata_policy)
+        quant_native.prepare_event_streams(work)
         discovery_argv=native.command(proof,True)
         discovery=asdict(run_guarded(discovery_argv,cwd=ROOT,env=dict(env,CUDA_VISIBLE_DEVICES=''),policy=load_policy(work/'metadata-policy.json'),
                          stdout_path=out/'discovery.stdout.log',stderr_path=out/'discovery.stderr.log',event_path=work/'discovery.events.jsonl',
@@ -970,8 +970,7 @@ def execute(kind,document):
         argv=[compiled['executable'],proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1']
         supervision=guarded(argv,backend,load_policy(work/'policy.json'),work,env,label='body')
         quant_native.verify_supervision(document,supervision,argv)
-        for name in ('body.stdout.log','body.stderr.log','body.events.jsonl','discovery.events.jsonl'):
-            shutil.copyfile(work/name,out/name)
+        quant_native.copy_native_logs(work,out,policy)
         text=(out/'body.stdout.log').read_text(encoding='utf-8')+'\n'+(out/'body.stderr.log').read_text(encoding='utf-8')
         execution=native.verify_execution(proof,text)
         inputs=assess_inputs(proof,text)
@@ -996,10 +995,7 @@ def execute(kind,document):
             write_unaccepted_record(diagnostic,kind=prefix,coordinate=f'{source}/{run}/{attempt}',error=error)
         else:
             write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__))
-        for folder,names in ((work,('body.stdout.log','body.stderr.log','body.events.jsonl')),(out,('discovery.stdout.log','discovery.stderr.log'))):
-            for name in names:
-                if (folder/name).is_file():
-                    shutil.copyfile(folder/name,diagnostic.parent/name)
+        quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
         raise
 
 
@@ -1016,6 +1012,7 @@ def verify_directory(kind,out,document,roots,run,attempt):
             or receipt['body_argv']!=argv or not re.fullmatch('[0-9a-f]{64}',receipt['executable_sha256'])
             or receipt['toolchain']['declaration_sha256']!=document['native_files']['rust-toolchain.toml']):
         raise ValueError('native proof did not run exact compiled test/source/feature set')
+    quant_native.verify_event_streams(out,document['policy'])
     quant_native.verify_process(receipt['discovery'],metadata_policy_payload(document['policy']))
     quant_native.verify_supervision(document,receipt['supervision'],argv)
     text=(out/'body.stdout.log').read_text(encoding='utf-8')+'\n'+(out/'body.stderr.log').read_text(encoding='utf-8')

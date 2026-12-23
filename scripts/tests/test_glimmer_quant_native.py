@@ -205,6 +205,79 @@ class NativeQuantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(value)
 
+    def test_silent_discovery_and_body_keep_empty_observer_streams(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, out = Path(tmp) / 'work', Path(tmp) / 'out'
+            work.mkdir()
+            out.mkdir()
+            ctrl.prepare_event_streams(work)
+            # Cargo discovery and libtest can both write only their standard logs.
+            for name in ('body.stdout.log', 'body.stderr.log'):
+                (work / name).write_bytes(b'standard output')
+            ctrl.copy_native_logs(work, out, ctrl.MLX_POLICY)
+            ctrl.verify_event_streams(out, ctrl.MLX_POLICY)
+            for name in ('discovery.events.jsonl', 'body.events.jsonl'):
+                self.assertEqual((out / name).read_bytes(), b'')
+                self.assertEqual(ctrl.digest(out / name), hashlib.sha256(b'').hexdigest())
+                (out / name).unlink()
+                with self.assertRaises(ValueError):
+                    ctrl.verify_event_streams(out, ctrl.MLX_POLICY)
+                (out / name).touch()
+
+    def test_real_observer_bytes_survive_copy_with_caps_and_exclusive_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, out = Path(tmp) / 'work', Path(tmp) / 'out'
+            work.mkdir()
+            out.mkdir()
+            ctrl.prepare_event_streams(work)
+            for name in ('body.stdout.log', 'body.stderr.log'):
+                (work / name).touch()
+            stream = b'{"progress":1}\n'
+            (work / 'body.events.jsonl').write_bytes(stream)
+            with self.assertRaises(FileExistsError):
+                ctrl.prepare_event_streams(work)
+            policy = dict(ctrl.MLX_POLICY, eventCapBytes=len(stream))
+            ctrl.copy_native_logs(work, out, policy)
+            self.assertEqual((out / 'body.events.jsonl').read_bytes(), stream)
+            ctrl.verify_event_streams(out, policy)
+            for name in ctrl.EVENT_STREAMS:
+                (out / name).write_bytes(stream + b'X')
+                with self.assertRaises(ValueError):
+                    ctrl.verify_event_streams(out, policy)
+                (out / name).write_bytes(stream)
+            (work / 'discovery.events.jsonl').unlink()
+            with self.assertRaises(ValueError):
+                ctrl.verify_event_streams(work, policy)
+
+    def test_diagnostics_skip_invalid_streams_and_retain_unaccepted_record(self):
+        for mutation in ('oversized', 'hardlink', 'symlink'):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as tmp:
+                work, out, diagnostic = [Path(tmp) / name for name in ('work', 'out', 'diagnostic')]
+                for folder in (work, out, diagnostic):
+                    folder.mkdir()
+                (diagnostic / 'unaccepted.json').write_bytes(b'{"accepted":false}')
+                foreign = Path(tmp) / 'unrelated'
+                foreign.write_bytes(b'private')
+                for path in (work / 'body.events.jsonl', work / 'body.stdout.log', out / 'discovery.stderr.log'):
+                    if mutation == 'oversized':
+                        path.write_bytes(b'X' * 9)
+                    elif mutation == 'hardlink':
+                        path.hardlink_to(foreign)
+                    else:
+                        try:
+                            path.symlink_to(foreign)
+                        except OSError as error:
+                            self.skipTest(f'host cannot create symlinks: {error}')
+                (work / 'discovery.events.jsonl').write_bytes(b'{"n":1}\n')
+                (work / 'body.stderr.log').write_bytes(b'error')
+                policy = dict(stdoutCapBytes=8, stderrCapBytes=8, eventCapBytes=8)
+                with self.assertRaises(ValueError):
+                    ctrl.verify_event_streams(work, policy)
+                ctrl.copy_diagnostics(work, out, diagnostic, policy)
+                self.assertEqual({p.name:p.read_bytes() for p in diagnostic.iterdir()}, {
+                    'unaccepted.json': b'{"accepted":false}', 'body.stderr.log': b'error',
+                    'discovery.events.jsonl': b'{"n":1}\n'})
+
     def test_supervision_and_cross_gpu_receipts_refused(self):
         doc=self.document(dict(self.request,backend='candle-cuda',policy='glimmer-quant-native-gpu1-v1',build='int4',mode='w4a16-bf16kv'))
         policy=doc['policy']; uuid=policy['cudaDeviceUuid']

@@ -10,7 +10,7 @@ import math
 import os
 from pathlib import Path, PureWindowsPath, PurePosixPath
 import re
-import shutil
+import stat
 import subprocess
 import sys
 import zipfile
@@ -354,6 +354,63 @@ def verify_loaded_shards(document, assessment, snapshot):
         raise ValueError('native tokenizer or configuration reader does not bind the selected source')
 
 
+EVENT_STREAMS = ('discovery.events.jsonl', 'body.events.jsonl')
+
+
+def prepare_event_streams(work):
+    # run_guarded caps child observer output, but never writes it. Discovery
+    # and libtest can both complete without emitting any observer events.
+    # Own the empty streams before launch, separate from supervisor samples.
+    for name in EVENT_STREAMS:
+        (work / name).touch(exist_ok=False)
+
+
+def native_log_stat(path, policy):
+    cap = {'stdout.log': 'stdoutCapBytes', 'stderr.log': 'stderrCapBytes',
+           'events.jsonl': 'eventCapBytes'}[path.name.split('.', 1)[1]]
+    if native.linked(path.parent) or native.linked(path) or not path.is_file():
+        raise ValueError('missing or linked native log')
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > policy[cap]:
+        raise ValueError('non-regular, shared or oversized native log')
+    return info
+
+
+def verify_event_streams(folder, policy):
+    for name in EVENT_STREAMS:
+        native_log_stat(folder / name, policy)
+
+
+def copy_native_log(path, destination, policy):
+    info = native_log_stat(path, policy)
+    with path.open('rb') as stream:
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+            raise ValueError('native log replaced before copy')
+        data = stream.read(info.st_size + 1)
+    if len(data) != info.st_size or native.linked(destination):
+        raise ValueError('native log changed or destination linked')
+    with (destination / path.name).open('xb') as target:
+        target.write(data)
+
+
+def copy_native_logs(work, out, policy):
+    for name in ('body.stdout.log', 'body.stderr.log', *EVENT_STREAMS):
+        copy_native_log(work / name, out, policy)
+
+
+def copy_diagnostics(work, out, destination, policy):
+    # Never publish a file rejected by the successful evidence path. Keep
+    # the original failure and its unaccepted record even if a log is unsafe.
+    for folder, names in ((work, ('body.stdout.log', 'body.stderr.log', *EVENT_STREAMS)),
+                          (out, ('discovery.stdout.log', 'discovery.stderr.log'))):
+        for name in names:
+            try:
+                copy_native_log(folder / name, destination, policy)
+            except (OSError, ValueError):
+                continue
+
+
 def execute(document):
     request, proof, policy = document['request'], document['proof'], document['policy']
     backend, source = request['backend'], request['source_sha']
@@ -388,6 +445,7 @@ def execute(document):
             env.pop('CANDLE_LLM_DEVICE', None)
         metadata_policy = metadata_policy_payload(policy)
         write(work / 'metadata-policy.json', metadata_policy)
+        prepare_event_streams(work)
         discovery_argv = native.command(proof, True)
         discovery = run_guarded(discovery_argv, cwd=ROOT, env=dict(env, CUDA_VISIBLE_DEVICES=''),
                                 policy=load_policy(work / 'metadata-policy.json'), stdout_path=out / 'discovery.stdout.log',
@@ -412,8 +470,7 @@ def execute(document):
         argv = [compiled['executable'], proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1']
         supervision = guarded(argv, backend, load_policy(work / 'policy.json'), work, env, label='body')
         verify_supervision(document, supervision, argv)
-        for name in ('body.stdout.log', 'body.stderr.log', 'body.events.jsonl', 'discovery.events.jsonl'):
-            shutil.copyfile(work / name, out / name)
+        copy_native_logs(work, out, policy)
         text = (out / 'body.stdout.log').read_text(encoding='utf-8') + '\n' + (out / 'body.stderr.log').read_text(encoding='utf-8')
         execution = native.verify_execution(proof, text)
         input_assessment = assess_inputs(proof, text)
@@ -441,11 +498,7 @@ def execute(document):
             write_unaccepted_record(error_path, kind=SELECTION, coordinate=f'{source}/{run}/{attempt}', error=error)
         else:
             write(error_path, dict(accepted=False, source_sha=source, run_id=run, run_attempt=attempt, kind=SELECTION, failure=type(error).__name__))
-        for folder, names in [(work, ('body.stdout.log', 'body.stderr.log', 'body.events.jsonl')),
-                              (out, ('discovery.stdout.log', 'discovery.stderr.log'))]:
-            for name in names:
-                if (folder / name).is_file():
-                    shutil.copyfile(folder / name, error_path.parent / name)
+        copy_diagnostics(work, out, error_path.parent, policy)
         raise
 
 
@@ -477,6 +530,7 @@ def verify_directory(out, document, quant_root, bf16_root, run, attempt):
         raise ValueError('native proof compiled target differs')
     if receipt['body_argv'] != [discovery['executable'], proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1']:
         raise ValueError('native body is not the selected discovered test')
+    verify_event_streams(out, document['policy'])
     verify_process(receipt['discovery'], metadata_policy_payload(document['policy']))
     verify_supervision(document, receipt['supervision'], receipt['body_argv'])
     text = (out / 'body.stdout.log').read_text(encoding='utf-8') + '\n' + (out / 'body.stderr.log').read_text(encoding='utf-8')
