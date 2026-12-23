@@ -1964,6 +1964,12 @@ def check(root: Path = ROOT) -> list[str]:
     spec.loader.exec_module(module)
     try:
         rows = module.load_registry(registry)
+        # The Glimmer packed provider has a separate explicit manual route.
+        # Include its exact source declarations in ignored-body coverage only;
+        # the generic runner never receives these independently selected rows.
+        if (root / 'scripts/ci/glimmer-quant-native-proofs.json').is_file():
+            from scripts.ci.glimmer_quant_native import registry as glimmer_quant_native_registry
+            rows.extend(glimmer_quant_native_registry(root))
     except (ValueError, OSError) as error:
         return [str(error)]
     legacy_path = root / 'scripts/ci/ios-selected-captures.json'
