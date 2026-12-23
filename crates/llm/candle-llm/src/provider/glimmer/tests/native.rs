@@ -206,6 +206,121 @@ fn glimmer_mixed_batch_unavailable_requires_the_resolved_candle_reason_and_off_s
     assert!(plain_reason(&actual, &off, &reason).is_none());
 }
 
+fn check_stream(out: &TextLlmOutput, stream: &[CoreEvent]) {
+    assert!(
+        matches!(stream.last(), Some(CoreEvent::Done { usage, finish_reason: CoreFinish::Stop }) if *usage == out.usage)
+    );
+    let mut channels = [String::new(), String::new(), String::new()];
+    for (i, event) in stream[..stream.len() - 1].iter().enumerate() {
+        let CoreEvent::Token {
+            channel,
+            text,
+            index,
+            ..
+        } = event
+        else {
+            panic!("premature Done")
+        };
+        assert_eq!(i, *index);
+        channels[match channel {
+            Channel::Content => 0,
+            Channel::Thinking => 1,
+            Channel::Commentary => 2,
+        }]
+        .push_str(text);
+    }
+    assert_eq!(channels[0], out.text);
+    assert_eq!(channels[1], out.thinking.as_deref().unwrap_or_default());
+    assert_eq!(channels[2], out.commentary.as_deref().unwrap_or_default());
+    assert_eq!(out.finish_reason, Some(CoreFinish::Stop));
+    assert!(!out.text.trim().is_empty() && !out.assistant_messages.is_empty());
+}
+
+/// Keep the same lane order, padding and reductions when testing whether
+/// adding the explicit single changes any Off lane. Across B=3 and B=1
+/// even greedy CUDA reductions can flip a near-tie (decode/batch.rs).
+/// Glimmer always reasons and applies the schema only to the final answer.
+fn check_off_lane(
+    mixed: (&TextLlmOutput, &[CoreEvent]),
+    plain: (&TextLlmOutput, &[CoreEvent]),
+    single: &TextLlmOutput,
+) {
+    assert_eq!(mixed, plain, "matched Off wave changed");
+    let out = mixed.0;
+    assert_eq!(out.usage.prompt_tokens, single.usage.prompt_tokens);
+    assert_eq!(out.commentary, single.commentary);
+    assert_eq!(out.tool_calls, single.tool_calls);
+    assert!(out.usage.generated_tokens > 1 && single.usage.generated_tokens > 1);
+    // The schema permits insignificant whitespace across batch sizes.
+    for answer in [&out.text, &single.text] {
+        assert_eq!(
+            serde_json::from_str::<Value>(answer).unwrap(),
+            json!({"value":"OK"})
+        );
+    }
+}
+
+#[test]
+fn glimmer_mixed_batch_compares_reasoning_at_matched_shape() {
+    // The same constrained answer after different valid reasoning lengths.
+    let lane = |reason: &str, generated_tokens, text: &str| {
+        let usage = Usage {
+            prompt_tokens: 210,
+            generated_tokens,
+        };
+        let output = TextLlmOutput {
+            text: text.into(),
+            thinking: Some(reason.into()),
+            assistant_messages: vec![
+                Message::assistant("").with_thinking(reason),
+                Message::assistant(text),
+            ],
+            usage,
+            finish_reason: Some(CoreFinish::Stop),
+            ..Default::default()
+        };
+        let stream = vec![
+            CoreEvent::Token {
+                id: 1,
+                text: reason.into(),
+                index: 0,
+                channel: Channel::Thinking,
+            },
+            CoreEvent::Token {
+                id: 2,
+                text: text.into(),
+                index: 1,
+                channel: Channel::Content,
+            },
+            CoreEvent::Done {
+                usage,
+                finish_reason: CoreFinish::Stop,
+            },
+        ];
+        check_stream(&output, &stream);
+        (output, stream)
+    };
+    let (batch, events) = lane("So", 71, r#"{"value": "OK"}"#);
+    let (single, other) = lane("Probably", 69, r#"{"value":"OK"}"#);
+    let mixed = (&batch, events.as_slice());
+    check_off_lane(mixed, mixed, &single);
+    let rejects = |plain, cold: &TextLlmOutput| {
+        std::panic::catch_unwind(|| check_off_lane(mixed, plain, cold)).is_err()
+    };
+    assert!(rejects((&single, &other), &single));
+    assert!(rejects((&batch, &other), &single));
+    let (formatted, stream) = lane("So", 71, r#"{"value":"OK"}"#);
+    assert!(rejects((&formatted, &stream), &single));
+    for wrong in [r#"{"value": "NO"}"#, r#"{"value": "OK""#] {
+        let mut changed = single.clone();
+        changed.text = wrong.into();
+        assert!(rejects(mixed, &changed));
+    }
+    let mut changed = single.clone();
+    changed.usage.prompt_tokens += 1;
+    assert!(rejects(mixed, &changed));
+}
+
 /// The media lanes use the published schema instruction for a deterministic
 /// multi-token comparison. The original open-ended media checks run separately.
 /// Only the explicit proposer uses single decoding inside the ordinary batch.
@@ -218,6 +333,16 @@ fn mixed_batch(provider: &LlamaProvider, proof: &NativeProof) -> Option<Value> {
         req.constraint.clone_from(&schema.constraint);
     }
     requests[3].speculative = Some(selected(true));
+    // Only the first three requests are eligible for a Glimmer batch.
+    let mut plain_streams = [Vec::new(), Vec::new(), Vec::new()];
+    provider.clear_prefix_cache();
+    let (plain, wave) = capture(|| {
+        provider.generate_batch_with_execution_report(&requests[..3], &mut |i, e| {
+            plain_streams[i].push(e)
+        })
+    });
+    assert_eq!(plain.len(), 3);
+    assert_eq!(wave.batch.len(), 3);
     let mut streams = requests.each_ref().map(|_| Vec::new());
     provider.clear_prefix_cache();
     let (rows, explicit) = capture(|| {
@@ -225,14 +350,16 @@ fn mixed_batch(provider: &LlamaProvider, proof: &NativeProof) -> Option<Value> {
             .generate_batch_with_execution_report(&requests, &mut |i, event| streams[i].push(event))
     });
     assert_eq!(rows.len(), requests.len());
+    assert_eq!(explicit.batch, wave.batch);
     let adapter = provider
         .adapter_identity
         .as_ref()
         .map(|id| id.adapter_digest.as_str());
     let mut unavailable = None;
-    for ((row, mut req), stream) in rows.into_iter().zip(requests).zip(streams) {
+    for (i, ((row, mut req), stream)) in rows.into_iter().zip(requests).zip(streams).enumerate() {
         let row = row.unwrap();
         let requested = req.speculative.unwrap() == selected(true);
+        assert_eq!(requested, i == 3);
         let draft = requested && provider.block_draft.is_some();
         req.speculative = Some(selected(draft));
         provider.clear_prefix_cache();
@@ -248,43 +375,13 @@ fn mixed_batch(provider: &LlamaProvider, proof: &NativeProof) -> Option<Value> {
         }
         let out = row.output;
         let cold = single.output;
-        assert_eq!(stream, events);
-        assert!(
-            matches!(stream.last(), Some(CoreEvent::Done { usage, finish_reason: CoreFinish::Stop }) if *usage == out.usage)
-        );
-        let mut channels = [String::new(), String::new(), String::new()];
-        for (i, event) in stream[..stream.len() - 1].iter().enumerate() {
-            let CoreEvent::Token {
-                channel,
-                text,
-                index,
-                ..
-            } = event
-            else {
-                panic!("premature Done")
-            };
-            assert_eq!(i, *index);
-            channels[match channel {
-                Channel::Content => 0,
-                Channel::Thinking => 1,
-                Channel::Commentary => 2,
-            }]
-            .push_str(text);
-        }
-        assert_eq!(channels[0], out.text);
-        assert_eq!(channels[1], out.thinking.as_deref().unwrap_or_default());
-        assert_eq!(channels[2], out.commentary.as_deref().unwrap_or_default());
-        assert_eq!(out.finish_reason, Some(CoreFinish::Stop));
-        assert_eq!(out.finish_reason, cold.finish_reason);
-        assert_eq!(out.usage, cold.usage);
-        assert_eq!(out.assistant_messages, cold.assistant_messages);
-        assert_eq!(out.text, cold.text);
-        assert_eq!(out.thinking, cold.thinking);
-        assert_eq!(out.commentary, cold.commentary);
-        assert_eq!(out.tool_calls, cold.tool_calls);
-        assert!(!out.text.trim().is_empty() && !out.assistant_messages.is_empty());
-        let report = out.decode.unwrap();
-        let control = cold.decode.unwrap();
+        check_stream(&out, &stream);
+        check_stream(&cold, &events);
+        assert_eq!(seen.adapter_key.as_deref(), adapter);
+        assert_eq!(seen.prompt.len(), cold.usage.prompt_tokens as usize);
+        assert_eq!(seen.tokens.len(), cold.usage.generated_tokens as usize);
+        let report = out.decode.as_ref().unwrap();
+        let control = cold.decode.as_ref().unwrap();
         assert_eq!(report.proposer, control.proposer);
         assert_eq!(report.draft_tokens, control.draft_tokens);
         assert_eq!(report.draft, control.draft);
@@ -311,21 +408,36 @@ fn mixed_batch(provider: &LlamaProvider, proof: &NativeProof) -> Option<Value> {
                 ),
                 (0, 0, 0)
             );
-            assert!(out.usage.generated_tokens > 1);
+            let plain = plain[i].as_ref().unwrap();
             assert_eq!(
-                serde_json::from_str::<Value>(&out.text).unwrap(),
-                json!({"value":"OK"})
+                plain
+                    .execution
+                    .resolved()
+                    .unwrap()
+                    .adapter_digest
+                    .as_deref(),
+                adapter
             );
+            let (prompt, tokens) = &wave.batch[i];
+            assert_eq!(prompt, &seen.prompt);
+            assert_eq!(tokens.len(), out.usage.generated_tokens as usize);
+            check_off_lane((&out, &stream), (&plain.output, &plain_streams[i]), &cold);
             continue;
         }
+        // Explicit BlockDraft always goes through a single decode.
+        assert_eq!(stream, events);
+        assert_eq!(out.usage, cold.usage);
+        assert_eq!(out.assistant_messages, cold.assistant_messages);
+        assert_eq!(out.text, cold.text);
+        assert_eq!(out.thinking, cold.thinking);
+        assert_eq!(out.commentary, cold.commentary);
+        assert_eq!(out.tool_calls, cold.tool_calls);
         assert_eq!(report.path, control.path);
         assert_ne!(report.path, "batched");
         assert_eq!(seen.prompt, explicit.prompt);
         assert_eq!(seen.prefix_key, explicit.prefix_key);
-        assert_eq!(seen.adapter_key.as_deref(), adapter);
         assert_eq!(seen.adapter_key, explicit.adapter_key);
         assert_eq!(seen.tokens, explicit.tokens);
-        assert_eq!(seen.tokens.len(), out.usage.generated_tokens as usize);
         if draft {
             assert_eq!(report.proposer, ProposerKind::BlockDraft);
             assert_eq!(report.draft_tokens, Some(3));
@@ -340,14 +452,14 @@ fn mixed_batch(provider: &LlamaProvider, proof: &NativeProof) -> Option<Value> {
             let expected =
                 core_llm::resolve_speculative(selected(true), &provider.descriptor.capabilities);
             assert_eq!(expected.plan, SpeculativePlan::Off);
-            let reason = plain_reason(&report, &control, expected.fallback.as_deref().unwrap())
+            let reason = plain_reason(report, control, expected.fallback.as_deref().unwrap())
                 .expect("missing attributed plain block_draft fallback");
             unavailable = Some(
                 json!({"requested":"block_draft","actual":report.proposer.label(),"reason":reason}),
             );
         }
     }
-    println!("Glimmer mixed batch matched cold controls for image/video/schema Off and explicit block_draft");
+    println!("Glimmer mixed batch matched cold Off wave for image/video/schema and single explicit block_draft");
     unavailable
 }
 

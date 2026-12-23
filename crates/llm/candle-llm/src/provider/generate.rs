@@ -4720,6 +4720,17 @@ impl LlamaProvider {
                     continue;
                 }
             };
+            #[cfg(test)]
+            if is_glimmer {
+                crate::glimmer_witness::update(|c| {
+                    assert!(c.batch.is_empty());
+                    c.batch = batch
+                        .iter()
+                        .zip(&outcome.outputs)
+                        .map(|(lane, out)| (lane.request.prompt_ids.clone(), out.tokens.clone()))
+                        .collect();
+                });
+            }
             let _ = sync_device(self.model.device());
             let fused_path = request_span.fused_primitives().path_report();
             let nvfp4 = request_span.nvfp4_projections();
