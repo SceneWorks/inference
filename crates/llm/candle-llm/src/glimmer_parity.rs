@@ -17,6 +17,8 @@ use crate::{
     },
 };
 
+pub(crate) mod components;
+
 pub(crate) const MAX_NEW_TOKENS: usize = 24;
 pub(crate) const DEPTH: usize = 3;
 pub(crate) const EXTRA_BYTES: usize = 256 << 20;
@@ -110,6 +112,7 @@ pub(crate) struct Control {
     pub serial_rows: Vec<Row>,
     pub block_raw: Vec<f32>,
     pub serial_raw: Vec<f32>,
+    pub observation: Option<components::Observation>,
 }
 
 struct Pending {
@@ -123,6 +126,7 @@ struct Pending {
 pub(crate) struct Trace {
     ordinary: bool,
     focus: Option<usize>,
+    collect_components: bool,
     prompt_len: usize,
     pub initial: Option<Initial>,
     pub steps: Vec<Step>,
@@ -139,20 +143,24 @@ thread_local! {
 pub(crate) fn capture<T>(
     ordinary: bool,
     focus: Option<usize>,
+    collect_components: bool,
     run: impl FnOnce() -> T,
 ) -> (T, Trace) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
+            components::abort();
             ACTIVE.take();
         }
     }
     let _reset = Reset;
     assert!(!ordinary || focus.is_none());
+    assert!(!collect_components || focus == Some(0));
     assert!(ACTIVE
         .replace(Some(Trace {
             ordinary,
             focus,
+            collect_components,
             prompt_len: 0,
             initial: None,
             steps: Vec::new(),
@@ -167,6 +175,13 @@ pub(crate) fn capture<T>(
     assert!(trace.initial.is_some() && trace.pending.is_none());
     assert!(trace.steps.len() < MAX_NEW_TOKENS);
     assert_eq!(trace.control.is_some(), focus.is_some());
+    assert_eq!(
+        trace
+            .control
+            .as_ref()
+            .is_some_and(|c| c.observation.is_some()),
+        collect_components
+    );
     if ordinary {
         assert_eq!(
             trace.ordinary_raw.len(),
@@ -387,7 +402,7 @@ pub(crate) fn before<M: StepModel + ?Sized>(
     assert!((1..=DEPTH + 1).contains(&ids.len()));
     assert_eq!(ids[0], *history.last().unwrap());
     let before = cache_digest(cache.glimmer_parity_cache()?)?;
-    let (focus, prompt_len) = ACTIVE.with_borrow_mut(|active| {
+    let (focus, prompt_len, collect_components) = ACTIVE.with_borrow_mut(|active| {
         let trace = active.as_mut().unwrap();
         let history = history[trace.prompt_len..].to_vec();
         assert!(!history.is_empty() && history.len() < MAX_NEW_TOKENS);
@@ -402,7 +417,11 @@ pub(crate) fn before<M: StepModel + ?Sized>(
                 rows: Vec::new()
             })
             .is_none());
-        (trace.focus == Some(trace.steps.len()), trace.prompt_len)
+        (
+            trace.focus == Some(trace.steps.len()),
+            trace.prompt_len,
+            trace.collect_components,
+        )
     });
     if !focus {
         return Ok(None);
@@ -447,6 +466,9 @@ pub(crate) fn before<M: StepModel + ?Sized>(
                 .cache_before
         )
     });
+    if collect_components {
+        components::begin(base as usize, ids.len());
+    }
     Ok(Some(Trial {
         cache: mirror,
         before,
@@ -467,12 +489,17 @@ pub(crate) fn verified<M: StepModel + ?Sized>(
     if !active() {
         return Ok(());
     }
-    let (base, ids, step) = ACTIVE.with_borrow(|active| {
+    let (base, ids, step, collect_components) = ACTIVE.with_borrow(|active| {
         let trace = active.as_ref().unwrap();
         let pending = trace.pending.as_ref().unwrap();
         let mut ids = vec![*pending.history.last().unwrap()];
         ids.extend_from_slice(&pending.draft_ids);
-        (pending.base, ids, trace.steps.len())
+        (
+            pending.base,
+            ids,
+            trace.steps.len(),
+            trace.collect_components,
+        )
     });
     let (rows, block_raw) = summarize(logits, base as usize, take_layers(ids.len()))?;
     ACTIVE.with_borrow_mut(|active| {
@@ -482,6 +509,11 @@ pub(crate) fn verified<M: StepModel + ?Sized>(
             trace.ordinary_raw.extend_from_slice(&block_raw);
         }
     });
+    let block_raw = if collect_components {
+        Vec::new()
+    } else {
+        block_raw
+    };
     if let Some(trial) = trial.as_mut() {
         assert_eq!(cache.len(), base + ids.len() as i32);
         let block_cache = cache_digest(cache.glimmer_parity_cache()?)?;
@@ -499,6 +531,7 @@ pub(crate) fn verified<M: StepModel + ?Sized>(
                 snapshot_at: None,
                 snapshot_points: Vec::new(),
             };
+            components::serial(serial.len());
             let row = model.forward_step(&mut trial.cache, request)?;
             assert_eq!(trial.cache.len(), expected + 1);
             serial.push(row.logits.reshape((1, 1, VOCAB_SIZE))?);
@@ -506,6 +539,12 @@ pub(crate) fn verified<M: StepModel + ?Sized>(
         }
         let serial = Tensor::cat(&serial, 1)?;
         let (serial_rows, serial_raw) = summarize(&serial, base as usize, layers)?;
+        let serial_raw = if collect_components {
+            Vec::new()
+        } else {
+            serial_raw
+        };
+        let observation = components::finish();
         let serial_cache = cache_digest(trial.cache.glimmer_parity_cache()?)?;
         trial.cache.rollback_to(base)?;
         let after = cache_digest(trial.cache.glimmer_parity_cache()?)?;
@@ -526,6 +565,7 @@ pub(crate) fn verified<M: StepModel + ?Sized>(
                     serial_rows,
                     block_raw,
                     serial_raw,
+                    observation,
                 })
                 .is_none());
         });

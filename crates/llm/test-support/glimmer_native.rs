@@ -378,6 +378,24 @@ impl NativeProof {
         self.finish_child(runtime, generation)
     }
 
+    /// The first-block NVFP4 attention diagnosis publishes only bounded
+    /// digests and scalar comparisons. Its raw rows must stay in the child.
+    #[allow(dead_code)]
+    pub fn finish_components(&self, runtime: Value, generation: Value) -> Result<()> {
+        require(
+            self.request["backend"] == "candle-cuda"
+                && self.request["selection"] == "glimmer-draft-native"
+                && self.request["build"] == "nvfp4"
+                && self.plan["nvfp4_draft_components"].is_object()
+                && self.plan.get("nvfp4_draft_parity").is_none()
+                && generation["accepted"] == false
+                && self.inputs.borrow().is_empty()
+                && self.rows.borrow().is_empty(),
+            "wrong nonqualifying NVFP4 draft component diagnostic",
+        )?;
+        self.finish_child(runtime, generation)
+    }
+
     fn finish_child(&self, runtime: Value, generation: Value) -> Result<()> {
         let receipt = json!({"schema":format!("{}-child-v1",self.request["selection"].as_str().ok_or("missing selection")?),
             "request":self.request,"source":self.plan["source"],"proof":self.plan["proof"],"model":self.plan["model"],

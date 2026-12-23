@@ -816,7 +816,9 @@ pub(super) fn run(selection: &str) {
             assert_eq!(req["layer_residency"], "resident");
             assert_eq!(req["offload_policy"], "resident");
         }
-        let parity_diagnostic = proof.plan.get("nvfp4_draft_parity").is_some();
+        let components_diagnostic = proof.plan.get("nvfp4_draft_components").is_some();
+        let parity_diagnostic =
+            proof.plan.get("nvfp4_draft_parity").is_some() || components_diagnostic;
         assert!(!parity_diagnostic || !softmax_diagnostic(&proof));
         #[cfg(not(feature = "model-inference-proof"))]
         assert!(!parity_diagnostic);
@@ -983,7 +985,13 @@ pub(super) fn run(selection: &str) {
                 .ensure_unchanged()
                 .unwrap();
             runtime["parity_extra_bytes"] = json!(extra);
-            proof.finish_parity(runtime, generation.unwrap()).unwrap();
+            if components_diagnostic {
+                proof
+                    .finish_components(runtime, generation.unwrap())
+                    .unwrap();
+            } else {
+                proof.finish_parity(runtime, generation.unwrap()).unwrap();
+            }
         } else if let Some(generation) = generation {
             proof.finish(runtime, generation).unwrap();
         } else {

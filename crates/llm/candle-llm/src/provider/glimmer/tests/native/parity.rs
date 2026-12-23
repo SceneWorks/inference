@@ -15,10 +15,11 @@ fn cold(
     req: &TextLlmRequest,
     draft: bool,
     focus: Option<usize>,
+    components: bool,
 ) -> (Value, Trace) {
     provider.clear_prefix_cache();
     let ((report, _), trace) =
-        glimmer_parity::capture(!draft, focus, || generate(provider, req, draft));
+        glimmer_parity::capture(!draft, focus, components, || generate(provider, req, draft));
     assert_eq!(report["prefix_hit_tokens"], 0);
     assert!((1..=MAX_NEW_TOKENS as u64).contains(&report["generated_tokens"].as_u64().unwrap()));
     (diagnostic_report(report), trace)
@@ -29,22 +30,29 @@ fn ids(report: &Value, name: &str) -> Vec<i32> {
 }
 
 pub(super) fn validate(proof: &NativeProof) -> &'static str {
-    let selection = &proof.plan["nvfp4_draft_parity"];
+    let components = proof.plan.get("nvfp4_draft_components").is_some();
+    assert_ne!(components, proof.plan.get("nvfp4_draft_parity").is_some());
     let case_name = match proof.request["mode"].as_str() {
         Some("mixed-bf16kv") => "image",
         Some("mixed-nvfp4kv") => "short",
         _ => panic!("unexpected NVFP4 draft diagnostic mode"),
     };
-    assert_eq!(
-        *selection,
-        json!({"case":case_name,"depth":glimmer_parity::DEPTH,"max_new_tokens":MAX_NEW_TOKENS,"mode":proof.request["mode"]})
-    );
+    let expected = json!({"case":case_name,"depth":glimmer_parity::DEPTH,"max_new_tokens":MAX_NEW_TOKENS,"mode":proof.request["mode"]});
+    if components {
+        let mut expected = expected;
+        expected["focus_step"] = json!(0);
+        expected["layers"] = json!([0, 1]);
+        assert_eq!(proof.plan["nvfp4_draft_components"], expected);
+    } else {
+        assert_eq!(proof.plan["nvfp4_draft_parity"], expected);
+    }
     assert!(proof.adapter_path.is_none() && proof.draft_path.is_some());
     case_name
 }
 
 pub(super) fn run(proof: &NativeProof, provider: &LlamaProvider) -> Value {
     let case_name = validate(proof);
+    let components = proof.plan.get("nvfp4_draft_components").is_some();
     let case = proof.reference.case(case_name).unwrap();
     let mut req = request(case);
     req.max_new_tokens = MAX_NEW_TOKENS as u32;
@@ -56,8 +64,8 @@ pub(super) fn run(proof: &NativeProof, provider: &LlamaProvider) -> Value {
         .iter()
         .map(|&id| id as i32)
         .collect::<Vec<_>>();
-    let (baseline, mut ordinary_trace) = cold(provider, &req, false, None);
-    let (selected, selected_trace) = cold(provider, &req, true, None);
+    let (baseline, mut ordinary_trace) = cold(provider, &req, false, None, false);
+    let (selected, selected_trace) = cold(provider, &req, true, None, false);
     assert_eq!(ids(&baseline, "prompt_token_ids"), expected);
     assert_eq!(ids(&selected, "prompt_token_ids"), expected);
     let baseline_ids = ids(&baseline, "token_ids");
@@ -80,10 +88,7 @@ pub(super) fn run(proof: &NativeProof, provider: &LlamaProvider) -> Value {
             "length-only divergence requires a terminal-step diagnostic"
         );
     }
-    let mut first_difference = Value::Null;
-    let mut control = Value::Null;
-    let mut replay = Value::Null;
-    if let Some(generated_index) = difference {
+    let mismatch = difference.map(|generated_index| {
         assert!(
             generated_index > 0,
             "unexpected first-prefill-token mismatch"
@@ -105,7 +110,40 @@ pub(super) fn run(proof: &NativeProof, provider: &LlamaProvider) -> Value {
             &selected_ids[first..generated_index],
             &baseline_ids[first..generated_index]
         );
-        let (report, mut matched) = cold(provider, &req, true, Some(step));
+        (step, row, generated_index)
+    });
+    let first_difference = mismatch.map_or(Value::Null, |(step, row, generated_index)| {
+        json!({"generated_index":generated_index,"ordinary_id":baseline_ids[generated_index],"selected_id":selected_ids[generated_index],"step":step,"row":row})
+    });
+    let focus = if components {
+        // The authenticated preceding parity evidence found a differing
+        // arithmetic layer before the first differing emitted token.
+        drop(std::mem::take(&mut ordinary_trace.ordinary_raw));
+        Some(0)
+    } else {
+        mismatch.map(|(step, _, _)| step)
+    };
+    let mut control = Value::Null;
+    let mut replay = Value::Null;
+    if let Some(step) = focus {
+        let block = &selected_trace.steps[step];
+        let first = block.history.len();
+        assert!(first > 0);
+        let end = if components {
+            // Compare only predictor rows whose real ordinary history is
+            // still identical, including the first differing decision.
+            let emitted_end = first + block.committed_ids.len();
+            emitted_end
+                .min(difference.map_or(baseline_ids.len(), |index| index + 1))
+                .min(baseline_ids.len())
+                .min(selected_ids.len())
+        } else {
+            mismatch.unwrap().2 + 1
+        };
+        assert!(first < end);
+        assert_eq!(&block.history[..], &baseline_ids[..first]);
+        assert_eq!(baseline_ids[first..end - 1], selected_ids[first..end - 1]);
+        let (report, mut matched) = cold(provider, &req, true, Some(step), components);
         assert_eq!(ids(&report, "token_ids"), selected_ids);
         assert_eq!(ids(&report, "prompt_token_ids"), expected);
         assert_eq!(
@@ -118,11 +156,7 @@ pub(super) fn run(proof: &NativeProof, provider: &LlamaProvider) -> Value {
         );
         let matched = matched.control.take().unwrap();
         assert_eq!(matched.step, step);
-        let block = &selected_trace.steps[step];
-        let vocab = g::VOCAB_SIZE;
-        assert_eq!(matched.block_raw.len(), block.rows.len() * vocab);
-        assert_eq!(matched.serial_raw.len(), block.rows.len() * vocab);
-        let ordinary_rows = &ordinary_trace.steps[first - 1..generated_index];
+        let ordinary_rows = &ordinary_trace.steps[first - 1..end - 1];
         assert!(ordinary_rows.iter().all(|step| step.rows.len() == 1));
         let ordinary_rows = ordinary_rows
             .iter()
@@ -132,31 +166,45 @@ pub(super) fn run(proof: &NativeProof, provider: &LlamaProvider) -> Value {
             .iter()
             .zip(&block.rows)
             .all(|(ordinary, selected)| ordinary.position == selected.position));
-        assert_eq!(ordinary_rows.len(), row + 1);
-        let ordinary_raw =
-            &ordinary_trace.ordinary_raw[first * vocab..(generated_index + 1) * vocab];
-        let block_file = "parity.block.f32le";
-        let serial_file = "parity.serial.f32le";
-        let ordinary_file = "parity.ordinary.f32le";
-        proof
-            .write_f32(block_file, [block.rows.len(), vocab], &matched.block_raw)
-            .unwrap();
-        proof
-            .write_f32(serial_file, [block.rows.len(), vocab], &matched.serial_raw)
-            .unwrap();
-        proof
-            .write_f32(ordinary_file, [ordinary_rows.len(), vocab], ordinary_raw)
-            .unwrap();
-        first_difference = json!({"generated_index":generated_index,"ordinary_id":baseline_ids[generated_index],"selected_id":selected_ids[generated_index],"step":step,"row":row});
+        assert_eq!(ordinary_rows.len(), end - first);
         control = json!({"step":step,"snapshot_bytes":matched.snapshot_bytes,"mirror_bytes":matched.mirror_bytes,
             "cache_before":cache_json(&matched.cache_before),"clone_before":cache_json(&matched.clone_before),"clone_after_rollback":cache_json(&matched.clone_after_rollback),
             "block_cache":cache_json(&matched.block_cache),"serial_cache":cache_json(&matched.serial_cache),
-            "block_rows":block.rows.iter().map(Row::json).collect::<Vec<_>>(),"serial_rows":matched.serial_rows.iter().map(Row::json).collect::<Vec<_>>(),"ordinary_rows":ordinary_rows.iter().map(|row| row.json()).collect::<Vec<_>>(),
-            "block_file":block_file,"serial_file":serial_file,"ordinary_file":ordinary_file});
+            "block_rows":block.rows.iter().map(Row::json).collect::<Vec<_>>(),"serial_rows":matched.serial_rows.iter().map(Row::json).collect::<Vec<_>>(),"ordinary_rows":ordinary_rows.iter().map(|row| row.json()).collect::<Vec<_>>()});
+        if components {
+            assert!(matched.block_raw.is_empty() && matched.serial_raw.is_empty());
+            let observation = matched
+                .observation
+                .expect("bounded first two layers observed");
+            control["components"] = json!(observation.components);
+            control["same_input_attention"] = json!(observation.same_input_attention);
+            control["component_capture_bytes"] = json!(observation.component_capture_bytes);
+        } else {
+            assert!(matched.observation.is_none());
+            let vocab = g::VOCAB_SIZE;
+            assert_eq!(matched.block_raw.len(), block.rows.len() * vocab);
+            assert_eq!(matched.serial_raw.len(), block.rows.len() * vocab);
+            let ordinary_raw = &ordinary_trace.ordinary_raw[first * vocab..end * vocab];
+            let block_file = "parity.block.f32le";
+            let serial_file = "parity.serial.f32le";
+            let ordinary_file = "parity.ordinary.f32le";
+            proof
+                .write_f32(block_file, [block.rows.len(), vocab], &matched.block_raw)
+                .unwrap();
+            proof
+                .write_f32(serial_file, [block.rows.len(), vocab], &matched.serial_raw)
+                .unwrap();
+            proof
+                .write_f32(ordinary_file, [ordinary_rows.len(), vocab], ordinary_raw)
+                .unwrap();
+            control["block_file"] = json!(block_file);
+            control["serial_file"] = json!(serial_file);
+            control["ordinary_file"] = json!(ordinary_file);
+        }
         replay = report;
     }
-    // The complete ordinary raw buffer never leaves the child. Only the
-    // rows sharing the divergent block's history were written above.
+    // Only the original parity diagnostic writes its matched predictor
+    // matrices. The component branch retains digests and scalars only.
     ordinary_trace.ordinary_raw.clear();
     json!({"accepted":false,"case":case_name,"prompt_token_ids":expected,
         "baseline_token_ids":baseline_ids,"selected_token_ids":selected_ids,

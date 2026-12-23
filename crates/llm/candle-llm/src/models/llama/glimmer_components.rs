@@ -131,6 +131,7 @@ pub(crate) fn active() -> bool {
 }
 
 pub(super) fn start(index: usize) {
+    crate::glimmer_parity::components::start_layer(index);
     TRACE.with(|slot| {
         if let Some(trace) = &mut *slot.borrow_mut() {
             trace.layer = if let Some(capture) = &mut trace.chunks {
@@ -161,6 +162,7 @@ pub(super) fn start(index: usize) {
 
 pub(super) fn end(output: &Tensor) {
     observe(&[("tap", output)]);
+    crate::glimmer_parity::components::end_layer();
     TRACE.with(|slot| {
         if let Some(trace) = &mut *slot.borrow_mut() {
             if let Some(layer) = trace.layer.take() {
@@ -401,7 +403,8 @@ fn save_bytes(path: PathBuf, bytes: &[u8], cap: usize) {
     file.write_all(bytes).unwrap();
 }
 
-pub(super) fn observe(rows: &[(&str, &Tensor)]) {
+pub(super) fn observe(rows: &[(&'static str, &Tensor)]) {
+    crate::glimmer_parity::components::observe(rows);
     TRACE.with(|slot| {
         if let Some(trace) = &*slot.borrow() {
             for (key, t) in rows {
@@ -417,7 +420,9 @@ pub(super) fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> 
     TRACE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(trace) = slot.as_mut().filter(|t| t.layer.is_some()) else {
-            return glimmer_rms::apply(x, weight, eps);
+            let y = glimmer_rms::apply(x, weight, eps)?;
+            crate::glimmer_parity::components::weighted(x, &y);
+            return Ok(y);
         };
         let (input, output) = [
             ("input", "norm"),
@@ -446,7 +451,9 @@ pub(super) fn rms_norm_unscaled(x: &Tensor, scale: &Tensor, eps: f64) -> Result<
     TRACE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(trace) = slot.as_mut() else {
-            return glimmer_rms::apply(x, scale, eps);
+            let y = glimmer_rms::apply(x, scale, eps)?;
+            crate::glimmer_parity::components::unscaled(x, &y);
+            return Ok(y);
         };
         let dim = x.dim(candle_core::D::Minus1)?;
         // Embedding normalization precedes the stack. Vision keeps the

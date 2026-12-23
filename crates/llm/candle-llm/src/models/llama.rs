@@ -6729,6 +6729,8 @@ impl LlamaAttention {
 
         if let Some(unit) = &self.glimmer_qk_unit {
             q = glimmer_scale_query(&glimmer_unscaled(&q, unit, self.eps)?)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::glimmer_parity::components::observe(&[("q_scaled", &q)]);
             k = glimmer_unscaled(&k, unit, self.eps)?;
             if self.sliding_window.is_some() {
                 q = apply_glimmer_rope(&q, cos, sin)?;
@@ -6868,6 +6870,8 @@ impl LlamaAttention {
             #[cfg(all(test, feature = "model-inference-proof"))]
             glimmer_components::observe(&[("attention", &out), ("gate", &gate)]);
             let gate = glimmer_sigmoid::apply(&gate)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::glimmer_parity::components::observe(&[("gate_sigmoid", &gate)]);
             (gate * out)?
         } else {
             out
