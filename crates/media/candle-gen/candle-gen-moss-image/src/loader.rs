@@ -776,11 +776,7 @@ impl Sources {
             candle_gen::gen_core::model_input_proof::InputRole::ModelWeights,
             &[head.pin.canonical_target_path()],
         );
-        let dtype = if device.is_cpu() {
-            DType::F32
-        } else {
-            DType::BF16
-        };
+        let dtype = text_encoder_dtype(device.is_cpu());
         Ok(tensor.to_dtype(dtype)?)
     }
     pub fn training_vae_cancellable(
@@ -843,11 +839,7 @@ impl Sources {
         self.text_cancellable(device, &CancelFlag::new())
     }
     pub fn text_cancellable(&self, device: &Device, cancel: &CancelFlag) -> Result<Qwen35Model> {
-        let dtype = if device.is_cpu() {
-            DType::F32
-        } else {
-            DType::BF16
-        };
+        let dtype = text_encoder_dtype(device.is_cpu());
         let w = load_weights_cancellable(
             &self.ordinary,
             MossImageAssetRole::TextEncoder,
@@ -1315,6 +1307,30 @@ fn validate_dataspace(
         .collect(),
         check,
     )
+}
+/// The dtype the text encoder and its enhancer head compute in, and so load at. The loads and
+/// `memory_strategy`'s prices both read it here.
+pub(crate) fn text_encoder_dtype(on_cpu: bool) -> DType {
+    if on_cpu {
+        DType::F32
+    } else {
+        DType::BF16
+    }
+}
+/// Bytes `header` occupies once [`load_weights_cancellable`] has loaded it at `dtype`: dense floats
+/// are cast to it, every other tensor (integer or encoded) keeps its stored bytes.
+pub(crate) fn loaded_tensor_bytes(
+    header: &weightsmeta::SafetensorsTensorHeader,
+    dtype: DType,
+) -> gen_core::Result<u64> {
+    use weightsmeta::Dtype::{BF16, F16, F32, F64};
+    if matches!(header.dtype, F16 | BF16 | F32 | F64) {
+        Ok(header
+            .element_count()?
+            .saturating_mul(dtype.size_in_bytes() as u64))
+    } else {
+        Ok(header.data_bytes)
+    }
 }
 pub(crate) fn load_weights(
     assets: &[Asset],

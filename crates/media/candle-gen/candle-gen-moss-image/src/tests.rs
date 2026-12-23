@@ -825,19 +825,19 @@ fn dmd_header_validation_checks_finite_values_coverage_dtype_and_mutation() {
             .contains("nonfinite")
     );
 }
-/// A loaded text encoder of `synthetic_sources`' geometry, zero weights and no head.
-fn synthetic_text_encoder() -> Qwen35Model {
+/// The checkpoint tensors of a text encoder of `synthetic_sources`' geometry: zero weights, no head.
+fn synthetic_text_weights(dtype: DType) -> HashMap<String, Tensor> {
     let cfg = synthetic_sources().text_config;
     let n = |v: i32| v as usize;
     let (h, inter) = (n(cfg.hidden_size), n(cfg.intermediate_size));
     let (heads, head_dim) = (n(cfg.linear_num_value_heads), n(cfg.linear_value_head_dim));
     let value = heads * head_dim;
     let conv = 2 * n(cfg.linear_key_head_dim) * n(cfg.linear_num_key_heads) + value;
-    let mut map = std::collections::HashMap::new();
+    let mut map = HashMap::new();
     let mut put = |name: String, shape: &[usize]| {
         map.insert(
             format!("{MOSS_TEXT_ENCODER_PREFIX}.{name}"),
-            Tensor::zeros(shape, DType::F32, &Device::Cpu).unwrap(),
+            Tensor::zeros(shape, dtype, &Device::Cpu).unwrap(),
         );
     };
     put("embed_tokens.weight".into(), &[n(cfg.vocab_size), h]);
@@ -869,12 +869,80 @@ fn synthetic_text_encoder() -> Qwen35Model {
             put(format!("layers.{i}.{name}"), &shape);
         }
     }
+    map
+}
+/// `synthetic_text_weights` loaded at FP32.
+fn synthetic_text_encoder() -> Qwen35Model {
     Qwen35Model::from_weights_headless(
-        &candle_llm::primitives::Weights::from_map(map, Device::Cpu),
+        &candle_llm::primitives::Weights::from_map(synthetic_text_weights(DType::F32), Device::Cpu),
         MOSS_TEXT_ENCODER_PREFIX,
-        cfg,
+        synthetic_sources().text_config,
     )
     .unwrap()
+}
+#[cfg(feature = "test-support")]
+#[test]
+fn encoder_estimate_equals_the_loaded_encoder_on_each_device() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("model-00001-of-00001.safetensors");
+    // The published shards are BF16 and also hold a vision tower the loader skips.
+    let mut tensors = synthetic_text_weights(DType::BF16);
+    tensors.insert(
+        "visual.blocks.0.weight".into(),
+        Tensor::zeros((64, 64), DType::BF16, &Device::Cpu).unwrap(),
+    );
+    candle_gen::candle_core::safetensors::save(&tensors, &path).unwrap();
+    let pin = PinnedWeightsFile::pin(&path).unwrap();
+    let digest = *pin.require_content_sha256().unwrap();
+    let mut s = synthetic_sources();
+    s.headers.insert(
+        digest,
+        weightsmeta::safetensors_path_tensor_headers(&path).unwrap(),
+    );
+    s.ordinary = vec![loader::Asset {
+        fixture_digest: Some(digest),
+        pin,
+        role: MossImageAssetRole::TextEncoder,
+        repo: SFT_REPO,
+        revision: SFT_REVISION,
+        relative: "text_encoder/model-00001-of-00001.safetensors".into(),
+    }];
+    let resident = |encoder: &Qwen35Model| encoder.weight_census().total().resident_bytes;
+    let priced = |on_cpu| {
+        memory_strategy::runtime_facts(&s, on_cpu)
+            .unwrap()
+            .asset_facts
+            .conditioning_bytes
+    };
+    // The encoder picks its compute dtype from the device it is built on, so only a real
+    // accelerator shows the narrow one constructed.
+    let mut devices = vec![Device::Cpu];
+    devices.extend(candle_gen::default_device().ok().filter(|d| !d.is_cpu()));
+    for device in devices {
+        assert_eq!(
+            priced(device.is_cpu()),
+            resident(&s.text(&device).unwrap()),
+            "{device:?}"
+        );
+    }
+    // What the loader hands over at either dtype, checkable without an accelerator.
+    for on_cpu in [true, false] {
+        let (plain, _) = loader::load_weights(
+            &s.ordinary,
+            MossImageAssetRole::TextEncoder,
+            &Device::Cpu,
+            loader::text_encoder_dtype(on_cpu),
+            &["language_model."],
+        )
+        .unwrap()
+        .into_checkpoint_parts();
+        let loaded: usize = plain
+            .values()
+            .map(|t| t.elem_count() * t.dtype().size_in_bytes())
+            .sum();
+        assert_eq!(priced(on_cpu), loaded as u64);
+    }
+    assert_eq!(priced(true), 2 * priced(false));
 }
 fn enhanced_request(staged: bool) -> GenerationRequest {
     GenerationRequest {
@@ -919,7 +987,8 @@ fn static_loaded_and_runtime_admission_agree_on_an_enhanced_request() {
         if !staged {
             // The render holds the head too, so the resident peak grows by exactly the head.
             assert_eq!(runtime, bare.peak_bytes + demand.head);
-            // An accelerator attaches the head at BF16, and nothing else depends on the device.
+            // An accelerator attaches the head at BF16. These sources hold no encoder weights, the
+            // only other cost that depends on the device.
             let gpu = memory_strategy::estimate(s, &r, &enhanced, 1, staged, false).unwrap();
             assert_eq!(gpu, bare.peak_bytes + demand.head / 2);
         }
@@ -987,7 +1056,12 @@ fn a_warm_enhancer_head_is_credited_once_and_priced_again_when_staging() {
 #[test]
 fn architecture_facts_and_structural_cost_scale_batch_context_and_guidance() {
     let s = synthetic_sources();
-    let request = GenerationRequest::default();
+    // Small enough that the denoise step, which context and guidance scale, sets the peak.
+    let request = GenerationRequest {
+        width: 512,
+        height: 512,
+        ..Default::default()
+    };
     let r = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
     let resident = memory_strategy::estimate(&s, &r, &request, 1, false, true).unwrap();
     let batch = memory_strategy::estimate(&s, &r, &request, 3, false, true).unwrap();
@@ -998,7 +1072,7 @@ fn architecture_facts_and_structural_cost_scale_batch_context_and_guidance() {
     let mut no_cfg = r.clone();
     no_cfg.guidance = 1.0;
     assert!(memory_strategy::estimate(&s, &no_cfg, &request, 1, false, true).unwrap() < resident);
-    let c = memory_strategy::contract_sources(MossImageVariant::Sft, &s).unwrap();
+    let c = memory_strategy::contract_sources(MossImageVariant::Sft, &s, true).unwrap();
     assert_eq!(
         c.architecture_facts.attention_heads,
         Some(s.config.num_heads as u32)

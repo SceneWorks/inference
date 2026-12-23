@@ -159,7 +159,7 @@ impl MossImageGenerator {
         sources: Sources,
         device: Device,
     ) -> gen_core::Result<Self> {
-        let contract = memory_strategy::contract_sources(variant, &sources)?;
+        let contract = memory_strategy::contract_sources(variant, &sources, device.is_cpu())?;
         Ok(Self {
             descriptor: descriptor(variant),
             sources,
@@ -494,10 +494,10 @@ impl MossImageGenerator {
         let edit_assets = edit
             .map(|_| edit::EditAssets::prepare(&self.sources.spec))
             .transpose()?;
+        let on_cpu = self.device.is_cpu();
         let peak = if edit.is_some() {
-            memory_strategy::edit_estimate(&sources, &r, req, images, staged)?
+            memory_strategy::edit_estimate(&sources, &r, req, images, staged, on_cpu)?
         } else {
-            let on_cpu = self.device.is_cpu();
             memory_strategy::estimate(&sources, &r, req, images, staged, on_cpu)?
         };
         let peak = peak
@@ -940,11 +940,12 @@ impl Generator for MossImageGenerator {
         else {
             return Ok(None);
         };
-        memory_strategy::edit_request_peak(
+        memory_strategy::edit_request_peak_on(
             self.variant(),
             &self.sources.spec,
             request,
             edit_req.as_inputs(),
+            self.device.is_cpu(),
         )
         .map(Some)
     }
@@ -1003,7 +1004,8 @@ impl Generator for MossImageGenerator {
         if factors.saturating_mul(2).saturating_add(staging) > budget.effective_bytes() {
             return Ok(false);
         }
-        let contract = memory_strategy::contract_sources(self.variant(), &sources)?;
+        let contract =
+            memory_strategy::contract_sources(self.variant(), &sources, self.device.is_cpu())?;
         let state = self
             .state
             .get_mut()
@@ -1362,10 +1364,16 @@ pub fn load_sft(spec: &LoadSpec) -> gen_core::Result<Box<dyn Generator>> {
     )?))
 }
 fn footprint_base(spec: &LoadSpec) -> gen_core::Result<PerComponentBytes> {
-    memory_strategy::footprint_sources(&Sources::new(MossImageVariant::Base, spec)?)
+    memory_strategy::footprint_sources(
+        &Sources::new(MossImageVariant::Base, spec)?,
+        memory_strategy::default_device_is_cpu(),
+    )
 }
 fn footprint_sft(spec: &LoadSpec) -> gen_core::Result<PerComponentBytes> {
-    memory_strategy::footprint_sources(&Sources::new(MossImageVariant::Sft, spec)?)
+    memory_strategy::footprint_sources(
+        &Sources::new(MossImageVariant::Sft, spec)?,
+        memory_strategy::default_device_is_cpu(),
+    )
 }
 fn snapshot_architecture_base(_provider_id: &str, spec: &LoadSpec) -> MemoryArchitectureFacts {
     Sources::new(MossImageVariant::Base, spec)
@@ -1381,13 +1389,19 @@ fn runtime_facts_base(
     _provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
-    memory_strategy::runtime_facts(&Sources::new(MossImageVariant::Base, spec)?)
+    memory_strategy::runtime_facts(
+        &Sources::new(MossImageVariant::Base, spec)?,
+        memory_strategy::default_device_is_cpu(),
+    )
 }
 fn runtime_facts_sft(
     _provider_id: &str,
     spec: &LoadSpec,
 ) -> gen_core::Result<gen_core::RouteMemoryRuntimeFacts> {
-    memory_strategy::runtime_facts(&Sources::new(MossImageVariant::Sft, spec)?)
+    memory_strategy::runtime_facts(
+        &Sources::new(MossImageVariant::Sft, spec)?,
+        memory_strategy::default_device_is_cpu(),
+    )
 }
 fn contract_base(spec: &LoadSpec) -> gen_core::Result<MemoryProviderContract> {
     route(MossImageVariant::Base).memory_contract_for_route(spec)
