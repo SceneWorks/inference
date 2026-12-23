@@ -44,6 +44,12 @@ def output(value, count=1, devices=('mlx-cpu',), parent=False):
 
 
 class DedicatedProofCoverage(unittest.TestCase):
+    def test_ci_source_checker_is_statically_resolvable(self):
+        graph = policy.RunGraph(ROOT)
+        script = 'scripts/check_model_inference_policy.py'
+        graph.python((ROOT / script).read_text(encoding='utf-8'), (script,))
+        self.assertEqual(graph.findings, [])
+
     def test_manual_registry_is_verified_without_extending_generic_selection(self):
         ordinary = (row(),)
         with tempfile.TemporaryDirectory() as tmp:
