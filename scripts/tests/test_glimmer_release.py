@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from scripts.release import cut_release
 from scripts.release import glimmer_qualification as gate, glimmer_release as release
 from scripts.release import qwen4_runtime_consumer as controller
 
@@ -21,15 +22,22 @@ LINK = dict(run_id=31, run_attempt=2, source_sha=SHA, artifact_id=41, artifact_s
             receipt_sha256="d" * 64)
 
 
-def row(backend, key, adapter=None, draft=None):
+def row(backend, key, adapter=None, draft=None, mode=None):
     kinds = (["adapter"] if adapter else []) + (["draft"] if draft else [])
-    return dict(backend=backend, build=key, mode=release.formats.MODES[key][0],
-                adapter_digest=adapter, draft=draft, capabilities=gate.CAPABILITIES + kinds,
-                proofs={k: dict(LINK, artifact_id=41+i) for i, k in enumerate(["native", "memory", *kinds])})
+    mode = mode or release.formats.MODES.get(key, (gate.ORIGINAL,))[0]
+    proofs = {k: dict(LINK, artifact_id=41+i) for i, k in enumerate(["native", "memory", *kinds])}
+    if key != "bf16":
+        proofs["native"]["request"] = dict(backend=backend, build=key, mode=mode)
+    return dict(backend=backend, build=key, mode=mode, adapter_digest=adapter, draft=draft,
+                capabilities=gate.CAPABILITIES + kinds, proofs=proofs)
 
 
 def turn(device, first):
-    return dict(prompt_tokens=400 if first else 500, generated_tokens=42, image_tokens=16,
+    decode = dict(path="step_model", proposer="none", sampler="device", kv_cache="growing", attention="gqa",
+                  fallbacks=[], cuda_graphs=False, graph_path="none", graph_reason=None, target_forwards=43,
+                  prefill_forwards=1, prefix_path="miss", prefix_hit_tokens=0, prefix_reason=None,
+                  fused_path="mixed", fused_reason=None)
+    return dict(prompt_tokens=400 if first else 500, generated_tokens=42, image_tokens=16, decode=decode,
                 video_tokens=16, finish="stop", tool_completion="complete", assistant_messages=2,
                 calls=[dict(name="lookup", arguments={"id": 7})] if first else [], device=device,
                 text="" if first else "cobalt-5827")
@@ -149,6 +157,117 @@ class GlimmerReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check([row("mlx", "nvfp4")])
 
+    def test_online_requires_all_modes_and_combinations_before_network(self):
+        identities = set(gate.required_identities(self.document))
+        rows = [row(b, key, a, d, m) for b, key, m, d, a in sorted(identities, key=str)]
+        self.assertEqual(len(rows), 56)
+        consumers = [r for r in rows if r["draft"] is None and (
+            (r["build"].endswith("_q8") and not r["adapter_digest"]) or
+            (r["build"] == "int4" and r["mode"] == "w4a8-q4kv" and r["adapter_digest"]))]
+        self.assertEqual(len(consumers), 4)
+        def verify(entries):
+            return gate.validate(self.document | {"qualifications": entries}, self.builds, self.assistants, online=True)
+        with patch.object(gate, "check_revision") as check, patch.object(gate, "native_receipt") as native, \
+                patch.object(gate, "memory_receipt") as memory, patch.object(gate, "combination_receipt") as paired:
+            for subset in [consumers] + [rows[:i] + rows[i+1:] for i in range(len(rows))]:
+                with self.assertRaisesRegex(ValueError, "unqualified"):
+                    verify(subset)
+            check.assert_not_called()
+            self.assertEqual(set(verify(rows)), identities)
+            check.assert_called_once_with(SHA)
+            self.assertEqual((native.call_count, memory.call_count, paired.call_count), (14, 28, 56))
+            memory.side_effect = ValueError("wrong anchors")
+            with self.assertRaisesRegex(ValueError, "wrong anchors"):
+                verify(rows)
+
+    def test_prepublication_gate_on_candidate_and_final_only_when_selected(self):
+        with patch.object(cut_release, "_git", return_value=SHA):
+            for plan in (cut_release.plan_release(TAG, glimmer=True),
+                         cut_release.plan_promote(TAG+"-rc.1", TAG, SHA, glimmer=True)):
+                self.assertIn("glimmer_qualification.py", str(plan[0]))
+                self.assertIn(SHA, str(plan[0]))
+            self.assertNotIn("glimmer_qualification.py", str(cut_release.plan_release(TAG)))
+        with patch("scripts.ci.model_inference_proofs.repository_identity", return_value={"revision": SHA}), \
+             patch.object(gate, "inventory", return_value=(self.document | {"qualifications":[]},
+                                                          self.builds, self.assistants, self.seals)), \
+             self.assertRaisesRegex(ValueError, "unqualified"):
+            gate.verify_release(SHA)
+
+    def test_release_rejects_proof_source_drift(self):
+        import subprocess
+        with patch.object(gate.subprocess, "run", side_effect=[None, subprocess.CalledProcessError(1, "git")]) as git:
+            with self.assertRaises(subprocess.CalledProcessError):
+                gate.check_revision(SHA)
+            paths = git.call_args.args[0]
+            self.assertTrue({"crates", "scripts", ".github", "tests/fixtures", release.OFFICIAL, release.DRAFTS} <= set(paths))
+
+    def test_bf16_raw_replay_refuses_altered_producer_evidence(self):
+        from scripts.ci import model_inference_proofs as native
+        source = dict(revision=SHA, tree="c"*40)
+        request = dict(LINK, native_sha=SHA)
+        slot = {k:self.builds["bf16"][k] for k in ("repository", "revision", "subfolder")}
+        slot["status"] = "hub_content_verified"
+        case = dict(actual_devices=["mlx-metal"], hub_snapshots={"GLIMMER_BF16_DIR":slot},
+                    source_file_sha256=release.file_sha(ROOT / release.PROBE))
+        receipt = dict(source=source, glimmer_reference=request, resource_policy={"backend":"darwin-mlx"}, cases=[case])
+        raw = {"receipt.json":json.dumps(receipt).encode(), "00000/body.stdout.log":b"body"}
+        def verify():
+            gate.native_receipt(LINK, row("mlx","bf16"), self.builds["bf16"], source)
+        def verify_raw(out, _root, _request, expected, _rows, backend):
+            self.assertEqual((backend, expected), ("mlx", SHA))
+            if (out / "00000/body.stdout.log").read_bytes() != b"body":
+                raise ValueError("altered body")
+            return {"accepted_model_run":True}
+        with patch.object(gate, "artifact", return_value=(receipt, raw)), \
+                patch.object(gate.actions,"verify_ancestry"), patch.object(gate.actions,"fetch",return_value=LINK["receipt_sha256"]), \
+                patch.object(native,"load_registry",return_value=()), patch.object(native,"select",return_value=[{"source":release.PROBE}]), \
+                patch.object(native,"verify_artifacts",side_effect=verify_raw) as replay:
+            verify()
+            replay.assert_called_once()
+            slot["revision"] = "wrong"
+            with self.assertRaisesRegex(ValueError, "BF16 acceptance"):
+                verify()
+            raw["00000/body.stdout.log"] = b"altered"
+            with self.assertRaisesRegex(ValueError, "altered body"):
+                verify()
+
+    def test_exact_packed_replay_uses_both_references_and_producer_verifier(self):
+        from scripts.ci import glimmer_quant_native as native
+        target = row("mlx", "mlx_q8")
+        link = target["proofs"]["native"]
+        link["request"].update(bf16_reference={}, quant_reference={})
+        build = self.builds["mlx_q8"]
+        plan = {"model":{"repo":build["repository"], "revision":build["revision"]}}
+        def verify():
+            gate.native_receipt(link, target, build, {"revision":SHA})
+        with patch.object(native, "plan_for_source", return_value=plan), patch.object(gate.actions,"fetch") as bf16, \
+                patch.object(gate.oracle, "fetch") as oracle, patch.object(native,"fetch",return_value=link["receipt_sha256"]) as replay:
+            verify()
+            bf16.assert_called_once()
+            oracle.assert_called_once()
+            replay.assert_called_once()
+            replay.return_value = "0"*64
+            with self.assertRaisesRegex(ValueError, "digest"):
+                verify()
+            replay.side_effect = ValueError("altered matrix")
+            with self.assertRaisesRegex(ValueError, "altered matrix"):
+                verify()
+            link["request"]["mode"] = "other"
+            with self.assertRaisesRegex(ValueError, "selection"):
+                verify()
+
+    def test_combination_refuses_missing_raw_replay_or_swapped_receipt(self):
+        for kind in ("adapter", "draft"):
+            with patch.object(gate.importlib,"import_module", side_effect=ModuleNotFoundError), self.assertRaisesRegex(ValueError, "verifier"):
+                gate.combination_replay(kind, LINK)
+            def producer(coordinate, directory):
+                directory.mkdir()
+                (directory / "receipt.json").write_bytes(b"{}")
+                return {"accepted": True}
+            with patch.object(gate.importlib,"import_module",return_value=SimpleNamespace(fetch_verified_receipt=producer)), \
+                    self.assertRaisesRegex(ValueError, "seal"):
+                gate.combination_replay(kind, LINK | {"receipt_sha256":controller.sha256(b"{}")})
+
     def test_adapter_needs_separate_exact_base_parity_and_explicit_transfer_decision(self):
         target = row("mlx", "int4", self.adapter)
         base = self.builds["int4"]
@@ -159,7 +278,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                      target_parity=True, cache_isolation=True, body_completed=True,
                      exact_base_reference=True, peft_parity=True, bf16_transfer="refused")
         def verify(receipt):
-            with patch.object(gate, "artifact", return_value=(receipt, {})):
+            with patch.object(gate, "combination_replay", return_value=receipt):
                 gate.combination_receipt("adapter", LINK, target, base, None)
         verify(proof)
         for bad in (dict(exact_base_reference=False), dict(bf16_transfer="qualified", transfer_parity=False),
@@ -233,13 +352,33 @@ class GlimmerReleaseTests(unittest.TestCase):
                 loaded = dict(adapter_digest=adapter["digest"], config_sha256=adapter["files"][0]["sha256"],
                               weights_sha256=adapter["files"][1]["sha256"], base_config_sha256=rows["config.json"]["sha256"],
                               base_model_name_or_path=build["repository"], mapped_projection_count=8) if adapter else None
-                model = dict(passed=True, pid=43, provider=build["provider"], backend=backend, family="muse_glimmer",
+                storage = (("glimmer-int4-w4a8" if backend == "mlx" else "glimmer_int4") if adapter else
+                           ("mlx_q8" if backend == "mlx" else "ggml"))
+                load = dict(repository=build["repository"], revision=build["revision"], config_sha256=rows["config.json"]["sha256"],
+                            fallbacks=[], cuda_graphs=None if backend == "mlx" else False,
+                            projection=dict(kind=storage, count=417, params=2500, resident_bytes=1500))
+                model = dict(passed=True, pid=43, provider=build["provider"], backend=backend, family="muse_glimmer", load=load,
                              source=build["source"], mode=build["mode"],
                              build=build["build"], adapter=loaded, tokenizer_sha256=rows["tokenizer.json"]["sha256"],
                              template_sha256=rows["chat_template.jinja"]["sha256"], call=turn(device, True),
                              continuation=turn(device, False), settings=dict(reasoning_effort="low", sampling="greedy",
                                                                          speculative="off", max_new_tokens=2048, prefix_cache_bytes=1 << 30))
                 release.verify_model_receipt(model, build, hw)
+                for mutation in (dict(revision=SHA), dict(config_sha256="b"*64), dict(fallbacks=["different storage"]),
+                                 dict(cuda_graphs=True), *(dict(projection=load["projection"] | change) for change in
+                                   [dict(kind="dense"), dict(count=416), dict(resident_bytes=0), dict(params=0)])):
+                    with self.subTest(backend=backend, load=mutation), self.assertRaises(ValueError):
+                        release.verify_model_receipt(model | {"load": load | mutation}, build, hw)
+                with self.assertRaises(ValueError):
+                    release.verify_model_receipt(model | {"settings": model["settings"] | {"prefix_cache_bytes": 0}}, build, hw)
+                for name in ("call", "continuation"):
+                    for mutation in (dict(proposer="block_draft"), dict(path="other"), dict(sampler="none"),
+                                     dict(kv_cache="unused"), dict(attention="opaque"), dict(target_forwards=0),
+                                     dict(prefix_path="hit"), dict(prefix_path="off"), dict(graph_path="captured"),
+                                     dict(fallbacks=["speculative: downgraded"])):
+                        wrong = model | {name: model[name] | {"decode": model[name]["decode"] | mutation}}
+                        with self.subTest(backend=backend, decode=mutation), self.assertRaises(ValueError):
+                            release.verify_model_receipt(wrong, build, hw)
                 for mutation in (dict(tool_completion="incomplete"), dict(image_tokens=0), dict(video_tokens=0),
                                  dict(device=device | {"device": "cpu"}), dict(text="unknown"), dict(calls=[{}])):
                     wrong = model | {"continuation": model["continuation"] | mutation}

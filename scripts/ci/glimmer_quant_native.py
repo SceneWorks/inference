@@ -158,8 +158,13 @@ def verify_reference_ancestry(request, source):
 
 
 def plan(request, expected):
+    return plan_for_source(request, native.repository_identity(expected))
+
+
+def plan_for_source(request, source):
+    """Rebuild the sealed plan for an independently verified revision/tree during release replay."""
+    expected = source['revision']
     proof, policy = exact_request(request, expected)
-    source = native.repository_identity(expected)
     verify_reference_ancestry(request, expected)
     reference_files, model = oracle.closure(request['build'])
     route = caller_fragment((ROOT / CALLER).read_text(encoding='utf-8'))

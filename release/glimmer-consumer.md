@@ -4,7 +4,7 @@
 It pins the omitted publisher files, including the tokenizer, Apache-2.0
 license and usage policy, and the exact PEFT fixture files shipped in the tag.
 These entries identify bytes. **An empty qualifications array grants no
-serving capability.** Only the manual release consumer verifies actual evidence.
+serving capability.** The pre-tag release gate and manual consumers both verify actual evidence.
 
 ## Preparing a release
 
@@ -22,6 +22,14 @@ done
 ```
 
 Add a row to `qualifications` only after successful dedicated native proofs.
+The online gate requires 56 exact identities. Both backends need BF16, native
+Q8 and all four INT4 modes. CUDA also needs both NVFP4 modes. Each of those
+14 routes needs plain, adapted, draft and adapted-draft evidence. Reuse the
+same native base proof across its four rows and the same measured pair for
+modes loading the same exact weights. These are evidence identities, not
+additional memory captures. The gate rejects unoffered backend and assistant
+pairings. A refused BF16 transfer to a QAD tier still requires the exact
+QAD adapter proof. Refusal cannot replace a mandatory serving row.
 Use exactly these fields, enforced by `scripts/release/glimmer_qualification.py`.
 
 | Field | Meaning |
@@ -38,12 +46,19 @@ Each link has positive integer `run_id`, `run_attempt`, `artifact_id`, full
 `source_sha` and bare lowercase `artifact_sha256` and `receipt_sha256` of
 the Actions ZIP and exact receipt bytes. The controller checks the successful
 manual workflow and artifact against GitHub, verifies the bytes and requires
-the observed commit to be an ancestor with unchanged runtime inputs.
+the observed commit to be an ancestor with unchanged runtime, workflow,
+proof producer, fixture, guard and verification sources. A packed native link
+also carries the original `request` object with both oracle coordinates and
+the original resource policy. Keep that request byte-for-byte reproducible
+as a JSON value.
 Keep these artifacts available through release verification. Record the links
 in the versioned companion before cutting the candidate.
 
 * The BF16 case uses the exact model-inference-proofs selection. Packed
   builds require the native quantization receipt for that backend and mode.
+  The gate authenticates the independent references and replays the original
+  raw native artifact verifiers. Keep the producer artifacts and both sets
+  of independent reference artifacts available for candidate and final checks.
 * The memory link names the SW-7636 artifact containing the plan, raw
   `resident` and `optimized` request, policy, scenario, run and record JSON
   files, and `glimmer-memory-receipt.json`. The verifier replays both anchors
@@ -58,9 +73,28 @@ in the versioned companion before cutting the candidate.
   or `candle-cuda`), and true `accepted`, `body_completed`, `target_parity`
   and `cache_isolation`. Adapter evidence additionally requires true
   `exact_base_reference` and `peft_parity`, plus `bf16_transfer` equal to
-  `refused` or `qualified` with true `transfer_parity`. Draft evidence must
+  `refused` on QAD or `qualified` with true `transfer_parity`. Draft evidence must
   prove `draft_parity` and `rollback`. These are required producer fields,
-  not claims that such runs already exist.
+  not claims that such runs already exist. The native controllers must expose
+  `scripts.ci.glimmer_{adapter,draft}_native.fetch_verified_receipt(coordinate, out)`.
+  Each verifier authenticates the exact manual run and artifact, replays its
+  raw members and reference comparisons, writes `out/receipt.json`, and returns
+  that verified receipt as a dictionary. The gate rejects missing verifiers.
+
+## Checking the exact source before tagging
+
+Use a clean full checkout and an Actions read token in `GH_TOKEN`. The
+standalone gate reads proof artifacts and performs no inference.
+
+```sh
+python3.12 -I scripts/release/glimmer_qualification.py --expected-sha "$(git rev-parse HEAD)"
+```
+
+For Glimmer delivery, add `--glimmer` to both the normal `cut_release.py
+--release` and `cut_release.py --promote` commands. This runs the same gate
+before building and tagging. Promotion must run from the exact RC revision.
+An empty, incomplete or unverifiable companion fails both commands. Other
+release families retain their existing path.
 
 ## Running the dedicated proof
 
@@ -84,5 +118,7 @@ through the ordinary text catalog, sends an image and a two-frame video,
 checks a typed lookup call, appends the ordered ATEM messages and the fixed
 tool result, then checks the answer. The accepted artifact records the
 Cargo resolution, tag and bundle provenance, model files, actual adapter,
-accelerator observation and both turns. The original Qwen route remains the
+accelerator observation and both turns. Each receipt includes the provider's
+sealed base, mode, projection census, settled cache budget and both measured
+decode paths, including prefix hits and any fallback reasons. The original Qwen route remains the
 default. Only final-tag receipts count toward SW-7607.

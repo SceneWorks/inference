@@ -159,6 +159,17 @@ def verify_model_receipt(model, build, hardware):
             and model["settings"] == dict(reasoning_effort="low", sampling="greedy",
                                          speculative="off", max_new_tokens=2048, prefix_cache_bytes=1 << 30),
             "wrong loaded Glimmer model, provider or controls")
+    mlx = build["backend"] == "mlx"
+    storage = (("mlx_q8" if mlx else "ggml") if build["build"].endswith("_q8") else
+               ("glimmer-int4-w4a8" if mlx else "glimmer_int4"))
+    load = model["load"]
+    projection = load["projection"]
+    require(load["repository"] == build["repository"] and load["revision"] == build["revision"]
+            and load["config_sha256"] == rows["config.json"]["sha256"]
+            and load["fallbacks"] == [] and (load["cuda_graphs"] is None if mlx else load["cuda_graphs"] is False)
+            and projection["kind"] == storage and positive(projection["count"]) and projection["count"] >= 52 * 8 + 1
+            and positive(projection["params"]) and positive(projection["resident_bytes"]),
+            "unverified source, load fallback or mismatched native projection format")
     adapter, expected = model["adapter"], build["adapter"]
     if expected:
         require(adapter and adapter["adapter_digest"] == expected["digest"]
@@ -177,6 +188,22 @@ def verify_model_receipt(model, build, hardware):
                 and turn["generated_tokens"] <= 2048 and turn["prompt_tokens"] <= 8192 - 2048
                 and turn["image_tokens"] + turn["video_tokens"] < turn["prompt_tokens"],
                 "incomplete multimodal tool turn")
+        decode = turn["decode"]
+        hits = decode["prefix_hit_tokens"]
+        require(decode["path"] in ("step_model", "reference") and decode["proposer"] == "none"
+                and decode["sampler"] == "device" and decode["kv_cache"] in ("growing", "static")
+                and decode["attention"] in ("gqa", "decode_attention")
+                and decode["fallbacks"] == [] and decode["cuda_graphs"] is False
+                and decode["graph_path"] == "none" and decode["graph_reason"] in (None, "disabled")
+                and positive(decode["target_forwards"]) and positive(decode["prefill_forwards"])
+                and decode["target_forwards"] >= decode["prefill_forwards"]
+                and decode["prefix_path"] in ("hit", "miss", "bypassed")
+                and type(hits) is int and 0 <= hits <= turn["prompt_tokens"]
+                and (decode["prefix_path"] == "hit") == (hits > 0)
+                and (decode["prefix_path"] != "bypassed" or decode["prefix_reason"])
+                and decode["fused_path"] in ("none", "fused", "mixed", "reference")
+                and (decode["fused_reason"] is None or isinstance(decode["fused_reason"], str)),
+                "missing native decode evidence or unexpected execution fallback")
         device = turn["device"]
         if build["backend"] == "mlx":
             require((device["backend"], device["device"]) == ("mlx", "metal")

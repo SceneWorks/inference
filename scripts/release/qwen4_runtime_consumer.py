@@ -264,6 +264,9 @@ def prepare(args: argparse.Namespace) -> None:
             raise ValueError("dispatch Glimmer from the exact runtime tag")
     if glimmer:
         from scripts.release import glimmer_release
+        if not args.preflight:
+            from scripts.ci.model_inference_proofs import repository_identity
+            repository_identity(commit)
         snapshots, sealed = glimmer_release.prepare(runtime, args.backend, online=not args.preflight)
         if not args.preflight:
             # Artifact authentication is complete. Cargo never needs the Actions credential.
