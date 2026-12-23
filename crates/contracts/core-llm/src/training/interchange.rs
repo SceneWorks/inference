@@ -564,6 +564,19 @@ impl ToolReceiptRef {
     }
 }
 
+// v1 transports token IDs only. A repeated media ID represents a grid of
+// frame embeddings, which a text-only training sequence cannot reconstruct.
+pub(super) fn glimmer_input_error(ids: &[u32]) -> Option<&'static str> {
+    use crate::glimmer::{IMAGE_TOKEN_ID, VIDEO_TOKEN_ID, VOCAB_SIZE};
+    ids.iter().find_map(|&id| match id {
+        IMAGE_TOKEN_ID | VIDEO_TOKEN_ID => {
+            Some("unbound Glimmer media placeholder in text-only v1 training input")
+        }
+        id if id as usize >= VOCAB_SIZE => Some("token outside the Glimmer vocabulary"),
+        _ => None,
+    })
+}
+
 /// One model generation turn inside a multi-turn rollout episode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RolloutTurn {
@@ -587,18 +600,22 @@ impl RolloutTurn {
         policy: &PolicyIdentity,
     ) -> Result<usize, TrainingContractError> {
         let active = self.validate(&policy.policy_version)?;
-        if policy.base_family == TrainingBaseFamily::Glimmer
-            && (self.action_mask.len() > crate::glimmer::MAX_POSITION_EMBEDDINGS
-                || self
-                    .prompt_token_ids
-                    .iter()
-                    .chain(&self.sampled_token_ids)
-                    .any(|&id| id as usize >= crate::glimmer::VOCAB_SIZE))
-        {
-            return Err(TrainingContractError::InvalidRolloutTurn {
+        if policy.base_family == TrainingBaseFamily::Glimmer {
+            let invalid = |reason: &str| TrainingContractError::InvalidRolloutTurn {
                 turn_index: self.turn_index,
-                reason: "Glimmer position or vocabulary limit exceeded".into(),
-            });
+                reason: reason.into(),
+            };
+            if let Some(reason) = glimmer_input_error(&self.prompt_token_ids) {
+                return Err(invalid(reason));
+            }
+            if self.action_mask.len() > crate::glimmer::MAX_POSITION_EMBEDDINGS
+                || self
+                    .sampled_token_ids
+                    .iter()
+                    .any(|&id| id as usize >= crate::glimmer::VOCAB_SIZE)
+            {
+                return Err(invalid("Glimmer position or vocabulary limit exceeded"));
+            }
         }
         Ok(active)
     }

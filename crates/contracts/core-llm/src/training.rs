@@ -21,6 +21,8 @@ pub mod runtime;
 pub mod sampling;
 
 #[cfg(test)]
+pub(crate) mod glimmer_tests;
+#[cfg(test)]
 mod tests;
 
 use std::path::Path;

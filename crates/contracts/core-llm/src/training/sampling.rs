@@ -689,10 +689,9 @@ pub fn observe_glimmer_policy_base_for_chat(
     base: &crate::adapter::glimmer::Base,
     chat: &crate::glimmer::Chat,
 ) -> Option<ObservedBasePolicy> {
-    if base.variant() != crate::adapter::glimmer::Variant::Bf16 {
-        return None;
-    }
-    base.ensure_unchanged().ok()?;
+    super::TrainingBaseSpec::official_glimmer()
+        .validate_against_glimmer(base)
+        .ok()?;
     let observed = ObservedBasePolicy {
         base_family: TrainingBaseFamily::Glimmer,
         base_model_repo: base.repository().into(),
@@ -700,7 +699,6 @@ pub fn observe_glimmer_policy_base_for_chat(
         base_config_sha256: base.config_sha256().into(),
         template: Some(TemplateIdentity::official_glimmer(chat.date()).ok()?),
     };
-    observed.to_policy_identity(None, None, None)?;
     Some(observed)
 }
 
