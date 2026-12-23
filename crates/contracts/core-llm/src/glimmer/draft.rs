@@ -8,8 +8,8 @@
 use crate::adapter::glimmer::{Base, Variant};
 use crate::adapter::{peft, resolve_base_config_path_for, verified_seal};
 use crate::{
-    BlockDraftConfig, BlockDraftFamily, BlockDraftTarget, DecodeBackend, Error, LoadSpec, Result,
-    SourceSeal,
+    BlockDraftConfig, BlockDraftFamily, BlockDraftLoadGroup, BlockDraftTarget, DecodeBackend,
+    Error, LoadSpec, Result, SourceSeal,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -25,7 +25,7 @@ const INDEX: &str = "model.safetensors.index.json";
 
 /// Stored draft precision. INT4 and NVFP4 are distinct QAD assistants, both
 /// using BF16 activations and sliding-window KV (weight-only W4A16).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftTier {
     Bf16,
@@ -198,6 +198,31 @@ impl DraftPlan {
         &self.config
     }
 
+    /// Logical modules actually stored packed. All are unbiased W4A16 linears;
+    /// no draft embedding, head or convolution/selector projection is packed.
+    pub fn packed_matrices(&self) -> Vec<(String, (usize, usize))> {
+        if self.tier == DraftTier::Bf16 {
+            return Vec::new();
+        }
+        self.config
+            .tensors()
+            .into_iter()
+            .filter(|(name, _)| Self::packed_matrix(name))
+            .map(|(name, shape)| {
+                (
+                    name.strip_suffix(".weight")
+                        .expect("logical weight")
+                        .to_owned(),
+                    (shape[0], shape[1]),
+                )
+            })
+            .collect()
+    }
+
+    fn packed_matrix(name: &str) -> bool {
+        name == "fc.weight" || name.ends_with("_proj.weight")
+    }
+
     /// Names, safetensors dtypes and on-disk shapes of every actual stored
     /// tensor. The 36 packed logical weights are `fc` and the seven ordinary
     /// attention/MLP projections per layer. The candidate selector, both
@@ -205,8 +230,7 @@ impl DraftPlan {
     pub fn tensors(&self) -> BTreeMap<String, (&'static str, Vec<usize>)> {
         let mut tensors = BTreeMap::new();
         for (name, shape) in self.config.tensors() {
-            let packed = self.tier != DraftTier::Bf16
-                && (name == "fc.weight" || name.ends_with("_proj.weight"));
+            let packed = self.tier != DraftTier::Bf16 && Self::packed_matrix(&name);
             if !packed {
                 tensors.insert(name, ("BF16", shape));
                 continue;
@@ -275,6 +299,83 @@ impl DraftPlan {
             .values()
             .map(|(dtype, shape)| tensor_bytes(dtype, shape))
             .sum()
+    }
+
+    /// Physical source groups in ordinary block-draft load order, with the
+    /// full source bytes of one group as a conservative staging window. The
+    /// companion codes/scales never pass through the generic affine loader.
+    pub fn load_groups(&self) -> Vec<BlockDraftLoadGroup> {
+        let mut groups: Vec<_> = (0..=self.config.num_hidden_layers)
+            .map(|_| BlockDraftLoadGroup {
+                tensors: Vec::new(),
+                window: 0,
+            })
+            .collect();
+        for (name, (dtype, shape)) in self.tensors() {
+            let layer = name
+                .strip_prefix("layers.")
+                .and_then(|s| s.split_once('.'))
+                .map(|(i, _)| i.parse::<usize>().expect("frozen layer index"))
+                .unwrap_or(self.config.num_hidden_layers);
+            groups[layer].window += tensor_bytes(dtype, &shape);
+            groups[layer].tensors.push(name);
+        }
+        groups
+    }
+
+    /// Conservative source/resident staging account: original payload and two
+    /// group windows (one active and one outstanding). Backend-specific kernel
+    /// workspaces and any extra allocator overhead are charged separately.
+    pub fn load_bytes(&self) -> u64 {
+        self.payload_bytes()
+            + 2 * self
+                .load_groups()
+                .iter()
+                .map(|g| g.window)
+                .max()
+                .unwrap_or(0)
+    }
+
+    /// Draft-local request storage, including the entire noncausal proposal
+    /// block even at a shorter requested speculative depth. Always price a full
+    /// context ring/tap window, also on backends whose cache grows lazily.
+    /// The caller must still price the target's own forward, raw head and cache.
+    pub fn request_bytes(&self, max_new_tokens: u32) -> Option<u64> {
+        let cfg = &self.config;
+        let context = cfg.context_rows()? as u64;
+        let depth = (max_new_tokens as usize).min(cfg.max_depth() as usize);
+        let block = (depth + 1) as u64;
+        let hidden = cfg.hidden_size as u64;
+        let q = (cfg.num_attention_heads * cfg.head_dim) as u64;
+        let kv = (cfg.num_key_value_heads * cfg.head_dim) as u64;
+        let cache_copy = context
+            .checked_mul(kv)?
+            .checked_mul(4)?
+            .checked_mul(cfg.num_hidden_layers as u64)?;
+        let context_projection = context.checked_mul(hidden)?.checked_mul(8)?;
+        // The roll/append can retain two cache copies, and Q/K/V, MLP,
+        // residual, mask and attention temporaries coexist in the block.
+        let scores = block
+            .checked_mul(context + block)?
+            .checked_mul(cfg.num_attention_heads as u64)?
+            .checked_mul(16)?;
+        let activations =
+            block.checked_mul(hidden * 16 + q * 8 + kv * 8 + cfg.intermediate_size as u64 * 8)?;
+        let base = cfg.request_bytes(context as usize, max_new_tokens, depth, 2)?;
+        let packed_tile_scratch = match self.tier {
+            // Fractional Q4 decodes one bounded 16-MiB FP32 weight tile;
+            // allow the unpack, shift, scale, cast and GEMM buffers together.
+            DraftTier::Int4 => 8 * 16 * 1024 * 1024,
+            DraftTier::Bf16 => 0,
+            // W4A16 reads packed weights in the kernel. Bound activation
+            // staging, including the widest context-FC input, and matmul output.
+            DraftTier::Nvfp4 => 4 * context * (cfg.tap_width() as u64 + hidden),
+        };
+        base.checked_add(cache_copy.checked_mul(2)?)?
+            .checked_add(context_projection)?
+            .checked_add(scores)?
+            .checked_add(activations)?
+            .checked_add(packed_tile_scratch)
     }
 
     fn validate_index(&self, index: &Value) -> Result<()> {
@@ -371,6 +472,56 @@ fn parse_json(bytes: &[u8]) -> Result<Value> {
     serde_json::from_str(text).map_err(|e| Error::Load(e.to_string()))
 }
 
+/// Validate the actual target tap batch before appending its BF16 context.
+pub fn check_context_input(config: &BlockDraftConfig, next: i32, shape: &[usize]) -> Result<()> {
+    let [1, rows, width] = shape else {
+        return Err(Error::InvalidRequest(
+            "Glimmer draft requires one sequence of target taps".into(),
+        ));
+    };
+    if *width != config.tap_width() {
+        return Err(Error::InvalidRequest(
+            "Glimmer draft tap width mismatch".into(),
+        ));
+    }
+    if *rows == 0 && next >= 0 && next as usize <= super::MAX_POSITION_EMBEDDINGS {
+        return Ok(());
+    }
+    let start = usize::try_from(next)
+        .map_err(|_| Error::InvalidRequest("negative Glimmer draft position".into()))?;
+    super::check_positions(start, *rows)
+}
+
+/// The learned block is at most 16 rows, never the unbounded target prefill.
+pub fn check_block_input(config: &BlockDraftConfig, next: i32, shape: &[usize]) -> Result<()> {
+    let [1, rows, width] = shape else {
+        return Err(Error::InvalidRequest(
+            "Glimmer draft requires one embedded block".into(),
+        ));
+    };
+    if !(2..=config.block_size).contains(rows) || *width != config.hidden_size {
+        return Err(Error::InvalidRequest(
+            "Glimmer draft block shape exceeds its trained geometry".into(),
+        ));
+    }
+    let start = usize::try_from(next)
+        .map_err(|_| Error::InvalidRequest("negative Glimmer draft position".into()))?;
+    super::check_positions(start, *rows)
+}
+
+/// Identity of the sealed publisher draft and its exact native target pairing.
+/// Target adapter/prefix identity is still owned by the target cache namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DraftIdentity {
+    pub tier: DraftTier,
+    pub target: Variant,
+    pub backend: DecodeBackend,
+    pub target_repository: String,
+    pub target_revision: String,
+    pub target_config_sha256: String,
+    pub weight_sha256: [u8; 32],
+}
+
 /// Source plus validated geometry. Keep the seals through device loading and
 /// open only `weights()` for tensor reads. Recheck after native reads, as for
 /// the immutable target source.
@@ -379,11 +530,16 @@ pub struct VerifiedDraft {
     plan: DraftPlan,
     weights: SourceSeal,
     metadata: Vec<SourceSeal>,
+    identity: DraftIdentity,
 }
 
 impl VerifiedDraft {
     pub fn plan(&self) -> &DraftPlan {
         &self.plan
+    }
+
+    pub fn identity(&self) -> &DraftIdentity {
+        &self.identity
     }
 
     pub fn weights(&self) -> &Path {
@@ -535,10 +691,20 @@ pub fn verify_draft(
     file.read_exact(&mut header)?;
     plan.validate_header(&header, size)?;
     let weights = verify_file(folder, artifact.weights(), load)?;
+    let identity = DraftIdentity {
+        tier: plan.tier(),
+        target: plan.target(),
+        backend: plan.backend(),
+        target_repository: base.repository().to_owned(),
+        target_revision: base.revision().to_owned(),
+        target_config_sha256: base.config_sha256().to_owned(),
+        weight_sha256: *weights.require_content_sha256()?,
+    };
     let result = VerifiedDraft {
         plan,
         weights,
         metadata,
+        identity,
     };
     result.ensure_unchanged()?;
     base.ensure_unchanged()?;

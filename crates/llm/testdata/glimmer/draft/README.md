@@ -37,3 +37,32 @@ and the official QAD variants require their own matching pinned assistant.
 
 These files are metadata/format evidence. Actual draft execution, sampled target-distribution
 parity, cache rollback, device fit, and measured speculative speed belong to SW-7600.
+
+## Native draft body qualification plan (SW-7600)
+
+The native constructors use the sealed draft manifest and physical load groups. They bind the
+36 packed projections using the existing fractional-INT4 W4A16 or ModelOpt NVFP4 W4A16
+operators. All retained BF16 tensors keep their publisher precision, including convolution and
+candidate-selector projections. The generic affine draft conversion and shadow-head path are
+not used. Native source identity includes the complete weight digest and exact target build;
+provider cache namespace must additionally identify the active target adapter.
+
+Device verification belongs in the dedicated model-inference workflow. The independent eager
+reference should bind the exact assistant revision, target revision/variant, inputs, frozen
+numeric limits and backend settings. Use the pinned upstream DFlash2 equations from vLLM
+`db427dc2d09f1f655bbf4bd5ef5b84e1c4cdd6d9` (`qwen3_dflash.py`, `qwen3_dflash2.py`)
+and SGLang `fe4a794aaf700b3800eaa78a699262dc09740e81` (`models/dflash.py`,
+`model_runner_components/spec_aux_hidden_state.py`). The latter maps Glimmer's configured
+zero-based output layer IDs to the following layer's input capture. The reference must preserve
+both packed source layouts and their independent W4A16 arithmetic, including raw target
+embeddings and LM head. The native constructor routes are build-tested without execution.
+
+The learned proof must compare context FC and normalization, Q/K normalization and RoPE,
+attention/MLP dynamic convolutions, block hidden rows, unary logits, candidates and rank-256
+selector scores for all seven backend/target pairs. Include full trained 16-row noncausal
+blocks at short proposed depths, final-budget short blocks, absolute position rotation past
+2,048, rejected proposals, committed-only context append, and prefix snapshot restoration.
+The end-to-end proof must additionally cover the live target's text/image/video/tool prefix
+capture, plain versus speculative greedy and sampled equivalence, cancellation/fallback,
+measured speed/memory, and adapter isolation. Neither normal CI nor local metadata checks
+execute this work.

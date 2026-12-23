@@ -360,3 +360,63 @@ fn immutable_hub_sources_and_metadata_seals_reject_wrong_files() {
         assert!(verify_file(&folder, identity, &load).is_err());
     }
 }
+
+#[test]
+fn physical_load_groups_cover_every_tensor_and_full_noncausal_workspace() {
+    for tier in [DraftTier::Bf16, DraftTier::Int4, DraftTier::Nvfp4] {
+        let p = plan(tier);
+        let mut tensors = p.tensors();
+        let groups = p.load_groups();
+        assert_eq!(groups.len(), 6);
+        for (i, group) in groups.iter().enumerate() {
+            let bytes: u64 = group
+                .tensors
+                .iter()
+                .map(|name| {
+                    if i < 5 {
+                        assert!(name.starts_with(&format!("layers.{i}.")));
+                    } else {
+                        assert!(!name.starts_with("layers."));
+                    }
+                    let (dtype, shape) =
+                        tensors.remove(name).expect("one physical load per tensor");
+                    tensor_bytes(dtype, &shape)
+                })
+                .sum();
+            assert_eq!(bytes, group.window);
+        }
+        assert!(tensors.is_empty());
+        assert_eq!(
+            p.payload_bytes(),
+            groups.iter().map(|g| g.window).sum::<u64>()
+        );
+        assert!(p.load_bytes() > p.payload_bytes());
+        // A short requested depth cannot shrink a trained noncausal block;
+        // only the remaining generation budget does. Large budgets price the same 16 rows.
+        let full = p.request_bytes(15).unwrap();
+        assert_eq!(full, p.request_bytes(1024).unwrap());
+        assert!(full > p.request_bytes(1).unwrap());
+        assert!(full >= p.config().request_bytes(2047, 15, 15, 2).unwrap());
+        assert_eq!(
+            p.packed_matrices().len(),
+            if tier == DraftTier::Bf16 { 0 } else { 36 }
+        );
+    }
+}
+
+#[test]
+fn official_body_shapes_and_absolute_context_ceiling_fail_closed() {
+    let p = plan(DraftTier::Bf16);
+    let cfg = p.config();
+    assert!(check_context_input(cfg, 0, &[1, 16385, 33280]).is_ok());
+    assert!(check_block_input(cfg, 16385, &[1, 16, 6656]).is_ok());
+    assert!(check_block_input(cfg, 16385, &[1, 2, 6656]).is_ok());
+    for shape in [[1, 17, 6656], [1, 1, 6656], [2, 16, 6656], [1, 16, 33280]] {
+        assert!(check_block_input(cfg, 0, &shape).is_err());
+    }
+    assert!(check_context_input(cfg, 0, &[1, 3, 6656]).is_err());
+    assert!(check_context_input(cfg, -1, &[1, 3, 33280]).is_err());
+    assert!(check_context_input(cfg, 1_048_576, &[1, 0, 33280]).is_ok());
+    assert!(check_block_input(cfg, 1_048_560, &[1, 16, 6656]).is_ok());
+    assert!(check_block_input(cfg, 1_048_561, &[1, 16, 6656]).is_err());
+}

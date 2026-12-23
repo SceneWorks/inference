@@ -335,7 +335,8 @@ fn a_read_outside_its_priced_load_group_is_refused() {
                 DSpineDraft::build(&source, cfg, None, &groups[1..], &Device::Cpu, DType::F32).err()
             }
             BlockDraftFormat::DFlash2 => {
-                DFlash2Draft::build(&source, cfg, None, &groups, &Device::Cpu, DType::F32).err()
+                DFlash2Draft::build(&source, cfg, None, &groups, &Device::Cpu, DType::F32, None)
+                    .err()
             }
         }
         .unwrap()
@@ -1157,4 +1158,38 @@ pub(crate) fn tiny_draft_damped_on(
         crate::device::compute_dtype(device),
     )
     .unwrap()
+}
+
+#[test]
+fn glimmer_official_metadata_refuses_generic_conversion() {
+    use core_llm::adapter::glimmer::Variant;
+    use core_llm::glimmer::draft::{DraftPlan, DraftTier};
+    use core_llm::DecodeBackend;
+    let raw = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../contracts/core-llm/src/glimmer/draft/nvfp4.json"
+    )))
+    .unwrap();
+    let plan = DraftPlan::new(
+        Variant::Nvfp4,
+        DecodeBackend::CandleCuda,
+        DraftTier::Nvfp4,
+        &raw,
+    )
+    .unwrap();
+    assert_eq!(
+        BlockDraft::glimmer_load_bytes(&plan).unwrap(),
+        plan.load_bytes() + crate::modelopt::glimmer::WORKSPACE_BYTES as u64
+    );
+    let source = DraftSource::Map(HashMap::new());
+    assert!(matches!(
+        BlockDraft::from_source(
+            &source,
+            plan.config().clone(),
+            Some(BlockDraftPrecision::Q8),
+            &Device::Cpu,
+            DType::F32
+        ),
+        Err(BlockDraftRefusal::Precision(_))
+    ));
 }

@@ -135,14 +135,17 @@ mod import {
         rows: Range<usize>,
         cols: usize,
         global: f32,
-        vision: bool,
+        allow_zero_block_scales: bool,
         mut read: impl FnMut(&str, Range<usize>) -> Result<Vec<u8>>,
     ) -> Result<Nvfp4Tensor> {
         let bytes = |width| rows.start * width..rows.end * width;
         let scales = read("weight_scale", bytes(cols / 16))?;
         // E4M3FN 0x7f is NaN. The serving package uses strictly
         // positive text scales; vision may encode zero-valued blocks.
-        if scales.iter().any(|&s| s > 0x7e || (!vision && s == 0)) {
+        if scales
+            .iter()
+            .any(|&s| s > 0x7e || (!allow_zero_block_scales && s == 0))
+        {
             candle_core::bail!("invalid NVFP4 block scale");
         }
         let codes = read("weight", bytes(cols / 2))?;
@@ -215,7 +218,13 @@ mod cuda {
             let weight = match matrix.format() {
                 Format::W4A4 { global, .. } | Format::W4A16 { global } => Operand::Nv(Box::new(
                     self.context.stage_nvfp4(n, k, global, |rows| {
-                        import::tile(rows, k, global, matrix.biased(), &mut read_part)
+                        import::tile(
+                            rows,
+                            k,
+                            global,
+                            matrix.allow_zero_block_scales(),
+                            &mut read_part,
+                        )
                     })?,
                 )),
                 Format::MxFp8 => {
