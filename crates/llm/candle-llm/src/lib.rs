@@ -47,6 +47,8 @@ pub mod decode;
 pub mod device;
 pub mod error;
 pub mod gguf;
+#[cfg(all(test, feature = "model-inference-proof"))]
+mod glimmer_parity;
 #[cfg(test)]
 mod glimmer_witness;
 pub mod image;

@@ -1297,6 +1297,11 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             constraint.as_deref_mut(),
         )?,
     };
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if crate::glimmer_parity::active() {
+        assert!(plain_greedy && sampler.is_none() && constraint.is_none());
+        crate::glimmer_parity::initial(cache, &logits, first, &history)?;
+    }
     #[cfg(test)]
     crate::glimmer_witness::decisions(
         &logits,
@@ -1741,6 +1746,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     StepTokens::Device(&on_device)
                 }
             };
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            let parity_trial = crate::glimmer_parity::before(model, cache, tokens, &history)?;
             let ver_clock = clock.as_ref().map(|c| c.now());
             let timed = event("step", 1 + num_drafts);
             let verified = model.verify_tokens(
@@ -1769,6 +1776,15 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 finish = FinishReason::Cancelled;
                 break;
             };
+
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::glimmer_parity::verified(
+                model,
+                cache,
+                &out.logits,
+                parity_trial,
+                step_want_hidden,
+            )?;
 
             // 3. Decide, on host, from one transfer. A caller sampler only ever runs without drafts:
             //    its one row is the caller's draw.
@@ -1946,6 +1962,14 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             }
             previous_hidden = last_row(kept_hidden.as_ref())?;
         }
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::glimmer_parity::committed(
+            cache,
+            &draft_ids,
+            &committed,
+            accepted,
+            kind == ProposerKind::BlockDraft,
+        )?;
         record_phase_step(
             &mut stats.phase_timings,
             verify_ns,

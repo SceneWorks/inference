@@ -5264,6 +5264,8 @@ impl CausalLm {
             h = layer.forward(&h, cos_d, sin_d, layer_mask, &mut state)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             glimmer_components::end(&h);
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::glimmer_parity::layer(i, &h);
             if let Some(sink) = collect.as_deref_mut() {
                 sink.push(h.clone());
             }

@@ -530,6 +530,11 @@ impl KvCache for StepKvCache {
 }
 
 impl DecodeCache for StepKvCache {
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    fn glimmer_parity_cache(&mut self) -> Result<&mut StepKvCache> {
+        Ok(self)
+    }
+
     fn can_take_back(&self, n: usize) -> bool {
         self.block().is_none_or(|block| n <= block)
     }
