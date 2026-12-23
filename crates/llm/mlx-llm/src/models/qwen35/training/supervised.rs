@@ -1026,13 +1026,29 @@ pub(super) fn run_session(
         let grads = accum_grads.ok_or_else(|| QwenTrainingError::InvalidBatch {
             reason: "grad_accum_steps produced zero accumulated gradients".to_string(),
         })?;
+        let completed_step = step_idx + 1;
+        let should_commit = (options.checkpoint_every_steps > 0
+            && completed_step % options.checkpoint_every_steps == 0)
+            || completed_step == job.max_steps;
+        if job.base.family == super::TrainingBaseFamily::Glimmer && should_commit {
+            let (peft, resume) = checkpoint_artifact_dirs(
+                &options.peft_output_dir,
+                &options.resume_output_dir,
+                completed_step,
+                job.max_steps,
+            )?;
+            core_llm::training::ensure_new_checkpoint_dirs(&peft, &resume)?;
+            if options.cancel.is_cancelled() {
+                stopped = true;
+                break;
+            }
+        }
         // A stop arriving during the update must see the completed PEFT and
         // resume pair. Do not poll between optimizer mutation and publication.
         let opt_out = optimizer.apply_step(session.targets(), &mut params, &grads)?;
         drop(grads);
         mlx_rs::memory::clear_cache();
 
-        let completed_step = step_idx + 1;
         rng.set_step_cursor(u64::from(completed_step));
         let avg_loss = loss_sum / (grad_accum_steps as f64);
         total_tokens = total_tokens.saturating_add(step_tokens);
@@ -1054,9 +1070,6 @@ pub(super) fn run_session(
             rng_draw_counter: rng.draw_counter(),
         });
 
-        let should_commit = (options.checkpoint_every_steps > 0
-            && completed_step % options.checkpoint_every_steps == 0)
-            || completed_step == job.max_steps;
         if should_commit {
             let (peft_dir, resume_dir) = checkpoint_artifact_dirs(
                 &options.peft_output_dir,
@@ -1064,12 +1077,21 @@ pub(super) fn run_session(
                 completed_step,
                 job.max_steps,
             )?;
-            let payloads = session
+            let glimmer = job.base.family == super::TrainingBaseFamily::Glimmer;
+            if glimmer {
+                core_llm::training::ensure_new_checkpoint_dirs(&peft_dir, &resume_dir)?;
+            }
+            let mut payloads = session
                 .targets()
                 .export_peft_payloads(&params, options.export_dtype)?;
-            let peft_receipt = session.write_adapter(&peft_dir, &peft_export_config, &payloads)?;
-            drop(payloads);
-            mlx_rs::memory::clear_cache();
+            let already_written = if glimmer {
+                None
+            } else {
+                let receipt = session.write_adapter(&peft_dir, &peft_export_config, &payloads)?;
+                payloads.clear();
+                mlx_rs::memory::clear_cache();
+                Some(receipt)
+            };
             let opt_bytes =
                 optimizer.to_safetensors_bytes_with_master_params(session.targets(), &params)?;
             let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
@@ -1090,8 +1112,25 @@ pub(super) fn run_session(
                 metrics: metrics.clone(),
                 optimizer_state_safetensors: opt_bytes,
             };
-            let resume_receipt =
-                write_committed_resume(&resume_dir, job, &peft_receipt, &resume_input)?;
+            let (peft_receipt, resume_receipt) = if let Some(peft) = already_written {
+                let resume = write_committed_resume(&resume_dir, job, &peft, &resume_input)?;
+                (peft, resume)
+            } else {
+                super::glimmer::publish_pair(
+                    &peft_dir,
+                    &resume_dir,
+                    || session.write_adapter(&peft_dir, &peft_export_config, &payloads),
+                    |peft| {
+                        Ok(write_committed_resume(
+                            &resume_dir,
+                            job,
+                            peft,
+                            &resume_input,
+                        )?)
+                    },
+                )?
+            };
+            drop(payloads);
             drop(resume_input);
             mlx_rs::memory::clear_cache();
             last_committed = Some(LastCommittedSnapshot {
