@@ -237,14 +237,21 @@ pub(crate) fn sdpa_gqa_f32(
         }
         other => other,
     };
-    Ok(sdpa_gqa(
-        &q.to_dtype(DType::F32)?,
-        &k.to_dtype(DType::F32)?,
-        &v.to_dtype(DType::F32)?,
-        scale,
-        mask,
-    )?
-    .to_dtype(q.dtype())?)
+    let stock = || {
+        sdpa_gqa(
+            &q.to_dtype(DType::F32)?,
+            &k.to_dtype(DType::F32)?,
+            &v.to_dtype(DType::F32)?,
+            scale,
+            mask,
+        )
+    };
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    if crate::glimmer_parity::components::active() {
+        let attended = crate::glimmer_parity::components::attend(q, k, v, scale, mask, stock)?;
+        return Ok(attended.to_dtype(q.dtype())?);
+    }
+    Ok(stock()?.to_dtype(q.dtype())?)
 }
 
 /// Zero-copy grouped-query attention under an explicit `mask` (`sc-19373`, `sc-24132`).
