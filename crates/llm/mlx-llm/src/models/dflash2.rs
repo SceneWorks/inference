@@ -660,14 +660,27 @@ impl DFlash2Draft {
         for (i, layer) in self.layers.iter().enumerate() {
             let normed = rms_norm(&x, &layer.body.input_layernorm, eps)?;
             let (h, second) = layer.attention_conv.prepare(&normed, taps, groups)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::attention(i, &h);
             let attn = layer
                 .body
                 .attend(&self.cfg, &h, ctx.layer(i), &cos, &sin, mask)?;
-            x = add(&x, &layer.attention_conv.finish(&attn, &second, groups)?)?;
+            let attn = layer.attention_conv.finish(&attn, &second, groups)?;
+            x = add(&x, &attn)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::layer_row("attn_post", &attn);
+
             let normed = rms_norm(&x, &layer.body.post_attention_layernorm, eps)?;
             let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::layer_row("mlp_pre", &h);
             let mlp = layer.body.mlp(&h)?;
-            x = add(&x, &layer.mlp_conv.finish(&mlp, &second, groups)?)?;
+            let mlp = layer.mlp_conv.finish(&mlp, &second, groups)?;
+            x = add(&x, &mlp)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::layer_row("mlp_post", &mlp);
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::layer_row("residual", &x);
         }
         let rows = rows_from(&x, 1, 1)?;
         Ok(rms_norm(&rows, &self.norm, eps)?.reshape(&[t - 1, -1])?)
@@ -683,7 +696,6 @@ impl DFlash2Draft {
         anchor: i32,
         head: &dyn Fn(&Array) -> Result<Array>,
     ) -> Result<(Array, Array)> {
-        let n = rows.shape()[0];
         let mut logits = f32(&head(rows)?)?;
         if self.output_multiplier != 1.0 {
             logits = multiply(&logits, Array::from_f32(self.output_multiplier))?;
@@ -700,7 +712,22 @@ impl DFlash2Draft {
             -1,
         )?
         .as_dtype(Dtype::Int32)?;
-        let unary = take_along_axis(&logits, &cand, -1)?;
+        let table = self.score_candidates(rows, anchor, &logits, &cand)?;
+        Ok((cand, table))
+    }
+
+    /// Shared scoring equation for native selection and a proof's independently
+    /// frozen candidate axes. The latter never enter generation.
+    pub(crate) fn score_candidates(
+        &self,
+        rows: &Array,
+        anchor: i32,
+        logits: &Array,
+        cand: &Array,
+    ) -> Result<Array> {
+        let n = rows.shape()[0];
+        let k = cand.shape()[1];
+        let unary = take_along_axis(logits, cand, -1)?;
         let anchor_row = mlx_rs::ops::full::<i32>(&[1, k], Array::from_int(anchor))?;
         let senders = if n > 1 {
             let prev = cand.take_axis(&Array::arange::<i32, i32>(0, n - 1, None)?, 0)?;
@@ -712,10 +739,12 @@ impl DFlash2Draft {
             Ok(f32(&book.take_axis(&ids.reshape(&[-1])?, 0)?)?.reshape(&[n, k, -1])?)
         };
         let hidden = f32(&self.selector.forward(rows)?)?.expand_dims(1)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::selector(&hidden);
         let weighted = multiply(&gather(&self.predecessor, &senders)?, &hidden)?;
-        let edges = matmul(&weighted, &gather(&self.successor, &cand)?.swap_axes(1, 2)?)?;
+        let edges = matmul(&weighted, &gather(&self.successor, cand)?.swap_axes(1, 2)?)?;
         let table = add(&edges, &unary.expand_dims(1)?)?;
-        Ok((cand, table))
+        Ok(table)
     }
 }
 

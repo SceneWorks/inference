@@ -179,8 +179,14 @@ impl DraftLayer {
             eps,
         )?;
         let v = heads(cfg, &self.v_proj.forward(x)?, cfg.num_key_value_heads)?;
-        let q = apply_rope(&q, cos, sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
-        let k = apply_rope(&k, cos, sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::qk("norm", &q, &k);
+        let q = apply_rope(&q, cos, sin, false)?;
+        let k = apply_rope(&k, cos, sin, false)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::qk("rope", &q, &k);
+        let q = q.transpose_axes(&[0, 2, 1, 3])?;
+        let k = k.transpose_axes(&[0, 2, 1, 3])?;
         let v = v.transpose_axes(&[0, 2, 1, 3])?;
         let (k, v) = match context {
             Some((ck, cv)) => (
@@ -315,6 +321,10 @@ impl std::hash::Hash for BlockDraftIdentity {
 }
 
 impl BlockDraftIdentity {
+    pub(crate) fn is_glimmer(&self) -> bool {
+        self.official.is_some()
+    }
+
     /// Synthetic distinct identity for non-inference prefix-cache isolation unit tests.
     #[cfg(test)]
     pub(crate) fn for_test(tag: u64) -> Self {
@@ -623,11 +633,11 @@ impl ContextWriter<'_> {
         };
         let fed = taps.shape()[1];
         let skipped = n - fed;
-        let x = rms_norm(
-            &self.fc.forward(&bf16(&taps)?)?,
-            self.hidden_norm,
-            cfg.rms_norm_eps,
-        )?;
+        let fc = self.fc.forward(&bf16(&taps)?)?;
+        let x = rms_norm(&fc, self.hidden_norm, cfg.rms_norm_eps)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::context(&fc, &x);
+
         let (cos, sin) = self
             .rope
             .cos_sin(fed, ctx.next + skipped, Dtype::Bfloat16)?;
@@ -640,8 +650,12 @@ impl ContextWriter<'_> {
                 &layer.k_norm,
                 cfg.rms_norm_eps,
             )?;
-            let k = apply_rope(&k, &cos, &sin, false)?.transpose_axes(&[0, 2, 1, 3])?;
-            let v = heads(cfg, &layer.v_proj.forward(&x)?, kv)?.transpose_axes(&[0, 2, 1, 3])?;
+            let rotated = apply_rope(&k, &cos, &sin, false)?;
+            let v = heads(cfg, &layer.v_proj.forward(&x)?, kv)?;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::context_layer(i, &k, &rotated, &v);
+            let k = rotated.transpose_axes(&[0, 2, 1, 3])?;
+            let v = v.transpose_axes(&[0, 2, 1, 3])?;
             let (k, v) = match ctx.layer(i) {
                 Some((old_k, old_v)) => (
                     concatenate_axis(&[old_k, &k], 2)?,

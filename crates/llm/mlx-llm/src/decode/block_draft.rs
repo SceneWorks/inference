@@ -221,7 +221,7 @@ impl BlockDraftHost for TappedQwen35<'_> {
     }
 }
 
-/// A Gemma 4 [`CausalLm`] as a block draft's target (SW-7413): its hidden rows are the
+/// A Gemma 4 or Glimmer [`CausalLm`] as a block draft's target. Its hidden rows are the
 /// pre-final-norm decoder outputs of `layers` (0-based, mapped from 1-based
 /// `aux_hidden_state_layer_ids`), concatenated, capped at the last `keep` rows (E5).
 pub struct TappedCausalLm<'m> {
@@ -247,6 +247,10 @@ impl<'m> TappedCausalLm<'m> {
 impl SpeculativeTarget for TappedCausalLm<'_> {
     type Cache = ContiguousKvCache;
     type Rollback = TruncateRollback;
+
+    fn inclusive_stops(&self) -> &'static [u32] {
+        self.model.inclusive_stops()
+    }
 
     fn new_cache(&self) -> ContiguousKvCache {
         CausalLm::new_cache(self.model)

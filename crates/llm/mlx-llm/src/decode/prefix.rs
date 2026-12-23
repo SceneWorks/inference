@@ -93,6 +93,23 @@ impl PrefixEntry {
         }
     }
 
+    // Glimmer's local windows cannot regenerate past taps from the target
+    // cache. Only exact paired snapshots can seed a speculative turn.
+    fn paired_positions(&self, id: &BlockDraftIdentity) -> Option<usize> {
+        match self {
+            Self::Kv {
+                block_draft: Some(snap),
+                ..
+            } if &snap.identity == id
+                && snap.next_position() as usize == self.positions()
+                && snap.rows() == self.positions().min(core_llm::glimmer::SLIDING_WINDOW - 1) =>
+            {
+                Some(self.positions())
+            }
+            _ => None,
+        }
+    }
+
     /// Bytes the stored arrays hold.
     fn bytes(&self) -> u64 {
         match self {
@@ -455,6 +472,14 @@ impl PrefixCache {
             .peek_match(prompt, |e| e.serves(mtp).then(|| e.positions()))
     }
 
+    pub(crate) fn peek_paired(
+        &self,
+        prompt: &[i32],
+        id: &BlockDraftIdentity,
+    ) -> Option<(usize, usize)> {
+        self.store.peek_match(prompt, |e| e.paired_positions(id))
+    }
+
     /// Adapter-isolated [`Self::peek_match`].
     pub fn peek_match_for_adapter<C: PrefixSnapshot>(
         &self,
@@ -614,6 +639,9 @@ impl PrefixCache {
         let lookup =
             self.store
                 .lookup_with_proposer_diagnostic_for_adapter(adapter_key, prompt, |e| {
+                    if let Some(id) = block_draft_id.filter(|id| id.is_glimmer()) {
+                        return e.paired_positions(id);
+                    }
                     e.serves(mtp).then(|| e.positions())
                 });
         let proposer_skipped_longer = lookup.proposer_skipped_longer;
@@ -1433,12 +1461,11 @@ where
         restore_outcome,
         prompt,
         planned,
-        want_hidden,
         cancel,
-        |cache, cursor| {
+        |cache, cursor, end| {
             target.forward(
                 cache,
-                &input_ids(&prompt[cursor..]),
+                &input_ids(&prompt[cursor..end]),
                 cursor as i32,
                 LogitsScope::Last,
                 want_hidden,
@@ -1453,9 +1480,8 @@ pub(crate) fn prefill_restored_with_suffix<T>(
     restore_outcome: PrefixRestoreOutcome<T::Cache>,
     prompt: &[i32],
     planned: &[PlannedBoundary],
-    want_hidden: bool,
     cancel: &CancelFlag,
-    suffix: impl FnOnce(&mut T::Cache, usize) -> Result<crate::decode::engine::TargetOutput>,
+    mut segment: impl FnMut(&mut T::Cache, usize, usize) -> Result<crate::decode::engine::TargetOutput>,
 ) -> Result<PrefixPrefill<T::Cache>>
 where
     T: SpeculativeTarget + ?Sized,
@@ -1496,13 +1522,9 @@ where
         core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
         for b in splits.drain(..) {
             if b.position > cursor {
-                let out = target.forward(
-                    &mut cache,
-                    &input_ids(&prompt[cursor..b.position]),
-                    cursor as i32,
-                    LogitsScope::Last,
-                    want_hidden,
-                )?;
+                // The provider owns fusion and draft taps on *every* segment,
+                // including checkpoints crossed before the final suffix.
+                let out = segment(&mut cache, cursor, b.position)?;
                 use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
                 mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&out.logits)?;
                 if cancel.is_cancelled() {
@@ -1519,7 +1541,7 @@ where
         cache.capture_boundaries(&positions);
     }
     core_llm::report_generation_phase(core_llm::GenerationPhase::Prefilling);
-    let out = suffix(&mut cache, cursor)?;
+    let out = segment(&mut cache, cursor, prompt.len())?;
     if cancel.is_cancelled() {
         // Cancelled while the forward ran: no snapshot of a prefill the request abandons.
         return Err(Error::Canceled);

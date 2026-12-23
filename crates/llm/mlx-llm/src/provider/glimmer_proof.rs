@@ -5,12 +5,15 @@ use crate::{models::glimmer_vision::Tower, primitives::nn::to_f32_host};
 use core_llm::{glimmer as g, Channel, Content, Sampling, Speculative};
 
 #[cfg(feature = "model-inference-proof")]
-mod packed;
+#[path = "../../../test-support/glimmer_native.rs"]
+pub(super) mod glimmer_native;
+#[cfg(feature = "model-inference-proof")]
+pub(super) mod packed;
 #[cfg(feature = "model-inference-proof")]
 #[path = "../../../test-support/glimmer_quant_native.rs"]
 mod quant_native;
 #[path = "../../../test-support/glimmer_reference.rs"]
-mod reference;
+pub(super) mod reference;
 use reference::{Case, Reference};
 
 fn compare(model: &CausalLm, runtime: &glimmer::Runtime, case: &Case, prompt: g::Prompt<'_>) {
@@ -137,7 +140,7 @@ fn small(root: &Path) {
 const PREFIX_BYTES: u64 = 1 << 30;
 const GENERATION: u32 = 2048;
 
-fn proof_spec(dir: &Path) -> LoadSpec {
+pub(super) fn proof_spec(dir: &Path) -> LoadSpec {
     let mut spec = LoadSpec::dense(dir.display().to_string())
         .with_layer_residency(core_llm::LayerResidency::Sequential)
         .with_offload_policy(core_llm::OffloadPolicy::Sequential);
@@ -245,7 +248,7 @@ fn glimmer_sequential_proof_memory() {
     assert!(resident + long > 32 << 30);
 }
 
-fn request(reference: &Reference, name: &str) -> TextLlmRequest {
+pub(super) fn request(reference: &Reference, name: &str) -> TextLlmRequest {
     let mut req = reference.case(name).unwrap().request().unwrap();
     req.seed = Some(1);
     req.sampling = Sampling::greedy();
@@ -254,7 +257,7 @@ fn request(reference: &Reference, name: &str) -> TextLlmRequest {
     req
 }
 
-fn check_stream(out: &TextLlmOutput, events: &[CoreEvent]) {
+pub(super) fn check_stream(out: &TextLlmOutput, events: &[CoreEvent]) {
     let mut text = String::new();
     let mut thinking = String::new();
     let mut commentary = String::new();
@@ -467,7 +470,7 @@ fn verify_scoring(
     println!("{} scored {rows} rows, {nonzero} nonzero log probabilities, maximum absolute error {max_error}", case.name);
 }
 
-fn media_batch(provider: &LlamaProvider, reference: &Reference) {
+pub(super) fn media_batch(provider: &LlamaProvider, reference: &Reference) {
     let batch = [
         request(reference, "image"),
         request(reference, "video"),

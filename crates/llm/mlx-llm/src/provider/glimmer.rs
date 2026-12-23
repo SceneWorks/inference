@@ -1,5 +1,6 @@
 //! Bind the shared Glimmer prompt, processor and grammar to the causal provider.
 use super::*;
+pub(super) mod draft;
 pub(crate) mod packed;
 use crate::models::{glimmer_vision::Tower, qwen35::qwen4};
 use core_llm::glimmer as g;
@@ -206,6 +207,7 @@ pub(super) struct Runtime {
     layer_bytes: u64,
     plan: Option<std::sync::Arc<g::source::Plan>>,
     adapter_memory: Option<Memory>,
+    pub(super) draft: Option<g::draft::VerifiedDraft>,
     #[cfg(all(test, feature = "model-inference-proof"))]
     pub(super) admission: Option<LoadMemoryEstimate>,
     #[cfg(test)]
@@ -252,7 +254,10 @@ impl Runtime {
                 || crate::load_memory::glimmer_decoder_layer_bytes(config),
                 |p| p.layer_bytes,
             ),
-            plan: packed.map(|p| p.plan.clone()),
+            plan: packed
+                .filter(|p| p.plan.mode() != g::source::Mode::Bf16)
+                .map(|p| p.plan.clone()),
+            draft: None,
             #[cfg(all(test, feature = "model-inference-proof"))]
             admission: packed.map(|p| p.estimate),
             adapter_memory: packed
@@ -271,6 +276,7 @@ impl Runtime {
             encoder: Encoder::Resident(Box::new(tower)),
             layer_bytes: 0,
             plan: None,
+            draft: None,
             adapter_memory: None,
             #[cfg(feature = "model-inference-proof")]
             admission: None,
@@ -300,6 +306,9 @@ impl Runtime {
     pub(super) fn check_source(&self) -> CoreResult<()> {
         if let Some(base) = &self.source {
             base.ensure_unchanged()?;
+        }
+        if let Some(draft) = &self.draft {
+            draft.ensure_unchanged()?;
         }
         Ok(())
     }
@@ -380,6 +389,9 @@ impl Runtime {
         mut consume: impl FnMut(&Array, usize) -> crate::Result<()>,
     ) -> crate::Result<()> {
         crate::decode::cancel::check_prefill()?;
+        let begin = media.partition_point(|m| m.tokens.end <= start);
+        let end = media.partition_point(|m| m.tokens.start < ids.len());
+        let media = &media[begin..end];
         let staged;
         let tower = match &self.encoder {
             _ if media.is_empty() => None,
@@ -706,7 +718,7 @@ mod tests {
     }
 
     #[test]
-    fn glimmer_provider_keeps_adapter_refusal_for_both_residencies() {
+    fn glimmer_provider_routes_bf16_adapters_for_both_residencies() {
         let raw = serde_json::from_str(include_str!(
             "../../../../contracts/core-llm/src/glimmer/config.json"
         ))
@@ -717,7 +729,7 @@ mod tests {
             spec.with_layer_residency(core_llm::LayerResidency::Sequential),
         ] {
             assert!(glimmer_route(&spec, &raw));
-            assert!(!glimmer_route(&spec.with_adapter("adapter"), &raw));
+            assert!(glimmer_route(&spec.with_adapter("adapter"), &raw));
         }
     }
 

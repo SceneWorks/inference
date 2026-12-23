@@ -877,6 +877,9 @@ struct AdapterExtras {
     ordered_folds: Vec<OrderedFoldOp>,
 }
 
+#[cfg(feature = "model-inference-proof")]
+type PeftObserver = (String, fn(&str, &str, &Array));
+
 /// A linear base plus a stack of adapters, applied as `base(x) + Σ adapter.residual(x)`.
 /// Quantized-safe: the base weight is never mutated.
 #[derive(Clone)]
@@ -893,6 +896,8 @@ pub struct AdaptableLinear {
     /// `install_training_lokr`) and every family's gradient-checkpoint recompute go through this
     /// method, so the train/recompute consistency invariant is preserved by construction.
     training_residual: bool,
+    #[cfg(feature = "model-inference-proof")]
+    peft_observer: Option<PeftObserver>,
     /// Each PEFT path selects its input and accumulation dtype explicitly.
     peft_precision: PeftPrecision,
 }
@@ -923,6 +928,8 @@ impl AdaptableLinear {
             extras: None,
             active_pass: std::cell::Cell::new(0),
             training_residual: false,
+            #[cfg(feature = "model-inference-proof")]
+            peft_observer: None,
             peft_precision: PeftPrecision::Base,
         }
     }
@@ -1047,6 +1054,12 @@ impl AdaptableLinear {
     pub fn push_peft_lora_fp32(&mut self, a: Array, b: Array, scale: f32) {
         self.peft_precision = PeftPrecision::FactorSum;
         self.push(Adapter::Lora { a, b, scale });
+    }
+
+    /// Observe the actual factor sum operands and its final cast in a dedicated proof.
+    #[cfg(feature = "model-inference-proof")]
+    pub fn observe_peft(&mut self, key: String, observe: fn(&str, &str, &Array)) {
+        self.peft_observer = Some((key, observe));
     }
 
     /// Stack an adapter with an explicit per-pass scale schedule (`SW-6956`, `PIPE-14`).
@@ -1813,8 +1826,17 @@ impl AdaptableLinear {
             let eff_scale = scales.map_or(base_scale, |ctx| ctx.scale_for(idx, base_scale));
             out = self.accumulate_residual(x, out, adapter, eff_scale)?;
         }
+        self.finish_adapters(out, base_dtype)
+    }
+
+    fn finish_adapters(&self, out: Array, base_dtype: Dtype) -> Result<Array> {
         if self.peft_precision == PeftPrecision::FactorSum {
-            return Ok(out.as_dtype(base_dtype)?);
+            let result = out.as_dtype(base_dtype)?;
+            #[cfg(feature = "model-inference-proof")]
+            if let Some((key, observe)) = &self.peft_observer {
+                observe(key, "adapted", &result);
+            }
+            return Ok(result);
         }
         Ok(out)
     }
@@ -1849,6 +1871,12 @@ impl AdaptableLinear {
             } else {
                 residual.as_dtype(out.dtype())?
             };
+        #[cfg(feature = "model-inference-proof")]
+        if let Some((key, observe)) = &self.peft_observer {
+            observe(key, "input", x);
+            observe(key, "base", &out);
+            observe(key, "residual", &residual);
+        }
         Ok(add(&out, &residual)?)
     }
 
@@ -1870,10 +1898,7 @@ impl AdaptableLinear {
             let adapter = &self.adapters[index];
             out = self.accumulate_residual(x, out, adapter, adapter.default_scale())?;
         }
-        if self.peft_precision == PeftPrecision::FactorSum {
-            return Ok(out.as_dtype(base_dtype)?);
-        }
-        Ok(out)
+        self.finish_adapters(out, base_dtype)
     }
 
     pub fn forward(&self, x: &Array) -> Result<Array> {
