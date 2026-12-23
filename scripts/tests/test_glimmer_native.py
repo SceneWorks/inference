@@ -217,6 +217,64 @@ class NativeGlimmerMetadata(unittest.TestCase):
         self.assertNotIn('target.short.tap1.native.f32le',plain)
         with self.assertRaises(ValueError): controller.matrix_inventory(doc,65)
 
+    def test_rejected_adapter_records_bounded_exact_row_errors_only_after_inventory_check(self):
+        case=dict(name='short',input_ids=[1],forced_ids=[1,2],media=[])
+        shapes={'tap1':[3,2],'tap49':[3,2]}
+        inventory={f'target.short.{key}.native.f32le':shape for key,shape in shapes.items()}
+        req=request('adapter','mlx','bf16','native-bf16kv',with_draft=False)
+        doc=dict(request=req,adapter={},source={},model={},proof={})
+        with (tempfile.TemporaryDirectory() as folder,
+              mock.patch.multiple(controller.quant_art,cases=lambda:[case],matrix_shapes=lambda _:shapes),
+              mock.patch.multiple(controller.adapter_art,cases=lambda:[case],matrix_shapes=lambda _:shapes),
+              mock.patch.object(controller,'matrix_inventory',return_value=inventory),
+              mock.patch.object(controller,'expected_inputs',return_value={}),
+              mock.patch.object(controller,'verify_runtime'),mock.patch.object(controller,'verify_generation')):
+            oracle=Path(folder)
+            output=oracle/'rows';output.mkdir()
+            rows={};record={}
+            for key,shape in shapes.items():
+                for name in ('primary','shadow'):
+                    values=struct.pack('<6f',1,2,1,2,1,2.125 if name=='shadow' else 2)
+                    (oracle/f'short.{key}.{name}.f32le').write_bytes(values)
+                record[key]=controller.adapter_art.matrix_record(oracle,req,case,key,shape,oracle,None)
+                path=output/f'target.short.{key}.native.f32le'
+                path.write_bytes(struct.pack('<6f',1,2,1,3,1,5))
+                rows[path.name]=dict(shape=shape,sha256=controller.digest(path))
+            controller.write(oracle/'manifest.json',dict(request=req,cases=[record]))
+            controller.write(oracle/'receipt.json',dict(request=req,manifest_sha256=controller.digest(oracle/'manifest.json')))
+            bindings=dict(adapter_reference_receipt_sha256=controller.digest(oracle/'receipt.json'))
+            roots=dict(adapter_reference=oracle,base_reference=oracle,adapted_bf16_reference=None)
+            controller.write(output/'native.json',dict(schema='glimmer-adapter-native-child-v1',request=req,
+                source={},model={},proof={},plan_sha256='plan',bindings=bindings,inputs={},rows=rows,runtime={},
+                generation=dict(sampled=dict(rows=1))))
+            diagnostics={}
+            def compare():
+                return controller.verify_child('adapter',doc,output,roots,bindings,'plan',None,diagnostics=diagnostics)
+            with self.assertRaisesRegex(ValueError,'exceeds independent bound') as failure:
+                compare()
+            summary=diagnostics.pop('adapter_bound_failures')
+            self.assertEqual(set(summary),{'short.tap1','short.tap49'})
+            self.assertEqual(summary['short.tap1']['max_abs'],dict(first_row=1,first_observed=1.,limit=.25,
+                                                                   worst_row=2,worst_observed=3.))
+            self.assertIn('First short.tap1',failure.exception.__notes__[0])
+            self.assertLess(len(json.dumps(summary,allow_nan=False)),64*1024)
+            with mock.patch.object(controller,'adapter_bound_failures') as replay:
+                with mock.patch.object(controller,'target_comparison'),mock.patch.object(controller,'compare_draft'):
+                    compare()
+                path.write_bytes(struct.pack('<6f',1,2,1,3,1,math.nan))
+                with self.assertRaisesRegex(ValueError,'byte digest'):
+                    compare()
+                replay.assert_not_called()
+            # An invalid subsequent matrix cannot replace the first failure or
+            # publish a partial, non-finite summary.
+            child=controller.quant_art.read_json(output/'native.json')
+            child['rows'][path.name]['sha256']=controller.digest(path)
+            (output/'native.json').write_bytes(controller.canonical(child))
+            with self.assertRaisesRegex(ValueError,'exceeds independent bound') as failure:
+                compare()
+            self.assertIn('diagnostic unavailable',failure.exception.__notes__[0])
+            self.assertEqual(diagnostics,{})
+
     def test_actual_sampled_rows_reject_wrong_same_length_prompt_history_and_source(self):
         doc=dict(request=request('draft','mlx','bf16','native-bf16kv',True,False),draft={},adapter=None)
         prompt=[0]*20
