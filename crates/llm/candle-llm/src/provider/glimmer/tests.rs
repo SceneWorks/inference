@@ -1237,7 +1237,8 @@ fn glimmer_packed_native_provider() {
         let w8a16_diagnostic = proof.request["policy"] == "glimmer-w8a16-components-gpu1-v3";
         let softmax_diagnostic = proof.request["policy"] == "glimmer-w8a16-softmax-gpu1-v2";
         let w4a16_diagnostic = proof.request["policy"] == "glimmer-w4a16-components-gpu0-v1";
-        if w8a16_diagnostic || softmax_diagnostic || w4a16_diagnostic {
+        let w4a16_q4_diagnostic = proof.request["policy"] == "glimmer-w4a16-q4-components-gpu1-v1";
+        if w8a16_diagnostic || softmax_diagnostic || w4a16_diagnostic || w4a16_q4_diagnostic {
             assert_eq!(
                 std::env::var("CANDLE_LLM_CUDA_STREAM").as_deref(),
                 Ok("own")
@@ -1270,7 +1271,7 @@ fn glimmer_packed_native_provider() {
         assert!(
             estimate.device_required_bytes.unwrap() <= policy["childGpuCapBytes"].as_u64().unwrap()
         );
-        if w4a16_diagnostic {
+        if w4a16_diagnostic || w4a16_q4_diagnostic {
             // The F32 reference tiles are at most 1024 x 19968. Charge
             // 512 MiB of additional transient headroom for decoding,
             // widening, and the bounded same-input witness before loading.
@@ -1329,7 +1330,8 @@ fn glimmer_packed_native_provider() {
             || nvfp4_diagnostic
             || w8a16_diagnostic
             || softmax_diagnostic
-            || w4a16_diagnostic;
+            || w4a16_diagnostic
+            || w4a16_q4_diagnostic;
         assert!(!diagnostic || cfg!(feature = "model-inference-proof"));
         if diagnostic {
             assert_eq!(
@@ -1340,6 +1342,8 @@ fn glimmer_packed_native_provider() {
                     ("nvfp4", "mixed-bf16kv")
                 } else if w4a16_diagnostic {
                     ("int4", "w4a16-bf16kv")
+                } else if w4a16_q4_diagnostic {
+                    ("int4", "w4a16-q4kv")
                 } else {
                     ("int4", "w4a8-bf16kv")
                 }
@@ -1354,6 +1358,7 @@ fn glimmer_packed_native_provider() {
                 && !matches!(case.name.as_str(), "short" | "window" | "tool"))
                 || (nvfp4_diagnostic && case.name != "schema")
                 || (w4a16_diagnostic && case.name != "tool")
+                || (w4a16_q4_diagnostic && case.name != "short")
             {
                 continue;
             }
@@ -1376,6 +1381,13 @@ fn glimmer_packed_native_provider() {
                     Some(native::Rows::Quant(&proof)),
                 )
             };
+            #[cfg(feature = "model-inference-proof")]
+            if w4a16_q4_diagnostic {
+                assert_eq!((case.input_ids.len(), case.forced_ids.len()), (156, 5));
+                assert!(case.media.is_empty());
+                crate::models::llama::glimmer_components::run_w4a16_q4(&proof.output, run);
+                continue;
+            }
             #[cfg(feature = "model-inference-proof")]
             if w4a16_diagnostic {
                 assert_eq!((case.input_ids.len(), case.forced_ids.len()), (724, 5));

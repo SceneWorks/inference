@@ -45,9 +45,22 @@ thread_local! {
 const TOOL_ROWS: usize = 729;
 const TOOL_FIRST: usize = 723;
 const TOOL_CHUNKS: [usize; 8] = [256, 256, 212, 1, 1, 1, 1, 1];
+const SHORT_ROWS: usize = 161;
+const SHORT_FIRST: usize = 155;
+const SHORT_CHUNKS: [usize; 6] = [156, 1, 1, 1, 1, 1];
+const Q4_LAYERS: [usize; 2] = [3, 35];
+
+#[derive(Clone, Copy)]
+struct CaptureGeometry {
+    total: usize,
+    first: usize,
+    chunks: &'static [usize],
+    q4_stock: bool,
+}
 
 struct W4a16Trace {
     root: PathBuf,
+    geometry: CaptureGeometry,
     layer: Option<usize>,
     rows: [usize; TEXT_LAYERS],
     chunks: [usize; TEXT_LAYERS],
@@ -60,33 +73,149 @@ pub(crate) fn run_w4a16(output: &std::path::Path, forward: impl Fn()) {
         ("f32-native-tiles", Arm::F32NativeTiles),
         ("f32-reference-tiles", Arm::F32ReferenceTiles),
     ] {
-        let root = output.join(name);
-        std::fs::create_dir(&root).unwrap();
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                W4A16.with(|slot| {
-                    slot.borrow_mut().take();
-                });
-            }
-        }
-        assert!(W4A16.with(|slot| slot
-            .replace(Some(W4a16Trace {
-                root,
-                layer: None,
-                rows: [0; TEXT_LAYERS],
-                chunks: [0; TEXT_LAYERS],
-            }))
-            .is_none()));
-        let _reset = Reset;
-        w4a16_proof::run(arm, w4a16_witness, &forward);
-        W4A16.with(|slot| {
-            let state = slot.borrow_mut().take().unwrap();
-            assert!(state.layer.is_none());
-            assert_eq!(state.rows, [TOOL_ROWS; TEXT_LAYERS]);
-            assert_eq!(state.chunks, [TOOL_CHUNKS.len(); TEXT_LAYERS]);
-        });
+        capture_w4a16(
+            output.join(name),
+            CaptureGeometry {
+                total: TOOL_ROWS,
+                first: TOOL_FIRST,
+                chunks: &TOOL_CHUNKS,
+                q4_stock: false,
+            },
+            || w4a16_proof::run(arm, w4a16_witness, &forward),
+        );
     }
+}
+
+pub(crate) fn run_w4a16_q4(output: &std::path::Path, forward: impl Fn()) {
+    use candle_layers::attention::glimmer_q4_proof;
+    use candle_layers::glimmer_int4::w4a16_proof::{self, Arm};
+    for (name, arm, normalize) in [
+        ("stock", Arm::Stock, false),
+        ("projection-f32", Arm::F32NativeTiles, false),
+        ("probability-before-value", Arm::Stock, true),
+    ] {
+        capture_w4a16(
+            output.join(name),
+            CaptureGeometry {
+                total: SHORT_ROWS,
+                first: SHORT_FIRST,
+                chunks: &SHORT_CHUNKS,
+                q4_stock: name == "stock",
+            },
+            || {
+                glimmer_q4_proof::run(normalize, observe_q4_attention, record_q4_attention, || {
+                    w4a16_proof::run(arm, w4a16_witness, &forward);
+                });
+            },
+        );
+    }
+}
+
+fn capture_w4a16(root: PathBuf, geometry: CaptureGeometry, forward: impl FnOnce()) {
+    std::fs::create_dir(&root).unwrap();
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            W4A16.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    assert!(W4A16.with(|slot| slot.borrow().is_none()));
+    assert!(W4A16.with(|slot| slot
+        .replace(Some(W4a16Trace {
+            root,
+            geometry,
+            layer: None,
+            rows: [0; TEXT_LAYERS],
+            chunks: [0; TEXT_LAYERS],
+        }))
+        .is_none()));
+    let _reset = Reset;
+    forward();
+    W4A16.with(|slot| {
+        let state = slot.borrow_mut().take().unwrap();
+        assert!(state.layer.is_none());
+        assert_eq!(state.rows, [geometry.total; TEXT_LAYERS]);
+        assert_eq!(state.chunks, [geometry.chunks.len(); TEXT_LAYERS]);
+    });
+}
+
+fn q4_layer(state: &W4a16Trace) -> Option<usize> {
+    state.layer.filter(|&layer| {
+        state.geometry.q4_stock && Q4_LAYERS.contains(&layer) && state.rows[layer] == 0
+    })
+}
+
+pub(crate) fn record_q4_pack(key: &Tensor, value: &Tensor, codes: &Tensor, metadata: &Tensor) {
+    W4A16.with(|slot| {
+        let state = slot.borrow();
+        let Some(state) = state.as_ref() else {
+            return;
+        };
+        let Some(layer) = q4_layer(state) else {
+            return;
+        };
+        for tensor in [key, value, codes] {
+            assert_eq!(tensor.dims(), [1, 2, 156, 128]);
+        }
+        assert_eq!(metadata.dims(), [1, 2, 156, 16]);
+        assert_eq!(key.dtype(), DType::BF16);
+        assert_eq!(value.dtype(), DType::BF16);
+        assert_eq!(codes.dtype(), DType::U8);
+        assert_eq!(metadata.dtype(), DType::F16);
+        for (name, tensor, bytes) in [
+            ("key", key, 2),
+            ("value", value, 2),
+            ("codes", codes, 1),
+            ("metadata", metadata, 2),
+        ] {
+            save_tensor(
+                state.root.join(format!("pack.{layer}.{name}")),
+                tensor,
+                tensor.elem_count() * bytes,
+            );
+        }
+    });
+}
+
+fn observe_q4_attention() -> bool {
+    W4A16.with(|slot| slot.borrow().as_ref().and_then(q4_layer).is_some())
+}
+
+fn record_q4_attention(tile: candle_layers::attention::glimmer_q4_proof::Tile<'_>) {
+    W4A16.with(|slot| {
+        let state = slot.borrow();
+        let state = state.as_ref().unwrap();
+        let layer = q4_layer(state).unwrap();
+        for tensor in [tile.query, tile.stock, tile.candidate] {
+            assert_eq!(tensor.dims(), [1, 2, 16 * 156, 128]);
+        }
+        for tensor in [tile.key, tile.value] {
+            assert_eq!(tensor.dims(), [1, 2, 156, 128]);
+        }
+        for tensor in [tile.scores, tile.weights] {
+            assert_eq!(tensor.dims(), [1, 2, 16 * 156, 156]);
+        }
+        assert_eq!(tile.mass.dims(), [1, 2, 16 * 156, 1]);
+        for (name, tensor, dtype, bytes) in [
+            ("query", tile.query, DType::F32, 4),
+            ("key", tile.key, DType::BF16, 2),
+            ("value", tile.value, DType::BF16, 2),
+            ("scores", tile.scores, DType::F32, 4),
+            ("weights", tile.weights, DType::F32, 4),
+            ("mass", tile.mass, DType::F32, 4),
+            ("stock", tile.stock, DType::F32, 4),
+            ("candidate", tile.candidate, DType::F32, 4),
+        ] {
+            assert_eq!(tensor.dtype(), dtype);
+            save_tensor(
+                state.root.join(format!("attention.{layer}.{name}")),
+                tensor,
+                tensor.elem_count() * bytes,
+            );
+        }
+    });
 }
 
 // Same input and exact first native output tile, on the actual first forced
@@ -103,7 +232,10 @@ fn w4a16_witness(module: &str, first: usize, x: &Tensor, w: &Tensor, y: &Tensor)
     W4A16.with(|slot| {
         let state = slot.borrow();
         let state = state.as_ref().unwrap();
-        if state.layer != Some(layer) || state.rows[layer] != TOOL_FIRST + 1 {
+        if state.geometry.total != TOOL_ROWS
+            || state.layer != Some(layer)
+            || state.rows[layer] != TOOL_FIRST + 1
+        {
             return;
         }
         let tile = (4 * 1024 * 1024) / TEXT_WIDTH;
@@ -142,7 +274,10 @@ pub(crate) fn record_w4a16(logits: &[f32], taps: [usize; 5], values: &[Vec<f32>;
             return false;
         };
         let written = |name: &str, rows: &[f32], width: usize| {
-            assert_eq!(rows.len(), (TOOL_ROWS - TOOL_FIRST) * width);
+            assert_eq!(
+                rows.len(),
+                (state.geometry.total - state.geometry.first) * width
+            );
             let bytes: Vec<u8> = rows.iter().copied().flat_map(f32::to_le_bytes).collect();
             save_bytes(state.root.join(name), &bytes, bytes.len());
         };
@@ -305,19 +440,19 @@ pub(super) fn end(output: &Tensor) {
             let layer = state.layer.take().unwrap();
             let output = output.reshape(((), TEXT_WIDTH)).unwrap();
             let chunk = output.dim(0).unwrap();
-            assert_eq!(chunk, TOOL_CHUNKS[state.chunks[layer]]);
+            assert_eq!(chunk, state.geometry.chunks[state.chunks[layer]]);
             let old = state.rows[layer];
             let new = old + chunk;
-            assert!(new <= TOOL_ROWS);
+            assert!(new <= state.geometry.total);
             state.rows[layer] = new;
             state.chunks[layer] += 1;
-            let start = old.max(TOOL_FIRST);
+            let start = old.max(state.geometry.first);
             if start < new {
                 let predictors = output.narrow(0, start - old, new - start).unwrap();
                 save_tensor(
                     state.root.join(format!("predictor.{layer}")),
                     &predictors,
-                    (TOOL_ROWS - TOOL_FIRST) * TEXT_WIDTH * 2,
+                    (state.geometry.total - state.geometry.first) * TEXT_WIDTH * 2,
                 );
             }
         }
@@ -547,6 +682,7 @@ fn save_tensor(path: PathBuf, t: &Tensor, cap: usize) {
             .into_iter()
             .flat_map(f16::to_le_bytes)
             .collect(),
+        DType::U8 => flat.to_vec1::<u8>().unwrap(),
         other => panic!("unexpected capture dtype {other:?}"),
     };
     save_bytes(path, &bytes, cap);

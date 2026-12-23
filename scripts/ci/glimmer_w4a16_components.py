@@ -6,7 +6,7 @@ import hashlib
 import io
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import sys
 import urllib.request
@@ -99,13 +99,16 @@ def inventory():
 
 
 def verify_scratch(root):
-    expected = inventory()
-    if linked(root) or {p.name for p in root.iterdir()} != {*ARMS, 'runtime.json'}:
+    verify_scratch_for(root, inventory(), ARMS)
+
+
+def verify_scratch_for(root, expected, arms):
+    if linked(root) or {p.name for p in root.iterdir()} != {*arms, 'runtime.json'}:
         raise ValueError('wrong W4A16 scratch root')
     runtime = root / 'runtime.json'
     if linked(runtime) or not runtime.is_file() or runtime.stat().st_nlink != 1 or not 0 < runtime.stat().st_size <= 16384:
         raise ValueError('invalid W4A16 runtime receipt')
-    for arm in ARMS:
+    for arm in arms:
         folder = root / arm
         if linked(folder) or not folder.is_dir() or {p.relative_to(root).as_posix() for p in folder.iterdir()} != {k for k in expected if k.startswith(arm+'/')}:
             raise ValueError('wrong W4A16 arm files')
@@ -116,39 +119,46 @@ def verify_scratch(root):
 
 
 def verify_job_log(raw):
-    mark = ('ValueError: '+MISS).encode()
-    markers = (mark, f'GLIMMER_QUANT_NATIVE_PLAN_SHA256: {PRIOR_PLAN_SHA256}'.encode(),
-               f"SHA256 digest of uploaded artifact is {PRIOR['artifact_sha256']}".encode(),
-               f"Final size is 18911 bytes. Artifact ID is {PRIOR['artifact_id']}".encode())
-    if (len(raw) != PRIOR_JOB_LOG_BYTES or hashlib.sha256(raw).hexdigest() != PRIOR_JOB_LOG_SHA256
+    verify_job_log_for(raw, PRIOR, 18911, PRIOR_JOB_LOG_BYTES, PRIOR_JOB_LOG_SHA256, PRIOR_PLAN_SHA256, MISS)
+
+
+def verify_job_log_for(raw, prior, archive_size, log_size, log_sha, plan_sha, miss):
+    mark = ('ValueError: '+miss).encode()
+    markers = (mark, f'GLIMMER_QUANT_NATIVE_PLAN_SHA256: {plan_sha}'.encode(),
+               f"SHA256 digest of uploaded artifact is {prior['artifact_sha256']}".encode(),
+               f"Final size is {archive_size} bytes. Artifact ID is {prior['artifact_id']}".encode())
+    if (len(raw) != log_size or hashlib.sha256(raw).hexdigest() != log_sha
             or any(raw.count(value) != 1 for value in markers)
             or sum(line.endswith(mark) for line in raw.splitlines()) != 1):
         raise ValueError('prior W4A16 job log does not bind the original assertion, plan and upload')
 
 
-def prior_job_log():
+def prior_job_log(job_id=PRIOR_JOB, log_size=PRIOR_JOB_LOG_BYTES):
     # The exact completed job has a known small log. Bound the transfer before
     # reading its body, and keep the Actions token off the signed redirect.
-    request = urllib.request.Request(f'https://api.github.com/repos/SceneWorks/inference/actions/jobs/{PRIOR_JOB}/logs')
+    request = urllib.request.Request(f'https://api.github.com/repos/SceneWorks/inference/actions/jobs/{job_id}/logs')
     request.add_unredirected_header('Authorization', 'Bearer '+os.environ['GH_TOKEN'])
     with urllib.request.urlopen(request, timeout=120) as response:
-        return response.read(PRIOR_JOB_LOG_BYTES+1)
+        return response.read(log_size+1)
 
 
 def verify_prior(plan):
+    verify_prior_for(plan, PRIOR, PRIOR_JOB, 18911, PRIOR_JOB_LOG_BYTES, PRIOR_JOB_LOG_SHA256, PRIOR_PLAN_SHA256, MISS)
+
+
+def verify_prior_for(plan, p, job_id, archive_size, log_size, log_sha, plan_sha, miss):
     from scripts.ci import glimmer_quant_native as native
 
-    p = PRIOR
     run = actions.api(f"runs/{p['run_id']}/attempts/{p['run_attempt']}")
     meta = actions.api(f"artifacts/{p['artifact_id']}")
-    job = actions.api(f'jobs/{PRIOR_JOB}')
+    job = actions.api(f'jobs/{job_id}')
     if ((run['id'], run['run_attempt'], run['head_sha'], run['event'], run['path'], run['status'], run['conclusion'])
             != (p['run_id'], p['run_attempt'], p['source_sha'], 'workflow_dispatch', native.CALLER, 'completed', 'failure')
             or run['head_repository']['full_name'].lower() != 'sceneworks/inference'
             or (job['id'], job['run_id'], job['run_attempt'], job['head_sha'], job['status'], job['conclusion'])
-            != (PRIOR_JOB, p['run_id'], p['run_attempt'], p['source_sha'], 'completed', 'failure')
+            != (job_id, p['run_id'], p['run_attempt'], p['source_sha'], 'completed', 'failure')
             or job['labels'] != plan['runner']
-            or meta['id'] != p['artifact_id'] or meta['size_in_bytes'] != 18911
+            or meta['id'] != p['artifact_id'] or meta['size_in_bytes'] != archive_size
             or meta['expired'] is not False or meta['workflow_run']['id'] != p['run_id']
             or meta['workflow_run']['head_sha'] != p['source_sha'] or meta['digest'] != 'sha256:'+p['artifact_sha256']
             or meta['name'] != f"glimmer-quant-native-diagnostic-{p['source_sha']}-{p['run_id']}-{p['run_attempt']}"):
@@ -157,9 +167,9 @@ def verify_prior(plan):
     if (steps.get('Execute exact Candle CUDA proof with independent oracle') != 'failure'
             or steps.get('Retain separate unaccepted native diagnostics') != 'success'):
         raise ValueError('prior W4A16 execution or diagnostic upload differs')
-    verify_job_log(prior_job_log())
+    verify_job_log_for(prior_job_log(job_id, log_size), p, archive_size, log_size, log_sha, plan_sha, miss)
     data = actions.api(f"artifacts/{p['artifact_id']}/zip", archive=True)
-    if len(data) > 1 << 20 or hashlib.sha256(data).hexdigest() != p['artifact_sha256']:
+    if len(data) != archive_size or len(data) > 1 << 20 or hashlib.sha256(data).hexdigest() != p['artifact_sha256']:
         raise ValueError('wrong prior W4A16 archive')
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         entries = z.infolist()
@@ -175,7 +185,12 @@ def verify_prior(plan):
         native.native.verify_discovery(plan['proof'], z.read('discovery.stdout.log').decode())
         text = z.read('body.stdout.log').decode() + '\n' + z.read('body.stderr.log').decode()
         native.native.verify_execution(plan['proof'], text)
-        native.assess_inputs(plan['proof'], text)
+        assessment = native.assess_inputs(plan['proof'], text)
+        snapshots = {PureWindowsPath(item['absolute_lexical_path']['display']).parent
+                     for receipt in assessment['actual_inputs'] if receipt['role'] == 'tokenizer'
+                     for item in receipt['items']}
+        snapshot, = snapshots
+        native.verify_loaded_shards(plan, assessment, str(snapshot))
 
 
 def compare(torch, got, expected):
@@ -186,17 +201,18 @@ def compare(torch, got, expected):
                 max_abs=float(delta.abs().max()), rmse=float(delta.square().mean().sqrt()))
 
 
-def report_rows(scratch, quant_root):
-    frozen = case()
+def report_rows(scratch, quant_root, frozen=None, arms=ARMS, miss=MISS):
+    frozen = case() if frozen is None else frozen
+    name = frozen['name']
     base = quant_root.parent / 'bf16-reference'
     result = {}
-    for arm in ARMS:
+    for arm in arms:
         rows = result[arm] = {}
         for key, shape in artifact.matrix_shapes(frozen).items():
             native = scratch / arm / f'{key}.f32le'
             expected = artifact.matrix_record(quant_root, frozen, key, shape, base)
             metrics = []
-            with native.open('rb') as a, (quant_root/f'tool.{key}.primary.f32le').open('rb') as b:
+            with native.open('rb') as a, (quant_root/f'{name}.{key}.primary.f32le').open('rb') as b:
                 for i in range(shape[0]):
                     actual, primary = artifact.row(a, shape[1]), artifact.row(b, shape[1])
                     item = dict(zip(artifact.METRICS, artifact.distances(primary, actual)[0], strict=True))
@@ -210,13 +226,13 @@ def report_rows(scratch, quant_root):
             except ValueError as err:
                 rows[key] = dict(rows=metrics, limits=expected['limits'], error=str(err))
                 if key == 'logits':
-                    _, _, _, fidelity = artifact.analyze_matrix(native, quant_root/'tool.logits.shadow.f32le', shape,
-                                                                base/'tool.logits.bf16.f32le', frozen['forced_ids'])
+                    _, _, _, fidelity = artifact.analyze_matrix(native, quant_root/f'{name}.logits.shadow.f32le', shape,
+                                                                base/f'{name}.logits.bf16.f32le', frozen['forced_ids'])
                     rows[key]['bf16_fidelity'] = fidelity
             else:
                 rows[key] = dict(rows=metrics, limits=expected['limits'], result=verification)
     failures = [entry['error'] for entry in result['stock'].values() if 'error' in entry]
-    if not failures or failures[0] != MISS:
+    if not failures or failures[0] != miss:
         raise ValueError('stock W4A16 tool did not reproduce the original first rejection')
     return result
 
@@ -240,6 +256,26 @@ def verify_metrics(value, count):
         raise ValueError('invalid W4A16 comparison metrics')
 
 
+def compare_predictors(q, ref, frozen, quant_root, scratch, arms):
+    torch = q.torch
+    _, predictors, observed = shared.capture_teacher(q, ref, frozen, ())
+    for key in artifact.matrix_shapes(frozen):
+        if observed[key].tobytes() != (quant_root/f'{frozen["name"]}.{key}.primary.f32le').read_bytes():
+            raise ValueError('instrumented independent teacher differs from frozen case rows')
+    results = {}
+    expected_hashes = {}
+    for layer in range(LAYERS):
+        expected = predictors[layer]
+        expected_hashes[str(layer)] = hashlib.sha256(expected.float().cpu().numpy().tobytes()).hexdigest()
+        for arm in arms:
+            actual = torch.frombuffer(bytearray((scratch/arm/f'predictor.{layer}').read_bytes()), dtype=torch.bfloat16).reshape(PREDICTORS, HIDDEN).to(q.DEVICE)
+            raw = actual.float().cpu().numpy().tobytes()
+            if layer in (1, 13, 25, 37, 49) and raw != (scratch/arm/f'tap{layer}.f32le').read_bytes():
+                raise ValueError('native traced predictor differs from ordinary tapped output')
+            results.setdefault(arm, {})[str(layer)] = dict(sha256=hashlib.sha256(raw).hexdigest(), **compare(torch, actual, expected))
+    return results, expected_hashes
+
+
 def main(plan_path, snapshot, quant_root, scratch, report_path):
     plan, plan_sha, q, uuid, checkpoint = shared.guarded_reference(
         plan_path, snapshot, scratch, POLICIES, validate_request, verify_scratch)
@@ -248,21 +284,7 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
     ref = q.QuantReference(cfg, weights, torch.bfloat16, 'int4', 'w4a16-bf16kv', scalars)
     frozen = case()
     with torch.inference_mode():
-        _, predictors, observed = shared.capture_teacher(q, ref, frozen, ())
-        for key in artifact.matrix_shapes(frozen):
-            if observed[key].tobytes() != (quant_root/f'tool.{key}.primary.f32le').read_bytes():
-                raise ValueError('instrumented independent teacher differs from frozen tool rows')
-        results = {}
-        expected_hashes = {}
-        for layer in range(LAYERS):
-            expected = predictors[layer]
-            expected_hashes[str(layer)] = hashlib.sha256(expected.float().cpu().numpy().tobytes()).hexdigest()
-            for arm in ARMS:
-                actual = torch.frombuffer(bytearray((scratch/arm/f'predictor.{layer}').read_bytes()), dtype=torch.bfloat16).reshape(PREDICTORS, HIDDEN).to(q.DEVICE)
-                raw = actual.float().cpu().numpy().tobytes()
-                if layer in (1, 13, 25, 37, 49) and raw != (scratch/arm/f'tap{layer}.f32le').read_bytes():
-                    raise ValueError('native traced predictor differs from ordinary tapped output')
-                results.setdefault(arm, {})[str(layer)] = dict(sha256=hashlib.sha256(raw).hexdigest(), **compare(torch, actual, expected))
+        results, expected_hashes = compare_predictors(q, ref, frozen, quant_root, scratch, ARMS)
         witnesses = {}
         for name, module in WITNESSES.items():
             def read(key, shape):
@@ -311,6 +333,20 @@ def verify_compact(plan, report, plan_sha, quant_root):
         raise ValueError('wrong W4A16 independent memory evidence')
     if set(report['predictors']) != set(ARMS) or set(report['projections']) != set(WITNESSES):
         raise ValueError('incomplete W4A16 diagnostic arms or witnesses')
+    verify_predictor_report(report, quant_root, case(), ARMS)
+    for item in report['projections'].values():
+        if set(item) != {'stock_to_source', 'candidate_to_source', 'stock_to_candidate', 'source_native_tile_to_reference_tile'}:
+            raise ValueError('incomplete W4A16 same-input comparison')
+        for value in item.values():
+            verify_metrics(value, TILE)
+    verify_gate_rows(report['original_tool_gates'], quant_root, case(), ARMS, MISS)
+
+
+def verify_predictor_report(report, quant_root, frozen, arms):
+    def sha(value):
+        return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) is not None
+    if set(report['predictors']) != set(arms):
+        raise ValueError('incomplete W4A16 diagnostic predictor arms')
     layers = {str(i) for i in range(LAYERS)}
     if (set(report['predictor_reference_sha256']) != layers or not all(sha(v) for v in report['predictor_reference_sha256'].values())
             or any(set(rows) != layers for rows in report['predictors'].values())):
@@ -320,23 +356,20 @@ def verify_compact(plan, report, plan_sha, quant_root):
             if not sha(item['sha256']):
                 raise ValueError('invalid W4A16 predictor digest')
             verify_metrics({key: value for key, value in item.items() if key != 'sha256'}, PREDICTORS * HIDDEN)
-    for item in report['projections'].values():
-        if set(item) != {'stock_to_source', 'candidate_to_source', 'stock_to_candidate', 'source_native_tile_to_reference_tile'}:
-            raise ValueError('incomplete W4A16 same-input comparison')
-        for value in item.values():
-            verify_metrics(value, TILE)
     for layer in (1, 13, 25, 37, 49):
-        if report['predictor_reference_sha256'][str(layer)] != digest(quant_root/f'tool.tap{layer}.primary.f32le'):
+        if report['predictor_reference_sha256'][str(layer)] != digest(quant_root/f'{frozen["name"]}.tap{layer}.primary.f32le'):
             raise ValueError('W4A16 independent predictor digest differs from sealed reference')
-        for arm in ARMS:
+        for arm in arms:
             if report['predictors'][arm][str(layer)]['sha256'] != report['scratch'][f'{arm}/tap{layer}.f32le']:
                 raise ValueError('W4A16 actual predictor digest differs from tapped output')
-    frozen = case()
+
+
+def verify_gate_rows(gates, quant_root, frozen, arms, miss):
+    name = frozen['name']
     shapes = artifact.matrix_shapes(frozen)
-    gates = report['original_tool_gates']
-    if set(gates) != set(ARMS) or any(set(value) != set(shapes) for value in gates.values()):
+    if set(gates) != set(arms) or any(set(value) != set(shapes) for value in gates.values()):
         raise ValueError('missing W4A16 original tool gates')
-    for arm in ARMS:
+    for arm in arms:
         failures = []
         for key, shape in shapes.items():
             entry = gates[arm][key]
@@ -352,19 +385,19 @@ def verify_compact(plan, report, plan_sha, quant_root):
                     if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
                         raise ValueError('nonfinite W4A16 row metrics')
                     if first is None and value > limits[metric]:
-                        first = f'tool.{key} native row {i}: {metric} {value} > {limits[metric]}'
+                        first = f'{name}.{key} native row {i}: {metric} {value} > {limits[metric]}'
                 if key == 'logits':
                     if type(row['stable_top_id_passed']) is not bool:
                         raise ValueError('wrong W4A16 stable top ID verdict')
                     if first is None and not row['stable_top_id_passed']:
-                        first = f'tool native stable top ID mismatch on row {i}'
+                        first = f'{name} native stable top ID mismatch on row {i}'
             if first is not None:
                 if entry.get('error') != first or 'result' in entry:
                     raise ValueError('W4A16 original failure verdict changed')
                 failures.append(first)
             elif 'error' in entry or not artifact.equivalent(entry['result']['errors'], {metric: max(r[metric] for r in entry['rows']) for metric in artifact.METRICS}):
                 raise ValueError('W4A16 original passing verdict changed')
-        if arm == 'stock' and (not failures or failures[0] != MISS):
+        if arm == 'stock' and (not failures or failures[0] != miss):
             raise ValueError('W4A16 original first stock rejection changed')
 
 
