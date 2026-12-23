@@ -79,12 +79,13 @@ class NativeGlimmerMetadata(unittest.TestCase):
             name=controller.selection(kind)
             expected=controller.caller_fragment(kind,text)
             self.assertEqual(expected['profile'],name)
-            last="        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-adapter-native' &&\n        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||"
-            memory="\n        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-memory-terminal' &&\n        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||"
-            self.assertEqual(expected,controller.caller_fragment(kind,text.replace(last,last+memory)))
+            memory="        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-memory-terminal' &&\n        format('inference-glimmer-memory-{0}-{1}', github.run_id, github.run_attempt) ||\n"
+            self.assertEqual(1,text.count(memory))
+            without_memory=text.replace(memory,"")
+            self.assertEqual(expected,controller.caller_fragment(kind,without_memory))
             first="        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-draft-native' &&"
             with self.assertRaises(ValueError):
-                controller.caller_fragment(kind,text.replace(first,memory.strip('\n')+'\n'+first))
+                controller.caller_fragment(kind,without_memory.replace(first,memory+first))
             with self.assertRaises(ValueError):
                 controller.caller_fragment(kind,text.replace("inputs.profile == '"+name+"'","inputs.profile == 'all'"))
             with self.assertRaises(ValueError):
