@@ -47,6 +47,7 @@ pub(in crate::provider) const MODES: [(&str, &str, Mode); 5] = [
 pub(in crate::provider) trait TargetProof {
     fn inputs(&self, case: &Case, ids: &[u32], positions: &[u32], media: &[[usize; 2]]);
     fn row(&self, case: &Case, key: &str, values: &[f32]);
+    fn chunks(&self, _case: &Case, _chunks: &[usize]) {}
 }
 
 impl TargetProof for NativeProof {
@@ -75,6 +76,7 @@ pub(in crate::provider) fn observe(
     let mut positions = (0..ids.len() as u32).collect::<Vec<_>>();
     let mut projected = Vec::new();
     let mut logits = Vec::new();
+    let mut chunks = Vec::new();
     let mut taps = TAPS.map(|_| Vec::new());
     let mut record = |(hidden, row): (Array, Array)| -> crate::Result<()> {
         let hidden = to_f32_host(&hidden)?;
@@ -98,6 +100,7 @@ pub(in crate::provider) fn observe(
             },
             |x, left| {
                 assert_eq!(cache.offset() as usize, left);
+                chunks.push(x.shape()[1] as usize);
                 if left + x.shape()[1] as usize == ids.len() {
                     record(model.forward_tapped_embeds(
                         x,
@@ -119,6 +122,7 @@ pub(in crate::provider) fn observe(
     for &id in &case.forced_ids {
         let pos = cache.offset();
         positions.push(pos as u32);
+        chunks.push(1);
         record(
             model
                 .forward_tapped(
@@ -134,6 +138,7 @@ pub(in crate::provider) fn observe(
         .unwrap();
     }
     proof.inputs(case, &prompt.ids, &positions, &ranges);
+    proof.chunks(case, &chunks);
     proof.row(case, "logits", &logits);
     if !ranges.is_empty() {
         proof.row(case, "projection", &projected);
@@ -294,6 +299,75 @@ fn scratch(proof: &NativeProof, name: &str) -> std::fs::File {
         .unwrap()
 }
 
+struct RopeArm<'a> {
+    proof: &'a NativeProof,
+    output: std::path::PathBuf,
+}
+
+impl TargetProof for RopeArm<'_> {
+    fn inputs(&self, case: &Case, ids: &[u32], positions: &[u32], media: &[[usize; 2]]) {
+        assert_eq!(case.name, "tool");
+        self.proof
+            .reference
+            .case("tool")
+            .unwrap()
+            .verify_inputs(ids, positions, media)
+            .unwrap();
+    }
+
+    fn chunks(&self, _: &Case, chunks: &[usize]) {
+        assert_eq!(
+            chunks,
+            crate::models::llama::glimmer_rope_diagnostic::CHUNKS
+        );
+    }
+
+    fn row(&self, case: &Case, key: &str, values: &[f32]) {
+        use std::io::Write;
+        assert_eq!(case.name, "tool");
+        let width = match key {
+            "logits" => g::VOCAB_SIZE,
+            "tap1" | "tap13" | "tap25" | "tap37" | "tap49" => g::HIDDEN_SIZE,
+            _ => panic!("unexpected tool RoPE diagnostic matrix"),
+        };
+        assert_eq!(values.len(), 6 * width);
+        assert!(values.iter().all(|v| v.is_finite()));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.output.join(format!("tool.{key}.native.f32le")))
+            .unwrap();
+        let mut stream = std::io::BufWriter::new(file);
+        for v in values {
+            stream.write_all(&v.to_le_bytes()).unwrap();
+        }
+        stream.flush().unwrap();
+    }
+}
+
+fn tool_rope_components(
+    proof: &NativeProof,
+    tokenizer: &core_llm::Tokenizer,
+    model: &mut CausalLm,
+    runtime: &glimmer::Runtime,
+) {
+    use crate::models::llama::glimmer_rope_diagnostic as diagnostic;
+    let case = proof.reference.case("tool").unwrap();
+    let request = case.request().unwrap();
+    let witness = diagnostic::compare(model, |model, arm| {
+        let prompt = g::Chat::for_request(&request)
+            .unwrap()
+            .encode(&request, tokenizer)
+            .unwrap();
+        assert!(prompt.media.is_empty());
+        assert_eq!((prompt.ids.len(), case.forced_ids.len()), (724, 5));
+        let output = proof.output.join(arm);
+        std::fs::create_dir(&output).unwrap();
+        observe(&RopeArm { proof, output }, case, model, runtime, prompt);
+    });
+    serde_json::to_writer(scratch(proof, "frequencies.json"), &witness).unwrap();
+}
+
 pub(super) fn run() {
     let proof = NativeProof::load("mlx").unwrap();
     let req = &proof.request;
@@ -325,8 +399,7 @@ pub(super) fn run() {
     ));
     super::verify_rounding().unwrap();
     mlx_rs::memory::reset_peak_memory();
-    let provider = LlamaProvider::load_glimmer(&spec, *mode).unwrap();
-    let base = provider.glimmer_base().unwrap();
+    let mut provider = LlamaProvider::load_glimmer(&spec, *mode).unwrap();
     let actual = provider.glimmer_mode().unwrap();
     assert_eq!(actual, *mode);
     let (build, name, _) = MODES.iter().find(|(_, _, m)| *m == actual).unwrap();
@@ -335,6 +408,23 @@ pub(super) fn run() {
         (layers, vision),
         (spec.layer_residency, spec.offload_policy)
     );
+    let rope_diagnostic = req["policy"] == "glimmer-w4a8-rope-mlx-v1";
+    if rope_diagnostic {
+        assert_eq!((*build, *name), ("int4", "w4a8-bf16kv"));
+        assert!(!layers.is_sequential() && !vision.is_sequential());
+        assert!(provider.is_quantized());
+        let Decoder::Causal(model) = &mut provider.model else {
+            panic!("expected causal Glimmer")
+        };
+        assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
+        tool_rope_components(
+            &proof,
+            &provider.tokenizer,
+            model,
+            provider.glimmer.as_ref().unwrap(),
+        );
+    }
+    let base = provider.glimmer_base().unwrap();
     let Decoder::Causal(model) = &provider.model else {
         panic!("expected causal Glimmer")
     };
@@ -342,7 +432,9 @@ pub(super) fn run() {
     assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
     let runtime = provider.glimmer.as_ref().unwrap();
     let diagnostic = req["policy"] == "glimmer-w4a8-components-mlx-v1";
-    let generated = if diagnostic {
+    let generated = if rope_diagnostic {
+        None
+    } else if diagnostic {
         assert_eq!((*build, *name), ("int4", "w4a8-bf16kv"));
         assert!(!layers.is_sequential() && !vision.is_sequential());
         tool_components(&proof, &provider, model, runtime);

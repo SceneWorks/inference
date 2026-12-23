@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_w4a8_components as components
 from scripts.ci import glimmer_nvfp4_components as nvfp4_components
 from scripts.ci import glimmer_mlx_components as mlx_components
+from scripts.ci import glimmer_mlx_rope_components as mlx_rope_components
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
 from scripts.ci import model_inference_proofs as native
@@ -107,6 +108,8 @@ def check_placement(request, policy):
 
 
 def component_controller(request):
+    if request['policy'] == mlx_rope_components.POLICY:
+        return mlx_rope_components
     if request['policy'] == mlx_components.POLICY:
         return mlx_components
     if components.selected(request):
@@ -117,7 +120,8 @@ def component_controller(request):
 
 
 def exact_request(request, source):
-    policies = POLICIES | components.POLICIES | nvfp4_components.POLICIES | {mlx_components.POLICY: MLX_PACKED_POLICY}
+    policies = POLICIES | components.POLICIES | nvfp4_components.POLICIES | {
+        mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY}
     if (not isinstance(request, dict) or set(request) != FIELDS or request['selection'] != SELECTION
             or not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source)
             or request['source_sha'] != source or request['download_missing'] is not True
@@ -546,7 +550,7 @@ def execute(document):
             independent = guarded(command, backend, load_policy(work / 'policy.json'), work, env, label='components')
             verify_supervision(document, independent, command)
             comparison = artifact.read_json(work / 'comparison.json')
-            if controller in (nvfp4_components, mlx_components):
+            if controller in (nvfp4_components, mlx_components, mlx_rope_components):
                 controller.verify_report(document, comparison, plan_sha, quant_root, child)
             else:
                 controller.verify_report(document, comparison, plan_sha, quant_root)
