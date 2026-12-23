@@ -131,9 +131,11 @@ def proof_path(path):
     # These are proof-only files allowed between the DevWorks runtime pin and the workflow SHA.
     return (path in {'.github/workflows/real-weights.yml', '.github/workflows/model-inference-proofs.yml',
                      'scripts/ci/glimmer_bridge_proof.py', 'scripts/tests/test_glimmer_bridge_proof.py',
-                     'scripts/tests/test_ci_workflow_policy.py',
+                     'scripts/tests/test_ci_workflow_policy.py', 'scripts/tests/test_model_workflow_routes.py',
+                     # SW-7596 replay proof is compiled only by provider/glimmer.rs's #[cfg(test)] mod tests.
+                     'crates/llm/candle-llm/src/provider/glimmer/tests.rs',
                      # SW-7611 CPU-only Q8 packaging examples and their dedicated shared helper.
-                     # No provider, loader, contract, workspace manifest or model manifest belongs here.
+                     # No production provider, loader, contract or workspace/model manifest belongs here.
                      'crates/llm/candle-llm/examples/prepare_glimmer_candle_q8.rs',
                      'crates/llm/mlx-llm/examples/prepare_glimmer_mlx_q8.rs',
                      'crates/llm/test-support/glimmer_q8.rs',
@@ -142,6 +144,61 @@ def proof_path(path):
                      'scripts/release/glimmer_q8.py', 'scripts/tests/test_glimmer_q8.py'}
             or path.startswith(('scripts/ci/real-weights/glimmer-bridge-',
                                 'scripts/ci/glimmer_reference', 'scripts/tests/test_glimmer_reference')))
+
+
+Q8_MANIFEST_DESTINATIONS = {
+    'mlx_q8': 'SceneWorks/muse-glimmer-1.5-30b-mlx-q8',
+    'candle_q8': 'SceneWorks/muse-glimmer-1.5-30b-candle-q8',
+}
+
+
+def validate_q8_manifest_row(row):
+    if (not isinstance(row, dict) or set(row) != {'build', 'repository', 'revision', 'files'}
+            or not isinstance(row['build'], str) or row['build'] not in Q8_MANIFEST_DESTINATIONS
+            or Q8_MANIFEST_DESTINATIONS[row['build']] != row['repository'] or not isinstance(row['files'], list)):
+        raise ValueError('manifest extension must contain only reviewed SceneWorks Glimmer Q8 destinations')
+    exact_sha(row['revision'])
+    names = set()
+    for file in row['files']:
+        if (not isinstance(file, dict) or set(file) != {'path', 'size', 'sha256'} or type(file['size']) is not int or file['size'] <= 0
+                or not isinstance(file['path'], str) or file['path'] in ('', '.', '..')
+                or '/' in file['path'] or '\\' in file['path'] or file['path'] in names):
+            raise ValueError('Glimmer Q8 publication lacks its exact immutable file inventory')
+        names.add(file['path'])
+        exact_sha(file['sha256'], 64)
+    if (not {'config.json', 'model.safetensors.index.json', 'PRECISION.json', 'SOURCE_REVISION.json'} <= names
+            or not any(name.endswith('.safetensors') for name in names)):
+        raise ValueError('Glimmer Q8 publication lacks source, precision or safetensors inventory')
+
+
+def manifest_binding(root, runtime):
+    """Only Q8 publishing metadata may be added after the exact runtime pin.
+
+    Preserve every existing publisher row (including the full BF16 row), not
+    merely its repository label. The request still binds the entire current
+    manifest SHA even when a reviewed Q8 row appears after the runtime pin.
+    """
+    original_bytes = subprocess.check_output(['git', 'show', f'{runtime}:{MANIFEST}'], cwd=root, timeout=60)
+    current_bytes = (root / MANIFEST).read_bytes()
+    original = json.loads(original_bytes, object_pairs_hook=unique_fields)
+    current = json.loads(current_bytes, object_pairs_hook=unique_fields)
+    original_rows = original['builds']
+    current_rows = current['builds']
+    original_names = [row['build'] for row in original_rows]
+    current_names = [row['build'] for row in current_rows]
+    if (len(set(original_names)) != len(original_names) or len(set(current_names)) != len(current_names)
+            or {key: value for key, value in original.items() if key != 'builds'} !=
+                {key: value for key, value in current.items() if key != 'builds'}
+            or [row for row in current_rows if row['build'] in original_names] != original_rows):
+        raise ValueError('runtime model manifest rows or schema changed; repin the consumer')
+    additions = [row for row in current_rows if row['build'] not in original_names]
+    for row in additions:
+        validate_q8_manifest_row(row)
+    bf16, = [row for row in current_rows if row['build'] == 'bf16']
+    pinned_build(current)
+    return {'runtime_manifest_sha256': hashlib.sha256(original_bytes).hexdigest(),
+            'workflow_manifest_sha256': hashlib.sha256(current_bytes).hexdigest(),
+            'bf16_manifest_row_sha256': sha(bf16), 'q8_builds_added': [row['build'] for row in additions]}
 
 
 def validate_request(profile, request, expected, root=ROOT):
@@ -155,9 +212,9 @@ def validate_request(profile, request, expected, root=ROOT):
     source = identity(root, expected)
     require_ancestor(root, runtime, expected)
     changed = git(root, 'diff', '--name-only', '--no-renames', runtime, expected).splitlines()
-    if any(not proof_path(path) for path in changed):
+    if any(not proof_path(path) and path != MANIFEST for path in changed):
         raise ValueError('runtime pin differs from workflow source in non-bridge runtime files')
-    if digest(root / MANIFEST) != exact_sha(request['model_manifest_sha256'], 64):
+    if manifest_binding(root, runtime)['workflow_manifest_sha256'] != exact_sha(request['model_manifest_sha256'], 64):
         raise ValueError('Glimmer official model manifest hash differs')
     return source
 
@@ -226,6 +283,7 @@ def plan(profile, request, expected, devworks, root=ROOT):
     return dict(schema='inference.glimmer_bridge_plan.v1', route=profile, source=source,
                 devworks=dev_source, runtime_sha=request['runtime_sha'], request=request,
                 consumer_files=files, model=model, model_manifest_sha256=digest(root / MANIFEST),
+                model_manifest_binding=manifest_binding(root, request['runtime_sha']),
                 candidate_job_sha256=digest(root / CANDIDATE_JOB), cli=CLI, policy=POLICIES[profile],
                 load_policy=capture_load_policy(profile),
                 mlx_memory=mlx_memory_plan(manifest) if profile == 'glimmer-bridge-mlx' else None,
@@ -601,7 +659,8 @@ def published_verification(document, run_id, run, attempt, host, machine, runner
     """
     return dict(schema='inference.glimmer_bridge_capture.v1', accepted=True, plan_sha256=sha(document),
                 route=document['route'], source=document['source'], devworks=document['devworks'],
-                runtime_sha=document['runtime_sha'], model=document['model'], run_id=run, run_attempt=attempt,
+                runtime_sha=document['runtime_sha'], model=document['model'], model_manifest_binding=document['model_manifest_binding'],
+                model_manifest_sha256=document['model_manifest_sha256'], run_id=run, run_attempt=attempt,
                 capture_id=run_id, runner=runner, host=host, machine=machine, toolchain=document['toolchain'],
                 retained_local_capture=str(retained), capture_files=files, admission_estimate=allocation,
                 receipt=dict(schema_version=receipt['schema_version'], backend=receipt['backend'],
