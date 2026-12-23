@@ -686,6 +686,57 @@ fn moss_prompt_enhancer_real_weights() {
     println!("\nMODEL_INFERENCE_BODY_COMPLETED real_weights::moss_prompt_enhancer_real_weights");
 }
 
+/// What a CUDA process takes outside its tensor pool: `nvidia-smi` less the pool on an idle card.
+const CUDA_CONTEXT_BYTES: u64 = 640 * 1024 * 1024;
+
+/// The allocator's own high-water marks for each phase of a render, so a peak over its estimate
+/// names the phase: `used` is live tensors, `reserved` what the GPU reports as taken.
+struct PhasePeaks {
+    phase: String,
+    peaks: serde_json::Map<String, serde_json::Value>,
+}
+impl PhasePeaks {
+    fn start() -> Self {
+        let mut peaks = Self {
+            phase: "start".into(),
+            peaks: Default::default(),
+        };
+        peaks.record();
+        peaks.peaks.clear();
+        peaks
+    }
+    /// Progress reports mark where the next phase begins; every denoise step shares one phase.
+    fn enter(&mut self, progress: &Progress) {
+        self.record();
+        self.phase = match progress {
+            Progress::Step { .. } => "denoise".into(),
+            other => format!("after {other:?}"),
+        };
+    }
+    fn finish(mut self) -> serde_json::Map<String, serde_json::Value> {
+        self.record();
+        self.peaks
+    }
+    #[cfg(feature = "cuda")]
+    fn record(&mut self) {
+        let pool = candle_gen::cuda_mempool::MemPool::device_current(0).expect("CUDA pool");
+        let (used, reserved) = (pool.used_high().unwrap(), pool.reserved_high().unwrap());
+        let high = |key: &str| {
+            self.peaks
+                .get(&self.phase)
+                .map_or(0, |p| p[key].as_u64().unwrap())
+        };
+        let peak = serde_json::json!({
+            "usedBytes": used.max(high("usedBytes")),
+            "reservedBytes": reserved.max(high("reservedBytes")),
+        });
+        self.peaks.insert(self.phase.clone(), peak);
+        assert!(pool.reset_high_water());
+    }
+    #[cfg(not(feature = "cuda"))]
+    fn record(&mut self) {}
+}
+
 /// SW-7608: admission prices the text encoder at the dtype the device loads, so the estimate no
 /// longer carries a spare 14.8 GiB. A 2048x2048 render must still peak below it, resident and staged.
 #[test]
@@ -709,8 +760,6 @@ fn moss_2048_peak_stays_below_the_estimate() {
             .map(|p| PinnedWeightsFile::pin(sft.join(p)).unwrap()),
     )
     .unwrap();
-    let gpu = candle_gen::testkit::probe_gpu();
-    let before_mib = candle_gen::testkit::used_mib(gpu).expect("nvidia-smi reports the GPU");
     let generator = MossImageGenerator::load_on_device(
         MossImageVariant::Sft,
         &spec,
@@ -733,22 +782,33 @@ fn moss_2048_peak_stays_below_the_estimate() {
         ..normal.clone()
     };
     let mut peaks = serde_json::Map::new();
+    let mut over = Vec::new();
     let mut run = |name: &str, req: &GenerationRequest| {
         let estimate = generator
             .estimated_peak_bytes(req, MossImageAdvancedInputs::default())
             .unwrap();
-        let sampler = candle_gen::testkit::PeakSampler::start(gpu);
+        let mut phases = PhasePeaks::start();
         let completed = generator
-            .generate_with_report(req, &mut |p| eprintln!("{name} {p:?}"))
+            .generate_with_report(req, &mut |p| {
+                eprintln!("{name} {p:?}");
+                phases.enter(&p);
+            })
             .unwrap();
-        let observed = sampler.stop().saturating_sub(before_mib) * 1024 * 1024;
+        let phases = phases.finish();
+        // This process's own pool, not `nvidia-smi`: other programs share the card.
+        let observed = phases
+            .values()
+            .map(|p| p["reservedBytes"].as_u64().unwrap())
+            .max()
+            .unwrap_or(0)
+            + CUDA_CONTEXT_BYTES;
         eprintln!("{name}: peak {observed} of estimated {estimate}");
         let report = completed.moss_image_report().cloned().unwrap();
         let images = images(completed.output.unwrap());
         save(&output, name, &images, &report);
         peaks.insert(
             name.into(),
-            serde_json::json!({ "observedBytes": observed, "estimatedBytes": estimate }),
+            serde_json::json!({ "observedBytes": observed, "estimatedBytes": estimate, "phases": phases }),
         );
         // Written before the comparison, so a peak over its estimate still leaves both numbers.
         std::fs::write(
@@ -757,9 +817,14 @@ fn moss_2048_peak_stays_below_the_estimate() {
         )
         .unwrap();
         assert!(
-            observed > 0 && observed <= estimate,
-            "{name}: observed {observed} bytes, admission priced {estimate}"
+            observed > CUDA_CONTEXT_BYTES,
+            "{name}: the GPU peak was not observed"
         );
+        if observed > estimate {
+            over.push(format!(
+                "{name}: observed {observed} bytes, admission priced {estimate}"
+            ));
+        }
         images
     };
     let resident = run("normal", &normal);
@@ -768,6 +833,7 @@ fn moss_2048_peak_stays_below_the_estimate() {
         run("staged", &staged),
         "staging changes memory, not pixels"
     );
+    assert!(over.is_empty(), "{over:?}");
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED real_weights::moss_2048_peak_stays_below_the_estimate"
     );

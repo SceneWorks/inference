@@ -526,8 +526,27 @@ fn workspace(
         text: b
             .saturating_mul(u64::from(context))
             .saturating_mul(4096 * 4 * 32),
-        decode: b.saturating_mul(pixels).saturating_mul(96 * 4 * 12),
+        decode: decode_workspace(pixels, b),
     })
+}
+
+/// Scratch of the untiled FP32 decode, in the driver-reserved bytes admission budgets against.
+///
+/// Thirteen full-resolution tensors of the decoder's last width cover the activations. The widest
+/// full-resolution convolution (the 3x3 after the final upsample) also expands its input nine times
+/// into an im2col buffer, which `CONV_IM2COL_BUDGET` caps per launch; the pool can still hold the
+/// previous launch's buffer, freed but not yet returned, so two are priced. Images decode one at a
+/// time, so the buffers do not scale with `images`.
+fn decode_workspace(pixels: u64, images: u64) -> u64 {
+    let [last, widest, ..] = MOSS_VAE_DECODER_CHANNELS.map(|c| c as u64);
+    let im2col = pixels
+        .saturating_mul(widest * 9)
+        .min(candle_gen::CONV_IM2COL_BUDGET as u64)
+        .saturating_mul(4);
+    images
+        .saturating_mul(pixels)
+        .saturating_mul(last * 4 * 13)
+        .saturating_add(im2col.saturating_mul(2))
 }
 /// Structural scratch plus fixed overhead. Unlike MLX's existing helper, this excludes owned
 /// source-shard staging, which `selected_preload_estimate` reports and adds exactly once.
@@ -910,6 +929,37 @@ mod tests {
         }
     }
 
+    /// SW-7608: what the published decoder reserved above the loaded weights on an RTX PRO 6000
+    /// (CUDA pool high-water, untiled FP32). The convolution buffer dominates small images, so a
+    /// price that only scales with pixels cannot cover them all.
+    #[test]
+    fn decode_price_covers_the_measured_decoder() {
+        for (width, height, reserved_gb) in [
+            (512u64, 512u64, 3.84),
+            (768, 768, 10.48),
+            (1024, 1024, 11.15),
+            (2048, 1024, 18.54),
+            (1536, 1536, 18.44),
+            (2048, 2048, 27.16),
+        ] {
+            let priced = decode_workspace(width * height, 1) as f64 / 1e9;
+            assert!(
+                priced >= reserved_gb,
+                "{width}x{height}: priced {priced:.2} GB, measured {reserved_gb} GB"
+            );
+            assert!(
+                priced <= reserved_gb * 1.35,
+                "{width}x{height}: priced {priced:.2} GB for {reserved_gb} GB"
+            );
+        }
+        let one = decode_workspace(2048 * 2048, 1);
+        assert_eq!(
+            decode_workspace(2048 * 2048, 2) - one,
+            2048 * 2048 * 96 * 4 * 13,
+            "a batch adds activations, not convolution buffers"
+        );
+    }
+
     #[test]
     fn imported_transformer_staging_uses_the_largest_retained_source_pin() {
         let mut sources = crate::tests::synthetic_sources();
@@ -1175,8 +1225,12 @@ mod tests {
         let facts = selected_facts(&s, resolved.acceleration, true).unwrap();
         let assets = facts.base_bytes + facts.overlay_bytes;
         let dense = edit_estimate(&s, &resolved, &request, 1, false, true).unwrap();
-        // At 4MP the bounded transformer scratch is below the unchanged 18 GiB VAE envelope.
-        assert_eq!(bounded, assets + 18 * 1024_u64.pow(3) + 512 * 1024 * 1024);
+        // At 4MP the bounded transformer scratch is below the VAE's: 19.5 GiB of activations and
+        // two 4 GiB convolution buffers.
+        assert_eq!(
+            bounded,
+            assets + (39 * 1024_u64.pow(3)) / 2 + 8 * 1024_u64.pow(3) + 512 * 1024 * 1024
+        );
         let tokens = 2048_u64 * 2048 / 256 + 4096;
         let linear = tokens * 3072 * 4 * 24;
         assert_eq!(

@@ -1056,7 +1056,12 @@ fn a_warm_enhancer_head_is_credited_once_and_priced_again_when_staging() {
 #[test]
 fn architecture_facts_and_structural_cost_scale_batch_context_and_guidance() {
     let s = synthetic_sources();
-    let request = GenerationRequest::default();
+    // Small enough that the denoise step, which context and guidance scale, sets the peak.
+    let request = GenerationRequest {
+        width: 512,
+        height: 512,
+        ..Default::default()
+    };
     let r = MossImageResolved::resolve(MossImageVariant::Sft, &request).unwrap();
     let resident = memory_strategy::estimate(&s, &r, &request, 1, false, true).unwrap();
     let batch = memory_strategy::estimate(&s, &r, &request, 3, false, true).unwrap();
