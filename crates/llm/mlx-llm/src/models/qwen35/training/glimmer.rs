@@ -1,5 +1,7 @@
 //! Frozen Glimmer BF16 text training on the native MLX checkpointing runtime.
-//! Admission is metadata-only. Execution is confined to the explicit proof build.
+//! Metadata-only admission precedes native allocation. The public entry
+//! requires the official backend qualification; the ignored proof exercises
+//! this same implementation before the release records that qualification.
 use super::*;
 use core_llm::adapter::glimmer::Projection as Target;
 use core_llm::glimmer as g;
@@ -119,9 +121,204 @@ pub fn estimate_training_memory(
     })
 }
 
-#[cfg(feature = "model-inference-proof")]
-pub mod qualification {
-    #[cfg(test)]
+fn public_error(error: QwenTrainingError, job: &NativeTrainingJobSpec) -> core_llm::Error {
+    match error {
+        QwenTrainingError::Contract(error) => error.into(),
+        QwenTrainingError::Backend(error) => crate::error::to_core(error),
+        QwenTrainingError::InsufficientMemory {
+            required_bytes,
+            effective_budget_bytes,
+            ..
+        } => core_llm::Error::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+            prompt_tokens: job.max_seq_len,
+            max_new_tokens: 0,
+            max_context_tokens: job.max_seq_len,
+            required_bytes,
+            available_bytes: effective_budget_bytes,
+        }),
+        QwenTrainingError::Unsupported { reason }
+        | QwenTrainingError::NonBf16BaseRefused { reason } => core_llm::Error::Unsupported(reason),
+        other => core_llm::Error::InvalidRequest(other.to_string()),
+    }
+}
+
+fn current_capacity(caller_ceiling: u64) -> core_llm::Result<u64> {
+    if !cfg!(target_os = "macos") {
+        return Err(core_llm::Error::Unsupported(
+            "Glimmer MLX training requires Metal".into(),
+        ));
+    }
+    let device = mlx_rs::Stream::task_local_or_default()
+        .get_device()
+        .and_then(|device| device.get_type())
+        .map_err(core_llm::Error::backend)?;
+    if !matches!(device, mlx_rs::DeviceType::Gpu) {
+        return Err(core_llm::Error::Unsupported(
+            "Glimmer MLX training requires Metal".into(),
+        ));
+    }
+    let ceiling = core_llm::operational_memory_override()?
+        .map_or(caller_ceiling, |cap| caller_ceiling.min(cap));
+    let available =
+        core_llm::effective_memory_budget(core_llm::available_host_memory_bytes(), Some(ceiling))?;
+    // The guarded training controller prices two original shard mappings
+    // and process headroom separately from the native tensor estimate. Use
+    // the same allowance for a normal caller's physical memory ceiling.
+    let overhead = core_llm::adapter::glimmer::Variant::Bf16
+        .largest_weight_shard_bytes()?
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(4 << 30))
+        .ok_or_else(|| {
+            core_llm::Error::InvalidRequest("Glimmer training mapping estimate overflow".into())
+        })?;
+    Ok(available.saturating_sub(overhead))
+}
+
+/// Authorized supervised BF16 Glimmer training on the current Metal device.
+/// Missing native qualification fails before source reads or native allocation.
+pub fn supervised_job(
+    dir: &Path,
+    job: &NativeTrainingJobSpec,
+    dataset: &core_llm::training::SupervisedDatasetBundle,
+    authority: &core_llm::training::TrustedRolloutPermissionAuthority,
+    options: &core_llm::training::SupervisedJobOptions,
+    available_bytes: u64,
+) -> core_llm::Result<core_llm::training::SupervisedJobReport> {
+    core_llm::glimmer::qualification::require_training(core_llm::DecodeBackend::Mlx)?;
+    options.validate()?;
+    job.validate()?;
+    options.cancel.check("Glimmer training admission")?;
+    let available = current_capacity(available_bytes)?;
+    qualification::supervised_job(dir, job, dataset, authority, options, available)
+        .map_err(|error| public_error(error, job))
+}
+
+/// Obtain a bounded group of fresh authorized rollouts with no trainer
+/// allocated. Commit at most one update, release all training resources, and
+/// return the exact next resume and serving-adapter pair to the caller.
+pub fn grpo_update(
+    dir: &Path,
+    job: &NativeTrainingJobSpec,
+    options: &core_llm::training::GrpoJobOptions,
+    available_bytes: u64,
+    max_groups: u32,
+    next_group: impl FnMut(
+        &core_llm::training::PolicyIdentity,
+        &mut core_llm::training::TrainingRngCursor,
+        u32,
+    )
+        -> core_llm::Result<Option<core_llm::training::RolloutInterchangeBundle>>,
+) -> core_llm::Result<core_llm::training::GlimmerGrpoUpdateReport> {
+    use core_llm::training::{
+        read_and_validate_resume_with_pins, stage_glimmer_grpo_update, validate_grpo_job_spec,
+        verify_resume_peft_binding, GlimmerGrpoCommit, GlimmerGrpoUpdateReport,
+        GlimmerGrpoUpdateStatus, GrpoJobStatus,
+    };
+    core_llm::glimmer::qualification::require_training(core_llm::DecodeBackend::Mlx)?;
+    options.validate()?;
+    validate_grpo_job_spec(job)?;
+    if !options.cancel.is_cancelled() {
+        let available = current_capacity(available_bytes)?;
+        admit(estimate_training_memory(job, available).map_err(|e| public_error(e, job))?)
+            .map_err(|e| public_error(e, job))?;
+    }
+    let mut stage = stage_glimmer_grpo_update(job, options, max_groups, next_group)?;
+    let mut report = GlimmerGrpoUpdateReport {
+        status: GlimmerGrpoUpdateStatus::NoEligibleGroups,
+        job_identity_digest: job.identity_digest()?,
+        last_committed_step: stage.prior_step(),
+        groups_drawn: stage.groups_drawn(),
+        flat_groups: stage.flat_groups(),
+        commit: None,
+    };
+    if stage.is_cancelled() || options.cancel.is_cancelled() {
+        report.status = GlimmerGrpoUpdateStatus::Cancelled;
+        return Ok(report);
+    }
+    if !stage.has_eligible_group() {
+        return Ok(report);
+    }
+    // The fresh draw ran before any trainer allocation. Re-observe capacity
+    // after it exits; the caller's ceiling still applies.
+    let available = current_capacity(available_bytes)?;
+    if options.cancel.is_cancelled() {
+        report.status = GlimmerGrpoUpdateStatus::Cancelled;
+        return Ok(report);
+    }
+    let result = match qualification::staged_grpo_job(dir, job, options, available, &mut stage)
+        .map_err(|error| public_error(error, job))
+    {
+        Ok(result) => result,
+        Err(core_llm::Error::Canceled) if options.cancel.is_cancelled() => {
+            report.status = GlimmerGrpoUpdateStatus::Cancelled;
+            return Ok(report);
+        }
+        Err(error) => return Err(error),
+    };
+    if result.optimizer_steps_completed == report.last_committed_step
+        && matches!(result.status, GrpoJobStatus::Cancelled { .. })
+    {
+        report.status = GlimmerGrpoUpdateStatus::Cancelled;
+        return Ok(report);
+    }
+    let next = report.last_committed_step.checked_add(1).ok_or_else(|| {
+        core_llm::Error::InvalidRequest("Glimmer training step counter overflow".into())
+    })?;
+    if result.optimizer_steps_completed != next
+        || result.steps_completed != next
+        || !stage.is_empty()
+        || result.groups_processed != u64::from(report.groups_drawn)
+        || result.job_identity_digest != report.job_identity_digest
+        || result.frozen_base_digest_before != result.frozen_base_digest_after
+    {
+        return Err(core_llm::Error::Load(
+            "Glimmer staged training did not commit exactly one update".into(),
+        ));
+    }
+    let peft = result
+        .peft_receipt
+        .ok_or_else(|| core_llm::Error::Load("missing Glimmer committed PEFT".into()))?;
+    let resume = result
+        .resume_receipt
+        .ok_or_else(|| core_llm::Error::Load("missing Glimmer committed resume".into()))?;
+    let committed = read_and_validate_resume_with_pins(
+        &resume.resume_dir,
+        job,
+        Some(&resume.checkpoint_digest),
+        Some(&resume.adapter_digest),
+    )?;
+    if resume.step != next
+        || resume.optimizer_step != next
+        || resume.job_identity_digest != report.job_identity_digest
+        || committed.state.step != next
+        || committed.state.optimizer_step != next
+        || committed.policy_state != result.policy_state
+        || verify_resume_peft_binding(&peft.peft_dir, &committed)? != peft
+    {
+        return Err(core_llm::Error::Load(
+            "Glimmer committed serving/resume pair changed".into(),
+        ));
+    }
+    // A stop after the indivisible optimizer + PEFT + resume commit cannot
+    // revoke that update. Earlier stops returned a cancelled no-commit report.
+    report.last_committed_step = next;
+    report.status = GlimmerGrpoUpdateStatus::Committed;
+    report.commit = Some(GlimmerGrpoCommit {
+        peft,
+        resume,
+        metrics: committed.state.metrics,
+        policy: committed.policy_state,
+        rng: committed.state.rng_state,
+        frozen_base_digest_before: result.frozen_base_digest_before,
+        frozen_base_digest_after: result.frozen_base_digest_after,
+    });
+    Ok(report)
+}
+
+// The historical module name keeps the registered ignored proof FQN stable.
+// It is private and compiled for ordinary runtime callers as well.
+mod qualification {
+    #[cfg(all(test, feature = "model-inference-proof"))]
     mod proof;
 
     use super::*;
@@ -135,15 +332,22 @@ pub mod qualification {
     use core_llm::adapter::glimmer::{validate_peft_dir_for_base, Base};
     use core_llm::training::{
         peft_export::write_glimmer_peft_adapter, validate_grpo_job_spec, GrpoJobOptions,
-        GrpoJobReport, PeftExportConfig, PeftExportReceipt, PolicyIdentity,
-        RolloutInterchangeBundle, SupervisedDatasetBundle, SupervisedJobOptions, SupervisedJobPlan,
-        SupervisedJobReport, TrainingCancelFlag, TrainingRngCursor,
+        GrpoJobReport, PeftExportConfig, PeftExportReceipt, SupervisedDatasetBundle,
+        SupervisedJobOptions, SupervisedJobPlan, SupervisedJobReport, TrainingCancelFlag,
         TrustedRolloutPermissionAuthority,
     };
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    use core_llm::training::{PolicyIdentity, RolloutInterchangeBundle, TrainingRngCursor};
 
     fn source_error(err: core_llm::Error) -> QwenTrainingError {
         match err {
             core_llm::Error::Canceled => Error::Canceled.into(),
+            core_llm::Error::Unsupported(reason) => Error::Unsupported(reason).into(),
+            core_llm::Error::RequestResourceExhausted(evidence) => {
+                Error::ResourceExhausted(evidence).into()
+            }
+            core_llm::Error::Io(error) => Error::Io(error).into(),
+            core_llm::Error::FileUnreadable(error) => Error::FileUnreadable(error).into(),
             other => Error::Config(other.to_string()).into(),
         }
     }
@@ -489,8 +693,20 @@ pub mod qualification {
         }
     }
 
+    fn release_session<T>(
+        session: Session,
+        result: Result<T, QwenTrainingError>,
+    ) -> Result<T, QwenTrainingError> {
+        drop(session);
+        let sync = MlxExecPolicy::new().synchronize().map_err(Error::from);
+        mlx_rs::memory::clear_cache();
+        let value = result?;
+        sync?;
+        Ok(value)
+    }
+
     /// The local authority must independently cover the exact supervised bundle.
-    pub fn supervised_job(
+    pub(super) fn supervised_job(
         dir: &Path,
         job: &NativeTrainingJobSpec,
         dataset: &SupervisedDatasetBundle,
@@ -502,19 +718,21 @@ pub mod qualification {
         let data = SupervisedJobPlan::build_authorized(job, dataset, authority)?;
         let memory = admit(estimate_training_memory(job, available_bytes)?)?;
         let session = Session::open(dir, job, &options.cancel)?;
-        supervised::run_session(
+        let result = supervised::run_session(
             &session,
             job,
             data,
             options,
             memory.total_required_bytes,
             None,
-        )
+        );
+        release_session(session, result)
     }
 
-    /// Each fresh group is validated against the locally authorized dataset,
-    /// active adapter digest, policy version, and exact template.
-    pub fn grpo_job<F>(
+    /// The ignored proof exercises a deliberate cancellation after a commit
+    /// through the same trainer. Its own direct-child controller pre-stages each batch.
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    fn grpo_job<F>(
         dir: &Path,
         job: &NativeTrainingJobSpec,
         options: &GrpoJobOptions,
@@ -537,8 +755,33 @@ pub mod qualification {
             job,
             options,
             memory.total_required_bytes,
+            false,
             next_group,
         )
+    }
+
+    /// A production staged job replays only the authorized finite batch and
+    /// ends at the first committed update, before asking another sampler.
+    pub(super) fn staged_grpo_job(
+        dir: &Path,
+        job: &NativeTrainingJobSpec,
+        options: &GrpoJobOptions,
+        available_bytes: u64,
+        stage: &mut core_llm::training::GlimmerGrpoStage,
+    ) -> Result<GrpoJobReport, QwenTrainingError> {
+        options.validate()?;
+        validate_grpo_job_spec(job)?;
+        let memory = admit(estimate_training_memory(job, available_bytes)?)?;
+        let session = Session::open(dir, job, &options.cancel)?;
+        let result = grpo::run_session(
+            &session,
+            job,
+            options,
+            memory.total_required_bytes,
+            true,
+            |policy, rng, ordinal| stage.next(policy, rng, ordinal).map_err(source_error),
+        );
+        release_session(session, result)
     }
 }
 
@@ -619,6 +862,73 @@ mod tests {
         ] {
             assert!(validate_history(&[turn(), invalid], 6).is_err());
         }
+    }
+
+    #[test]
+    fn public_training_memory_error_retains_exact_admission_evidence() {
+        let job = job();
+        let estimate = estimate_training_memory(&job, 0).unwrap();
+        let error = public_error(admit(estimate.clone()).unwrap_err(), &job);
+        assert!(
+            matches!(error, core_llm::Error::RequestResourceExhausted(evidence)
+            if evidence.required_bytes == estimate.total_required_bytes && evidence.available_bytes == 0
+                && evidence.prompt_tokens == job.max_seq_len)
+        );
+        assert_eq!(
+            core_llm::adapter::glimmer::Variant::Bf16
+                .largest_weight_shard_bytes()
+                .unwrap(),
+            5_275_714_656
+        );
+    }
+
+    #[test]
+    fn public_training_gate_precedes_source_and_callback() {
+        if core_llm::glimmer::qualification::require_training(core_llm::DecodeBackend::Mlx).is_ok()
+        {
+            // A released runtime uses the authenticated ordinary API; it must
+            // not execute learned work in this metadata-only test.
+            return;
+        }
+        let job = job();
+        let dataset: SupervisedDatasetBundle = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/supervised.json"
+        ))
+        .unwrap();
+        let authority = TrustedRolloutPermissionAuthority::new(|_, _| Ok(None));
+        let dir = Path::new("nonexistent-glimmer-model-validation-only");
+        let options = core_llm::training::SupervisedJobOptions {
+            peft_output_dir: dir.join("peft"),
+            resume_output_dir: dir.join("resume"),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+        };
+        assert!(matches!(
+            supervised_job(dir, &job, &dataset, &authority, &options, 0),
+            Err(core_llm::Error::Unsupported(_))
+        ));
+        let grpo: NativeTrainingJobSpec = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/grpo_job.json"
+        ))
+        .unwrap();
+        let options = core_llm::training::GrpoJobOptions {
+            permission_authority: authority,
+            peft_output_dir: dir.join("peft"),
+            resume_output_dir: dir.join("resume"),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+            initial_policy_version: "base".into(),
+        };
+        assert!(matches!(
+            grpo_update(dir, &grpo, &options, 0, 1, |_, _, _| panic!(
+                "unqualified callback"
+            )),
+            Err(core_llm::Error::Unsupported(_))
+        ));
     }
 
     #[test]

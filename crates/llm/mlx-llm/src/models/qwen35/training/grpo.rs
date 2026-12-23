@@ -215,6 +215,7 @@ where
         job,
         options,
         memory_estimate_device_bytes,
+        false,
         next_group,
     )
 }
@@ -277,6 +278,7 @@ pub(super) fn run_session<F>(
     job: &NativeTrainingJobSpec,
     options: &GrpoJobOptions,
     memory_estimate_device_bytes: u64,
+    stop_after_commit: bool,
     mut next_group: F,
 ) -> Result<GrpoJobReport, QwenTrainingError>
 where
@@ -604,12 +606,20 @@ where
                     || completed_step == job.max_steps;
                 if should_commit {
                     mlx_rs::memory::clear_cache();
-                    let (peft_dir, resume_dir) = checkpoint_artifact_dirs(
-                        &options.peft_output_dir,
-                        &options.resume_output_dir,
-                        completed_step,
-                        job.max_steps,
-                    )?;
+                    let (peft_dir, resume_dir) = if stop_after_commit {
+                        // Each ordinary Glimmer stage owns its own caller-supplied pair.
+                        (
+                            options.peft_output_dir.clone(),
+                            options.resume_output_dir.clone(),
+                        )
+                    } else {
+                        checkpoint_artifact_dirs(
+                            &options.peft_output_dir,
+                            &options.resume_output_dir,
+                            completed_step,
+                            job.max_steps,
+                        )?
+                    };
                     let payloads = session
                         .targets()
                         .export_peft_payloads(&params, options.export_dtype)?;
@@ -645,6 +655,9 @@ where
                         metrics,
                         optimizer_state_sha256,
                     });
+                    if stop_after_commit {
+                        break;
+                    }
                 }
             }
         }
