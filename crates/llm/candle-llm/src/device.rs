@@ -112,6 +112,83 @@ pub fn select_device() -> Result<Device> {
     select_device_on(CudaStreamKind::from_env)
 }
 
+/// The frozen Glimmer equations keep split-K reductions in FP32, including
+/// the BF16 projections retained by packed builds. Both CUDA stream choices
+/// construct a fresh cuBLAS handle. Set it once before cloning the device.
+/// Never change a borrowed device or the backend's process-wide GEMM flags.
+pub(crate) fn select_glimmer_device() -> Result<Device> {
+    let device = select_device()?;
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(cuda) = &device {
+        use candle_core::cuda::cudarc::cublas::sys::{self, cublasMath_t::*};
+        configure_glimmer_blas(
+            || glimmer_math_mode(&device),
+            || {
+                let blas = cuda.cublas_handle();
+                // SAFETY: the initial read bound this thread's context. No
+                // model or concurrent user has received the new handle yet.
+                unsafe {
+                    sys::cublasSetMathMode(
+                        *blas.handle(),
+                        CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+                    )
+                }
+                .result()
+                .map_err(|e| Error::Unsupported(format!("setting Glimmer cuBLAS mode: {e}")))
+            },
+        )?;
+    }
+    Ok(device)
+}
+
+#[cfg(feature = "cuda")]
+fn glimmer_math_mode(device: &Device) -> Result<u32> {
+    use candle_core::cuda::cudarc::cublas::sys;
+    let cuda = device.as_cuda_device()?;
+    cuda.cuda_stream()
+        .context()
+        .bind_to_thread()
+        .map_err(|e| Error::Unsupported(format!("binding Glimmer CUDA context: {e}")))?;
+    let blas = cuda.cublas_handle();
+    let mut mode = u32::MAX;
+    // SAFETY: the live handle writes one repr(u32) field. Read raw bits
+    // because combinations of flags may not be valid Rust enum variants.
+    unsafe { sys::cublasGetMathMode(*blas.handle(), (&mut mode as *mut u32).cast()) }
+        .result()
+        .map_err(|e| Error::Unsupported(format!("reading Glimmer cuBLAS mode: {e}")))?;
+    Ok(mode)
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn configure_glimmer_blas(
+    mut read: impl FnMut() -> Result<u32>,
+    set_strict: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let initial = read()?;
+    if initial != 0 {
+        return Err(Error::Unsupported(format!(
+            "new Glimmer cuBLAS handle has mode {initial}, expected default 0"
+        )));
+    }
+    set_strict()?;
+    check_glimmer_mode(read()?)
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn require_glimmer_math(device: &Device) -> Result<()> {
+    check_glimmer_mode(glimmer_math_mode(device)?)
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn check_glimmer_mode(actual: u32) -> Result<()> {
+    if actual != 16 {
+        return Err(Error::Unsupported(format!(
+            "Glimmer requires cuBLAS mode 16, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
 /// [`select_device`] for a provider that never runs the CUDA-graph runner (LLaVA, StarVector,
 /// the capabilities probe): its CUDA device stays on the legacy stream
 /// ([`CudaStreamKind::eager_from_env`]) whatever the graph switch says, since an own stream only
@@ -312,6 +389,32 @@ pub fn decode_defaults(device: &Device) -> &'static core_llm::DecodeDefaults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glimmer_requires_a_fresh_handle_and_exact_reduction_mode() {
+        let run = |before: Result<u32>, after: Result<u32>, write: Result<()>| {
+            let mut writes = 0;
+            let mut reads = [before, after].into_iter();
+            let result = configure_glimmer_blas(
+                || reads.next().unwrap(),
+                || {
+                    writes += 1;
+                    write
+                },
+            );
+            (result, writes, reads.len())
+        };
+        let failed = || Err(Error::Unsupported("get mode failed".into()));
+        assert!(matches!(run(Ok(0), Ok(16), Ok(())), (Ok(()), 1, 0)));
+        for initial in [Ok(1), Ok(16), Ok(17), failed()] {
+            assert!(matches!(run(initial, Ok(16), Ok(())), (Err(_), 0, 1)));
+        }
+        for actual in [Ok(0), Ok(1), Ok(17), failed()] {
+            assert!(matches!(run(Ok(0), actual, Ok(())), (Err(_), 1, 0)));
+        }
+        let refused = Err(Error::Unsupported("set mode failed".into()));
+        assert!(matches!(run(Ok(0), Ok(16), refused), (Err(_), 1, 1)));
+    }
 
     /// sc-24446 (E5): a device maps onto its row of the defaults table, and the process switches
     /// whose path exists only on CUDA (fused primitives, NVFP4 GEMV) take their unset state from
