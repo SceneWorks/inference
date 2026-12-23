@@ -317,6 +317,12 @@ fn run_grpo_update(
     };
     options.validate()?;
     validate_grpo_job_spec(job)?;
+    if max_groups == 0 {
+        return Err(TrainingContractError::InvalidJobSpec {
+            reason: "Glimmer GRPO requires a positive group cap".into(),
+        }
+        .into());
+    }
     // The callback can consume a fresh grant/cursor. Bind its exact model
     // and fresh destinations before requesting any work from that callback.
     let mut verified = None;
@@ -1077,6 +1083,12 @@ mod tests {
                 panic!("invalid source/destination must not draw")
             };
         let absent = root.path().join("missing-checkpoint");
+        assert!(
+            matches!(run_grpo_update(&absent, &job, &options, u64::MAX, 0, None, never),
+            Err(core_llm::Error::InvalidRequest(reason)) if reason.contains("positive group cap"))
+        );
+        assert!(!options.peft_output_dir.exists());
+        assert!(!options.resume_output_dir.exists());
         assert!(run_grpo_update(&absent, &job, &options, u64::MAX, 1, None, never).is_err());
         std::fs::create_dir(&options.resume_output_dir).unwrap();
         let error = run_grpo_update(&absent, &job, &options, u64::MAX, 1, None, never)
