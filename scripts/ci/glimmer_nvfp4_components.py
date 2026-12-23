@@ -140,7 +140,7 @@ def verify_witness(witness, n, width, row=None):
         raise ValueError('wrong NVFP4 diagnostic witness')
 
 
-def verify_metrics(value, n, width):
+def verify_metrics(value, n, width, predictors=PREDICTORS):
     fields = {'shape', 'actual_sha256', 'expected_sha256', 'actual_predictor_sha256',
               'expected_predictor_sha256', 'mismatched_values', 'mismatched_rows',
               'first', 'worst', 'max_abs', 'rmse', 'predictor_errors', 'predictor_max_abs',
@@ -151,7 +151,7 @@ def verify_metrics(value, n, width):
             or type(value['mismatched_rows']) is not int or not 0 <= value['mismatched_rows'] <= n
             or (value['mismatched_values'] == 0) != (value['mismatched_rows'] == 0)
             or value['mismatched_rows'] > value['mismatched_values']
-            or any(not isinstance(value[k], list) or len(value[k]) != PREDICTORS
+            or any(not isinstance(value[k], list) or len(value[k]) != predictors
                    for k in ('predictor_errors', 'predictor_max_abs', 'predictor_rmse', 'predictor_worst'))
             or any(type(count) is not int or not 0 <= count <= width for count in value['predictor_errors'])
             or sum(value['predictor_errors']) > value['mismatched_values']
@@ -163,9 +163,9 @@ def verify_metrics(value, n, width):
     if value['first'] is not None:
         verify_witness(value['first'], n, width)
     verify_witness(value['worst'], n, width)
-    for i, witness in enumerate(value['predictor_worst'], n - PREDICTORS):
+    for i, witness in enumerate(value['predictor_worst'], n - predictors):
         verify_witness(witness, n, width, i)
-    if n == PREDICTORS and any(value[a] != value[b] for a, b in
+    if n == predictors and any(value[a] != value[b] for a, b in
                               [('actual_sha256', 'actual_predictor_sha256'),
                                ('expected_sha256', 'expected_predictor_sha256')]):
         raise ValueError('predictor-only NVFP4 row digest differs')
@@ -289,9 +289,9 @@ def verify_rms_reductions(rows, layer):
             raise ValueError('RMS order probe substituted the captured or full independent row')
 
 
-def compare(torch, actual, expected, n, width):
+def compare(torch, actual, expected, n, width, predictors=PREDICTORS):
     shape = [n, width]
-    first = n - PREDICTORS
+    first = n - predictors
     result = shared.compare_rows(torch, actual, expected, shape, first)
     a, b = (t.reshape(shape).float() for t in (actual, expected))
     diff = (a[first:] - b[first:]).abs()

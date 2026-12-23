@@ -35,6 +35,8 @@ impl Execution {
     }
 }
 
+#[cfg(feature = "model-inference-proof")]
+pub use weight_only::{w8a16_witness, W8A16Witness};
 pub use weight_only::{W8A16_AUX_BYTES, W8A16_WORKSPACE_BYTES};
 
 pub enum Weight {

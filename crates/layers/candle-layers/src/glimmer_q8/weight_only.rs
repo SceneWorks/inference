@@ -8,6 +8,21 @@ use candle_quant_kernels::moe_gemv::{IndexedExperts, MoeRows};
 use core_llm::glimmer::{HIDDEN_SIZE as K, INTERMEDIATE_SIZE as N};
 use std::sync::Arc;
 
+/// The manual operator diagnostic observes the actual FP32 accumulator
+/// before the ordinary BF16 cast. A full-width result identifies GEMV.
+#[cfg(feature = "model-inference-proof")]
+pub type W8A16Witness = fn(&QTensor, usize, &Tensor);
+
+#[cfg(feature = "model-inference-proof")]
+thread_local! {
+    static WITNESS: std::cell::Cell<Option<W8A16Witness>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "model-inference-proof")]
+pub fn w8a16_witness(witness: Option<W8A16Witness>) {
+    WITNESS.with(|slot| assert_ne!(slot.replace(witness).is_some(), witness.is_some()));
+}
+
 const DECODE_ROWS: usize = 8;
 const OUTPUT_ROWS: usize = 1024;
 
@@ -130,9 +145,20 @@ impl Linear {
                     MoeRows::PerToken,
                 )
                 .map_err(candle_core::Error::wrap)?;
+            #[cfg(feature = "model-inference-proof")]
+            if let Some(observe) = WITNESS.with(std::cell::Cell::get) {
+                observe(&self.matrix, 0, &y.reshape((rows, N))?);
+                // Same data and width, changing only the kernel. The replay
+                // is never fed back into the model.
+                let _ = self.tiled(&x)?;
+            }
             return y.to_dtype(DType::BF16)?.reshape(shape);
         }
+        self.tiled(&x)?.reshape(shape)
+    }
 
+    fn tiled(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        let rows = x.dim(0)?;
         let y = Tensor::zeros((rows, N), DType::BF16, x.device())?;
         for (start, count) in tiles(rows, TOKENS) {
             let inputs = x.narrow(0, start, count)?.to_dtype(DType::F32)?;
@@ -145,11 +171,15 @@ impl Linear {
                     .narrow_rows(first, width)?
                     .dequantize(x.device())?;
                 require_fp32().map_err(candle_core::Error::wrap)?;
-                let part = inputs.matmul(&weight.t()?)?.to_dtype(DType::BF16)?;
-                out.slice_set(&part, 1, first)?;
+                let part = inputs.matmul(&weight.t()?)?;
+                #[cfg(feature = "model-inference-proof")]
+                if let Some(observe) = WITNESS.with(std::cell::Cell::get) {
+                    observe(&self.matrix, first, &part);
+                }
+                out.slice_set(&part.to_dtype(DType::BF16)?, 1, first)?;
             }
         }
-        y.reshape(shape)
+        Ok(y)
     }
 }
 

@@ -135,3 +135,34 @@ sealed plan and compact `glimmer-nvfp4-components-<sha>-<run>-<attempt>`
 diagnostic report, explicitly `accepted=false`. It does not publish activation
 planes or weights. The full ordinary native qualification must independently
 pass all frozen cases against the same limits.
+
+## Candle W8A16 window diagnostic
+
+Select `glimmer-w8a16-components-gpu1-v1` on the manual native route with
+`candle_q8`, `w8a16-bf16kv`, resident layers and resident vision. The existing
+GPU1 guard runs the normal native provider and the independent comparison in
+separate, consecutive processes. Both use the same pinned v4 checkpoint.
+The comparison first reproduces the sealed primary window logits and five taps
+byte for byte. The native trace records seven predictors at all 52 layers,
+plus all 2,367 rows of the layer 0 and 1 components.
+
+For each operator, the report compares the independent teacher with native
+execution, then replays the operation on the captured native input using
+both the full teacher geometry and the actual native chunks. The latter keep
+the static local cache width, masked history and group-major attention rows.
+Nine 256-row chunks and a 57-row tail precede six forced one-token calls.
+The first predictor therefore precedes every one-token GEMV.
+
+For layer 0 gate and up, the job compares each device Q8_0 tile digest
+with the original interleaved FP16 scales and signed codes. It records FP32
+outputs before the BF16 cast for the first and last prefill chunks and six
+forced steps. The independent comparison widens the actual BF16 operand,
+decodes the weights in FP32 and runs both matrix geometries. A diagnostic
+replay runs the tiled path on the same singleton inputs without feeding the
+replay into the decoder. The report includes the GEMV difference before
+and after rounding.
+
+The job caps scratch at 1.5 GiB and checks the exact inventory before
+comparison. Only the plan and compact `accepted=false` diagnostic are
+published as `glimmer-w8a16-components-<sha>-<run>-<attempt>`. Ordinary
+qualification still requires every frozen matrix and generation check.
