@@ -78,6 +78,19 @@ pub fn layer_norm(
     Ok(mlx_layers::norm::layer_norm(x, weight, bias, eps)?)
 }
 
+/// Keep the affine transform in FP32. The BF16 Metal LayerNorm kernel
+/// narrows the normalized value before multiplying by the learned scale.
+pub(crate) fn layer_norm_fp32(x: &Array, weight: &Array, bias: &Array, eps: f32) -> Result<Array> {
+    let fp = Dtype::Float32;
+    Ok(layer_norm(
+        &x.as_dtype(fp)?,
+        Some(&weight.as_dtype(fp)?),
+        Some(&bias.as_dtype(fp)?),
+        eps,
+    )?
+    .as_dtype(x.dtype())?)
+}
+
 /// SiLU / swish activation (delegated to [`mlx_layers::mlp::silu`]).
 pub fn silu(x: &Array) -> Result<Array> {
     Ok(mlx_layers::mlp::silu(x)?)

@@ -35,7 +35,9 @@ use crate::error::{Error, Result};
 use crate::primitives::attention::sdpa_bidirectional_within;
 #[cfg(test)]
 use crate::primitives::attention::{sdpa, AttnMask};
-use crate::primitives::nn::{gelu, gelu_fp32, gelu_tanh, layer_norm, linear, linear_addmm};
+use crate::primitives::nn::{
+    gelu, gelu_fp32, gelu_tanh, layer_norm, layer_norm_fp32, linear, linear_addmm,
+};
 use crate::primitives::rope::apply_rope;
 use crate::primitives::Weights;
 
@@ -288,7 +290,14 @@ impl VisionBlock {
         cu_seqlens: &[i32],
         attention_scores: Option<usize>,
     ) -> Result<Array> {
-        let y = layer_norm(x, Some(&self.n1_w), Some(&self.n1_b), norm_eps)?;
+        let norm = |x: &Array, w: &Array, b: &Array| {
+            if self.glimmer {
+                layer_norm_fp32(x, w, b, norm_eps)
+            } else {
+                layer_norm(x, Some(w), Some(b), norm_eps)
+            }
+        };
+        let y = norm(x, &self.n1_w, &self.n1_b)?;
         let x = add(
             x,
             &self.attn(
@@ -301,7 +310,7 @@ impl VisionBlock {
                 attention_scores,
             )?,
         )?;
-        let y = layer_norm(&x, Some(&self.n2_w), Some(&self.n2_b), norm_eps)?;
+        let y = norm(&x, &self.n2_w, &self.n2_b)?;
         Ok(add(&x, &self.mlp(&y)?)?)
     }
 
