@@ -222,13 +222,11 @@ pub fn sdpa_gqa_causal(
     sdpa_gqa(queries, keys, values, scale, AttnMask::Causal)
 }
 
-// The original NVFP4 text pipeline met its frozen target fidelity gate with
-// standard reciprocal normalization. Direct CUDA division supported the
-// independent dense and W8A16 corrections but changed NVFP4's target fidelity.
-// Keep the sealed package choice for ordinary decode and candidate verification,
-// regardless of the global KV format.
+// Direct division missed the frozen NVFP4 and W8A16 text fidelity limits.
+// Use Candle's FP32 reciprocal normalization for those builds in ordinary
+// decode and candidate verification, regardless of global KV format.
 fn glimmer_text_direct_softmax(mode: GlimmerMode) -> bool {
-    !matches!(mode, GlimmerMode::Nvfp4 { .. })
+    !matches!(mode, GlimmerMode::Nvfp4 { .. } | GlimmerMode::CandleQ8W8A16)
 }
 
 /// The Glimmer decoder computes both attention products in FP32, rounding once
@@ -355,7 +353,7 @@ mod tests {
     fn glimmer_text_normalization_uses_sealed_build_not_cache_mode() {
         use core_llm::glimmer::{int4::Execution, source::Kv};
         assert!(glimmer_text_direct_softmax(GlimmerMode::Bf16));
-        assert!(glimmer_text_direct_softmax(GlimmerMode::CandleQ8W8A16));
+        assert!(!glimmer_text_direct_softmax(GlimmerMode::CandleQ8W8A16));
         for kv in [Kv::Bf16, Kv::Nvfp4] {
             assert!(!glimmer_text_direct_softmax(GlimmerMode::Nvfp4 { kv }));
         }

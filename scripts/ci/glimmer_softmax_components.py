@@ -45,8 +45,8 @@ PHYSICAL = ('physical-stock', 'physical-division')
 ARMS = ('stock', 'division')
 # Historical adapter v1 binds the sorted short/tool row digests.
 # W8A16 v2 instead requires exact reproduction of the original first miss.
-# "stock" names the Candle reciprocal primitive, "division" the current
-# W8A16 path. Only window has a second pair under the physical ring mask.
+# "stock" names the Candle reciprocal primitive, "division" the rejected
+# W8A16 baseline from 51353499487. Only window tests the physical ring mask.
 STOCK = {
     'bf16': 'a447bd0cd6d9ebf17e39e3d551bda4e40f76f0b95c08189e7347d16156941c1e',
 }
@@ -190,7 +190,7 @@ def workspace_identity(files):
 
 
 def verify_baseline(rows, anchor, base):
-    # Replay the current direct-division arm against every original gate up
+    # Replay the original direct-division arm against every original gate up
     # to the exact observed failure. An earlier failure is not a reproduction.
     for case, _ in cases('candle_q8'):
         for key, shape in raw.matrix_shapes(case).items():
@@ -200,7 +200,7 @@ def verify_baseline(rows, anchor, base):
             except ValueError as error:
                 if (case['name'], key) == ('window', 'tap49') and str(error) == MISS:
                     return
-                raise ValueError('different first failure on production W8A16') from error
+                raise ValueError('different first failure on the W8A16 division baseline') from error
     raise ValueError('missing original W8A16 rejection')
 
 

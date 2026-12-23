@@ -105,7 +105,7 @@ pub(super) fn record(case: &Case, logits: &[f32], taps: [usize; 5], rows: &[Vec<
     })
 }
 
-fn probe(scores: &Tensor, division: &Tensor) -> Tensor {
+fn probe(scores: &Tensor, ordinary: &Tensor) -> Tensor {
     TRACE.with_borrow_mut(|trace| {
         let t = trace.as_mut().unwrap();
         let (chunk, layer) = (t.calls / 52, t.calls % 52);
@@ -121,13 +121,25 @@ fn probe(scores: &Tensor, division: &Tensor) -> Tensor {
             end.min(2047 + 256)
         };
         assert_eq!(scores.dims(), [1, 2, 16 * q, k]);
-        assert_eq!(division.dims(), scores.dims());
+        assert_eq!(ordinary.dims(), scores.dims());
         assert_eq!(scores.dtype(), DType::F32);
-        assert_eq!(division.dtype(), DType::F32);
+        assert_eq!(ordinary.dtype(), DType::F32);
         assert!(scores.is_contiguous() && scores.device().is_cuda());
+        // W8A16 now supplies the stock reciprocal result. Replay the
+        // historical division arm explicitly on these same masked scores.
+        // The BF16 adapter diagnostic still receives division by default.
         if t.arm.ends_with("stock") {
-            return candle_nn::ops::softmax_last_dim(scores).unwrap();
+            return if t.w8a16 {
+                ordinary.clone()
+            } else {
+                candle_nn::ops::softmax_last_dim(scores).unwrap()
+            };
         }
+        let division = if t.w8a16 {
+            candle_layers::attention::AttentionOp::glimmer_softmax(scores).unwrap()
+        } else {
+            ordinary.clone()
+        };
         // W8A16 samples the last query of head zero in a local and a
         // global layer. Also observe the physical local mask after wrap.
         let sample = if !t.w8a16 {
@@ -147,10 +159,14 @@ fn probe(scores: &Tensor, division: &Tensor) -> Tensor {
                     .unwrap()
             };
             let head = rows(scores);
-            let stock = candle_nn::ops::softmax_last_dim(&head).unwrap();
+            let stock = if t.w8a16 {
+                rows(ordinary)
+            } else {
+                candle_nn::ops::softmax_last_dim(&head).unwrap()
+            };
             let operands =
                 candle_quant_kernels::glimmer_softmax::diagnostic_operands(&head).unwrap();
-            let direct = rows(division);
+            let direct = rows(&division);
             for (key, matrix) in [
                 ("scores", &head),
                 ("stock", &stock),
@@ -163,6 +179,6 @@ fn probe(scores: &Tensor, division: &Tensor) -> Tensor {
                 );
             }
         }
-        division.clone()
+        division
     })
 }
