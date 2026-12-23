@@ -80,10 +80,11 @@ fn glimmer_supervised_publisher_prompt_mask_and_f64_reference() {
     .unwrap();
     let prompt = &oracle["default"];
     let date = job.template.glimmer_date().unwrap();
-    let rendered = glimmer::Chat::new()
+    let rendered = glimmer::Chat::with_date(date)
+        .unwrap()
         .render_structured(
             prompt["inputs"]["messages"].as_array().unwrap(),
-            &RenderOptions::generation().with_date_string(Some(date)),
+            &RenderOptions::generation(),
             None,
             None,
         )
@@ -341,5 +342,57 @@ fn glimmer_base_template_and_target_map_are_not_interchangeable_with_qwen() {
             _ => bad.max_seq_len = glimmer::MAX_POSITION_EMBEDDINGS + 1,
         }
         assert!(bad.identity_digest().is_err(), "change {change}");
+    }
+}
+
+#[test]
+fn glimmer_text_interchange_refuses_unbound_media_even_when_authorized() {
+    let job: NativeTrainingJobSpec = fixture("grpo_job");
+    let mut sft: NativeTrainingJobSpec = fixture("supervised_job");
+    for id in [glimmer::IMAGE_TOKEN_ID, glimmer::VIDEO_TOKEN_ID] {
+        let mut dataset: SupervisedDatasetBundle = fixture("supervised");
+        let mut rollout: RolloutInterchangeBundle = fixture("rollout");
+        dataset.examples[0].token_ids[1] = id;
+        sft.dataset_digest = dataset.dataset_digest().unwrap();
+        for ep in &mut rollout.episodes {
+            ep.turns[0].prompt_token_ids[1] = id;
+        }
+        let allowed = [
+            sft.dataset_digest.clone(),
+            rollout.canonical_digest().unwrap(),
+        ];
+        let approval: Value = fixture("test_authority");
+        let binding: DataPermissionBinding =
+            serde_json::from_value(approval["permissions"].clone()).unwrap();
+        let authority = TrustedRolloutPermissionAuthority::new(move |manifest, digest| {
+            Ok(
+                (manifest == approval["manifest"] && allowed.iter().any(|a| a == digest))
+                    .then(|| binding.clone()),
+            )
+        });
+        assert!(
+            matches!(SupervisedJobPlan::build_authorized(&sft, &dataset, &authority),
+            Err(TrainingContractError::InvalidSupervisedExample {reason, ..}) if reason.contains("unbound Glimmer media"))
+        );
+        let ep = &rollout.episodes[0];
+        assert!(
+            matches!(validate_grpo_job_and_bundle(&job, &rollout, &ep.policy, &authority),
+            Err(TrainingContractError::InvalidRolloutTurn {reason, ..}) if reason.contains("unbound Glimmer media"))
+        );
+        let turn = &ep.turns[0];
+        let trace = PolicySampleTrace {
+            prompt_token_ids: turn.prompt_token_ids.clone(),
+            sampled_token_ids: turn.sampled_token_ids.clone(),
+            processed_logprobs: turn.processed_logprobs.clone(),
+            sampling_support: turn.sampling_support.clone(),
+            action_mask: turn.action_mask.clone(),
+            policy_identity: Some(ep.policy.clone()),
+            trace_context: None,
+            finish_reason: turn.finish_reason,
+        };
+        assert!(
+            matches!(trace.to_rollout_turn(0, 0, &ep.attempt_id, vec![], Some(&ep.policy)),
+            Err(TrainingContractError::InvalidRolloutTurn {reason, ..}) if reason.contains("unbound Glimmer media"))
+        );
     }
 }

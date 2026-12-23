@@ -303,6 +303,30 @@ fn glimmer_policy_observation_requires_unchanged_seals_and_exact_generation_date
         .unwrap();
     assert_eq!(policy.template.glimmer_date().unwrap(), "2026-09-02");
     assert_eq!(policy.base_family, TrainingBaseFamily::Glimmer);
+    let tokenizer = crate::Tokenizer::from_json(include_str!(
+        "../../../../../llm/testdata/glimmer/tokenizer_subset.json"
+    ))
+    .unwrap();
+    let mut req = crate::TextLlmRequest::new(vec![crate::Message::user("HelloWorld 👋")], 1);
+    let original = chat.encode(&req, &tokenizer).unwrap().ids;
+    req.policy_trace_context = Some(crate::PolicyTraceContext {
+        template: Some(template.clone()),
+        ..Default::default()
+    });
+    crate::template::with_template_clock(1_788_393_600, || {
+        assert_eq!(Chat::new().date(), "2026-09-03");
+        let resumed = Chat::for_request(&req).unwrap();
+        assert_eq!(resumed.encode(&req, &tokenizer).unwrap().ids, original);
+        assert_eq!(
+            observe_glimmer_policy_base_for_chat(&base, &resumed).unwrap(),
+            observed
+        );
+    });
+    let mut foreign = template.clone();
+    foreign.renderer_id.push_str("-foreign");
+    req.policy_trace_context.as_mut().unwrap().template = Some(foreign);
+    assert!(Chat::for_request(&req).is_err());
+    assert!(Chat::with_date("20260902").is_err());
     let stale = TemplateIdentity::official_glimmer("2026-09-01").unwrap();
     assert!(observed
         .to_policy_identity(None, None, Some(&stale))

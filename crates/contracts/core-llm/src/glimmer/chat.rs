@@ -133,8 +133,8 @@ fn history(messages: &[Message], require_results: bool) -> Result<Vec<Value>> {
     Ok(result)
 }
 
-/// A generation and all of its prefix renders share one UTC date. A caller can
-/// pin a conversation date explicitly with RenderOptions::date_string.
+/// A generation and all of its prefix renders share one UTC date.
+/// Use [`Chat::for_request`] for serving and [`Chat::with_date`] for replay.
 #[derive(Clone, Debug)]
 pub struct Chat {
     template: JinjaChatTemplate,
@@ -167,18 +167,36 @@ impl Chat {
     }
 
     pub fn new() -> Self {
+        let date = crate::template::strftime_now("%Y-%m-%d".into()).expect("UTC date");
+        Self::with_date(&date.to_string()).expect("UTC date in YYYY-MM-DD format")
+    }
+
+    /// Honor a replay date only after verifying the complete renderer identity.
+    /// Providers must use this same instance for encoding and policy observation.
+    pub fn for_request(req: &TextLlmRequest) -> Result<Self> {
+        match req
+            .policy_trace_context
+            .as_ref()
+            .and_then(|ctx| ctx.template.as_ref())
+        {
+            Some(template) => Self::with_date(template.glimmer_date()?),
+            None => Ok(Self::new()),
+        }
+    }
+
+    /// Restore the UTC date that produced the original token sequence.
+    pub fn with_date(date: &str) -> Result<Self> {
+        Self::validate_date(date)?;
         let source = Self::native_source();
-        Self {
+        Ok(Self {
             template: JinjaChatTemplate::with_tokens(
                 source,
                 "<|begin_of_text|>",
                 "<|end_of_text|>",
             )
             .with_json_filter(to_json),
-            date: crate::template::strftime_now("%Y-%m-%d".into())
-                .expect("UTC date")
-                .to_string(),
-        }
+            date: date.into(),
+        })
     }
 
     /// The UTC date used by encode() for this generation.

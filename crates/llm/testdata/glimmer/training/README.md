@@ -30,16 +30,22 @@ for a subset.
 
 ## Capture and admission
 
-1. Load the pinned BF16 base and `glimmer::load_tokenizer`. For each generation
-   use `observe_glimmer_policy_base_for_chat` with its actual renderer. Build
+1. Load the pinned BF16 base and `glimmer::load_tokenizer`. Construct
+   `glimmer::Chat::for_request(req)` and use the same instance for `encode` and
+   `observe_glimmer_policy_base_for_chat`. Build
    `PolicyIdentity` from the active version and the loaded adapter digest, if any.
    `TemplateIdentity::official_glimmer(date)` records the publisher template
    hash and the transformed MiniJinja source hash with the exact UTC date.
-   For replay, use `glimmer_date()` with `RenderOptions::with_date_string`.
+   For replay, set `PolicyTraceContext.template` to the job template. A driver
+   rendering directly can construct `Chat::with_date(job.template.glimmer_date()?)`.
+   Keep that date for every prefix and avoid per-render overrides.
 2. Convert the native `PolicySampleTrace` with `to_rollout_turn` against an
    independently known policy. Preserve the expanded prompt, hidden reasoning,
    visible token IDs, terminating token, per-draw processed log probabilities,
-   support, masks, tool receipts and context epoch. Prompt and tool positions
+   support, masks, tool receipts and context epoch. V1 transports text only.
+   Media inference still captures the expanded IDs, but conversion to a training
+   turn and admission of supervised sequences reject unbound image and video
+   placeholders because v1 carries no frames or grids. Prompt and tool positions
    carry zero action weight. Glimmer defaults to temperature 1, top-p 0.95 and
    top-k 64. GRPO refuses unsupported constraints, penalties and greedy sampling.
 3. The DevWorks driver must sample fresh attempts from the current policy on
