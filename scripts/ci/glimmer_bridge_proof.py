@@ -803,6 +803,26 @@ def execute(document, devworks):
             shutil.rmtree(output)
 
 
+def require_run_checkout(root, consumer, environment):
+    """Bind self-hosted verification/execution to the fresh run-attempt checkouts."""
+    expected_run = environment['GITHUB_RUN_ID']
+    expected_attempt = environment['GITHUB_RUN_ATTEMPT']
+    if (environment.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+            or environment.get('GITHUB_ACTIONS') != 'true'
+            or not re.fullmatch(r'[1-9][0-9]*', expected_run)
+            or not re.fullmatch(r'[1-9][0-9]*', expected_attempt)):
+        raise ValueError('bridge checkout requires an actual explicit Actions run coordinate')
+    name = f'glimmer-bridge-src-{expected_run}-{expected_attempt}'
+    workspace = Path(environment['GITHUB_WORKSPACE']).resolve()
+    expected_root = workspace / name
+    expected_consumer = expected_root / 'bridge-devworks'
+    unlinked_path(expected_root, workspace)
+    unlinked_path(expected_consumer, expected_root)
+    if (environment.get('GLIMMER_BRIDGE_CWD') != name or root.resolve() != expected_root
+            or consumer.resolve() != expected_consumer or Path.cwd().resolve() != expected_root):
+        raise ValueError('bridge source and consumer must be the isolated checkout for this run attempt')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('phase', choices=('request', 'plan', 'verify', 'execute'))
@@ -816,6 +836,8 @@ def main():
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
             stream.write(f"devworks_sha={request['devworks_sha']}\n")
         return
+    if args.phase in ('verify', 'execute'):
+        require_run_checkout(ROOT, args.devworks, os.environ)
     document = plan(profile, request, expected, args.devworks)
     calculated = sha(document)
     if args.phase == 'plan':
