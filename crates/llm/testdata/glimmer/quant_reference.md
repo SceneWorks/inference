@@ -49,7 +49,7 @@ does not depend on vLLM extensions, FlashInfer, or model-repository Python.
 |---|---|---|
 | `int4` | 2,772 tensors; 16,019,885,056 data bytes | `w4a8-q4kv`, `w4a8-bf16kv`, `w4a16-q4kv`, `w4a16-bf16kv` |
 | `nvfp4` | 2,778 tensors; 17,401,086,400 data bytes | `mixed-bf16kv`, `mixed-nvfp4kv` |
-| `mlx_q8` | 2,872 tensors; 33,564,436,480 data bytes | `native-bf16kv` |
+| `mlx_q8` | 2,664 tensors, 40,852,170,752 data bytes | `native-bf16kv` |
 | `candle_q8` | 1,436 tensors, 46,594,820,096 data bytes | `w8a16-bf16kv` |
 
 The producer refuses absent Q8 manifest rows. Both Q8 builds must be the exact
@@ -58,9 +58,10 @@ separately published source-derived conversion of official BF16
 all file sizes and digests, the complete `PRECISION.json` precision map, and
 `SOURCE_REVISION.json` source, output, and producer identity (including its
 ancestral Git commit, exact tree and Cargo.lock digest). The independent
-reader derives both maps from the dense publisher tensors. MLX packs 416
-decoder matrices, 300 vision matrices and the two untied vocabulary matrices,
-and retains 718 BF16 tensors. Candle v4 packs the 104 MLP gate and up
+reader derives both maps from the dense publisher tensors. MLX v3 packs 312
+decoder matrices, 300 vision matrices and the two untied vocabulary matrices.
+Its 822 original BF16 tensors include every attention output and MLP down
+projection in the 52 decoder layers. Candle v4 packs the 104 MLP gate and up
 projections. All 1,332 other tensors, including attention, MLP down projections,
 vision and both vocabulary matrices, retain their original BF16 bytes.
 MLX affine Q8 keeps low-byte-first U32 words,
@@ -83,10 +84,13 @@ window NLL limit in run `51293077939`. The weight-only diagnostic
 `51303321093` passed the base and adapted checks with the same weights.
 Only fresh ordinary base, draft and adapter references for
 `w8a16-bf16kv` can qualify the new Candle mode.
-Consumers may replay the six pinned INT4 and NVFP4 references from
-`a4e510aa2` and the unchanged MLX v2 base and draft runs `51293074369`
-and `51296599131` after verifying both complete source closures,
-the original receipt and all raw rows. Fresh producers verify their own source.
+MLX v2 missed adapted layer 49 limits in run `51296595483`.
+MLX v3 requires fresh base, draft and adapted references at the original
+limits. Consumers may replay the six pinned INT4 and NVFP4 references from
+`a4e510aa2` and the unchanged Candle v4 W8A16 base, draft and adapted
+runs `51310186123`, `51310185771` and `51311637970` after verifying both
+complete source closures, the original receipts and all raw rows.
+Fresh producers verify their own source.
 
 INT4 preserves low-even and high-odd nibbles, per-256 FP16 fractional offset
 and scale, and BF16 `(q + offset) * scale` decoded values for the 418 language
@@ -227,7 +231,7 @@ Windows runner. Both exact card policies use the existing shared resource superv
 device cap plus 6 GiB reserve, and a 96 GiB owned Job host cap plus 8 GiB
 reserve. These are conservative ceilings reused from the accepted BF16 guard,
 not measured packed reference fit estimates. Packed resident payload is
-approximately 14.92 GiB INT4, 16.21 GiB NVFP4, 31.26 GiB MLX Q8 v2 and
+approximately 14.92 GiB INT4, 16.21 GiB NVFP4, 38.05 GiB MLX Q8 v3 and
 43.39 GiB Candle Q8 v4. At the
 longest case 17,167 rows, a FP32 `[rows,19968]` activation has about 1.28 GiB,
 and one 1,024 by 19,968 FP32 weight tile about 78 MiB. Only one model and one

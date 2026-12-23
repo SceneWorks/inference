@@ -522,7 +522,7 @@ def bf16_gib():
 class QuantFormatMetadataTests(unittest.TestCase):
     def test_frozen_exact_header_counts_and_distinct_kv_modes(self):
         expected = {"int4": (2772, 16019885056), "nvfp4": (2778, 17401086400),
-                    "mlx_q8": (2872, 33564436480), "candle_q8": (1436, 46594820096)}
+                    "mlx_q8": (2664, 40852170752), "candle_q8": (1436, 46594820096)}
         for build, (count, payload) in expected.items():
             headers = formats.expected_headers(build)
             self.assertEqual(len(headers), count)
@@ -530,6 +530,15 @@ class QuantFormatMetadataTests(unittest.TestCase):
                                  for dt, shape in headers.values()), payload)
         self.assertEqual(formats.INDEX_TOTAL_SIZE["nvfp4"], 17401429896)
         self.assertEqual(formats.expected_headers("mlx_q8")["lm_head.weight"], ["U32", [202048, 1664]])
+        dense = formats.expand("bf16")
+        mlx = formats.expected_headers("mlx_q8")
+        self.assertEqual(sum(dt == "U32" for dt, _ in mlx.values()), 614)
+        for layer in range(52):
+            for matrix in ("self_attn.o_proj", "mlp.down_proj"):
+                name = f"model.language_model.layers.{layer}.{matrix}"
+                self.assertEqual(mlx[name + ".weight"], dense[name + ".weight"])
+                self.assertNotIn(name + ".scales", mlx)
+                self.assertNotIn(name + ".biases", mlx)
         candle = formats.expected_headers("candle_q8")
         for name in ("lm_head.weight", "model.language_model.embed_tokens.weight"):
             self.assertEqual(candle[name], ["BF16", [202048, 6656]])
@@ -565,17 +574,17 @@ class QuantFormatMetadataTests(unittest.TestCase):
             names = {k for k in base['sha256'] if k.endswith(".safetensors")} | set(formats.SOURCE_SIDECARS) | {
                 "config.json", "model.safetensors.index.json", "PRECISION.json", "SOURCE_REVISION.json", "README.md"}
             rows = [dict(path=name, sha256=formats.SOURCE_SIDECARS.get(name, "a" * 64), size=1) for name in sorted(names)]
-            repo = "candle-q8-v4" if backend == "candle" else "mlx-q8-v2"
+            repo = "candle-q8-v4" if backend == "candle" else "mlx-q8-v3"
             fake = {"builds": [r for r in manifest["builds"] if r["build"] != build] + [
                 dict(build=build, repository=f"SceneWorks/muse-glimmer-1.5-30b-{repo}", revision="b" * 40, files=rows)]}
             selected = formats.pinned_model(build, fake)
-            for suffix in (("", "-v2", "-v3") if backend == "candle" else ("",)):
+            for suffix in (("", "-v2", "-v3") if backend == "candle" else ("", "-v2")):
                 fake["builds"][-1]["repository"] = f"SceneWorks/muse-glimmer-1.5-30b-{backend}-q8{suffix}"
                 with self.assertRaisesRegex(ValueError, "foreign Q8"):
                     formats.pinned_model(build, fake)
             cfg = deepcopy(json.loads((formats.DATA / "geometry.json").read_bytes())["publisher"]["bf16"]["config"])
             cfg["quantization"] = {"bits": 8, "group_size": 32} if backend == "mlx" else {"bits": 8, "storage": "ggml"}
-            census = ((104, 1332, 13822328832, 15954297856) if backend == "candle" else (718, 718, 29701505024, 75121664))
+            census = ((104, 1332, 13822328832, 15954297856) if backend == "candle" else (614, 822, 21372665856, 8403960832))
             precision = dict(backend=backend, recipe=formats.Q8_RECIPES[backend], packed=census[0], retained=census[1],
                              packed_values=census[2], retained_values=census[3], tensors=geometry)
             self.assertEqual(formats.digest(precision), formats.pinned_model(build, manifest)["sha256"]["PRECISION.json"])
@@ -584,8 +593,14 @@ class QuantFormatMetadataTests(unittest.TestCase):
                            source_index_sha256=base["sha256"]["model.safetensors.index.json"],
                            source_files={**base["sha256"], **formats.SOURCE_SIDECARS}, producer_revision="c"*40,
                            producer_tree="d"*40, cargo_lock_sha256="e"*64, license="Apache-2.0", usage_policy="USAGE_POLICY.md",
-                           command=f"prepare_glimmer_{backend}_q8 <source> <output>", recipe=precision["recipe"],
+                           command=("GLIMMER_Q8_RECIPE=mlx-q8-v3 prepare_glimmer_mlx_q8 <source> <output>"
+                                    if backend == "mlx" else "prepare_glimmer_candle_q8 <source> <output>"),
+                           recipe=precision["recipe"],
                            files=[r for r in rows if r["path"] != "SOURCE_REVISION.json"])
+            if backend == "mlx":
+                legacy = dict(receipt, command="prepare_glimmer_mlx_q8 <source> <output>")
+                with self.assertRaises(ValueError):
+                    formats.verify_q8_documents(build, precision, legacy, cfg, base, selected)
             producer = formats.verify_q8_documents(build, precision, receipt, cfg, base, selected)
             revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=formats.ROOT).decode().strip()
             tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=formats.ROOT).decode().strip()

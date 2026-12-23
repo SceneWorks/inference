@@ -340,8 +340,8 @@ def fetch(ref, root, bf16_root, build, mode, native_sha):
         raise ValueError("quantized reference requires exact run, source and artifact coordinates")
     source, aid = ref["source_sha"], ref["artifact_id"]
     from scripts.ci import glimmer_quant_history as history
-    if source == history.MLX_SOURCE and (aid, ref["artifact_sha256"]) != history.MLX_ARCHIVE:
-        raise ValueError("wrong MLX v2 reference archive")
+    if source == history.CANDLE_SOURCE and (aid, ref["artifact_sha256"]) != history.CANDLE_ARCHIVE:
+        raise ValueError("wrong Candle W8A16 reference archive")
     run_id, attempt = ref["run_id"], ref["run_attempt"]
     subprocess.run(["git", "merge-base", "--is-ancestor", source, native_sha], cwd=fmt.ROOT, check=True)
     actual = bf16_artifact.api(f"runs/{run_id}/attempts/{attempt}")

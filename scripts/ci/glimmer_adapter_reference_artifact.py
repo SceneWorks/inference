@@ -181,6 +181,8 @@ def verify_directory(root, source, run_id, attempt, base_root, bf16_root, adapte
     if actual != inventory() or size > MAX_BYTES:
         raise ValueError("unexpected or incomplete adapter reference artifact")
     receipt = quant.read_json(root / "receipt.json")
+    if source == controller.replay.CANDLE_SOURCE and quant.file_digest(root / "receipt.json") != controller.replay.CANDLE_RECEIPTS["adapter"]:
+        raise ValueError("wrong historical Candle W8A16 adapter receipt")
     request = receipt["request"]
     policy = controller.exact_request(request, source)
     files, model, adapter = controller.closure(request)
@@ -268,6 +270,8 @@ def fetch(coordinate, root, base_root, bf16_root, adapted_bf16_root, native_sha,
     from scripts.ci import glimmer_adapter_reference as controller
     controller.validate_coordinate(coordinate)
     source, run, attempt, aid = (coordinate[k] for k in ("source_sha", "run_id", "run_attempt", "artifact_id"))
+    if source == controller.replay.CANDLE_SOURCE and (aid, coordinate["artifact_sha256"]) != controller.replay.CANDLE_ARCHIVES["adapter"]:
+        raise ValueError("wrong historical Candle W8A16 adapter archive")
     controller.verify_ancestor(source, native_sha)
     actual = bf16.api(f"runs/{run}/attempts/{attempt}")
     meta = bf16.api(f"artifacts/{aid}")

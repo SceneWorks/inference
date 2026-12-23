@@ -191,7 +191,7 @@ class BridgePlanTests(unittest.TestCase):
                     self.plan(source_sha=changed, model_manifest_sha256=bridge.digest(self.inference / bridge.MANIFEST))
 
     def q8_row(self, backend):
-        suffix = 'candle-q8-v4' if backend == 'candle' else 'mlx-q8-v2'
+        suffix = 'candle-q8-v4' if backend == 'candle' else 'mlx-q8-v3'
         return {'build': backend+'_q8', 'repository': f'SceneWorks/muse-glimmer-1.5-30b-{suffix}',
                 'revision': 'd'*40, 'files': [{'path': name, 'size': 123, 'sha256': 'e'*64}
                  for name in ('config.json', 'model.safetensors.index.json', 'PRECISION.json',
