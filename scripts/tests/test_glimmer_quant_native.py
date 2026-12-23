@@ -72,6 +72,25 @@ class NativeQuantTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             diagnostic.verify_metrics(dict(elements=4, differing=5, max_abs=1., rmse=.5), 4)
 
+    def test_w4a16_prior_failure_requires_exact_assertion_plan_and_upload(self):
+        diagnostic = ctrl.w4a16_components
+        mark = ('ValueError: '+diagnostic.MISS).encode()
+        plan = f'GLIMMER_QUANT_NATIVE_PLAN_SHA256: {diagnostic.PRIOR_PLAN_SHA256}'.encode()
+        digest = f"SHA256 digest of uploaded artifact is {diagnostic.PRIOR['artifact_sha256']}".encode()
+        upload = f"Final size is 18911 bytes. Artifact ID is {diagnostic.PRIOR['artifact_id']}".encode()
+        log = b'\n'.join((b'2026-12-23T17:03:48Z '+mark, plan, digest, upload))
+        with mock.patch.object(diagnostic, 'PRIOR_JOB_LOG_BYTES', len(log)), \
+             mock.patch.object(diagnostic, 'PRIOR_JOB_LOG_SHA256', hashlib.sha256(log).hexdigest()):
+            diagnostic.verify_job_log(log)
+            with self.assertRaises(ValueError):
+                diagnostic.verify_job_log(log[:-1]+b'x')
+        for changed in (log.replace(mark, mark+b' extra'), log.replace(plan, b'wrong plan'),
+                        log.replace(digest, b'wrong digest'), log.replace(upload, b'wrong upload'), log+b'\n'+mark):
+            with mock.patch.object(diagnostic, 'PRIOR_JOB_LOG_BYTES', len(changed)), \
+                 mock.patch.object(diagnostic, 'PRIOR_JOB_LOG_SHA256', hashlib.sha256(changed).hexdigest()):
+                with self.assertRaises(ValueError):
+                    diagnostic.verify_job_log(changed)
+
     def test_materialization_only_for_explicit_int4_native_or_diagnostic(self):
         req = dict(self.request, policy='glimmer-quant-native-mlx-nax-packed-resident-v1',
                    build='int4', mode='w4a8-bf16kv')

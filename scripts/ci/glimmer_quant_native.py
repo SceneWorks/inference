@@ -258,6 +258,7 @@ def plan_for_source(request, source):
     elif controller is w4a16_components:
         subprocess.run(['git', 'merge-base', '--is-ancestor', controller.PRIOR['source_sha'], expected], cwd=ROOT, check=True)
         extra['w4a16_control'] = dict(prior=controller.PRIOR, first_failure=controller.MISS,
+                                    prior_assertion=controller.PRIOR_ASSERTION,
                                     arms=list(controller.ARMS), scratch_cap=controller.MAX_SCRATCH,
                                     report_cap=controller.MAX_REPORT)
     return dict(schema=SCHEMA, source=source, request=request, proof=proof, model=model, policy=policy, **extra,
@@ -624,7 +625,7 @@ def execute(document):
     try:
         bref, qref = request['bf16_reference'], request['quant_reference']
         if controller is w4a16_components:
-            controller.verify_prior(document['proof'])
+            controller.verify_prior(document)
         if controller in (mlx_q8_components, mlx_projection, mlx_vision):
             controller.verify_prior(document)
         bf16.fetch(bref, bf16_root)

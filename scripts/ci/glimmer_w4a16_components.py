@@ -5,9 +5,11 @@ from array import array
 import hashlib
 import io
 import math
+import os
 from pathlib import Path
 import re
 import sys
+import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,6 +50,12 @@ PRIOR = dict(run_id=51380485257, run_attempt=1, artifact_id=17686592939,
              source_sha='31d4c63314ec3805638a58a6a3c802c3b33647d3')
 PRIOR_JOB = 158749896441
 MISS = 'tool.tap13 native row 1: max_abs 1.0 > 0.6930999755859375'
+PRIOR_PLAN_SHA256 = '702b304b805268e27e086384a3fde307f6793223c7989d40752dccf9fad06925'
+PRIOR_JOB_LOG_BYTES = 116478
+PRIOR_JOB_LOG_SHA256 = 'e16c06a36e9de6d88a5f6a9071de15fe5d4685649f276200edb16baa6e59be43'
+PRIOR_ASSERTION = dict(job_id=PRIOR_JOB, plan_sha256=PRIOR_PLAN_SHA256,
+                       log_bytes=PRIOR_JOB_LOG_BYTES, log_sha256=PRIOR_JOB_LOG_SHA256,
+                       assertion_sha256=hashlib.sha256(('ValueError: '+MISS).encode()).hexdigest())
 REFERENCES = {
     'bf16_reference': dict(run_id=51218531251, run_attempt=1, artifact_id=17614912489,
                            artifact_sha256='514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5',
@@ -107,7 +115,27 @@ def verify_scratch(root):
             raise ValueError('wrong W4A16 scratch tensor size or identity')
 
 
-def verify_prior(proof):
+def verify_job_log(raw):
+    mark = ('ValueError: '+MISS).encode()
+    markers = (mark, f'GLIMMER_QUANT_NATIVE_PLAN_SHA256: {PRIOR_PLAN_SHA256}'.encode(),
+               f"SHA256 digest of uploaded artifact is {PRIOR['artifact_sha256']}".encode(),
+               f"Final size is 18911 bytes. Artifact ID is {PRIOR['artifact_id']}".encode())
+    if (len(raw) != PRIOR_JOB_LOG_BYTES or hashlib.sha256(raw).hexdigest() != PRIOR_JOB_LOG_SHA256
+            or any(raw.count(value) != 1 for value in markers)
+            or sum(line.endswith(mark) for line in raw.splitlines()) != 1):
+        raise ValueError('prior W4A16 job log does not bind the original assertion, plan and upload')
+
+
+def prior_job_log():
+    # The exact completed job has a known small log. Bound the transfer before
+    # reading its body, and keep the Actions token off the signed redirect.
+    request = urllib.request.Request(f'https://api.github.com/repos/SceneWorks/inference/actions/jobs/{PRIOR_JOB}/logs')
+    request.add_unredirected_header('Authorization', 'Bearer '+os.environ['GH_TOKEN'])
+    with urllib.request.urlopen(request, timeout=120) as response:
+        return response.read(PRIOR_JOB_LOG_BYTES+1)
+
+
+def verify_prior(plan):
     from scripts.ci import glimmer_quant_native as native
 
     p = PRIOR
@@ -119,11 +147,17 @@ def verify_prior(proof):
             or run['head_repository']['full_name'].lower() != 'sceneworks/inference'
             or (job['id'], job['run_id'], job['run_attempt'], job['head_sha'], job['status'], job['conclusion'])
             != (PRIOR_JOB, p['run_id'], p['run_attempt'], p['source_sha'], 'completed', 'failure')
+            or job['labels'] != plan['runner']
             or meta['id'] != p['artifact_id'] or meta['size_in_bytes'] != 18911
             or meta['expired'] is not False or meta['workflow_run']['id'] != p['run_id']
             or meta['workflow_run']['head_sha'] != p['source_sha'] or meta['digest'] != 'sha256:'+p['artifact_sha256']
             or meta['name'] != f"glimmer-quant-native-diagnostic-{p['source_sha']}-{p['run_id']}-{p['run_attempt']}"):
         raise ValueError('prior W4A16 failure identity differs')
+    steps = {step['name']: step['conclusion'] for step in job['steps']}
+    if (steps.get('Execute exact Candle CUDA proof with independent oracle') != 'failure'
+            or steps.get('Retain separate unaccepted native diagnostics') != 'success'):
+        raise ValueError('prior W4A16 execution or diagnostic upload differs')
+    verify_job_log(prior_job_log())
     data = actions.api(f"artifacts/{p['artifact_id']}/zip", archive=True)
     if len(data) > 1 << 20 or hashlib.sha256(data).hexdigest() != p['artifact_sha256']:
         raise ValueError('wrong prior W4A16 archive')
@@ -138,10 +172,10 @@ def verify_prior(proof):
                         run_attempt=p['run_attempt'], kind=native.SELECTION, failure='ValueError')
         if json.loads(z.read('unaccepted.json')) != expected:
             raise ValueError('prior failure was not the sealed unaccepted result')
-        native.native.verify_discovery(proof, z.read('discovery.stdout.log').decode())
+        native.native.verify_discovery(plan['proof'], z.read('discovery.stdout.log').decode())
         text = z.read('body.stdout.log').decode() + '\n' + z.read('body.stderr.log').decode()
-        native.native.verify_execution(proof, text)
-        native.assess_inputs(proof, text)
+        native.native.verify_execution(plan['proof'], text)
+        native.assess_inputs(plan['proof'], text)
 
 
 def compare(torch, got, expected):
@@ -245,7 +279,7 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
             witnesses[name] = dict(stock_to_source=compare(torch, stock, exact), candidate_to_source=compare(torch, candidate, exact),
                                    stock_to_candidate=compare(torch, stock, candidate), source_native_tile_to_reference_tile=compare(torch, exact, tiled))
     torch.cuda.synchronize()
-    report = dict(schema=SCHEMA, accepted=False, plan_sha256=plan_sha, prior=PRIOR, first_stock_failure=MISS,
+    report = dict(schema=SCHEMA, accepted=False, plan_sha256=plan_sha, prior=PRIOR, prior_assertion=PRIOR_ASSERTION, first_stock_failure=MISS,
                   device_uuid=uuid, torch=str(torch.__version__), peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                   peak_reserved_bytes=torch.cuda.max_memory_reserved(), predictor_reference_sha256=expected_hashes,
                   predictors=results, projections=witnesses, original_tool_gates=report_rows(scratch, quant_root),
@@ -257,11 +291,13 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
 
 def verify_compact(plan, report, plan_sha, quant_root):
     """Replay the nonqualifying report after the owned private rows are discarded."""
-    fields = {'schema', 'accepted', 'plan_sha256', 'prior', 'first_stock_failure', 'device_uuid', 'torch',
+    fields = {'schema', 'accepted', 'plan_sha256', 'prior', 'prior_assertion', 'first_stock_failure', 'device_uuid', 'torch',
               'peak_allocated_bytes', 'peak_reserved_bytes', 'predictor_reference_sha256',
               'predictors', 'projections', 'original_tool_gates', 'scratch'}
     if set(report) != fields or report['accepted'] is not False:
         raise ValueError('wrong W4A16 diagnostic report fields')
+    if report['prior_assertion'] != PRIOR_ASSERTION or plan['w4a16_control']['prior_assertion'] != PRIOR_ASSERTION:
+        raise ValueError('wrong W4A16 sanitized prior assertion identity')
     if (report['schema'], report['accepted'], report['plan_sha256'], report['prior'], report['first_stock_failure'], report['device_uuid'], report['torch']) != (
             SCHEMA, False, plan_sha, PRIOR, MISS, plan['policy']['cudaDeviceUuid'], '2.11.0+cu130'):
         raise ValueError('wrong W4A16 report identity')
