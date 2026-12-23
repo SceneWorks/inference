@@ -38,6 +38,38 @@ for output, (_, src) in shared.PROJECTIONS.items():
     METRICS[output + '.scale'] = 1
 
 
+def diagnostic_archive(plan, earlier, size, profile):
+    """Authenticate a previous diagnostic-only result and its original plan."""
+    if earlier['run_attempt'] != 1:
+        raise ValueError('wrong previous MLX diagnostic attempt')
+    from scripts.ci import glimmer_quant_native as n, glimmer_native as g
+    source, rid, aid = (earlier[k] for k in ('source_sha', 'run_id', 'artifact_id'))
+    run = n.bf16.api(f'runs/{rid}/attempts/1')
+    job = n.bf16.api(f'jobs/{earlier["job_id"]}')
+    item = n.bf16.api(f'artifacts/{aid}')
+    if (run['id'] != rid or run['event'] != 'workflow_dispatch' or run['path'] != n.CALLER
+            or run['head_repository']['full_name'].lower() != 'sceneworks/inference'
+            or any((a['head_sha'], a['run_attempt'], a['status'], a['conclusion']) != (source, 1, 'completed', 'success')
+                   for a in (run, job)) or job['id'] != earlier['job_id'] or job['run_id'] != rid
+            or job['labels'] != plan['runner'] or item['id'] != aid or item['expired'] is not False
+            or item['name'] != f'{profile}-{source}-{rid}-1'
+            or item['workflow_run']['id'] != rid or item['workflow_run']['head_sha'] != source
+            or item['size_in_bytes'] != size or item['digest'] != 'sha256:' + earlier['artifact_sha256']):
+        raise ValueError('wrong prior MLX diagnostic job or artifact')
+    raw = g.archive_bytes(aid, limit=size)
+    if len(raw) != size or hashlib.sha256(raw).hexdigest() != earlier['artifact_sha256']:
+        raise ValueError('wrong prior MLX archive')
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        if (sorted(z.namelist()) != ['diagnostic.json', 'plan.json']
+                or sum(f.file_size for f in z.infolist()) > 2 << 20):
+            raise ValueError('wrong MLX archive inventory')
+        body, original = z.read('diagnostic.json'), z.read('plan.json')
+    if (hashlib.sha256(body).hexdigest() != earlier['diagnostic_sha256']
+            or hashlib.sha256(original).hexdigest() != earlier['plan_sha256']):
+        raise ValueError('wrong prior MLX bytes')
+    return json.loads(body), json.loads(original)
+
+
 def failed_archive(plan, earlier, size, profile, *, sidecar=False):
     """The failed run published logs only. Authenticate the failure, never use it as an oracle."""
     if earlier['run_attempt'] != 1:

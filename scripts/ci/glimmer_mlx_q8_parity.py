@@ -4,7 +4,7 @@ import math
 import re
 import struct
 
-from scripts.ci import glimmer_mlx_components as mlx
+from scripts.ci import glimmer_mlx_components as mlx, glimmer_mlx_q8_geometry as geometry
 from scripts.ci import glimmer_quant_reference_artifact as raw
 from scripts.ci.model_inference_proofs import linked
 from scripts.media_campaign_supervisor import canonical
@@ -45,15 +45,18 @@ PINS = {
 
 
 def route(kind, request):
-    if request['policy'] != POLICY:
+    if request['policy'] not in (POLICY, geometry.POLICY):
         return None
     paired = request['adapter_digest'] is not None
     prior = dict(request, source_sha=SOURCE,
                  policy='glimmer-draft-native-mlx-nax-cv-validation-q8-resident-v3')
     if kind != 'draft' or hashlib.sha256(canonical(prior)).hexdigest() != PINS[paired][0]:
         raise ValueError('expected exact MLX Q8 draft video pairing and references')
-    return dict(case='video', index=PRIOR[paired]["index"], prompt=PROMPT, depth=1, extra_bytes=EXTRA_BYTES,
+    case = dict(case='video', index=PRIOR[paired]["index"], prompt=PROMPT, depth=1, extra_bytes=EXTRA_BYTES,
                 failed=FAILED[paired], prior=PRIOR[paired])
+    if request['policy'] == geometry.POLICY:
+        case['geometry'] = geometry.PRIOR[paired]
+    return case
 
 
 def bind(case, bound):
@@ -242,14 +245,19 @@ def verify_runtime(document, runtime):
         raise ValueError('wrong Q8 draft transfer or scratch bound')
 
 
-def seal(out, child, document, run, attempt, *, prefixes, bindings, plan_sha, paths, **execution):
+def seal(out, child, document, run, attempt, *, prefixes, bindings, plan_sha, paths, previous=None, **execution):
     from scripts.ci import glimmer_native as g
     limits = {'runtime.json': 16384, 'video.json': 512 << 10}
+    enabled = 'geometry' in document[FIELD]
+    if enabled != (previous is not None):
+        raise ValueError('missing authenticated Q8 parity control')
+    if enabled:
+        limits['geometry.json'] = 2 << 20
     if (linked(child) or not child.is_dir() or {p.name for p in child.iterdir()} != set(limits)
             or any(linked(p) or not p.is_file() or p.stat().st_nlink != 1
                    or not 0 < p.stat().st_size <= limits[p.name] for p in child.iterdir())):
         raise ValueError('wrong MLX Q8 diagnostic inventory')
-    runtime, video = (raw.read_json(child / name) for name in limits)
+    runtime, video = (raw.read_json(child / name) for name in ('runtime.json', 'video.json'))
     verify_runtime(document, runtime)
     decision = verify_video(document, video, prefixes)
     g.replay_execution(out, document, execution)
@@ -259,4 +267,8 @@ def seal(out, child, document, run, attempt, *, prefixes, bindings, plan_sha, pa
     record = dict(schema=SCHEMA, accepted=False, run_id=run, run_attempt=attempt, plan_sha256=plan_sha,
                   runtime=runtime, video=video, decision=decision, source=document['source'], prior=document[FIELD]['failed'],
                   bindings=bindings, executable_sha256=execution['executable_sha256'], supervision=execution['supervision'])
+    if enabled:
+        results = raw.read_json(child / 'geometry.json')
+        assessment = geometry.verify(document, results, video, bindings, previous)
+        record.update(schema=geometry.SCHEMA, geometry=results, assessment=assessment)
     g.write(out / 'diagnostic.json', record)

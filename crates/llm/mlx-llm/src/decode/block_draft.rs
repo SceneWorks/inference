@@ -286,14 +286,29 @@ impl SpeculativeTarget for TappedCausalLm<'_> {
         } else {
             None
         };
-        let (hidden, logits) = self.model.forward_tapped(
-            ids,
-            cache,
-            rope_offset,
-            &self.layers,
-            self.keep,
-            scope == LogitsScope::All,
-        )?;
+        let mut forward = || {
+            self.model.forward_tapped(
+                ids,
+                cache,
+                rope_offset,
+                &self.layers,
+                self.keep,
+                scope == LogitsScope::All,
+            )
+        };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let (hidden, logits) = {
+            if scope == LogitsScope::All && ids.shape() == [1, 2] {
+                crate::provider::glimmer_draft_proof::q8_parity::geometry::pair(
+                    rope_offset,
+                    forward,
+                )?
+            } else {
+                forward()?
+            }
+        };
+        #[cfg(not(all(test, feature = "model-inference-proof")))]
+        let (hidden, logits) = forward()?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(seed) = snapshot {
             crate::provider::glimmer_draft_proof::q8_parity::compare(

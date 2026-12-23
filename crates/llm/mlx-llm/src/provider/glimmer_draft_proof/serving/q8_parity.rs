@@ -7,6 +7,8 @@ use crate::primitives::sampler::argmax_rows_device;
 use mlx_rs::ops::indexing::TryIndexOp;
 use sha2::{Digest, Sha256};
 
+pub(crate) mod geometry;
+
 const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
 const MAX_KV_BYTES: u64 = 32 << 20;
 const PROMPT: usize = 176;
@@ -125,7 +127,7 @@ pub(crate) struct Snapshot {
 pub(crate) fn snapshot(cache: &ContiguousKvCache, pos: i32) -> Option<Snapshot> {
     ARM.with_borrow(|a| {
         let arm = a.as_ref()?;
-        if arm.serial || pos < PROMPT as i32 {
+        if arm.serial || geometry::candidate() || pos < PROMPT as i32 {
             return None;
         }
         let first = pos as usize + 1 - PROMPT;
@@ -251,7 +253,7 @@ fn generation(
     serial: bool,
     focus: usize,
     plain: &[i32],
-) -> (Events, Value) {
+) -> (Events, Value, u64) {
     struct Clear;
     impl Drop for Clear {
         fn drop(&mut self) {
@@ -319,7 +321,7 @@ fn generation(
         "pairs":state.pairs,"proposed":run["proposed_tokens"],"accepted_tokens":run["accepted_tokens"],
         "incompatible_prefix":events.incompatible_prefix,"restored":events.restore.is_some(),"hit":run["prefix_hit_tokens"],
         "committed":events.committed,"steps":state.steps,"probes":state.probes});
-    (events, result)
+    (events, result, run["elapsed_ns"].as_u64().unwrap())
 }
 
 pub(crate) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof) {
@@ -328,7 +330,7 @@ pub(crate) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof) {
     let mut req = request(&proof.reference, "video");
     assert!(req.sampling.is_greedy() && !req.sampling.is_penalized() && req.constraint.is_none());
     provider.clear_prefix_cache();
-    let (plain, off) = generation(provider, &req, false, focus, &[]);
+    let (plain, off, _) = generation(provider, &req, false, focus, &[]);
     let case = proof.reference.case("video").unwrap();
     assert!(plain
         .prompt
@@ -337,7 +339,15 @@ pub(crate) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof) {
         .map(|id| id as u32)
         .eq(case.input_ids.iter().copied()));
     req.speculative = Some(block(provider));
-    let (stock, batch) = generation(provider, &req, false, focus, &plain.tokens);
+    let geometry = settings.get("geometry");
+    let paired = provider.adapter_identity().is_some();
+    let base = geometry.map_or(0, |binding| binding["focus"].as_i64().unwrap() as i32);
+    let stock = || generation(provider, &req, false, focus, &plain.tokens);
+    let ((stock, batch, _), sites) = if geometry.is_some() {
+        geometry::trial("stock", base, paired, stock)
+    } else {
+        (stock(), Value::Null)
+    };
     assert!(plain.key == stock.key && plain.prompt == stock.prompt);
     let mismatch = |tokens: &[i32]| {
         plain
@@ -361,12 +371,40 @@ pub(crate) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof) {
     }
     provider.clear_prefix_cache();
     req.speculative = Some(Speculative::Off);
-    let (again, _) = generation(provider, &req, false, focus, &[]);
+    let (again, _, _) = generation(provider, &req, false, focus, &[]);
     assert!(plain.tokens == again.tokens && plain.key == again.key);
     req.speculative = Some(block(provider));
-    let (rowwise, serial) = generation(provider, &req, true, focus, &[]);
+    let (rowwise, serial, _) = generation(provider, &req, true, focus, &[]);
     assert!(plain.key == rowwise.key && plain.prompt == rowwise.prompt);
 
+    if geometry.is_some() {
+        assert_eq!(sites["pairs"], batch["pairs"]);
+        let generation_id = geometry::generation();
+        let mut arms = json!({});
+        for arm in geometry::ARMS {
+            provider.clear_prefix_cache();
+            req.speculative = Some(Speculative::Off);
+            let (ordinary, _, off_ns) = generation(provider, &req, false, focus, &[]);
+            assert!(
+                plain.tokens == ordinary.tokens
+                    && plain.key == ordinary.key
+                    && plain.prompt == ordinary.prompt
+            );
+            req.speculative = Some(block(provider));
+            let ((events, summary, elapsed), calls) = geometry::trial(arm, base, paired, || {
+                generation(provider, &req, false, focus, &plain.tokens)
+            });
+            assert_eq!(calls["pairs"], summary["pairs"]);
+            assert!(events.key == plain.key && events.prompt == plain.prompt);
+            arms[arm] = json!({"off_ns":off_ns,"elapsed_ns":elapsed,"arm":summary,"calls":calls,"difference":mismatch(&events.tokens)});
+        }
+        let file = std::fs::File::create_new(proof.output_dir().join("geometry.json")).unwrap();
+        serde_json::to_writer(
+            file,
+            &json!({"metal_generation":generation_id,"stock":sites,"arms":arms}),
+        )
+        .unwrap();
+    }
     let file = std::fs::File::create_new(proof.output_dir().join("video.json")).unwrap();
     serde_json::to_writer(file,&json!({"off":off,"batch":batch,"serial":serial,
         "prompt_sha256":ids_hash(&plain.prompt),"media_key_sha256":ids_hash(&plain.key),

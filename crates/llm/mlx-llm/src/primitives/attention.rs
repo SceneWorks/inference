@@ -50,7 +50,7 @@ pub enum AttnMask<'a> {
 
 impl<'a> AttnMask<'a> {
     #[inline]
-    fn to_layers(self) -> mlx_layers::attention::AttnMask<'a> {
+    pub(crate) fn to_layers(self) -> mlx_layers::attention::AttnMask<'a> {
         match self {
             AttnMask::None => mlx_layers::attention::AttnMask::None,
             AttnMask::Causal => mlx_layers::attention::AttnMask::Causal,

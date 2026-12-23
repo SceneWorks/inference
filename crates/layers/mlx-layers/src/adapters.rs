@@ -1837,6 +1837,13 @@ impl AdaptableLinear {
         self.finish_adapters(out, base_dtype)
     }
 
+    /// Replay an installed residual on an observed base without changing the
+    /// installed precision or exposing the factors to the proof.
+    #[cfg(feature = "model-inference-proof")]
+    pub fn proof_residual(&self, x: &Array, base: Array) -> Result<Array> {
+        self.apply_adapters_with_scales(x, base, None)
+    }
+
     fn finish_adapters(&self, out: Array, base_dtype: Dtype) -> Result<Array> {
         if matches!(
             self.peft_precision,
