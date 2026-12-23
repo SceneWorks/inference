@@ -37,6 +37,9 @@ PRECISIONS = ("primary", "shadow")
 ARMS = ("residual-writers", "attention-down", "gate-up-only")
 Q8_IDENTITY = ("SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v2", "e3bad25f4329cdedd02ab6c79bff30987279315f", 33_564_436_480)
 MAX_BYTES = 192 * 1024**2
+# The pinned CUBLAS_WORKSPACE_CONFIG permits persistent CUDA allocator workspaces.
+# This residual bound is independent of the unchanged external GPU/host caps.
+RELEASE_WORKSPACE_BYTES = 64 * 1024**2
 
 
 def ordinary_request(request):
@@ -237,7 +240,7 @@ def verify_execution(document, device, supervision):
         if ((stage["tensor_count"], stage["live_bytes"]) != (model["tensor_count"], model["live_tensor_bytes"])
                 or not stage["live_bytes"] + device["adapter_live_bytes"] <= stage["allocated"] <= stage["peak_allocated_bytes"]
                 <= stage["peak_reserved_bytes"] <= device["peak_reserved_bytes"]
-                or not 0 <= stage["after_release"] <= device["idle_allocated"] + 1024**2):
+                or not 0 <= stage["after_release"] <= device["idle_allocated"] + RELEASE_WORKSPACE_BYTES):
             raise ValueError("diagnostic did not load and serially release exactly one full checkpoint")
     retained_peak = device["retained_peak"]
     if (not device["stages"]["q8"]["allocated"] <= retained_peak["peak_allocated_bytes"] <= retained_peak["peak_reserved_bytes"] <= device["peak_reserved_bytes"]

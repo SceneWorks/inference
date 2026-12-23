@@ -139,7 +139,7 @@ def main(plan_path, original, packed, raw):
     del cfg, weights, scalars
     stages["bf16"].update(peak())
     stages["bf16"]["after_release"] = release_stage()
-    if stages["bf16"]["after_release"] > idle + 1024**2:
+    if stages["bf16"]["after_release"] > idle + diag.RELEASE_WORKSPACE_BYTES:
         raise ValueError("BF16 resident checkpoint survived release before Q8 staging")
 
     torch.cuda.reset_peak_memory_stats()
