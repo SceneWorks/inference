@@ -2097,6 +2097,28 @@ impl CausalLm {
         }
     }
 
+    // Both device transitions below use one execution device. Rebind all
+    // layers to the same view so streaming never transfers a unit per layer.
+    fn move_glimmer_units(&mut self, device: &Device) -> Result<()> {
+        let Some(unit) = &self.glimmer_embedding_unit else {
+            return Ok(());
+        };
+        let embedding = unit.to_device(device)?;
+        let qk = glimmer_rms::head_unit(&embedding, self.cfg.head_dim as usize, device)?;
+        match &mut self.stack {
+            Stack::Resident(layers) | Stack::HostStreamed { layers, .. } => {
+                for layer in layers {
+                    if let Attention::Gqa(a) = &mut layer.attn {
+                        a.glimmer_qk_unit = Some(qk.clone());
+                    }
+                }
+            }
+            Stack::Sequential(stack) => stack.glimmer_qk_unit = Some(qk),
+        }
+        self.glimmer_embedding_unit = Some(embedding);
+        Ok(())
+    }
+
     /// Transition a CPU-loaded stack into host-streamed mode targeting `device` with the given
     /// layer window, rebuilding device RoPE caches and migrating final norm / optional `lm_head`
     /// onto `device` while keeping layers host-resident.
@@ -2128,6 +2150,7 @@ impl CausalLm {
             head.projection = head.projection.copy_to_device(device)?;
             head.device = device.clone();
         }
+        self.move_glimmer_units(device)?;
         self.device = device.clone();
         self.layer_devices = vec![device.clone(); n];
         self.device_rope = DeviceRope::new(&self.rope, device)?;
@@ -2175,6 +2198,7 @@ impl CausalLm {
         for layer in layers.iter_mut() {
             layer.quantize_onto(quant, device)?;
         }
+        self.move_glimmer_units(device)?;
         self.device = device.clone();
         self.layer_devices.fill(device.clone());
         self.device_rope = DeviceRope::new(&self.rope, device)?;
@@ -2515,7 +2539,7 @@ impl CausalLm {
             .transpose()?;
         let glimmer_qk_unit = glimmer_embedding_unit
             .as_ref()
-            .map(|u| u.narrow(0, 0, cfg.head_dim as usize))
+            .map(|u| glimmer_rms::head_unit(u, cfg.head_dim as usize, &device))
             .transpose()?;
         let (stack, layer_devices) = if let Some((source, window_size)) = sequential_source {
             let shard_plan = source.resolve_shard_plan()?;
@@ -2539,7 +2563,7 @@ impl CausalLm {
             let mut layers = Vec::with_capacity(num_layers_to_load);
             for i in 0..num_layers_to_load {
                 let mut consumed = Vec::new();
-                let layer = build_llama_layer(
+                let mut layer = build_llama_layer(
                     w_access.as_ref(),
                     &decoder_root,
                     &cfg,
@@ -2554,6 +2578,18 @@ impl CausalLm {
                     &mut loaded_any_quantized,
                     Some(&mut consumed),
                 )?;
+                // Direct sharded loads inherit each tensor's own device.
+                if layer_target.is_none() {
+                    if let (Some(unit), Attention::Gqa(a)) =
+                        (&glimmer_embedding_unit, &mut layer.attn)
+                    {
+                        a.glimmer_qk_unit = Some(glimmer_rms::head_unit(
+                            unit,
+                            a.head_dim,
+                            layer.input_ln.device(),
+                        )?);
+                    }
+                }
                 layers.push(layer);
                 if let WeightsAccess::Consuming(wm) = &mut w_access {
                     for key in consumed {

@@ -1,6 +1,16 @@
 //! Glimmer text RMS: normalize and weight in FP32, narrow the result once.
 //! A unit weight makes the same operation scale-free for embedding and Q/K.
-use super::{DType, Result, Tensor};
+use super::{DType, Device, Result, Tensor};
+
+/// A local shard shares the embedding unit. A remote shard needs only a
+/// head-sized unit, without copying the backing storage of a narrow view.
+pub(super) fn head_unit(unit: &Tensor, head_dim: usize, device: &Device) -> Result<Tensor> {
+    if unit.device().same_device(device) {
+        Ok(unit.narrow(0, 0, head_dim)?)
+    } else {
+        Ok(Tensor::ones(head_dim, DType::F32, device)?)
+    }
+}
 
 pub(super) fn apply(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     if x.device().is_cuda() && !candle_layers::op_mode::any_composable(&[x, weight]) {
@@ -21,7 +31,18 @@ pub(super) fn apply(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use candle_core::{Device, Var};
+    use candle_core::Var;
+
+    #[test]
+    fn glimmer_rms_head_unit_matches_execution_device() -> Result<()> {
+        let unit = Tensor::ones(6656, DType::F32, &Device::Cpu)?;
+        let head = head_unit(&unit, 128, &Device::Cpu)?;
+        assert!(head.device().same_device(unit.device()));
+        assert_eq!(head.dtype(), DType::F32);
+        assert_eq!(head.to_vec1::<f32>()?, vec![1.; 128]);
+        assert_eq!(unit.dims(), &[6656]);
+        Ok(())
+    }
 
     #[test]
     fn glimmer_rms_multiplies_before_narrowing() -> Result<()> {
