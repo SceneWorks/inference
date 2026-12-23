@@ -162938,8 +162938,19 @@
           "readers": [
             "candle-llm::primitives::Weights::from_dir"
           ],
-          "minimum_collections": 2,
-          "minimum_items": 2,
+          "minimum_collections": 1,
+          "minimum_items": 12,
+          "required_grade": "reader-binding",
+          "scope": "case"
+        },
+        {
+          "slot": "tiny-weights",
+          "role": "model-weights",
+          "readers": [
+            "candle-llm::primitives::Weights::from_dir"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 1,
           "required_grade": "reader-binding",
           "scope": "case"
         },
@@ -162971,8 +162982,19 @@
           "readers": [
             "llm::test-support::glimmer_reference::Reference::load/reference"
           ],
-          "minimum_collections": 2,
-          "minimum_items": 34,
+          "minimum_collections": 1,
+          "minimum_items": 20,
+          "required_grade": "content",
+          "scope": "case"
+        },
+        {
+          "slot": "tiny-reference",
+          "role": "reference",
+          "readers": [
+            "llm::test-support::glimmer_reference::Reference::load/reference"
+          ],
+          "minimum_collections": 1,
+          "minimum_items": 14,
           "required_grade": "content",
           "scope": "case"
         }
