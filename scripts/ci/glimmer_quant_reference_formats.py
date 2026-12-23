@@ -19,8 +19,8 @@ MODES = {
     "mlx_q8": ("native-bf16kv",),
     "candle_q8": ("native-bf16kv",),
 }
-PAYLOAD = {"int4": 16019885056, "nvfp4": 17401086400, "mlx_q8": 31708092416,
-           "candle_q8": 35962259456}
+PAYLOAD = {"int4": 16019885056, "nvfp4": 17401086400, "mlx_q8": 33564436480,
+           "candle_q8": 46594820096}
 # The pinned NVFP4 index records whole shard file sizes, not just data
 # extents (the other three index types record tensor payload sizes).
 INDEX_TOTAL_SIZE = {**PAYLOAD, "nvfp4": 17401429896}
@@ -38,12 +38,13 @@ SOURCE_SIDECARS = {"LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3e
                    "processor_config.json": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8",
                    "generation_config.json": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9"}
 Q8_RECIPES = {
-    "candle": "Candle CPU Q8_0 v3. Pack only decoder layer matrices. Keep the entire vision tower, "
+    "candle": "Candle CPU Q8_0 v4. Pack only the decoder MLP gate and up projections in all 52 layers. "
+    "Keep all attention and MLP down projections, the entire vision tower, "
     "untied token embedding and output head in BF16. "
     "Each packed row block of 32 values stores a little-endian FP16 scale "
     "followed by 32 signed bytes. Compute d=max(abs(x))/127 in FP32. Round x*(1/d) "
     "to nearest, ties away from zero. Use inverse zero for d=0.",
-    "mlx": "MLX CPU affine Q8. Each row group of 64 uses FP32 intermediates. Set s=max((max-min)/255,1e-7). "
+    "mlx": "MLX CPU affine Q8 v2. Each row group of 32 uses FP32 intermediates. Set s=max((max-min)/255,1e-7). "
     "If abs(min)>abs(max), edge=min, else edge=max and negate s. For q=RNE(edge/s), "
     "if q is nonzero set s=edge/q and b=edge, else b=0. Store clamp(RNE((x-b)/s),0,255) "
     "low byte first in U32, four codes per word, then BF16 scales s and biases b. "
@@ -149,8 +150,10 @@ def expand(tier):
 
 def q8_packed(build, name, shape):
     vocabulary = name in {"model.language_model.embed_tokens.weight", "lm_head.weight"}
-    return len(shape) == 2 and (name.startswith("model.language_model.layers.")
-                                or (build == "mlx_q8" and (vocabulary or name.startswith("model.vision_tower.layers."))))
+    layer = name.startswith("model.language_model.layers.")
+    if build == "mlx_q8":
+        return len(shape) == 2 and (vocabulary or layer or name.startswith("model.vision_tower.layers."))
+    return len(shape) == 2 and layer and name.endswith((".mlp.gate_proj.weight", ".mlp.up_proj.weight"))
 
 
 def q8_precision(build):
@@ -167,8 +170,8 @@ def q8_precision(build):
                 raise ValueError("unexpected BF16 source matrix")
             if build == "mlx_q8":
                 stem = name.removesuffix(".weight")
-                parts = {name: ["U32", [n, k // 4]], stem + ".scales": ["BF16", [n, k // 64]],
-                         stem + ".biases": ["BF16", [n, k // 64]]}
+                parts = {name: ["U32", [n, k // 4]], stem + ".scales": ["BF16", [n, k // 32]],
+                         stem + ".biases": ["BF16", [n, k // 32]]}
             else:
                 parts = {name: ["U8", [n, k // 32, 34]]}
         records[name] = dict(source=[dtype, shape], retained=retained, stored=parts)
@@ -221,7 +224,7 @@ def pinned_model(build, manifest):
             if shas.get(name) != geometry["sha256"][name]:
                 raise ValueError(f"wrong QAD metadata: {name}")
     else:
-        expected = "candle-q8-v3" if build == "candle_q8" else "mlx-q8"
+        expected = "candle-q8-v4" if build == "candle_q8" else "mlx-q8-v2"
         if row["repository"] != f"SceneWorks/muse-glimmer-1.5-30b-{expected}":
             raise ValueError("foreign Q8 source")
         base, = [r for r in manifest["builds"] if r["build"] == "bf16"]
@@ -242,11 +245,11 @@ def verify_q8_documents(build, precision, receipt, cfg, base, selected):
     backend = build.removesuffix("_q8")
     geometry = json.loads((DATA / "geometry.json").read_bytes())["publisher"]["bf16"]
     base_cfg = geometry["config"]
-    quantization = {"bits": 8, "group_size": 64} if backend == "mlx" else {"bits": 8, "storage": "ggml"}
+    quantization = {"bits": 8, "group_size": 32} if backend == "mlx" else {"bits": 8, "storage": "ggml"}
     expected = {**base_cfg, "quantization": quantization}
     if cfg != expected:
         raise ValueError("wrong prepared Q8 configuration")
-    census = {"candle": (416, 1020, 25163726848, 4612899840), "mlx": (718, 718, 29701505024, 75121664)}
+    census = {"candle": (104, 1332, 13822328832, 15954297856), "mlx": (718, 718, 29701505024, 75121664)}
     if (precision["backend"] != backend or precision["tensors"] != q8_precision(build)
             or (precision["packed"], precision["retained"], precision["packed_values"], precision["retained_values"])
             != census[backend]

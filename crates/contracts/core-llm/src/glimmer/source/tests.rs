@@ -9,7 +9,7 @@ fn exact_native_configs_preserve_the_storage_variant() {
     let dense: Value = serde_json::from_str(include_str!("../config.json")).unwrap();
     for (descriptor, variant, backend, mode, foreign) in [
         (
-            json!({"bits":8,"group_size":64}),
+            json!({"bits":8,"group_size":32}),
             Variant::MlxQ8,
             Mlx,
             Mode::MlxQ8,
@@ -26,6 +26,9 @@ fn exact_native_configs_preserve_the_storage_variant() {
         let mut raw = dense.clone();
         raw["quantization"] = descriptor;
         let package = Package::parse(&raw).unwrap();
+        let mut prior = raw.clone();
+        prior["quantization"] = json!({"bits":8,"group_size":64});
+        assert!(Package::parse(&prior).is_err());
         assert!(Config::parse(&raw).is_err());
         assert_eq!(
             Architecture::from_config(&raw).unwrap(),
@@ -95,7 +98,7 @@ fn exact_publisher_modes_and_physical_components() {
             }
         }
         if tier != "bf16" {
-            raw["quantization"] = json!({"bits":8,"group_size":64});
+            raw["quantization"] = json!({"bits":8,"group_size":32});
             assert!(Package::parse(&raw).is_err());
         }
 

@@ -1,4 +1,4 @@
-"""Replay exactly the unaffected pre-Candle-v3 draft, adapter and training inputs."""
+"""Replay exactly the unaffected BF16 and QAD draft, adapter and training inputs."""
 import hashlib
 import re
 import subprocess
@@ -24,40 +24,35 @@ RUNS = {
     51250667330: (("draft", "int4", "w4a16-q4kv", "mlx"), "c1c25f4aed67abddea81472599b9a8908811f5c9fa4819049e710d652dfec3a9"),
     51250671285: (("draft", "int4", "w4a8-bf16kv", "mlx"), "85e58a87f03e3efd504a1346b50eaec532cfb3d570192d5a38ca393dc1178163"),
     51250678557: (("draft", "int4", "w4a8-q4kv", "mlx"), "dfbdbd14259fe304bd78ebc273a6212a1c2e020226fb7fc9f2eb7bf9f55d090b"),
-    51250682564: (("draft", "mlx_q8", "native-bf16kv", "mlx"), "1bc4dedcb837d7bdb057a171508fb7454327411f60dde1992e53ced1491b53fb"),
     51250686365: (("adapter", "int4", "w4a16-bf16kv", None), "20c1c94315daa35f7177e4a5a28cf5389e03ce2fbde7794b475bedd76add048a"),
     51250690306: (("adapter", "int4", "w4a16-q4kv", None), "760159a1174db7acbd8b9827623df1f3ee483e1f39a5398c0f9d129cf899652e"),
     51250693924: (("adapter", "int4", "w4a8-bf16kv", None), "799e1e34db5aedceba1db63cafab711d5b13046376f04c93d67ff2b4dc6f36d7"),
     51250697618: (("adapter", "int4", "w4a8-q4kv", None), "92dacb7e085c9dc76b855a21bf740494c3f4f0357cc0c6cf733df72247b23f62"),
     51250701377: (("adapter", "nvfp4", "mixed-bf16kv", None), "a59f394be0507dd9cc8908ff4a295c062ba3420caa532487fd2341ac71b6b6b5"),
     51250705973: (("adapter", "nvfp4", "mixed-nvfp4kv", None), "3a0e61814dc12ec113ce300f200a21fa685f257a36b24167468b96926e977c98"),
-    51251755208: (("adapter", "mlx_q8", "native-bf16kv", None), "f62268047c28eb039982265c9a4c371cd8a35b9a51f7ce5e8020323b59a6c313"),
 }
 
 # Pin both whole maps (including the exact selected model, caller fragment and
 # fixtures). The new history module has no old blob and is hashed separately.
 CLOSURES = {
     ("adapter", "bf16"): ("e36d3d89e22e8663c9c407d4341ee69983878f3461a80a77f073875ca629acd8",
-            "252c5574f320a02d296a858af23f452d873026672ab89296b9848c8416aac802"),
+            "02a1faf895bc2854ef74d2f3af3835b42df9d56f0754873921e9979206835fb4"),
     ("adapter", "int4"): ("31657d1bbda5a99f120a8509fc5e7610ea833532121bab7d6538ffd68eb32bd8",
-            "5f80969d6bc5348b55b96af97da2033af4b789ada85d888e3a2d8d56889c5d05"),
-    ("adapter", "mlx_q8"): ("82c21b412fc81f8b49bd1927d22422bf36fbab951c1c063bd9157401b3519df6",
-            "f706ddbccce0a2388f7f8a37a222fe30fa02106899cbec9fa48b325fc55cd483"),
+            "4b61410495ce62ae7529c52f37137ae0f2f82fc11af61a7d45895263aac9adc2"),
     ("adapter", "nvfp4"): ("18197a6d6ff96ffbd596a1a118ff55b4944bd778bd80e887f51044541c6f0ec8",
-            "baf3d14691f16b8c78148fa241c7a8556d94df0ef2a878a3b8a85a7e11b2e063"),
+            "2bd5b165b875b28fc31d46d770d35e3d420a1ca0b96d04c302a2533959e1e8e9"),
     ("draft", "bf16"): ("22d748dc1a03389961471cc61776a460334fb43b4ae9244d613684505be66f68",
-            "38ffe05a70ba71c44493b4811521e1b438379cfe30ab289ceb837d036fd7a43e"),
+            "46937744c8ca20b57d12df38d514a7025d079b202ab9d1bb2f1d1356ac1e5a20"),
     ("draft", "int4"): ("270477cd5711e3df7d91e3f47b1d0a2ee5466c31ace979da063a58081f7c41ab",
-            "c1dc887d8a9e269e357b2cdab25910b23876a7ee1379cc383bdd37dc215ca2d1"),
-    ("draft", "mlx_q8"): ("9668cace40c00334d6b448507754c65a018b1bf6a952a3443495a7e2c796cf89",
-            "13ceea40d846059f2dd09a8088f951ff5a70f962f821b0f2fbe598cbbe6d9a11"),
+            "8591887bec629c191adacf5ce353de6fb21d74f6ab0ae949733be421110f34dd"),
     ("draft", "nvfp4"): ("0ddb81788a0b1adbbd594eee10b677b1793d85c80febe2809f02ceb7a5eb7a83",
-            "a13a6189e7521caa6da6ff6b28bc287b949246d6ead8b73c012da6a95e250632"),
+            "e510db5ceac3dcf1a051996c158048902e3b1af7916c1b0a97c2e11db3874540"),
     ("training", "bf16"): ("b32c86ba930e7a2dc83231aa8e8b7d6f570aa5a3a846a6cab2d71ee4eb2b8363",
-            "af76b8df8f05811d1169d81c2e7d45c131a1586d97667e56dbbdde43307b6987"),
+            "a03fe3be1be5a0697a259da06ea8f62a319e613647b3dc5236df0d7349ab5135"),
 }
 CHANGED = {
     "scripts/ci/glimmer_quant_reference_formats.py", "scripts/ci/glimmer_quant_history.py",
+    "scripts/ci/glimmer_quant_reference_model.py",
     "scripts/tests/test_glimmer_quant_reference.py", "crates/llm/testdata/glimmer/quant_reference.md",
     "scripts/ci/glimmer_adapter_reference.py", "scripts/ci/glimmer_adapter_reference_artifact.py",
     "scripts/tests/test_glimmer_adapter_reference.py",

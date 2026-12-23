@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "base_manifest_sha256": "6b6021c01f960b79fa4a0001016439c7a9d6e895759851b5886b7798e6c648c1",
+  "base_manifest_sha256": "c16ceb2dca4703f36e93c0512466241164e722f725e2e36d56fe040bc13bb223",
   "sources": {
     "bf16": {
       "repository": "meta-models/Muse-Glimmer-1.5-30B",

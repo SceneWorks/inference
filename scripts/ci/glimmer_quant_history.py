@@ -1,4 +1,4 @@
-"""Read seven immutable, pre-Candle-v2 references. Never execute historical code."""
+"""Read six immutable QAD references. Never execute historical code."""
 import hashlib
 import json
 import re
@@ -8,7 +8,7 @@ from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_referenc
 
 SOURCE = "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
 # These exact successful run attempts used the same BF16 reference and the
-# unchanged builds below. Never admit the failed Candle v1 fidelity result.
+# unchanged builds below. Neither replaced Q8 artifact may be replayed.
 RUNS = {
     ("int4", "w4a8-bf16kv"): (51236014013, "7dbe04919d5d0ed95c2103c1442eaa3ca10c84658b47a04ca88b9a8a6481e586"),
     ("int4", "w4a8-q4kv"): (51236018337, "9f5123e71ab7f149020a55ce1caf87176ea3b4a52ca31b6ca2bc90aaa671cb12"),
@@ -16,21 +16,18 @@ RUNS = {
     ("int4", "w4a16-q4kv"): (51236026673, "89ca7a69f8eb7885d00e77b5459c48ca5fca3c8b833726d3283a679ef7835c1c"),
     ("nvfp4", "mixed-bf16kv"): (51235997014, "d59c17c3e2689ed4fd904290fb00d866b9fab0a6e4d67cebb9de02d077fa9caa"),
     ("nvfp4", "mixed-nvfp4kv"): (51236001333, "b67e5717c946bf9b8c5253b80f8726c9792831b7d1d17067bb6b91662328803d"),
-    ("mlx_q8", "native-bf16kv"): (51236009369, "14833e4761a5b122e871b7664951eda683815be02a435ebbf635c3cd4725d445"),
 }
 # Pin both sides of the change, including the caller, selected row, and
-# inherited BF16 inputs. Only these four files may differ inside the closure.
-CHANGED = {"scripts/ci/glimmer_quant_reference_formats.py", "scripts/ci/glimmer_quant_reference_artifact.py",
+# inherited BF16 inputs. Only these five files may differ inside the closure.
+CHANGED = {oracle.SCRIPT, "scripts/ci/glimmer_quant_reference_formats.py", "scripts/ci/glimmer_quant_reference_artifact.py",
            "scripts/tests/test_glimmer_quant_reference.py", oracle.DATA + "quant_reference.md"}
 ORIGINAL = {
     "int4": "a43dcd6e476f886ba7eac4b0cbbb4543d9dd640ca5133412367b8712f4aaf8e7",
     "nvfp4": "e382b21216dd647ff8d35d049a00e61f3c54d54565a9f183e1ca36c01518f4fa",
-    "mlx_q8": "58720280b14b37b887bc6ecbba6d57dc5c013a5171732a100daa177862a4b293",
 }
 AUDITED = {
-    "int4": "02c6f720bc346c11a682780343ac7abfdd43d0e582a400144534b8effdd0c2be",
-    "nvfp4": "c084f65cc06c89532099f80e0ad80f5e73cb285dcabc563256e824d6edf6554b",
-    "mlx_q8": "39b02c6ae52d331c8f70257f00de72108ba8b6ed1d75978fa58f629d669cf3f3",
+    "int4": "e7e91ec62ad41b35903e943909ddc8961853931edacc8207eeb0409682ddc0d6",
+    "nvfp4": "6a207ff79b61e963845da12e71d337888700f1b2d2cab259926783bd75e13c57",
 }
 
 
@@ -48,7 +45,13 @@ def verify_ancestry(ref, build, mode, consumer, files=None):
                                        *oracle.CLOSURE], cwd=oracle.ROOT, text=True).splitlines()
     if source == SOURCE:
         expected = RUNS.get((build, mode))
-        if (not expected or (ref["run_id"], ref["run_attempt"]) != (expected[0], 1) or set(changed) != CHANGED):
+        # The original adapted QAD producer also consumes its unadapted
+        # reference on receipt replay. Its independent model code predates
+        # the MLX group-width change. The full current map is still sealed.
+        paths = CHANGED
+        if consumer == "bdac9ad52ce2cbd41e899c333a10598292b0b593":
+            paths = CHANGED - {oracle.SCRIPT}
+        if (not expected or (ref["run_id"], ref["run_attempt"]) != (expected[0], 1) or set(changed) != paths):
             raise ValueError("unreviewed pre-Candle-v2 reference or source change")
     elif changed:
         raise ValueError("quantized reference source changed")
@@ -66,7 +69,7 @@ def verify_ancestry(ref, build, mode, consumer, files=None):
 
 
 def reference_files(build, files):
-    """Return all original hashes, replacing only the four audited Git blobs."""
+    """Return all original hashes, replacing only the audited Git blobs."""
     if build not in ORIGINAL or formats.digest(files) != AUDITED.get(build):
         raise ValueError("unreviewed current reference closure")
     previous = dict(files)

@@ -102,7 +102,7 @@ impl Kv {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Bf16,
-    /// Group-64 affine weights and BF16 inputs.
+    /// Group-32 affine weights and BF16 inputs.
     MlxQ8,
     /// Q8_0 weights and native Q8_1 projection inputs.
     CandleQ8,
