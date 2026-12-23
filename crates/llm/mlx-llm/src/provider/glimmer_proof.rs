@@ -750,6 +750,28 @@ pub(super) fn verify_rounding() -> crate::Result<()> {
         assert_eq!(to_f32_host(&value)?, vec![expected; value.size()]);
         Ok(())
     };
+    // Exercise a single-token decode and multi-row prefill on the actual
+    // kernel. Compare each BF16 output with the ordered composable path,
+    // whose intermediate FP32 mean is also checked against scalar arithmetic.
+    for width in [g::HEAD_DIM, g::HIDDEN_SIZE] {
+        use crate::primitives::nn::{rounding, vector_rms_ops};
+        let row = rounding::vector_row(width);
+        let gamma = Array::from_slice(&vec![1.0019531f32; width], &[width as i32]);
+        for (rows, weight, eps) in [
+            (1, None, g::RMS_NORM_EPS as f32),
+            (4, Some(&gamma), g::POST_NORM_EPS as f32),
+        ] {
+            let x = Array::from_slice(&row.repeat(rows), &[rows as i32, width as i32])
+                .as_dtype(Dtype::Bfloat16)?;
+            let actual = crate::primitives::decode_kernels::vector_rms(&x, weight, eps)?
+                .expect("Glimmer requires the vector RMS Metal witness");
+            let (expected, mean) = vector_rms_ops(&x, weight, eps, width as i32)?;
+            assert_eq!(to_f32_host(&mean)?, vec![rounding::vector_mean(&row); rows]);
+            assert_eq!(actual.dtype(), Dtype::Bfloat16);
+            assert_eq!(to_f32_host(&actual)?, to_f32_host(&expected)?);
+        }
+    }
+    println!("Glimmer MLX FP32 vector RMS reduction and BF16 rounding verified");
     // Exercise both Glimmer ViT head widths and a partial final query
     // tile on the registered proof device. Uniform scores make the expected
     // output independent of transcendental approximation.

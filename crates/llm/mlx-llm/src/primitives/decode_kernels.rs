@@ -3,7 +3,7 @@
 //! most of them on a few thousand values.
 //!
 //! `PrecisionProfile::Native` (Qwen3.8-27B, MiniMax-H3-Image-PE), `SenseNovaFrozenHf`
-//! (SenseNova-Loop), and `Qwen4` run these kernels on MLX GPU streams. `MossFrozenHf` keeps its
+//! (SenseNova-Loop), `Qwen4`, and Glimmer run these kernels on MLX GPU streams. `MossFrozenHf` keeps its
 //! unfused op-by-op reference path so its bit-exact frozen HF outputs remain unchanged.
 //!
 //! Every function here computes what its caller's operations do, with the same dtype at each
@@ -263,6 +263,75 @@ pub(crate) fn rms_norm_f32(x: &Array, weight: &Array, eps: f32) -> Result<Option
             .launch(
                 RMS_NORM.name,
                 &[x, weight],
+                [32, rows, 1],
+                [32, row_group(rows), 1],
+            )?
+            .run_device(&stream)?)
+    })?;
+    Ok(out.pop())
+}
+
+// One SIMD group owns a whole row, just as one warp owns a contiguous
+// FP32 row in the full Glimmer teacher. A simd_sum would change the order.
+// The shared header disables contraction, so square and add round separately.
+const VECTOR_RMS: Source = Source {
+    name: "sceneworks_rms_norm_four_accumulators",
+    inputs: &["x", "weight", "eps_in", "reciprocal"],
+    outputs: &["out"],
+    body: r#"
+    const long at = long(thread_position_in_grid.y) * D;
+    const int lane = int(thread_index_in_simdgroup);
+    float4 acc = float4(0.0f);
+    for (int i = lane * 4; i < D; i += 128) {
+        const float4 v = float4(float(x[at+i]), float(x[at+i+1]), float(x[at+i+2]), float(x[at+i+3]));
+        acc += v * v;
+    }
+    float sum = ((acc.x + acc.y) + acc.z) + acc.w;
+    for (ushort offset = 16; offset > 0; offset >>= 1) {
+        sum += simd_shuffle_down(sum, offset);
+    }
+    const float mean = simd_shuffle(sum, 0) * reciprocal;
+    const float inv = metal::precise::rsqrt(mean + eps_in);
+    for (int i = lane; i < D; i += 32) {
+        const float normalized = static_cast<float>(x[at+i]) * inv;
+        out[at+i] = static_cast<T>(AFFINE ? normalized * static_cast<float>(weight[i]) : normalized);
+    }
+"#,
+};
+
+/// Four independent FP32 accumulators per lane, then a serial fold and
+/// descending shuffle. No per-row temporary buffer or broadcasted gamma.
+pub(crate) fn vector_rms(x: &Array, weight: Option<&Array>, eps: f32) -> Result<Option<Array>> {
+    thread_local!(static KERNEL: KernelCell = const { OnceCell::new() });
+    let Some(stream) = kernel_stream() else {
+        return Ok(None);
+    };
+    let Some(&width) = x.shape().last() else {
+        return Ok(None);
+    };
+    let Some(rows) = rows_of(x, width) else {
+        return Ok(None);
+    };
+    if width % 128 != 0
+        || x.dtype() != Dtype::Bfloat16
+        || weight.is_some_and(|w| w.dtype() != Dtype::Float32 || w.shape() != [width])
+    {
+        return Ok(None);
+    }
+    let mut out = VECTOR_RMS.with(&KERNEL, |kernel| {
+        let reciprocal = Array::from_f32(1. / width as f32);
+        // In the scale-free specialization the kernel never reads weight.
+        let inputs = [x, weight.unwrap_or(x)];
+        Ok(kernel
+            .apply()
+            .inputs([x, inputs[1], &Array::from_f32(eps), &reciprocal])
+            .output_shape(x.shape().to_vec(), x.dtype())
+            .template_arg("T", x.dtype())
+            .template_arg("D", width)
+            .template_arg("AFFINE", weight.is_some())
+            .launch(
+                VECTOR_RMS.name,
+                &inputs,
                 [32, rows, 1],
                 [32, row_group(rows), 1],
             )?

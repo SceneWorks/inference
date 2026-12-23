@@ -4,10 +4,7 @@
 use crate::primitives::nn::to_f32_host;
 use crate::Result;
 use core_llm::glimmer as g;
-use mlx_rs::{
-    ops::{add, indexing::TryIndexOp, multiply, rsqrt},
-    Array, Dtype,
-};
+use mlx_rs::{ops::indexing::TryIndexOp, Array, Dtype};
 use std::{cell::RefCell, collections::BTreeMap, io::Write};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,47 +60,17 @@ pub(crate) fn run(prompt: usize, controls: Option<std::fs::File>, run_case: impl
     }
 }
 
-// PyTorch 2.11 Reduce.cuh, setReduceConfig + input_vectorized_thread_reduce:
-// the frozen 161/164/729 token forwards have >=16 outputs at widths 128
-// and 6656. Each warp owns one row (4/208 values per lane < 256), with
-// four independent accumulators, a serial fold and decreasing shuffle offsets.
-// Use separate FP32 ops to keep each rounding; mean multiplies by 1/width.
-fn vector_rms(x: &Array, weight: Option<&Array>, eps: f32, width: i32) -> Result<(Array, Array)> {
-    let flat = x.as_dtype(Dtype::Float32)?.reshape(&[-1, width])?;
-    let squares = multiply(&flat, &flat)?.reshape(&[-1, width / 128, 32, 4])?;
-    let mut lanes = squares.try_index((.., 0, .., ..))?;
-    for i in 1..width / 128 {
-        lanes = add(&lanes, squares.try_index((.., i, .., ..))?)?;
-    }
-    let mut sums = lanes.try_index((.., .., 0))?;
-    for i in 1..4 {
-        sums = add(&sums, lanes.try_index((.., .., i))?)?;
-    }
-    for offset in [16, 8, 4, 2, 1] {
-        sums = add(
-            sums.try_index((.., ..offset))?,
-            sums.try_index((.., offset..2 * offset))?,
-        )?;
-    }
-    let mean = multiply(&sums, Array::from_f32(1. / width as f32))?;
-    let mut y = multiply(&flat, rsqrt(add(&mean, Array::from_f32(eps))?)?)?;
-    if let Some(w) = weight {
-        y = multiply(&y, w)?;
-    }
-    Ok((y.as_dtype(Dtype::Bfloat16)?.reshape(x.shape())?, mean))
-}
-
 pub(super) fn observe(
     site: Site,
     x: &Array,
     weight: Option<&Array>,
     eps: f32,
-    stock: Array,
+    native: Array,
 ) -> Result<Array> {
     TRACE.with(|t| {
         let mut trace = t.borrow_mut();
         let Some(trace) = trace.as_mut() else {
-            return Ok(stock);
+            return Ok(native);
         };
         let (per_token_step, heads, width) = match site {
             Site::Embed => (1, 1, g::HIDDEN_SIZE),
@@ -118,7 +85,7 @@ pub(super) fn observe(
         assert_eq!(x.size(), tokens * heads * width);
         assert_eq!(x.shape().last().copied(), Some(width as i32));
         assert_eq!(x.dtype(), Dtype::Bfloat16);
-        assert_eq!(stock.dtype(), Dtype::Bfloat16);
+        assert_eq!(native.dtype(), Dtype::Bfloat16);
         assert_eq!(weight.is_some(), site == Site::Block);
         if let Some(w) = weight {
             assert_eq!(w.dtype(), Dtype::Float32);
@@ -130,11 +97,13 @@ pub(super) fn observe(
             index
         };
         if trace.vector {
-            let (result, _) = vector_rms(x, weight, eps, width as i32)?;
-            // Bound lazy graph lifetime to one site across the 52 layers.
-            result.eval()?;
-            return Ok(result);
+            return Ok(native);
         }
+        // Freeze the historical control even after the native kernel ships.
+        let stock = match weight {
+            Some(w) => mlx_layers::norm::rms_norm_f32(x, w, eps)?,
+            None => crate::primitives::nn::rms_norm_unscaled(x, eps)?,
+        };
         if step < 2 && matches!(layer, 0 | 25 | 37) {
             let row = |values: &Array| -> Result<Array> {
                 Ok(values
@@ -142,7 +111,14 @@ pub(super) fn observe(
                     .try_index((tokens * heads - 1) as i32)?)
             };
             let input = row(x)?;
-            let (candidate, mean) = vector_rms(&input, weight, eps, width as i32)?;
+            let (candidate, mean) =
+                crate::primitives::nn::vector_rms_ops(&input, weight, eps, width as i32)?;
+            let actual = to_f32_host(&row(&native)?)?;
+            assert_eq!(
+                actual,
+                to_f32_host(&candidate)?,
+                "native RMS vs composable order"
+            );
             let mut data = vec![eps];
             data.extend(to_f32_host(&mean)?);
             data.extend(to_f32_host(&input)?);
@@ -150,7 +126,7 @@ pub(super) fn observe(
                 data.extend(to_f32_host(w)?);
             }
             data.extend(to_f32_host(&row(&stock)?)?);
-            data.extend(to_f32_host(&candidate)?);
+            data.extend(actual);
             assert!(trace.controls.insert((step, site, index), data).is_none());
         }
         Ok(stock)

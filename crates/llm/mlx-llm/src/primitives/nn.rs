@@ -67,6 +67,69 @@ pub fn rms_norm_unscaled(x: &Array, eps: f32) -> Result<Array> {
     Ok(mlx_layers::norm::rms_norm_unscaled(x, eps)?)
 }
 
+/// Contiguous full-row FP32 RMSNorm, with an optional FP32 scale and a
+/// single BF16 rounding. The composed path keeps the same order on streams
+/// without custom kernels and in composable mode.
+pub(crate) fn rms_norm_vector(x: &Array, weight: Option<&Array>, eps: f32) -> Result<Array> {
+    let width = x.shape().last().copied().unwrap_or_default();
+    if width <= 0
+        || width % 128 != 0
+        || x.dtype() != Dtype::Bfloat16
+        || weight.is_some_and(|w| w.shape() != [width] || w.dtype() != Dtype::Float32)
+    {
+        return Err(crate::Error::Config(
+            "expected BF16 vector RMS rows of width divisible by 128 with optional FP32 scale"
+                .into(),
+        ));
+    }
+    if let Some(y) = super::decode_kernels::vector_rms(x, weight, eps)? {
+        return Ok(y);
+    }
+    let (result, _) = vector_rms_ops(x, weight, eps, width)?;
+    // An explicit unfused decode should not retain the scalar reductions
+    // of every layer. A transformed graph owns its own evaluation instead.
+    if !mlx_layers::is_composable_mode() {
+        result.eval()?;
+    }
+    Ok(result)
+}
+
+// PyTorch 2.11 Reduce.cuh, setReduceConfig + input_vectorized_thread_reduce:
+// the frozen 161/164/729 token forwards have >=16 outputs at widths 128
+// and 6656. Each warp owns one row (4/208 values per lane < 256), with
+// four independent accumulators, a serial fold and decreasing shuffle offsets.
+// Use separate FP32 ops to keep each rounding; mean multiplies by 1/width.
+pub(crate) fn vector_rms_ops(
+    x: &Array,
+    weight: Option<&Array>,
+    eps: f32,
+    width: i32,
+) -> Result<(Array, Array)> {
+    use mlx_rs::ops::{add, indexing::TryIndexOp, multiply, rsqrt};
+    let flat = x.as_dtype(Dtype::Float32)?.reshape(&[-1, width])?;
+    let squares = multiply(&flat, &flat)?.reshape(&[-1, width / 128, 32, 4])?;
+    let mut lanes = squares.try_index((.., 0, .., ..))?;
+    for i in 1..width / 128 {
+        lanes = add(&lanes, squares.try_index((.., i, .., ..))?)?;
+    }
+    let mut sums = lanes.try_index((.., .., 0))?;
+    for i in 1..4 {
+        sums = add(&sums, lanes.try_index((.., .., i))?)?;
+    }
+    for offset in [16, 8, 4, 2, 1] {
+        sums = add(
+            sums.try_index((.., ..offset))?,
+            sums.try_index((.., offset..2 * offset))?,
+        )?;
+    }
+    let mean = multiply(&sums, Array::from_f32(1. / width as f32))?;
+    let mut y = multiply(&flat, rsqrt(add(&mean, Array::from_f32(eps))?)?)?;
+    if let Some(w) = weight {
+        y = multiply(&y, w)?;
+    }
+    Ok((y.as_dtype(Dtype::Bfloat16)?.reshape(x.shape())?, mean))
+}
+
 /// LayerNorm via MLX's fused kernel (optional affine weight/bias; delegated to
 /// [`mlx_layers::norm::layer_norm`]).
 pub fn layer_norm(
@@ -321,6 +384,41 @@ mod tests {
 #[cfg(test)]
 pub(crate) mod rounding {
     use super::*;
+
+    /// Two exact powers of two keep every synthetic input BF16. The
+    /// different magnitudes distinguish the accumulation orders in FP32.
+    pub(crate) fn vector_row(width: usize) -> Vec<f32> {
+        (0..width)
+            .map(|i| ((i * 37 % 131) as f32 - 63.) * if i % 11 == 0 { 0.5 } else { 1. / 512. })
+            .collect()
+    }
+
+    pub(crate) fn vector_mean(row: &[f32]) -> f32 {
+        let mut partial = [0f32; 128];
+        for (i, &x) in row.iter().enumerate() {
+            partial[i % 128] += x * x;
+        }
+        let mut lanes = [0f32; 32];
+        for (out, group) in lanes.iter_mut().zip(partial.chunks_exact(4)) {
+            *out = group.iter().sum();
+        }
+        for offset in [16, 8, 4, 2, 1] {
+            for lane in 0..offset {
+                lanes[lane] += lanes[lane + offset];
+            }
+        }
+        lanes[0] * (1. / row.len() as f32)
+    }
+
+    #[test]
+    fn glimmer_vector_rms_distinguishes_both_row_reductions() {
+        for (width, bits) in [(128, 0x4221_a104), (6656, 0x4202_5dc0)] {
+            let x = vector_row(width);
+            assert_eq!(vector_mean(&x).to_bits(), bits);
+            let serial = x.iter().map(|v| v * v).sum::<f32>() / width as f32;
+            assert_ne!(serial.to_bits(), bits);
+        }
+    }
 
     /// 4,001 bf16 values from -8 to 8.
     pub(crate) fn inputs() -> Array {

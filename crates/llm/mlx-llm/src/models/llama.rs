@@ -95,6 +95,24 @@ pub(crate) mod glimmer_rope_diagnostic;
 
 pub(crate) mod glimmer_training_attention;
 
+/// Native Glimmer uses the contiguous full-teacher reduction shape for
+/// every token, independently of activation precision, cache and tiling.
+/// Tiny 96/16 rows and the differentiable trainer retain their own paths.
+fn glimmer_vector_rms(width: usize, training: bool) -> bool {
+    !training && matches!(width, glimmer::HIDDEN_SIZE | glimmer::HEAD_DIM)
+}
+
+fn glimmer_text_rms(x: &Array, weight: Option<&Array>, eps: f32, training: bool) -> Result<Array> {
+    let width = x.shape().last().copied().unwrap_or_default() as usize;
+    if glimmer_vector_rms(width, training) {
+        return crate::primitives::nn::rms_norm_vector(x, weight, eps);
+    }
+    match weight {
+        Some(w) => Ok(mlx_layers::norm::rms_norm_f32(x, w, eps)?),
+        None => rms_norm_unscaled(x, eps),
+    }
+}
+
 /// Cached decode runs in bf16 (matching the reference engines).
 const COMPUTE_DTYPE: Dtype = Dtype::Bfloat16;
 
@@ -1814,7 +1832,7 @@ impl CausalLm {
     pub fn embed(&self, input_ids: &Array) -> Result<Array> {
         let e = self.embed_raw(input_ids)?;
         if self.cfg.architecture == Architecture::Glimmer {
-            let y = rms_norm_unscaled(&e, self.cfg.rms_norm_eps)?;
+            let y = glimmer_text_rms(&e, None, self.cfg.rms_norm_eps, false)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             let y = observe_rms(RmsSite::Embed, &e, None, self.cfg.rms_norm_eps, y)?;
             return Ok(y);
@@ -4491,16 +4509,16 @@ impl LlamaLayer {
     /// Glimmer stores the four (1 + weight) scales in FP32. Round only
     /// after the multiply so the residual stream remains BF16.
     fn block_norm(&self, x: &Array, weight: &Array, eps: f32) -> Result<Array> {
-        if matches!(&self.attn,Attention::Gqa(a) if a.glimmer_gate.is_some()) {
-            let y = mlx_layers::norm::rms_norm_f32(x, weight, eps)?;
-            #[cfg(all(test, feature = "model-inference-proof"))]
-            glimmer_components::norm(x, weight, eps, &y);
-            #[cfg(all(test, feature = "model-inference-proof"))]
-            let y = observe_rms(RmsSite::Block, x, Some(weight), eps, y)?;
-            Ok(y)
-        } else {
-            rms_norm(x, weight, eps)
-        }
+        let training = match &self.attn {
+            Attention::Gqa(a) if a.glimmer_gate.is_some() => a.glimmer_training,
+            _ => return rms_norm(x, weight, eps),
+        };
+        let y = glimmer_text_rms(x, Some(weight), eps, training)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_components::norm(x, weight, eps, &y);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let y = observe_rms(RmsSite::Block, x, Some(weight), eps, y)?;
+        Ok(y)
     }
 
     /// The residual + MLP half shared by both forwards: the Llama pre-norm, or the 4-norm sandwich
@@ -4762,7 +4780,7 @@ impl LlamaAttention {
             q = rms_norm(&q, qn, self.eps)?;
         }
         if self.glimmer_gate.is_some() {
-            let y = rms_norm_unscaled(&q, self.eps)?;
+            let y = glimmer_text_rms(&q, None, self.eps, self.glimmer_training)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             let y = observe_rms(RmsSite::Query, &q, None, self.eps, y)?;
             q = y;
@@ -4814,7 +4832,7 @@ impl LlamaAttention {
         }
 
         if self.glimmer_gate.is_some() {
-            let y = rms_norm_unscaled(&k, self.eps)?;
+            let y = glimmer_text_rms(&k, None, self.eps, self.glimmer_training)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             let y = observe_rms(RmsSite::Key, &k, None, self.eps, y)?;
             k = y;
@@ -6156,6 +6174,17 @@ impl LayerPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glimmer_vector_rms_keeps_tiny_and_training_paths() {
+        for width in [glimmer::HEAD_DIM, glimmer::HIDDEN_SIZE] {
+            assert!(glimmer_vector_rms(width, false));
+            assert!(!glimmer_vector_rms(width, true));
+        }
+        for width in [16, 96] {
+            assert!(!glimmer_vector_rms(width, false));
+        }
+    }
 
     /// sc-24442 AC2: every `CausalLm` fixture emits the same greedy tokens under the new `sdpa`
     /// routing as under the pre-sc-24442 one (8-row tiles for multi-head power-of-2 head dims, one
