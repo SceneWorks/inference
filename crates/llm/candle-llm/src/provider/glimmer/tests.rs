@@ -311,6 +311,10 @@ fn verify_rows(
     }
     assert_eq!(cache.offset() as usize, n);
     case.verify_inputs(&p.ids, &positions, &ranges).unwrap();
+    #[cfg(feature = "model-inference-proof")]
+    if crate::models::llama::glimmer_components::active() {
+        return;
+    }
     let mut projected = Vec::new();
     for tensor in features {
         assert!(tensor.device().is_cuda());
@@ -1221,7 +1225,19 @@ fn glimmer_packed_native_provider() {
         );
         let tower = provider.glimmer_vision.as_ref().unwrap();
         let base = tower.base();
+        let diagnostic = matches!(
+            proof.request["policy"].as_str(),
+            Some("glimmer-w4a8-components-gpu0-v1" | "glimmer-w4a8-components-gpu1-v1")
+        );
+        assert!(!diagnostic || cfg!(feature = "model-inference-proof"));
+        if diagnostic {
+            assert_eq!((build, mode), ("int4", "w4a8-bf16kv"));
+            assert!(!layers.is_sequential() && !vision.is_sequential());
+        }
         for case in &proof.reference.cases {
+            if diagnostic && !matches!(case.name.as_str(), "short" | "image" | "tool") {
+                continue;
+            }
             let req = case.request().unwrap();
             provider.validate(&req).unwrap();
             let prompt = g::Chat::for_request(&req)
@@ -1232,15 +1248,25 @@ fn glimmer_packed_native_provider() {
                 .is_sequential()
                 .then(|| tower.release_guard(model.device()));
             let encoder = tower.get_glimmer().unwrap();
-            verify_rows(
-                case,
-                model,
-                &encoder,
-                &prompt,
-                Some(native::Rows::Quant(&proof)),
-            );
+            let run = || {
+                verify_rows(
+                    case,
+                    model,
+                    &encoder,
+                    &prompt,
+                    Some(native::Rows::Quant(&proof)),
+                )
+            };
+            #[cfg(feature = "model-inference-proof")]
+            if diagnostic {
+                for candidate in [false, true] {
+                    crate::models::llama::glimmer_components::run(&case.name, candidate, run);
+                }
+                continue;
+            }
+            run();
         }
-        let generation = native_generation(&provider, &proof.reference);
+        let generation = (!diagnostic).then(|| native_generation(&provider, &proof.reference));
         provider.synchronize_before_release().unwrap();
         base.ensure_unchanged().unwrap();
         let cache = model.new_step_cache();
@@ -1255,7 +1281,17 @@ fn glimmer_packed_native_provider() {
             "config_sha256":base.config_sha256(),"device":"candle-cuda","local_kv":"bf16","global_kv":global,
             "cuda_ordinal":gpu_id,"cuda_visibility":visibility,"host_required_bytes":estimate.host_required_bytes,"device_required_bytes":estimate.device_required_bytes.unwrap(),
             "activation":activation,"layer_residency":policy(layers.is_sequential()),"offload_policy":policy(vision.is_sequential())});
-        proof.finish(runtime, generation).unwrap();
+        if let Some(generation) = generation {
+            proof.finish(runtime, generation).unwrap();
+        } else {
+            let out =
+                std::path::PathBuf::from(std::env::var_os("GLIMMER_QUANT_NATIVE_OUTPUT").unwrap());
+            std::fs::write(
+                out.join("runtime.json"),
+                serde_json::to_vec(&runtime).unwrap(),
+            )
+            .unwrap();
+        }
     });
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_packed_native_provider"

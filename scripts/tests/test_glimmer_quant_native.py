@@ -45,6 +45,79 @@ class NativeQuantTests(unittest.TestCase):
                     proof=row, model=model, policy=policy, runner=ctrl.runner_for(request),
                     staged_model=ctrl.snapshots.staged_model(request["build"]))
 
+    def test_components_exact_cuda_request_cannot_qualify(self):
+        for index in (0, 1):
+            request = dict(self.request, backend='candle-cuda', build='int4', mode='w4a8-bf16kv',
+                           policy=f'glimmer-w4a8-components-gpu{index}-v1')
+            doc = self.document(request)
+            self.assertEqual(doc['policy'], ctrl.POLICIES[f'glimmer-quant-native-gpu{index}-v1'])
+            self.assertTrue(ctrl.components.selected(request))
+            for patch in (dict(backend='mlx'), dict(build='candle_q8', mode='native-bf16kv'),
+                          dict(mode='w4a16-bf16kv'), dict(mode='w4a8-q4kv'),
+                          dict(layer_residency='sequential'), dict(offload_policy='sequential')):
+                with self.assertRaises(ValueError):
+                    self.document(dict(request, **patch))
+            with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+                ctrl.verify_child(doc, None, None, None, None, None)
+            with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+                ctrl.verify_directory(None, doc, None, None, 1, 1)
+        workflow = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text())
+        publish = [s for s in workflow['jobs']['native']['steps'] if s.get('name', '').startswith('Publish')]
+        self.assertEqual([s['if'] for s in publish], ["needs.plan.outputs.components == 'true'",
+                                                    "needs.plan.outputs.components == 'false'"])
+        self.assertIn('glimmer-w4a8-components-', publish[0]['with']['name'])
+        self.assertEqual(len(publish[0]['with']['path'].splitlines()), 2)
+        self.assertNotIn('rows', publish[0]['with']['path'])
+
+    def test_component_report_binds_both_arms_to_same_teacher(self):
+        comp = ctrl.components
+        request = dict(self.request, backend='candle-cuda', build='int4', mode='w4a8-bf16kv',
+                       policy='glimmer-w4a8-components-gpu0-v1')
+        plan = self.document(request)
+        report = dict(schema=comp.SCHEMA, accepted=False, plan_sha256='a'*64, torch='2.11.0+cu130',
+                      peak_allocated_bytes=4, peak_reserved_bytes=8,
+                      device_uuid=plan['policy']['cudaDeviceUuid'], cases={})
+        for name, case in comp.cases().items():
+            count = 1 + len(case['forced_ids'])
+            observed = {key: dict(shape=[len(case['position_ids']), width], actual_sha256='b'*64,
+                                  expected_sha256='c'*64, mismatched_rows=1, mismatched_values=1,
+                                  predictor_errors=[0]*count, predictor_max_abs=[0]*count, rmse=.1, max_abs=.2)
+                        for key, width in comp.WIDTHS.items()}
+            same = {k:v for k,v in observed.items() if k != 'input'}
+            report['cases'][name] = {arm:[dict(observed=deepcopy(observed), same_input=deepcopy(same))
+                                         for _ in range(2)] for arm in comp.ARMS}
+        comp.verify_report(plan, report, 'a'*64)
+        with self.assertRaises(ValueError):
+            comp.verify_report(plan, dict(report, accepted=True), 'a'*64)
+        report['cases']['tool']['rsqrt'][1]['observed']['tap']['expected_sha256'] = 'd'*64
+        with self.assertRaisesRegex(ValueError, 'operands'):
+            comp.verify_report(plan, report, 'a'*64)
+
+    def test_components_bound_and_validate_exact_scratch(self):
+        comp = ctrl.components
+        cases = comp.cases()
+        self.assertEqual({n:len(c['position_ids']) for n,c in cases.items()},
+                         {'short':161, 'image':164, 'tool':729})
+        self.assertEqual(sum(comp.WIDTHS.values()) * sum(len(c['position_ids']) for c in cases.values()) * 8,
+                         1_282_212_080)
+        # Exercise exact directory membership and refusal with small metadata fixtures.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(comp, 'cases', return_value={
+                'short': dict(position_ids=[0, 1])}), mock.patch.object(comp, 'WIDTHS', {'tap': 4}):
+            root = Path(tmp)
+            (root / 'runtime.json').touch()
+            for arm in comp.ARMS:
+                folder = root / ('short.' + arm)
+                folder.mkdir()
+                for i in range(2):
+                    (folder / f'{i}.tap').write_bytes(bytes(16))
+            comp.verify_scratch(root)
+            (folder / '1.tap').write_bytes(bytes(15))
+            with self.assertRaisesRegex(ValueError, 'wrong-sized'):
+                comp.verify_scratch(root)
+            (folder / '1.tap').unlink()
+            with self.assertRaisesRegex(ValueError, 'directory'):
+                comp.verify_scratch(root)
+
     def test_packed_resident_mlx_policy_preserves_route_and_refuses_staging(self):
         for route in ('nax', 'nax-cv-validation'):
             for build in ('mlx_q8', 'int4'):

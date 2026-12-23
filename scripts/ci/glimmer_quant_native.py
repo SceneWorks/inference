@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path, PureWindowsPath, PurePosixPath
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from scripts.ci import glimmer_model_snapshot as snapshots
+from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_w4a8_components as components
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
 from scripts.ci import model_inference_proofs as native
@@ -103,13 +104,15 @@ def exact_request(request, source):
             or not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source)
             or request['source_sha'] != source or request['download_missing'] is not True
             or not isinstance(request['backend'], str) or request['backend'] not in RUNNERS
-            or not isinstance(request['policy'], str) or request['policy'] not in POLICIES
+            or not isinstance(request['policy'], str) or request['policy'] not in (POLICIES | components.POLICIES)
             or not isinstance(request['build'], str) or request['build'] not in formats.MODES
             or not isinstance(request['mode'], str) or request['mode'] not in formats.MODES[request['build']]
             or request['layer_residency'] not in ('resident', 'sequential') or request['offload_policy'] not in ('resident', 'sequential')):
         raise ValueError('expected exact native packed Glimmer selection, source, backend, build, mode and policy')
     proof, = [row for row in registry() if row['backend'] == request['backend']]
-    policy = POLICIES[request['policy']]
+    policy = (POLICIES | components.POLICIES)[request['policy']]
+    if components.selected(request):
+        components.validate_request(request)
     if (request['build'] not in proof['builds']
             or policy['backend'] != native.POLICY_BACKENDS[request['backend']]):
         raise ValueError('wrong native Glimmer build or resource policy for backend')
@@ -182,6 +185,8 @@ def plan_for_source(request, source):
              proof['source'], 'crates/llm/test-support/glimmer_quant_native.rs',
              'crates/llm/test-support/glimmer_reference.rs', 'scripts/ci/model-input-readers.json',
              'scripts/ci/model_proof_inputs.py', 'rust-toolchain.toml', 'Cargo.lock')
+    if components.selected(request):
+        paths += components.SOURCES
     return dict(schema=SCHEMA, source=source, request=request, proof=proof, model=model, policy=policy,
                 staged_model=snapshots.staged_model(request['build']),
                 runner=runner_for(request), reference_files=reference_files,
@@ -218,7 +223,7 @@ def reference_binding(document, quant_root, bf16_root):
     return dict(quant_reference_receipt_sha256=quant_sha, bf16_reference_receipt_sha256=bf16_sha)
 
 
-def verify_runtime(document, observed, generation):
+def verify_identity(document, observed):
     request, model = document['request'], document['model']
     mode = request['mode']
     activation = mode.split('-')[0]
@@ -242,6 +247,10 @@ def verify_runtime(document, observed, generation):
                 or type(observed.get('cuda_ordinal')) is not int or observed['cuda_ordinal'] != 0
                 or observed.get('cuda_visibility') != policy['cudaDeviceUuid']):
             raise ValueError('Candle actual load estimate exceeds or is missing from the selected host/device guard')
+
+
+def verify_runtime(document, observed, generation):
+    verify_identity(document, observed)
     if not isinstance(generation, dict) or generation.get('case') != 'short':
         raise ValueError('missing ordinary native serving result')
     ids = generation.get('token_ids')
@@ -266,6 +275,8 @@ def verify_runtime(document, observed, generation):
 
 
 def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha):
+    if components.selected(document['request']):
+        raise ValueError('component diagnostics cannot qualify a native proof')
     value = artifact.read_json(output / 'native.json')
     expected = dict(schema='glimmer-quant-native-child-v1', request=document['request'], source=document['source'],
                     model=document['model'], proof=document['proof'], plan_sha256=plan_sha, **bindings)
@@ -435,7 +446,8 @@ def execute(document):
     root = Path(os.environ['RUNNER_TEMP'])
     work = native.owned_output(root / f'glimmer-quant-native-work-{run}-{attempt}', root)
     out = native.owned_output(root / f'glimmer-quant-native-{run}-{attempt}', root)
-    child = out / 'rows'
+    diagnostic = components.selected(request)
+    child = (work if diagnostic else out) / 'rows'
     child.mkdir()
     quant_root, bf16_root = work / 'quant-reference', work / 'bf16-reference'
     error_path = root / f'glimmer-quant-native-diagnostic-{run}-{attempt}' / 'unaccepted.json'
@@ -492,6 +504,35 @@ def execute(document):
         oracle.verify_source_bytes(snapshot, document['staged_model'], runner_hub_cache({}).resolve())
         if reference_binding(document, quant_root, bf16_root) != bindings or plan(request, source) != document or digest(executable) != executable_sha:
             raise ValueError('native proof inputs, source or compiled test changed during execution')
+        if diagnostic:
+            runtime = artifact.read_json(child / 'runtime.json')
+            verify_identity(document, runtime)
+            components.verify_scratch(child)
+            command = [sys.executable, '-I', str(ROOT / components.SCRIPT), str(plan_path), str(snapshot),
+                       str(quant_root), str(child), str(work / 'comparison.json')]
+            env = offline_environment()
+            for key in ('HF_TOKEN_PATH', 'HF_HOME', 'HF_MODULES_CACHE', 'HF_HUB_CACHE',
+                        'PYTORCH_NO_CUDA_MEMORY_CACHING', 'PYTORCH_CUDA_ALLOC_CONF', 'TORCH_ALLOW_TF32_CUBLAS_OVERRIDE'):
+                env.pop(key, None)
+            env.update(PYTORCH_ALLOC_CONF='backend:native', CUBLAS_WORKSPACE_CONFIG=':4096:8', NVIDIA_TF32_OVERRIDE='0',
+                       GLIMMER_QUANT_NATIVE_PLAN_SHA256=plan_sha)
+            independent = guarded(command, backend, load_policy(work / 'policy.json'), work, env, label='components')
+            verify_supervision(document, independent, command)
+            comparison = artifact.read_json(work / 'comparison.json')
+            components.verify_report(document, comparison, plan_sha)
+            oracle.verify_source_bytes(snapshot, document['staged_model'], runner_hub_cache({}).resolve())
+            if (reference_binding(document, quant_root, bf16_root) != bindings
+                    or plan(request, source) != document or digest(plan_path) != plan_sha):
+                raise ValueError('component diagnostic inputs or sources changed during comparison')
+            write(out / 'diagnostic.json', dict(
+                schema=components.SCHEMA, accepted=False, source=document['source'], request=request,
+                run_id=run, run_attempt=attempt, plan_sha256=plan_sha, **bindings, runtime=runtime,
+                compiled=compiled, executable_sha256=executable_sha, discovery=discovery, body_argv=argv,
+                supervision=supervision, execution=execution, input_assessment=input_assessment,
+                independent_argv=command, independent_supervision=independent, comparison=comparison))
+            shutil.rmtree(child)
+            print(json.dumps(dict(accepted=False, diagnostic=components.SCHEMA, source=source, run_id=run)))
+            return
         result = verify_child(document, child, quant_root, bf16_root, bindings, plan_sha)
         files = {p.relative_to(out).as_posix(): digest(p) for p in sorted(out.rglob('*')) if p.is_file()}
         receipt = dict(schema='glimmer-quant-native-receipt-v1', accepted=True, source=document['source'], run_id=run, run_attempt=attempt,
@@ -513,10 +554,16 @@ def execute(document):
         else:
             write(error_path, dict(accepted=False, source_sha=source, run_id=run, run_attempt=attempt, kind=SELECTION, failure=type(error).__name__))
         copy_diagnostics(work, out, error_path.parent, policy)
+        if diagnostic:
+            for log in ('components.stdout.log', 'components.stderr.log'):
+                if (work / log).is_file():
+                    copy_native_log(work / log, error_path.parent, policy)
         raise
 
 
 def verify_directory(out, document, quant_root, bf16_root, run, attempt):
+    if components.selected(document['request']):
+        raise ValueError('component diagnostics cannot qualify a native proof')
     receipt = artifact.read_json(out / 'receipt.json')
     expected = dict(schema='glimmer-quant-native-receipt-v1', accepted=True, source=document['source'], run_id=run, run_attempt=attempt,
                     request=document['request'], proof=document['proof'], model=document['model'], policy=document['policy'],
