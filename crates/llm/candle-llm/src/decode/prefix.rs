@@ -58,8 +58,8 @@ pub use core_llm::PrefixStats;
 #[derive(Clone, Debug)]
 pub enum PrefixEntry {
     /// A softmax decoder's per-layer KV `[1, heads, len, dim]` (`None` for a layer that caches
-    /// nothing), plus an optional co-cached block-draft KV snapshot. Packed KV and retained
-    /// suffixes require the complete entry.
+    /// nothing), plus an optional co-cached block-draft KV snapshot. Packed and windowed KV
+    /// require the complete entry, even before the first eviction.
     Kv {
         /// Per-layer cached `(k, v)` tensors, or the exact (codes, metadata)
         /// pair for a packed Glimmer global layer.
@@ -269,7 +269,10 @@ fn draft_snapshot_for_kv(
 
 /// Write a [`PrefixEntry::Kv`]'s first `len` positions into an empty softmax cache.
 fn restore_kv(cache: &mut dyn KvCache, entry: &PrefixEntry, len: usize) -> Result<()> {
-    let PrefixEntry::Kv { layers, .. } = entry else {
+    let PrefixEntry::Kv {
+        layers, window_end, ..
+    } = entry
+    else {
         return Err(Error::Msg(
             "prefix cache: a hybrid entry cannot seed a softmax KV cache".into(),
         ));
@@ -293,6 +296,11 @@ fn restore_kv(cache: &mut dyn KvCache, entry: &PrefixEntry, len: usize) -> Resul
     {
         return Err(Error::Msg(
             "cannot restore packed Glimmer KV to a dense cache".into(),
+        ));
+    }
+    if window_end.is_some_and(|end| end != len) {
+        return Err(Error::Msg(
+            "windowed KV restores only its exact boundary".into(),
         ));
     }
     let end = entry.positions();
@@ -1354,6 +1362,12 @@ impl PrefixCache {
         // their end from the longest tensor so a longer key can be clamped.
         let held = entry.positions();
         let reuse = match &entry {
+            // Honor the planned prefill boundary even before the first eviction.
+            // Slicing a short windowed snapshot would repartition the next forward.
+            PrefixEntry::Kv {
+                window_end: Some(_),
+                ..
+            } => PrefixReuse::WholeEntry,
             // The DFlash2 ring can already have wrapped before a local
             // target layer evicts its first row.
             PrefixEntry::Kv {
@@ -1730,6 +1744,77 @@ mod tests {
             );
             assert_eq!(report.checkpoints_captured, 0);
         }
+    }
+
+    #[test]
+    fn pre_vision_prefix_keeps_the_whole_window_boundary_before_eviction() -> Result<()> {
+        // Glimmer's image request, with only the date changing from 2026-09-02 to 2026-09-03.
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../testdata/glimmer/reference_inputs.json"
+        ))
+        .unwrap();
+        let image = cases
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "image")
+            .unwrap();
+        let ids: Vec<i32> = serde_json::from_value(image["input_ids"].clone()).unwrap();
+        let end = ids
+            .iter()
+            .position(|&t| t == core_llm::glimmer::IMAGE_START as i32)
+            .unwrap();
+        let prompt = core_llm::pre_vision_lookup_key(&ids, end).unwrap();
+        let mut changed = prompt.to_vec();
+        assert_eq!(changed[39], 2974);
+        changed[39] = 3167;
+
+        for (retention, partial) in [(Some((2048, 256)), 0), (None, 39)] {
+            let layout = crate::primitives::KvLayout {
+                layers: vec![Some(crate::primitives::LayerKvShape {
+                    retention,
+                    kv_heads: 1,
+                    key_dim: 1,
+                    value_dim: 1,
+                    device: Device::Cpu,
+                })],
+                dtype: DType::F32,
+            };
+            let rows = Tensor::ones((1, 1, end, 1), DType::F32, &Device::Cpu)?;
+            for mut live in [
+                StepKvCache::preallocated(&layout, ids.len())?,
+                StepKvCache::growing(&layout),
+            ] {
+                live.update(0, &rows, &rows)?;
+                let entry = live.snapshot(end)?;
+                if retention.is_some() {
+                    let mut direct = StepKvCache::growing(&layout);
+                    assert!(direct.restore(&entry, 39).is_err());
+                    assert_eq!(direct.offset(), 0);
+                }
+                let adapter = Some("adapter");
+                let mut pc = PrefixCache::with_budget_and_adapter(1 << 20, adapter);
+                let stored = pc.store_boundary_snapshots_for_adapter_with_draft(
+                    adapter,
+                    &ids[..end],
+                    crate::decode::FinishReason::StopToken,
+                    vec![Boundary::new(end, entry, PrefixKind::Conversation, false)],
+                    &[],
+                    &[],
+                    None,
+                );
+                assert_eq!(stored.checkpoints_captured, 1);
+                assert_eq!(pc.peek_reused_for_adapter(None, prompt, false), 0);
+                assert_eq!(pc.peek_reused(&changed, false), partial);
+                for (key, expected) in [(changed.as_slice(), partial), (prompt, end)] {
+                    let mut restored = StepKvCache::growing(&layout);
+                    let hit = pc.restore_into(&mut restored, key, false)?;
+                    assert_eq!(hit.map_or(0, |h| h.reused), expected);
+                    assert_eq!(restored.offset() as usize, expected);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
