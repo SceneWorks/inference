@@ -24,6 +24,7 @@ from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_w4a8_compone
 from scripts.ci import glimmer_nvfp4_components as nvfp4_components
 from scripts.ci import glimmer_w8a16_components as w8a16_components
 from scripts.ci import glimmer_mlx_components as mlx_components
+from scripts.ci import glimmer_mlx_rms_components as mlx_rms_components
 from scripts.ci import glimmer_mlx_rope_components as mlx_rope_components
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
@@ -110,6 +111,8 @@ def check_placement(request, policy):
 
 
 def component_controller(request):
+    if request['policy'] == mlx_rms_components.POLICY:
+        return mlx_rms_components
     if request['policy'] == mlx_rope_components.POLICY:
         return mlx_rope_components
     if request['policy'] == mlx_components.POLICY:
@@ -125,7 +128,8 @@ def component_controller(request):
 
 def exact_request(request, source):
     policies = POLICIES | components.POLICIES | nvfp4_components.POLICIES | w8a16_components.POLICIES | {
-        mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY}
+        mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY,
+        mlx_rms_components.POLICY: MLX_PACKED_POLICY}
     if (not isinstance(request, dict) or set(request) not in (FIELDS, FIELDS | {'materialization'})
             or request['selection'] != SELECTION
             or not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source)
@@ -147,7 +151,8 @@ def exact_request(request, source):
     check_placement(request, policy)
     if 'materialization' in request and (
             request['materialization'] != local_int4.POLICY
-            or request['policy'] not in ('glimmer-quant-native-mlx-nax-packed-resident-v1', mlx_rope_components.POLICY)):
+            or request['policy'] not in ('glimmer-quant-native-mlx-nax-packed-resident-v1', mlx_rope_components.POLICY,
+                                         mlx_rms_components.POLICY)):
         raise ValueError('local materialization requires the exact MLX resident INT4 policy')
     for field in ('bf16_reference', 'quant_reference'):
         bf16.validate_request({'selection': bf16.PROOFS['candle-cuda'], 'glimmer_reference': request[field]}, 'candle-cuda')
@@ -581,7 +586,7 @@ def execute(document):
             independent = guarded(command, backend, load_policy(work / 'policy.json'), work, env, label='components')
             verify_supervision(document, independent, command)
             comparison = artifact.read_json(work / 'comparison.json')
-            if controller in (nvfp4_components, w8a16_components, mlx_components, mlx_rope_components):
+            if controller in (nvfp4_components, w8a16_components, mlx_components, mlx_rope_components, mlx_rms_components):
                 controller.verify_report(document, comparison, plan_sha, quant_root, child)
             else:
                 controller.verify_report(document, comparison, plan_sha, quant_root)
