@@ -211,6 +211,12 @@ fn generate(provider: &LlamaProvider, req: &TextLlmRequest) -> TextLlmOutput {
             provider.observed_policy_identity(None, None).as_ref(),
             Some(identity)
         );
+        let turn = trace
+            .to_rollout_turn(0, 0, "glimmer-mlx-bf16", Vec::new(), Some(identity))
+            .unwrap();
+        assert_eq!(turn.sampled_token_ids, trace.sampled_token_ids);
+        assert_eq!(turn.processed_logprobs, trace.processed_logprobs);
+        assert_eq!(turn.action_mask, trace.action_mask);
         let prompt = g::Chat::new().encode(req, &provider.tokenizer).unwrap();
         let drawn = trace.sampled_token_ids.len();
         assert_eq!(trace.prompt_token_ids, prompt.ids);
@@ -273,7 +279,10 @@ fn serving(provider: &LlamaProvider, reference: &Reference) {
     assert_eq!(serial.tool_calls[0].arguments["id"], 7);
     let after = generate(provider, &request(reference, "tool"));
     assert!(after.text.contains("42"));
-    tool.messages=vec![Message::user("First send me a brief commentary update. Then call lookup twice in parallel, for record 7 and record 8. Do not answer before both calls.")];
+    tool.messages = vec![Message::user(concat!(
+        "First send me a brief commentary update. Then call lookup twice in parallel, ",
+        "for record 7 and record 8. Do not answer before both calls."
+    ))];
     tool.reasoning_effort = Some(ReasoningEffort::Medium);
     tool.capture_policy_trace = true;
     let parallel = generate(provider, &tool);
@@ -312,6 +321,12 @@ fn serving(provider: &LlamaProvider, reference: &Reference) {
             );
         }
     }
+    let mut oversized = request(reference, "image");
+    oversized.max_new_tokens = g::MAX_POSITION_EMBEDDINGS as u32;
+    assert!(matches!(
+        provider.generate(&oversized, &mut |_| panic!("oversized request emitted a token")),
+        Err(CoreError::InvalidRequest(reason)) if reason.contains("exceeds context window")
+    ));
     let cancelled = request(reference, "short");
     cancelled.cancel.cancel();
     assert!(matches!(
