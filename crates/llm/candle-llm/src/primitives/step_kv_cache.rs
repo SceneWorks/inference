@@ -21,6 +21,9 @@
 //!
 //! [`CausalLm`]: crate::models::CausalLm
 
+mod glimmer_int4;
+pub use glimmer_int4::GlimmerPackedKv;
+
 use candle_core::{DType, Device, Tensor};
 
 use crate::error::{Error, Result};
@@ -124,6 +127,7 @@ enum Backing {
 /// The shared step-seam cache (see the module docs).
 pub struct StepKvCache {
     backing: Backing,
+    glimmer_int4: Option<core_llm::glimmer::Config>,
     rope_delta: i32,
     bytes_per_position: usize,
     /// The device-staged step positions of a static backing built
@@ -151,6 +155,7 @@ impl StepKvCache {
     /// An empty cache on the growing ([`ContiguousKvCache`]) backing.
     pub fn growing(layout: &KvLayout) -> Self {
         Self {
+            glimmer_int4: None,
             backing: Backing::Growing(ContiguousKvCache::with_layout(layout)),
             rope_delta: 0,
             bytes_per_position: layout.bytes_per_position(),
@@ -168,6 +173,15 @@ impl StepKvCache {
     /// [`Self::preallocated`] for `batch` uniform sequences sharing one preallocated static cache
     /// (`batch >= 1`, `capacity >= 1`).
     pub fn preallocated_batched(layout: &KvLayout, batch: usize, capacity: usize) -> Result<Self> {
+        Self::allocate(layout, batch, capacity, None)
+    }
+
+    fn allocate(
+        layout: &KvLayout,
+        batch: usize,
+        capacity: usize,
+        glimmer_int4: Option<core_llm::glimmer::Config>,
+    ) -> Result<Self> {
         if batch == 0 || capacity == 0 {
             return Err(Error::Msg(
                 "a static KV cache needs positive batch size and capacity".into(),
@@ -179,14 +193,18 @@ impl StepKvCache {
             .map(|l| {
                 l.as_ref()
                     .map(|l| {
-                        StaticKvCache::with_value_dim(
+                        let (keys, values) = if glimmer_int4.is_some() && l.retention.is_none() {
+                            glimmer_int4::STORAGE
+                        } else {
+                            ((l.key_dim, layout.dtype), (l.value_dim, layout.dtype))
+                        };
+                        StaticKvCache::with_storage(
                             1,
                             batch,
                             l.kv_heads,
-                            l.key_dim,
-                            l.value_dim,
+                            keys,
+                            values,
                             l.rows(capacity),
-                            layout.dtype,
                             &l.device,
                         )
                         .map(|cache| cache.retained(capacity, l.retention.map(Retention::new)))
@@ -195,6 +213,7 @@ impl StepKvCache {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            glimmer_int4,
             backing: Backing::Static(layers),
             rope_delta: 0,
             bytes_per_position: layout.bytes_per_position().saturating_mul(batch),
@@ -238,6 +257,7 @@ impl StepKvCache {
     /// An existing paged cache behind the seam (see the module docs for why it is kept).
     pub fn paged(cache: PagedKvCache, layout: &KvLayout) -> Self {
         Self {
+            glimmer_int4: None,
             backing: Backing::Paged(cache),
             rope_delta: 0,
             bytes_per_position: layout.bytes_per_position(),
@@ -290,6 +310,8 @@ impl StepKvCache {
     /// layer that caches nothing (or has not been written). What the cross-turn prefix cache
     /// snapshots (sc-24437); a paged backing is [`Error::Unsupported`] (its blocks are shared
     /// through the pool's own copy-on-write, not snapshotted).
+    /// For Glimmer INT4 global slots this returns raw (codes, metadata)
+    /// so prefix snapshots preserve the exact representation.
     pub fn layer_kv(&self, layer: usize) -> Result<Option<(Tensor, Tensor)>> {
         match &self.backing {
             Backing::Static(layers) => layers
@@ -309,6 +331,27 @@ impl StepKvCache {
             Backing::Static(layers) => layers.iter().flatten().filter_map(|l| l.block()).min(),
             Backing::Growing(cache) => cache.block(),
             Backing::Paged(_) => None,
+        }
+    }
+
+    fn append_storage(
+        &mut self,
+        layer: usize,
+        keys: &Tensor,
+        values: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        match &mut self.backing {
+            Backing::Growing(c) => c.update(layer, keys, values),
+            Backing::Paged(c) => c.update(layer, keys, values),
+            Backing::Static(layers) => layers
+                .get_mut(layer)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| {
+                    Error::Msg(format!(
+                        "StepKvCache: layer {layer} has no static KV slot (it caches nothing)"
+                    ))
+                })?
+                .update(0, keys, values),
         }
     }
 
@@ -360,6 +403,13 @@ impl KvCache for StepKvCache {
         keys: &Tensor,
         values: &Tensor,
     ) -> Result<()> {
+        if self.is_glimmer_int4() {
+            self.check_glimmer_write(layer, Some(first), keys, values)?;
+        } else if Self::packed_glimmer_slot(keys, values) {
+            return Err(Error::Msg(
+                "cannot restore packed Glimmer KV to a dense cache".into(),
+            ));
+        }
         match &mut self.backing {
             Backing::Static(layers) => {
                 let l = layers[layer]
@@ -372,19 +422,15 @@ impl KvCache for StepKvCache {
         }
     }
     fn update(&mut self, layer: usize, keys: &Tensor, values: &Tensor) -> Result<(Tensor, Tensor)> {
-        match &mut self.backing {
-            Backing::Growing(c) => c.update(layer, keys, values),
-            Backing::Paged(c) => c.update(layer, keys, values),
-            Backing::Static(layers) => layers
-                .get_mut(layer)
-                .and_then(Option::as_mut)
-                .ok_or_else(|| {
-                    Error::Msg(format!(
-                        "StepKvCache: layer {layer} has no static KV slot (it caches nothing)"
-                    ))
-                })?
-                .update(0, keys, values),
+        if self.is_glimmer_int4() {
+            if self.glimmer_global(layer)? {
+                return Err(Error::Msg(
+                    "use append_glimmer_global for packed global KV".into(),
+                ));
+            }
+            self.check_glimmer_write(layer, None, keys, values)?;
         }
+        self.append_storage(layer, keys, values)
     }
 
     fn offset(&self) -> i32 {

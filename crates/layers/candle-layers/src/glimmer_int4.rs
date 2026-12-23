@@ -1,0 +1,284 @@
+//! Native operations on the publisher's Glimmer INT4 grid.
+use candle_core::{DType, Device, Result, Tensor, D};
+use candle_nn::linear::NativeLinearWeight;
+use core_llm::glimmer::int4::{Format, Matrix, Plan, KV_GROUP, MIN_SCALE};
+use std::ops::Range;
+
+/// Round normalized FP32 quantizer inputs (|x| < 256) to nearest, ties to
+/// even. At 1.5 * 2^23 the FP32 spacing on both sides is 1. Candle's
+/// `round` instead rounds half-integers away from zero.
+pub fn round_ties_even(x: &Tensor) -> Result<Tensor> {
+    if x.dtype() != DType::F32 {
+        candle_core::bail!("Glimmer quantizer requires F32 ratios")
+    }
+    const SHIFT: f64 = 12_582_912.;
+    (x + SHIFT)? - SHIFT
+}
+
+fn unpack(bytes: &Tensor, group: usize) -> Result<Tensor> {
+    let packed = bytes.to_dtype(DType::F32)?;
+    let hi = (&packed * 0.0625)?.floor()?;
+    let lo = (&packed - (&hi * 16.)?)?;
+    Tensor::stack(&[lo, hi], 2)?.reshape(((), group))
+}
+
+/// Decode the channel groups of one global K or V block, flattened
+/// across batch, head and token. The offset is added before scaling.
+pub fn decode_fractional(codes: &Tensor, scales: &Tensor, offsets: &Tensor) -> Result<Tensor> {
+    let (rows, width) = codes.dims2()?;
+    if width != KV_GROUP / 2
+        || codes.dtype() != DType::U8
+        || [scales, offsets]
+            .iter()
+            .any(|p| p.dims() != [rows, 1] || p.dtype() != DType::F16)
+    {
+        candle_core::bail!("invalid Glimmer Q4 KV operands")
+    }
+    decode(Format::FractionalQ4, KV_GROUP, codes, scales, Some(offsets))
+}
+
+fn decode(
+    format: Format,
+    group: usize,
+    codes: &Tensor,
+    scales: &Tensor,
+    shift: Option<&Tensor>,
+) -> Result<Tensor> {
+    let scales = scales.to_dtype(DType::F32)?.reshape(((), 1))?;
+    let shift = shift
+        .map(|p| p.to_dtype(DType::F32)?.reshape(((), 1)))
+        .transpose()?;
+    let values = match (format, shift) {
+        (Format::FractionalQ4, Some(offset)) => unpack(codes, group)?
+            .broadcast_add(&offset)?
+            .broadcast_mul(&scales)?,
+        (Format::AffineQ4, Some(min)) => unpack(codes, group)?
+            .broadcast_mul(&scales)?
+            .broadcast_add(&min)?,
+        (Format::SignedQ8, None) => {
+            // Candle has no I8 storage. Preserve the publisher's two's complement
+            // bytes unchanged and sign-extend only the requested tile.
+            let bytes = codes.to_dtype(DType::F32)?;
+            let signed = (&bytes - bytes.ge(128f32)?.to_dtype(DType::F32)?.affine(256., 0.)?)?;
+            signed.reshape(((), group))?.broadcast_mul(&scales)?
+        }
+        _ => candle_core::bail!("wrong Glimmer shift operand"),
+    };
+    values.to_dtype(DType::BF16)?.reshape((codes.dim(0)?, ()))
+}
+
+/// Return I8-valued codes carried in F32 and the rounded F16 scale. A
+/// matmul receives the integer codes, then scales the FP32 accumulator
+/// per token. Casting the dequantized activation to BF16 first would
+/// introduce an extra rounding absent from the QAT recipe.
+fn quantize_activation(x: &Tensor) -> Result<(Tensor, Tensor)> {
+    let x = x.to_dtype(DType::F32)?;
+    let amax = x.abs()?.max_keepdim(D::Minus1)?;
+    let divisor = Tensor::new(127f32, x.device())?;
+    let scale = amax
+        .broadcast_div(&divisor)?
+        .maximum(MIN_SCALE)?
+        .to_dtype(DType::F16)?;
+    let ratio = x.broadcast_div(&scale.to_dtype(DType::F32)?)?;
+    Ok((round_ties_even(&ratio)?.clamp(-127f32, 127f32)?, scale))
+}
+
+/// A checkpoint-native projection or embedding. Install the returned
+/// operand under `<module>.weight` in `Weights::from_map_with_native`.
+pub struct Packed {
+    matrix: Matrix,
+    codes: Tensor,
+    scales: Tensor,
+    shift: Option<Tensor>,
+}
+
+impl Packed {
+    /// Load from the sealed shard reader. Each read names the *actual*
+    /// tensor and a byte range relative to its payload. In particular
+    /// this bypasses Candle's signed-int conversion for the vision Q8s.
+    pub fn load(
+        plan: &Plan,
+        module: &str,
+        device: &Device,
+        mut read: impl FnMut(&str, Range<usize>) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let Some(matrix) = plan.matrix(module) else {
+            candle_core::bail!("not a Glimmer INT4 operand: {module}")
+        };
+        let rows = matrix.dims().0;
+        let format = matrix.format();
+        let mut load = |suffix: &str, dtype: DType, width: usize| -> Result<Tensor> {
+            let name = format!("{module}.{suffix}");
+            let stride = width * dtype.size_in_bytes();
+            let output = Tensor::zeros((rows, width), dtype, device)?;
+            for tile in matrix.tiles(rows) {
+                core_llm::check_load_canceled().map_err(candle_core::Error::wrap)?;
+                let bytes = read(&name, tile.start * stride..tile.end * stride)?;
+                if bytes.len() != tile.len() * stride {
+                    candle_core::bail!("wrong Glimmer payload length: {name}")
+                }
+                if format == Format::SignedQ8 && dtype == DType::U8 && bytes.contains(&128) {
+                    candle_core::bail!("invalid Glimmer signed code -128: {name}")
+                }
+                let part = Tensor::from_raw_buffer(&bytes, dtype, &[tile.len(), width], device)?;
+                output.slice_set(&part, 0, tile.start)?;
+            }
+            Ok(output)
+        };
+        Ok(Self {
+            matrix,
+            codes: load(format.codes(), DType::U8, matrix.code_width())?,
+            scales: load("weight_scale", DType::F16, matrix.groups())?,
+            shift: format
+                .shift()
+                .map(|key| load(key, DType::F16, matrix.groups()))
+                .transpose()?,
+        })
+    }
+
+    fn rows(&self, select: impl Fn(&Tensor) -> Result<Tensor>) -> Result<Tensor> {
+        decode(
+            self.matrix.format(),
+            self.matrix.format().group(),
+            &select(&self.codes)?,
+            &select(&self.scales)?,
+            self.shift.as_ref().map(select).transpose()?.as_ref(),
+        )
+    }
+}
+
+impl NativeLinearWeight for Packed {
+    fn forward(&self, x: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
+        let (rows, cols) = self.dims();
+        if self.matrix.embedding()
+            || x.dtype() != DType::BF16
+            || x.dim(D::Minus1)? != cols
+            || bias.is_some() != self.matrix.biased()
+            || bias.is_some_and(|b| b.dtype() != DType::BF16 || b.dims() != [rows])
+        {
+            candle_core::bail!("invalid Glimmer packed linear input or bias")
+        }
+        let mut output_shape = x.dims().to_vec();
+        *output_shape.last_mut().unwrap() = rows;
+        let x = x.reshape(((), cols))?.contiguous()?;
+        let (x, scale) = if self.matrix.dynamic_input() {
+            let (codes, scale) = quantize_activation(&x)?;
+            (codes, Some(scale.to_dtype(DType::F32)?))
+        } else if bias.is_some() {
+            // Match the vision addmm epilogue: one BF16 round after bias.
+            (x.to_dtype(DType::F32)?, None)
+        } else {
+            (x, None)
+        };
+        let mut parts = Vec::new();
+        for tile in self.matrix.tiles(rows) {
+            let w = self.rows(|t| t.narrow(0, tile.start, tile.len()))?;
+            let mut y = x.matmul(&w.to_dtype(x.dtype())?.t()?)?;
+            if let Some(s) = &scale {
+                y = y.broadcast_mul(s)?;
+            }
+            if let Some(b) = bias {
+                y = y.broadcast_add(&b.narrow(0, tile.start, tile.len())?.to_dtype(DType::F32)?)?;
+            }
+            parts.push(y.to_dtype(DType::BF16)?);
+        }
+        Tensor::cat(&parts, 1)?.reshape(output_shape)
+    }
+
+    fn dense_weight(&self) -> Result<Tensor> {
+        candle_core::bail!("Glimmer packed weights require tiled execution")
+    }
+    fn supports_embedding_lookup(&self) -> bool {
+        self.matrix.embedding()
+    }
+    fn embedding_lookup(&self, ids: &Tensor, dtype: DType) -> Result<Tensor> {
+        if !self.matrix.embedding() || dtype != DType::BF16 || ids.elem_count() == 0 {
+            candle_core::bail!("invalid Glimmer embedding request")
+        }
+        let mut shape = ids.dims().to_vec();
+        shape.push(self.dims().1);
+        let ids = ids.flatten_all()?.contiguous()?;
+        let mut parts = Vec::new();
+        for tile in self.matrix.tiles(ids.elem_count()) {
+            let idx = ids.narrow(0, tile.start, tile.len())?;
+            parts.push(self.rows(|t| t.index_select(&idx, 0))?);
+        }
+        Tensor::cat(&parts, 0)?.reshape(shape)
+    }
+    fn checkpoint_bias_dtype(&self) -> Option<DType> {
+        self.matrix.biased().then_some(DType::BF16)
+    }
+    fn format_id(&self) -> &'static str {
+        self.matrix.format_id()
+    }
+    fn resident_bytes(&self) -> u64 {
+        self.matrix.packed_bytes()
+    }
+    fn dims(&self) -> (usize, usize) {
+        self.matrix.dims()
+    }
+    fn device(&self) -> &Device {
+        self.codes.device()
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../llm/test-support/glimmer_int4.rs"]
+mod oracle;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use half::{bf16, f16};
+
+    #[test]
+    fn published_grids_round_once() -> Result<()> {
+        let dev = &Device::Cpu;
+        let scales = Tensor::from_slice(&oracle::SCALES, (1, 2), dev)?;
+        let shift = Tensor::from_slice(&oracle::SHIFT, (1, 2), dev)?;
+        for format in [Format::FractionalQ4, Format::AffineQ4, Format::SignedQ8] {
+            let bytes = if format == Format::SignedQ8 {
+                oracle::SIGNED.map(|i| i as u8).repeat(8)
+            } else {
+                oracle::NIBBLES.repeat(format.group() / 8)
+            };
+            let codes = Tensor::from_slice(&bytes, (1, bytes.len()), dev)?;
+            let actual = decode(
+                format,
+                format.group(),
+                &codes,
+                &scales,
+                format.shift().map(|_| &shift),
+            )?;
+            let bits = actual
+                .flatten_all()?
+                .to_vec1::<bf16>()?
+                .into_iter()
+                .map(bf16::to_bits)
+                .collect::<Vec<_>>();
+            assert_eq!(bits, oracle::expected(format));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rtne_per_token_fp16_floor_and_saturation() -> Result<()> {
+        let x = Tensor::from_slice(&oracle::tokens(), (2, 2, 8), &Device::Cpu)?
+            .to_dtype(DType::BF16)?;
+        let (codes, scales) = quantize_activation(&x)?;
+        assert_eq!(
+            codes.flatten_all()?.to_vec1::<f32>()?,
+            oracle::ACTIVATION.map(f32::from)
+        );
+        assert_eq!(
+            scales
+                .flatten_all()?
+                .to_vec1::<f16>()?
+                .into_iter()
+                .map(f16::to_bits)
+                .collect::<Vec<_>>(),
+            oracle::TOKEN_SCALES
+        );
+        Ok(())
+    }
+}

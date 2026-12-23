@@ -1,0 +1,541 @@
+//! Optional global KV representation from the pinned INT4 qat_quantization_spec.json.
+//! Each [batch, head, position] stores K then V, split into a U8 code
+//! buffer and interleaved FP16 (scale, offset) pairs. The existing cache
+//! owns both buffers so rollbacks, batch compaction and prefix restores
+//! always move complete groups. No dense tail is retained.
+use super::{Backing, KvLayout, StepKvCache};
+use crate::error::{Error, Result};
+use candle_core::{DType, Tensor};
+use candle_layers::glimmer_int4::{decode_fractional, round_ties_even};
+use core_llm::glimmer::{
+    int4::{KV_BYTES, KV_GROUP, KV_METADATA, KV_TILE, MIN_SCALE},
+    Attention, Config, Tier, HEAD_DIM, KV_HEADS, MAX_POSITION_EMBEDDINGS, NUM_LAYERS,
+    SLIDING_WINDOW,
+};
+use std::ops::Range;
+
+pub(super) const STORAGE: ((usize, DType), (usize, DType)) =
+    ((HEAD_DIM, DType::U8), (KV_METADATA, DType::F16));
+
+impl KvLayout {
+    /// Physical resident bytes including the local rollback allowance. The
+    /// caller separately prices projection, packing and attention scratch.
+    pub fn glimmer_int4_static_bytes(
+        &self,
+        config: Config,
+        batch: usize,
+        capacity: usize,
+    ) -> Result<usize> {
+        if config.tier() != Tier::Int4
+            || self.dtype != DType::BF16
+            || self.layers.len() != NUM_LAYERS
+            || batch == 0
+            || !(1..=MAX_POSITION_EMBEDDINGS).contains(&capacity)
+        {
+            return Err(Error::Config(
+                "Glimmer INT4 KV requires the pinned BF16 layout and valid capacity".into(),
+            ));
+        }
+        let mut bytes = 0usize;
+        for (layer, slot) in self.layers.iter().enumerate() {
+            let slot = slot
+                .as_ref()
+                .ok_or_else(|| Error::Config("missing Glimmer KV slot".into()))?;
+            let local = matches!(config.attention(layer), Ok(Attention::Local));
+            if (slot.kv_heads, slot.key_dim, slot.value_dim) != (KV_HEADS, HEAD_DIM, HEAD_DIM)
+                || match slot.retention {
+                    Some((window, block)) => !local || window != SLIDING_WINDOW || block == 0,
+                    None => local,
+                }
+            {
+                return Err(Error::Config(format!(
+                    "invalid Glimmer KV layout at layer {layer}"
+                )));
+            }
+            let row = if local {
+                2 * KV_HEADS * HEAD_DIM * self.dtype.size_in_bytes()
+            } else {
+                KV_BYTES
+            };
+            bytes = bytes.saturating_add(slot.rows(capacity).saturating_mul(row));
+        }
+        Ok(bytes.saturating_mul(batch))
+    }
+}
+
+impl StepKvCache {
+    /// Opt in explicitly. Local layers retain BF16 and their existing ring.
+    pub fn glimmer_int4_preallocated(
+        config: Config,
+        layout: &KvLayout,
+        batch: usize,
+        capacity: usize,
+    ) -> Result<Self> {
+        layout.glimmer_int4_static_bytes(config, batch, capacity)?;
+        Self::allocate(layout, batch, capacity, Some(config))
+    }
+
+    /// Same representation on the growing backing used for reference and
+    /// multimodal requests. Prefix restore consumes the packed bytes verbatim.
+    pub fn glimmer_int4_growing(config: Config, layout: &KvLayout) -> Result<Self> {
+        layout.glimmer_int4_static_bytes(config, 1, 1)?;
+        let mut cache = Self::growing(layout);
+        cache.glimmer_int4 = Some(config);
+        Ok(cache)
+    }
+
+    pub fn is_glimmer_int4(&self) -> bool {
+        self.glimmer_int4.is_some()
+    }
+
+    // A packed slot always uses a pair of different dtypes. Dense KV
+    // snapshots use the same dtype for both members.
+    pub(crate) fn packed_glimmer_slot(k: &Tensor, v: &Tensor) -> bool {
+        let ((_, codes), (_, metadata)) = STORAGE;
+        k.dtype() == codes && v.dtype() == metadata
+    }
+
+    /// Preflight every layer before restoring any local rows. A rejected
+    /// snapshot must leave the empty target available for a fresh prefill.
+    pub(crate) fn check_glimmer_prefix(
+        &self,
+        layers: &[Option<(Tensor, Tensor)>],
+        len: usize,
+    ) -> Result<()> {
+        if layers.len() != NUM_LAYERS
+            || !(1..=self.kv_capacity().unwrap_or(MAX_POSITION_EMBEDDINGS)).contains(&len)
+        {
+            return Err(Error::Msg(
+                "invalid Glimmer INT4 prefix capacity or layer count".into(),
+            ));
+        }
+        let mut batch = None;
+        for (layer, pair) in layers.iter().enumerate() {
+            let (k, v) = pair
+                .as_ref()
+                .ok_or_else(|| Error::Msg("missing Glimmer INT4 prefix layer".into()))?;
+            let global = self.glimmer_global(layer)?;
+            let (b, _, rows, _) = k.dims4()?;
+            let min_rows = if global {
+                len
+            } else {
+                len.min(SLIDING_WINDOW - 1)
+            };
+            if !(min_rows..=len).contains(&rows) || batch.replace(b).is_some_and(|n| n != b) {
+                return Err(Error::Msg("inconsistent Glimmer INT4 prefix".into()));
+            }
+            self.check_glimmer_write(layer, Some(len - rows), k, v)?;
+        }
+        Ok(())
+    }
+
+    /// An append starts at this layer's absolute end, which may differ
+    /// from layer zero during a step. A restore seeds a new origin and
+    /// must fit the destination before changing any ring cursor.
+    pub(super) fn check_glimmer_write(
+        &self,
+        layer: usize,
+        restore_first: Option<usize>,
+        k: &Tensor,
+        v: &Tensor,
+    ) -> Result<()> {
+        let global = self.glimmer_global(layer)?;
+        check_pair(k, v, global && restore_first.is_some())?;
+        let (prior, capacity) = match &self.backing {
+            Backing::Growing(cache) => (cache.layer_offset(layer), MAX_POSITION_EMBEDDINGS),
+            Backing::Static(slots) => {
+                let slot = slots[layer]
+                    .as_ref()
+                    .ok_or_else(|| Error::Msg("missing Glimmer KV slot".into()))?;
+                if restore_first.is_some() {
+                    // batch_size() reports zero before the first write. Inspect
+                    // the actual empty buffers, including their device.
+                    let (keys, values) = slot.views(0)?;
+                    for (src, dst) in [(k, keys), (v, values)] {
+                        if src.dims()[..2] != dst.dims()[..2]
+                            || src.dims()[3] != dst.dims()[3]
+                            || src.dtype() != dst.dtype()
+                            || !src.device().same_device(dst.device())
+                        {
+                            return Err(Error::Msg(format!(
+                                "Glimmer prefix does not fit layer {layer}"
+                            )));
+                        }
+                    }
+                }
+                (
+                    slot.layer_offset(0),
+                    slot.capacity().min(MAX_POSITION_EMBEDDINGS),
+                )
+            }
+            Backing::Paged(_) => return Err(Error::Unsupported("paged Glimmer INT4 KV".into())),
+        };
+        if restore_first.is_some_and(|first| prior != 0 || (global && first != 0)) {
+            return Err(Error::Msg("invalid Glimmer prefix origin".into()));
+        }
+        let requested = restore_first.unwrap_or(prior).saturating_add(k.dims()[2]);
+        if requested > capacity {
+            return Err(Error::KvCapacityExceeded {
+                requested,
+                capacity,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn glimmer_global(&self, layer: usize) -> Result<bool> {
+        match self.glimmer_int4.map(|cfg| cfg.attention(layer)) {
+            Some(Ok(kind)) => Ok(kind == Attention::Global),
+            _ => Err(Error::Msg(format!("no Glimmer INT4 slot at layer {layer}"))),
+        }
+    }
+
+    /// K after QK normalization, V directly from the V projection. The
+    /// incoming rows are already quantized when read by the first query.
+    pub fn append_glimmer_global(
+        &mut self,
+        layer: usize,
+        normalized_k: &Tensor,
+        projected_v: &Tensor,
+    ) -> Result<GlimmerPackedKv<'_>> {
+        if !self.glimmer_global(layer)? {
+            return Err(Error::Msg("Glimmer local layers require BF16 KV".into()));
+        }
+        self.check_glimmer_write(layer, None, normalized_k, projected_v)?;
+        let (codes, metadata) = pack(normalized_k, projected_v)?;
+        let (codes, metadata) = self.append_storage(layer, &codes, &metadata)?;
+        Ok(GlimmerPackedKv {
+            codes,
+            metadata,
+            cache: std::marker::PhantomData,
+        })
+    }
+}
+
+fn check_pair(k: &Tensor, v: &Tensor, packed: bool) -> Result<()> {
+    let (batch, heads, tokens, dim) = k.dims4()?;
+    let ((kd, kt), (vd, vt)) = if packed {
+        STORAGE
+    } else {
+        ((HEAD_DIM, DType::BF16), (HEAD_DIM, DType::BF16))
+    };
+    if batch == 0
+        || tokens == 0
+        || heads != KV_HEADS
+        || dim != kd
+        || k.dtype() != kt
+        || v.dims() != [batch, heads, tokens, vd]
+        || v.dtype() != vt
+        || !k.device().same_device(v.device())
+    {
+        return Err(Error::Msg("invalid Glimmer KV operands".into()));
+    }
+    Ok(())
+}
+
+fn pack(k: &Tensor, v: &Tensor) -> Result<(Tensor, Tensor)> {
+    let (batch, heads, tokens, _) = k.dims4()?;
+    let x = Tensor::cat(&[k, v], 3)?
+        .reshape(((), KV_GROUP))?
+        .to_dtype(DType::F32)?;
+    let low = x.min_keepdim(1)?;
+    let high = x.max_keepdim(1)?;
+    let delta = (&high - &low)?;
+    let span = delta.gt(0f32)?.where_cond(&delta, &high.abs()?)?;
+    // Round twice to binary16 *before* selecting codes. Keep the division
+    // in FP32, including subnormal binary16 scales and fractional offsets.
+    let scale = span
+        .broadcast_div(&Tensor::new(15f32, x.device())?)?
+        .maximum(MIN_SCALE)?
+        .to_dtype(DType::F16)?;
+    let s = scale.to_dtype(DType::F32)?;
+    let offset = (&low / &s)?.to_dtype(DType::F16)?;
+    let ratios = x
+        .broadcast_div(&s)?
+        .broadcast_sub(&offset.to_dtype(DType::F32)?)?;
+    let q = round_ties_even(&ratios)?
+        .clamp(0f32, 15f32)?
+        .reshape(((), 2))?;
+    let codes = (q.narrow(1, 0, 1)? + (q.narrow(1, 1, 1)? * 16.)?)?.to_dtype(DType::U8)?;
+    Ok((
+        codes.reshape((batch, heads, tokens, HEAD_DIM))?,
+        Tensor::cat(&[scale, offset], 1)?.reshape((batch, heads, tokens, KV_METADATA))?,
+    ))
+}
+
+/// Live global rows borrowed until the next cache mutation. Attending
+/// over a long context only requires one decoded tile at a time.
+pub struct GlimmerPackedKv<'a> {
+    codes: Tensor,
+    metadata: Tensor,
+    cache: std::marker::PhantomData<&'a StepKvCache>,
+}
+
+impl GlimmerPackedKv<'_> {
+    pub fn positions(&self) -> usize {
+        self.codes.dims()[2]
+    }
+
+    /// Absolute token range. Narrow before flattening any strided buffer.
+    pub fn decode_tile(&self, rows: Range<usize>) -> Result<(Tensor, Tensor)> {
+        if rows.is_empty() || rows.end > self.positions() || rows.len() > KV_TILE {
+            return Err(Error::Msg("invalid Glimmer global KV tile".into()));
+        }
+        let (batch, heads, _, _) = self.codes.dims4()?;
+        let codes = self
+            .codes
+            .narrow(2, rows.start, rows.len())?
+            .reshape(((), KV_GROUP / 2))?;
+        let meta = self
+            .metadata
+            .narrow(2, rows.start, rows.len())?
+            .reshape(((), 2))?;
+        let kv = decode_fractional(&codes, &meta.narrow(1, 0, 1)?, &meta.narrow(1, 1, 1)?)?
+            .reshape((batch, heads, rows.len(), 2 * HEAD_DIM))?;
+        Ok((
+            kv.narrow(3, 0, HEAD_DIM)?,
+            kv.narrow(3, HEAD_DIM, HEAD_DIM)?,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::PrefixSnapshot;
+    use crate::primitives::{DecodeCache, KvCache, LayerKvShape};
+    use candle_core::Device;
+
+    fn fixture() -> (Config, KvLayout) {
+        let mut json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        json["quantization_config"] = serde_json::from_str(include_str!(
+            "../../../../../contracts/core-llm/src/glimmer/int4_quant.json"
+        ))
+        .unwrap();
+        let config = Config::parse(&json).unwrap();
+        let layout = KvLayout {
+            dtype: DType::BF16,
+            layers: (0..52)
+                .map(|i| {
+                    Some(LayerKvShape {
+                        device: Device::Cpu,
+                        kv_heads: 2,
+                        key_dim: 128,
+                        value_dim: 128,
+                        retention: (i % 4 != 3).then_some((2048, 256)),
+                    })
+                })
+                .collect(),
+        };
+        (config, layout)
+    }
+
+    fn host(t: &Tensor) -> Vec<f32> {
+        t.to_dtype(DType::F32)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap()
+    }
+
+    #[test]
+    fn codes_metadata_and_first_read_follow_qat_spec() -> Result<()> {
+        let (cfg, layout) = fixture();
+        let mut cache = StepKvCache::glimmer_int4_preallocated(cfg, &layout, 1, 4)?;
+        let mut k = vec![0f32; 256];
+        k[..8].copy_from_slice(&[0.5, 1.5, 2.5, 3.5, 14.5, 0., 15., 0.]);
+        // FP16(-1/FP16(6/15)) is -2.5. Code 2 for zero, not 3.
+        k[32..36].copy_from_slice(&[0., 5., -1., 0.]);
+        k[64..96].fill(-15.);
+        k[128..].fill(30.);
+        let k = Tensor::from_vec(k, (1, 2, 1, 128), &Device::Cpu)?.to_dtype(DType::BF16)?;
+        let v = Tensor::full(-45f32, (1, 2, 1, 128), &Device::Cpu)?.to_dtype(DType::BF16)?;
+        assert!(cache.update(3, &k, &v).is_err());
+        assert!(cache.append_glimmer_global(2, &k, &v).is_err());
+        assert!(cache
+            .append_glimmer_global(3, &k, &v.to_dtype(DType::F32)?)
+            .is_err());
+        let packed = cache.append_glimmer_global(3, &k, &v)?;
+        assert_eq!(packed.positions(), 1);
+        let codes = packed.codes.flatten_all()?.to_vec1::<u8>()?;
+        assert_eq!(&codes[..4], &[0x20, 0x42, 0x0e, 0x0f]);
+        assert_eq!(&codes[16..18], &[0xf2, 0x20]);
+        let metadata = host(&packed.metadata);
+        assert_eq!(
+            &metadata[..8],
+            &[
+                1.,
+                0.,
+                half::f16::from_f32(0.4).to_f32(),
+                -2.5,
+                1.,
+                -15.,
+                MIN_SCALE,
+                0.
+            ]
+        );
+        let (keys, values) = packed.decode_tile(0..1)?;
+        assert_eq!(keys.dtype(), DType::BF16);
+        let keys = host(&keys);
+        assert_eq!(&keys[..8], &[0., 2., 2., 4., 14., 0., 15., 0.]);
+        assert_eq!(keys[32], half::bf16::from_f32(-0.2).to_f32());
+        assert_eq!(&keys[64..96], &[-15.; 32]);
+        assert_eq!(&keys[128..], &[30.; 128]);
+        assert_eq!(host(&values), vec![-45.; 256]);
+        assert!(packed.decode_tile(0..2).is_err());
+        assert!(packed.decode_tile(1..1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn long_prefix_checks_target_batch_before_seeding_any_absolute_offset() -> Result<()> {
+        let (cfg, layout) = fixture();
+        let len = SLIDING_WINDOW + 256;
+        let prefix = |batch| -> Result<crate::decode::PrefixEntry> {
+            // Share storage across layers. Each local prefix has a nonzero
+            // starting position after the first eviction from the ring.
+            let local = Tensor::zeros(
+                (batch, KV_HEADS, len - 1, HEAD_DIM),
+                DType::BF16,
+                &Device::Cpu,
+            )?;
+            let codes = Tensor::zeros((batch, KV_HEADS, len, HEAD_DIM), DType::U8, &Device::Cpu)?;
+            let metadata = Tensor::ones(
+                (batch, KV_HEADS, len, KV_METADATA),
+                DType::F16,
+                &Device::Cpu,
+            )?;
+            Ok(crate::decode::PrefixEntry::Kv {
+                layers: (0..NUM_LAYERS)
+                    .map(|i| {
+                        Some(if i % 4 == 3 {
+                            (codes.clone(), metadata.clone())
+                        } else {
+                            (local.clone(), local.clone())
+                        })
+                    })
+                    .collect(),
+                block_draft: None,
+            })
+        };
+        let mut target = StepKvCache::glimmer_int4_preallocated(cfg, &layout, 2, len)?;
+        assert!(target.restore(&prefix(1)?, len).is_err());
+        assert_eq!(target.offset(), 0);
+        target.restore(&prefix(2)?, len)?;
+        assert_eq!(target.offset(), len as i32);
+        assert_eq!(
+            target.layer_kv(51)?.unwrap().0.dims(),
+            &[2, KV_HEADS, len, HEAD_DIM]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_restore_and_append_stop_at_absolute_position_limit() -> Result<()> {
+        let (cfg, layout) = fixture();
+        let mut cache = StepKvCache::glimmer_int4_growing(cfg, &layout)?;
+        let retained = SLIDING_WINDOW - 1;
+        let tail = Tensor::zeros((1, KV_HEADS, retained, HEAD_DIM), DType::BF16, &Device::Cpu)?;
+        let one = tail.narrow(2, 0, 1)?;
+        let limit = MAX_POSITION_EMBEDDINGS;
+        for first in [limit - retained + 1, usize::MAX] {
+            assert!(cache.restore_layer(0, first, &tail, &tail).is_err());
+            assert_eq!(cache.offset(), 0);
+        }
+        for layer in [0, 1] {
+            cache.restore_layer(layer, limit - retained - 1, &tail, &tail)?;
+            cache.update(layer, &one, &one)?;
+            assert_eq!(cache.offset(), limit as i32);
+            assert!(
+                matches!(cache.update(layer,&one,&one),Err(Error::KvCapacityExceeded{requested,capacity}) if requested==limit+1 && capacity==limit)
+            );
+            assert_eq!(cache.offset(), limit as i32);
+        }
+        cache.rollback_to((limit - 1) as i32)?;
+        cache.update(0, &one, &one)?;
+        assert_eq!(cache.offset(), limit as i32);
+        let mut bounded = StepKvCache::glimmer_int4_preallocated(cfg, &layout, 1, 1)?;
+        assert!(bounded.restore_layer(0, 0, &tail, &tail).is_err());
+        assert_eq!(bounded.offset(), 0);
+        bounded.update(0, &one, &one)?;
+        assert!(bounded.update(0, &one, &one).is_err());
+        assert_eq!(bounded.offset(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn both_backings_preserve_prefix_rollback_compaction_and_retry() -> Result<()> {
+        let (cfg, mut layout) = fixture();
+        let mut cache = StepKvCache::glimmer_int4_preallocated(cfg, &layout, 2, 4)?;
+        assert_eq!(cache.memory().live_bytes, 2 * 4 * (39 * 1024 + 13 * 320));
+        assert_eq!(
+            layout.glimmer_int4_static_bytes(cfg, 1, 5000)?,
+            39 * 2303 * 1024 + 13 * 5000 * 320
+        );
+        let tile = |values: &[f32]| -> Result<Tensor> {
+            Ok(
+                Tensor::from_slice(values, (values.len(), 1, 1, 1), &Device::Cpu)?
+                    .to_dtype(DType::BF16)?
+                    .broadcast_as((values.len(), 2, 1, 128))?
+                    .contiguous()?,
+            )
+        };
+        let write = |c: &mut StepKvCache, t: &Tensor| -> Result<()> {
+            for layer in 0..52 {
+                if layer % 4 == 3 {
+                    c.append_glimmer_global(layer, t, t)?;
+                } else {
+                    c.update(layer, t, t)?;
+                }
+            }
+            Ok(())
+        };
+        write(&mut cache, &tile(&[15., 30.])?)?;
+        cache.retain_sequences(&[1])?;
+        let prefix = cache.snapshot(1)?;
+        assert!(cache.snapshot(0).is_err());
+        let mut growing = StepKvCache::glimmer_int4_growing(cfg, &layout)?;
+        growing.restore(&prefix, 1)?;
+        assert_eq!(growing.memory().live_bytes, 39 * 1024 + 13 * 320);
+        let mut dense = StepKvCache::growing(&layout);
+        assert!(dense.restore(&prefix, 1).is_err());
+        assert_eq!(dense.offset(), 0);
+        let mut fresh = StepKvCache::glimmer_int4_growing(cfg, &layout)?;
+        let mut invalid = prefix.clone();
+        if let crate::decode::PrefixEntry::Kv { layers, .. } = &mut invalid {
+            layers[51] = layers[0].clone();
+        }
+        assert!(fresh.restore(&invalid, 1).is_err());
+        assert_eq!(fresh.offset(), 0);
+        fresh.restore(&prefix, 1)?;
+        assert_eq!(fresh.offset(), 1);
+        for c in [&mut cache, &mut growing] {
+            write(c, &tile(&[-15.])?)?;
+            c.rollback_to(1)?;
+            write(c, &tile(&[45.])?)?;
+            assert_eq!(c.offset(), 2);
+            let local = c.layer_kv(0)?.unwrap().0;
+            assert_eq!(local.dtype(), DType::BF16);
+            let t = tile(&[60.])?;
+            let packed = c.append_glimmer_global(3, &t, &t)?;
+            assert_eq!(packed.positions(), 3);
+            let (k, v) = packed.decode_tile(0..3)?;
+            for x in [k, v] {
+                let data = host(&x);
+                assert_eq!([data[0], data[128], data[256]], [30., 45., 60.]);
+            }
+            c.rollback_to(2)?;
+        }
+        let big = Tensor::zeros((1, 2, 3, 128), DType::BF16, &Device::Cpu)?;
+        assert!(cache.append_glimmer_global(3, &big, &big).is_err());
+        let t = tile(&[75.])?;
+        assert_eq!(cache.append_glimmer_global(3, &t, &t)?.positions(), 3);
+        layout.layers[3].as_mut().unwrap().retention = Some((2048, 256));
+        assert!(StepKvCache::glimmer_int4_growing(cfg, &layout).is_err());
+        Ok(())
+    }
+}
