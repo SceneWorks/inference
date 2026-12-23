@@ -1,15 +1,21 @@
 """Metadata-only dispatch, source and evidence contract tests. No learned code runs."""
 import copy
+from contextlib import nullcontext
+import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
 from scripts.ci import glimmer_bridge_proof as bridge
 from scripts.check_model_inference_policy import workflow_errors
+from scripts.media_campaign_supervisor import RunResult, load_policy
 
 
 class BridgePlanTests(unittest.TestCase):
@@ -38,6 +44,7 @@ class BridgePlanTests(unittest.TestCase):
         self.file(self.consumer, 'crates/devworks-adapters/src/local_inference/catalog.rs', f'pub const RUNTIME_COMMIT: &str = "{runtime}";\n')
         self.file(self.consumer, 'crates/devworks-engine/examples/glimmer_bridge.rs', '// metadata fixture; never executable')
         self.file(self.consumer, 'crates/devworks-engine/examples/glimmer_bridge/capture.rs', '// metadata fixture; never executable')
+        self.file(self.consumer, 'crates/devworks-engine/examples/glimmer_bridge/evidence.rs', '// metadata fixture; never executable')
         self.file(self.consumer, 'tools/training-pilot/configs/glimmer-reference.json', json.dumps({'toolchain': {'backend_revision': runtime}}))
         devworks = self.commit(self.consumer)
         self.git(self.consumer, 'remote', 'add', 'origin', bridge.DEVWORKS_URL)
@@ -71,6 +78,8 @@ class BridgePlanTests(unittest.TestCase):
                 self.assertEqual(document['model']['repo'], 'meta-models/Muse-Glimmer-1.5-30B')
                 self.assertEqual(document['runtime_sha'], self.request['runtime_sha'])
                 self.assertEqual(document['cli'], bridge.CLI)
+                self.assertEqual(document['verify_cli'], bridge.VERIFY_CLI)
+                self.assertIsNone(document['verify_policy'].get('cudaDeviceUuid'))
                 self.assertEqual(bridge.sha(document), bridge.sha(self.plan(profile)))
 
     def test_requests_fail_closed_before_any_native_compute(self):
@@ -138,6 +147,201 @@ class BridgeDispatchContractTests(unittest.TestCase):
                          {'action_mask': [1, 1, 1]}, {'policy_identity': {'policy_version': 'fake'}}):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 bridge.validate_trace(dict(copy.deepcopy(trace), **mutation), policy)
+
+
+class BridgeAcceptanceTests(unittest.TestCase):
+    """Exercise the controller only, with intentionally synthetic JSON metadata."""
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix='glimmer-bridge-acceptance-')
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name)
+        self.output = self.root / 'capture'
+        self.output.mkdir()
+        self.diagnostic = self.root / 'diagnostic'
+        self.diagnostic.mkdir()
+        self.run_id = 'glimmer-bridge-cuda-123-1'
+        self.document = {'runtime_sha': 'a'*40, 'devworks': {'revision': 'b'*40},
+                         'consumer_files': {'crates/devworks-engine/examples/glimmer_bridge/capture.rs': 'c'*64},
+                         'verify_policy': bridge.verification_policy(bridge.POLICIES['glimmer-bridge-cuda'])}
+        frozen = json.loads((bridge.ROOT / bridge.CANDIDATE_JOB).read_bytes())
+        producer = 'sha256:' + 'c'*64
+        scope = {'runtime': self.document['runtime_sha'], 'split': 'training',
+                 'destination': 'local_native_training', 'template': frozen['template'],
+                 'rights': ['resolved_prompts', 'sampled_tokens', 'tool_results', 'rewards', 'derived_artifacts'],
+                 'effort': 'low', 'inference_only': ['lookup:7=42', 'gray_image_112', 'gray_video_112x2']}
+        self.witnesses = {'scope': scope, 'task': {'scope': 'embedded string'}, 'samplers': []}
+        self.put('witnesses.json', self.witnesses)
+        scope_digest = bridge.witness_scope_digest(self.output / 'witnesses.json')
+        permissions = 'sha256:' + hashlib.sha256(f'dw-688/disposable/v1/{scope_digest}'.encode()).hexdigest()
+        self.job = dict(frozen, job_id=f'glimmer-{self.run_id}', dataset_digest=scope_digest,
+                        producer_revision=producer, max_seq_len=4096)
+        self.rollout = {'schema_version': 'devworks.rollout_interchange.v1', 'producer_repo': 'SceneWorks/DevWorks',
+                        'producer_revision': producer, 'split': 'training', 'dataset_manifest_digest': scope_digest,
+                        'fixture_digest': 'sha256:'+'d'*64,
+                        'permissions': {'permission_digest': permissions, 'training_authorized': True,
+                                        'derived_data_authorized': True, 'denied_or_quarantined': False,
+                                        'destination': 'local_native_training', 'external_use_approved': False}}
+        self.receipt = {'policy': {'template': frozen['template']}, 'dataset_manifest_digest': scope_digest,
+                        'witness_digest': 'sha256:'+bridge.digest(self.output / 'witnesses.json'),
+                        'permission_digest': permissions, 'job_digest': 'sha256:'+'e'*64,
+                        'bundle_digest': 'sha256:'+'f'*64}
+        self.put('job.json', self.job)
+        self.put('rollout.json', self.rollout)
+        self.put('receipt.json', self.receipt)
+
+    def put(self, name, value):
+        (self.output / name).write_text(json.dumps(value, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
+
+    def check_job_and_scope(self):
+        return bridge.validate_job_and_scope(self.job, self.receipt, self.rollout, self.witnesses,
+            self.document, self.run_id, bridge.witness_scope_digest(self.output / 'witnesses.json'),
+            'sha256:' + bridge.digest(self.output / 'witnesses.json'))
+
+    def test_scope_uses_raw_rust_serialization_and_refuses_duplicate_members(self):
+        path = self.output / 'witnesses.json'
+        raw_scope = '{"z":0.95,"x":"é"}'
+        path.write_bytes(('{"task":{"scope":"decoy"},"scope":'+raw_scope+'}').encode())
+        self.assertEqual(bridge.witness_scope_digest(path), 'sha256:'+hashlib.sha256(raw_scope.encode()).hexdigest())
+        path.write_bytes(b'{"scope":{},"scope":{}}')
+        with self.assertRaises(ValueError):
+            bridge.witness_scope_digest(path)
+
+    def test_persisted_job_seed_step_and_memory_mutations_fail(self):
+        self.check_job_and_scope()
+        original = self.job.copy()
+        for field in ('seed', 'max_steps', 'memory_budget_bytes', 'max_seq_len'):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'complete persisted job'):
+                self.job = dict(original, **{field: original[field] + 1})
+                self.check_job_and_scope()
+
+    def test_mutated_dataset_scope_or_witness_bytes_fail(self):
+        self.check_job_and_scope()
+        self.witnesses['scope']['inference_only'].append('other-data')
+        self.put('witnesses.json', self.witnesses)
+        # Even resealing the witness bytes does not authorize a new manifest.
+        self.receipt['witness_digest'] = 'sha256:' + bridge.digest(self.output / 'witnesses.json')
+        with self.assertRaisesRegex(ValueError, 'dataset scope differs'):
+            self.check_job_and_scope()
+
+    def verdict(self, files):
+        return dict(schema_version=bridge.VERIFIED_SCHEMA, accepted=True, runtime_commit=self.document['runtime_sha'],
+                    run_id=self.run_id, receipt_digest='sha256:'+files['receipt.json']['sha256'],
+                    **{field: self.receipt[field] for field in bridge.IDENTITY_DIGESTS})
+
+    def test_exact_native_verifier_must_join_all_identity_digests(self):
+        files = bridge.capture_inventory(self.output)
+        verdict = self.verdict(files)
+        bridge.validate_verification(verdict, self.receipt, files, self.document, self.run_id)
+        for field in (*bridge.IDENTITY_DIGESTS, 'receipt_digest', 'runtime_commit', 'run_id'):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'persisted capture verifier'):
+                bridge.validate_verification(dict(verdict, **{field: 'sha256:'+'9'*64}), self.receipt,
+                                             files, self.document, self.run_id)
+        self.receipt['job_digest'] = 'sha256:' + '1'*64
+        self.put('receipt.json', self.receipt)
+        files = bridge.capture_inventory(self.output)
+        verdict['receipt_digest'] = 'sha256:' + files['receipt.json']['sha256']
+        with self.assertRaisesRegex(ValueError, 'persisted capture verifier'):
+            bridge.validate_verification(verdict, self.receipt, files, self.document, self.run_id)
+
+    def test_controller_invokes_persisted_verifier_and_rejects_output_modification(self):
+        files = bridge.capture_inventory(self.output)
+        expected = self.verdict(files)
+        def run_guarded(command, *, env, policy, stdout_path, require_gpu_sample, **kwargs):
+            self.assertEqual(command, ['cargo', *bridge.VERIFY_CLI, str(self.output), self.run_id])
+            self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '')
+            self.assertEqual(policy.backend, 'windows-cpu')
+            self.assertFalse(require_gpu_sample)
+            stdout_path.write_text(json.dumps(expected))
+            return RunResult(pid=1, returncode=0, peak_host_bytes=1, peak_gpu_bytes=None,
+                             host_free_at_launch=1, gpu_free_at_launch=None, elapsed_seconds=1,
+                             samples=(), admission={})
+        with patch.object(bridge, 'identity', return_value=self.document['devworks']),                 patch.object(bridge, 'validate_admission'), patch.object(bridge, 'run_guarded', side_effect=run_guarded):
+            result = bridge.verify_persisted_capture(self.output, files, self.document, self.run_id,
+                                                     'cargo', self.root, {}, self.diagnostic)
+            self.assertEqual(result['verdict'], expected)
+        self.put('job.json', dict(self.job, seed=self.job['seed']+1))
+        with self.assertRaisesRegex(ValueError, 'changed before metadata verification'),                 patch.object(bridge, 'identity', return_value=self.document['devworks']),                 patch.object(bridge, 'run_guarded') as guarded:
+            bridge.verify_persisted_capture(self.output, files, self.document, self.run_id,
+                                           'cargo', self.root, {}, self.diagnostic)
+        guarded.assert_not_called()
+
+    def test_in_draw_device_evidence_and_owned_cuda_samples_are_required(self):
+        for route, device in [('glimmer-bridge-mlx', dict(backend='mlx', device='metal', compute_capability=None,
+                                                         source='mlx-selected-stream', observations=6)),
+                              ('glimmer-bridge-cuda', dict(backend='candle-cuda', device='cuda:0', compute_capability=[12,0],
+                                                          source='cuda-current-context', observations=6))]:
+            bridge.validate_device_receipt(device, route)
+            for mutation in ({'observations': 0}, {'observations': 5}, {'source': 'capability-report'}, {'device': 'cpu'}):
+                with self.subTest(route=route, mutation=mutation), self.assertRaises(ValueError):
+                    bridge.validate_device_receipt(dict(device, **mutation), route)
+        policy_path = self.root / 'policy.json'
+        policy_path.write_text(json.dumps(bridge.POLICIES['glimmer-bridge-cuda']))
+        policy = load_policy(policy_path)
+        completed = dict(scope='supervisor-owned-windows-job', root_pid=123, root_returncode=0,
+                         waited_returncode=0, job_member_pids=[], owned_pids=[])
+        process = dict(pid=123, returncode=0, admission={'cudaDeviceUuid': bridge.GPU0},
+                       owned_completion=completed, peak_gpu_bytes=42)
+        claim = dict(post_execution_verified=True, device_uuid=bridge.GPU0, physical_index=0,
+                     lease_released=True, owned_execution_completion=completed)
+        with patch.object(bridge, 'validate_admission'):
+            bridge.validate_capture_supervision(process, claim, 'candle-cuda', policy)
+            for mutation in ({'peak_gpu_bytes': None}, {'peak_gpu_bytes': 0}, {'pid': 456}, {'admission': {'cudaDeviceUuid': 'other'}}):
+                with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                    bridge.validate_capture_supervision(dict(process, **mutation), claim, 'candle-cuda', policy)
+            with self.assertRaises(ValueError):
+                bridge.validate_capture_supervision(process, dict(claim, physical_index=1), 'candle-cuda', policy)
+
+
+    def test_raw_capture_and_logs_are_retained_only_on_the_receiver(self):
+        document = dict(self.document, route='glimmer-bridge-mlx', source={'revision': '4'*40},
+                        model=bridge.pinned_build(json.loads((bridge.ROOT / bridge.MANIFEST).read_bytes())),
+                        policy=bridge.POLICIES['glimmer-bridge-mlx'], toolchain=bridge.TOOLCHAIN)
+        document['verify_policy'] = bridge.verification_policy(document['policy'])
+        device = dict(backend='mlx', device='metal', compute_capability=None,
+                      source='mlx-selected-stream', observations=6)
+        self.receipt.update(schema_version='devworks.glimmer_bridge.v1', backend='mlx-llama', device=device,
+                            trainable_tokens=2, attempts=['a','b'], targets=list(range(8)), flat_reward=False)
+        self.witnesses['samplers'] = [{'answer':'RAW_DISPOSABLE_ANSWER'}]
+        self.put('receipt.json', self.receipt)
+        self.put('witnesses.json', self.witnesses)
+        target = self.root / 'dev-host' / 'build'
+        target.mkdir(parents=True)
+        temporary = self.root / 'runner-temp'
+        temporary.mkdir()
+        env = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_ACTIONS='true', MODEL_PROOF_RUNNER_ENVIRONMENT='self-hosted',
+                   GITHUB_RUN_ID='987', GITHUB_RUN_ATTEMPT='1', RUNNER_TEMP=str(temporary),
+                   DEV_HOST_ROOT=str(target.parent), CARGO_TARGET_DIR=str(target))
+        captured = RunResult(pid=1, returncode=0, peak_host_bytes=1, peak_gpu_bytes=None,
+                             host_free_at_launch=1, gpu_free_at_launch=None, elapsed_seconds=1,
+                             samples=(), admission={})
+        def fake_capture(command, *, stdout_path, stderr_path, **kwargs):
+            output = Path(command[-2])
+            shutil.copytree(self.output, output)
+            stdout_path.write_text('RAW_DISPOSABLE_ANSWER')
+            stderr_path.write_text('RAW_DRIVER_LOG')
+            return captured
+        def fake_verifier(output, files, document, run_id, *args):
+            verdict = self.verdict(files)
+            return dict(command=['cargo', 'verify'], verdict=verdict, verdict_sha256='9'*64,
+                        policy_sha256='1'*64, supervision={'pid':1, 'returncode':0, 'elapsed_seconds':1,
+                                                          'peak_host_bytes':1, 'peak_gpu_bytes':None})
+        with patch.dict(os.environ, env, clear=True),                 patch.object(bridge.platform, 'system', return_value='Darwin'),                 patch.object(bridge.platform, 'machine', return_value='arm64'),                 patch.object(bridge.shutil, 'disk_usage', return_value=type('Disk', (), {'free':100*bridge.GIB})()),                 patch.object(bridge, 'verified_toolchain', return_value={'binaries':{'cargo':'cargo'}}),                 patch.object(bridge, 'check_source_disk'), patch.object(bridge, 'stage', return_value=self.root),                 patch.object(bridge, 'execution_claim', return_value=nullcontext({'post_execution_verified':True})),                 patch.object(bridge, 'run_guarded', side_effect=fake_capture),                 patch.object(bridge, 'validate_capture_supervision'),                 patch.object(bridge, 'validate_capture', side_effect=lambda output, *args: bridge.capture_inventory(output)),                 patch.object(bridge, 'verify_persisted_capture', side_effect=fake_verifier):
+            bridge.execute(document, self.root)
+        run_id = 'glimmer-bridge-mlx-987-1'
+        uploaded = temporary / run_id
+        diagnostic_upload = temporary / f'{run_id}-diagnostic'
+        self.assertEqual({p.name for p in uploaded.iterdir()}, {'verification.json'})
+        self.assertEqual({p.name for p in diagnostic_upload.iterdir()}, {'diagnostic.json'})
+        for path in (uploaded/'verification.json', diagnostic_upload/'diagnostic.json'):
+            self.assertNotIn('RAW_DISPOSABLE_ANSWER', path.read_text())
+            self.assertNotIn('RAW_DRIVER_LOG', path.read_text())
+        public = json.loads((uploaded/'verification.json').read_text())
+        retained = Path(public['retained_local_capture'])
+        self.assertTrue(retained.is_relative_to(target.parent/'campaigns'))
+        self.assertEqual(public['capture_files'], bridge.capture_inventory(retained))
+        self.assertIn('RAW_DISPOSABLE_ANSWER', (retained/'witnesses.json').read_text())
+        self.assertIn('RAW_DRIVER_LOG', (retained.parent/'diagnostics'/'capture.stderr.log').read_text())
 
 
 if __name__ == '__main__':

@@ -6563,7 +6563,7 @@ jobs:
         env:
           MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: source scripts/ci/real-weights/glimmer-bridge-mlx/capture.sh
-      - name: Retain bounded bridge diagnostics
+      - name: Upload sanitized bridge diagnostics (raw logs retained locally)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -6571,7 +6571,7 @@ jobs:
           path: ${{ runner.temp }}/glimmer-bridge-mlx-${{ github.run_id }}-${{ github.run_attempt }}-diagnostic
           if-no-files-found: warn
           retention-days: 14
-      - name: Upload accepted native MLX bridge capture
+      - name: Upload accepted native MLX bridge verification
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-bridge-mlx-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -6626,7 +6626,7 @@ jobs:
         env:
           MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: call scripts\ci\real-weights\glimmer-bridge-cuda\capture.cmd
-      - name: Retain bounded bridge diagnostics
+      - name: Upload sanitized bridge diagnostics (raw logs retained locally)
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -6634,7 +6634,7 @@ jobs:
           path: ${{ runner.temp }}/glimmer-bridge-cuda-${{ github.run_id }}-${{ github.run_attempt }}-diagnostic
           if-no-files-found: warn
           retention-days: 14
-      - name: Upload accepted native CUDA bridge capture
+      - name: Upload accepted native CUDA bridge verification
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-bridge-cuda-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
