@@ -245,10 +245,17 @@ pub(crate) fn adapter_resident_bytes(bytes: u64, tensors: usize) -> Result<u64> 
 pub(crate) fn adapter_row_bytes<P>(
     target: &core_llm::adapter::ResolvedLoraProjection<P>,
 ) -> Option<u64> {
-    let row = target
-        .in_features
-        .checked_add(target.rank as usize)?
-        .checked_add(target.out_features.checked_mul(3)?)?;
+    adapter_row_bytes_for_shape(
+        target.in_features,
+        target.rank as usize,
+        target.out_features,
+    )
+}
+
+pub(crate) fn adapter_row_bytes_for_shape(input: usize, rank: usize, output: usize) -> Option<u64> {
+    let row = input
+        .checked_add(rank)?
+        .checked_add(output.checked_mul(3)?)?;
     u64::try_from(row.checked_mul(4)?).ok()
 }
 
@@ -938,7 +945,7 @@ pub(crate) fn companion_head_bytes(dir: &Path) -> Result<u64> {
 
 /// MLX rounds every Metal buffer above one page up to a whole 16 KiB page; each allocation below
 /// is charged this rounding once.
-const ALLOCATION_ROUNDING: u64 = 16 * 1024;
+pub(crate) const ALLOCATION_ROUNDING: u64 = 16 * 1024;
 
 /// SnapshotFacts validated the exact inventory before load. Glimmer has a
 /// homogeneous decoder, so the first physical layer prices every live one.

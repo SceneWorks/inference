@@ -10,8 +10,8 @@ use core_llm::training::{
     checkpoint_artifact_dirs, next_grpo_policy_version, read_and_validate_resume, sha256_bytes_hex,
     validate_grpo_job_and_bundle, validate_grpo_job_spec, validate_grpo_resume_invariants,
     verify_resume_peft_binding, write_cancelled_resume_unique, write_committed_resume,
-    write_peft_adapter, CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord,
-    GrpoJobOptions, GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
+    CommittedResumeReceipt, GrpoGroupEligibility, GrpoGroupStepRecord, GrpoJobOptions,
+    GrpoJobReport, GrpoJobStatus, GrpoProvenanceAccumulator, GrpoProvenanceReport,
     GrpoResourceProvenance, NativeTrainingJobSpec, PeftExportConfig, PeftExportReceipt,
     PolicyIdentity, PolicyResumeState, ResumeWriteInput, RngResumeState, RolloutInterchangeBundle,
     TrainingContractError, TrainingMetricsSnapshot, TrainingRngCursor, RESUME_OPTIMIZER_FILENAME,
@@ -31,9 +31,6 @@ use super::{
     admit_qwen_training_before_load, is_non_decoder_tensor, MlxGrpoTurnInput,
     QwenDifferentiableOptions, QwenLoraParams, QwenTrainingError, QwenTrainingSession,
 };
-
-const FULL_DIGEST_MAX_LAYERS: usize = 8;
-const SAMPLED_DIGEST_ELEMS_PER_END: usize = 128;
 
 #[derive(Clone, Debug)]
 struct LastCommittedGrpoSnapshot {
@@ -201,7 +198,7 @@ fn run_grpo_job_on_model_with_provider_inner<F>(
     diff_options: QwenDifferentiableOptions,
     enforce_bf16_base: bool,
     memory_estimate_device_bytes: u64,
-    mut next_group: F,
+    next_group: F,
 ) -> Result<GrpoJobReport, QwenTrainingError>
 where
     F: FnMut(
@@ -211,11 +208,34 @@ where
     ) -> Result<Option<RolloutInterchangeBundle>, QwenTrainingError>,
 {
     options.validate()?;
+    validate_grpo_job_spec(job)?;
+    let session = QwenTrainingSession::new_inner(model, job, diff_options, enforce_bf16_base)?;
+    run_session(
+        &session,
+        job,
+        options,
+        memory_estimate_device_bytes,
+        next_group,
+    )
+}
+
+pub(super) fn run_session<F>(
+    session: &impl super::NativeSession,
+    job: &NativeTrainingJobSpec,
+    options: &GrpoJobOptions,
+    memory_estimate_device_bytes: u64,
+    mut next_group: F,
+) -> Result<GrpoJobReport, QwenTrainingError>
+where
+    F: FnMut(
+        &PolicyIdentity,
+        &mut TrainingRngCursor,
+        u32,
+    ) -> Result<Option<RolloutInterchangeBundle>, QwenTrainingError>,
+{
     let grpo = validate_grpo_job_spec(job)?.clone();
     let job_identity_digest = job.identity_digest()?;
-
-    let session = QwenTrainingSession::new_inner(model, job, diff_options, enforce_bf16_base)?;
-    let frozen_base_digest_before = compute_frozen_base_digest(&session, model)?;
+    let frozen_base_digest_before = session.digest()?;
 
     // Fresh initialization OR strictly validated committed resume.
     let (
@@ -239,12 +259,12 @@ where
         })?;
         let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
         let (params, optimizer) = restore_lora_params_and_optimizer_from_resume(
-            session.plan(),
+            session,
             job.optimizer.clone(),
             &src.peft_dir,
             &opt_path,
             &opt_bytes,
-            bundle.state.optimizer_step,
+            &bundle,
         )?;
         let rng = TrainingRngCursor::from_resume(&bundle.state.rng_state)?;
         let receipt = CommittedResumeReceipt {
@@ -276,8 +296,8 @@ where
             Some(committed),
         )
     } else {
-        let params = session.init_params(Dtype::Float32)?;
-        let optimizer = MlxAdamW::new(session.plan(), job.optimizer.clone())?;
+        let params = session.targets().init_params(Dtype::Float32)?;
+        let optimizer = MlxAdamW::new(session.targets(), job.optimizer.clone())?;
         let rng = TrainingRngCursor::new(job.seed);
         let policy_state = PolicyResumeState {
             policy_version: options.initial_policy_version.trim().to_string(),
@@ -408,12 +428,20 @@ where
                         } = build_turn_arrays(turn)?;
 
                         let ref_lps = if grpo.kl_beta > 0.0 {
-                            Some(session.grpo_turn_ref_logprobs(
-                                &input_ids,
-                                turn.prompt_token_ids.len(),
-                                &sampled_ids,
-                                &turn.sampling_support,
-                            )?)
+                            let Some(logprobs) = super::completed_work(
+                                session.grpo_turn_ref_logprobs(
+                                    &input_ids,
+                                    turn.prompt_token_ids.len(),
+                                    &sampled_ids,
+                                    &turn.sampling_support,
+                                ),
+                                &options.cancel,
+                            )?
+                            else {
+                                cancelled_mid_group = true;
+                                break 'episodes;
+                            };
+                            Some(logprobs)
                         } else {
                             None
                         };
@@ -432,7 +460,14 @@ where
                             kl_beta: grpo.kl_beta as f32,
                             group_token_denom: group_denom_f32,
                         };
-                        let turn_out = session.grpo_turn_value_and_grad(&turn_in, &params)?;
+                        let Some(turn_out) = super::completed_work(
+                            session.grpo_turn_value_and_grad(&turn_in, &params),
+                            &options.cancel,
+                        )?
+                        else {
+                            cancelled_mid_group = true;
+                            break 'episodes;
+                        };
                         if !turn_out.total_loss_contrib.is_finite() {
                             return Err(QwenTrainingError::InvalidBatch {
                                 reason: format!(
@@ -494,7 +529,7 @@ where
                     reason: format!("eligible GRPO group `{group_id}` produced zero gradients"),
                 })?;
 
-                let opt_out = optimizer.apply_step(session.plan(), &mut params, &grads)?;
+                let opt_out = optimizer.apply_step(session.targets(), &mut params, &grads)?;
                 drop(grads);
                 mlx_rs::memory::clear_cache();
 
@@ -557,17 +592,16 @@ where
                         completed_step,
                         job.max_steps,
                     )?;
-                    let payloads = session.export_peft_payloads(&params, options.export_dtype)?;
-                    let peft_receipt = write_peft_adapter(
-                        &peft_dir,
-                        &peft_export_config,
-                        &session.plan().geometry,
-                        &payloads,
-                    )?;
+                    let payloads = session
+                        .targets()
+                        .export_peft_payloads(&params, options.export_dtype)?;
+                    session.check_cancel()?;
+                    let peft_receipt =
+                        session.write_adapter(&peft_dir, &peft_export_config, &payloads)?;
                     drop(payloads);
                     mlx_rs::memory::clear_cache();
                     let opt_bytes = optimizer
-                        .to_safetensors_bytes_with_master_params(session.plan(), &params)?;
+                        .to_safetensors_bytes_with_master_params(session.targets(), &params)?;
                     let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
                     let committed_rng_state = rng.state();
                     let committed_policy_state = policy_state.clone();
@@ -599,7 +633,7 @@ where
         }
     }
 
-    let frozen_base_digest_after = compute_frozen_base_digest(&session, model)?;
+    let frozen_base_digest_after = session.digest()?;
     if frozen_base_digest_after != frozen_base_digest_before {
         return Err(QwenTrainingError::Unsupported {
             reason: format!(
@@ -649,17 +683,6 @@ where
         resume_receipt,
         provenance,
     })
-}
-
-fn compute_frozen_base_digest(
-    session: &QwenTrainingSession<'_>,
-    model: &Qwen35Model,
-) -> Result<String, QwenTrainingError> {
-    if model.cfg.num_layers <= FULL_DIGEST_MAX_LAYERS {
-        session.frozen_base_digest()
-    } else {
-        session.frozen_base_digest_sampled(SAMPLED_DIGEST_ELEMS_PER_END)
-    }
 }
 
 struct MlxTurnArrays {

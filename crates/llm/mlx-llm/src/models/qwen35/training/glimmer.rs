@@ -1,0 +1,601 @@
+//! Frozen Glimmer BF16 text training on the native MLX checkpointing runtime.
+//! Admission is metadata-only. Execution is confined to the explicit proof build.
+use super::*;
+use core_llm::adapter::glimmer::Projection as Target;
+use core_llm::glimmer as g;
+use core_llm::training::TrainingBaseSpec;
+
+fn validated_targets(
+    job: &NativeTrainingJobSpec,
+) -> Result<Vec<core_llm::training::ResolvedTrainingTarget<Target>>, QwenTrainingError> {
+    job.validate()?;
+    job.base
+        .check_compatible(&TrainingBaseSpec::official_glimmer())?;
+    let items = job.lora.resolve_glimmer_target_specs()?;
+    for target in &items {
+        let scale = target.scale as f32;
+        if target.layer >= g::NUM_LAYERS
+            || target.rank == 0
+            || target.rank > i32::MAX as u32
+            || target.packed_rank != target.rank as usize
+            || !scale.is_finite()
+            || scale == 0.
+            || target.projection.shape() != (target.out_features, target.in_features)
+        {
+            return Err(QwenTrainingError::Unsupported {
+                reason: "invalid Glimmer FP32 LoRA target geometry or scale".into(),
+            });
+        }
+    }
+    Ok(items)
+}
+
+fn config() -> Result<Value, QwenTrainingError> {
+    serde_json::from_str(include_str!(
+        "../../../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .map_err(|e| Error::Config(e.to_string()).into())
+}
+
+/// One sequence per microbatch. Only the embedding, norm and vocabulary
+/// head stay resident. The frozen interior stages one indexed layer at a
+/// time in both directions. This is an allocation estimate, not measured fit.
+pub fn estimate_training_memory(
+    job: &NativeTrainingJobSpec,
+    available_bytes: u64,
+) -> Result<QwenTrainingMemoryBreakdown, QwenTrainingError> {
+    let targets = validated_targets(job)?;
+    let contract = crate::config::glimmer_bf16(&config()?)?;
+    // The same BF16 weights, folded norm copies, temporaries and page
+    // rounding as the serving stack. Exclude vision and all other layers.
+    let mut base_weights_bytes = crate::load_memory::glimmer_decoder_layer_bytes(contract);
+    for (name, (dtype, shape)) in contract.tensors() {
+        if crate::provider::glimmer::is_vision(&name)
+            || crate::residency::layer_index_of(&name).is_some()
+        {
+            continue;
+        }
+        let bytes = shape.into_iter().try_fold(
+            safetensors_dtype_bytes(&dtype).ok_or_else(mem_overflow)?,
+            |total, dim| total.checked_mul(dim as u64).ok_or_else(mem_overflow),
+        )?;
+        base_weights_bytes += bytes + crate::load_memory::ALLOCATION_ROUNDING;
+    }
+    let mut lora_rows = [0u64; g::NUM_LAYERS];
+    for t in &targets {
+        lora_rows[t.layer] += crate::load_memory::adapter_row_bytes_for_shape(
+            t.in_features,
+            t.packed_rank,
+            t.out_features,
+        )
+        .ok_or_else(mem_overflow)?;
+    }
+    let plan =
+        QwenLoraTargetPlan::from_targets(job.base.family, &job.lora, (), g::NUM_LAYERS, targets)?;
+    let count = plan.total_parameter_count()?;
+    let p = count.checked_mul(4).ok_or_else(mem_overflow)?;
+    let s = job.max_seq_len as u64;
+    let h = g::HIDDEN_SIZE as u64;
+    let f = g::INTERMEDIATE_SIZE as u64;
+    let v = g::VOCAB_SIZE as u64;
+    // Hold every BF16 boundary. Bound one recomputed layer with FP32
+    // attention scores, masks, probabilities and their cotangents even if
+    // forward SDPA tiled. Allow Q/K/V, norms, gates, SiLU and reverse work.
+    let boundaries = (g::NUM_LAYERS as u64 + 1) * s * h * 2;
+    let scores = 6 * 4 * g::NUM_HEADS as u64 * s * s;
+    let active =
+        4 * s * (32 * h + 12 * f) + 3 * s * lora_rows.into_iter().max().unwrap_or_default();
+    // CE and filtered-support GRPO use the same chunk limit. Include CPU
+    // support selection and detached logits alongside the head VJP.
+    let tail = 16 * 4 * s.min(DEFAULT_TAIL_CHUNK_TOKENS as u64) * v;
+    // Allow accumulation, clipped gradients, AdamW intermediates, master
+    // serialization and PEFT conversion alongside parameters and moments.
+    let activation_working_set_bytes = (boundaries + scores + active + tail)
+        .checked_add(p.checked_mul(12).ok_or_else(mem_overflow)?)
+        .ok_or_else(mem_overflow)?;
+    let page_slack = crate::load_memory::adapter_resident_bytes(0, 2 * plan.entries().len())
+        .map_err(|_| mem_overflow())?;
+    let runtime_reserve_bytes = (4u64 << 30) + 16 * page_slack;
+    let total_required_bytes = base_weights_bytes
+        .checked_add(activation_working_set_bytes)
+        .and_then(|n| n.checked_add(runtime_reserve_bytes))
+        .and_then(|n| n.checked_add(p.checked_mul(4)?))
+        .ok_or_else(mem_overflow)?;
+    Ok(QwenTrainingMemoryBreakdown {
+        base_weights_bytes,
+        lora_params_bytes: p,
+        lora_grads_bytes: p,
+        optimizer_state_bytes: 2 * p,
+        activation_working_set_bytes,
+        runtime_reserve_bytes,
+        total_required_bytes,
+        effective_budget_bytes: job.memory_budget_bytes.min(available_bytes),
+        target_projection_count: plan.entries().len(),
+        trainable_parameter_count: count,
+    })
+}
+
+#[cfg(feature = "model-inference-proof")]
+pub mod qualification {
+    use super::*;
+    use crate::config::ModelConfig;
+    use crate::models::llama::{CausalLm, LayerPlan, MaskNarrowing, RopeTables, SharedKv};
+    use crate::primitives::{
+        glimmer_lora::{check_shards, TrainingFactors},
+        Weights,
+    };
+    use crate::residency::{ShardPlan, WeightsSource};
+    use core_llm::adapter::glimmer::{validate_peft_dir_for_base, Base};
+    use core_llm::training::{
+        peft_export::write_glimmer_peft_adapter, validate_grpo_job_spec, GrpoJobOptions,
+        GrpoJobReport, PeftExportConfig, PeftExportReceipt, PolicyIdentity,
+        RolloutInterchangeBundle, SupervisedDatasetBundle, SupervisedJobOptions, SupervisedJobPlan,
+        SupervisedJobReport, TrainingCancelFlag, TrainingRngCursor,
+        TrustedRolloutPermissionAuthority,
+    };
+
+    fn source_error(err: core_llm::Error) -> QwenTrainingError {
+        match err {
+            core_llm::Error::Canceled => Error::Canceled.into(),
+            other => Error::Config(other.to_string()).into(),
+        }
+    }
+
+    struct Session {
+        targets: QwenLoraTargetPlan<Target, Base>,
+        decoder: CausalLm,
+        cfg: ModelConfig,
+        layers: LayerPlan,
+        shards: ShardPlan,
+        max_seq_len: usize,
+        cancel: TrainingCancelFlag,
+    }
+
+    impl Session {
+        fn open(
+            dir: &Path,
+            job: &NativeTrainingJobSpec,
+            cancel: &TrainingCancelFlag,
+        ) -> Result<Self, QwenTrainingError> {
+            cancel.check("Glimmer frozen source")?;
+            let flag = cancel.as_load_cancel();
+            let _guard = core_llm::install_load_cancel(Some(flag.clone()));
+            let spec = core_llm::LoadSpec::from_weights_source(core_llm::WeightsSource::Dir(
+                dir.to_owned(),
+            ))
+            .with_cancel(flag.clone());
+            let base = crate::provider::glimmer::verify(&spec).map_err(source_error)?;
+            job.base.validate_against_glimmer(&base)?;
+            g::load_tokenizer(dir).map_err(source_error)?;
+            let source = WeightsSource::validated_dir(
+                &std::path::absolute(dir).map_err(Error::Io)?,
+                base.shards().map(ToOwned::to_owned).collect(),
+            );
+            let shards = source.resolve_shard_plan()?;
+            let cfg = ModelConfig::from_json(&config()?)?;
+            let mut weights =
+                source.open_non_layer_excluding(crate::provider::glimmer::is_vision)?;
+            let decoder =
+                CausalLm::build_sequential_lazy(&weights, source, "", cfg.clone(), None, 1)?;
+            weights.verify_accessed_gpu_view_with_cancel(Some(&flag))?;
+            crate::primitives::weights::eval_groups_with_cancel(
+                &decoder.param_groups(),
+                Some(&flag),
+            )?;
+            weights.remove_accessed();
+            base.ensure_unchanged().map_err(source_error)?;
+            let targets = QwenLoraTargetPlan::from_targets(
+                job.base.family,
+                &job.lora,
+                base,
+                g::NUM_LAYERS,
+                validated_targets(job)?,
+            )?;
+            let layers = LayerPlan::new(
+                &cfg,
+                "model.language_model".into(),
+                Dtype::Bfloat16,
+                Dtype::Bfloat16,
+                false,
+            );
+            Ok(Self {
+                targets,
+                decoder,
+                cfg,
+                layers,
+                shards,
+                max_seq_len: job.max_seq_len,
+                cancel: cancel.clone(),
+            })
+        }
+
+        fn stage(&self, i: usize) -> Result<Weights, QwenTrainingError> {
+            self.check_cancel()?;
+            mlx_rs::memory::clear_cache();
+            let paths = self.shards.shards_for_layer(i)?;
+            let seals = self.targets.geometry.seals();
+            check_shards(seals, paths)?;
+            let flag = self.cancel.as_load_cancel();
+            let _guard = core_llm::install_load_cancel(Some(flag.clone()));
+            let w = self.shards.open_for_layer(i)?;
+            // All of these tensors belong to exactly this frozen block. Resolve
+            // the file and coherence barriers before entering the VJP.
+            for key in w.keys() {
+                w.require(key)?;
+            }
+            w.verify_accessed_gpu_view_with_cancel(Some(&flag))?;
+            check_shards(seals, paths)?;
+            Ok(w)
+        }
+
+        fn layer(
+            &self,
+            i: usize,
+            w: &Weights,
+            h: &Array,
+            rope: &RopeTables,
+            overlay: &TrainingFactors,
+        ) -> MlxLlmResult<Array> {
+            let layer =
+                self.layers
+                    .load_with_bindings(w, &self.cfg, None, i, Some(overlay.bindings()))?;
+            layer.forward(
+                h,
+                rope,
+                AttnMask::Causal,
+                MaskNarrowing::Causal,
+                None,
+                i,
+                &mut SharedKv::default(),
+            )
+        }
+    }
+
+    impl NativeSession for Session {
+        type Target = Target;
+        type Geometry = Base;
+        fn targets(&self) -> &QwenLoraTargetPlan<Target, Base> {
+            &self.targets
+        }
+        fn vocab_size(&self) -> i32 {
+            g::VOCAB_SIZE as i32
+        }
+        fn tail_chunk_tokens(&self) -> usize {
+            DEFAULT_TAIL_CHUNK_TOKENS
+        }
+        fn check_cancel(&self) -> Result<(), QwenTrainingError> {
+            Ok(self.cancel.check("Glimmer training")?)
+        }
+        fn digest(&self) -> Result<String, QwenTrainingError> {
+            let base = &self.targets.geometry;
+            base.ensure_unchanged().map_err(source_error)?;
+            let mut hash = Sha256::new();
+            for seal in base.seals() {
+                hash.update(seal.require_content_sha256().map_err(source_error)?);
+            }
+            // Stage files cannot outlive a pass. Also witness both ends of
+            // each resident tensor, as for large frozen Qwen checkpoints.
+            for group in self.decoder.param_groups() {
+                hash_sampled_arrays(&group, supervised::SAMPLED_DIGEST_ELEMS_PER_END, &mut hash)?;
+            }
+            Ok(format!("sha256:{:x}", hash.finalize()))
+        }
+        fn logits(&self, h: &Array) -> MlxLlmResult<Array> {
+            self.decoder.project_logits(h)
+        }
+
+        fn stash(
+            &self,
+            ids: &[i32],
+            params: Option<&QwenLoraParams>,
+        ) -> Result<Tape, QwenTrainingError> {
+            self.check_cancel()?;
+            if ids.is_empty()
+                || ids.len() > self.max_seq_len
+                || ids.iter().any(|&id| id < 0 || id >= self.vocab_size())
+            {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: "invalid Glimmer sequence length or token".into(),
+                });
+            }
+            if let Some(params) = params {
+                self.targets.validate_params(params)?;
+            }
+            let n = ids.len() as i32;
+            let (cos, sin) = self.decoder.rope_tables_seq(n, 0)?;
+            let rope = RopeTables::uniform(cos.clone(), sin.clone());
+            let mut h = self.decoder.embed(&Array::from_slice(ids, &[1, n]))?;
+            let policy = MlxExecPolicy::new();
+            policy
+                .materialize_all([&cos, &sin, &h])
+                .map_err(Error::from)?;
+            let mut saved = Vec::with_capacity(g::NUM_LAYERS + 1);
+            for i in 0..g::NUM_LAYERS {
+                let w = self.stage(i)?;
+                let mut overlay = TrainingFactors::default();
+                if let Some(params) = params {
+                    saved.push(h.clone());
+                    for &idx in self.targets.layer_entry_indices(i) {
+                        let t = &self.targets.entries[idx];
+                        overlay.insert(
+                            i,
+                            t.projection,
+                            &params[&t.lora_a_key],
+                            &params[&t.lora_b_key],
+                            t.scale,
+                        )?;
+                    }
+                }
+                h = self.layer(i, &w, &h, &rope, &overlay)?;
+                policy.materialize(&h).map_err(Error::from)?;
+            }
+            saved.push(h);
+            Ok(Tape {
+                saved,
+                cos,
+                sin,
+                lookup_rows: Vec::new(),
+            })
+        }
+
+        fn backward(
+            &self,
+            tape: Tape,
+            params: &QwenLoraParams,
+            cotangent: Array,
+        ) -> Result<QwenLoraParams, QwenTrainingError> {
+            let rope = RopeTables::uniform(tape.cos, tape.sin);
+            let grads = backward_recomputed(
+                &self.targets,
+                tape.saved,
+                params,
+                cotangent,
+                |i| self.stage(i),
+                |i, w, indices, xs| {
+                    let mut overlay = TrainingFactors::default();
+                    for (slot, &idx) in indices.iter().enumerate() {
+                        let t = &self.targets.entries[idx];
+                        overlay
+                            .insert(
+                                i,
+                                t.projection,
+                                &xs[1 + 2 * slot],
+                                &xs[2 + 2 * slot],
+                                t.scale,
+                            )
+                            .map_err(mlx_err)?;
+                    }
+                    self.layer(i, w, &xs[0], &rope, &overlay).map_err(mlx_err)
+                },
+            )?;
+            self.targets
+                .geometry
+                .ensure_unchanged()
+                .map_err(source_error)?;
+            self.check_cancel()?;
+            Ok(grads)
+        }
+
+        fn microbatch(
+            &self,
+            batch: &QwenTrainingBatch,
+            params: &QwenLoraParams,
+        ) -> Result<QwenStepOutput, QwenTrainingError> {
+            if batch.input_ids.len() != 1 {
+                return Err(QwenTrainingError::InvalidBatch {
+                    reason: "Glimmer stages one sequence per microbatch".into(),
+                });
+            }
+            let valid = batch.validate(g::VOCAB_SIZE, self.max_seq_len)?;
+            with_op_mode(OpMode::Composable, || {
+                let mut tape = self.stash(&batch.input_ids[0], Some(params))?;
+                let h = tape.saved.pop().expect("saved contains h_L");
+                let (loss, cotangent) = self.tail_loss_and_vjp(&h, &valid)?;
+                let grads = self.backward(tape, params, cotangent)?;
+                Ok(QwenStepOutput {
+                    loss,
+                    grads,
+                    mask_weight_sum: valid.mask_weight_sum,
+                })
+            })
+        }
+
+        fn resume_params(
+            &self,
+            dir: &Path,
+            digest: &str,
+        ) -> Result<QwenLoraParams, QwenTrainingError> {
+            self.check_cancel()?;
+            let adapter =
+                validate_peft_dir_for_base(dir, &self.targets.geometry).map_err(source_error)?;
+            if adapter.identity.adapter_digest != digest {
+                return Err(TrainingContractError::CorruptCheckpoint {
+                    path: dir.display().to_string(),
+                    reason: "Glimmer serving adapter differs from committed resume".into(),
+                }
+                .into());
+            }
+            let params =
+                supervised::load_validated_params(&self.targets, &adapter, Target::peft_suffix)?;
+            adapter.geometry.ensure_unchanged().map_err(source_error)?;
+            Ok(params)
+        }
+
+        fn write_adapter(
+            &self,
+            dir: &Path,
+            config: &PeftExportConfig,
+            payloads: &[PeftTensorPayload<Target>],
+        ) -> Result<PeftExportReceipt, QwenTrainingError> {
+            self.targets
+                .geometry
+                .ensure_unchanged()
+                .map_err(source_error)?;
+            Ok(write_glimmer_peft_adapter(dir, &config.lora, payloads)?)
+        }
+    }
+
+    /// The local authority must independently cover the exact supervised bundle.
+    pub fn supervised_job(
+        dir: &Path,
+        job: &NativeTrainingJobSpec,
+        dataset: &SupervisedDatasetBundle,
+        authority: &TrustedRolloutPermissionAuthority,
+        options: &SupervisedJobOptions,
+        available_bytes: u64,
+    ) -> Result<SupervisedJobReport, QwenTrainingError> {
+        options.validate()?;
+        let data = SupervisedJobPlan::build_authorized(job, dataset, authority)?;
+        let memory = admit(estimate_training_memory(job, available_bytes)?)?;
+        let session = Session::open(dir, job, &options.cancel)?;
+        supervised::run_session(
+            &session,
+            job,
+            data,
+            options,
+            memory.total_required_bytes,
+            None,
+        )
+    }
+
+    /// Each fresh group is validated against the locally authorized dataset,
+    /// active adapter digest, policy version, and exact template.
+    pub fn grpo_job<F>(
+        dir: &Path,
+        job: &NativeTrainingJobSpec,
+        options: &GrpoJobOptions,
+        available_bytes: u64,
+        next_group: F,
+    ) -> Result<GrpoJobReport, QwenTrainingError>
+    where
+        F: FnMut(
+            &PolicyIdentity,
+            &mut TrainingRngCursor,
+            u32,
+        ) -> Result<Option<RolloutInterchangeBundle>, QwenTrainingError>,
+    {
+        options.validate()?;
+        validate_grpo_job_spec(job)?;
+        let memory = admit(estimate_training_memory(job, available_bytes)?)?;
+        let session = Session::open(dir, job, &options.cancel)?;
+        grpo::run_session(
+            &session,
+            job,
+            options,
+            memory.total_required_bytes,
+            next_group,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_llm::training::{
+        SupervisedDatasetBundle, SupervisedJobPlan, TrainingCancelFlag,
+        TrustedRolloutPermissionAuthority,
+    };
+
+    fn job() -> NativeTrainingJobSpec {
+        serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/supervised_job.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn glimmer_training_stages_one_block_and_prices_all_eight_targets() {
+        let mut job = job();
+        let mem = estimate_training_memory(&job, u64::MAX).unwrap();
+        assert_eq!(mem.target_projection_count, 8);
+        assert_eq!(mem.trainable_parameter_count, 136_704);
+        assert_eq!(mem.lora_params_bytes, 546_816);
+        assert_eq!(mem.lora_grads_bytes, mem.lora_params_bytes);
+        assert_eq!(mem.optimizer_state_bytes, 2 * mem.lora_params_bytes);
+        // Untied input/output, final norm, eight BF16 projection matrices,
+        // and four block scales with BF16 input and FP32 convert+offset.
+        let resident = 2 * 6656 * (2 * 202048 + 1) + 3 * 16_384;
+        let staged = 2 * 6656 * (3 * 4096 + 2 * 256 + 3 * 19968) + 10 * 4 * 6656 + 20 * 16_384;
+        assert_eq!(mem.base_weights_bytes, resident + staged);
+        let limit = mem.total_required_bytes;
+        assert!(admit(estimate_training_memory(&job, limit).unwrap()).is_ok());
+        assert!(
+            matches!(admit(estimate_training_memory(&job, limit-1).unwrap()),
+            Err(QwenTrainingError::InsufficientMemory{required_bytes,..}) if required_bytes==limit)
+        );
+        job.memory_budget_bytes = limit - 1;
+        assert!(admit(estimate_training_memory(&job, u64::MAX).unwrap()).is_err());
+        job.max_seq_len = 2049;
+        let larger = estimate_training_memory(&job, u64::MAX).unwrap();
+        assert_eq!(larger.base_weights_bytes, mem.base_weights_bytes);
+        assert!(
+            larger.activation_working_set_bytes
+                > mem.activation_working_set_bytes + 4 * 32 * 2049 * 2049
+        );
+        let grpo: NativeTrainingJobSpec = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/grpo_job.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            estimate_training_memory(&grpo, u64::MAX)
+                .unwrap()
+                .total_required_bytes,
+            limit
+        );
+    }
+
+    #[test]
+    fn glimmer_training_refuses_wrong_base_targets_authority_and_generic_route() {
+        let job = job();
+        let dataset: SupervisedDatasetBundle = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/supervised.json"
+        ))
+        .unwrap();
+        assert!(SupervisedJobPlan::build(&job, &dataset).is_err());
+        let deny = TrustedRolloutPermissionAuthority::new(|_, _| Ok(None));
+        assert!(SupervisedJobPlan::build_authorized(&job, &dataset, &deny).is_err());
+        let qwen = QwenAdapterGeometry::from_json_value(
+            &serde_json::from_str(include_str!(
+                "../../../../../testdata/qwen4/tiny/config.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            QwenLoraTargetPlan::from_job_spec(&job, &qwen),
+            Err(QwenTrainingError::Unsupported { .. })
+        ));
+        let mut wrong = job.clone();
+        wrong.base.revision = "0".repeat(40);
+        assert!(estimate_training_memory(&wrong, u64::MAX).is_err());
+        for key in [
+            "model.language_model.embed_tokens",
+            "lm_head",
+            "model.vision_tower.layers.0.attn.k_proj",
+        ] {
+            let mut invalid = job.clone();
+            invalid.lora.target_modules.push(key.into());
+            assert!(estimate_training_memory(&invalid, u64::MAX).is_err());
+        }
+    }
+
+    #[test]
+    fn glimmer_training_only_stops_on_requested_cancellation() {
+        let flag = TrainingCancelFlag::new();
+        let load_flag = flag.as_load_cancel();
+        assert!(completed_work::<()>(Err(Error::Canceled.into()), &flag).is_err());
+        flag.cancel();
+        assert!(load_flag.is_cancelled());
+        assert_eq!(
+            completed_work(flag.check("layer").map_err(Into::into), &flag).unwrap(),
+            None
+        );
+        assert_eq!(
+            completed_work::<()>(Err(Error::Canceled.into()), &flag).unwrap(),
+            None
+        );
+        assert!(
+            completed_work::<()>(Err(Error::Config("changed seal".into()).into()), &flag).is_err()
+        );
+    }
+}
