@@ -28,7 +28,7 @@ pub struct Inputs {
     pub data: SupervisedDatasetBundle,
     pub authority: TrustedRolloutPermissionAuthority,
     manifest: Value,
-    context: Value,
+    pub(super) context: Value,
 }
 pub struct Probe {
     pub sft: NativeTrainingJobSpec,

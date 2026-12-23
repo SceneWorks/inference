@@ -16,6 +16,7 @@ from scripts.ci import glimmer_bridge_proof as bridge, glimmer_quant_native as g
 from scripts.ci import glimmer_adapter_reference_formats as peft, glimmer_model_snapshot as snapshots
 from scripts.ci import glimmer_reference as bf16, glimmer_training_artifact as artifact
 from scripts.ci import glimmer_reference_history as history, glimmer_training_rms as rms
+from scripts.ci import glimmer_training_forward as forward
 from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
 from scripts.ci.glimmer_quant_reference import mapping_block
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
@@ -87,7 +88,7 @@ def exact_request(request, source):
     keys = {'selection', 'source_sha', 'policy', 'backend', 'mode', 'training_reference', 'download_missing'}
     if (not isinstance(request, dict) or request.get('selection') != NAME or request.get('download_missing') is not True
             or request.get('source_sha') != bridge.exact_sha(source)
-            or request.get('mode') not in ('numerical', 'supervised', 'grpo', rms.MODE)
+            or request.get('mode') not in ('numerical', 'supervised', 'grpo', rms.MODE, forward.MODE)
             or set(request) != (keys | {'devworks_sha', 'runtime_sha'} if request['mode'] == 'grpo' else keys)):
         raise ValueError('expected a single exact native training selection and source')
     policy = request['policy']
@@ -110,6 +111,8 @@ def exact_request(request, source):
     bridge.exact_sha(ref['artifact_sha256'], 64)
     if request['mode'] == rms.MODE and (policy != rms.POLICIES[request['backend']] or ref != rms.REFERENCE):
         raise ValueError('RMS control requires the exact registered device policy and training oracle')
+    if request['mode'] == forward.MODE and (policy != 'gpu1' or ref != rms.REFERENCE):
+        raise ValueError('forward control requires original GPU1 and training oracle')
     return POLICIES[policy]
 
 
@@ -236,6 +239,8 @@ def plan_for_source(request, identity, *, replay_consumer=None):
              'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml']
     if request['mode'] == rms.MODE:
         paths.extend(rms.SOURCES[request['backend']])
+    if request['mode'] == forward.MODE:
+        paths.extend(forward.SOURCES)
     runner = guard.RUNNERS[request['backend']]
     if (BOUNDED_MLX | STAGED_GRPO).get(request['policy'], request['policy']) == 'mlx-nax-cv-validation':
         runner = [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
@@ -463,6 +468,8 @@ def report_rejection(error, reference, expected, data):
 def child_result(doc, out, context, reference, expected):
     request = doc['request']
     mode = request['mode']
+    if mode == forward.MODE:
+        return forward.stock(out, context, reference, expected, matrix_failures)
     if mode == rms.MODE:
         return rms.result(out, context, reference, expected, matrix_failures, request['backend'])
     coordinate = request['training_reference']
@@ -544,7 +551,7 @@ def verify_readers(doc, inputs, snapshot, reference, manifest_sha256, out, resul
     reader = doc['proof']['package'] + '::primitives::Weights::from_file'
     rows = inputs['actual_inputs']
     serving = [row for row in rows if row['reader'] == reader]
-    if request['mode'] in ('numerical', rms.MODE):
+    if request['mode'] in ('numerical', rms.MODE, forward.MODE):
         if serving:
             raise ValueError('unexpected adapter in numerical proof')
     else:
@@ -591,8 +598,11 @@ def execute(doc):
     snapshot = snapshots.stage_bf16(doc, work / 'disk.json')
     context = dict(source=source, manifest=digest(reference/'manifest.json'), job_id=f'train-{run}-{attempt}',
                    available_bytes=policy.get('childGpuCapBytes',policy['childFootprintCapBytes']))
-    diagnostic = request['mode'] == rms.MODE
-    if diagnostic:
+    diagnostic = request['mode'] in (rms.MODE, forward.MODE)
+    if request['mode'] == forward.MODE:
+        forward.preflight(child)
+        context['forward_diagnostic'] = True
+    elif diagnostic:
         context['rms_diagnostic'] = True
     phase('build')
     if doc['draw']:
@@ -638,6 +648,13 @@ def execute(doc):
     result = child_result(doc, child, context, reference, expected)
     phase('reader-binding')
     verify_readers(doc, inputs, snapshot, reference, context['manifest'], child, result)
+    if request['mode'] == forward.MODE:
+        phase('teacher')
+        forward.teacher(doc, work, snapshot, result)
+        if (plan(request, source) != doc or artifact.verify_directory(
+                reference, rms.REFERENCE['source_sha'], rms.REFERENCE['run_id'],
+                rms.REFERENCE['run_attempt'], rms.REFERENCE['gpu']) != expected):
+            raise ValueError('teacher source or original reference changed')
     phase('receipt')
     evidence = dict(supervision=supervision, inputs=inputs, execution=executed,
                     compiled=compiled, context=context, result=result)
@@ -662,7 +679,7 @@ def execute(doc):
                    supervision_sha256=bridge.sha(supervision),inputs_sha256=bridge.sha(inputs),
                    policy_sha256=bridge.sha(policy),result=result)
     if diagnostic:
-        receipt.update(schema=rms.SCHEMA, accepted=False)
+        receipt.update(schema=forward.SCHEMA if request['mode'] == forward.MODE else rms.SCHEMA, accepted=False)
     temp = Path(os.environ['RUNNER_TEMP'])
     out = native.owned_output(temp / name, temp)
     file = out / ('diagnostic.json' if diagnostic else 'receipt.json')
