@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_local_int4 as local_int4
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_w4a8_components as components
 from scripts.ci import glimmer_nvfp4_components as nvfp4_components
-from scripts.ci import glimmer_w8a16_components as w8a16_components
+from scripts.ci import glimmer_w8a16_components as w8a16_components, glimmer_softmax_components as softmax
 from scripts.ci import glimmer_mlx_components as mlx_components
 from scripts.ci import glimmer_mlx_rms_components as mlx_rms_components
 from scripts.ci import glimmer_mlx_rope_components as mlx_rope_components
@@ -117,6 +117,8 @@ def check_placement(request, policy):
 
 
 def component_controller(request):
+    if request['policy'] == softmax.QUANT:
+        return softmax
     if request['policy'] == mlx_rms_components.POLICY:
         return mlx_rms_components
     if request['policy'] == mlx_rope_components.POLICY:
@@ -134,6 +136,7 @@ def component_controller(request):
 
 def exact_request(request, source):
     policies = POLICIES | components.POLICIES | nvfp4_components.POLICIES | w8a16_components.POLICIES | {
+        softmax.QUANT: POLICIES['glimmer-quant-native-gpu1-v1'],
         mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY,
         mlx_rms_components.POLICY: MLX_PACKED_POLICY}
     if (not isinstance(request, dict) or set(request) not in (FIELDS, FIELDS | {'materialization'})
@@ -507,7 +510,7 @@ def execute(document):
     out = native.owned_output(root / f'glimmer-quant-native-{run}-{attempt}', root)
     controller = component_controller(request)
     diagnostic = controller is not None
-    child = (work if diagnostic else out) / 'rows'
+    child = (work if diagnostic and controller is not softmax else out) / 'rows'
     child.mkdir()
     quant_root, bf16_root = work / 'quant-reference', work / 'bf16-reference'
     error_path = root / f'glimmer-quant-native-diagnostic-{run}-{attempt}' / 'unaccepted.json'
@@ -577,6 +580,12 @@ def execute(document):
         verify_snapshot()
         if reference_binding(document, quant_root, bf16_root) != bindings or plan(request, source) != document or digest(executable) != executable_sha:
             raise ValueError('native proof inputs, source or compiled test changed during execution')
+        if controller is softmax:
+            softmax.seal(out, document, run, attempt, bindings=bindings, paths=dict(model=str(snapshot)),
+                         compiled=compiled, executable_sha256=executable_sha, toolchain=toolchain,
+                         discovery=discovery, discovery_argv=discovery_argv, supervision=supervision,
+                         body_argv=argv, execution=execution, input_assessment=input_assessment)
+            return
         if diagnostic:
             runtime = artifact.read_json(child / 'runtime.json')
             verify_identity(document, runtime)

@@ -202,6 +202,8 @@ mod native;
 mod quant_native;
 #[path = "../../../../test-support/glimmer_reference.rs"]
 mod reference;
+#[cfg(feature = "model-inference-proof")]
+mod softmax;
 use crate::models::glimmer_vision::Vision;
 use reference::{Case, Reference};
 
@@ -313,6 +315,10 @@ fn verify_rows(
     }
     assert_eq!(cache.offset() as usize, n);
     case.verify_inputs(&p.ids, &positions, &ranges).unwrap();
+    #[cfg(feature = "model-inference-proof")]
+    if softmax::record(case, &observed, TAPS, &tapped) {
+        return;
+    }
     #[cfg(feature = "model-inference-proof")]
     if crate::models::llama::glimmer_components::active() {
         crate::models::llama::glimmer_components::capture_logits(&observed);
@@ -1256,12 +1262,14 @@ fn glimmer_packed_native_provider() {
             Some("glimmer-nvfp4-components-gpu0-v1" | "glimmer-nvfp4-components-gpu1-v1")
         );
         let w8a16_diagnostic = proof.request["policy"] == "glimmer-w8a16-components-gpu1-v1";
-        let diagnostic = w4a8_diagnostic || nvfp4_diagnostic || w8a16_diagnostic;
+        let softmax_diagnostic = proof.request["policy"] == "glimmer-w8a16-softmax-gpu1-v1";
+        let diagnostic =
+            w4a8_diagnostic || nvfp4_diagnostic || w8a16_diagnostic || softmax_diagnostic;
         assert!(!diagnostic || cfg!(feature = "model-inference-proof"));
         if diagnostic {
             assert_eq!(
                 (build, mode),
-                if w8a16_diagnostic {
+                if w8a16_diagnostic || softmax_diagnostic {
                     ("candle_q8", "w8a16-bf16kv")
                 } else if nvfp4_diagnostic {
                     ("nvfp4", "mixed-bf16kv")
@@ -1275,7 +1283,8 @@ fn glimmer_packed_native_provider() {
             if w4a8_diagnostic && !matches!(case.name.as_str(), "short" | "image" | "tool") {
                 continue;
             }
-            if (w8a16_diagnostic && case.name != "window")
+            if (softmax_diagnostic && !matches!(case.name.as_str(), "short" | "tool"))
+                || (w8a16_diagnostic && case.name != "window")
                 || (nvfp4_diagnostic && case.name != "schema")
             {
                 continue;
@@ -1299,6 +1308,11 @@ fn glimmer_packed_native_provider() {
                     Some(native::Rows::Quant(&proof)),
                 )
             };
+            #[cfg(feature = "model-inference-proof")]
+            if softmax_diagnostic {
+                softmax::run(&proof.output, case, run);
+                continue;
+            }
             #[cfg(feature = "model-inference-proof")]
             if w8a16_diagnostic {
                 assert_eq!((case.input_ids.len(), case.forced_ids.len()), (2361, 6));

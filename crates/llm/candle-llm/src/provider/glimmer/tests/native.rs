@@ -147,9 +147,16 @@ fn draft_rows(proof: &NativeProof, draft: &crate::models::BlockDraft, target: &C
     }
 }
 
+fn softmax_diagnostic(proof: &NativeProof) -> bool {
+    proof.request["policy"] == "glimmer-adapter-native-softmax-gpu0-v1"
+}
+
 fn target_rows(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) {
     let tower = provider.glimmer_vision.as_ref().unwrap();
     for case in &proof.reference.cases {
+        if softmax_diagnostic(proof) && !matches!(case.name.as_str(), "short" | "tool") {
+            continue;
+        }
         let req = case.request().unwrap();
         provider.validate(&req).unwrap();
         let prompt = g::Chat::for_request(&req)
@@ -161,6 +168,13 @@ fn target_rows(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) 
             .is_sequential()
             .then(|| tower.release_guard(model.device()));
         let encoder = tower.get_glimmer().unwrap();
+        #[cfg(feature = "model-inference-proof")]
+        if softmax_diagnostic(proof) {
+            super::softmax::run(proof.output_dir(), case, || {
+                verify_rows(case, model, &encoder, &prompt, Some(Rows::Component(proof)))
+            });
+            continue;
+        }
         let (_, observed) = capture(|| {
             update(|c| c.peft = proof.adapter_path.is_some() && case.name == "short");
             verify_rows(case, model, &encoder, &prompt, Some(Rows::Component(proof)));
@@ -791,6 +805,14 @@ pub(super) fn run(selection: &str) {
     core_llm::template::with_template_clock(1788307200, || {
         let proof = NativeProof::load("candle-cuda", selection).unwrap();
         let req = &proof.request;
+        assert!(!softmax_diagnostic(&proof) || cfg!(feature = "model-inference-proof"));
+        if softmax_diagnostic(&proof) {
+            assert!(proof.adapter_path.is_some() && proof.draft_path.is_none());
+            assert_eq!(req["build"], "bf16");
+            assert_eq!(req["mode"], "native-bf16kv");
+            assert_eq!(req["layer_residency"], "resident");
+            assert_eq!(req["offload_policy"], "resident");
+        }
         let mut modes = native_modes().to_vec();
         modes.push(("bf16", "native-bf16kv", GlimmerMode::Bf16, "native"));
         let (_, _, requested, _) = modes
@@ -874,7 +896,8 @@ pub(super) fn run(selection: &str) {
             id
         });
         target_rows(&proof, &provider, model);
-        let generation = generation(&proof, &provider, model);
+        let generation =
+            (!softmax_diagnostic(&proof)).then(|| generation(&proof, &provider, model));
         provider.synchronize_before_release().unwrap();
         base.ensure_unchanged().unwrap();
         let global = match model.new_step_cache().glimmer_packed_tier() {
@@ -915,6 +938,14 @@ pub(super) fn run(selection: &str) {
             }),
             "adapter_base_revision":adapter.map(|_|base.origin().revision())
         });
-        proof.finish(runtime, generation).unwrap();
+        if let Some(generation) = generation {
+            proof.finish(runtime, generation).unwrap();
+        } else {
+            std::fs::write(
+                proof.output_dir().join("runtime.json"),
+                serde_json::to_vec(&runtime).unwrap(),
+            )
+            .unwrap();
+        }
     })
 }

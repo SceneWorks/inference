@@ -29,7 +29,7 @@ from scripts.ci import glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as image
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
 from scripts.ci import glimmer_quant_reference_artifact as quant_art, glimmer_reference_artifact as bf16_art
-from scripts.ci import glimmer_reference_history as history
+from scripts.ci import glimmer_reference_history as history, glimmer_softmax_components as softmax
 from scripts.ci import model_inference_proofs as native
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
@@ -112,6 +112,10 @@ def policy_for(kind, request):
     value = request['policy']
     if not isinstance(value,str) or not value.startswith(prefix):
         raise ValueError('native Glimmer policy must bind the selected profile and physical device')
+    if value == softmax.ADAPTER:
+        softmax.validate_request(request)
+        key = 'glimmer-quant-native-gpu0-v1'
+        return quant_native.POLICIES[key], quant_native.runner_for(dict(request, policy=key))
     if value in BF16_DRAFT_ROUTES:
         if (request['build'] != 'bf16' or request['draft_tier'] != 'bf16'
                 or (request['layer_residency'], request['offload_policy']) != ('resident', 'sequential')):
@@ -269,6 +273,8 @@ def plan(kind,request,source,*,replay=False):
             'scripts/ci/model-input-readers.json','scripts/ci/model_proof_inputs.py','rust-toolchain.toml','Cargo.lock']
     if request['policy']==image.POLICY:
         common.extend(image.SOURCES)
+    if request['policy']==softmax.ADAPTER:
+        common.extend(softmax.SOURCES)
     files={name:digest(ROOT/name) for name in common}
     # The same full release closure includes shared layers, kernels, vendor,
     # checkpoint readers, Cargo patches, workflows, guards and supervisors.
@@ -937,6 +943,8 @@ def adapter_witness_failure(output,oracle,rows,receipt_sha,target,plane,error):
 
 
 def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None,diagnostics=None):
+    if document['request']['policy']==softmax.ADAPTER:
+        raise ValueError('softmax diagnostics cannot qualify an adapter')
     if document['request']['policy']==image.POLICY:
         raise ValueError('image diagnostics cannot qualify an adapter')
     value=quant_art.read_json(output/'native.json')
@@ -1130,6 +1138,12 @@ def execute(kind,document):
         verify_source_bytes(document,paths)
         if reference_binding(document,roots)!=bindings or plan(kind,request,source)!=document or digest(executable)!=executable_sha:
             raise ValueError('native source, compiled test or paired reference changed during execution')
+        if request['policy']==softmax.ADAPTER:
+            softmax.seal(out, document, run, attempt, bindings=bindings, paths=paths,
+                         compiled=compiled, executable_sha256=executable_sha, toolchain=toolchain,
+                         discovery=discovery, discovery_argv=discovery_argv, supervision=supervision,
+                         body_argv=argv, execution=execution, input_assessment=inputs)
+            return
         if image_only:
             observed=quant_art.read_json(child/'runtime.json')
             quant_native.verify_identity(document,observed)
@@ -1165,12 +1179,7 @@ def execute(kind,document):
         raise
 
 
-def verify_directory(kind,out,document,roots,run,attempt):
-    receipt=quant_art.read_json(out/'receipt.json')
-    files=proof_files(out)
-    names=expected_names(document,quant_art.read_json(out/'rows/native.json'))
-    if set(files)!=names or files!=receipt['files'] or (out/'plan.json').read_bytes()!=canonical(document) or files['plan.json']!=receipt['plan_sha256']:
-        raise ValueError('native artifact raw inventory, plan or bytes differ')
+def replay_execution(out,document,receipt):
     proof=document['proof']
     compiled=native.verify_discovery(proof,(out/'discovery.stdout.log').read_text(encoding='utf-8'))
     argv=[compiled['executable'],proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1']
@@ -1186,6 +1195,17 @@ def verify_directory(kind,out,document,roots,run,attempt):
     inputs=assess_inputs(proof,text)
     if receipt['execution']!=execution or receipt['input_assessment']!=inputs:
         raise ValueError('replayed native actual body/device/readers differ')
+    return compiled,argv,execution,inputs
+
+
+def verify_directory(kind,out,document,roots,run,attempt):
+    receipt=quant_art.read_json(out/'receipt.json')
+    files=proof_files(out)
+    names=expected_names(document,quant_art.read_json(out/'rows/native.json'))
+    if set(files)!=names or files!=receipt['files'] or (out/'plan.json').read_bytes()!=canonical(document) or files['plan.json']!=receipt['plan_sha256']:
+        raise ValueError('native artifact raw inventory, plan or bytes differ')
+    proof=document['proof']
+    compiled,argv,execution,inputs=replay_execution(out,document,receipt)
     verify_loaded(document,inputs,receipt['paths'])
     bindings=reference_binding(document,roots)
     if receipt['bindings']!=bindings:
