@@ -73,6 +73,78 @@ class NativeQuantTests(unittest.TestCase):
             self.assertEqual(len(step['with']['path'].splitlines()), 2)
             self.assertNotIn('rows', step['with']['path'])
 
+    def test_mlx_components_exact_resident_tool_only(self):
+        comp = ctrl.mlx_components
+        req = dict(self.request, policy=comp.POLICY, build='int4', mode='w4a8-bf16kv')
+        plan = self.document(req)
+        self.assertIs(ctrl.component_controller(req), comp)
+        self.assertEqual(plan['policy'], ctrl.MLX_PACKED_POLICY)
+        self.assertEqual(len(comp.case()['input_ids']), 724)
+        self.assertIn(ctrl.components.SCRIPT, comp.SOURCES)
+        self.assertNotIn(ctrl.nvfp4_components.SCRIPT, comp.SOURCES)
+        for patch in (dict(mode='w4a8-q4kv'), dict(mode='w4a16-bf16kv'), dict(layer_residency='sequential'),
+                      dict(offload_policy='sequential'), dict(backend='candle-cuda'),
+                      dict(build='mlx_q8', mode='native-bf16kv')):
+            with self.assertRaises(ValueError):
+                self.document(dict(req, **patch))
+        with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+            ctrl.verify_child(plan, None, None, None, None, None)
+        with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+            ctrl.verify_directory(None, plan, None, None, 1, 1)
+
+    def test_mlx_components_refuse_wrong_metric_or_native_predictor(self):
+        comp = ctrl.mlx_components
+        self.assertEqual(len(comp.METRICS), 37)
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            import struct
+            predictor = struct.pack('<f', 1.) * comp.WIDTH
+            (scratch / comp.ADDS).write_bytes(predictor * 4)
+            (scratch / comp.TAP).write_bytes(predictor * comp.ROWS)
+            (scratch / 'runtime.json').write_bytes(canonical(dict.fromkeys((
+                'build mode repo revision load_required_bytes working_room_bytes peak_allocated_bytes '
+                'config_sha256 device local_kv global_kv activation layer_residency offload_policy').split())))
+            metrics = {}
+            for label, width in comp.METRICS.items():
+                digest = hashlib.sha256(struct.pack('<f', 1.) * width).hexdigest()
+                metrics[label] = dict(elements=width, channel=0, different=0, max_abs=0., rmse=0.,
+                                      actual=0., host=0., actual_sha256=digest, host_sha256=digest)
+            data = dict(case='tool', position=723, layer=37, kv_rows=724, input_sha256=hashlib.sha256(predictor).hexdigest(), key_sha256='b'*64,
+                        value_sha256='c'*64, metrics=metrics)
+            path = scratch / 'components.json'
+            path.write_bytes(canonical(data))
+            self.assertEqual(comp.verify_scratch(scratch), data)
+            req = dict(self.request, policy=comp.POLICY, build='int4', mode='w4a8-bf16kv')
+            plan = self.document(req)
+            with tempfile.TemporaryDirectory() as ref:
+                reference = Path(ref)
+                changed = bytearray(predictor * comp.ROWS)
+                struct.pack_into('<f', changed, 4 * 123, 5.)
+                for precision in ('primary', 'shadow'):
+                    (reference / f'tool.tap37.{precision}.f32le').write_bytes(changed)
+                report = comp.comparison(plan, 'a'*64, reference, scratch)
+                self.assertEqual(report['channel'], 123)
+                self.assertEqual(report['errors']['max_abs'], 4.)
+                self.assertEqual(report['limits']['max_abs'], 0.)
+                self.assertFalse(report['accepted'])
+                comp.verify_report(plan, report, 'a'*64, reference, scratch)
+                report['accepted'] = True
+                with self.assertRaisesRegex(ValueError, 'predictor'):
+                    comp.verify_report(plan, report, 'a'*64, reference, scratch)
+            for patch in (dict(layer=36), dict(kv_rows=723), dict(position=724), dict(case='schema'),
+                          dict(metrics=dict(metrics, raw=[])), dict(metrics=dict(metrics, tap=dict(metrics['tap'], actual_sha256='a'*64))),
+                          dict(metrics=dict(metrics, q=dict(metrics['q'], max_abs=1.)))):
+                path.write_bytes(canonical(dict(data, **patch)))
+                with self.assertRaises(ValueError):
+                    comp.verify_scratch(scratch)
+            path.write_bytes(canonical(data))
+            (scratch / comp.TAP).write_bytes(b'x' * len(predictor) * comp.ROWS)
+            with self.assertRaisesRegex(ValueError, 'predictor'):
+                comp.verify_scratch(scratch)
+            (scratch / 'foreign').touch()
+            with self.assertRaisesRegex(ValueError, 'inventory'):
+                comp.verify_scratch(scratch)
+
     def test_nvfp4_component_policy_and_bounded_geometry(self):
         comp = ctrl.nvfp4_components
         for i in (0, 1):

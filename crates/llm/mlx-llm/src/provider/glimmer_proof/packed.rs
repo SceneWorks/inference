@@ -249,6 +249,51 @@ fn generation(provider: &LlamaProvider, reference: &Reference) -> Value {
         "long_text":long.text,"long_finish_reason":long.finish_reason})
 }
 
+// Only six tap37 and four residual rows leave memory, in guarded scratch to
+// bind the diagnostic predictor to the same independently scored native tap.
+struct Tool<'a>(&'a NativeProof);
+
+impl TargetProof for Tool<'_> {
+    fn inputs(&self, case: &Case, ids: &[u32], positions: &[u32], media: &[[usize; 2]]) {
+        self.0.inputs(case, ids, positions, media);
+    }
+    fn row(&self, case: &Case, key: &str, values: &[f32]) {
+        if key == "tap37" {
+            self.0.row(case, key, values);
+        }
+    }
+}
+
+fn tool_components(
+    proof: &NativeProof,
+    provider: &LlamaProvider,
+    model: &CausalLm,
+    runtime: &glimmer::Runtime,
+) {
+    use crate::models::llama::glimmer_components as trace;
+    use std::io::Write;
+    let case = proof.reference.case("tool").unwrap();
+    let input = case.request().unwrap();
+    let prompt = g::Chat::for_request(&input)
+        .unwrap()
+        .encode(&input, &provider.tokenizer)
+        .unwrap();
+    assert!(prompt.media.is_empty());
+    assert_eq!(prompt.ids.len(), trace::PROMPT);
+    let (observed, adds) = trace::capture(|| observe(&Tool(proof), case, model, runtime, prompt));
+    assert_eq!(adds.len(), 4 * g::HIDDEN_SIZE * 4);
+    scratch(proof, "residuals.f32le").write_all(&adds).unwrap();
+    serde_json::to_writer(scratch(proof, "components.json"), &observed).unwrap();
+}
+
+fn scratch(proof: &NativeProof, name: &str) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(proof.output.join(name))
+        .unwrap()
+}
+
 pub(super) fn run() {
     let proof = NativeProof::load("mlx").unwrap();
     let req = &proof.request;
@@ -296,16 +341,24 @@ pub(super) fn run() {
     assert!(provider.is_quantized());
     assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
     let runtime = provider.glimmer.as_ref().unwrap();
-    for case in &proof.reference.cases {
-        let input = case.request().unwrap();
-        let prompt = g::Chat::new().encode(&input, &provider.tokenizer).unwrap();
-        let expected = usize::from(!prompt.media.is_empty() && vision.is_sequential());
-        let before = runtime.staged_loads.get();
-        observe(&proof, case, model, runtime, prompt);
-        assert_eq!(runtime.staged_loads.get() - before, expected);
-        mlx_rs::memory::clear_cache();
-    }
-    let generation = generation(&provider, &proof.reference);
+    let diagnostic = req["policy"] == "glimmer-w4a8-components-mlx-v1";
+    let generated = if diagnostic {
+        assert_eq!((*build, *name), ("int4", "w4a8-bf16kv"));
+        assert!(!layers.is_sequential() && !vision.is_sequential());
+        tool_components(&proof, &provider, model, runtime);
+        None
+    } else {
+        for case in &proof.reference.cases {
+            let input = case.request().unwrap();
+            let prompt = g::Chat::new().encode(&input, &provider.tokenizer).unwrap();
+            let expected = usize::from(!prompt.media.is_empty() && vision.is_sequential());
+            let before = runtime.staged_loads.get();
+            observe(&proof, case, model, runtime, prompt);
+            assert_eq!(runtime.staged_loads.get() - before, expected);
+            mlx_rs::memory::clear_cache();
+        }
+        Some(generation(&provider, &proof.reference))
+    };
     if let Some(stream) = provider.stream_observation() {
         assert!(stream.passes() > proof.reference.cases.len());
         assert_eq!(stream.layers_in_last_pass(), g::NUM_LAYERS);
@@ -327,9 +380,14 @@ pub(super) fn run() {
         "bf16"
     };
     let estimate = runtime.admission.unwrap();
-    proof.finish(json!({"build":build,"mode":name,"repo":base.repository(),"revision":base.revision(),
+    let observed = json!({"build":build,"mode":name,"repo":base.repository(),"revision":base.revision(),
         "load_required_bytes":estimate.required_bytes,"working_room_bytes":estimate.working_room_bytes,
         "peak_allocated_bytes":mlx_rs::memory::get_peak_memory(),
         "config_sha256":base.config_sha256(),"device":"mlx-metal","local_kv":"bf16","global_kv":global,
-        "activation":activation,"layer_residency":placement(layers.is_sequential()),"offload_policy":placement(vision.is_sequential())}),generation).unwrap();
+        "activation":activation,"layer_residency":placement(layers.is_sequential()),"offload_policy":placement(vision.is_sequential())});
+    if let Some(generated) = generated {
+        proof.finish(observed, generated).unwrap();
+    } else {
+        serde_json::to_writer(scratch(&proof, "runtime.json"), &observed).unwrap();
+    }
 }

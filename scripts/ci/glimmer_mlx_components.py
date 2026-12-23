@@ -1,0 +1,143 @@
+"""Guarded MLX tool predictor diagnostics. No model or raw hidden states are published."""
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from scripts.ci import glimmer_quant_reference_artifact as artifact
+from scripts.ci import glimmer_w4a8_components as shared
+from scripts.ci.model_inference_proofs import linked
+from scripts.media_campaign_supervisor import canonical
+
+POLICY = 'glimmer-w4a8-components-mlx-v1'
+SCHEMA = 'glimmer-mlx-w4a8-tool-components-v1'
+SCRIPT = 'scripts/ci/glimmer_mlx_components.py'
+SOURCES = (SCRIPT, shared.SCRIPT, 'crates/layers/mlx-layers/src/glimmer_int4.rs',
+           'crates/llm/mlx-llm/src/models/llama.rs',
+           'crates/llm/mlx-llm/src/models/llama/glimmer_components.rs',
+           'crates/llm/mlx-llm/src/provider/glimmer_proof/packed.rs')
+TAP = 'tool.tap37.native.f32le'
+WIDTH = shared.WIDTHS['tap']
+ROWS = 6
+RESIDUALS = ('input', 'post_attn', 'residual', 'post_ff')
+ADDS = 'residuals.f32le'
+METRICS = {k: v for k, v in shared.WIDTHS.items() if k not in ('input', 'codes', 'scale')}
+for output, (_, src) in shared.PROJECTIONS.items():
+    METRICS[output + '.codes'] = shared.WIDTHS[src]
+    METRICS[output + '.scale'] = 1
+
+
+def validate_request(request):
+    if (request['policy'] != POLICY or request['backend'] != 'mlx' or request['build'] != 'int4'
+            or request['mode'] != 'w4a8-bf16kv' or request['layer_residency'] != 'resident'
+            or request['offload_policy'] != 'resident'):
+        raise ValueError('MLX tool diagnostic requires resident INT4 W4A8 BF16KV')
+
+
+def case():
+    frozen = shared.cases()['tool']
+    if (len(frozen['input_ids']) != 724 or len(frozen['forced_ids']) != ROWS - 1 or frozen['media']
+            or frozen['position_ids'] != list(range(729))):
+        raise ValueError('unexpected frozen tool geometry')
+    return frozen
+
+
+def digest(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value)
+
+
+def verify_scratch(root):
+    sizes = {'runtime.json': 16384, 'components.json': 65536, TAP: ROWS * WIDTH * 4, ADDS: 4 * WIDTH * 4}
+    if (linked(root) or not root.is_dir() or {p.name for p in root.iterdir()} != sizes.keys()
+            or any(linked(p) or not p.is_file() or p.stat().st_nlink != 1 or not 0 < p.stat().st_size <= sizes[p.name]
+                   for p in root.iterdir()) or any((root / name).stat().st_size != sizes[name] for name in (TAP, ADDS))):
+        raise ValueError('wrong MLX tool diagnostic scratch inventory')
+    runtime = artifact.read_json(root / 'runtime.json')
+    if set(runtime) != {'build', 'mode', 'repo', 'revision', 'load_required_bytes', 'working_room_bytes',
+                        'peak_allocated_bytes', 'config_sha256', 'device', 'local_kv', 'global_kv',
+                        'activation', 'layer_residency', 'offload_policy'}:
+        raise ValueError('unexpected MLX diagnostic runtime fields')
+    data = artifact.read_json(root / 'components.json')
+    if (set(data) != {'case', 'layer', 'position', 'kv_rows', 'input_sha256', 'key_sha256', 'value_sha256', 'metrics'}
+            or (data['case'], data['layer'], data['position'], data['kv_rows']) != ('tool', 37, 723, 724)
+            or not all(digest(data[k]) for k in ('input_sha256', 'key_sha256', 'value_sha256'))
+            or data['metrics'].keys() != METRICS.keys()):
+        raise ValueError('unexpected MLX tool cache, layer or metric inventory')
+    for key, width in METRICS.items():
+        row = data['metrics'][key]
+        if (set(row) != {'elements', 'channel', 'different', 'max_abs', 'rmse', 'actual', 'host',
+                        'actual_sha256', 'host_sha256'}
+                or not all(type(row[k]) is int for k in ('elements', 'channel', 'different'))
+                or row['elements'] != width or not 0 <= row['channel'] < width or not 0 <= row['different'] <= width
+                or not all(digest(row[k]) for k in ('actual_sha256', 'host_sha256'))
+                or not all(type(row[k]) in (int, float) and math.isfinite(row[k])
+                           for k in ('max_abs', 'rmse', 'actual', 'host'))
+                or not 0 <= row['rmse'] <= row['max_abs']
+                or (row['different'] == 0) != (row['max_abs'] == 0)
+                or abs(row['actual'] - row['host']) != row['max_abs']):
+            raise ValueError('invalid MLX tool component metrics: ' + key)
+    if hashlib.sha256((root / TAP).read_bytes()[:4 * WIDTH]).hexdigest() != data['metrics']['tap']['actual_sha256']:
+        raise ValueError('observed block output differs from native tool predictor tap')
+    with (root / ADDS).open('rb') as stream:
+        for name in RESIDUALS:
+            expected = data['input_sha256'] if name == 'input' else data['metrics'][name]['actual_sha256']
+            if hashlib.sha256(stream.read(WIDTH * 4)).hexdigest() != expected:
+                raise ValueError('wrong MLX residual witness: ' + name)
+    return data
+
+
+def comparison(plan, plan_sha, quant_root, scratch):
+    validate_request(plan['request'])
+    data = verify_scratch(scratch)
+    frozen = case()
+    record = artifact.matrix_record(quant_root, frozen, 'tap37', [ROWS, WIDTH], None)
+    primary = quant_root / record['file']
+    with (scratch / TAP).open('rb') as a, primary.open('rb') as b:
+        values, reference = artifact.row(a, WIDTH), artifact.row(b, WIDTH)
+    errors = dict(zip(artifact.METRICS, artifact.distances(reference, values)[0], strict=True))
+    index = max(range(WIDTH), key=lambda i: abs(reference[i] - values[i]))
+    with (scratch / ADDS).open('rb') as stream:
+        residual = {name: artifact.row(stream, WIDTH)[index] for name in RESIDUALS}
+    return dict(schema=SCHEMA, residual=residual, accepted=False, plan_sha256=plan_sha, comparator='scalar-f32-same-input',
+                case_sha256=hashlib.sha256(canonical(frozen)).hexdigest(),
+                tap_sha256=artifact.file_digest(scratch / TAP), reference_sha256=record['sha256'],
+                errors=errors, limits=record['limits'], channel=index, actual=values[index], expected=reference[index],
+                observed=data)
+
+
+def verify_report(plan, report, plan_sha, quant_root, scratch):
+    if canonical(report) != canonical(comparison(plan, plan_sha, quant_root, scratch)):
+        raise ValueError('MLX tool diagnostic differs from sealed predictor and scratch')
+
+
+def main(plan_path, snapshot, quant_root, scratch, report_path):
+    from scripts.ci import glimmer_quant_native as native
+    plan = artifact.read_json(plan_path)
+    req = plan['request']
+    source = req['source_sha']
+    native.require_caller(os.environ, req, source)
+    run, attempt = native.require_checkout(plan, os.environ)
+    root = Path(os.environ['RUNNER_TEMP'])
+    work = root / f'glimmer-quant-native-work-{run}-{attempt}'
+    plan_sha = hashlib.sha256(canonical(plan)).hexdigest()
+    if (sys.platform != 'darwin' or plan != native.plan(req, source)
+            or plan_sha != os.environ['GLIMMER_QUANT_NATIVE_PLAN_SHA256']
+            or plan_path != root / f'glimmer-quant-native-{run}-{attempt}' / 'plan.json'
+            or (quant_root, scratch, report_path) != (work / 'quant-reference', work / 'rows', work / 'comparison.json')):
+        raise ValueError('wrong MLX diagnostic source, request or owner')
+    # The registered controller re-verifies the snapshot, both reference digests
+    # and the guarded binary before and after this bounded comparison.
+    result = comparison(plan, plan_sha, quant_root, scratch)
+    with report_path.open('xb') as out:
+        out.write(canonical(result))
+
+
+if __name__ == '__main__':
+    main(*map(Path, sys.argv[1:]))
