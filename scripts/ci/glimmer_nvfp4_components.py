@@ -17,7 +17,7 @@ from scripts.ci import glimmer_nvfp4_schedule as schedule
 from scripts.ci.model_inference_proofs import linked
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-nvfp4-components-v2'
+SCHEMA = 'glimmer-nvfp4-components-v3'
 SCRIPT = 'scripts/ci/glimmer_nvfp4_components.py'
 SOURCES = (*shared.SOURCES, SCRIPT, 'scripts/ci/glimmer_nvfp4_schedule.py',
            'crates/llm/candle-llm/src/modelopt/glimmer.rs',
@@ -25,6 +25,8 @@ SOURCES = (*shared.SOURCES, SCRIPT, 'scripts/ci/glimmer_nvfp4_schedule.py',
            'crates/llm/candle-llm/src/models/llama/glimmer_rms.rs',
            'crates/llm/candle-llm/src/primitives/rope.rs',
            'crates/kernels/candle-quant-kernels/src/cublaslt.rs',
+           'crates/kernels/candle-quant-kernels/src/glimmer_rms.cu',
+           'crates/kernels/candle-quant-kernels/src/glimmer_rms.rs',
            'crates/kernels/candle-quant-kernels/src/nvfp4_weight.rs',
            'crates/kernels/candle-quant-kernels/src/nvfp4_gemv.rs',
            'crates/kernels/candle-quant-kernels/src/nvfp4.rs',
@@ -271,7 +273,7 @@ def verify_rms_reductions(rows, layer):
     if set(rows) != {after for _, after, _ in shared.RMS}:
         raise ValueError('missing layer0 RMS reduction reconstruction')
     for key, probe in rows.items():
-        if set(probe) != {'native_vs_vendor', 'vendor_vs_full', 'vendor_mean_mul_vs_full',
+        if set(probe) != {'native_vs_vendor', 'native_vs_vector', 'vendor_vs_full', 'vendor_mean_mul_vs_full',
                           'vector_vs_full', 'mean_factor_effect', 'sum_order_effect'}:
             raise ValueError('incomplete RMS reduction reconstruction')
         width = WIDTHS[key]
@@ -279,7 +281,9 @@ def verify_rms_reductions(rows, layer):
         for label, comparison in probe.items():
             verify_metrics(comparison, ROWS, groups if label.endswith('_effect') else width)
         if (not same_native(probe['native_vs_vendor'], layer['observed'][key])
+                or not same_native(probe['native_vs_vector'], layer['observed'][key])
                 or not same_side(probe['native_vs_vendor'], 'expected', probe['vendor_vs_full'], 'actual')
+                or not same_side(probe['native_vs_vector'], 'expected', probe['vector_vs_full'], 'actual')
                 or any(not same_side(probe[label], 'expected', layer['same_input'][key], 'expected')
                        for label in ('vendor_vs_full', 'vendor_mean_mul_vs_full', 'vector_vs_full'))):
             raise ValueError('RMS order probe substituted the captured or full independent row')
@@ -330,6 +334,7 @@ def rms_order_probe(q, ref, actual, full):
         groups = width // head_width
         result[after] = {
             'native_vs_vendor': compare(q.torch, actual[after], reconstructed['vendor'], ROWS, width),
+            'native_vs_vector': compare(q.torch, actual[after], reconstructed['vector'], ROWS, width),
             'vendor_vs_full': compare(q.torch, reconstructed['vendor'], full[after], ROWS, width),
             'vendor_mean_mul_vs_full': compare(q.torch, reconstructed['vendor_mean_mul'], full[after], ROWS, width),
             'vector_vs_full': compare(q.torch, reconstructed['vector'], full[after], ROWS, width),
