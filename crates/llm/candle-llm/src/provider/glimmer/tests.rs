@@ -295,6 +295,14 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
     let mut req = request(case);
     req.capture_policy_trace = true;
     req.prefix_checkpoints = Some(core_llm::PrefixCheckpointPolicy::off());
+    // Run a day later than the reference. The pinned renderer, logits,
+    // sampled IDs and policy observation must still describe the same date.
+    let template = core_llm::TemplateIdentity::official_glimmer(&case.current_date).unwrap();
+    assert_ne!(g::Chat::new().date(), case.current_date);
+    req.policy_trace_context = Some(core_llm::PolicyTraceContext {
+        template: Some(template.clone()),
+        ..Default::default()
+    });
     req.sampling = core_llm::Sampling {
         temperature: 0.9,
         top_k: 8,
@@ -304,6 +312,11 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
     provider.clear_prefix_cache();
     let out = provider.generate(&req, &mut |_| {}).unwrap();
     let trace = out.policy_trace.unwrap();
+    let replay_identity = provider
+        .observed_policy_identity(None, Some(&template))
+        .unwrap();
+    assert_eq!(trace.policy_identity.as_ref(), Some(&replay_identity));
+    assert_eq!(replay_identity.template, template);
     assert_eq!(trace.prompt_token_ids, case.input_ids);
     assert_eq!(
         trace.sampling_support,
@@ -328,6 +341,13 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
         .iter()
         .map(|&id| id as i32)
         .collect::<Vec<_>>();
+    assert_eq!(provider.step0_logits(&req).unwrap().0, history);
+    let mut inspected = 0;
+    let inputs = provider
+        .sequence_logits(&req, &[], &mut |_| inspected += 1)
+        .unwrap();
+    assert_eq!(inspected, history.len());
+    assert_eq!(inputs.ids, history);
     let mut cache = model
         .new_static_cache(history.len() + req.max_new_tokens as usize)
         .unwrap();
@@ -534,17 +554,24 @@ fn check_generation(provider: &LlamaProvider, reference: &Reference) {
             policy.template,
             core_llm::TemplateIdentity::official_glimmer(&case.current_date).unwrap()
         );
-        let turn = trace
-            .to_rollout_turn(
-                0,
-                0,
-                format!("glimmer-{}", case.name),
-                Vec::new(),
-                Some(&observed),
-            )
-            .unwrap();
-        assert_eq!(turn.sampled_token_ids, trace.sampled_token_ids);
-        assert_eq!(turn.processed_logprobs, trace.processed_logprobs);
+        let converted = trace.to_rollout_turn(
+            0,
+            0,
+            format!("glimmer-{}", case.name),
+            Vec::new(),
+            Some(&observed),
+        );
+        if case.media.is_empty() {
+            let turn = converted.unwrap();
+            assert_eq!(turn.sampled_token_ids, trace.sampled_token_ids);
+            assert_eq!(turn.processed_logprobs, trace.processed_logprobs);
+        } else {
+            // The trace includes every expanded media placeholder. The v1
+            // training format cannot bind those IDs to their RGB inputs.
+            assert!(matches!(converted,
+                Err(core_llm::TrainingContractError::InvalidRolloutTurn { reason, .. })
+                    if reason.contains("unbound Glimmer media")));
+        }
         assert_eq!(trace.prompt_token_ids, case.input_ids);
         assert!(trace
             .sampled_token_ids
@@ -569,7 +596,9 @@ fn check_generation(provider: &LlamaProvider, reference: &Reference) {
     }
     let repeated = provider.generate(&request(image), &mut |_| {}).unwrap();
     assert!(repeated.decode.unwrap().prefix_hit_tokens > 0);
-    check_sampled_trace(provider, short);
+    core_llm::template::with_template_clock(1788307200 + 86400, || {
+        check_sampled_trace(provider, short)
+    });
     check_tool_generation(provider, reference.case("tool").unwrap());
     check_active_cancel(provider, short);
     let reqs = [
@@ -642,7 +671,10 @@ fn glimmer_bf16_cuda_reference() {
         for case in &reference.cases {
             let req = case.request().unwrap();
             provider.validate(&req).unwrap();
-            let prompt = g::Chat::new().encode(&req, &provider.tokenizer).unwrap();
+            let prompt = g::Chat::for_request(&req)
+                .unwrap()
+                .encode(&req, &provider.tokenizer)
+                .unwrap();
             verify_forward(case, model, &vision, &prompt);
         }
         drop(vision);

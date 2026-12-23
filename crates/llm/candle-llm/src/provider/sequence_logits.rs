@@ -233,7 +233,7 @@ impl LlamaProvider {
     ) -> CoreResult<SequenceInputs> {
         if self.architecture == Architecture::Glimmer {
             let _scope = crate::decode::cancel::cancel_scope(&req.cancel);
-            let mut p = core_llm::glimmer::Chat::new().encode(req, &self.tokenizer)?;
+            let mut p = core_llm::glimmer::Chat::for_request(req)?.encode(req, &self.tokenizer)?;
             if continuation
                 .iter()
                 .any(|&id| id >= core_llm::glimmer::VOCAB_SIZE as u32)

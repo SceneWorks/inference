@@ -673,8 +673,9 @@ impl LlamaProvider {
         if req.cancel.is_cancelled() {
             return Err(CoreError::Canceled); // typed pre-inference cancel
         }
-        let glimmer_chat =
-            (self.architecture == Architecture::Glimmer).then(core_llm::glimmer::Chat::new);
+        let glimmer_chat = (self.architecture == Architecture::Glimmer)
+            .then(|| core_llm::glimmer::Chat::for_request(req))
+            .transpose()?;
         let glimmer = glimmer_chat
             .as_ref()
             .map(|chat| chat.encode(req, &self.tokenizer))
@@ -4310,7 +4311,8 @@ impl LlamaProvider {
                     video.validate().map_err(CoreError::InvalidRequest)?;
                 }
                 if self.architecture == Architecture::Glimmer {
-                    let p = core_llm::glimmer::Chat::new().encode(req, &self.tokenizer)?;
+                    let p =
+                        core_llm::glimmer::Chat::for_request(req)?.encode(req, &self.tokenizer)?;
                     validate_context_window(max_context, p.ids.len(), req.max_new_tokens)?;
                     return Ok(Candidate {
                         orig_index: i,

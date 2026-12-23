@@ -2033,7 +2033,8 @@ impl LlamaProvider {
         if let Decoder::Causal(model) = &self.model {
             if self.architecture == Architecture::Glimmer {
                 let _scope = crate::decode::cancel::cancel_scope(&req.cancel);
-                let prompt = core_llm::glimmer::Chat::new().encode(req, &self.tokenizer)?;
+                let prompt =
+                    core_llm::glimmer::Chat::for_request(req)?.encode(req, &self.tokenizer)?;
                 self.admit_glimmer_inspection(model, &prompt, req)?;
                 let ids = prompt.ids.iter().map(|&i| i as i32).collect::<Vec<_>>();
                 let mut cache = model.new_static_cache(ids.len()).map_err(to_core)?;
@@ -4861,9 +4862,16 @@ impl LlamaProvider {
         // exact chat used to encode this request even across UTC midnight.
         let observed;
         let base = if let Some(tower) = &self.glimmer_vision {
-            observed = match chat {
-                Some(chat) => core_llm::observe_glimmer_policy_base_for_chat(tower.base(), chat),
-                None => core_llm::observe_glimmer_policy_base(tower.base()),
+            observed = match (chat, template_override) {
+                (Some(chat), _) => {
+                    core_llm::observe_glimmer_policy_base_for_chat(tower.base(), chat)
+                }
+                (None, Some(template)) => {
+                    let replay =
+                        core_llm::glimmer::Chat::with_date(template.glimmer_date().ok()?).ok()?;
+                    core_llm::observe_glimmer_policy_base_for_chat(tower.base(), &replay)
+                }
+                (None, None) => core_llm::observe_glimmer_policy_base(tower.base()),
             }?;
             &observed
         } else {
