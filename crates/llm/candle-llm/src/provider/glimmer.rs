@@ -63,12 +63,24 @@ pub(super) fn fit_decode_route(
     )
 }
 
-/// A conservative upper bound on one live block. Folded GQA clamps the
-/// score tile independently of context. Its mask is built on the host in f32,
-/// then cast; count four f32 score-sized buffers for mask, scores and softmax.
-/// Only a wrapped local K/V view needs reassembly. Charge the residual and
-/// FP32 norm temporaries beside gate/up, attention, logits, and vision even
-/// though these operations execute serially.
+// Each BF16 block has Q, gate, O, K, V, three MLP projections and
+// four norms. While folding the last norm the raw layer, four FP32
+// outputs and a temporary cast can coexist. The window is shared by
+// all lanes, just like the staged vision tower.
+const LAYER_BYTES: usize = 2
+    * g::HIDDEN_SIZE
+    * (3 * g::NUM_HEADS * g::HEAD_DIM
+        + 2 * g::KV_HEADS * g::HEAD_DIM
+        + 3 * g::INTERMEDIATE_SIZE
+        + 4);
+fn wave_bytes(row: u64, lanes: usize, vision: u64, window: Option<usize>) -> Option<u64> {
+    let active = window.unwrap_or(0).min(g::NUM_LAYERS);
+    let staging = active * (LAYER_BYTES + 5 * 4 * g::HIDDEN_SIZE);
+    row.checked_mul(lanes as u64)?
+        .checked_add(vision)?
+        .checked_add(staging as u64)
+}
+
 pub(super) fn request_bytes(
     model: &CausalLm,
     route: DecodeRoute,
@@ -76,6 +88,21 @@ pub(super) fn request_bytes(
     max_new: u32,
     vision: u64,
 ) -> Option<u64> {
+    wave_bytes(
+        row_bytes(model, route, prompt, max_new)?,
+        1,
+        vision,
+        model.host_stream_window(),
+    )
+}
+
+/// A conservative upper bound on one live block. Folded GQA clamps the
+/// score tile independently of context. Its mask is built on the host in f32,
+/// then cast; count four f32 score-sized buffers for mask, scores and softmax.
+/// Only a wrapped local K/V view needs reassembly. Charge the residual and
+/// FP32 norm temporaries beside gate/up, attention, logits, and vision even
+/// though these operations execute serially.
+fn row_bytes(model: &CausalLm, route: DecodeRoute, prompt: usize, max_new: u32) -> Option<u64> {
     let step = route.drafts() as usize + 1;
     let total = prompt
         .checked_add(max_new as usize)?
@@ -96,7 +123,7 @@ pub(super) fn request_bytes(
         .static_kv_bytes(total)
         .checked_add(scratch.checked_mul(4)?)?
         .checked_add(wrapped)?;
-    (bytes as u64).checked_add(vision)
+    Some(bytes as u64)
 }
 
 impl LlamaProvider {
@@ -398,9 +425,9 @@ pub(super) fn batch_bytes(
         .checked_mul(GLIMMER_BLOCK.min(prompt))?
         .min(32 << 20)
         .checked_mul(10)?;
-    let row = request_bytes(model, DecodeRoute::Reference, prompt, max_new, 0)?
+    let row = row_bytes(model, DecodeRoute::Reference, prompt, max_new)?
         .checked_add(packed.checked_add(compact)?.checked_add(mask)? as u64)?;
-    row.checked_mul(lanes as u64)?.checked_add(vision)
+    wave_bytes(row, lanes, vision, model.host_stream_window())
 }
 
 impl LlamaProvider {

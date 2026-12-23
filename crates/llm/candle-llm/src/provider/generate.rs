@@ -3587,6 +3587,76 @@ fn clone_core_error(error: &CoreError) -> CoreError {
     }
 }
 
+// Left padding combines maxima from different requests. An incompatible
+// lane stays eligible for the provider's single-request fallback.
+fn padded_dimensions(trial: &[(usize, u32, bool)], cap: usize) -> Option<(usize, u32)> {
+    let prompt = trial.iter().map(|&(p, _, _)| p).max()?;
+    let generation = trial.iter().map(|&(_, g, _)| g).max()?;
+    validate_context_window(cap, prompt, generation).ok()?;
+    Some((prompt, generation))
+}
+
+#[cfg(test)]
+#[test]
+fn glimmer_padded_wave_must_fit_even_if_individual_requests_fit() {
+    let max = core_llm::glimmer::MAX_POSITION_EMBEDDINGS;
+    let long = (max - 128) as u32;
+    let a = (128, long, false);
+    let b = (256, 8, true);
+    assert_eq!(padded_dimensions(&[a], max), Some((128, long)));
+    assert_eq!(padded_dimensions(&[b], max), Some((256, 8)));
+    assert_eq!(padded_dimensions(&[a, b], max), None);
+    assert_eq!(padded_dimensions(&[b, a], max), None);
+    assert_eq!(
+        padded_dimensions(&[b, (128, 16, false)], max),
+        Some((256, 16))
+    );
+}
+
+// Preserve the originating backend error for the first uncanceled
+// request. Clone any typed refusal for the other active lanes.
+fn embedded_lane_errors(
+    error: CoreError,
+    flags: &[crate::decode::CancelFlag],
+) -> impl Iterator<Item = CoreError> + '_ {
+    let copy = clone_core_error(&error);
+    let mut original = Some(error);
+    flags.iter().map(move |flag| {
+        if flag.is_cancelled() {
+            CoreError::Canceled
+        } else {
+            original.take().unwrap_or_else(|| clone_core_error(&copy))
+        }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn glimmer_batch_preserves_all_and_mixed_lane_cancellation() {
+    let flags = [
+        crate::decode::CancelFlag::new(),
+        crate::decode::CancelFlag::new(),
+        crate::decode::CancelFlag::new(),
+    ];
+    flags[0].cancel();
+    let failure = CoreError::Unsupported("source changed".into());
+    let mixed = embedded_lane_errors(failure, &flags).collect::<Vec<_>>();
+    assert!(matches!(
+        mixed.as_slice(),
+        [
+            CoreError::Canceled,
+            CoreError::Unsupported(_),
+            CoreError::Unsupported(_)
+        ]
+    ));
+    flags[1].cancel();
+    flags[2].cancel();
+    assert!(
+        embedded_lane_errors(to_core(crate::Error::Canceled), &flags)
+            .all(|e| matches!(e, CoreError::Canceled))
+    );
+}
+
 pub(super) struct PreparedQwen35Slot {
     orig_index: usize,
     opens_thinking: bool,
@@ -4312,8 +4382,14 @@ impl LlamaProvider {
                         .map(|c| (c.admitted_prompt, c.max_new_tokens, c.has_media))
                         .collect();
                     trial.push((cand.admitted_prompt, cand.max_new_tokens, cand.has_media));
-                    let trial_mp = trial.iter().map(|&(p, _, _)| p).max().unwrap_or(0);
-                    let trial_gen = trial.iter().map(|&(_, g, _)| g).max().unwrap_or(0);
+                    let padded_cap = if cand.glimmer.is_some() {
+                        max_context
+                    } else {
+                        0
+                    };
+                    let Some((trial_mp, trial_gen)) = padded_dimensions(&trial, padded_cap) else {
+                        continue;
+                    };
                     let trial_vis_ws = out
                         .iter()
                         .map(|c| c.vision_ws)
@@ -4544,13 +4620,13 @@ impl LlamaProvider {
                     .iter()
                     .map(|slot| reqs[slot.orig_index].progress.clone()),
             );
-            let (outcome, spec_stats) = if run_with_assistant {
+            let decoded = if run_with_assistant {
                 let asst = &self
                     .gemma4_assistant
                     .as_ref()
                     .expect("admitted assistant")
                     .model;
-                match crate::decode::generate_gemma4_speculative_batch(
+                crate::decode::generate_gemma4_speculative_batch(
                     model,
                     asst,
                     &batch,
@@ -4563,25 +4639,15 @@ impl LlamaProvider {
                                 .push(id as u32, step, &halts[b], &mut |e| on_event(index, e));
                         }
                     },
-                ) {
-                    Ok(spec_out) => (
+                )
+                .map(|spec_out| {
+                    (
                         spec_out.batched,
                         Some((spec_out.speculative, spec_out.draft_depth)),
-                    ),
-                    Err(error) => {
-                        let message = error.to_string();
-                        let mut error = Some(to_core(error));
-                        for slot in &admitted {
-                            let err = error
-                                .take()
-                                .unwrap_or_else(|| CoreError::Msg(message.clone()));
-                            results.push((slot.orig_index, Err(err)));
-                        }
-                        continue;
-                    }
-                }
+                    )
+                })
             } else {
-                match crate::decode::batch::generate_controlled_batch(
+                crate::decode::batch::generate_controlled_batch(
                     model,
                     &batch,
                     &cancels,
@@ -4594,19 +4660,17 @@ impl LlamaProvider {
                         }
                     },
                     &mut controls,
-                ) {
-                    Ok(outcome) => (outcome, None),
-                    Err(error) => {
-                        let message = error.to_string();
-                        let mut error = Some(to_core(error));
-                        for slot in &admitted {
-                            let err = error
-                                .take()
-                                .unwrap_or_else(|| CoreError::Msg(message.clone()));
-                            results.push((slot.orig_index, Err(err)));
-                        }
-                        continue;
+                )
+                .map(|outcome| (outcome, None))
+            };
+            let (outcome, spec_stats) = match decoded {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let errors = embedded_lane_errors(to_core(error), &cancels);
+                    for (slot, err) in admitted.iter().zip(errors) {
+                        results.push((slot.orig_index, Err(err)));
                     }
+                    continue;
                 }
             };
             let _ = sync_device(self.model.device());

@@ -1966,6 +1966,15 @@ impl CausalLm {
         self.stack.is_sequential()
     }
 
+    pub(crate) fn bind_streamed_seals(&mut self, seals: &[core_llm::SourceSeal]) -> Result<()> {
+        let Stack::Sequential(stack) = &mut self.stack else {
+            return Err(Error::Config(
+                "source pins require a sequential stack".into(),
+            ));
+        };
+        stack.shard_plan.bind_seals(seals)
+    }
+
     /// Active layer-streaming window size for a sequential decoder, or `None` when not sequential.
     pub fn stream_window_size(&self) -> Option<usize> {
         match &self.stack {

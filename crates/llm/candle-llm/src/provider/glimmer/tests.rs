@@ -11,6 +11,33 @@ fn config() -> ModelConfig {
 }
 
 #[test]
+fn glimmer_streamed_window_is_admitted_once_per_wave() {
+    for lanes in [1, 4] {
+        let old = wave_bytes(1000, lanes, 1200, None).unwrap();
+        let required = wave_bytes(1000, lanes, 1200, Some(1)).unwrap();
+        assert_eq!(required - old, 967_888_896 + 5 * 4 * 6656);
+        assert_eq!(
+            wave_bytes(1000, lanes, 1200, Some(2)),
+            Some(required + (required - old))
+        );
+        let admit = |available| {
+            core_llm::admit_request_memory_with_geometry(
+                16,
+                8,
+                g::MAX_POSITION_EMBEDDINGS,
+                required,
+                available,
+            )
+        };
+        assert!(matches!(
+            admit(required - 1),
+            Err(CoreError::RequestResourceExhausted(_))
+        ));
+        assert!(admit(required).is_ok());
+    }
+}
+
+#[test]
 fn glimmer_keeps_drafts_within_context_and_local_block() {
     let lookup = |drafts| DecodeRoute::Engine {
         proposer: ProposerKind::PromptLookup,
@@ -114,6 +141,7 @@ fn glimmer_strict_headers_and_sequential_staging_use_the_same_tensor_set() {
         offset += bytes;
     }
     assert_eq!(offset, 59_553_253_376);
+    assert_eq!(LAYER_BYTES as u64, layer);
     assert_eq!(offset, vision + trunk + 52 * layer);
     let mut header = Value::Object(header);
     write_header("model.safetensors", &header);
@@ -263,6 +291,185 @@ fn request(case: &Case) -> TextLlmRequest {
     req
 }
 
+fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
+    let mut req = request(case);
+    req.capture_policy_trace = true;
+    req.prefix_checkpoints = Some(core_llm::PrefixCheckpointPolicy::off());
+    req.sampling = core_llm::Sampling {
+        temperature: 0.9,
+        top_k: 8,
+        top_p: 1.0,
+        ..Default::default()
+    };
+    provider.clear_prefix_cache();
+    let out = provider.generate(&req, &mut |_| {}).unwrap();
+    let trace = out.policy_trace.unwrap();
+    assert_eq!(trace.prompt_token_ids, case.input_ids);
+    assert_eq!(
+        trace.sampling_support,
+        core_llm::SamplingSupport::from_sampling(&req.sampling, None)
+    );
+    assert_eq!(
+        trace.sampled_token_ids.len(),
+        trace.processed_logprobs.len()
+    );
+    assert!(trace.processed_logprobs.iter().any(|&lp| lp < 0.));
+    assert!(trace
+        .sampled_token_ids
+        .last()
+        .is_some_and(|id| g::EOS_IDS.contains(id)));
+    // Independently teacher-force every observed ID, including the stop,
+    // then reconstruct ln P(id) in f64 using the contract's reference scorer.
+    let Decoder::Causal(model) = &provider.model else {
+        unreachable!()
+    };
+    let mut history = case
+        .input_ids
+        .iter()
+        .map(|&id| id as i32)
+        .collect::<Vec<_>>();
+    let mut cache = model
+        .new_static_cache(history.len() + req.max_new_tokens as usize)
+        .unwrap();
+    for (i, (&id, &lp)) in trace
+        .sampled_token_ids
+        .iter()
+        .zip(&trace.processed_logprobs)
+        .enumerate()
+    {
+        let step = if i == 0 {
+            StepRequest::last(&history).as_prefill()
+        } else {
+            StepRequest::last(&history[history.len() - 1..])
+        };
+        let row = model.forward_step(&mut cache, step).unwrap().logits;
+        let expected = core_llm::training::processed_token_logprob_f64(
+            &sequence_logits::values(&row).unwrap(),
+            id,
+            &history,
+            &req.sampling,
+            case.input_ids.len(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(lp, expected as f32, "processed logprob at draw {i}");
+        history.push(id as i32);
+    }
+    println!(
+        "Glimmer sampled {} draws with seed 7, temperature 0.9, top-k 8, all logprobs verified",
+        trace.sampled_token_ids.len()
+    );
+}
+
+fn check_tool_generation(provider: &LlamaProvider, case: &Case) {
+    // Remove the fixture's recorded answer and tool result. The normal
+    // provider must generate the call from the actual user request.
+    let mut single = request(case);
+    let expected = single.messages[1].tool_calls.clone();
+    assert_eq!(expected.len(), 1);
+    single.messages.truncate(1);
+    let called = provider.generate(&single, &mut |_| {}).unwrap();
+    assert_eq!(called.finish_reason, Some(CoreFinish::Stop));
+    assert_eq!(called.tool_calls, expected);
+
+    // Continue the generated turn with the fixture result, then ask for
+    // two new IDs so replay of the example cannot satisfy this assertion.
+    let mut parallel = request(case);
+    let result = parallel.messages.pop().unwrap();
+    parallel.messages.truncate(1);
+    parallel.messages.extend(called.assistant_messages);
+    parallel.messages.push(result);
+    let answered = provider.generate(&parallel, &mut |_| {}).unwrap();
+    assert_eq!(answered.finish_reason, Some(CoreFinish::Stop));
+    assert!(answered.text.contains("42"));
+    parallel.messages.extend(answered.assistant_messages);
+    parallel.messages.push(Message::user("Now look up records 8 and 9. First send a brief progress update to commentary. Then make both lookup calls in parallel, one per record, before waiting for any results."));
+    parallel.messages.insert(0, Message::system("For each lookup task, always send a short update to the commentary recipient before calling lookup. Use one separate tool call for each requested integer id."));
+    let mut updates = String::new();
+    let out = provider
+        .generate(&parallel, &mut |event| {
+            if let CoreEvent::Token {
+                channel: Channel::Commentary,
+                text,
+                ..
+            } = event
+            {
+                updates.push_str(&text);
+            }
+        })
+        .unwrap();
+    assert_eq!(out.finish_reason, Some(CoreFinish::Stop));
+    assert!(!updates.trim().is_empty());
+    assert_eq!(out.commentary.as_deref(), Some(updates.as_str()));
+    let update = out
+        .assistant_messages
+        .iter()
+        .position(|m| m.role == core_llm::Role::Commentary)
+        .unwrap();
+    let first = out
+        .assistant_messages
+        .iter()
+        .position(|m| !m.tool_calls.is_empty())
+        .unwrap();
+    assert!(update < first);
+    let mut ids = out
+        .tool_calls
+        .iter()
+        .map(|call| {
+            assert_eq!(call.name, "lookup");
+            assert_eq!(call.arguments.len(), 1);
+            call.arguments["id"].as_u64().unwrap()
+        })
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, [8, 9]);
+    println!(
+        "Glimmer generated lookup(7) and two parallel calls {ids:?} with {} bytes of commentary",
+        updates.len()
+    );
+}
+
+fn check_active_cancel(provider: &LlamaProvider, case: &Case) {
+    let mut req = request(case);
+    req.messages = vec![Message::user(
+        "Write the names of the numbers from one to one hundred, one per line.",
+    )];
+    let mut emitted = 0;
+    let result = provider.generate_with_execution_report(&req, &mut |event| {
+        if matches!(event, CoreEvent::Token { .. }) {
+            emitted += 1;
+            req.cancel.cancel();
+        }
+    });
+    assert_eq!(emitted, 1);
+    assert!(matches!(result, Err(CoreError::Canceled)));
+
+    for all in [false, true] {
+        let reqs = [request(case), request(case)];
+        let mut active = false;
+        let outputs = provider.generate_batch(&reqs, &mut |i, event| {
+            if i == 0 && matches!(event, CoreEvent::Token { .. }) {
+                active = true;
+                reqs[0].cancel.cancel();
+                if all {
+                    reqs[1].cancel.cancel();
+                }
+            }
+        });
+        assert!(active);
+        assert!(matches!(outputs[0], Err(CoreError::Canceled)));
+        if all {
+            assert!(matches!(outputs[1], Err(CoreError::Canceled)));
+        } else {
+            let survivor = outputs[1].as_ref().unwrap();
+            assert_eq!(survivor.decode.as_ref().unwrap().path, "batched");
+            assert_eq!(survivor.finish_reason, Some(CoreFinish::Stop));
+            assert!(!survivor.text.trim().is_empty());
+        }
+    }
+    println!("Glimmer canceled active single, mixed and full batch requests");
+}
+
 fn check_generation(provider: &LlamaProvider, reference: &Reference) {
     let short = reference.case("short").unwrap();
     let image = reference.case("image").unwrap();
@@ -362,6 +569,9 @@ fn check_generation(provider: &LlamaProvider, reference: &Reference) {
     }
     let repeated = provider.generate(&request(image), &mut |_| {}).unwrap();
     assert!(repeated.decode.unwrap().prefix_hit_tokens > 0);
+    check_sampled_trace(provider, short);
+    check_tool_generation(provider, reference.case("tool").unwrap());
+    check_active_cancel(provider, short);
     let reqs = [
         request(short),
         request(reference.case("schema").unwrap()),

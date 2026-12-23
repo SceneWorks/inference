@@ -15,6 +15,101 @@ pub struct SequenceInputs {
     pub image_features: Vec<f32>,
 }
 
+/// Unlike generation, inspection returns all frame-pair patches and projected
+/// rows in host FP32. Preallocate exactly once so growth cannot double the
+/// retained buffers while copying the next pair.
+fn glimmer_host_buffers(
+    prompt: &core_llm::glimmer::Prompt<'_>,
+    available: u64,
+) -> CoreResult<(usize, usize)> {
+    use core_llm::glimmer as g;
+    let overflow = || CoreError::InvalidRequest("Glimmer host inspection size overflow".into());
+    let mut patches = 0usize;
+    let mut features = 0usize;
+    let mut pair = 0usize;
+    for m in &prompt.media {
+        let n = m
+            .grid
+            .height
+            .checked_mul(m.grid.width)
+            .ok_or_else(overflow)?;
+        let pixel_rows = n.checked_mul(g::PATCH_FEATURES).ok_or_else(overflow)?;
+        let projected = m
+            .tokens
+            .len()
+            .checked_mul(g::HIDDEN_SIZE)
+            .ok_or_else(overflow)?;
+        patches = patches.checked_add(pixel_rows).ok_or_else(overflow)?;
+        features = features.checked_add(projected).ok_or_else(overflow)?;
+        // Lanczos creates horizontal and vertical FP32 RGB planes for one
+        // frame at a time beside the pair's patch rows.
+        let height = m.frames[0].height.max(m.frames[1].height) as usize;
+        let horizontal = height
+            .checked_mul(m.grid.width)
+            .and_then(|n| n.checked_mul(g::PATCH_SIZE * 3))
+            .ok_or_else(overflow)?;
+        pair = pair
+            .max(
+                pixel_rows
+                    .checked_add(pixel_rows / 2)
+                    .and_then(|n| n.checked_add(horizontal))
+                    .ok_or_else(overflow)?,
+            )
+            .max(projected);
+    }
+    // Three position axes, returned IDs, one logits transfer and a bounded
+    // host causal-mask tile beside the retained output.
+    let tokens = prompt.ids.len();
+    let required = patches
+        .checked_add(features)
+        .and_then(|n| n.checked_add(pair))
+        .and_then(|n| n.checked_add(tokens.checked_mul(4)?))
+        .and_then(|n| n.checked_add(16 * g::VOCAB_SIZE))
+        .and_then(|n| n.checked_add(tokens.checked_mul(16)?.min(32 << 20)))
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(overflow)?;
+    core_llm::admit_request_memory_with_geometry(
+        tokens,
+        0,
+        g::MAX_POSITION_EMBEDDINGS,
+        required as u64,
+        available,
+    )?;
+    Ok((patches, features))
+}
+
+#[cfg(test)]
+#[test]
+fn glimmer_inspection_prices_all_video_outputs_before_allocation() {
+    use core_llm::glimmer as g;
+    let img = core_llm::ImageRef::new(896, 896, vec![0; 896 * 896 * 3]).unwrap();
+    let grid = g::Grid::new(896, 896, true).unwrap();
+    let pairs = g::MAX_VIDEO_FRAMES / 2;
+    let n = grid.tokens();
+    let prompt = g::Prompt {
+        ids: vec![g::VIDEO_TOKEN_ID; pairs * n],
+        media: (0..pairs)
+            .map(|i| g::Media {
+                frames: [&img, &img],
+                grid,
+                tokens: i * n..(i + 1) * n,
+            })
+            .collect(),
+    };
+    let expected = (pairs * 4096 * g::PATCH_FEATURES, pairs * n * g::HIDDEN_SIZE);
+    let retained = (expected.0 + expected.1) as u64 * 4;
+    assert!(retained > (7 << 30));
+    let Err(CoreError::RequestResourceExhausted(e)) = glimmer_host_buffers(&prompt, retained)
+    else {
+        panic!("inspection needs both retained outputs and workspace");
+    };
+    assert!(glimmer_host_buffers(&prompt, e.required_bytes - 1).is_err());
+    assert_eq!(
+        glimmer_host_buffers(&prompt, e.required_bytes).unwrap(),
+        expected
+    );
+}
+
 impl LlamaProvider {
     /// Run `req`'s prompt followed by `continuation` through the decoder in one uncached call and
     /// hand `on_row` each position's logits. Given another implementation's tokens as the
@@ -149,16 +244,22 @@ impl LlamaProvider {
             }
             p.ids.extend_from_slice(continuation);
             self.admit_glimmer_inspection(model, &p, req)?;
+            let (patches, features) =
+                glimmer_host_buffers(&p, request_available_memory(&Device::Cpu)?)?;
             let row = self.glimmer_embeds(model, &p, req)?;
-            let mut pixels = Vec::new();
-            let mut image_features = Vec::new();
+            crate::decode::cancel::check_canceled().map_err(to_core)?;
+            let mut pixels = Vec::with_capacity(patches);
+            let mut image_features = Vec::with_capacity(features);
             for media in &p.media {
+                crate::decode::cancel::check_canceled().map_err(to_core)?;
                 pixels.extend(media.patches()?.values);
+                crate::decode::cancel::check_canceled().map_err(to_core)?;
                 image_features.extend(values(
                     &row.narrow(0, media.tokens.start, media.tokens.len())
                         .map_err(|e| to_core(e.into()))?,
                 )?);
             }
+            crate::decode::cancel::check_canceled().map_err(to_core)?;
             let mut cache = model.new_static_cache(p.ids.len()).map_err(to_core)?;
             for start in (0..p.ids.len()).step_by(16) {
                 crate::decode::cancel::check_canceled().map_err(to_core)?;

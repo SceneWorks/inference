@@ -4295,8 +4295,13 @@ impl LlamaProvider {
                 .cloned()
                 .or_else(|| cfg.quantization.map(ProjectionFormat::from));
             let m = if let Some(source) = stream_source.clone() {
-                CausalLm::from_source_sequential(&weights, source, "", cfg, format.as_ref(), 1)
-                    .map_err(to_core)?
+                let mut model =
+                    CausalLm::from_source_sequential(&weights, source, "", cfg, format.as_ref(), 1)
+                        .map_err(to_core)?;
+                if let Some(base) = &glimmer_base {
+                    model.bind_streamed_seals(base.seals()).map_err(to_core)?;
+                }
+                model
             } else {
                 CausalLm::from_weights_format_consuming(&mut weights, "", cfg, format.as_ref())
                     .map_err(to_core)?
