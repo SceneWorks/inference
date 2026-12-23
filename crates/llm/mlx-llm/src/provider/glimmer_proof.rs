@@ -211,13 +211,22 @@ fn generate(provider: &LlamaProvider, req: &TextLlmRequest) -> TextLlmOutput {
             provider.observed_policy_identity(None, None).as_ref(),
             Some(identity)
         );
-        let turn = trace
-            .to_rollout_turn(0, 0, "glimmer-mlx-bf16", Vec::new(), Some(identity))
+        let turn = trace.to_rollout_turn(0, 0, "glimmer-mlx-bf16", Vec::new(), Some(identity));
+        if req.has_image() || req.has_video() {
+            assert!(turn
+                .unwrap_err()
+                .to_string()
+                .contains("unbound Glimmer media"));
+        } else {
+            let turn = turn.unwrap();
+            assert_eq!(turn.sampled_token_ids, trace.sampled_token_ids);
+            assert_eq!(turn.processed_logprobs, trace.processed_logprobs);
+            assert_eq!(turn.action_mask, trace.action_mask);
+        }
+        let prompt = g::Chat::for_request(req)
+            .unwrap()
+            .encode(req, &provider.tokenizer)
             .unwrap();
-        assert_eq!(turn.sampled_token_ids, trace.sampled_token_ids);
-        assert_eq!(turn.processed_logprobs, trace.processed_logprobs);
-        assert_eq!(turn.action_mask, trace.action_mask);
-        let prompt = g::Chat::new().encode(req, &provider.tokenizer).unwrap();
         let drawn = trace.sampled_token_ids.len();
         assert_eq!(trace.prompt_token_ids, prompt.ids);
         assert_eq!(
@@ -255,18 +264,128 @@ fn generate(provider: &LlamaProvider, req: &TextLlmRequest) -> TextLlmOutput {
     out
 }
 
-fn serving(provider: &LlamaProvider, reference: &Reference) {
+/// Replay the exact prompt under another wall clock. Recompute processed
+/// support from the independent scoring pass and the history before each
+/// draw, including hidden reasoning, all framing tokens and the final EOS.
+fn verify_scoring(
+    provider: &LlamaProvider,
+    req: &TextLlmRequest,
+    output: &TextLlmOutput,
+    case: &Case,
+) {
+    let trace = output.policy_trace.as_ref().unwrap();
+    assert_eq!(trace.prompt_token_ids, case.input_ids);
+    let mut replay = req.clone();
+    replay.policy_trace_context = Some(core_llm::PolicyTraceContext {
+        template: Some(trace.policy_identity.as_ref().unwrap().template.clone()),
+        ..Default::default()
+    });
+    let mut mask = req
+        .constraint
+        .as_ref()
+        .map(|_| g::Mask::new(&provider.tokenizer, &replay, provider.constraint_table()));
+    let mut history = trace
+        .prompt_token_ids
+        .iter()
+        .map(|&id| id as i32)
+        .collect::<Vec<_>>();
+    let prompt_len = history.len();
+    let mut rows = 0usize;
+    let mut max_error = 0.0f64;
+    let mut nonzero = 0;
+    let scored = core_llm::template::with_template_clock(0, || {
+        provider
+            .sequence_logits(&replay, &trace.sampled_token_ids, &mut |raw| {
+                rows += 1;
+                let Some(step) = rows.checked_sub(prompt_len) else {
+                    return;
+                };
+                let Some(&token) = trace.sampled_token_ids.get(step) else {
+                    return;
+                };
+                let allowed = mask.as_mut().map(|m| m.allowed() as &[bool]);
+                if let Some(bits) = allowed {
+                    assert_eq!(bits.get(token as usize), Some(&true));
+                }
+                let reference = core_llm::processed_token_logprob_f64(
+                    raw,
+                    token,
+                    &history,
+                    &req.sampling,
+                    prompt_len,
+                    allowed,
+                )
+                .unwrap();
+                let error = (f64::from(trace.processed_logprobs[step]) - reference).abs();
+                // The same f64 host reference bound as primitives::sampler's
+                // filtered, penalized and masked sampling regression.
+                assert!(error < 1e-5, "step {step} token {token} error {error}");
+                max_error = max_error.max(error);
+                nonzero += usize::from(reference < 0.);
+                if let Some(m) = &mut mask {
+                    m.accept(token as i32);
+                }
+                history.push(token as i32);
+            })
+            .unwrap()
+    });
+    assert_eq!(rows, prompt_len + trace.sampled_token_ids.len());
+    assert_eq!(scored.ids, history);
+    for axis in scored.positions {
+        assert!(axis.into_iter().eq(0..rows as i32));
+    }
+    if req.sampling.temperature > 0. {
+        assert!(nonzero > 0 && trace.processed_logprobs.iter().any(|&p| p < 0.));
+    }
+    case.verify_projection(&scored.image_features).unwrap();
+    let prompt = g::Chat::for_request(req)
+        .unwrap()
+        .encode(req, &provider.tokenizer)
+        .unwrap();
+    let pixels = prompt
+        .media
+        .iter()
+        .flat_map(|item| item.patches().unwrap().values);
+    assert!(scored.pixels.into_iter().eq(pixels));
+    println!("{} scored {rows} rows, {nonzero} nonzero log probabilities, maximum absolute error {max_error}", case.name);
+}
+
+fn serving(provider: LlamaProvider, reference: &Reference) {
     let mut req = request(reference, "short");
-    let answer = generate(provider, &req);
+    let answer = generate(&provider, &req);
     assert!(answer.text.contains("OK"));
     req.messages.extend(answer.assistant_messages);
     req.messages.push(Message::user("Repeat the answer."));
-    let next = generate(provider, &req);
+    let next = generate(&provider, &req);
     assert!(next.decode.as_ref().unwrap().prefix_hit_tokens > 0);
     assert!(!next.text.trim().is_empty());
+    // Compare cold generation to a cold scoring pass after exercising warm reuse.
+    let provider = &provider.with_prefix_budget(0);
     let mut schema = request(reference, "schema");
     schema.capture_policy_trace = true;
+    schema.sampling = Sampling {
+        temperature: 0.75,
+        top_k: 8,
+        top_p: 1.,
+        presence_penalty: 0.25,
+        presence_penalty_generated_only: true,
+        repetition_penalty: 1.05,
+        repetition_context: 64,
+    };
     let output = generate(provider, &schema);
+    verify_scoring(
+        provider,
+        &schema,
+        &output,
+        reference.case("schema").unwrap(),
+    );
+    for name in ["image", "video"] {
+        let mut req = request(reference, name);
+        req.capture_policy_trace = true;
+        let response = generate(provider, &req);
+        assert!(!response.text.trim().is_empty());
+        verify_scoring(provider, &req, &response, reference.case(name).unwrap());
+    }
     let result: serde_json::Value = serde_json::from_str(&output.text).unwrap();
     assert_eq!(result["value"], "OK");
     let mut tool = request(reference, "tool");
@@ -327,6 +446,18 @@ fn serving(provider: &LlamaProvider, reference: &Reference) {
         provider.generate(&oversized, &mut |_| panic!("oversized request emitted a token")),
         Err(CoreError::InvalidRequest(reason)) if reason.contains("exceeds context window")
     ));
+    let interrupted = request(reference, "short");
+    let mut emitted = false;
+    let partial = provider
+        .generate(&interrupted, &mut |event| {
+            if matches!(event, CoreEvent::Token { .. }) {
+                emitted = true;
+                interrupted.cancel.cancel();
+            }
+        })
+        .unwrap();
+    assert!(emitted);
+    assert_eq!(partial.finish_reason, Some(CoreFinish::Cancelled));
     let cancelled = request(reference, "short");
     cancelled.cancel.cancel();
     assert!(matches!(
@@ -379,7 +510,7 @@ fn bf16_native_reference_and_generation() {
             let prompt = g::Chat::new().encode(&req, &provider.tokenizer).unwrap();
             compare(model, runtime, case, prompt);
         }
-        serving(&provider, &reference);
+        serving(provider, &reference);
     });
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
