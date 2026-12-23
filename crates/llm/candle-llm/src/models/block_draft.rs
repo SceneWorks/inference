@@ -568,9 +568,24 @@ impl DraftLayer {
                 witness::draft_operand(key, &valid);
             }
         }
-        let attn = dflash_block_attention(&q, ctx_k, ctx_v, &k, &v, state, spec)?
-            .transpose(1, 2)?
-            .reshape((1, t, nq * hd))?;
+        let ring = || {
+            dflash_block_attention(&q, ctx_k, ctx_v, &k, &v, state, spec)?
+                .transpose(1, 2)?
+                .reshape((1, t, nq * hd))
+        };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let attn = if witness::draft_arithmetic(witness::DraftArithmetic::Attention) {
+            assert_eq!(
+                cfg.verifier_family,
+                Some(core_llm::BlockDraftFamily::Glimmer)
+            );
+            witness::count_draft_arithmetic();
+            draft_attention_f32_control(&q, ctx_k, ctx_v, &k, &v, state, spec)?
+        } else {
+            ring()?
+        };
+        #[cfg(not(all(test, feature = "model-inference-proof")))]
+        let attn = ring()?;
         #[cfg(test)]
         witness::draft_operand("attention", &attn);
         let output = self.o_proj.forward(&attn)?;
@@ -608,6 +623,112 @@ impl DraftLayer {
         self.down_proj
             .forward(&(gate * self.up_proj.forward(normed)?)?)
     }
+}
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+fn draft_attention_control_layout(
+    total: usize,
+    cap: usize,
+    rows: usize,
+) -> (usize, usize, Vec<f32>) {
+    assert!((1..=16).contains(&rows) && (1..=2048).contains(&cap));
+    let filled = total.min(cap);
+    let oldest = if total > cap { total % cap } else { 0 };
+    let width = filled + rows;
+    let mask = (0..rows)
+        .flat_map(|i| {
+            let lo = (filled + i + 1).saturating_sub(2048);
+            (0..width).map(move |j| if j < lo { f32::NEG_INFINITY } else { 0.0 })
+        })
+        .collect();
+    (filled, oldest, mask)
+}
+
+#[cfg(all(test, feature = "model-inference-proof"))]
+#[test]
+fn draft_arithmetic_window_geometry() {
+    for (total, cap, rows, expected_oldest) in [
+        (11, 2047, 16, 0),
+        (37, 2047, 5, 0),
+        (2047, 2047, 16, 0),
+        (2060, 2047, 16, 13),
+    ] {
+        let (filled, oldest, mask) = draft_attention_control_layout(total, cap, rows);
+        assert_eq!(filled, total.min(cap));
+        assert_eq!(oldest, expected_oldest);
+        let width = filled + rows;
+        assert_eq!(mask.len(), rows * width);
+        for (i, row) in mask.chunks_exact(width).enumerate() {
+            // Every block row is visible. Context visibility is the frozen
+            // absolute position difference, independently of ring wrapping.
+            assert!(row[filled..].iter().all(|&value| value == 0.));
+            for (j, value) in row[..filled].iter().enumerate() {
+                let age = total + i - (total - filled + j);
+                assert_eq!(*value, if age < 2048 { 0.0 } else { f32::NEG_INFINITY });
+            }
+        }
+    }
+}
+
+/// Same official noncausal visibility and chronological ring rows, explicit
+/// F32 QK / softmax / PV, then one BF16 round. The frozen teacher places
+/// query positions before GQA groups in its batched matrix products.
+#[cfg(all(test, feature = "model-inference-proof"))]
+fn draft_attention_f32_control(
+    q: &Tensor,
+    ck: &Tensor,
+    cv: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    state: &Tensor,
+    spec: DFlashAttnSpec,
+) -> Result<Tensor> {
+    let (b, heads, t, hd) = q.dims4()?;
+    let (_, kv, cap, _) = ck.dims4()?;
+    assert_eq!((b, heads, kv, hd), (1, 32, 8, 128));
+    assert_eq!(spec.window, Some(2048));
+    assert!(!spec.causal);
+    let total = state.to_vec1::<u32>()?[0] as usize;
+    let (filled, oldest, mask) = draft_attention_control_layout(total, cap, t);
+    let chronological = |ring: &Tensor, block: &Tensor| -> Result<Tensor> {
+        if filled == 0 {
+            return Ok(block.clone());
+        }
+        let left = filled.min(cap - oldest);
+        let a = ring.narrow(2, oldest, left)?;
+        if left == filled {
+            Ok(Tensor::cat(&[&a, block], 2)?)
+        } else {
+            let tail = ring.narrow(2, 0, filled - left)?;
+            Ok(Tensor::cat(&[&a, &tail, block], 2)?)
+        }
+    };
+    let keys = chronological(ck, k)?.squeeze(0)?.to_dtype(DType::F32)?;
+    let values = chronological(cv, v)?.squeeze(0)?.to_dtype(DType::F32)?;
+    let groups = heads / kv;
+    let query = q
+        .transpose(1, 2)?
+        .contiguous()?
+        .reshape((t, kv, groups, hd))?
+        .transpose(0, 1)?
+        .contiguous()?
+        .reshape((kv, t * groups, hd))?
+        .to_dtype(DType::F32)?;
+    let width = filled + t;
+    let scores = (query.matmul(&keys.transpose(1, 2)?)? * f64::from(spec.scale))?
+        .reshape((kv, t, groups, width))?;
+    let mask = Tensor::from_vec(mask, (1, t, 1, width), q.device())?;
+    let scores = scores
+        .broadcast_add(&mask)?
+        .reshape((kv, t * groups, width))?;
+    let probs = candle_nn::ops::softmax_last_dim(&scores)?;
+    Ok(probs
+        .matmul(&values)?
+        .reshape((kv, t, groups, hd))?
+        .transpose(0, 1)?
+        .contiguous()?
+        .reshape((1, t, heads * hd))?
+        .to_dtype(DType::BF16)?)
 }
 
 /// Static circular ring context storage for CUDA / graph-captured DFlash2 execution.
@@ -1959,10 +2080,24 @@ impl DynamicConv {
     /// `prepare`: the first-stage convolution of `hidden` and the second stage's taps.
     fn prepare(&self, hidden: &Tensor, taps: usize, group_size: usize) -> Result<(Tensor, Tensor)> {
         let (_, t, h) = hidden.dims3()?;
-        let dynamic =
-            self.kernel_projection
-                .forward(hidden)?
-                .reshape((1, t, 2, taps, h / group_size))?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let projected = if witness::draft_arithmetic(witness::DraftArithmetic::Dense) {
+            let Projection::Dense(linear) = &self.kernel_projection else {
+                panic!("expected official dense BF16 dynamic projection")
+            };
+            assert_eq!(
+                (hidden.dtype(), linear.weight().dtype()),
+                (DType::BF16, DType::BF16)
+            );
+            assert!(linear.bias().is_none());
+            witness::count_draft_arithmetic();
+            mm(&f32(hidden)?, &f32(linear.weight())?)?.to_dtype(DType::BF16)?
+        } else {
+            self.kernel_projection.forward(hidden)?
+        };
+        #[cfg(not(all(test, feature = "model-inference-proof")))]
+        let projected = self.kernel_projection.forward(hidden)?;
+        let dynamic = projected.reshape((1, t, 2, taps, h / group_size))?;
         #[cfg(test)]
         witness::draft_operand("dynamic", &dynamic);
         if taps == 2 && matches!(hidden.dtype(), DType::F32 | DType::BF16) {

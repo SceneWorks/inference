@@ -268,6 +268,14 @@ impl Nvfp4Weight {
         cuda_impl::launch(self, x, plan)
     }
 
+    /// Proof-only exact-affine, full-K F32 accumulation control. Storage
+    /// remains packed, with at most 256 widened output rows live at once.
+    #[cfg(all(feature = "cuda", feature = "model-inference-proof"))]
+    pub fn draft_w4a16_f32_control(&self, x: &Tensor) -> Result<Tensor, Nvfp4GemvError> {
+        let plan = check_w4a16(x, self.shape(), self.device())?;
+        cuda_impl::draft_f32_control(self, x, plan)
+    }
+
     /// Gather U32 token IDs, preserving the leading shape. A raw tensor
     /// carries no range proof. Synchronize one status word per gather so
     /// a bad token fails this call and a subsequent request can retry.
@@ -397,6 +405,73 @@ mod cuda_impl {
             BackpropOp::none(),
             false,
         ))
+    }
+
+    #[cfg(feature = "model-inference-proof")]
+    pub(super) fn draft_f32_control(
+        weight: &Nvfp4Weight,
+        x: &Tensor,
+        plan: Nvfp4GemvPlan,
+    ) -> Result<Tensor, Nvfp4GemvError> {
+        use candle_core::DType;
+        if plan.rows > 2047 || plan.k > 33280 || plan.n > 19968 || weight.bias().is_some() {
+            return Err(Nvfp4GemvError::Candle(candle_core::Error::Msg(
+                "outside the bounded Glimmer draft control".into(),
+            )));
+        }
+        let Device::Cuda(dev) = weight.device() else {
+            return Err(Nvfp4GemvRefusal::NotCuda.into());
+        };
+        let staged = weight.staged();
+        let (_, cp) = staged.shape_padded();
+        let atoms = (cp / NVFP4_BLOCK).div_ceil(SF_ATOM_COLS);
+        let func = NVFP4_GEMV_SRC
+            .compiled(dev)?
+            .function("modelopt_nvfp4_draft_decode_tile_f32")?;
+        let stream = dev.cuda_stream();
+        let flat = x.reshape((plan.rows, plan.k))?.to_dtype(DType::F32)?;
+        let out = Tensor::zeros((plan.rows, plan.n), DType::BF16, x.device())?;
+        for start in (0..plan.n).step_by(256) {
+            let rows = (plan.n - start).min(256);
+            let count = rows * plan.k;
+            let cfg = LaunchConfig {
+                grid_dim: (count.div_ceil(256) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut decoded = unsafe { dev.alloc::<f32>(count) }?;
+            {
+                let (start, rows, k, cp, atoms) = (
+                    start as u32,
+                    rows as u32,
+                    plan.k as u32,
+                    cp as u32,
+                    atoms as u32,
+                );
+                let mut b = stream.launch_builder(&func);
+                b.arg(staged.packed_slice())
+                    .arg(staged.scales_slice())
+                    .arg(&mut decoded)
+                    .arg(&start)
+                    .arg(&rows)
+                    .arg(&k)
+                    .arg(&cp)
+                    .arg(&atoms);
+                unsafe { b.launch(cfg) }.map_err(drv)?;
+            }
+            let decoded = Tensor::from_storage(
+                Storage::Cuda(CudaStorage::wrap_cuda_slice(decoded, dev.clone())),
+                Shape::from((rows, plan.k)),
+                BackpropOp::none(),
+                false,
+            );
+            let dot = flat.matmul(&decoded.t()?)?;
+            let rounded = (dot * f64::from(staged.global_scale()))?.to_dtype(DType::BF16)?;
+            out.slice_set(&rounded, 1, start)?;
+        }
+        let mut shape = x.dims().to_vec();
+        *shape.last_mut().expect("checked width") = plan.n;
+        Ok(out.reshape(shape)?)
     }
 
     pub(super) fn launch(

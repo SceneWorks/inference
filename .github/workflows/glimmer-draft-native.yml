@@ -29,6 +29,7 @@ jobs:
       nvfp4_components: ${{ steps.plan.outputs.nvfp4_components }}
       nvfp4_body_components: ${{ steps.plan.outputs.nvfp4_body_components }}
       nvfp4_same_input: ${{ steps.plan.outputs.nvfp4_same_input }}
+      nvfp4_arithmetic: ${{ steps.plan.outputs.nvfp4_arithmetic }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
@@ -61,6 +62,7 @@ jobs:
               print('nvfp4_components=' + json.dumps('nvfp4_draft_components' in plan), file=output)
               print('nvfp4_body_components=' + json.dumps('nvfp4_draft_body_components' in plan), file=output)
               print('nvfp4_same_input=' + json.dumps('nvfp4_draft_same_input' in plan), file=output)
+              print('nvfp4_arithmetic=' + json.dumps('nvfp4_draft_arithmetic' in plan), file=output)
           PYTHON
 
   native:
@@ -172,38 +174,45 @@ jobs:
           uv pip install --no-config --only-binary=:all: --require-hashes --python "%PYTHON%" -r .github/requirements/real-weights-huggingface-hub-windows-x64-py312.txt || exit /b 1
           "%PYTHON%" -I scripts\ci\glimmer_draft_native.py --execute --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
       - name: Publish sealed complete native proof
-        if: needs.plan.outputs.nvfp4_parity == 'false' && needs.plan.outputs.nvfp4_components == 'false' && needs.plan.outputs.nvfp4_body_components == 'false' && needs.plan.outputs.nvfp4_same_input == 'false'
+        if: needs.plan.outputs.nvfp4_parity == 'false' && needs.plan.outputs.nvfp4_components == 'false' && needs.plan.outputs.nvfp4_body_components == 'false' && needs.plan.outputs.nvfp4_same_input == 'false' && needs.plan.outputs.nvfp4_arithmetic == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-draft-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-draft-native-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
       - name: Publish only bounded NVFP4 target parity diagnostic
-        if: needs.plan.outputs.nvfp4_parity == 'true' && needs.plan.outputs.nvfp4_components == 'false' && needs.plan.outputs.nvfp4_body_components == 'false' && needs.plan.outputs.nvfp4_same_input == 'false'
+        if: needs.plan.outputs.nvfp4_parity == 'true' && needs.plan.outputs.nvfp4_components == 'false' && needs.plan.outputs.nvfp4_body_components == 'false' && needs.plan.outputs.nvfp4_same_input == 'false' && needs.plan.outputs.nvfp4_arithmetic == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-nvfp4-draft-parity-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-draft-native-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
       - name: Publish only bounded NVFP4 first-block component diagnostic
-        if: needs.plan.outputs.nvfp4_components == 'true' && needs.plan.outputs.nvfp4_parity == 'false' && needs.plan.outputs.nvfp4_body_components == 'false' && needs.plan.outputs.nvfp4_same_input == 'false'
+        if: needs.plan.outputs.nvfp4_components == 'true' && needs.plan.outputs.nvfp4_parity == 'false' && needs.plan.outputs.nvfp4_body_components == 'false' && needs.plan.outputs.nvfp4_same_input == 'false' && needs.plan.outputs.nvfp4_arithmetic == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-nvfp4-draft-components-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-draft-native-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
       - name: Publish only bounded NVFP4 draft body component diagnostic
-        if: needs.plan.outputs.nvfp4_body_components == 'true' && needs.plan.outputs.nvfp4_parity == 'false' && needs.plan.outputs.nvfp4_components == 'false' && needs.plan.outputs.nvfp4_same_input == 'false'
+        if: needs.plan.outputs.nvfp4_body_components == 'true' && needs.plan.outputs.nvfp4_parity == 'false' && needs.plan.outputs.nvfp4_components == 'false' && needs.plan.outputs.nvfp4_same_input == 'false' && needs.plan.outputs.nvfp4_arithmetic == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-nvfp4-draft-body-components-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-draft-native-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
       - name: Publish only bounded NVFP4 draft same-input diagnostic
-        if: needs.plan.outputs.nvfp4_same_input == 'true' && needs.plan.outputs.nvfp4_parity == 'false' && needs.plan.outputs.nvfp4_components == 'false' && needs.plan.outputs.nvfp4_body_components == 'false'
+        if: needs.plan.outputs.nvfp4_same_input == 'true' && needs.plan.outputs.nvfp4_parity == 'false' && needs.plan.outputs.nvfp4_components == 'false' && needs.plan.outputs.nvfp4_body_components == 'false' && needs.plan.outputs.nvfp4_arithmetic == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-nvfp4-draft-same-input-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-draft-native-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+      - name: Publish only bounded NVFP4 draft arithmetic diagnostic
+        if: needs.plan.outputs.nvfp4_arithmetic == 'true' && needs.plan.outputs.nvfp4_parity == 'false' && needs.plan.outputs.nvfp4_components == 'false' && needs.plan.outputs.nvfp4_body_components == 'false' && needs.plan.outputs.nvfp4_same_input == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-nvfp4-draft-arithmetic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-draft-native-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
       - name: Retain separate unaccepted native diagnostics

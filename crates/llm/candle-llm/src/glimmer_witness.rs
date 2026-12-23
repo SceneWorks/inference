@@ -3,6 +3,49 @@
 use candle_core::Tensor;
 use std::{cell::RefCell, collections::BTreeMap};
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DraftArithmetic {
+    #[default]
+    Stock,
+    Dense,
+    Packed,
+    Attention,
+}
+
+impl DraftArithmetic {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Stock => "stock",
+            Self::Dense => "dense",
+            Self::Packed => "packed",
+            Self::Attention => "attention",
+        }
+    }
+
+    pub(crate) const fn count(self) -> usize {
+        match self {
+            Self::Stock => 0,
+            Self::Dense => 10,
+            Self::Packed => 46,
+            Self::Attention => 5,
+        }
+    }
+}
+
+#[cfg(feature = "model-inference-proof")]
+pub(crate) fn draft_arithmetic(arm: DraftArithmetic) -> bool {
+    ACTIVE.with_borrow(|slot| slot.as_ref().is_some_and(|c| c.draft_arithmetic == arm))
+}
+
+#[cfg(feature = "model-inference-proof")]
+pub(crate) fn count_draft_arithmetic() {
+    ACTIVE.with_borrow_mut(|slot| {
+        let c = slot.as_mut().expect("active draft arithmetic proof");
+        assert!(c.draft && c.draft_arithmetic != DraftArithmetic::Stock);
+        c.draft_arithmetic_count += 1;
+    });
+}
+
 #[derive(Default)]
 pub(crate) struct Capture {
     pub rows: BTreeMap<String, Tensor>,
@@ -26,6 +69,8 @@ pub(crate) struct Capture {
     layer: Option<(usize, bool)>,
     pub draft: bool,
     pub draft_same_input: bool,
+    pub(crate) draft_arithmetic: DraftArithmetic,
+    pub(crate) draft_arithmetic_count: usize,
     draft_phase: Option<&'static str>,
     pub peft: bool,
 }
