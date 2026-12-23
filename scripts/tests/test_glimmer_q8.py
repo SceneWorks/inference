@@ -57,6 +57,16 @@ class GlimmerQ8(unittest.TestCase):
             def plan(**changes):
                 return q.plan(dict(ENV, GLIMMER_Q8_REQUEST=json.dumps(REQUEST | changes)))
             self.assertEqual(plan(backend="mlx", publish=True)["backend"], "mlx")
+            v3 = plan(backend="mlx", publish=True, recipe=q.MLX_V3)
+            self.assertEqual(v3["candidate"], dict(repository=q.MLX_V3_REPOSITORY,
+                            payload_bytes=q.MLX_V3_PAYLOAD_BYTES, max_shard_payload_bytes=q.MLX_V3_MAX_SHARD_PAYLOAD,
+                            scratch_required_bytes=q.MLX_V3_STREAM_BYTES))
+            self.assertEqual(plan(backend="mlx", publish=False, recipe=q.MLX_V3)["candidate"]["scratch_required_bytes"],
+                             q.MLX_V3_OUTPUT_BYTES)
+            for alterations in (dict(backend="candle", recipe=q.MLX_V3), dict(backend="both", recipe=q.MLX_V3),
+                                dict(backend="mlx", recipe="foreign"), dict(backend="mlx", recipe=None)):
+                with self.assertRaises(ValueError):
+                    plan(**alterations)
             identity.reset_mock()
             valid = plan()
             identity.assert_called_once_with(SHA)
@@ -131,6 +141,31 @@ class GlimmerQ8(unittest.TestCase):
                 self.assertTrue(name.startswith("model.language_model.layers."))
                 rows, cols = spec["source"][1]
                 self.assertEqual(spec["stored"], {name: ["U8", [rows, cols // 32, 34]]})
+
+    def test_mlx_v3_retains_only_the_original_residual_writers(self):
+        original = q.precision("mlx")
+        candidate = q.precision("mlx", q.MLX_V3)
+        expected = {f"model.language_model.layers.{layer}.{target}.weight" for layer in range(52)
+                    for target in ("self_attn.o_proj", "mlp.down_proj")}
+        self.assertEqual({name for name, row in candidate["tensors"].items() if row != original["tensors"][name]}, expected)
+        for name in expected:
+            self.assertEqual(candidate["tensors"][name], dict(source=original["tensors"][name]["source"], retained=True,
+                                                            stored={name: original["tensors"][name]["source"]}))
+        self.assertEqual((candidate["packed"], candidate["retained"], candidate["packed_values"], candidate["retained_values"]),
+                         (614, 822, 21_372_665_856, 8_403_960_832))
+        payload = sum(math.prod(shape)*WIDTH[dtype] for row in candidate["tensors"].values() for dtype, shape in row["stored"].values())
+        self.assertEqual(payload, q.MLX_V3_PAYLOAD_BYTES)
+        encoded = (json.dumps(candidate, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        self.assertEqual(hashlib.sha256(encoded).hexdigest(), "1364ee18042986e3da21b8fa2723eeddb3507ff1a7bec4331b04982f0db2d933")
+        self.assertEqual(q.destination("mlx", q.MLX_V3), "SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v3")
+        self.assertEqual(q.destination("mlx", None), "SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v2")
+        self.assertEqual(q.MLX_V3_MAX_SHARD_PAYLOAD, 3_692_322_816)
+        self.assertLess(q.MLX_V3_STREAM_BYTES, 40_439_783_424)
+        self.assertGreater(q.MLX_V3_OUTPUT_BYTES, 40_439_783_424)
+        ambient = {"GLIMMER_Q8_RECIPE": "foreign", "GLIMMER_Q8_STREAM": "foreign", "MLX_NATIVE_TEST": "pinned"}
+        self.assertEqual(q.pack_environment(ambient, None, False), {"MLX_NATIVE_TEST": "pinned"})
+        self.assertEqual(q.pack_environment(ambient, q.MLX_V3, True),
+                         {"GLIMMER_Q8_RECIPE": q.MLX_V3, "GLIMMER_Q8_STREAM": "1", "MLX_NATIVE_TEST": "pinned"})
 
     def test_sealed_origin_and_retained_bytes_for_both_native_formats(self):
         layer = "model.language_model.layers.0.mlp.gate_proj.weight"
@@ -385,39 +420,61 @@ class GlimmerQ8(unittest.TestCase):
                 self.assertEqual(list(scratch.iterdir()), [])
 
 
-class CandleStreamTests(unittest.TestCase):
+class StreamFixture:
     """A two-shard CPU fixture uses the actual pipe protocol, publisher and final readback."""
+    backend = "candle"
+    recipe = None
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         cache, target = root / "hub", root / "build"
-        self.scratch, self.output = root / "scratch", root / "glimmer-q8-1-1/candle"
+        self.scratch, self.output = root / "scratch", root / "glimmer-q8-1-1" / self.backend
         self.scratch.mkdir()
         src = stage_pinned_hub_snapshots.snapshot_dir(cache, "publisher/base", SHA)
         src.parent.mkdir(parents=True)
         self.template = root / "template"
-        self.parts = {W: "a.safetensors", BIAS: "b.safetensors"}
-        packed = {W: ["U8", [2, 2, 34]], BIAS: BF16[BIAS]}
-        for folder, layout, size in ((src, BF16, 260), (self.template, packed, 140)):
+        is_mlx = self.backend == "mlx"
+        self.retained_key = "model.language_model.layers.51.mlp.down_proj.weight" if is_mlx else BIAS
+        dense = {W: BF16[W], self.retained_key: BF16[W] if is_mlx else BF16[BIAS]}
+        packed = {W: ["U32", [2, 16]], "lm_head.scales": ["BF16", [2, 2]], "lm_head.biases": ["BF16", [2, 2]]} if is_mlx else {W: ["U8", [2, 2, 34]]}
+        self.parts = {W: "a.safetensors", self.retained_key: "b.safetensors"}
+        records = {W: dict(source=dense[W], retained=False, stored=packed),
+                   self.retained_key: dict(source=dense[self.retained_key], retained=True, stored={self.retained_key:dense[self.retained_key]})}
+        payload, max_shard = 0, 0
+        for folder, layout in ((src, {name: {name: form} for name, form in dense.items()}),
+                               (self.template, {name: row["stored"] for name, row in records.items()})):
+            total = 0
+            bindings = {}
             for key, filename in self.parts.items():
-                snapshot(folder, {key: layout[key]})
+                forms = layout[key]
+                snapshot(folder, forms)
                 (folder / NAME).rename(folder / filename)
-            q.write(folder / q.INDEX, dict(metadata=dict(total_size=size), weight_map=self.parts))
+                size = sum(math.prod(shape)*WIDTH[dtype] for dtype, shape in forms.values())
+                total += size
+                bindings.update(dict.fromkeys(forms, filename))
+                if folder == self.template:
+                    max_shard = max(max_shard, size)
+            q.write(folder / q.INDEX, dict(metadata=dict(total_size=total), weight_map=bindings))
+            if folder == self.template:
+                payload = total
         q.write(src / "config.json", {})
         self.pins = {name: q.publisher.file_digests(self.template / name)[:2] for name in self.parts.values()}
         hashes = {p.name: q.publisher.file_digests(p)[1] for p in src.iterdir()}
-        doc = dict(model=dict(repo="publisher/base", revision=SHA, sha256=hashes), backend="candle",
+        doc = dict(model=dict(repo="publisher/base", revision=SHA, sha256=hashes), backend=self.backend,
                    publish=True, source=dict(revision=SHA, tree=SHA))
+        if is_mlx:
+            doc["recipe"] = self.recipe
         staged = {q.SLOT: dict(repository="publisher/base", revision=SHA, subfolder="", path=str(src),
                                status="hub_content_verified", file_versions=dict(q.hub.snapshot_versions(src, hashes)))}
-        records = {k: dict(source=v, retained=k == BIAS, stored={k: packed[k]}) for k, v in BF16.items()}
-        self.binary = target / "release/examples/prepare_glimmer_candle_q8"
+        self.binary = target / "release/examples" / f"prepare_glimmer_{self.backend}_q8"
         self.binary.parent.mkdir(parents=True)
         self.binary.write_text(f"""
 import os, shutil, sys
 from pathlib import Path
 src, out = Path({str(self.template)!r}), Path(sys.argv[-1])
 assert os.environ['GLIMMER_Q8_STREAM'] == '1'
+assert os.environ.get('GLIMMER_Q8_RECIPE') == {self.recipe!r}
+if {is_mlx!r}: assert os.environ['MLX_NATIVE_TEST'] == 'pinned'
 out.mkdir()
 for shard in sorted(src.glob('*.safetensors')):
     dest = out / shard.name
@@ -437,7 +494,7 @@ shutil.copyfile(src / '{q.INDEX}', out / '{q.INDEX}')
         hub.CommitOperationAdd.side_effect = SimpleNamespace
         self.api = hub.HfApi.return_value
         self.api.whoami.return_value = {"name": "publisher"}
-        self.repo, self.remote = q.REPOSITORIES["candle"], {}
+        self.repo, self.remote = q.destination(self.backend, self.recipe), {}
         self.head = SimpleNamespace(id=self.repo, sha=SHA, private=False, gated=False, siblings=[])
         self.api.model_info.return_value = self.head
         self.api.preupload_lfs_files.side_effect = self.stage
@@ -445,12 +502,16 @@ shutil.copyfile(src / '{q.INDEX}', out / '{q.INDEX}')
         errors = SimpleNamespace(FileDuplicationError=ValueError, HfHubHTTPError=RuntimeError)
         self.enterContext(mock.patch.dict(sys.modules, {"huggingface_hub": hub, "huggingface_hub.errors": errors}))
         self.enterContext(mock.patch.dict(os.environ, env))
-        self.enterContext(mock.patch.multiple(q, PAYLOAD_BYTES={"candle": 140}, EXTRA={}, CANDLE_SHARDS=self.pins,
-                         plan=lambda env: doc, precision=lambda backend: dict(tensors=records),
+        self.enterContext(mock.patch.multiple(q, PAYLOAD_BYTES={"candle": payload}, EXTRA={}, CANDLE_SHARDS=self.pins,
+                         plan=lambda env: doc, precision=lambda backend, recipe=None: dict(tensors=records),
                          runner_hub_cache=lambda env: cache, pinned_manifest=self.readback))
+        if is_mlx:
+            self.enterContext(mock.patch.multiple(q, MLX_V3_PAYLOAD_BYTES=payload, MLX_V3_MAX_SHARD_PAYLOAD=max_shard,
+                                                 mlx_environment=lambda env, out: dict(env, MLX_NATIVE_TEST="pinned")))
         self.enterContext(mock.patch.object(q.hub, "stage", return_value=staged))
         self.enterContext(mock.patch.object(q.subprocess, "run"))
-        self.space = self.enterContext(mock.patch.object(q.shutil, "disk_usage", return_value=SimpleNamespace(free=q.STREAM_BYTES)))
+        self.stream_bytes = q.MLX_V3_STREAM_BYTES if is_mlx else q.STREAM_BYTES
+        self.space = self.enterContext(mock.patch.object(q.shutil, "disk_usage", return_value=SimpleNamespace(free=self.stream_bytes)))
 
     def stage(self, repo_id, repo_type, additions, free_memory):
         op, = additions
@@ -481,6 +542,7 @@ shutil.copyfile(src / '{q.INDEX}', out / '{q.INDEX}')
         self.assertEqual((repo, revision), (self.repo, self.head.sha))
         return "", b"", self.remote
 
+class CandleStreamTests(StreamFixture, unittest.TestCase):
     def test_single_commit_after_all_acks_and_exact_immutable_retry(self):
         q.main()
         row = q.read(self.output / "build.json")
@@ -564,4 +626,67 @@ shutil.copyfile(src / '{q.INDEX}', out / '{q.INDEX}')
         with self.assertRaisesRegex(ValueError, "foreign Candle shards"):
             q.main()
         self.api.preupload_lfs_files.assert_not_called()
+        self.api.create_commit.assert_not_called()
+
+
+class MlxV3StreamTests(StreamFixture, unittest.TestCase):
+    backend = "mlx"
+    recipe = q.MLX_V3
+
+    def test_single_commit_after_verified_shards_and_immutable_retry(self):
+        q.main()
+        row = q.read(self.output / "build.json")
+        self.assertEqual(row["repository"], q.MLX_V3_REPOSITORY)
+        self.assertEqual(row["build"], "mlx_q8")
+        self.assertEqual({r["path"] for r in row["files"]}, set(self.pins) | {
+            q.INDEX, "config.json", "README.md", q.ORIGIN, q.PRECISION})
+        origin = q.read(self.output / q.ORIGIN)
+        self.assertEqual(origin["recipe"], q.MLX_V3_RECIPE)
+        self.assertEqual(origin["command"], "GLIMMER_Q8_RECIPE=mlx-q8-v3 prepare_glimmer_mlx_q8 <source> <output>")
+        self.assertFalse(list(self.output.glob("*.safetensors")))
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        q.main()
+        self.api.create_commit.assert_called_once()
+        self.assertEqual(self.api.preupload_lfs_files.call_count, 2)
+        self.assertFalse(list(self.scratch.iterdir()))
+
+    def test_retained_original_writer_corruption_prevents_commit(self):
+        path = self.template / self.parts[self.retained_key]
+        path.write_bytes(path.read_bytes()[:-1] + b"!")
+        with self.assertRaisesRegex(ValueError, "retained BF16"):
+            q.main()
+        self.api.preupload_lfs_files.assert_called_once()
+        self.api.create_commit.assert_not_called()
+
+    def test_existing_destination_shard_mismatch_is_not_overwritten(self):
+        q.main()
+        row = next(s for s in self.head.siblings if s.rfilename == self.parts[W])
+        row.lfs["sha256"] = "b"*64
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        with self.assertRaisesRegex(ValueError, "refusing to overwrite existing shard"):
+            q.main()
+        self.api.create_commit.assert_called_once()
+        self.assertEqual(self.api.preupload_lfs_files.call_count, 2)
+
+    def test_wrong_shard_bound_and_insufficient_scratch_prevent_upload(self):
+        self.space.return_value.free = self.stream_bytes-1
+        with self.assertRaisesRegex(ValueError, "Glimmer Q8 needs"):
+            q.main()
+        self.api.preupload_lfs_files.assert_not_called()
+        self.space.return_value.free = self.stream_bytes
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        with mock.patch.object(q, "MLX_V3_MAX_SHARD_PAYLOAD", q.MLX_V3_MAX_SHARD_PAYLOAD+1):
+            with self.assertRaisesRegex(ValueError, "streamed shard bound"):
+                q.main()
+        q.subprocess.Popen.assert_not_called()
+        self.api.preupload_lfs_files.assert_not_called()
+        self.api.create_commit.assert_not_called()
+
+    def test_invalid_final_index_cannot_commit(self):
+        index = q.read(self.template / q.INDEX)
+        index["weight_map"][W] = self.parts[self.retained_key]
+        q.write(self.template / q.INDEX, index)
+        with self.assertRaisesRegex(ValueError, "index census"):
+            q.main()
+        self.assertEqual(self.api.preupload_lfs_files.call_count, 2)
         self.api.create_commit.assert_not_called()

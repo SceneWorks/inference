@@ -198,7 +198,7 @@ on:
         required: false
         default: "1,2,3"
       glimmer_q8_request:
-        description: 'glimmer-q8 only. JSON with source_sha, backend (mlx, candle or both) and publish (true or false).'
+        description: 'glimmer-q8 only. JSON with source_sha, backend (mlx, candle or both), publish (true or false) and optional recipe mlx-q8-v3 for backend mlx.'
         type: string
         required: false
         default: '{}'
