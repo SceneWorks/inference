@@ -348,7 +348,7 @@ def qwen21_primary_concurrency_errors(workflow: dict) -> list[str]:
                     "gemma4-cuda", "gemma4-mlx", "gemma4-reference",
                     "gemma4-verify-tiers-candle", "gemma4-verify-tiers-mlx",
                     "eng16-chained-denoise-mlx", "eng16-chained-denoise-cuda",
-                    "dflash2-distill", "candle-tp2-proof", "glimmer-bridge-mlx", "glimmer-bridge-cuda"}
+                    "dflash2-distill", "candle-tp2-proof", "glimmer-bridge-mlx", "glimmer-bridge-cuda", "glimmer-q8"}
                 expected = "inference-real-weights-qwen21-primary-mac" if primary else "inference-real-weights-physical-host"
                 # SW-7202: the full-tier conversions serialize per backend, outside the shared group.
                 if event == "workflow_dispatch" and profile in QWEN38_FULL_TIERS_PROFILES:
@@ -928,7 +928,7 @@ def real_weight_pip_policy_errors(workflow: str) -> list[str]:
         # 58 since SW-7414 added the dispatch-only `mlx-gemma4-tiers` job.
         # 56 since SW-7542 retired the two Krea Realtime lanes (`mlx-krea-realtime`, `-s18-sweep`);
         # 52 since SW-7547 retired the four Chroma lanes (auxiliary, publish, decode-quality, memory ladder).
-        MACOS_HUB_LOCK: 53,  # SW-F411 explicit DevWorks Glimmer MLX capture
+        MACOS_HUB_LOCK: 54,  # SW-F411 explicit DevWorks Glimmer MLX capture and Q8 preparation
         # 21 since SW-7089 added the dispatch-only `candle-minimax-h3-image` job;
         # 22 since SW-7099 added the dispatch-only `candle-minimax-h3-image-pe` job;
         # 20 since sc-24214 added the dispatch-only `candle-supra2` job;
@@ -1749,7 +1749,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         # 57 / 36 after SW-7049 added the dispatch-only ENG-16 chained-denoise proof pair.
         # 58 / 37 after SW-7414 added the dispatch-only Gemma 4 tier pair.
         # 56 / 37 after SW-7542 retired the two macOS Krea Realtime lanes.
-        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 53)
+        self.assertEqual(workflow.count(MACOS_HUB_LOCK), 54)
         self.assertEqual(workflow.count(WINDOWS_HUB_LOCK), 38)
         self.assertEqual(workflow.count(LINUX_REFMOD_EXCHANGE_LOCK), 1)
         self.assertEqual(workflow.count(WINDOWS_SCAIL_HUB_LOCK), 1)
