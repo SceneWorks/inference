@@ -1022,13 +1022,12 @@ fn native_generation(provider: &LlamaProvider, reference: &Reference) -> Value {
     assert!(report.target_forwards > 0);
     // Real ordinary generation beyond SWA and over a padded media batch,
     // in addition to the independent teacher-forced row comparisons.
-    let mut long = request(reference.case("long").unwrap());
-    long.max_new_tokens = 2;
-    let result = provider.generate(&long, &mut |_| {}).unwrap();
-    assert!(
-        result.usage.prompt_tokens as usize > g::SLIDING_WINDOW
-            && result.usage.generated_tokens > 0
-    );
+    let long = reference.case("long").unwrap();
+    let result = provider.generate(&request(long), &mut |_| {}).unwrap();
+    assert_eq!(result.usage.prompt_tokens as usize, long.input_ids.len());
+    assert!(long.input_ids.len() > g::SLIDING_WINDOW);
+    assert_eq!(result.finish_reason, Some(CoreFinish::Stop));
+    assert!(!result.text.trim().is_empty() && result.usage.generated_tokens > 0);
     check_tool_generation(provider, reference.case("tool").unwrap());
     let media = ["image", "video", "schema"].map(|name| request(reference.case(name).unwrap()));
     let mut terminal = [0; 3];
@@ -1051,7 +1050,9 @@ fn native_generation(provider: &LlamaProvider, reference: &Reference) -> Value {
     }
     serde_json::json!({"case":"short","text":out.text,"token_ids":trace.sampled_token_ids,
         "finish_reason":"stop","done_events":done,"prompt_tokens":out.usage.prompt_tokens,
-        "generated_tokens":out.usage.generated_tokens,"target_forwards":report.target_forwards})
+        "generated_tokens":out.usage.generated_tokens,"target_forwards":report.target_forwards,
+        "long_prompt_tokens":result.usage.prompt_tokens,"long_generated_tokens":result.usage.generated_tokens,
+        "long_text":result.text,"long_finish_reason":"stop"})
 }
 
 #[test]
