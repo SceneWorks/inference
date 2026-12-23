@@ -3,12 +3,9 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 import hashlib
-import io
-import json
 from pathlib import Path
 import struct
 import sys
-import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -59,32 +56,9 @@ def require_control(digests):
 
 
 def verify_prior(plan):
-    from scripts.ci import glimmer_quant_native as n, glimmer_native as g
-    source, rid, aid = (EARLIER[k] for k in ('source_sha', 'run_id', 'artifact_id'))
-    run = n.bf16.api(f'runs/{rid}/attempts/1')
-    job = n.bf16.api(f'jobs/{EARLIER["job_id"]}')
-    item = n.bf16.api(f'artifacts/{aid}')
-    if (run['id'] != rid or run['event'] != 'workflow_dispatch' or run['path'] != n.CALLER
-            or run['head_repository']['full_name'].lower() != 'sceneworks/inference'
-            or any((a['head_sha'], a['run_attempt'], a['status'], a['conclusion']) != (source, 1, 'completed', 'success')
-                   for a in (run, job)) or job['id'] != EARLIER['job_id'] or job['run_id'] != rid
-            or job['labels'] != plan['runner'] or item['id'] != aid or item['expired'] is not False
-            or item['name'] != f'glimmer-mlx-q8-components-{source}-{rid}-1'
-            or item['workflow_run']['id'] != rid or item['workflow_run']['head_sha'] != source
-            or item['size_in_bytes'] != 50804 or item['digest'] != 'sha256:' + EARLIER['artifact_sha256']):
-        raise ValueError('wrong prior Q8 affine diagnostic job or artifact')
-    raw = g.archive_bytes(aid, limit=50804)
-    if len(raw) != 50804 or hashlib.sha256(raw).hexdigest() != EARLIER['artifact_sha256']:
-        raise ValueError('wrong prior Q8 affine archive')
-    with zipfile.ZipFile(io.BytesIO(raw)) as z:
-        if (sorted(z.namelist()) != ['diagnostic.json', 'plan.json']
-                or sum(f.file_size for f in z.infolist()) > 2 << 20):
-            raise ValueError('wrong Q8 affine archive inventory')
-        body, original = z.read('diagnostic.json'), z.read('plan.json')
-    if (hashlib.sha256(body).hexdigest() != EARLIER['diagnostic_sha256']
-            or hashlib.sha256(original).hexdigest() != EARLIER['plan_sha256']):
-        raise ValueError('wrong prior Q8 affine bytes')
-    diag, prior = json.loads(body), json.loads(original)
+    from scripts.ci import glimmer_quant_native as n
+    source, rid = EARLIER['source_sha'], EARLIER['run_id']
+    diag, prior = q8.shared.diagnostic_archive(plan, EARLIER, 50804, 'glimmer-mlx-q8-components')
     report = diag['comparison']
     req = dict(plan['request'], source_sha=source, policy=q8.POLICY)
     if (plan['q8_control'] != CONTROL or prior['q8_control'] != q8.CONTROL

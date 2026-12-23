@@ -320,6 +320,8 @@ def plan(kind,request,source,*,replay=False):
     if q8_case is not None:
         bound[mlx_parity.FIELD]=mlx_parity.bind(q8_case,bound)
         common.extend(mlx_parity.SOURCES)
+        if 'geometry' in q8_case:
+            common.extend(mlx_parity.geometry.SOURCES)
     window=w8_adapter.route(kind,request)
     if window is not None:
         bound[w8_adapter.FIELD]=window
@@ -1171,6 +1173,9 @@ def execute(kind,document):
         same_prior=draft_same.authenticate_prior(request) if same_only and not window_only else None
         arithmetic_prior=draft_arithmetic.authenticate_prior(request) if arithmetic_only else None
         q8_prior=mlx_parity.authenticate_prior(document) if q8_only else None
+        q8_previous=None
+        if q8_only and 'geometry' in document[mlx_parity.FIELD]:
+            q8_previous=mlx_parity.geometry.authenticate(document,q8_prior)
         roots,bindings=get_references(document,work,source)
         model=snapshots.stage(document['staged_model'])
         draft=quant_ctrl.stage(document['draft']) if document['draft'] else None
@@ -1179,6 +1184,8 @@ def execute(kind,document):
         verify_source_bytes(document,paths)
         plan_path=out/'plan.json';plan_path.write_bytes(canonical(document));plan_sha=digest(plan_path)
         env=offline_environment()
+        if q8_previous is not None and ('MLX_METAL_GPU_ARCH' in env or 'MLX_METAL_NO_NAX' in env):
+            raise ValueError('unsupported Metal architecture override for Q8 geometry diagnostic')
         toolchain=native.verified_toolchain(env,root=ROOT)
         preparation=native.prepare_build(proof,env)
         env.pop('MODEL_INFERENCE_CASE_FQN',None)
@@ -1241,7 +1248,7 @@ def execute(kind,document):
                             execution=execution,input_assessment=inputs)
             return
         if q8_only:
-            mlx_parity.seal(out,child,document,run,attempt,prefixes=q8_prior,bindings=bindings,plan_sha=plan_sha,paths=paths,
+            mlx_parity.seal(out,child,document,run,attempt,prefixes=q8_prior,previous=q8_previous,bindings=bindings,plan_sha=plan_sha,paths=paths,
                             compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,discovery=discovery,
                             discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
                             execution=execution,input_assessment=inputs)

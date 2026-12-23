@@ -201,7 +201,12 @@ fn run(selection: &str) {
     let generation = if parity {
         assert!(draft.is_some() && mode == Mode::MlxQ8);
         assert!(!layers.is_sequential() && !vision.is_sequential());
-        assert_eq!(req["policy"], "glimmer-draft-native-mlx-q8-parity-cv-v1");
+        let policy = if proof.plan["mlx_q8_parity"].get("geometry").is_some() {
+            q8_parity::geometry::POLICY
+        } else {
+            "glimmer-draft-native-mlx-q8-parity-cv-v1"
+        };
+        assert_eq!(req["policy"], policy);
         // One additional COW cache (32 MiB max), rowwise replay scratch,
         // projected taps, two score rows and bounded host observations.
         let extra = 128_u64 << 20;

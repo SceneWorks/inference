@@ -89,6 +89,8 @@ pub(crate) mod glimmer_components;
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_q8_diagnostic;
 #[cfg(all(test, feature = "model-inference-proof"))]
+use crate::provider::glimmer_draft_proof::q8_parity::geometry;
+#[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_q8_equations;
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_rms_diagnostic;
@@ -3861,11 +3863,18 @@ impl CausalLm {
         let norm = self.require_norm()?;
         let lm_head = self.require_lm_head()?;
         let normed = self.final_norm(h, norm)?;
-        let logits = if self.upcast_projections {
-            lm_head.forward_upcast(&normed)?
-        } else {
-            lm_head.forward(&normed)?
+        let project = || -> Result<Array> {
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            if let Some(y) = geometry::projection(lm_head, &normed)? {
+                return Ok(y);
+            }
+            if self.upcast_projections {
+                lm_head.forward_upcast(&normed)
+            } else {
+                lm_head.forward(&normed)
+            }
         };
+        let logits = project()?;
         let logits = if self.cfg.architecture == Architecture::Glimmer {
             multiply(
                 &logits.as_dtype(Dtype::Float32)?,
@@ -4813,6 +4822,10 @@ struct LlamaAttention {
 impl LlamaAttention {
     fn proj_forward(&self, p: &Projection, x: &Array) -> Result<Array> {
         #[cfg(all(test, feature = "model-inference-proof"))]
+        if let Some(y) = geometry::projection(p, x)? {
+            return Ok(y);
+        }
+        #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
             return Ok(y);
         }
@@ -4825,7 +4838,7 @@ impl LlamaAttention {
 
     fn kv_forward(&self, kv: &KvProjection, x: &Array) -> Result<(Array, Array)> {
         #[cfg(all(test, feature = "model-inference-proof"))]
-        if glimmer_q8_diagnostic::active() {
+        if glimmer_q8_diagnostic::active() || geometry::active() {
             return Ok((
                 self.proj_forward(kv.key(), x)?,
                 self.proj_forward(kv.value().unwrap(), x)?,
@@ -5181,6 +5194,11 @@ impl LlamaAttention {
         )?;
         // GQA-shaped K/V go straight to the fused kernel (native GQA); Gemma-2's score soft-cap forces
         // the eager path. `sdpa_capped` dispatches on `softcap` + head dims.
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if let Some(result) = geometry::attention(&q, &k_all, &v_all, self.scale, mask, layer_idx)?
+        {
+            return self.output(&result, x);
+        }
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(result) = glimmer_q8_equations::attention(&q, &k_all, &v_all, mask, layer_idx)?
         {
@@ -5611,6 +5629,10 @@ impl LlamaMlp {
     }
 
     fn proj_forward(&self, p: &Projection, x: &Array) -> Result<Array> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if let Some(y) = geometry::projection(p, x)? {
+            return Ok(y);
+        }
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
             return Ok(y);
