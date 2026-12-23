@@ -1,0 +1,381 @@
+"""Metadata-only plan, guard and source-staging checks for the quantized reference."""
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import os
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import yaml
+
+from scripts.ci import glimmer_quant_reference as ctrl
+from scripts.ci import glimmer_quant_reference_formats as formats
+from scripts.media_campaign_supervisor import (
+    canonical, load_policy, runtime_guarded_admission, SupervisionError,
+)
+
+
+class GlimmerQuantReferenceTests(unittest.TestCase):
+    def setUp(self):
+        self.ref = dict(source_sha="a" * 40, run_id=321, run_attempt=1, artifact_id=543,
+                        artifact_sha256="b" * 64)
+        self.source = dict(revision="c" * 40, tree="d" * 40)
+        self.request = dict(selection=ctrl.SELECTION, policy=ctrl.POLICY_ID,
+                            source_sha=self.source["revision"], download_missing=True,
+                            build="int4", mode="w4a8-q4kv", bf16_reference=self.ref)
+        self.manifest = json.loads((ctrl.ROOT / ctrl.MODEL_FILES).read_bytes())
+        self.model = formats.pinned_model("int4", self.manifest)
+
+    def test_exact_modes_and_coordinate_request(self):
+        for build, modes in formats.MODES.items():
+            for mode in modes:
+                with self.subTest(build=build, mode=mode):
+                    ctrl.exact_request(dict(self.request, build=build, mode=mode), self.source["revision"])
+        for change in (dict(selection="all"), dict(policy="unbounded"), dict(source_sha="main"),
+                       dict(download_missing=False), dict(download_missing=1), dict(build="bf16"),
+                       dict(mode="native-bf16kv"), dict(build="nvfp4", mode="w4a8-q4kv"),
+                       dict(build="mlx_q8", mode="mixed-bf16kv"), dict(mode=[]), dict(build=[]),
+                       dict(extra=True), dict(bf16_reference=None),
+                       dict(bf16_reference=dict(self.ref, run_id=True)),
+                       dict(bf16_reference=dict(self.ref, run_attempt=0)),
+                       dict(bf16_reference=dict(self.ref, artifact_sha256="B" * 64)),
+                       dict(bf16_reference=dict(self.ref, source_sha="main")),
+                       dict(bf16_reference=dict(self.ref, url="https://example.com"))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ctrl.exact_request(dict(self.request, **change), self.source["revision"])
+        with self.assertRaises(ValueError):
+            ctrl.exact_request(self.request, "e" * 40)
+
+    def test_plan_requires_ancestral_bf16_source_and_exact_mode(self):
+        files = {ctrl.SCRIPT: "e" * 64}
+        with mock.patch.object(ctrl, "repository_identity", return_value=self.source) as identity, \
+                mock.patch.object(ctrl.bf16_artifact, "verify_ancestry") as ancestry, \
+                mock.patch.object(ctrl, "closure", return_value=(files, self.model)) as closure, \
+                mock.patch.object(ctrl, "stage") as stage:
+            document = ctrl.plan(self.request, self.source["revision"])
+            identity.assert_called_once_with(self.source["revision"])
+            ancestry.assert_called_once_with(self.ref["source_sha"], self.source["revision"])
+            closure.assert_called_once_with("int4")
+            stage.assert_not_called()
+            self.assertEqual(document["model"], self.model)
+            self.assertEqual(document["source"], self.source)
+            self.assertEqual(document["policy"], ctrl.bf16.POLICY)
+            self.assertEqual(document["runner"], ctrl.RUNNERS["candle-cuda"])
+            self.assertEqual(document["reference_script_sha256"], files[ctrl.SCRIPT])
+            self.assertEqual(ctrl.plan_sha256(document), hashlib.sha256(canonical(document)).hexdigest())
+            ancestry.side_effect = ValueError("changed BF16 source")
+            with self.assertRaisesRegex(ValueError, "changed BF16 source"):
+                ctrl.plan(self.request, self.source["revision"])
+            self.assertEqual(closure.call_count, 1)
+
+    def test_quant_closure_fingerprints_selected_row_without_whole_manifest(self):
+        inherited = {ctrl.bf16.SCRIPT: "1" * 64, ctrl.MODEL_FILES + "#bf16": "2" * 64}
+        with tempfile.TemporaryDirectory(prefix="glimmer-quant-closure-") as directory:
+            root = Path(directory)
+            manifest_path = root / ctrl.MODEL_FILES
+            manifest_path.parent.mkdir(parents=True)
+            manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+            for name in ctrl.CLOSURE:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name, encoding="utf-8")
+            with mock.patch.object(ctrl, "ROOT", root), \
+                    mock.patch.object(ctrl.bf16, "closure", side_effect=lambda: (dict(inherited), {})):
+                initial, model = ctrl.closure("int4")
+                self.assertEqual(model, self.model)
+                self.assertTrue(all(initial[k] == v for k, v in inherited.items()))
+                self.assertNotIn(ctrl.MODEL_FILES, initial)
+                self.assertTrue(set(ctrl.CLOSURE) <= initial.keys())
+                another_build = deepcopy(self.manifest)
+                another_build["builds"].append(dict(build="mlx_q8"))
+                manifest_path.write_text(json.dumps(another_build), encoding="utf-8")
+                self.assertEqual(ctrl.closure("int4"), (initial, model))
+                selected, = [row for row in another_build["builds"] if row["build"] == "int4"]
+                selected["reference_adapter_digest"] = "sha256:" + "a" * 64
+                manifest_path.write_text(json.dumps(another_build), encoding="utf-8")
+                changed, _ = ctrl.closure("int4")
+                self.assertNotEqual(initial[ctrl.MODEL_FILES + "#int4"], changed[ctrl.MODEL_FILES + "#int4"])
+                self.assertEqual(initial[ctrl.MODEL_FILES + "#bf16"], changed[ctrl.MODEL_FILES + "#bf16"])
+                (root / ctrl.WORKFLOW).write_text("changed", encoding="utf-8")
+                self.assertNotEqual(changed[ctrl.WORKFLOW], ctrl.closure("int4")[0][ctrl.WORKFLOW])
+
+    def test_missing_q8_manifest_row_refuses_before_staging(self):
+        manifest = {"builds": [row for row in self.manifest["builds"] if row["build"] not in {"mlx_q8", "candle_q8"}]}
+        for build in ("mlx_q8", "candle_q8"):
+            with self.subTest(build=build), self.assertRaisesRegex(ValueError, "exactly one immutable"):
+                formats.pinned_model(build, manifest)
+
+    def test_stage_exact_snapshot_streams_member_hashes_and_detects_changes(self):
+        with tempfile.TemporaryDirectory(prefix="glimmer-quant-stage-") as directory:
+            hub = Path(directory).resolve() / "hub"
+            hub.mkdir()
+            model = dict(build="int4", repo="meta-models/fixture", revision="f" * 40,
+                         sha256={"config.json": hashlib.sha256(b"{}").hexdigest(),
+                                 "model.safetensors": hashlib.sha256(b"packed").hexdigest()})
+            expected = hub / "models--meta-models--fixture" / "snapshots" / model["revision"]
+
+            def materialize(source, snapshot, download, *, download_root):
+                self.assertEqual(source["repository"], model["repo"])
+                self.assertEqual(source["revision"], model["revision"])
+                self.assertEqual(set(source["expected_files"]), set(model["sha256"]))
+                self.assertEqual(source["expected_files"], source["download_files"])
+                self.assertEqual(snapshot, expected)
+                self.assertEqual(download_root, hub)
+                self.assertIs(download, ctrl.download_snapshot)
+                expected.mkdir(parents=True)
+                (expected / "config.json").write_bytes(b"{}")
+                (expected / "model.safetensors").write_bytes(b"packed")
+
+            with mock.patch.object(ctrl, "runner_hub_cache", return_value=hub), \
+                    mock.patch.object(ctrl, "ensure_snapshot", side_effect=materialize) as stage:
+                self.assertEqual(ctrl.stage(model), expected)
+                stage.assert_called_once()
+                (expected / "model.safetensors").write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "unsealed quantized checkpoint"):
+                    ctrl.verify_source_bytes(expected, model, hub)
+                with mock.patch.object(ctrl, "runner_cache_snapshot", return_value=hub.parent / "escape"):
+                    with self.assertRaisesRegex(ValueError, "escapes the fleet Hub cache"):
+                        ctrl.stage(model)
+                with self.assertRaisesRegex(ValueError, "invalid quantized checkpoint member"):
+                    ctrl.stage(dict(model, sha256={"../outside": "1" * 64}))
+                stage.assert_called_once()
+
+    def test_stage_rejects_member_resolved_outside_fleet_cache(self):
+        with tempfile.TemporaryDirectory(prefix="glimmer-quant-link-") as directory:
+            root = Path(directory).resolve()
+            hub = root / "hub"
+            snapshot = hub / "snapshot"
+            snapshot.mkdir(parents=True)
+            outside = root / "outside"
+            outside.write_text("outside", encoding="utf-8")
+            try:
+                (snapshot / "config.json").symlink_to(outside)
+            except OSError:
+                self.skipTest("host does not permit symbolic links")
+            model = dict(sha256={"config.json": ctrl.digest(outside)})
+            with self.assertRaisesRegex(ValueError, "unsealed quantized checkpoint"):
+                ctrl.verify_source_bytes(snapshot, model, hub)
+
+    def environment(self, root, request_plan):
+        workspace = root / "workspace"
+        workspace.mkdir()
+        checkout = workspace / "glimmer-quant-src-12345-2"
+        checkout.mkdir()
+        env = dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_ACTIONS="true", GITHUB_REPOSITORY="SceneWorks/inference",
+                   MODEL_PROOF_RUNNER_ENVIRONMENT="self-hosted", GITHUB_RUN_ID="12345", GITHUB_RUN_ATTEMPT="2",
+                   GITHUB_WORKSPACE=str(workspace), GLIMMER_QUANT_CWD=checkout.name, RUNNER_TEMP=str(root),
+                   GITHUB_SHA=self.source["revision"], GLIMMER_QUANT_PLAN_SHA256=ctrl.plan_sha256(request_plan))
+        return checkout, env
+
+    def test_run_checkout_requires_fresh_run_attempt_and_self_hosted_route(self):
+        with tempfile.TemporaryDirectory(prefix="glimmer-quant-route-") as directory:
+            checkout, env = self.environment(Path(directory).resolve(), {})
+            self.assertEqual(ctrl.require_run_checkout(checkout, env, checkout), (12345, 2))
+            for change in (dict(GITHUB_RUN_ATTEMPT="1"), dict(GITHUB_REPOSITORY="foreign/repo"),
+                           dict(GITHUB_EVENT_NAME="pull_request"), dict(MODEL_PROOF_RUNNER_ENVIRONMENT="github-hosted"),
+                           dict(GLIMMER_QUANT_CWD="."), dict(GITHUB_RUN_ID="0")):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    ctrl.require_run_checkout(checkout, dict(env, **change), checkout)
+            with self.assertRaises(ValueError):
+                ctrl.require_run_checkout(checkout, env, checkout.parent)
+
+    def valid_evidence(self, directory):
+        policy_path = directory / "policy-fixture.json"
+        policy_path.write_text(json.dumps(ctrl.POLICY), encoding="utf-8")
+        admission = runtime_guarded_admission(load_policy(policy_path))
+        admission.update(hostAvailableBytes=ctrl.POLICY["childFootprintCapBytes"] + ctrl.POLICY["hostFreeReserveBytes"],
+                         gpuAvailableBytes=ctrl.POLICY["childGpuCapBytes"] + ctrl.POLICY["gpuFreeReserveBytes"])
+        owned = dict(scope="supervisor-owned-windows-job", root_pid=543, root_returncode=0, waited_returncode=0,
+                     job_member_pids=[], owned_pids=[])
+        supervision = dict(device_claim=dict(device_uuid=ctrl.GPU0, physical_index=0, lease_released=True,
+                                             post_execution_verified=True, owned_execution_completion=owned),
+                           process=dict(pid=543, returncode=0, owned_completion=owned, admission=admission,
+                                        peak_host_bytes=40 * bf16_gib(), host_free_at_launch=admission["hostAvailableBytes"],
+                                        gpu_free_at_launch=admission["gpuAvailableBytes"], peak_gpu_bytes=None,
+                                        samples=[dict(phase="process-sample", peak_bytes=36 * bf16_gib()),
+                                                 dict(phase="cuda-global-used-upper-bound-sample", cudaDeviceUuid=ctrl.GPU0,
+                                                      gpuFreeBytes=62 * bf16_gib(), globalUsedUpperBoundBytes=34 * bf16_gib(),
+                                                      childGlobalUsedGrowthBytes=32 * bf16_gib())]))
+        device = dict(uuid=ctrl.GPU0, ordinal=0, visible=1, name="fixture GPU", cuda="13.0",
+                      total_bytes=96 * bf16_gib(), peak_allocated_bytes=26 * bf16_gib(),
+                      peak_reserved_bytes=32 * bf16_gib(), operator_witnesses=["fixture"],
+                      real=dict(passes=14, tensor_count=self.model["tensor_count"], live_tensor_bytes=self.model["live_tensor_bytes"],
+                                allocated_after_load_bytes=20 * bf16_gib()))
+        return device, supervision
+
+    def test_execution_requires_owned_completion_and_complete_format_evidence(self):
+        with tempfile.TemporaryDirectory(prefix="glimmer-quant-receipt-") as directory:
+            device, supervision = self.valid_evidence(Path(directory))
+            ctrl.verify_execution(device, supervision, self.model)
+            for change in (dict(uuid="GPU-foreign"), dict(visible=2), dict(ordinal=True),
+                           dict(operator_witnesses=[]), dict(peak_reserved_bytes=ctrl.POLICY["childGpuCapBytes"] + 1),
+                           dict(real=dict(device["real"], passes=13)), dict(real=dict(device["real"], tensor_count=1)),
+                           dict(real=dict(device["real"], live_tensor_bytes=1))):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    ctrl.verify_execution(dict(device, **change), supervision, self.model)
+            for change in (dict(lease_released=False), dict(post_execution_verified=False), dict(physical_index=1),
+                           dict(owned_execution_completion=dict(supervision["device_claim"]["owned_execution_completion"],
+                                                                owned_pids=[123]))):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    ctrl.verify_execution(device, dict(supervision, device_claim=dict(supervision["device_claim"], **change)), self.model)
+            mutated = deepcopy(supervision)
+            mutated["process"]["admission"]["cudaDeviceUuid"] = "GPU-foreign"
+            with self.assertRaises(ValueError):
+                ctrl.verify_execution(device, mutated, self.model)
+            mutated = deepcopy(supervision)
+            mutated["process"]["peak_host_bytes"] = ctrl.POLICY["childFootprintCapBytes"] + 1
+            with self.assertRaises(ValueError):
+                ctrl.verify_execution(device, mutated, self.model)
+            for change in (dict(cudaDeviceUuid="GPU-foreign"), dict(gpuFreeBytes=0),
+                           dict(childGlobalUsedGrowthBytes=ctrl.POLICY["childGpuCapBytes"] + 1)):
+                mutated = deepcopy(supervision)
+                mutated["process"]["samples"][1].update(change)
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    ctrl.verify_execution(device, mutated, self.model)
+            mutated = deepcopy(supervision)
+            mutated["process"]["samples"].pop()
+            with self.assertRaises(ValueError):
+                ctrl.verify_execution(device, mutated, self.model)
+
+    def document(self):
+        return dict(source=self.source, policy=ctrl.POLICY, request=self.request, model=self.model,
+                    reference_files={ctrl.SCRIPT: "1" * 64}, reference_script_sha256="1" * 64)
+
+    def test_plan_hash_mismatch_stops_before_reference_or_checkpoint_download(self):
+        document = self.document()
+        with tempfile.TemporaryDirectory(prefix="glimmer-quant-plan-refusal-") as directory:
+            checkout, env = self.environment(Path(directory).resolve(), document)
+            env["GLIMMER_QUANT_PLAN_SHA256"] = "a" * 64
+            with mock.patch.object(ctrl, "ROOT", checkout), mock.patch.object(ctrl.Path, "cwd", return_value=checkout), \
+                    mock.patch.object(ctrl, "os", SimpleNamespace(name="nt", environ=env)), \
+                    mock.patch.object(ctrl, "stage") as stage, mock.patch.object(ctrl.bf16_artifact, "fetch") as fetch:
+                with self.assertRaisesRegex(ValueError, "hosted metadata plan"):
+                    ctrl.run(document)
+                stage.assert_not_called()
+                fetch.assert_not_called()
+
+    def test_supervision_refusal_only_publishes_unaccepted_diagnostic(self):
+        document = self.document()
+        with tempfile.TemporaryDirectory(prefix="glimmer-quant-guard-refusal-") as directory:
+            root = Path(directory).resolve()
+            checkout, env = self.environment(root, document)
+            error = SupervisionError("child-footprint", "owned child exceeded cap")
+            error.pid = 321
+            with mock.patch.object(ctrl, "ROOT", checkout), mock.patch.object(ctrl.Path, "cwd", return_value=checkout), \
+                    mock.patch.object(ctrl, "os", SimpleNamespace(name="nt", environ=env)), \
+                    mock.patch.object(ctrl.bf16_artifact, "fetch", return_value="6" * 64) as fetch, \
+                    mock.patch.object(ctrl, "stage", return_value=root) as stage, \
+                    mock.patch.object(ctrl, "offline_environment", return_value={}), \
+                    mock.patch.object(ctrl, "guarded", side_effect=error):
+                with self.assertRaises(SupervisionError):
+                    ctrl.run(document)
+                fetch.assert_called_once_with(self.ref, root / "glimmer-quant-work-12345-2" / "bf16-reference")
+                stage.assert_called_once_with(self.model)
+            report = root / "glimmer-quant-diagnostic-12345-2" / "unaccepted.json"
+            self.assertFalse(json.loads(report.read_bytes())["accepted"])
+            self.assertTrue(report.with_suffix(".json.sha256").is_file())
+            self.assertFalse((root / "glimmer-quant-reference-12345-2" / "receipt.json").exists())
+
+    def test_successful_producer_binds_bf16_source_child_and_verified_receipt(self):
+        document = self.document()
+        with tempfile.TemporaryDirectory(prefix="glimmer-quant-guard-accepted-") as directory:
+            root = Path(directory).resolve()
+            checkout, env = self.environment(root, document)
+            device, supervision = self.valid_evidence(root)
+            work = root / "glimmer-quant-work-12345-2"
+            out = root / "glimmer-quant-reference-12345-2"
+            snapshot = root / "snapshot"
+            sealed_bf16 = "6" * 64
+            seal = mock.Mock()
+
+            def child(argv, backend, policy, scratch, offline, *, label):
+                self.assertEqual(argv, [sys.executable, "-I", str(checkout / ctrl.SCRIPT),
+                                        str(work / "plan.json"), str(snapshot), str(out), str(work / "bf16-reference")])
+                self.assertEqual(backend, "candle-cuda")
+                self.assertEqual(policy.cuda_device_uuid, ctrl.GPU0)
+                self.assertEqual(policy.canonical_bytes, canonical(ctrl.POLICY))
+                self.assertEqual(scratch, work)
+                self.assertEqual(label, "reference")
+                self.assertEqual(offline["NVIDIA_TF32_OVERRIDE"], "0")
+                ctrl.write(out / "manifest.json", {"fixture": True})
+                ctrl.write(out / "device.json", device)
+                return supervision
+
+            # The artifact verifier is the separate format-owned implementation. This
+            # wiring test establishes the invocation and sealed receipt without loading a tensor.
+            verifier = SimpleNamespace(verify_directory=seal)
+            with mock.patch.dict(sys.modules, {"scripts.ci.glimmer_quant_reference_artifact": verifier}), \
+                    mock.patch.object(ctrl, "ROOT", checkout), mock.patch.object(ctrl.Path, "cwd", return_value=checkout), \
+                    mock.patch.object(ctrl, "os", SimpleNamespace(name="nt", environ=env)), \
+                    mock.patch.object(ctrl.bf16_artifact, "fetch", return_value=sealed_bf16) as fetch, \
+                    mock.patch.object(ctrl.bf16_artifact, "verify_directory", return_value=sealed_bf16) as reverify, \
+                    mock.patch.object(ctrl, "stage", return_value=snapshot), \
+                    mock.patch.object(ctrl, "verify_source_bytes") as source_bytes, \
+                    mock.patch.object(ctrl, "runner_hub_cache", return_value=root), \
+                    mock.patch.object(ctrl, "plan", return_value=document) as replay, \
+                    mock.patch.object(ctrl, "offline_environment", return_value={}), \
+                    mock.patch.object(ctrl, "guarded", side_effect=child), mock.patch("builtins.print"):
+                ctrl.run(document)
+                fetch.assert_called_once_with(self.ref, work / "bf16-reference")
+                reverify.assert_called_once_with(work / "bf16-reference", self.ref["source_sha"], 321, 1)
+                replay.assert_called_once_with(self.request, self.source["revision"])
+                source_bytes.assert_called_once_with(snapshot, self.model, root)
+                seal.assert_called_once_with(out, self.source["revision"], 12345, 2, work / "bf16-reference")
+            receipt = json.loads((out / "receipt.json").read_bytes())
+            self.assertEqual(receipt["source_sha"], self.source["revision"])
+            self.assertEqual(receipt["request"], self.request)
+            self.assertEqual(receipt["bf16_receipt_sha256"], sealed_bf16)
+            self.assertEqual(receipt["manifest_sha256"], ctrl.digest(out / "manifest.json"))
+            self.assertEqual(receipt["model"], self.model)
+            self.assertEqual(receipt["device"], device)
+            self.assertEqual(receipt["supervision"], supervision)
+            self.assertFalse((root / "glimmer-quant-diagnostic-12345-2").exists())
+
+    def test_workflow_hosted_plan_hash_matches_producer_canonicalization(self):
+        workflow = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text(encoding="utf-8"))
+        hosted = next(s for s in workflow["jobs"]["plan"]["steps"] if s.get("id") == "plan")
+        # Evaluate only the hosted step's metadata-output snippet against a fixture.
+        script = hosted["run"].split("<<'PYTHON'\n", 1)[1].rsplit("\nPYTHON", 1)[0]
+        with tempfile.TemporaryDirectory(prefix="glimmer-quant-workflow-hash-") as directory:
+            root = Path(directory)
+            plan = dict(self.document(), runner=ctrl.RUNNERS["candle-cuda"])
+            ctrl.write(root / "glimmer-quant-plan.json", plan)
+            output = root / "outputs"
+            with mock.patch.dict(os.environ, {"RUNNER_TEMP": directory, "GITHUB_OUTPUT": str(output)}):
+                exec(compile(script, str(ctrl.WORKFLOW), "exec"), {})
+            fields = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+            self.assertEqual(fields["sha256"], ctrl.plan_sha256(plan))
+            self.assertEqual(json.loads(fields["runner"]), ctrl.RUNNERS["candle-cuda"])
+
+    def test_workflow_is_manual_and_binds_isolated_checkout_and_plan(self):
+        workflow = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text(encoding="utf-8"))
+        self.assertEqual(set(workflow[True]), {"workflow_dispatch"})
+        self.assertNotIn("concurrency", workflow)
+        jobs = workflow["jobs"]
+        self.assertEqual(jobs["plan"]["runs-on"], "ubuntu-latest")
+        self.assertEqual(jobs["reference"]["runs-on"], "${{ fromJSON(needs.plan.outputs.runner) }}")
+        self.assertEqual(jobs["reference"]["needs"], "plan")
+        producer = next(s for s in jobs["reference"]["steps"] if s.get("name", "").startswith("Generate pinned"))
+        self.assertEqual(producer["working-directory"], "${{ env.GLIMMER_QUANT_CWD }}")
+        self.assertEqual(producer["env"]["GLIMMER_QUANT_PLAN_SHA256"], "${{ needs.plan.outputs.sha256 }}")
+        self.assertIn("--execute --request-env MODEL_PROOF_REQUEST", producer["run"])
+        for job in jobs.values():
+            checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+            self.assertEqual(checkout["with"]["ref"], "${{ github.sha }}")
+            self.assertEqual(checkout["with"]["fetch-depth"], 0)
+            self.assertIs(checkout["with"]["persist-credentials"], False)
+        reference_checkout = next(s for s in jobs["reference"]["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+        self.assertEqual(reference_checkout["with"]["path"], "${{ env.GLIMMER_QUANT_CWD }}")
+        self.assertNotIn(ctrl.WORKFLOW, ctrl.bf16.CLOSURE)
+
+
+def bf16_gib():
+    return ctrl.bf16.GIB
+
+
+if __name__ == "__main__":
+    unittest.main()
