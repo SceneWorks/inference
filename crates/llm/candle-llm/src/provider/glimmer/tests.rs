@@ -291,7 +291,31 @@ fn request(case: &Case) -> TextLlmRequest {
     req
 }
 
+// Same incremental replay criterion as Candle Qwen3.8 policy_trace_proofs
+// and primitives::sampler. Compare to the unrounded f64 score.
+fn matches_processed_score(recorded: f32, expected: f64) -> bool {
+    recorded.is_finite()
+        && recorded <= 0.
+        && expected.is_finite()
+        && expected <= 0.
+        && (f64::from(recorded) - expected).abs() < 1e-5
+}
+
+#[test]
+fn glimmer_processed_score_requires_valid_probabilities_and_incremental_precision() {
+    let score = -0.8f64;
+    assert!(matches_processed_score(score as f32, score));
+    assert!(matches_processed_score(-0.8, score + 1e-6));
+    assert!(!matches_processed_score(0., -1e-5));
+    for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e-8] {
+        assert!(!matches_processed_score(invalid, 0.));
+        assert!(!matches_processed_score(0., f64::from(invalid)));
+    }
+}
+
 fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
+    use crate::primitives::{SplitMix64, TokenRng};
+    use core_llm::training::{processed_token_logprob_f64, sample_processed_with_logprob};
     let mut req = request(case);
     req.capture_policy_trace = true;
     req.prefix_checkpoints = Some(core_llm::PrefixCheckpointPolicy::off());
@@ -326,7 +350,15 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
         trace.sampled_token_ids.len(),
         trace.processed_logprobs.len()
     );
-    assert!(trace.processed_logprobs.iter().any(|&lp| lp < 0.));
+    assert_eq!(out.finish_reason, Some(CoreFinish::Stop));
+    assert_eq!(
+        trace.action_mask,
+        core_llm::build_action_mask(case.input_ids.len(), trace.sampled_token_ids.len())
+    );
+    assert_eq!(
+        trace.sampling_support.support_kind,
+        core_llm::SamplingSupportKind::TopKTopPFiltered
+    );
     assert!(trace
         .sampled_token_ids
         .last()
@@ -341,7 +373,47 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
         .iter()
         .map(|&id| id as i32)
         .collect::<Vec<_>>();
-    assert_eq!(provider.step0_logits(&req).unwrap().0, history);
+    // Off disables multi-boundary checkpoints, but WholeEntry still
+    // captures the conversation before the assistant generation prompt.
+    // Verify what serving actually saved. Never replay from its KV state.
+    let report = out.decode.unwrap();
+    assert_eq!(report.prefix_hit_tokens, 0);
+    let checkpoints = report.prefix_checkpoints.unwrap();
+    assert_eq!(checkpoints.policy, "off");
+    assert_eq!(checkpoints.checkpoints_captured, 1);
+    let split = provider
+        .prefix_cache()
+        .peek_reused_for_adapter(None, &history, false);
+    assert_eq!(
+        Some(split),
+        core_llm::prefix::render_prefix_boundary(
+            &g::Chat::for_request(&req).unwrap(),
+            &provider.tokenizer,
+            &req.messages,
+            &req,
+            &history,
+            None
+        )
+    );
+    // Retain the original one-shot prefill as an independent first-row
+    // comparison. Its BF16 GEMMs have different shapes from split prefill.
+    let (ids, first) = provider.step0_logits(&req).unwrap();
+    assert_eq!(ids, history);
+    let one_shot = processed_token_logprob_f64(
+        &first,
+        trace.sampled_token_ids[0],
+        &history,
+        &req.sampling,
+        history.len(),
+        None,
+    )
+    .unwrap();
+    let recorded = trace.processed_logprobs[0];
+    println!(
+        "Glimmer cold prefill {split}+{}, draw 0 recorded {recorded} one-shot {one_shot}",
+        history.len() - split
+    );
+    assert!(matches_processed_score(recorded, one_shot));
     let mut inspected = 0;
     let inputs = provider
         .sequence_logits(&req, &[], &mut |_| inspected += 1)
@@ -351,6 +423,16 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
     let mut cache = model
         .new_static_cache(history.len() + req.max_new_tokens as usize)
         .unwrap();
+    model
+        .forward_step(
+            &mut cache,
+            StepRequest::last(&history[..split]).as_prefill(),
+        )
+        .unwrap();
+    assert_eq!(cache.offset() as usize, split);
+    let mut rng = SplitMix64::new(req.seed.unwrap());
+    let mut max_error = 0f64;
+    let mut distinguishable = 0;
     for (i, (&id, &lp)) in trace
         .sampled_token_ids
         .iter()
@@ -358,13 +440,24 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
         .enumerate()
     {
         let step = if i == 0 {
-            StepRequest::last(&history).as_prefill()
+            StepRequest::last(&history[split..]).as_prefill()
         } else {
             StepRequest::last(&history[history.len() - 1..])
         };
         let row = model.forward_step(&mut cache, step).unwrap().logits;
-        let expected = core_llm::training::processed_token_logprob_f64(
-            &sequence_logits::values(&row).unwrap(),
+        let raw = sequence_logits::values(&row).unwrap();
+        let (draw, replay_lp) = sample_processed_with_logprob(
+            &raw,
+            &history,
+            &req.sampling,
+            case.input_ids.len(),
+            None,
+            || rng.next_f32(),
+        )
+        .unwrap();
+        assert_eq!(draw, id, "seeded token at draw {i}");
+        let expected = processed_token_logprob_f64(
+            &raw,
             id,
             &history,
             &req.sampling,
@@ -372,11 +465,31 @@ fn check_sampled_trace(provider: &LlamaProvider, case: &Case) {
             None,
         )
         .unwrap();
-        assert_eq!(lp, expected as f32, "processed logprob at draw {i}");
+        // The two scorer calls see the identical row. The trace came
+        // from an independent model execution on a separate cache.
+        assert_eq!(replay_lp, expected as f32, "same-row score at draw {i}");
+        assert!(
+            matches_processed_score(lp, expected),
+            "draw {i} token {id} recorded {lp} replay {expected}"
+        );
+        max_error = max_error.max((f64::from(lp) - expected).abs());
+        // At least one draw must exclude a greedy zero at this precision.
+        distinguishable +=
+            usize::from(!matches_processed_score(0., expected) && !matches_processed_score(lp, 0.));
+        if i == 0 {
+            println!(
+                "Glimmer draw 0 split replay {expected} one-shot delta {}",
+                (expected - one_shot).abs()
+            );
+        }
         history.push(id as i32);
     }
+    assert!(
+        distinguishable > 0,
+        "trace indistinguishable from greedy logprobs"
+    );
     println!(
-        "Glimmer sampled {} draws with seed 7, temperature 0.9, top-k 8, all logprobs verified",
+        "Glimmer sampled {} draws with seed 7, temperature 0.9, top-k 8, {distinguishable} logprobs distinguishable from zero, max incremental error {max_error}",
         trace.sampled_token_ids.len()
     );
 }
