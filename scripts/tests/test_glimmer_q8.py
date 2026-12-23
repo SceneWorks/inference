@@ -12,6 +12,7 @@ from unittest import mock
 
 import yaml
 
+from scripts.ci import stage_pinned_hub_snapshots
 from scripts.release import glimmer_q8 as q
 
 
@@ -177,13 +178,15 @@ class GlimmerQ8(unittest.TestCase):
             scratch.mkdir(parents=True)
             binary = target / "release/examples/prepare_glimmer_mlx_q8"
             binary.parent.mkdir(parents=True)
-            snapshot(cache, BF16)
-            q.write(cache / "config.json", {"model_type": "muse_glimmer"})
-            hashes = {p.name: q.publisher.file_digests(p)[1] for p in cache.iterdir()}
+            source = stage_pinned_hub_snapshots.snapshot_dir(cache, "publisher/base", SHA)
+            source.parent.mkdir(parents=True)
+            snapshot(source, BF16)
+            q.write(source / "config.json", {"model_type": "muse_glimmer"})
+            hashes = {p.name: q.publisher.file_digests(p)[1] for p in source.iterdir()}
             doc = dict(model=dict(repo="publisher/base", revision=SHA, sha256=hashes), backend="mlx",
                        publish=True, source=dict(revision=SHA, tree=SHA))
-            staged = {q.SLOT: dict(repository="publisher/base", revision=SHA, subfolder="", path=str(cache),
-                                   status="hub_content_verified", file_versions=dict(q.hub.snapshot_versions(cache, hashes)))}
+            staged = {q.SLOT: dict(repository="publisher/base", revision=SHA, subfolder="", path=str(source),
+                                   status="hub_content_verified", file_versions=dict(q.hub.snapshot_versions(source, hashes)))}
             env = dict(DEV_HOST_ROOT=str(root / "host"), CARGO_TARGET_DIR=str(target), TMPDIR=str(scratch),
                        MODEL_PROOF_HUB_ROOT=str(cache), RUNNER_TEMP=str(root), GITHUB_RUN_ID="1")
             packed = {W: ["U32", [2, 16]], "lm_head.scales": ["BF16", [2, 1]], "lm_head.biases": ["BF16", [2, 1]]}
@@ -200,7 +203,7 @@ class GlimmerQ8(unittest.TestCase):
                     binary.write_bytes(f"metallib slot {os.environ['GITHUB_RUN_ATTEMPT']}".encode())
                 else:
                     events.append("pack")
-                    self.assertEqual(command[:2], [binary, cache])
+                    self.assertEqual(command[:2], [binary, source])
                     snapshot(command[-1], {**packed, BIAS: BF16[BIAS]})
 
             def commit(destination, local, prefixes, message, **kwargs):
@@ -221,7 +224,7 @@ class GlimmerQ8(unittest.TestCase):
 
             with mock.patch.dict(os.environ, env), mock.patch.object(q, "plan", return_value=doc), \
                     mock.patch.object(q, "runner_hub_cache", return_value=cache), \
-                    mock.patch.object(q.hub, "stage", return_value=staged), \
+                    mock.patch.object(stage_pinned_hub_snapshots, "stage", return_value=staged) as stage, \
                     mock.patch.object(q.shutil, "disk_usage", side_effect=capacity), \
                     mock.patch.object(q.subprocess, "run", side_effect=run), \
                     mock.patch.object(q, "precision", return_value=dict(tensors=records)), \
@@ -233,6 +236,8 @@ class GlimmerQ8(unittest.TestCase):
                 os.environ["GITHUB_RUN_ATTEMPT"] = "1"
                 with self.assertRaisesRegex(ValueError, "Glimmer Q8 needs"):
                     q.main()
+                stage.assert_called_once_with(
+                    {q.SLOT: dict(repository="publisher/base", revision=SHA, subfolder="")}, cache, seal_slots={q.SLOT})
                 self.assertEqual(events, ["build", "space"])
                 upload.assert_not_called()
                 os.environ["GITHUB_RUN_ATTEMPT"] = "2"
