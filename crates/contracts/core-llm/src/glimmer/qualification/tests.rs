@@ -45,13 +45,10 @@ fn row(backend: &str, build: Variant, mode: &str, draft: bool, adapter: bool) ->
 
 #[test]
 fn training_requires_all_three_exact_backend_receipts() {
-    let mut doc = inventory(vec![row(
-        "mlx",
-        Variant::Bf16,
-        "native-bf16kv",
-        false,
-        true,
-    )]);
+    let mut doc = inventory(vec![
+        row("mlx", Variant::Bf16, "native-bf16kv", false, true),
+        row("mlx", Variant::Bf16, "native-bf16kv", false, false),
+    ]);
     let proof = |id| {
         json!({"source_sha":"4".repeat(40),"run_id":id,"run_attempt":1,
         "artifact_id":id,"artifact_sha256":"5".repeat(64),"receipt_sha256":"6".repeat(64)})
