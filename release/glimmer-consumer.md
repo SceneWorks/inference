@@ -75,8 +75,11 @@ in the versioned companion before cutting the candidate.
   and `cache_isolation`. Adapter evidence additionally requires true
   `exact_base_reference` and `peft_parity`, plus `bf16_transfer` equal to
   `refused` on QAD or `qualified` with true `transfer_parity`. Draft evidence must
-  prove `draft_parity` and `rollback`. These are required producer fields,
-  not claims that such runs already exist. The native controllers must expose
+  prove `draft_parity` and `rollback`. When the run exercises both components,
+  both proof links may identify the same artifact from either producer. Each
+  replay must verify both sets of results against the same adapter digest and
+  draft revision. A standalone run requires its own producer schema.
+  The native controllers must expose
   `scripts.ci.glimmer_{adapter,draft}_native.fetch_verified_receipt(coordinate, out)`.
   Each verifier authenticates the exact manual run and artifact, replays its
   raw members and reference comparisons, writes `out/receipt.json`, and returns

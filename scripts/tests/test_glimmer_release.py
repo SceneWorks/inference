@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from scripts.ci import glimmer_source_closure as closure
 from scripts.release import cut_release
 from scripts.release import glimmer_qualification as gate, glimmer_release as release
 from scripts.release import qwen4_runtime_consumer as controller
@@ -201,12 +202,19 @@ class GlimmerReleaseTests(unittest.TestCase):
 
     def test_release_rejects_proof_source_drift(self):
         import subprocess
-        with patch.object(gate.subprocess, "run", side_effect=[None, subprocess.CalledProcessError(1, "git")]) as git:
+        with patch.object(closure.subprocess, "run", side_effect=[None, subprocess.CalledProcessError(1, "git")]) as git:
             with self.assertRaises(subprocess.CalledProcessError):
                 gate.check_revision(SHA)
             paths = git.call_args.args[0]
-            self.assertTrue({"crates", "scripts", ".github", "tests/fixtures", release.OFFICIAL,
-                             release.DRAFTS, release.SUPPLEMENT} <= set(paths))
+            self.assertEqual(set(paths[paths.index("--") + 1:]), {
+                "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "vendor", "crates",
+                ".github", "scripts", "tests/fixtures", release.OFFICIAL, release.DRAFTS, release.SUPPLEMENT,
+            })
+        with self.assertRaises(ValueError):
+            gate.check_revision("HEAD")
+        source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, text=True).strip()
+        self.assertEqual(gate.check_revision(source), {"revision": source, "tree": tree})
 
     def test_bf16_raw_replay_refuses_altered_producer_evidence(self):
         from scripts.ci import model_inference_proofs as native
@@ -288,10 +296,40 @@ class GlimmerReleaseTests(unittest.TestCase):
             with patch.object(gate, "combination_replay", return_value=receipt):
                 gate.combination_receipt("adapter", LINK, target, base, None)
         verify(proof)
-        for bad in (dict(exact_base_reference=False), dict(bf16_transfer="qualified", transfer_parity=False),
+        for bad in (dict(exact_base_reference=False), dict(bf16_transfer="qualified", transfer_parity=True),
+                    dict(schema="glimmer-draft-receipt-v1"),
                     dict(cache_isolation=False), dict(device="cpu"), dict(draft_revision=SHA), dict(source_sha="b"*40)):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 verify(proof | bad)
+
+    def test_paired_proof_requires_both_results_from_either_producer(self):
+        base, draft = self.builds["mlx_q8"], self.assistants["bf16"]
+        target = row("mlx", "mlx_q8", self.document["adapters"]["bf16"]["digest"], "bf16")
+        proof = dict(source_sha=SHA, run_id=31, run_attempt=2, backend="mlx", build="mlx_q8", mode=target["mode"],
+                     adapter_digest=target["adapter_digest"], base_revision=base["revision"],
+                     draft_revision=draft["revision"], accepted=True, device="mlx-metal",
+                     base_config_sha256=release.files_by_name(base["files"])["config.json"]["sha256"],
+                     target_parity=True, cache_isolation=True, body_completed=True, rollback=True, draft_parity=True,
+                     exact_base_reference=True, peft_parity=True, bf16_transfer="qualified", transfer_parity=True)
+        def verify(kind, receipt):
+            with patch.object(gate, "combination_replay", return_value=receipt):
+                gate.combination_receipt(kind, LINK, target, base, draft)
+        for kind in ("adapter", "draft"):
+            for producer in ("adapter", "draft"):
+                receipt = dict(proof, schema=f"glimmer-{producer}-receipt-v1")
+                verify(kind, receipt)
+                for field in ("adapter_digest", "draft_revision", "exact_base_reference", "peft_parity",
+                              "transfer_parity", "draft_parity", "rollback", "target_parity", "cache_isolation",
+                              "body_completed", "accepted", "schema"):
+                    with self.subTest(kind=kind, producer=producer, field=field), self.assertRaises(ValueError):
+                        verify(kind, receipt | {field: None})
+                with self.assertRaises(ValueError):
+                    verify(kind, receipt | {"bf16_transfer": "refused"})
+        target = row("mlx", "mlx_q8", draft="bf16")
+        standalone = dict(proof, adapter_digest=None, schema="glimmer-draft-receipt-v1")
+        verify("draft", standalone)
+        with self.assertRaises(ValueError):
+            verify("draft", standalone | {"schema": "glimmer-adapter-receipt-v1"})
 
     def test_successful_workflow_and_exact_archive_receipt_required(self):
         raw = b'{"accepted":true}'
