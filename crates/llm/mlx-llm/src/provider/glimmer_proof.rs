@@ -193,6 +193,24 @@ fn generate(provider: &LlamaProvider, req: &TextLlmRequest) -> TextLlmOutput {
     check_stream(&out, &events);
     if req.capture_policy_trace {
         let trace = out.policy_trace.as_ref().unwrap();
+        let identity = trace
+            .policy_identity
+            .as_ref()
+            .expect("sealed BF16 identity");
+        let base = provider.glimmer_base().unwrap();
+        assert_eq!(identity.base_family, core_llm::TrainingBaseFamily::Glimmer);
+        assert_eq!(identity.base_model_repo, base.repository());
+        assert_eq!(identity.base_model_revision, base.revision());
+        assert_eq!(identity.base_config_sha256, base.config_sha256());
+        assert_eq!(identity.adapter_digest, None);
+        assert_eq!(
+            identity.template,
+            core_llm::TemplateIdentity::official_glimmer("2026-09-02").unwrap()
+        );
+        assert_eq!(
+            provider.observed_policy_identity(None, None).as_ref(),
+            Some(identity)
+        );
         let prompt = g::Chat::new().encode(req, &provider.tokenizer).unwrap();
         let drawn = trace.sampled_token_ids.len();
         assert_eq!(trace.prompt_token_ids, prompt.ids);
@@ -325,6 +343,17 @@ fn bf16_native_reference_and_generation() {
         assert_eq!(base.repository(), g::Tier::Bf16.repository());
         assert_eq!(base.revision(), g::Tier::Bf16.revision());
         base.ensure_unchanged().unwrap();
+        let chat = g::Chat::new();
+        let observed = provider.observed_policy_identity(None, None).unwrap();
+        core_llm::template::with_template_clock(0, || {
+            assert!(provider
+                .observed_policy_identity(None, Some(&observed.template))
+                .is_none());
+            assert_eq!(
+                provider.observed_policy_identity_for_chat(None, None, Some(&chat)),
+                Some(observed)
+            );
+        });
         let Decoder::Causal(model) = &provider.model else {
             panic!("Glimmer must resolve the causal provider")
         };

@@ -3652,7 +3652,28 @@ impl LlamaProvider {
         policy_version: Option<&str>,
         template_override: Option<&core_llm::TemplateIdentity>,
     ) -> Option<core_llm::PolicyIdentity> {
-        let base = self.observed_policy.as_ref()?;
+        self.observed_policy_identity_for_chat(policy_version, template_override, None)
+    }
+
+    /// Generation must use the renderer that encoded this request. A decode
+    /// can cross midnight before the trace is assembled.
+    fn observed_policy_identity_for_chat(
+        &self,
+        policy_version: Option<&str>,
+        template_override: Option<&core_llm::TemplateIdentity>,
+        chat: Option<&core_llm::glimmer::Chat>,
+    ) -> Option<core_llm::PolicyIdentity> {
+        let observed;
+        let base = if self.glimmer.is_some() {
+            let sealed = self.glimmer_base()?;
+            observed = match chat {
+                Some(chat) => core_llm::observe_glimmer_policy_base_for_chat(sealed, chat),
+                None => core_llm::observe_glimmer_policy_base(sealed),
+            }?;
+            &observed
+        } else {
+            self.observed_policy.as_ref()?
+        };
         base.to_policy_identity(
             policy_version,
             self.adapter_identity
@@ -10195,9 +10216,10 @@ impl LlamaProvider {
                     .map(core_llm::Constraint::digest_sha256),
             );
             let ctx = req.policy_trace_context.as_ref();
-            let policy_identity = self.observed_policy_identity(
+            let policy_identity = self.observed_policy_identity_for_chat(
                 ctx.and_then(|c| c.policy_version.as_deref()),
                 ctx.and_then(|c| c.template.as_ref()),
+                chat.as_ref(),
             );
             core_llm::PolicySampleTrace {
                 prompt_token_ids,
