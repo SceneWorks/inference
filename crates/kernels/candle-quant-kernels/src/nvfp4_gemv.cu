@@ -73,6 +73,26 @@ __device__ __forceinline__ float e2m1_to_f32(u32 c) {
     return (c & 8u) ? -v : v;
 }
 
+// The guarded draft arithmetic control widens one bounded output-row tile
+// of the resident source codes to F32. Do not apply the per-tensor global
+// here: the original W4A16 equation applies it once after the dot.
+extern "C" __global__ void modelopt_nvfp4_draft_decode_tile_f32(
+    const unsigned char* __restrict__ packed,
+    const unsigned char* __restrict__ scales,
+    float* __restrict__ out, unsigned row_start, unsigned tile_rows,
+    unsigned k, unsigned cols_padded, unsigned num_k_atoms) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)tile_rows * k) return;
+    const unsigned r = row_start + i / k;
+    const unsigned c = i % k;
+    const unsigned block = c / 16;
+    const size_t offset = ((size_t)(r / 128) * num_k_atoms + block / 4) * 512
+        + (r % 32) * 16 + ((r % 128) / 32) * 4 + block % 4;
+    const unsigned pair = packed[(size_t)r * (cols_padded / 2) + c / 2];
+    const unsigned code = (pair >> (4 * (c % 2))) & 15;
+    out[i] = e2m1_to_f32(code) * e4m3_to_f32(scales[offset]);
+}
+
 // Unit-scale KV uses linear scale bytes. One thread decodes a pair;
 // E2M1 x E4M3 is exactly representable in BF16.
 extern "C" __global__ void modelopt_nvfp4_unit_decode_bf16(

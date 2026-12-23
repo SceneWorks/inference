@@ -268,6 +268,23 @@ mod cuda {
                 candle_core::bail!("invalid Glimmer NVFP4 projection input, bias or device");
             }
             let direct = matches!(self.matrix.format(), Format::W4A16 { .. }) && bias.is_none();
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            if crate::glimmer_witness::draft_arithmetic(
+                crate::glimmer_witness::DraftArithmetic::Packed,
+            ) {
+                // Only the explicitly scoped official assistant witness can
+                // enter this control. Preserve the complete activation row
+                // geometry of the frozen independent full-K GEMM.
+                assert!(direct && self.matrix.allow_zero_block_scales());
+                assert!(!self.matrix.embedding() && !self.matrix.biased());
+                let Operand::Nv(w) = &self.weight else {
+                    panic!("expected original NVFP4 draft projection")
+                };
+                crate::glimmer_witness::count_draft_arithmetic();
+                return w
+                    .draft_w4a16_f32_control(x)
+                    .map_err(candle_core::Error::wrap);
+            }
             project_rows(x, n, direct, |tile| {
                 let y = match (&self.weight, self.matrix.format()) {
                     (Operand::Nv(w), Format::W4A4 { input, .. }) => {

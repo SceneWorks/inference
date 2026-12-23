@@ -438,6 +438,42 @@ impl NativeProof {
         self.finish_child(runtime, generation)
     }
 
+    /// Bind every stock matrix before an arithmetic diagnostic can execute its
+    /// alternatives. Names, file digests and exact axes are sorted by BTreeMap.
+    pub fn draft_stock_digest(&self) -> Result<String> {
+        let rows = self.rows.borrow();
+        require(
+            rows.len() == 210,
+            "wrong complete stock draft matrix inventory",
+        )?;
+        let mut text = String::new();
+        for (name, row) in rows.iter() {
+            let sha = row["sha256"].as_str().ok_or("missing stock row digest")?;
+            text.push_str(&format!("{name}|{sha}|{}\n", row["shape"]));
+        }
+        Ok(core_llm::sha256_bytes_hex(text.as_bytes()))
+    }
+
+    pub fn finish_draft_arithmetic(&self, runtime: Value, generation: Value) -> Result<()> {
+        require(
+            self.request["backend"] == "candle-cuda"
+                && self.request["selection"] == "glimmer-draft-native"
+                && self.request["build"] == "nvfp4"
+                && self.request["mode"] == "mixed-nvfp4kv"
+                && self.request["policy"] == "glimmer-draft-native-nvfp4-arithmetic-gpu1-v1"
+                && self.plan["nvfp4_draft_arithmetic"].is_object()
+                && self.plan.get("nvfp4_draft_parity").is_none()
+                && self.plan.get("nvfp4_draft_components").is_none()
+                && self.plan.get("nvfp4_draft_body_components").is_none()
+                && self.plan.get("nvfp4_draft_same_input").is_none()
+                && generation["accepted"] == false
+                && self.inputs.borrow().is_empty()
+                && self.rows.borrow().len() == 840,
+            "wrong nonqualifying NVFP4 draft arithmetic diagnostic",
+        )?;
+        self.finish_child(runtime, generation)
+    }
+
     fn finish_child(&self, runtime: Value, generation: Value) -> Result<()> {
         let receipt = json!({"schema":format!("{}-child-v1",self.request["selection"].as_str().ok_or("missing selection")?),
             "request":self.request,"source":self.plan["source"],"proof":self.plan["proof"],"model":self.plan["model"],
