@@ -947,6 +947,49 @@ pub(crate) fn companion_head_bytes(dir: &Path) -> Result<u64> {
 /// is charged this rounding once.
 pub(crate) const ALLOCATION_ROUNDING: u64 = 16 * 1024;
 
+/// A sealed Glimmer packed package never passes through the generic
+/// INT8 codec. Every weight and scale stays at its original width. Account
+/// for each Metal allocation and the FP32 scale and cast of the four
+/// sandwich norms per layer. The streaming provider opens one layer.
+pub(crate) fn packed_glimmer_bytes(
+    spec: &LoadSpec,
+    layout: &core_llm::glimmer::source::Layout,
+    [fixed, vision, layer]: [usize; 3],
+    tokenizer: u64,
+) -> Result<(u64, u64, u64)> {
+    use core_llm::glimmer::{HIDDEN_SIZE, NUM_LAYERS};
+    let physical = layout.residency(spec, 1)?;
+    let layer_count = if spec.layer_residency.is_sequential() {
+        1
+    } else {
+        NUM_LAYERS
+    };
+    let norm = 8 * (HIDDEN_SIZE as u64 * 4 + ALLOCATION_ROUNDING);
+    let layer_extra = layer as u64 * ALLOCATION_ROUNDING + norm;
+    let vision_extra = vision as u64 * ALLOCATION_ROUNDING;
+    let required = [
+        host_bytes(tokenizer)?,
+        physical.resident,
+        physical.staged_layers,
+        fixed as u64 * ALLOCATION_ROUNDING,
+        layer_count as u64 * layer_extra,
+        if spec.offload_policy.is_sequential() {
+            0
+        } else {
+            vision_extra
+        },
+        crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES,
+    ]
+    .into_iter()
+    .try_fold(0u64, u64::checked_add)
+    .ok_or_else(overflow)?;
+    Ok((
+        required,
+        layout.layers[0] + layer_extra,
+        layout.vision + vision_extra,
+    ))
+}
+
 /// SnapshotFacts validated the exact inventory before load. Glimmer has a
 /// homogeneous decoder, so the first physical layer prices every live one.
 /// Its four learned vectors are expanded from BF16 to FP32 and offset by one.

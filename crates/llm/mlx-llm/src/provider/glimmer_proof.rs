@@ -4,6 +4,11 @@ use super::*;
 use crate::{models::glimmer_vision::Tower, primitives::nn::to_f32_host};
 use core_llm::{glimmer as g, Channel, Content, Sampling, Speculative};
 
+#[cfg(feature = "model-inference-proof")]
+mod packed;
+#[cfg(feature = "model-inference-proof")]
+#[path = "../../../test-support/glimmer_quant_native.rs"]
+mod quant_native;
 #[path = "../../../test-support/glimmer_reference.rs"]
 mod reference;
 use reference::{Case, Reference};
@@ -167,7 +172,16 @@ fn glimmer_sequential_proof_memory() {
     };
     let prompt = |name| case(name)["input_ids"].as_array().unwrap().len();
     let request = |prompt, generation| {
-        glimmer::request_bytes(&cfg, prompt, generation, glimmer::proof_geometry(), 0, 0).unwrap()
+        glimmer::request_bytes(
+            &cfg,
+            prompt,
+            generation,
+            glimmer::proof_geometry(),
+            0,
+            0,
+            None,
+        )
+        .unwrap()
     };
     let media = |name| {
         let hw = &case(name)["media"][0]["input_hw"];
@@ -278,7 +292,7 @@ fn check_stream(out: &TextLlmOutput, events: &[CoreEvent]) {
     assert!(!out.assistant_messages.is_empty());
     assert!(out.usage.generated_tokens > 0);
     println!(
-        "BF16 generated {:?}, {} reasoning bytes, {} commentary bytes, {} calls, {} answer bytes",
+        "Glimmer generated {:?}, {} reasoning bytes, {} commentary bytes, {} calls, {} answer bytes",
         out.usage,
         thinking.len(),
         commentary.len(),
@@ -453,6 +467,32 @@ fn verify_scoring(
     println!("{} scored {rows} rows, {nonzero} nonzero log probabilities, maximum absolute error {max_error}", case.name);
 }
 
+fn media_batch(provider: &LlamaProvider, reference: &Reference) {
+    let batch = [
+        request(reference, "image"),
+        request(reference, "video"),
+        request(reference, "schema"),
+    ];
+    let mut events = [Vec::new(), Vec::new(), Vec::new()];
+    let results = provider.generate_batch(&batch, &mut |i, e| events[i].push(e));
+    assert_eq!(results.len(), batch.len());
+    for (i, result) in results.into_iter().enumerate() {
+        let out = result.unwrap();
+        check_stream(&out, &events[i]);
+        let report = out.decode.as_ref().unwrap();
+        assert_eq!(report.path, "continuous");
+        assert_eq!(report.kv_cache, "growing");
+        assert!(report.prefill_forwards > 0);
+        assert!(!out.text.trim().is_empty());
+        if i == 2 {
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&out.text).unwrap()["value"],
+                "OK"
+            );
+        }
+    }
+}
+
 fn serving(provider: LlamaProvider, reference: &Reference) {
     let mut req = request(reference, "short");
     let answer = generate(&provider, &req);
@@ -520,29 +560,7 @@ fn serving(provider: LlamaProvider, reference: &Reference) {
         .collect::<Vec<_>>();
     called.sort_unstable();
     assert_eq!(called, [7, 8]);
-    let batch = [
-        request(reference, "image"),
-        request(reference, "video"),
-        request(reference, "schema"),
-    ];
-    let mut events = [Vec::new(), Vec::new(), Vec::new()];
-    let results = provider.generate_batch(&batch, &mut |i, e| events[i].push(e));
-    assert_eq!(results.len(), batch.len());
-    for (i, result) in results.into_iter().enumerate() {
-        let out = result.unwrap();
-        check_stream(&out, &events[i]);
-        let report = out.decode.as_ref().unwrap();
-        assert_eq!(report.path, "continuous");
-        assert_eq!(report.kv_cache, "growing");
-        assert!(report.prefill_forwards > 0);
-        assert!(!out.text.trim().is_empty());
-        if i == 2 {
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&out.text).unwrap()["value"],
-                "OK"
-            );
-        }
-    }
+    media_batch(provider, reference);
     assert_eq!(provider.vision_encoder_loaded(), Some(false));
     let stages = provider.glimmer.as_ref().unwrap().staged_loads.get();
     // Two oracle prefills, two generated media requests, two scored replays
@@ -689,4 +707,15 @@ fn bf16_native_reference_and_generation() {
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
     println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_proof::bf16_native_reference_and_generation");
+}
+
+#[cfg(feature = "model-inference-proof")]
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_packed_native_provider() {
+    core_llm::template::with_template_clock(1_788_307_200, packed::run);
+    crate::model_inference_device::record_model_inference_device();
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_proof::glimmer_packed_native_provider"
+    );
 }

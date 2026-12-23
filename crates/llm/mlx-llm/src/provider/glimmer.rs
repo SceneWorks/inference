@@ -1,5 +1,6 @@
 //! Bind the shared Glimmer prompt, processor and grammar to the causal provider.
 use super::*;
+pub(crate) mod packed;
 use crate::models::{glimmer_vision::Tower, qwen35::qwen4};
 use core_llm::glimmer as g;
 use mlx_rs::ops::indexing::TryIndexOp;
@@ -33,13 +34,17 @@ pub(crate) fn is_vision(name: &str) -> bool {
 
 pub(crate) fn verify(spec: &LoadSpec) -> CoreResult<Base> {
     let base = verify_base(spec, Variant::Bf16)?;
+    validate_sidecars(spec)?;
+    Ok(base)
+}
+
+fn validate_sidecars(spec: &LoadSpec) -> CoreResult<()> {
     let read = |name| {
         read_json(spec.source_path(), name)
             .ok_or_else(|| CoreError::Load(format!("Glimmer requires valid {name}")))
     };
     g::Config::validate_processor(&read("processor_config.json")?)?;
-    g::Config::validate_generation(&read("generation_config.json")?)?;
-    Ok(base)
+    g::Config::validate_generation(&read("generation_config.json")?)
 }
 
 /// Seals retain absolute lexical filenames, including Hub symlinks. Keep
@@ -59,7 +64,23 @@ pub(super) fn open_weights(
     shards: &[PathBuf],
     stream: Option<&crate::residency::WeightsSource>,
     stage_vision: bool,
+    plan: Option<&std::sync::Arc<g::source::Plan>>,
 ) -> CoreResult<Weights> {
+    if let Some(plan) = plan {
+        plan.base().ensure_unchanged()?;
+        let weights = Weights::from_selected_with_plan(
+            shards,
+            |key| {
+                !(stage_vision && is_vision(key)
+                    || stream.is_some() && crate::residency::layer_index_of(key).is_some())
+            },
+            Some(plan),
+        )
+        .map_err(to_core)?;
+        plan.base().ensure_unchanged()?;
+        core_llm::check_load_canceled()?;
+        return Ok(weights);
+    }
     let excluded = |key: &str| stage_vision && is_vision(key);
     match stream {
         Some(source) => source.open_non_layer_excluding(excluded),
@@ -72,6 +93,7 @@ pub(super) fn open_weights(
 /// factor names, identities, or an unverified in-memory weight map.
 pub struct GlimmerLoraPlan {
     adapter: Adapter,
+    packed: Option<std::sync::Arc<g::source::Plan>>,
     memory: Memory,
     stream: Option<WeightsSource>,
     stage_vision: bool,
@@ -81,6 +103,19 @@ pub struct GlimmerLoraPlan {
 impl GlimmerLoraPlan {
     /// Resolve and seal both sources before allocating device storage.
     pub fn validate(spec: &LoadSpec, variant: Variant) -> CoreResult<Self> {
+        if matches!(variant, Variant::MlxQ8 | Variant::Int4) {
+            if spec.adapter.is_none() {
+                return Err(CoreError::Load("missing Glimmer adapter".into()));
+            }
+            return packed::admit(spec, None)?
+                .and_then(|p| p.adapter)
+                .filter(|a| a.base().variant() == variant)
+                .ok_or_else(|| CoreError::Load("wrong Glimmer adapter base".into()));
+        }
+        Self::validate_pair(spec, variant)
+    }
+
+    fn validate_pair(spec: &LoadSpec, variant: Variant) -> CoreResult<Self> {
         let _guard = core_llm::install_load_cancel(spec.cancel.clone());
         core_llm::check_load_canceled()?;
         if !matches!(variant, Variant::Bf16 | Variant::MlxQ8 | Variant::Int4) {
@@ -112,6 +147,7 @@ impl GlimmerLoraPlan {
             .transpose()?;
         Ok(Self {
             adapter,
+            packed: None,
             memory,
             stream,
             stage_vision: spec.offload_policy.is_sequential(),
@@ -139,7 +175,12 @@ impl GlimmerLoraPlan {
         self.base().ensure_unchanged()?;
         let factors = Factors::read(&self.adapter, self.stream.as_ref(), self.cancel.as_ref())?;
         let shards: Vec<_> = self.base().shards().map(ToOwned::to_owned).collect();
-        let mut weights = open_weights(&shards, self.stream.as_ref(), self.stage_vision)?;
+        let mut weights = open_weights(
+            &shards,
+            self.stream.as_ref(),
+            self.stage_vision,
+            self.packed.as_ref(),
+        )?;
         self.base().ensure_unchanged()?;
         core_llm::check_load_canceled()?;
         weights.glimmer_lora = Some(Box::new(factors));
@@ -163,6 +204,10 @@ enum Encoder {
 pub(super) struct Runtime {
     encoder: Encoder,
     layer_bytes: u64,
+    plan: Option<std::sync::Arc<g::source::Plan>>,
+    adapter_memory: Option<Memory>,
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    pub(super) admission: Option<LoadMemoryEstimate>,
     #[cfg(test)]
     pub(super) staged_loads: std::cell::Cell<usize>,
     pub(super) source: Option<Base>,
@@ -175,9 +220,19 @@ impl Runtime {
         cfg: &serde_json::Value,
         weights: &Weights,
         stage: bool,
+        packed: Option<&packed::Admission>,
     ) -> CoreResult<Box<Self>> {
-        let config = crate::config::glimmer_bf16(cfg).map_err(to_core)?;
-        let encoder = if stage {
+        let config = match packed {
+            Some(p) => p.plan.config(),
+            None => crate::config::glimmer_bf16(cfg).map_err(to_core)?,
+        };
+        let encoder = if let Some(p) = packed.filter(|_| stage) {
+            Encoder::Staged {
+                config,
+                shards: p.vision_shards.clone(),
+                bytes: p.vision_bytes,
+            }
+        } else if stage {
             let (shards, tensors) = vision_tower::vision_shards(
                 base.shards().map(Path::to_owned).collect(),
                 is_vision,
@@ -193,7 +248,16 @@ impl Runtime {
         base.ensure_unchanged()?;
         Ok(Box::new(Self {
             encoder,
-            layer_bytes: crate::load_memory::glimmer_decoder_layer_bytes(config),
+            layer_bytes: packed.map_or_else(
+                || crate::load_memory::glimmer_decoder_layer_bytes(config),
+                |p| p.layer_bytes,
+            ),
+            plan: packed.map(|p| p.plan.clone()),
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            admission: packed.map(|p| p.estimate),
+            adapter_memory: packed
+                .and_then(|p| p.adapter.as_ref())
+                .map(GlimmerLoraPlan::memory),
             #[cfg(test)]
             staged_loads: Default::default(),
             source: Some(base),
@@ -206,10 +270,20 @@ impl Runtime {
         Self {
             encoder: Encoder::Resident(Box::new(tower)),
             layer_bytes: 0,
+            plan: None,
+            adapter_memory: None,
+            #[cfg(feature = "model-inference-proof")]
+            admission: None,
             staged_loads: Default::default(),
             source: None,
             visual_ids: [254, 255],
         }
+    }
+
+    pub(super) fn mode(&self) -> g::source::Mode {
+        self.plan
+            .as_ref()
+            .map_or(g::source::Mode::Bf16, |p| p.mode())
     }
 
     /// Charged once per forward, including when all live lanes share a stack.
@@ -235,8 +309,17 @@ impl Runtime {
             Encoder::Staged { bytes, .. } if !media.is_empty() => *bytes,
             _ => 0,
         };
+        // vision_workspace already counts FP32 inputs and outputs. Affine
+        // projection also upcasts scale, offset and additive bias per group.
+        let affine = if !media.is_empty() && self.mode() == g::source::Mode::MlxQ8 {
+            4 * (2 * g::VISION_HIDDEN_SIZE * g::VISION_INTERMEDIATE_SIZE / 64
+                + g::VISION_INTERMEDIATE_SIZE) as u64
+        } else {
+            0
+        };
         vision_workspace(media)?
-            .checked_add(bytes)
+            .checked_add(affine)
+            .and_then(|v| v.checked_add(bytes))
             .ok_or_else(|| CoreError::InvalidRequest("Glimmer staged encoder size overflow".into()))
     }
 
@@ -303,7 +386,8 @@ impl Runtime {
             Encoder::Resident(t) => Some(t.as_ref()),
             Encoder::Staged { config, shards, .. } => {
                 let _load_cancel = crate::decode::cancel::prefill_load()?;
-                let weights = Weights::from_selected_shards(shards, is_vision)?;
+                let weights =
+                    Weights::from_selected_with_plan(shards, is_vision, self.plan.as_ref())?;
                 staged = Tower::load(&weights, *config)?;
                 self.check_source()
                     .map_err(|e| crate::Error::Msg(e.to_string()))?;
@@ -406,7 +490,24 @@ pub(super) fn vision_workspace(media: &[g::Media<'_>]) -> CoreResult<u64> {
         + features)
 }
 
-pub(super) fn kv_bytes(cfg: &ModelConfig, positions: u64, element: u64) -> Option<u64> {
+pub(super) fn kv_bytes(
+    cfg: &ModelConfig,
+    positions: u64,
+    element: u64,
+    runtime: Option<&Runtime>,
+) -> Option<u64> {
+    if let Some(plan) = runtime
+        .and_then(|r| r.plan.as_ref())
+        .filter(|p| p.mode().kv(g::Attention::Global) == g::source::Kv::Int4)
+    {
+        return crate::primitives::kv_cache::ContiguousKvCache::glimmer_int4_bytes(
+            plan.config(),
+            1,
+            usize::try_from(positions).ok()?,
+        )
+        .ok()
+        .map(|n| n as u64);
+    }
     let block = crate::primitives::kv_cache::KV_BLOCK_TOKENS as u64;
     let global = round_up(positions, block)?;
     (0..cfg.num_layers).try_fold(0_u64, |sum, i| {
@@ -433,10 +534,11 @@ pub(super) fn request_bytes(
     geometry: LlmMemoryGeometry,
     vision: u64,
     width: u32,
+    glimmer: Option<&Runtime>,
 ) -> Option<u64> {
     let total = (prompt as u64).checked_add(new as u64)?;
     let active = prompt.min(qwen4::prefill_tokens() as usize);
-    let kv = kv_bytes(cfg, total, geometry.element_bytes)?;
+    let kv = kv_bytes(cfg, total, geometry.element_bytes, glimmer)?;
     let attention = prefill_attention_tile_bytes(
         total,
         geometry.query_heads,
@@ -466,14 +568,31 @@ pub(super) fn request_bytes(
     let global = (0..cfg.num_layers)
         .filter(|&i| cfg.layer_sliding_window(i).is_none())
         .count() as u64;
-    let retired = checked_product([global.min(MLX_EVAL_BUFFER_WINDOW), row, capacity])?;
+    let mode = glimmer.map_or(g::source::Mode::Bf16, Runtime::mode);
+    let global_row = mode.kv(g::Attention::Global).row_bytes() as u64;
+    let retired = checked_product([global.min(MLX_EVAL_BUFFER_WINDOW), global_row, capacity])?;
     let local = checked_product([
         cfg.num_layers as u64 - global,
         row,
         g::SLIDING_WINDOW as u64 + active as u64,
     ])?;
     let gate = checked_product([active as u64, geometry.query_heads, geometry.head_dim, 4, 3])?;
-    checked_sum([base, runtime, retired, local, gate, geometry.vocab_size * 4])
+    let active_rows = active.max(width as usize + 1);
+    let adapter = match glimmer.and_then(|r| r.adapter_memory) {
+        Some(m) => m.workspace_bytes(active_rows).ok()?,
+        None => 0,
+    };
+    let packed = packed::workspace(mode, active_rows)?;
+    checked_sum([
+        base,
+        runtime,
+        retired,
+        local,
+        gate,
+        geometry.vocab_size * 4,
+        adapter,
+        packed,
+    ])
 }
 
 #[cfg(test)]
@@ -634,17 +753,17 @@ mod tests {
             );
         }
         assert_eq!(
-            kv_bytes(&cfg, 1 << 20, 2),
+            kv_bytes(&cfg, 1 << 20, 2, None),
             Some((13 * (1 << 20) + 39 * 2048) * 1024)
         );
         assert_eq!(
-            kv_bytes(&cfg, 16384, 2),
+            kv_bytes(&cfg, 16384, 2, None),
             Some((13 * 16384 + 39 * 2048) * 1024)
         );
-        assert_eq!(kv_bytes(&cfg, u64::MAX, 2), None);
+        assert_eq!(kv_bytes(&cfg, u64::MAX, 2, None), None);
         let geometry = super::proof_geometry();
-        let request = request_bytes(&cfg, 16384, 64, geometry, 0, 0).unwrap();
-        assert!(request > kv_bytes(&cfg, 16448, 2).unwrap());
+        let request = request_bytes(&cfg, 16384, 64, geometry, 0, 0, None).unwrap();
+        assert!(request > kv_bytes(&cfg, 16448, 2, None).unwrap());
         let layer = crate::load_memory::glimmer_decoder_layer_bytes(contract);
         assert!(layer >= 967_888_896);
         let resident = request + stack_bytes(layer, None);
@@ -667,8 +786,8 @@ mod tests {
             Err(CoreError::RequestResourceExhausted(_))
         ));
 
-        assert!(request_bytes(&cfg, 16384, 64, geometry, 1 << 30, 0).unwrap() > request);
-        assert!(request_bytes(&cfg, 16384, 64, geometry, u64::MAX, 0).is_none());
+        assert!(request_bytes(&cfg, 16384, 64, geometry, 1 << 30, 0, None).unwrap() > request);
+        assert!(request_bytes(&cfg, 16384, 64, geometry, u64::MAX, 0, None).is_none());
         assert!(
             validate_context_window(cap.max_context_tokens, cap.max_context_tokens - 1, 1).is_ok()
         );

@@ -380,6 +380,7 @@ pub struct CausalLm {
     /// empty when the caller named none).
     weights_identity: String,
     // Keep the seal through lazy materialization even after the source map drops.
+    glimmer_plan: Option<std::sync::Arc<glimmer::source::Plan>>,
     glimmer_adapter: Option<Box<(String, core_llm::adapter::glimmer::Base)>>,
     /// Gemma scales token embeddings by √hidden; `None` ⇒ no scaling.
     embed_scale: Option<f32>,
@@ -883,6 +884,24 @@ impl CausalLm {
             .resolve_num_layers(cfg.num_layers)
             .map_err(|e| Error::Config(e.to_string()))?;
 
+        if let Some(plan) = &w.glimmer_plan {
+            plan.base()
+                .ensure_unchanged()
+                .map_err(|e| Error::Config(e.to_string()))?;
+            if cfg.architecture != Architecture::Glimmer
+                || num_layers_to_load != glimmer::NUM_LAYERS
+                || !prefix.is_empty()
+                || options != &EncoderLoadOptions::full()
+                || quant.is_some()
+                || weight_dtype != Dtype::Bfloat16
+                || compute_dtype != Dtype::Bfloat16
+                || w.has_peft_bindings()
+            {
+                return Err(Error::Unsupported(
+                    "packed Glimmer requires its complete sealed BF16-compute decoder".into(),
+                ));
+            }
+        }
         if let Some(factors) = w.glimmer_lora.as_ref() {
             factors.ensure_unchanged()?;
             if cfg.architecture != Architecture::Glimmer
@@ -935,38 +954,62 @@ impl CausalLm {
         let embed_base = embed_key.strip_suffix(".weight").unwrap_or(embed_key);
         let embed_scales_key = format!("{embed_base}.scales");
         let cpu_pinned = options.cpu_pinned_embeddings;
-        let embed_tokens =
-            if let Some(Projection::Native(p)) = Projection::native(w, embed_key, false)? {
-                TokenEmbedding::Native(p)
-            } else if w.contains(&embed_scales_key) {
-                let weight = w.require(embed_key)?;
-                let scales = w.require(&embed_scales_key)?;
-                let biases = w.require(&format!("{embed_base}.biases"))?;
-                let spec = resolve_mlx_quant_spec(
-                    embed_key,
-                    weight,
-                    scales,
-                    biases,
-                    Some(cfg.hidden_size),
-                    cfg.tensor_quant(embed_key, cfg.quantization),
-                )?;
-                TokenEmbedding::Quantized {
-                    inner: QuantizedEmbedding::from_quantized(
-                        weight.clone(),
-                        scales.clone(),
-                        biases.clone(),
-                        spec.group_size,
-                        spec.bits,
-                        weight_dtype,
-                    )?,
-                    cpu_pinned,
+        let embed_tokens = if let Some(plan) = &w.glimmer_plan {
+            let invalid = || Error::Config("missing native Glimmer embedding".into());
+            match plan.weights() {
+                glimmer::source::Weights::Q8(q) => {
+                    let matrix = q.matrix(embed_base).ok_or_else(invalid)?;
+                    let mlx_layers::glimmer_q8::Weight::Embedding(inner) =
+                        mlx_layers::glimmer_q8::load(matrix, w)?
+                    else {
+                        return Err(invalid());
+                    };
+                    TokenEmbedding::Quantized {
+                        inner,
+                        cpu_pinned: false,
+                    }
                 }
-            } else {
-                TokenEmbedding::Dense {
-                    weight: req_weight(embed_key)?,
-                    cpu_pinned,
+                glimmer::source::Weights::Int4(_) => {
+                    let Some(Projection::Native(p @ mlx_layers::NativeProjection::GlimmerInt4(_))) =
+                        Projection::native(w, embed_key, false)?
+                    else {
+                        return Err(invalid());
+                    };
+                    TokenEmbedding::Native(p)
                 }
-            };
+                _ => return Err(invalid()),
+            }
+        } else if let Some(Projection::Native(p)) = Projection::native(w, embed_key, false)? {
+            TokenEmbedding::Native(p)
+        } else if w.contains(&embed_scales_key) {
+            let weight = w.require(embed_key)?;
+            let scales = w.require(&embed_scales_key)?;
+            let biases = w.require(&format!("{embed_base}.biases"))?;
+            let spec = resolve_mlx_quant_spec(
+                embed_key,
+                weight,
+                scales,
+                biases,
+                Some(cfg.hidden_size),
+                cfg.tensor_quant(embed_key, cfg.quantization),
+            )?;
+            TokenEmbedding::Quantized {
+                inner: QuantizedEmbedding::from_quantized(
+                    weight.clone(),
+                    scales.clone(),
+                    biases.clone(),
+                    spec.group_size,
+                    spec.bits,
+                    weight_dtype,
+                )?,
+                cpu_pinned,
+            }
+        } else {
+            TokenEmbedding::Dense {
+                weight: req_weight(embed_key)?,
+                cpu_pinned,
+            }
+        };
         let norm = if !options.load_final_norm
             || (layout.final_norm_optional && !w.contains(&layout.final_norm_key))
         {
@@ -982,7 +1025,11 @@ impl CausalLm {
             let head_key = &layout.head_key;
             let head_base = head_key.strip_suffix(".weight").unwrap_or(head_key);
             let head_scales_key = format!("{head_base}.scales");
-            if let Some(native) = Projection::native(w, head_key, false)? {
+            if let Some(plan) = &w.glimmer_plan {
+                Some(crate::primitives::weights::glimmer_projection(
+                    plan, w, head_key,
+                )?)
+            } else if let Some(native) = Projection::native(w, head_key, false)? {
                 Some(native)
             } else if w.contains(&head_scales_key) {
                 let weight = w.require(head_key)?;
@@ -1019,6 +1066,7 @@ impl CausalLm {
             upcast_projections,
         );
         plan.glimmer_lora = w.glimmer_lora.clone();
+        plan.glimmer_plan = w.glimmer_plan.clone();
         let (stack, sequential_native_projections) = match stream_source {
             None => {
                 let mut layers = Vec::with_capacity(num_layers_to_load);
@@ -1030,8 +1078,12 @@ impl CausalLm {
             // No layer is built here — that is the whole point. The plan travels to the stream and
             // each layer is materialized, run and dropped inside the forward.
             Some((source, window_size)) => {
-                let shard_plan = source.resolve_shard_plan()?;
-                let has_native = shard_plan.has_native_decoder_projections(num_layers_to_load)?;
+                let mut shard_plan = source.resolve_shard_plan()?;
+                shard_plan.glimmer = w.glimmer_plan.clone();
+                let has_native = match &shard_plan.glimmer {
+                    Some(p) => matches!(p.weights(), glimmer::source::Weights::Int4(_)),
+                    None => shard_plan.has_native_decoder_projections(num_layers_to_load)?,
+                };
                 (
                     Stack::Sequential(Box::new(crate::residency::SequentialStack::new(
                         shard_plan,
@@ -1072,6 +1124,7 @@ impl CausalLm {
                 || sequential_native_projections,
             load_quant: quant,
             weights_identity: String::new(),
+            glimmer_plan: w.glimmer_plan.clone(),
             glimmer_adapter: w
                 .glimmer_lora
                 .as_ref()
@@ -1218,7 +1271,7 @@ impl CausalLm {
         quantize_embeddings: bool,
         cast_embed_to_bf16: bool,
     ) -> Result<()> {
-        if self.glimmer_adapter.is_some() {
+        if self.glimmer_adapter.is_some() || self.glimmer_plan.is_some() {
             return Err(Error::Unsupported(
                 "cannot requantize a sealed Glimmer adapter base".into(),
             ));
@@ -1431,9 +1484,41 @@ impl CausalLm {
         self.cfg.quantization.or(self.load_quant)
     }
 
+    pub(crate) fn glimmer_int4(&self) -> bool {
+        self.glimmer_plan
+            .as_ref()
+            .is_some_and(|p| matches!(p.weights(), glimmer::source::Weights::Int4(_)))
+    }
+
+    fn check_glimmer_cache(&self, cache: &mut dyn KvCache) -> Result<()> {
+        if let Some(plan) = &self.glimmer_plan {
+            let q4 = plan.mode().kv(glimmer::Attention::Global) == glimmer::source::Kv::Int4;
+            if cache
+                .as_any_mut()
+                .downcast_mut::<ContiguousKvCache>()
+                .is_none_or(|c| {
+                    !c.matches_windows(
+                        (0..self.loaded_layers()).map(|i| self.cfg.layer_sliding_window(i)),
+                    ) || c.is_glimmer_int4() != q4
+                })
+            {
+                return Err(Error::Config(
+                    "Glimmer cache does not match the selected package mode".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// A fresh contiguous KV cache sized for this model.
     pub fn new_cache(&self) -> ContiguousKvCache {
         if self.cfg.architecture == Architecture::Glimmer {
+            if let Some(plan) = &self.glimmer_plan {
+                if plan.mode().kv(glimmer::Attention::Global) == glimmer::source::Kv::Int4 {
+                    return ContiguousKvCache::glimmer_int4(plan.config())
+                        .expect("validated INT4 Glimmer plan");
+                }
+            }
             return ContiguousKvCache::with_windows(
                 (0..self.loaded_layers())
                     .map(|i| self.cfg.layer_sliding_window(i))
@@ -1541,6 +1626,13 @@ impl CausalLm {
             self.load_quant,
             self.weights_identity
         );
+        if let Some(plan) = &self.glimmer_plan {
+            described.push_str(&format!(
+                "|glimmer={:?}@{}",
+                plan.mode(),
+                plan.base().revision()
+            ));
+        }
         if let Some((identity, _)) = self.glimmer_adapter.as_deref() {
             described.push_str(&format!("|glimmer_lora={identity}"));
         }
@@ -1972,11 +2064,24 @@ impl CausalLm {
     ) -> Result<(Array, Array)> {
         self.require_causal_capable("forward_tapped")?;
         let embeds = self.embed(input_ids)?;
+        self.forward_tapped_embeds(&embeds, cache, offset, layers, keep, all_logits)
+    }
+
+    /// Same tap coordinates for an embedded tile containing visual tokens.
+    pub(crate) fn forward_tapped_embeds(
+        &self,
+        embeds: &Array,
+        cache: &mut dyn KvCache,
+        offset: i32,
+        layers: &[usize],
+        keep: Option<usize>,
+        all_logits: bool,
+    ) -> Result<(Array, Array)> {
         let sh = embeds.shape();
         let (b, s) = (sh[0], sh[1]);
         let ropes = self.stack_rope(s, offset)?;
         let (h, taps) = self.run_decoder_stack_tapped_with_policy(
-            &embeds,
+            embeds,
             cache,
             &ropes,
             StackMaskPolicy::Uniform {
@@ -2707,6 +2812,9 @@ impl CausalLm {
         positions: &[i32],
     ) -> Result<Array> {
         self.require_causal_capable("decode_logits_per_seq")?;
+        for cache in caches.iter_mut() {
+            self.check_glimmer_cache(*cache)?;
+        }
         let sh = input_ids.shape();
         let (b, s) = (sh[0], sh[1]);
         if caches.len() != b as usize {
@@ -3345,6 +3453,7 @@ impl CausalLm {
         mut collect: Option<&mut Vec<Array>>,
         taps: Option<(&[usize], Option<usize>)>,
     ) -> Result<(Array, Option<Array>)> {
+        self.check_glimmer_cache(cache)?;
         let mut h = input_embeds.clone();
         if let Some(sink) = collect.as_deref_mut() {
             sink.push(h.clone());
@@ -4766,6 +4875,27 @@ impl LlamaAttention {
                         // tensor.
                         if self.softcap.is_none() {
                             let packed_mask = self.packed_attention_mask(mask, narrowing);
+                            // The generic mask enum only describes additive masks.
+                            // Forward the actual padding view for packed Glimmer.
+                            if let (Some(_), AttnMask::Additive(bias)) = (&self.glimmer_gate, mask)
+                            {
+                                if let Some(rows) =
+                                    cache.as_any_mut().downcast_mut::<ContiguousKvCache>()
+                                {
+                                    if let Some(out) = rows.glimmer_attention(
+                                        layer_idx,
+                                        &q,
+                                        &k,
+                                        &v,
+                                        packed_mask,
+                                        Some(bias),
+                                        self.scale,
+                                        self.stores_kv,
+                                    )? {
+                                        return self.output(&out, x);
+                                    }
+                                }
+                            }
                             if let Some(out) = cache.try_packed_attention(
                                 layer_idx,
                                 &q,
@@ -5289,6 +5419,7 @@ fn join(prefix: &str, suffix: &str) -> String {
 /// the property `residency`'s parity test pins.
 pub(crate) struct LayerPlan {
     glimmer_lora: Option<Box<crate::primitives::glimmer_lora::Factors>>,
+    glimmer_plan: Option<std::sync::Arc<glimmer::source::Plan>>,
     weight_dtype: Dtype,
     compute_dtype: Dtype,
     upcast: bool,
@@ -5329,6 +5460,7 @@ impl LayerPlan {
         }
         Self {
             glimmer_lora: None,
+            glimmer_plan: None,
             weight_dtype,
             compute_dtype,
             upcast,
@@ -5346,6 +5478,11 @@ impl LayerPlan {
     }
 
     pub(crate) fn check_adapter_source(&self) -> Result<()> {
+        if let Some(plan) = &self.glimmer_plan {
+            plan.base()
+                .ensure_unchanged()
+                .map_err(|e| Error::Config(e.to_string()))?;
+        }
         if let Some(factors) = &self.glimmer_lora {
             factors.ensure_unchanged()?;
         }
@@ -5357,7 +5494,12 @@ impl LayerPlan {
         plan: &crate::residency::ShardPlan,
         i: usize,
     ) -> Result<()> {
-        if let Some(factors) = &self.glimmer_lora {
+        if let Some(p) = &self.glimmer_plan {
+            crate::primitives::glimmer_lora::check_shards(
+                p.base().seals(),
+                plan.shards_for_layer(i)?,
+            )?;
+        } else if let Some(factors) = &self.glimmer_lora {
             crate::primitives::glimmer_lora::check_shards(
                 factors.base.seals(),
                 plan.shards_for_layer(i)?,
@@ -5435,6 +5577,12 @@ impl LayerPlan {
                              expected_in_dim: Option<i32>,
                              quantize_on_load: Option<QuantSpec>|
          -> Result<Projection> {
+            if let Some(plan) = &self.glimmer_plan {
+                return bind(
+                    crate::primitives::weights::glimmer_projection(plan, w, key)?,
+                    key,
+                );
+            }
             if let Some(native) = Projection::native(w, key, bias.is_some())? {
                 return bind(native, key);
             }
