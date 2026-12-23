@@ -221,7 +221,16 @@ fn verify_rows(
     proof: Option<native::Rows<'_>>,
 ) {
     #[cfg(feature = "cuda")]
-    crate::device::require_glimmer_math(model.device()).unwrap();
+    {
+        crate::device::require_glimmer_math(model.device()).unwrap();
+        let expected = if model.glimmer_mode() == GlimmerMode::CandleQ8W8A16 {
+            crate::device::W8A16_WORKSPACE_BYTES
+        } else {
+            0
+        };
+        let cuda = model.device().as_cuda_device().unwrap().clone();
+        assert_eq!(cuda.matmul_workspace_bytes(), expected);
+    }
     const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
     let mut tapped: [Vec<f32>; 5] = Default::default();
     let mut observe = |hidden: Tensor| {
@@ -1081,6 +1090,25 @@ fn glimmer_w8a16_prices_resident_blocks_and_bounds_one_staged_layer() {
     let packed = values / 32 * 34;
     assert_eq!(projections * packed, 14_686_224_384);
     assert_eq!(w8a16_overhead(projections), 60_736);
+    assert_eq!(w8a16_resident_overhead(0), 33_554_432);
+    assert_eq!(w8a16_resident_overhead(projections), 33_615_168);
+    for n in [0, projections] {
+        let bound = |extra| {
+            let working = LoadWorkingSet::resident_payload((1_u64 << 30) + extra, 0, 0, false);
+            load_memory_requirements(1 << 30, 0, 0, true, working)
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        let required = bound(w8a16_resident_overhead(n));
+        assert_eq!(required - bound(w8a16_overhead(n)), 40 << 20);
+        assert!(core_llm::admit_load_memory(required, required - 1).is_err());
+        core_llm::admit_load_memory(required, required).unwrap();
+    }
+    assert!(matches!(
+        crate::device::install_w8a16_workspace(&mut Device::Cpu),
+        Err(crate::Error::Unsupported(_))
+    ));
     let staged = LAYER_BYTES - 4 * values + 2 * packed + w8a16_overhead(2) as usize;
     assert!(staged < LAYER_BYTES);
     let (_, name, mode, activation) = native_modes()

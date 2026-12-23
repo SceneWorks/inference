@@ -6,6 +6,8 @@
 
 use std::sync::OnceLock;
 
+#[cfg(feature = "cuda")]
+use candle_core::cuda::cudarc::cublas::CudaBlas;
 use candle_core::{DType, Device};
 
 use crate::error::{Error, Result};
@@ -120,36 +122,62 @@ pub(crate) fn select_glimmer_device() -> Result<Device> {
     let device = select_device()?;
     #[cfg(feature = "cuda")]
     if let Device::Cuda(cuda) = &device {
-        use candle_core::cuda::cudarc::cublas::sys::{self, cublasMath_t::*};
-        configure_glimmer_blas(
-            || glimmer_math_mode(&device),
-            || {
-                let blas = cuda.cublas_handle();
-                // SAFETY: the initial read bound this thread's context. No
-                // model or concurrent user has received the new handle yet.
-                unsafe {
-                    sys::cublasSetMathMode(
-                        *blas.handle(),
-                        CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
-                    )
-                }
-                .result()
-                .map_err(|e| Error::Unsupported(format!("setting Glimmer cuBLAS mode: {e}")))
-            },
-        )?;
+        bind_glimmer_context(cuda)?;
+        configure_glimmer_handle(&cuda.cublas_handle())?;
     }
     Ok(device)
 }
 
+/// One stream-local buffer per W8A16 model, shared across all decoder,
+/// draft and vision calls. The weight-only FP32 tiles and retained BF16
+/// projections both use Candle's matmul path.
+pub(crate) const W8A16_WORKSPACE_BYTES: usize = 32 << 20;
+
+pub(crate) fn install_w8a16_workspace(device: &mut Device) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    if let Device::Cuda(cuda) = device {
+        cuda.install_matmul_workspace(W8A16_WORKSPACE_BYTES, |blas| {
+            configure_glimmer_handle(blas).map_err(|e| candle_core::Error::Msg(e.to_string()))
+        })?;
+        return Ok(());
+    }
+    Err(Error::Unsupported(format!(
+        "Glimmer W8A16 requires a CUDA workspace, got {:?}",
+        device.location()
+    )))
+}
+
 #[cfg(feature = "cuda")]
-fn glimmer_math_mode(device: &Device) -> Result<u32> {
-    use candle_core::cuda::cudarc::cublas::sys;
-    let cuda = device.as_cuda_device()?;
+fn bind_glimmer_context(cuda: &candle_core::CudaDevice) -> Result<()> {
     cuda.cuda_stream()
         .context()
         .bind_to_thread()
-        .map_err(|e| Error::Unsupported(format!("binding Glimmer CUDA context: {e}")))?;
-    let blas = cuda.cublas_handle();
+        .map_err(|e| Error::Unsupported(format!("binding Glimmer CUDA context: {e}")))
+}
+
+#[cfg(feature = "cuda")]
+fn configure_glimmer_handle(blas: &CudaBlas) -> Result<()> {
+    use candle_core::cuda::cudarc::cublas::sys::{self, cublasMath_t::*};
+    configure_glimmer_blas(
+        || glimmer_math_mode(blas),
+        || {
+            // SAFETY: the creator bound this thread's context. No model
+            // or concurrent user has received the new handle yet.
+            unsafe {
+                sys::cublasSetMathMode(
+                    *blas.handle(),
+                    CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION,
+                )
+            }
+            .result()
+            .map_err(|e| Error::Unsupported(format!("setting Glimmer cuBLAS mode: {e}")))
+        },
+    )
+}
+
+#[cfg(feature = "cuda")]
+fn glimmer_math_mode(blas: &CudaBlas) -> Result<u32> {
+    use candle_core::cuda::cudarc::cublas::sys;
     let mut mode = u32::MAX;
     // SAFETY: the live handle writes one repr(u32) field. Read raw bits
     // because combinations of flags may not be valid Rust enum variants.
@@ -176,7 +204,9 @@ fn configure_glimmer_blas(
 
 #[cfg(feature = "cuda")]
 pub(crate) fn require_glimmer_math(device: &Device) -> Result<()> {
-    check_glimmer_mode(glimmer_math_mode(device)?)
+    let cuda = device.as_cuda_device()?;
+    bind_glimmer_context(cuda)?;
+    check_glimmer_mode(glimmer_math_mode(&cuda.cublas_handle())?)
 }
 
 #[cfg(any(feature = "cuda", test))]

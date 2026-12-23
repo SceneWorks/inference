@@ -130,6 +130,11 @@ fn w8a16_overhead(matrices: usize) -> u64 {
     matrices as u64 * (padding + candle_layers::glimmer_q8::W8A16_AUX_BYTES)
 }
 
+fn w8a16_resident_overhead(resident_matrices: usize) -> u64 {
+    // Staging removes resident projections, never the device's workspace.
+    w8a16_overhead(resident_matrices) + crate::device::W8A16_WORKSPACE_BYTES as u64
+}
+
 /// The verified layout contains only source payload. Add CUDA-specific
 /// scale padding, one shared workspace and bounded import copies here.
 pub(super) fn packed_estimate(
@@ -149,12 +154,12 @@ pub(super) fn packed_estimate(
         Weights::Q8(map) => {
             let max = map.matrices().map(|m| m.packed_bytes()).max().unwrap_or(0);
             // Host U8 input, contiguous block copy and QTensor conversion.
-            let extra = if spec.layer_residency.is_sequential() {
+            let resident = if spec.layer_residency.is_sequential() {
                 0
             } else {
-                w8a16_overhead(map.matrices().count())
+                map.matrices().count()
             };
-            (3 * max, extra, max)
+            (3 * max, w8a16_resident_overhead(resident), max)
         }
         Weights::Int4(_) => (64 << 20, 0, 64 << 20),
         Weights::Nvfp4(map) => {
