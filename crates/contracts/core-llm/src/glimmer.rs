@@ -13,6 +13,7 @@ pub mod int4;
 mod media;
 pub mod q8;
 mod reply;
+pub mod source;
 mod stream;
 #[cfg(test)]
 mod tests;

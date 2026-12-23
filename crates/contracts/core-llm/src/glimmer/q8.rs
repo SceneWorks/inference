@@ -42,16 +42,7 @@ fn invalid(field: &str) -> Error {
     Error::Load(format!("invalid Glimmer Q8 {field}"))
 }
 
-/// One entry from a shared, contiguous safetensors file layout. Preserve
-/// the lexical shard path, including Hub symlinks, and all header entries.
-#[derive(Clone, Copy)]
-pub struct Header<'a> {
-    pub shard: &'a Path,
-    pub name: &'a str,
-    pub dtype: &'a str,
-    pub shape: &'a [usize],
-    pub bytes: u64,
-}
+pub use super::source::Header;
 
 /// One packed matrix with its logical shape. A vision projection has an
 /// additive BF16 bias separate from the affine zero points in MLX.
@@ -105,23 +96,19 @@ impl Plan {
             return Err(invalid("backend"));
         }
         base.ensure_unchanged()?;
-        let sidecar = |name: &str| {
-            base.seals()
-                .iter()
-                .find(|seal| seal.loader_path().file_name() == Some(name.as_ref()))
-                .ok_or_else(|| invalid(name))
-        };
-        let read = |name: &str| -> Result<Value> {
-            serde_json::from_slice(&std::fs::read(sidecar(name)?.loader_path())?)
-                .map_err(|_| invalid(name))
-        };
-        if sidecar("PRECISION.json")?.require_content_sha256_hex()? != spec.precision
-            || sidecar("model.safetensors.index.json")?.require_content_sha256_hex()? != spec.index
+        if base
+            .sidecar("PRECISION.json")?
+            .require_content_sha256_hex()?
+            != spec.precision
+            || base
+                .sidecar("model.safetensors.index.json")?
+                .require_content_sha256_hex()?
+                != spec.index
         {
             return Err(invalid("precision or index digest"));
         }
-        let record = read("SOURCE_REVISION.json")?;
-        let config = spec.config(read("config.json")?, &record)?;
+        let record = base.metadata("SOURCE_REVISION.json")?;
+        let config = spec.config(base.metadata("config.json")?, &record)?;
         let matrices = Layout::derive(config, expected)?.validate(
             &spec,
             &record["recipe"],
@@ -153,18 +140,23 @@ impl Plan {
 }
 
 impl Recipe {
-    fn config(&self, mut config: Value, record: &Value) -> Result<Config> {
+    fn config(&self, config: Value, record: &Value) -> Result<Config> {
         // Base already verified the BF16 repo, revision, config and index
         // digests and backend. Require the exact native descriptor as well.
+        if record["schema_version"] != 1 || record["build"] != format!("{}_q8", self.backend) {
+            return Err(invalid("metadata"));
+        }
+        self.architecture(config)
+    }
+
+    fn architecture(&self, mut config: Value) -> Result<Config> {
         if config
             .as_object_mut()
             .and_then(|obj| obj.remove("quantization"))
             .as_ref()
             != Some(&self.descriptor)
-            || record["schema_version"] != 1
-            || record["build"] != format!("{}_q8", self.backend)
         {
-            return Err(invalid("metadata"));
+            return Err(invalid("descriptor"));
         }
         let config = Config::parse(&config)?;
         if config.tier() != Tier::Bf16 {
@@ -172,6 +164,16 @@ impl Recipe {
         }
         Ok(config)
     }
+}
+
+pub(super) fn classify(config: &Value) -> Result<(Variant, Config)> {
+    for variant in [Variant::CandleQ8, Variant::MlxQ8] {
+        let spec = recipe(variant)?;
+        if config["quantization"] == spec.descriptor {
+            return Ok((variant, spec.architecture(config.clone())?));
+        }
+    }
+    Err(invalid("descriptor"))
 }
 
 type Form = (String, Vec<usize>);
@@ -271,16 +273,10 @@ impl Layout {
         let mut bytes = 0u64;
         for h in headers {
             let (dtype, shape) = parts.remove(h.name).ok_or_else(|| invalid(h.name))?;
-            let width = match dtype.as_str() {
-                "U8" => 1,
-                "BF16" => 2,
-                "U32" => 4,
-                _ => return Err(invalid(h.name)),
-            };
             if !shards.contains(&h.shard)
                 || h.dtype != dtype
                 || h.shape != shape
-                || h.bytes != shape.iter().product::<usize>() as u64 * width
+                || h.bytes != super::config::tensor_bytes(&dtype, &shape)
             {
                 return Err(invalid(h.name));
             }
@@ -375,6 +371,44 @@ mod tests {
             assert!(spec.config(config.clone(), &record).is_err());
             config["quantization"] = spec.descriptor.clone();
             let cfg = spec.config(config.clone(), &record).unwrap();
+            let manifest: Value = serde_json::from_str(include_str!(
+                "../../../../../release/glimmer-official-manifest.json"
+            ))
+            .unwrap();
+            let row = manifest["builds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["build"] == record["build"])
+                .unwrap();
+            let digest = |name: &str| {
+                row["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["path"] == name)
+                    .unwrap()["sha256"]
+                    .as_str()
+                    .unwrap()
+            };
+            assert_eq!(digest("PRECISION.json"), spec.precision);
+            assert_eq!(digest("model.safetensors.index.json"), spec.index);
+            // Keep the publisher's exact floating-point literals. Insert the
+            // descriptor in sorted order, as the Python converter writes it.
+            let encoded = include_str!("config.json")
+                .split_whitespace()
+                .collect::<String>()
+                .replacen(
+                    r#""text_config":"#,
+                    &format!(r#""quantization":{},"text_config":"#, spec.descriptor),
+                    1,
+                )
+                + "\n";
+            assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), config);
+            assert_eq!(
+                digest("config.json"),
+                format!("{:x}", Sha256::digest(encoded))
+            );
             config["quantization"]["bits"] = json!(4);
             assert!(spec.config(config, &record).is_err());
             let layout = Layout::derive(cfg, variant).unwrap();
@@ -427,6 +461,11 @@ mod tests {
             };
             let recipe = &record["recipe"];
             check(&entries, recipe).unwrap();
+            let bytes = crate::glimmer::source::Layout::checked(&entries).unwrap();
+            assert_eq!(bytes.payload_bytes(), PAYLOAD_BYTES);
+            assert_eq!(bytes.fixed, 2_857_780_224);
+            assert_eq!(bytes.vision, 2_111_083_520);
+            assert_eq!(bytes.layers, [514_215_936; crate::glimmer::NUM_LAYERS]);
             assert!(check(&entries, &json!("wrong rounding")).is_err());
             assert!(check(&entries[1..], recipe).is_err());
             let first = entries[0];

@@ -832,7 +832,7 @@ impl Architecture {
     /// names either, else the top level (sc-27255: the MLX rule, shared by both backends).
     pub fn from_config(v: &Value) -> Result<Self, ModelConfigError> {
         if crate::glimmer::Config::recognizes(v) {
-            crate::glimmer::Config::parse(v)
+            crate::glimmer::source::Package::parse(v)
                 .map_err(|e| ModelConfigError::Config(e.to_string()))?;
             return Ok(Architecture::Glimmer);
         }

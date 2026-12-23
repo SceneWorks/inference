@@ -294,3 +294,14 @@ impl Config {
         Ok(())
     }
 }
+
+/// Only for exact, frozen layouts or headers already checked against them.
+pub(super) fn tensor_bytes(dtype: &str, shape: &[usize]) -> u64 {
+    let bytes = match dtype {
+        "BF16" | "F16" => 2,
+        "F32" | "U32" => 4,
+        "I8" | "U8" | "F8_E4M3" => 1,
+        _ => unreachable!("expected Glimmer dtype"),
+    };
+    shape.iter().map(|&dim| dim as u64).product::<u64>() * bytes
+}
