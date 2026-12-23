@@ -3,6 +3,7 @@ from copy import deepcopy
 import io
 import json
 from pathlib import Path
+import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import tomllib
@@ -167,6 +168,15 @@ class GlimmerReleaseTests(unittest.TestCase):
     def test_online_requires_all_modes_and_combinations_before_network(self):
         identities = set(gate.required_identities(self.document))
         rows = [row(b, key, a, d, m) for b, key, m, d, a in sorted(identities, key=str)]
+        ids = {}
+        for entry in rows:
+            for kind, link in entry["proofs"].items():
+                scope = [kind, entry["backend"], entry["build"]]
+                if kind != "memory":
+                    scope.append(entry["mode"])
+                if kind != "native":
+                    scope.extend([entry["draft"], entry["adapter_digest"]])
+                link["artifact_id"] = ids.setdefault(tuple(scope), len(ids) + 1)
         self.assertEqual(len(rows), 56)
         consumers = [r for r in rows if r["draft"] is None and (
             (r["build"].endswith("_q8") and not r["adapter_digest"]) or
@@ -187,6 +197,70 @@ class GlimmerReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "wrong anchors"):
                 verify(rows)
 
+    def test_candidate_replays_only_proposed_rows_and_any_supplied_memory(self):
+        target = row("mlx", "int4", self.adapter, "int4")
+        memory_link = target["proofs"].pop("memory")
+        target["proofs"]["adapter"] = target["proofs"]["draft"]
+        source = dict(revision=SHA, tree="c"*40)
+        with TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity",
+                return_value=source), patch.object(gate, "check_revision", return_value=source) as check, \
+                patch.object(gate, "native_receipt") as native, patch.object(gate, "memory_receipt") as memory, \
+                patch.object(gate, "combination_receipt") as paired:
+            path = Path(folder) / "candidate.json"
+            def verify():
+                path.write_text(json.dumps(self.document | {"qualifications": [target]}))
+                return gate.verify_candidate(SHA, path)
+            self.assertEqual(verify(), {"source": source, "candidate_sha256": release.file_sha(path),
+                                        "verified_rows": [target]})
+            check.assert_called_once_with(SHA)
+            native.assert_called_once_with(target["proofs"]["native"], target, self.builds["int4"], source)
+            self.assertEqual([args.args[0] for args in paired.call_args_list], ["adapter", "draft"])
+            memory.assert_not_called()
+            for online in (False, True):
+                with self.assertRaisesRegex(ValueError, "missing qualification"):
+                    gate.validate(self.document | {"qualifications": [target]}, self.builds, self.assistants, online=online)
+            target["proofs"]["memory"] = memory_link
+            verify()
+            memory.assert_called_once_with(memory_link, target, self.builds["int4"], self.assistants["int4"])
+            with self.assertRaisesRegex(ValueError, "unqualified"):
+                gate.validate(self.document | {"qualifications": [target]}, self.builds, self.assistants, online=True)
+            memory.side_effect = ValueError("unverified anchors")
+            with self.assertRaisesRegex(ValueError, "unverified anchors"):
+                verify()
+
+    def test_candidate_refuses_missing_or_reused_evidence_and_drift(self):
+        target = row("mlx", "bf16", self.document["adapters"]["bf16"]["digest"])
+        del target["proofs"]["memory"]
+        with TemporaryDirectory() as folder, patch("scripts.ci.model_inference_proofs.repository_identity",
+                return_value={"revision":SHA}) as current, patch.object(gate, "check_revision") as check, \
+                patch.object(gate, "native_receipt") as native, patch.object(gate, "combination_receipt"):
+            path = Path(folder) / "candidate.json"
+            def verify(rows, **changes):
+                path.write_text(json.dumps(dict(self.document, qualifications=rows, **changes)))
+                return gate.verify_candidate(SHA, path)
+            for changes in (dict(base_manifest_sha256="0"*64), dict(schema_version=True), dict(adapters={})):
+                with self.assertRaisesRegex(ValueError, "inventory"):
+                    verify([target], **changes)
+            for rows in ([], [target, target], [dict(target, proofs={})],
+                         [dict(target, proofs={"native": LINK})]):
+                with self.assertRaises(ValueError):
+                    verify(rows)
+            check.assert_not_called()
+            check.side_effect = ValueError("wrong producer")
+            with self.assertRaisesRegex(ValueError, "wrong producer"):
+                verify([target])
+            native.assert_not_called()
+            check.side_effect = None
+            other = dict(target, backend="candle-cuda")
+            with self.assertRaisesRegex(ValueError, "reused"):
+                verify([target, other])
+            native.side_effect = lambda *_: path.write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "changed during"):
+                verify([target])
+            current.side_effect = ValueError("wrong checkout")
+            with self.assertRaisesRegex(ValueError, "wrong checkout"):
+                verify([target])
+
     def test_prepublication_gate_on_candidate_and_final_only_when_selected(self):
         with patch.object(cut_release, "_git", return_value=SHA):
             for plan in (cut_release.plan_release(TAG, glimmer=True),
@@ -201,7 +275,6 @@ class GlimmerReleaseTests(unittest.TestCase):
             gate.verify_release(SHA)
 
     def test_release_rejects_proof_source_drift(self):
-        import subprocess
         with patch.object(closure.subprocess, "run", side_effect=[None, subprocess.CalledProcessError(1, "git")]) as git:
             with self.assertRaises(subprocess.CalledProcessError):
                 gate.check_revision(SHA)
@@ -215,6 +288,28 @@ class GlimmerReleaseTests(unittest.TestCase):
         source = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=ROOT, text=True).strip()
         self.assertEqual(gate.check_revision(source), {"revision": source, "tree": tree})
+
+    def test_shared_proof_source_rejects_kernel_guard_and_build_changes(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                                                "-c", "commit.gpgsign=false", "-c", "core.hooksPath=unused", *args],
+                                               cwd=root, text=True).strip()
+            git("init", "--quiet")
+            git("commit", "--allow-empty", "-m", "source")
+            for name in (release.EVIDENCE, "crates/kernels/src/lib.rs", "scripts/media_campaign_supervisor.py",
+                         "Cargo.toml", "vendor/kernel/src/lib.rs"):
+                previous = git("rev-parse", "HEAD")
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_bytes(b"changed")
+                git("add", "--force", name)
+                git("commit", "-m", name)
+                if name == release.EVIDENCE:
+                    self.assertEqual(closure.source_identity(previous, root)["revision"], previous)
+                else:
+                    with self.subTest(path=name), self.assertRaises(subprocess.CalledProcessError):
+                        closure.source_identity(previous, root)
 
     def test_bf16_raw_replay_refuses_altered_producer_evidence(self):
         from scripts.ci import model_inference_proofs as native

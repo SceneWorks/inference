@@ -85,6 +85,28 @@ in the versioned companion before cutting the candidate.
   raw members and reference comparisons, writes `out/receipt.json`, and returns
   that verified receipt as a dictionary. The gate rejects missing verifiers.
 
+## Checking candidate rows before adding them to the runtime
+
+After the dedicated native proofs succeed, the coordinator copies
+`release/glimmer-evidence.json` to a task-owned path outside the checkout.
+Set `CANDIDATE_EVIDENCE` to that file. Edit only `qualifications` in the copy.
+Keep the source checkout clean and supply an Actions read token in `GH_TOKEN`.
+
+```sh
+python3.12 -I scripts/release/glimmer_qualification.py \
+  --expected-sha "$(git rev-parse HEAD)" --candidate-evidence "$CANDIDATE_EVIDENCE"
+```
+
+The candidate check replays every proposed row against the committed inventory
+and the exact proof sources. Each row needs native evidence and all active
+adapter and draft links. A candidate may omit memory until the terminal captures.
+If supplied, the memory link must pass both anchor checks. An empty list fails.
+The coordinator checks `verified_rows`, copies the verified bytes to
+`release/glimmer-evidence.json` and confirms the file matches `candidate_sha256`
+before committing. Repeat the check after any edit. The embedded runtime uses
+the committed data locally. The release gate still requires all 56 combinations
+and their memory evidence.
+
 ## Checking the exact source before tagging
 
 Use a clean full checkout and an Actions read token in `GH_TOKEN`. The
