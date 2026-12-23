@@ -127,7 +127,13 @@ fn packed_request(link: &Value, row: &Row) -> bool {
             }
             "glimmer-quant-native-mlx-nax-packed-resident-v1"
             | "glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1" => {
-                matches!(row.build, Variant::MlxQ8 | Variant::Int4)
+                row.build == Variant::Int4
+                    && r["layer_residency"] == "resident"
+                    && r["offload_policy"] == "resident"
+            }
+            "glimmer-quant-native-mlx-nax-q8-resident-v2"
+            | "glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v2" => {
+                row.build == Variant::MlxQ8
                     && r["layer_residency"] == "resident"
                     && r["offload_policy"] == "resident"
             }

@@ -191,7 +191,7 @@ mod tests {
         let mut q8 = raw("bf16");
         assert!(can_load_value(&q8));
         assert!(glimmer_package(&q8, Some(Mode::MlxQ8)).is_err());
-        q8["quantization"] = json!({"bits":8,"group_size":64});
+        q8["quantization"] = json!({"bits":8,"group_size":32});
         let int4 = raw("int4");
         let permitted = |mode, draft, adapter| {
             g::qualification::require(core_llm::DecodeBackend::Mlx, mode, draft, adapter).is_ok()
@@ -242,7 +242,7 @@ mod tests {
         }
         if permitted(Mode::MlxQ8, false, false) {
             let quant = ModelConfig::from_json(&q8).unwrap().quantization.unwrap();
-            assert_eq!((quant.bits, quant.group_size), (8, 64));
+            assert_eq!((quant.bits, quant.group_size), (8, 32));
         }
         if permitted(
             Mode::Int4 {
@@ -271,7 +271,7 @@ mod tests {
         assert!(!can_load_value(&raw("nvfp4")));
         for invalid in [
             json!({"bits":8,"storage":"ggml"}),
-            json!({"bits":8,"group_size":32}),
+            json!({"bits":8,"group_size":64}),
             json!({"bits":4,"group_size":64}),
         ] {
             q8["quantization"] = invalid;

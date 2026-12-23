@@ -53,7 +53,7 @@ impl Tower {
                     .clone(),
             ))
         };
-        let proj = |name: &str| load_vision_projection(w, name, 64);
+        let proj = |name: &str| load_vision_projection(w, name, mlx_layers::glimmer_q8::GROUP_SIZE);
         let layers = (0..depth)
             .map(|i| {
                 crate::primitives::weights::check_cancel(cancel.as_ref())?;
