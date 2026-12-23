@@ -34,6 +34,9 @@ POLICY = dict(bf16.POLICY)
 GPU0 = bf16.GPU0
 SCRIPT = "scripts/ci/glimmer_quant_reference_model.py"
 WORKFLOW = ".github/workflows/glimmer-quant-reference.yml"
+CALLER_WORKFLOW = ".github/workflows/real-weights.yml"
+CALLER_INPUT = "glimmer_quant_reference_request"
+ROUTE_KEY = CALLER_WORKFLOW + "#glimmer-quant-reference"
 MODEL_FILES = bf16.MODEL_FILES
 DATA = bf16.DATA
 CLOSURE = [
@@ -46,6 +49,90 @@ CLOSURE = [
 REQUEST_FIELDS = {"selection", "policy", "source_sha", "download_missing", "build", "mode", "bf16_reference"}
 
 
+def mapping_block(text, header):
+    """Extract one source-owned YAML mapping by its exact indentation/header.
+
+    The shared workflow uses block mappings and a single flow-list profile
+    declaration. Reject a structural change instead of trying to interpret
+    arbitrary YAML in the metadata-only stdlib controller.
+    """
+    lines = text.splitlines()
+    indices = [i for i, line in enumerate(lines) if line == header]
+    if len(indices) != 1:
+        raise ValueError(f"missing or duplicate quantized route mapping: {header.strip()}")
+    indent = len(header) - len(header.lstrip())
+    block = [header]
+    for line in lines[indices[0]+1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if len(line) - len(line.lstrip()) <= indent:
+            break
+        block.append(line.rstrip())
+    return block
+
+
+def caller_route_fragment(text):
+    """Bind only actual caller-profile semantics, independent of other jobs."""
+    if not {"on:", "  workflow_dispatch:"} <= set(text.splitlines()):
+        raise ValueError("quantized reference needs the registered manual caller")
+    profile = mapping_block(text, "      profile:")
+    options = [line.strip() for line in profile if line.strip().startswith("options: [")]
+    if (not {"        type: choice", "        required: true", '        default: ""'} <= set(profile)
+            or len(options) != 1 or not options[0].endswith("]")
+            or [part.strip().strip("\"'") for part in options[0][len("options: ["):-1].split(",")].count(SELECTION) != 1):
+        raise ValueError("quantized reference is not one explicit real-weights profile")
+    field = mapping_block(text, f"      {CALLER_INPUT}:")
+    if ("        type: string" not in field or "        required: false" not in field
+            or "        default: '{}'" not in field):
+        raise ValueError("invalid quantized reference caller input")
+    call = mapping_block(text, f"  {SELECTION}:")
+    expected_call = [f"  {SELECTION}:", "    needs: validate-selection",
+                     f"    if: github.event_name == 'workflow_dispatch' && inputs.profile == '{SELECTION}'",
+                     "    permissions:", "      contents: read", "      actions: read",
+                     f"    uses: ./{WORKFLOW}", "    with:",
+                     f"      request: ${{{{ inputs.{CALLER_INPUT} }}}}"]
+    if call != expected_call:
+        raise ValueError("quantized reference must call the same-commit reusable workflow after manual selection")
+    selector = mapping_block(text, "  validate-selection:")
+    if ("          MODEL_PROFILE: ${{ inputs.profile }}" not in selector
+            or "        run: python3.12 scripts/check_model_inference_policy.py --validate-selection" not in selector):
+        raise ValueError("missing explicit caller selection barrier")
+    group = mapping_block(text, "concurrency:")
+    unique = ["concurrency:", "  group: >-",
+              f"    ${{{{ github.event_name == 'workflow_dispatch' && inputs.profile == '{SELECTION}' &&",
+              "        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||"]
+    if group[:len(unique)] != unique or "  cancel-in-progress: false" not in group:
+        raise ValueError("quantized reference caller must preserve each queued manual run")
+    return dict(workflow=CALLER_WORKFLOW, profile=SELECTION, event="workflow_dispatch",
+                profile_selection=[line for line in profile if not line.strip().startswith("options:")],
+                input=field, selector=selector, call=call, queue=unique + ["  cancel-in-progress: false"])
+
+
+def route_identity(source, files):
+    return dict(workflow=CALLER_WORKFLOW, profile=SELECTION, event="workflow_dispatch",
+                source_sha=source, fragment_sha256=files[ROUTE_KEY])
+
+
+def require_dispatch_caller(environment, request, expected_sha):
+    """The reusable workflow inherits the caller's GitHub context and event."""
+    ref = environment.get("GITHUB_REF", "")
+    expected_ref = f"SceneWorks/inference/{CALLER_WORKFLOW}@{ref}"
+    if (environment.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or environment.get("GITHUB_ACTIONS") != "true"
+            or environment.get("GITHUB_REPOSITORY", "").lower() != "sceneworks/inference"
+            or environment.get("GITHUB_SHA") != expected_sha or environment.get("GITHUB_WORKFLOW_SHA") != expected_sha
+            or not ref.startswith(("refs/heads/", "refs/tags/"))
+            or environment.get("GITHUB_WORKFLOW_REF") != expected_ref):
+        raise ValueError("quantized reference requires the exact registered manual caller")
+    try:
+        event = json.loads(Path(environment["GITHUB_EVENT_PATH"]).read_bytes())
+        inputs = event["inputs"]
+        bound = json.loads(inputs[CALLER_INPUT])
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        raise ValueError("missing caller workflow_dispatch profile or request") from error
+    if inputs.get("profile") != SELECTION or canonical(bound) != canonical(request):
+        raise ValueError("caller workflow_dispatch profile/request differs from reusable workflow request")
+
+
 def closure(build):
     from scripts.ci.glimmer_quant_reference_formats import pinned_model
 
@@ -54,6 +141,7 @@ def closure(build):
     # releases (in particular adding Q8 rows cannot invalidate the pinned BF16 reference).
     files, _ = bf16.closure()
     files.update({key: digest(ROOT / key) for key in CLOSURE})
+    files[ROUTE_KEY] = hashlib.sha256(canonical(caller_route_fragment((ROOT / CALLER_WORKFLOW).read_text(encoding="utf-8")))).hexdigest()
     manifest = json.loads((ROOT / MODEL_FILES).read_bytes())
     model = pinned_model(build, manifest)
     selected, = [row for row in manifest["builds"] if row["build"] == build]
@@ -96,6 +184,7 @@ def plan(request, expected_sha):
     validate_inputs()
     return dict(runner=RUNNERS[BACKEND], source=source, policy=POLICY, request=request,
                 reference_script_sha256=files[SCRIPT], reference_files=files, model=model,
+                caller_route=route_identity(expected_sha, files),
                 bf16_model=bf16.pinned_build(json.loads((ROOT / MODEL_FILES).read_bytes())))
 
 
@@ -207,6 +296,9 @@ def run(document):
     if os.name != "nt" or os.environ.get("GITHUB_SHA") != document["source"]["revision"]:
         raise ValueError("only the exact dispatched Windows CUDA reference source can execute")
     run_id, attempt = require_run_checkout(ROOT, os.environ, Path.cwd())
+    require_dispatch_caller(os.environ, document["request"], document["source"]["revision"])
+    if document["caller_route"] != route_identity(document["source"]["revision"], document["reference_files"]):
+        raise ValueError("quantized reference caller identity changed after planning")
     if os.environ.get("GLIMMER_QUANT_PLAN_SHA256") != plan_sha256(document):
         raise ValueError("Windows CUDA reference plan differs from the hosted metadata plan")
     root = Path(os.environ["RUNNER_TEMP"])
@@ -246,6 +338,7 @@ def run(document):
         receipt = dict(source_sha=document["source"]["revision"], manifest_sha256=digest(out / "manifest.json"),
                        supervision=supervision, device=device, policy=POLICY, run_id=run_id, run_attempt=attempt,
                        reference_files=document["reference_files"], request=document["request"], model=model,
+                       caller_route=document["caller_route"],
                        bf16_receipt_sha256=bf16_receipt, reference_script_sha256=document["reference_script_sha256"])
         write(out / "receipt.json", receipt)
         from scripts.ci.glimmer_quant_reference_artifact import verify_directory
@@ -283,7 +376,9 @@ if __name__ == "__main__":
     phase.add_argument("--plan", action="store_true")
     phase.add_argument("--execute", action="store_true")
     args = parser.parse_args()
-    document = plan(json.loads(os.environ[args.request_env]), args.expected_sha)
+    request = json.loads(os.environ[args.request_env])
+    require_dispatch_caller(os.environ, request, args.expected_sha)
+    document = plan(request, args.expected_sha)
     if args.plan:
         print(json.dumps(document, allow_nan=False))
     else:

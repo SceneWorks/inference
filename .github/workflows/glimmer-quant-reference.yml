@@ -1,8 +1,9 @@
 name: Independent Glimmer quantized reference
 
-# Dedicated manual reference generation. No PR, push, or scheduled model work.
+# Dedicated manual reference generation through the registered real-weights
+# workflow. Only its explicit workflow_dispatch profile can authorize this call.
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       request:
         description: 'Exact glimmer-quant-reference JSON: source, build, mode, fixed GPU0 policy and successful BF16 artifact coordinate'
@@ -16,6 +17,7 @@ permissions:
 jobs:
   plan:
     name: Validate quantized reference metadata (no model execution)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       runner: ${{ steps.plan.outputs.runner }}

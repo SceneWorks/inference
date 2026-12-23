@@ -260,7 +260,7 @@ def verify_directory(root, source, run_id, attempt, bf16_root):
     expected = dict(source_sha=source, run_id=run_id, run_attempt=attempt, model=model,
                     reference_files=files, reference_script_sha256=files[controller.SCRIPT],
                     manifest_sha256=file_digest(root / "manifest.json"), policy=controller.POLICY,
-                    bf16_receipt_sha256=bf16_sha, device=device)
+                    bf16_receipt_sha256=bf16_sha, device=device, caller_route=controller.route_identity(source, files))
     if any(receipt.get(k) != v for k, v in expected.items()):
         raise ValueError("quantized reference receipt identity differs")
     controller.verify_execution(device, receipt["supervision"], model)
@@ -333,7 +333,7 @@ def fetch(ref, root, bf16_root, build, mode, native_sha):
     actual = bf16_artifact.api(f"runs/{run_id}/attempts/{attempt}")
     meta = bf16_artifact.api(f"artifacts/{aid}")
     if ((actual["id"], actual["run_attempt"], actual["head_sha"], actual["event"], actual["path"], actual["status"], actual["conclusion"])
-            != (run_id, attempt, source, "workflow_dispatch", controller.WORKFLOW, "completed", "success")
+            != (run_id, attempt, source, "workflow_dispatch", controller.CALLER_WORKFLOW, "completed", "success")
             or actual["head_repository"]["full_name"].lower() != "sceneworks/inference"
             or meta["id"] != aid or meta["expired"] is not False
             or meta["workflow_run"]["id"] != run_id or meta["workflow_run"]["head_sha"] != source

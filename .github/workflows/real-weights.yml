@@ -118,7 +118,7 @@ on:
         default: ""
         # `audio` still runs every audio family. The `audio-*` entries are the per-family split
         # (sc-16981) — dispatch one provider family without taking the Metal runner for the rest.
-        options: ["", eng16-chained-denoise-mlx, eng16-chained-denoise-cuda, glimmer-bridge-mlx, glimmer-bridge-cuda, glimmer-q8, synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, decode-quality-kolors, decode-quality-sdxl, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-alternate-decoder, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, dflash2-distill, candle-tp2-proof, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen4-tiers-candle, qwen4-tiers-mlx, gemma4-cuda, gemma4-mlx, gemma4-reference, gemma4-tiers-candle, gemma4-tiers-mlx, gemma4-verify-tiers-candle, gemma4-verify-tiers-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
+        options: ["", eng16-chained-denoise-mlx, eng16-chained-denoise-cuda, glimmer-bridge-mlx, glimmer-bridge-cuda, glimmer-q8, glimmer-quant-reference, synthetic-w4a8-mlx, synthetic-w4a8-cuda, synthetic-w4a8-both, moss-edit-cuda, moss-edit-metal, moss-cpu-fixture, moss-metal-fixture, llm-decoder-fixture, moss-cuda-unit, model-exhaustive-tests, model-inference-proofs, ios-selected-captures, ios-pricing-compile-only, ios-prequant, ios-simulator-sana, veda-s3-cuda, all, llm, llm-joycaption, starvector-terminal, qwen38-bonsai, media, decode-quality-kolors, decode-quality-sdxl, qwen-image, qwen-image-pid, qwen-image-producers, memory-evidence-v1, sana-drift-ceiling, krea-alternate-decoder, minimax-h3, scail2, audio, audio-kokoro, audio-moss-sfx, audio-acestep, audio-voice, audio-chatterbox, audio-asr, audio-moss-tts, audio-moss-tts-realtime, same-l, same-chunked, sa3-small-music, sa3-small-sfx, sa3-medium, sa3-base-identity, sa3-small-base, qwen-image-2-1, qwen-image-2-1-turbo, qwen-image-2-1-train, decode-speedups-bench, decode-speedups-bench-mlx, dflash2-distill, candle-tp2-proof, qwen4-cuda, qwen4-mlx, qwen4-reference, qwen4-tiers-candle, qwen4-tiers-mlx, gemma4-cuda, gemma4-mlx, gemma4-reference, gemma4-tiers-candle, gemma4-tiers-mlx, gemma4-verify-tiers-candle, gemma4-verify-tiers-mlx, qwen-image-2-1-lora-mlx, iris, iris-depth-train-mlx, iris-restore-mlx, iris-curricula-mlx, iris-curricula-cuda, iris-memory-mlx, iris-memory-cuda, veda-mlx, flux3-klein-mlx, flux3-klein-cuda, supra2, minimax-h3-image, minimax-h3-image-acceptance, minimax-h3-image-pe, minimax-h3-image-train, minimax-h3-image-train-cuda, minimax-h3-image-refmod, minimax-h3-image-refmod-mlx, minimax-h3-image-refmod-cuda, minimax-h3-image-refmod-cv-validation, minimax-h3-image-refmod-mlx-cv-validation, minimax-h3-image-publish, minimax-h3-image-publish-mlx, minimax-h3-image-publish-candle, minimax-h3-image-publish-candle-bf16, minimax-h3-image-publish-mlx-nax-macos, minimax-h3-image-publish-mlx-pe, minimax-h3-image-publish-mlx-nax-macos-pe, minimax-h3-refmod, minimax-h3-refmod-mlx, minimax-h3-refmod-cuda, minimax-h3-refmod-exchange, qwen38-full-tiers-describer-mlx-nax-macos, qwen38-full-tiers-describer-mlx-nax-macos-2, qwen38-full-tiers-describer-candle, qwen38-full-tiers-expander-mlx-nax-macos, qwen38-full-tiers-expander-mlx-nax-macos-2, qwen38-full-tiers-expander-candle, qwen38-full-tiers-describer-mlx-nax-macos-convert-only, qwen38-full-tiers-describer-mlx-nax-macos-2-convert-only, qwen38-full-tiers-describer-candle-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-convert-only, qwen38-full-tiers-expander-mlx-nax-macos-2-convert-only, qwen38-full-tiers-expander-candle-convert-only]
       qwen38_bonsai_preflight_only:
         description: Qualify Qwen/Bonsai host capacity and CUDA operators without provisioning or loading models
         type: boolean
@@ -202,6 +202,11 @@ on:
         type: string
         required: false
         default: '{}'
+      glimmer_quant_reference_request:
+        description: "glimmer-quant-reference only. Exact source, build, mode, GPU0 policy and BF16 artifact coordinate JSON."
+        type: string
+        required: false
+        default: '{}'
       glimmer_bridge_request:
         description: 'Glimmer bridge only: JSON {source_sha,runtime_sha,devworks_sha,model_manifest_sha256,policy} binding the exact public DevWorks and inference commits and BF16 model.'
         type: string
@@ -231,7 +236,9 @@ permissions:
 # Every other event, profile and runner retains the shared physical-host group.
 concurrency:
   group: >-
-    ${{ github.event_name == 'workflow_dispatch' &&
+    ${{ github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-quant-reference' &&
+        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
+        github.event_name == 'workflow_dispatch' &&
         (inputs.profile == 'model-inference-proofs' || inputs.profile == 'ios-selected-captures' || inputs.profile == 'ios-prequant' || inputs.profile == 'ios-simulator-sana' || inputs.profile == 'synthetic-w4a8-mlx' || inputs.profile == 'synthetic-w4a8-cuda' || inputs.profile == 'synthetic-w4a8-both' || inputs.profile == 'moss-edit-cuda' || inputs.profile == 'moss-edit-metal' || inputs.profile == 'moss-cpu-fixture' || inputs.profile == 'moss-metal-fixture' || inputs.profile == 'llm-decoder-fixture' || inputs.profile == 'moss-cuda-unit' || inputs.profile == 'qwen4-cuda' || inputs.profile == 'qwen4-mlx' || inputs.profile == 'qwen4-reference' || inputs.profile == 'gemma4-cuda' || inputs.profile == 'gemma4-mlx' || inputs.profile == 'gemma4-reference' || inputs.profile == 'gemma4-verify-tiers-candle' || inputs.profile == 'gemma4-verify-tiers-mlx' || inputs.profile == 'eng16-chained-denoise-mlx' || inputs.profile == 'eng16-chained-denoise-cuda' || inputs.profile == 'dflash2-distill' || inputs.profile == 'candle-tp2-proof' || inputs.profile == 'glimmer-bridge-mlx' || inputs.profile == 'glimmer-bridge-cuda' || inputs.profile == 'glimmer-q8') &&
         format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||
         github.event_name == 'workflow_dispatch' &&
@@ -399,6 +406,18 @@ jobs:
     uses: ./.github/workflows/moss-model-fixtures.yml
     with:
       lanes: ${{ inputs.profile }}
+
+  # The quantized reference workflow is called at the dispatched commit. This
+  # registered manual profile works even before the reusable file reaches main.
+  glimmer-quant-reference:
+    needs: validate-selection
+    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-quant-reference'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/glimmer-quant-reference.yml
+    with:
+      request: ${{ inputs.glimmer_quant_reference_request }}
 
   model-exhaustive-tests:
     needs: validate-selection

@@ -18,6 +18,7 @@ import yaml
 from scripts.ci import glimmer_quant_reference as ctrl
 from scripts.ci import glimmer_quant_reference_formats as formats
 from scripts.ci import glimmer_quant_reference_artifact as artifact
+from scripts.check_model_inference_policy import automatic_jobs
 from scripts.media_campaign_supervisor import (
     canonical, load_policy, runtime_guarded_admission, SupervisionError,
 )
@@ -55,7 +56,7 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
             ctrl.exact_request(self.request, "e" * 40)
 
     def test_plan_requires_ancestral_bf16_source_and_exact_mode(self):
-        files = {ctrl.SCRIPT: "e" * 64}
+        files = {ctrl.SCRIPT: "e" * 64, ctrl.ROUTE_KEY: "f" * 64}
         with mock.patch.object(ctrl, "repository_identity", return_value=self.source) as identity, \
                 mock.patch.object(ctrl.bf16_artifact, "verify_ancestry") as ancestry, \
                 mock.patch.object(ctrl, "closure", return_value=(files, self.model)) as closure, \
@@ -70,6 +71,7 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
             self.assertEqual(document["policy"], ctrl.bf16.POLICY)
             self.assertEqual(document["runner"], ctrl.RUNNERS["candle-cuda"])
             self.assertEqual(document["reference_script_sha256"], files[ctrl.SCRIPT])
+            self.assertEqual(document["caller_route"], ctrl.route_identity(self.source["revision"], files))
             self.assertEqual(ctrl.plan_sha256(document), hashlib.sha256(canonical(document)).hexdigest())
             ancestry.side_effect = ValueError("changed BF16 source")
             with self.assertRaisesRegex(ValueError, "changed BF16 source"):
@@ -87,6 +89,9 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(name, encoding="utf-8")
+            caller = (ctrl.ROOT / ctrl.CALLER_WORKFLOW).read_text(encoding="utf-8")
+            caller_path = root / ctrl.CALLER_WORKFLOW
+            caller_path.write_text(caller, encoding="utf-8")
             with mock.patch.object(ctrl, "ROOT", root), \
                     mock.patch.object(ctrl.bf16, "closure", side_effect=lambda: (dict(inherited), {})):
                 initial, model = ctrl.closure("int4")
@@ -94,6 +99,23 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
                 self.assertTrue(all(initial[k] == v for k, v in inherited.items()))
                 self.assertNotIn(ctrl.MODEL_FILES, initial)
                 self.assertTrue(set(ctrl.CLOSURE) <= initial.keys())
+                self.assertIn(ctrl.ROUTE_KEY, initial)
+                self.assertNotIn(ctrl.CALLER_WORKFLOW, initial)
+                unrelated = caller.replace("glimmer-q8, glimmer-quant-reference", "glimmer-q8, unrelated-future, glimmer-quant-reference")
+                self.assertNotEqual(caller, unrelated)
+                caller_path.write_text(unrelated, encoding="utf-8")
+                self.assertEqual(ctrl.closure("int4"), (initial, model))
+                for changed_route in (caller.replace("request: ${{ inputs.glimmer_quant_reference_request }}",
+                                                     "request: ${{ inputs.glimmer_bridge_request }}"),
+                                      caller.replace("needs: validate-selection\n    if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-quant-reference'",
+                                                     "if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-quant-reference'"),
+                                      caller.replace("    ${{ github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-quant-reference' &&",
+                                                     "    ${{ github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-q8' &&")):
+                    self.assertNotEqual(caller, changed_route)
+                    caller_path.write_text(changed_route, encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        ctrl.closure("int4")
+                caller_path.write_text(caller, encoding="utf-8")
                 another_build = deepcopy(self.manifest)
                 another_build["builds"].append(dict(build="mlx_q8"))
                 manifest_path.write_text(json.dumps(another_build), encoding="utf-8")
@@ -169,7 +191,11 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
         workspace.mkdir()
         checkout = workspace / "glimmer-quant-src-12345-2"
         checkout.mkdir()
-        env = dict(GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_ACTIONS="true", GITHUB_REPOSITORY="SceneWorks/inference",
+        event = root / "event.json"
+        event.write_text(json.dumps({"inputs": {"profile": ctrl.SELECTION, ctrl.CALLER_INPUT: json.dumps(self.request)}}), encoding="utf-8")
+        ref = "refs/heads/feature/sw-f411-glimmer-1-5"
+        env = dict(GITHUB_REF=ref, GITHUB_EVENT_PATH=str(event), GITHUB_WORKFLOW_SHA=self.source["revision"],
+                   GITHUB_WORKFLOW_REF=f"SceneWorks/inference/{ctrl.CALLER_WORKFLOW}@{ref}", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_ACTIONS="true", GITHUB_REPOSITORY="SceneWorks/inference",
                    MODEL_PROOF_RUNNER_ENVIRONMENT="self-hosted", GITHUB_RUN_ID="12345", GITHUB_RUN_ATTEMPT="2",
                    GITHUB_WORKSPACE=str(workspace), GLIMMER_QUANT_CWD=checkout.name, RUNNER_TEMP=str(root),
                    GITHUB_SHA=self.source["revision"], GLIMMER_QUANT_PLAN_SHA256=ctrl.plan_sha256(request_plan))
@@ -186,6 +212,22 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
                     ctrl.require_run_checkout(checkout, dict(env, **change), checkout)
             with self.assertRaises(ValueError):
                 ctrl.require_run_checkout(checkout, env, checkout.parent)
+
+    def test_dispatch_caller_binds_actual_workflow_ref_source_profile_and_request(self):
+        with tempfile.TemporaryDirectory(prefix="glimmer-quant-caller-") as directory:
+            _, env = self.environment(Path(directory).resolve(), {})
+            ctrl.require_dispatch_caller(env, self.request, self.source["revision"])
+            for change in (dict(GITHUB_EVENT_NAME="workflow_call"), dict(GITHUB_WORKFLOW_SHA="a" * 40),
+                           dict(GITHUB_WORKFLOW_REF=env["GITHUB_WORKFLOW_REF"].replace(ctrl.CALLER_WORKFLOW, ctrl.WORKFLOW)),
+                           dict(GITHUB_REF="refs/pull/99/merge"), dict(GITHUB_WORKFLOW_REF=""),
+                           dict(GITHUB_EVENT_PATH="")):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    ctrl.require_dispatch_caller(dict(env, **change), self.request, self.source["revision"])
+            event_file = Path(env["GITHUB_EVENT_PATH"])
+            for profile, request in (("glimmer-q8", self.request), (ctrl.SELECTION, dict(self.request, build="nvfp4"))):
+                event_file.write_text(json.dumps({"inputs": {"profile": profile, ctrl.CALLER_INPUT: json.dumps(request)}}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "profile/request differs"):
+                    ctrl.require_dispatch_caller(env, self.request, self.source["revision"])
 
     def valid_evidence(self, directory):
         policy_path = directory / "policy-fixture.json"
@@ -246,8 +288,10 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
                 ctrl.verify_execution(device, mutated, self.model)
 
     def document(self):
+        files = {ctrl.SCRIPT: "1" * 64, ctrl.ROUTE_KEY: "2" * 64}
         return dict(source=self.source, policy=ctrl.POLICY, request=self.request, model=self.model,
-                    reference_files={ctrl.SCRIPT: "1" * 64}, reference_script_sha256="1" * 64)
+                    reference_files=files, reference_script_sha256=files[ctrl.SCRIPT],
+                    caller_route=ctrl.route_identity(self.source["revision"], files))
 
     def test_plan_hash_mismatch_stops_before_reference_or_checkpoint_download(self):
         document = self.document()
@@ -332,6 +376,7 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
             receipt = json.loads((out / "receipt.json").read_bytes())
             self.assertEqual(receipt["source_sha"], self.source["revision"])
             self.assertEqual(receipt["request"], self.request)
+            self.assertEqual(receipt["caller_route"], document["caller_route"])
             self.assertEqual(receipt["bf16_receipt_sha256"], sealed_bf16)
             self.assertEqual(receipt["manifest_sha256"], ctrl.digest(out / "manifest.json"))
             self.assertEqual(receipt["model"], self.model)
@@ -357,10 +402,28 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
 
     def test_workflow_is_manual_and_binds_isolated_checkout_and_plan(self):
         workflow = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text(encoding="utf-8"))
-        self.assertEqual(set(workflow[True]), {"workflow_dispatch"})
+        self.assertEqual(set(workflow[True]), {"workflow_call"})
+        request_input = workflow[True]["workflow_call"]["inputs"]["request"]
+        self.assertEqual(request_input["type"], "string")
+        self.assertIs(request_input["required"], True)
+        caller = yaml.safe_load((ctrl.ROOT / ctrl.CALLER_WORKFLOW).read_text(encoding="utf-8"))
+        inputs = caller[True]["workflow_dispatch"]["inputs"]
+        self.assertLessEqual(len(inputs), 25)
+        self.assertIn(ctrl.SELECTION, inputs["profile"]["options"])
+        call = caller["jobs"][ctrl.SELECTION]
+        self.assertEqual(call["needs"], "validate-selection")
+        self.assertEqual(call["uses"], "./" + ctrl.WORKFLOW)
+        self.assertEqual(call["with"], {"request": "${{ inputs.glimmer_quant_reference_request }}"})
+        self.assertEqual(call["permissions"], {"contents": "read", "actions": "read"})
+        selected = automatic_jobs(caller, "workflow_dispatch", {"inputs.profile": {ctrl.SELECTION}})
+        self.assertEqual({job for job, runs in selected.items() if runs}, {"validate-selection", ctrl.SELECTION})
+        for event in ("push", "pull_request", "schedule"):
+            self.assertFalse(automatic_jobs(caller, event).get(ctrl.SELECTION, True))
         self.assertNotIn("concurrency", workflow)
         jobs = workflow["jobs"]
         self.assertEqual(jobs["plan"]["runs-on"], "ubuntu-latest")
+        for job in jobs.values():
+            self.assertEqual(job["if"], "github.event_name == 'workflow_dispatch'")
         self.assertEqual(jobs["reference"]["runs-on"], "${{ fromJSON(needs.plan.outputs.runner) }}")
         self.assertEqual(jobs["reference"]["needs"], "plan")
         producer = next(s for s in jobs["reference"]["steps"] if s.get("name", "").startswith("Generate pinned"))
@@ -375,6 +438,7 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
         reference_checkout = next(s for s in jobs["reference"]["steps"] if s.get("uses", "").startswith("actions/checkout@"))
         self.assertEqual(reference_checkout["with"]["path"], "${{ env.GLIMMER_QUANT_CWD }}")
         self.assertNotIn(ctrl.WORKFLOW, ctrl.bf16.CLOSURE)
+        self.assertNotIn(ctrl.CALLER_WORKFLOW, ctrl.bf16.CLOSURE)
 
 
 def bf16_gib():
@@ -501,7 +565,7 @@ class QuantFormatMetadataTests(unittest.TestCase):
             request = dict(selection=ctrl.SELECTION, policy=ctrl.POLICY_ID, source_sha=source, download_missing=True,
                            build="int4", mode="w4a8-q4kv", bf16_reference=coordinate)
             model = formats.pinned_model("int4", json.loads((ctrl.ROOT / ctrl.MODEL_FILES).read_bytes()))
-            files = {ctrl.SCRIPT: "d" * 64}
+            files = {ctrl.SCRIPT: "d" * 64, ctrl.ROUTE_KEY: "f" * 64}
             shape = [2, 5]
             raw = struct.pack("<10f", *([1.,2.,3.,4.,5.] * 2))
             (root / "small.logits.primary.f32le").write_bytes(raw)
@@ -535,7 +599,7 @@ class QuantFormatMetadataTests(unittest.TestCase):
                 receipt = dict(source_sha=source, run_id=41, run_attempt=1, model=model, request=request,
                                reference_files=files, reference_script_sha256=files[ctrl.SCRIPT], supervision={},
                                manifest_sha256=artifact.file_digest(root / "manifest.json"), policy=ctrl.POLICY,
-                               bf16_receipt_sha256=bf16_receipt, device=device)
+                               bf16_receipt_sha256=bf16_receipt, device=device, caller_route=ctrl.route_identity(source, files))
                 (root / "receipt.json").write_bytes(formats.canonical(receipt))
             seal()
             with mock.patch.object(artifact, "cases", return_value=[case]), \
@@ -544,6 +608,12 @@ class QuantFormatMetadataTests(unittest.TestCase):
                     mock.patch.object(ctrl, "verify_execution"), \
                     mock.patch.object(artifact.bf16_artifact, "verify_directory", return_value=bf16_receipt):
                 self.assertEqual(artifact.verify_directory(root, source, 41, 1, bf16), artifact.file_digest(root / "receipt.json"))
+                receipt_path = root / "receipt.json"
+                receipt = json.loads(receipt_path.read_bytes())
+                receipt["caller_route"]["workflow"] = ctrl.WORKFLOW
+                receipt_path.write_bytes(formats.canonical(receipt))
+                with self.assertRaises(ValueError):
+                    artifact.verify_directory(root, source, 41, 1, bf16)
                 record["limits"]["max_abs"] = 1.
                 seal()
                 with self.assertRaisesRegex(ValueError, "altered quantized reference rows or limits"):
@@ -551,6 +621,30 @@ class QuantFormatMetadataTests(unittest.TestCase):
                 (root / "foreign").write_bytes(b"unexpected")
                 with self.assertRaisesRegex(ValueError, "unexpected or incomplete"):
                     artifact.verify_directory(root, source, 41, 1, bf16)
+
+    def test_quant_reference_download_authenticates_outer_manual_caller(self):
+        source, run_id, attempt, artifact_id = "c" * 40, 31, 2, 32
+        ref = dict(source_sha=source, run_id=run_id, run_attempt=attempt, artifact_id=artifact_id,
+                   artifact_sha256="b" * 64)
+        run = dict(id=run_id, run_attempt=attempt, head_sha=source, event="workflow_dispatch",
+                   path=ctrl.WORKFLOW, status="completed", conclusion="success",
+                   head_repository={"full_name": "SceneWorks/inference"})
+        meta = dict(id=artifact_id, expired=False, workflow_run={"id": run_id, "head_sha": source},
+                    name=f"glimmer-quant-reference-{source}-{run_id}-{attempt}", digest="sha256:" + ref["artifact_sha256"])
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(artifact.subprocess, "run"), \
+                mock.patch.object(artifact.bf16_artifact, "api", side_effect=[run, meta]) as api:
+            root, bf16 = Path(directory) / "quant", Path(directory) / "bf16"
+            with self.assertRaisesRegex(ValueError, "exact successful manual run"):
+                artifact.fetch(ref, root, bf16, "int4", "w4a8-q4kv", source)
+            self.assertEqual(api.call_count, 2)
+            run["path"] = ctrl.CALLER_WORKFLOW
+            api.reset_mock(side_effect=True)
+            api.side_effect = [run, meta, b"wrong zip bytes"]
+            with self.assertRaisesRegex(ValueError, "archive digest mismatch"):
+                artifact.fetch(ref, root, bf16, "int4", "w4a8-q4kv", source)
+            api.assert_called_with(f"artifacts/{artifact_id}/zip", archive=True)
+            self.assertFalse(root.exists())
 
     def test_native_rows_reject_unfrozen_case_matrix_key_and_same_byte_count_shape(self):
         case = next(c for c in artifact.cases() if c["name"] == "image")
