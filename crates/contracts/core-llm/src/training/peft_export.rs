@@ -272,26 +272,14 @@ pub fn write_glimmer_peft_adapter(
     )
 }
 
-fn write_adapter<G: Geometry>(
-    peft_dir: &Path,
-    geometry: &G,
+pub(super) fn adapter_config(
+    family: Family,
     base_model: &str,
     revision: Option<&str>,
     lora: &LoraTrainingSpec,
-    payloads: &[PeftTensorPayload<G::Target>],
-) -> Result<PeftExportReceipt, TrainingContractError> {
-    let parent = validated_output_parent(peft_dir, "peft_dir")?;
-    if peft_dir.exists() {
-        return Err(TrainingContractError::PeftExportFailed {
-            reason: format!(
-                "refusing to overwrite existing PEFT directory `{}`",
-                peft_dir.display()
-            ),
-        });
-    }
-
+) -> Value {
     let mut config_obj = Map::new();
-    if geometry.family() == Family::Glimmer {
+    if family == Family::Glimmer {
         config_obj.insert("peft_version".into(), json!("0.22.0"));
     }
     config_obj.insert("peft_type".into(), json!("LORA"));
@@ -315,7 +303,28 @@ fn write_adapter<G: Geometry>(
     if !lora.alpha_pattern.is_empty() {
         config_obj.insert("alpha_pattern".into(), json!(lora.alpha_pattern));
     }
-    let config_value = Value::Object(config_obj);
+    Value::Object(config_obj)
+}
+
+fn write_adapter<G: Geometry>(
+    peft_dir: &Path,
+    geometry: &G,
+    base_model: &str,
+    revision: Option<&str>,
+    lora: &LoraTrainingSpec,
+    payloads: &[PeftTensorPayload<G::Target>],
+) -> Result<PeftExportReceipt, TrainingContractError> {
+    let parent = validated_output_parent(peft_dir, "peft_dir")?;
+    if peft_dir.exists() {
+        return Err(TrainingContractError::PeftExportFailed {
+            reason: format!(
+                "refusing to overwrite existing PEFT directory `{}`",
+                peft_dir.display()
+            ),
+        });
+    }
+
+    let config_value = adapter_config(geometry.family(), base_model, revision, lora);
     let peft_cfg = PeftLoraConfig::parse(&config_value, Some(geometry.family())).map_err(|e| {
         TrainingContractError::PeftExportFailed {
             reason: format!("generated adapter_config.json failed PEFT validation: {e}"),

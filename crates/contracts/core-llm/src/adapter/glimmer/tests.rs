@@ -151,8 +151,8 @@ fn three_exact_peft_sources_and_qad_admission_are_distinct() {
 fn strict_config_and_tensor_validation_refuse_partial_or_foreign_inputs() {
     let c = config();
     let cfg = PeftLoraConfig::from_json_value(&c).unwrap();
-    assert!(PeftLoraConfig::parse_for_family(&c, false).is_err());
-    assert!(PeftLoraConfig::parse_for_family(&c, true).is_err());
+    assert!(PeftLoraConfig::parse(&c, Some(Family::QwenDense)).is_err());
+    assert!(PeftLoraConfig::parse(&c, Some(Family::Qwen4)).is_err());
     for (field, value) in [
         ("peft_version", json!("bogus")),
         ("peft_version", Value::Null),
@@ -445,6 +445,23 @@ fn independent_peft_payloads_round_trip_native_export_and_sealed_reload() {
         rank_pattern: cfg.rank_pattern,
         alpha_pattern: cfg.alpha_pattern,
     };
+    let targets = lora.resolve_glimmer_target_specs().unwrap();
+    assert_eq!(targets.len(), reference.projections.len());
+    for target in targets {
+        let expected = reference
+            .projections
+            .iter()
+            .find(|p| p.lora_a_key == target.lora_a_key)
+            .unwrap();
+        assert_eq!(target.lora_b_key, expected.lora_b_key);
+        assert_eq!(target.projection, expected.projection);
+        assert_eq!(target.layer, expected.layer);
+        assert_eq!(target.rank, expected.rank);
+        assert_eq!(target.alpha, expected.lora_alpha);
+        assert_eq!(target.scale, expected.scale);
+        assert_eq!(target.in_features, expected.in_features);
+        assert_eq!(target.out_features, expected.out_features);
+    }
     let data = payloads(&fixture("bf16"), &reference.projections);
     let dest = tmp.path().join("native");
     assert!(write_glimmer_peft_adapter(&dest, &lora, &data[1..]).is_err());

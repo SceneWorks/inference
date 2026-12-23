@@ -582,6 +582,27 @@ pub struct RolloutTurn {
 }
 
 impl RolloutTurn {
+    pub(crate) fn validate_for_policy(
+        &self,
+        policy: &PolicyIdentity,
+    ) -> Result<usize, TrainingContractError> {
+        let active = self.validate(&policy.policy_version)?;
+        if policy.base_family == TrainingBaseFamily::Glimmer
+            && (self.action_mask.len() > crate::glimmer::MAX_POSITION_EMBEDDINGS
+                || self
+                    .prompt_token_ids
+                    .iter()
+                    .chain(&self.sampled_token_ids)
+                    .any(|&id| id as usize >= crate::glimmer::VOCAB_SIZE))
+        {
+            return Err(TrainingContractError::InvalidRolloutTurn {
+                turn_index: self.turn_index,
+                reason: "Glimmer position or vocabulary limit exceeded".into(),
+            });
+        }
+        Ok(active)
+    }
+
     /// Validate exact token, logprob, mask, support, and policy-version invariants.
     /// Returns the number of trainable (`action_mask == 1`) tokens in this turn.
     pub fn validate(&self, expected_policy_version: &str) -> Result<usize, TrainingContractError> {
@@ -781,7 +802,7 @@ impl RolloutEpisode {
                 }
             }
             prev_turn = Some(turn.turn_index);
-            let turn_trainable = turn.validate(&self.policy.policy_version)?;
+            let turn_trainable = turn.validate_for_policy(&self.policy)?;
             total_trainable = total_trainable.saturating_add(turn_trainable);
         }
         Ok(total_trainable)
