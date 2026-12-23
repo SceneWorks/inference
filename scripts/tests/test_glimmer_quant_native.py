@@ -559,10 +559,11 @@ class NativeQuantTests(unittest.TestCase):
             stage.assert_not_called()
 
     def test_historical_reference_accepts_only_the_reviewed_pair(self):
-        build, mode = "mlx_q8", "native-bf16kv"
-        ref = dict(source_sha=history.SOURCE, run_id=51236009369, run_attempt=1)
+        build, mode = "int4", "w4a8-bf16kv"
+        ref = dict(source_sha=history.SOURCE, run_id=51236014013, run_attempt=1)
+        self.assertFalse(any(build.endswith("_q8") for build, _ in history.RUNS))
         current = {name: "a"*64 for name in history.CHANGED}
-        current[oracle.SCRIPT] = "b"*64
+        current[oracle.WORKFLOW] = "b"*64
         previous = current | {name: hashlib.sha256(name.encode()).hexdigest() for name in history.CHANGED}
 
         def blob(revision, path):
@@ -588,7 +589,7 @@ class NativeQuantTests(unittest.TestCase):
                 history.verify_ancestry(ref, build, mode, self.source, current | {oracle.SCRIPT: "c"*64})
             with mock.patch.object(history, "blob", return_value=b"foreign"), self.assertRaisesRegex(ValueError, "original"):
                 history.reference_files(build, current)
-            diff.return_value = delta + "\n" + oracle.SCRIPT
+            diff.return_value = delta + "\n" + oracle.WORKFLOW
             with self.assertRaisesRegex(ValueError, "source change"):
                 history.verify_ancestry(ref, build, mode, self.source, current)
 

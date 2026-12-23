@@ -264,7 +264,7 @@ class QuantReference(Reference):
             q = e2m1(unpack4(get("weight"))).reshape(-1, k // 16, 16)
             return (q * e4m3(get("weight_scale")).unsqueeze(-1)).reshape(-1, k)
         if build == "mlx_q8" and name + ".scales" in self.weights:
-            q = get("weight").float().reshape(-1, k // 64, 64)
+            q = get("weight").float().reshape(-1, k // 32, 32)
             return (q * get("scales").float().unsqueeze(-1) + get("biases").float().unsqueeze(-1)).reshape(-1, k)
         if build == "candle_q8" and self.weights[name + ".weight"].dtype == torch.uint8:
             raw = get("weight").contiguous()

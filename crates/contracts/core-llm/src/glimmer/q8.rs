@@ -7,10 +7,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 
-/// Tensor payloads, excluding headers and sidecars. Candle v3 retains the
-/// entire vision tower and the two untied BF16 vocabulary matrices.
-pub const CANDLE_PAYLOAD_BYTES: u64 = 35_962_259_456;
-pub const MLX_PAYLOAD_BYTES: u64 = 31_708_092_416;
+/// Tensor payloads, excluding headers and sidecars. Candle v4 packs only
+/// the two MLP expansion projections in each decoder layer.
+pub const CANDLE_PAYLOAD_BYTES: u64 = 46_594_820_096;
+/// Native affine group width for the exact MLX v2 source.
+pub const MLX_GROUP_SIZE: usize = 32;
+pub const MLX_PAYLOAD_BYTES: u64 = 33_564_436_480;
 
 // SHA-256 of the converter's canonical PRECISION.json and index, computed
 // from the BF16 precision map and pinned 12-shard assignment. Independent
@@ -28,15 +30,15 @@ fn recipe(variant: Variant) -> Result<Recipe> {
         Variant::CandleQ8 => Ok(Recipe {
             backend: "candle",
             descriptor: json!({"bits":8, "storage":"ggml"}),
-            precision: "19a34f2af28c18aa175dd2a1a80a6bfcf44b3d8ad4a2d76fa65ec05642ba86e8",
-            index: "43898a016687b06892b8546149fd1f34f6f43e41471c8d8e4512015369b30b32",
+            precision: "d61c3adac93b40c6a2d9b9184f61a0d6280e18f9610836699db01d8a31db2c83",
+            index: "f034daca9d4331473f116d2c626f93f7fac2bb6fe63c60debfed8703d9cb02e5",
             payload: CANDLE_PAYLOAD_BYTES,
         }),
         Variant::MlxQ8 => Ok(Recipe {
             backend: "mlx",
-            descriptor: json!({"bits":8, "group_size":64}),
-            precision: "52ad80fd06d3c3862db76c0bb3a410d168db57fce0593a790acb216d96b7312d",
-            index: "ab055fea6c7b36490f4295b3f9a0db61ca0817f1b49604545e7300edb81a32ff",
+            descriptor: json!({"bits":8, "group_size":MLX_GROUP_SIZE}),
+            precision: "1e553cd47338be56dc94f06e61400f162a0251f7ae6644f3f19d31cdd7a29c90",
+            index: "6ad4bacfeb774392042f2ee8061ad262455b9b9251cf17e256238cd400ab1be9",
             payload: MLX_PAYLOAD_BYTES,
         }),
         _ => Err(invalid("variant")),
@@ -76,7 +78,12 @@ impl Matrix {
         self.name.starts_with("model.vision_tower.layers.")
     }
     pub fn packed_bytes(&self) -> u64 {
-        (self.rows * self.cols / 32 * 34) as u64
+        let values = (self.rows * self.cols) as u64;
+        if self.variant == Variant::MlxQ8 {
+            values + values / MLX_GROUP_SIZE as u64 * 4
+        } else {
+            values / 32 * 34
+        }
     }
 }
 
@@ -206,10 +213,15 @@ impl Layout {
                 key.as_str(),
                 "lm_head.weight" | "model.language_model.embed_tokens.weight"
             );
-            let retained = !(source.1.len() == 2
-                && (key.starts_with("model.language_model.layers.")
-                    || (variant == Variant::MlxQ8
-                        && (vocabulary || key.starts_with("model.vision_tower.layers.")))));
+            let layer = key.starts_with("model.language_model.layers.");
+            let packed = if variant == Variant::MlxQ8 {
+                vocabulary || layer || key.starts_with("model.vision_tower.layers.")
+            } else {
+                layer
+                    && (key.ends_with(".mlp.gate_proj.weight")
+                        || key.ends_with(".mlp.up_proj.weight"))
+            };
+            let retained = source.1.len() != 2 || !packed;
             if retained {
                 stored.insert(key.clone(), source.clone());
             } else {
@@ -225,7 +237,7 @@ impl Layout {
                     for suffix in ["scales", "biases"] {
                         stored.insert(
                             format!("{name}.{suffix}"),
-                            ("BF16".into(), vec![rows, cols / 64]),
+                            ("BF16".into(), vec![rows, cols / MLX_GROUP_SIZE]),
                         );
                     }
                 } else {
@@ -362,14 +374,15 @@ mod tests {
     #[test]
     fn glimmer_q8_cross_checks_the_preparers_and_rejects_bad_inventory() {
         let candle = concat!(
-            "Candle CPU Q8_0 v3. Pack only decoder layer matrices. Keep the entire vision tower, ",
+            "Candle CPU Q8_0 v4. Pack only the decoder MLP gate and up projections in all 52 layers. ",
+            "Keep all attention and MLP down projections, the entire vision tower, ",
             "untied token embedding and output head in BF16. ",
             "Each packed row block of 32 values stores a little-endian FP16 scale ",
             "followed by 32 signed bytes. Compute d=max(abs(x))/127 in FP32. Round x*(1/d) ",
             "to nearest, ties away from zero. Use inverse zero for d=0."
         );
         let mlx = concat!(
-            "MLX CPU affine Q8. Each row group of 64 uses FP32 intermediates. Set ",
+            "MLX CPU affine Q8 v2. Each row group of 32 uses FP32 intermediates. Set ",
             "s=max((max-min)/255,1e-7). If abs(min)>abs(max), edge=min, else edge=max ",
             "and negate s. For q=RNE(edge/s), if q is nonzero set s=edge/q and b=edge, ",
             "else b=0. Store clamp(RNE((x-b)/s),0,255) low byte first in U32, four codes ",
@@ -428,14 +441,14 @@ mod tests {
             let layout = Layout::derive(cfg, variant).unwrap();
             let matrices = &layout.matrices;
             let mlx = variant == Variant::MlxQ8;
-            assert_eq!(matrices.len(), if mlx { 718 } else { 416 });
+            assert_eq!(matrices.len(), if mlx { 718 } else { 104 });
             assert_eq!(
                 matrices.values().filter(|m| m.biased()).count(),
                 if mlx { 300 } else { 0 }
             );
             assert_eq!(
                 matrices.values().map(Matrix::packed_bytes).sum::<u64>(),
-                if mlx { 31_557_849_088 } else { 26_736_459_776 }
+                if mlx { 33_414_193_152 } else { 14_686_224_384 }
             );
             if mlx {
                 assert_eq!(matrices["lm_head"].dims(), (202048, 6656));
@@ -451,7 +464,17 @@ mod tests {
                     );
                 }
             }
-            assert!(matrices.contains_key("model.language_model.layers.51.self_attn.gate_proj"));
+            assert_eq!(
+                matrices.contains_key("model.language_model.layers.51.self_attn.gate_proj"),
+                mlx
+            );
+            assert_eq!(
+                matrices.contains_key("model.language_model.layers.51.mlp.down_proj"),
+                mlx
+            );
+            for key in ["gate_proj", "up_proj"] {
+                assert!(matrices.contains_key(&format!("model.language_model.layers.51.mlp.{key}")));
+            }
             assert!(!matrices.contains_key("model.vision_projection"));
 
             let paths = (1..=12)
@@ -492,15 +515,33 @@ mod tests {
             check(&entries, recipe).unwrap();
             let bytes = crate::glimmer::source::Layout::checked(&entries).unwrap();
             assert_eq!(bytes.payload_bytes(), spec.payload);
-            assert_eq!(bytes.fixed, if mlx { 2_857_780_224 } else { 5_379_339_264 });
+            assert_eq!(bytes.fixed, if mlx { 3_025_884_160 } else { 5_379_339_264 });
             assert_eq!(
                 bytes.vision,
-                if mlx { 2_111_083_520 } else { 3_843_691_520 }
+                if mlx { 2_226_590_720 } else { 3_843_691_520 }
             );
-            assert_eq!(bytes.layers, [514_215_936; crate::glimmer::NUM_LAYERS]);
+            let layer = if mlx { 544_460_800 } else { 718_688_256 };
+            assert_eq!(bytes.layers, [layer; crate::glimmer::NUM_LAYERS]);
             assert!(check(&entries, &json!("wrong rounding")).is_err());
             assert!(check(&entries[1..], recipe).is_err());
-            if !mlx {
+            if mlx {
+                let mut v1 = entries.clone();
+                let scales = v1.iter_mut().find(|h| h.name == "lm_head.scales").unwrap();
+                assert_eq!(scales.shape, &[202048, 208]);
+                scales.shape = &[202048, 104];
+                scales.bytes /= 2;
+                assert!(check(&v1, recipe).is_err());
+            } else {
+                let mut v3 = entries.clone();
+                let prior = v3
+                    .iter_mut()
+                    .find(|h| h.name == "model.language_model.layers.0.self_attn.gate_proj.weight")
+                    .unwrap();
+                assert_eq!(prior.dtype, "BF16");
+                prior.dtype = "U8";
+                prior.shape = &[4096, 208, 34];
+                prior.bytes = 4096 * 208 * 34;
+                assert!(check(&v3, recipe).is_err());
                 let mut v2 = entries.clone();
                 let vision = v2
                     .iter_mut()

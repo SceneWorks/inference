@@ -10,14 +10,14 @@ from scripts.ci import glimmer_training_reference as training
 
 class ReferenceHistory(unittest.TestCase):
     def test_all_registered_selections_seal_exact_current_inputs(self):
-        self.assertEqual(len(history.RUNS), 22)
+        self.assertEqual(len(history.RUNS), 20)
         self.assertEqual({key[:2] for key, _ in history.RUNS.values()}, set(history.CLOSURES))
         for (kind, build), (_, current) in history.CLOSURES.items():
-            self.assertNotEqual(build, "candle_q8")
+            self.assertIn(build, ("bf16", "int4", "nvfp4"))
             if kind == "training":
                 files, _ = training.closure()
             elif kind == "draft":
-                files, *_ = drafts.closure(build, "bf16" if build == "mlx_q8" else build)
+                files, *_ = drafts.closure(build, build)
             else:
                 origin = adapters.fmt.ORIGINS[build]
                 files, *_ = adapters.closure(dict(build=build, adapter_origin=origin,
