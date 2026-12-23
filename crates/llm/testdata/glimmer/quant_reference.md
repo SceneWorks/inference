@@ -181,11 +181,22 @@ equation witnesses do not execute or qualify a learned native kernel.
 
 ## Guarded manual workflow
 
-Dispatch `.github/workflows/glimmer-quant-reference.yml` with exactly
+Dispatch the registered `.github/workflows/real-weights.yml` with
+`profile=glimmer-quant-reference`. Set `glimmer_quant_reference_request` to exactly
+this JSON, selecting the intended source ref:
 
 ```json
 {"selection":"glimmer-quant-reference","policy":"glimmer-quantized-gpu0-v1","source_sha":"<full git SHA>","download_missing":true,"build":"int4","mode":"w4a8-q4kv","bf16_reference":{"source_sha":"<verified BF16 reference git SHA>","run_id":123,"run_attempt":1,"artifact_id":456,"artifact_sha256":"<verified bare SHA-256>"}}
 ```
+
+The manual caller invokes `.github/workflows/glimmer-quant-reference.yml` as a
+same-commit reusable workflow after successful profile validation. Its hosted
+plan and Windows producer bind the outer `workflow_dispatch` event, caller path,
+profile, exact request and commit. The quantized receipt includes a fingerprint
+of the selected caller route and full child workflow. Adding unrelated profiles
+does not change that fingerprint. The BF16 reference closure is independent of
+both workflows. The Actions-run receipt is authenticated against the registered
+outer caller.
 
 The producer plans without importing PyTorch, authenticates the BF16 run and
 archive and checks ancestry, and repeats the metadata plan on the selected
