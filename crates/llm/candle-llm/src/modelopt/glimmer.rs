@@ -3,6 +3,8 @@
 //! via Weights::from_map_with_native. Vision biases stay in the dense map.
 
 use candle_core::{Device, Result};
+#[cfg(any(feature = "cuda", test))]
+use candle_core::{Tensor, D};
 use candle_quant_kernels::{cublaslt::CUBLASLT_WORKSPACE_BYTES, Nvfp4Tensor};
 use core_llm::modelopt::glimmer::{Format, Matrix};
 
@@ -22,25 +24,81 @@ pub fn resident_bytes(matrix: Matrix) -> usize {
     }
 }
 
-/// Upper bound on per-call transient bytes in addition to 16-byte aligned,
-/// contiguous BF16 input, final output and shared workspace. Includes a possible
-/// padded BF16 activation, F32 pack input, codes, scale atoms and two
-/// output tiles for narrowing or bias. W4A16 unpacks only in registers.
+/// Upper bound on transient device tensor bytes besides input, final output
+/// and shared workspace. Gather may compact U32 IDs and checks one status
+/// word. Projection includes one BF16 layout copy, any padded activation,
+/// F32 pack input, codes, scale atoms and tile outputs for assembly or bias.
+/// W4A16 unpacks only in registers.
 pub fn scratch_bytes(matrix: Matrix, tokens: usize) -> usize {
+    if matrix.embedding() {
+        return tokens.saturating_add(1).saturating_mul(4);
+    }
     let (n, k) = matrix.dims();
     let m = tokens.min(MAX_ACTIVATION_ROWS);
-    match matrix.format() {
-        Format::W4A4 { .. } => {
-            let mp = m.next_multiple_of(candle_quant_kernels::NVFP4_M_ALIGN);
-            mp * k * 6 + mp * k / 2 + Nvfp4Tensor::scale_tensor_len(mp, k) + 4 * mp * n
+    2 * m * k
+        + match matrix.format() {
+            Format::W4A4 { .. } => {
+                let mp = m.next_multiple_of(candle_quant_kernels::NVFP4_M_ALIGN);
+                mp * k * 6 + mp * k / 2 + Nvfp4Tensor::scale_tensor_len(mp, k) + 4 * mp * n
+            }
+            Format::MxFp8 => {
+                let mp = m.next_multiple_of(32);
+                5 * mp * k + mp.next_multiple_of(128) * (k / 32).next_multiple_of(4) + 4 * mp * n
+            }
+            Format::W4A16 { .. } if matrix.biased() => 4 * m * n,
+            Format::W4A16 { .. } => 2 * m * n * usize::from(tokens > MAX_ACTIVATION_ROWS),
         }
-        Format::MxFp8 => {
-            let mp = m.next_multiple_of(32);
-            5 * mp * k + mp.next_multiple_of(128) * (k / 32).next_multiple_of(4) + 4 * mp * n
-        }
-        Format::W4A16 { .. } if matrix.biased() => 4 * m * n,
-        Format::W4A16 { .. } => 0,
+}
+
+/// Narrow before reshaping: Candle copies a strided reshape, and W4A16
+/// vector loads need a 16-byte aligned start. Only a contiguous, aligned
+/// W4A16 matrix without bias can write all rows directly in one launch.
+#[cfg(any(feature = "cuda", test))]
+fn project_rows(
+    x: &Tensor,
+    n: usize,
+    direct_w4a16: bool,
+    project: impl Fn(&Tensor) -> Result<Tensor>,
+) -> Result<Tensor> {
+    let k = x.dim(D::Minus1)?;
+    let m = x.elem_count() / k;
+    let mut shape = x.dims().to_vec();
+    *shape.last_mut().unwrap() = n;
+    let aligned = |v: &Tensor| v.is_contiguous() && v.layout().start_offset().is_multiple_of(8);
+    let run = |tile: &Tensor| {
+        let tile = if aligned(tile) {
+            tile.clone()
+        } else {
+            tile.force_contiguous()?
+        };
+        project(&tile.reshape((tile.elem_count() / k, k))?)
+    };
+    if m <= MAX_ACTIVATION_ROWS || direct_w4a16 && aligned(x) {
+        return run(x)?.reshape(shape);
     }
+    let x = if x.is_contiguous() {
+        x.reshape((m, k))?
+    } else {
+        x.clone()
+    };
+    let out = Tensor::zeros((m, n), x.dtype(), x.device())?;
+    let rows = x.dim(D::Minus2)?;
+    for batch in 0..m / rows {
+        // Keep singleton axes: even Tensor::get can reshape and copy
+        // the entire strided batch before its token axis is narrowed.
+        let mut view = x.clone();
+        let mut index = batch;
+        for axis in (0..x.rank() - 2).rev() {
+            let size = x.dim(axis)?;
+            view = view.narrow(axis, index % size, 1)?;
+            index /= size;
+        }
+        for start in (0..rows).step_by(MAX_ACTIVATION_ROWS) {
+            let part = view.narrow(D::Minus2, start, (rows - start).min(MAX_ACTIVATION_ROWS))?;
+            out.slice_set(&run(&part)?, 0, batch * rows + start)?;
+        }
+    }
+    out.reshape(shape)
 }
 
 pub struct Loader {
@@ -114,7 +172,7 @@ pub use cuda::Packed;
 #[cfg(feature = "cuda")]
 mod cuda {
     use super::*;
-    use candle_core::{DType, Tensor, D};
+    use candle_core::DType;
     use candle_nn::linear::NativeLinearWeight;
     use candle_quant_kernels::{fp8_linear::Fp8Linear, Nvfp4Weight};
     use core_llm::modelopt::glimmer::Plan;
@@ -200,11 +258,8 @@ mod cuda {
             {
                 candle_core::bail!("invalid Glimmer NVFP4 projection input, bias or device");
             }
-            let mut shape = x.dims().to_vec();
-            *shape.last_mut().unwrap() = n;
-            let m = x.elem_count() / k;
-            let flat = x.reshape((m, k))?.contiguous()?;
-            let project = |tile: &Tensor| -> Result<Tensor> {
+            let direct = matches!(self.matrix.format(), Format::W4A16 { .. }) && bias.is_none();
+            project_rows(x, n, direct, |tile| {
                 let y = match (&self.weight, self.matrix.format()) {
                     (Operand::Nv(w), Format::W4A4 { input, .. }) => {
                         w.forward_modelopt_static(tile, input)?
@@ -221,18 +276,7 @@ mod cuda {
                     Some(b) => y.broadcast_add(b),
                     None => Ok(y),
                 }
-            };
-            if m <= MAX_ACTIVATION_ROWS
-                || matches!(self.matrix.format(), Format::W4A16 { .. }) && bias.is_none()
-            {
-                return project(&flat)?.reshape(shape);
-            }
-            let out = Tensor::zeros((m, n), DType::BF16, self.device())?;
-            for start in (0..m).step_by(MAX_ACTIVATION_ROWS) {
-                let part = flat.narrow(0, start, (m - start).min(MAX_ACTIVATION_ROWS))?;
-                out.slice_set(&project(&part)?, 0, start)?;
-            }
-            out.reshape(shape)
+            })
         }
         fn dense_weight(&self) -> Result<Tensor> {
             candle_core::bail!("Glimmer NVFP4 does not permit dense weight expansion")
@@ -276,6 +320,101 @@ mod cuda {
 mod tests {
     use super::*;
     use candle_quant_kernels::{nvfp4::modelopt_tiles, nvfp4_shape_refusal};
+
+    const K: usize = 32;
+    const ROWS: usize = MAX_ACTIVATION_ROWS + 1;
+
+    fn activation_views(device: &Device) -> Result<[Tensor; 2]> {
+        let len = 2 * ROWS * (K + 1);
+        let data: Vec<_> = (0..len).map(|i| ((i / 7) % 5) as f32).collect();
+        let storage = Tensor::from_vec(data, len, device)?.to_dtype(candle_core::DType::BF16)?;
+        let strided = storage.reshape((2, ROWS, K + 1))?.narrow(2, 1, K)?;
+        let offset = storage.narrow(0, 1, 2 * ROWS * K)?.reshape((2, ROWS, K))?;
+        assert!(!strided.is_contiguous());
+        assert!(offset.is_contiguous() && offset.layout().start_offset() == 1);
+        Ok([strided, offset])
+    }
+
+    #[test]
+    fn layout_copies_stay_within_one_tile_and_preserve_row_order() -> Result<()> {
+        for x in activation_views(&Device::Cpu)? {
+            for direct in [true, false] {
+                let calls = std::cell::Cell::new(0);
+                let y = project_rows(&x, K, direct, |tile| {
+                    assert!(tile.is_contiguous() && tile.layout().start_offset() == 0);
+                    assert!(tile.dim(0)? <= MAX_ACTIVATION_ROWS);
+                    calls.set(calls.get() + 1);
+                    Ok(tile.clone())
+                })?;
+                assert!(calls.get() >= 3);
+                assert_eq!(y.dims(), x.dims());
+                let values = |v: &Tensor| {
+                    v.flatten_all()?
+                        .to_dtype(candle_core::DType::F32)?
+                        .to_vec1::<f32>()
+                };
+                assert_eq!(values(&x)?, values(&y)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn nvfp4_embedding_retry_and_projection_views() -> Result<()> {
+        use candle_core::DType;
+        let device = crate::device::new_cuda_for_test().unwrap();
+        let loader = Loader::require(&device)?;
+        // Alternate rows of ones and twos, with unit block and global scales.
+        let weight = loader.context.stage_nvfp4(16, K, 1., |rows| {
+            import::tile(rows, K, 1., false, |name, bytes| {
+                Ok(match name {
+                    "weight" => bytes
+                        .map(|i| {
+                            if (i / (K / 2)).is_multiple_of(2) {
+                                0x22
+                            } else {
+                                0x44
+                            }
+                        })
+                        .collect(),
+                    "weight_scale" => vec![0x38; bytes.len()],
+                    _ => unreachable!(),
+                })
+            })
+        })?;
+        for bad in [16, u32::MAX] {
+            let ids = Tensor::new(&[0u32, bad, 15], &device)?;
+            let err = weight.embedding_bf16(&ids).unwrap_err();
+            assert!(err.to_string().contains(&format!("token ID {bad}")));
+            let ids = Tensor::new(&[[15u32, 0, 15]], &device)?;
+            let y = __model_proof_output!(weight.embedding_bf16(&ids)).unwrap();
+            assert_eq!(y.dims(), &[1, 3, K]);
+            assert_eq!(
+                y.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+                [vec![2.; K], vec![1.; K], vec![2.; K]].concat()
+            );
+        }
+        for x in activation_views(&device)? {
+            let y = project_rows(&x, 16, true, |tile| {
+                assert!(tile.dim(0)? <= MAX_ACTIVATION_ROWS);
+                __model_proof_output!(weight.forward_w4a16(tile)).map_err(candle_core::Error::wrap)
+            })?;
+            assert_eq!(y.dims(), &[2, ROWS, 16]);
+            let input = x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let output = y.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            for (row, result) in input.chunks_exact(K).zip(output.chunks_exact(16)) {
+                let sum = row.iter().sum::<f32>();
+                for pair in result.chunks_exact(2) {
+                    assert_eq!(pair, [sum, 2. * sum]);
+                }
+            }
+        }
+        device.synchronize()?;
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED modelopt::glimmer::tests::nvfp4_embedding_retry_and_projection_views");
+        Ok(())
+    }
 
     #[test]
     fn refuses_cpu_and_unsupported_devices_before_loading() {

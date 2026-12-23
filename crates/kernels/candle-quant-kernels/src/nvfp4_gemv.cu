@@ -310,11 +310,12 @@ extern "C" __global__ void __launch_bounds__(MMA_THREADS) nvfp4_gemv_indexed_bf1
 extern "C" __global__ void nvfp4_embedding_bf16(
     const unsigned char* __restrict__ packed, const unsigned char* __restrict__ scales,
     const u32* __restrict__ ids, bf16_t* __restrict__ y,
-    u32 vocab, u32 k, u32 cols_padded, float gs) {
+    u32* __restrict__ invalid_id, u32 vocab, u32 k, u32 cols_padded, float gs) {
     const u32 id = ids[blockIdx.x];
     if (id >= vocab) {
-        // A corrupt ID must never address another row or silently become zero.
-        __trap();
+        // Never read the table or poison the context on a malformed request.
+        // Rust discards the entire output before exposing it to the caller.
+        if (threadIdx.x == 0) atomicMax(invalid_id, id);
         return;
     }
     const unsigned char* row = packed + (size_t)id * (cols_padded / 2);
