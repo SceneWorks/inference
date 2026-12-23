@@ -16,7 +16,12 @@ mod quant_native;
 pub(super) mod reference;
 use reference::{Case, Reference};
 
-fn compare(model: &CausalLm, runtime: &glimmer::Runtime, case: &Case, prompt: g::Prompt<'_>) {
+fn compare(
+    model: &CausalLm,
+    runtime: &glimmer::Runtime,
+    case: &Case,
+    prompt: g::Prompt<'_>,
+) -> Vec<f32> {
     let ids: Vec<_> = prompt.ids.iter().map(|&id| id as i32).collect();
     let ranges: Vec<_> = prompt
         .media
@@ -66,6 +71,9 @@ fn compare(model: &CausalLm, runtime: &glimmer::Runtime, case: &Case, prompt: g:
         case.name,
         cache.retained_snapshot().unwrap()
     );
+    // Keep only the independently checked prefill row for the placement comparison.
+    observed.truncate(model.config().vocab_size as usize);
+    observed
 }
 
 fn small(root: &Path) {
@@ -146,6 +154,35 @@ pub(super) fn proof_spec(dir: &Path) -> LoadSpec {
         .with_offload_policy(core_llm::OffloadPolicy::Sequential);
     spec.prefix_cache_bytes = Some(PREFIX_BYTES);
     spec
+}
+
+fn bf16_spec(dir: &Path, decoder: Option<&std::ffi::OsStr>) -> LoadSpec {
+    let mut spec = proof_spec(dir);
+    if let Some(value) = decoder {
+        assert_eq!(value, "resident", "unknown Glimmer BF16 proof decoder");
+        spec.layer_residency = core_llm::LayerResidency::Resident;
+    }
+    spec
+}
+
+#[test]
+fn glimmer_bf16_proof_selects_only_the_decoder() {
+    let dir = Path::new("glimmer");
+    let sequential = bf16_spec(dir, None);
+    let resident = bf16_spec(dir, Some("resident".as_ref()));
+    assert!(sequential.layer_residency.is_sequential());
+    assert_eq!(resident.layer_residency, core_llm::LayerResidency::Resident);
+    for spec in [sequential, resident] {
+        assert!(spec.offload_policy.is_sequential());
+        assert_eq!(spec.prefix_cache_bytes, Some(PREFIX_BYTES));
+        assert!(spec.adapter.is_none() && spec.quantize.is_none());
+    }
+}
+
+#[test]
+#[should_panic(expected = "unknown Glimmer BF16 proof decoder")]
+fn glimmer_bf16_proof_refuses_unknown_placement() {
+    bf16_spec(Path::new("glimmer"), Some("auto".as_ref()));
 }
 
 /// Header-only estimates, in bytes of unified memory. The synthetic model
@@ -235,17 +272,20 @@ fn glimmer_sequential_proof_memory() {
     // a dispatch estimate, never a measured device peak or profile anchor.
     let oracle = 2 * (192 << 20);
     let scoring = 4 * 4 * CausalLm::SCORE_ROWS as u64 * g::VOCAB_SIZE as u64;
-    let estimate = streamed
-        + tower
-        + batch.max(long)
-        + PREFIX_BYTES
-        + 2 * largest
-        + oracle
-        + scoring
-        + (4 << 30);
+    let workspace = batch.max(long) + PREFIX_BYTES + oracle + scoring + (4 << 30);
+    let estimate = streamed + tower + 2 * largest + workspace;
     println!("Glimmer resident load {resident} streamed load {streamed} active layer {layer} staged vision {tower} long {long} batch {batch} estimated process {estimate}");
     assert!(estimate <= 32 << 30);
     assert!(resident + long > 32 << 30);
+    // Price the resident decoder plus one staged tower and retain the two
+    // extra source-view allowances even for direct MLX pread. The sequential
+    // cross-check runs after this provider and the allocator cache drop.
+    let peak = (resident + 2 * largest + workspace).max(estimate);
+    println!(
+        "Glimmer resident decoder load {} estimated process {peak}",
+        resident - tower
+    );
+    assert!(peak <= 80 << 30);
 }
 
 pub(super) fn request(reference: &Reference, name: &str) -> TextLlmRequest {
@@ -664,6 +704,52 @@ fn verify_rounding() -> crate::Result<()> {
     Ok(())
 }
 
+fn check_layer_drains(stream: &core_llm::StreamObservation) {
+    assert_eq!(stream.layers_in_last_pass(), g::NUM_LAYERS);
+    assert_eq!(
+        stream.layers_materialized(),
+        g::NUM_LAYERS * stream.passes()
+    );
+    assert_eq!(stream.view_drains(), stream.layers_materialized());
+}
+
+/// One complete sequential pass opens the trunk and every single/split layer
+/// source in the shared reader contract. Compare its entire vocabulary to the
+/// short prefill just checked against the independent reference.
+fn sequential_prefill(dir: &Path, case: &Case, expected: &[f32]) {
+    let provider = LlamaProvider::load(&proof_spec(dir)).unwrap();
+    let Decoder::Causal(model) = &provider.model else {
+        panic!("Glimmer must resolve the causal provider")
+    };
+    assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
+    assert_eq!(model.stream_window_size(), Some(1));
+    assert_eq!(provider.vision_encoder_loaded(), Some(false));
+    let stream = provider.stream_observation().unwrap();
+    let runtime = provider.glimmer.as_ref().unwrap();
+    runtime.check_source().unwrap();
+    let req = case.request().unwrap();
+    let (_, prompt) = glimmer::render(&req, &provider.tokenizer).unwrap();
+    assert_eq!(prompt.ids, case.input_ids);
+    assert!(prompt.media.is_empty());
+    let ids = prompt.ids.iter().map(|&id| id as i32).collect::<Vec<_>>();
+    let mut cache = model.new_cache();
+    let logits = runtime.prefill(model, &mut cache, &ids, &[], 0).unwrap();
+    let actual = to_f32_host(&logits).unwrap();
+    assert_eq!(actual.len(), g::VOCAB_SIZE);
+    assert!(
+        actual == expected,
+        "sequential and resident short prefill logits differ"
+    );
+    assert_eq!(cache.offset() as usize, ids.len());
+    runtime.check_source().unwrap();
+    assert_eq!(stream.passes(), 1);
+    check_layer_drains(stream);
+    println!(
+        "Glimmer sequential short prefill matched all {} resident logits, {stream:?}",
+        actual.len()
+    );
+}
+
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn bf16_native_reference_and_generation() {
@@ -677,14 +763,20 @@ fn bf16_native_reference_and_generation() {
         small(&root.join("tiny"));
         mlx_rs::memory::clear_cache();
         let reference = Reference::load(&root, &dir).unwrap();
-        let spec = proof_spec(&dir);
+        let decoder = std::env::var_os("GLIMMER_BF16_DECODER");
+        let spec = bf16_spec(&dir, decoder.as_deref());
+        let sequential = spec.layer_residency.is_sequential();
         let estimate = LlamaProvider::load_memory_estimate(&spec).unwrap();
-        println!("Glimmer sequential admission estimate {estimate:?}");
+        println!(
+            "Glimmer {:?} decoder with staged vision admission estimate {estimate:?}",
+            spec.layer_residency
+        );
         mlx_rs::memory::reset_peak_memory();
         let provider = LlamaProvider::load(&spec).unwrap();
         assert_eq!(provider.prefix_cache_budget(), PREFIX_BYTES);
         assert_eq!(provider.vision_encoder_loaded(), Some(false));
-        let stream = provider.stream_observation().unwrap().clone();
+        let stream = provider.stream_observation().cloned();
+        assert_eq!(stream.is_some(), sequential);
         assert!(!provider.is_quantized());
         let base = provider.glimmer_base().unwrap();
         assert_eq!(base.variant(), core_llm::adapter::glimmer::Variant::Bf16);
@@ -706,14 +798,18 @@ fn bf16_native_reference_and_generation() {
             panic!("Glimmer must resolve the causal provider")
         };
         assert_eq!(model.compute_dtype(), Dtype::Bfloat16);
-        assert_eq!(model.stream_window_size(), Some(1));
+        assert_eq!(model.stream_window_size(), sequential.then_some(1));
         let runtime = provider.glimmer.as_ref().unwrap();
+        let mut short = None;
         for case in &reference.cases {
             let req = case.request().unwrap();
             let prompt = g::Chat::new().encode(&req, &provider.tokenizer).unwrap();
             let before = runtime.staged_loads.get();
             let needs_encoder = !prompt.media.is_empty();
-            compare(model, runtime, case, prompt);
+            let first = compare(model, runtime, case, prompt);
+            if !sequential && case.name == "short" {
+                short = Some(first);
+            }
             assert_eq!(
                 runtime.staged_loads.get() - before,
                 usize::from(needs_encoder)
@@ -721,20 +817,22 @@ fn bf16_native_reference_and_generation() {
             assert_eq!(provider.vision_encoder_loaded(), Some(false));
             mlx_rs::memory::clear_cache();
         }
-        let oracle_passes = stream.passes();
-        assert!(oracle_passes >= reference.cases.len());
+        runtime.check_source().unwrap();
+        let oracle_passes = stream.as_ref().map_or(0, |s| s.passes());
         serving(provider, &reference);
-        assert!(stream.passes() > oracle_passes);
-        assert_eq!(stream.layers_in_last_pass(), g::NUM_LAYERS);
-        assert_eq!(
-            stream.layers_materialized(),
-            g::NUM_LAYERS * stream.passes()
-        );
-        assert_eq!(stream.view_drains(), stream.layers_materialized());
-        println!(
-            "Glimmer sequential BF16 {stream:?}, observed MLX peak allocation {} bytes",
-            mlx_rs::memory::get_peak_memory()
-        );
+        let peak = mlx_rs::memory::get_peak_memory();
+        if let Some(stream) = stream {
+            assert!(oracle_passes >= reference.cases.len());
+            assert!(stream.passes() > oracle_passes);
+            check_layer_drains(&stream);
+            println!(
+                "Glimmer sequential BF16 {stream:?}, observed MLX peak allocation {peak} bytes"
+            );
+        } else {
+            println!("Glimmer resident BF16 decoder, observed MLX peak allocation {peak} bytes");
+            mlx_rs::memory::clear_cache();
+            sequential_prefill(&dir, reference.case("short").unwrap(), &short.unwrap());
+        }
     });
     crate::model_inference_device::record_model_inference_device();
     #[cfg(feature = "model-inference-proof")]
