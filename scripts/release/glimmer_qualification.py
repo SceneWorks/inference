@@ -20,7 +20,7 @@ if __name__ == "__main__":
 from scripts.ci import glimmer_reference_artifact as actions
 from scripts.ci import glimmer_quant_reference_artifact as oracle
 from scripts.release.glimmer_q8 import unique
-from scripts.release.glimmer_release import DRAFTS, OFFICIAL, file_sha, files_by_name, formats, inventory, require
+from scripts.release.glimmer_release import DRAFTS, OFFICIAL, SUPPLEMENT, file_sha, files_by_name, formats, inventory, require
 
 REAL = ".github/workflows/real-weights.yml"
 METRICS = {"resident", "optimized"}
@@ -46,7 +46,7 @@ def check_revision(sha):
     # resource guards, acceptance code and test fixtures. Release metadata can
     # record proof coordinates later without changing those inputs.
     paths = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo", "vendor", "crates",
-             ".github", "scripts", "tests/fixtures", OFFICIAL, DRAFTS]
+             ".github", "scripts", "tests/fixtures", OFFICIAL, DRAFTS, SUPPLEMENT]
     subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], cwd=formats.ROOT, check=True)
     subprocess.run(["git", "diff", "--exit-code", "--quiet", sha, "HEAD", "--", *paths],
                    cwd=formats.ROOT, check=True)

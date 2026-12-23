@@ -1,8 +1,9 @@
 # Glimmer runtime release evidence
 
-`glimmer-evidence.json` supplements the frozen base and assistant manifests.
-It pins the omitted publisher files, including the tokenizer, Apache-2.0
-license and usage policy, and the exact PEFT fixture files shipped in the tag.
+`glimmer-evidence.json` pins the frozen base and assistant manifests, the
+shared `glimmer-supplemental-manifest.json` and the exact PEFT fixtures in the
+tag. Native proofs and clean consumers use the same file sizes and digests
+for the tokenizer, Apache-2.0 license, usage policy and other publisher files.
 These entries identify bytes. **An empty qualifications array grants no
 serving capability.** The pre-tag release gate and manual consumers both verify actual evidence.
 

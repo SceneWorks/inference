@@ -7,15 +7,17 @@ from pathlib import Path
 import re
 import subprocess
 
+from scripts.ci import glimmer_model_snapshot as snapshots
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference
 from scripts.release.glimmer_q8 import read
 
 PROBE = "scripts/release/glimmer_runtime_consumer/main.rs"
 OFFICIAL = "release/glimmer-official-manifest.json"
+SUPPLEMENT = snapshots.SUPPLEMENT
 DRAFTS = "release/glimmer-draft-manifest.json"
 EVIDENCE = "release/glimmer-evidence.json"
 PEFT = "crates/llm/testdata/glimmer/peft"
-ORIGINS = {"bf16", "int4", "nvfp4"}
+ORIGINS = snapshots.ORIGINS
 BUILDS = ORIGINS | {"mlx_q8", "candle_q8"}
 PROVIDERS = {"mlx": "mlx-llama", "candle": "candle-llama"}
 
@@ -50,11 +52,12 @@ def files_by_name(rows):
 def inventory(root: Path):
     doc = read(root / EVIDENCE)
     require(set(doc) == {"schema_version", "license", "base_manifest_sha256", "draft_manifest_sha256",
-                         "publisher_sidecars", "hub_attributes", "publisher_docs", "adapters", "qualifications"}
+                         "supplemental_manifest_sha256", "hub_attributes", "publisher_docs", "adapters", "qualifications"}
             and type(doc["schema_version"]) is int and doc["schema_version"] == 1
             and doc["license"] == "Apache-2.0" and isinstance(doc["qualifications"], list)
             and doc["base_manifest_sha256"] == file_sha(root / OFFICIAL)
-            and doc["draft_manifest_sha256"] == file_sha(root / DRAFTS),
+            and doc["draft_manifest_sha256"] == file_sha(root / DRAFTS)
+            and doc["supplemental_manifest_sha256"] == file_sha(root / SUPPLEMENT) == snapshots.SUPPLEMENT_SHA256,
             "unsealed Glimmer companion inventory")
     manifest, drafts = read(root / OFFICIAL), read(root / DRAFTS)
     builds = {b["build"]: b for b in manifest["builds"]}
@@ -64,15 +67,12 @@ def inventory(root: Path):
             and len(drafts["drafts"]) == len(ORIGINS)
             and assistants.keys() == doc["publisher_docs"].keys() == doc["adapters"].keys() == ORIGINS,
             "missing, foreign or duplicate Glimmer builds")
-    # Keep the oracle's earlier source identity immutable. Add the extra published
-    # Hub files only to the staging inventory, including hidden .gitattributes.
-    glimmer_reference.pinned_build(manifest)
-    for key in formats.MODES:
-        formats.pinned_model(key, manifest)
-    sidecars = files_by_name(doc["publisher_sidecars"])
-    require({name: row["sha256"] for name, row in sidecars.items()} == formats.SOURCE_SIDECARS
-            and doc["hub_attributes"]["path"] == ".gitattributes", "wrong tokenizer, policy or license")
-    sealed = {name: (root / name).read_bytes() for name in (DRAFTS, EVIDENCE, PROBE)}
+    # The tagged base must be the one sealed by the shared native inventory.
+    supplement = read(root / SUPPLEMENT)
+    require(supplement["base_manifest_sha256"] == doc["base_manifest_sha256"]
+            and doc["hub_attributes"]["path"] == ".gitattributes", "wrong Glimmer publisher inventory")
+    sidecars = files_by_name(supplement["publisher_sidecars"])
+    sealed = {name: (root / name).read_bytes() for name in (DRAFTS, SUPPLEMENT, EVIDENCE, PROBE)}
     for tier, draft in assistants.items():
         expected = builds[tier]["repository"] + "-assistant"
         licenses = files_by_name(draft["license_and_usage_files"])
@@ -93,12 +93,13 @@ def inventory(root: Path):
                 and digest == builds[tier]["reference_adapter_digest"],
                 "unsealed or mismatched Glimmer PEFT reference")
     for key, build in builds.items():
-        extras = [doc["hub_attributes"]]
-        if key in ORIGINS:
-            extras += doc["publisher_sidecars"] + doc["publisher_docs"][key]
-        rows = build["files"] + extras
-        files = files_by_name(rows)
-        require(all(files.get(k) == v for k, v in sidecars.items()), "Glimmer sidecar drift")
+        model = snapshots.staged_model(key)
+        require((model["repo"], model["revision"]) == (build["repository"], build["revision"]),
+                "wrong native Glimmer source")
+        rows = [dict(path=name, sha256=digest, size=model["file_sizes"][name])
+                for name, digest in model["sha256"].items()]
+        rows += [doc["hub_attributes"], *doc["publisher_docs"].get(key, [])]
+        files_by_name(rows)
         origin = builds[key if key in ORIGINS else "bf16"]
         builds[key] = {**build, "files": rows, "subfolder": "", "license": doc["license"],
                        "total_bytes": sum(row["size"] for row in rows),

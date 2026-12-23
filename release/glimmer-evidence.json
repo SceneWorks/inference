@@ -3,43 +3,7 @@
   "license": "Apache-2.0",
   "base_manifest_sha256": "28e54b70243c11602722667ca8c9c4ab0b4d7dfc716be3f2af8fe520ec850f52",
   "draft_manifest_sha256": "891eac85303b66726f7eff6b8f82ba7385670e459434a9fa8dfb7b9f06dfde4b",
-  "publisher_sidecars": [
-    {
-      "path": "LICENSE",
-      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
-      "size": 11358
-    },
-    {
-      "path": "USAGE_POLICY.md",
-      "sha256": "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af",
-      "size": 5238
-    },
-    {
-      "path": "chat_template.jinja",
-      "sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
-      "size": 17034
-    },
-    {
-      "path": "generation_config.json",
-      "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
-      "size": 178
-    },
-    {
-      "path": "processor_config.json",
-      "sha256": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8",
-      "size": 1119
-    },
-    {
-      "path": "tokenizer.json",
-      "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
-      "size": 28129897
-    },
-    {
-      "path": "tokenizer_config.json",
-      "sha256": "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f",
-      "size": 79967
-    }
-  ],
+  "supplemental_manifest_sha256": "9ec335c78ed623cdf8d997a99fb12d1fecc6e028e57df40a4fa85fa268bdd10d",
   "hub_attributes": {
     "path": ".gitattributes",
     "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930",

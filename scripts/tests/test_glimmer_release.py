@@ -52,8 +52,14 @@ class GlimmerReleaseTests(unittest.TestCase):
     def test_inventory_covers_every_origin_drafter_and_sidecar(self):
         self.assertEqual(len(self.builds), 5)
         self.assertEqual(len(self.assistants), 3)
+        self.assertIn(release.SUPPLEMENT, self.seals)
+        self.assertNotIn("publisher_sidecars", self.document)
+        self.assertEqual(self.document["supplemental_manifest_sha256"], release.snapshots.SUPPLEMENT_SHA256)
         for name, build in self.builds.items():
             files = release.files_by_name(build["files"])
+            native = release.snapshots.staged_model(name)
+            for path, digest in native["sha256"].items():
+                self.assertEqual((files[path]["sha256"], files[path]["size"]), (digest, native["file_sizes"][path]))
             self.assertTrue(set(release.formats.SOURCE_SIDECARS) <= set(files))
             self.assertIn(".gitattributes", files)
             if name.endswith("_q8"):
@@ -68,7 +74,7 @@ class GlimmerReleaseTests(unittest.TestCase):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes((ROOT / name).read_bytes())
-            for name in (release.DRAFTS, release.OFFICIAL, release.PEFT + "/int4/adapter_config.json"):
+            for name in (release.DRAFTS, release.OFFICIAL, release.SUPPLEMENT, release.PEFT + "/int4/adapter_config.json"):
                 path = root / name
                 path.write_bytes(path.read_bytes() + b" ")
                 with self.assertRaises(ValueError):
@@ -199,7 +205,8 @@ class GlimmerReleaseTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 gate.check_revision(SHA)
             paths = git.call_args.args[0]
-            self.assertTrue({"crates", "scripts", ".github", "tests/fixtures", release.OFFICIAL, release.DRAFTS} <= set(paths))
+            self.assertTrue({"crates", "scripts", ".github", "tests/fixtures", release.OFFICIAL,
+                             release.DRAFTS, release.SUPPLEMENT} <= set(paths))
 
     def test_bf16_raw_replay_refuses_altered_producer_evidence(self):
         from scripts.ci import model_inference_proofs as native
