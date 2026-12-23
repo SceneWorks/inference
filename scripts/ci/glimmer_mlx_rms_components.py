@@ -13,7 +13,6 @@ sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_local_int4, glimmer_mlx_components as shared
 from scripts.ci import glimmer_mlx_rope_components as paired
 from scripts.ci import glimmer_quant_reference_artifact as artifact
-from scripts.ci.model_inference_proofs import linked
 from scripts.media_campaign_supervisor import canonical
 
 POLICY = 'glimmer-w4a8-rms-mlx-v1'
@@ -77,20 +76,7 @@ def inventory():
 
 
 def verify_scratch(root):
-    files = inventory()
-    names = {'runtime.json'} | {name.split('/')[0] for name in files}
-    for folder in ('', *ARMS):
-        path = root / folder
-        expected = names if not folder else {n.split('/')[1] for n in files if n.startswith(folder + '/')}
-        if linked(path) or not path.is_dir() or {p.name for p in path.iterdir()} != expected:
-            raise ValueError('wrong MLX RMS diagnostic inventory')
-    for name, size in (files | {'runtime.json': None}).items():
-        p = root / name
-        if (linked(p) or not p.is_file() or p.stat().st_nlink != 1
-                or not (0 < p.stat().st_size <= 16384 if size is None else p.stat().st_size == size)):
-            raise ValueError('wrong MLX RMS diagnostic file or size')
-    if sum(files.values()) + 16384 > MAX_SCRATCH:
-        raise ValueError('MLX RMS diagnostic scratch exceeds cap')
+    shared.verify_arm_files(root, inventory(), ARMS, MAX_SCRATCH)
 
 
 def f32(value):

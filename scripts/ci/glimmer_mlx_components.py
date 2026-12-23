@@ -59,12 +59,32 @@ def verify_scratch(root):
             or any(linked(p) or not p.is_file() or p.stat().st_nlink != 1 or not 0 < p.stat().st_size <= sizes[p.name]
                    for p in root.iterdir()) or any((root / name).stat().st_size != sizes[name] for name in (TAP, ADDS))):
         raise ValueError('wrong MLX tool diagnostic scratch inventory')
+    verify_runtime_fields(root)
+    return verify_trace(root, TAP, ('tool', 37, 723, 724), METRICS)
+
+
+def verify_arm_files(root, files, arms, cap):
+    names = {'runtime.json'} | {name.split('/')[0] for name in files}
+    for folder in ('', *arms):
+        path = root / folder
+        expected = names if not folder else {n.split('/')[1] for n in files if n.startswith(folder + '/')}
+        if linked(path) or not path.is_dir() or {p.name for p in path.iterdir()} != expected:
+            raise ValueError('wrong MLX diagnostic inventory')
+    for name, size in (files | {'runtime.json': None}).items():
+        p = root / name
+        if (linked(p) or not p.is_file() or p.stat().st_nlink != 1
+                or not (0 < p.stat().st_size <= 16384 if size is None else p.stat().st_size == size)):
+            raise ValueError('wrong MLX diagnostic file or size')
+    if sum(files.values()) + 16384 > cap:
+        raise ValueError('MLX diagnostic scratch exceeds cap')
+
+
+def verify_runtime_fields(root):
     runtime = artifact.read_json(root / 'runtime.json')
     if set(runtime) != {'build', 'mode', 'repo', 'revision', 'load_required_bytes', 'working_room_bytes',
                         'peak_allocated_bytes', 'config_sha256', 'device', 'local_kv', 'global_kv',
                         'activation', 'layer_residency', 'offload_policy'}:
         raise ValueError('unexpected MLX diagnostic runtime fields')
-    return verify_trace(root, TAP, ('tool', 37, 723, 724), METRICS)
 
 
 def verify_trace(root, tap, geometry, metrics):

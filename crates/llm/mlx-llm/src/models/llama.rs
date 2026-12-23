@@ -87,6 +87,8 @@ use crate::residency::WeightsSource;
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_components;
 #[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod glimmer_q8_diagnostic;
+#[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_rms_diagnostic;
 #[cfg(all(test, feature = "model-inference-proof"))]
 use glimmer_rms_diagnostic::{observe as observe_rms, Site as RmsSite};
@@ -4802,6 +4804,10 @@ struct LlamaAttention {
 
 impl LlamaAttention {
     fn proj_forward(&self, p: &Projection, x: &Array) -> Result<Array> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
+            return Ok(y);
+        }
         if self.upcast {
             p.forward_upcast(x)
         } else {
@@ -4810,6 +4816,13 @@ impl LlamaAttention {
     }
 
     fn kv_forward(&self, kv: &KvProjection, x: &Array) -> Result<(Array, Array)> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if glimmer_q8_diagnostic::active() {
+            return Ok((
+                self.proj_forward(kv.key(), x)?,
+                self.proj_forward(kv.value().unwrap(), x)?,
+            ));
+        }
         if self.upcast {
             kv.forward_upcast(x)
         } else {
@@ -5585,6 +5598,10 @@ impl LlamaMlp {
     }
 
     fn proj_forward(&self, p: &Projection, x: &Array) -> Result<Array> {
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if let Some(y) = glimmer_q8_diagnostic::project(p, x)? {
+            return Ok(y);
+        }
         if self.upcast {
             p.forward_upcast(x)
         } else {

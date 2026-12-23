@@ -98,8 +98,8 @@ class NativeQuantTests(unittest.TestCase):
             "needs.plan.outputs.components == 'false' && needs.plan.outputs.softmax == 'false'",
         ])
         self.assertTrue(publish[0]['with']['name'].startswith('glimmer-softmax-components-'))
-        for step, name in zip(publish[1:3], ('glimmer-w4a8-components-', '${{ needs.plan.outputs.component_stem }}-'), strict=True):
-            self.assertIn(name, step['with']['name'])
+        for step in publish[1:3]:
+            self.assertTrue(step['with']['name'].startswith('${{ needs.plan.outputs.component_stem }}-'))
             self.assertEqual(len(step['with']['path'].splitlines()), 2)
             self.assertNotIn('rows', step['with']['path'])
 
