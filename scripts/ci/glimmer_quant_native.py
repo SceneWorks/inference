@@ -32,7 +32,7 @@ from scripts.ci import glimmer_mlx_rms_components as mlx_rms_components
 from scripts.ci import glimmer_mlx_rope_components as mlx_rope_components
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
-from scripts.ci import model_inference_proofs as native
+from scripts.ci import glimmer_variants_artifact as variants, model_inference_proofs as native
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, metadata_policy_payload, shared_owned_completion, validate_shared_release_record
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
@@ -159,7 +159,7 @@ def exact_request(request, source):
         mlx_rms_components.POLICY: MLX_PACKED_POLICY, **dict.fromkeys(Q8_CONTROLLERS, MLX_Q8_POLICY)}
     projection = isinstance(request, dict) and request.get('policy') in (mlx_projection.POLICY, mlx_vision.POLICY)
     shapes = (FIELDS | {'materialization', 'prior_failure'},) if projection else (FIELDS, FIELDS | {'materialization'})
-    if (not isinstance(request, dict) or set(request) not in shapes
+    if (not isinstance(request, dict) or set(request) - {variants.FIELD} not in shapes
             or request['selection'] != SELECTION
             or not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source)
             or request['source_sha'] != source or request['download_missing'] is not True
@@ -174,6 +174,7 @@ def exact_request(request, source):
     controller = component_controller(request)
     if controller is not None:
         controller.validate_request(request)
+    variants.requested(request, controller)
     if (request['build'] not in proof['builds']
             or policy['backend'] != native.POLICY_BACKENDS[request['backend']]):
         raise ValueError('wrong native Glimmer build or resource policy for backend')
@@ -256,6 +257,7 @@ def plan_for_source(request, source):
         paths += softmax.QUANT_SOURCES if controller is softmax else controller.SOURCES
     if 'materialization' in request:
         paths += (local_int4.SCRIPT,)
+    paths += variants.plan_sources(request, expected)
     extra = {}
     if controller in Q8_CONTROLLERS.values():
         extra['q8_control'] = controller.bind(model, reference_files)
@@ -355,9 +357,22 @@ def verify_runtime(document, observed, generation):
         raise ValueError('incomplete ordinary long-context provider generation receipt')
 
 
-def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha):
+def fetch_limits(document, root, quant_root, bf16_root):
+    """The v2 limits this request names, bound to the same sealed references. None keeps v1."""
+    request = document['request']
+    coordinate = variants.requested(request)
+    if coordinate is None:
+        return None
+    bindings = reference_binding(document, quant_root, bf16_root)
+    references = dict(bf16=(request['bf16_reference'], bf16_root, bindings['bf16_reference_receipt_sha256']),
+                      quant=(request['quant_reference'], quant_root, bindings['quant_reference_receipt_sha256']))
+    return variants.fetch(coordinate, root, 'quant', request['build'], request['mode'], references, document['source']['revision'])
+
+
+def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha, limits=None):
     if component_controller(document['request']) is not None:
         raise ValueError('component diagnostics cannot qualify a native proof')
+    variants.require_bound(document['request'], limits)
     value = artifact.read_json(output / 'native.json')
     expected = dict(schema='glimmer-quant-native-child-v1', request=document['request'], source=document['source'],
                     model=document['model'], proof=document['proof'], plan_sha256=plan_sha, **bindings)
@@ -374,7 +389,7 @@ def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha):
         raise ValueError('unexpected or incomplete native matrix inventory')
     if any(native.linked(p) or not p.is_file() or p.stat().st_nlink != 1 for p in output.iterdir()):
         raise ValueError('unsafe native proof output entry')
-    results = []
+    results, versions = [], {}
     for case in cases:
         result = dict(case)
         for key, shape in artifact.matrix_shapes(case).items():
@@ -382,14 +397,22 @@ def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha):
             path = output / name
             if path.stat().st_size != 4 * math.prod(shape) or value['rows'][name] != dict(shape=shape, sha256=digest(path)):
                 raise ValueError('native row hash or exact shape differs')
-            result[key] = artifact.verify_native_rows(path, quant_root, case, key, shape, bf16_root)
-            if result[key]['bf16_fidelity'] is None:
+            if limits is None:
+                result[key] = artifact.verify_native_rows(path, quant_root, case, key, shape, bf16_root)
+            else:
+                label = f'{case["name"]}.{key}'
+                baseline = None if key.startswith('tap') else bf16_root / f'{label}.bf16.f32le'
+                result[key] = variants.native_rows(limits, label, path, quant_root, dict(bf16_fidelity=baseline),
+                                                   case['forced_ids'] if key == 'logits' else None)
+                versions[label] = result[key]['versions']
+            if result[key].get('bf16_fidelity', 0) is None:
                 del result[key]['bf16_fidelity']
         results.append(result)
+    rejected = {} if limits is None else dict(limits_rejected=variants.require_native(versions))
     fidelity = artifact.fidelity_decision(document['request']['build'], results)
     if document['request']['build'].endswith('_q8') and fidelity['passed'] is not True:
         raise ValueError('native Q8 fidelity to exact BF16 failed')
-    return dict(cases=results, bf16_fidelity_decision=fidelity, runtime=value['runtime'], generation=value['generation'])
+    return dict(cases=results, bf16_fidelity_decision=fidelity, runtime=value['runtime'], generation=value['generation'], **rejected)
 
 
 def verify_process(process, policy):
@@ -635,6 +658,7 @@ def execute(document):
         bf16.fetch(bref, bf16_root)
         artifact.fetch(qref, quant_root, bf16_root, request['build'], request['mode'], source)
         bindings = reference_binding(document, quant_root, bf16_root)
+        limits = fetch_limits(document, work / 'limits', quant_root, bf16_root)
         model = document['staged_model']
         staging = {}
         if 'materialization' in request:
@@ -753,7 +777,8 @@ def execute(document):
                 shutil.rmtree(child)
             print(json.dumps(dict(accepted=False, diagnostic=controller.SCHEMA, source=source, run_id=run)))
             return
-        result = verify_child(document, child, quant_root, bf16_root, bindings, plan_sha)
+        result = verify_child(document, child, quant_root, bf16_root, bindings, plan_sha, limits)
+        named = {} if limits is None else dict(limits_receipt_sha256=limits['receipt_sha256'])
         files = {p.relative_to(out).as_posix(): digest(p) for p in sorted(out.rglob('*')) if p.is_file()}
         receipt = dict(schema='glimmer-quant-native-receipt-v1', accepted=True, source=document['source'], run_id=run, run_attempt=attempt,
                        plan_sha256=plan_sha, request=request, proof=proof, policy=policy, model=document['model'],
@@ -761,9 +786,9 @@ def execute(document):
                        **bindings, compiled=compiled, executable_sha256=executable_sha, toolchain=toolchain,
                        build_preparation=preparation, model_path=str(snapshot), discovery=discovery, discovery_argv=discovery_argv,
                        body_argv=argv, supervision=supervision, execution=execution, input_assessment=input_assessment,
-                       result=result, files=files, **staging)
+                       result=result, files=files, **staging, **named)
         write(out / 'receipt.json', receipt)
-        verify_directory(out, document, quant_root, bf16_root, run, attempt)
+        verify_directory(out, document, quant_root, bf16_root, run, attempt, limits)
         print(json.dumps(dict(accepted=True, source=source, run_id=run, run_attempt=attempt, build=request['build'], mode=request['mode'], backend=backend)))
     except BaseException as error:
         if private:
@@ -790,9 +815,10 @@ def execute(document):
         raise
 
 
-def verify_directory(out, document, quant_root, bf16_root, run, attempt):
+def verify_directory(out, document, quant_root, bf16_root, run, attempt, limits=None):
     if component_controller(document['request']) is not None:
         raise ValueError('component diagnostics cannot qualify a native proof')
+    variants.require_bound(document['request'], limits)
     receipt = artifact.read_json(out / 'receipt.json')
     expected = dict(schema='glimmer-quant-native-receipt-v1', accepted=True, source=document['source'], run_id=run, run_attempt=attempt,
                     request=document['request'], proof=document['proof'], model=document['model'], policy=document['policy'],
@@ -800,6 +826,9 @@ def verify_directory(out, document, quant_root, bf16_root, run, attempt):
     fields = {'plan_sha256', 'quant_reference_receipt_sha256', 'bf16_reference_receipt_sha256', 'compiled',
               'executable_sha256', 'toolchain', 'build_preparation', 'model_path', 'discovery', 'discovery_argv',
               'body_argv', 'supervision', 'execution', 'input_assessment', 'result', 'files'}
+    if limits is not None:
+        variants.recheck(limits)
+        expected['limits_receipt_sha256'] = limits['receipt_sha256']
     if 'materialization' in document['request']:
         fields.add('materialization')
         local_int4.verify_receipt(receipt.get('materialization'), document['staged_model'], receipt['model_path'],
@@ -834,12 +863,12 @@ def verify_directory(out, document, quant_root, bf16_root, run, attempt):
     bindings = reference_binding(document, quant_root, bf16_root)
     if any(receipt.get(key) != val for key, val in bindings.items()):
         raise ValueError('native proof oracle receipt changed')
-    if not artifact.equivalent(receipt['result'], verify_child(document, out / 'rows', quant_root, bf16_root, bindings, receipt['plan_sha256'])):
+    if not artifact.equivalent(receipt['result'], verify_child(document, out / 'rows', quant_root, bf16_root, bindings, receipt['plan_sha256'], limits)):
         raise ValueError('native proof comparisons changed')
     return digest(out / 'receipt.json')
 
 
-def fetch(coordinate, out, document, quant_root, bf16_root):
+def fetch(coordinate, out, document, quant_root, bf16_root, limits=None):
     """Authenticate the selected successful Actions run and bounded archive before replay."""
     bf16.validate_request({'selection': bf16.PROOFS['candle-cuda'], 'glimmer_reference': coordinate}, 'candle-cuda')
     source, run, attempt, aid = (coordinate[k] for k in ('source_sha','run_id','run_attempt','artifact_id'))
@@ -870,7 +899,7 @@ def fetch(coordinate, out, document, quant_root, bf16_root):
         for item in entries:
             with (out / item.filename).open('xb') as stream:
                 stream.write(archive.read(item))
-    return verify_directory(out, document, quant_root, bf16_root, run, attempt)
+    return verify_directory(out, document, quant_root, bf16_root, run, attempt, limits)
 
 
 if __name__ == '__main__':

@@ -84,6 +84,8 @@ class NativeGlimmerMetadata(unittest.TestCase):
             base = f'glimmer-adapter-native-mlx-{route}'
             value.update(policy=base+'-bf16-adapter-v1', offload_policy='sequential')
             _, policy, runner = controller.exact_request('adapter', value, SOURCE)
+            limits = {controller.variants.FIELD: value['bf16_reference']}
+            self.assertEqual(policy, controller.exact_request('adapter', value | limits, SOURCE)[1])
             self.assertEqual(policy, dict(controller.quant_native.MLX_POLICY, childFootprintCapBytes=80 << 30))
             self.assertEqual(runner, controller.exact_request('adapter', dict(value, policy=base+'-v1'), SOURCE)[2])
             for change in (dict(backend='candle-cuda'), dict(layer_residency='sequential'), dict(offload_policy='resident'),
@@ -536,7 +538,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
             self.assertEqual((out/'receipt.json').read_bytes(),contents['receipt.json'].encode())
             plan.assert_called_once_with('draft',document['request'],SOURCE,replay=True)
             refs.assert_called_once()
-            replay.assert_called_once_with('draft',out,document,{},1,1)
+            replay.assert_called_once_with('draft',out,document,{},1,1,None)
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(controller,'git',return_value=SOURCE), \
                 mock.patch.object(controller.native,'repository_identity'), mock.patch.object(controller.adapter_ctrl,'verify_ancestor'), \
                 mock.patch.object(controller.bf16_art,'api',side_effect=(run,meta)), mock.patch.object(controller,'archive_bytes',return_value=data), \

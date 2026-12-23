@@ -166,7 +166,8 @@ def native_receipt(link, row, build, source):
         bf16, quant = root / "bf16", root / "quant"
         actions.fetch(request["bf16_reference"], bf16)
         oracle.fetch(request["quant_reference"], quant, bf16, row["build"], row["mode"], source["revision"])
-        digest = native.fetch(coordinate(link, packed=True), root / "native", plan, quant, bf16)
+        limits = native.fetch_limits(plan, root / "limits", quant, bf16)
+        digest = native.fetch(coordinate(link, packed=True), root / "native", plan, quant, bf16, limits)
         require(digest == link["receipt_sha256"], "replayed native receipt digest differs")
 
 

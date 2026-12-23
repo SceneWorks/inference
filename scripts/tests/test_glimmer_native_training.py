@@ -35,6 +35,16 @@ class NativeTrainingTests(unittest.TestCase):
             stage.assert_not_called()
         return document
 
+    def test_only_the_numerical_case_takes_v2_limits(self):
+        coordinate = {k: v for k, v in self.ref.items() if k != 'gpu'}
+        coordinate['source_sha'] = ctrl.bridge.git(ctrl.ROOT, 'rev-parse', 'HEAD')
+        named = {ctrl.variants.FIELD: coordinate}
+        document = self.training_plan(dict(self.request, **named))
+        self.assertTrue(set(ctrl.variants.SOURCES) <= set(document['native_files']))
+        self.assertFalse(set(ctrl.variants.SOURCES) & set(self.training_plan(self.request)['native_files']))
+        with self.assertRaisesRegex(ValueError, 'diagnostic'):
+            ctrl.exact_request(dict(self.request, mode='supervised', **named), self.source)
+
     def test_all_native_modes_bind_complete_inventory_and_exact_readers(self):
         def item(path, sha=None):
             packet = dict(display=str(path), os_encoded_hex=str(path).encode().hex())

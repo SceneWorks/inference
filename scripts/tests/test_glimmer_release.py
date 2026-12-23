@@ -385,7 +385,7 @@ class GlimmerReleaseTests(unittest.TestCase):
         link = target["proofs"]["native"]
         link["request"].update(bf16_reference={}, quant_reference={})
         build = self.builds["mlx_q8"]
-        plan = {"model":{"repo":build["repository"], "revision":build["revision"]}}
+        plan = {"request":link["request"], "model":{"repo":build["repository"], "revision":build["revision"]}}
         def verify():
             gate.native_receipt(link, target, build, {"revision":SHA})
         with patch.object(native, "plan_for_source", return_value=plan), patch.object(gate.actions,"fetch") as bf16, \

@@ -37,7 +37,7 @@ from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
 from scripts.ci import glimmer_quant_reference_artifact as quant_art, glimmer_reference_artifact as bf16_art
 from scripts.ci import glimmer_reference_history as history, glimmer_softmax_components as softmax
-from scripts.ci import model_inference_proofs as native
+from scripts.ci import glimmer_variants_artifact as variants, model_inference_proofs as native
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
@@ -157,7 +157,7 @@ def policy_for(kind, request):
 
 
 def exact_request(kind, request, source):
-    if (not isinstance(request,dict) or set(request) != FIELDS or request['selection'] != selection(kind)
+    if (not isinstance(request,dict) or set(request)-{variants.FIELD} != FIELDS or request['selection'] != selection(kind)
             or not isinstance(source,str) or not re.fullmatch('[0-9a-f]{40}',source) or request['source_sha'] != source
             or request['download_missing'] is not True or any(not isinstance(request[k],str) for k in ('backend','build','mode','policy','layer_residency','offload_policy'))
             or request['build'] not in draft_fmt.PAIRINGS or request['backend'] not in draft_fmt.PAIRINGS[request['build']]
@@ -169,6 +169,7 @@ def exact_request(kind, request, source):
     if policy['backend'] != native.POLICY_BACKENDS[request['backend']] or request['build'] not in proof['builds']:
         raise ValueError('native model/backend/device policy mismatch')
     quant_native.check_placement(request,policy)
+    variants.requested(request)
     for field in ('bf16_reference','base_reference'):
         adapter_ctrl.validate_coordinate(request[field])
     if request['build']=='bf16' and request['base_reference']!=request['bf16_reference']:
@@ -290,6 +291,7 @@ def plan(kind,request,source,*,replay=False):
         raise ValueError('native producer identity differs from the shared release source closure')
     caller=(ROOT/CALLER).read_text(encoding='utf-8')
     bound=metadata(request,current if replay else source,caller)
+    qualified=set(bound)
     common=['scripts/ci/glimmer_native.py','scripts/ci/glimmer_quant_native.py',quant_art.HISTORY,history.PATH,'scripts/ci/glimmer_model_snapshot.py',
             f'scripts/ci/glimmer_{kind}_native.py',workflow(kind),registry_path(kind),proof['source'],
             'crates/llm/test-support/glimmer_native.rs','crates/llm/test-support/glimmer_reference.rs',
@@ -328,6 +330,8 @@ def plan(kind,request,source,*,replay=False):
         common.extend(w8_adapter.SOURCES)
     if request['policy']==softmax.ADAPTER:
         common.extend(softmax.SOURCES)
+    variants.requested(request,None if set(bound)==qualified and request['policy'] not in (image.POLICY,softmax.ADAPTER) else request['policy'])
+    common.extend(variants.plan_sources(request,current if replay else source))
     files={name:digest(ROOT/name) for name in common}
     # The same full release closure includes shared layers, kernels, vendor,
     # checkpoint readers, Cargo patches, workflows, guards and supervisors.
@@ -382,6 +386,23 @@ def get_references(document,root,native_sha):
     roots=dict(bf16_reference=bf16_root,base_reference=base_root,adapted_bf16_reference=adapted_root,
                draft_reference=draft_root,adapter_reference=adapter_root)
     return roots,reference_binding(document,roots)
+
+
+def fetch_limits(document,root,roots,bindings,native_sha):
+    """The v2 limits this request names, bound to the same sealed references. None keeps v1."""
+    request=document['request']
+    coordinate=variants.requested(request)
+    if coordinate is None:
+        return None
+    adapted=document['adapter'] is not None
+    kind='adapter' if adapted else 'bf16' if request['build']=='bf16' else 'quant'
+    names=dict(bf16='bf16',quant='base',adapted_bf16='adapted_bf16',adapter='adapter')
+    receipts=dict(bf16='bf16_receipt_sha256',quant='base_receipt_sha256',adapted_bf16='adapted_bf16_receipt_sha256',
+                  adapter='adapter_reference_receipt_sha256')
+    from scripts.ci.glimmer_variants import reference_names
+    references={name:(request[names[name]+'_reference'],roots[names[name]+'_reference'],bindings[receipts[name]])
+                for name in reference_names(kind,request['build'])}
+    return variants.fetch(coordinate,root/'limits',kind,request['build'],request['mode'],references,native_sha)
 
 
 def reference_binding(document,roots):
@@ -483,14 +504,36 @@ def verify_bf16_rows(path,root,case,key,shape):
     return dict(errors=dict(zip(quant_art.METRICS,worst,strict=True)),limits=limits,stable_top_ids=stable)
 
 
-def target_comparison(document,output,roots,*,diagnostics=None,rows=None,bindings=None):
+def versioned_rows(document,path,roots,case,key,limits):
+    """One target matrix under v1 and v2, with the unchanged fidelity metrics."""
     request=document['request']
+    label=f'{case["name"]}.{key}'
+    if document['adapter'] is not None:
+        adapted=roots['adapted_bf16_reference']
+        baselines=dict(unadapted_delta=adapter_art.base_file(request,roots['base_reference'],case,key),
+                       adapted_bf16_fidelity=None if adapted is None else adapted/f'{label}.primary.f32le')
+        sealed=roots['adapter_reference']
+    elif request['build']=='bf16':
+        baselines,sealed={},roots['bf16_reference']
+    else:
+        baselines=dict(bf16_fidelity=None if key.startswith('tap') else roots['bf16_reference']/f'{label}.bf16.f32le')
+        sealed=roots['base_reference']
+    return variants.native_rows(limits,label,path,sealed,baselines,case['forced_ids'] if key=='logits' else None)
+
+
+def target_comparison(document,output,roots,*,diagnostics=None,rows=None,bindings=None,limits=None):
+    request=document['request']
+    variants.require_bound(request,limits)
     results=[]
+    versions={}
     for case in quant_art.cases():
         record=dict(case)
         for key,shape in target_shapes(document,case).items():
             path=output/f'target.{case["name"]}.{key}.native.f32le'
-            if document['adapter'] is not None:
+            if limits is not None:
+                record[key]=versioned_rows(document,path,roots,case,key,limits)
+                versions[f'{case["name"]}.{key}']=record[key]['versions']
+            elif document['adapter'] is not None:
                 oracle=roots['adapter_reference']
                 exact=quant_art.read_json(oracle/'receipt.json')['request']
                 record[key]=adapter_art.verify_native_rows(path,oracle,exact,case,key,shape,roots['base_reference'],roots['adapted_bf16_reference'])
@@ -501,6 +544,7 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
                 if record[key]['bf16_fidelity'] is None:
                     del record[key]['bf16_fidelity']
         results.append(record)
+    rejected={} if limits is None else dict(limits_rejected=variants.require_native(versions))
     if document['adapter'] is not None:
         witness=adapter_art.verify_witnesses(output,document['adapter'],adapter_fmt.DATA/'peft'/document['adapter']['origin'])
         # Recompute residuals from the actual native original input and sealed
@@ -528,11 +572,11 @@ def target_comparison(document,output,roots,*,diagnostics=None,rows=None,binding
         transfer=document['adapter']['bf16_origin_transfer']
         return dict(cases=results,adapter_witnesses=witness,adapter_decisions=decision,
                     bf16_transfer='refused' if transfer.startswith('refused') else 'qualified',
-                    transfer_parity=transfer=='same-origin' or decision['adapted_bf16_fidelity']['passed'] is True)
+                    transfer_parity=transfer=='same-origin' or decision['adapted_bf16_fidelity']['passed'] is True,**rejected)
     fidelity=None if request['build']=='bf16' else quant_art.fidelity_decision(request['build'],results)
     if request['build'].endswith('_q8') and fidelity['passed'] is not True:
         raise ValueError('native unadapted Q8 fidelity failed')
-    return dict(cases=results,bf16_fidelity_decision=fidelity)
+    return dict(cases=results,bf16_fidelity_decision=fidelity,**rejected)
 
 
 def actual_codebook_packet(document,bindings,books):
@@ -1001,7 +1045,7 @@ def adapter_witness_failure(output,oracle,rows,receipt_sha,target,plane,error):
                 reference_receipt_sha256=receipt_sha,reference_sha256=record['sha256'],native_sha256=observed['sha256'])
 
 
-def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None,diagnostics=None):
+def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None,diagnostics=None,limits=None):
     if document['request']['policy']==softmax.ADAPTER:
         raise ValueError('softmax diagnostics cannot qualify an adapter')
     if document['request']['policy']==image.POLICY:
@@ -1042,7 +1086,7 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
     verify_runtime(document,value['runtime'],value['generation'])
     generation=verify_generation(document,output,value['generation'])
     try:
-        target=target_comparison(document,output,roots,diagnostics=diagnostics,rows=value['rows'],bindings=bindings)
+        target=target_comparison(document,output,roots,diagnostics=diagnostics,rows=value['rows'],bindings=bindings,limits=limits)
     except ValueError as error:
         if (diagnostics is not None and document['adapter'] is not None
                 and str(error)=='native adapted numerical row exceeds independent bound'):
@@ -1177,6 +1221,7 @@ def execute(kind,document):
         if q8_only and 'geometry' in document[mlx_parity.FIELD]:
             q8_previous=mlx_parity.geometry.authenticate(document,q8_prior)
         roots,bindings=get_references(document,work,source)
+        limits=fetch_limits(document,work,roots,bindings,source)
         model=snapshots.stage(document['staged_model'])
         draft=quant_ctrl.stage(document['draft']) if document['draft'] else None
         adapter=adapter_fmt.DATA/'peft'/document['adapter']['origin'] if document['adapter'] else None
@@ -1301,15 +1346,16 @@ def execute(kind,document):
             shutil.rmtree(child)
             print(json.dumps(dict(accepted=False,diagnostic=image.SCHEMA,source=source,run_id=run)))
             return
-        result=verify_child(kind,document,child,roots,bindings,plan_sha,out/'selector-codebooks.json',draft_snapshot=draft,diagnostics=diagnostics)
+        result=verify_child(kind,document,child,roots,bindings,plan_sha,out/'selector-codebooks.json',draft_snapshot=draft,diagnostics=diagnostics,limits=limits)
+        named={} if limits is None else dict(limits_receipt_sha256=limits['receipt_sha256'])
         files=proof_files(out)
         receipt=dict(**acceptance(kind,document,result,run,attempt,execution),source=document['source'],request=request,proof=proof,model=document['model'],
                      staged_model=document['staged_model'],draft=document['draft'],adapter=document['adapter'],policy=policy,plan_sha256=plan_sha,
                      bindings=bindings,compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,build_preparation=preparation,
                      paths=paths,discovery=discovery,discovery_argv=discovery_argv,body_argv=argv,supervision=supervision,execution=execution,
-                     input_assessment=inputs,result=result,files=files)
+                     input_assessment=inputs,result=result,files=files,**named)
         write(out/'receipt.json',receipt)
-        verify_directory(kind,out,document,roots,run,attempt)
+        verify_directory(kind,out,document,roots,run,attempt,limits)
         print(json.dumps(dict(accepted=True,source=source,profile=prefix,run_id=run,run_attempt=attempt,backend=backend,build=request['build'],mode=request['mode'])))
     except Exception as error:
         (out/'receipt.json').unlink(missing_ok=True)
@@ -1370,7 +1416,8 @@ def replay_execution(out,document,receipt):
     return compiled,argv,execution,inputs
 
 
-def verify_directory(kind,out,document,roots,run,attempt):
+def verify_directory(kind,out,document,roots,run,attempt,limits=None):
+    variants.require_bound(document['request'],limits)
     if parity.active(document):
         raise ValueError('CUDA draft parity diagnostics cannot qualify a native proof')
     if components.FIELD in document:
@@ -1396,7 +1443,7 @@ def verify_directory(kind,out,document,roots,run,attempt):
     bindings=reference_binding(document,roots)
     if receipt['bindings']!=bindings:
         raise ValueError('replayed independent oracle receipt binding differs')
-    result=verify_child(kind,document,out/'rows',roots,bindings,receipt['plan_sha256'],out/'selector-codebooks.json')
+    result=verify_child(kind,document,out/'rows',roots,bindings,receipt['plan_sha256'],out/'selector-codebooks.json',limits=limits)
     if not quant_art.equivalent(receipt['result'],result):
         raise ValueError('replayed native numerical and generation controls differ')
     summary=acceptance(kind,document,result,run,attempt,execution)
@@ -1404,6 +1451,9 @@ def verify_directory(kind,out,document,roots,run,attempt):
                   staged_model=document['staged_model'],draft=document['draft'],adapter=document['adapter'],policy=document['policy'],
                   plan_sha256=files['plan.json'],bindings=bindings,compiled=compiled,body_argv=argv,execution=execution,input_assessment=inputs,
                   result=receipt['result'],files=files)
+    if limits is not None:
+        variants.recheck(limits)
+        expected['limits_receipt_sha256']=limits['receipt_sha256']
     remaining={'executable_sha256','toolchain','build_preparation','paths','discovery','discovery_argv','supervision'}
     if set(receipt)!=set(expected)|remaining or any(receipt[k]!=v for k,v in expected.items()):
         raise ValueError('native qualification summary did not derive from replayed evidence')
@@ -1484,8 +1534,9 @@ def fetch_verified_receipt(kind,coordinate,out):
     # Authenticate independent artifacts separately and replay all raw native
     # witnesses. Never accept a native receipt or stored numerical summary alone.
     with tempfile.TemporaryDirectory(prefix='glimmer-native-replay-',dir=out.parent) as temporary:
-        roots,_=get_references(document,Path(temporary),current)
-        receipt=verify_directory(actual_kind,out,document,roots,run,attempt)
+        roots,bindings=get_references(document,Path(temporary),current)
+        limits=fetch_limits(document,Path(temporary),roots,bindings,current)
+        receipt=verify_directory(actual_kind,out,document,roots,run,attempt,limits)
         if kind!=actual_kind and not all(receipt.get(key) is True for key in ('draft_parity','rollback','exact_base_reference','peft_parity')):
             raise ValueError('shared composite receipt did not actually qualify both native components')
         return receipt

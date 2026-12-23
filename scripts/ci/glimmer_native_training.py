@@ -20,6 +20,7 @@ from scripts.ci import glimmer_reference as bf16, glimmer_training_artifact as a
 from scripts.ci import glimmer_reference_history as history, glimmer_training_rms as rms
 from scripts.ci import glimmer_training_forward as forward
 from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
+from scripts.ci import glimmer_variants_artifact as variants
 from scripts.ci.glimmer_quant_reference import mapping_block
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
@@ -91,8 +92,9 @@ def exact_request(request, source):
     if (not isinstance(request, dict) or request.get('selection') != NAME or request.get('download_missing') is not True
             or request.get('source_sha') != bridge.exact_sha(source)
             or request.get('mode') not in ('numerical', 'supervised', 'grpo', rms.MODE, forward.MODE)
-            or set(request) != (keys | {'devworks_sha', 'runtime_sha'} if request['mode'] == 'grpo' else keys)):
+            or set(request) - {variants.FIELD} != (keys | {'devworks_sha', 'runtime_sha'} if request['mode'] == 'grpo' else keys)):
         raise ValueError('expected a single exact native training selection and source')
+    variants.requested(request, None if request['mode'] == 'numerical' else request['mode'])
     policy = request['policy']
     if policy not in POLICIES or request['backend'] != ('mlx' if policy.startswith('mlx-') else 'candle-cuda'):
         raise ValueError('wrong native device policy')
@@ -238,7 +240,8 @@ def plan_for_source(request, identity, *, replay_consumer=None):
              'scripts/ci/glimmer_quant_native.py', 'scripts/ci/glimmer_bridge_proof.py',
              snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py', 'scripts/ci/glimmer_adapter_reference_formats.py',
              'scripts/ci/model-input-readers.json', 'scripts/ci/model_proof_inputs.py',
-             'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml']
+             'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml',
+             *variants.plan_sources(request, source)]
     if request['mode'] == rms.MODE:
         paths.extend(rms.SOURCES[request['backend']])
     if request['mode'] == forward.MODE:
@@ -471,8 +474,9 @@ def report_rejection(error, reference, expected, data):
             break
 
 
-def child_result(doc, out, context, reference, expected):
+def child_result(doc, out, context, reference, expected, limits=None):
     request = doc['request']
+    variants.require_bound(request, limits)
     mode = request['mode']
     if mode == forward.MODE:
         return forward.stock(out, context, reference, expected, matrix_failures)
@@ -508,7 +512,10 @@ def child_result(doc, out, context, reference, expected):
         status = audit_groups(doc, out, context['job_id'], details['steps'])
     try:
         report = artifact.checked_result(reference, coordinate['source_sha'], coordinate['run_id'],
-                                         coordinate['run_attempt'], coordinate['gpu'], native=data)
+                                         coordinate['run_attempt'], coordinate['gpu'],
+                                         native=data if limits is None else None)
+        if limits is not None:
+            report.update(variants.native_training(limits, reference, data))
     except ValueError as error:
         if data is not None:
             try:
@@ -691,6 +698,10 @@ def execute(doc):
     write(work / 'plan.json', doc)
     phase('reference')
     expected = artifact.fetch(request['training_reference'], reference, source)
+    limits = None
+    if variants.requested(request) is not None:
+        limits = variants.fetch(request[variants.FIELD], work / 'limits', 'training', 'bf16', 'native-bf16kv',
+                                dict(training=(request['training_reference'], reference, expected)), source)
     phase('snapshot')
     snapshot = snapshots.stage_bf16(doc, work / 'disk.json')
     context = dict(source=source, manifest=digest(reference/'manifest.json'), job_id=f'train-{run}-{attempt}',
@@ -747,7 +758,7 @@ def execute(doc):
                 (doc['draw'] and digest(Path(context['executable'])) != context['executable_sha256'])):
             raise ValueError('source, native executable or draw producer changed')
         phase('result-replay')
-        result = child_result(doc, child, context, reference, expected)
+        result = child_result(doc, child, context, reference, expected, limits)
         phase('reader-binding')
         verify_readers(doc, inputs, snapshot, reference, context['manifest'], child, result)
         if request['mode'] == forward.MODE:
