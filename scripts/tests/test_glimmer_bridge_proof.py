@@ -99,11 +99,43 @@ class BridgePlanTests(unittest.TestCase):
             with self.subTest(profile=profile), self.assertRaises(ValueError):
                 self.plan(profile)
 
-    def test_non_proof_runtime_change_requires_a_new_consumer_pin(self):
-        self.file(self.inference, 'crates/native/src/lib.rs', '// native runtime changed')
+    def test_reviewed_q8_package_preparation_preserves_the_locked_runtime_pin(self):
+        # These are exactly the SW-7611 proof/pack-prep additions; there is no
+        # directory wildcard for other examples, scripts or test-support code.
+        for path in ('.github/workflows/real-weights.yml', '.github/workflows/model-inference-proofs.yml',
+                     'scripts/tests/test_ci_workflow_policy.py',
+                     'crates/llm/candle-llm/examples/prepare_glimmer_candle_q8.rs',
+                     'crates/llm/mlx-llm/examples/prepare_glimmer_mlx_q8.rs',
+                     'crates/llm/test-support/glimmer_q8.rs',
+                     'scripts/ci/real-weights/glimmer-q8/dev-host-slot.sh',
+                     'scripts/ci/real-weights/glimmer-q8/prepare.sh',
+                     'scripts/release/glimmer_q8.py', 'scripts/tests/test_glimmer_q8.py'):
+            self.file(self.inference, path, '// metadata fixture only')
         changed = self.commit(self.inference)
-        with self.assertRaisesRegex(ValueError, 'non-bridge runtime files'):
-            self.plan(source_sha=changed)
+        for profile in bridge.ROUTES:
+            with self.subTest(profile=profile):
+                document = self.plan(profile, source_sha=changed)
+                self.assertEqual(document['source']['revision'], changed)
+                self.assertEqual(document['runtime_sha'], self.request['runtime_sha'])
+                self.assertEqual(document['devworks']['revision'], self.request['devworks_sha'])
+
+    def test_non_proof_runtime_or_unreviewed_preparation_change_requires_a_new_consumer_pin(self):
+        source = self.request['source_sha']
+        for path in ('crates/native/src/lib.rs',
+                     'crates/llm/candle-llm/src/provider/glimmer.rs',
+                     'crates/llm/mlx-llm/src/provider/glimmer.rs',
+                     'crates/llm/mlx-llm/Cargo.toml', 'crates/llm/candle-llm/Cargo.toml', 'Cargo.lock',
+                     'crates/contracts/core-llm/src/glimmer/config.json', bridge.MANIFEST,
+                     'crates/llm/mlx-llm/examples/prepare_glimmer_mlx_q8_extra.rs',
+                     'crates/llm/test-support/glimmer_q8_extra.rs',
+                     'scripts/ci/real-weights/glimmer-q8/unreviewed.sh',
+                     'scripts/release/glimmer_q8_extra.py'):
+            with self.subTest(path=path):
+                self.git(self.inference, 'reset', '--hard', source)
+                self.file(self.inference, path, '// outside reviewed proof-only paths')
+                changed = self.commit(self.inference)
+                with self.assertRaisesRegex(ValueError, 'non-bridge runtime files'):
+                    self.plan(source_sha=changed, model_manifest_sha256=bridge.digest(self.inference / bridge.MANIFEST))
 
     def test_cargo_lock_pin_mismatch_and_unreachable_consumer_ref(self):
         self.git(self.consumer, 'update-ref', '-d', bridge.DEVWORKS_BRANCH)

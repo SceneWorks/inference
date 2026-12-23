@@ -131,7 +131,15 @@ def proof_path(path):
     # These are proof-only files allowed between the DevWorks runtime pin and the workflow SHA.
     return (path in {'.github/workflows/real-weights.yml', '.github/workflows/model-inference-proofs.yml',
                      'scripts/ci/glimmer_bridge_proof.py', 'scripts/tests/test_glimmer_bridge_proof.py',
-                     'scripts/tests/test_ci_workflow_policy.py'}
+                     'scripts/tests/test_ci_workflow_policy.py',
+                     # SW-7611 CPU-only Q8 packaging examples and their dedicated shared helper.
+                     # No provider, loader, contract, workspace manifest or model manifest belongs here.
+                     'crates/llm/candle-llm/examples/prepare_glimmer_candle_q8.rs',
+                     'crates/llm/mlx-llm/examples/prepare_glimmer_mlx_q8.rs',
+                     'crates/llm/test-support/glimmer_q8.rs',
+                     'scripts/ci/real-weights/glimmer-q8/dev-host-slot.sh',
+                     'scripts/ci/real-weights/glimmer-q8/prepare.sh',
+                     'scripts/release/glimmer_q8.py', 'scripts/tests/test_glimmer_q8.py'}
             or path.startswith(('scripts/ci/real-weights/glimmer-bridge-',
                                 'scripts/ci/glimmer_reference', 'scripts/tests/test_glimmer_reference')))
 
