@@ -24,7 +24,6 @@ from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_refer
 from scripts.ci import model_inference_proofs as native
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, metadata_policy_payload, validate_shared_release_record
-from scripts.ci.metal_execution_lock import PROTOCOL as METAL_PROTOCOL
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
 from scripts.media_campaign_supervisor import SupervisionError, canonical, load_policy, run_guarded, validate_admission, write_unaccepted_record
 from scripts.release.ensure_model_snapshot import runner_hub_cache
@@ -37,6 +36,9 @@ REGISTRY = 'scripts/ci/glimmer-quant-native-proofs.json'
 SCRIPT = 'scripts/ci/glimmer_quant_native.py'
 FIELDS = {'selection', 'source_sha', 'backend', 'policy', 'build', 'mode', 'download_missing', 'quant_reference', 'bf16_reference', 'layer_residency', 'offload_policy'}
 SCHEMA = 'glimmer-quant-native-plan-v1'
+# Portable receipt verification must also work on Windows. Only the actual
+# Metal guard imports the POSIX flock implementation.
+METAL_PROTOCOL = 'sceneworks-host-metal-flock-v1'
 MLX_POLICY = dict(schemaVersion=1, backend='darwin-mlx', deadlineSeconds=7200,
                   pollMillis=250, termGraceMillis=5000, hostFreeReserveBytes=8*1024**3, childFootprintCapBytes=96*1024**3,
                   stdoutCapBytes=64*1024**2, stderrCapBytes=64*1024**2, eventCapBytes=64*1024**2)
