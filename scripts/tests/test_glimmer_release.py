@@ -341,6 +341,30 @@ class GlimmerReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "altered body"):
                 verify()
 
+    def test_cuda_bf16_replay_preserves_explicit_configuration(self):
+        from scripts.ci import model_inference_proofs as native
+        from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS
+        source = dict(revision=SHA, tree="c" * 40)
+        reference = dict(LINK, native_sha=SHA)
+        slot = {k: self.builds["bf16"][k] for k in ("repository", "revision", "subfolder")}
+        slot["status"] = "hub_content_verified"
+        case = dict(actual_devices=["candle-cuda"], hub_snapshots={"GLIMMER_BF16_DIR": slot},
+                    source_file_sha256=release.file_sha(ROOT / release.PROBE))
+        configuration = "source-fixed-candle-cuda"
+        receipt = dict(source=source, glimmer_reference=reference,
+                       resource_policy={"backend": "windows-cuda", "cudaDeviceUuid": next(iter(REGISTERED_CUDA_CARDS))},
+                       request_configuration=configuration, cases=[case])
+        raw = {"receipt.json": json.dumps(receipt).encode()}
+        with patch.object(gate, "artifact", return_value=(receipt, raw)), \
+                patch.object(gate.actions, "verify_ancestry"), \
+                patch.object(gate.actions, "fetch", return_value=LINK["receipt_sha256"]), \
+                patch.object(native, "load_registry", return_value=()), \
+                patch.object(native, "select", return_value=[{"source": release.PROBE}]) as select, \
+                patch.object(native, "verify_artifacts", return_value={"accepted_model_run": True}) as replay:
+            gate.native_receipt(LINK, row("candle-cuda", "bf16"), self.builds["bf16"], source)
+            select.assert_called_once_with((), gate.actions.PROOFS["candle-cuda"], "candle-cuda", configuration)
+            self.assertEqual(replay.call_args.args[2]["configuration"], configuration)
+
     def test_exact_packed_replay_uses_both_references_and_producer_verifier(self):
         from scripts.ci import glimmer_quant_native as native
         target = row("mlx", "mlx_q8")

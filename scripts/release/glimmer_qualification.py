@@ -114,9 +114,11 @@ def bf16_receipt(link, backend, build, source, root):
     ref = dict(receipt["glimmer_reference"])
     reference_digest = ref.pop("receipt_sha256")
     require(ref.pop("native_sha") == sha and receipt["source"] == source, "wrong BF16 proof source")
-    request = native.request(json.dumps(dict(selection=selection, policy=receipt["resource_policy"],
-                                             runner="nax" if backend == "mlx" else "hosted",
-                                             glimmer_reference=ref)), backend)
+    requested = dict(selection=selection, policy=receipt["resource_policy"],
+                     runner="nax" if backend == "mlx" else "hosted", glimmer_reference=ref)
+    if receipt.get("request_configuration") is not None:
+        requested["configuration"] = receipt["request_configuration"]
+    request = native.request(json.dumps(requested), backend)
     actions.verify_ancestry(ref["source_sha"], sha)
     reference = root / "reference"
     require(actions.fetch(ref, reference) == reference_digest, "wrong BF16 numerical reference")
@@ -125,7 +127,7 @@ def bf16_receipt(link, backend, build, source, root):
     (out / "00000").mkdir()
     for name, content in raw.items():
         (out / name).write_bytes(content)
-    rows = native.select(native.load_registry(), selection, backend)
+    rows = native.select(native.load_registry(), selection, backend, request.get("configuration"))
     overrides = {"GLIMMER_REFERENCE_DIR": str(reference), "GLIMMER_RECEIPT_SHA256": reference_digest}
     previous = {k: os.environ.get(k) for k in overrides}
     try:
