@@ -28,6 +28,7 @@ from scripts.ci import glimmer_draft_reference as draft_ctrl, glimmer_draft_refe
 from scripts.ci import glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as image
 from scripts.ci import glimmer_nvfp4_draft_body as draft_body
+from scripts.ci import glimmer_w8a16_adapter as w8_adapter
 from scripts.ci import glimmer_nvfp4_draft_same_input as draft_same
 from scripts.ci import glimmer_nvfp4_draft_arithmetic as draft_arithmetic
 from scripts.ci import glimmer_mlx_q8_parity as mlx_parity
@@ -130,6 +131,9 @@ def policy_for(kind, request):
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if mlx_parity.route(kind,request) is not None:
         key='glimmer-quant-native-mlx-nax-cv-validation-q8-resident-v3'
+        return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
+    if w8_adapter.route(kind,request) is not None:
+        key='glimmer-quant-native-gpu0-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if value == softmax.ADAPTER:
         softmax.validate_request(request)
@@ -316,6 +320,10 @@ def plan(kind,request,source,*,replay=False):
     if q8_case is not None:
         bound[mlx_parity.FIELD]=mlx_parity.bind(q8_case,bound)
         common.extend(mlx_parity.SOURCES)
+    window=w8_adapter.route(kind,request)
+    if window is not None:
+        bound[w8_adapter.FIELD]=window
+        common.extend(w8_adapter.SOURCES)
     if request['policy']==softmax.ADAPTER:
         common.extend(softmax.SOURCES)
     files={name:digest(ROOT/name) for name in common}
@@ -1002,6 +1010,8 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         raise ValueError('NVFP4 draft component diagnostics cannot qualify a native proof')
     if draft_body.FIELD in document:
         raise ValueError('NVFP4 draft body diagnostics cannot qualify a native proof')
+    if w8_adapter.FIELD in document or document.get('request',{}).get('policy')==w8_adapter.POLICY:
+        raise ValueError('W8A16 PEFT diagnostic cannot qualify a native proof')
     if draft_same.FIELD in document:
         raise ValueError('NVFP4 draft same-input diagnostics cannot qualify a native proof')
     if draft_arithmetic.FIELD in document:
@@ -1143,7 +1153,8 @@ def execute(kind,document):
     out=native.owned_output(root/f'{prefix}-{run}-{attempt}',root)
     image_only=request['policy']==image.POLICY
     body_only=draft_body.FIELD in document
-    same_only=draft_same.FIELD in document
+    window_only=w8_adapter.FIELD in document
+    same_only=draft_same.FIELD in document or window_only
     arithmetic_only=draft_arithmetic.FIELD in document
     q8_only=mlx_parity.FIELD in document
     child=(work if image_only or body_only or same_only or arithmetic_only or q8_only else out)/'rows';child.mkdir()
@@ -1156,7 +1167,8 @@ def execute(kind,document):
         previous=components.authenticate_prior(request) if components.FIELD in document else None
         if body_only:
             draft_body.authenticate_prior()
-        same_prior=draft_same.authenticate_prior(request) if same_only else None
+        w8_prior=w8_adapter.authenticate_prior() if window_only else None
+        same_prior=draft_same.authenticate_prior(request) if same_only and not window_only else None
         arithmetic_prior=draft_arithmetic.authenticate_prior(request) if arithmetic_only else None
         q8_prior=mlx_parity.authenticate_prior(document) if q8_only else None
         roots,bindings=get_references(document,work,source)
@@ -1242,6 +1254,13 @@ def execute(kind,document):
                                   supervision=supervision,body_argv=argv,execution=execution,input_assessment=inputs)
             shutil.rmtree(child)
             return
+        if window_only:
+            w8_adapter.seal(out,work,child,document,roots,run,attempt,prior=w8_prior,bindings=bindings,plan_sha=plan_sha,paths=paths,
+                            diagnostics=diagnostics,compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,
+                            discovery=discovery,discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
+                            execution=execution,input_assessment=inputs)
+            shutil.rmtree(child)
+            return
         if same_prior is not None:
             draft_same.seal(out,work,child,document,roots,run,attempt,bindings=bindings,plan_sha=plan_sha,paths=paths,prior=same_prior,
                             diagnostics=diagnostics,compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,
@@ -1309,7 +1328,7 @@ def execute(kind,document):
             if same_only:
                 try:
                     write(diagnostic.parent/'same-input-scratch-retention.json',dict(accepted=False,source_sha=source,run_id=run,run_attempt=attempt,
-                          retained=diagnostics['same_input_scratch_retained'],raw_bytes_cap=draft_same.RAW_BYTES))
+                          retained=diagnostics['same_input_scratch_retained'],raw_bytes_cap=w8_adapter.RAW_BYTES if window_only else draft_same.RAW_BYTES))
                 except OSError:
                     error.add_note('Unable to record same-input scratch retention metadata')
             if arithmetic_only:
@@ -1320,7 +1339,7 @@ def execute(kind,document):
                     error.add_note('Unable to record arithmetic scratch retention metadata')
         else:
             write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__,**diagnostics))
-        if not q8_only:
+        if not q8_only and not window_only:
             quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
         raise
 
@@ -1351,6 +1370,8 @@ def verify_directory(kind,out,document,roots,run,attempt):
         raise ValueError('NVFP4 draft component diagnostics cannot qualify a native proof')
     if draft_body.FIELD in document:
         raise ValueError('NVFP4 draft body diagnostics cannot qualify a native proof')
+    if w8_adapter.FIELD in document or document.get('request',{}).get('policy')==w8_adapter.POLICY:
+        raise ValueError('W8A16 PEFT diagnostic cannot qualify a native proof')
     if draft_same.FIELD in document:
         raise ValueError('NVFP4 draft same-input diagnostics cannot qualify a native proof')
     if draft_arithmetic.FIELD in document:
@@ -1433,6 +1454,8 @@ def fetch_verified_receipt(kind,coordinate,out):
             raise ValueError('NVFP4 draft component diagnostic cannot be replayed as a qualification')
         if draft_body.FIELD in document:
             raise ValueError('NVFP4 draft body diagnostic cannot be replayed as a qualification')
+        if w8_adapter.FIELD in document or document.get('request',{}).get('policy')==w8_adapter.POLICY:
+            raise ValueError('W8A16 PEFT diagnostic cannot qualify a native proof')
         if draft_same.FIELD in document:
             raise ValueError('NVFP4 draft same-input diagnostic cannot be replayed as a qualification')
         if draft_arithmetic.FIELD in document:

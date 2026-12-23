@@ -1,5 +1,8 @@
 //! Test-only taps at the ordinary Candle kernels and request boundaries.
 //! Disabled until an ignored native proof explicitly starts a capture.
+#[cfg(feature = "model-inference-proof")]
+pub(crate) mod w8_adapter;
+
 use candle_core::Tensor;
 use std::{cell::RefCell, collections::BTreeMap};
 

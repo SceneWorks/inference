@@ -178,6 +178,46 @@ fn softmax_diagnostic(proof: &NativeProof) -> bool {
     proof.request["policy"] == "glimmer-adapter-native-softmax-gpu0-v1"
 }
 
+#[cfg(feature = "model-inference-proof")]
+fn w8_window(proof: &NativeProof, provider: &LlamaProvider, adapted: bool) {
+    use crate::glimmer_witness::w8_adapter;
+    let Decoder::Causal(model) = &provider.model else {
+        panic!("expected causal decoder")
+    };
+    assert_eq!(model.glimmer_mode(), GlimmerMode::CandleQ8W8A16);
+    assert_eq!(provider.adapter_identity.is_some(), adapted);
+    assert_eq!(
+        provider.glimmer_residency().unwrap(),
+        (
+            core_llm::LayerResidency::Resident,
+            core_llm::OffloadPolicy::Resident
+        )
+    );
+    let case = proof.reference.case("window").unwrap();
+    let req = case.request().unwrap();
+    provider.validate(&req).unwrap();
+    let prompt = g::Chat::for_request(&req)
+        .unwrap()
+        .encode(&req, &provider.tokenizer)
+        .unwrap();
+    let encoder = provider
+        .glimmer_vision
+        .as_ref()
+        .unwrap()
+        .get_glimmer()
+        .unwrap();
+    let arms: &[&str] = if adapted {
+        &w8_adapter::ARMS
+    } else {
+        &["plain"]
+    };
+    for &arm in arms {
+        w8_adapter::run(proof.output_dir(), arm, || {
+            verify_rows(case, model, &encoder, &prompt, Some(Rows::Component(proof)))
+        });
+    }
+}
+
 fn target_rows(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) {
     let tower = provider.glimmer_vision.as_ref().unwrap();
     for case in &proof.reference.cases {
@@ -936,6 +976,31 @@ pub(super) fn run(selection: &str) {
             _ => panic!("unexpected offload policy"),
         };
         spec.prefix_cache_bytes = Some(1 << 30);
+        let window = req["policy"] == "glimmer-adapter-native-w8a16-window-gpu0-v1";
+        assert_eq!(window, proof.plan.get("w8a16_adapter_window").is_some());
+        if window {
+            assert_eq!(selection, "glimmer-adapter-native");
+            assert_eq!(req["adapter_origin"], "bf16");
+            assert!(
+                !softmax_diagnostic(&proof)
+                    && !parity_diagnostic
+                    && !same_input_diagnostic
+                    && !arithmetic_diagnostic
+                    && !body_diagnostic
+            );
+            assert!(
+                cfg!(feature = "model-inference-proof")
+                    && proof.draft_path.is_none()
+                    && proof.adapter_path.is_some()
+            );
+            assert_eq!(requested, GlimmerMode::CandleQ8W8A16);
+            assert_eq!(
+                proof.plan["w8a16_adapter_window"],
+                json!({"case":"window","rows":2367,"raw_bytes":416usize<<20,"extra_bytes":512usize<<20})
+            );
+        }
+        #[cfg(feature = "model-inference-proof")]
+        let plain = window.then(|| spec.clone());
         if let Some(dir) = &proof.adapter_path {
             spec = spec.with_adapter(dir.to_str().unwrap());
         }
@@ -949,7 +1014,9 @@ pub(super) fn run(selection: &str) {
         let host = estimate.host_required_bytes;
         let device = estimate.device_required_bytes.unwrap();
         #[cfg(feature = "model-inference-proof")]
-        let extra = if parity_diagnostic {
+        let extra = if window {
+            512u64 << 20
+        } else if parity_diagnostic {
             crate::glimmer_parity::EXTRA_BYTES as u64
         } else if same_input_diagnostic {
             64u64 << 20
@@ -964,6 +1031,19 @@ pub(super) fn run(selection: &str) {
             host.checked_add(extra).unwrap() <= policy["childFootprintCapBytes"].as_u64().unwrap()
         );
         assert!(device.checked_add(extra).unwrap() <= policy["childGpuCapBytes"].as_u64().unwrap());
+        #[cfg(feature = "model-inference-proof")]
+        if let Some(plain) = plain {
+            let before =
+                LlamaProvider::glimmer_load_memory_estimate(&plain, requested, true).unwrap();
+            assert!(
+                before.host_required_bytes <= host
+                    && before.device_required_bytes.unwrap() <= device
+            );
+            let provider = LlamaProvider::load_glimmer(&plain, requested).unwrap();
+            w8_window(&proof, &provider, false);
+            provider.synchronize_before_release().unwrap();
+            provider.glimmer_base().unwrap().ensure_unchanged().unwrap();
+        }
         let provider = LlamaProvider::load_glimmer(&spec, requested).unwrap();
         let Decoder::Causal(model) = &provider.model else {
             panic!("expected causal decoder")
@@ -1028,7 +1108,11 @@ pub(super) fn run(selection: &str) {
             b.glimmer.as_ref().unwrap().ensure_unchanged().unwrap();
             id
         });
-        let generation = if arithmetic_diagnostic {
+        let generation = if window {
+            #[cfg(feature = "model-inference-proof")]
+            w8_window(&proof, &provider, true);
+            None
+        } else if arithmetic_diagnostic {
             Some(arithmetic_generation.expect("arithmetic diagnostic executed all arms"))
         } else if same_input_diagnostic {
             Some(json!({"accepted":false,"cases":["short"],"layers":[0,1]}))
@@ -1085,6 +1169,11 @@ pub(super) fn run(selection: &str) {
             }),
             "adapter_base_revision":adapter.map(|_|base.origin().revision())
         });
+        #[cfg(feature = "model-inference-proof")]
+        if window {
+            runtime["window_extra_bytes"] = json!(extra);
+            runtime["workspace_bytes"] = json!(crate::device::W8A16_WORKSPACE_BYTES);
+        }
         if arithmetic_diagnostic {
             runtime["arithmetic_extra_bytes"] = json!(extra);
             proof
