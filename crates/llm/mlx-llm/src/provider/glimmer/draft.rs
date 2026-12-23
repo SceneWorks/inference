@@ -22,12 +22,30 @@ fn check_request(spec: &LoadSpec) -> CoreResult<()> {
             "Glimmer DFlash2 requires original draft precision and the raw target head".into(),
         ));
     }
-    if !cfg!(feature = "model-inference-proof") {
-        return Err(CoreError::Unsupported(
-            "Glimmer DFlash2 requires MLX native qualification".into(),
-        ));
-    }
     Ok(())
+}
+
+/// Verify the sidecars and tensor header before reporting a route, load
+/// estimate or capacity fallback. Pair::admit also seals the payload.
+pub(in crate::provider) fn probe(
+    spec: &LoadSpec,
+    target: core_llm::adapter::glimmer::Variant,
+) -> CoreResult<u64> {
+    let Some(source) = spec
+        .block_draft_source
+        .as_ref()
+        .or(spec.draft_source.as_ref())
+    else {
+        return Ok(0);
+    };
+    check_request(spec)?;
+    let plan = g::draft::probe_draft(target, core_llm::DecodeBackend::Mlx, Path::new(source))?;
+    draft_bytes(&plan)
+}
+
+fn draft_bytes(plan: &g::draft::DraftPlan) -> CoreResult<u64> {
+    BlockDraft::glimmer_load_bytes(plan)
+        .ok_or_else(|| CoreError::Load("Glimmer draft load estimate overflow".into()))
 }
 
 impl Pair {
@@ -55,9 +73,7 @@ impl Pair {
             }
             Err(e) => (Err(e.to_string()), 0),
             Ok(draft) => {
-                let size = BlockDraft::glimmer_load_bytes(draft.plan()).ok_or_else(|| {
-                    CoreError::Load("Glimmer draft load estimate overflow".into())
-                })?;
+                let size = draft_bytes(draft.plan())?;
                 match core_llm::admit_draft_load(target, size, available)? {
                     Some(reason) => (Err(reason), 0),
                     None => (Ok(Box::new(draft)), size),
@@ -105,6 +121,19 @@ impl Pair {
             })
         });
         core_llm::check_load_canceled()?;
+        if outcome.is_err() {
+            // An optional assistant may fall back only to an independently
+            // admitted plain or adapted target with this same arithmetic.
+            let mode = provider
+                .glimmer_mode()
+                .ok_or_else(|| CoreError::Load("missing Glimmer draft target".into()))?;
+            g::qualification::require(
+                core_llm::DecodeBackend::Mlx,
+                mode,
+                false,
+                provider.adapter_identity.is_some(),
+            )?;
+        }
         provider.record_block_load(self.source, self.dedicated, outcome);
         Ok(())
     }
@@ -240,10 +269,7 @@ mod tests {
     fn glimmer_pair_never_accepts_conversion_shadow_or_two_sources() {
         let mut spec = LoadSpec::dense("target");
         spec.block_draft_source = Some("draft".into());
-        assert_eq!(
-            check_request(&spec).is_ok(),
-            cfg!(feature = "model-inference-proof")
-        );
+        assert!(check_request(&spec).is_ok());
         spec.draft_source = Some("generic".into());
         assert!(matches!(
             check_request(&spec),

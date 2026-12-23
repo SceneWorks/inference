@@ -1,6 +1,9 @@
 //! Bind the shared Glimmer prompt, processor and grammar to the causal provider.
 use super::*;
 pub(super) mod draft;
+#[cfg(all(test, unix))]
+#[path = "../../../test-support/glimmer_draft_source.rs"]
+mod draft_source;
 pub(crate) mod packed;
 use crate::models::{glimmer_vision::Tower, qwen35::qwen4};
 use core_llm::glimmer as g;
@@ -735,15 +738,59 @@ mod tests {
             spec.with_layer_residency(core_llm::LayerResidency::Sequential),
         ] {
             assert!(glimmer_route(&spec, &raw));
-            let adapted = spec.with_adapter("adapter");
-            assert_eq!(
-                glimmer_route(&adapted, &raw),
-                cfg!(feature = "model-inference-proof")
-            );
-            if !cfg!(feature = "model-inference-proof") {
-                assert!(
-                    matches!(packed::admit(&adapted,None),Err(CoreError::Unsupported(message)) if message.contains("native MLX qualification"))
-                );
+            assert!(can_load(&spec) && weightless_vision(&spec));
+            let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/glimmer/peft");
+            let adapted = spec
+                .clone()
+                .with_adapter(fixture.join("bf16").display().to_string());
+            let allowed = |draft, adapter| {
+                g::qualification::require(
+                    core_llm::DecodeBackend::Mlx,
+                    g::source::Mode::Bf16,
+                    draft,
+                    adapter,
+                )
+                .is_ok()
+            };
+            assert_eq!(can_load(&adapted), allowed(false, true));
+            assert_eq!(weightless_vision(&adapted), allowed(false, true));
+            assert!(!can_load(
+                &spec
+                    .clone()
+                    .with_adapter(fixture.join("int4").display().to_string())
+            ));
+            let draft = tempfile::tempdir().unwrap();
+            #[cfg(unix)]
+            draft_source::write_metadata(draft.path(), g::draft::DraftTier::Bf16);
+            for mut request in [spec, adapted] {
+                let adapter = request.adapter.is_some();
+                for paired in [false, true] {
+                    request.block_draft_source = paired.then(|| draft.path().display().to_string());
+                    assert_eq!(
+                        can_load(&request),
+                        allowed(paired, adapter) && (!paired || cfg!(unix))
+                    );
+                    #[cfg(unix)]
+                    if paired {
+                        assert!(super::draft::probe(&request, Variant::Bf16).unwrap() > 0);
+                    }
+                    if !allowed(paired, adapter) {
+                        assert!(
+                            matches!(LlamaProvider::load_memory_estimate(&request),Err(CoreError::Unsupported(message)) if message.contains("native qualification"))
+                        );
+                    }
+                }
+                request.draft_lm_head_quantize = Some(core_llm::Quantize::Q4);
+                assert!(!can_load(&request));
+            }
+            #[cfg(unix)]
+            {
+                let mut broken = LoadSpec::dense(dir.path().display().to_string());
+                broken.block_draft_source = Some(draft.path().display().to_string());
+                std::fs::write(draft.path().join("model.safetensors"), b"truncated").unwrap();
+                assert!(!can_load(&broken) && !weightless_vision(&broken));
+                assert!(super::draft::probe(&broken, Variant::Bf16).is_err());
+                assert!(LlamaProvider::load_memory_estimate(&broken).is_err());
             }
         }
     }

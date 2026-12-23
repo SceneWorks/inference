@@ -1779,7 +1779,8 @@ fn modelopt_refusal(dir: &Path) -> CoreResult<()> {
         return Ok(());
     };
     if core_llm::glimmer::Config::recognizes(&config) {
-        crate::config::glimmer_package(&config, None)?;
+        // packed::admit already checked this request's exact combination.
+        core_llm::glimmer::source::Package::parse(&config)?;
         return Ok(());
     }
     match core_llm::modelopt::modelopt_nvfp4(&config) {
@@ -2912,7 +2913,12 @@ impl LlamaProvider {
         mode: Option<core_llm::glimmer::source::Mode>,
     ) -> CoreResult<LoadMemoryEstimate> {
         if let Some(p) = glimmer::packed::admit(spec, mode)? {
-            return Ok(p.estimate);
+            let mut estimate = p.estimate;
+            estimate.required_bytes = estimate
+                .required_bytes
+                .checked_add(p.draft_bytes)
+                .ok_or_else(|| CoreError::Load("Glimmer draft admission overflow".into()))?;
+            return Ok(estimate);
         }
         let adapter = core_llm::adapter::validate_qwen_adapter_load(spec)?;
         Ok(LoadMemoryEstimate {
@@ -3029,7 +3035,7 @@ impl LlamaProvider {
             let base = p.plan.base();
             base.ensure_unchanged()?;
             if arch != Architecture::Glimmer
-                || crate::config::glimmer_package(&cfg_value, Some(p.plan.mode()))?
+                || glimmer::packed::selection(spec, &cfg_value, Some(p.plan.mode()))?
                     .0
                     .variant()
                     != base.variant()
@@ -3189,7 +3195,9 @@ impl LlamaProvider {
             }
             (Decoder::Qwen35(Box::new(m)), descriptor)
         } else {
-            let cfg = ModelConfig::from_json(&cfg_value).map_err(to_core)?;
+            let cfg =
+                ModelConfig::from_selected_json(&cfg_value, packed.map(|p| (spec, p.plan.mode())))
+                    .map_err(to_core)?;
             let mut descriptor = descriptor_for(&cfg);
             let m = if let Some(source) = stream_source.clone() {
                 CausalLm::build_sequential_lazy(&weights, source, "", cfg, quant, 1)
@@ -13017,14 +13025,20 @@ pub fn can_load(spec: &LoadSpec) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
         return false;
     };
-    glimmer_route(spec, &v) && can_load_value(&v)
+    if core_llm::glimmer::Config::recognizes(&v) {
+        glimmer_route(spec, &v)
+    } else {
+        can_load_value(&v)
+    }
 }
 
 fn glimmer_route(spec: &LoadSpec, v: &serde_json::Value) -> bool {
-    !core_llm::glimmer::Config::recognizes(v)
-        || (spec.quantize.is_none()
-            && glimmer::packed::adapter_allowed(spec)
-            && crate::config::glimmer_package(v, None).is_ok())
+    glimmer::packed::selection(spec, v, None).is_ok_and(|(package, _)| {
+        spec.adapter
+            .as_ref()
+            .is_none_or(|a| core_llm::adapter::glimmer::probe_adapter(a, package.variant()).is_ok())
+            && glimmer::draft::probe(spec, package.variant()).is_ok()
+    })
 }
 
 /// Pure architecture/routing decision over a parsed `config.json` (split out for unit testing without
@@ -13071,7 +13085,13 @@ pub fn weightless_vision(spec: &LoadSpec) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
         return false;
     };
-    glimmer_route(spec, &v) && weightless_vision_value(&v)
+    if core_llm::glimmer::Config::recognizes(&v) {
+        glimmer_route(spec, &v)
+            && v.get("vision_config")
+                .is_some_and(serde_json::Value::is_object)
+    } else {
+        weightless_vision_value(&v)
+    }
 }
 
 /// Pure per-snapshot vision decision over a parsed `config.json` (split out for unit testing). True

@@ -8,14 +8,25 @@ use std::sync::Arc;
 pub(crate) struct Admission {
     pub plan: Arc<Plan>,
     pub estimate: LoadMemoryEstimate,
+    /// Kept separate because load may decline the optional draft for capacity.
+    pub draft_bytes: u64,
     pub layer_bytes: u64,
     pub vision_bytes: u64,
     pub vision_shards: Vec<PathBuf>,
     pub adapter: Option<GlimmerLoraPlan>,
 }
 
-pub(crate) fn adapter_allowed(spec: &LoadSpec) -> bool {
-    spec.adapter.is_none() || cfg!(feature = "model-inference-proof")
+pub(crate) fn selection(
+    spec: &LoadSpec,
+    raw: &serde_json::Value,
+    requested: Option<Mode>,
+) -> CoreResult<(g::source::Package, Mode)> {
+    if spec.quantize.is_some() || spec.projector_source.is_some() {
+        return Err(CoreError::Unsupported(
+            "Glimmer requires its native package without conversion or separate projector".into(),
+        ));
+    }
+    crate::config::glimmer_selection(raw, requested, Some(spec))
 }
 
 /// Select arithmetic before reading any shards. The same constructor
@@ -28,17 +39,7 @@ pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Opti
         }
         return Ok(None);
     };
-    let (package, mode) = crate::config::glimmer_package(&raw, requested)?;
-    if !adapter_allowed(spec) {
-        return Err(CoreError::Unsupported(
-            "Glimmer PEFT requires native MLX qualification".into(),
-        ));
-    }
-    if spec.quantize.is_some() || spec.projector_source.is_some() {
-        return Err(CoreError::Unsupported(
-            "Glimmer requires its native package without conversion or separate projector".into(),
-        ));
-    }
+    let (package, mode) = selection(spec, &raw, requested)?;
     if mode == Mode::Bf16
         && spec.adapter.is_none()
         && spec.draft_source.is_none()
@@ -48,6 +49,7 @@ pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Opti
     }
     let _guard = core_llm::install_load_cancel(spec.cancel.clone());
     core_llm::check_load_canceled()?;
+    let draft_bytes = super::draft::probe(spec, package.variant())?;
     let mut adapter = spec
         .adapter
         .as_ref()
@@ -127,6 +129,7 @@ pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Opti
     }
     Ok(Some(Admission {
         plan,
+        draft_bytes,
         estimate: LoadMemoryEstimate {
             required_bytes: required,
             without_mtp_head_bytes: None,
@@ -190,7 +193,9 @@ mod tests {
         assert!(glimmer_package(&q8, Some(Mode::MlxQ8)).is_err());
         q8["quantization"] = json!({"bits":8,"group_size":64});
         let int4 = raw("int4");
-        let enabled = cfg!(feature = "model-inference-proof");
+        let permitted = |mode, draft, adapter| {
+            g::qualification::require(core_llm::DecodeBackend::Mlx, mode, draft, adapter).is_ok()
+        };
         let mut spec = LoadSpec::dense("glimmer");
         for (source, mode) in [
             (&q8, Mode::MlxQ8),
@@ -202,6 +207,7 @@ mod tests {
                 },
             ),
         ] {
+            let enabled = permitted(mode, false, false);
             assert_eq!(can_load_value(source), enabled);
             assert_eq!(glimmer_route(&spec, source), enabled);
             assert_eq!(ModelConfig::from_json(source).is_ok(), enabled);
@@ -220,17 +226,32 @@ mod tests {
             ] {
                 assert!(glimmer_package(source, Some(wrong)).is_err());
             }
-            let adapted = spec.clone().with_adapter("adapter");
-            assert_eq!(glimmer_route(&adapted, source), enabled);
+            let origin = if mode == Mode::MlxQ8 { "bf16" } else { "int4" };
+            let adapter = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../testdata/glimmer/peft")
+                .join(origin);
+            let adapted = spec.clone().with_adapter(adapter.display().to_string());
+            let paired = permitted(mode, false, true);
+            assert_eq!(glimmer_route(&adapted, source), paired);
             let streamed = adapted.with_layer_residency(core_llm::LayerResidency::Sequential);
-            assert_eq!(glimmer_route(&streamed, source), enabled);
+            assert_eq!(glimmer_route(&streamed, source), paired);
+            assert!(!glimmer_route(&spec.clone().with_adapter("absent"), source));
             spec.quantize = Some(core_llm::Quantize::Q4);
             assert!(!glimmer_route(&spec, source));
             spec.quantize = None;
         }
-        if enabled {
+        if permitted(Mode::MlxQ8, false, false) {
             let quant = ModelConfig::from_json(&q8).unwrap().quantization.unwrap();
             assert_eq!((quant.bits, quant.group_size), (8, 64));
+        }
+        if permitted(
+            Mode::Int4 {
+                activation: W4A8,
+                kv: Kv::Int4,
+            },
+            false,
+            false,
+        ) {
             assert!(ModelConfig::from_json(&int4)
                 .unwrap()
                 .quantization
@@ -239,7 +260,10 @@ mod tests {
         for activation in [W4A8, W4A16] {
             for kv in [Kv::Bf16, Kv::Int4] {
                 let mode = Mode::Int4 { activation, kv };
-                assert_eq!(glimmer_package(&int4, Some(mode)).is_ok(), enabled);
+                assert_eq!(
+                    glimmer_package(&int4, Some(mode)).is_ok(),
+                    permitted(mode, false, false)
+                );
                 assert!(glimmer_package(&q8, Some(mode)).is_err());
             }
         }
