@@ -283,7 +283,7 @@ class NativeGlimmerMetadata(unittest.TestCase):
         shapes={'tap1':[3,2],'tap49':[3,2]}
         inventory={f'target.short.{key}.native.f32le':shape for key,shape in shapes.items()}
         req=request('adapter','mlx','bf16','native-bf16kv',with_draft=False)
-        doc=dict(request=req,adapter={},source={},model={},proof={})
+        doc=dict(request=req,draft=None,adapter={},source={},model={},proof={})
         with (tempfile.TemporaryDirectory() as folder,
               mock.patch.multiple(controller.quant_art,cases=lambda:[case],matrix_shapes=lambda _:shapes),
               mock.patch.multiple(controller.adapter_art,cases=lambda:[case],matrix_shapes=lambda _:shapes),
@@ -311,8 +311,11 @@ class NativeGlimmerMetadata(unittest.TestCase):
             diagnostics={}
             def compare():
                 return controller.verify_child('adapter',doc,output,roots,bindings,'plan',None,diagnostics=diagnostics)
-            with self.assertRaisesRegex(ValueError,'exceeds independent bound') as failure:
-                compare()
+            with mock.patch.object(controller.adapter_fmt,'witness_shapes',return_value={}):
+                with self.assertRaisesRegex(ValueError,'exceeds independent bound') as failure:
+                    compare()
+            self.assertEqual([(entry['matrix'],entry['row'],entry['value'],entry['limits']) for entry in failure.exception.limit_misses
+                              if entry['metric']=='max_abs'],[(key,row,value,dict(v1=.25)) for key in shapes for row,value in ((1,1.),(2,3.))])
             summary=diagnostics.pop('adapter_bound_failures')
             self.assertEqual(set(summary),{'short.tap1','short.tap49'})
             self.assertEqual(summary['short.tap1']['max_abs'],dict(first_row=1,first_observed=1.,limit=.25,

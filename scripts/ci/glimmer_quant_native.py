@@ -32,6 +32,7 @@ from scripts.ci import glimmer_mlx_rms_components as mlx_rms_components
 from scripts.ci import glimmer_mlx_rope_components as mlx_rope_components
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
+from scripts.ci import glimmer_native_misses as misses
 from scripts.ci import glimmer_variants_artifact as variants, model_inference_proofs as native
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, metadata_policy_payload, shared_owned_completion, validate_shared_release_record
@@ -369,6 +370,12 @@ def fetch_limits(document, root, quant_root, bf16_root):
     return variants.fetch(coordinate, root, 'quant', request['build'], request['mode'], references, document['source']['revision'])
 
 
+def limit_misses(document, output, quant_root, bf16_root, limits):
+    """Every target row beyond a reference or Q8 fidelity limit."""
+    q8 = (bf16_root, 'bf16', False) if document['request']['build'].endswith('_q8') else None
+    return misses.forward(output, '', quant_root, ('primary', 'shadow'), limits, q8=q8)
+
+
 def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha, limits=None):
     if component_controller(document['request']) is not None:
         raise ValueError('component diagnostics cannot qualify a native proof')
@@ -389,29 +396,37 @@ def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha, li
         raise ValueError('unexpected or incomplete native matrix inventory')
     if any(native.linked(p) or not p.is_file() or p.stat().st_nlink != 1 for p in output.iterdir()):
         raise ValueError('unsafe native proof output entry')
-    results, versions = [], {}
     for case in cases:
-        result = dict(case)
         for key, shape in artifact.matrix_shapes(case).items():
             name = f'{case["name"]}.{key}.native.f32le'
             path = output / name
             if path.stat().st_size != 4 * math.prod(shape) or value['rows'][name] != dict(shape=shape, sha256=digest(path)):
                 raise ValueError('native row hash or exact shape differs')
-            if limits is None:
-                result[key] = artifact.verify_native_rows(path, quant_root, case, key, shape, bf16_root)
-            else:
-                label = f'{case["name"]}.{key}'
-                baseline = None if key.startswith('tap') else bf16_root / f'{label}.bf16.f32le'
-                result[key] = variants.native_rows(limits, label, path, quant_root, dict(bf16_fidelity=baseline),
-                                                   case['forced_ids'] if key == 'logits' else None)
-                versions[label] = result[key]['versions']
-            if result[key].get('bf16_fidelity', 0) is None:
-                del result[key]['bf16_fidelity']
-        results.append(result)
-    rejected = {} if limits is None else dict(limits_rejected=variants.require_native(versions))
-    fidelity = artifact.fidelity_decision(document['request']['build'], results)
-    if document['request']['build'].endswith('_q8') and fidelity['passed'] is not True:
-        raise ValueError('native Q8 fidelity to exact BF16 failed')
+    try:
+        results, versions = [], {}
+        for case in cases:
+            result = dict(case)
+            for key, shape in artifact.matrix_shapes(case).items():
+                name = f'{case["name"]}.{key}.native.f32le'
+                path = output / name
+                if limits is None:
+                    result[key] = artifact.verify_native_rows(path, quant_root, case, key, shape, bf16_root)
+                else:
+                    label = f'{case["name"]}.{key}'
+                    baseline = None if key.startswith('tap') else bf16_root / f'{label}.bf16.f32le'
+                    result[key] = variants.native_rows(limits, label, path, quant_root, dict(bf16_fidelity=baseline),
+                                                       case['forced_ids'] if key == 'logits' else None)
+                    versions[label] = result[key]['versions']
+                if result[key].get('bf16_fidelity', 0) is None:
+                    del result[key]['bf16_fidelity']
+            results.append(result)
+        rejected = {} if limits is None else dict(limits_rejected=variants.require_native(versions))
+        fidelity = artifact.fidelity_decision(document['request']['build'], results)
+        if document['request']['build'].endswith('_q8') and fidelity['passed'] is not True:
+            raise ValueError('native Q8 fidelity to exact BF16 failed')
+    except ValueError as error:
+        misses.explain(error, lambda: limit_misses(document, output, quant_root, bf16_root, limits))
+        raise
     return dict(cases=results, bf16_fidelity_decision=fidelity, runtime=value['runtime'], generation=value['generation'], **rejected)
 
 
@@ -803,6 +818,7 @@ def execute(document):
         else:
             write(error_path, dict(accepted=False, source_sha=source, run_id=run, run_attempt=attempt, kind=SELECTION, failure=type(error).__name__))
         copy_diagnostics(work, out, error_path.parent, policy)
+        misses.retain(error, error_path.parent, child, document, run, attempt)
         if diagnostic:
             for log in ('components.stdout.log', 'components.stderr.log'):
                 if (work / log).is_file():

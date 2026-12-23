@@ -340,12 +340,21 @@ def forward_variants(request, arguments, cases, out, sealed, tiny=False):
 def training_role(role, config, weights, job, actions):
     """The supervised and GRPO updates of one role, in the sealed file layout."""
     prompt = job["token_ids"][:spec.CONDITIONS["prefix_length"]]
-    decoder = lambda adapted=True: build("training", role, (config, weights, torch.bfloat16), dict(adapted=adapted))
+
+    def decoder(adapted=True):
+        return build("training", role, (config, weights, torch.bfloat16), dict(adapted=adapted))
+
+    def supervised(net):
+        return training.supervised(net, job)
+
+    def group(net):
+        return training.group(net, job, prompt, base, actions)
+
     values, reasons = {}, []
     net = decoder(False)
     with torch.no_grad(), patched(net):
         base = net.logits(prompt, 1)
-    for run in (lambda net: training.supervised(net, job), lambda net: training.group(net, job, prompt, base, actions)):
+    for run in (supervised, group):
         net = decoder()
         try:
             with patched(net):

@@ -464,8 +464,10 @@ class NativeTrainingTests(unittest.TestCase):
         self.assertEqual(set(workflow[True]),{'workflow_call'})
         self.assertTrue(all(job['if']=="github.event_name == 'workflow_dispatch'" for job in workflow['jobs'].values()))
         uploads = [step for step in workflow['jobs']['native']['steps'] if 'actions/upload-artifact' in step.get('uses','')]
-        self.assertEqual(len(uploads),2)
-        failure = uploads[1]
+        self.assertEqual(len(uploads),3)
+        self.assertEqual((uploads[1]['if'], uploads[1]['with']['path']),
+                         ('failure()', '${{ runner.temp }}/glimmer-native-training-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}'))
+        failure = uploads[2]
         self.assertIn('failure()', failure['if'])
         self.assertTrue(failure['continue-on-error'])
         for backend in ('mlx', 'cuda'):
@@ -554,6 +556,12 @@ class NativeTrainingTests(unittest.TestCase):
             self.assertEqual(json.loads(reject(ValueError('sft.logits: max abs, RMSE, cosine distance private'))),
                              dict(first_failed_field=0,**stats))
             self.assertEqual(reject(ValueError('private child error')),'')
+            with patch.object(a, 'checked_result', side_effect=[ValueError('private child error'), {}]), \
+                    patch.object(ctrl.misses, 'training_rows', return_value=['miss']) as table:
+                with self.assertRaises(ValueError) as caught:
+                    ctrl.child_result(dict(request=self.request),out,dict(manifest=packet['manifest']),ref,expected)
+                self.assertEqual(caught.exception.limit_misses, ['miss'])
+                table.assert_called_once_with(ref, observed, None)
             with patch.object(ctrl, 'report_rejection', side_effect=BrokenPipeError('private diagnostic')) as report:
                 primary = ValueError('sft.loss: scalar error private')
                 self.assertEqual(reject(primary), '')

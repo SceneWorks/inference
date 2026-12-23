@@ -37,6 +37,7 @@ from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
 from scripts.ci import glimmer_quant_reference_artifact as quant_art, glimmer_reference_artifact as bf16_art
 from scripts.ci import glimmer_reference_history as history, glimmer_softmax_components as softmax
+from scripts.ci import glimmer_native_misses as misses
 from scripts.ci import glimmer_variants_artifact as variants, model_inference_proofs as native
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
@@ -1045,6 +1046,32 @@ def adapter_witness_failure(output,oracle,rows,receipt_sha,target,plane,error):
                 reference_receipt_sha256=receipt_sha,reference_sha256=record['sha256'],native_sha256=observed['sha256'])
 
 
+def limit_misses(document,output,roots,limits):
+    """Every target, draft and adapter witness row beyond its limit."""
+    request=document['request'];adapted=document['adapter'] is not None
+    names,q8=('primary','shadow'),None
+    if adapted:
+        sealed=roots['adapter_reference']
+        if roots['adapted_bf16_reference'] is not None:
+            q8=(roots['adapted_bf16_reference'],'primary',True)
+    elif request['build']=='bf16':
+        sealed,names=roots['bf16_reference'],('bf16','fp32')
+    else:
+        sealed=roots['base_reference']
+        if request['build'].endswith('_q8'):
+            q8=(roots['bf16_reference'],'bf16',False)
+    table=misses.forward(output,'target.',sealed,names,limits,taps=adapted or request['build']!='bf16',q8=q8)
+    if adapted:
+        for target,planes in adapter_fmt.witness_shapes().items():
+            for plane,shape in planes.items():
+                name=adapter_art.witness_file(target,plane)
+                table+=misses.fixed(target,'witness.'+plane,sealed/name,output/name,shape,
+                                    'selector_hidden' if plane=='residual' else 'layer0_residual')
+    if document['draft'] is not None:
+        table+=misses.draft_rows(roots['draft_reference'],output)
+    return table
+
+
 def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None,diagnostics=None,limits=None):
     if document['request']['policy']==softmax.ADAPTER:
         raise ValueError('softmax diagnostics cannot qualify an adapter')
@@ -1084,23 +1111,27 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         if name.endswith('.json') and path.stat().st_size>64*1024:
             raise ValueError('unbounded native selector axis witness')
     verify_runtime(document,value['runtime'],value['generation'])
-    generation=verify_generation(document,output,value['generation'])
     try:
-        target=target_comparison(document,output,roots,diagnostics=diagnostics,rows=value['rows'],bindings=bindings,limits=limits)
+        generation=verify_generation(document,output,value['generation'])
+        try:
+            target=target_comparison(document,output,roots,diagnostics=diagnostics,rows=value['rows'],bindings=bindings,limits=limits)
+        except ValueError as error:
+            if (diagnostics is not None and document['adapter'] is not None
+                    and str(error)=='native adapted numerical row exceeds independent bound'):
+                try:
+                    failures=adapter_bound_failures(output,roots['adapter_reference'],value['rows'],
+                                                    bindings['adapter_reference_receipt_sha256'])
+                    diagnostics['adapter_bound_failures']=failures
+                    first=next(iter(failures))
+                    error.add_note(f'{len(failures)} failed matrices. First {first} {json.dumps(failures[first],allow_nan=False)}')
+                except Exception as diagnostic_error:
+                    # A secondary diagnostic failure must never mask the original refusal.
+                    error.add_note('Adapter numerical diagnostic unavailable: '+type(diagnostic_error).__name__)
+            raise
+        draft=compare_draft(document,output,roots,bindings,packet,draft_snapshot)
     except ValueError as error:
-        if (diagnostics is not None and document['adapter'] is not None
-                and str(error)=='native adapted numerical row exceeds independent bound'):
-            try:
-                failures=adapter_bound_failures(output,roots['adapter_reference'],value['rows'],
-                                                bindings['adapter_reference_receipt_sha256'])
-                diagnostics['adapter_bound_failures']=failures
-                first=next(iter(failures))
-                error.add_note(f'{len(failures)} failed matrices. First {first} {json.dumps(failures[first],allow_nan=False)}')
-            except Exception as diagnostic_error:
-                # A secondary diagnostic failure must never mask the original refusal.
-                error.add_note('Adapter numerical diagnostic unavailable: '+type(diagnostic_error).__name__)
+        misses.explain(error,lambda:limit_misses(document,output,roots,limits))
         raise
-    draft=compare_draft(document,output,roots,bindings,packet,draft_snapshot)
     return dict(runtime=value['runtime'],generation=generation,target=target,draft=draft)
 
 
@@ -1394,6 +1425,7 @@ def execute(kind,document):
             write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__,**diagnostics))
         if not q8_only and not window_only:
             quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
+        misses.retain(error,diagnostic.parent,child,document,run,attempt)
         raise
 
 

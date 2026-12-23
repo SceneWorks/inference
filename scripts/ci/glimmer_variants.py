@@ -150,7 +150,10 @@ def plan(request, source):
 def fetch_references(request, root, source):
     """Authenticate the sealed inputs in dependency order: {name: (coordinate, directory, receipt SHA-256)}."""
     refs, result = request["references"], {}
-    path = lambda name: result[name][1]
+
+    def path(name):
+        return result[name][1]
+
     for name in reference_names(request["kind"], request["build"]):
         coordinate, target = refs[name], root / f"{name}-reference"
         if name == "bf16":

@@ -200,6 +200,13 @@ jobs:
           name: glimmer-native-training-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-native-training-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
+      - name: Retain the misses and rows of a rejected numerical case
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-native-training-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-native-training-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
       - name: Publish only a typed supervisor refusal
         if: >-
           failure() && (

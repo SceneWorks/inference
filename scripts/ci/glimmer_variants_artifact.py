@@ -256,8 +256,13 @@ def training_report(sealed, root):
     primary, shadow = (training.decode((sealed / f"{role}.f32le").read_bytes()) for role in training.spec.ROLES)
     manifest = training.document((sealed / "manifest.json").read_bytes())
     job, actions = manifest["contract"], manifest["actions"]
-    read = lambda role: training.decode((root / f"{role}.f32le").read_bytes())
-    changed = lambda data: {key: sum(map(float.__ne__, data[key], primary[key])) for key in primary}
+
+    def read(role):
+        return training.decode((root / f"{role}.f32le").read_bytes())
+
+    def changed(data):
+        return {key: sum(map(float.__ne__, data[key], primary[key])) for key in primary}
+
     variants = {role: read(role) for role in VARIANTS}
     for data in variants.values():
         training.check_math(data, job, actions)
@@ -448,8 +453,8 @@ def native_rows(bound, label, observed, sealed, baselines, forced):
     primary = sealed / matrix["primary"]
     result = grade(primary, observed, matrix["shape"], record["limits"], record["top"])
     v2, errors = result["v2"], result["errors"]
-    named = lambda values: dict(zip(quant.METRICS, values, strict=True))
-    value = dict(errors=named(errors), limits=named(v2["limits"]), stable_top_ids=v2["stable_top_ids"], versions=result)
+    value = dict(errors=dict(zip(quant.METRICS, errors, strict=True)),
+                 limits=dict(zip(quant.METRICS, v2["limits"], strict=True)), stable_top_ids=v2["stable_top_ids"], versions=result)
     for name, baseline in baselines.items():
         if baseline is not None:
             value[name] = quant.analyze_matrix(observed, sealed / matrix["shadow"], matrix["shape"], baseline, forced)[3]

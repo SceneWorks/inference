@@ -20,7 +20,7 @@ from scripts.ci import glimmer_reference as bf16, glimmer_training_artifact as a
 from scripts.ci import glimmer_reference_history as history, glimmer_training_rms as rms
 from scripts.ci import glimmer_training_forward as forward
 from scripts.ci import glimmer_training_reference as oracle, model_inference_proofs as native
-from scripts.ci import glimmer_variants_artifact as variants
+from scripts.ci import glimmer_native_misses as misses, glimmer_variants_artifact as variants
 from scripts.ci.glimmer_quant_reference import mapping_block
 from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
 from scripts.ci.model_proof_resources import metadata_policy_payload
@@ -518,6 +518,11 @@ def child_result(doc, out, context, reference, expected, limits=None):
             report.update(variants.native_training(limits, reference, data))
     except ValueError as error:
         if data is not None:
+            def collect():
+                # Only an intact reference may explain a rejection.
+                artifact.checked_result(reference, *(coordinate[k] for k in ('source_sha', 'run_id', 'run_attempt', 'gpu')))
+                return misses.training_rows(reference, data, limits)
+            misses.explain(error, collect)
             try:
                 report_rejection(error, reference, expected, data)
             except Exception:
@@ -758,7 +763,14 @@ def execute(doc):
                 (doc['draw'] and digest(Path(context['executable'])) != context['executable_sha256'])):
             raise ValueError('source, native executable or draw producer changed')
         phase('result-replay')
-        result = child_result(doc, child, context, reference, expected, limits)
+        try:
+            result = child_result(doc, child, context, reference, expected, limits)
+        except ValueError as error:
+            # Only the numerical case has a miss table. Its tensors come from the published
+            # synthetic job, never from prompts, draws or served adapters.
+            temp = Path(os.environ['RUNNER_TEMP'])
+            misses.retain(error, temp / f'{NAME}-diagnostic-{run}-{attempt}', child, doc, run, attempt)
+            raise
         phase('reader-binding')
         verify_readers(doc, inputs, snapshot, reference, context['manifest'], child, result)
         if request['mode'] == forward.MODE:
@@ -774,7 +786,8 @@ def execute(doc):
                     compiled=compiled, context=context, result=result)
     write(work/'evidence.json', evidence)
     # Never upload file names, command lines, draw grants, prompts, transcripts,
-    # weights, generated tensors or child stdout/stderr. Publish only a constructed
+    # weights, generated tensors or child stdout/stderr. The one exception is a rejected
+    # numerical case, whose synthetic rows misses.retain keeps. Publish only a constructed
     # digest/status projection of evidence validated in the receiver's directory.
     # Copy only the verified device claim and admission status. Never serialize
     # command arguments, paths, raw samples or a child-controlled metadata object.
