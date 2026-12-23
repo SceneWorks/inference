@@ -12,6 +12,7 @@ use candle_nn::{Linear, Module};
 use candle_quant_kernels::{nvfp4_shape_refusal, Nvfp4Context, Nvfp4Weight};
 use thiserror::Error;
 
+use crate::glimmer_q8::{W8A16_FORMAT, W8A8_FORMAT};
 use crate::prism::PrismPackedWeight;
 use crate::{
     AdaptLinear, Base, CandleError, DenseLinear, QLinear, QuantForward, QuantWeight, ScaleContext,
@@ -1182,7 +1183,7 @@ impl ProjectionKind {
             Some("fp8-e4m3-scalar-v1") => Self::Fp8E4m3,
             Some("fp8-e5m2-scalar-v1") => Self::Fp8E5m2,
             Some("mxfp8-v1") => Self::MxFp8,
-            Some("glimmer-q8-0") => Self::Ggml,
+            Some(W8A8_FORMAT | W8A16_FORMAT) => Self::Ggml,
             Some("convrot-int8-native") => Self::ConvRot,
             Some("glimmer-nvfp4-w4a4-static" | "glimmer-nvfp4-w4a16") => Self::Nvfp4,
             Some(
@@ -1358,7 +1359,9 @@ impl ProjectionCensus {
             }
         }
         if let Projection::Checkpoint(native, ProjectionKind::Ggml) = p {
-            self.ggml_8bit += u64::from(native.layer.native_format_id() == Some("glimmer-q8-0"));
+            let id = native.layer.native_format_id();
+            self.ggml_8bit += u64::from(matches!(id, Some(W8A8_FORMAT | W8A16_FORMAT)));
+            self.ggml_weight_only += u64::from(id == Some(W8A16_FORMAT));
         }
         tally.count += 1;
         tally.params += p.params();
@@ -2289,6 +2292,48 @@ mod tests {
         assert_eq!(QuantSpec::from_bits(8), Some(q8));
         assert_eq!(QuantSpec::from_bits(6), None);
         assert_eq!(QuantSpec::from_bits_and_group_size(8, 0), None);
+    }
+
+    #[test]
+    fn glimmer_q8_native_formats_preserve_activation_identity() -> Result<()> {
+        struct Operand(&'static str);
+        impl candle_nn::linear::NativeLinearWeight for Operand {
+            fn forward(&self, _: &Tensor, _: Option<&Tensor>) -> candle_core::Result<Tensor> {
+                unreachable!()
+            }
+            fn dense_weight(&self) -> candle_core::Result<Tensor> {
+                unreachable!()
+            }
+            fn format_id(&self) -> &'static str {
+                self.0
+            }
+            fn resident_bytes(&self) -> u64 {
+                34
+            }
+            fn dims(&self) -> (usize, usize) {
+                (1, 32)
+            }
+            fn device(&self) -> &Device {
+                &Device::Cpu
+            }
+        }
+
+        let bind = |id| {
+            Projection::from_native(Linear::from_native(std::sync::Arc::new(Operand(id)), None))
+        };
+        for (id, weight_only) in [("glimmer-q8-0", 0), ("glimmer-q8-0-w8a16", 1)] {
+            let mut census = ProjectionCensus::default();
+            census.record(&bind(id)?);
+            assert_eq!(census.ggml.count, 1);
+            assert_eq!(census.ggml.resident_bytes, 34);
+            assert_eq!(census.ggml_8bit, 1);
+            assert_eq!(census.ggml_weight_only, weight_only);
+        }
+        assert!(matches!(
+            bind("glimmer-q8-0-unknown"),
+            Err(Error::Unsupported(_))
+        ));
+        Ok(())
     }
 
     #[test]
