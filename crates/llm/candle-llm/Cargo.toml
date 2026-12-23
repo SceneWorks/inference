@@ -45,6 +45,7 @@ tracing = "0.1"
 half = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 core-llm = { workspace = true, features = ["test-clock"] }
 # Run the registered LlamaProvider through the backend-neutral contract checks.
 core-llm-testkit = { workspace = true }

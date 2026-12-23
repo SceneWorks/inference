@@ -1,0 +1,188 @@
+name: Native Glimmer training qualification
+
+# A separate registered manual profile; generic proof selection never reaches it.
+on:
+  workflow_call:
+    inputs:
+      request:
+        description: Exact backend, mode, training reference and optional live draw source
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_STRIP: none
+  CARGO_PROFILE_TEST_STRIP: none
+  CARGO_PROFILE_DEV_BUILD_OVERRIDE_STRIP: none
+  CARGO_PROFILE_TEST_BUILD_OVERRIDE_STRIP: none
+
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      devworks: ${{ steps.binding.outputs.devworks }}
+      runner: ${{ steps.plan.outputs.runner }}
+      sha256: ${{ steps.plan.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.3'
+          enable-cache: false
+      - name: Validate pinned source before optional checkout
+        id: binding
+        shell: bash
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+        run: |
+          uv python install 3.12.10 --managed-python --no-bin --no-config
+          PYTHON="$(uv python find 3.12.10 --managed-python --no-project --no-config)"
+          "$PYTHON" -I scripts/ci/glimmer_native_training.py request
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        if: steps.binding.outputs.devworks != ''
+        with:
+          repository: SceneWorks/DevWorks
+          ref: ${{ steps.binding.outputs.devworks }}
+          path: bridge-devworks
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Bind exact native source, mode, policy, registry and references (metadata only)
+        id: plan
+        shell: bash
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+        run: |
+          PYTHON="$(uv python find 3.12.10 --managed-python --no-project --no-config)"
+          "$PYTHON" -c 'import sys; assert sys.version_info[:3] == (3,12,10), sys.version'
+          "$PYTHON" -I scripts/ci/glimmer_native_training.py plan > "$RUNNER_TEMP/glimmer-native-training-plan.json"
+          "$PYTHON" -I - <<'PYTHON'
+          import hashlib, json, os
+          from pathlib import Path
+          plan = json.loads((Path(os.environ['RUNNER_TEMP']) / 'glimmer-native-training-plan.json').read_bytes())
+          canonical = (json.dumps(plan, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
+              print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
+          PYTHON
+
+  native:
+    name: Native training and independent reference comparison
+    needs: plan
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ${{ fromJSON(needs.plan.outputs.runner) }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GLIMMER_TRAINING_CWD: ${{ format('glimmer-training-src-{0}-{1}', github.run_id, github.run_attempt) }}
+      MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+    steps:
+      - name: Select Git Bash on Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          if not exist "C:\Program Files\Git\bin\bash.exe" exit /b 1
+          echo C:\Program Files\Git\bin>>"%GITHUB_PATH%"
+      - name: Create isolated run-attempt checkout
+        shell: bash
+        run: mkdir -- "$GLIMMER_TRAINING_CWD"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        with:
+          path: ${{ env.GLIMMER_TRAINING_CWD }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: '0.12.3'
+          enable-cache: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
+        if: needs.plan.outputs.devworks != ''
+        with:
+          repository: SceneWorks/DevWorks
+          ref: ${{ needs.plan.outputs.devworks }}
+          path: ${{ format('{0}/bridge-devworks', env.GLIMMER_TRAINING_CWD) }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install reviewed CPython on Windows
+        if: runner.os == 'Windows'
+        working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
+        shell: cmd
+        run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
+      - name: Install reviewed CPython on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          PYTHON="$(uv python find 3.12.10 --managed-python --no-project --no-config)"
+          "$PYTHON" -c 'import sys; assert sys.version_info[:3] == (3,12,10), sys.version'
+          printf 'REVIEWED_PYTHON=%s\n' "$PYTHON" >> "$GITHUB_ENV"
+      - name: Install pinned draw toolchain
+        if: needs.plan.outputs.devworks != ''
+        shell: bash
+        working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
+        run: rustup toolchain install 1.98.0 --profile minimal
+      - name: Select pinned Rust binaries on Windows
+        if: runner.os == 'Windows'
+        working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
+        shell: powershell
+        run: . ./scripts/ci/real-weights/model-proof-execute/windows-rust.ps1
+      - name: Select pinned Rust proxies on macOS
+        if: runner.os == 'macOS'
+        working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
+        shell: bash
+        run: source scripts/ci/real-weights/model-proof-execute/posix-rust.sh
+      - name: Use the dev-host build slot on Windows
+        if: runner.os == 'Windows'
+        working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
+        shell: powershell
+        run: ./scripts/ci/dev-host-slot.ps1 -Worktree $PWD.Path -SlotOnly
+      - name: Use the dev-host build slot on macOS
+        if: runner.os == 'macOS'
+        working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
+        shell: bash
+        run: |
+          test -n "$DEV_HOST_ROOT"
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path documented installed CLI
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$PWD" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
+      - name: Execute exact MLX proof with independent oracle
+        if: runner.os == 'macOS'
+        working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
+        shell: bash
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+          GLIMMER_NATIVE_TRAINING_PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VENV="$RUNNER_TEMP/glimmer-native-training-venv-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          uv venv --no-config --python "$REVIEWED_PYTHON" "$VENV"
+          uv pip install --no-config --only-binary=:all: --require-hashes --python "$VENV/bin/python" -r .github/requirements/real-weights-huggingface-hub-macos-arm64-py312.txt
+          "$VENV/bin/python" -I scripts/ci/glimmer_native_training.py execute
+      - name: Execute exact Candle CUDA proof with independent oracle
+        if: runner.os == 'Windows'
+        working-directory: ${{ env.GLIMMER_TRAINING_CWD }}
+        shell: cmd
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+          GLIMMER_NATIVE_TRAINING_PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set "VENV=%RUNNER_TEMP%\glimmer-native-training-venv-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          set "PYTHON=%VENV%\Scripts\python.exe"
+          uv venv --no-config --python "%REVIEWED_PYTHON%" "%VENV%" || exit /b 1
+          uv pip install --no-config --only-binary=:all: --require-hashes --python "%PYTHON%" -r .github/requirements/real-weights-huggingface-hub-windows-x64-py312.txt || exit /b 1
+          "%PYTHON%" -I scripts\ci\glimmer_native_training.py execute
+      - name: Publish verified status and digests only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-native-training-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-native-training-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error

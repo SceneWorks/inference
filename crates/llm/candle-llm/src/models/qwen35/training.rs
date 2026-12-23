@@ -3049,6 +3049,8 @@ pub(crate) struct CandleGrpoTurnOutput {
 /// Differentiable Candle GRPO clipped surrogate + optional Schulman k3 KL loss breakdown over
 /// `[G, vocab]` logits matching `core_llm::training::grpo_reference_group_loss_f64`.
 pub struct CandleGrpoLossBreakdown {
+    #[cfg(test)]
+    pub(crate) processed: Vec<f32>,
     pub total_loss: Tensor,
     pub policy_loss_sum: f64,
     pub kl_sum: f64,
@@ -3205,6 +3207,8 @@ pub fn candle_grpo_surrogate_and_kl_loss_tensors(
 
     let total_loss = (total_sum_t * (1.0 / token_denom))?;
     Ok(CandleGrpoLossBreakdown {
+        #[cfg(test)]
+        processed: cur_lp_host,
         total_loss,
         policy_loss_sum,
         kl_sum,
@@ -3362,6 +3366,7 @@ pub(crate) fn grpo_turn_forward_and_backward_checkpointed(
             kl_sum,
             clipped_tokens,
             cot,
+            ..
         } = chunked_grpo_loss_and_cotangent(model, h_last, turn)?;
         // 3. Reverse per-layer checkpointed VJP using per-expert leaf `Var`s.
         let master = backward_layers_checkpointed(layers, states, &prep, lora, cot, &model.device)?;
@@ -3377,6 +3382,8 @@ pub(crate) fn grpo_turn_forward_and_backward_checkpointed(
 }
 
 pub(crate) struct GrpoHeadOutput {
+    #[cfg(test)]
+    pub(crate) processed: Vec<f32>,
     pub total_loss_contrib: f64,
     pub policy_loss_sum: f64,
     pub kl_sum: f64,
@@ -3407,6 +3414,8 @@ pub(crate) fn chunked_grpo_loss_and_cotangent(
     let mut kl_sum = 0.0f64;
     let mut clipped_tokens = 0usize;
 
+    #[cfg(test)]
+    let mut processed = Vec::new();
     let mut offset = 0usize;
     while offset < g {
         model.check_chunk()?;
@@ -3445,6 +3454,8 @@ pub(crate) fn chunked_grpo_loss_and_cotangent(
         let chunk_grads = breakdown.total_loss.backward()?;
         let g_chunk = model.chunk_gradient(&chunk_grads, &h_chunk_var)?;
         drop(chunk_grads);
+        #[cfg(test)]
+        processed.extend_from_slice(&breakdown.processed);
         drop(breakdown);
         drop(logits_2d);
         drop(logits);
@@ -3463,6 +3474,8 @@ pub(crate) fn chunked_grpo_loss_and_cotangent(
     drop(cot_chunks);
 
     Ok(GrpoHeadOutput {
+        #[cfg(test)]
+        processed,
         total_loss_contrib,
         policy_loss_sum,
         kl_sum,
@@ -3555,7 +3568,7 @@ fn collect_all_frozen_base_tensors(model: &Qwen35Model) -> TrainingResult<Vec<Te
     Ok(out)
 }
 
-fn hash_tensor_bytes(
+pub(crate) fn hash_tensor_bytes(
     hasher: &mut Sha256,
     t: &Tensor,
     max_elems: Option<usize>,

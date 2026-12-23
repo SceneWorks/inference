@@ -70,9 +70,12 @@ use crate::primitives::step_kv_cache::{KvLayout, LayerKvShape, StepKvCache};
 use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, Weights};
 
 mod glimmer_lora;
-#[expect(
-    dead_code,
-    reason = "SW-7606 gates the native job runner on device and bridge qualification"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "SW-7606 gates the native job runner on device and bridge qualification"
+    )
 )]
 pub(crate) mod glimmer_training;
 use core_llm::adapter::glimmer::Projection as GlimmerProjection;

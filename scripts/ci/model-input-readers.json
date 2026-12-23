@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "source_contract_sha256": "c49045f1b78af27da9dd9b9728e0e18d9e631617577766a043a7be8dd929d270",
+  "source_contract_sha256": "dfeb825df4fc4c20aff08c224c012efa642de5c5b0b125dadd417e5c09f50c6b",
   "scope": "Source-declared role/grade registry, Iris source extension and explicit H3 fixture verified-content observers. source_contract_sha256 hashes canonical readers/supporting/source-extension metadata; not runtime evidence.",
   "supporting_not_consumption": [
     "candle-audio-yue2::snapshot::verify_component"
@@ -3859,6 +3859,18 @@
       "role": "model-weights",
       "grades": [
         "reader-binding"
+      ]
+    },
+    "llm::test-support::glimmer_training::Inputs::load/reference": {
+      "role": "reference",
+      "grades": [
+        "content"
+      ]
+    },
+    "llm::test-support::glimmer_training::Inputs::load/config": {
+      "role": "artifact-input",
+      "grades": [
+        "content"
       ]
     }
   },

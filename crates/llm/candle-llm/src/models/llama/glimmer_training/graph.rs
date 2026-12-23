@@ -10,7 +10,17 @@ impl shared::TrainingHead for Trainer {
         g::VOCAB_SIZE
     }
     fn project(&self, h: &Tensor) -> Result<Tensor> {
-        Ok(__model_proof_output!(self.model.project_logits(h))?)
+        let logits = __model_proof_output!(self.model.project_logits(h))?;
+        #[cfg(test)]
+        {
+            if let Some(audit) = &self.audit {
+                audit.borrow_mut().projection(&logits)?;
+            }
+            if self.cancel_after_head {
+                self.cancel.cancel();
+            }
+        }
+        Ok(logits)
     }
     fn chunk_gradient(&self, grads: &GradStore, hidden: &Var) -> Result<Tensor> {
         required(grads, hidden)
