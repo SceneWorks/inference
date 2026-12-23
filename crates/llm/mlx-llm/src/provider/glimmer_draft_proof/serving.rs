@@ -1,3 +1,4 @@
+use super::super::glimmer_proof::glimmer_native::plain_reason;
 use super::super::glimmer_proof::{check_stream, media_batch_with, request};
 use super::*;
 use core_llm::{Content, Sampling, Speculative, SpeculativeVerify};
@@ -469,35 +470,6 @@ fn prefix(
             "foreign_identity":foreign_identity,"foreign_max_hit_tokens":common}),
         state.restore,
     )
-}
-
-/// An unavailable explicit proposer resolves to plain decoding with the
-/// shared reason. This path is exclusive to the negative control.
-fn plain_reason<'a>(
-    report: &'a core_llm::DecodeReport,
-    off: &core_llm::DecodeReport,
-    reason: &str,
-) -> Option<&'a str> {
-    if report.proposer != ProposerKind::None
-        || report.draft.is_some()
-        || report.draft_tokens.is_some()
-        || report.proposed_tokens != 0
-        || report.accepted_tokens != 0
-        || report.replay_forwards != 0
-        // MLX counts each plain target token step as one verify pass.
-        || report.verify_steps != off.verify_steps
-        || report.target_forwards != off.target_forwards
-        || report.tree_verify.is_some()
-        || report.speculative_demoted_at.is_some()
-        || report.target_forwards == 0
-    {
-        return None;
-    }
-    report
-        .fallbacks
-        .iter()
-        .find(|s| s.as_str() == reason)
-        .map(String::as_str)
 }
 
 fn fallback(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) -> Value {

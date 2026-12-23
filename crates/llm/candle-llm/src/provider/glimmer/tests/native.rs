@@ -2,7 +2,7 @@
 //! the observed matrices independently and owns the device and memory guards.
 use super::*;
 use crate::glimmer_witness::{capture, update, Capture};
-use glimmer_native::NativeProof;
+use glimmer_native::{plain_reason, NativeProof};
 use serde_json::json;
 
 pub(super) enum Rows<'a> {
@@ -177,6 +177,178 @@ fn selected(draft: bool) -> core_llm::Speculative {
     } else {
         core_llm::Speculative::Off
     }
+}
+
+#[test]
+fn glimmer_mixed_batch_unavailable_requires_the_resolved_candle_reason_and_off_steps() {
+    let caps = descriptor_for(&config(), &Device::Cpu).capabilities;
+    let expected = core_llm::resolve_speculative(selected(true), &caps);
+    assert_eq!(expected.plan, SpeculativePlan::Off);
+    let reason = expected.fallback.unwrap();
+    assert!(reason.contains("block_draft"));
+    let off = core_llm::DecodeReport {
+        target_forwards: 4,
+        verify_steps: 3,
+        ..Default::default()
+    };
+    let mut actual = off.clone();
+    actual.fallbacks.push(format!("unrelated: {reason}"));
+    assert!(plain_reason(&actual, &off, &reason).is_none());
+    actual.fallbacks = vec![reason.clone()];
+    assert_eq!(plain_reason(&actual, &off, &reason), Some(reason.as_str()));
+    actual.proposer = ProposerKind::PromptLookup;
+    assert!(plain_reason(&actual, &off, &reason).is_none());
+    actual.proposer = ProposerKind::None;
+    actual.verify_steps = 0;
+    assert!(plain_reason(&actual, &off, &reason).is_none());
+    actual.verify_steps = off.verify_steps;
+    actual.target_forwards += 1;
+    assert!(plain_reason(&actual, &off, &reason).is_none());
+}
+
+/// The media lanes use the published schema instruction for a deterministic
+/// multi-token comparison. The original open-ended media checks run separately.
+/// Only the explicit proposer uses single decoding inside the ordinary batch.
+fn mixed_batch(provider: &LlamaProvider, proof: &NativeProof) -> Option<Value> {
+    let mut requests = ["image", "video", "schema", "short"]
+        .map(|name| request(proof.reference.case(name).unwrap()));
+    let schema = requests[2].clone();
+    for req in &mut requests[..2] {
+        req.messages[0].content[1] = schema.messages[0].content[0].clone();
+        req.constraint.clone_from(&schema.constraint);
+    }
+    requests[3].speculative = Some(selected(true));
+    let mut streams = requests.each_ref().map(|_| Vec::new());
+    provider.clear_prefix_cache();
+    let (rows, explicit) = capture(|| {
+        provider
+            .generate_batch_with_execution_report(&requests, &mut |i, event| streams[i].push(event))
+    });
+    assert_eq!(rows.len(), requests.len());
+    let adapter = provider
+        .adapter_identity
+        .as_ref()
+        .map(|id| id.adapter_digest.as_str());
+    let mut unavailable = None;
+    for ((row, mut req), stream) in rows.into_iter().zip(requests).zip(streams) {
+        let row = row.unwrap();
+        let requested = req.speculative.unwrap() == selected(true);
+        let draft = requested && provider.block_draft.is_some();
+        req.speculative = Some(selected(draft));
+        provider.clear_prefix_cache();
+        let mut events = Vec::new();
+        let (single, seen) = capture(|| {
+            provider
+                .generate_with_execution_report(&req, &mut |e| events.push(e))
+                .unwrap()
+        });
+        for execution in [&row.execution, &single.execution] {
+            let identity = execution.resolved().expect("measured lane execution");
+            assert_eq!(identity.adapter_digest.as_deref(), adapter);
+        }
+        let out = row.output;
+        let cold = single.output;
+        assert_eq!(stream, events);
+        assert!(
+            matches!(stream.last(), Some(CoreEvent::Done { usage, finish_reason: CoreFinish::Stop }) if *usage == out.usage)
+        );
+        let mut channels = [String::new(), String::new(), String::new()];
+        for (i, event) in stream[..stream.len() - 1].iter().enumerate() {
+            let CoreEvent::Token {
+                channel,
+                text,
+                index,
+                ..
+            } = event
+            else {
+                panic!("premature Done")
+            };
+            assert_eq!(i, *index);
+            channels[match channel {
+                Channel::Content => 0,
+                Channel::Thinking => 1,
+                Channel::Commentary => 2,
+            }]
+            .push_str(text);
+        }
+        assert_eq!(channels[0], out.text);
+        assert_eq!(channels[1], out.thinking.as_deref().unwrap_or_default());
+        assert_eq!(channels[2], out.commentary.as_deref().unwrap_or_default());
+        assert_eq!(out.finish_reason, Some(CoreFinish::Stop));
+        assert_eq!(out.finish_reason, cold.finish_reason);
+        assert_eq!(out.usage, cold.usage);
+        assert_eq!(out.assistant_messages, cold.assistant_messages);
+        assert_eq!(out.text, cold.text);
+        assert_eq!(out.thinking, cold.thinking);
+        assert_eq!(out.commentary, cold.commentary);
+        assert_eq!(out.tool_calls, cold.tool_calls);
+        assert!(!out.text.trim().is_empty() && !out.assistant_messages.is_empty());
+        let report = out.decode.unwrap();
+        let control = cold.decode.unwrap();
+        assert_eq!(report.proposer, control.proposer);
+        assert_eq!(report.draft_tokens, control.draft_tokens);
+        assert_eq!(report.draft, control.draft);
+        assert_eq!(
+            (report.prefix_hit_tokens, control.prefix_hit_tokens),
+            (0, 0)
+        );
+        assert!(
+            report.target_forwards > 0
+                && report.tree_verify.is_none()
+                && report.speculative_demoted_at.is_none()
+        );
+        if !requested {
+            assert_eq!(report.path, "batched");
+            assert_eq!(report.kv_cache, "static");
+            assert!(report.fallbacks.is_empty());
+            assert_eq!(report.proposer, ProposerKind::None);
+            assert!(report.draft_tokens.is_none() && report.draft.is_none());
+            assert_eq!(
+                (
+                    report.proposed_tokens,
+                    report.accepted_tokens,
+                    report.replay_forwards
+                ),
+                (0, 0, 0)
+            );
+            assert!(out.usage.generated_tokens > 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(&out.text).unwrap(),
+                json!({"value":"OK"})
+            );
+            continue;
+        }
+        assert_eq!(report.path, control.path);
+        assert_ne!(report.path, "batched");
+        assert_eq!(seen.prompt, explicit.prompt);
+        assert_eq!(seen.prefix_key, explicit.prefix_key);
+        assert_eq!(seen.adapter_key.as_deref(), adapter);
+        assert_eq!(seen.adapter_key, explicit.adapter_key);
+        assert_eq!(seen.tokens, explicit.tokens);
+        assert_eq!(seen.tokens.len(), out.usage.generated_tokens as usize);
+        if draft {
+            assert_eq!(report.proposer, ProposerKind::BlockDraft);
+            assert_eq!(report.draft_tokens, Some(3));
+            assert!(
+                report.draft.is_some()
+                    && explicit.draft_forwards > 0
+                    && report.proposed_tokens > 0
+                    && report.verify_steps > 0
+            );
+        } else {
+            assert_eq!((seen.draft_forwards, explicit.draft_forwards), (0, 0));
+            let expected =
+                core_llm::resolve_speculative(selected(true), &provider.descriptor.capabilities);
+            assert_eq!(expected.plan, SpeculativePlan::Off);
+            let reason = plain_reason(&report, &control, expected.fallback.as_deref().unwrap())
+                .expect("missing attributed plain block_draft fallback");
+            unavailable = Some(
+                json!({"requested":"block_draft","actual":report.proposer.label(),"reason":reason}),
+            );
+        }
+    }
+    println!("Glimmer mixed batch matched cold controls for image/video/schema Off and explicit block_draft");
+    unavailable
 }
 
 fn generate(provider: &LlamaProvider, req: &TextLlmRequest, draft: bool) -> (Value, Capture) {
@@ -471,32 +643,32 @@ fn generation(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) -
     let recovered_fresh = generate(provider, &short, draft).0;
     assert_eq!(recovered["token_ids"], recovered_fresh["token_ids"]);
     let cancellation = json!({"status":"cancelled","done_events":done,"recovered":recovered,"recovered_fresh":recovered_fresh});
-    let mut refused = short.clone();
-    refused.speculative = Some(selected(true));
-    if draft {
+    let unavailable = mixed_batch(provider, proof);
+    let fallback = if draft {
+        let mut refused = short.clone();
+        refused.speculative = Some(selected(true));
         refused.speculative_verify = core_llm::SpeculativeVerify::Tree { max_rows: 3 };
-    }
-    let requested = if draft { "tree" } else { "block_draft" };
-    let fallback = match provider.generate(&refused, &mut |_| {}) {
-        Err(e @ CoreError::InvalidRequest(_)) | Err(e @ CoreError::Unsupported(_)) => {
-            assert!(e.to_string().contains(requested), "{e}");
-            json!({"requested":requested,"actual":"refused","reason":e.to_string()})
-        }
-        Ok(out) => {
-            let report = out.decode.unwrap();
-            let reason = report
-                .fallbacks
-                .iter()
-                .find(|s| s.contains(requested))
-                .unwrap();
-            assert_eq!(report.proposer == ProposerKind::BlockDraft, draft);
-            assert!(report.tree_verify.is_none());
-            if draft {
-                assert!(report.proposed_tokens > 0 && report.verify_steps > 0);
+        match provider.generate(&refused, &mut |_| {}) {
+            Err(e @ CoreError::InvalidRequest(_)) | Err(e @ CoreError::Unsupported(_)) => {
+                assert!(e.to_string().contains("tree"), "{e}");
+                json!({"requested":"tree","actual":"refused","reason":e.to_string()})
             }
-            json!({"requested":requested,"actual":if draft {"linear"}else{"none"},"reason":reason})
+            Ok(out) => {
+                let report = out.decode.unwrap();
+                let reason = report
+                    .fallbacks
+                    .iter()
+                    .find(|s| s.contains("tree"))
+                    .unwrap();
+                assert_eq!(report.proposer, ProposerKind::BlockDraft);
+                assert!(report.tree_verify.is_none());
+                assert!(report.proposed_tokens > 0 && report.verify_steps > 0);
+                json!({"requested":"tree","actual":"linear","reason":reason})
+            }
+            Err(e) => panic!("unexpected fallback: {e}"),
         }
-        Err(e) => panic!("unexpected fallback: {e}"),
+    } else {
+        unavailable.expect("missing explicit block_draft control")
     };
     let (baseline, selected, _) = paired(provider, &short, draft);
     json!({"greedy":greedy,"sampled":sampled,"prefix":prefix,"rollback":rollback,"cancellation":cancellation,
