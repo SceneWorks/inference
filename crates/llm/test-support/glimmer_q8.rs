@@ -21,6 +21,15 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const INDEX: &str = "model.safetensors.index.json";
 // Candidate layout only. Serving accepts a release after independent readback.
 pub const MLX_GROUP: usize = 32;
+const MLX_V3: &str = "mlx-q8-v3";
+
+fn retain_residual_writers(recipe: Option<&str>) -> Result<bool> {
+    match recipe {
+        None => Ok(false),
+        Some(MLX_V3) if crate::MLX => Ok(true),
+        _ => Err("unsupported Glimmer Q8 recipe".into()),
+    }
+}
 
 fn affine_plane_bytes(values: u64) -> u64 {
     values / MLX_GROUP as u64 * 2
@@ -35,11 +44,18 @@ const CHUNK_VALUES: usize = if cfg!(test) {
 // Applied only after validating every key against the frozen dense schema.
 // Norms, biases, patch/position tables, vision adapter and projector stay BF16.
 // Candle v4 packs only the two MLP expansions fed by the same normalized rows.
-fn packed(name: &str, shape: &[usize]) -> bool {
+fn packed(name: &str, shape: &[usize], retain_residual_writers: bool) -> bool {
     if shape.len() != 2 {
         return false;
     }
     if name.starts_with("model.language_model.layers.") {
+        if crate::MLX
+            && retain_residual_writers
+            && (name.ends_with(".self_attn.o_proj.weight")
+                || name.ends_with(".mlp.down_proj.weight"))
+        {
+            return false;
+        }
         return crate::MLX
             || name.ends_with(".mlp.gate_proj.weight")
             || name.ends_with(".mlp.up_proj.weight");
@@ -53,7 +69,7 @@ fn packed(name: &str, shape: &[usize]) -> bool {
 
 // Output parts are stored consecutively, in the order returned by pack().
 // Precompute their extents to stream even the 2.69 GB vocabulary matrices.
-fn layout(src: &SafetensorsHeader) -> Result<(Value, u64)> {
+fn layout(src: &SafetensorsHeader, retain_residual_writers: bool) -> Result<(Value, u64)> {
     let mut table = json!({});
     let mut offset = 0;
     for (name, tensor) in &src.tensors {
@@ -62,7 +78,7 @@ fn layout(src: &SafetensorsHeader) -> Result<(Value, u64)> {
             table[key] = json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, end]});
             offset = end;
         };
-        if !packed(name, &tensor.shape) {
+        if !packed(name, &tensor.shape, retain_residual_writers) {
             add(name, "BF16", &tensor.shape, tensor.payload_bytes());
             continue;
         }
@@ -91,8 +107,13 @@ fn layout(src: &SafetensorsHeader) -> Result<(Value, u64)> {
     Ok((table, offset))
 }
 
-fn convert(input: &Path, header: &SafetensorsHeader, output: &Path) -> Result<(Value, u64)> {
-    let (table, total) = layout(header)?;
+fn convert(
+    input: &Path,
+    header: &SafetensorsHeader,
+    output: &Path,
+    retain_residual_writers: bool,
+) -> Result<(Value, u64)> {
+    let (table, total) = layout(header, retain_residual_writers)?;
     let mut encoded = serde_json::to_vec(&table)?;
     encoded.resize(encoded.len().next_multiple_of(8), b' ');
     let mut source = File::open(input)?;
@@ -106,7 +127,7 @@ fn convert(input: &Path, header: &SafetensorsHeader, output: &Path) -> Result<(V
             8 + header.header_len + tensor.data_offsets[0],
         ))?;
         let bytes = tensor.payload_bytes();
-        if !packed(name, &tensor.shape) {
+        if !packed(name, &tensor.shape, retain_residual_writers) {
             dest.seek(SeekFrom::Start(base))?;
             if std::io::copy(&mut (&mut source).take(bytes), &mut dest)? != bytes {
                 return Err(format!("short BF16 read for {name}").into());
@@ -162,6 +183,12 @@ pub fn run() -> Result<()> {
     let [source, out] = args.as_slice() else {
         return Err("expected <publisher snapshot> <new staging directory>".into());
     };
+    let recipe = std::env::var("GLIMMER_Q8_RECIPE");
+    let retain_residual_writers = match &recipe {
+        Ok(recipe) => retain_residual_writers(Some(recipe))?,
+        Err(std::env::VarError::NotPresent) => retain_residual_writers(None)?,
+        Err(error) => return Err(error.to_string().into()),
+    };
     let root = Path::new(source);
     let out = Path::new(out);
     check_prepare_output(root, out)?;
@@ -203,12 +230,12 @@ pub fn run() -> Result<()> {
     fs::create_dir(out)?;
     // The publisher can verify and pre-upload each immutable shard before
     // allowing us to create the next one. EOF is a failed publication.
-    let stream = !crate::MLX && std::env::var_os("GLIMMER_Q8_STREAM").is_some();
+    let stream = std::env::var_os("GLIMMER_Q8_STREAM").is_some();
     let mut weight_map = BTreeMap::new();
     let mut total_size = 0;
     for (path, file, header) in shards {
         eprintln!("Packing {file}");
-        let (table, size) = convert(path, &header, &out.join(file))?;
+        let (table, size) = convert(path, &header, &out.join(file), retain_residual_writers)?;
         if stream {
             println!("{file}");
             std::io::stdout().flush()?;
@@ -246,7 +273,7 @@ mod tests {
         assert_eq!(dense.tier(), Tier::Bf16);
         let mut counts = [0; 2];
         for (name, (_, shape)) in dense.tensors() {
-            let pack = packed(&name, &shape);
+            let pack = packed(&name, &shape, false);
             if !crate::MLX {
                 assert_eq!(pack, name.contains(".mlp.") && shape == [19_968, 6_656]);
             }
@@ -257,7 +284,86 @@ mod tests {
         }
         assert_eq!(counts, if crate::MLX { [718, 718] } else { [1332, 104] });
         for key in ["lm_head.weight", "model.language_model.embed_tokens.weight"] {
-            assert_eq!(packed(key, &[202048, 6656]), crate::MLX);
+            assert_eq!(packed(key, &[202048, 6656], false), crate::MLX);
+        }
+    }
+
+    #[test]
+    fn mlx_v3_retains_exact_decoder_residual_writers() {
+        assert!(!retain_residual_writers(None).unwrap());
+        assert!(retain_residual_writers(Some("unknown")).is_err());
+        if !crate::MLX {
+            assert!(retain_residual_writers(Some(MLX_V3)).is_err());
+            return;
+        }
+        assert!(retain_residual_writers(Some(MLX_V3)).unwrap());
+        let dense: Value = serde_json::from_str(include_str!(
+            "../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let dense = Config::parse(&dense).unwrap();
+        let mut retained = 0;
+        let mut count = [0; 2];
+        let mut bytes = 0;
+        for (name, (_, shape)) in dense.tensors() {
+            let previous = packed(&name, &shape, false);
+            let v3 = packed(&name, &shape, true);
+            if previous != v3 {
+                assert!(previous && !v3);
+                assert!(name.starts_with("model.language_model.layers."));
+                assert!(
+                    name.ends_with(".self_attn.o_proj.weight")
+                        || name.ends_with(".mlp.down_proj.weight")
+                );
+                retained += 1;
+            }
+            count[usize::from(v3)] += 1;
+            let values = shape.iter().product::<usize>() as u64;
+            bytes += if v3 {
+                values + 2 * affine_plane_bytes(values)
+            } else {
+                2 * values
+            };
+        }
+        assert_eq!(retained, 104);
+        assert_eq!(count, [822, 614]);
+        assert_eq!(bytes, 40_852_170_752);
+    }
+
+    #[test]
+    fn streamed_mlx_v3_preserves_residual_writer_bytes() {
+        if !crate::MLX {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let input = temp.path().join("input.safetensors");
+        let output = temp.path().join("output.safetensors");
+        let names = [
+            "model.language_model.layers.0.self_attn.o_proj.weight",
+            "model.language_model.layers.51.mlp.down_proj.weight",
+        ];
+        let values: Vec<u8> = (0..256).map(|n| n as u8).collect();
+        let header = json!({(names[0]): {"shape":[1,64], "dtype":"BF16", "data_offsets":[0,128]},
+                            (names[1]): {"shape":[1,64], "dtype":"BF16", "data_offsets":[128,256]}});
+        let mut encoded = serde_json::to_vec(&header).unwrap();
+        encoded.resize(encoded.len().next_multiple_of(8), b' ');
+        let mut source = (encoded.len() as u64).to_le_bytes().to_vec();
+        source.extend(encoded);
+        source.extend(&values);
+        fs::write(&input, source).unwrap();
+        let header = inspect_safetensors_header(&input).unwrap();
+        let (table, size) = convert(&input, &header, &output, true).unwrap();
+        assert_eq!(size, 256);
+        assert_eq!(table.as_object().unwrap().len(), 2);
+        let raw = fs::read(&output).unwrap();
+        let start = 8 + u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+        for (i, &name) in names.iter().enumerate() {
+            assert_eq!(table[name]["dtype"], "BF16");
+            let offset = table[name]["data_offsets"][0].as_u64().unwrap() as usize;
+            assert_eq!(
+                &raw[start + offset..start + offset + 128],
+                &values[i * 128..(i + 1) * 128]
+            );
         }
     }
 
@@ -284,7 +390,7 @@ mod tests {
         bytes.extend([5, 6, 7, 8]);
         fs::write(&input, bytes).unwrap();
         let mut header = inspect_safetensors_header(&input).unwrap();
-        let (layout, size) = convert(&input, &header, &output).unwrap();
+        let (layout, size) = convert(&input, &header, &output, false).unwrap();
         let mut expected = crate::pack(&values, 128).unwrap().concat();
         expected.extend([5, 6, 7, 8]);
         let bytes = fs::read(&output).unwrap();
@@ -298,6 +404,6 @@ mod tests {
         assert_eq!(layout[key]["data_offsets"][0], 0);
         assert_eq!(layout[bias]["dtype"], "BF16");
         header.tensors.get_mut(key).unwrap().shape[1] = 96;
-        assert!(super::layout(&header).is_err());
+        assert!(super::layout(&header, false).is_err());
     }
 }
