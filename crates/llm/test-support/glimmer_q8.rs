@@ -19,6 +19,13 @@ use std::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const INDEX: &str = "model.safetensors.index.json";
+// Candidate layout only. Serving accepts a release after independent readback.
+pub const MLX_GROUP: usize = 32;
+
+fn affine_plane_bytes(values: u64) -> u64 {
+    values / MLX_GROUP as u64 * 2
+}
+
 const CHUNK_VALUES: usize = if cfg!(test) {
     32 * 1024
 } else {
@@ -67,8 +74,8 @@ fn layout(src: &SafetensorsHeader) -> Result<(Value, u64)> {
                 add(
                     &format!("{stem}.{suffix}"),
                     "BF16",
-                    &[rows, cols / 64],
-                    count / 32,
+                    &[rows, cols / MLX_GROUP],
+                    affine_plane_bytes(count),
                 );
             }
         } else {
@@ -114,10 +121,12 @@ fn convert(input: &Path, header: &SafetensorsHeader, output: &Path) -> Result<(V
             let parts = crate::pack(&values, cols)?;
             let n = values.len() as u64;
             let offsets = if crate::MLX {
+                let position = count + affine_plane_bytes(written);
+                let size = affine_plane_bytes(n);
                 vec![
                     (written, n),
-                    (count + written / 32, n / 32),
-                    (count + count / 32 + written / 32, n / 32),
+                    (position, size),
+                    (position + affine_plane_bytes(count), size),
                 ]
             } else {
                 vec![(written / 32 * 34, n / 32 * 34)]

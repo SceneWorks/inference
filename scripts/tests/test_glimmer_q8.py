@@ -98,14 +98,21 @@ class GlimmerQ8(unittest.TestCase):
 
     def test_only_untied_vocabulary_and_vision_differ_from_mlx_precision_selection(self):
         mlx = q.precision("mlx")
+        self.assertEqual(q.QUANT["mlx"], {"bits": 8, "group_size": 32})
         encoded = (json.dumps(mlx, sort_keys=True, separators=(",", ":")) + "\n").encode()
         self.assertEqual(hashlib.sha256(encoded).hexdigest(),
-                         "52ad80fd06d3c3862db76c0bb3a410d168db57fce0593a790acb216d96b7312d")
+                         "1e553cd47338be56dc94f06e61400f162a0251f7ae6644f3f19d31cdd7a29c90")
         candle = q.precision("candle")["tensors"]
         changed = {k for k, v in mlx["tensors"].items() if v["retained"] != candle[k]["retained"]}
         vision = {k for k in changed if k.startswith("model.vision_tower.layers.")}
         self.assertEqual(len(vision), 300)
         self.assertEqual(changed - vision, {W, "model.language_model.embed_tokens.weight"})
+        for name, spec in mlx["tensors"].items():
+            if not spec["retained"]:
+                rows, cols = spec["source"][1]
+                stem = name.removesuffix(".weight")
+                self.assertEqual(spec["stored"], {name: ["U32", [rows, cols // 4]],
+                    stem + ".scales": ["BF16", [rows, cols // 32]], stem + ".biases": ["BF16", [rows, cols // 32]]})
         for name, spec in candle.items():
             if spec["retained"]:
                 self.assertEqual(spec["stored"], {name: spec["source"]})
@@ -118,15 +125,15 @@ class GlimmerQ8(unittest.TestCase):
         layer = "model.language_model.layers.0.self_attn.q_proj.weight"
         for backend, head in (
                 ("candle", {W: BF16[W]}),
-                ("mlx", {W: ["U32", [2, 16]], "lm_head.scales": ["BF16", [2, 1]],
-                         "lm_head.biases": ["BF16", [2, 1]]})):
+                ("mlx", {W: ["U32", [2, 16]], "lm_head.scales": ["BF16", [2, 2]],
+                         "lm_head.biases": ["BF16", [2, 2]]})):
             records = {W: dict(source=BF16[W], retained=backend == "candle", stored=head),
                        BIAS: dict(source=BF16[BIAS], retained=True, stored={BIAS: BF16[BIAS]})}
             if backend == "candle":
                 records[layer] = dict(source=BF16[W], retained=False, stored={layer: ["U8", [2, 2, 34]]})
                 vision = "model.vision_tower.layers.0.attn.k_proj.weight"
                 records[vision] = dict(source=BF16[W], retained=True, stored={vision: BF16[W]})
-            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(q, "PAYLOAD_BYTES", {"candle": 652, "mlx": 140}), \
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(q, "PAYLOAD_BYTES", {"candle": 652, "mlx": 148}), \
                     mock.patch.object(q, "precision", return_value=dict(tensors=records)), \
                     mock.patch.object(q, "EXTRA", {"LICENSE": hashlib.sha256(b"terms").hexdigest()}):
                 source, output = Path(tmp)/"bf16", Path(tmp)/"q8"
@@ -182,7 +189,7 @@ class GlimmerQ8(unittest.TestCase):
                 q.inventory(root, BF16, {NAME}, 260)
 
     def test_existing_and_anonymous_remote_must_be_exact(self):
-        target = "SceneWorks/muse-glimmer-1.5-30b-mlx-q8"
+        target = "SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v2"
         files = {NAME: (123, "f"*64, "b"*40)}
         row = SimpleNamespace(rfilename=NAME, size=123, lfs={"sha256": "f"*64})
         head = SimpleNamespace(id=target, sha=SHA, private=False, gated=False, siblings=[row])
@@ -246,7 +253,7 @@ class GlimmerQ8(unittest.TestCase):
                     q.mlx_environment({}, root)
 
     def test_one_candidate_output_size_includes_only_payload_and_metadata(self):
-        for backend, payload in (("candle", 35_962_259_456), ("mlx", 31_708_092_416)):
+        for backend, payload in (("candle", 35_962_259_456), ("mlx", 33_564_436_480)):
             self.assertEqual(q.OUTPUT_BYTES[backend], payload + 64 * 1024**2)
             self.assertLessEqual(q.OUTPUT_BYTES[backend], 52_250_152_960)  # Free bytes in run 51217479333.
 
@@ -269,10 +276,10 @@ class GlimmerQ8(unittest.TestCase):
                                    status="hub_content_verified", file_versions=dict(q.hub.snapshot_versions(source, hashes)))}
             env = dict(DEV_HOST_ROOT=str(root / "host"), CARGO_TARGET_DIR=str(target), TMPDIR=str(scratch),
                        MODEL_PROOF_HUB_ROOT=str(cache), RUNNER_TEMP=str(root), GITHUB_RUN_ID="1")
-            packed = {W: ["U32", [2, 16]], "lm_head.scales": ["BF16", [2, 1]], "lm_head.biases": ["BF16", [2, 1]]}
+            packed = {W: ["U32", [2, 16]], "lm_head.scales": ["BF16", [2, 2]], "lm_head.biases": ["BF16", [2, 2]]}
             records = {W: dict(source=BF16[W], retained=False, stored=packed),
                        BIAS: dict(source=BF16[BIAS], retained=True, stored={BIAS: BF16[BIAS]})}
-            repo = "SceneWorks/muse-glimmer-1.5-30b-mlx-q8"
+            repo = "SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v2"
             head = SimpleNamespace(id=repo, private=False, gated=False, siblings=[], sha="c"*40)
             remote = {}
             events = []
@@ -313,7 +320,7 @@ class GlimmerQ8(unittest.TestCase):
                 self.assertEqual(path, scratch)
                 events.append("space")
                 # Check the real output bound even though the synthetic shard is tiny.
-                free = {"1": 31_775_201_279, "2": 52_250_152_960}.get(os.environ["GITHUB_RUN_ATTEMPT"], 31_775_201_280)
+                free = {"1": 33_631_545_343, "2": 52_250_152_960}.get(os.environ["GITHUB_RUN_ATTEMPT"], 33_631_545_344)
                 return SimpleNamespace(free=free)
 
             with mock.patch.dict(os.environ, env), mock.patch.object(q, "plan", return_value=doc), \
@@ -322,7 +329,7 @@ class GlimmerQ8(unittest.TestCase):
                     mock.patch.object(q, "MLX_FILES", pins), mock.patch.object(q.shutil, "disk_usage", side_effect=capacity), \
                     mock.patch.object(q.subprocess, "run", side_effect=run), \
                     mock.patch.object(q, "precision", return_value=dict(tensors=records)), \
-                    mock.patch.object(q, "PAYLOAD_BYTES", {"mlx": 140}), mock.patch.object(q, "EXTRA", {}), \
+                    mock.patch.object(q, "PAYLOAD_BYTES", {"mlx": 148}), mock.patch.object(q, "EXTRA", {}), \
                     mock.patch.dict(sys.modules, {"huggingface_hub": mock.Mock()}), \
                     mock.patch.object(q.publisher, "repository_head", return_value=head), \
                     mock.patch.object(q.publisher, "publish", side_effect=commit) as upload, \

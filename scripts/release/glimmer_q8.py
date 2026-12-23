@@ -42,22 +42,23 @@ EXTRA = {
     "processor_config.json": "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8",
     "generation_config.json": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
 }
-QUANT = {"candle": {"bits": 8, "storage": "ggml"}, "mlx": {"bits": 8, "group_size": 64}}
+MLX_GROUP = 32
+QUANT = {"candle": {"bits": 8, "storage": "ggml"}, "mlx": {"bits": 8, "group_size": MLX_GROUP}}
 RECIPE = {
     "candle": "Candle CPU Q8_0 v3. Pack only decoder layer matrices. Keep the entire vision tower, "
               "untied token embedding and output head in BF16. "
               "Each packed row block of 32 values stores a little-endian FP16 scale "
               "followed by 32 signed bytes. Compute d=max(abs(x))/127 in FP32. Round x*(1/d) "
               "to nearest, ties away from zero. Use inverse zero for d=0.",
-    "mlx": "MLX CPU affine Q8. Each row group of 64 uses FP32 intermediates. Set s=max((max-min)/255,1e-7). "
+    "mlx": "MLX CPU affine Q8 v2. Each row group of 32 uses FP32 intermediates. Set s=max((max-min)/255,1e-7). "
            "If abs(min)>abs(max), edge=min, else edge=max and negate s. For q=RNE(edge/s), "
            "if q is nonzero set s=edge/q and b=edge, else b=0. Store clamp(RNE((x-b)/s),0,255) "
            "low byte first in U32, four codes per word, then BF16 scales s and biases b. "
            "RNE rounds to nearest with ties to even.",
 }
 REPOSITORIES = {"candle": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v3",
-                "mlx": "SceneWorks/muse-glimmer-1.5-30b-mlx-q8"}
-PAYLOAD_BYTES = {"candle": 35_962_259_456, "mlx": 31_708_092_416}
+                "mlx": "SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v2"}
+PAYLOAD_BYTES = {"candle": 35_962_259_456, "mlx": 33_564_436_480}
 # One streamed candidate, no shard-sized scratch copies. The 64 MiB allowance
 # covers the 28,244,791 bytes of publisher sidecars, <2 MiB for shard headers,
 # index, config, card and records, temporary JSON writes and filesystem padding.
@@ -126,8 +127,8 @@ def precision(backend):
                 if backend == "mlx":
                     stem = name.removesuffix(".weight")
                     parts = {name: ["U32", [rows, cols // 4]],
-                             stem + ".scales": ["BF16", [rows, cols // 64]],
-                             stem + ".biases": ["BF16", [rows, cols // 64]]}
+                             stem + ".scales": ["BF16", [rows, cols // MLX_GROUP]],
+                             stem + ".biases": ["BF16", [rows, cols // MLX_GROUP]]}
                 else:
                     parts = {name: ["U8", [rows, cols // 32, 34]]}
             result[name] = dict(source=[dtype, shape], retained=keep, stored=parts)
