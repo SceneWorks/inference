@@ -828,7 +828,42 @@ def verify_runtime(document,runtime,generation):
         raise ValueError('missing actual exact-base / BF16-origin QAD transfer refusal')
 
 
-def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None):
+def adapter_bound_failures(output,oracle,rows,receipt_sha):
+    """Explain an already rejected comparison. Never use candidate rows to set limits."""
+    receipt=oracle/'receipt.json'
+    manifest=oracle/'manifest.json'
+    if digest(receipt)!=receipt_sha or digest(manifest)!=quant_art.read_json(receipt)['manifest_sha256']:
+        raise ValueError('adapter oracle changed before failure analysis')
+    failures={}
+    for case,record in zip(quant_art.cases(),quant_art.read_json(manifest)['cases'],strict=True):
+        for key,(count,width) in quant_art.matrix_shapes(case).items():
+            label=f'{case["name"]}.{key}'
+            candidate=output/f'target.{label}.native.f32le'
+            primary=oracle/f'{label}.primary.f32le'
+            shadow=oracle/f'{label}.shadow.f32le'
+            for path,expected in ((candidate,rows[candidate.name]['sha256']),
+                                  (primary,record[key]['sha256']),(shadow,record[key]['shadow']['sha256'])):
+                if (native.linked(path) or not path.is_file() or path.stat().st_size!=4*count*width
+                        or digest(path)!=expected):
+                    raise ValueError('matrix changed before failure analysis')
+            # Same primary/shadow reduction as adapter_art.matrix_record. No
+            # need to evaluate token rankings or cross-model fidelity again.
+            limits,_,_,_=quant_art.analyze_matrix(primary,shadow,[count,width])
+            with primary.open('rb') as reference,candidate.open('rb') as observed:
+                for index in range(count):
+                    values,_,_=quant_art.distances(quant_art.row(reference,width),quant_art.row(observed,width))
+                    for name,value in zip(quant_art.METRICS,values,strict=True):
+                        if value>limits[name]:
+                            metric=failures.setdefault(label,{}).setdefault(name,dict(
+                                first_row=index,first_observed=value,limit=limits[name],worst_row=index,worst_observed=value))
+                            if value>metric['worst_observed']:
+                                metric.update(worst_row=index,worst_observed=value)
+    if not failures or len(json.dumps(failures,allow_nan=False,indent=2))>64*1024:
+        raise ValueError('missing or oversized adapter numerical diagnostic')
+    return failures
+
+
+def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None,diagnostics=None):
     value=quant_art.read_json(output/'native.json')
     expected=dict(schema=selection(kind)+'-child-v1',request=document['request'],source=document['source'],model=document['model'],
                   proof=document['proof'],plan_sha256=plan_sha,bindings=bindings)
@@ -850,7 +885,21 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
             raise ValueError('unbounded native selector axis witness')
     verify_runtime(document,value['runtime'],value['generation'])
     generation=verify_generation(document,output,value['generation'])
-    target=target_comparison(document,output,roots)
+    try:
+        target=target_comparison(document,output,roots)
+    except ValueError as error:
+        if (diagnostics is not None and document['adapter'] is not None
+                and str(error)=='native adapted numerical row exceeds independent bound'):
+            try:
+                failures=adapter_bound_failures(output,roots['adapter_reference'],value['rows'],
+                                                bindings['adapter_reference_receipt_sha256'])
+                diagnostics['adapter_bound_failures']=failures
+                first=next(iter(failures))
+                error.add_note(f'{len(failures)} failed matrices. First {first} {json.dumps(failures[first],allow_nan=False)}')
+            except Exception as diagnostic_error:
+                # A secondary diagnostic failure must never mask the original refusal.
+                error.add_note('Adapter numerical diagnostic unavailable: '+type(diagnostic_error).__name__)
+        raise
     draft=compare_draft(document,output,roots,bindings,packet,draft_snapshot)
     return dict(runtime=value['runtime'],generation=generation,target=target,draft=draft)
 
@@ -946,6 +995,7 @@ def execute(kind,document):
     out=native.owned_output(root/f'{prefix}-{run}-{attempt}',root)
     child=out/'rows';child.mkdir()
     diagnostic=root/f'{prefix}-diagnostic-{run}-{attempt}'/'unaccepted.json'
+    diagnostics={}
     try:
         roots,bindings=get_references(document,work,source)
         model=snapshots.stage(document['staged_model'])
@@ -1000,7 +1050,7 @@ def execute(kind,document):
         verify_source_bytes(document,paths)
         if reference_binding(document,roots)!=bindings or plan(kind,request,source)!=document or digest(executable)!=executable_sha:
             raise ValueError('native source, compiled test or paired reference changed during execution')
-        result=verify_child(kind,document,child,roots,bindings,plan_sha,out/'selector-codebooks.json',draft_snapshot=draft)
+        result=verify_child(kind,document,child,roots,bindings,plan_sha,out/'selector-codebooks.json',draft_snapshot=draft,diagnostics=diagnostics)
         files=proof_files(out)
         receipt=dict(**acceptance(kind,document,result,run,attempt,execution),source=document['source'],request=request,proof=proof,model=document['model'],
                      staged_model=document['staged_model'],draft=document['draft'],adapter=document['adapter'],policy=policy,plan_sha256=plan_sha,
@@ -1016,7 +1066,7 @@ def execute(kind,document):
         if isinstance(error,SupervisionError):
             write_unaccepted_record(diagnostic,kind=prefix,coordinate=f'{source}/{run}/{attempt}',error=error)
         else:
-            write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__))
+            write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__,**diagnostics))
         quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
         raise
 
