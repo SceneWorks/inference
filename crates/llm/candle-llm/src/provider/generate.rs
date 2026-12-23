@@ -1172,6 +1172,14 @@ impl LlamaProvider {
         let adapter_key_owned =
             core_llm::prefix::prefix_adapter_key(self.adapter_identity.as_ref());
         let adapter_key = adapter_key_owned.as_deref();
+        #[cfg(test)]
+        if glimmer.is_some() {
+            crate::glimmer_witness::update(|c| {
+                c.prompt.clone_from(&prompt_ids);
+                c.prefix_key = lookup_prompt.to_vec();
+                c.adapter_key.clone_from(&adapter_key_owned);
+            });
+        }
         let reuse_mode = match &self.model {
             Decoder::Causal(_) if glimmer.is_some() => PrefixReuse::WholeEntry,
             Decoder::Causal(_) => PrefixReuse::AnyPrefix,
@@ -2655,6 +2663,15 @@ impl LlamaProvider {
                         phase_decode_started =
                             decode_started.unwrap_or_else(std::time::Instant::now);
                         if glimmer.is_some() {
+                            #[cfg(test)]
+                            if let Some(bd) = block_proposer.as_ref() {
+                                crate::glimmer_witness::update(|c| {
+                                    c.draft_forwards = bd.draft_forwards;
+                                    c.settled = bd.context().map(|ctx| {
+                                        (cache.offset(), ctx.next_position(), ctx.rows())
+                                    });
+                                });
+                            }
                             let captured = block_proposer
                                 .as_mut()
                                 .map_or_else(Vec::new, BlockDraftProposer::take_captured_all);

@@ -2730,6 +2730,9 @@ impl LlamaProvider {
                         .ok_or_else(|| CoreError::Load("missing sealed Glimmer source".into()))?;
                     tower.bind_adapter_base(validated.geometry.clone())?;
                     model.apply_glimmer_lora_adapter(&validated)?;
+                    // Only this instance, with the exact sealed factors installed,
+                    // can report adapter support, including when layers are staged.
+                    provider.descriptor.capabilities.supports_lora_adapter = true;
                     (validated.identity, model.weight_census())
                 }
                 _ => {

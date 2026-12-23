@@ -206,7 +206,33 @@ fn generate(provider: &LlamaProvider, req: &TextLlmRequest, draft: bool) -> (Val
             ProposerKind::None
         }
     );
+    let requested_depth = match req.speculative.unwrap() {
+        core_llm::Speculative::Proposer {
+            proposer: SpeculativeProposer::BlockDraft,
+            depth,
+        } => Some(depth),
+        core_llm::Speculative::Off => None,
+        _ => panic!("unexpected native proof proposer"),
+    };
+    let requested_verify = match req.speculative_verify {
+        core_llm::SpeculativeVerify::Linear => "linear",
+        core_llm::SpeculativeVerify::Tree { .. } => "tree",
+    };
+    assert_eq!(
+        seen.adapter_key.as_deref(),
+        provider
+            .adapter_identity
+            .as_ref()
+            .map(|id| id.adapter_digest.as_str())
+    );
     assert_eq!(report.draft.is_some(), draft);
+    assert_eq!(report.draft_tokens, requested_depth);
+    assert!(report.tree_verify.is_none() && report.speculative_demoted_at.is_none());
+    assert_eq!(seen.prompt.len(), output.usage.prompt_tokens as usize);
+    if draft {
+        assert_eq!(seen.projected_tiles, 1);
+        assert!(report.proposed_tokens > 0 && report.verify_steps > 0 && seen.draft_forwards > 0);
+    }
     assert_eq!(seen.tokens.len(), output.usage.generated_tokens as usize);
     assert_eq!(done, 1);
     let finish = match output.finish_reason.unwrap() {
@@ -222,6 +248,11 @@ fn generate(provider: &LlamaProvider, req: &TextLlmRequest, draft: bool) -> (Val
     (
         json!({"token_ids":seen.tokens,"text":output.text,"finish_reason":finish,"done_events":done,
         "prompt_tokens":output.usage.prompt_tokens,"generated_tokens":output.usage.generated_tokens,
+        "prompt_token_ids":seen.prompt, "adapter_digest":seen.adapter_key,
+        "requested_depth":requested_depth, "effective_depth":report.draft_tokens,
+        "requested_verify":requested_verify,"effective_verify": if report.tree_verify.is_some(){"tree"}else{"linear"},
+        "draft_format":report.draft.as_ref().map(|d|&d.format), "draft_precision":report.draft.as_ref().map(|d|&d.precision),
+        "draft_forwards":seen.draft_forwards, "demoted_at":report.speculative_demoted_at,
         "target_forwards":report.target_forwards,"elapsed_ns":elapsed,"proposer":report.proposer.label(),
         "proposed_tokens":report.proposed_tokens,"accepted_tokens":report.accepted_tokens,
         "verify_steps":report.verify_steps,"prefix_hit_tokens":report.prefix_hit_tokens,
@@ -251,12 +282,7 @@ fn sampled(provider: &LlamaProvider, model: &CausalLm, proof: &NativeProof, shor
         ..Default::default()
     };
     let (baseline, selected, observed) = paired(provider, &req, provider.block_draft.is_some());
-    let ids = g::Chat::for_request(&req)
-        .unwrap()
-        .encode(&req, &provider.tokenizer)
-        .unwrap()
-        .ids;
-    let prompt = ids.iter().map(|&x| x as i32).collect::<Vec<_>>();
+    let prompt = &observed.prompt;
     let n = observed.tokens.len();
     assert!(n > 0);
     let mut cache = model
@@ -267,22 +293,35 @@ fn sampled(provider: &LlamaProvider, model: &CausalLm, proof: &NativeProof, shor
         &provider.tokenizer,
         &req.messages,
         &req,
-        &prompt,
+        prompt,
         None,
     )
     .unwrap();
     model
         .forward_step(&mut cache, StepRequest::last(&prompt[..split]).as_prefill())
         .unwrap();
-    let prefill = model
-        .forward_step(&mut cache, StepRequest::last(&prompt[split..]).as_prefill())
-        .unwrap();
-    let mut values = sequence_logits::values(&prefill.logits).unwrap();
-    for token in &observed.tokens[..n - 1] {
-        let step = model
-            .forward_step(&mut cache, StepRequest::last(std::slice::from_ref(token)))
-            .unwrap();
-        values.extend(sequence_logits::values(&step.logits).unwrap());
+    let mut history = prompt.clone();
+    let mut values = Vec::with_capacity(n * g::VOCAB_SIZE);
+    let mut baseline_rows = Vec::with_capacity(n);
+    for (i, &token) in observed.tokens.iter().enumerate() {
+        let request = if i == 0 {
+            StepRequest::last(&history[split..]).as_prefill()
+        } else {
+            StepRequest::last(&history[history.len() - 1..])
+        };
+        let step = model.forward_step(&mut cache, request).unwrap();
+        assert_eq!(cache.offset() as usize, history.len());
+        let row = sequence_logits::values(&step.logits).unwrap();
+        baseline_rows.push(crate::glimmer_witness::decision(
+            &row,
+            token,
+            &history,
+            prompt.len(),
+            &req.sampling,
+            "ordinary_replay",
+        ));
+        values.extend(row);
+        history.push(token);
     }
     proof
         .write_f32("sampled.baseline.f32le", [n, g::VOCAB_SIZE], &values)
@@ -296,8 +335,17 @@ fn sampled(provider: &LlamaProvider, model: &CausalLm, proof: &NativeProof, shor
             &observed.decisions[..n * g::VOCAB_SIZE],
         )
         .unwrap();
-    json!({"baseline":baseline,"selected":selected,"policy":{"temperature":1.0,"top_k":64,"top_p":0.95},
-        "prompt_token_ids":ids,"committed_token_ids":observed.tokens,"rows":n,"distribution_path":"actual_verify"})
+    // Keep the request's shortest round-tripping f32 spelling for JSON
+    // instead of widening the top-p threshold to an unrelated f64 literal.
+    let policy = req.sampling;
+    let top_p = policy.top_p.to_string().parse::<f64>().unwrap();
+    json!({"baseline":baseline,"selected":selected,"policy":{
+        "temperature":policy.temperature,"top_k":policy.top_k,"top_p":top_p,
+        "presence_penalty":policy.presence_penalty,"presence_penalty_generated_only":policy.presence_penalty_generated_only,
+        "repetition_penalty":policy.repetition_penalty,"repetition_context":policy.repetition_context
+    },
+        "prompt_token_ids":prompt,"committed_token_ids":observed.tokens,"rows":n,"distribution_path":"actual_verify",
+        "decision_rows":&observed.decision_rows[..n],"baseline_rows":baseline_rows})
 }
 
 fn generation(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) -> Value {
@@ -321,17 +369,31 @@ fn generation(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) -
         let proposed = selected["proposed_tokens"].as_u64().unwrap();
         let accepted = selected["accepted_tokens"].as_u64().unwrap();
         if draft && proposed > accepted {
-            let (target_end, draft_end, draft_rows) = observed.rejected.expect("actual rejection");
-            assert_eq!(target_end, draft_end);
-            rollback = json!({"proposed":proposed,"accepted":accepted,"rejected":proposed-accepted,
-                "target_end":target_end,"draft_end":draft_end,"draft_rows":draft_rows});
+            let rejected_step = observed.rejected_step.expect("actual rejection");
+            let (target_end, draft_end, draft_rows) =
+                observed.settled.expect("final cache positions");
+            // A terminal token in the middle of the last accepted block rolls
+            // back that entire step and drops the proposer. Use a run that
+            // finished with its whole final step committed for the final witness.
+            if target_end == draft_end {
+                let end = observed.prompt.len() + observed.tokens.len();
+                assert!((end - 1..=end).contains(&(target_end as usize)));
+                assert!(observed.tokens.starts_with(&observed.cached_ids));
+                assert_eq!(
+                    observed.cached_ids.len() + observed.prompt.len(),
+                    target_end as usize
+                );
+                rollback = json!({"case":name,"proposed":proposed,"accepted":accepted,"rejected":proposed-accepted,
+                    "target_end":target_end,"draft_end":draft_end,"draft_rows":draft_rows,
+                    "rejected_step":rejected_step,"cached_generated_ids":observed.cached_ids});
+            }
         }
         greedy.push(json!({"case":name,"baseline":baseline,"selected":selected}));
     }
     let sampled = sampled(provider, model, proof, case("short"));
     provider.clear_prefix_cache();
     let req = request(case("image"));
-    let (cold, _) = generate(provider, &req, draft);
+    let (cold, original) = generate(provider, &req, draft);
     let (warm, restored) = generate(provider, &req, draft);
     assert!(warm["prefix_hit_tokens"].as_u64().unwrap() > 0);
     if draft {
@@ -343,44 +405,53 @@ fn generation(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) -
         );
         rollback["restored_target_end"] = json!(restored.restored.0);
         rollback["restored_draft_end"] = json!(restored.restored.1);
+        rollback["restored_draft_rows"] = json!(restored.restored.2);
     }
-    let ids = case("image")
-        .input_ids
-        .iter()
-        .map(|&x| x as i32)
-        .collect::<Vec<_>>();
-    let other = provider
-        .adapter_identity
-        .is_none()
-        .then_some("foreign-adapter");
-    assert_eq!(
-        provider
-            .prefix_cache()
-            .peek_reused_for_adapter(other, &ids, false),
-        0
+    let active = &restored.adapter_key;
+    let other = active.is_none().then(|| {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/glimmer/peft/bf16");
+        core_llm::adapter::canonical_adapter_digest(
+            &core_llm::sha256_file_hex(&dir.join("adapter_config.json")).unwrap(),
+            &core_llm::sha256_file_hex(&dir.join("adapter_model.safetensors")).unwrap(),
+        )
+        .unwrap()
+    });
+    let foreign_hit = provider.prefix_cache().peek_reused_for_adapter(
+        other.as_deref(),
+        &restored.prefix_key,
+        false,
     );
-    // A real request with a different rendered system date must also miss.
-    let (foreign, identity, bound) =
+    assert_eq!(foreign_hit, 0);
+    let foreign_run = || {
         core_llm::template::with_template_clock(1788307200 + 86400, || {
-            let chat = g::Chat::for_request(&req).unwrap();
-            let foreign = chat.encode(&req, &provider.tokenizer).unwrap();
-            let bound = foreign
-                .ids
-                .iter()
-                .zip(&ids)
-                .take_while(|(a, b)| **a == **b as u32)
-                .count();
-            assert!(bound < ids.len());
-            (
-                generate(provider, &req, draft).0,
-                format!("template-date:{}", chat.date()),
-                bound,
-            )
-        });
+            generate(provider, &req, draft)
+        })
+    };
+    let (foreign, changed) = foreign_run();
+    let bound = changed
+        .prefix_key
+        .iter()
+        .zip(&restored.prefix_key)
+        .take_while(|(a, b)| a == b)
+        .count();
+    assert!(bound < changed.prefix_key.len());
+    use sha2::{Digest, Sha256};
+    let mut sha = Sha256::new();
+    for id in &changed.prefix_key {
+        sha.update(id.to_le_bytes());
+    }
+    let identity = format!("sha256:{:x}", sha.finalize());
     provider.clear_prefix_cache();
-    let (fresh, _) = generate(provider, &req, draft);
+    let (foreign_fresh, changed_fresh) = foreign_run();
+    provider.clear_prefix_cache();
+    let (fresh, reset) = generate(provider, &req, draft);
     assert_eq!(fresh["token_ids"], warm["token_ids"]);
-    let prefix = json!({"cold":cold,"warm":warm,"fresh":fresh,"foreign":foreign,"foreign_identity":identity,"foreign_max_hit_tokens":bound});
+    assert_eq!(foreign["token_ids"], foreign_fresh["token_ids"]);
+    let prefix = json!({"case":"image","cold":cold,"warm":warm,"fresh":fresh,"foreign":foreign,"foreign_fresh":foreign_fresh,
+        "cold_key":original.prefix_key,"warm_key":restored.prefix_key,"fresh_key":reset.prefix_key,
+        "foreign_key":changed.prefix_key,"foreign_fresh_key":changed_fresh.prefix_key,
+        "active_adapter_key":active,"foreign_adapter_key":other,"foreign_adapter_hit_tokens":foreign_hit,
+        "foreign_identity":identity,"foreign_max_hit_tokens":bound});
 
     let mut cancel = request(case("short"));
     cancel.speculative = Some(selected(draft));
@@ -394,7 +465,11 @@ fn generation(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) -
     });
     assert!(matches!(result, Err(CoreError::Canceled)));
     let short = request(case("short"));
-    let cancellation = json!({"status":"cancelled","done_events":done,"recovered":generate(provider,&short,draft).0});
+    let recovered = generate(provider, &short, draft).0;
+    provider.clear_prefix_cache();
+    let recovered_fresh = generate(provider, &short, draft).0;
+    assert_eq!(recovered["token_ids"], recovered_fresh["token_ids"]);
+    let cancellation = json!({"status":"cancelled","done_events":done,"recovered":recovered,"recovered_fresh":recovered_fresh});
     let mut refused = short.clone();
     refused.speculative = Some(selected(true));
     if draft {
@@ -403,6 +478,7 @@ fn generation(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) -
     let requested = if draft { "tree" } else { "block_draft" };
     let fallback = match provider.generate(&refused, &mut |_| {}) {
         Err(e @ CoreError::InvalidRequest(_)) | Err(e @ CoreError::Unsupported(_)) => {
+            assert!(e.to_string().contains(requested), "{e}");
             json!({"requested":requested,"actual":"refused","reason":e.to_string()})
         }
         Ok(out) => {
@@ -413,6 +489,10 @@ fn generation(proof: &NativeProof, provider: &LlamaProvider, model: &CausalLm) -
                 .find(|s| s.contains(requested))
                 .unwrap();
             assert_eq!(report.proposer == ProposerKind::BlockDraft, draft);
+            assert!(report.tree_verify.is_none());
+            if draft {
+                assert!(report.proposed_tokens > 0 && report.verify_steps > 0);
+            }
             json!({"requested":requested,"actual":if draft {"linear"}else{"none"},"reason":reason})
         }
         Err(e) => panic!("unexpected fallback: {e}"),
@@ -489,8 +569,16 @@ pub(super) fn run(selection: &str) {
             Some(!vision.is_sequential())
         );
         assert_eq!(
-            provider.adapter_identity.is_some(),
-            proof.adapter_path.is_some()
+            provider.descriptor().capabilities.supports_lora_adapter,
+            proof.adapter_path.is_some(),
+            "loaded adapter capability differs under {layers:?} residency"
+        );
+        assert_eq!(
+            provider
+                .adapter_identity
+                .as_ref()
+                .map(|a| a.adapter_digest.as_str()),
+            proof.request["adapter_digest"].as_str()
         );
         assert_eq!(
             provider.block_draft.is_some(),
@@ -536,7 +624,9 @@ pub(super) fn run(selection: &str) {
             "activation":activation,"layer_residency":label(layers.is_sequential()),"offload_policy":label(vision.is_sequential()),
             "draft_revision":draft.map(|d|&d.tier.artifact().revision),
             "draft_sha256":draft.map(|d|d.weight_sha256.iter().map(|b|format!("{b:02x}")).collect::<String>()),
-            "draft_precision":provider.block_draft.as_ref().map(|b|&b.report.precision),
+            "draft_precision":draft.map(|d|match d.tier {
+                DraftTier::Bf16=>"bf16",DraftTier::Int4=>"int4",DraftTier::Nvfp4=>"nvfp4"
+            }),
             "adapter_digest":adapter.map(|a|&a.adapter_digest),
             "bf16_transfer":adapter.map(|_| if transfer_refusal.is_some(){"refused"}else{"qualified"}),
             "adapter_transfer_refusal":transfer_refusal,

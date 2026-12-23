@@ -7,11 +7,20 @@ use std::{cell::RefCell, collections::BTreeMap};
 pub(crate) struct Capture {
     pub rows: BTreeMap<String, Tensor>,
     pub tokens: Vec<i32>,
-    pub restored: (i32, i32),
+    pub prompt: Vec<i32>,
+    pub prefix_key: Vec<i32>,
+    pub adapter_key: Option<String>,
+    pub draft_forwards: u64,
+    pub projected_tiles: usize,
+    pub restored: (i32, i32, usize),
+    pub settled: Option<(i32, i32, usize)>,
+    pub draft_before: i32,
     pub last_draft: (i32, usize),
-    pub rejected: Option<(i32, i32, usize)>,
+    pub rejected_step: Option<serde_json::Value>,
+    pub cached_ids: Vec<i32>,
     pub sampled: bool,
     pub decisions: Vec<f32>,
+    pub decision_rows: Vec<serde_json::Value>,
     layer: Option<(usize, bool)>,
     pub draft: bool,
     pub peft: bool,
@@ -104,25 +113,70 @@ pub(crate) fn adapter(
     });
 }
 
-/// Actual predictor rows, before the host policy draw, restricted to the
-/// accepted candidates and the bonus/replacement token.
-pub(crate) fn decisions(logits: &Tensor, committed: usize) {
+/// Score the chosen ID on the actual history at this predictor row.
+pub(crate) fn decision(
+    logits: &[f32],
+    token: i32,
+    history: &[i32],
+    prompt_len: usize,
+    sampling: &core_llm::Sampling,
+    source: &str,
+) -> serde_json::Value {
+    let lp = core_llm::training::processed_token_logprob_f64(
+        logits,
+        token.try_into().unwrap(),
+        history,
+        sampling,
+        prompt_len,
+        None,
+    )
+    .unwrap();
+    serde_json::json!({"token_id":token,"history":&history[prompt_len..],"position":history.len()-1,
+        "processed_logprob":lp,"source":source})
+}
+
+/// The actual target decisions before emission. The chosen row predicts
+/// an accepted candidate or the replacement/bonus token.
+pub(crate) fn decisions(
+    logits: &Tensor,
+    committed: &[i32],
+    history: &[i32],
+    position: i32,
+    sampling: &crate::primitives::SamplingParams,
+    source: &str,
+) {
     update(|c| {
-        if c.sampled {
-            let rows = logits
-                .reshape(((), core_llm::glimmer::VOCAB_SIZE))
-                .unwrap()
-                .narrow(0, 0, committed)
-                .unwrap();
-            assert!(rows.device().is_cuda());
-            c.decisions.extend(
-                rows.flatten_all()
-                    .unwrap()
-                    .to_dtype(candle_core::DType::F32)
-                    .unwrap()
-                    .to_vec1::<f32>()
-                    .unwrap(),
-            );
+        if !c.sampled {
+            return;
         }
+        let width = core_llm::glimmer::VOCAB_SIZE;
+        let rows = logits
+            .reshape(((), width))
+            .unwrap()
+            .narrow(0, 0, committed.len())
+            .unwrap();
+        assert!(rows.device().is_cuda());
+        let values = rows
+            .flatten_all()
+            .unwrap()
+            .to_dtype(candle_core::DType::F32)
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        let mut history = history.to_vec();
+        assert!(history.starts_with(&c.prompt));
+        assert_eq!(position as usize, history.len() - 1);
+        for (row, &token) in values.chunks_exact(width).zip(committed) {
+            c.decision_rows.push(decision(
+                row,
+                token,
+                &history,
+                c.prompt.len(),
+                &sampling.to_core(),
+                source,
+            ));
+            history.push(token);
+        }
+        c.decisions.extend(values);
     });
 }

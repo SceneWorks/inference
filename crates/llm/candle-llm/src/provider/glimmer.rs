@@ -61,8 +61,8 @@ impl LlamaProvider {
                 .map_err(|e| CoreError::Load(e.to_string()))?;
             let precision = match verified.plan().tier() {
                 DraftTier::Bf16 => "bf16",
-                DraftTier::Int4 => "int4",
-                DraftTier::Nvfp4 => "nvfp4",
+                DraftTier::Int4 => "int4-w4a16",
+                DraftTier::Nvfp4 => "nvfp4-w4a16",
             };
             Ok(ResidentBlockDraft {
                 glimmer: Some(verified),
@@ -415,7 +415,9 @@ impl LlamaProvider {
         }
         #[cfg(test)]
         if let Some(ctx) = draft.as_ref().and_then(|b| b.context()) {
-            crate::glimmer_witness::update(|c| c.restored = (cache.offset(), ctx.next_position()));
+            crate::glimmer_witness::update(|c| {
+                c.restored = (cache.offset(), ctx.next_position(), ctx.rows())
+            });
         }
         let tower = if prompt.media.is_empty() {
             None
@@ -490,7 +492,8 @@ pub(crate) fn prefill(
             let vis =
                 vision.ok_or_else(|| CoreError::Load("Glimmer missing perception tower".into()))?;
             let features = vis.encode(m)?;
-            if features.dims() != [m.tokens.len(), model.config().hidden_size as usize]
+            if m.tokens.is_empty()
+                || features.dims() != [m.tokens.len(), model.config().hidden_size as usize]
                 || m.tokens.end > ids.len()
             {
                 return Err(CoreError::InvalidRequest(
@@ -510,29 +513,24 @@ pub(crate) fn prefill(
                         .narrow(1, start, len)
                         .map_err(|e| to_core(e.into()))?;
                     let (next_logits, taps) = model
-                        .step_prefill_from_embeds_vision_tapped(
+                        .prefill_tapped_tile(
                             &tile,
                             cache,
-                            None,
                             bd.tap_layers(),
-                            None,
+                            cursor + len == ids.len(),
                         )
                         .map_err(to_core)?;
                     bd.append_glimmer_tile(cursor, &taps).map_err(to_core)?;
                     cursor += len;
-                    logits = Some(next_logits);
+                    logits = next_logits;
                 }
-                (
-                    logits.ok_or_else(|| {
-                        CoreError::InvalidRequest("empty Glimmer media range".into())
-                    })?,
-                    None,
-                )
+                (logits, None)
             } else {
                 cursor = m.tokens.end;
-                model
+                let (logits, h) = model
                     .step_prefill_from_embeds_vision_with_hidden(&embeds, cache, None, want_hidden)
-                    .map_err(to_core)?
+                    .map_err(to_core)?;
+                (Some(logits), h)
             }
         } else {
             let end = planned
@@ -549,21 +547,15 @@ pub(crate) fn prefill(
             }
             if let Some(bd) = draft.as_mut() {
                 let end = end.min(cursor + GLIMMER_BLOCK);
-                let result = model
-                    .forward_step_tapped(
-                        cache,
-                        StepRequest::last(&ids[cursor..end])
-                            .with_hidden(true)
-                            .as_prefill(),
-                        Some((bd.tap_layers(), None)),
-                    )
+                let token_ids = crate::primitives::input_ids(&ids[cursor..end], model.device())
                     .map_err(to_core)?;
-                let taps = result
-                    .hidden
-                    .ok_or_else(|| CoreError::Load("missing Glimmer target taps".into()))?;
+                let tile = model.embed(&token_ids).map_err(to_core)?;
+                let (logits, taps) = model
+                    .prefill_tapped_tile(&tile, cache, bd.tap_layers(), end == ids.len())
+                    .map_err(to_core)?;
                 bd.append_glimmer_tile(cursor, &taps).map_err(to_core)?;
                 cursor = end;
-                (result.logits, None)
+                (logits, None)
             } else {
                 let result = model
                     .forward_step(
@@ -574,10 +566,10 @@ pub(crate) fn prefill(
                     )
                     .map_err(to_core)?;
                 cursor = end;
-                (result.logits, result.hidden)
+                (Some(result.logits), result.hidden)
             }
         };
-        last = Some(logits);
+        last = logits;
         if let Some(h) = h {
             hidden.push(h);
         }

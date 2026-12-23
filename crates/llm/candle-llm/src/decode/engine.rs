@@ -1284,8 +1284,6 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     }
     let first_clock = clock.as_ref().map(|c| c.now());
     let timed = event("first token", 1);
-    #[cfg(test)]
-    crate::glimmer_witness::decisions(&logits, 1);
     let first = match sampler.as_deref_mut() {
         Some(sampler) => {
             let mask = constraint.as_mut().map(|c| c.allowed());
@@ -1299,6 +1297,19 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             constraint.as_deref_mut(),
         )?,
     };
+    #[cfg(test)]
+    crate::glimmer_witness::decisions(
+        &logits,
+        &[first],
+        &history,
+        cache.len() - 1,
+        &config.sampling,
+        if kind == ProposerKind::BlockDraft {
+            "initial_target"
+        } else {
+            "ordinary"
+        },
+    );
     drop(timed);
     record_phase_step(
         &mut stats.phase_timings,
@@ -1795,7 +1806,18 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                 c.rewind(checkpoint);
             }
             #[cfg(test)]
-            crate::glimmer_witness::decisions(&out.logits, committed.len());
+            crate::glimmer_witness::decisions(
+                &out.logits,
+                &committed,
+                &history,
+                base,
+                &config.sampling,
+                if kind == ProposerKind::BlockDraft {
+                    "actual_verify"
+                } else {
+                    "ordinary"
+                },
+            );
             // Drafts past a stop token were never a proposal (the decision dropped them); the cache
             // still holds all `num_drafts + 1` verify positions, so `accepted < num_drafts` below
             // rolls it back to the kept prefix.
@@ -1898,9 +1920,26 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     position + 1,
                 )?;
                 #[cfg(test)]
-                if kind == ProposerKind::BlockDraft && accepted < draft_ids.len() {
+                if kind == ProposerKind::BlockDraft {
                     crate::glimmer_witness::update(|c| {
-                        c.rejected = Some((cache.len(), c.last_draft.0, c.last_draft.1))
+                        let first = c.cached_ids.len();
+                        c.cached_ids.push(cur);
+                        c.cached_ids.extend_from_slice(&draft_ids[..accepted]);
+                        assert_eq!(base, c.draft_before);
+                        assert_eq!(cache.len(), c.last_draft.0);
+                        assert_eq!(
+                            c.last_draft.1,
+                            (cache.len() as usize).min(core_llm::glimmer::SLIDING_WINDOW - 1)
+                        );
+                        assert_eq!(cache.len() as usize, c.prompt.len() + c.cached_ids.len());
+                        if accepted < draft_ids.len() {
+                            c.rejected_step = Some(serde_json::json!({
+                                "target_before":base,"draft_before":c.draft_before,
+                                "target_after":cache.len(),"draft_after":c.last_draft.0,
+                                "proposed":draft_ids.len(),"accepted":accepted,
+                                "committed_ids":&c.cached_ids[first..]
+                            }));
+                        }
                     });
                 }
                 commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(commit_clock));

@@ -775,6 +775,10 @@ impl Proposer for BlockDraftProposer<'_> {
         })?;
         // `position` is `accepted[0]`'s; the rows start at `cur`'s (on a tree step, the accepted
         // branch's rows only).
+        #[cfg(test)]
+        if let Some(ctx) = self.context() {
+            crate::glimmer_witness::update(|c| c.draft_before = ctx.next_position());
+        }
         self.append_from(rows, position - 1)?;
         #[cfg(test)]
         if let Some(ctx) = self.context() {
