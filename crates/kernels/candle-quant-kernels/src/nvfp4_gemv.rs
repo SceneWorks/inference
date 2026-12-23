@@ -47,8 +47,9 @@ pub const NVFP4_GEMV_SRC: KernelSource = KernelSource {
     cc_floor: (8, 0),
 };
 
-/// Largest token-row count (`M`, the product of the activation's leading dims) the GEMV serves.
-/// More rows go to the cuBLASLt W4A4 GEMM, which amortizes its activation quantization.
+/// Largest single-tile token-row count (`M`, the product of the activation's leading dims) the GEMV serves.
+/// The decode heuristic can switch to W4A4 above this limit. Explicit
+/// W4A16 execution tiles larger inputs without changing precision.
 pub const NVFP4_GEMV_MAX_ROWS: usize = 8;
 
 /// The kernel's entry point in [`NVFP4_GEMV_SRC`] (one kernel for every row count).
@@ -201,6 +202,18 @@ pub fn check_nvfp4_gemv(
     weight_shape: (usize, usize),
     weight_device: &candle_core::Device,
 ) -> Result<Nvfp4GemvPlan, Nvfp4GemvRefusal> {
+    let plan = check_w4a16(x, weight_shape, weight_device)?;
+    if plan.rows > NVFP4_GEMV_MAX_ROWS {
+        return Err(Nvfp4GemvRefusal::Rows(plan.rows));
+    }
+    Ok(plan)
+}
+
+fn check_w4a16(
+    x: &Tensor,
+    weight_shape: (usize, usize),
+    weight_device: &candle_core::Device,
+) -> Result<Nvfp4GemvPlan, Nvfp4GemvRefusal> {
     if !x.device().is_cuda() {
         return Err(Nvfp4GemvRefusal::NotCuda);
     }
@@ -216,7 +229,7 @@ pub fn check_nvfp4_gemv(
         return Err(Nvfp4GemvRefusal::Shape { expected_k, got_k });
     }
     let rows = x.elem_count() / got_k.max(1);
-    if rows == 0 || rows > NVFP4_GEMV_MAX_ROWS {
+    if rows == 0 || w4a16_grid(rows, n).is_none() {
         return Err(Nvfp4GemvRefusal::Rows(rows));
     }
     Ok(Nvfp4GemvPlan {
@@ -226,7 +239,33 @@ pub fn check_nvfp4_gemv(
     })
 }
 
+fn w4a16_grid(rows: usize, n: usize) -> Option<[usize; 3]> {
+    if rows == 0 || rows > i32::MAX as usize || !n.is_multiple_of(NVFP4_GEMV_ROWS_PER_BLOCK) {
+        return None;
+    }
+    let tiles = rows.div_ceil(NVFP4_GEMV_MAX_ROWS);
+    let z = tiles.div_ceil(crate::CUDA_GRID_YZ_MAX);
+    let grid = [n / NVFP4_GEMV_ROWS_PER_BLOCK, tiles.div_ceil(z), z];
+    crate::cuda_grid_fits(grid).then_some(grid)
+}
+
 impl Nvfp4Weight {
+    /// Strict W4A16 independent of token count. Each block handles up
+    /// to eight BF16 token rows and writes into the one output allocation.
+    #[cfg(feature = "cuda")]
+    pub fn forward_w4a16(&self, x: &Tensor) -> Result<Tensor, Nvfp4GemvError> {
+        let plan = check_w4a16(x, self.shape(), self.device())?;
+        cuda_impl::launch(self, x, plan)
+    }
+
+    /// Gather validated U32 token IDs, preserving the leading shape.
+    /// Like indexed MoE, the kernel traps a corrupt ID on device before
+    /// dereferencing it, avoiding a host synchronization during decode.
+    #[cfg(feature = "cuda")]
+    pub fn embedding_bf16(&self, ids: &Tensor) -> Result<Tensor, Nvfp4GemvError> {
+        cuda_impl::embedding(self, ids)
+    }
+
     /// `y = x·Wᵀ (+ b)` through the fused decode GEMV: a bf16 activation `[..., in]` with at most
     /// [`NVFP4_GEMV_MAX_ROWS`] rows, unquantized, against the resident packed weight; returns
     /// `[..., out]` bf16. Refuses (typed, before any launch) what [`check_nvfp4_gemv`] refuses.
@@ -280,6 +319,69 @@ mod cuda_impl {
             .clone())
     }
 
+    pub(super) fn embedding(weight: &Nvfp4Weight, ids: &Tensor) -> Result<Tensor, Nvfp4GemvError> {
+        let Device::Cuda(dev) = weight.device() else {
+            return Err(Nvfp4GemvRefusal::NotCuda.into());
+        };
+        let count = ids.elem_count();
+        let (rows, k) = weight.shape();
+        if !ids.device().same_device(weight.device())
+            || ids.dtype() != DType::U32
+            || !crate::cuda_grid_fits([count, 1, 1])
+            || weight.bias().is_some()
+        {
+            return Err(candle_core::Error::Msg(
+                "invalid NVFP4 embedding IDs, shape or device".into(),
+            )
+            .into());
+        }
+        let func = NVFP4_GEMV_SRC
+            .compiled(dev)?
+            .function("nvfp4_embedding_bf16")?;
+        let staged = weight.staged();
+        let mut shape = ids.dims().to_vec();
+        shape.push(k);
+        let ids = ids.contiguous()?;
+        let (storage, layout) = ids.storage_and_layout();
+        let Storage::Cuda(buffer) = &*storage else {
+            return Err(Nvfp4GemvRefusal::NotCuda.into());
+        };
+        let start = layout.start_offset();
+        let indices = buffer.as_cuda_slice::<u32>()?.slice(start..start + count);
+        let mut output = unsafe { dev.alloc::<half::bf16>(count * k) }?;
+        let cfg = LaunchConfig {
+            grid_dim: (count as u32, 1, 1),
+            block_dim: (NVFP4_GEMV_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let (rows, k, cp, gs) = (
+            rows as u32,
+            k as u32,
+            staged.shape_padded().1 as u32,
+            staged.global_scale(),
+        );
+        unsafe {
+            dev.cuda_stream()
+                .launch_builder(&func)
+                .arg(staged.packed_slice())
+                .arg(staged.scales_slice())
+                .arg(&indices)
+                .arg(&mut output)
+                .arg(&rows)
+                .arg(&k)
+                .arg(&cp)
+                .arg(&gs)
+                .launch(cfg)
+        }
+        .map_err(drv)?;
+        Ok(Tensor::from_storage(
+            Storage::Cuda(CudaStorage::wrap_cuda_slice(output, dev.clone())),
+            Shape::from(shape),
+            BackpropOp::none(),
+            false,
+        ))
+    }
+
     pub(super) fn launch(
         weight: &Nvfp4Weight,
         x: &Tensor,
@@ -308,8 +410,9 @@ mod cuda_impl {
 
         let mut y = unsafe { dev.alloc::<half::bf16>(plan.rows * plan.n) }?;
         // `Nvfp4Weight::quantize` refuses N % 16 != 0, so the 16-row tiles cover N exactly.
+        let [gx, gy, gz] = w4a16_grid(plan.rows, plan.n).expect("validated W4A16 grid");
         let cfg = LaunchConfig {
-            grid_dim: ((plan.n / NVFP4_GEMV_ROWS_PER_BLOCK) as u32, 1, 1),
+            grid_dim: (gx as u32, gy as u32, gz as u32),
             block_dim: (NVFP4_GEMV_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -361,6 +464,19 @@ mod cuda_impl {
 mod tests {
     use super::*;
     use candle_core::Device;
+
+    #[test]
+    fn modelopt_w4a16_tiles_all_token_regimes() {
+        for rows in [1, 8, 9, 17, 154, 2048, 4097, 524280, 524281, 1_048_576] {
+            let [x, y, z] = w4a16_grid(rows, 202048).unwrap();
+            assert_eq!(x * 16, 202048);
+            assert!(crate::cuda_grid_fits([x, y, z]));
+            assert!(y * z * 8 >= rows && (y - 1) * z * 8 < rows);
+        }
+        assert!(w4a16_grid(0, 256).is_none());
+        assert!(w4a16_grid(1, 17).is_none());
+        assert!(w4a16_grid(i32::MAX as usize + 1, 16).is_none());
+    }
 
     #[test]
     fn checks_declare_their_constraints_on_any_lane() {

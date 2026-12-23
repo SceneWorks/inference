@@ -171,6 +171,7 @@ mod tests {
             "flux3_fp8_rowwise_quantize_f32",
             "flux3_fp8_rowwise_epilogue",
             "flux3_nvfp4_static_pack_f32",
+            "modelopt_nvfp4_static_pack_f32",
         ] {
             assert!(
                 FLUX3_QUANT_SRC
@@ -178,6 +179,41 @@ mod tests {
                     .contains(&format!("__global__ void {entry}(")),
                 "{entry}"
             );
+        }
+    }
+
+    #[test]
+    fn modelopt_static_activation_midpoints_and_scale_order() {
+        use crate::cublaslt::modelopt_static_reciprocal;
+        // Powers of two isolate rounding boundaries from the hardware
+        // rcp.approx.ftz error. vLLM db427dc2 packs even K in the low nibble.
+        let input = 2f32.powi(-32);
+        let inv = modelopt_static_reciprocal(input, 0.25).unwrap();
+        assert_eq!(inv, 2f32.powi(32));
+        let sf = |max: f32| crate::e4m3_from_f32(inv * (max * 6f32.recip()));
+        assert_eq!(sf(0.), 0);
+        assert_eq!(sf(input * 6. * 1.0625), 0x38);
+        assert_eq!(sf(input * 6. * 1.1875), 0x3a);
+        assert_eq!(sf(input * 6. / 1024.), 0);
+        assert_eq!(sf(input * 6. * 512.), 0x7e);
+        let factor = (crate::e4m3_to_f32(sf(input * 6.)) * inv.recip()).recip();
+        for (magnitude, even) in [
+            (0.25, 0),
+            (0.75, 2),
+            (1.25, 2),
+            (1.75, 4),
+            (2.5, 4),
+            (3.5, 6),
+            (5., 6),
+            (6., 7),
+        ] {
+            let x = magnitude * input * factor;
+            assert_eq!(e2m1_code(x), even);
+            assert_eq!(e2m1_code(-x), even | 8);
+        }
+        for invalid in [0., -1., f32::NAN, f32::INFINITY, f32::from_bits(1)] {
+            assert!(modelopt_static_reciprocal(invalid, 1.).is_err());
+            assert!(modelopt_static_reciprocal(1., invalid).is_err());
         }
     }
 

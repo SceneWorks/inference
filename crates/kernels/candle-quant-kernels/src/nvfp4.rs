@@ -211,6 +211,39 @@ pub struct Nvfp4Tensor {
     pub global_scale: f32,
 }
 
+/// Streaming ModelOpt imports preserve complete 128-row scale atoms.
+/// Even at K=19968 the largest source code tile is under 10 MiB.
+pub fn modelopt_tiles(rows: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    const TILE: usize = 8 * SF_ATOM_ROWS;
+    (0..rows)
+        .step_by(TILE)
+        .map(move |start| start..start.saturating_add(TILE).min(rows))
+}
+
+/// Import ModelOpt's linear [N,K/32] E8M0 bytes. Despite the publisher
+/// name weight_scale_inv these are already the dequantization scales.
+pub fn modelopt_mxfp8_scales(scales: &[u8], stored: [usize; 2]) -> Result<Vec<u8>> {
+    let [rows, cols] = stored;
+    if stored.contains(&0)
+        || !stored.iter().all(|n| n.is_multiple_of(32))
+        || rows
+            .checked_mul(cols)
+            .is_none_or(|size| size > i32::MAX as usize)
+        || scales.len() != rows * (cols / 32)
+        || scales.contains(&255)
+    {
+        candle_core::bail!("invalid ModelOpt MXFP8 scale grid {stored:?}");
+    }
+    let [sr, sc] = gen_core::mxfp8_scale_shape(stored);
+    let mut out = vec![127; sr * sc];
+    for (r, line) in scales.chunks_exact(cols / 32).enumerate() {
+        for (block, &value) in line.iter().enumerate() {
+            out[gen_core::mxfp8_swizzled_scale_index(stored, r, block)] = value;
+        }
+    }
+    Ok(out)
+}
+
 impl Nvfp4Tensor {
     /// A contiguous **row slice** of this container, without dequantizing anything (sc-21547).
     ///
