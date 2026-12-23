@@ -392,20 +392,25 @@ fn glimmer_cuda_device(provider: &LlamaProvider) -> Result<serde_json::Value, St
     )
 }
 
-// The CUDA load estimate is mode-independent; global KV is allocated and priced per request.
 fn estimate_glimmer(anchor: &glimmer_memory::Anchor) -> Result<serde_json::Value, String> {
-    estimate(&anchor.spec)
+    LlamaProvider::glimmer_load_memory_estimate(&anchor.spec, anchor.mode, cfg!(feature = "cuda"))
+        .map(estimate_json)
+        .map_err(|e| e.to_string())
 }
 
 fn estimate(spec: &LoadSpec) -> Result<serde_json::Value, String> {
-    let e = LlamaProvider::load_memory_estimate(spec, cfg!(feature = "cuda"))
-        .map_err(|e| e.to_string())?;
-    Ok(json!({
+    LlamaProvider::load_memory_estimate(spec, cfg!(feature = "cuda"))
+        .map(estimate_json)
+        .map_err(|e| e.to_string())
+}
+
+fn estimate_json(e: candle_llm::LoadMemoryEstimate) -> serde_json::Value {
+    json!({
         "payload_bytes": e.payload_bytes,
         "host_required_bytes": e.host_required_bytes,
         "device_required_bytes": e.device_required_bytes,
         "prefix_cache_bytes": e.prefix_cache_bytes,
-    }))
+    })
 }
 
 fn run(

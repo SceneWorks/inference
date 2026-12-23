@@ -7,6 +7,49 @@ use crate::models::llama::GLIMMER_BLOCK;
 use core_llm::glimmer as g;
 use g::draft::{DraftPlan, DraftTier};
 
+/// Check release admission and draft geometry using only metadata, before
+/// validating adapter weights, opening a device or pricing a checkpoint.
+pub(super) fn preflight(
+    spec: &LoadSpec,
+    raw: &Value,
+    requested: Option<GlimmerMode>,
+) -> CoreResult<(GlimmerPackage, GlimmerMode, Option<LoadMemoryEstimate>)> {
+    let package = GlimmerPackage::parse(raw)?;
+    let mode = crate::models::glimmer_source::qualified_mode(spec, package, requested)?;
+    let draft = spec
+        .draft_source
+        .as_deref()
+        .or(spec.block_draft_source.as_deref())
+        .map(|path| draft_estimate(spec, Path::new(path), raw, true))
+        .transpose()?;
+    Ok((package, mode, draft))
+}
+
+/// Public estimates price the requested combination. The loader admits the
+/// target and optional draft separately so it can report a capacity refusal.
+pub(super) fn requested_estimate(
+    mut target: LoadMemoryEstimate,
+    draft: Option<LoadMemoryEstimate>,
+) -> CoreResult<LoadMemoryEstimate> {
+    let Some(draft) = draft else {
+        return Ok(target);
+    };
+    let add = |a: u64, b| {
+        a.checked_add(b)
+            .ok_or_else(|| CoreError::Load("Glimmer combined load size overflow".into()))
+    };
+    target.host_required_bytes = add(target.host_required_bytes, draft.host_required_bytes)?;
+    let (Some(device), Some(extra)) = (target.device_required_bytes, draft.device_required_bytes)
+    else {
+        return Err(CoreError::Load("missing Glimmer CUDA load estimate".into()));
+    };
+    target.device_required_bytes = Some(add(device, extra)?);
+    target.payload_bytes = add(target.payload_bytes, draft.payload_bytes)?;
+    target.source_bytes = add(target.source_bytes, draft.source_bytes)?;
+    // DFlash2 is eager and shares the target's prefix cache budget.
+    Ok(target)
+}
+
 pub(super) fn draft_estimate(
     spec: &LoadSpec,
     path: &Path,
@@ -22,18 +65,13 @@ pub(super) fn draft_estimate(
             "Glimmer requires one original DFlash2 draft on CUDA without requantization or a shadow head".into()
         ));
     }
-    let dir = if path.is_file() && path.file_name().is_some_and(|n| n == "model.safetensors") {
-        path.parent().unwrap_or(Path::new("."))
-    } else {
-        path
-    };
-    let raw = read_json(dir, "config.json")
-        .ok_or_else(|| CoreError::Load("Glimmer draft missing config.json".into()))?;
-    let backend = core_llm::DecodeBackend::CandleCuda;
     let variant = GlimmerPackage::parse(target)?.variant();
-    let tier = DraftTier::for_target(variant, backend)?;
-    let plan = DraftPlan::new(variant, backend, tier, &raw)?;
-    let device = crate::models::BlockDraft::glimmer_load_bytes(&plan)
+    let plan = g::draft::probe_draft(variant, core_llm::DecodeBackend::CandleCuda, path)?;
+    draft_price(&plan)
+}
+
+fn draft_price(plan: &DraftPlan) -> CoreResult<LoadMemoryEstimate> {
+    let device = crate::models::BlockDraft::glimmer_load_bytes(plan)
         .ok_or_else(|| CoreError::Load("Glimmer draft memory overflow".into()))?;
     Ok(LoadMemoryEstimate {
         payload_bytes: plan.payload_bytes(),
@@ -49,33 +87,37 @@ pub(super) fn draft_estimate(
 }
 
 impl LlamaProvider {
-    pub(super) fn attach_glimmer_draft(&mut self, spec: &LoadSpec, path: &Path, dedicated: bool) {
+    pub(super) fn attach_glimmer_draft(
+        &mut self,
+        spec: &LoadSpec,
+        path: &Path,
+        dedicated: bool,
+    ) -> CoreResult<()> {
         let source = path.to_string_lossy().into_owned();
-        let outcome = (|| -> CoreResult<ResidentBlockDraft> {
-            let base = self
-                .glimmer_base()
-                .ok_or_else(|| CoreError::Load("missing sealed Glimmer source".into()))?;
-            let verified =
-                g::draft::verify_draft(spec, base, core_llm::DecodeBackend::CandleCuda, path)?;
-            let model = crate::models::BlockDraft::load_glimmer(&verified, self.model.device())
-                .map_err(|e| CoreError::Load(e.to_string()))?;
-            let precision = match verified.plan().tier() {
-                DraftTier::Bf16 => "bf16",
-                DraftTier::Int4 => "int4-w4a16",
-                DraftTier::Nvfp4 => "nvfp4-w4a16",
-            };
-            Ok(ResidentBlockDraft {
-                glimmer: Some(verified),
-                model,
-                shadow_head: None,
-                report: core_llm::DecodeDraft {
-                    source: source.clone(),
-                    format: "dflash2".into(),
-                    precision: precision.into(),
-                },
-            })
-        })();
-        self.record_block_draft(source, dedicated, outcome.map_err(|e| e.to_string()));
+        let base = self
+            .glimmer_base()
+            .ok_or_else(|| CoreError::Load("missing sealed Glimmer source".into()))?;
+        let verified =
+            g::draft::verify_draft(spec, base, core_llm::DecodeBackend::CandleCuda, path)?;
+        let model = crate::models::BlockDraft::load_glimmer(&verified, self.model.device())
+            .map_err(|e| CoreError::Load(e.to_string()))?;
+        let precision = match verified.plan().tier() {
+            DraftTier::Bf16 => "bf16",
+            DraftTier::Int4 => "int4-w4a16",
+            DraftTier::Nvfp4 => "nvfp4-w4a16",
+        };
+        let draft = ResidentBlockDraft {
+            glimmer: Some(verified),
+            model,
+            shadow_head: None,
+            report: core_llm::DecodeDraft {
+                source: source.clone(),
+                format: "dflash2".into(),
+                precision: precision.into(),
+            },
+        };
+        self.record_block_draft(source, dedicated, Ok(draft));
+        Ok(())
     }
 }
 

@@ -89,6 +89,30 @@ pub(crate) fn check_device(mode: Mode, device: &Device) -> CoreResult<()> {
     )))
 }
 
+/// Both the weightless router and the mapped reader must agree on the
+/// exact native mode and optional components. Never infer another recipe
+/// from the availability of a release row.
+pub(crate) fn qualified_mode(
+    spec: &LoadSpec,
+    package: Package,
+    requested: Option<Mode>,
+) -> CoreResult<Mode> {
+    let backend = DecodeBackend::CandleCuda;
+    let mode = package.select(backend, requested)?;
+    if spec.quantize.is_some() || spec.projector_source.is_some() {
+        return Err(CoreError::Unsupported(
+            "Glimmer requires its original CUDA checkpoint without repacking".into(),
+        ));
+    }
+    core_llm::glimmer::qualification::require(
+        backend,
+        mode,
+        spec.draft_source.is_some() || spec.block_draft_source.is_some(),
+        spec.adapter.is_some(),
+    )?;
+    Ok(mode)
+}
+
 impl Source {
     /// A hardware-free estimate validates the same map without importing any
     /// model tensor. Executing a load additionally resolves the actual device.
@@ -100,8 +124,8 @@ impl Source {
         device: Option<&Device>,
     ) -> CoreResult<Option<Arc<Self>>> {
         let package = Package::parse(raw)?;
-        let mode = package.select(DecodeBackend::CandleCuda, requested)?;
-        if !cuda || spec.quantize.is_some() || spec.projector_source.is_some() {
+        let mode = qualified_mode(spec, package, requested)?;
+        if !cuda {
             return Err(CoreError::Unsupported(
                 "Glimmer requires its original CUDA checkpoint without repacking".into(),
             ));
