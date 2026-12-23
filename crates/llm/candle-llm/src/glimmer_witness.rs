@@ -7,6 +7,8 @@ use std::{cell::RefCell, collections::BTreeMap};
 pub(crate) struct Capture {
     pub rows: BTreeMap<String, Tensor>,
     pub tokens: Vec<i32>,
+    /// Ordered (expanded prompt, generated IDs) for the embedded Glimmer wave.
+    pub batch: Vec<(Vec<i32>, Vec<i32>)>,
     pub prompt: Vec<i32>,
     pub prefix_key: Vec<i32>,
     pub adapter_key: Option<String>,
