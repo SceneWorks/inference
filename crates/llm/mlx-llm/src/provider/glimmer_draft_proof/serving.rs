@@ -151,7 +151,11 @@ fn block(provider: &LlamaProvider) -> Speculative {
     };
     Speculative::proposer(SpeculativeProposer::BlockDraft, depth)
 }
-fn run(provider: &LlamaProvider, req: &TextLlmRequest, verify: bool) -> (Value, Events) {
+fn observe(
+    provider: &LlamaProvider,
+    req: &TextLlmRequest,
+    verify: bool,
+) -> (TextLlmOutput, Events, usize, u64) {
     assert!(EVENTS
         .replace(Some(Events {
             verify: verify.then(Vec::new),
@@ -190,6 +194,16 @@ fn run(provider: &LlamaProvider, req: &TextLlmRequest, verify: bool) -> (Value, 
             .adapter_identity()
             .map(|a| a.adapter_digest.as_str())
     );
+    let done = events
+        .iter()
+        .filter(|e| matches!(e, CoreEvent::Done { .. }))
+        .count();
+    (out, observed, done, elapsed)
+}
+
+fn run(provider: &LlamaProvider, req: &TextLlmRequest, verify: bool) -> (Value, Events) {
+    let (out, observed, done, elapsed) = observe(provider, req, verify);
+    let report = out.decode.as_ref().unwrap();
     let requested_depth = match req.speculative {
         Some(Speculative::Proposer {
             proposer: SpeculativeProposer::BlockDraft,
@@ -226,7 +240,7 @@ fn run(provider: &LlamaProvider, req: &TextLlmRequest, verify: bool) -> (Value, 
     assert_eq!(effective_verify, "linear");
     assert!(report.speculative_demoted_at.is_none());
     let result = json!({"prompt_token_ids":observed.prompt,"adapter_digest":observed.adapter,"token_ids":observed.tokens,"text":out.text,"finish_reason":out.finish_reason,
-        "done_events":events.iter().filter(|e|matches!(e,CoreEvent::Done{..})).count(),
+        "done_events":done,
         "prompt_tokens":out.usage.prompt_tokens,"generated_tokens":out.usage.generated_tokens,
         "target_forwards":report.target_forwards,"elapsed_ns":elapsed,"proposer":report.proposer.label(),
         "requested_depth":requested_depth,"effective_depth":report.draft_tokens,"demoted_at":report.speculative_demoted_at,
@@ -457,6 +471,35 @@ fn prefix(
     )
 }
 
+/// An unavailable explicit proposer resolves to plain decoding with the
+/// shared reason. This path is exclusive to the negative control.
+fn plain_reason<'a>(
+    report: &'a core_llm::DecodeReport,
+    off: &core_llm::DecodeReport,
+    reason: &str,
+) -> Option<&'a str> {
+    if report.proposer != ProposerKind::None
+        || report.draft.is_some()
+        || report.draft_tokens.is_some()
+        || report.proposed_tokens != 0
+        || report.accepted_tokens != 0
+        || report.replay_forwards != 0
+        // MLX counts each plain target token step as one verify pass.
+        || report.verify_steps != off.verify_steps
+        || report.target_forwards != off.target_forwards
+        || report.tree_verify.is_some()
+        || report.speculative_demoted_at.is_some()
+        || report.target_forwards == 0
+    {
+        return None;
+    }
+    report
+        .fallbacks
+        .iter()
+        .find(|s| s.as_str() == reason)
+        .map(String::as_str)
+}
+
 fn fallback(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) -> Value {
     let mut req = request(&proof.reference, "short");
     req.speculative = Some(block(provider));
@@ -471,10 +514,40 @@ fn fallback(provider: &LlamaProvider, proof: &NativeProof, mode: Speculative) ->
             .unwrap();
         json!({"requested":"tree","actual":"linear","reason":reason})
     } else {
-        let reason = provider
-            .generate(&req, &mut |_| panic!("unavailable draft emitted tokens"))
-            .unwrap_err();
-        json!({"requested":"block_draft","actual":"refused","reason":reason.to_string()})
+        assert!(provider.block_draft.is_none());
+        let expected = core_llm::resolve_speculative(
+            req.speculative_mode(),
+            &provider.descriptor.capabilities,
+        );
+        assert_eq!(expected.plan, SpeculativePlan::Off);
+        let mut off = req.clone();
+        off.speculative = Some(Speculative::Off);
+        provider.clear_prefix_cache();
+        let (plain, baseline, plain_done, _) = observe(provider, &off, false);
+        provider.clear_prefix_cache();
+        let (out, actual, done, _) = observe(provider, &req, false);
+        assert_eq!((plain_done, done), (1, 1));
+        assert_eq!(plain.finish_reason, Some(CoreFinish::Stop));
+        assert_eq!(out.finish_reason, plain.finish_reason);
+        assert_eq!(out.text, plain.text);
+        assert_eq!(out.assistant_messages, plain.assistant_messages);
+        assert_eq!(actual.prompt, baseline.prompt);
+        assert_eq!(actual.key, baseline.key);
+        assert_eq!(actual.adapter, baseline.adapter);
+        assert_eq!(actual.tokens, baseline.tokens);
+        assert_eq!((baseline.draft_forwards, actual.draft_forwards), (0, 0));
+        let report = out.decode.as_ref().unwrap();
+        let baseline_report = plain.decode.unwrap();
+        assert_eq!(baseline_report.proposer, ProposerKind::None);
+        assert_eq!(baseline_report.prefix_hit_tokens, 0);
+        assert_eq!(report.prefix_hit_tokens, 0);
+        let reason = plain_reason(
+            report,
+            &baseline_report,
+            expected.fallback.as_deref().unwrap(),
+        )
+        .expect("missing attributed plain block_draft fallback");
+        json!({"requested":"block_draft","actual":report.proposer.label(),"reason":reason})
     }
 }
 
@@ -597,4 +670,43 @@ fn glimmer_rejected_step_witness_records_anchor_and_only_accepted_rows() {
         json!({"target_before":2,"draft_before":2,"target_after":4,"draft_after":4,
         "accepted":1,"proposed":3,"committed_ids":[33,44]})
     );
+}
+
+#[test]
+fn glimmer_explicit_absent_draft_requires_plain_report_and_shared_reason() {
+    let capabilities = provider_descriptor().capabilities;
+    let expected = core_llm::resolve_speculative(
+        Speculative::proposer(SpeculativeProposer::BlockDraft, 3),
+        &capabilities,
+    );
+    assert_eq!(expected.plan, SpeculativePlan::Off);
+    let reason = expected.fallback.unwrap();
+    assert!(reason.contains("block_draft"));
+    let off = core_llm::DecodeReport {
+        target_forwards: 3,
+        prefill_forwards: 1,
+        verify_steps: 2,
+        ..Default::default()
+    };
+    let mut report = off.clone();
+    assert!(plain_reason(&report, &off, &reason).is_none());
+    report.fallbacks.push(format!("unexpected {reason}"));
+    assert!(plain_reason(&report, &off, &reason).is_none());
+    report.fallbacks.push(reason.clone());
+    assert_eq!(plain_reason(&report, &off, &reason), Some(reason.as_str()));
+    let reject = |update: fn(&mut core_llm::DecodeReport)| {
+        let mut invalid = report.clone();
+        update(&mut invalid);
+        assert!(plain_reason(&invalid, &off, &reason).is_none());
+    };
+    reject(|r| r.proposer = ProposerKind::BlockDraft);
+    reject(|r| r.draft_tokens = Some(3));
+    reject(|r| r.draft = Some(Default::default()));
+    reject(|r| r.proposed_tokens = 1);
+    reject(|r| r.accepted_tokens = 1);
+    reject(|r| r.verify_steps = 1);
+    reject(|r| r.replay_forwards = 1);
+    reject(|r| r.tree_verify = Some(Default::default()));
+    reject(|r| r.speculative_demoted_at = Some(0));
+    reject(|r| r.target_forwards = 0);
 }
