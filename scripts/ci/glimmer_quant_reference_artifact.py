@@ -260,10 +260,10 @@ def verify_directory(root, source, run_id, attempt, bf16_root, *, consumer=None)
     # consumers carry this reader in their separately sealed source plans.
     if consumer is not None:
         from scripts.ci import glimmer_quant_history as history
-        if source == history.SOURCE:
+        if source in history.HISTORY:
             coordinate = dict(source_sha=source, run_id=run_id, run_attempt=attempt)
             files = history.verify_ancestry(coordinate, request["build"], request["mode"], consumer, files)
-            if file_digest(root / "receipt.json") != history.RUNS[request["build"], request["mode"]][1]:
+            if file_digest(root / "receipt.json") != history.HISTORY[source][request["build"], request["mode"]][1]:
                 raise ValueError("wrong historical quantized reference receipt")
     ref = request["bf16_reference"]
     bf16_sha = bf16_artifact.verify_directory(bf16_root, ref["source_sha"], ref["run_id"], ref["run_attempt"])
@@ -339,6 +339,9 @@ def fetch(ref, root, bf16_root, build, mode, native_sha):
             or not re.fullmatch("[0-9a-f]{64}", ref["artifact_sha256"])):
         raise ValueError("quantized reference requires exact run, source and artifact coordinates")
     source, aid = ref["source_sha"], ref["artifact_id"]
+    from scripts.ci import glimmer_quant_history as history
+    if source == history.MLX_SOURCE and (aid, ref["artifact_sha256"]) != history.MLX_ARCHIVE:
+        raise ValueError("wrong MLX v2 reference archive")
     run_id, attempt = ref["run_id"], ref["run_attempt"]
     subprocess.run(["git", "merge-base", "--is-ancestor", source, native_sha], cwd=fmt.ROOT, check=True)
     actual = bf16_artifact.api(f"runs/{run_id}/attempts/{attempt}")

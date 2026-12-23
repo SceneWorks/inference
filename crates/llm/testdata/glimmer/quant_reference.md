@@ -50,7 +50,7 @@ does not depend on vLLM extensions, FlashInfer, or model-repository Python.
 | `int4` | 2,772 tensors; 16,019,885,056 data bytes | `w4a8-q4kv`, `w4a8-bf16kv`, `w4a16-q4kv`, `w4a16-bf16kv` |
 | `nvfp4` | 2,778 tensors; 17,401,086,400 data bytes | `mixed-bf16kv`, `mixed-nvfp4kv` |
 | `mlx_q8` | 2,872 tensors; 33,564,436,480 data bytes | `native-bf16kv` |
-| `candle_q8` | 1,436 tensors, 46,594,820,096 data bytes | `native-bf16kv` |
+| `candle_q8` | 1,436 tensors, 46,594,820,096 data bytes | `w8a16-bf16kv` |
 
 The producer refuses absent Q8 manifest rows. Both Q8 builds must be the exact
 separately published source-derived conversion of official BF16
@@ -65,14 +65,12 @@ projections. All 1,332 other tensors, including attention, MLP down projections,
 vision and both vocabulary matrices, retain their original BF16 bytes.
 MLX affine Q8 keeps low-byte-first U32 words,
 BF16 group-32 scale and bias, and weight-only activations. Candle Q8_0 uses
-the 34-byte group-32 signed-code/FP16-scale blocks. Its normal CUDA QMatMul
-contract is Q8_1 activation quantization for MMQ/MMVQ: the FP32 `amax/127`
-divisor determines half-away-from-zero codes before the FP16 scale is stored.
-The reference implements the mathematically equivalent FP32 sum with those
-actual two stored scales, and then narrows to the consuming dtype. Embeddings
-gather only requested rows at the stored precision. A forced dense
-QMatMul fallback is a different arithmetic route and earns no evidence from
-this mode. The native proof must identify the actual selected route. Both
+34-byte blocks of 32 signed codes with an FP16 scale. For the 104 stored
+projections, W8A16 widens the original BF16 input exactly and multiplies
+each signed code by its stored scale in FP32. The FP32 dot product rounds
+once to BF16 on output. The shadow keeps its input and output in FP32.
+Both paths disable TF32. Embeddings gather only the requested rows.
+The native proof must identify the actual selected weight-only path. Both
 Q8 formats preserve the single rounding after the BF16-origin vision bias
 epilogue.
 
@@ -80,10 +78,14 @@ Candle v1 failed the frozen window NLL gate in run `51236005542`. Both v1
 and v2 (run `51250592626`) failed the image and video projection gates. The
 Candle v3 and MLX v1 builds passed the standalone gates but missed the
 adapted BF16 hidden-state limits at layer 49 in runs `51265182218` and
-`51265179425`, respectively. Both replacement Q8 builds require fresh
-base, draft and adapter references at the unchanged limits. Consumers may
-replay the six pinned INT4 and NVFP4 references from `a4e510aa2` only for
-the same QAD builds. They check both complete source closures,
+`51265179425`, respectively. Candle v4 with Q8_1 activations missed the
+window NLL limit in run `51293077939`. The weight-only diagnostic
+`51303321093` passed the base and adapted checks with the same weights.
+Only fresh ordinary base, draft and adapter references for
+`w8a16-bf16kv` can qualify the new Candle mode.
+Consumers may replay the six pinned INT4 and NVFP4 references from
+`a4e510aa2` and the unchanged MLX v2 base and draft runs `51293074369`
+and `51296599131` after verifying both complete source closures,
 the original receipt and all raw rows. Fresh producers verify their own source.
 
 INT4 preserves low-even and high-odd nibbles, per-256 FP16 fractional offset
@@ -184,7 +186,7 @@ from the fixed vectors in `glimmer_quant_reference_formats.py`. They check
 fractional/affine/signed grids, ties-even dynamic INT8, fractional global Q4,
 E2M1 decoding and E4M3 scale values, static W4A4 calibrated reciprocal,
 raw E8M0 dynamic and weight scales, unit-global NVFP4 KV, little-endian MLX
-Q8 and Q8_0/Q8_1 arithmetic. Their independent equation projection witnesses
+Q8 and weight-only Q8_0 arithmetic. Their independent equation projection witnesses
 cover M=1,8,9,1025 (tail after 1,024) with exact small synthetic outputs.
 The native device proof consumes these fixtures and checks the actual kernel
 outputs/code bytes, supported hardware/selected cuBLASLt algorithm, packed

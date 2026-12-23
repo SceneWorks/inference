@@ -76,12 +76,6 @@ def e2m1_codes(value):
     return result | (torch.signbit(value).to(torch.uint8) << 3)
 
 
-def round_away(value):
-    magnitude = value.abs()
-    truncated = magnitude.floor()
-    return torch.sign(value) * (truncated + ((magnitude - truncated) >= .5).float())
-
-
 def per_token_int8(x):
     xf = x.float()
     scales = (xf.abs().amax(-1, keepdim=True) / 127).clamp_min(MIN_SCALE).half()
@@ -133,21 +127,6 @@ def mxfp8_input(x):
 def mxfp8_dequant(x):
     codes, scale = mxfp8_input(x)
     return torch.ldexp(e4m3(codes), scale.to(torch.int32) - 127).reshape(x.shape)
-
-
-def q8_1_input(x):
-    rows = x.float().reshape(-1, 32)
-    amax = rows.abs().amax(-1, keepdim=True)
-    scale = amax / 127
-    # CUDA quantize_q8_1 uses the unrounded FP32 d for codes, then stores
-    # d as FP16 for the integer-dot epilogue (different from INT4's recipe).
-    q = torch.where(amax > 0, round_away(rows / scale), 0.).clamp(-127, 127).to(torch.int8)
-    return q, scale.half()
-
-
-def q8_1_dequant(x):
-    codes, scales = q8_1_input(x)
-    return (codes.float() * scales.float()).reshape(x.shape)
 
 
 def checked_tensor(name, tensor, dtype, shape, build):
@@ -232,6 +211,8 @@ def checkpoint(snapshot, model, base, source_sha):
 class QuantReference(Reference):
     def __init__(self, cfg, weights, dtype, build, mode, scalars):
         super().__init__(cfg, weights, dtype)
+        if build == "candle_q8" and mode != "w8a16-bf16kv":
+            raise ValueError("Candle Q8 requires explicit weight-only execution")
         self.build, self.mode, self.scalars = build, mode, scalars
         self.formats = cfg.get("quantization_config", {}).get("quantized_layers", {})
         self.dense = fmt.expand("bf16")
@@ -306,7 +287,10 @@ class QuantReference(Reference):
             else:
                 flat = mxfp8_dequant(flat)
         elif self.build == "candle_q8":
-            flat = q8_1_dequant(flat)
+            # Keep the exactly widened BF16 input (or FP32 shadow). The
+            # decoded FP16-scale times signed-code product stays in FP32.
+            if bias or stored.dtype != torch.uint8 or value.dtype != self.dtype:
+                raise ValueError("invalid weight-only Candle Q8 projection")
         shape = (*value.shape[:-1], n)
         output = torch.empty((flat.shape[0], n), device=DEVICE, dtype=self.dtype)
         for first in range(0, n, ROW_TILE):
@@ -504,15 +488,13 @@ def operator_witnesses(build):
             w = w.repeat(16)
             x = torch.zeros_like(w)
             x[2] = 1.
-        elif name == "ggml_q8_0":
-            w = tensor(f["codes"], torch.int8).float() * f["stored_fp16_scale"]
+        elif name == "ggml_q8_0_w8a16":
+            scale = tensor([f["stored_fp16_scale"]], torch.float16).float()
+            w = tensor(f["codes"], torch.int8).float() * scale
             same(w, f["values"])
             w = w.repeat(4)
-            x = q8_1_dequant(tensor([127.] * 8 + [0.] * 24))
-        elif name == "ggml_q8_1_activation":
-            q, scale = q8_1_input(tensor(f["input"]))
-            same(q, f["codes"])
-            same(scale, [f["stored_fp16_scale"]])
+            x = tensor(f["input"], torch.bfloat16).float()
+            same(x, f["input"])
         else:
             raise ValueError(f"unimplemented format witness {name}")
         observed = dict(name=name, fixture=f)

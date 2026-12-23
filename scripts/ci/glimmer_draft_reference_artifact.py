@@ -155,6 +155,8 @@ def verify_directory(root, source, run_id, attempt, request):
     if sum((root / name).stat().st_size for name in names) > MAX_BYTES:
         raise ValueError("draft reference exceeds bounded archive size")
     receipt = read_json(root / "receipt.json")
+    if source == ctrl.replay.MLX_SOURCE and file_digest(root / "receipt.json") != ctrl.replay.MLX_RECEIPT:
+        raise ValueError("wrong historical MLX v2 draft receipt")
     device = read_json(root / "device.json")
     expected = dict(source_sha=source, run_id=run_id, run_attempt=attempt, request=request,
                     reference_files=files, caller_route=dict(workflow=ctrl.CALLER_WORKFLOW, profile=ctrl.SELECTION,
@@ -189,6 +191,8 @@ def fetch(ref, root, native_sha, backend, build, mode, tier):
             or not isinstance(ref["artifact_sha256"], str) or not re.fullmatch("[0-9a-f]{64}", ref["artifact_sha256"])):
         raise ValueError("draft reference requires exact run, attempt, source and archive coordinates")
     source, run_id, attempt, aid = (ref[k] for k in ("source_sha", "run_id", "run_attempt", "artifact_id"))
+    if source == ctrl.replay.MLX_SOURCE and (aid, ref["artifact_sha256"]) != ctrl.replay.MLX_ARCHIVE:
+        raise ValueError("wrong historical MLX v2 draft archive")
     ctrl.repository_identity(native_sha)
     subprocess.run(["git", "merge-base", "--is-ancestor", source, native_sha], cwd=fmt.ROOT, check=True)
     actual = bf16_artifact.api(f"runs/{run_id}/attempts/{attempt}")
