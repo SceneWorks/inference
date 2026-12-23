@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -41,6 +42,45 @@ class GlimmerReference(unittest.TestCase):
                            source_sha="a"*40, download_missing=True)
             with self.assertRaises(ValueError):
                 controller.plan("candle-cuda", {**request, **change}, "a"*40)
+
+    def test_reuse_checks_guard_and_controller_changes_between_git_revisions(self):
+        # Isolate the Git ancestry check. Keep the checkpoint constant and
+        # first show that a backend-only edit still permits reuse.
+        with tempfile.TemporaryDirectory() as directory, patch.object(artifact, "ROOT", Path(directory)), \
+                patch.object(controller, "pinned_build", return_value={}), \
+                patch.object(controller, "closure", return_value=({}, {})):
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                    cwd=root, text=True,
+                ).strip()
+
+            def revision(path, *parents):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("{}", encoding="utf-8")
+                git("add", path)
+                return git("commit-tree", git("write-tree"), *parents, "-m", "fixture")
+
+            git("init", "-q", "-b", "fixture")
+            guarded = ["scripts/media_campaign_windows.py", "scripts/release/veda_cuda_guard.py",
+                       "scripts/ci/glimmer_reference_artifact.py", "scripts/ci/model_inference_proofs.py"]
+            for path in guarded:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text("# original", encoding="utf-8")
+            git("add", *guarded)
+            source = revision(controller.MODEL_FILES)
+            native = revision("backend.rs", "-p", source)
+            artifact.verify_ancestry(source, native)
+            for path in guarded:
+                with self.subTest(path=path):
+                    git("read-tree", native)
+                    changed = revision(path, "-p", native)
+                    with self.assertRaises(subprocess.CalledProcessError) as result:
+                        artifact.verify_ancestry(source, changed)
+                    self.assertEqual(result.exception.returncode, 1)
+                    self.assertIn("diff", result.exception.cmd)
 
     def test_opaque_archive_rejects_an_extra_path_even_with_matching_digest(self):
         content = io.BytesIO()

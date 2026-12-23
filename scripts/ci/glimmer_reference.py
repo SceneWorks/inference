@@ -27,8 +27,11 @@ SCRIPT = "scripts/ci/glimmer_reference_model.py"
 DATA = "crates/llm/testdata/glimmer/"
 MODEL_FILES = "release/glimmer-official-manifest.json"
 CLOSURE = [
-    SCRIPT, ".github/workflows/model-inference-proofs.yml", "scripts/ci/glimmer_reference.py", "scripts/ci/sensenova_loop_assets.py",
-    "scripts/ci/model_proof_resources.py", "scripts/media_campaign_supervisor.py",
+    SCRIPT, ".github/workflows/model-inference-proofs.yml", "scripts/ci/glimmer_reference.py",
+    "scripts/ci/glimmer_reference_artifact.py", "scripts/ci/model_inference_proofs.py",
+    "scripts/ci/sensenova_loop_assets.py", "scripts/ci/model_proof_resources.py",
+    "scripts/media_campaign_supervisor.py", "scripts/media_campaign_windows.py",
+    "scripts/release/veda_cuda_guard.py",
     "scripts/release/ensure_model_snapshot.py", "scripts/release/verify_model_snapshot.py",
     ".github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt",
     "scripts/ci/real-weights/candle-llm/install-reviewed-cpython-3-12.cmd",
