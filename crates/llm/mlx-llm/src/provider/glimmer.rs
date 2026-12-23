@@ -67,6 +67,8 @@ enum Encoder {
 pub(super) struct Runtime {
     encoder: Encoder,
     layer_bytes: u64,
+    #[cfg(test)]
+    pub(super) staged_loads: std::cell::Cell<usize>,
     pub(super) source: Option<Base>,
     pub(super) visual_ids: [i32; 2],
 }
@@ -96,6 +98,8 @@ impl Runtime {
         Ok(Box::new(Self {
             encoder,
             layer_bytes: crate::load_memory::glimmer_decoder_layer_bytes(config),
+            #[cfg(test)]
+            staged_loads: Default::default(),
             source: Some(base),
             visual_ids: [g::IMAGE_TOKEN_ID as i32, g::VIDEO_TOKEN_ID as i32],
         }))
@@ -106,6 +110,7 @@ impl Runtime {
         Self {
             encoder: Encoder::Resident(Box::new(tower)),
             layer_bytes: 0,
+            staged_loads: Default::default(),
             source: None,
             visual_ids: [254, 255],
         }
@@ -114,6 +119,10 @@ impl Runtime {
     /// Charged once per forward, including when all live lanes share a stack.
     pub(super) fn stack_bytes(&self, model: &CausalLm) -> u64 {
         stack_bytes(self.layer_bytes, model.stream_window_size())
+    }
+
+    pub(super) fn encoder_resident(&self) -> bool {
+        matches!(self.encoder, Encoder::Resident(_))
     }
 
     /// Staged decoder layers and the on-demand tower use only the sealed
@@ -202,6 +211,8 @@ impl Runtime {
                 staged = Tower::load(&weights, *config)?;
                 self.check_source()
                     .map_err(|e| crate::Error::Msg(e.to_string()))?;
+                #[cfg(test)]
+                self.staged_loads.set(self.staged_loads.get() + 1);
                 Some(&staged)
             }
         };
@@ -370,6 +381,22 @@ pub(super) fn request_bytes(
 }
 
 #[cfg(test)]
+pub(super) fn proof_geometry() -> LlmMemoryGeometry {
+    LlmMemoryGeometry {
+        query_heads: g::NUM_HEADS as u64,
+        kv_heads: g::KV_HEADS as u64,
+        head_dim: g::HEAD_DIM as u64,
+        layers: g::NUM_LAYERS as u64,
+        element_bytes: 2,
+        score_element_bytes: EAGER_SCORE_ELEMENT_BYTES,
+        hidden_size: g::HIDDEN_SIZE as u64,
+        intermediate_size: g::INTERMEDIATE_SIZE as u64,
+        vocab_size: g::VOCAB_SIZE as u64,
+        recurrent_bytes: 0,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -484,18 +511,7 @@ mod tests {
             Some((13 * 16384 + 39 * 2048) * 1024)
         );
         assert_eq!(kv_bytes(&cfg, u64::MAX, 2), None);
-        let geometry = LlmMemoryGeometry {
-            query_heads: 32,
-            kv_heads: 2,
-            head_dim: 128,
-            layers: 52,
-            element_bytes: 2,
-            score_element_bytes: EAGER_SCORE_ELEMENT_BYTES,
-            hidden_size: 6656,
-            intermediate_size: 19968,
-            vocab_size: 202048,
-            recurrent_bytes: 0,
-        };
+        let geometry = super::proof_geometry();
         let request = request_bytes(&cfg, 16384, 64, geometry, 0, 0).unwrap();
         assert!(request > kv_bytes(&cfg, 16448, 2).unwrap());
         let layer = crate::load_memory::glimmer_decoder_layer_bytes(contract);
