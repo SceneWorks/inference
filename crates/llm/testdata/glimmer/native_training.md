@@ -25,8 +25,8 @@ template for the request.
 ```
 
 Use `gpu0` or `gpu1` for `candle-cuda`. Use `mlx-nax` or
-`mlx-nax-cv-validation` for `mlx`. Each dispatch selects one of the following
-three modes. Each requires the exact, independently verified
+`mlx-nax-cv-validation` for `mlx`. A qualification dispatch selects one of the
+following three modes. Each requires the exact, independently verified
 [training reference](training_oracle.md). The checker requires unchanged
 producer files, caller selection and BF16 model identity. The native process
 runs only its registered ignored test under the physical device lease.
@@ -47,18 +47,26 @@ runs only its registered ignored test under the physical device lease.
   require `gpu0`. Both backends require adapter serving. The procedure
   accepts no saved grant, imported group, or user-selected command.
 
-For a nonqualifying CUDA comparison only, set `mode` to `rms-diagnostic`,
-`policy` to `gpu1` and use the exact original training reference
+For a nonqualifying comparison, set `mode` to `rms-diagnostic` and use
+the exact original training reference
 [51250600832/1](https://github.com/SceneWorks/inference/actions/runs/51250600832)
-pinned in `scripts/ci/glimmer_training_rms.py`. The ignored numerical test
-compares ordinary and vector RMS on each real activation, then compares
-both reciprocal-square-root derivatives on each actual cotangent. It runs
-the vector forward with the original backward first. If cotangents differ,
-it releases the trainer and repeats with the saved-scale derivative. Both
-passes must produce identical forward logits. The same grants, device lease,
-limits and independent comparator apply. The receiver publishes only
-`diagnostic.json` with `accepted=false`, counts, digests and the 145 row
-ratios for each pass. No tensors or prompts leave the host.
+pinned in `scripts/ci/glimmer_training_rms.py`. Use `gpu1` for CUDA or
+`mlx-nax-cv-validation-bf16-512-v1` for MLX. The ignored numerical test
+compares the current implementation and the reference reduction on the
+same native activations and cotangents. It first uses the reference forward
+with the current backward. If cotangents differ, it releases the trainer
+and repeats with the saved-scale derivative. Both passes must produce
+identical forward logits. The receiver publishes only `diagnostic.json`
+with `accepted=false`, counts, digests and 145 row ratios for each pass.
+No tensors or prompts leave the host.
+
+MLX records changed BF16 outputs and input derivatives separately for
+the 32-lane block and head reductions and the 64- and 512-lane predictor
+reductions (15 supervised rows and one GRPO row). The controller charges
+3 GiB of extra workspace for up to six sites of 32 FP32 arrays at
+512 by 6,656, including reduction and allocation slack. It adds the full
+previous pass release allowance. Both passes share the same 56 GiB child
+cap, 8 GiB reserve, Metal lease and independent oracle.
 
 For the fixed 512-token `numerical` and `supervised` jobs only, select
 `mlx-nax-bf16-512-v1` or `mlx-nax-cv-validation-bf16-512-v1` to use the

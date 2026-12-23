@@ -406,7 +406,7 @@ class NativeTrainingTests(unittest.TestCase):
             doc = ctrl.plan(dict(request, training_reference=rms.REFERENCE), source)
         self.assertEqual(doc['policy'], ctrl.POLICIES['gpu1'])
         self.assertIsNone(doc['draw'])
-        self.assertTrue(set(rms.SOURCES) <= doc['native_files'].keys())
+        self.assertTrue(set(rms.SOURCES['candle-cuda']) <= doc['native_files'].keys())
         self.assertEqual(doc['proof']['fqn'], ctrl.PROOFS['candle-cuda'][1]+'::native_glimmer_training')
         for change in (dict(policy='gpu0'), dict(backend='mlx', policy='mlx-nax'),
                        dict(training_reference=dict(rms.REFERENCE, run_attempt=2)),
@@ -414,6 +414,83 @@ class NativeTrainingTests(unittest.TestCase):
                        dict(devworks_sha=source), dict(mode='diagnostic')):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ctrl.exact_request(request | change, source)
+
+    def test_mlx_rms_only_accepts_bounded_cv_policy_and_original_oracle(self):
+        rms = ctrl.rms
+        policy = 'mlx-nax-cv-validation-bf16-512-v1'
+        source = ctrl.bridge.git(ctrl.ROOT, 'rev-parse', 'HEAD')
+        request = dict(self.request, backend='mlx', mode=rms.MODE, policy=policy,
+                       training_reference=rms.REFERENCE, source_sha=source)
+        self.assertEqual(ctrl.exact_request(request, source), ctrl.POLICIES[policy])
+        for other in ctrl.POLICIES.keys() - {policy}:
+            with self.subTest(other=other), self.assertRaises(ValueError):
+                ctrl.exact_request(dict(request, policy=other), source)
+        for change in (dict(training_reference=self.ref), dict(backend='candle-cuda'),
+                       dict(training_reference=dict(rms.REFERENCE, artifact_id=1)),
+                       dict(devworks_sha=source, runtime_sha=source)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ctrl.exact_request(request | change, source)
+        with patch.object(ctrl.native, 'repository_identity', return_value=dict(revision=source)), \
+             patch.object(rms, 'REFERENCE', dict(rms.REFERENCE, source_sha=source)):
+            doc = ctrl.plan(dict(request, training_reference=rms.REFERENCE), source)
+            normal = ctrl.plan(dict(request, mode='numerical', training_reference=rms.REFERENCE), source)
+        for key in ('proof', 'runner', 'policy', 'reference_files', 'staged_model', 'draw'):
+            self.assertEqual(doc[key], normal[key])
+        self.assertIn('cv-validation', doc['runner'])
+        self.assertEqual(doc['policy']['childFootprintCapBytes'], 56 << 30)
+        self.assertEqual(doc['policy']['hostFreeReserveBytes'], 8 << 30)
+        self.assertTrue(set(rms.SOURCES['mlx']) <= doc['native_files'].keys())
+        self.assertNotIn(rms.SCRIPT, normal['native_files'])
+        self.assertNotIn('mlx_rms_estimate', normal)
+        estimate = doc['mlx_512_estimate']
+        self.assertEqual(estimate, normal['mlx_512_estimate'])
+        cost = doc['mlx_rms_estimate']
+        self.assertEqual(cost['activation_bytes'], 2_617_245_696)
+        self.assertEqual(cost['workspace_bytes'], 3 << 30)
+        peak = estimate['training_bytes'] + estimate['post_drop_allowance_bytes'] + (3 << 30)
+        self.assertEqual(cost['estimated_peak_bytes'], peak)
+        self.assertLessEqual(peak, doc['policy']['childFootprintCapBytes'])
+        with self.assertRaises(ValueError):
+            rms.mlx_estimate(estimate, dict(doc['policy'], childFootprintCapBytes=peak-1))
+        with self.assertRaises(ValueError):
+            rms.mlx_estimate(dict(estimate, max_seq_len=1024), doc['policy'])
+        self.assertFalse(set(rms.SOURCES['candle-cuda'][1:]) & doc['native_files'].keys())
+
+    def test_mlx_rms_requires_exact_hidden_head_and_both_tail_geometries(self):
+        out = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (out/'vector').mkdir()
+        def verify(*arms):
+            (out/'controls.json').write_text(json.dumps(arms))
+            return ctrl.rms.controls(out, 'mlx')
+        def counts(rows, backward):
+            return dict(rows=rows, outputs_changed=4, backward_rows=backward, cotangents_changed=0)
+        arm = dict(saved=False, hidden32=counts(69198,68224), head32=counts(579904,579904),
+                   hidden64=counts(15,15), hidden512=counts(1,1))
+        self.assertEqual(list(verify(arm)), ['vector'])
+        with self.assertRaises(ValueError):
+            ctrl.rms.controls(out, 'candle-cuda')
+        # A single 6656-wide input row can have several changed elements.
+        arm['hidden512']['cotangents_changed'] = 7
+        with self.assertRaises(ValueError):
+            verify(arm)
+        (out/'saved').mkdir()
+        second = deepcopy(dict(arm, saved=True))
+        second['head32']['cotangents_changed'] = 15
+        self.assertEqual(list(verify(arm, second)), ['vector', 'saved'])
+        for key in ('hidden32', 'head32', 'hidden64', 'hidden512'):
+            with self.subTest(site=key), self.assertRaises(ValueError):
+                verify({k:v for k,v in arm.items() if k != key}, second)
+            for bad in (dict(rows=0), dict(scales_changed=0), dict(backward_rows=True),
+                        dict(outputs_changed=5), dict(cotangents_changed=-1)):
+                with self.subTest(site=key, bad=bad), self.assertRaises(ValueError):
+                    verify(arm, second | {key: second[key] | bad})
+        for key, limit in (('hidden512', 6656), ('hidden64', 15*6656), ('head32', 579904*128)):
+            for field in ('outputs_changed','cotangents_changed'):
+                with self.assertRaises(ValueError):
+                    verify(arm | {key: arm[key] | {field: limit + 1}}, second)
+        arm['hidden512']['cotangents_changed'] = 0
+        with self.assertRaises(ValueError):
+            verify(arm, second)
 
     def test_rms_arms_must_use_matching_inputs_and_respond_to_real_vjp_differences(self):
         rms = ctrl.rms
@@ -423,7 +500,7 @@ class NativeTrainingTests(unittest.TestCase):
             arm = dict(saved=False, head=row.copy(), hidden=row.copy())
             def check(*items):
                 (out/'controls.json').write_text(json.dumps(items))
-                return rms.controls(out)
+                return rms.controls(out, 'candle-cuda')
             (out/'vector').mkdir()
             self.assertEqual(list(check(arm)), ['vector'])
             arm['head']['cotangents_changed'] = 11
@@ -462,15 +539,18 @@ class NativeTrainingTests(unittest.TestCase):
         def project(*args, **kwargs):
             self.assertEqual(kwargs, dict(include_ratios=True))
             return dict(matrix_rows=145, ratios=[[0,0,1,1,1]]*145, failed_rows=[])
-        def replay():
-            return rms.result(out, context, ref, rms.RECEIPT, project)
+        def replay(backend='candle-cuda'):
+            request = dict(mode=rms.MODE, backend=backend)
+            with patch.object(ctrl, 'matrix_failures', project):
+                return ctrl.child_result(dict(request=request), out, context, ref, rms.RECEIPT)
         with patch.object(a,'WIDTH',4), patch.object(a,'verify_directory',return_value=rms.RECEIPT), \
              patch.object(a,'checked_result',side_effect=compare) as checked, \
              patch.object(rms,'controls',return_value=dict(vector={},saved={})), \
              patch.object(a,'decode',side_effect=lambda b: dict.fromkeys(
                  ('sft.logits','grpo.base','grpo.logits'),memoryview(b))):
-            self.assertIs(replay()['accepted'], False)
-            self.assertEqual(checked.call_count, 2)
+            for backend in ('candle-cuda', 'mlx'):
+                self.assertIs(replay(backend)['accepted'], False)
+            self.assertEqual(checked.call_count, 4)
             prepare('saved', b'bcde')
             with self.assertRaisesRegex(ValueError, 'forward logits'):
                 replay()

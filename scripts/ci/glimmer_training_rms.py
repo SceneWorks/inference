@@ -1,4 +1,4 @@
-"""Manual CUDA training RMS experiment. No result is a qualification."""
+"""Manual CUDA and MLX training RMS experiments. No result is a qualification."""
 import json
 import math
 from pathlib import Path
@@ -7,17 +7,38 @@ import re
 from scripts.ci import glimmer_training_artifact as artifact, model_inference_proofs as native
 
 MODE = 'rms-diagnostic'
+POLICIES = {'candle-cuda': 'gpu1', 'mlx': 'mlx-nax-cv-validation-bf16-512-v1'}
 SCHEMA = 'glimmer-training-rms-diagnostic-v1'
 REFERENCE = dict(source_sha='bdac9ad52ce2cbd41e899c333a10598292b0b593', gpu=1,
                  run_id=51250600832, run_attempt=1, artifact_id=17630019384,
                  artifact_sha256='6fd428c29733986cc32c982802352daca27dd4ea1b3d5b48d4c23238f419f3f4')
 RECEIPT = '17325e2222e1f8ee082b6d7ab72365e41422606297e6b419e821daae7dacb553'
-SOURCES = ['scripts/ci/glimmer_training_rms.py',
-           *('crates/kernels/candle-quant-kernels/src/'+path for path in
-             ('glimmer_rms.cu', 'glimmer_rms.rs', 'glimmer_rms_diagnostic.cu')),
-           *('crates/llm/candle-llm/src/models/llama/'+path for path in
-             ('glimmer_rms.rs', 'glimmer_rms/diagnostic.rs', 'glimmer_training.rs',
-              'glimmer_training/graph.rs', 'glimmer_training/objective.rs'))]
+SCRIPT = 'scripts/ci/glimmer_training_rms.py'
+SOURCES = {
+    'candle-cuda': [
+        SCRIPT,
+        *('crates/kernels/candle-quant-kernels/src/'+path for path in
+          ('glimmer_rms.cu', 'glimmer_rms.rs', 'glimmer_rms_diagnostic.cu')),
+        *('crates/llm/candle-llm/src/models/llama/'+path for path in
+          ('glimmer_rms.rs', 'glimmer_rms/diagnostic.rs', 'glimmer_training.rs',
+           'glimmer_training/graph.rs', 'glimmer_training/objective.rs'))],
+    'mlx': [
+        SCRIPT, 'crates/layers/mlx-layers/src/strict_training.rs', 'crates/layers/mlx-layers/src/norm.rs',
+        'crates/layers/mlx-layers/src/strict_training/diagnostic_rms.rs',
+        'crates/llm/mlx-llm/src/models/llama.rs', 'crates/llm/mlx-llm/src/models/qwen35/training.rs'],
+}
+
+
+def mlx_estimate(short, policy):
+    # Six RMS sites in a single recomputed layer. Price 32 additional live
+    # FP32 arrays per site at the widest shape, plus reductions and alignment.
+    # The second pass also pays the entire first pass post-drop allowance.
+    workspace = 3 << 30
+    activation = 6 * 32 * short['max_seq_len'] * 6656 * 4
+    peak = short['training_bytes'] + short['post_drop_allowance_bytes'] + workspace
+    if activation > workspace or peak > policy['childFootprintCapBytes']:
+        raise ValueError('MLX RMS workspace exceeds the bounded training policy')
+    return dict(activation_bytes=activation, workspace_bytes=workspace, estimated_peak_bytes=peak)
 
 
 def read(path: Path, root, cap):
@@ -27,24 +48,54 @@ def read(path: Path, root, cap):
     return path.read_bytes()
 
 
-def controls(out):
+# The original 169-token SFT and 159-token GRPO history each backpropagate
+# through four sandwich norms plus 32 query and two key heads per layer. The
+# SFT probe makes two embedding passes. The positive-KL GRPO probe makes four
+# (reference and adapted logits, then the same pair in the loss).
+BLOCK_ROWS = 52 * (169 + 159)
+MLX_ROWS = {
+    # (width, actual comparison rows, rows with cotangents)
+    'hidden32': (6656, 4 * BLOCK_ROWS + 2 * 169 + 4 * 159, 4 * BLOCK_ROWS),
+    'head32': (128, 34 * BLOCK_ROWS, 34 * BLOCK_ROWS),
+    'hidden64': (6656, 15, 15),
+    'hidden512': (6656, 1, 1),
+}
+
+
+def valid_counts(backend, site, row):
+    fields = {'rows', 'outputs_changed', 'backward_rows', 'cotangents_changed'}
+    if backend == 'candle-cuda':
+        fields.add('scales_changed')
+    if not isinstance(row, dict) or row.keys() != fields or any(type(value) is not int for value in row.values()):
+        return False
+    if backend == 'mlx':
+        # The fused MLX op exposes BF16 outputs and input derivatives.
+        # Compare elements in those two tensors.
+        width, rows, backward = MLX_ROWS[site]
+        return (row['rows'] == rows and row['backward_rows'] == backward
+                and 0 <= row['outputs_changed'] <= width * rows
+                and 0 <= row['cotangents_changed'] <= width * backward)
+    width = 6656 if site == 'hidden' else 128
+    return (52 <= row['backward_rows'] <= row['rows'] <= 64 << 20
+            and 0 <= row['scales_changed'] <= row['rows']
+            and 0 <= row['outputs_changed'] <= width * row['scales_changed']
+            and 0 <= row['cotangents_changed'] <= row['backward_rows'])
+
+
+def controls(out, backend):
     arms = artifact.document(read(out / 'controls.json', out, 4096))
-    if not isinstance(arms, list) or len(arms) not in (1, 2):
+    if backend not in POLICIES or not isinstance(arms, list) or len(arms) not in (1, 2):
         raise ValueError('missing RMS control')
+    sites = set(MLX_ROWS) if backend == 'mlx' else {'hidden', 'head'}
     for index, arm in enumerate(arms):
-        if set(arm) != {'saved', 'hidden', 'head'} or arm['saved'] is not bool(index):
+        if not isinstance(arm, dict) or set(arm) != {'saved', *sites} or arm['saved'] is not bool(index):
             raise ValueError('unexpected RMS arm')
-        for width, columns in (('hidden', 6656), ('head', 128)):
-            row = arm[width]
-            if (set(row) != {'rows', 'scales_changed', 'outputs_changed', 'backward_rows', 'cotangents_changed'}
-                    or any(type(value) is not int for value in row.values())
-                    or not 52 <= row['backward_rows'] <= row['rows'] <= 64 << 20
-                    or not 0 <= row['scales_changed'] <= row['rows']
-                    or not 0 <= row['outputs_changed'] <= columns * row['scales_changed']
-                    or not 0 <= row['cotangents_changed'] <= row['backward_rows']
-                    or any(row[k] != arms[0][width][k] for k in ('rows', 'scales_changed', 'outputs_changed', 'backward_rows'))):
+        for site in sites:
+            row = arm[site]
+            if (not valid_counts(backend, site, row)
+                    or any(row[k] != arms[0][site][k] for k in row.keys() - {'cotangents_changed'})):
                 raise ValueError('incomplete or divergent RMS controls')
-    changed = any(arms[0][width]['cotangents_changed'] for width in ('hidden', 'head'))
+    changed = any(arms[0][site]['cotangents_changed'] for site in sites)
     names = ['vector', 'saved'] if changed else ['vector']
     if len(arms) != len(names) or {p.name for p in out.iterdir()} != {'controls.json', *names}:
         raise ValueError('saved arm required if and only if the actual cotangent changed')
@@ -71,7 +122,7 @@ def ratios(metrics):
     return [round(x/limit, 8) for x, limit in zip(observed, limits, strict=True)]
 
 
-def result(out, context, reference, expected, matrix_failures):
+def result(out, context, reference, expected, matrix_failures, backend):
     if expected != RECEIPT or context.get('rms_diagnostic') is not True:
         raise ValueError('wrong RMS oracle or child context')
     ref = REFERENCE
@@ -80,7 +131,7 @@ def result(out, context, reference, expected, matrix_failures):
             or artifact.sha((reference / 'manifest.json').read_bytes()) != context['manifest']):
         raise ValueError('RMS training reference changed')
     arms = {}
-    for name, counts in controls(out).items():
+    for name, counts in controls(out, backend).items():
         directory = out / name
         native.unlinked_path(directory, out)
         if {p.name for p in directory.iterdir()} != {'receipt.json', 'native.f32le'}:
