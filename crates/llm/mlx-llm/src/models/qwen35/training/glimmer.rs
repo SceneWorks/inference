@@ -1,5 +1,7 @@
 //! Frozen Glimmer BF16 text training on the native MLX checkpointing runtime.
-//! Admission is metadata-only. Execution is confined to the explicit proof build.
+//! Metadata-only admission precedes native allocation. The public entry
+//! requires the official backend qualification; the ignored proof exercises
+//! this same implementation before the release records that qualification.
 use super::*;
 use core_llm::adapter::glimmer::Projection as Target;
 use core_llm::glimmer as g;
@@ -119,9 +121,339 @@ pub fn estimate_training_memory(
     })
 }
 
-#[cfg(feature = "model-inference-proof")]
-pub mod qualification {
-    #[cfg(test)]
+fn public_error(error: QwenTrainingError, job: &NativeTrainingJobSpec) -> core_llm::Error {
+    match error {
+        QwenTrainingError::Contract(error) => error.into(),
+        QwenTrainingError::Backend(error) => crate::error::to_core(error),
+        QwenTrainingError::InsufficientMemory {
+            required_bytes,
+            effective_budget_bytes,
+            ..
+        } => core_llm::Error::RequestResourceExhausted(core_llm::RequestResourceExhausted {
+            prompt_tokens: job.max_seq_len,
+            max_new_tokens: 0,
+            max_context_tokens: job.max_seq_len,
+            required_bytes,
+            available_bytes: effective_budget_bytes,
+        }),
+        QwenTrainingError::Unsupported { reason }
+        | QwenTrainingError::NonBf16BaseRefused { reason } => core_llm::Error::Unsupported(reason),
+        other => core_llm::Error::InvalidRequest(other.to_string()),
+    }
+}
+
+fn current_capacity(caller_ceiling: u64) -> core_llm::Result<u64> {
+    if !cfg!(target_os = "macos") {
+        return Err(core_llm::Error::Unsupported(
+            "Glimmer MLX training requires Metal".into(),
+        ));
+    }
+    let device = mlx_rs::Stream::task_local_or_default()
+        .get_device()
+        .and_then(|device| device.get_type())
+        .map_err(core_llm::Error::backend)?;
+    if !matches!(device, mlx_rs::DeviceType::Gpu) {
+        return Err(core_llm::Error::Unsupported(
+            "Glimmer MLX training requires Metal".into(),
+        ));
+    }
+    let ceiling = core_llm::operational_memory_override()?
+        .map_or(caller_ceiling, |cap| caller_ceiling.min(cap));
+    let available =
+        core_llm::effective_memory_budget(core_llm::available_host_memory_bytes(), Some(ceiling))?;
+    // The guarded training controller prices two original shard mappings
+    // and process headroom separately from the native tensor estimate. Use
+    // the same allowance for a normal caller's physical memory ceiling.
+    let overhead = core_llm::adapter::glimmer::Variant::Bf16
+        .largest_weight_shard_bytes()?
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(4 << 30))
+        .ok_or_else(|| {
+            core_llm::Error::InvalidRequest("Glimmer training mapping estimate overflow".into())
+        })?;
+    Ok(usable_capacity(
+        available,
+        overhead,
+        mlx_rs::memory::get_memory_limit() as u64,
+        mlx_rs::memory::get_active_memory() as u64,
+    ))
+}
+
+// Both shared objective runners use the same paired publication boundary.
+// The final cancellation check occurs before the optimizer mutation. Once
+// the update is prepared, complete both writes without polling cancellation.
+pub(super) fn publish_pair<P, R>(
+    peft_dir: &Path,
+    resume_dir: &Path,
+    write_peft: impl FnOnce() -> Result<P, QwenTrainingError>,
+    write_resume: impl FnOnce(&P) -> Result<R, QwenTrainingError>,
+) -> Result<(P, R), QwenTrainingError> {
+    core_llm::training::ensure_new_checkpoint_dirs(peft_dir, resume_dir)?;
+    let peft = write_peft()?;
+    let resume = write_resume(&peft)?;
+    Ok((peft, resume))
+}
+
+fn preflight_supervised_outputs(
+    job: &NativeTrainingJobSpec,
+    options: &core_llm::training::SupervisedJobOptions,
+) -> Result<(), QwenTrainingError> {
+    use core_llm::training::{
+        checkpoint_artifact_dirs, ensure_new_checkpoint_dirs, read_and_validate_resume,
+        validate_supervised_resume_invariants, verify_resume_peft_binding,
+    };
+    let prior = if let Some(source) = &options.resume_from {
+        let resume = read_and_validate_resume(&source.resume_dir, job)?;
+        verify_resume_peft_binding(&source.peft_dir, &resume)?;
+        validate_supervised_resume_invariants(&resume, job)?;
+        resume.state.step
+    } else {
+        0
+    };
+    let cadence = options.checkpoint_every_steps;
+    if cadence > 0 {
+        let first = (prior / cadence + 1)
+            .checked_mul(cadence)
+            .unwrap_or(job.max_steps);
+        for step in (first..job.max_steps).step_by(cadence as usize) {
+            options.cancel.check("Glimmer checkpoint destinations")?;
+            let (peft, resume) = checkpoint_artifact_dirs(
+                &options.peft_output_dir,
+                &options.resume_output_dir,
+                step,
+                job.max_steps,
+            )?;
+            ensure_new_checkpoint_dirs(&peft, &resume)?;
+            // Intermediate siblings must also stay disjoint from the final
+            // pair (e.g. a caller's final resume named peft.step-000001).
+            for path in [&peft, &resume] {
+                for final_dir in [&options.peft_output_dir, &options.resume_output_dir] {
+                    core_llm::training::ensure_disjoint_artifact_dirs(path, final_dir)?;
+                }
+            }
+        }
+    }
+    options.cancel.check("Glimmer checkpoint destinations")?;
+    ensure_new_checkpoint_dirs(&options.peft_output_dir, &options.resume_output_dir)?;
+    Ok(())
+}
+
+fn usable_capacity(host: u64, outer_reserve: u64, allocator_limit: u64, active: u64) -> u64 {
+    host.saturating_sub(outer_reserve)
+        .min(allocator_limit.saturating_sub(active))
+}
+
+/// Authorized supervised BF16 Glimmer training on the current Metal device.
+/// Missing native qualification fails before source reads or native allocation.
+pub fn supervised_job(
+    dir: &Path,
+    job: &NativeTrainingJobSpec,
+    dataset: &core_llm::training::SupervisedDatasetBundle,
+    authority: &core_llm::training::TrustedRolloutPermissionAuthority,
+    options: &core_llm::training::SupervisedJobOptions,
+    available_bytes: u64,
+) -> core_llm::Result<core_llm::training::SupervisedJobReport> {
+    core_llm::glimmer::qualification::require_training(core_llm::DecodeBackend::Mlx)?;
+    options.validate()?;
+    job.validate()?;
+    options.cancel.check("Glimmer training admission")?;
+    let available = current_capacity(available_bytes)?;
+    qualification::supervised_job(dir, job, dataset, authority, options, available)
+        .map_err(|error| public_error(error, job))
+}
+
+/// Obtain a bounded group of fresh authorized rollouts with no trainer
+/// allocated. Commit at most one update, release all training resources, and
+/// return the exact next resume and serving-adapter pair to the caller.
+pub fn grpo_update(
+    dir: &Path,
+    job: &NativeTrainingJobSpec,
+    options: &core_llm::training::GrpoJobOptions,
+    available_bytes: u64,
+    max_groups: u32,
+    next_group: impl FnMut(
+        &core_llm::training::PolicyIdentity,
+        &mut core_llm::training::TrainingRngCursor,
+        u32,
+    )
+        -> core_llm::Result<Option<core_llm::training::RolloutInterchangeBundle>>,
+) -> core_llm::Result<core_llm::training::GlimmerGrpoUpdateReport> {
+    core_llm::glimmer::qualification::require_training(core_llm::DecodeBackend::Mlx)?;
+    run_grpo_update(
+        dir,
+        job,
+        options,
+        available_bytes,
+        max_groups,
+        None,
+        next_group,
+    )
+    .map(|(report, _)| report)
+}
+
+// The only nongated staged runner. The ignored proof reaches this private
+// entry after its external source/device/grant controller has admitted it.
+fn run_grpo_update(
+    dir: &Path,
+    job: &NativeTrainingJobSpec,
+    options: &core_llm::training::GrpoJobOptions,
+    available_bytes: u64,
+    max_groups: u32,
+    observe_commit: Option<grpo::CommitObserver<'_>>,
+    next_group: impl FnMut(
+        &core_llm::training::PolicyIdentity,
+        &mut core_llm::training::TrainingRngCursor,
+        u32,
+    )
+        -> core_llm::Result<Option<core_llm::training::RolloutInterchangeBundle>>,
+) -> core_llm::Result<(
+    core_llm::training::GlimmerGrpoUpdateReport,
+    Option<core_llm::training::GrpoJobReport>,
+)> {
+    use core_llm::training::{
+        read_and_validate_resume_with_pins, stage_glimmer_grpo_update, validate_grpo_job_spec,
+        verify_resume_peft_binding, GlimmerGrpoCommit, GlimmerGrpoUpdateReport,
+        GlimmerGrpoUpdateStatus, GrpoJobStatus,
+    };
+    options.validate()?;
+    validate_grpo_job_spec(job)?;
+    if max_groups == 0 {
+        return Err(TrainingContractError::InvalidJobSpec {
+            reason: "Glimmer GRPO requires a positive group cap".into(),
+        }
+        .into());
+    }
+    // The callback can consume a fresh grant/cursor. Bind its exact model
+    // and fresh destinations before requesting any work from that callback.
+    let mut verified = None;
+    if !options.cancel.is_cancelled() {
+        core_llm::training::ensure_new_checkpoint_dirs(
+            &options.peft_output_dir,
+            &options.resume_output_dir,
+        )?;
+        match qualification::verify_source(dir, job, &options.cancel)
+            .map_err(|error| public_error(error, job))
+        {
+            Ok(base) => verified = Some(base),
+            Err(core_llm::Error::Canceled) if options.cancel.is_cancelled() => {}
+            Err(error) => return Err(error),
+        }
+        if !options.cancel.is_cancelled() {
+            let available = current_capacity(available_bytes)?;
+            admit(estimate_training_memory(job, available).map_err(|e| public_error(e, job))?)
+                .map_err(|e| public_error(e, job))?;
+        }
+    }
+    let mut stage = stage_glimmer_grpo_update(job, options, max_groups, next_group)?;
+    let mut report = GlimmerGrpoUpdateReport {
+        status: GlimmerGrpoUpdateStatus::NoEligibleGroups,
+        job_identity_digest: job.identity_digest()?,
+        last_committed_step: stage.prior_step(),
+        groups_drawn: stage.groups_drawn(),
+        flat_groups: stage.flat_groups(),
+        commit: None,
+    };
+    if stage.is_cancelled() || options.cancel.is_cancelled() {
+        report.status = GlimmerGrpoUpdateStatus::Cancelled;
+        return Ok((report, None));
+    }
+    if !stage.has_eligible_group() {
+        return Ok((report, None));
+    }
+    // The fresh draw ran before any trainer allocation. Re-observe capacity
+    // after it exits; the caller's ceiling still applies.
+    let available = current_capacity(available_bytes)?;
+    if options.cancel.is_cancelled() {
+        report.status = GlimmerGrpoUpdateStatus::Cancelled;
+        return Ok((report, None));
+    }
+    let base = verified
+        .ok_or_else(|| core_llm::Error::Load("missing verified Glimmer training source".into()))?;
+    base.ensure_unchanged()?;
+    let result = match qualification::staged_grpo_job(
+        dir,
+        job,
+        options,
+        available,
+        base,
+        &mut stage,
+        observe_commit,
+    )
+    .map_err(|error| public_error(error, job))
+    {
+        Ok(result) => result,
+        Err(core_llm::Error::Canceled) if options.cancel.is_cancelled() => {
+            report.status = GlimmerGrpoUpdateStatus::Cancelled;
+            return Ok((report, None));
+        }
+        Err(error) => return Err(error),
+    };
+    if result.optimizer_steps_completed == report.last_committed_step
+        && matches!(result.status, GrpoJobStatus::Cancelled { .. })
+    {
+        report.status = GlimmerGrpoUpdateStatus::Cancelled;
+        return Ok((report, None));
+    }
+    let next = report.last_committed_step.checked_add(1).ok_or_else(|| {
+        core_llm::Error::InvalidRequest("Glimmer training step counter overflow".into())
+    })?;
+    if result.optimizer_steps_completed != next
+        || result.steps_completed != next
+        || !stage.is_empty()
+        || result.groups_processed != u64::from(report.groups_drawn)
+        || result.job_identity_digest != report.job_identity_digest
+        || result.frozen_base_digest_before != result.frozen_base_digest_after
+    {
+        return Err(core_llm::Error::Load(
+            "Glimmer staged training did not commit exactly one update".into(),
+        ));
+    }
+    let peft = result
+        .peft_receipt
+        .clone()
+        .ok_or_else(|| core_llm::Error::Load("missing Glimmer committed PEFT".into()))?;
+    let resume = result
+        .resume_receipt
+        .clone()
+        .ok_or_else(|| core_llm::Error::Load("missing Glimmer committed resume".into()))?;
+    let committed = read_and_validate_resume_with_pins(
+        &resume.resume_dir,
+        job,
+        Some(&resume.checkpoint_digest),
+        Some(&resume.adapter_digest),
+    )?;
+    if resume.step != next
+        || resume.optimizer_step != next
+        || resume.job_identity_digest != report.job_identity_digest
+        || committed.state.step != next
+        || committed.state.optimizer_step != next
+        || committed.policy_state != result.policy_state
+        || verify_resume_peft_binding(&peft.peft_dir, &committed)? != peft
+    {
+        return Err(core_llm::Error::Load(
+            "Glimmer committed serving/resume pair changed".into(),
+        ));
+    }
+    // A stop after the indivisible optimizer + PEFT + resume commit cannot
+    // revoke that update. Earlier stops returned a cancelled no-commit report.
+    report.last_committed_step = next;
+    report.status = GlimmerGrpoUpdateStatus::Committed;
+    report.commit = Some(GlimmerGrpoCommit {
+        peft,
+        resume,
+        metrics: committed.state.metrics,
+        policy: committed.policy_state,
+        rng: committed.state.rng_state,
+        frozen_base_digest_before: result.frozen_base_digest_before.clone(),
+        frozen_base_digest_after: result.frozen_base_digest_after.clone(),
+    });
+    Ok((report, Some(result)))
+}
+
+// The historical module name keeps the registered ignored proof FQN stable.
+// It is private and compiled for ordinary runtime callers as well.
+mod qualification {
+    #[cfg(all(test, feature = "model-inference-proof"))]
     mod proof;
 
     use super::*;
@@ -135,17 +467,45 @@ pub mod qualification {
     use core_llm::adapter::glimmer::{validate_peft_dir_for_base, Base};
     use core_llm::training::{
         peft_export::write_glimmer_peft_adapter, validate_grpo_job_spec, GrpoJobOptions,
-        GrpoJobReport, PeftExportConfig, PeftExportReceipt, PolicyIdentity,
-        RolloutInterchangeBundle, SupervisedDatasetBundle, SupervisedJobOptions, SupervisedJobPlan,
-        SupervisedJobReport, TrainingCancelFlag, TrainingRngCursor,
+        GrpoJobReport, PeftExportConfig, PeftExportReceipt, SupervisedDatasetBundle,
+        SupervisedJobOptions, SupervisedJobPlan, SupervisedJobReport, TrainingCancelFlag,
         TrustedRolloutPermissionAuthority,
     };
 
     fn source_error(err: core_llm::Error) -> QwenTrainingError {
         match err {
             core_llm::Error::Canceled => Error::Canceled.into(),
+            core_llm::Error::Unsupported(reason) => Error::Unsupported(reason).into(),
+            core_llm::Error::RequestResourceExhausted(evidence) => {
+                Error::ResourceExhausted(evidence).into()
+            }
+            core_llm::Error::Io(error) => Error::Io(error).into(),
+            core_llm::Error::FileUnreadable(error) => Error::FileUnreadable(error).into(),
             other => Error::Config(other.to_string()).into(),
         }
+    }
+
+    pub(super) fn verify_source(
+        dir: &Path,
+        job: &NativeTrainingJobSpec,
+        cancel: &TrainingCancelFlag,
+    ) -> Result<Base, QwenTrainingError> {
+        cancel.check("Glimmer frozen source")?;
+        job.base
+            .check_compatible(&TrainingBaseSpec::official_glimmer())?;
+        let flag = cancel.as_load_cancel();
+        let _guard = core_llm::install_load_cancel(Some(flag.clone()));
+        let spec =
+            core_llm::LoadSpec::from_weights_source(core_llm::WeightsSource::Dir(dir.to_owned()))
+                .with_cancel(flag);
+        let base = crate::provider::glimmer::verify(&spec).map_err(source_error)?;
+        job.base.validate_against_glimmer(&base)?;
+        // The official BF16 manifest owns config/index/shards; the
+        // independent pinned tokenizer reader verifies the same bytes used
+        // for token interpretation before the caller may obtain a draw.
+        g::load_tokenizer(dir).map_err(source_error)?;
+        base.ensure_unchanged().map_err(source_error)?;
+        Ok(base)
     }
 
     struct Session {
@@ -164,15 +524,62 @@ pub mod qualification {
             job: &NativeTrainingJobSpec,
             cancel: &TrainingCancelFlag,
         ) -> Result<Self, QwenTrainingError> {
+            let base = verify_source(dir, job, cancel)?;
+            Self::open_verified(dir, job, cancel, base)
+        }
+
+        fn open_verified(
+            dir: &Path,
+            job: &NativeTrainingJobSpec,
+            cancel: &TrainingCancelFlag,
+            base: Base,
+        ) -> Result<Self, QwenTrainingError> {
+            let result = Self::open_verified_inner(dir, job, cancel, base);
+            if result.is_err() {
+                // A failed partial load drops all temporary arrays before
+                // this cleanup. Preserve the loader's primary error.
+                let _ = release_device();
+            }
+            result
+        }
+
+        fn open_verified_inner(
+            dir: &Path,
+            job: &NativeTrainingJobSpec,
+            cancel: &TrainingCancelFlag,
+            base: Base,
+        ) -> Result<Self, QwenTrainingError> {
             cancel.check("Glimmer frozen source")?;
             let flag = cancel.as_load_cancel();
             let _guard = core_llm::install_load_cancel(Some(flag.clone()));
+            job.base.validate_against_glimmer(&base)?;
+            base.ensure_unchanged().map_err(source_error)?;
+            // Replay the complete inventory/sidecars with caller-prepared
+            // content pins from the actual preflight. This refuses extra
+            // package files or drift during the draw without hashing the
+            // same frozen shards again. The normal tokenizer reader still
+            // authenticates its own pinned bytes.
+            let pins = core_llm::PreparedSourcePins::from_parts(
+                true,
+                true,
+                base.seals()
+                    .iter()
+                    .map(|seal| (seal.loader_path().to_path_buf(), seal.clone()))
+                    .collect(),
+            );
             let spec = core_llm::LoadSpec::from_weights_source(core_llm::WeightsSource::Dir(
                 dir.to_owned(),
             ))
+            .with_prepared_pins(pins)
             .with_cancel(flag.clone());
-            let base = crate::provider::glimmer::verify(&spec).map_err(source_error)?;
-            job.base.validate_against_glimmer(&base)?;
+            let checked = crate::provider::glimmer::verify(&spec).map_err(source_error)?;
+            job.base.validate_against_glimmer(&checked)?;
+            if checked.seals() != base.seals() {
+                return Err(Error::Config(
+                    "Glimmer training source seals changed after preflight".into(),
+                )
+                .into());
+            }
             g::load_tokenizer(dir).map_err(source_error)?;
             let source = WeightsSource::validated_dir(
                 &std::path::absolute(dir).map_err(Error::Io)?,
@@ -489,8 +896,25 @@ pub mod qualification {
         }
     }
 
+    fn release_device() -> Result<(), QwenTrainingError> {
+        let sync = MlxExecPolicy::new().synchronize().map_err(Error::from);
+        mlx_rs::memory::clear_cache();
+        Ok(sync?)
+    }
+
+    fn release_session<T>(
+        session: Session,
+        result: Result<T, QwenTrainingError>,
+    ) -> Result<T, QwenTrainingError> {
+        drop(session);
+        let cleanup = release_device();
+        let value = result?;
+        cleanup?;
+        Ok(value)
+    }
+
     /// The local authority must independently cover the exact supervised bundle.
-    pub fn supervised_job(
+    pub(super) fn supervised_job(
         dir: &Path,
         job: &NativeTrainingJobSpec,
         dataset: &SupervisedDatasetBundle,
@@ -500,45 +924,49 @@ pub mod qualification {
     ) -> Result<SupervisedJobReport, QwenTrainingError> {
         options.validate()?;
         let data = SupervisedJobPlan::build_authorized(job, dataset, authority)?;
+        preflight_supervised_outputs(job, options)?;
         let memory = admit(estimate_training_memory(job, available_bytes)?)?;
         let session = Session::open(dir, job, &options.cancel)?;
-        supervised::run_session(
+        let result = supervised::run_session(
             &session,
             job,
             data,
             options,
             memory.total_required_bytes,
             None,
-        )
+        );
+        release_session(session, result)
     }
 
-    /// Each fresh group is validated against the locally authorized dataset,
-    /// active adapter digest, policy version, and exact template.
-    pub fn grpo_job<F>(
+    /// A production staged job replays only the authorized finite batch and
+    /// ends at the first committed update, before asking another sampler.
+    pub(super) fn staged_grpo_job(
         dir: &Path,
         job: &NativeTrainingJobSpec,
         options: &GrpoJobOptions,
         available_bytes: u64,
-        next_group: F,
-    ) -> Result<GrpoJobReport, QwenTrainingError>
-    where
-        F: FnMut(
-            &PolicyIdentity,
-            &mut TrainingRngCursor,
-            u32,
-        ) -> Result<Option<RolloutInterchangeBundle>, QwenTrainingError>,
-    {
+        base: Base,
+        stage: &mut core_llm::training::GlimmerGrpoStage,
+        observe_commit: Option<grpo::CommitObserver<'_>>,
+    ) -> Result<GrpoJobReport, QwenTrainingError> {
         options.validate()?;
         validate_grpo_job_spec(job)?;
         let memory = admit(estimate_training_memory(job, available_bytes)?)?;
-        let session = Session::open(dir, job, &options.cancel)?;
-        grpo::run_session(
+        core_llm::training::ensure_new_checkpoint_dirs(
+            &options.peft_output_dir,
+            &options.resume_output_dir,
+        )?;
+        let session = Session::open_verified(dir, job, &options.cancel, base)?;
+        let result = grpo::run_session(
             &session,
             job,
             options,
             memory.total_required_bytes,
-            next_group,
-        )
+            true,
+            observe_commit,
+            |policy, rng, ordinal| stage.next(policy, rng, ordinal).map_err(source_error),
+        );
+        release_session(session, result)
     }
 }
 
@@ -619,6 +1047,186 @@ mod tests {
         ] {
             assert!(validate_history(&[turn(), invalid], 6).is_err());
         }
+    }
+
+    #[test]
+    fn current_capacity_reserves_host_and_allocator_independently() {
+        assert_eq!(usable_capacity(100, 20, 70, 10), 60);
+        assert_eq!(usable_capacity(100, 20, 150, 5), 80);
+        assert_eq!(usable_capacity(100, 20, 10, 10), 0);
+        assert_eq!(usable_capacity(10, 20, 90, 1), 0);
+        assert_eq!(usable_capacity(100, 20, 0, 0), 0);
+    }
+
+    #[test]
+    fn staged_preflight_never_calls_draw_for_missing_source_or_existing_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let job: NativeTrainingJobSpec = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/grpo_job.json"
+        ))
+        .unwrap();
+        let options = core_llm::training::GrpoJobOptions {
+            permission_authority: TrustedRolloutPermissionAuthority::new(|_, _| Ok(None)),
+            peft_output_dir: root.path().join("peft"),
+            resume_output_dir: root.path().join("resume"),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+            initial_policy_version: "base".into(),
+        };
+        let never =
+            |_: &core_llm::training::PolicyIdentity,
+             _: &mut core_llm::training::TrainingRngCursor,
+             _: u32|
+             -> core_llm::Result<Option<core_llm::training::RolloutInterchangeBundle>> {
+                panic!("invalid source/destination must not draw")
+            };
+        let absent = root.path().join("missing-checkpoint");
+        assert!(
+            matches!(run_grpo_update(&absent, &job, &options, u64::MAX, 0, None, never),
+            Err(core_llm::Error::InvalidRequest(reason)) if reason.contains("positive group cap"))
+        );
+        assert!(!options.peft_output_dir.exists());
+        assert!(!options.resume_output_dir.exists());
+        assert!(run_grpo_update(&absent, &job, &options, u64::MAX, 1, None, never).is_err());
+        std::fs::create_dir(&options.resume_output_dir).unwrap();
+        let error = run_grpo_update(&absent, &job, &options, u64::MAX, 1, None, never)
+            .err()
+            .unwrap();
+        assert!(error
+            .to_string()
+            .contains("existing checkpoint destination"));
+        assert!(!options.peft_output_dir.exists());
+    }
+
+    #[test]
+    fn supervised_cadence_paths_are_preflighted_before_training() {
+        let dir = tempfile::tempdir().unwrap();
+        let job = job();
+        let mut options = core_llm::training::SupervisedJobOptions {
+            peft_output_dir: dir.path().join("peft"),
+            resume_output_dir: dir.path().join("resume"),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+        };
+        assert!(job.max_steps > 1);
+        preflight_supervised_outputs(&job, &options).unwrap();
+        let (_, first_resume) = core_llm::training::checkpoint_artifact_dirs(
+            &options.peft_output_dir,
+            &options.resume_output_dir,
+            1,
+            job.max_steps,
+        )
+        .unwrap();
+        std::fs::create_dir(&first_resume).unwrap();
+        assert!(preflight_supervised_outputs(&job, &options).is_err());
+        std::fs::remove_dir(&first_resume).unwrap();
+        options.resume_output_dir = dir.path().join("peft.step-000001");
+        assert!(preflight_supervised_outputs(&job, &options).is_err());
+    }
+
+    #[test]
+    fn paired_publication_finishes_resume_after_late_cancel_and_refuses_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let peft = dir.path().join("peft");
+        let resume = dir.path().join("resume");
+        let cancel = TrainingCancelFlag::new();
+        let (written, checkpoint) = publish_pair(
+            &peft,
+            &resume,
+            || {
+                std::fs::create_dir(&peft).map_err(Error::Io)?;
+                cancel.cancel();
+                Ok(7)
+            },
+            |id| {
+                assert!(cancel.is_cancelled());
+                assert_eq!(*id, 7);
+                std::fs::create_dir(&resume).map_err(Error::Io)?;
+                Ok(8)
+            },
+        )
+        .unwrap();
+        assert_eq!((written, checkpoint), (7, 8));
+        let other = dir.path().join("new-peft");
+        let collided: Result<((), ()), QwenTrainingError> = publish_pair(
+            &other,
+            &resume,
+            || panic!("must not publish PEFT"),
+            |_| panic!("must not publish resume"),
+        );
+        assert!(collided.is_err());
+        assert!(!other.exists());
+    }
+
+    #[test]
+    fn public_training_memory_error_retains_exact_admission_evidence() {
+        let job = job();
+        let estimate = estimate_training_memory(&job, 0).unwrap();
+        let error = public_error(admit(estimate.clone()).unwrap_err(), &job);
+        assert!(
+            matches!(error, core_llm::Error::RequestResourceExhausted(evidence)
+            if evidence.required_bytes == estimate.total_required_bytes && evidence.available_bytes == 0
+                && evidence.prompt_tokens == job.max_seq_len)
+        );
+        assert_eq!(
+            core_llm::adapter::glimmer::Variant::Bf16
+                .largest_weight_shard_bytes()
+                .unwrap(),
+            5_275_714_656
+        );
+    }
+
+    #[test]
+    fn public_training_gate_precedes_source_and_callback() {
+        if core_llm::glimmer::qualification::require_training(core_llm::DecodeBackend::Mlx).is_ok()
+        {
+            // A released runtime uses the authenticated ordinary API; it must
+            // not execute learned work in this metadata-only test.
+            return;
+        }
+        let job = job();
+        let dataset: SupervisedDatasetBundle = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/supervised.json"
+        ))
+        .unwrap();
+        let authority = TrustedRolloutPermissionAuthority::new(|_, _| Ok(None));
+        let dir = Path::new("nonexistent-glimmer-model-validation-only");
+        let options = core_llm::training::SupervisedJobOptions {
+            peft_output_dir: dir.join("peft"),
+            resume_output_dir: dir.join("resume"),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+        };
+        assert!(matches!(
+            supervised_job(dir, &job, &dataset, &authority, &options, 0),
+            Err(core_llm::Error::Unsupported(_))
+        ));
+        let grpo: NativeTrainingJobSpec = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/grpo_job.json"
+        ))
+        .unwrap();
+        let options = core_llm::training::GrpoJobOptions {
+            permission_authority: authority,
+            peft_output_dir: dir.join("peft"),
+            resume_output_dir: dir.join("resume"),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+            initial_policy_version: "base".into(),
+        };
+        assert!(matches!(
+            grpo_update(dir, &grpo, &options, 0, 1, |_, _, _| panic!(
+                "unqualified callback"
+            )),
+            Err(core_llm::Error::Unsupported(_))
+        ));
     }
 
     #[test]

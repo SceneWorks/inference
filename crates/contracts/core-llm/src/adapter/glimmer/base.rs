@@ -34,6 +34,20 @@ impl Variant {
         }
     }
 
+    /// Largest pinned safetensors shard, without opening checkpoint bytes.
+    /// Native staged trainers can account for simultaneous source mappings
+    /// separately from the decoded tensor payload.
+    pub fn largest_weight_shard_bytes(self) -> Result<u64> {
+        self.build()?
+            .files
+            .iter()
+            .filter(|file| file.path.ends_with(".safetensors"))
+            .map(|file| file.size)
+            .max()
+            .filter(|&bytes| bytes > 0)
+            .ok_or_else(|| Error::Load("missing pinned Glimmer weight shards".into()))
+    }
+
     pub(super) fn build(self) -> Result<&'static Build> {
         OFFICIAL
             .builds

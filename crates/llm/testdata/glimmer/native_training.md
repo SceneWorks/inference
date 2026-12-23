@@ -155,3 +155,18 @@ memory evidence. The clean tag consumer checks trainer eligibility and
 calls both public APIs with zero steps before loading its serving model.
 It requires the expected invalid-job response without invoking either
 permission lookup or sampling. This check does not authorize a pilot.
+
+## Native job interfaces
+
+After the exact backend's training and adapted-serving receipts are recorded
+in the release inventory, native callers use `mlx_llm::glimmer_training` or
+`candle_llm::glimmer_training`. The normal `supervised_job` accepts the
+independently authorized dataset and job. The normal `grpo_update` accepts a
+finite draw cap and a trusted callback, stages the current-policy authorized
+rollouts before opening a trainer, and commits at most one update. Its report
+contains the exact serving PEFT and resume receipts, policy, RNG and frozen
+identity. Give each update a fresh output pair and pass the prior committed
+pair to the next update. A flat-only or canceled stage produces no new commit;
+a cancellation after an atomic commit preserves that commit. Missing native
+qualification fails before model load or a draw callback, including in proof
+builds. The existing ignored proof reaches the same internal training engine.

@@ -610,22 +610,55 @@ fn fresh_training(inputs: &shared::Inputs) {
         // Stop at the first post-commit draw boundary. No additional draw,
         // cursor advance or grant consumption occurs until committed resume.
         let mut boundary = None;
-        let result = grpo_job(
-            &inputs.root,
-            job,
-            options,
-            inputs.available_bytes,
-            |policy, rng, index| {
-                if batch.is_empty() {
+        let (public, result) = {
+            let mut observe =
+                |policy: &core_llm::training::PolicyIdentity,
+                 rng: &core_llm::training::TrainingRngCursor| {
                     assert_eq!(committed, 0);
                     assert!(boundary.replace((policy.clone(), rng.state())).is_none());
                     options.cancel.cancel();
-                    return Ok(None);
-                }
-                Ok(batch.next(policy, rng, index))
-            },
-        )
-        .unwrap();
+                };
+            let observer: Option<grpo::CommitObserver<'_>> = if committed == 0 {
+                Some(&mut observe)
+            } else {
+                None
+            };
+            run_grpo_update(
+                &inputs.root,
+                job,
+                options,
+                inputs.available_bytes,
+                8,
+                observer,
+                |policy, rng, index| Ok(batch.next(policy, rng, index)),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            public.status,
+            core_llm::training::GlimmerGrpoUpdateStatus::Committed
+        );
+        assert_eq!(public.last_committed_step, committed + 1);
+        let stage_commit = public.commit.unwrap();
+        let result = result.expect("staged trainer returned its actual native report");
+        assert_eq!(u64::from(public.groups_drawn), result.groups_processed);
+        assert_eq!(
+            u64::from(public.flat_groups),
+            result
+                .step_records
+                .iter()
+                .filter(|row| row.skipped_flat_reward)
+                .count() as u64
+        );
+        assert_eq!(stage_commit.policy, result.policy_state);
+        assert_eq!(
+            stage_commit.frozen_base_digest_before,
+            result.frozen_base_digest_before
+        );
+        assert_eq!(
+            stage_commit.frozen_base_digest_after,
+            result.frozen_base_digest_after
+        );
         release(inputs.available_bytes);
         committed += 1;
         assert_eq!(result.optimizer_steps_completed, committed);
@@ -654,7 +687,12 @@ fn fresh_training(inputs: &shared::Inputs) {
         assert!(result.provenance.sampling.total_sampled_tokens > 0);
         let peft = result.peft_receipt.unwrap();
         let receipt = result.resume_receipt.unwrap();
+        assert_eq!(stage_commit.peft, peft);
+        assert_eq!(stage_commit.resume, receipt);
         assert_eq!(check_committed(job, &peft, &receipt), current);
+        let saved = read_and_validate_resume(&receipt.resume_dir, job).unwrap();
+        assert_eq!(stage_commit.rng, saved.state.rng_state);
+        assert_eq!(stage_commit.metrics, saved.state.metrics);
         if committed == 1 {
             let GrpoJobStatus::Cancelled {
                 last_committed_step: 1,

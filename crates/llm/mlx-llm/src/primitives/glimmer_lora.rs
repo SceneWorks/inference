@@ -233,11 +233,9 @@ impl Bank {
 
 /// Functional views of this layer's FP32 primals. Creating these views inside
 /// the VJP keeps gradients connected to canonical PEFT A and B parameters.
-#[cfg(feature = "model-inference-proof")]
 #[derive(Default)]
 pub(crate) struct TrainingFactors(Layer);
 
-#[cfg(feature = "model-inference-proof")]
 impl TrainingFactors {
     pub(crate) fn insert(
         &mut self,

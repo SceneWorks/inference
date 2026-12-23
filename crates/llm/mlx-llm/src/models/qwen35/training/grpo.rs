@@ -215,6 +215,8 @@ where
         job,
         options,
         memory_estimate_device_bytes,
+        false,
+        None,
         next_group,
     )
 }
@@ -272,11 +274,18 @@ pub(super) fn accumulate_turn_grads(
     Ok(())
 }
 
+// The ignored native proof can observe the actual paired commit and request
+// cancellation before the legacy marker control runs. Ordinary callers pass
+// None and no external draw callback runs after a staged commit.
+pub(super) type CommitObserver<'a> = &'a mut dyn FnMut(&PolicyIdentity, &TrainingRngCursor);
+
 pub(super) fn run_session<F>(
     session: &impl super::NativeSession,
     job: &NativeTrainingJobSpec,
     options: &GrpoJobOptions,
     memory_estimate_device_bytes: u64,
+    stop_after_commit: bool,
+    mut observe_commit: Option<CommitObserver<'_>>,
     mut next_group: F,
 ) -> Result<GrpoJobReport, QwenTrainingError>
 where
@@ -374,6 +383,7 @@ where
     let mut provenance_acc = GrpoProvenanceAccumulator::default();
     let mut stopped = false;
     let mut groups_processed = 0u64;
+    let initial_optimizer_step = optimizer.step_count();
 
     while optimizer.step_count() < job.max_steps {
         if options.cancel.is_cancelled() {
@@ -545,6 +555,27 @@ where
                     reason: format!("eligible GRPO group `{group_id}` produced zero gradients"),
                 })?;
 
+                if job.base.family == super::TrainingBaseFamily::Glimmer {
+                    let step = optimizer.step_count() + 1;
+                    let (peft, resume) = if stop_after_commit {
+                        (
+                            options.peft_output_dir.clone(),
+                            options.resume_output_dir.clone(),
+                        )
+                    } else {
+                        checkpoint_artifact_dirs(
+                            &options.peft_output_dir,
+                            &options.resume_output_dir,
+                            step,
+                            job.max_steps,
+                        )?
+                    };
+                    core_llm::training::ensure_new_checkpoint_dirs(&peft, &resume)?;
+                    if options.cancel.is_cancelled() {
+                        stopped = true;
+                        break;
+                    }
+                }
                 // A stop arriving during the update must see the completed PEFT and
                 // resume pair. Do not poll between optimizer mutation and publication.
                 let opt_out = optimizer.apply_step(session.targets(), &mut params, &grads)?;
@@ -604,19 +635,36 @@ where
                     || completed_step == job.max_steps;
                 if should_commit {
                     mlx_rs::memory::clear_cache();
-                    let (peft_dir, resume_dir) = checkpoint_artifact_dirs(
-                        &options.peft_output_dir,
-                        &options.resume_output_dir,
-                        completed_step,
-                        job.max_steps,
-                    )?;
-                    let payloads = session
+                    let (peft_dir, resume_dir) = if stop_after_commit {
+                        // Each ordinary Glimmer stage owns its own caller-supplied pair.
+                        (
+                            options.peft_output_dir.clone(),
+                            options.resume_output_dir.clone(),
+                        )
+                    } else {
+                        checkpoint_artifact_dirs(
+                            &options.peft_output_dir,
+                            &options.resume_output_dir,
+                            completed_step,
+                            job.max_steps,
+                        )?
+                    };
+                    let glimmer = job.base.family == super::TrainingBaseFamily::Glimmer;
+                    if glimmer {
+                        core_llm::training::ensure_new_checkpoint_dirs(&peft_dir, &resume_dir)?;
+                    }
+                    let mut payloads = session
                         .targets()
                         .export_peft_payloads(&params, options.export_dtype)?;
-                    let peft_receipt =
-                        session.write_adapter(&peft_dir, &peft_export_config, &payloads)?;
-                    drop(payloads);
-                    mlx_rs::memory::clear_cache();
+                    let already_written = if glimmer {
+                        None
+                    } else {
+                        let receipt =
+                            session.write_adapter(&peft_dir, &peft_export_config, &payloads)?;
+                        payloads.clear();
+                        mlx_rs::memory::clear_cache();
+                        Some(receipt)
+                    };
                     let opt_bytes = optimizer
                         .to_safetensors_bytes_with_master_params(session.targets(), &params)?;
                     let optimizer_state_sha256 = sha256_bytes_hex(&opt_bytes);
@@ -630,8 +678,26 @@ where
                         metrics: metrics.clone(),
                         optimizer_state_safetensors: opt_bytes,
                     };
-                    let resume_receipt =
-                        write_committed_resume(&resume_dir, job, &peft_receipt, &resume_input)?;
+                    let (peft_receipt, resume_receipt) = if let Some(peft) = already_written {
+                        let resume =
+                            write_committed_resume(&resume_dir, job, &peft, &resume_input)?;
+                        (peft, resume)
+                    } else {
+                        super::glimmer::publish_pair(
+                            &peft_dir,
+                            &resume_dir,
+                            || session.write_adapter(&peft_dir, &peft_export_config, &payloads),
+                            |peft| {
+                                Ok(write_committed_resume(
+                                    &resume_dir,
+                                    job,
+                                    peft,
+                                    &resume_input,
+                                )?)
+                            },
+                        )?
+                    };
+                    drop(payloads);
                     drop(resume_input);
                     mlx_rs::memory::clear_cache();
                     active_adapter_digest = Some(peft_receipt.adapter_digest.clone());
@@ -645,12 +711,42 @@ where
                         metrics,
                         optimizer_state_sha256,
                     });
+                    if stop_after_commit {
+                        if let Some(observe) = observe_commit.as_mut() {
+                            let published = PolicyIdentity {
+                                policy_version: policy_state.policy_version.clone(),
+                                adapter_digest: active_adapter_digest.clone(),
+                                ..expected_policy
+                            };
+                            observe(&published, &rng);
+                        }
+                        break;
+                    }
                 }
             }
         }
     }
 
-    let status = finish_status(options, job, stopped, last_committed.as_ref())?;
+    let status = if stop_after_commit && observe_commit.is_none() {
+        // An ordinary stage's successful pair is the next valid resume even
+        // on a late cancel. An earlier stop retains the caller's prior pair;
+        // neither case needs an optional extra cancellation marker.
+        if last_committed
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.step > initial_optimizer_step)
+        {
+            GrpoJobStatus::Completed
+        } else if stopped || options.cancel.is_cancelled() {
+            GrpoJobStatus::Cancelled {
+                last_committed_step: initial_optimizer_step,
+                cancelled_resume_dir: None,
+            }
+        } else {
+            GrpoJobStatus::Completed
+        }
+    } else {
+        finish_status(options, job, stopped, last_committed.as_ref())?
+    };
     let frozen_base_digest_after = session.digest()?;
     if frozen_base_digest_after != frozen_base_digest_before {
         return Err(QwenTrainingError::Unsupported {
