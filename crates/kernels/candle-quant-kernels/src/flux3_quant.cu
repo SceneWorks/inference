@@ -127,6 +127,45 @@ __device__ __forceinline__ float modelopt_rcp(float v) {
     return out;
 }
 
+// vLLM db427dc2 nvfp4_utils.cuh, also used by the default KV store.
+// The FP8 byte is rounded before taking the reciprocal for E2M1.
+__device__ __forceinline__ float modelopt_block_factor(
+    float amax, float inverse_global, unsigned& code) {
+    const float sf = inverse_global * (amax * modelopt_rcp(6.f));
+    unsigned short pair;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(pair) : "f"(0.f), "f"(sf));
+    code = pair & 255;
+    const unsigned exp = code >> 3, mantissa = code & 7;
+    const float decoded = exp
+        ? __uint_as_float(((exp + 120u) << 23) | (mantissa << 20))
+        : (float)mantissa * 0.001953125f;
+    return decoded == 0.f ? 0.f : modelopt_rcp(decoded * modelopt_rcp(inverse_global));
+}
+
+// KV stores consecutive 16-channel groups with unit global scale.
+// No padding or GEMM-specific scale swizzle crosses a cache position.
+__global__ void modelopt_nvfp4_unit_pack_bf16(
+    const unsigned short* __restrict__ x, unsigned char* __restrict__ codes,
+    unsigned char* __restrict__ scales, unsigned groups)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= groups) return;
+    const unsigned short* in = x + 16 * i;
+    float amax = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j)
+        amax = fmaxf(amax, fabsf(__uint_as_float((unsigned)in[j] << 16)));
+    unsigned code;
+    const float factor = modelopt_block_factor(amax, 1.f, code);
+    scales[i] = (unsigned char)code;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float lo = __uint_as_float((unsigned)in[2*j] << 16);
+        const float hi = __uint_as_float((unsigned)in[2*j+1] << 16);
+        codes[i*8+j] = (unsigned char)(f3_e2m1_code(lo * factor) | (f3_e2m1_code(hi * factor) << 4));
+    }
+}
+
 __global__ void modelopt_nvfp4_static_pack_f32(
     const float* __restrict__ x, unsigned char* __restrict__ packed,
     unsigned char* __restrict__ scales, int m, int k, int n_blocks,
@@ -140,15 +179,8 @@ __global__ void modelopt_nvfp4_static_pack_f32(
     float amax = 0.f;
     #pragma unroll
     for (int j = 0; j < 16; ++j) amax = fmaxf(amax, fabsf(in[j]));
-    const float sf = inverse_global * (amax * modelopt_rcp(6.f));
-    unsigned short pair;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(pair) : "f"(0.f), "f"(sf));
-    const unsigned code = pair & 255;
-    const unsigned exp = code >> 3, mantissa = code & 7;
-    const float decoded = exp
-        ? __uint_as_float(((exp + 120u) << 23) | (mantissa << 20))
-        : (float)mantissa * 0.001953125f;
-    const float factor = decoded == 0.f ? 0.f : modelopt_rcp(decoded * modelopt_rcp(inverse_global));
+    unsigned code;
+    const float factor = modelopt_block_factor(amax, inverse_global, code);
     unsigned char* out = packed + row * (cols_padded / 2) + block * 8;
     #pragma unroll
     for (int j = 0; j < 8; ++j) {

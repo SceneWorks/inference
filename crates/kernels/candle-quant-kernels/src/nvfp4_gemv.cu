@@ -73,6 +73,20 @@ __device__ __forceinline__ float e2m1_to_f32(u32 c) {
     return (c & 8u) ? -v : v;
 }
 
+// Unit-scale KV uses linear scale bytes. One thread decodes a pair;
+// E2M1 x E4M3 is exactly representable in BF16.
+extern "C" __global__ void modelopt_nvfp4_unit_decode_bf16(
+    const unsigned char* __restrict__ codes, const unsigned char* __restrict__ scales,
+    bf16_t* __restrict__ out, unsigned groups)
+{
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= groups * 8) return;
+    const float scale = e4m3_to_f32(scales[i / 8]);
+    const u32 pair = codes[i];
+    out[2*i] = f32_to_bf16(e2m1_to_f32(pair & 15u) * scale);
+    out[2*i+1] = f32_to_bf16(e2m1_to_f32(pair >> 4) * scale);
+}
+
 #define MMA_WARPS 8
 #define MMA_THREADS (MMA_WARPS * 32)
 
