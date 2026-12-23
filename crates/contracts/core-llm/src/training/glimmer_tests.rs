@@ -316,12 +316,29 @@ fn glimmer_requires_exact_trusted_data_and_current_policy() {
 #[test]
 fn glimmer_serial_grpo_stages_and_replays_the_exact_fresh_draw() {
     let job: NativeTrainingJobSpec = fixture("grpo_job");
-    let bundle: RolloutInterchangeBundle = fixture("rollout");
-    let options = options();
+    let adapted: RolloutInterchangeBundle = fixture("rollout");
+    assert!(adapted.episodes[0].policy.adapter_digest.is_some());
+    let stale = stage_glimmer_grpo_update(&job, &options(), 1, |_, rng, _| {
+        rng.next_u64();
+        Ok(Some(adapted.clone()))
+    });
+    assert!(matches!(stale, Err(crate::Error::Load(_))));
+
+    let bundle = fresh_stage_fixture();
+    let mut opts = options();
+    let approval: Value = fixture("test_authority");
+    let manifest = approval["manifest"].as_str().unwrap().to_owned();
+    assert_eq!(bundle.dataset_manifest_digest, manifest);
+    let permissions: DataPermissionBinding =
+        serde_json::from_value(approval["permissions"].clone()).unwrap();
+    let digest = bundle.canonical_digest().unwrap();
+    opts.permission_authority = TrustedRolloutPermissionAuthority::new(move |m, d| {
+        Ok((m == manifest && d == digest).then(|| permissions.clone()))
+    });
     let expected = bundle.episodes[0].policy.clone();
     let mut control_rng = TrainingRngCursor::new(job.seed);
     let mut count = 0;
-    let mut stage = stage_glimmer_grpo_update(&job, &options, 3, |policy, rng, ordinal| {
+    let mut stage = stage_glimmer_grpo_update(&job, &opts, 3, |policy, rng, ordinal| {
         count += 1;
         assert_eq!(ordinal, 1);
         assert_eq!(policy, &expected);
@@ -340,31 +357,51 @@ fn glimmer_serial_grpo_stages_and_replays_the_exact_fresh_draw() {
     assert_eq!(replay_rng, control_rng);
     assert!(stage.is_empty());
     assert!(stage.next(&expected, &mut replay_rng, 2).unwrap().is_none());
-    assert!(
-        stage_glimmer_grpo_update(&job, &options, 1, |_, _, _| Ok(Some(bundle.clone()))).is_err()
-    );
-    let empty = stage_glimmer_grpo_update(&job, &options, 1, |_, _, _| Ok(None)).unwrap();
+    assert!(stage_glimmer_grpo_update(&job, &opts, 1, |_, _, _| Ok(Some(bundle.clone()))).is_err());
+    let empty = stage_glimmer_grpo_update(&job, &opts, 1, |_, _, _| Ok(None)).unwrap();
     assert!(!empty.has_eligible_group());
     assert_eq!(empty.groups_drawn(), 0);
-    options.cancel.cancel();
+    opts.cancel.cancel();
     let stopped =
-        stage_glimmer_grpo_update(&job, &options, 1, |_, _, _| panic!("cancelled draw")).unwrap();
+        stage_glimmer_grpo_update(&job, &opts, 1, |_, _, _| panic!("cancelled draw")).unwrap();
     assert!(stopped.is_cancelled());
     assert!(stopped.is_empty());
+}
+
+fn fresh_stage_fixture() -> RolloutInterchangeBundle {
+    // The frozen oracle fixture describes an adapted policy. These portable
+    // metadata tests exercise the initial, unadapted policy instead. Keep the
+    // task/group/turn identities and authorize only the transformed bundle's
+    // exact digest, without changing the independent adapted reference.
+    let mut bundle: RolloutInterchangeBundle = fixture("rollout");
+    for episode in &mut bundle.episodes {
+        episode.policy.adapter_digest = None;
+    }
+    refresh_stage_fixture_digest(&mut bundle);
+    bundle
+}
+
+fn refresh_stage_fixture_digest(bundle: &mut RolloutInterchangeBundle) {
+    bundle.fixture_digest = format!(
+        "sha256:{}",
+        sha256_bytes_hex(&serde_json::to_vec(&bundle.episodes).unwrap())
+    );
 }
 
 #[test]
 fn glimmer_staging_discards_flat_and_cancelled_draws_without_a_commit() {
     let job: NativeTrainingJobSpec = fixture("grpo_job");
-    let eligible: RolloutInterchangeBundle = fixture("rollout");
+    let eligible = fresh_stage_fixture();
     let mut flat = eligible.clone();
     for ep in &mut flat.episodes {
         ep.reward.score = 1.;
     }
+    refresh_stage_fixture_digest(&mut flat);
     let manifest = flat.dataset_manifest_digest.clone();
     let flat_digest = flat.canonical_digest().unwrap();
     let eligible_digest = eligible.canonical_digest().unwrap();
     let approval: Value = fixture("test_authority");
+    assert_eq!(approval["manifest"].as_str(), Some(manifest.as_str()));
     let permissions: DataPermissionBinding =
         serde_json::from_value(approval["permissions"].clone()).unwrap();
     let mut opts = options();
