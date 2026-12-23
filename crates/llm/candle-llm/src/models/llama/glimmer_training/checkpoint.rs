@@ -46,22 +46,6 @@ fn check_masters(peft: &[u8], shapes: &Shapes, masters: &MasterParamMap) -> Resu
     Ok(())
 }
 
-fn require_new_pair(peft: &Path, resume: &Path) -> Result<()> {
-    ensure_disjoint_artifact_dirs(peft, resume)?;
-    for path in [peft, resume] {
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => {
-                return Err(invalid(
-                    "refusing to overwrite a Glimmer checkpoint destination",
-                ))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(crate::Error::from(error).into()),
-        }
-    }
-    Ok(())
-}
-
 // Once PEFT publishing begins, finish the matching resume before observing
 // cooperative cancellation. A cancelled return must never strand an adapter
 // that occupies the destination of the caller's next retry.
@@ -72,7 +56,7 @@ fn publish_pair<P, R>(
     write_peft: impl FnOnce() -> Result<P>,
     write_resume: impl FnOnce(&P) -> Result<R>,
 ) -> Result<(P, R)> {
-    require_new_pair(peft, resume)?;
+    ensure_new_checkpoint_dirs(peft, resume)?;
     cancel.check("Glimmer checkpoint publication")?;
     let adapter = write_peft()?;
     let receipt = write_resume(&adapter)?;
@@ -146,7 +130,7 @@ impl Trainer {
         dtype: SafetensorsDType,
     ) -> Result<(PeftExportReceipt, CommittedResumeReceipt)> {
         self.check("Glimmer checkpoint")?;
-        require_new_pair(peft, resume)?;
+        ensure_new_checkpoint_dirs(peft, resume)?;
         let step = self.optimizer.step_count();
         if step == 0
             || self.adapter_digest.is_some()

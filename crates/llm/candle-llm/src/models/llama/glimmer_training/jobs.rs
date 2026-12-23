@@ -83,6 +83,22 @@ pub(super) fn run_supervised_job(
                 cancelled = true;
                 break;
             }
+            let next_step = trainer.optimizer.step_count() + 1;
+            let due = next_step == job.max_steps
+                || (options.checkpoint_every_steps > 0
+                    && next_step.is_multiple_of(options.checkpoint_every_steps));
+            let checkpoint = if due {
+                let pair = checkpoint_artifact_dirs(
+                    &options.peft_output_dir,
+                    &options.resume_output_dir,
+                    next_step,
+                    job.max_steps,
+                )?;
+                ensure_new_checkpoint_dirs(&pair.0, &pair.1)?;
+                Some(pair)
+            } else {
+                None
+            };
             before_step(&mut trainer);
             let previous_tokens = trainer.metrics.as_ref().map_or(0, |m| m.tokens_processed);
             let result = trainer.supervised_step().map_err(to_core);
@@ -103,16 +119,7 @@ pub(super) fn run_supervised_job(
                 tokens: metrics.tokens_processed - previous_tokens,
                 rng_draw_counter: trainer.progress.rng.draw_counter(),
             });
-            let due = step == job.max_steps
-                || (options.checkpoint_every_steps > 0
-                    && step.is_multiple_of(options.checkpoint_every_steps));
-            if due {
-                let (peft, resume) = checkpoint_artifact_dirs(
-                    &options.peft_output_dir,
-                    &options.resume_output_dir,
-                    step,
-                    job.max_steps,
-                )?;
+            if let Some((peft, resume)) = checkpoint {
                 match trainer
                     .commit(&peft, &resume, options.export_dtype)
                     .map_err(to_core)
@@ -193,6 +200,7 @@ pub(super) fn run_grpo_update(
         )));
     }
     if !options.cancel.is_cancelled() {
+        ensure_new_checkpoint_dirs(&options.peft_output_dir, &options.resume_output_dir)?;
         let spec = training_spec(dir, &options.cancel);
         let _guard = core_llm::install_load_cancel(spec.cancel.clone());
         match admit_training(dir, &spec, job, &targets, available_bytes)
@@ -482,6 +490,16 @@ mod tests {
             matches!(&error, core_llm::Error::Unsupported(reason) if reason.contains("invalid Glimmer Bf16 for Int4")),
             "{error}"
         );
+        std::fs::create_dir(&options.resume_output_dir).unwrap();
+        let error = run_grpo_update(root.path(), &job, &options, u64::MAX, 1, |_, _, _| {
+            panic!("an occupied checkpoint destination must not reach a draw")
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("refusing to overwrite"),
+            "{error}"
+        );
+        assert!(!options.peft_output_dir.exists());
     }
 
     #[test]
