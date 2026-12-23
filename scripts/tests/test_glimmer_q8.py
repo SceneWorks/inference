@@ -56,6 +56,8 @@ class GlimmerQ8(unittest.TestCase):
         with mock.patch.object(q, "repository_identity", return_value={"revision": SHA, "tree": SHA}) as identity:
             def plan(**changes):
                 return q.plan(dict(ENV, GLIMMER_Q8_REQUEST=json.dumps(REQUEST | changes)))
+            self.assertEqual(plan(backend="mlx", publish=True)["backend"], "mlx")
+            identity.reset_mock()
             valid = plan()
             identity.assert_called_once_with(SHA)
             self.assertFalse(valid["publish"])
@@ -166,6 +168,41 @@ class GlimmerQ8(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "published"):
                 q.publish("mlx", Path("candidate"), files)
 
+    def test_mlx_native_preflight_precedes_hub_and_leaves_candle_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cache = root / "cache"
+            cache.mkdir()
+            env = dict(DEV_HOST_ROOT=tmp, CARGO_TARGET_DIR=str(root / "build"), TMPDIR=tmp,
+                       MODEL_PROOF_HUB_ROOT=str(cache), RUNNER_TEMP=tmp, GITHUB_RUN_ID="1")
+            doc = dict(backend="mlx", model=dict(repo="publisher/base", revision=SHA))
+            missing = SimpleNamespace(returncode=1, stdout="", stderr="no archive")
+            with (mock.patch.dict(os.environ, env), mock.patch.object(q, "plan", return_value=doc),
+                  mock.patch.object(q, "runner_hub_cache", return_value=cache),
+                  mock.patch.object(stage_pinned_hub_snapshots, "stage", side_effect=RuntimeError("stage")) as stage,
+                  mock.patch.object(q.subprocess, "run", return_value=missing) as run):
+                os.environ["GITHUB_RUN_ATTEMPT"] = "1"
+                with self.assertRaisesRegex(ValueError, "Metal Toolchain missing"):
+                    q.main()
+                self.assertEqual(run.call_args.args[0], ["xcrun", "-sdk", "macosx", "metal", "--version"])
+                stage.assert_not_called()
+                run.reset_mock()
+                doc["backend"] = "candle"
+                os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+                with self.assertRaisesRegex(RuntimeError, "stage"):
+                    q.main()
+                run.assert_not_called()
+
+    def test_mlx_refuses_a_changed_cached_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "libmlx.a").write_bytes(b"foreign")
+            result = SimpleNamespace(returncode=0, stdout=f"PMETAL_MLX_PREBUILT_DIR={root}\n"
+                                     f"PMETAL_METALLIB_PATH={root}/mlx.metallib\n")
+            with mock.patch.object(q.subprocess, "run", return_value=result):
+                with self.assertRaisesRegex(ValueError, "libmlx.a"):
+                    q.mlx_environment({}, root)
+
     def test_one_candidate_output_size_includes_only_payload_and_metadata(self):
         self.assertEqual(q.OUTPUT_BYTES, 31_708_092_416 + 64 * 1024**2)
         self.assertLessEqual(q.OUTPUT_BYTES, 52_250_152_960)  # Free bytes in run 51217479333.
@@ -197,8 +234,22 @@ class GlimmerQ8(unittest.TestCase):
             remote = {}
             events = []
 
+            cell = root / "prebuilt"
+            cell.mkdir()
+            pins = {}
+            for filename in q.MLX_FILES:
+                (cell / filename).write_bytes(filename.encode())
+                pins[filename] = hashlib.sha256(filename.encode()).hexdigest()
+
             def run(command, **kwargs):
+                if command[0] == str(q.ROOT / "scripts/fetch-prebuilt-mlx.sh"):
+                    self.assertEqual(command[1:], ["--deployment-target", "26.2", "--build-type", "Release"])
+                    return SimpleNamespace(returncode=0, stdout=f"PMETAL_MLX_PREBUILT_DIR={cell}\n"
+                                           f"PMETAL_METALLIB_PATH={cell}/mlx.metallib\n")
+                self.assertEqual(kwargs["env"]["PMETAL_MLX_PREBUILT_DIR"], str(cell))
+                self.assertEqual(kwargs["env"]["PMETAL_METALLIB_PATH"], str(cell / "mlx.metallib"))
                 if command[0] == "cargo":
+                    self.assertEqual(command[-3:], ["mlx-llm", "--example", binary.name])
                     events.append("build")
                     binary.write_bytes(f"metallib slot {os.environ['GITHUB_RUN_ATTEMPT']}".encode())
                 else:
@@ -225,7 +276,7 @@ class GlimmerQ8(unittest.TestCase):
             with mock.patch.dict(os.environ, env), mock.patch.object(q, "plan", return_value=doc), \
                     mock.patch.object(q, "runner_hub_cache", return_value=cache), \
                     mock.patch.object(stage_pinned_hub_snapshots, "stage", return_value=staged) as stage, \
-                    mock.patch.object(q.shutil, "disk_usage", side_effect=capacity), \
+                    mock.patch.object(q, "MLX_FILES", pins), mock.patch.object(q.shutil, "disk_usage", side_effect=capacity), \
                     mock.patch.object(q.subprocess, "run", side_effect=run), \
                     mock.patch.object(q, "precision", return_value=dict(tensors=records)), \
                     mock.patch.object(q, "PAYLOAD_BYTES", 140), mock.patch.object(q, "EXTRA", {}), \
@@ -245,6 +296,8 @@ class GlimmerQ8(unittest.TestCase):
                     q.main()
                 first = root / "glimmer-q8-1-2/mlx"
                 self.assertFalse((first / "build.json").exists())
+                self.assertEqual(q.read(first.parent / "mlx-native.json")["sha256"], pins)
+                self.assertFalse((first.parent / "candle").exists())
                 os.environ["GITHUB_RUN_ATTEMPT"] = "3"
                 with mock.patch("builtins.print"):
                     q.main()

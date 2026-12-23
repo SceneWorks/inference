@@ -23,7 +23,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from scripts.ci import glimmer_reference, publish_hf_tiers as publisher, stage_pinned_hub_snapshots as hub
-from scripts.ci.model_inference_proofs import repository_identity
+from scripts.ci.model_inference_proofs import prepare_build, repository_identity
 from scripts.ci.pinned_hub_source import pinned_file_identity, pinned_manifest
 from scripts.release.ensure_model_snapshot import runner_hub_cache
 from scripts.release.qwen4_tiers import same_bytes
@@ -258,6 +258,39 @@ def publish(backend, folder, digests):
     return dict(build=backend+"_q8", repository=repo, revision=revision, files=files(digests))
 
 
+# SceneWorks/mlx-rs prebuilt-11d0ff7c81e6, aarch64-apple-darwin, Release,
+# deployment target 26.2, accelerate-metal. Check cache hits as well as fresh
+# downloads, including the native manifest's full source revision and key.
+MLX_FILES = {
+    "libmlx.a": "5c6939779e89a668f83bb9719ed8f6b163ed6d0ac5d8bd40d36b46dd1d8204d2",
+    "libmlxc.a": "c7ab463efac6b921136286b813e1e1ec1f33e88f67e686add3a3917500f502ce",
+    "mlx.metallib": "09336da65b3e8fc60e9d07e9ecec1115df638e42b8b20ce8706d83946539879d",
+    "pmetal-mlx-prebuilt.txt": "5a385ac65aef7005f6ce9a034bb60533b40f08004abca137fc410f8f5fca1952",
+}
+
+
+def mlx_environment(env, out):
+    """Resolve the native release build before staging the large BF16 snapshot."""
+    native = dict(env, PMETAL_MLX_PREBUILT_REPO="SceneWorks/mlx-rs")
+    native.pop("PMETAL_MLX_PREBUILT_CACHE", None)
+    cell = dict(backend="mlx", cargo_profile="release", deployment_target="26.2")
+    result = prepare_build(cell, native)
+    if result["prebuilt"] == "source fallback":
+        if subprocess.run(["xcrun", "-sdk", "macosx", "metal", "--version"], env=native).returncode:
+            raise ValueError("pinned MLX Release archive unavailable and Xcode Metal Toolchain missing")
+    else:
+        folder = Path(native["PMETAL_MLX_PREBUILT_DIR"])
+        if Path(native["PMETAL_METALLIB_PATH"]) != folder / "mlx.metallib":
+            raise ValueError("unexpected Glimmer MLX metallib path")
+        for name, expected in MLX_FILES.items():
+            with (folder / name).open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+                    raise ValueError(f"wrong pinned Glimmer MLX Release file: {name}")
+        result["sha256"] = MLX_FILES
+    write(out / "mlx-native.json", result)
+    return native
+
+
 def main():
     env = os.environ
     doc = plan(env)
@@ -273,6 +306,7 @@ def main():
     out = Path(env["RUNNER_TEMP"]) / f"glimmer-q8-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
     out.mkdir()
     write(out / "request.json", doc)
+    mlx = mlx_environment(env, out) if doc["backend"] in ("mlx", "both") else None
     pin = dict(repository=model["repo"], revision=model["revision"], subfolder="")
     staged = hub.stage({SLOT: pin}, cache, seal_slots={SLOT})[SLOT]
     if (staged["status"] != "hub_content_verified" or any(staged[key] != value for key, value in pin.items())
@@ -283,7 +317,8 @@ def main():
     for backend in QUANT if doc["backend"] == "both" else [doc["backend"]]:
         example = f"prepare_glimmer_{backend}_q8"
         cargo = ["cargo", "build", "--locked", "--release", "-p", backend+"-llm", "--example", example]
-        subprocess.run(cargo, cwd=ROOT, check=True)
+        build_env = mlx if backend == "mlx" else env
+        subprocess.run(cargo, cwd=ROOT, check=True, env=build_env)
         binary = Path(env["CARGO_TARGET_DIR"]) / "release/examples" / example
         digest = publisher.file_digests(binary)[1]
         evidence = out / backend
@@ -295,7 +330,7 @@ def main():
             raise ValueError(f"{backend} Glimmer Q8 needs {OUTPUT_BYTES} bytes in {scratch}, only {free} free")
         with tempfile.TemporaryDirectory(dir=scratch, prefix="glimmer-q8-") as work:
             folder = Path(work) / "candidate"
-            subprocess.run([binary, snapshot, folder], cwd=ROOT, check=True, timeout=7200)
+            subprocess.run([binary, snapshot, folder], cwd=ROOT, check=True, timeout=7200, env=build_env)
             digests = documents(folder, snapshot, backend, doc)
             if (dict(hub.snapshot_versions(snapshot, staged["file_versions"])) != staged["file_versions"]
                     or publisher.file_digests(binary)[1] != digest or plan(env) != doc):
