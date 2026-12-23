@@ -7,6 +7,25 @@ use crate::models::llama::GLIMMER_BLOCK;
 use core_llm::glimmer as g;
 use g::draft::{DraftPlan, DraftTier};
 
+/// Check release admission and draft geometry using only metadata, before
+/// validating adapter weights, opening a device or pricing a checkpoint.
+pub(super) fn preflight(
+    spec: &LoadSpec,
+    raw: &Value,
+    requested: Option<GlimmerMode>,
+) -> CoreResult<(GlimmerPackage, GlimmerMode)> {
+    let package = GlimmerPackage::parse(raw)?;
+    let mode = crate::models::glimmer_source::qualified_mode(spec, package, requested)?;
+    if let Some(path) = spec
+        .draft_source
+        .as_deref()
+        .or(spec.block_draft_source.as_deref())
+    {
+        draft_estimate(spec, Path::new(path), raw, true)?;
+    }
+    Ok((package, mode))
+}
+
 pub(super) fn draft_estimate(
     spec: &LoadSpec,
     path: &Path,
@@ -49,33 +68,37 @@ pub(super) fn draft_estimate(
 }
 
 impl LlamaProvider {
-    pub(super) fn attach_glimmer_draft(&mut self, spec: &LoadSpec, path: &Path, dedicated: bool) {
+    pub(super) fn attach_glimmer_draft(
+        &mut self,
+        spec: &LoadSpec,
+        path: &Path,
+        dedicated: bool,
+    ) -> CoreResult<()> {
         let source = path.to_string_lossy().into_owned();
-        let outcome = (|| -> CoreResult<ResidentBlockDraft> {
-            let base = self
-                .glimmer_base()
-                .ok_or_else(|| CoreError::Load("missing sealed Glimmer source".into()))?;
-            let verified =
-                g::draft::verify_draft(spec, base, core_llm::DecodeBackend::CandleCuda, path)?;
-            let model = crate::models::BlockDraft::load_glimmer(&verified, self.model.device())
-                .map_err(|e| CoreError::Load(e.to_string()))?;
-            let precision = match verified.plan().tier() {
-                DraftTier::Bf16 => "bf16",
-                DraftTier::Int4 => "int4-w4a16",
-                DraftTier::Nvfp4 => "nvfp4-w4a16",
-            };
-            Ok(ResidentBlockDraft {
-                glimmer: Some(verified),
-                model,
-                shadow_head: None,
-                report: core_llm::DecodeDraft {
-                    source: source.clone(),
-                    format: "dflash2".into(),
-                    precision: precision.into(),
-                },
-            })
-        })();
-        self.record_block_draft(source, dedicated, outcome.map_err(|e| e.to_string()));
+        let base = self
+            .glimmer_base()
+            .ok_or_else(|| CoreError::Load("missing sealed Glimmer source".into()))?;
+        let verified =
+            g::draft::verify_draft(spec, base, core_llm::DecodeBackend::CandleCuda, path)?;
+        let model = crate::models::BlockDraft::load_glimmer(&verified, self.model.device())
+            .map_err(|e| CoreError::Load(e.to_string()))?;
+        let precision = match verified.plan().tier() {
+            DraftTier::Bf16 => "bf16",
+            DraftTier::Int4 => "int4-w4a16",
+            DraftTier::Nvfp4 => "nvfp4-w4a16",
+        };
+        let draft = ResidentBlockDraft {
+            glimmer: Some(verified),
+            model,
+            shadow_head: None,
+            report: core_llm::DecodeDraft {
+                source: source.clone(),
+                format: "dflash2".into(),
+                precision: precision.into(),
+            },
+        };
+        self.record_block_draft(source, dedicated, Ok(draft));
+        Ok(())
     }
 }
 

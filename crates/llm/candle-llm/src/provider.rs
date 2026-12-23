@@ -2380,14 +2380,11 @@ impl LlamaProvider {
         let glimmer = config
             .as_ref()
             .filter(|raw| core_llm::glimmer::Config::recognizes(raw));
-        if let Some(raw) = glimmer {
-            GlimmerPackage::parse(raw)?.select(core_llm::DecodeBackend::CandleCuda, requested)?;
-            if spec.quantize.is_some() {
-                return Err(CoreError::Unsupported(
-                    "Glimmer does not support repacking".into(),
-                ));
-            }
-        } else if requested.is_some() {
+        let selected = glimmer
+            .map(|raw| glimmer::preflight(spec, raw, requested))
+            .transpose()?
+            .map(|(_, mode)| mode);
+        if requested.is_some() && selected.is_none() {
             return Err(CoreError::Unsupported("expected a Glimmer package".into()));
         }
         // Pre-allocation sequential layer-residency gate (SW-7428 / OPT-1): refuse unsupported
@@ -2430,7 +2427,7 @@ impl LlamaProvider {
                         PackedGlimmer::prepare(
                             spec,
                             raw,
-                            requested,
+                            selected,
                             devices[0].is_cuda(),
                             Some(&devices[0]),
                         )
@@ -2443,6 +2440,7 @@ impl LlamaProvider {
                     cuda_graphs,
                     devices,
                     packed.as_ref(),
+                    selected,
                 )
             },
         )
@@ -2454,6 +2452,7 @@ impl LlamaProvider {
         cuda_graphs: bool,
         devices: Vec<Device>,
         packed: Option<&std::sync::Arc<PackedGlimmer>>,
+        selected: Option<GlimmerMode>,
     ) -> CoreResult<Self> {
         let device = devices[0].clone();
         let tp2 = devices.len() == 2;
@@ -2605,6 +2604,18 @@ impl LlamaProvider {
             device_admitted.zip(device_optional),
             Some(&device),
         )?;
+        let admitted_draft =
+            matches!(&draft, Some((_, Ok(_)))) || matches!(&block_draft_plan, Some((_, Ok(_))));
+        if let Some(mode) = selected {
+            // A capacity refusal can omit the optional assistant only if the
+            // resulting combination has independent release evidence.
+            core_llm::glimmer::qualification::require(
+                core_llm::DecodeBackend::CandleCuda,
+                mode,
+                admitted_draft,
+                validated_adapter.is_some(),
+            )?;
+        }
         if let Some((_, Ok(est))) = &block_draft_plan {
             host_admitted = host_admitted.saturating_add(est.host_required_bytes);
             device_admitted = device_admitted
@@ -2781,7 +2792,7 @@ impl LlamaProvider {
                 );
             }
             Some((draft_spec, Ok(_))) if provider.architecture == Architecture::Glimmer => {
-                provider.attach_glimmer_draft(spec, draft_spec.source_path(), false);
+                provider.attach_glimmer_draft(spec, draft_spec.source_path(), false)?;
             }
             Some((draft_spec, Ok(_))) => {
                 provider.attach_draft(&draft_spec, &device, requested.as_ref())
@@ -2799,7 +2810,7 @@ impl LlamaProvider {
                 );
             }
             Some((block_spec, Ok(_))) if provider.architecture == Architecture::Glimmer => {
-                provider.attach_glimmer_draft(spec, block_spec.source_path(), true);
+                provider.attach_glimmer_draft(spec, block_spec.source_path(), true)?;
             }
             Some((block_spec, Ok(_))) => {
                 let path = block_spec.source_path();
@@ -2821,6 +2832,15 @@ impl LlamaProvider {
                     }
                 }
             }
+        }
+        if provider.glimmer_mode() != selected
+            || (selected.is_some()
+                && (provider.block_draft.is_some() != admitted_draft
+                    || provider.adapter_identity.is_some() != spec.adapter.is_some()))
+        {
+            return Err(CoreError::Load(
+                "Glimmer components changed during load".into(),
+            ));
         }
         core_llm::check_load_canceled()?;
         provider.note_graph_refusal(cuda_graphs, &device);
@@ -2865,7 +2885,14 @@ impl LlamaProvider {
         let estimate = if let Some(raw) = read_json(spec.source_path(), "config.json")
             .filter(core_llm::glimmer::Config::recognizes)
         {
-            glimmer::draft_estimate(spec, draft_spec.source_path(), &raw, cuda)
+            // A corrupt or incompatible original assistant cannot become
+            // a capacity fallback.
+            Ok(glimmer::draft_estimate(
+                spec,
+                draft_spec.source_path(),
+                &raw,
+                cuda,
+            )?)
         } else {
             Self::draft_memory_estimate(&draft_spec, cuda, load_device)
         };
@@ -2908,7 +2935,9 @@ impl LlamaProvider {
     ) -> CoreResult<LoadMemoryEstimate> {
         block_draft_load_estimate(spec, cuda)
             .or_else(|| gemma4_assistant_load_memory_estimate(spec, cuda, device))
-            .unwrap_or_else(|| Self::load_memory_estimate_for_device(spec, cuda, false, device))
+            .unwrap_or_else(|| {
+                Self::load_memory_estimate_for_device(spec, cuda, false, device, None)
+            })
     }
 
     /// Load the block draft `spec` names (SW-F360, SW-7197) on the target's device in its compute
@@ -3602,6 +3631,16 @@ impl LlamaProvider {
         Self::load_memory_estimate_as(spec, cuda, true)
     }
 
+    /// Price the exact recipe requested by [`Self::load_glimmer`]. Two
+    /// recipes with the same storage can have different release evidence.
+    pub fn glimmer_load_memory_estimate(
+        spec: &LoadSpec,
+        mode: GlimmerMode,
+        cuda: bool,
+    ) -> CoreResult<LoadMemoryEstimate> {
+        Self::load_memory_estimate_for_device(spec, cuda, true, None, Some(mode))
+    }
+
     /// [`load_memory_estimate`](Self::load_memory_estimate) of `spec` as a provider's target
     /// (`target`: the graph runner wraps it under its policy) or as a resident draft (never
     /// wrapped: the draft proposer runs its forwards eagerly, so it adds nothing to the
@@ -3611,7 +3650,7 @@ impl LlamaProvider {
         cuda: bool,
         target: bool,
     ) -> CoreResult<LoadMemoryEstimate> {
-        Self::load_memory_estimate_for_device(spec, cuda, target, None)
+        Self::load_memory_estimate_for_device(spec, cuda, target, None, None)
     }
 
     fn load_memory_estimate_for_device(
@@ -3619,16 +3658,29 @@ impl LlamaProvider {
         cuda: bool,
         target: bool,
         device: Option<&Device>,
+        requested: Option<GlimmerMode>,
     ) -> CoreResult<LoadMemoryEstimate> {
         validate_sequential_layer_residency(spec)?;
+        // Qualify the requested relationship before factor validation can
+        // open the base. The estimator below binds the final source again.
+        if spec.adapter.is_some() {
+            if let Some(raw) = read_json(spec.source_path(), "config.json")
+                .filter(core_llm::glimmer::Config::recognizes)
+            {
+                glimmer::preflight(spec, &raw, requested)?;
+            } else if requested.is_some() {
+                return Err(CoreError::Unsupported("expected a Glimmer package".into()));
+            }
+        }
         let validated_adapter = validated_adapter_for_load(spec)?;
-        Self::load_memory_estimate_for_device_with_adapter(
+        Self::estimate_selected_mode(
             spec,
             cuda,
             target,
             device,
             validated_adapter.as_ref(),
             true,
+            requested,
         )
     }
 
@@ -3747,21 +3799,45 @@ impl LlamaProvider {
         validated_adapter: Option<&ValidatedAdapter>,
         native_head: bool,
     ) -> CoreResult<LoadMemoryEstimate> {
+        Self::estimate_selected_mode(
+            spec,
+            cuda,
+            target,
+            device,
+            validated_adapter,
+            native_head,
+            None,
+        )
+    }
+
+    fn estimate_selected_mode(
+        spec: &LoadSpec,
+        cuda: bool,
+        target: bool,
+        device: Option<&Device>,
+        validated_adapter: Option<&ValidatedAdapter>,
+        native_head: bool,
+        requested_mode: Option<GlimmerMode>,
+    ) -> CoreResult<LoadMemoryEstimate> {
         validate_sequential_layer_residency(spec)?;
         let source = spec.source_path();
         let config = source
             .is_dir()
             .then(|| read_json(source, "config.json"))
             .flatten();
+        let glimmer = config
+            .as_ref()
+            .filter(|v| core_llm::glimmer::Config::recognizes(v));
+        if requested_mode.is_some() && glimmer.is_none() {
+            return Err(CoreError::Unsupported("expected a Glimmer package".into()));
+        }
         if validate_tensor_parallel_load(spec, config.as_ref())? == 2 {
             return Self::load_memory_estimate_tp2_inner(spec, cuda, target, native_head)
                 .map(|(est, _, _)| est);
         }
-        if let Some(v) = config
-            .as_ref()
-            .filter(|v| core_llm::glimmer::Config::recognizes(v))
-        {
-            if let Some(source) = PackedGlimmer::prepare(spec, v, None, cuda, device)? {
+        if let Some(v) = glimmer {
+            let (_, mode) = glimmer::preflight(spec, v, requested_mode)?;
+            if let Some(source) = PackedGlimmer::prepare(spec, v, Some(mode), cuda, device)? {
                 return glimmer::packed_estimate(spec, &source.plan, validated_adapter);
             }
             glimmer::validate_snapshot(v, source, cuda, spec.quantize.is_some())?;
@@ -4080,14 +4156,20 @@ impl LlamaProvider {
             .ok_or_else(|| CoreError::Load(format!("read config.json in {}", dir.display())))?;
         let (glimmer_config, glimmer_base) = if let Some(source) = packed {
             source.plan.base().ensure_unchanged()?;
-            GlimmerPackage::parse(&cfg_value)?.select(
-                core_llm::DecodeBackend::CandleCuda,
+            crate::models::glimmer_source::qualified_mode(
+                spec,
+                GlimmerPackage::parse(&cfg_value)?,
                 Some(source.plan.mode()),
             )?;
             (Some(source.plan.config()), Some(source.plan.base().clone()))
         } else {
             let glimmer_config = core_llm::glimmer::Config::recognizes(&cfg_value)
                 .then(|| {
+                    crate::models::glimmer_source::qualified_mode(
+                        spec,
+                        GlimmerPackage::parse(&cfg_value)?,
+                        Some(GlimmerMode::Bf16),
+                    )?;
                     glimmer::validate_snapshot(
                         &cfg_value,
                         dir,

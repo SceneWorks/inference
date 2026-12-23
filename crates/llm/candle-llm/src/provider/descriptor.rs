@@ -262,6 +262,16 @@ pub(super) fn load_registered(spec: &LoadSpec) -> CoreResult<Box<dyn TextLlm>> {
     Ok(Box::new(LlamaProvider::load(spec)?))
 }
 
+/// The structural probes may inspect metadata but never hash weight shards.
+fn can_load_glimmer(spec: &LoadSpec, raw: &Value) -> bool {
+    cfg!(feature = "cuda")
+        && glimmer::preflight(spec, raw, None).is_ok_and(|(package, _)| {
+            spec.adapter.as_ref().is_none_or(|adapter| {
+                core_llm::adapter::glimmer::probe_adapter(adapter, package.variant()).is_ok()
+            })
+        })
+}
+
 /// Weightless per-snapshot vision probe (core-llm `weightless_vision`): does this provider serve the
 /// snapshot at `spec.source` *with* vision? True for a Qwen3.6 (`qwen3_5`) / Qwen3-VL (`qwen3_vl`)
 /// HF checkpoint carrying a `vision_config` (the ViT tower loads alongside the decoder), and for a
@@ -280,12 +290,7 @@ pub fn can_load_vision(spec: &LoadSpec) -> bool {
         return false;
     };
     if core_llm::glimmer::Config::recognizes(&v) {
-        return cfg!(feature = "cuda")
-            && spec.projector_source.is_none()
-            && spec.quantize.is_none()
-            && core_llm::glimmer::source::Package::parse(&v)
-                .and_then(|p| p.select(core_llm::DecodeBackend::CandleCuda, None))
-                .is_ok();
+        return can_load_glimmer(spec, &v);
     }
     if v.get("model_type").and_then(Value::as_str) == Some("prism_hadamard_qwen35") {
         return spec.projector_source.is_none()
@@ -400,12 +405,7 @@ pub fn can_load(spec: &LoadSpec) -> bool {
         return false;
     };
     if core_llm::glimmer::Config::recognizes(&v) {
-        return cfg!(feature = "cuda")
-            && spec.projector_source.is_none()
-            && spec.quantize.is_none()
-            && core_llm::glimmer::source::Package::parse(&v)
-                .and_then(|p| p.select(core_llm::DecodeBackend::CandleCuda, None))
-                .is_ok();
+        return can_load_glimmer(spec, &v);
     }
     if v.get("model_type").and_then(Value::as_str) == Some("prism_hadamard_qwen35") {
         return spec.projector_source.is_none();
