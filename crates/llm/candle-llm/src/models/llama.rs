@@ -69,6 +69,7 @@ use crate::primitives::{repeat_kv, ContiguousKvCache, PagedKvCache, Weights};
 
 use crate::primitives::nn::{rms_norm, rms_norm_unscaled};
 mod glimmer_rms;
+mod glimmer_sigmoid;
 #[cfg(not(all(test, feature = "model-inference-proof")))]
 use glimmer_rms::{apply as glimmer_norm, apply as glimmer_unscaled};
 #[cfg(all(test, feature = "model-inference-proof"))]
@@ -6864,7 +6865,7 @@ impl LlamaAttention {
             )?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             glimmer_components::observe(&[("attention", &out), ("gate", &gate)]);
-            let gate = crate::primitives::nn::sigmoid_round_once(&gate)?;
+            let gate = glimmer_sigmoid::apply(&gate)?;
             (gate * out)?
         } else {
             out
