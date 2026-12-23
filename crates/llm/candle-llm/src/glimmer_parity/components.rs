@@ -462,12 +462,8 @@ pub(crate) fn attend(
             let value = v.narrow(2, 0, visible)?;
             ACTIVE.with_borrow_mut(|slot| slot.as_mut().unwrap().arm = Arm::Attention(row));
             let singleton = observed_gqa(|| {
-                crate::primitives::attention::sdpa_gqa(
-                    &query.to_dtype(DType::F32)?,
-                    &key.to_dtype(DType::F32)?,
-                    &value.to_dtype(DType::F32)?,
-                    scale,
-                    mask,
+                crate::primitives::attention::glimmer_gqa_f32_unrounded(
+                    &query, &key, &value, scale, mask,
                 )
             })?;
             assert_eq!(singleton.dims(), query.dims());

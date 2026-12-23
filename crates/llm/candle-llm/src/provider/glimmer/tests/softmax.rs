@@ -75,7 +75,7 @@ pub(super) fn record(case: &Case, logits: &[f32], taps: [usize; 5], rows: &[Vec<
     })
 }
 
-fn probe(scores: &Tensor, stock: &Tensor) -> Tensor {
+fn probe(scores: &Tensor, division: &Tensor) -> Tensor {
     TRACE.with_borrow_mut(|trace| {
         let t = trace.as_mut().unwrap();
         let (chunk, layer) = (t.calls / 52, t.calls % 52);
@@ -84,92 +84,33 @@ fn probe(scores: &Tensor, stock: &Tensor) -> Tensor {
         let k = t.chunks[..=chunk].iter().sum::<usize>();
         assert!((32..=2048).contains(&k));
         assert_eq!(scores.dims(), [1, 2, 16 * q, k]);
-        assert_eq!(stock.dims(), scores.dims());
+        assert_eq!(division.dims(), scores.dims());
         assert_eq!(scores.dtype(), DType::F32);
-        assert_eq!(stock.dtype(), DType::F32);
+        assert_eq!(division.dtype(), DType::F32);
         assert!(scores.is_contiguous() && scores.device().is_cuda());
         if t.arm == "stock" {
-            return stock.clone();
+            return candle_nn::ops::softmax_last_dim(scores).unwrap();
         }
-        let (division, operands) = divide(scores, q, k);
         if layer == 0 {
             // First query head of every prefill and forced-token block.
-            for (key, matrix) in [
-                ("scores", scores),
-                ("stock", stock),
-                ("division", &division),
-            ] {
+            // Replay stock independently on the same current scores.
+            let head = scores
+                .reshape((32 * q, k))
+                .unwrap()
+                .narrow(0, 0, q)
+                .unwrap();
+            let stock = candle_nn::ops::softmax_last_dim(&head).unwrap();
+            let operands =
+                candle_quant_kernels::glimmer_softmax::diagnostic_operands(&head).unwrap();
+            for (key, matrix) in [("scores", &head), ("stock", &stock), ("division", division)] {
                 let sample = matrix.flatten_all().unwrap().narrow(0, 0, q * k).unwrap();
                 t.write(&format!("{chunk}.{key}"), &sample.to_vec1::<f32>().unwrap());
             }
             t.write(
                 &format!("{chunk}.operands"),
-                &operands.to_vec1::<f32>().unwrap(),
+                &operands.flatten_all().unwrap().to_vec1::<f32>().unwrap(),
             );
         }
-        division
+        division.clone()
     })
-}
-
-#[cfg(not(feature = "cuda"))]
-fn divide(_: &Tensor, _: usize, _: usize) -> (Tensor, Tensor) {
-    panic!("CUDA required")
-}
-
-#[cfg(feature = "cuda")]
-fn divide(scores: &Tensor, q: usize, k: usize) -> (Tensor, Tensor) {
-    use candle_core::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
-    use candle_core::{op::BackpropOp, CudaStorage, Device, Storage};
-    let Device::Cuda(dev) = scores.device() else {
-        panic!("CUDA required")
-    };
-    let function = crate::primitives::GLIMMER_SOFTMAX_DIAGNOSTIC
-        .compiled(dev)
-        .unwrap()
-        .function("glimmer_divide")
-        .unwrap();
-    let (xs, layout) = scores.storage_and_layout();
-    let Storage::Cuda(xs) = &*xs else {
-        panic!("CUDA required")
-    };
-    let values = xs
-        .as_cuda_slice::<f32>()
-        .unwrap()
-        .slice(layout.start_offset()..);
-    let rows = u32::try_from(32 * q).unwrap();
-    let columns = u32::try_from(k).unwrap();
-    let capture = u32::try_from(q).unwrap();
-    let size = q * (k + 1);
-    // The score layout and dimensions were checked above. Each live warp
-    // initializes a full row, and the first head also writes K+1 operands.
-    unsafe {
-        let mut out = dev.alloc::<f32>(scores.elem_count()).unwrap();
-        let mut sample = dev.alloc::<f32>(size).unwrap();
-        dev.cuda_stream()
-            .launch_builder(&function)
-            .arg(&values)
-            .arg(&mut out)
-            .arg(&mut sample)
-            .arg(&rows)
-            .arg(&columns)
-            .arg(&capture)
-            .launch(LaunchConfig {
-                grid_dim: (rows.div_ceil(4), 1, 1),
-                block_dim: (128, 1, 1),
-                shared_mem_bytes: 0,
-            })
-            .unwrap();
-        let wrap = |v, shape| {
-            Tensor::from_storage(
-                Storage::Cuda(CudaStorage::wrap_cuda_slice(v, dev.clone())),
-                shape,
-                BackpropOp::none(),
-                false,
-            )
-        };
-        (
-            wrap(out, scores.shape().clone()),
-            wrap(sample, candle_core::Shape::from_dims(&[size])),
-        )
-    }
 }

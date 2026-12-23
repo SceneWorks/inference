@@ -132,7 +132,8 @@ impl AttentionTile {
         let neg_inf =
             Tensor::new(f32::NEG_INFINITY, scores.device())?.broadcast_as(scores.shape())?;
         let masked = blocked.where_cond(&neg_inf, &scores)?;
-        let probabilities = candle_nn::ops::softmax_last_dim(&masked.contiguous()?)?;
+        let probabilities =
+            candle_layers::attention::AttentionOp::glimmer_softmax(&masked.contiguous()?)?;
         Ok(Self {
             queries,
             keys: key,

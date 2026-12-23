@@ -96,14 +96,6 @@ pub use step_kv_cache::{KvLayout, LayerKvShape, SendStaticStepKvCache, StepKvCac
 pub use switch::{ProcessSwitch, SwitchGuard};
 pub use weights::Weights;
 
-#[cfg(test)]
-pub(crate) const GLIMMER_SOFTMAX_DIAGNOSTIC: candle_quant_kernels::KernelSource =
-    candle_quant_kernels::KernelSource {
-        name: "candle_llm_glimmer_softmax_diagnostic",
-        src: include_str!("glimmer_softmax_diagnostic.cu"),
-        cc_floor: (8, 0),
-    };
-
 /// Every kernel source `candle-llm` compiles through the shared nvrtc seam
 /// ([`candle_quant_kernels::nvrtc`]): the Prism packed operators and the device sampler.
 ///
@@ -112,12 +104,8 @@ pub(crate) const GLIMMER_SOFTMAX_DIAGNOSTIC: candle_quant_kernels::KernelSource 
 /// entry point of every source, as compiled for the live device), and
 /// `every_workspace_kernel_source_is_registered` fails when a `KernelSource` anywhere under
 /// `crates/` is listed in neither (sc-24164).
-pub const NVRTC_SOURCES: &[candle_quant_kernels::KernelSource] = &[
-    prism::PRISM_SRC,
-    sampler::SAMPLER_SRC,
-    #[cfg(test)]
-    GLIMMER_SOFTMAX_DIAGNOSTIC,
-];
+pub const NVRTC_SOURCES: &[candle_quant_kernels::KernelSource] =
+    &[prism::PRISM_SRC, sampler::SAMPLER_SRC];
 
 #[cfg(test)]
 pub(crate) use prism::launch_elems;
