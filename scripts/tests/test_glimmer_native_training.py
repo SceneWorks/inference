@@ -339,6 +339,51 @@ class NativeTrainingTests(unittest.TestCase):
                 for key in ('gradient','m','v','updated'):
                     self.assertEqual(sum(n.startswith(name+'.'+key+'.') for n in layout),16)
 
+    def test_matrix_diagnostic_is_bounded_and_cannot_admit_a_failed_result(self):
+        a = ctrl.artifact
+        # Metadata-sized numeric buffers only. Exercise per-row comparison,
+        # scalar exclusion and the small update relative to its initial value.
+        import struct
+        def pack(*values):
+            return struct.pack('<' + 'f'*len(values), *values)
+        def layout():
+            return {'sft.logits':dict(offset=0,shape=[2,5]), 'sft.loss':dict(offset=10,shape=[1]),
+                    'sft.updated.test':dict(offset=11,shape=[5])}
+        primary = pack(*([1]*10), 1, *([1024.125]*5))
+        observed = pack(*([1]*5), *([2]*5), 1, *([1024.126]*5))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(a, 'WIDTH',len(primary)), \
+                patch.object(a.spec, 'layout', layout), patch.object(a.spec, 'VOCAB',5), \
+                patch.object(a.spec, 'initial_values',return_value={'test':pack(*([1024]*5))}):
+            out = Path(tmp)
+            ref = out/'reference'
+            ref.mkdir()
+            for role in a.spec.ROLES:
+                (ref/(role+'.f32le')).write_bytes(primary)
+            manifest = ref/'manifest.json'
+            manifest.write_text(json.dumps(dict(sha256={r:a.sha(primary) for r in a.spec.ROLES})))
+            (ref/'receipt.json').write_text(json.dumps(dict(manifest_sha256=ctrl.digest(manifest))))
+            expected = ctrl.digest(ref/'receipt.json')
+            stats = dict(matrix_rows=3, failed_rows=[[0,1],[2,0]])
+            self.assertEqual(ctrl.matrix_failures(ref, expected, observed),stats)
+            (out/'native.f32le').write_bytes(observed)
+            packet = dict(schema='native-glimmer-training-v1',mode='numerical',source=self.source,
+                          manifest=ctrl.digest(manifest), details={'native':a.sha(observed)})
+            (out/'receipt.json').write_text(json.dumps(packet))
+            def reject(error):
+                with patch.object(a,'checked_result',side_effect=error), \
+                        patch.object(ctrl.sys,'stderr',new_callable=io.StringIO) as log:
+                    with self.assertRaises(ValueError) as caught:
+                        ctrl.child_result(dict(request=self.request),out,dict(manifest=packet['manifest']),ref,expected)
+                    self.assertIs(caught.exception,error)
+                    self.assertFalse((out/'comparison.json').exists())
+                    return log.getvalue()
+            self.assertEqual(json.loads(reject(ValueError('sft.logits: max abs, RMSE, cosine distance private'))),
+                             dict(first_failed_field=0,**stats))
+            self.assertEqual(reject(ValueError('private child error')),'')
+            (ref/'bf16.f32le').write_bytes(observed)
+            self.assertEqual(json.loads(reject(ValueError('sft.loss: scalar error private'))),
+                             dict(first_failed_field=1,unavailable=True))
+
     def test_supervised_commit_and_resumption_must_agree(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
