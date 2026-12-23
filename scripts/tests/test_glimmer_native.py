@@ -1,0 +1,278 @@
+"""Tensor-free exact plan, raw witness, profile and receipt replay regressions."""
+import copy
+import hashlib
+import io
+import math
+import sys
+from types import SimpleNamespace
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+import zipfile
+from unittest import mock
+
+from scripts.ci import glimmer_native as controller
+from scripts.ci import glimmer_draft_reference_formats as draft
+from scripts.ci import glimmer_adapter_reference_formats as adapter
+from scripts.ci import glimmer_adapter_reference as adapter_ref, glimmer_draft_reference as draft_ref
+from scripts.ci import glimmer_quant_reference as quant_ref, glimmer_training_reference as training_ref
+
+SOURCE='a'*40
+COORD=dict(source_sha=SOURCE,run_id=1,run_attempt=1,artifact_id=2,artifact_sha256='b'*64)
+
+
+def request(kind,backend,build,mode,with_draft=True,with_adapter=True):
+    origin=adapter.ORIGINS[build]
+    p='gpu0-v1' if backend=='candle-cuda' else 'mlx-nax-v1'
+    return dict(selection=controller.selection(kind),source_sha=SOURCE,backend=backend,policy=controller.selection(kind)+'-'+p,
+                build=build,mode=mode,download_missing=True,layer_residency='resident',offload_policy='resident',
+                bf16_reference=COORD,base_reference=COORD,draft_tier=draft.DRAFT_PAIRING[build] if with_draft else None,
+                draft_reference=COORD if with_draft else None,adapter_origin=origin if with_adapter else None,
+                adapter_digest=adapter.FIXTURE_DIGESTS[origin] if with_adapter else None,adapter_reference=COORD if with_adapter else None,
+                adapted_bf16_reference=COORD if with_adapter and build.endswith('_q8') else None)
+
+
+def run(drafter=False, hit=0, prompt=20, ids=None, *, depth=3, adapter_digest=None):
+    ids = [0]*prompt if ids is None else list(ids)
+    return dict(token_ids=[0,1],text='ok',finish_reason='stop',done_events=1,prompt_tokens=len(ids),generated_tokens=2,
+                target_forwards=2,elapsed_ns=1000,proposer='block_draft' if drafter else 'none',
+                proposed_tokens=3 if drafter else 0,accepted_tokens=1 if drafter else 0,verify_steps=1 if drafter else 2,
+                prefix_hit_tokens=hit,fallbacks=[],tool_calls=[],prompt_token_ids=ids,adapter_digest=adapter_digest,
+                requested_depth=depth if drafter else None,effective_depth=depth if drafter else None,
+                requested_verify='linear',effective_verify='linear',draft_format='dflash2' if drafter else None,
+                draft_precision='bf16' if drafter else None,demoted_at=None,draft_forwards=1 if drafter else 0)
+
+
+class NativeGlimmerMetadata(unittest.TestCase):
+    def test_exact_compositions_all_backend_tiers_modes_and_policies(self):
+        total=0
+        for build,backends in draft.PAIRINGS.items():
+            for backend in backends:
+                for mode in draft.TARGET_MODES[build]:
+                    for kind in controller.KINDS:
+                        for other in (False,True):
+                            value=request(kind,backend,build,mode,kind=='draft' or other,kind=='adapter' or other)
+                            proof,policy,runner=controller.exact_request(kind,value,SOURCE)
+                            self.assertEqual(proof['backend'],backend)
+                            self.assertTrue(runner)
+                            policies=('gpu0-v1','gpu1-v1') if backend=='candle-cuda' else ('mlx-nax-v1','mlx-nax-cv-validation-v1')
+                            for p in policies:
+                                controller.exact_request(kind,dict(value,policy=controller.selection(kind)+'-'+p),SOURCE)
+                                total+=1
+        self.assertEqual(total,112)
+        value=request('adapter','candle-cuda','int4','w4a16-bf16kv')
+        for change in (dict(selection='glimmer-draft-native'),dict(draft_tier='bf16'),dict(adapter_origin='bf16'),
+                       dict(adapter_digest=adapter.FIXTURE_DIGESTS['bf16']),dict(policy='glimmer-adapter-native-mlx-nax-v1'),
+                       dict(adapted_bf16_reference=COORD),dict(adapter_reference=None),dict(download_missing=1),dict(extra=True)):
+            with self.subTest(change=change),self.assertRaises(ValueError):
+                controller.exact_request('adapter',dict(value,**change),SOURCE)
+        with self.assertRaises(ValueError):
+            controller.exact_request('draft',request('draft','mlx','bf16','native-bf16kv',False,True),SOURCE)
+        with self.assertRaises(ValueError):
+            controller.exact_request('adapter',dict(request('adapter','mlx','mlx_q8','native-bf16kv'),adapted_bf16_reference=None),SOURCE)
+
+    def test_profiles_and_shared_request_discriminator(self):
+        text=(controller.ROOT/controller.CALLER).read_text()
+        for kind in controller.KINDS:
+            name=controller.selection(kind)
+            expected=controller.caller_fragment(kind,text)
+            self.assertEqual(expected['profile'],name)
+            last="        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-adapter-native' &&\n        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||"
+            memory="\n        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-memory-terminal' &&\n        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||"
+            self.assertEqual(expected,controller.caller_fragment(kind,text.replace(last,last+memory)))
+            first="        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-draft-native' &&"
+            with self.assertRaises(ValueError):
+                controller.caller_fragment(kind,text.replace(first,memory.strip('\n')+'\n'+first))
+            with self.assertRaises(ValueError):
+                controller.caller_fragment(kind,text.replace("inputs.profile == '"+name+"'","inputs.profile == 'all'"))
+            with self.assertRaises(ValueError):
+                controller.caller_fragment(kind,text.replace('request: ${{ inputs.glimmer_qualification_request }}','request: ${{ inputs.glimmer_quant_native_request }}'))
+            with self.assertRaises(ValueError):
+                controller.caller_fragment(kind,text.replace('cancel-in-progress: false','cancel-in-progress: true'))
+        for route in (quant_ref.caller_route_fragment,training_ref.caller_route,draft_ref.caller_fragment,adapter_ref.caller_route):
+            before=route(text)
+            changed=text.replace('glimmer-draft-native, glimmer-adapter-native, ','')
+            self.assertEqual(before,route(changed))
+        with tempfile.TemporaryDirectory() as temporary:
+            event=Path(temporary)/'event.json';value=request('draft','mlx','bf16','native-bf16kv')
+            ref='refs/heads/feature/sw-f411-glimmer-1-5'
+            env=dict(GITHUB_ACTIONS='true',GITHUB_EVENT_NAME='workflow_dispatch',GITHUB_REPOSITORY='SceneWorks/inference',
+                     GITHUB_SHA=SOURCE,GITHUB_WORKFLOW_SHA=SOURCE,GITHUB_REF=ref,GITHUB_WORKFLOW_REF=f'SceneWorks/inference/{controller.CALLER}@{ref}',GITHUB_EVENT_PATH=str(event))
+            event.write_text(json.dumps(dict(inputs=dict(profile=controller.selection('draft'),glimmer_qualification_request=json.dumps(value)))))
+            controller.require_caller('draft',env,value,SOURCE)
+            with self.assertRaises(ValueError): controller.require_caller('adapter',env,value,SOURCE)
+            with self.assertRaises(ValueError): controller.require_caller('draft',dict(env,GITHUB_EVENT_NAME='push'),value,SOURCE)
+
+    def test_plan_binds_full_shared_source_closure_objects(self):
+        value=request('draft','mlx','bf16','native-bf16kv',True,False)
+        paths=('Cargo.toml','Cargo.lock','vendor','crates','scripts',' .github'.strip())
+        identity=dict(revision=SOURCE,tree='c'*40)
+        shared=SimpleNamespace(SOURCE_CLOSURE_PATHS=paths,source_identity=mock.Mock(return_value=identity))
+        def git(*args):
+            if args==('rev-parse','HEAD'):return SOURCE
+            if args[:3]==('ls-tree','HEAD','--'):return 'tree-object:'+args[3]
+            raise AssertionError(args)
+        with mock.patch.dict(sys.modules,{'scripts.ci.glimmer_source_closure':shared}),mock.patch.object(controller,'git',side_effect=git), \
+                mock.patch.object(controller.native,'repository_identity',return_value=identity),mock.patch.object(controller,'metadata',return_value={}), \
+                mock.patch.object(controller.snapshots,'staged_model',return_value={}),mock.patch.object(controller,'digest',return_value='d'*64):
+            planned=controller.plan('draft',value,SOURCE)
+            shared.source_identity.assert_called_once_with(SOURCE,controller.ROOT)
+            for path in paths:self.assertEqual(planned['native_files'][path+'#git-object'],'tree-object:'+path)
+            shared.source_identity.side_effect=ValueError('changed shared kernel or supervisor closure')
+            with self.assertRaises(ValueError):controller.plan('draft',value,SOURCE,replay=True)
+
+    def test_raw_matrix_inventory_requires_both_components_and_exact_axes(self):
+        doc=dict(request=request('draft','mlx','bf16','native-bf16kv'),draft={},adapter={})
+        values=controller.matrix_inventory(doc,2)
+        self.assertEqual(values['short.actual_selector_axes.json'],[15,2,16])
+        self.assertEqual(values['short.actual_selector_scores.f32le'],[15,256])
+        self.assertEqual(values['sampled.selected.f32le'],[2,202048])
+        self.assertIn('target.short.tap1.native.f32le',values)
+        self.assertTrue(any(k.startswith('witness.') for k in values))
+        plain=controller.matrix_inventory(dict(doc,draft=None,adapter=None),2)
+        self.assertNotIn('short.actual_selector_axes.json',plain)
+        self.assertNotIn('target.short.tap1.native.f32le',plain)
+        with self.assertRaises(ValueError): controller.matrix_inventory(doc,65)
+
+    def test_actual_sampled_rows_reject_wrong_same_length_prompt_history_and_source(self):
+        doc=dict(request=request('draft','mlx','bf16','native-bf16kv',True,False),draft={},adapter=None)
+        prompt=[0]*20
+        # Tiny raw arithmetic fixture, no model/model block execution.
+        payload_rows=[[3.,2.,1.,0.],[2.,3.,1.,0.]]
+        def records(sources):
+            return [dict(position=19+i,history=[0,1][:i],token_id=i,
+                         processed_logprob=math.log(controller.processed(row)[i]),source=source)
+                    for i,(row,source) in enumerate(zip(payload_rows,sources,strict=True))]
+        sampled=dict(baseline=run(),selected=run(True),policy=controller.SAMPLE_POLICY,prompt_token_ids=prompt,
+                     committed_token_ids=[0,1],rows=2,distribution_path='actual_verify',
+                     decision_rows=records(['initial_target','actual_verify']),baseline_rows=records(['ordinary_replay']*2))
+        with tempfile.TemporaryDirectory() as temporary,mock.patch.object(draft,'VOCAB',4),mock.patch.object(controller.quant_art,'cases',return_value=[dict(name='short',input_ids=prompt)]):
+            root=Path(temporary);payload=struct.pack('<8f',*(v for row in payload_rows for v in row))
+            for label in ('baseline','selected'):(root/f'sampled.{label}.f32le').write_bytes(payload)
+            actual=controller.sampled_comparison(doc,root,sampled)
+            self.assertEqual(actual['errors']['js'],0.)
+            self.assertEqual(actual['actual_verify_rows'],1)
+            for change in ('same_length_prompt','both_wrong_same_length','teacher_forced_label','wrong_history','wrong_position','wrong_token','wrong_logprob','missing_verifier','non_neutral_penalty'):
+                bad=copy.deepcopy(sampled)
+                if change=='same_length_prompt':bad['selected']['prompt_token_ids']=[1]*20
+                elif change=='both_wrong_same_length':
+                    bad['selected']['prompt_token_ids']=bad['baseline']['prompt_token_ids']=bad['prompt_token_ids']=[1]*20
+                elif change=='teacher_forced_label':bad['decision_rows'][1]['source']='ordinary_replay'
+                elif change=='wrong_history':bad['decision_rows'][1]['history']=[1]
+                elif change=='wrong_position':bad['decision_rows'][1]['position']=21
+                elif change=='wrong_token':bad['decision_rows'][1]['token_id']=0
+                elif change=='wrong_logprob':bad['decision_rows'][1]['processed_logprob']+=.5
+                elif change=='missing_verifier':bad['decision_rows'].pop()
+                else:bad['policy']=dict(bad['policy'],repetition_penalty=2.)
+                with self.subTest(change=change),self.assertRaises(ValueError):controller.sampled_comparison(doc,root,bad)
+            (root/'sampled.selected.f32le').write_bytes(struct.pack('<8f',-100.,3.,1.,0.,2.,3.,1.,0.))
+            with self.assertRaises(ValueError):controller.sampled_comparison(doc,root,sampled)
+
+    def test_every_mandatory_case_and_actual_cache_rollback_control(self):
+        doc=dict(request=request('draft','mlx','bf16','native-bf16kv',True,False),draft={},adapter=None)
+        frozen={case['name']:case for case in controller.quant_art.cases()}
+        records=[]
+        for case in controller.GREEDY_CASES:
+            ids=frozen[case]['input_ids'];a,b=run(ids=ids),run(True,ids=ids)
+            if case=='tool':a['tool_calls']=b['tool_calls']=[dict(name='test',arguments={})]
+            if case=='schema':a['text']=b['text']='{"value":"OK"}'
+            records.append(dict(case=case,baseline=a,selected=b))
+        video=frozen['video'];raw=video['input_ids']
+        key=controller.mlx_media_key(video,False);foreign_key=controller.mlx_media_key(video,True)
+        boundary=controller.prefix_length(key,foreign_key)
+        prefix=dict(case='video',cold=run(True,ids=raw),warm=run(True,hit=5,ids=raw),fresh=run(True,ids=raw),
+                    foreign=run(True,ids=raw),foreign_fresh=run(True,ids=raw),cold_key=key,warm_key=key,fresh_key=key,
+                    foreign_key=foreign_key,foreign_fresh_key=foreign_key,foreign_identity=controller.key_hash(foreign_key),
+                    foreign_max_hit_tokens=boundary,active_adapter_key=None,foreign_adapter_key='foreign-adapter',foreign_adapter_hit_tokens=0)
+        ids=frozen['short']['input_ids'];end=len(ids)+1
+        rollback=dict(case='short',proposed=3,accepted=1,rejected=2,target_end=end,draft_end=end,draft_rows=min(end,2047),cached_generated_ids=[0],
+                      rejected_step=dict(target_before=len(ids),draft_before=len(ids),target_after=end,draft_after=end,proposed=2,accepted=0,committed_ids=[0]),
+                      restored_target_end=5,restored_draft_end=5,restored_draft_rows=5)
+        generation=dict(greedy=records,sampled={},prefix=prefix,rollback=rollback,
+                        cancellation=dict(status='cancelled',done_events=0,recovered=run(True,ids=ids),recovered_fresh=run(True,ids=ids)),
+                        fallback=dict(requested='tree',actual='linear',reason='windowed tree unavailable'),speed=dict(baseline=run(ids=ids),selected=run(True,ids=ids)))
+        with tempfile.TemporaryDirectory() as temporary,mock.patch.object(controller,'sampled_comparison',return_value={'actual_verify_rows':1}):
+            root=Path(temporary)
+            self.assertEqual(controller.verify_generation(doc,root,generation)['accepted_draft_tokens'],6)
+            for case in ('image','video','tool','schema','long'):
+                bad=copy.deepcopy(generation);row=next(x for x in bad['greedy'] if x['case']==case)
+                row['selected']=dict(row['baseline'],fallbacks=['block draft fell back'])
+                with self.subTest(case=case),self.assertRaises(ValueError):controller.verify_generation(doc,root,bad)
+            for change in ('both_ends_advance','rejected_both_advance','false_boundary','false_media_hash','foreign_fresh_differs','recovery_differs','wrong_restored_length','wrong_adapter_namespace','demoted','wrong_depth'):
+                bad=copy.deepcopy(generation)
+                if change=='both_ends_advance':bad['rollback']['target_end']+=1;bad['rollback']['draft_end']+=1
+                elif change=='rejected_both_advance':bad['rollback']['rejected_step']['target_after']+=1;bad['rollback']['rejected_step']['draft_after']+=1
+                elif change=='false_boundary':bad['prefix']['foreign_max_hit_tokens']+=1
+                elif change=='false_media_hash':bad['prefix']['foreign_key'][1]^=1
+                elif change=='foreign_fresh_differs':bad['prefix']['foreign_fresh']['token_ids']=[1,0]
+                elif change=='recovery_differs':bad['cancellation']['recovered_fresh']['token_ids']=[1,0]
+                elif change=='wrong_restored_length':bad['rollback']['restored_draft_rows']+=1
+                elif change=='wrong_adapter_namespace':bad['prefix']['foreign_adapter_key']=None
+                elif change=='demoted':bad['greedy'][0]['selected']['demoted_at']=2
+                else:bad['greedy'][0]['selected']['effective_depth']=1
+                with self.subTest(change=change),self.assertRaises(ValueError):controller.verify_generation(doc,root,bad)
+
+    def test_archived_selector_rows_fail_closed(self):
+        doc=dict(draft={'revision':'exact','sha256':{'model.safetensors':'c'*64}})
+        bindings={'draft_reference_receipt_sha256':'d'*64}
+        data=dict(draft=doc['draft'],reference_receipt_sha256='d'*64,rows=[dict(direction='predecessor',token=1,values=[1.,2.])])
+        with tempfile.TemporaryDirectory() as temporary,mock.patch.object(draft,'RANK',2):
+            path=Path(temporary)/'rows.json';path.write_text(json.dumps(data))
+            def open_books():return controller.ArchivedCodebooks(doc,bindings,path)
+            books=open_books()
+            with self.assertRaises(ValueError):books.finish()
+            self.assertEqual(books.row('predecessor',1),[1.,2.]);books.finish()
+            with self.assertRaises(ValueError):books.row('successor',1)
+            wrong=copy.deepcopy(data);wrong['rows'][0]['values'][0]=1.00001;path.write_text(json.dumps(wrong))
+            with self.assertRaises(ValueError):open_books()
+
+    def test_exact_native_reader_paths_include_selected_components(self):
+        doc=dict(request=request('draft','mlx','bf16','native-bf16kv'),staged_model={'sha256':{'one.safetensors':'x'}},draft={},adapter={})
+        paths=dict(model='/model',draft='/draft',adapter='/adapter')
+        def receipt(role,*names):
+            return dict(role=role,items=[dict(absolute_lexical_path=dict(display=name,os_encoded_hex=name.encode().hex())) for name in names])
+        rows=[receipt('model-weights','/model/one.safetensors','/draft/model.safetensors','/adapter/adapter_model.safetensors'),
+              receipt('tokenizer','/model/tokenizer.json'),receipt('artifact-input','/model/config.json','/draft/config.json')]
+        controller.verify_loaded(doc,dict(actual_inputs=rows),paths)
+        with self.assertRaises(ValueError):controller.verify_loaded(doc,dict(actual_inputs=rows[1:]),paths)
+        bad=copy.deepcopy(rows);bad[0]['items'].pop()
+        with self.assertRaises(ValueError):controller.verify_loaded(doc,dict(actual_inputs=bad),paths)
+
+
+    def test_release_fetch_replays_actual_profile_and_composite_seal(self):
+        """Synthetic archive metadata only: no execution or external requests."""
+        document=dict(request=request('draft','mlx','bf16','native-bf16kv'),draft={'tier':'bf16'},adapter={'origin':'bf16'})
+        receipt=dict(schema='glimmer-draft-receipt-v1',accepted=True,draft_parity=True,rollback=True,exact_base_reference=True,peft_parity=True)
+        contents={'plan.json':json.dumps(document),'rows/native.json':'{}','receipt.json':json.dumps(receipt)}
+        stream=io.BytesIO()
+        with zipfile.ZipFile(stream,'w') as archive:
+            for name,value in contents.items():archive.writestr(name,value)
+        data=stream.getvalue();co=dict(COORD,artifact_sha256=hashlib.sha256(data).hexdigest())
+        run=dict(id=1,run_attempt=1,head_sha=SOURCE,event='workflow_dispatch',path=controller.CALLER,status='completed',conclusion='success',head_repository={'full_name':'SceneWorks/inference'})
+        meta=dict(id=2,expired=False,workflow_run={'id':1,'head_sha':SOURCE},name=f'glimmer-draft-{SOURCE}-1-1',digest='sha256:'+co['artifact_sha256'])
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(controller,'git',return_value=SOURCE), \
+                mock.patch.object(controller.native,'repository_identity'), mock.patch.object(controller.adapter_ctrl,'verify_ancestor'), \
+                mock.patch.object(controller.bf16_art,'api',side_effect=(run,meta)), mock.patch.object(controller,'archive_bytes',return_value=data), \
+                mock.patch.object(controller,'plan',return_value=document) as plan, \
+                mock.patch.object(controller,'expected_names',return_value=set(contents)-{'receipt.json'}), \
+                mock.patch.object(controller,'get_references',return_value=({},{})) as refs, \
+                mock.patch.object(controller,'verify_directory',return_value=receipt) as replay:
+            out=Path(temporary)/'verified'
+            observed=controller.fetch_verified_receipt('adapter',co,out)
+            self.assertEqual(observed,receipt)
+            self.assertEqual((out/'receipt.json').read_bytes(),contents['receipt.json'].encode())
+            plan.assert_called_once_with('draft',document['request'],SOURCE,replay=True)
+            refs.assert_called_once()
+            replay.assert_called_once_with('draft',out,document,{},1,1)
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(controller,'git',return_value=SOURCE), \
+                mock.patch.object(controller.native,'repository_identity'), mock.patch.object(controller.adapter_ctrl,'verify_ancestor'), \
+                mock.patch.object(controller.bf16_art,'api',side_effect=(run,meta)), mock.patch.object(controller,'archive_bytes',return_value=data), \
+                mock.patch.object(controller,'plan',return_value=dict(document,adapter=None)), mock.patch.object(controller,'verify_directory') as replay:
+            with self.assertRaisesRegex(ValueError,'standalone'):
+                controller.fetch_verified_receipt('adapter',co,Path(temporary)/'refused')
+            replay.assert_not_called()
+
+if __name__=='__main__':
+    unittest.main()

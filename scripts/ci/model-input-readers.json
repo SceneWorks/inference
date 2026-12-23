@@ -3855,6 +3855,14 @@
         "content"
       ]
     },
+    "mlx-llm::models::dflash2::DFlash2Draft::load_glimmer": {
+      "role": "model-weights",
+      "grades": ["reader-binding"]
+    },
+    "candle-llm::models::block_draft::BlockDraft::load_glimmer": {
+      "role": "model-weights",
+      "grades": ["reader-binding"]
+    },
     "candle-llm::models::block_draft::DraftSource::open_glimmer_shard": {
       "role": "model-weights",
       "grades": [
