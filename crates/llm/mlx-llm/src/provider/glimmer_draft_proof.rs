@@ -91,6 +91,9 @@ fn run(selection: &str) {
         Ok(mlx_rs::DeviceType::Gpu)
     ));
     super::glimmer_proof::verify_rounding().unwrap();
+    if mode == Mode::MlxQ8 {
+        packed::verify_q8_rounding().unwrap();
+    }
     if req["policy"] == image::POLICY {
         image::tiny(&proof);
         mlx_rs::memory::clear_cache();

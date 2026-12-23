@@ -27,6 +27,10 @@ struct Arm {
 }
 thread_local! { static ARM: RefCell<Option<Arm>> = const { RefCell::new(None) }; }
 
+pub(crate) fn historical() -> bool {
+    ARM.with_borrow(Option::is_some)
+}
+
 pub(crate) fn serial() -> bool {
     ARM.with_borrow_mut(|a| {
         a.as_mut().is_some_and(|arm| {
