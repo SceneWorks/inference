@@ -365,6 +365,12 @@ class NativeTrainingTests(unittest.TestCase):
             expected = ctrl.digest(ref/'receipt.json')
             stats = dict(matrix_rows=3, failed_rows=[[0,1],[2,0]])
             self.assertEqual(ctrl.matrix_failures(ref, expected, observed),stats)
+            summary = ctrl.matrix_failures(ref, expected, observed, include_ratios=True)
+            ratios = summary.pop('ratios')
+            self.assertEqual(summary, stats)
+            self.assertEqual([row[:2] for row in ratios], [[0,0],[0,1],[2,0]])
+            self.assertEqual(ratios[0][2:], [0.,0.,0.])
+            self.assertGreater(ratios[1][2], 1.)
             (out/'native.f32le').write_bytes(observed)
             packet = dict(schema='native-glimmer-training-v1',mode='numerical',source=self.source,
                           manifest=ctrl.digest(manifest), details={'native':a.sha(observed)})
@@ -387,6 +393,95 @@ class NativeTrainingTests(unittest.TestCase):
             (ref/'bf16.f32le').write_bytes(observed)
             self.assertEqual(json.loads(reject(ValueError('sft.loss: scalar error private'))),
                              dict(first_failed_field=1,unavailable=True))
+
+    def test_rms_diagnostic_pins_reference_policy_and_real_sources(self):
+        rms = ctrl.rms
+        source = ctrl.bridge.git(ctrl.ROOT, 'rev-parse', 'HEAD')
+        request = dict(self.request, mode=rms.MODE, training_reference=rms.REFERENCE, source_sha=source)
+        self.assertEqual(ctrl.exact_request(request, source), ctrl.POLICIES['gpu1'])
+        # Unit tests can run in a shallow checkout. Use the current tree
+        # as the producer only while exercising the plan metadata.
+        with patch.object(ctrl.native, 'repository_identity', return_value=dict(revision=source)), \
+             patch.object(rms, 'REFERENCE', dict(rms.REFERENCE, source_sha=source)):
+            doc = ctrl.plan(dict(request, training_reference=rms.REFERENCE), source)
+        self.assertEqual(doc['policy'], ctrl.POLICIES['gpu1'])
+        self.assertIsNone(doc['draw'])
+        self.assertTrue(set(rms.SOURCES) <= doc['native_files'].keys())
+        self.assertEqual(doc['proof']['fqn'], ctrl.PROOFS['candle-cuda'][1]+'::native_glimmer_training')
+        for change in (dict(policy='gpu0'), dict(backend='mlx', policy='mlx-nax'),
+                       dict(training_reference=dict(rms.REFERENCE, run_attempt=2)),
+                       dict(training_reference=dict(rms.REFERENCE, artifact_sha256='0'*64)),
+                       dict(devworks_sha=source), dict(mode='diagnostic')):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ctrl.exact_request(request | change, source)
+
+    def test_rms_arms_must_use_matching_inputs_and_respond_to_real_vjp_differences(self):
+        rms = ctrl.rms
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            row = dict(rows=1000, scales_changed=77, outputs_changed=2, backward_rows=128, cotangents_changed=0)
+            arm = dict(saved=False, head=row.copy(), hidden=row.copy())
+            def check(*items):
+                (out/'controls.json').write_text(json.dumps(items))
+                return rms.controls(out)
+            (out/'vector').mkdir()
+            self.assertEqual(list(check(arm)), ['vector'])
+            arm['head']['cotangents_changed'] = 11
+            with self.assertRaises(ValueError):
+                check(arm)
+            (out/'saved').mkdir()
+            second = dict(arm, saved=True)
+            self.assertEqual(list(check(arm, second)), ['vector', 'saved'])
+            for change in (dict(saved=False), dict(extra=1), dict(head=dict(row, rows=0)),
+                           dict(hidden=dict(row, scales_changed=78)), dict(head=dict(row, cotangents_changed=True)),
+                           dict(head=dict(row, cotangents_changed=129))):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    check(arm, second | change)
+            arm['head']['cotangents_changed'] = 0
+            with self.assertRaises(ValueError):
+                check(arm, second)
+
+    def test_rms_never_qualifies_and_rejects_changed_forward_or_unsanitized_metrics(self):
+        rms, a = ctrl.rms, ctrl.artifact
+        ref = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        out = ref/'child'
+        out.mkdir()
+        (ref/'manifest.json').write_bytes(b'{}')
+        context = dict(source=self.source, manifest=ctrl.digest(ref/'manifest.json'), rms_diagnostic=True)
+        def prepare(name, data):
+            directory = out/name
+            directory.mkdir(exist_ok=True)
+            (directory/'native.f32le').write_bytes(data)
+            packet = dict(schema='native-glimmer-training-v1', mode='numerical', source=self.source,
+                          manifest=context['manifest'], details={'native':a.sha(data)})
+            (directory/'receipt.json').write_text(json.dumps(packet))
+        prepare('vector', b'abcd')
+        prepare('saved', b'abcd')
+        def compare(_r, _s, _i, _a, _g, native):
+            return dict(receipt_sha256=rms.RECEIPT, native_sha256=a.sha(native))
+        def project(*args, **kwargs):
+            self.assertEqual(kwargs, dict(include_ratios=True))
+            return dict(matrix_rows=145, ratios=[[0,0,1,1,1]]*145, failed_rows=[])
+        def replay():
+            return rms.result(out, context, ref, rms.RECEIPT, project)
+        with patch.object(a,'WIDTH',4), patch.object(a,'verify_directory',return_value=rms.RECEIPT), \
+             patch.object(a,'checked_result',side_effect=compare) as checked, \
+             patch.object(rms,'controls',return_value=dict(vector={},saved={})), \
+             patch.object(a,'decode',side_effect=lambda b: dict.fromkeys(
+                 ('sft.logits','grpo.base','grpo.logits'),memoryview(b))):
+            self.assertIs(replay()['accepted'], False)
+            self.assertEqual(checked.call_count, 2)
+            prepare('saved', b'bcde')
+            with self.assertRaisesRegex(ValueError, 'forward logits'):
+                replay()
+            checked.side_effect = ValueError('bad optimizer')
+            with self.assertRaisesRegex(ValueError, 'bad optimizer'):
+                replay()
+        with self.assertRaises(ValueError):
+            rms.rejected_metrics(ValueError('sft.logits: max abs, RMSE, cosine distance secrets'), 'sft.logits')
+        for limit in (0, float('nan'), float('inf')):
+            with self.assertRaises(ValueError):
+                rms.ratios(dict(observed=(1.,2.,3.), limits=(limit,1.,1.)))
 
     def test_supervised_commit_and_resumption_must_agree(self):
         with tempfile.TemporaryDirectory() as tmp:

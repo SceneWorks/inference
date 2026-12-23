@@ -266,6 +266,29 @@ fn numerical(i: &Inputs) {
     i.write_numerical(rows);
 }
 
+#[cfg(all(feature = "model-inference-proof", feature = "cuda"))]
+fn rms_diagnostic(mut i: Inputs) {
+    use super::super::glimmer_rms::diagnostic;
+    let root = i.out.clone();
+    let mut controls = Vec::new();
+    for (name, saved) in [("vector", false), ("saved", true)] {
+        i.out = root.join(name);
+        std::fs::create_dir(&i.out).unwrap();
+        // Each numerical pass synchronizes, drops its trainer and trims the
+        // device pool before the next load. No grant, export or live draw.
+        let (counts, changed) = diagnostic::measure(saved, || numerical(&i));
+        controls.push(counts);
+        if !changed {
+            break;
+        }
+    }
+    std::fs::write(
+        root.join("controls.json"),
+        serde_json::to_vec(&controls).unwrap(),
+    )
+    .unwrap();
+}
+
 fn serve(i: &Inputs, peft: &PeftExportReceipt) {
     let adapter = core_llm::LlmAdapterSpec::from_source(peft.peft_dir.to_str().unwrap())
         .with_expected_digest(&peft.adapter_digest)
@@ -392,6 +415,17 @@ fn native_glimmer_training() {
     let estimate = estimate(&resolve(&i.sft).unwrap(), max, &price).unwrap();
     assert!(estimate.total_device_bytes <= i.available_bytes);
     match i.mode.as_str() {
+        #[cfg(all(feature = "model-inference-proof", feature = "cuda"))]
+        "numerical"
+            if serde_json::from_str::<serde_json::Value>(
+                &std::env::var("GLIMMER_TRAINING_CONTEXT").unwrap(),
+            )
+            .unwrap()["rms_diagnostic"]
+                .as_bool()
+                == Some(true) =>
+        {
+            rms_diagnostic(i)
+        }
         "numerical" => numerical(&i),
         "supervised" => supervised(&i),
         "grpo" => grpo(&i),

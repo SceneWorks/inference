@@ -2,6 +2,9 @@
 //! A unit weight makes the same operation scale-free for embedding and Q/K.
 use super::{DType, Device, Result, Tensor};
 
+#[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
+pub(super) mod diagnostic;
+
 /// A local shard shares the embedding unit. A remote shard needs only a
 /// head-sized unit, without copying the backing storage of a narrow view.
 pub(super) fn head_unit(unit: &Tensor, head_dim: usize, device: &Device) -> Result<Tensor> {
@@ -30,7 +33,12 @@ pub(super) fn apply(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     // backward rule. Its reduction and rounding can differ from CUDA rsqrtf.
     let xf = x.to_dtype(DType::F32)?;
     let mean = xf.sqr()?.mean_keepdim(candle_core::D::Minus1)?;
-    let normalized = xf.broadcast_mul(&(mean + eps)?.powf(-0.5)?)?;
+    let denom = (mean + eps)?;
+    #[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
+    if let Some(out) = diagnostic::apply(x, weight, &xf, &denom, eps)? {
+        return Ok(out);
+    }
+    let normalized = xf.broadcast_mul(&denom.powf(-0.5)?)?;
     Ok(normalized
         .broadcast_mul(&weight.to_dtype(DType::F32)?)?
         .to_dtype(x.dtype())?)

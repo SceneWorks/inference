@@ -24,18 +24,10 @@ template <> struct GlimmerRmsCast<bf16_t> {
 };
 
 template <typename T>
-__device__ __forceinline__ void glimmer_rms(
-    const T* x, const float* weight, T* out, unsigned rows, unsigned width,
-    float mean_factor, float eps)
+__device__ __forceinline__ float glimmer_rms_scale(
+    const T* values, unsigned width, float mean_factor, float eps)
 {
-    // Four independent row warps per CTA. The shape validator only accepts
-    // whole 128-element groups, so all lanes have the same reduction extent.
-    unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
-    if (row >= rows) return;
     unsigned lane = threadIdx.x % 32;
-    unsigned long long offset = (unsigned long long)row * width;
-    const T* values = x + offset;
-    T* result = out + offset;
     float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f, sum3 = 0.f;
     for (unsigned i = lane * 4; i < width; i += 128) {
         float a = glimmer_rms_widen(values[i]);
@@ -52,7 +44,23 @@ __device__ __forceinline__ void glimmer_rms(
         sum = __fadd_rn(sum, __shfl_down_sync(0xffffffff, sum, step));
     }
     float mean = __fmul_rn(__shfl_sync(0xffffffff, sum, 0), mean_factor);
-    float scale = rsqrtf(__fadd_rn(mean, eps));
+    return rsqrtf(__fadd_rn(mean, eps));
+}
+
+template <typename T>
+__device__ __forceinline__ void glimmer_rms(
+    const T* x, const float* weight, T* out, unsigned rows, unsigned width,
+    float mean_factor, float eps)
+{
+    // Four independent row warps per CTA. The shape validator only accepts
+    // whole 128-element groups, so all lanes have the same reduction extent.
+    unsigned row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= rows) return;
+    unsigned lane = threadIdx.x % 32;
+    unsigned long long offset = (unsigned long long)row * width;
+    const T* values = x + offset;
+    T* result = out + offset;
+    float scale = glimmer_rms_scale(values, width, mean_factor, eps);
     for (unsigned col = lane; col < width; col += 32) {
         float weighted = __fmul_rn(__fmul_rn(glimmer_rms_widen(values[col]), scale), weight[col]);
         result[col] = GlimmerRmsCast<T>::narrow(weighted);
