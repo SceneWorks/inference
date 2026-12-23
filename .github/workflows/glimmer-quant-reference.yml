@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       request:
-        description: 'Exact glimmer-quant-reference JSON: source, build, mode, fixed GPU0 policy and successful BF16 artifact coordinate'
+        description: 'Exact glimmer-quant-reference JSON: source, build, mode, fixed GPU0 or GPU1 policy and successful BF16 artifact coordinate'
         type: string
         required: true
 
@@ -53,7 +53,7 @@ jobs:
           PYTHON
 
   reference:
-    name: Quantized reference on registered CUDA GPU0
+    name: Quantized reference on the selected registered CUDA card
     needs: plan
     if: github.event_name == 'workflow_dispatch'
     runs-on: ${{ fromJSON(needs.plan.outputs.runner) }}
@@ -86,7 +86,7 @@ jobs:
         shell: cmd
         working-directory: ${{ env.GLIMMER_QUANT_CWD }}
         run: call scripts\ci\real-weights\candle-llm\install-reviewed-cpython-3-12.cmd
-      - name: Generate pinned quantized reference under the physical GPU0 lease
+      - name: Generate pinned quantized reference under the selected physical CUDA lease
         shell: cmd
         working-directory: ${{ env.GLIMMER_QUANT_CWD }}
         env:

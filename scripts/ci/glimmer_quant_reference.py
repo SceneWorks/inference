@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.ci import glimmer_reference as bf16, glimmer_reference_artifact as bf16_artifact
 from scripts.ci.model_inference_proofs import RUNNERS, repository_identity
-from scripts.ci.model_proof_resources import shared_owned_completion
+from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, shared_owned_completion
 from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
 from scripts.media_campaign_supervisor import (
     SupervisionError, canonical, load_policy, validate_admission, write_unaccepted_record,
@@ -29,9 +29,12 @@ from scripts.release.ensure_model_snapshot import (
 
 SELECTION = "glimmer-quant-reference"
 POLICY_ID = "glimmer-quantized-gpu0-v1"
+GPU1_POLICY_ID = "glimmer-quantized-gpu1-v1"
 BACKEND = "candle-cuda"
 POLICY = dict(bf16.POLICY)
 GPU0 = bf16.GPU0
+GPU1 = next(uuid for uuid, index in REGISTERED_CUDA_CARDS.items() if index == 1)
+POLICIES = {POLICY_ID: POLICY, GPU1_POLICY_ID: dict(POLICY, cudaDeviceUuid=GPU1)}
 SCRIPT = "scripts/ci/glimmer_quant_reference_model.py"
 WORKFLOW = ".github/workflows/glimmer-quant-reference.yml"
 CALLER_WORKFLOW = ".github/workflows/real-weights.yml"
@@ -47,6 +50,12 @@ CLOSURE = [
       ("config.json", "int4.json", "nvfp4.json", "int4_quant.json", "nvfp4_quant.json")),
 ]
 REQUEST_FIELDS = {"selection", "policy", "source_sha", "download_missing", "build", "mode", "bf16_reference"}
+
+
+def policy_for(policy_id):
+    if not isinstance(policy_id, str) or policy_id not in POLICIES:
+        raise ValueError("quantized reference requires an exact registered CUDA policy")
+    return dict(POLICIES[policy_id])
 
 
 def mapping_block(text, header):
@@ -153,12 +162,13 @@ def exact_request(request, expected_sha):
     from scripts.ci.glimmer_quant_reference_formats import MODES
 
     if (not isinstance(request, dict) or set(request) != REQUEST_FIELDS
-            or request["selection"] != SELECTION or request["policy"] != POLICY_ID
+            or request["selection"] != SELECTION
             or not isinstance(expected_sha, str) or not re.fullmatch("[0-9a-f]{40}", expected_sha)
             or request["source_sha"] != expected_sha or request["download_missing"] is not True
             or not isinstance(request["build"], str) or request["build"] not in MODES
             or not isinstance(request["mode"], str) or request["mode"] not in MODES[request["build"]]):
-        raise ValueError("quantized reference requires its exact source, build, mode and fixed GPU0 policy")
+        raise ValueError("quantized reference requires its exact source, build and mode")
+    policy_for(request["policy"])
     bf16_artifact.validate_request({"selection": bf16_artifact.PROOFS[BACKEND],
                                     "glimmer_reference": request["bf16_reference"]}, BACKEND)
 
@@ -182,7 +192,7 @@ def plan(request, expected_sha):
     bf16_artifact.verify_ancestry(request["bf16_reference"]["source_sha"], expected_sha)
     files, model = closure(request["build"])
     validate_inputs()
-    return dict(runner=RUNNERS[BACKEND], source=source, policy=POLICY, request=request,
+    return dict(runner=RUNNERS[BACKEND], source=source, policy=policy_for(request["policy"]), request=request,
                 reference_script_sha256=files[SCRIPT], reference_files=files, model=model,
                 caller_route=route_identity(expected_sha, files),
                 bf16_model=bf16.pinned_build(json.loads((ROOT / MODEL_FILES).read_bytes())))
@@ -227,37 +237,40 @@ def stage(model):
     return snapshot
 
 
-def verify_execution(device, supervision, model):
+def verify_execution(device, supervision, model, policy_id):
+    policy = policy_for(policy_id)
+    uuid = policy["cudaDeviceUuid"]
+    index = REGISTERED_CUDA_CARDS[uuid]
     claim, process = supervision["device_claim"], supervision["process"]
-    if (claim["device_uuid"] != GPU0 or type(claim["physical_index"]) is not int or claim["physical_index"] != 0
+    if (claim["device_uuid"] != uuid or type(claim["physical_index"]) is not int or claim["physical_index"] != index
             or claim["lease_released"] is not True or claim["post_execution_verified"] is not True
             or not shared_owned_completion(claim)
             or claim["owned_execution_completion"] != process["owned_completion"]
             or process["owned_completion"]["scope"] != "supervisor-owned-windows-job"
             or process["owned_completion"]["root_returncode"] != 0
             or process["owned_completion"]["root_pid"] != process["pid"] or process["returncode"] != 0):
-        raise ValueError("reference lacks the completed owned CUDA Job and released physical GPU0 lease")
-    admission = validate_admission(process["admission"], policy_sha256=hashlib.sha256(canonical(POLICY)).hexdigest())
+        raise ValueError("reference lacks the completed owned CUDA Job and released selected physical GPU lease")
+    admission = validate_admission(process["admission"], policy_sha256=hashlib.sha256(canonical(policy)).hexdigest())
     policy_fields = ("backend", "cudaDeviceUuid", "childGpuCapBytes", "gpuFreeReserveBytes",
                      "childFootprintCapBytes", "hostFreeReserveBytes", "deadlineSeconds")
-    if any(admission.get(key) != POLICY[key] for key in policy_fields):
+    if any(admission.get(key) != policy[key] for key in policy_fields):
         raise ValueError("reference admission differs from the exact resource policy")
     gpu_peak = process["peak_gpu_bytes"]
     if (type(process["peak_host_bytes"]) is not int
-            or not 0 < process["peak_host_bytes"] <= POLICY["childFootprintCapBytes"]
+            or not 0 < process["peak_host_bytes"] <= policy["childFootprintCapBytes"]
             or process["host_free_at_launch"] != admission["hostAvailableBytes"]
             or process["gpu_free_at_launch"] != admission["gpuAvailableBytes"]
-            or (gpu_peak is not None and (type(gpu_peak) is not int or not 0 < gpu_peak <= POLICY["childGpuCapBytes"]))):
+            or (gpu_peak is not None and (type(gpu_peak) is not int or not 0 < gpu_peak <= policy["childGpuCapBytes"]))):
         raise ValueError("invalid guarded process memory evidence")
     host_samples = [sample for sample in process["samples"] if sample.get("phase") == "process-sample"]
     wddm_samples = [sample for sample in process["samples"] if sample.get("phase") == "cuda-global-used-upper-bound-sample"]
     if (not host_samples or any(type(sample["peak_bytes"]) is not int
                                or not 0 <= sample["peak_bytes"] <= process["peak_host_bytes"] for sample in host_samples)
             or (gpu_peak is None and not wddm_samples)
-            or any(sample["cudaDeviceUuid"] != GPU0 or type(sample["gpuFreeBytes"]) is not int
-                   or sample["gpuFreeBytes"] < POLICY["gpuFreeReserveBytes"]
+            or any(sample["cudaDeviceUuid"] != uuid or type(sample["gpuFreeBytes"]) is not int
+                   or sample["gpuFreeBytes"] < policy["gpuFreeReserveBytes"]
                    or type(sample["childGlobalUsedGrowthBytes"]) is not int
-                   or not 0 <= sample["childGlobalUsedGrowthBytes"] <= POLICY["childGpuCapBytes"]
+                   or not 0 <= sample["childGlobalUsedGrowthBytes"] <= policy["childGpuCapBytes"]
                    or type(sample["globalUsedUpperBoundBytes"]) is not int
                    or sample["globalUsedUpperBoundBytes"] < 0 for sample in wddm_samples)):
         raise ValueError("reference lacks bounded host and CUDA watchdog evidence")
@@ -265,13 +278,13 @@ def verify_execution(device, supervision, model):
     integers = [device["ordinal"], device["visible"], device["total_bytes"], device["peak_allocated_bytes"],
                 device["peak_reserved_bytes"], real["passes"], real["tensor_count"],
                 real["live_tensor_bytes"], real["allocated_after_load_bytes"]]
-    if (not all(type(n) is int for n in integers) or (device["uuid"], device["ordinal"], device["visible"]) != (GPU0, 0, 1)
+    if (not all(type(n) is int for n in integers) or (device["uuid"], device["ordinal"], device["visible"]) != (uuid, 0, 1)
             or not isinstance(device["name"], str) or not device["name"]
             or not isinstance(device["cuda"], str) or not device["cuda"]
             or not isinstance(device["operator_witnesses"], list) or not device["operator_witnesses"]
             or (real["passes"], real["tensor_count"], real["live_tensor_bytes"]) != (14, model["tensor_count"], model["live_tensor_bytes"])
             or not 0 < real["live_tensor_bytes"] <= real["allocated_after_load_bytes"] <= device["peak_allocated_bytes"]
-            <= device["peak_reserved_bytes"] <= min(POLICY["childGpuCapBytes"], device["total_bytes"])):
+            <= device["peak_reserved_bytes"] <= min(policy["childGpuCapBytes"], device["total_bytes"])):
         raise ValueError("reference lacks exact observed device, tensor, case, operator or allocator evidence")
 
 
@@ -301,6 +314,10 @@ def run(document):
         raise ValueError("quantized reference caller identity changed after planning")
     if os.environ.get("GLIMMER_QUANT_PLAN_SHA256") != plan_sha256(document):
         raise ValueError("Windows CUDA reference plan differs from the hosted metadata plan")
+    policy_id = document["request"]["policy"]
+    selected_policy = policy_for(policy_id)
+    if document["policy"] != selected_policy:
+        raise ValueError("reference plan differs from its selected CUDA policy")
     root = Path(os.environ["RUNNER_TEMP"])
     work = root / f"glimmer-quant-work-{run_id}-{attempt}"
     out = root / f"glimmer-quant-reference-{run_id}-{attempt}"
@@ -313,7 +330,7 @@ def run(document):
     bf16_root = work / "bf16-reference"
     try:
         write(work / "plan.json", document)
-        write(work / "policy.json", POLICY)
+        write(work / "policy.json", selected_policy)
         policy = load_policy(work / "policy.json")
         # Authenticate the independently produced BF16 reference, including completed run,
         # exact archive digest, ancestry and unchanged producer closure, before model work.
@@ -328,7 +345,7 @@ def run(document):
                    str(out), str(bf16_root)]
         supervision = guarded(command, BACKEND, policy, work, env, label="reference")
         device = json.loads((out / "device.json").read_bytes())
-        verify_execution(device, supervision, model)
+        verify_execution(device, supervision, model, policy_id)
         # Neither the source checkpoint nor the inherited reference may change during the proof.
         verify_source_bytes(snapshot, model, runner_hub_cache({}).resolve())
         if bf16_artifact.verify_directory(bf16_root, ref["source_sha"], ref["run_id"], ref["run_attempt"]) != bf16_receipt:
@@ -336,7 +353,7 @@ def run(document):
         if plan(document["request"], document["source"]["revision"]) != document:
             raise ValueError("reference source or plan changed during execution")
         receipt = dict(source_sha=document["source"]["revision"], manifest_sha256=digest(out / "manifest.json"),
-                       supervision=supervision, device=device, policy=POLICY, run_id=run_id, run_attempt=attempt,
+                       supervision=supervision, device=device, policy=selected_policy, run_id=run_id, run_attempt=attempt,
                        reference_files=document["reference_files"], request=document["request"], model=model,
                        caller_route=document["caller_route"],
                        bf16_receipt_sha256=bf16_receipt, reference_script_sha256=document["reference_script_sha256"])
