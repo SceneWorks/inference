@@ -358,6 +358,27 @@ impl NativeProof {
             self.inputs.borrow().len() == self.reference.cases.len(),
             "missing native target input witness",
         )?;
+        self.finish_child(runtime, generation)
+    }
+
+    /// The explicit NVFP4 draft diagnosis observes stock generation, not the
+    /// independently teacher-forced numerical inventory of a qualification.
+    /// Its controller and receipt are required to refuse release admission.
+    #[allow(dead_code)]
+    pub fn finish_parity(&self, runtime: Value, generation: Value) -> Result<()> {
+        require(
+            self.request["backend"] == "candle-cuda"
+                && self.request["selection"] == "glimmer-draft-native"
+                && self.request["build"] == "nvfp4"
+                && self.plan["nvfp4_draft_parity"].is_object()
+                && generation["accepted"] == false
+                && self.inputs.borrow().is_empty(),
+            "wrong nonqualifying NVFP4 draft diagnostic",
+        )?;
+        self.finish_child(runtime, generation)
+    }
+
+    fn finish_child(&self, runtime: Value, generation: Value) -> Result<()> {
         let receipt = json!({"schema":format!("{}-child-v1",self.request["selection"].as_str().ok_or("missing selection")?),
             "request":self.request,"source":self.plan["source"],"proof":self.plan["proof"],"model":self.plan["model"],
             "plan_sha256":self.plan_sha256,"bindings":self.bindings,"inputs":*self.inputs.borrow(),"rows":*self.rows.borrow(),

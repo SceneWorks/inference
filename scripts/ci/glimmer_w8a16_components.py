@@ -14,12 +14,13 @@ from scripts.ci import glimmer_nvfp4_components as metrics
 from scripts.ci import glimmer_nvfp4_schedule as schedule
 from scripts.ci import glimmer_quant_reference_artifact as artifact
 from scripts.ci import glimmer_w4a8_components as shared
+from scripts.ci import glimmer_w8a16_blas as blas
 from scripts.ci.model_inference_proofs import linked
 from scripts.media_campaign_supervisor import canonical
 
-SCHEMA = 'glimmer-w8a16-components-v1'
+SCHEMA = 'glimmer-w8a16-components-v2'
 SCRIPT = 'scripts/ci/glimmer_w8a16_components.py'
-SOURCES = (*shared.SOURCES, SCRIPT, metrics.SCRIPT, 'scripts/ci/glimmer_nvfp4_schedule.py',
+SOURCES = (*shared.SOURCES, SCRIPT, blas.SCRIPT, metrics.SCRIPT, 'scripts/ci/glimmer_nvfp4_schedule.py',
            'crates/layers/candle-layers/src/glimmer_q8.rs',
            'crates/layers/candle-layers/src/glimmer_q8/weight_only.rs',
            'crates/layers/candle-layers/src/attention.rs',
@@ -30,9 +31,14 @@ SOURCES = (*shared.SOURCES, SCRIPT, metrics.SCRIPT, 'scripts/ci/glimmer_nvfp4_sc
            'crates/llm/candle-llm/src/primitives/rope.rs',
            'crates/kernels/candle-quant-kernels/src/glimmer_rms.cu',
            'crates/kernels/candle-quant-kernels/src/moe_gemv.cu',
+           'crates/llm/candle-llm/src/models/llama/glimmer_sigmoid.rs',
+           'crates/media/candle-gen/vendor/candle-core/src/cuda_backend/mod.rs',
+           'crates/media/candle-gen/vendor/candle-core/src/cuda_backend/device.rs',
+           'crates/media/candle-gen/vendor/candle-core/src/cuda_backend/proof_pool.rs',
+           'crates/media/candle-gen/vendor/candle-nn/src/linear.rs',
            'crates/media/candle-gen/vendor/candle-core/src/quantized/cuda.rs',
            'crates/media/candle-gen/vendor/candle-kernels/src/quantized.cu')
-POLICY = 'glimmer-w8a16-components-gpu1-v1'
+POLICY = 'glimmer-w8a16-components-gpu1-v2'
 POLICIES = {POLICY: shared.POLICIES['glimmer-w4a8-components-gpu1-v1']}
 CHUNKS = [256] * 9 + [57] + [1] * 6
 ROWS, PREDICTORS = sum(CHUNKS), 7
@@ -45,12 +51,32 @@ CAPTURE = [CHUNKS[0], *CHUNKS[9:]]
 DIRECT = sum(CAPTURE)
 MAX_SCRATCH = 1536 << 20
 
+# Source, exact reference coordinates and all 104 captured raw file hashes
+# from the diagnostic-only GPU1 run 51322152381/1 (artifact 17661721640).
+BASELINE = '11f59063a1c19841ea31ecbf359cb47937a811b19dc4e093bc23820d18d7d7cb'
+REFERENCES = {
+    'bf16_reference': dict(source_sha='b8025f7f5ead38930859bd1f0ae575ce833af110', run_id=51218531251,
+                           run_attempt=1, artifact_id=17614912489,
+                           artifact_sha256='514acfe85f7710fb7de0cff2d810ecc099db6842194e04c2994722734c5ecfe5'),
+    'quant_reference': dict(source_sha='5f0d71480ea49515ab3dafd0852c673e16a7c143', run_id=51310186123,
+                            run_attempt=1, artifact_id=17653910369,
+                            artifact_sha256='64a29cc9e190ed53ab9f46311fc8346158306ec664616af79fcb28643cde87b1'),
+}
+
+
+def baseline(hashes):
+    raw = {name: digest for name, digest in hashes.items() if name != 'runtime.json'}
+    if hashlib.sha256(canonical(raw)).hexdigest() != BASELINE:
+        raise ValueError('native W8A16 stock trace differs from GPU1 baseline')
+
 
 def validate_request(request):
     if (request['policy'] != POLICY or request['backend'] != 'candle-cuda'
             or request['build'] != 'candle_q8' or request['mode'] != 'w8a16-bf16kv'
             or request['layer_residency'] != 'resident' or request['offload_policy'] != 'resident'):
         raise ValueError('W8A16 components require resident Candle Q8 and registered GPU1')
+    if any(request.get(key) != value for key, value in REFERENCES.items()):
+        raise ValueError('wrong GPU1 W8A16 reference coordinate')
     inventory()
 
 
@@ -162,11 +188,47 @@ def verify_side(value, side, hashes):
         raise ValueError('substituted W8A16 operand or predictor digest')
 
 
+def blas_settings():
+    return {name: {label: list(setting) for label, setting in blas.settings(packed).items()}
+            for name, packed in (('bf16', False), ('fp32', True))}
+
+
+def verify_blas(report):
+    replay = report['blas']
+    if (not isinstance(replay, dict) or set(replay) != {'version', 'settings', 'results'}
+            or type(replay['version']) != int or replay['version'] <= 0
+            or replay['settings'] != blas_settings() or set(replay['results']) != set(shared.PROJECTIONS)):
+        raise ValueError('wrong cuBLAS control settings')
+    layer = report['layers']['0']
+    for key, rows in replay['results'].items():
+        if key in PACKED:
+            pack = report['packed'][key]
+            if set(rows) != {'fp32', 'bf16'}:
+                raise ValueError('wrong W8A16 control planes')
+            blas.verify_controls(rows['fp32'], blas.settings(True), (DIRECT, MLP), PREDICTORS,
+                                 pack['tiled_vs_chunked'], pack['chunked'], pack['full'])
+            # The packed captures cover only two prefill chunks plus the
+            # six singletons. Bind the predictor tail to the complete replay.
+            start = rows['bf16'].get('strided', {})
+            if not {'matched', 'full'} <= start.keys():
+                raise ValueError('missing rounded cuBLAS controls')
+            blas.verify_controls(rows['bf16'], blas.settings(True), (DIRECT, MLP), PREDICTORS,
+                                 pack['rounded'], start['matched'], start['full'], initial_side='expected')
+            for label, group in [('matched', 'same_input_chunked'), ('full', 'same_input')]:
+                if start[label]['expected_predictor_sha256'] != layer[group][key]['expected_predictor_sha256']:
+                    raise ValueError('substituted rounded cuBLAS predictors')
+        else:
+            if set(rows) != {'bf16'}:
+                raise ValueError('wrong BF16 control planes')
+            blas.verify_controls(rows['bf16'], blas.settings(False), (ROWS, WIDTHS[key]), PREDICTORS,
+                                 layer['observed'][key], layer['same_input_chunked'][key], layer['same_input'][key])
+
+
 def verify_report(plan, report, plan_sha, quant_root, scratch):
     validate_request(plan['request'])
     fields = {'schema', 'accepted', 'plan_sha256', 'device_uuid', 'torch', 'peak_allocated_bytes',
               'peak_reserved_bytes', 'case_sha256', 'quant_reference_receipt_sha256', 'producer',
-              'scratch', 'chunks', 'predictors', 'logits', 'layers', 'packed'}
+              'scratch', 'chunks', 'predictors', 'logits', 'layers', 'packed', 'blas'}
     if (not isinstance(report, dict) or set(report) != fields or len(canonical(report)) > metrics.MAX_REPORT
             or report['schema'] != SCHEMA or report['accepted'] is not False or report['plan_sha256'] != plan_sha
             or report['device_uuid'] != plan['policy']['cudaDeviceUuid'] or report['torch'] != '2.11.0+cu130'
@@ -179,6 +241,7 @@ def verify_report(plan, report, plan_sha, quant_root, scratch):
             or set(report['predictors']) != {str(i) for i in range(TEXT_LAYERS)}
             or set(report['layers']) != {str(i) for i in LAYERS} or set(report['packed']) != set(PACKED)):
         raise ValueError('wrong W8A16 diagnostic identity or inventory')
+    baseline(report['scratch'])
     folder = scratch / 'window.current'
     for i, value in report['predictors'].items():
         metrics.verify_metrics(value, PREDICTORS, HIDDEN, PREDICTORS)
@@ -228,10 +291,11 @@ def verify_report(plan, report, plan_sha, quant_root, scratch):
             if (pack[key]['predictor_errors'][0] != 0
                     or sum(pack[key]['predictor_errors']) != pack[key]['mismatched_values']):
                 raise ValueError('singleton replay changed W8A16 prefill rows')
+    verify_blas(report)
 
 
-def projection(q, ref, folder, name, actual, full, chunked):
-    """Replay the same contiguous FP32 operands, changing only the GEMM row count."""
+def projection(q, ref, folder, name, actual, full, chunked, owned):
+    """Replay the captured FP32 tiles and the independent full and chunked geometries."""
     torch = q.torch
     prefix = 'model.language_model.layers.0.' + shared.PROJECTIONS[name][0]
     raw = ref.weight(prefix + '.weight')
@@ -242,6 +306,7 @@ def projection(q, ref, folder, name, actual, full, chunked):
     source = bytearray()
     teacher = torch.empty((DIRECT, MLP), dtype=torch.float32, device=q.DEVICE)
     blocked = torch.empty_like(teacher)
+    controls = {label: torch.empty_like(teacher) for label in blas.settings(True)}
     first = 0
     for width in TILES:
         rows = slice(first, first + width)
@@ -251,6 +316,8 @@ def projection(q, ref, folder, name, actual, full, chunked):
         weight = ref.matrix(prefix, rows)
         teacher[:, rows] = selected(q.F.linear(inputs, weight))
         blocked[:, rows] = selected(torch.cat([q.F.linear(part, weight) for part in inputs.split(CHUNKS)]))
+        for label, values in blas.project(q, owned, inputs, weight, CHUNKS, True).items():
+            controls[label][:, rows] = selected(values)
         first += width
     if source != (folder / f'{name}.sha256').read_bytes():
         raise ValueError('resident Q8_0 tiles differ from sealed FP16 scales or signed codes')
@@ -266,10 +333,13 @@ def projection(q, ref, folder, name, actual, full, chunked):
     def compare(a, b):
         return metrics.compare(torch, a, b, DIRECT, MLP, PREDICTORS)
 
-    return dict(tiles=source.hex(), full=compare(original, teacher), chunked=compare(original, blocked),
-                effect=compare(blocked, teacher), gemv_vs_tiled=compare(original, tiled),
-                tiled_vs_chunked=compare(tiled, blocked),
-                rounded=compare(original.bfloat16(), tiled.bfloat16()))
+    result = dict(fp32=blas.comparisons(torch, tiled, blocked, teacher, controls, PREDICTORS),
+                  bf16=blas.comparisons(torch, tiled.bfloat16(), blocked.bfloat16(), teacher.bfloat16(),
+                                        {k: v.bfloat16() for k, v in controls.items()}, PREDICTORS))
+    return result, dict(tiles=source.hex(), full=compare(original, teacher), chunked=compare(original, blocked),
+                        effect=compare(blocked, teacher), gemv_vs_tiled=compare(original, tiled),
+                        tiled_vs_chunked=compare(tiled, blocked),
+                        rounded=compare(original.bfloat16(), tiled.bfloat16()))
 
 
 def main(plan_path, snapshot, quant_root, scratch, report_path):
@@ -279,6 +349,8 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
     cfg, weights, scalars, _, producer = checkpoint
     ref = q.QuantReference(cfg, weights, torch.bfloat16, 'candle_q8', 'w8a16-bf16kv', scalars)
     folder, frozen = scratch / 'window.current', case()
+    hashes = scratch_hashes(scratch)
+    baseline(hashes)
     with torch.inference_mode():
         teacher, predictors, result = shared.capture_teacher(q, ref, frozen, LAYERS)
         if any(result[key].tobytes() != (quant_root / f'window.{key}.primary.f32le').read_bytes()
@@ -302,14 +374,26 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
                 for group, inputs, rows in [('observed', actual, expected), ('same_input', actual, full),
                                             ('same_input_chunked', actual, chunked), ('chunk_effect', chunked, full)]}
             if i == 0:
-                packed = {name: projection(q, ref, folder, name, actual, full, chunked) for name in PACKED}
+                with blas.handles(q) as (owned, version):
+                    results = {}
+                    for name, (suffix, source) in shared.PROJECTIONS.items():
+                        if name in PACKED:
+                            results[name], packed[name] = projection(q, ref, folder, name, actual, full, chunked, owned)
+                        else:
+                            weight = ref.weight(f'model.language_model.layers.0.{suffix}.weight')
+                            fixed = actual[source].reshape(ROWS, -1).contiguous()
+                            outputs = blas.project(q, owned, fixed, weight, CHUNKS, False)
+                            results[name] = dict(bf16=blas.comparisons(torch, actual[name], chunked[name], full[name],
+                                                                      outputs, PREDICTORS))
+                            del outputs
             del actual, full, chunked
     report = dict(schema=SCHEMA, accepted=False, plan_sha256=plan_sha, device_uuid=uuid,
                   torch=str(torch.__version__), peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                   peak_reserved_bytes=torch.cuda.max_memory_reserved(),
                   case_sha256=hashlib.sha256(canonical(frozen)).hexdigest(),
                   quant_reference_receipt_sha256=artifact.file_digest(quant_root / 'receipt.json'),
-                  producer=producer, scratch=scratch_hashes(scratch), chunks=CHUNKS, layers=layers,
+                  producer=producer, scratch=hashes, chunks=CHUNKS, layers=layers,
+                  blas=dict(version=version, settings=blas_settings(), results=results),
                   predictors=compared, packed=packed, logits=logits)
     verify_report(plan, report, plan_sha, quant_root, scratch)
     report_path.write_bytes(canonical(report))

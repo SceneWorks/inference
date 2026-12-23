@@ -169,7 +169,7 @@ native gates.
 
 ## Candle W8A16 window diagnostic
 
-Select `glimmer-w8a16-components-gpu1-v1` on the manual native route with
+Select `glimmer-w8a16-components-gpu1-v2` on the manual native route with
 `candle_q8`, `w8a16-bf16kv`, resident layers and resident vision. The existing
 GPU1 guard runs the normal native provider and the independent comparison in
 separate, consecutive processes. Both use the same pinned v4 checkpoint.
@@ -192,6 +192,25 @@ decodes the weights in FP32 and runs both matrix geometries. A diagnostic
 replay runs the tiled path on the same singleton inputs without feeding the
 replay into the decoder. The report includes the GEMV difference before
 and after rounding.
+
+Version 2 requires the exact reference coordinates and raw trace digest
+from GPU1 diagnostic 51322152381, attempt 1. The independent child creates
+its own nonblocking CUDA stream and cuBLAS handle. It replays each layer 0
+projection on the captured inputs. Starting with a strided batch of one,
+it changes one setting per step.
+
+1. Use a single GEMM call and, for the FP32 controls, switch from GemmEx to SGEMM.
+2. Bind the 32 MiB workspace that Torch 2.11 derives from `:4096:8`.
+3. For FP32 only, use default math with TF32 disabled. BF16 always prohibits
+   reduced-precision reductions.
+4. Replace the native token chunks with the complete 2,367-row teacher shape.
+
+Each step compares the output with the preceding step and both independent
+geometries. The first step compares against captured Candle output, including
+the separate tiled replay of the six singletons. The independent process's
+default workspace may differ from Candle's. Check this first comparison
+before attributing a difference to the API. For gate and up, the job also
+compares the results after BF16 rounding. The controls never feed the model.
 
 The job caps scratch at 1.5 GiB and checks the exact inventory before
 comparison. Only the plan and compact `accepted=false` diagnostic are
