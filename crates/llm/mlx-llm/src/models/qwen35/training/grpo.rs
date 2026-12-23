@@ -219,6 +219,26 @@ where
     )
 }
 
+fn finish_status(
+    options: &GrpoJobOptions,
+    job: &NativeTrainingJobSpec,
+    stopped: bool,
+    last_committed: Option<&LastCommittedGrpoSnapshot>,
+) -> Result<GrpoJobStatus, QwenTrainingError> {
+    // Glimmer also observes a stop raised while publishing the terminal step.
+    // Existing Qwen jobs retain their pre-update cancellation boundaries.
+    if stopped
+        || (job.base.family == super::TrainingBaseFamily::Glimmer && options.cancel.is_cancelled())
+    {
+        Ok(GrpoJobStatus::Cancelled {
+            last_committed_step: last_committed.map_or(0, |snap| snap.step),
+            cancelled_resume_dir: record_cancelled_grpo_marker(options, job, last_committed)?,
+        })
+    } else {
+        Ok(GrpoJobStatus::Completed)
+    }
+}
+
 pub(super) fn run_session<F>(
     session: &impl super::NativeSession,
     job: &NativeTrainingJobSpec,
@@ -319,17 +339,12 @@ where
 
     let mut step_records = Vec::new();
     let mut provenance_acc = GrpoProvenanceAccumulator::default();
-    let mut status = GrpoJobStatus::Completed;
+    let mut stopped = false;
     let mut groups_processed = 0u64;
 
     while optimizer.step_count() < job.max_steps {
         if options.cancel.is_cancelled() {
-            let cancelled_dir =
-                record_cancelled_grpo_marker(options, job, last_committed.as_ref())?;
-            status = GrpoJobStatus::Cancelled {
-                last_committed_step: last_committed.as_ref().map_or(0, |s| s.step),
-                cancelled_resume_dir: cancelled_dir,
-            };
+            stopped = true;
             break;
         }
 
@@ -413,12 +428,11 @@ where
                 let mut policy_loss_sum = 0.0f64;
                 let mut kl_sum = 0.0f64;
                 let mut clipped_tokens = 0usize;
-                let mut cancelled_mid_group = false;
 
                 'episodes: for (ep, &adv) in bundle.episodes.iter().zip(advantages.iter()) {
                     for turn in &ep.turns {
                         if options.cancel.is_cancelled() {
-                            cancelled_mid_group = true;
+                            stopped = true;
                             break 'episodes;
                         }
                         let MlxTurnArrays {
@@ -438,7 +452,7 @@ where
                                 &options.cancel,
                             )?
                             else {
-                                cancelled_mid_group = true;
+                                stopped = true;
                                 break 'episodes;
                             };
                             Some(logprobs)
@@ -465,7 +479,7 @@ where
                             &options.cancel,
                         )?
                         else {
-                            cancelled_mid_group = true;
+                            stopped = true;
                             break 'episodes;
                         };
                         if !turn_out.total_loss_contrib.is_finite() {
@@ -513,15 +527,10 @@ where
                     }
                 }
 
-                if cancelled_mid_group || options.cancel.is_cancelled() {
+                if stopped || options.cancel.is_cancelled() {
                     drop(accum_grads);
                     mlx_rs::memory::clear_cache();
-                    let cancelled_dir =
-                        record_cancelled_grpo_marker(options, job, last_committed.as_ref())?;
-                    status = GrpoJobStatus::Cancelled {
-                        last_committed_step: last_committed.as_ref().map_or(0, |s| s.step),
-                        cancelled_resume_dir: cancelled_dir,
-                    };
+                    stopped = true;
                     break;
                 }
 
@@ -529,6 +538,8 @@ where
                     reason: format!("eligible GRPO group `{group_id}` produced zero gradients"),
                 })?;
 
+                // A stop arriving during the update must see the completed PEFT and
+                // resume pair. Do not poll between optimizer mutation and publication.
                 let opt_out = optimizer.apply_step(session.targets(), &mut params, &grads)?;
                 drop(grads);
                 mlx_rs::memory::clear_cache();
@@ -595,7 +606,6 @@ where
                     let payloads = session
                         .targets()
                         .export_peft_payloads(&params, options.export_dtype)?;
-                    session.check_cancel()?;
                     let peft_receipt =
                         session.write_adapter(&peft_dir, &peft_export_config, &payloads)?;
                     drop(payloads);
@@ -633,6 +643,7 @@ where
         }
     }
 
+    let status = finish_status(options, job, stopped, last_committed.as_ref())?;
     let frozen_base_digest_after = session.digest()?;
     if frozen_base_digest_after != frozen_base_digest_before {
         return Err(QwenTrainingError::Unsupported {
@@ -907,6 +918,58 @@ mod tests {
     // ---------------------------------------------------------------------------------------------
     // Normal-CI unit tests (ZERO learned model forward/backward/training/generation compute!)
     // ---------------------------------------------------------------------------------------------
+
+    #[test]
+    fn glimmer_grpo_stop_during_final_commit_reports_exact_snapshot() {
+        use super::super::tests::{glimmer_boundary_commit, verify_glimmer_boundary_marker};
+        let dir = tempfile::tempdir().unwrap();
+        let mut job: NativeTrainingJobSpec = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/grpo_job.json"
+        ))
+        .unwrap();
+        job.max_steps = 1;
+        let options = GrpoJobOptions {
+            peft_output_dir: dir.path().join("peft"),
+            resume_output_dir: dir.path().join("resume"),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+            initial_policy_version: "glimmer-fixture-v1".into(),
+            permission_authority: fixture_permission_authority(),
+        };
+        assert_eq!(
+            finish_status(&options, &job, false, None).unwrap(),
+            GrpoJobStatus::Completed
+        );
+        let (peft_receipt, resume_receipt, input) =
+            glimmer_boundary_commit(&job, dir.path(), &options.cancel);
+        let snapshot = LastCommittedGrpoSnapshot {
+            step: input.step,
+            optimizer_step: input.optimizer_step,
+            peft_receipt,
+            resume_receipt,
+            policy_state: input.policy_state,
+            rng_state: input.rng_state,
+            metrics: input.metrics,
+            optimizer_state_sha256: sha256_bytes_hex(&input.optimizer_state_safetensors),
+        };
+        let GrpoJobStatus::Cancelled {
+            last_committed_step: 1,
+            cancelled_resume_dir: Some(marker),
+        } = finish_status(&options, &job, false, Some(&snapshot)).unwrap()
+        else {
+            panic!("stop must report the just-published snapshot")
+        };
+        verify_glimmer_boundary_marker(&marker, &job, &snapshot.resume_receipt);
+        assert_eq!(
+            finish_status(&options, &job, true, None).unwrap(),
+            GrpoJobStatus::Cancelled {
+                last_committed_step: 0,
+                cancelled_resume_dir: None,
+            }
+        );
+    }
 
     #[test]
     fn mlx_grpo_tensor_loss_and_grad_match_f64_reference_exact() {

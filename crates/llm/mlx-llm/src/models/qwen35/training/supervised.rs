@@ -847,6 +847,26 @@ fn run_supervised_lora_job_on_model_with_hook(
     )
 }
 
+fn finish_status(
+    options: &SupervisedJobOptions,
+    job: &NativeTrainingJobSpec,
+    stopped: bool,
+    last_committed: Option<&LastCommittedSnapshot>,
+) -> Result<SupervisedJobStatus, QwenTrainingError> {
+    // Glimmer also observes a stop raised while publishing the terminal step.
+    // Existing Qwen jobs retain their pre-update cancellation boundaries.
+    if stopped
+        || (job.base.family == super::TrainingBaseFamily::Glimmer && options.cancel.is_cancelled())
+    {
+        Ok(SupervisedJobStatus::Cancelled {
+            last_committed_step: last_committed.map_or(0, |snap| snap.step),
+            cancelled_resume_dir: record_cancelled_marker(options, job, last_committed)?,
+        })
+    } else {
+        Ok(SupervisedJobStatus::Completed)
+    }
+}
+
 pub(super) fn run_session(
     session: &impl super::NativeSession,
     job: &NativeTrainingJobSpec,
@@ -922,15 +942,11 @@ pub(super) fn run_session(
     let grad_accum_steps = job.optimizer.grad_accum_steps as usize;
     let inv_accum_arr = Array::from_f32(1.0f32 / (grad_accum_steps as f32));
     let mut step_records = Vec::with_capacity((job.max_steps - start_step) as usize);
-    let mut status = SupervisedJobStatus::Completed;
+    let mut stopped = false;
 
     for step_idx in start_step..job.max_steps {
         if options.cancel.is_cancelled() {
-            let cancelled_dir = record_cancelled_marker(options, job, last_committed.as_ref())?;
-            status = SupervisedJobStatus::Cancelled {
-                last_committed_step: last_committed.as_ref().map_or(0, |s| s.step),
-                cancelled_resume_dir: cancelled_dir,
-            };
+            stopped = true;
             break;
         }
 
@@ -939,11 +955,10 @@ pub(super) fn run_session(
         let mut accum_grads: Option<QwenLoraParams> = None;
         let mut loss_sum = 0.0f64;
         let mut step_tokens = 0u64;
-        let mut cancelled_mid_step = false;
 
         for (micro_idx, &seq_idx) in selected_indices.iter().enumerate() {
             if options.cancel.is_cancelled() {
-                cancelled_mid_step = true;
+                stopped = true;
                 break;
             }
             let seq = &job_plan.sequences[seq_idx];
@@ -951,7 +966,7 @@ pub(super) fn run_session(
             let Some(micro) =
                 super::completed_work(session.microbatch(&batch, &params), &options.cancel)?
             else {
-                cancelled_mid_step = true;
+                stopped = true;
                 break;
             };
             if !micro.loss.is_finite() {
@@ -1003,18 +1018,16 @@ pub(super) fn run_session(
             }
         }
 
-        if cancelled_mid_step || options.cancel.is_cancelled() {
-            let cancelled_dir = record_cancelled_marker(options, job, last_committed.as_ref())?;
-            status = SupervisedJobStatus::Cancelled {
-                last_committed_step: last_committed.as_ref().map_or(0, |s| s.step),
-                cancelled_resume_dir: cancelled_dir,
-            };
+        if stopped || options.cancel.is_cancelled() {
+            stopped = true;
             break;
         }
 
         let grads = accum_grads.ok_or_else(|| QwenTrainingError::InvalidBatch {
             reason: "grad_accum_steps produced zero accumulated gradients".to_string(),
         })?;
+        // A stop arriving during the update must see the completed PEFT and
+        // resume pair. Do not poll between optimizer mutation and publication.
         let opt_out = optimizer.apply_step(session.targets(), &mut params, &grads)?;
         drop(grads);
         mlx_rs::memory::clear_cache();
@@ -1054,7 +1067,6 @@ pub(super) fn run_session(
             let payloads = session
                 .targets()
                 .export_peft_payloads(&params, options.export_dtype)?;
-            session.check_cancel()?;
             let peft_receipt = session.write_adapter(&peft_dir, &peft_export_config, &payloads)?;
             drop(payloads);
             mlx_rs::memory::clear_cache();
@@ -1094,6 +1106,7 @@ pub(super) fn run_session(
         }
     }
 
+    let status = finish_status(options, job, stopped, last_committed.as_ref())?;
     let frozen_base_digest_after = session.digest()?;
     if frozen_base_digest_after != frozen_base_digest_before {
         return Err(QwenTrainingError::Unsupported {
@@ -1459,6 +1472,56 @@ mod tests {
     // ---------------------------------------------------------------------------------------------
     // Normal CI unit tests (ZERO learned forward/backward/training/generation compute!)
     // ---------------------------------------------------------------------------------------------
+
+    #[test]
+    fn glimmer_supervised_stop_during_final_commit_reports_exact_snapshot() {
+        use super::super::tests::{glimmer_boundary_commit, verify_glimmer_boundary_marker};
+        let dir = tempfile::tempdir().unwrap();
+        let mut job: NativeTrainingJobSpec = serde_json::from_str(include_str!(
+            "../../../../../testdata/glimmer/training/supervised_job.json"
+        ))
+        .unwrap();
+        job.max_steps = 1;
+        let options = SupervisedJobOptions {
+            peft_output_dir: dir.path().join("peft"),
+            resume_output_dir: dir.path().join("resume"),
+            resume_from: None,
+            checkpoint_every_steps: 1,
+            export_dtype: SafetensorsDType::F32,
+            cancel: TrainingCancelFlag::new(),
+        };
+        assert_eq!(
+            finish_status(&options, &job, false, None).unwrap(),
+            SupervisedJobStatus::Completed
+        );
+        let (peft_receipt, resume_receipt, input) =
+            glimmer_boundary_commit(&job, dir.path(), &options.cancel);
+        let snapshot = LastCommittedSnapshot {
+            step: input.step,
+            optimizer_step: input.optimizer_step,
+            peft_receipt,
+            resume_receipt,
+
+            rng_state: input.rng_state,
+            metrics: input.metrics,
+            optimizer_state_sha256: sha256_bytes_hex(&input.optimizer_state_safetensors),
+        };
+        let SupervisedJobStatus::Cancelled {
+            last_committed_step: 1,
+            cancelled_resume_dir: Some(marker),
+        } = finish_status(&options, &job, false, Some(&snapshot)).unwrap()
+        else {
+            panic!("stop must report the just-published snapshot")
+        };
+        verify_glimmer_boundary_marker(&marker, &job, &snapshot.resume_receipt);
+        assert_eq!(
+            finish_status(&options, &job, true, None).unwrap(),
+            SupervisedJobStatus::Cancelled {
+                last_committed_step: 0,
+                cancelled_resume_dir: None,
+            }
+        );
+    }
 
     #[test]
     fn mlx_adamw_matches_analytical_f64_parity_and_gradient_clipping() {
