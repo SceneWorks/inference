@@ -1,0 +1,74 @@
+"""Read seven immutable, pre-Candle-v2 references. Never execute historical code."""
+import hashlib
+import json
+import re
+import subprocess
+
+from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_formats as formats
+
+SCRIPT = "scripts/ci/glimmer_quant_history.py"
+SOURCE = "a4e510aa24d74e8b14cc9a9db7ab29c5624908ef"
+# These exact successful run attempts used the same BF16 reference and the
+# unchanged builds below. Never admit the failed Candle v1 fidelity result.
+RUNS = {
+    ("int4", "w4a8-bf16kv"): (51236014013, "7dbe04919d5d0ed95c2103c1442eaa3ca10c84658b47a04ca88b9a8a6481e586"),
+    ("int4", "w4a8-q4kv"): (51236018337, "9f5123e71ab7f149020a55ce1caf87176ea3b4a52ca31b6ca2bc90aaa671cb12"),
+    ("int4", "w4a16-bf16kv"): (51236022362, "4e92a88b28ac50fd6960ec6a98c3fa44207d9522c44b9c16fdbf2a14f662fd25"),
+    ("int4", "w4a16-q4kv"): (51236026673, "89ca7a69f8eb7885d00e77b5459c48ca5fca3c8b833726d3283a679ef7835c1c"),
+    ("nvfp4", "mixed-bf16kv"): (51235997014, "d59c17c3e2689ed4fd904290fb00d866b9fab0a6e4d67cebb9de02d077fa9caa"),
+    ("nvfp4", "mixed-nvfp4kv"): (51236001333, "b67e5717c946bf9b8c5253b80f8726c9792831b7d1d17067bb6b91662328803d"),
+    ("mlx_q8", "native-bf16kv"): (51236009369, "14833e4761a5b122e871b7664951eda683815be02a435ebbf635c3cd4725d445"),
+}
+# Pin both sides of the change, including the caller, selected row, and
+# inherited BF16 inputs. Only these four files may differ inside the closure.
+CHANGED = {"scripts/ci/glimmer_quant_reference_formats.py", "scripts/ci/glimmer_quant_reference_artifact.py",
+           "scripts/tests/test_glimmer_quant_reference.py", oracle.DATA + "quant_reference.md"}
+ORIGINAL = {
+    "int4": "a43dcd6e476f886ba7eac4b0cbbb4543d9dd640ca5133412367b8712f4aaf8e7",
+    "nvfp4": "e382b21216dd647ff8d35d049a00e61f3c54d54565a9f183e1ca36c01518f4fa",
+    "mlx_q8": "58720280b14b37b887bc6ecbba6d57dc5c013a5171732a100daa177862a4b293",
+}
+AUDITED = {}
+
+
+def blob(revision, path):
+    return subprocess.check_output(["git", "show", f"{revision}:{path}"], cwd=oracle.ROOT)
+
+
+def verify_ancestry(ref, build, mode, consumer, files=None):
+    """Apply the same immutable model, caller and source checks to both consumers."""
+    source = ref["source_sha"]
+    if not all(isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) for sha in (source, consumer)):
+        raise ValueError("quantized reference requires exact source revisions")
+    subprocess.run(["git", "merge-base", "--is-ancestor", source, consumer], cwd=oracle.ROOT, check=True)
+    changed = subprocess.check_output(["git", "diff", "--name-only", "--no-renames", source, consumer, "--",
+                                       *oracle.CLOSURE], cwd=oracle.ROOT, text=True).splitlines()
+    if source == SOURCE:
+        expected = RUNS.get((build, mode))
+        if (not expected or (ref["run_id"], ref["run_attempt"]) != (expected[0], 1) or set(changed) != CHANGED):
+            raise ValueError("unreviewed pre-Candle-v2 reference or source change")
+    elif changed:
+        raise ValueError("quantized reference source changed")
+    prior = json.loads(blob(source, oracle.MODEL_FILES))
+    current = json.loads((oracle.ROOT / oracle.MODEL_FILES).read_bytes())
+    if formats.pinned_model(build, prior) != formats.pinned_model(build, current):
+        raise ValueError("quantized checkpoint changed after the independent reference")
+    before = blob(source, oracle.CALLER_WORKFLOW).decode("utf-8")
+    after = (oracle.ROOT / oracle.CALLER_WORKFLOW).read_text(encoding="utf-8")
+    if oracle.caller_route_fragment(before) != oracle.caller_route_fragment(after):
+        raise ValueError("quantized reference route changed after the independent reference")
+    if source == SOURCE:
+        return reference_files(build, files if files is not None else oracle.closure(build)[0])
+    return files
+
+
+def reference_files(build, files):
+    """Return all original hashes, replacing only the four audited Git blobs."""
+    if build not in ORIGINAL or formats.digest(files) != AUDITED.get(build):
+        raise ValueError("unreviewed current reference closure")
+    previous = dict(files)
+    for path in CHANGED:
+        previous[path] = hashlib.sha256(blob(SOURCE, path)).hexdigest()
+    if formats.digest(previous) != ORIGINAL[build]:
+        raise ValueError("wrong original reference closure")
+    return previous
