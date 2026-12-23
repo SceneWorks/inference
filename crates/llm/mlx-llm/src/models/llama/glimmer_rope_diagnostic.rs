@@ -1,30 +1,13 @@
-//! Test-only comparison of the host and Metal FP32 RoPE frequency equations.
+//! Test-only comparison of legacy host and production Metal FP32 RoPE.
+//! Only the historical arm overrides the owning provider's normal schedule.
 //! An owned provider is restored even if the diagnostic fails.
 use super::{CausalLm, Rope};
 use crate::primitives::nn::to_f32_host;
 use core_llm::glimmer as g;
-use mlx_rs::{
-    ops::{divide_device, power_device},
-    Array, Dtype, Stream,
-};
+use mlx_rs::{Dtype, Stream};
 use serde_json::{json, Value};
 
 pub(crate) const CHUNKS: [usize; 6] = [724, 1, 1, 1, 1, 1];
-
-fn device_frequencies(stream: &Stream) -> Vec<f32> {
-    let exponents: Vec<_> = (0..g::HEAD_DIM)
-        .step_by(2)
-        .map(|i| i as f32 / g::HEAD_DIM as f32)
-        .collect();
-    let exponent = Array::from_slice(&exponents, &[exponents.len() as i32]);
-    let powers = power_device(Array::from_f32(g::ROPE_THETA as f32), exponent, stream).unwrap();
-    let inv = divide_device(Array::from_f32(1.), powers, stream).unwrap();
-    assert_eq!(inv.dtype(), Dtype::Float32);
-    let values = to_f32_host(&inv).unwrap();
-    assert_eq!(values.len(), g::HEAD_DIM / 2);
-    assert!(values.iter().all(|v| v.is_finite() && *v > 0.));
-    values
-}
 
 fn digest(values: &[f32]) -> String {
     core_llm::sha256_bytes_hex(
@@ -77,22 +60,11 @@ pub(crate) fn compare(model: &mut CausalLm, mut run: impl FnMut(&CausalLm, &str)
     assert!(model.full_rope.is_none());
     assert!(!model.rope.interleaved());
     assert_eq!(model.rope.dim() as usize, g::HEAD_DIM);
-    // Preserve the exact ordinary first pass, before computing the alternative.
-    run(model, "host");
-    mlx_rs::memory::clear_cache();
     let stream = Stream::task_local_or_default();
     assert!(matches!(
         stream.get_device().and_then(|d| d.get_type()),
         Ok(mlx_rs::DeviceType::Gpu)
     ));
-    let device = device_frequencies(&stream);
-    let candidate = Rope::scaled_neox(device, 1.);
-    let host = model.rope.inv_freq();
-    let (host_cos, host_sin) = tables(&model.rope);
-    let (device_cos, device_sin) = tables(&candidate);
-    let witness = json!({"host_bits":host.iter().map(|v|v.to_bits()).collect::<Vec<_>>(),
-        "device_bits":candidate.inv_freq().iter().map(|v|v.to_bits()).collect::<Vec<_>>(),
-        "cos":table_witness(&host_cos,&device_cos),"sin":table_witness(&host_sin,&device_sin)});
     struct Restore<'a> {
         model: &'a mut CausalLm,
         original: Option<Rope>,
@@ -102,13 +74,23 @@ pub(crate) fn compare(model: &mut CausalLm, mut run: impl FnMut(&CausalLm, &str)
             self.model.rope = self.original.take().unwrap();
         }
     }
-    let original = std::mem::replace(&mut model.rope, candidate);
+    let legacy = Rope::standard(model.cfg.head_dim, model.cfg.rope_theta);
+    let original = std::mem::replace(&mut model.rope, legacy);
     let guard = Restore {
         model,
         original: Some(original),
     };
-    run(guard.model, "device");
+    run(guard.model, "host");
+    mlx_rs::memory::clear_cache();
+    let production = guard.original.as_ref().unwrap();
+    let host = guard.model.rope.inv_freq();
+    let (host_cos, host_sin) = tables(&guard.model.rope);
+    let (device_cos, device_sin) = tables(production);
+    let witness = json!({"host_bits":host.iter().map(|v|v.to_bits()).collect::<Vec<_>>(),
+        "device_bits":production.inv_freq().iter().map(|v|v.to_bits()).collect::<Vec<_>>(),
+        "cos":table_witness(&host_cos,&device_cos),"sin":table_witness(&host_sin,&device_sin)});
     drop(guard);
+    run(model, "device");
     witness
 }
 

@@ -135,3 +135,27 @@ sealed plan and compact `glimmer-nvfp4-components-<sha>-<run>-<attempt>`
 diagnostic report, explicitly `accepted=false`. It does not publish activation
 planes or weights. The full ordinary native qualification must independently
 pass all frozen cases against the same limits.
+
+### MLX Glimmer text rotary frequencies
+
+The guarded W4A8 tool diagnostic on source `3714524b6634c081b9bc4e8733bf07886282a118`
+([run 51312840095](https://github.com/SceneWorks/inference/actions/runs/51312840095), artifact
+17653349396, SHA-256 `9a4f4d0fd7f7de3f3a735f2c7f9aa9a131c1887edeadb8cc143bd5dfeeb8b4fd`)
+reproduced the earlier six-row native tap37 output exactly. The owning Metal stream's FP32
+positive-power and reciprocal equation changed 20 of 64 inverse-frequency values. The first
+predictor's maximum absolute error fell from 15 to 8.75 against the frozen limit 10.169342,
+and all 36 predictor rows across the six reported matrices met their frozen gates.
+
+The normal Glimmer text decoder now evaluates the same 128-wide inverse-frequency schedule on
+its owning Metal stream at load. Original matching Glimmer DFlash2 uses that schedule for its
+context and block positions. The independent draft's `frequencies` and `neox` compute FP32
+angles and split-half products, then narrow the rotation once to BF16. The native draft follows
+those boundaries while keeping the BF16 context cache and attention output. CPU and nonpublisher
+fixtures retain their existing schedule.
+
+The `glimmer-w4a8-rope-mlx-v1` manual diagnostic remains an unaccepted regression comparison.
+Its v2 report runs the legacy host schedule only inside a scoped test override, restores the
+production Metal schedule, and repeats the same frozen tool request with a fresh cache. The
+historical v1 receipt remains replayable from its exact source. Both arms publish only compact
+metrics and hashes. Full target and matching-draft qualification continues under the original
+native gates.

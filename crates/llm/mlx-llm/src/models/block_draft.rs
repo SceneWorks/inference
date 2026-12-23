@@ -29,7 +29,7 @@ use crate::models::{DFlash2Draft, DSpineDraft};
 use crate::primitives::attention::{sdpa, AttnMask};
 use crate::primitives::nn::{rms_norm, silu};
 use crate::primitives::projection::{Projection, QuantSpec};
-use crate::primitives::rope::{apply_rope, Rope};
+use crate::primitives::rope::{apply_glimmer_rope, apply_rope, Rope};
 use crate::primitives::Weights;
 
 pub(crate) fn bf16(a: &Array) -> Result<Array> {
@@ -45,6 +45,30 @@ pub(crate) fn rows_from(a: &Array, start: i32, axis: i32) -> Result<Array> {
     let n = a.shape()[axis as usize];
     let idx = Array::arange::<i32, i32>(start, n, None)?;
     Ok(a.take_axis(&idx, axis)?)
+}
+
+pub(crate) fn uses_glimmer_rope(cfg: &BlockDraftConfig) -> bool {
+    cfg.verifier_family == Some(core_llm::BlockDraftFamily::Glimmer)
+        && cfg.head_dim == core_llm::glimmer::HEAD_DIM
+        && cfg.rope_theta == core_llm::glimmer::ROPE_THETA as f32
+}
+
+/// The pinned Glimmer draft reference rotates Q/K in FP32 before narrowing.
+/// Generic draft formats retain their existing BF16 tables and rotation.
+pub(crate) fn draft_rope_dtype(cfg: &BlockDraftConfig) -> Dtype {
+    if uses_glimmer_rope(cfg) {
+        Dtype::Float32
+    } else {
+        Dtype::Bfloat16
+    }
+}
+
+fn rotate(cfg: &BlockDraftConfig, x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
+    if uses_glimmer_rope(cfg) {
+        apply_glimmer_rope(x, cos, sin)
+    } else {
+        apply_rope(x, cos, sin, false)
+    }
 }
 
 /// One load group's view of the weights ([`BlockDraftConfig::load_groups`]): a read outside the
@@ -181,8 +205,8 @@ impl DraftLayer {
         let v = heads(cfg, &self.v_proj.forward(x)?, cfg.num_key_value_heads)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         crate::provider::glimmer_draft_proof::qk("norm", &q, &k);
-        let q = apply_rope(&q, cos, sin, false)?;
-        let k = apply_rope(&k, cos, sin, false)?;
+        let q = rotate(cfg, &q, cos, sin)?;
+        let k = rotate(cfg, &k, cos, sin)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         crate::provider::glimmer_draft_proof::qk("rope", &q, &k);
         let q = q.transpose_axes(&[0, 2, 1, 3])?;
@@ -640,7 +664,7 @@ impl ContextWriter<'_> {
 
         let (cos, sin) = self
             .rope
-            .cos_sin(fed, ctx.next + skipped, Dtype::Bfloat16)?;
+            .cos_sin(fed, ctx.next + skipped, draft_rope_dtype(cfg))?;
         let kv = cfg.num_key_value_heads;
         let mut keys = Vec::with_capacity(self.layers.len());
         let mut values = Vec::with_capacity(self.layers.len());
@@ -650,7 +674,7 @@ impl ContextWriter<'_> {
                 &layer.k_norm,
                 cfg.rms_norm_eps,
             )?;
-            let rotated = apply_rope(&k, &cos, &sin, false)?;
+            let rotated = rotate(cfg, &k, &cos, &sin)?;
             let v = heads(cfg, &layer.v_proj.forward(&x)?, kv)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             crate::provider::glimmer_draft_proof::context_layer(i, &k, &rotated, &v);

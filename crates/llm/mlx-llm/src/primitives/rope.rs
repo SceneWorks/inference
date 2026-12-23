@@ -1,6 +1,6 @@
 //! Rotary position embeddings — delegated to [`mlx_layers::rope`] (`SW-6987` / `BACK-4`).
 
-use mlx_rs::{Array, Dtype};
+use mlx_rs::{Array, DeviceType, Dtype, Stream};
 
 use crate::error::Result;
 
@@ -22,6 +22,48 @@ impl Rope {
 
     pub fn standard(head_dim: i32, theta: f32) -> Self {
         Self(mlx_layers::rope::LlmRope::standard(head_dim, theta))
+    }
+
+    /// The original Glimmer text schedule computes the FP32 positive power
+    /// and then its reciprocal on the execution device. Build the small
+    /// frequency table once on the owning Metal stream, as measured by the
+    /// guarded tool comparison. Preserve host schedules for nonpublisher
+    /// geometries and CPU fixtures.
+    pub(crate) fn glimmer(head_dim: i32, theta: f32) -> Result<Self> {
+        use core_llm::glimmer as g;
+        use mlx_rs::ops::{divide_device, power_device};
+        if head_dim != g::HEAD_DIM as i32 || theta != g::ROPE_THETA as f32 {
+            return Ok(Self::standard(head_dim, theta));
+        }
+        let stream = Stream::task_local_or_default();
+        if !matches!(stream.get_device()?.get_type()?, DeviceType::Gpu) {
+            return Ok(Self::standard(head_dim, theta));
+        }
+        // At width 128 the exponent division is exact in FP32. Keep the
+        // power and reciprocal as distinct Metal operations.
+        let exponents: Vec<_> = (0..head_dim)
+            .step_by(2)
+            .map(|i| i as f32 / head_dim as f32)
+            .collect();
+        let exponent = Array::from_slice(&exponents, &[head_dim / 2]);
+        let powers = power_device(Array::from_f32(theta), exponent, &stream)?;
+        let inv = divide_device(Array::from_f32(1.), powers, &stream)?;
+        if inv.dtype() != Dtype::Float32 {
+            return Err(crate::Error::Config(
+                "Glimmer RoPE requires FP32 frequencies".into(),
+            ));
+        }
+        let values = crate::primitives::nn::to_f32_host(&inv)?;
+        if values.len() != head_dim as usize / 2
+            || values.first() != Some(&1.)
+            || values.iter().any(|v| !v.is_finite() || *v <= 0.)
+            || values.windows(2).any(|pair| pair[0] <= pair[1])
+        {
+            return Err(crate::Error::Config(
+                "Invalid Glimmer RoPE frequencies".into(),
+            ));
+        }
+        Ok(Self::scaled_neox(values, 1.))
     }
 
     pub fn partial(rotary_dim: i32, theta: f32, interleaved: bool) -> Self {
@@ -134,6 +176,12 @@ pub fn apply_rope(x: &Array, cos: &Array, sin: &Array, interleaved: bool) -> Res
     Ok(mlx_layers::rope::apply_rope_llm(x, cos, sin, interleaved)?)
 }
 
+/// Glimmer's FP32 tables promote both split-half products. Round only the
+/// finished rotation back to the activation dtype before cache insertion.
+pub(crate) fn apply_glimmer_rope(x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
+    Ok(apply_rope(x, cos, sin, false)?.as_dtype(x.dtype())?)
+}
+
 #[cfg(test)]
 use crate::error::Error;
 #[cfg(test)]
@@ -146,6 +194,43 @@ mod training_precision_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glimmer_rope_keeps_cpu_and_nonpublisher_geometry() {
+        mlx_rs::with_new_default_stream(Stream::cpu(), || {
+            for (dim, theta) in [(128, 500000.), (16, 500000.), (128, 10000.)] {
+                let rope = Rope::glimmer(dim, theta).unwrap();
+                assert_eq!(rope.inv_freq(), Rope::standard(dim, theta).inv_freq());
+                assert_eq!(rope.dim(), dim);
+                assert!(!rope.interleaved());
+            }
+        });
+    }
+
+    #[test]
+    fn glimmer_rope_rounds_only_after_fp32_split_half_products() {
+        mlx_rs::with_new_default_stream(Stream::cpu(), || {
+            let x = Array::from_slice(&[1f32, 1.], &[1, 1, 1, 2])
+                .as_dtype(Dtype::Bfloat16)
+                .unwrap();
+            let (s, c) = 0.5f32.sin_cos();
+            let cos = Array::from_slice(&[c, c], &[1, 1, 2]);
+            let sin = Array::from_slice(&[s, s], &[1, 1, 2]);
+            let corrected = apply_glimmer_rope(&x, &cos, &sin).unwrap();
+            let legacy = apply_rope(
+                &x,
+                &cos.as_dtype(Dtype::Bfloat16).unwrap(),
+                &sin.as_dtype(Dtype::Bfloat16).unwrap(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(corrected.dtype(), Dtype::Bfloat16);
+            assert_eq!(legacy.dtype(), Dtype::Bfloat16);
+            let value = |a: &Array| crate::primitives::nn::to_f32_host(a).unwrap()[0];
+            assert_eq!(value(&corrected), 0.3984375);
+            assert_ne!(value(&corrected), value(&legacy));
+        });
+    }
 
     /// The pre-sc-24442 **host** table construction, kept verbatim as the parity oracle: the angle
     /// row `pos as f32 * inv_freq` built on the host in the rotation convention, lifted, then
