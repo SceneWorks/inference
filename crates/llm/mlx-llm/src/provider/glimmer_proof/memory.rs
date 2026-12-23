@@ -12,9 +12,9 @@ use core_llm::{
 };
 use serde_json::Value;
 
-fn assistant(variant: Variant) -> u64 {
+fn assistant(variant: Variant) -> (DraftPlan, u64, u64) {
     let (tier, config) = match variant {
-        Variant::MlxQ8 => (
+        Variant::Bf16 | Variant::MlxQ8 => (
             DraftTier::Bf16,
             include_str!("../../../../../contracts/core-llm/src/glimmer/draft/bf16.json"),
         ),
@@ -34,9 +34,9 @@ fn assistant(variant: Variant) -> u64 {
     let cfg = plan.config();
     let raw_head = cfg.block_size * g::VOCAB_SIZE * 16;
     let taps = g::SLIDING_WINDOW * cfg.tap_width() * 2 * 2;
-    BlockDraft::glimmer_load_bytes(&plan).unwrap()
-        + plan.request_bytes(GENERATION).unwrap()
-        + (raw_head + taps) as u64
+    let load = BlockDraft::glimmer_load_bytes(&plan).unwrap();
+    let request = plan.request_bytes(GENERATION).unwrap() + (raw_head + taps) as u64;
+    (plan, load, request)
 }
 
 pub(super) fn check_profiles(
@@ -123,10 +123,34 @@ pub(super) fn check_profiles(
         let factors = adapter.load_peak_bytes().unwrap() + adapter.workspace_bytes(active).unwrap();
         // BF16's 80 GiB policy permits the standalone adapter only. Packed
         // profiles charge both optional components, even in isolation.
+        let (plan, draft_load, draft_request) = assistant(variant);
         let draft = if variant == Variant::Bf16 {
+            // The 85 GiB route materializes the original BF16 assistant
+            // before any tower load or serving workspace. Count its full
+            // payload, two group windows and Metal pacing through load.
+            let tower = load_memory::glimmer_proof_load_bytes().2;
+            let loading = load - tower
+                + views
+                + adapter.load_peak_bytes().unwrap()
+                + draft_load
+                + 2 * (192 << 20)
+                + (4 << 30);
+            assert_eq!(draft_load, 7_634_923_008);
+            assert_eq!(loading, 79_755_120_968);
+            // Each group releases the source arrays. Retain the payload and
+            // pacing slack and require an actual post-load footprint check.
+            let retained =
+                plan.payload_bytes() + crate::primitives::weights::MATERIALIZE_PACE_SLACK_BYTES;
+            let serving = load + retained + views + workspace + capture + draft_request;
+            assert_eq!(draft_request, 758_374_144);
+            assert_eq!(serving, 88_883_122_120);
+            assert_eq!(serving + factors, 90_560_405_448);
+            let after_load = tower + views + workspace + capture + draft_request + factors;
+            assert_eq!((85_u64 << 30) - after_load, BF16_DRAFT_SETTLED_MAX);
+            assert!(loading.max(serving + factors) <= 85 << 30);
             0
         } else {
-            assistant(variant)
+            draft_load + draft_request
         };
         let extra = match variant {
             Variant::Int4 => glimmer::packed::workspace(

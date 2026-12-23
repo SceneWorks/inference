@@ -79,6 +79,32 @@ class NativeGlimmerMetadata(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     controller.exact_request('adapter', dict(value, **change), SOURCE)
 
+    def test_bf16_draft_phase_policy_and_footprint(self):
+        for route in ('nax', 'nax-cv-validation'):
+            for kind,with_adapter in (('draft', False), ('draft', True), ('adapter', True)):
+                prefix=f'{controller.selection(kind)}-mlx-{route}'
+                value=request(kind,'mlx','bf16','native-bf16kv',with_adapter=with_adapter)
+                value.update(policy=prefix+'-bf16-draft-v1',offload_policy='sequential')
+                _,policy,runner=controller.exact_request(kind,value,SOURCE)
+                self.assertEqual(policy,dict(controller.quant_native.MLX_POLICY,childFootprintCapBytes=85<<30))
+                self.assertEqual(runner,controller.exact_request(kind,dict(value,policy=prefix+'-v1'),SOURCE)[2])
+                for change in (dict(backend='candle-cuda'),dict(layer_residency='sequential'),
+                               dict(offload_policy='resident'),dict(build='mlx_q8'),dict(draft_tier='int4'),
+                               dict(draft_tier=None,draft_reference=None),dict(draft_reference=None),
+                               dict(adapter_digest='sha256:'+'0'*64)):
+                    with self.assertRaises(ValueError):
+                        controller.exact_request(kind,dict(value,**change),SOURCE)
+        doc=dict(request=value,draft=dict(revision='a',sha256={'model.safetensors':'b'}),adapter=dict(base_revision='c'))
+        row=dict(token_ids=[],text='',finish_reason='',done_events=1,prompt_tokens=1,generated_tokens=1,target_forwards=1)
+        runs=dict(greedy=[dict(selected=row)])
+        runtime=dict(draft_revision='a',draft_sha256='b',draft_precision='bf16',adapter_digest=value['adapter_digest'],
+                     adapter_origin='bf16',adapter_base_revision='c',bf16_transfer='qualified',adapter_transfer_refusal=None)
+        with mock.patch.object(controller.quant_native,'verify_runtime'):
+            for observed in (None,False,0,-1,63_255_717_057):
+                with self.assertRaisesRegex(ValueError,'verified room'):
+                    controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=observed),runs)
+            controller.verify_runtime(doc,dict(runtime,settled_load_footprint_bytes=63_255_717_056),runs)
+
     def test_exact_compositions_all_backend_tiers_modes_and_policies(self):
         total=0
         for build,backends in draft.PAIRINGS.items():
