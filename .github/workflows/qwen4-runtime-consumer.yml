@@ -1,10 +1,15 @@
-name: Qwen 4 released runtime consumer
+name: Qwen 4 and Glimmer released runtime consumer
 
 # AT1 imports the tagged bundle from outside the inference workspace. The existing Qwen4
 # real-weight jobs build backend examples and cannot establish this release's Cargo contract.
 on:
   workflow_dispatch:
     inputs:
+      family:
+        description: Published runtime consumer (dispatch Glimmer from the selected runtime tag)
+        type: choice
+        options: [qwen4, glimmer]
+        default: qwen4
       runtime_tag:
         description: Runtime tag with passing tagged-source CI
         required: true
@@ -111,10 +116,11 @@ jobs:
 
   consumer:
     needs: bind-release
-    name: Official q4 tool chat (${{ inputs.backend }})
+    name: Official ${{ inputs.family }} tool chat (${{ inputs.backend }})
     runs-on: ${{ inputs.backend == 'candle' && fromJSON('["self-hosted","windows","cuda","real-weights"]') || fromJSON(format('["self-hosted","macOS","ARM64","{0}"]', inputs.mac_runner)) }}
     timeout-minutes: 360
     env:
+      PROOF_FAMILY: ${{ inputs.family }}
       QWEN4_AT1_BACKEND: ${{ inputs.backend }}
       QWEN4_AT1_TAG: ${{ inputs.runtime_tag }}
       QWEN4_AT1_PROOF_MODE: ${{ inputs.proof_mode }}
@@ -132,6 +138,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
           ref: ${{ github.sha }}
+          fetch-depth: ${{ inputs.family == 'glimmer' && '0' || '1' }}
           persist-credentials: false
       - name: Check out the unchanged tagged runtime source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
@@ -162,6 +169,13 @@ jobs:
         with:
           dev-host: 'true'
           build-slot: 'true'
+      - name: Use the dev-host build slot
+        if: inputs.family == 'glimmer' && inputs.backend == 'mlx'
+        shell: bash
+        run: |
+          dev_host="${DEV_HOST_BIN:-$HOME/.local/bin/dev-host}" # dev-host: allow-path installed CLI
+          env -u CARGO_TARGET_DIR "$dev_host" env --format github --project inference --worktree "$PWD" \
+            --session "actions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_JOB" >> "$GITHUB_ENV"
       - name: Set the task-owned output directory
         shell: bash
         run: |
@@ -184,36 +198,41 @@ jobs:
           printf '%s\n' "$BUNDLE_PROVENANCE" > "$QWEN4_AT1_OUT/bundle-provenance.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$BUNDLE_ARTIFACT_ID/zip" > "$QWEN4_AT1_OUT/bundle.zip"
       - name: Verify runtime identity, generate consumer and resolve Cargo graph
+        id: prepare
         shell: bash
+        env:
+          GH_TOKEN: ${{ inputs.family == 'glimmer' && github.token || '' }}
         run: |
           uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py prepare \
-            --runtime-source tagged-runtime --tag "$QWEN4_AT1_TAG" \
+            --family "$PROOF_FAMILY" --runtime-source tagged-runtime --tag "$QWEN4_AT1_TAG" \
             --proof-mode "$QWEN4_AT1_PROOF_MODE" \
             --backend "$QWEN4_AT1_BACKEND" --output "$QWEN4_AT1_OUT"
       - name: Build the clean consumer and require a tool chat (MLX)
         if: inputs.backend == 'mlx'
         shell: bash
         env:
+          GLIMMER_PLAN_SHA256: ${{ steps.prepare.outputs.glimmer_plan_sha256 }}
           MODEL_PROOF_HUB_ROOT: ${{ vars.MLX_GEN_MODELS_ROOT }}
         run: |
           uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py run \
-            --tag "$QWEN4_AT1_TAG" --proof-mode "$QWEN4_AT1_PROOF_MODE" \
+            --family "$PROOF_FAMILY" --runtime-source tagged-runtime --tag "$QWEN4_AT1_TAG" --proof-mode "$QWEN4_AT1_PROOF_MODE" \
             --backend mlx --output "$QWEN4_AT1_OUT"
       - name: Build the clean consumer and require a tool chat (CUDA)
         if: inputs.backend == 'candle'
         shell: cmd
         env:
+          GLIMMER_PLAN_SHA256: ${{ steps.prepare.outputs.glimmer_plan_sha256 }}
           MODEL_PROOF_HUB_ROOT: ${{ vars.CANDLE_GEN_MODELS_ROOT }}
           CANDLE_LLM_DEVICE: auto
         run: |
           call "%VCVARS%" || exit /b 1
-          uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py run --tag "%QWEN4_AT1_TAG%" --proof-mode "%QWEN4_AT1_PROOF_MODE%" --backend candle --output "%QWEN4_AT1_OUT%"
+          uv run --python 3.12.10 --no-project python -I scripts/release/qwen4_runtime_consumer.py run --family "%PROOF_FAMILY%" --runtime-source tagged-runtime --tag "%QWEN4_AT1_TAG%" --proof-mode "%QWEN4_AT1_PROOF_MODE%" --backend candle --output "%QWEN4_AT1_OUT%"
       - name: Upload release consumer evidence
         id: consumer_artifact
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: qwen4-runtime-consumer-${{ inputs.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ inputs.family }}-runtime-consumer-${{ inputs.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ env.QWEN4_AT1_OUT }}/*.json
             ${{ env.QWEN4_AT1_OUT }}/*.log
@@ -223,6 +242,8 @@ jobs:
             ${{ env.QWEN4_AT1_OUT }}/q*/*.log
             ${{ env.QWEN4_AT1_OUT }}/bf16/*.json
             ${{ env.QWEN4_AT1_OUT }}/bf16/*.log
+            ${{ env.QWEN4_AT1_OUT }}/int4/*.json
+            ${{ env.QWEN4_AT1_OUT }}/int4/*.log
           if-no-files-found: error
           retention-days: 90
       - name: Confirm Windows evidence publication for managed cleanup

@@ -1,0 +1,203 @@
+"""Immutable Glimmer release inventory and clean consumer. No device work in preparation."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+
+from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference
+from scripts.release.glimmer_q8 import read
+
+PROBE = "scripts/release/glimmer_runtime_consumer/main.rs"
+OFFICIAL = "release/glimmer-official-manifest.json"
+DRAFTS = "release/glimmer-draft-manifest.json"
+EVIDENCE = "release/glimmer-evidence.json"
+PEFT = "crates/llm/testdata/glimmer/peft"
+ORIGINS = {"bf16", "int4", "nvfp4"}
+BUILDS = ORIGINS | {"mlx_q8", "candle_q8"}
+PROVIDERS = {"mlx": "mlx-llama", "candle": "candle-llama"}
+
+
+def require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def file_sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def positive(value):
+    return type(value) is int and value > 0
+
+
+def files_by_name(rows):
+    require(isinstance(rows, list) and rows, "empty Glimmer file inventory")
+    files = {}
+    for row in rows:
+        name = row["path"]
+        require(set(row) == {"path", "size", "sha256"} and positive(row["size"])
+                and re.fullmatch(r"[a-f0-9]{64}", row["sha256"])
+                and re.fullmatch(r"[A-Za-z0-9._-]+", name) and name not in (".", "..")
+                and name not in files, "invalid or duplicate Glimmer file")
+        files[name] = row
+    return files
+
+
+def inventory(root: Path):
+    doc = read(root / EVIDENCE)
+    require(set(doc) == {"schema_version", "license", "base_manifest_sha256", "draft_manifest_sha256",
+                         "publisher_sidecars", "hub_attributes", "publisher_docs", "adapters", "qualifications"}
+            and type(doc["schema_version"]) is int and doc["schema_version"] == 1
+            and doc["license"] == "Apache-2.0" and isinstance(doc["qualifications"], list)
+            and doc["base_manifest_sha256"] == file_sha(root / OFFICIAL)
+            and doc["draft_manifest_sha256"] == file_sha(root / DRAFTS),
+            "unsealed Glimmer companion inventory")
+    manifest, drafts = read(root / OFFICIAL), read(root / DRAFTS)
+    builds = {b["build"]: b for b in manifest["builds"]}
+    assistants = {a["tier"]: a for a in drafts["drafts"]}
+    require(manifest["schema_version"] == drafts["schema_version"] == 1
+            and len(manifest["builds"]) == len(BUILDS) and builds.keys() == BUILDS
+            and len(drafts["drafts"]) == len(ORIGINS)
+            and assistants.keys() == doc["publisher_docs"].keys() == doc["adapters"].keys() == ORIGINS,
+            "missing, foreign or duplicate Glimmer builds")
+    # Keep the oracle's earlier source identity immutable. Add the extra published
+    # Hub files only to the staging inventory, including hidden .gitattributes.
+    glimmer_reference.pinned_build(manifest)
+    for key in formats.MODES:
+        formats.pinned_model(key, manifest)
+    sidecars = files_by_name(doc["publisher_sidecars"])
+    require({name: row["sha256"] for name, row in sidecars.items()} == formats.SOURCE_SIDECARS
+            and doc["hub_attributes"]["path"] == ".gitattributes", "wrong tokenizer, policy or license")
+    sealed = {name: (root / name).read_bytes() for name in (DRAFTS, EVIDENCE, PROBE)}
+    for tier, draft in assistants.items():
+        expected = builds[tier]["repository"] + "-assistant"
+        licenses = files_by_name(draft["license_and_usage_files"])
+        files_by_name(draft["files"] + draft["license_and_usage_files"])
+        require(draft["repository"] == expected and re.fullmatch("[a-f0-9]{40}", draft["revision"])
+                and draft["license"] == "apache-2.0"
+                and licenses == {name: sidecars[name] for name in ("LICENSE", "USAGE_POLICY.md")},
+                "wrong assistant license or immutable source")
+        adapter = doc["adapters"][tier]
+        inputs = []
+        for name in ("adapter_config.json", "adapter_model.safetensors"):
+            path = f"{PEFT}/{tier}/{name}"
+            data = sealed[path] = (root / path).read_bytes()
+            inputs.append(dict(path=path, size=len(data), sha256=hashlib.sha256(data).hexdigest()))
+        pair = "".join(f"{Path(item['path']).name}={item['sha256']}\n" for item in inputs)
+        digest = "sha256:" + hashlib.sha256(pair.encode()).hexdigest()
+        require(adapter == {"digest": digest, "files": inputs}
+                and digest == builds[tier]["reference_adapter_digest"],
+                "unsealed or mismatched Glimmer PEFT reference")
+    for key, build in builds.items():
+        extras = [doc["hub_attributes"]]
+        if key in ORIGINS:
+            extras += doc["publisher_sidecars"] + doc["publisher_docs"][key]
+        rows = build["files"] + extras
+        files = files_by_name(rows)
+        require(all(files.get(k) == v for k, v in sidecars.items()), "Glimmer sidecar drift")
+        origin = builds[key if key in ORIGINS else "bf16"]
+        builds[key] = {**build, "files": rows, "subfolder": "", "license": doc["license"],
+                       "total_bytes": sum(row["size"] for row in rows),
+                       "source": {k: origin[k] for k in ("repository", "revision")}}
+    return doc, builds, assistants, sealed
+
+
+def prepare(root: Path, backend: str, *, online: bool):
+    from scripts.release.glimmer_qualification import validate
+    doc, builds, assistants, sealed = inventory(root)
+    qualified = validate(doc, builds, assistants, online=online)
+    route = {"mlx": "mlx", "candle": "candle-cuda"}[backend]
+    snapshots = {}
+    for tier, key in (("q8", backend + "_q8"), ("int4", "int4")):
+        mode = formats.MODES[key][0]
+        adapter = doc["adapters"][key] if tier == "int4" else None
+        identity = (route, key, mode, None, adapter["digest"] if adapter else None)
+        evidence = qualified.get(identity)
+        require(not online or evidence, f"unqualified Glimmer consumer combination {identity}")
+        snapshots[tier] = dict(builds[key], backend=backend, mode=mode, provider=PROVIDERS[backend],
+                               adapter=adapter, qualification=evidence if online else None)
+    return snapshots, sealed
+
+
+def check_seals(root, plan):
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    require(commit == plan["runtime"]["commit"] and file_sha(root / OFFICIAL) == plan["official_manifest_sha256"]
+            and all(file_sha(root / name) == digest for name, digest in plan["sealed_files"].items()),
+            "tagged Glimmer proof inputs changed after preparation")
+
+
+def invocation(root, binary, snapshot, build, output):
+    key = build["build"]
+    require(build["qualification"], "metadata-only Glimmer input cannot run")
+    if key.endswith("_q8"):
+        manifest = read(root / OFFICIAL)
+        selected = formats.pinned_model(key, manifest)
+        producer = formats.verify_q8_documents(
+            key, read(snapshot / "PRECISION.json"), read(snapshot / "SOURCE_REVISION.json"),
+            read(snapshot / "config.json"), glimmer_reference.pinned_build(manifest), selected)
+        formats.verify_q8_producer(producer, "HEAD", selected)
+        adapter = digest = "-"
+    else:
+        require(key == "int4", "unexpected Glimmer consumer tier")
+        adapter = str(root / PEFT / key)
+        digest = build["adapter"]["digest"]
+    return [str(binary), str(snapshot), key, adapter, digest, str(output)]
+
+
+def verify_model_receipt(model, build, hardware):
+    rows = files_by_name(build["files"])
+    require(model["passed"] is True and positive(model["pid"])
+            and model["provider"] == build["provider"] and model["backend"] == build["backend"]
+            and model["source"] == build["source"] and model["mode"] == build["mode"]
+            and model["family"] == "muse_glimmer" and model["build"] == build["build"]
+            and model["tokenizer_sha256"] == rows["tokenizer.json"]["sha256"]
+            and model["template_sha256"] == rows["chat_template.jinja"]["sha256"]
+            and model["settings"] == dict(reasoning_effort="low", sampling="greedy",
+                                         speculative="off", max_new_tokens=2048, prefix_cache_bytes=1 << 30),
+            "wrong loaded Glimmer model, provider or controls")
+    adapter, expected = model["adapter"], build["adapter"]
+    if expected:
+        require(adapter and adapter["adapter_digest"] == expected["digest"]
+                and adapter["config_sha256"] == expected["files"][0]["sha256"]
+                and adapter["weights_sha256"] == expected["files"][1]["sha256"]
+                and adapter["base_config_sha256"] == rows["config.json"]["sha256"]
+                and adapter["base_model_name_or_path"] == build["repository"]
+                and positive(adapter["mapped_projection_count"]), "wrong or absent loaded adapter")
+    else:
+        require(adapter is None, "unexpected adapter on Glimmer Q8")
+    first, second = model["call"], model["continuation"]
+    for turn in (first, second):
+        require(turn["tool_completion"] == "complete" and turn["finish"] == "stop"
+                and all(positive(turn[k]) for k in ("prompt_tokens", "generated_tokens", "assistant_messages",
+                                                   "image_tokens", "video_tokens"))
+                and turn["generated_tokens"] <= 2048 and turn["prompt_tokens"] <= 8192 - 2048
+                and turn["image_tokens"] + turn["video_tokens"] < turn["prompt_tokens"],
+                "incomplete multimodal tool turn")
+        device = turn["device"]
+        if build["backend"] == "mlx":
+            require((device["backend"], device["device"]) == ("mlx", "metal")
+                    and positive(device["active_bytes"]) and device["peak_bytes"] >= device["active_bytes"]
+                    and hardware["guard"], "missing Metal execution")
+        else:
+            require((device["backend"], device["device"]) == ("candle-cuda", "cuda:0")
+                    and device["uuid"] == hardware["device"]["uuid"] and device["uuid"].startswith("GPU-")
+                    and len(device["compute_capability"]) == 2 and positive(device["compute_capability"][0])
+                    and positive(hardware["windows_process_memory"]["dedicated_peak_bytes"]),
+                    "missing CUDA execution or GPU attribution")
+    require(first["calls"] == [{"name": "lookup", "arguments": {"id": 7}}]
+            and second["calls"] == [] and "cobalt-5827" not in first["text"] and "cobalt-5827" in second["text"]
+            and second["prompt_tokens"] > first["prompt_tokens"]
+            and all(second[k] == first[k] for k in ("image_tokens", "video_tokens")),
+            "wrong lookup arguments or missing ordered tool continuation")
+
+
+def verify_graph(metadata, backend, source):
+    for name in (backend + "-llm", "core-llm", "runtime-catalog"):
+        pkg, = [p for p in metadata["packages"] if p["name"] == name]
+        node, = [n for n in metadata["resolve"]["nodes"] if n["id"] == pkg["id"]]
+        require(pkg["source"] == source and "model-inference-proof" not in node["features"],
+                "unpublished dependency or proof-only runtime feature")
