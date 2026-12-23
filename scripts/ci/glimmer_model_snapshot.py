@@ -5,7 +5,7 @@ from scripts.ci import glimmer_reference as bf16
 from scripts.ci.glimmer_quant_reference_artifact import file_digest, read_json
 
 SUPPLEMENT = "release/glimmer-supplemental-manifest.json"
-SUPPLEMENT_SHA256 = "9ec335c78ed623cdf8d997a99fb12d1fecc6e028e57df40a4fa85fa268bdd10d"
+SUPPLEMENT_SHA256 = "7362272195382d0872d230a850eee16c93d202b28b202fde2998722e9ef30d5b"
 ORIGINS = {"bf16", "int4", "nvfp4"}
 
 

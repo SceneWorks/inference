@@ -14,6 +14,7 @@ import yaml
 from scripts.ci import glimmer_quant_native as ctrl
 from scripts.ci import glimmer_quant_reference_formats as formats
 from scripts.ci import glimmer_quant_reference as oracle
+from scripts.ci import glimmer_quant_history as history
 from scripts.check_model_inference_policy import automatic_jobs
 from scripts.media_campaign_supervisor import canonical, load_policy, runtime_guarded_admission
 
@@ -120,16 +121,19 @@ class NativeQuantTests(unittest.TestCase):
         source = dict(revision=self.source, tree='d'*40)
         model = formats.pinned_model(self.request['build'], self.manifest)
         with mock.patch.object(ctrl.native,'repository_identity',return_value=source), \
-                mock.patch.object(ctrl,'verify_reference_ancestry') as ancestry, \
+                mock.patch.object(ctrl.bf16,'verify_ancestry') as bf16, \
+                mock.patch.object(history,'verify_ancestry',return_value={'receipt':'f'*64}) as ancestry, \
                 mock.patch.object(ctrl.oracle,'closure',return_value=({'receipt':'f'*64},model)), \
                 mock.patch.object(ctrl.oracle,'stage') as stage:
             # Isolated controller branch intentionally gets backend test functions only when merged.
             result = ctrl.plan(self.request,self.source)
-            ancestry.assert_called_once_with(self.request,self.source)
+            bf16.assert_called_once_with(self.request['bf16_reference']['source_sha'],self.source)
+            ancestry.assert_called_once_with(self.request['quant_reference'],'mlx_q8','native-bf16kv',self.source,{'receipt':'f'*64})
             stage.assert_not_called()
             self.assertEqual(result['model'],model)
             self.assertEqual(result['staged_model'],model)
             self.assertEqual(result['native_files'][ctrl.snapshots.SUPPLEMENT],ctrl.snapshots.SUPPLEMENT_SHA256)
+            self.assertEqual(result['native_files'][ctrl.artifact.HISTORY],ctrl.digest(ctrl.ROOT / ctrl.artifact.HISTORY))
             self.assertEqual(result['policy'],ctrl.MLX_POLICY)
         for name in ('torch','numpy','safetensors','mlx'):
             self.assertNotIn(name,sys.modules)
@@ -277,7 +281,8 @@ class NativeQuantTests(unittest.TestCase):
     def test_qad_plan_binds_native_union_separately(self):
         request = dict(self.request, build="int4", mode="w4a8-q4kv")
         with mock.patch.object(ctrl.native,"repository_identity",return_value=dict(revision=self.source, tree="d"*40)), \
-                mock.patch.object(ctrl,"verify_reference_ancestry"), mock.patch.object(oracle,"stage") as stage:
+                mock.patch.object(ctrl,"verify_reference_ancestry",return_value=oracle.closure("int4")), \
+                mock.patch.object(oracle,"stage") as stage:
             result = ctrl.plan(request,self.source)
             self.assertEqual(result, ctrl.plan_for_source(request, result["source"]))
             self.assertEqual(result["native_files"][ctrl.snapshots.SUPPLEMENT], ctrl.snapshots.SUPPLEMENT_SHA256)
@@ -285,6 +290,48 @@ class NativeQuantTests(unittest.TestCase):
             self.assertEqual(result["staged_model"]["sha256"],
                              result["model"]["sha256"] | formats.SOURCE_SIDECARS)
             stage.assert_not_called()
+
+    def test_historical_reference_accepts_only_the_reviewed_pair(self):
+        build, mode = "mlx_q8", "native-bf16kv"
+        ref = dict(source_sha=history.SOURCE, run_id=51236009369, run_attempt=1)
+        current = {name: "a"*64 for name in history.CHANGED}
+        current[oracle.SCRIPT] = "b"*64
+        previous = current | {name: hashlib.sha256(name.encode()).hexdigest() for name in history.CHANGED}
+
+        def blob(revision, path):
+            self.assertEqual(revision, history.SOURCE)
+            if path in (oracle.MODEL_FILES, oracle.CALLER_WORKFLOW):
+                return (ctrl.ROOT / path).read_bytes()
+            return path.encode()
+
+        delta = "\n".join(history.CHANGED)
+        with mock.patch.object(history, "blob", side_effect=blob), \
+                mock.patch.object(subprocess, "run") as git, \
+                mock.patch.object(subprocess, "check_output", return_value=delta) as diff, \
+                mock.patch.dict(history.AUDITED, {build: formats.digest(current)}), \
+                mock.patch.dict(history.ORIGINAL, {build: formats.digest(previous)}):
+            self.assertEqual(history.verify_ancestry(ref, build, mode, self.source, current), previous)
+            git.assert_called_once_with(["git", "merge-base", "--is-ancestor", history.SOURCE, self.source],
+                                        cwd=ctrl.ROOT, check=True)
+            for bad, bad_build in ((dict(ref, run_attempt=2), build), (dict(ref, run_id=1), build),
+                                   (dict(ref, source_sha="b"*40), build), (ref, "candle_q8")):
+                with self.assertRaises(ValueError):
+                    history.verify_ancestry(bad, bad_build, mode, self.source, current)
+            with self.assertRaisesRegex(ValueError, "current reference closure"):
+                history.verify_ancestry(ref, build, mode, self.source, current | {oracle.SCRIPT: "c"*64})
+            with mock.patch.object(history, "blob", return_value=b"foreign"), self.assertRaisesRegex(ValueError, "original"):
+                history.reference_files(build, current)
+            diff.return_value = delta + "\n" + oracle.SCRIPT
+            with self.assertRaisesRegex(ValueError, "source change"):
+                history.verify_ancestry(ref, build, mode, self.source, current)
+
+    def test_reference_history_is_bound_by_consumers_only(self):
+        from scripts.ci import glimmer_adapter_reference as adapter
+        self.assertIn(ctrl.artifact.HISTORY, adapter.CLOSURE)
+        self.assertNotIn(ctrl.artifact.HISTORY, oracle.CLOSURE)
+        script = ("import sys; sys.modules['scripts.ci.glimmer_quant_history'] = None; "
+                  "from scripts.ci import glimmer_quant_native, glimmer_quant_reference, glimmer_quant_reference_artifact")
+        subprocess.run([sys.executable, "-B", "-c", script], cwd=ctrl.ROOT, check=True)
 
     def test_native_loaded_shards_are_exact_not_just_reader_count(self):
         document=self.document()

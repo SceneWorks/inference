@@ -13,7 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from scripts.ci import glimmer_adapter_reference_formats as fmt
+from scripts.ci import glimmer_adapter_reference_formats as fmt, glimmer_quant_history as history
 from scripts.ci import glimmer_adapter_reference_artifact as artifact
 from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as quant_artifact
 from scripts.ci import glimmer_reference_artifact as bf16_artifact
@@ -29,7 +29,7 @@ WORKFLOW = f".github/workflows/{SELECTION}.yml"
 CHILD = "scripts/ci/glimmer_adapter_reference_model.py"
 SCRIPT = "scripts/ci/glimmer_adapter_reference.py"
 CLOSURE = [WORKFLOW, CHILD, SCRIPT, "scripts/ci/glimmer_adapter_reference_formats.py", "scripts/ci/glimmer_adapter_reference_artifact.py",
-           "scripts/tests/test_glimmer_adapter_reference.py", oracle.DATA+"adapter_reference.md", *oracle.CLOSURE]
+           "scripts/tests/test_glimmer_adapter_reference.py", oracle.DATA+"adapter_reference.md", quant_artifact.HISTORY, *oracle.CLOSURE]
 POLICY_IDS = {"glimmer-adapter-reference-gpu0-v1": oracle.POLICY_ID, "glimmer-adapter-reference-gpu1-v1": oracle.GPU1_POLICY_ID}
 FIELDS = {"selection", "source_sha", "policy", "build", "mode", "adapter_origin", "adapter_digest", "download_missing",
           "bf16_reference", "base_reference", "adapted_bf16_reference"}
@@ -108,16 +108,7 @@ def verify_references_ancestry(request, source):
     bref = request["bf16_reference"]["source_sha"]
     bf16_artifact.verify_ancestry(bref, source)
     if request["build"] != "bf16":
-        ancestor = request["base_reference"]["source_sha"]
-        verify_ancestor(ancestor, source)
-        subprocess.run(["git", "diff", "--exit-code", "--quiet", ancestor, source, "--", *oracle.CLOSURE], cwd=ROOT, check=True)
-        prior = json.loads(subprocess.check_output(["git", "show", f"{ancestor}:{fmt.MODEL_FILES}"], cwd=ROOT))
-        manifest = json.loads((ROOT / fmt.MODEL_FILES).read_bytes())
-        if fmt.model_for(request["build"], prior) != fmt.model_for(request["build"], manifest):
-            raise ValueError("unadapted quantized reference checkpoint changed")
-        prior_caller = subprocess.check_output(["git", "show", f"{ancestor}:{CALLER}"], cwd=ROOT, text=True, encoding="utf-8")
-        if oracle.caller_route_fragment(prior_caller) != oracle.caller_route_fragment((ROOT/CALLER).read_text(encoding="utf-8")):
-            raise ValueError("unadapted quantized reference caller closure changed")
+        history.verify_ancestry(request["base_reference"], request["build"], request["mode"], source)
     if request["adapted_bf16_reference"] is not None:
         ancestor = request["adapted_bf16_reference"]["source_sha"]
         verify_ancestor(ancestor, source)

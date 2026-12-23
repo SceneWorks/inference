@@ -17,6 +17,7 @@ from scripts.ci import glimmer_quant_reference_formats as fmt
 from scripts.ci import glimmer_reference_artifact as bf16_artifact
 
 MAX_BYTES = 192 * 1024**2
+HISTORY = "scripts/ci/glimmer_quant_history.py"
 SCHEMA = "glimmer-quant-reference-v1"
 METRICS = ("max_abs", "rmse", "cosine_distance")
 
@@ -238,7 +239,7 @@ def equivalent(a, b):
     return type(a) is type(b) and a == b
 
 
-def verify_directory(root, source, run_id, attempt, bf16_root):
+def verify_directory(root, source, run_id, attempt, bf16_root, *, consumer=None):
     from scripts.ci import glimmer_quant_reference as controller
 
     actual = set()
@@ -255,6 +256,15 @@ def verify_directory(root, source, run_id, attempt, bf16_root):
     controller.exact_request(request, source)
     policy = controller.policy_for(request["policy"])
     files, model = controller.closure(request["build"])
+    # A producer always checks its own complete current closure. Only
+    # consumers carry this reader in their separately sealed source plans.
+    if consumer is not None:
+        from scripts.ci import glimmer_quant_history as history
+        if source == history.SOURCE:
+            coordinate = dict(source_sha=source, run_id=run_id, run_attempt=attempt)
+            files = history.verify_ancestry(coordinate, request["build"], request["mode"], consumer, files)
+            if file_digest(root / "receipt.json") != history.RUNS[request["build"], request["mode"]][1]:
+                raise ValueError("wrong historical quantized reference receipt")
     ref = request["bf16_reference"]
     bf16_sha = bf16_artifact.verify_directory(bf16_root, ref["source_sha"], ref["run_id"], ref["run_attempt"])
     device = read_json(root / "device.json")
@@ -356,4 +366,4 @@ def fetch(ref, root, bf16_root, build, mode, native_sha):
     receipt = read_json(root / "receipt.json")
     if (receipt["request"]["build"], receipt["request"]["mode"]) != (build, mode):
         raise ValueError("wrong explicit quantized reference build or execution mode")
-    return verify_directory(root, source, run_id, attempt, bf16_root)
+    return verify_directory(root, source, run_id, attempt, bf16_root, consumer=native_sha)

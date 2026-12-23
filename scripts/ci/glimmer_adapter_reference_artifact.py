@@ -136,7 +136,8 @@ def reference_bindings(request, base_root, bf16_root, adapted_bf16_root):
         if ref != bref or base_root.resolve() != bf16_root.resolve():
             raise ValueError("BF16 adapter needs its exact standalone base reference")
     else:
-        base_sha = quant.verify_directory(base_root, ref["source_sha"], ref["run_id"], ref["run_attempt"], bf16_root)
+        base_sha = quant.verify_directory(base_root, ref["source_sha"], ref["run_id"], ref["run_attempt"], bf16_root,
+                                          consumer=request["source_sha"])
         receipt = quant.read_json(base_root / "receipt.json")
         if (receipt["request"]["build"], receipt["request"]["mode"], receipt["request"]["bf16_reference"]) != (
                 request["build"], request["mode"], bref):

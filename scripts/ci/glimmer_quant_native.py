@@ -147,17 +147,11 @@ def require_caller(env, request, source):
 
 
 def verify_reference_ancestry(request, source):
-    ref = request['quant_reference']['source_sha']
+    # Training and memory reuse this module's guards without consuming an oracle.
+    from scripts.ci import glimmer_quant_history as history
     bf16.verify_ancestry(request['bf16_reference']['source_sha'], source)
-    subprocess.run(['git', 'merge-base', '--is-ancestor', ref, source], cwd=ROOT, check=True)
-    subprocess.run(['git', 'diff', '--exit-code', '--quiet', ref, source, '--', *oracle.CLOSURE], cwd=ROOT, check=True)
-    previous = json.loads(subprocess.check_output(['git', 'show', f'{ref}:{oracle.MODEL_FILES}'], cwd=ROOT))
-    current = json.loads((ROOT / oracle.MODEL_FILES).read_bytes())
-    if formats.pinned_model(request['build'], previous) != formats.pinned_model(request['build'], current):
-        raise ValueError('quantized checkpoint changed after the independent reference')
-    previous_route = subprocess.check_output(['git', 'show', f'{ref}:{CALLER}'], cwd=ROOT, text=True, encoding='utf-8')
-    if oracle.caller_route_fragment(previous_route) != oracle.caller_route_fragment((ROOT / CALLER).read_text(encoding='utf-8')):
-        raise ValueError('quantized reference route changed after the independent reference')
+    files, model = oracle.closure(request['build'])
+    return history.verify_ancestry(request['quant_reference'], request['build'], request['mode'], source, files), model
 
 
 def plan(request, expected):
@@ -168,10 +162,9 @@ def plan_for_source(request, source):
     """Rebuild the sealed plan for an independently verified revision/tree during release replay."""
     expected = source['revision']
     proof, policy = exact_request(request, expected)
-    verify_reference_ancestry(request, expected)
-    reference_files, model = oracle.closure(request['build'])
+    reference_files, model = verify_reference_ancestry(request, expected)
     route = caller_fragment((ROOT / CALLER).read_text(encoding='utf-8'))
-    paths = (SCRIPT, WORKFLOW, REGISTRY, snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py',
+    paths = (SCRIPT, WORKFLOW, REGISTRY, artifact.HISTORY, snapshots.SUPPLEMENT, 'scripts/ci/glimmer_model_snapshot.py',
              proof['source'], 'crates/llm/test-support/glimmer_quant_native.rs',
              'crates/llm/test-support/glimmer_reference.rs', 'scripts/ci/model-input-readers.json',
              'scripts/ci/model_proof_inputs.py', 'rust-toolchain.toml', 'Cargo.lock')
@@ -200,7 +193,8 @@ def reference_binding(document, quant_root, bf16_root):
     request = document['request']
     qref, bref = request['quant_reference'], request['bf16_reference']
     bf16_sha = bf16.verify_directory(bf16_root, bref['source_sha'], bref['run_id'], bref['run_attempt'])
-    quant_sha = artifact.verify_directory(quant_root, qref['source_sha'], qref['run_id'], qref['run_attempt'], bf16_root)
+    quant_sha = artifact.verify_directory(quant_root, qref['source_sha'], qref['run_id'], qref['run_attempt'], bf16_root,
+                                          consumer=document['source']['revision'])
     receipt = artifact.read_json(quant_root / 'receipt.json')
     if (receipt['request']['build'], receipt['request']['mode'], receipt['request']['bf16_reference']) != (request['build'], request['mode'], bref):
         raise ValueError('native proof requires the exact build/mode and paired BF16 reference')

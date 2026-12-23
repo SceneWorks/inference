@@ -190,18 +190,18 @@
         },
         {
           "path": "PRECISION.json",
-          "sha256": "f0466abce048f3fd331489965b5f2eafa131e42b69ee792cac136e6c39c073e6",
-          "size": 255991
+          "sha256": "48216830bf4acd00c8a29ed439a87ae0db7e8246fda7cadcdd53750816ce2e32",
+          "size": 256058
         },
         {
           "path": "README.md",
-          "sha256": "d32239c7161eb9db6ab8b2d29cf70fd47e235587b442d8d6ccbc46d56502395d",
-          "size": 880
+          "sha256": "af08ad7e52c4351f7aee20491bd6f8b1ebe90f5bfd491e0ab7c828e8447eae7e",
+          "size": 947
         },
         {
           "path": "SOURCE_REVISION.json",
-          "sha256": "d4f486757129e959af955759b38637424f5d77b639c41c29204ef85ed31c4547",
-          "size": 5928
+          "sha256": "8316dc044313c952c7fcbd24d8b27529ded89b155cd43baceb38b5a59abd4b74",
+          "size": 5995
         },
         {
           "path": "USAGE_POLICY.md",
@@ -225,13 +225,13 @@
         },
         {
           "path": "model-00001-of-00012.safetensors",
-          "sha256": "295b334d6ad7d8acde444191cb6d50d2d4218eddaaa26cfa30fea6a1da433ac3",
-          "size": 1428883552
+          "sha256": "41240c4da286d682b966d4fb1cf333b73f21804e4fb8fabebead22dfa55d1be0",
+          "size": 2689663072
         },
         {
           "path": "model-00002-of-00012.safetensors",
-          "sha256": "426480fda12d53fc7c1b78b6e2a70fc9a5b406ce16824a2ebd7adf885939b792",
-          "size": 2739759688
+          "sha256": "f1c869508029e3032462bee9462ca7ab90b36b3ac2848133b2eea6d69e7886b9",
+          "size": 4000539208
         },
         {
           "path": "model-00003-of-00012.safetensors",
@@ -285,7 +285,7 @@
         },
         {
           "path": "model.safetensors.index.json",
-          "sha256": "8794ea13005a55b6dab2f06d286bc69451fa8a82821f3ed5833af6eaf7b754cc",
+          "sha256": "e152814092d163a861c46825ba9376a69d0f2f773f31b87fe04d34d94cf1503a",
           "size": 132636
         },
         {
@@ -304,8 +304,8 @@
           "size": 79967
         }
       ],
-      "repository": "SceneWorks/muse-glimmer-1.5-30b-candle-q8",
-      "revision": "6210c3f4a1ad303e88f0bba91265046c515268a8"
+      "repository": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v2",
+      "revision": "154ff448ff8f8dad1f733bdbdbf729fcf455bb82"
     },
     {
       "build": "mlx_q8",

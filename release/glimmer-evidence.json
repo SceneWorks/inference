@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "license": "Apache-2.0",
-  "base_manifest_sha256": "28e54b70243c11602722667ca8c9c4ab0b4d7dfc716be3f2af8fe520ec850f52",
+  "base_manifest_sha256": "61a7565c05e040e7296e35498eabaee76c0b78e9357765490773df6c101ceee0",
   "draft_manifest_sha256": "891eac85303b66726f7eff6b8f82ba7385670e459434a9fa8dfb7b9f06dfde4b",
-  "supplemental_manifest_sha256": "9ec335c78ed623cdf8d997a99fb12d1fecc6e028e57df40a4fa85fa268bdd10d",
+  "supplemental_manifest_sha256": "7362272195382d0872d230a850eee16c93d202b28b202fde2998722e9ef30d5b",
   "hub_attributes": {
     "path": ".gitattributes",
     "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930",
