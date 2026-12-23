@@ -1,6 +1,7 @@
 use super::super::glimmer_proof::glimmer_native::plain_reason;
 use super::super::glimmer_proof::{check_stream, media_batch_with, request};
 use super::*;
+pub(crate) mod q8_parity;
 use core_llm::{Content, Sampling, Speculative, SpeculativeVerify};
 use std::time::Instant;
 
@@ -63,6 +64,7 @@ pub(crate) fn target_commit(
     active(|s| {
         let (draft_before, draft_after) = s.draft_range.take().unwrap();
         assert_eq!((draft_before, draft_after), (before, after));
+        q8_parity::commit(before, after, draft_before, draft_after);
         assert_eq!(before as usize, s.prompt.len() + s.cached_ids.len());
         let start = s.cached_ids.len();
         s.cached_ids.push(anchor);

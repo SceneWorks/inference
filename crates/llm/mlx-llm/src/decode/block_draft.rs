@@ -264,6 +264,11 @@ impl SpeculativeTarget for TappedCausalLm<'_> {
         SpeculativeTarget::rollback(self.model, width)
     }
 
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    fn linear_verify_per_row(&self) -> bool {
+        crate::provider::glimmer_draft_proof::q8_parity::serial()
+    }
+
     fn forward(
         &self,
         cache: &mut ContiguousKvCache,
@@ -275,6 +280,12 @@ impl SpeculativeTarget for TappedCausalLm<'_> {
         if !want_hidden {
             return SpeculativeTarget::forward(self.model, cache, ids, rope_offset, scope, false);
         }
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let snapshot = if scope == LogitsScope::All && ids.shape() == [1, 2] {
+            crate::provider::glimmer_draft_proof::q8_parity::snapshot(cache, rope_offset)
+        } else {
+            None
+        };
         let (hidden, logits) = self.model.forward_tapped(
             ids,
             cache,
@@ -283,6 +294,12 @@ impl SpeculativeTarget for TappedCausalLm<'_> {
             self.keep,
             scope == LogitsScope::All,
         )?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if let Some(seed) = snapshot {
+            crate::provider::glimmer_draft_proof::q8_parity::compare(
+                self, seed, cache, ids, &hidden, &logits,
+            )?;
+        }
         Ok(TargetOutput {
             logits,
             hidden: Some(hidden),
