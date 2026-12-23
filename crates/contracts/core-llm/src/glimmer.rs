@@ -6,6 +6,7 @@
 
 mod chat;
 mod config;
+pub mod int4;
 #[cfg(test)]
 mod geometry_tests;
 mod media;

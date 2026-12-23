@@ -21,6 +21,7 @@ pub mod error;
 pub mod exec_policy;
 pub mod int8_gemm;
 pub mod kernel_trace;
+pub mod glimmer_int4;
 pub mod llm_projection;
 pub mod mlp;
 #[cfg(test)]
