@@ -188,9 +188,37 @@ RUN_KEYS = {'token_ids','finish_reason','done_events','prompt_tokens','generated
             'proposed_tokens','accepted_tokens','verify_steps','prefix_hit_tokens','fallbacks','prompt_token_ids','adapter_digest',
             'requested_depth','effective_depth','requested_verify','effective_verify','draft_format','draft_precision','demoted_at','draft_forwards'}
 
+# Exact standalone NVFP4 runtime emitted by tests/native.rs. All adapter and
+# transfer fields are null; no free-form messages belong to this diagnostic.
+RUNTIME_STRINGS = {'build','mode','repo','revision','config_sha256','device','local_kv','global_kv','cuda_visibility',
+                   'activation','layer_residency','offload_policy','draft_revision','draft_sha256','draft_precision'}
+RUNTIME_INTEGERS = {'cuda_ordinal','host_required_bytes','device_required_bytes','parity_extra_bytes'}
+RUNTIME_NULLS = {'adapter_digest','adapter_origin','adapter_base_revision','bf16_transfer','adapter_transfer_refusal'}
+
+
+def verify_runtime(document, runtime):
+    from scripts.ci import glimmer_native as g
+
+    exact_keys(runtime,RUNTIME_STRINGS|RUNTIME_INTEGERS|RUNTIME_NULLS,'runtime')
+    if (any(type(runtime[key]) is not str for key in RUNTIME_STRINGS)
+            or any(type(runtime[key]) is not int for key in RUNTIME_INTEGERS)
+            or any(runtime[key] is not None for key in RUNTIME_NULLS)
+            or any(re.fullmatch('[0-9a-f]{40}',runtime[key]) is None for key in ('revision','draft_revision'))
+            or not all(sha(runtime[key]) for key in ('config_sha256','draft_sha256'))):
+        raise ValueError('wrong exact NVFP4 parity runtime field types or standalone draft identity')
+    g.quant_native.verify_identity(document,runtime)
+    g.verify_pair(document,runtime)
+    if (runtime['parity_extra_bytes']!=EXTRA_BYTES
+            or runtime['host_required_bytes']+EXTRA_BYTES>document['policy']['childFootprintCapBytes']
+            or runtime['device_required_bytes']+EXTRA_BYTES>document['policy']['childGpuCapBytes']):
+        raise ValueError('NVFP4 parity snapshot does not fit the exact host/device guard')
+
 
 def verify_run(run, prompt, generated, *, selected):
     exact_keys(run,RUN_KEYS,'generation summary')
+    # Both stock requests resolve directly to their explicit linear route.
+    # DecodeReport.fallbacks only adds resolution and tree fallback messages.
+    # A nonempty list is therefore a diagnostic refusal, never free-form output.
     if (run['prompt_token_ids']!=prompt or any(type(token) is not int for token in run['prompt_token_ids'])
             or run['token_ids']!=generated or not ids(generated,1,MAX_TOKENS) or not ids(run['token_ids'],1,MAX_TOKENS)
             or not integer(run['prompt_tokens'],len(prompt),len(prompt))
@@ -201,8 +229,7 @@ def verify_run(run, prompt, generated, *, selected):
             or not integer(run['verify_steps'],0,MAX_TOKENS) or not integer(run['prefix_hit_tokens'],0,0)
             or run['adapter_digest'] is not None or run['demoted_at'] is not None
             or run['requested_verify']!='linear' or run['effective_verify']!='linear'
-            or not isinstance(run['fallbacks'],list) or len(run['fallbacks'])>8
-            or any(not isinstance(reason,str) or not reason or len(reason)>256 for reason in run['fallbacks'])):
+            or run['fallbacks']!=[]):
         raise ValueError('wrong bounded actual NVFP4 parity generation observation')
     if selected:
         if (run['proposer']!='block_draft' or not integer(run['requested_depth'],DEPTH,DEPTH)
@@ -361,12 +388,7 @@ def verify_child(document, output, bindings, plan_sha):
     if set(child)!=set(expected)|{'rows','runtime','generation'} or any(child[k]!=v for k,v in expected.items()):
         raise ValueError('NVFP4 parity child does not bind exact guarded source, plan and references')
     runtime=child['runtime']
-    g.quant_native.verify_identity(document,runtime)
-    g.verify_pair(document,runtime)
-    if (runtime.get('parity_extra_bytes')!=EXTRA_BYTES or type(runtime['parity_extra_bytes']) is not int
-            or runtime['host_required_bytes']+EXTRA_BYTES>document['policy']['childFootprintCapBytes']
-            or runtime['device_required_bytes']+EXTRA_BYTES>document['policy']['childGpuCapBytes']):
-        raise ValueError('NVFP4 parity snapshot does not fit the exact host/device guard')
+    verify_runtime(document,runtime)
     generation=child['generation']
     exact_keys(generation, ('accepted','case','prompt_token_ids','baseline_token_ids','selected_token_ids','baseline','selected','replay',
                             'baseline_initial','selected_initial','baseline_steps','steps','first_difference','control'), 'child generation')

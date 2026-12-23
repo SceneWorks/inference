@@ -88,13 +88,23 @@ def child_fixture(folder,policy):
                     baseline=baseline,selected=selected,replay=replay,baseline_initial=initial,selected_initial=initial,
                     baseline_steps=baseline_steps,steps=steps,first_difference=dict(generated_index=2,ordinary_id=3,selected_id=4,step=0,row=1),
                     control=control)
-    proof=dict(fqn='test')
-    doc=dict(request=req,source=dict(revision=SOURCE),proof=proof,model={},policy=dict(childFootprintCapBytes=10*p.EXTRA_BYTES,childGpuCapBytes=10*p.EXTRA_BYTES),
-             draft={},adapter=None,**{p.FIELD:geometry})
+    proof=dict(fqn='test',expected_devices=['candle-cuda'])
+    model=dict(repo='meta-models/Muse-Glimmer-1.5-30B-NVFP4',revision='a'*40,sha256={'config.json':'d'*64})
+    draft_model=dict(revision='b'*40,sha256={'model.safetensors':'e'*64})
+    uuid=g.quant_native.POLICIES[f"glimmer-quant-native-gpu{p.POLICIES[policy]['card']}-v1"]['cudaDeviceUuid']
+    doc=dict(request=req,source=dict(revision=SOURCE),proof=proof,model=model,
+             policy=dict(childFootprintCapBytes=10*p.EXTRA_BYTES,childGpuCapBytes=10*p.EXTRA_BYTES,cudaDeviceUuid=uuid),
+             draft=draft_model,adapter=None,**{p.FIELD:geometry})
+    runtime=dict(build='nvfp4',mode=mode,repo=model['repo'],revision=model['revision'],config_sha256=model['sha256']['config.json'],
+                 device='candle-cuda',local_kv='bf16',global_kv='bf16' if policy==FIRST else 'nvfp4',cuda_ordinal=0,
+                 cuda_visibility=uuid,host_required_bytes=10,device_required_bytes=20,activation='mixed',
+                 layer_residency='resident',offload_policy='resident',draft_revision=draft_model['revision'],
+                 draft_sha256=draft_model['sha256']['model.safetensors'],draft_precision='nvfp4',adapter_digest=None,
+                 adapter_origin=None,adapter_base_revision=None,bf16_transfer=None,adapter_transfer_refusal=None,
+                 parity_extra_bytes=p.EXTRA_BYTES)
     bindings=dict(base_receipt_sha256='a'*64,draft_reference_receipt_sha256='b'*64)
-    child=dict(schema='glimmer-draft-native-child-v1',request=req,source=doc['source'],proof=proof,model={},plan_sha256='c'*64,
-               bindings=bindings,inputs={},rows=rows,runtime=dict(parity_extra_bytes=p.EXTRA_BYTES,host_required_bytes=10,device_required_bytes=20),
-               generation=generation)
+    child=dict(schema='glimmer-draft-native-child-v1',request=req,source=doc['source'],proof=proof,model=model,plan_sha256='c'*64,
+               bindings=bindings,inputs={},rows=rows,runtime=runtime,generation=generation)
     return doc,bindings,child
 
 
@@ -126,9 +136,7 @@ class ParityMetadata(unittest.TestCase):
 
     def test_actual_first_disagreement_same_snapshot_and_raw_argmax(self):
         for policy in (FIRST,SECOND):
-            with (tempfile.TemporaryDirectory() as folder,
-                  mock.patch.object(p.draft,'VOCAB',8),mock.patch.object(g.quant_native,'verify_identity'),
-                  mock.patch.object(g,'verify_pair')):
+            with tempfile.TemporaryDirectory() as folder, mock.patch.object(p.draft,'VOCAB',8):
                 output=Path(folder);doc,bindings,child=child_fixture(output,policy)
                 def verify(value):
                     (output/'native.json').write_bytes(canonical(value))
@@ -168,9 +176,37 @@ class ParityMetadata(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'maximal'):
                 p.row_values(path,[dict(metadata,ordinary_argmax=2)])
 
+    def test_runtime_and_fallbacks_refuse_unreviewed_text_in_both_modes(self):
+        marker='PRIVATE_RUNTIME_MARKER'
+        for policy in (FIRST,SECOND):
+            with tempfile.TemporaryDirectory() as folder, mock.patch.object(p.draft,'VOCAB',8):
+                output=Path(folder); doc,bindings,child=child_fixture(output,policy)
+                def verify(value):
+                    (output/'native.json').write_bytes(canonical(value))
+                    return p.verify_child(doc,output,bindings,'c'*64)
+                self.assertEqual(verify(child)['runtime'],child['runtime'])
+                for mutation in (dict(text=marker),dict(adapter_origin=marker),dict(adapter_transfer_refusal=marker),
+                                 dict(adapter_digest=marker),dict(adapter_base_revision=marker),dict(bf16_transfer=marker),
+                                 dict(host_required_bytes=True),dict(cuda_ordinal=False),dict(draft_sha256=marker),
+                                 dict(repo=marker)):
+                    changed=copy.deepcopy(child)
+                    changed['runtime'].update(mutation)
+                    with self.assertRaises(ValueError) as failure:
+                        verify(changed)
+                    self.assertNotIn(marker,str(failure.exception))
+                changed=copy.deepcopy(child)
+                changed['runtime'].pop('adapter_origin')
+                with self.assertRaisesRegex(ValueError,'runtime fields'):
+                    verify(changed)
+                for arm in ('baseline','selected','replay'):
+                    changed=copy.deepcopy(child)
+                    changed['generation'][arm]['fallbacks']=[marker]
+                    with self.assertRaises(ValueError) as failure:
+                        verify(changed)
+                    self.assertNotIn(marker,str(failure.exception))
+
     def test_no_disagreement_still_cannot_qualify_and_publishes_no_logits(self):
-        with (tempfile.TemporaryDirectory() as folder, mock.patch.object(p.draft,'VOCAB',8),
-              mock.patch.object(g.quant_native,'verify_identity'),mock.patch.object(g,'verify_pair')):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(p.draft,'VOCAB',8):
             output=Path(folder);doc,bindings,child=child_fixture(output,FIRST)
             for name in child['rows']:
                 (output/name).unlink()
