@@ -130,7 +130,7 @@ impl GlimmerPackedKv {
                 MlxExecPolicy::new().materialize_all([&peak, &mass, &numerator])?;
             }
             let result = numerator.divide(mass)?.as_dtype(q.dtype())?;
-            result.eval()?;
+            MlxExecPolicy::new().materialize_all([&result])?;
             output.push(result);
         }
         Ok(concatenate_axis(&output, 2)?)
