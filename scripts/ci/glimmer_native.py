@@ -27,6 +27,7 @@ from scripts.ci import glimmer_adapter_reference_formats as adapter_fmt
 from scripts.ci import glimmer_draft_reference as draft_ctrl, glimmer_draft_reference_artifact as draft_art
 from scripts.ci import glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as image
+from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
 from scripts.ci import glimmer_quant_reference_artifact as quant_art, glimmer_reference_artifact as bf16_art
 from scripts.ci import glimmer_reference_history as history
@@ -112,6 +113,9 @@ def policy_for(kind, request):
     value = request['policy']
     if not isinstance(value,str) or not value.startswith(prefix):
         raise ValueError('native Glimmer policy must bind the selected profile and physical device')
+    if parity.route(kind,request) is not None:
+        key=f"glimmer-quant-native-gpu{parity.POLICIES[value]['card']}-v1"
+        return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if value in BF16_DRAFT_ROUTES:
         if (request['build'] != 'bf16' or request['draft_tier'] != 'bf16'
                 or (request['layer_residency'], request['offload_policy']) != ('resident', 'sequential')):
@@ -269,6 +273,10 @@ def plan(kind,request,source,*,replay=False):
             'scripts/ci/model-input-readers.json','scripts/ci/model_proof_inputs.py','rust-toolchain.toml','Cargo.lock']
     if request['policy']==image.POLICY:
         common.extend(image.SOURCES)
+    parity_case=parity.route(kind,request)
+    if parity_case is not None:
+        bound[parity.FIELD]=parity_case
+        common.append('scripts/ci/glimmer_nvfp4_draft_parity.py')
     files={name:digest(ROOT/name) for name in common}
     # The same full release closure includes shared layers, kernels, vendor,
     # checkpoint readers, Cargo patches, workflows, guards and supervisors.
@@ -939,6 +947,8 @@ def adapter_witness_failure(output,oracle,rows,receipt_sha,target,plane,error):
 def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_snapshot=None,diagnostics=None):
     if document['request']['policy']==image.POLICY:
         raise ValueError('image diagnostics cannot qualify an adapter')
+    if parity.FIELD in document:
+        raise ValueError('NVFP4 draft parity diagnostics cannot qualify a native proof')
     value=quant_art.read_json(output/'native.json')
     expected=dict(schema=selection(kind)+'-child-v1',request=document['request'],source=document['source'],model=document['model'],
                   proof=document['proof'],plan_sha256=plan_sha,bindings=bindings)
@@ -1166,6 +1176,8 @@ def execute(kind,document):
 
 
 def verify_directory(kind,out,document,roots,run,attempt):
+    if parity.FIELD in document:
+        raise ValueError('NVFP4 draft parity diagnostics cannot qualify a native proof')
     receipt=quant_art.read_json(out/'receipt.json')
     files=proof_files(out)
     names=expected_names(document,quant_art.read_json(out/'rows/native.json'))
@@ -1247,6 +1259,8 @@ def fetch_verified_receipt(kind,coordinate,out):
         sealed_plan=json.loads(archive.read('plan.json'))
         request=sealed_plan['request']
         document=plan(actual_kind,request,source,replay=True)
+        if parity.FIELD in document:
+            raise ValueError('NVFP4 draft parity diagnostic cannot be replayed as a qualification')
         if kind!=actual_kind and (document['draft'] is None or document['adapter'] is None):
             raise ValueError('standalone native proof cannot substitute for the other profile')
         if sealed_plan!=document:

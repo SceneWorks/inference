@@ -25,6 +25,7 @@ jobs:
     outputs:
       runner: ${{ steps.plan.outputs.runner }}
       sha256: ${{ steps.plan.outputs.sha256 }}
+      nvfp4_parity: ${{ steps.plan.outputs.nvfp4_parity }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
         with:
@@ -53,6 +54,7 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
               print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
+              print('nvfp4_parity=' + json.dumps('nvfp4_draft_parity' in plan), file=output)
           PYTHON
 
   native:
@@ -156,9 +158,17 @@ jobs:
           uv pip install --no-config --only-binary=:all: --require-hashes --python "%PYTHON%" -r .github/requirements/real-weights-huggingface-hub-windows-x64-py312.txt || exit /b 1
           "%PYTHON%" -I scripts\ci\glimmer_draft_native.py --execute --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
       - name: Publish sealed complete native proof
+        if: needs.plan.outputs.nvfp4_parity == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-draft-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/glimmer-draft-native-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+      - name: Publish only bounded NVFP4 target parity diagnostic
+        if: needs.plan.outputs.nvfp4_parity == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-nvfp4-draft-parity-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-draft-native-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
       - name: Retain separate unaccepted native diagnostics
