@@ -19,8 +19,8 @@ fn values(t: &Tensor) -> Result<Vec<f32>> {
 
 impl Audit {
     // Observe the exact chunk used for differentiation. The SFT mask has
-    // 15 active targets in the final projection. Each GRPO action uses one
-    // reference projection followed by one current-policy projection.
+    // 15 active targets in the final projection. All four GRPO actions
+    // share the same prefix and one pair of projected rows.
     pub(super) fn projection(&mut self, logits: &Tensor) -> Result<()> {
         let (field, n) = match self.case {
             "sft" => ("sft.logits", 15),
@@ -28,27 +28,28 @@ impl Audit {
             _ => ("grpo.logits", 1),
         };
         let flat = logits.reshape(((), g::VOCAB_SIZE))?;
-        let x = values(&flat.narrow(0, flat.dim(0)? - n, n)?)?;
-        if let Some(prev) = self.rows.insert(field.into(), x.clone()) {
-            assert!(prev == x);
-        }
+        assert_eq!(flat.dim(0)?, n);
+        assert!(self.rows.insert(field.into(), values(&flat)?).is_none());
         self.projected += 1;
         Ok(())
     }
 
     pub(super) fn turn(
         &mut self,
-        input: &shared::CandleGrpoTurnInput<'_>,
-        head: &shared::GrpoHeadOutput,
+        turn: &RolloutTurn,
+        advantage: f64,
+        config: &GrpoSpec,
+        reference: &[f32],
+        head: &shared::CandleGrpoLossBreakdown,
     ) -> Result<()> {
         let current = f64::from(head.processed[0]);
-        let reference = f64::from(input.ref_logprobs.unwrap()[0]);
+        let reference = f64::from(reference[0]);
         let token = clipped_surrogate_token_objective(
             current,
-            f64::from(input.behavior_logprobs[0]),
-            input.advantage,
-            input.clip_eps_low,
-            input.clip_eps_high,
+            f64::from(turn.processed_logprobs[0]),
+            advantage,
+            config.clip_eps_low,
+            config.clip_eps_high,
         )?;
         assert_eq!(token.was_clipped, head.clipped_tokens == 1);
         assert_eq!(token.surrogate, -head.policy_loss_sum);
@@ -166,7 +167,10 @@ fn start(mut t: Trainer, probe: &Probe, case: &'static str) -> Trainer {
 fn finish(mut t: Trainer, before: &str, rows: &mut Rows) {
     let audit = t.audit.take().unwrap().into_inner();
     let tag = audit.case;
-    assert_eq!(audit.projected, if tag == "sft" { 1 } else { 8 });
+    assert_eq!(audit.projected, if tag == "sft" { 1 } else { 2 });
+    if tag == "grpo" {
+        assert_eq!(audit.rows["grpo.logprob"].len(), 4);
+    }
     rows.extend(audit.rows);
     rows.insert(
         format!("{tag}.loss"),
