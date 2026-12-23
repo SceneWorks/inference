@@ -361,10 +361,10 @@ fn cancelled_marker(
 
 fn released<T>(trainer: Trainer, result: core_llm::Result<T>) -> core_llm::Result<T> {
     let device = trainer.model.device.clone();
-    let before = device.synchronize().map_err(|e| to_core(Failure::from(e)));
+    let before = crate::provider::sync_device(&device).map_err(|e| to_core(Failure::from(e)));
     drop(trainer);
     shared::trim_cuda_mem_pool(&device);
-    let after = device.synchronize().map_err(|e| to_core(Failure::from(e)));
+    let after = crate::provider::sync_device(&device).map_err(|e| to_core(Failure::from(e)));
     result.and_then(|value| before.and(after).map(|_| value))
 }
 

@@ -89,7 +89,8 @@ pub(crate) fn rms_norm_vector(x: &Array, weight: Option<&Array>, eps: f32) -> Re
     // An explicit unfused decode should not retain the scalar reductions
     // of every layer. A transformed graph owns its own evaluation instead.
     if !mlx_layers::is_composable_mode() {
-        result.eval()?;
+        use mlx_layers::gen_core::exec_policy::ExecPolicy as _;
+        mlx_layers::exec_policy::MlxExecPolicy::new().materialize(&result)?;
     }
     Ok(result)
 }
