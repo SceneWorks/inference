@@ -51,7 +51,10 @@ pub fn swiglu_round_once(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
     }
     #[cfg(not(feature = "cuda"))]
     fused::note_not_attempted();
-    Ok(silu_round_once(gate)?.broadcast_mul(up)?)
+    let silu = silu_round_once(gate)?;
+    #[cfg(all(test, feature = "model-inference-proof", feature = "cuda"))]
+    crate::models::llama::glimmer_training::forward::observe(&[("silu", &silu)]);
+    Ok(silu.broadcast_mul(up)?)
 }
 
 /// The RMSNorm op chain (delegated to [`candle_layers::norm::rms_norm_reference`]).

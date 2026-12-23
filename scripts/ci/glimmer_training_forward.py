@@ -1,4 +1,5 @@
 """Bounded, nonqualifying CUDA comparison against the original Glimmer training oracle."""
+import math
 import os
 from pathlib import Path
 import shutil
@@ -13,7 +14,7 @@ from scripts.ci.model_proof_resources import shared_owned_completion
 from scripts.media_campaign_supervisor import canonical, load_policy
 
 MODE = 'forward-diagnostic'
-SCHEMA = 'glimmer-training-forward-diagnostic-v1'
+SCHEMA = 'glimmer-training-forward-diagnostic-v2'
 TEACHER = 'scripts/ci/glimmer_training_forward_teacher.py'
 SOURCES = [
     TEACHER, 'scripts/ci/glimmer_training_forward.py', rms.SCRIPT,
@@ -24,6 +25,8 @@ SOURCES = [
         'glimmer_training.rs', 'glimmer_training/forward.rs', 'glimmer_training/graph.rs',
         'glimmer_training/objective.rs', 'glimmer_rms.rs', 'glimmer_sigmoid.rs')),
     'crates/kernels/candle-quant-kernels/src/glimmer_softmax.cu',
+    'crates/llm/candle-llm/src/glimmer_parity/components.rs',
+    'crates/llm/candle-llm/src/primitives/nn.rs',
 ]
 # Original GPU1 numerical execution 51353110466/1, stock direct-division path.
 # Diagnose only that exact rejection. A change (even a pass) requires a new baseline.
@@ -40,15 +43,49 @@ def elements(case):
             'head': active * artifact.spec.VOCAB}
 
 
-def preflight(out):
-    count = sum(sum(elements(case).values()) for case in CASES)
-    # Disk includes the exact three raw BF16 traces plus the normal numerical packet.
-    if count * 2 != 350_691_968 or shutil.disk_usage(out).free < (1 << 30) + count * 2 + artifact.WIDTH:
-        raise ValueError('insufficient disk for private native traces')
+# Keep all original observations identical to authenticated diagnostic
+# 51363493613/1. Finer controls cover only the 159-token unadapted layer 0.
+PRIOR_BOUNDARIES = 'b60f8d82cf7c752cdd33b670796d92933b9d7a42443f033b0e1b7520769a5c8d'
+PRIOR_COMPARISONS = '0aa322d2cfe0d6ce7219852f96941666e549dc8c4c0e0a6b58c1207548c29d5e'
+BF16 = {name: 159 * width for width, sites in (
+    (6656, 'norm o post_attn residual pre_ff down post_ff'),
+    (4096, 'q q_norm q_scaled q_rope attention gate gate_sigmoid o_in'),
+    (256, 'k k_norm k_rope v'), (19968, 'mlp_gate silu up down_in'))
+    for name in sites.split()}
+# Masked scores, probabilities and value products before the BF16 store.
+FP32 = {name+str(index): 32 * rows * (128 if name == 'pv' else length)
+        for index, (rows, length) in enumerate(((128, 128), (31, 159)))
+        for name in ('scores', 'prob', 'pv')}
+
+
+def _original():
+    return {f'{case}.{key}': n * 2 for case in CASES for key, n in elements(case).items()}
 
 
 def _members():
-    return {f'{case}.{key}': n * 2 for case in CASES for key, n in elements(case).items()}
+    return _original() | {f'base.l0.{k}': n * width for width, fields in ((2, BF16), (4, FP32))
+                          for k, n in fields.items()}
+
+
+def preflight(out):
+    size = sum(_members().values())
+    if size != 409_714_560 or shutil.disk_usage(out).free < (1 << 30) + size + artifact.WIDTH:
+        raise ValueError('insufficient disk for private native traces')
+
+
+def check_layer_zero(comparisons):
+    fields = BF16 | FP32 | {'output': 159 * 6656}
+    if not isinstance(comparisons, dict) or comparisons.keys() != fields.keys():
+        raise ValueError('incomplete layer-zero controls')
+    for name, count in fields.items():
+        result = comparisons[name]
+        if (not isinstance(result, list) or len(result) != 3
+                or any(type(n) is not int or not 0 <= n <= count for n in result[:2])
+                or type(result[2]) not in (float, int) or not math.isfinite(result[2]) or not 0 <= result[2] <= 1
+                or (not result[1] and result[2] != 0)):
+            raise ValueError('invalid layer-zero control')
+    if comparisons['norm'][0] != comparisons['norm'][1] or comparisons['output'][0] != 155481:
+        raise ValueError('original layer-zero input or output changed')
 
 
 def _discard(root, out, original):
@@ -210,6 +247,8 @@ def teacher(doc, work, snapshot, result, run):
     root = artifact.spec.ROOT
     out, ref = work / 'training', work / 'reference'
     hashes = inventory(out)
+    if artifact.sha(canonical({k: hashes[k] for k in _original()})) != PRIOR_BOUNDARIES:
+        raise ValueError('original stock residuals changed')
     policy = load_policy(work / 'policy.json')
     if policy.sha256 != artifact.sha(canonical(doc['policy'])) or doc['policy']['backend'] != 'windows-cuda':
         raise ValueError('teacher requires the same physical GPU and policy')
@@ -234,13 +273,16 @@ def teacher(doc, work, snapshot, result, run):
         raise ValueError('forward input or source changed')
     packet = artifact.document(rms.read(work/'teacher.json', work, 65536))
     uid = doc['policy']['cudaDeviceUuid']
-    if (packet.keys() != {'device', 'controls', 'hashes'} or packet['hashes'] != hashes
+    if (packet.keys() != {'device', 'controls', 'hashes', 'layer_zero'} or packet['hashes'] != hashes
             or canonical(packet['device']) != canonical(dict(uuid=uid, ordinal=0, visible=1,
                     torch=artifact.spec.CONDITIONS['torch'], cuda='13.0', peak_bytes=packet['device']['peak_bytes']))
             or type(packet['device']['peak_bytes']) is not int
             or not 59_553_253_376 <= packet['device']['peak_bytes'] <= policy.child_gpu_cap_bytes):
         raise ValueError('unverified teacher process or native boundaries')
     check_controls(packet['controls'], teacher_rows(ref))
-    result.update(teacher=packet['controls'], device=packet['device'],
+    if artifact.sha(canonical(packet['controls'])) != PRIOR_COMPARISONS:
+        raise ValueError('original teacher comparisons changed')
+    check_layer_zero(packet['layer_zero'])
+    result.update(teacher=packet['controls'], device=packet['device'], base_layer_zero=packet['layer_zero'],
                   boundaries_sha256=artifact.sha(canonical(hashes)),
                   teacher_supervision_sha256=artifact.sha(canonical(watch)))
