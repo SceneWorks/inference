@@ -28,6 +28,22 @@ pub(crate) fn verify(spec: &LoadSpec) -> CoreResult<Base> {
     Ok(base)
 }
 
+/// Seals retain absolute lexical filenames, including Hub symlinks. Keep
+/// the parent comparison strict without resolving a symlink into its blob.
+pub(super) fn streamed_source(
+    root: &Path,
+    shards: Vec<PathBuf>,
+) -> CoreResult<crate::residency::StreamedWeightsSource> {
+    Ok(crate::residency::StreamedWeightsSource::validated_dir(
+        &std::path::absolute(root)?,
+        shards,
+    ))
+}
+
+fn stack_bytes(layer: u64, window: Option<usize>) -> u64 {
+    layer * window.unwrap_or_default().min(g::NUM_LAYERS) as u64
+}
+
 enum Encoder {
     Resident(Box<Tower>),
     Staged {
@@ -39,6 +55,7 @@ enum Encoder {
 
 pub(super) struct Runtime {
     encoder: Encoder,
+    layer_bytes: u64,
     pub(super) source: Option<Base>,
     pub(super) visual_ids: [i32; 2],
 }
@@ -67,6 +84,7 @@ impl Runtime {
         base.ensure_unchanged()?;
         Ok(Box::new(Self {
             encoder,
+            layer_bytes: crate::load_memory::glimmer_decoder_layer_bytes(config),
             source: Some(base),
             visual_ids: [g::IMAGE_TOKEN_ID as i32, g::VIDEO_TOKEN_ID as i32],
         }))
@@ -76,9 +94,15 @@ impl Runtime {
     pub(super) fn tiny(tower: Tower) -> Self {
         Self {
             encoder: Encoder::Resident(Box::new(tower)),
+            layer_bytes: 0,
             source: None,
             visual_ids: [254, 255],
         }
+    }
+
+    /// Charged once per forward, including when all live lanes share a stack.
+    pub(super) fn stack_bytes(&self, model: &CausalLm) -> u64 {
+        stack_bytes(self.layer_bytes, model.stream_window_size())
     }
 
     /// Staged decoder layers and the on-demand tower use only the sealed
@@ -129,6 +153,7 @@ impl Runtime {
         let tower = match &self.encoder {
             Encoder::Resident(t) => t.as_ref(),
             Encoder::Staged { config, shards, .. } => {
+                let _load_cancel = crate::decode::cancel::prefill_load()?;
                 let weights = Weights::from_selected_shards(shards, is_vision)?;
                 staged = Tower::load(&weights, *config)?;
                 self.check_source()
@@ -309,6 +334,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn glimmer_staged_load_propagates_prefill_cancellation_to_shards_and_verification() {
+        use crate::decode::cancel::{prefill_load, watch_prefill};
+        let request = core_llm::CancelFlag::new();
+        let _request = watch_prefill(&request);
+        let _ambient = core_llm::install_load_cancel(None);
+        {
+            let _stage = prefill_load().unwrap();
+            request.cancel();
+            assert!(matches!(
+                Weights::from_selected_shards(&[PathBuf::from("unread.safetensors")], is_vision),
+                Err(crate::Error::Canceled)
+            ));
+            let weights = Weights::from_map(Default::default());
+            let flag = core_llm::active_load_cancel();
+            assert!(matches!(
+                weights.verify_accessed_gpu_view_with_cancel(flag.as_ref()),
+                Err(crate::Error::Canceled)
+            ));
+            let raw = serde_json::from_str(include_str!(
+                "../../../../contracts/core-llm/src/glimmer/config.json"
+            ))
+            .unwrap();
+            let config = g::Config::parse(&raw).unwrap();
+            assert!(matches!(
+                Tower::load(&weights, config),
+                Err(crate::Error::Canceled)
+            ));
+        }
+        assert!(core_llm::active_load_cancel().is_none());
+        assert!(matches!(prefill_load(), Err(crate::Error::Canceled)));
+    }
+
+    #[test]
+    fn glimmer_relative_snapshot_preserves_the_sealed_inventory() {
+        let root = Path::new("relative/model");
+        let sealed = std::path::absolute(root.join("model.safetensors")).unwrap();
+        let source = streamed_source(root, vec![sealed.clone()]).unwrap();
+        source.resolve_shard_plan().unwrap();
+        let wrong = streamed_source(Path::new("other"), vec![sealed]).unwrap();
+        assert!(wrong.resolve_shard_plan().is_err());
+    }
+
+    #[test]
     fn glimmer_prices_actual_resident_layers_without_claiming_device_capacity() {
         let raw = serde_json::from_str(include_str!(
             "../../../../contracts/core-llm/src/glimmer/config.json"
@@ -362,6 +430,28 @@ mod tests {
         };
         let request = request_bytes(&cfg, 16384, 64, geometry, 0, 0).unwrap();
         assert!(request > kv_bytes(&cfg, 16448, 2).unwrap());
+        let layer = crate::load_memory::glimmer_decoder_layer_bytes(contract);
+        assert!(layer >= 967_888_896);
+        let resident = request + stack_bytes(layer, None);
+        let streamed = request + stack_bytes(layer, Some(1));
+        assert_eq!(resident, request);
+        assert_eq!(stack_bytes(layer, Some(2)), 2 * layer);
+        let available = resident + layer / 2;
+        let admit = |n| {
+            core_llm::admit_request_memory_with_geometry(
+                16384,
+                64,
+                cap.max_context_tokens,
+                n,
+                available,
+            )
+        };
+        assert!(admit(resident).is_ok());
+        assert!(matches!(
+            admit(streamed),
+            Err(CoreError::RequestResourceExhausted(_))
+        ));
+
         assert!(request_bytes(&cfg, 16384, 64, geometry, 1 << 30, 0).unwrap() > request);
         assert!(request_bytes(&cfg, 16384, 64, geometry, u64::MAX, 0).is_none());
         assert!(

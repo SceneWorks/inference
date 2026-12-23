@@ -924,6 +924,23 @@ pub(crate) fn companion_head_bytes(dir: &Path) -> Result<u64> {
 /// is charged this rounding once.
 const ALLOCATION_ROUNDING: u64 = 16 * 1024;
 
+/// SnapshotFacts validated the exact inventory before load. Glimmer has a
+/// homogeneous decoder, so the first physical layer prices every live one.
+/// Its four learned vectors are expanded from BF16 to FP32 and offset by one.
+pub(crate) fn glimmer_decoder_layer_bytes(config: core_llm::glimmer::Config) -> u64 {
+    let mut total = 0u64;
+    for (key, (_, shape)) in config.tensors() {
+        if crate::residency::layer_index_of(&key) == Some(0) {
+            let elements = shape.iter().product::<usize>() as u64;
+            total += elements * 2 + ALLOCATION_ROUNDING;
+            if shape.len() == 1 {
+                total += 2 * (elements * 4 + ALLOCATION_ROUNDING);
+            }
+        }
+    }
+    total
+}
+
 /// Bytes the MLX safetensors loaders allocate **beyond** the stored payload, from the headers
 /// alone (sc-24446) — the peak of the earlier verify-everything-then-derive order, which the
 /// provider's materialize-at-load order ([`materialized_bound`]) never exceeds. Every term is

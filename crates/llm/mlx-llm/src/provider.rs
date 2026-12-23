@@ -2952,10 +2952,7 @@ impl LlamaProvider {
         let is_qwen4 = matches!(Qwen4Moe::from_config(&cfg_value), Ok(Some(_)));
         let stream_source = if stream_layers {
             if let Some(shards) = &glimmer_shards {
-                Some(crate::residency::StreamedWeightsSource::validated_dir(
-                    dir,
-                    shards.clone(),
-                ))
+                Some(glimmer::streamed_source(dir, shards.clone())?)
             } else if let Some(shards) =
                 crate::sensenova_snapshot::release_shards(dir, &cfg_value).map_err(to_core)?
             {
@@ -5939,7 +5936,7 @@ impl LlamaProvider {
         let available = core_llm::operational_memory_override().and_then(|operational| {
             core_llm::effective_memory_budget(core_llm::available_host_memory_bytes(), operational)
         });
-        let mut required_total = 0_u64;
+        let mut required_total = self.glimmer.as_ref().map_or(0, |r| r.stack_bytes(model));
         for &i in indices {
             let req = &reqs[i];
             let prepared = (|| -> CoreResult<Option<AdmittedCausalSlot<'_>>> {
@@ -10733,6 +10730,10 @@ impl LlamaProvider {
                 )?
             }
         }
+        .checked_add(match (&self.glimmer, &self.model) {
+            (Some(runtime), Decoder::Causal(model)) => runtime.stack_bytes(model),
+            _ => 0,
+        })?
         .checked_add(overshoot)?
         .checked_add(self.model.promoted_request_bytes()?)?
         .checked_add(self.model.qwen4_request_bytes(

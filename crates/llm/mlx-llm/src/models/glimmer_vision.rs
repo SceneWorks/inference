@@ -43,6 +43,8 @@ impl Tower {
     }
 
     fn build(w: &Weights, config: g::Config, depth: usize, heads: i32) -> Result<Self> {
+        let cancel = core_llm::active_load_cancel();
+        crate::primitives::weights::check_cancel(cancel.as_ref())?;
         let norm = |name: &str| -> Result<Norm> {
             Ok(Norm(
                 w.require(&format!("model.vision_tower.{name}.weight"))?
@@ -54,7 +56,7 @@ impl Tower {
         let proj = |name: &str| load_vision_projection(w, name, 64);
         let layers = (0..depth)
             .map(|i| {
-                core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
+                crate::primitives::weights::check_cancel(cancel.as_ref())?;
                 let attention = config
                     .vision_attention(i)
                     .map_err(|e| Error::Config(e.to_string()))?;
@@ -74,7 +76,7 @@ impl Tower {
             fc2: proj("model.vision_adapter.fc2")?,
             project: proj("model.vision_projection")?,
         };
-        w.verify_accessed_gpu_view()?;
+        w.verify_accessed_gpu_view_with_cancel(cancel.as_ref())?;
         Ok(tower)
     }
 
