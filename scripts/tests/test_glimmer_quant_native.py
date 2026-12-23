@@ -33,7 +33,8 @@ class NativeQuantTests(unittest.TestCase):
         row, policy = ctrl.exact_request(request, self.source)
         model = formats.pinned_model(request['build'], self.manifest)
         return dict(schema=ctrl.SCHEMA, source=dict(revision=self.source, tree='d'*40), request=request,
-                    proof=row, model=model, policy=policy, runner=ctrl.runner_for(request))
+                    proof=row, model=model, policy=policy, runner=ctrl.runner_for(request),
+                    staged_model=ctrl.snapshots.staged_model(request["build"]))
 
     def test_exact_backend_mode_policy_matrix_and_refusals(self):
         for backend, policy, builds in [
@@ -113,6 +114,8 @@ class NativeQuantTests(unittest.TestCase):
             ancestry.assert_called_once_with(self.request,self.source)
             stage.assert_not_called()
             self.assertEqual(result['model'],model)
+            self.assertEqual(result['staged_model'],model)
+            self.assertEqual(result['native_files'][ctrl.snapshots.SUPPLEMENT],ctrl.snapshots.SUPPLEMENT_SHA256)
             self.assertEqual(result['policy'],ctrl.MLX_POLICY)
         for name in ('torch','numpy','safetensors','mlx'):
             self.assertNotIn(name,sys.modules)
@@ -132,7 +135,8 @@ class NativeQuantTests(unittest.TestCase):
 
     def generation(self):
         return dict(case='short',text='OK',token_ids=[4,5],finish_reason='stop',done_events=1,
-                    prompt_tokens=32,generated_tokens=2,target_forwards=2)
+                    prompt_tokens=32,generated_tokens=2,target_forwards=2,
+                    long_prompt_tokens=17161,long_generated_tokens=16,long_text='Complete reply',long_finish_reason='stop')
 
     def test_runtime_mutations_and_wrong_generation_refused(self):
         document=self.document()
@@ -143,7 +147,9 @@ class NativeQuantTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ctrl.verify_runtime(document,dict(runtime,**change),generation)
         for change in (dict(text=''),dict(case='image'),dict(done_events=True),dict(token_ids=[202048]),dict(token_ids=[]),
-                       dict(finish_reason='cancelled'),dict(generated_tokens=1),dict(target_forwards=0)):
+                       dict(finish_reason='cancelled'),dict(generated_tokens=1),dict(target_forwards=0),
+                       dict(long_prompt_tokens=17160),dict(long_generated_tokens=0),dict(long_text=' '),
+                       dict(long_finish_reason='length')):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ctrl.verify_runtime(document,runtime,dict(generation,**change))
 
@@ -207,6 +213,63 @@ class NativeQuantTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ctrl.verify_supervision(doc,other,['fixture'])
 
+    def test_cold_native_staging_preserves_every_reference_row(self):
+        for key in ("bf16", *formats.MODES):
+            frozen = next(r["files"] for r in self.manifest["builds"] if r["build"] == key)
+            model = ctrl.snapshots.staged_model(key)
+            expected = {f["path"]: f["sha256"] for f in frozen}
+            if key.endswith("_q8"):
+                self.assertEqual(model, formats.pinned_model(key, self.manifest))
+            else:
+                self.assertFalse(expected.keys() & formats.SOURCE_SIDECARS.keys())
+                expected.update(formats.SOURCE_SIDECARS)
+            self.assertEqual(model["sha256"], expected)
+            self.assertEqual(model["file_sizes"].keys(), expected.keys())
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(oracle, "runner_hub_cache", return_value=Path(tmp)), \
+                    mock.patch.object(oracle, "ensure_snapshot", side_effect=RuntimeError("cold download intercepted")) as fetch:
+                with self.assertRaisesRegex(RuntimeError, "cold download intercepted"):
+                    ctrl.snapshots.stage(model)
+                for field in ("expected_files", "download_files"):
+                    self.assertCountEqual(fetch.call_args.args[0][field], expected)
+
+    def test_supplement_and_snapshot_refuse_mutation_before_download(self):
+        model = ctrl.snapshots.staged_model("int4")
+        with mock.patch.object(oracle, "stage") as stage:
+            for field in ("file_sizes", "sha256"):
+                for name in ("tokenizer.json", "config.json"):
+                    changed = deepcopy(model)
+                    del changed[field][name]
+                    with self.assertRaisesRegex(ValueError, "staging differs"):
+                        ctrl.snapshots.stage(changed)
+            for changed in (dict(model, repo="foreign"), dict(model, revision="0"*40),
+                            dict(model, file_sizes=dict(model["file_sizes"], **{"tokenizer.json":1}))):
+                with self.assertRaisesRegex(ValueError, "staging differs"):
+                    ctrl.snapshots.stage(changed)
+            stage.assert_not_called()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "release").mkdir()
+            for name in (ctrl.snapshots.SUPPLEMENT, oracle.MODEL_FILES):
+                (base / name).write_bytes((ctrl.ROOT / name).read_bytes())
+            with mock.patch.object(oracle, "ROOT", base):
+                for name in (ctrl.snapshots.SUPPLEMENT, oracle.MODEL_FILES):
+                    target = base / name
+                    data = target.read_bytes()
+                    target.write_bytes(data.replace(b'"size": ', b'"size": 1', 1))
+                    with self.assertRaisesRegex(ValueError, "manifest seal"):
+                        ctrl.snapshots.staged_model("int4")
+                    target.write_bytes(data)
+
+    def test_qad_plan_binds_native_union_separately(self):
+        request = dict(self.request, build="int4", mode="w4a8-q4kv")
+        with mock.patch.object(ctrl.native,"repository_identity",return_value=dict(revision=self.source, tree="d"*40)), \
+                mock.patch.object(ctrl,"verify_reference_ancestry"), mock.patch.object(oracle,"stage") as stage:
+            result = ctrl.plan(request,self.source)
+            self.assertNotIn("tokenizer.json", result["model"]["sha256"])
+            self.assertEqual(result["staged_model"]["sha256"],
+                             result["model"]["sha256"] | formats.SOURCE_SIDECARS)
+            stage.assert_not_called()
+
     def test_native_loaded_shards_are_exact_not_just_reader_count(self):
         document=self.document()
         snapshot='/models/selected' # fixture lexical identity only
@@ -217,6 +280,10 @@ class NativeQuantTests(unittest.TestCase):
         assessment=dict(actual_inputs=[dict(role='model-weights',items=items),dict(role='tokenizer',items=[item('tokenizer.json')]),
                                        dict(role='artifact-input',items=[item('config.json')])])
         ctrl.verify_loaded_shards(document,assessment,snapshot)
+        changed = deepcopy(document)
+        del changed['staged_model']['sha256']['tokenizer.json']
+        with self.assertRaisesRegex(ValueError, 'reader inventory'):
+            ctrl.verify_loaded_shards(changed,assessment,snapshot)
         with self.assertRaises(ValueError):
             ctrl.verify_loaded_shards(document,assessment,'/models/foreign')
         assessment['actual_inputs'][0]['items'].pop()

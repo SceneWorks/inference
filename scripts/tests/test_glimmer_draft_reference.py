@@ -68,8 +68,8 @@ class DraftReferenceTest(unittest.TestCase):
         self.assertEqual(controller.caller_fragment(text)["profile"], controller.SELECTION)
         self.assertEqual(quant.caller_route_fragment(text)["profile"], quant.SELECTION)
         draft_clause = "        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-draft-reference' &&"
-        training_clause = "        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-training-reference' &&\n        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||\n"
-        coexist = text.replace(draft_clause, training_clause + draft_clause)
+        independent_clause = "        github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-coexist-probe' &&\n        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||\n"
+        coexist = text.replace(draft_clause, independent_clause + draft_clause)
         self.assertEqual(controller.caller_fragment(text), controller.caller_fragment(coexist))
         self.assertEqual(quant.caller_route_fragment(text), quant.caller_route_fragment(coexist))
         with self.assertRaises(ValueError):

@@ -43,6 +43,30 @@ def output(value, count=1, devices=('mlx-cpu',), parent=False):
     return text
 
 
+class DedicatedProofCoverage(unittest.TestCase):
+    def test_ci_source_checker_is_statically_resolvable(self):
+        graph = policy.RunGraph(ROOT)
+        script = 'scripts/check_model_inference_policy.py'
+        graph.python((ROOT / script).read_text(encoding='utf-8'), (script,))
+        self.assertEqual(graph.findings, [])
+
+    def test_manual_registry_is_verified_without_extending_generic_selection(self):
+        ordinary = (row(),)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / 'scripts/ci'
+            folder.mkdir(parents=True)
+            self.assertEqual(policy.coverage_rows(root, ordinary), list(ordinary))
+            file = 'glimmer-quant-native-proofs.json'
+            shutil.copyfile(ROOT / 'scripts/ci' / file, folder / file)
+            rows = policy.coverage_rows(root, ordinary)
+            self.assertEqual(len(ordinary), 1)
+            self.assertEqual(rows[1:], json.loads((folder / file).read_bytes())['proofs'])
+            (folder / file).write_text('{}')
+            with self.assertRaises(ValueError):
+                policy.coverage_rows(root, ordinary)
+
+
 class RustPolicyParsing(unittest.TestCase):
     def test_canonical_prefix_keeps_prior_prerequisite_reason(self):
         source = '#[test]\n#[ignore = "' + policy.CANONICAL + '; requires a fixture"]\nfn model_case() { }'
@@ -439,7 +463,10 @@ class WorkflowExecutionGraph(unittest.TestCase):
         selection = events['workflow_dispatch']['inputs']
         self.assertEqual(selection['profile']['default'], '')
         self.assertNotIn('confirm_all', selection)
-        self.assertEqual(len(selection), 17)
+        self.assertLessEqual(len(selection), 25)
+        self.assertTrue({'glimmer_q8_request', 'glimmer_quant_reference_request', 'glimmer_training_reference_request',
+                         'glimmer_quant_native_request', 'glimmer_draft_reference_request', 'glimmer_bridge_request',
+                         'qwen4_request'} <= set(selection))
         self.assertIn('all', selection['profile']['options'])
         self.assertIn('validate-selection', real['jobs'])
         kv = yaml.safe_load((ROOT / '.github/workflows/kv-poc-campaign.yml').read_text(encoding="utf-8"))
@@ -616,7 +643,8 @@ class WorkflowExecutionGraph(unittest.TestCase):
         import yaml
         workflow = yaml.safe_load((ROOT / '.github/workflows/real-weights.yml').read_text(encoding="utf-8"))
         inputs = workflow.get('on', workflow.get(True))['workflow_dispatch']['inputs']
-        self.assertEqual(len(inputs), 17)
+        # GitHub Actions caps workflow_dispatch at 25 top-level inputs.
+        self.assertLessEqual(len(inputs), 25)
         self.assertEqual(inputs['ios_pricing_compile_binding']['default'], '{"source_sha":"","manifest_sha256":"","host":"second-mac"}')
         validator = workflow['jobs']['validate-selection']['steps'][-1]
         self.assertEqual(validator['env']['MODEL_SELECTION_BINDING'], "${{ inputs.profile == 'all' && inputs.ios_pricing_compile_binding || '' }}")

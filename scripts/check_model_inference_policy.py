@@ -1954,6 +1954,40 @@ def workflow_errors(workflow: dict, name: str, root: Path = ROOT, evidence: list
                 errors.append(name + ': model proof execution cannot replace pending dispatches through workflow concurrency')
     return list(dict.fromkeys(errors))
 
+def dedicated_proofs(path: Path) -> list[dict]:
+    """Read only registration data. Do not import an execution controller into CI."""
+    from scripts.ci.model_proof_inputs import validate_contract
+
+    if not path.is_file():
+        return []
+    value = json.loads(path.read_bytes())
+    if (not isinstance(value, dict) or set(value) != {'schema_version', 'proofs'}
+            or value['schema_version'] != 1 or not isinstance(value['proofs'], list) or not value['proofs']):
+        raise ValueError(f'{path.name}: invalid dedicated proof registry')
+    for row in value['proofs']:
+        if (not isinstance(row, dict) or row.get('backend') not in ('mlx', 'candle-cuda')
+                or row.get('execution_role') != 'direct' or row.get('target_kind') != 'lib'
+                or not all(isinstance(row.get(k), str) and row[k] for k in ('package', 'source', 'target', 'fqn'))
+                or row['package'] != ('mlx-llm' if row['backend'] == 'mlx' else 'candle-llm')
+                or row['target'] != row['package'].replace('-', '_')
+                or not row['source'].startswith('crates/llm/' + row['package'] + '/src/')
+                or '..' in Path(row['source']).parts
+                or not re.fullmatch(r'[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+', row['fqn'])
+                or 'parent_only_helper' in row or 'source_function' in row or 'body_completion_marker' in row):
+            raise ValueError(f'{path.name}: invalid dedicated proof declaration')
+        contract = validate_contract(row, required=True)
+        if contract['source_identity'] != row['source'] + '::' + row['fqn']:
+            raise ValueError(f'{path.name}: dedicated proof source mismatch')
+    return value['proofs']
+
+
+def coverage_rows(root: Path, ordinary: tuple[dict, ...]) -> list[dict]:
+    """Add dedicated manual routes to source coverage only, never to generic selection."""
+    names = ('quant-native', 'native-training', 'adapter-native', 'draft-native')
+    return list(ordinary) + [item for name in names for item in
+                            dedicated_proofs(root / f'scripts/ci/glimmer-{name}-proofs.json')]
+
+
 def check(root: Path = ROOT) -> list[str]:
     import yaml
     registry = root / 'scripts/ci/model-inference-proofs.json'
@@ -1963,13 +1997,7 @@ def check(root: Path = ROOT) -> list[str]:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     try:
-        rows = module.load_registry(registry)
-        # The Glimmer packed provider has a separate explicit manual route.
-        # Include its exact source declarations in ignored-body coverage only;
-        # the generic runner never receives these independently selected rows.
-        if (root / 'scripts/ci/glimmer-quant-native-proofs.json').is_file():
-            from scripts.ci.glimmer_quant_native import registry as glimmer_quant_native_registry
-            rows.extend(glimmer_quant_native_registry(root))
+        rows = coverage_rows(root, module.load_registry(registry))
     except (ValueError, OSError) as error:
         return [str(error)]
     legacy_path = root / 'scripts/ci/ios-selected-captures.json'
