@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -60,11 +61,30 @@ RECIPE = {
 REPOSITORIES = {"candle": "SceneWorks/muse-glimmer-1.5-30b-candle-q8-v4",
                 "mlx": "SceneWorks/muse-glimmer-1.5-30b-mlx-q8-v2"}
 PAYLOAD_BYTES = {"candle": 46_594_820_096, "mlx": 33_564_436_480}
-# One streamed candidate, no shard-sized scratch copies. The 64 MiB allowance
+# One candidate, no shard-sized scratch copies. The 64 MiB allowance
 # covers the 28,244,791 bytes of publisher sidecars, <2 MiB for shard headers,
 # index, config, card and records, temporary JSON writes and filesystem padding.
 # The Hub stager accounts for its own volume independently.
 OUTPUT_BYTES = {backend: size + 64 * 1024**2 for backend, size in PAYLOAD_BYTES.items()}
+
+# Independent byte-for-byte rebuild check against the authenticated, unpublished
+# full Candle v4 pack (run 51274304019/1, artifact 17638524802). This supplements
+# the source, index, header, retained-byte and precision checks below.
+CANDLE_SHARDS = {
+    "model-00001-of-00012.safetensors": (2_689_663_072, "41240c4da286d682b966d4fb1cf333b73f21804e4fb8fabebead22dfa55d1be0"),
+    "model-00002-of-00012.safetensors": (4_534_084_168, "84dd744a0ec74dfff34f7b537efba9f380f371bbb12fddad8f69975efa002e97"),
+    "model-00003-of-00012.safetensors": (3_905_111_016, "98119e7d628772d42932ff175be13de9e98bc2b4b0c5ef00e25aba4ab7c03b9d"),
+    "model-00004-of-00012.safetensors": (3_859_263_344, "8f7454e5f6c003c11e40b7492f35ffccd91249c382e1890b18021e0d1bfb1372"),
+    "model-00005-of-00012.safetensors": (3_734_663_048, "ba3bde010c1d20c0cfcd0f0c15f20a21c76cc1d4dbcac83faf3663c42f421c8b"),
+    "model-00006-of-00012.safetensors": (3_905_111_088, "d94ccf8d7c0c965dc8b3bffa49e6bab4bb203c1bcd99bf506fcb2b4ba94f70dc"),
+    "model-00007-of-00012.safetensors": (3_859_263_368, "05d1fad3317bcee7ff27b6687eb7c382d0f827d41b1eda21bfa553210a724367"),
+    "model-00008-of-00012.safetensors": (3_734_663_048, "b7d03c9cf1edad459a6fa99e8bfa2e22937d900e0850c05bd9eb7e0fb542ddd9"),
+    "model-00009-of-00012.safetensors": (3_905_111_088, "8717202f8299f87abb4cb845e0408175c04dfed6c18b975922006c15a19940e5"),
+    "model-00010-of-00012.safetensors": (3_859_263_368, "9aeab1b6535976cba093e3474a4774f97e022caf239242aa3c531d16a2f4550f"),
+    "model-00011-of-00012.safetensors": (3_734_663_048, "42ae9913940377e15a3a730accc05ae7425aa4c13d0c40ce20c17aadd92043de"),
+    "model-00012-of-00012.safetensors": (4_874_139_376, "a4883877f24d1f99dec1b0863065f2ff3f6503781167360ee184273e2fb4b439"),
+}
+STREAM_BYTES = max(size for size, _ in CANDLE_SHARDS.values()) + 64 * 1024**2
 
 
 def unique(pairs):
@@ -143,16 +163,17 @@ def precision(backend):
                 packed_values=packed_values, retained_values=retained_values, tensors=result)
 
 
-def inventory(root, expected, shards, size):
+def inventory(root, expected, shards, size, *, ready=None, verify=None):
     """Validate every extent, key and index binding before using any byte offset."""
-    index = read(root / INDEX)
-    if (index["metadata"]["total_size"] != size or index["weight_map"].keys() != expected.keys()
-            or set(index["weight_map"].values()) != shards
-            or {p.name for p in root.glob("*.safetensors")} != shards):
-        raise ValueError("Glimmer shard or index census mismatch")
+    if ready is None and {p.name for p in root.glob("*.safetensors")} != shards:
+        raise ValueError("Glimmer shard census mismatch")
     seen = {}
+    remaining = set(shards)
     total = 0
-    for shard in sorted(shards):
+    for shard in sorted(shards) if ready is None else ready:
+        if shard not in remaining:
+            raise ValueError("duplicate or foreign Glimmer shard")
+        remaining.remove(shard)
         path = root / shard
         with path.open("rb") as f:
             length = int.from_bytes(f.read(8), "little")
@@ -162,7 +183,7 @@ def inventory(root, expected, shards, size):
         header.pop("__metadata__", None)
         offset = 0
         for name, row in sorted(header.items(), key=lambda row: row[1]["data_offsets"][0]):
-            if name in seen or index["weight_map"].get(name) != shard:
+            if name in seen or name not in expected:
                 raise ValueError(f"duplicate or misplaced tensor {name}")
             dtype, shape = expected[name]
             end = offset + math.prod(shape) * {"U8": 1, "U32": 4, "BF16": 2}[dtype]
@@ -173,30 +194,46 @@ def inventory(root, expected, shards, size):
         if offset + 8 + length != path.stat().st_size:
             raise ValueError(f"incomplete or trailing payload in {shard}")
         total += offset
-    if seen.keys() != expected.keys() or total != size:
+        if verify:
+            verify(path, {name: seen[name] for name in header})
+    if remaining or seen.keys() != expected.keys() or total != size:
         raise ValueError("incomplete Glimmer tensor census")
+    index = read(root / INDEX)
+    if (index["metadata"]["total_size"] != total or set(index["weight_map"].values()) != shards
+            or index["weight_map"] != {name: row["file"] for name, row in seen.items()}):
+        raise ValueError("Glimmer shard or index census mismatch")
     return seen
 
 
-def verify_data(snapshot, folder, records, shards, backend):
+def verify_data(snapshot, folder, records, shards, backend, *, ready=None, consume=None):
     dense = {name: row["source"] for name, row in records.items()}
     stored = {part: form for row in records.values() for part, form in row["stored"].items()}
     source = inventory(snapshot, dense, shards, sum(math.prod(shape)*2 for _, shape in dense.values()))
-    result = inventory(folder, stored, shards, PAYLOAD_BYTES[backend])
-    for name, row in records.items():
-        if any(result[part]["file"] != source[name]["file"] for part in row["stored"]):
-            raise ValueError(f"Glimmer shard changed for {name}")
-        if row["retained"] and not same_bytes((snapshot, folder), (source[name], result[name])):
-            raise ValueError(f"retained BF16 bytes changed for {name}")
+
+    def verify(path, result):
+        names = [name for name in records if source[name]["file"] == path.name]
+        if result.keys() != {part for name in names for part in records[name]["stored"]}:
+            raise ValueError(f"Glimmer shard changed for {path.name}")
+        for name in names:
+            if records[name]["retained"] and not same_bytes((snapshot, folder), (source[name], result[name])):
+                raise ValueError(f"retained BF16 bytes changed for {name}")
+        if consume:
+            consume(path)
+
+    inventory(folder, stored, shards, PAYLOAD_BYTES[backend], ready=ready, verify=verify)
 
 
-def documents(folder, snapshot, backend, document):
+def documents(folder, snapshot, backend, document, *, upload=None, binary=None):
     model = document["model"]
     spec = precision(backend)
     shards = {key for key in model["sha256"] if key.endswith(".safetensors")}
-    if {p.name for p in folder.iterdir()} != shards | {INDEX} or any(p.is_symlink() for p in folder.iterdir()):
+    if upload:
+        upload.pack(binary, snapshot, folder, spec["tensors"], shards)
+    wanted = {INDEX} if upload else shards | {INDEX}
+    if {p.name for p in folder.iterdir()} != wanted or any(p.is_symlink() for p in folder.iterdir()):
         raise ValueError("unexpected Glimmer Q8 preparer output")
-    verify_data(snapshot, folder, spec["tensors"], shards, backend)
+    if not upload:
+        verify_data(snapshot, folder, spec["tensors"], shards, backend)
     for name, sha in EXTRA.items():
         shutil.copyfile(snapshot / name, folder / name)
         if publisher.file_digests(folder / name)[1] != sha:
@@ -222,6 +259,8 @@ See the [license](LICENSE) and Meta's [usage policy](USAGE_POLICY.md). Verify qu
 """
     (folder / "README.md").write_bytes(card.encode())
     digests = {p.name: publisher.file_digests(p) for p in sorted(folder.iterdir())}
+    if upload:
+        digests.update(upload.digests)
     record = dict(schema_version=1, source_repo=model["repo"], source_revision=model["revision"],
                   source_config_sha256=model["sha256"]["config.json"], source_index_sha256=model["sha256"][INDEX],
                   source_files=model["sha256"], backend=backend, tier="q8", build=backend+"_q8",
@@ -239,26 +278,93 @@ def files(digests):
     return [dict(path=key, size=size, sha256=sha) for key, (size, sha, _) in sorted(digests.items())]
 
 
-def check_destination(repo, head, digests):
+def destination_files(repo, head):
     if head.id != repo or head.private is not False or head.gated is not False:
         raise ValueError("expected the public, ungated SceneWorks destination")
-    remote = {row.rfilename: row for row in head.siblings or [] if row.rfilename != ".gitattributes"}
+    return {row.rfilename: row for row in head.siblings or [] if row.rfilename != ".gitattributes"}
+
+
+def check_destination(repo, head, digests):
+    remote = destination_files(repo, head)
     if remote and (remote.keys() != digests.keys() or
                    any(not publisher.matches(remote[k], *v) for k, v in digests.items())):
         raise ValueError(f"refusing to overwrite existing contents of {repo}")
     return bool(remote)
 
 
-def publish(backend, folder, digests):
+class CandlePublication:
+    """Hold preuploaded LFS operations until the entire sealed candidate is verified."""
+
+    def __init__(self):
+        from huggingface_hub import HfApi
+        self.api = HfApi()
+        if not self.api.whoami().get("name"):
+            raise ValueError("an authenticated publisher is required")
+        self.repo = REPOSITORIES["candle"]
+        self.head = publisher.repository_head(self.api, self.repo)
+        remote = destination_files(self.repo, self.head)
+        if remote and any(not publisher.matches(remote.get(k), size, sha, "")
+                          for k, (size, sha) in CANDLE_SHARDS.items()):
+            raise ValueError("existing destination has foreign Candle shards")
+        self.existing = bool(remote)
+        self.operations = {}
+        self.digests = {}
+
+    def stage(self, path):
+        from huggingface_hub import CommitOperationAdd
+        digest = publisher.file_digests(path)
+        if digest[:2] != CANDLE_SHARDS[path.name]:
+            raise ValueError(f"Candle rebuild differs for {path.name}")
+        if not self.existing:
+            op = CommitOperationAdd(path_in_repo=path.name, path_or_fileobj=str(path))
+            self.api.preupload_lfs_files(repo_id=self.repo, repo_type="model", additions=[op], free_memory=True)
+            # Hub 1.20.1 releases the path only for an uploaded, nonignored LFS object.
+            if op.path_or_fileobj != b"" or (op.upload_info.size, op.upload_info.sha256.hex()) != digest[:2]:
+                raise ValueError(f"unconfirmed Candle preupload for {path.name}")
+            self.operations[path.name] = op
+        self.digests[path.name] = digest
+        path.unlink()
+
+    def pack(self, binary, snapshot, folder, records, shards):
+        if shards != CANDLE_SHARDS.keys():
+            raise ValueError("wrong Candle source shard set")
+        command = [binary, snapshot, folder]
+        with subprocess.Popen(command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env=dict(os.environ, GLIMMER_Q8_STREAM="1"), text=True) as child:
+            def ready():
+                for line in child.stdout:
+                    name = line.removesuffix("\n")
+                    if name not in shards or folder.is_symlink() or (folder / name).is_symlink():
+                        raise ValueError("unexpected Candle packer output")
+                    yield name
+                    child.stdin.write(name + "\n")
+                    child.stdin.flush()
+                if child.wait():
+                    raise subprocess.CalledProcessError(child.returncode, command)
+
+            timeout = threading.Timer(7200, child.kill)
+            timeout.start()
+            try:
+                verify_data(snapshot, folder, records, shards, "candle", ready=ready(), consume=self.stage)
+            finally:
+                timeout.cancel()
+                if child.poll() is None:
+                    child.kill()
+
+
+def publish(backend, folder, digests, upload=None):
     from huggingface_hub import HfApi
     repo = REPOSITORIES[backend]
-    head = publisher.repository_head(HfApi(), repo)
+    head = upload.head if upload else publisher.repository_head(HfApi(), repo)
     if check_destination(repo, head, digests):
         # A prior run might have committed successfully but lost its readback.
         revision = head.sha
     else:
         local = {key: folder / key for key in digests}
-        receipt = publisher.publish(repo, local, [], "Publish Glimmer 1.5 Q8 from Meta BF16", digests=digests, head=head)
+        if upload and upload.operations.keys() != CANDLE_SHARDS.keys():
+            raise ValueError("missing Candle preupload")
+        receipt = publisher.publish(repo, local, [], "Publish Glimmer 1.5 Q8 from Meta BF16",
+                                    digests=digests, head=head, preuploaded=upload.operations if upload else None)
         revision = receipt["revision"]
     # Read anonymously at the immutable commit, including files omitted by a wildcard download.
     _, _, remote = pinned_manifest(repo, revision)
@@ -320,6 +426,7 @@ def main():
     out = Path(env["RUNNER_TEMP"]) / f"glimmer-q8-{env['GITHUB_RUN_ID']}-{env['GITHUB_RUN_ATTEMPT']}"
     out.mkdir()
     write(out / "request.json", doc)
+    candle = CandlePublication() if doc["publish"] and doc["backend"] in ("candle", "both") else None
     mlx = mlx_environment(env, out) if doc["backend"] in ("mlx", "both") else None
     pin = dict(repository=model["repo"], revision=model["revision"], subfolder="")
     staged = hub.stage({SLOT: pin}, cache, seal_slots={SLOT})[SLOT]
@@ -340,13 +447,15 @@ def main():
         # Cargo and the Hub may use other volumes. Check this output directory
         # after the build and again for the next candidate after cleanup.
         free = shutil.disk_usage(scratch).free
-        required = OUTPUT_BYTES[backend]
+        upload = candle if backend == "candle" else None
+        required = STREAM_BYTES if upload else OUTPUT_BYTES[backend]
         if free < required:
             raise ValueError(f"{backend} Glimmer Q8 needs {required} bytes in {scratch}, only {free} free")
         with tempfile.TemporaryDirectory(dir=scratch, prefix="glimmer-q8-") as work:
             folder = Path(work) / "candidate"
-            subprocess.run([binary, snapshot, folder], cwd=ROOT, check=True, timeout=7200, env=build_env)
-            digests = documents(folder, snapshot, backend, doc)
+            if not upload:
+                subprocess.run([binary, snapshot, folder], cwd=ROOT, check=True, timeout=7200, env=build_env)
+            digests = documents(folder, snapshot, backend, doc, upload=upload, binary=binary)
             if (dict(hub.snapshot_versions(snapshot, staged["file_versions"])) != staged["file_versions"]
                     or publisher.file_digests(binary)[1] != digest or plan(env) != doc):
                 raise ValueError("Glimmer Q8 producer or source changed")
@@ -356,7 +465,7 @@ def main():
             # this run. The published receipt binds the stable source and lock.
             write(evidence / "candidate.json", dict(command=cargo, producer_sha256=digest, files=files(digests)))
             if doc["publish"]:
-                release = publish(backend, folder, digests)
+                release = publish(backend, folder, digests, upload)
                 write(evidence / "build.json", release)
                 print(f"Verified {release['repository']}@{release['revision']}", flush=True)
 

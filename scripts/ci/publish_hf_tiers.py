@@ -108,7 +108,8 @@ def repository_head(api: Any, repo: str) -> Any:
 
 def publish(repo: str, local: dict[str, Path], prefixes: list[str], message: str, *,
             digests: dict[str, tuple[int, str, str]] | None = None,
-            copy_from: tuple[str, str] | None = None, head: Any = None) -> dict:
+            copy_from: tuple[str, str] | None = None, head: Any = None,
+            preuploaded: dict[str, Any] | None = None) -> dict:
     """Commit `local` (repository path -> file) to `repo` and return the report of what it holds.
 
     A file that `repo` has already is not sent again, and what it holds under `prefixes` and `local`
@@ -118,7 +119,9 @@ def publish(repo: str, local: dict[str, Path], prefixes: list[str], message: str
 
     The commit is made on the revision it was compared with. If someone else commits meanwhile, it is
     compared with the new one, because other tiers of a repository may be published at the same time.
-    `head` is the `repository_head` that `local` was made for; then that is an error instead."""
+    `head` is the `repository_head` that `local` was made for; then that is an error instead.
+    Streaming producers can retain LFS operations instead of temporary files. Such
+    operations are single-use and require a fixed parent and verified digests."""
     # Some release paths call publish directly with an explicitly assembled mapping.
     # Reject both destination names and source metadata before authenticating or uploading.
     for remote_path, source in local.items():
@@ -127,6 +130,14 @@ def publish(repo: str, local: dict[str, Path], prefixes: list[str], message: str
 
     from huggingface_hub import CommitOperationAdd, CommitOperationCopy, CommitOperationDelete, HfApi
     from huggingface_hub.errors import FileDuplicationError, HfHubHTTPError
+
+    if preuploaded:
+        if not head or head.id != repo or not head.sha or copy_from or not digests:
+            raise ValueError("preuploaded operations require a pinned destination and digests")
+        for path, op in preuploaded.items():
+            if (path not in local or op.path_in_repo != path or op.path_or_fileobj != b""
+                    or (op.upload_info.size, op.upload_info.sha256.hex()) != digests[path][:2]):
+                raise ValueError(f"invalid preuploaded operation for {path}")
 
     api = HfApi()
     identity = api.whoami()
@@ -171,7 +182,8 @@ def publish(repo: str, local: dict[str, Path], prefixes: list[str], message: str
 
         def commit(copies: dict) -> str:
             operations = [*deletions, *copies.values()]
-            operations.extend(CommitOperationAdd(path_in_repo=path, path_or_fileobj=str(local[path]))
+            operations.extend(preuploaded[path] if preuploaded and path in preuploaded else
+                              CommitOperationAdd(path_in_repo=path, path_or_fileobj=str(local[path]))
                               for path in absent if path not in copies)
             # What to send was decided from `base`, so the Hub refuses the commit on anything else.
             return api.create_commit(repo_id=repo, repo_type="model", operations=operations,
