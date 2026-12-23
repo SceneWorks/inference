@@ -2164,12 +2164,12 @@ pub mod gqa_diagnostic {
         forward();
     }
 
-    pub(super) fn observe(scores: &Tensor, stock: Tensor, composable: bool) -> Tensor {
+    pub(super) fn observe(scores: &Tensor, probabilities: Tensor, composable: bool) -> Tensor {
         if let Some(probe) = PROBE.get() {
             assert!(!composable);
-            probe(scores, &stock)
+            probe(scores, &probabilities)
         } else {
-            stock
+            probabilities
         }
     }
 }
@@ -3536,6 +3536,41 @@ impl AttentionOp {
         on_kv_materialize: Option<&dyn Fn()>,
         on_causal_mask_build: Option<&dyn Fn(usize)>,
     ) -> Result<Tensor> {
+        Self::attend_llm_gqa_with_softmax(
+            queries,
+            keys,
+            values,
+            scale,
+            mask,
+            on_kv_materialize,
+            on_causal_mask_build,
+            softmax_last_dim,
+        )
+    }
+
+    /// FP32 Glimmer text and vision scores. The training tile owns an explicit
+    /// attention adjoint and calls this same forward on detached operands.
+    pub fn glimmer_softmax(scores: &Tensor) -> candle_core::Result<Tensor> {
+        if scores.device().is_cuda() {
+            candle_quant_kernels::glimmer_softmax::probabilities(scores)
+        } else {
+            softmax_last_dim(scores)
+        }
+    }
+
+    /// Fold and tile as usual while selecting the untracked normalization.
+    /// A tracked graph still requires a differentiable softmax.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_llm_gqa_with_softmax(
+        queries: &Tensor,
+        keys: &Tensor,
+        values: &Tensor,
+        scale: f32,
+        mask: AttnMask<'_>,
+        on_kv_materialize: Option<&dyn Fn()>,
+        on_causal_mask_build: Option<&dyn Fn(usize)>,
+        softmax: impl Fn(&Tensor) -> candle_core::Result<Tensor>,
+    ) -> Result<Tensor> {
         let composable = crate::op_mode::any_composable(&[queries, keys, values]);
         let (b, h, q_len, d) = queries.dims4()?;
         let (bk, hkv, k_len, dk) = keys.dims4()?;
@@ -3626,7 +3661,11 @@ impl AttentionOp {
                     .broadcast_add(&tile)?
                     .reshape((b, hkv, groups * query_len, k_len))?,
             };
-            let weights = select_softmax(&scores, composable)?;
+            let weights = if composable {
+                composable_softmax(&scores)?
+            } else {
+                softmax(&scores)?
+            };
             #[cfg(feature = "model-inference-proof")]
             let weights = gqa_diagnostic::observe(&scores, weights, composable);
             chunks.push(weights.matmul(&values)?.reshape((b, h, query_len, d))?);

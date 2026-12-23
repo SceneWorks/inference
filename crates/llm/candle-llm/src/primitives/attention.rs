@@ -173,6 +173,17 @@ fn sdpa_eager(
     )
 }
 
+fn causal_mask_observer() -> Option<&'static dyn Fn(usize)> {
+    #[cfg(test)]
+    {
+        Some(&note_causal_mask_build)
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
 fn sdpa_eager_with_query_chunk_size(
     queries: &Tensor,
     keys: &Tensor,
@@ -182,10 +193,7 @@ fn sdpa_eager_with_query_chunk_size(
     mask: AttnMask<'_>,
     query_chunk_size: usize,
 ) -> Result<Tensor> {
-    #[cfg(test)]
-    let on_mask: Option<&dyn Fn(usize)> = Some(&note_causal_mask_build);
-    #[cfg(not(test))]
-    let on_mask: Option<&dyn Fn(usize)> = None;
+    let on_mask = causal_mask_observer();
     Ok(AttentionOp::attend_llm_eager(
         queries,
         keys,
@@ -213,7 +221,7 @@ pub fn sdpa_gqa_causal(
     sdpa_gqa(queries, keys, values, scale, AttnMask::Causal)
 }
 
-/// Compute the score and probability products in FP32 and round once
+/// Glimmer text and vision compute both attention products in FP32, rounding once
 /// when returning the attended values. The resident cache stays BF16.
 pub(crate) fn sdpa_gqa_f32(
     q: &Tensor,
@@ -237,12 +245,15 @@ pub(crate) fn sdpa_gqa_f32(
         }
         other => other,
     };
-    Ok(sdpa_gqa(
+    Ok(AttentionOp::attend_llm_gqa_with_softmax(
         &q.to_dtype(DType::F32)?,
         &k.to_dtype(DType::F32)?,
         &v.to_dtype(DType::F32)?,
         scale,
         mask,
+        Some(&crate::primitives::kv_cache::note_kv_materialize),
+        causal_mask_observer(),
+        AttentionOp::glimmer_softmax,
     )?
     .to_dtype(q.dtype())?)
 }
@@ -255,10 +266,7 @@ pub fn sdpa_gqa(
     scale: f32,
     mask: AttnMask<'_>,
 ) -> Result<Tensor> {
-    #[cfg(test)]
-    let on_mask: Option<&dyn Fn(usize)> = Some(&note_causal_mask_build);
-    #[cfg(not(test))]
-    let on_mask: Option<&dyn Fn(usize)> = None;
+    let on_mask = causal_mask_observer();
     Ok(AttentionOp::attend_llm_gqa(
         queries,
         keys,

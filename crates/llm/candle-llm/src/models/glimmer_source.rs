@@ -41,8 +41,10 @@ pub(crate) fn check_device(mode: Mode, device: &Device) -> CoreResult<()> {
                 "Glimmer requires native BF16 CUDA".into(),
             ));
         }
-        // Every Glimmer target mode, including BF16, uses the fixed text RMS.
+        // All Glimmer targets use fixed text RMS and dense FP32 attention.
         candle_quant_kernels::glimmer_rms::require(device)
+            .map_err(|e| CoreError::Unsupported(e.to_string()))?;
+        candle_quant_kernels::glimmer_softmax::require(dev)
             .map_err(|e| CoreError::Unsupported(e.to_string()))?;
         // Resolve the packed operators' PTX entry points on this device.
         // This also rejects a CUDA build lacking the BF16 instructions.

@@ -14,7 +14,10 @@ from scripts.media_campaign_supervisor import canonical
 SCHEMA = 'glimmer-softmax-components-v1'
 SCRIPT = 'scripts/ci/glimmer_softmax_components.py'
 SOURCES = (SCRIPT, 'scripts/ci/glimmer_schedule_diagnostic.py', 'scripts/ci/glimmer_q8_diagnostic.py',
-           'crates/llm/candle-llm/src/primitives/glimmer_softmax_diagnostic.cu',
+           'crates/kernels/candle-quant-kernels/src/glimmer_softmax.cu',
+           'crates/kernels/candle-quant-kernels/src/glimmer_softmax.rs',
+           'crates/llm/candle-llm/src/models/glimmer_source.rs',
+           'crates/llm/candle-llm/src/primitives/attention.rs',
            'crates/llm/candle-llm/src/primitives/mod.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/native.rs',
            'crates/llm/candle-llm/src/provider/glimmer/tests/softmax.rs',
