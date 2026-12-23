@@ -174,6 +174,7 @@ def verify_directory(root, source, run_id, attempt, base_root, bf16_root, adapte
     request = receipt["request"]
     policy = controller.exact_request(request, source)
     files, model, adapter = controller.closure(request)
+    files = controller.replay.receipt_files("adapter", files, source, run_id, attempt, request)
     bindings = reference_bindings(request, base_root, bf16_root, adapted_bf16_root)
     device = quant.read_json(root / "device.json")
     expected = dict(source_sha=source, run_id=run_id, run_attempt=attempt, request=request, policy=policy, model=model, adapter=adapter,

@@ -171,6 +171,7 @@ def checked_result(root, source, run_id, attempt, gpu, native=None):
     if request["gpu"] != gpu:
         raise ValueError("training receipt opened the wrong GPU")
     files, model = ctrl.closure()
+    files = ctrl.replay.receipt_files("training", files, source, run_id, attempt, request)
     job = spec.contract()
     tree = subprocess.check_output(["git", "rev-parse", source + "^{tree}"], cwd=spec.ROOT, text=True).strip()
     plan = dict(request=request, source=dict(revision=source, tree=tree), model=model,
