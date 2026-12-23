@@ -39,8 +39,10 @@ def fixture(mode, backend):
             plan["draw"] = dict(consumer_files={native.CAPTURE: "7"*64})
             scope = tag(1)
             permission = hashlib.sha256(f"dw-688/disposable/v1/{scope}".encode()).hexdigest()
-            job = native.bridge.draw_job(json.loads(training.contract.read_input("training/grpo_job.json")),
-                                         "train-31-2", scope, tag(7))
+            # Independent representation of the typed DevWorks JSON wire.
+            job = json.loads(training.contract.read_input("training/grpo_job.json"))
+            job.update(job_id="glimmer-train-31-2", dataset_digest=scope, producer_revision=tag(7), max_seq_len=4096)
+            job["lora"]["alpha_pattern"] = {r"mlp\.gate_proj": 3.0}
             result.update(draws=3, flat_groups=1,
                           grant=dict(permission_digest="sha256:"+permission, dataset_manifest_digest=scope,
                                      job_digest=tag(2), job_sha256=native.bridge.sha(job)),

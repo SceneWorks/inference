@@ -450,7 +450,11 @@ def validate_load_observation(receipt, witnesses, document):
 
 
 def draw_job(frozen, run_id, scope_digest, producer):
-    return dict(frozen, job_id=f'glimmer-{run_id}', dataset_digest=scope_digest,
+    # DevWorks persists NativeTrainingJobSpec with f64 LoRA overrides. The
+    # frozen input uses integer literals, which hash differently in JSON.
+    lora = frozen['lora']
+    typed = dict(lora, alpha_pattern={key: float(value) for key, value in lora['alpha_pattern'].items()})
+    return dict(frozen, lora=typed, job_id=f'glimmer-{run_id}', dataset_digest=scope_digest,
                 producer_revision=producer, max_seq_len=4096)
 
 
@@ -469,7 +473,7 @@ def validate_job_and_scope(job, receipt, rollout, witnesses, document, run_id, s
             or rollout['producer_revision'] != producer):
         raise ValueError('capture provenance or dataset scope differs from this exact authorized disposable producer')
     expected_job = draw_job(frozen, run_id, scope_digest, producer)
-    if (job != expected_job or job['template'] != policy['template']
+    if (canonical(job) != canonical(expected_job) or job['template'] != policy['template']
             or rollout['schema_version'] != 'devworks.rollout_interchange.v1'
             or rollout['dataset_manifest_digest'] != scope_digest):
         raise ValueError('complete persisted job and rollout do not bind the frozen BF16/GRPO contract')
