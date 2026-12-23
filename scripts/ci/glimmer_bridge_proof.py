@@ -12,6 +12,7 @@ import platform
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -19,6 +20,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from scripts.ci.glimmer_bridge_wddm import BASIS as WDDM_BASIS, BridgeCudaProbe, selected_adapter
+from scripts.ci.wddm_process_memory import validate_adapter
 from scripts.ci.glimmer_reference import MODEL_FILES, pinned_build, stage
 from scripts.ci.model_inference_proofs import owned_output, unlinked_path, verified_toolchain
 from scripts.ci.model_proof_resources import (REGISTERED_CUDA_CARDS, execution_claim, metadata_policy_payload,
@@ -34,6 +37,7 @@ DEVWORKS_BRANCH = 'refs/remotes/origin/feature/dw-f28'
 MANIFEST = MODEL_FILES
 CANDIDATE_JOB = 'crates/llm/testdata/glimmer/training/grpo_job.json'
 TOOLCHAIN = '1.98.0'
+REVIEWED_MLX_REVISION = '11d0ff7c81e628beaa548e1872db974c10529efe'
 POLICY_ID = 'glimmer-bridge-bf16-v1'
 ROUTES = {'glimmer-bridge-mlx': ('mlx', 'Darwin', 'arm64', 'mlx-llama'),
           'glimmer-bridge-cuda': ('candle-cuda', 'Windows', 'AMD64', 'candle-llama')}
@@ -42,6 +46,10 @@ EXAMPLE_CLI = ['run', '--release', '--locked', '-p', 'devworks-engine', '--featu
                '--example', 'glimmer_bridge', '--']
 CLI = [*EXAMPLE_CLI, 'capture']
 VERIFY_CLI = [*EXAMPLE_CLI, 'verify']
+CUDA_BUILD_CLI = ['build', *EXAMPLE_CLI[1:-1], '--message-format=json']
+CUDA_CAPTURE_ARGS = ['capture']
+CUDA_VERIFY_ARGS = ['verify']
+BRIDGE_EXAMPLE_SOURCE = 'crates/devworks-engine/examples/glimmer_bridge.rs'
 MEMORY_CLI = [*EXAMPLE_CLI, 'memory']
 MEMORY_SCHEMA = 'devworks.glimmer_bridge_memory.v1'
 VERIFIED_SCHEMA = 'devworks.glimmer_bridge_verify.v1'
@@ -131,6 +139,7 @@ def proof_path(path):
     # These are proof-only files allowed between the DevWorks runtime pin and the workflow SHA.
     return (path in {'.github/workflows/real-weights.yml', '.github/workflows/model-inference-proofs.yml',
                      'scripts/ci/glimmer_bridge_proof.py', 'scripts/tests/test_glimmer_bridge_proof.py',
+                     'scripts/ci/glimmer_bridge_wddm.py', 'scripts/tests/test_glimmer_bridge_wddm.py',
                      'scripts/tests/test_ci_workflow_policy.py', 'scripts/tests/test_model_workflow_routes.py',
                      # SW-7596 replay proof is compiled only by provider/glimmer.rs's #[cfg(test)] mod tests.
                      'crates/llm/candle-llm/src/provider/glimmer/tests.rs',
@@ -270,6 +279,22 @@ def locked_runtime(devworks, runtime):
     return identities
 
 
+def mlx_native_binding(root, devworks):
+    # The prebuilt helper resolves the inference lock's mlx-rs revision. The
+    # consumer must compile the exact same packages from that reviewed pin.
+    pins = []
+    for checkout in (root, devworks):
+        lock = tomllib.loads((checkout / 'Cargo.lock').read_text(encoding='utf-8'))
+        rows = [pkg for pkg in lock['package'] if 'sceneworks/mlx-rs' in pkg.get('source', '').lower()]
+        expected = f'git+https://github.com/SceneWorks/mlx-rs?rev={REVIEWED_MLX_REVISION}#{REVIEWED_MLX_REVISION}'
+        if ('pmetal-mlx-rs' not in {pkg['name'] for pkg in rows}
+                or any(pkg['source'] != expected for pkg in rows)):
+            raise ValueError('Glimmer MLX native archive does not match both reviewed runtime and DevWorks Cargo pins')
+        pins.append(hashlib.sha256(subprocess.check_output(['git', 'show', 'HEAD:Cargo.lock'], cwd=checkout, timeout=60)).hexdigest())
+    return dict(revision=REVIEWED_MLX_REVISION, deployment_target='26.2', build_type='Release',
+                inference_lock_sha256=pins[0], devworks_lock_sha256=pins[1])
+
+
 def plan(profile, request, expected, devworks, root=ROOT):
     source = validate_request(profile, request, expected, root)
     dev_source = identity(devworks, request['devworks_sha'])
@@ -284,10 +309,14 @@ def plan(profile, request, expected, devworks, root=ROOT):
                 devworks=dev_source, runtime_sha=request['runtime_sha'], request=request,
                 consumer_files=files, model=model, model_manifest_sha256=digest(root / MANIFEST),
                 model_manifest_binding=manifest_binding(root, request['runtime_sha']),
-                candidate_job_sha256=digest(root / CANDIDATE_JOB), cli=CLI, policy=POLICIES[profile],
+                candidate_job_sha256=digest(root / CANDIDATE_JOB),
+                cli=CUDA_CAPTURE_ARGS if profile == 'glimmer-bridge-cuda' else CLI, policy=POLICIES[profile],
                 load_policy=capture_load_policy(profile),
                 mlx_memory=mlx_memory_plan(manifest) if profile == 'glimmer-bridge-mlx' else None,
-                verify_cli=VERIFY_CLI, verify_policy=verification_policy(POLICIES[profile]),
+                mlx_native=mlx_native_binding(root, devworks) if profile == 'glimmer-bridge-mlx' else None,
+                cuda_build=cuda_build_plan() if profile == 'glimmer-bridge-cuda' else None,
+                verify_cli=CUDA_VERIFY_ARGS if profile == 'glimmer-bridge-cuda' else VERIFY_CLI,
+                verify_policy=verification_policy(POLICIES[profile]),
                 toolchain=TOOLCHAIN, target_backend=ROUTES[profile][3])
 
 
@@ -307,6 +336,15 @@ def verification_policy(capture_policy):
     # host-only supervisor budget; it has no model path or accelerator claim.
     return dict(metadata_policy_payload(capture_policy), deadlineSeconds=600,
                 childFootprintCapBytes=16*GIB, stdoutCapBytes=2**20, stderrCapBytes=8*2**20)
+
+
+def cuda_build_plan():
+    # A cold standalone build may consume substantial linker RAM, but does
+    # not execute the model. Keep a separate bounded host-only Job policy.
+    build = dict(metadata_policy_payload(POLICIES['glimmer-bridge-cuda']), deadlineSeconds=7200,
+                 childFootprintCapBytes=48*GIB, stdoutCapBytes=64*2**20, stderrCapBytes=16*2**20)
+    return dict(cli=CUDA_BUILD_CLI, policy=build, target='glimmer_bridge', source=BRIDGE_EXAMPLE_SOURCE,
+                machine='x86_64-pc-windows-msvc', attribution=WDDM_BASIS)
 
 
 def unique_fields(pairs):
@@ -548,7 +586,79 @@ def validate_verification(verdict, receipt, files, document, run_id):
         raise ValueError('native persisted capture verifier did not attest the exact receipt and identities')
 
 
-def verify_persisted_capture(output, files, document, run_id, cargo, devworks, env, diagnostic):
+def native_executable_identity(executable, target):
+    path = Path(executable)
+    target = target.resolve()
+    unlinked_path(path, target)
+    if not path.is_absolute() or path.resolve() != path or not path.is_file() or path.name != 'glimmer_bridge.exe':
+        raise ValueError('compiled bridge executable is outside the exact native build slot')
+    # Inspect only the PE headers. Do not run the executable to identify it.
+    with path.open('rb') as stream:
+        dos = stream.read(64)
+        if len(dos) != 64 or dos[:2] != b'MZ':
+            raise ValueError('compiled bridge is not a Windows PE executable')
+        offset, = struct.unpack_from('<I', dos, 0x3c)
+        if offset < 64 or offset > path.stat().st_size - 26:
+            raise ValueError('invalid bridge PE header location')
+        stream.seek(offset)
+        pe = stream.read(26)
+        if pe[:4] != b'PE\0\0' or struct.unpack_from('<H', pe, 4)[0] != 0x8664 or struct.unpack_from('<H', pe, 24)[0] != 0x20b:
+            raise ValueError('compiled bridge is not a native x86_64 Windows executable')
+    return dict(path=str(path), sha256=digest(path), size=path.stat().st_size,
+                target='glimmer_bridge', machine='x86_64-pc-windows-msvc')
+
+
+def compiled_cuda_example(stdout, devworks, target):
+    candidates = []
+    with stdout.open(encoding='utf-8') as stream:
+        for line in stream:
+            record = json.loads(line)
+            if record.get('reason') != 'compiler-artifact' or record.get('target', {}).get('name') != 'glimmer_bridge':
+                continue
+            candidates.append(record)
+    if len(candidates) != 1:
+        raise ValueError('standalone CUDA build must report exactly one bridge example executable')
+    artifact, = candidates
+    info = artifact['target']
+    if (info['kind'] != ['example'] or info['crate_types'] != ['bin']
+            or Path(info['src_path']).resolve() != (devworks / BRIDGE_EXAMPLE_SOURCE).resolve()
+            or not artifact['package_id'].startswith('path+file://')
+            or 'glimmer-proof' not in artifact['features'] or artifact['profile']['test'] is not False
+            or not isinstance(artifact['executable'], str)):
+        raise ValueError('standalone CUDA build produced different package/example/source metadata')
+    return native_executable_identity(artifact['executable'], target)
+
+
+def build_cuda_capture(document, cargo, devworks, env, diagnostic):
+    plan = document['cuda_build']
+    policy_path = diagnostic / 'cuda-build-policy.json'
+    write(policy_path, plan['policy'])
+    metadata = load_policy(policy_path)
+    command = [cargo, *CUDA_BUILD_CLI]
+    stdout = diagnostic / 'cuda-build.stdout.jsonl'
+    result = run_guarded(command, cwd=devworks, env=dict(env, CUDA_VISIBLE_DEVICES=''), policy=metadata,
+                         stdout_path=stdout, stderr_path=diagnostic / 'cuda-build.stderr.log',
+                         event_path=diagnostic / 'cuda-build.events.jsonl', require_gpu_sample=False)
+    if result.returncode != 0:
+        raise ValueError('standalone CUDA bridge build failed')
+    process = asdict(result)
+    validate_admission(process['admission'], policy_sha256=metadata.sha256)
+    executable = compiled_cuda_example(stdout, devworks, Path(env['CARGO_TARGET_DIR']))
+    if identity(devworks, document['devworks']['revision']) != document['devworks']:
+        raise ValueError('DevWorks source changed during standalone build')
+    record = dict(executable=executable, command=command, process=process, policy_sha256=metadata.sha256)
+    write(diagnostic / 'cuda-build.json', record)
+    return record
+
+
+def check_compiled_capture(compiled, env):
+    executable = compiled['executable']
+    if native_executable_identity(executable['path'], Path(env['CARGO_TARGET_DIR'])) != executable:
+        raise ValueError('standalone bridge executable changed since its verified build')
+    return executable['path']
+
+
+def verify_persisted_capture(output, files, document, run_id, cargo, devworks, env, diagnostic, compiled=None):
     # Revalidate source before asking the same locked consumer/example to verify
     # the four persisted files. The verifier independently reconstructs the
     # source-authorized task and job and recomputes typed Rust identity digests.
@@ -562,7 +672,7 @@ def verify_persisted_capture(output, files, document, run_id, cargo, devworks, e
     metadata = load_policy(policy_path)
     verify_env = dict(env, CUDA_VISIBLE_DEVICES='')
     verify_env.pop('SCENEWORKS_METAL_EXECUTION_LOCK_FD', None)
-    command = [cargo, *VERIFY_CLI, str(output), run_id]
+    command = ([check_compiled_capture(compiled, env), *CUDA_VERIFY_ARGS] if compiled is not None else [cargo, *VERIFY_CLI]) + [str(output), run_id]
     stdout = diagnostic / 'verify.stdout.log'
     result = run_guarded(command, cwd=devworks, env=verify_env, policy=metadata,
                          stdout_path=stdout, stderr_path=diagnostic / 'verify.stderr.log',
@@ -571,6 +681,8 @@ def verify_persisted_capture(output, files, document, run_id, cargo, devworks, e
         raise ValueError('native persisted bridge verifier failed')
     process = asdict(result)
     validate_admission(process['admission'], policy_sha256=metadata.sha256)
+    if compiled is not None:
+        check_compiled_capture(compiled, env)
     verdict = load_artifact(stdout)
     validate_verification(verdict, receipt, files, document, run_id)
     if (files != capture_inventory(output)
@@ -602,6 +714,24 @@ def mlx_allocation_estimate(header, document):
     return dict(header=header, recipe=plan, host_estimate_bytes=floor, estimate_source=plan['estimate_source'])
 
 
+def setup_mlx_native(document, devworks, env, diagnostic):
+    from scripts.release.glimmer_q8 import MLX_FILES, mlx_environment
+    if document['mlx_native'] != mlx_native_binding(ROOT, devworks):
+        raise ValueError('planned MLX native library binding differs from the exact checked-out locks')
+    # Reuse the reviewed Glimmer Release archive helper (including all four
+    # pinned file hashes and the Metal compiler check on source fallback).
+    native = mlx_environment(env, diagnostic)
+    result = load_artifact(diagnostic / 'mlx-native.json')
+    if (result['deployment_target'] != document['mlx_native']['deployment_target']
+            or result['build_type'] != document['mlx_native']['build_type']
+            or result['prebuilt'] not in ('verified existing archive', 'source fallback')
+            or (result['prebuilt'] == 'verified existing archive' and result.get('sha256') != MLX_FILES)):
+        raise ValueError('native MLX release setup differs from the reviewed archive binding')
+    summary = dict(binding=document['mlx_native'], prebuilt=result['prebuilt'],
+                   verified_archive_hashes=result.get('sha256'))
+    return native, summary
+
+
 def probe_mlx_memory(document, cargo, devworks, snapshot, env, diagnostic):
     policy_path = diagnostic / 'memory-policy.json'
     write(policy_path, document['mlx_memory']['metadata_policy'])
@@ -621,7 +751,7 @@ def probe_mlx_memory(document, cargo, devworks, snapshot, env, diagnostic):
     return allocation
 
 
-def validate_capture_supervision(process, claim, backend, policy, allocation=None):
+def validate_capture_supervision(process, claim, backend, policy, allocation=None, wddm=None):
     validate_admission(process['admission'], policy_sha256=policy.sha256)
     if process['returncode'] != 0 or claim['post_execution_verified'] is not True:
         raise ValueError('capture lacks completed physical-device supervision')
@@ -638,9 +768,20 @@ def validate_capture_supervision(process, claim, backend, policy, allocation=Non
             or process['owned_completion'].get('scope') != 'supervisor-owned-windows-job'
             or process['owned_completion']['root_pid'] != process['pid']
             or process['owned_completion']['root_returncode'] != 0
-            or type(process['peak_gpu_bytes']) is not int
-            or not 0 < process['peak_gpu_bytes'] <= policy.child_gpu_cap_bytes):
-        raise ValueError('capture lacks attributable owned CUDA memory on the leased physical GPU0')
+            or (process['peak_gpu_bytes'] is not None and (type(process['peak_gpu_bytes']) is not int
+                                                        or not 0 < process['peak_gpu_bytes'] <= policy.child_gpu_cap_bytes))):
+        raise ValueError('capture lacks completed CUDA ownership on the leased physical GPU0')
+    if (not isinstance(wddm, dict) or wddm.get('accepted') is not True or wddm.get('basis') != WDDM_BASIS
+            or wddm.get('root_pid') != process['pid'] or wddm.get('adapter', {}).get('cuda_uuid') != GPU0
+            or type(wddm.get('created_filetime')) is not int or wddm['created_filetime'] <= 0
+            or type(wddm.get('positive_samples')) is not int or wddm['positive_samples'] < 2
+            or type(wddm.get('sample_count')) is not int or wddm['sample_count'] < wddm['positive_samples']
+            or type(wddm.get('missing_active_polls')) is not int or wddm['missing_active_polls'] != 0
+            or type(wddm.get('dedicated_peak_bytes')) is not int
+            or not 0 < wddm['dedicated_peak_bytes'] <= policy.child_gpu_cap_bytes
+            or wddm.get('phase_closed') is not True or wddm.get('reason') is not None):
+        raise ValueError('capture lacks independent attributable WDDM dedicated memory on the leased physical GPU0')
+    validate_adapter(wddm['adapter'], GPU0)
 
 
 def supervision_summary(process, policy_sha256):
@@ -651,7 +792,7 @@ def supervision_summary(process, policy_sha256):
 
 
 def published_verification(document, run_id, run, attempt, host, machine, runner, retained,
-                           files, receipt, process, claim, policy, verification, allocation=None):
+                           files, receipt, process, claim, policy, verification, allocation=None, compiled=None, wddm=None, mlx_native=None):
     """Construct an allow-listed receipt for the public Actions evidence boundary.
 
     The exact native grant is local_native_training with external use forbidden.
@@ -663,6 +804,9 @@ def published_verification(document, run_id, run, attempt, host, machine, runner
                 model_manifest_sha256=document['model_manifest_sha256'], run_id=run, run_attempt=attempt,
                 capture_id=run_id, runner=runner, host=host, machine=machine, toolchain=document['toolchain'],
                 retained_local_capture=str(retained), capture_files=files, admission_estimate=allocation,
+                mlx_native_setup=mlx_native, cuda_attribution=wddm, standalone_cuda_build=(dict(
+                    executable={key: value for key, value in compiled['executable'].items() if key != 'path'},
+                    supervision=supervision_summary(compiled['process'], compiled['policy_sha256'])) if compiled else None),
                 receipt=dict(schema_version=receipt['schema_version'], backend=receipt['backend'],
                              device=receipt['device'], policy=receipt['policy'], load_policy=receipt['load_policy'],
                              settled_prefix_cache_bytes=receipt['settled_prefix_cache_bytes'],
@@ -717,6 +861,10 @@ def execute(document, devworks):
                                  source=document['source'], devworks=document['devworks'], runtime_sha=document['runtime_sha'],
                                  retained_local_diagnostics=str(diagnostic))
     phase = 'metadata'
+    cuda_probe = None
+    cuda_evidence = None
+    compiled = None
+    mlx_native = None
     try:
         write(diagnostic / 'plan.json', document)
         write(diagnostic / 'policy.json', document['policy'])
@@ -725,6 +873,9 @@ def execute(document, devworks):
             raise ValueError('less than 20 GiB available at the DevWorks build slot')
         toolchain = verified_toolchain(env, root=devworks)
         write(diagnostic / 'toolchain.json', toolchain)
+        if backend == 'mlx':
+            phase = 'mlx-native-setup'
+            env, mlx_native = setup_mlx_native(document, devworks, env, diagnostic)
         model = document['model']
         manifest = json.loads((ROOT / MANIFEST).read_bytes())
         source, = [entry for entry in manifest['builds'] if entry['build'] == 'bf16']
@@ -736,47 +887,65 @@ def execute(document, devworks):
         write(diagnostic / 'model.json', {'snapshot': str(snapshot), **model})
         cargo = toolchain['binaries']['cargo']
         allocation = None
+        if backend == 'candle-cuda':
+            phase = 'cuda-dedicated-memory-preflight'
+            adapter = selected_adapter(GPU0)
+            write(diagnostic / 'cuda-adapter.json', adapter)
+            phase = 'standalone-cuda-build'
+            compiled = build_cuda_capture(document, cargo, devworks, env, diagnostic)
+            if selected_adapter(GPU0) != adapter:
+                raise ValueError('selected CUDA UUID/LUID/node changed during standalone compile')
         if backend == 'mlx':
             phase = 'native-header-memory-estimate'
             allocation = probe_mlx_memory(document, cargo, devworks, snapshot, env, diagnostic)
-        command = [cargo, *CLI, str(snapshot), str(output), run_id]
+        command = ([check_compiled_capture(compiled, env), *CUDA_CAPTURE_ARGS] if compiled is not None else [cargo, *CLI]) + [str(snapshot), str(output), run_id]
         phase = 'native-capture'
         deadline = time.monotonic() + policy.deadline_seconds
         options = {'require_owned_completion': True, 'original_deadline_monotonic': deadline,
                    'constraints': {'required_cuda_device_uuid': GPU0, 'required_cuda_physical_index': 0}} if backend == 'candle-cuda' else {}
         with execution_claim(backend, policy, diagnostic, env, **options) as claim:
             kwargs = {'retain_owned_completion': True, 'claim_deadline_monotonic': claim['claim_deadline_monotonic']} if backend == 'candle-cuda' else {}
+            if backend == 'candle-cuda':
+                cuda_probe = BridgeCudaProbe(policy, adapter, output)
+                kwargs.update(probe=cuda_probe, on_spawn=cuda_probe.bind_root)
             if allocation is not None:
                 kwargs.update(static_floor_host_bytes=allocation['host_estimate_bytes'],
                               host_estimate_source=allocation['estimate_source'])
             if 'SCENEWORKS_METAL_EXECUTION_LOCK_FD' in env:
                 kwargs['pass_fds'] = (int(env['SCENEWORKS_METAL_EXECUTION_LOCK_FD']),)
+            result = None
             try:
                 result = run_guarded(command, cwd=devworks, env=env, policy=policy,
                                      stdout_path=diagnostic/'capture.stdout.log', stderr_path=diagnostic/'capture.stderr.log',
                                      event_path=diagnostic/'capture.events.jsonl',
                                      require_gpu_sample=(backend == 'candle-cuda'), **kwargs)
+                if backend == 'candle-cuda':
+                    claim['owned_execution_completion'] = result.owned_completion
             except Exception as error:
                 if backend == 'candle-cuda':
                     claim['owned_execution_completion'] = getattr(error, 'owned_completion', None)
                 raise
-            if backend == 'candle-cuda':
-                claim['owned_execution_completion'] = result.owned_completion
+            finally:
+                if cuda_probe is not None:
+                    cuda_evidence = cuda_probe.summary(result.pid if result is not None else None,
+                                                       result.owned_completion if result is not None else None)
+                    write(diagnostic / 'cuda-dedicated-samples.json', cuda_probe.dedicated.record)
             if result.returncode != 0:
                 raise ValueError(f'DevWorks bridge capture exited {result.returncode}')
         process = asdict(result)
         write(diagnostic / 'capture-supervision.json', {'command': command, 'process': process, 'device_claim': claim})
-        validate_capture_supervision(process, claim, backend, policy, allocation)
+        validate_capture_supervision(process, claim, backend, policy, allocation, cuda_evidence)
         phase = 'persisted-verification'
         files = validate_capture(output, document, run_id)
-        verification = verify_persisted_capture(output, files, document, run_id, cargo, devworks, env, diagnostic)
+        verification = (verify_persisted_capture(output, files, document, run_id, cargo, devworks, env, diagnostic, compiled)
+                        if compiled is not None else verify_persisted_capture(output, files, document, run_id, cargo, devworks, env, diagnostic))
         write(diagnostic / 'verifier-supervision.json', verification)
         receipt = load_artifact(output / 'receipt.json')
         if files != capture_inventory(output):
             raise ValueError('verified capture changed before local retention')
         output.rename(retained)
         summary = published_verification(document, run_id, run, attempt, host, machine, os.environ.get('RUNNER_NAME'),
-                                         retained, files, receipt, process, claim, policy, verification, allocation)
+                                         retained, files, receipt, process, claim, policy, verification, allocation, compiled, cuda_evidence, mlx_native)
         write(campaign / 'verification.json', summary)
         # Publish only the allow-listed verdict, hashes, counts and device facts.
         phase = 'sanitized-publication'
@@ -791,7 +960,11 @@ def execute(document, devworks):
             write(diagnostic / 'failure.json', {'accepted': False, 'error': type(error).__name__,
                                                'message': str(error)[:4096]})
         write(diagnostic_upload / 'diagnostic.json', dict(diagnostic_coordinate, accepted=False, phase=phase,
-                                                          failure=type(error).__name__))
+                                                          failure=type(error).__name__,
+                                                          setup_reason='pinned-prebuilt-or-toolchain-preflight-failed' if phase == 'mlx-native-setup' else None,
+                                                          guard_reason=error.reason if isinstance(error, SupervisionError) else None,
+                                                          guard_spawned=error.pid is not None if isinstance(error, SupervisionError) else None,
+                                                          mlx_native_setup=mlx_native, cuda_attribution=cuda_evidence))
         # Avoid echoing raw subprocess/verifier failure messages into the Actions log.
         raise RuntimeError(f'bridge failed during {phase}; see local diagnostics at {diagnostic}') from None
     finally:

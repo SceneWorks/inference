@@ -16,6 +16,7 @@ import yaml
 from scripts.ci import glimmer_bridge_proof as bridge
 from scripts.check_model_inference_policy import workflow_errors
 from scripts.media_campaign_supervisor import RunResult, load_policy
+from scripts.ci.wddm_process_memory import COUNTER
 
 
 class BridgePlanTests(unittest.TestCase):
@@ -29,8 +30,14 @@ class BridgePlanTests(unittest.TestCase):
             self.git(repo, 'init', '-q')
             self.git(repo, 'config', 'user.name', 'Metadata controller fixture')
             self.git(repo, 'config', 'user.email', 'metadata@example.invalid')
-        for relative in (bridge.MANIFEST, bridge.CANDIDATE_JOB):
-            self.file(self.inference, relative, (bridge.ROOT / relative).read_text())
+        original = json.loads((bridge.ROOT / bridge.MANIFEST).read_bytes())
+        # This fixture models the pinned runtime before Q8 publication, even
+        # when the current workflow manifest has already acquired Q8 rows.
+        original['builds'] = [row for row in original['builds'] if row['build'] not in bridge.Q8_MANIFEST_DESTINATIONS]
+        self.file(self.inference, bridge.MANIFEST, json.dumps(original))
+        self.file(self.inference, bridge.CANDIDATE_JOB, (bridge.ROOT / bridge.CANDIDATE_JOB).read_text())
+        mlx_pin = f'[[package]]\nname = "pmetal-mlx-rs"\nsource = "git+https://github.com/SceneWorks/mlx-rs?rev={bridge.REVIEWED_MLX_REVISION}#{bridge.REVIEWED_MLX_REVISION}"\n'
+        self.file(self.inference, 'Cargo.lock', mlx_pin)
         runtime = self.commit(self.inference)
         self.file(self.inference, 'scripts/ci/glimmer_bridge_proof.py', '# proof route')
         source = self.commit(self.inference)
@@ -39,7 +46,7 @@ class BridgePlanTests(unittest.TestCase):
         self.file(self.consumer, 'Cargo.toml', '[workspace]\n[patch.crates-io]\n' + ''.join(map(declaration, dependencies[:3])))
         self.file(self.consumer, 'crates/devworks-engine/Cargo.toml', '[package]\nname = "devworks-engine"\n[features]\nglimmer-proof = ["local-inference"]\n[dependencies]\n' + declaration('core-llm'))
         self.file(self.consumer, 'crates/devworks-adapters/Cargo.toml', '[dependencies]\n' + ''.join(map(declaration, dependencies[3:5])))
-        self.file(self.consumer, 'Cargo.lock', '\n'.join(f'[[package]]\nname = "{name}"\nsource = "git+{bridge.INFERENCE_URL}?rev={runtime}#{runtime}"' for name in dependencies))
+        self.file(self.consumer, 'Cargo.lock', '\n'.join(f'[[package]]\nname = "{name}"\nsource = "git+{bridge.INFERENCE_URL}?rev={runtime}#{runtime}"' for name in dependencies)+'\n'+mlx_pin)
         self.file(self.consumer, 'rust-toolchain.toml', f'[toolchain]\nchannel = "{bridge.TOOLCHAIN}"\n')
         self.file(self.consumer, 'crates/devworks-adapters/src/local_inference/catalog.rs', f'pub const RUNTIME_COMMIT: &str = "{runtime}";\n')
         self.file(self.consumer, 'crates/devworks-engine/examples/glimmer_bridge.rs', '// metadata fixture; never executable')
@@ -77,16 +84,21 @@ class BridgePlanTests(unittest.TestCase):
                 self.assertEqual(document['devworks']['revision'], self.request['devworks_sha'])
                 self.assertEqual(document['model']['repo'], 'meta-models/Muse-Glimmer-1.5-30B')
                 self.assertEqual(document['runtime_sha'], self.request['runtime_sha'])
-                self.assertEqual(document['cli'], bridge.CLI)
-                self.assertEqual(document['verify_cli'], bridge.VERIFY_CLI)
+                self.assertEqual(document['cli'], bridge.CUDA_CAPTURE_ARGS if profile.endswith('cuda') else bridge.CLI)
+                self.assertEqual(document['verify_cli'], bridge.CUDA_VERIFY_ARGS if profile.endswith('cuda') else bridge.VERIFY_CLI)
                 self.assertIsNone(document['verify_policy'].get('cudaDeviceUuid'))
                 self.assertEqual(document['load_policy'], bridge.capture_load_policy(profile))
                 if profile == 'glimmer-bridge-mlx':
                     self.assertEqual(document['mlx_memory']['cli'], bridge.MEMORY_CLI)
+                    self.assertEqual(document['mlx_native']['revision'], bridge.REVIEWED_MLX_REVISION)
                     self.assertEqual(document['policy']['childFootprintCapBytes'], 96*bridge.GIB)
                     self.assertEqual(document['policy']['hostFreeReserveBytes'], 8*bridge.GIB)
                 else:
                     self.assertIsNone(document['mlx_memory'])
+                    self.assertIsNone(document['mlx_native'])
+                    self.assertEqual(document['cuda_build']['cli'], bridge.CUDA_BUILD_CLI)
+                    self.assertEqual(document['cuda_build']['policy']['backend'], 'windows-cpu')
+                    self.assertEqual(document['policy']['childGpuCapBytes'], 80*bridge.GIB)
                 self.assertEqual(bridge.sha(document), bridge.sha(self.plan(profile)))
 
     def test_hosted_metadata_plan_replays_from_isolated_run_source_and_consumer(self):
@@ -451,14 +463,60 @@ class BridgeAcceptanceTests(unittest.TestCase):
                        owned_completion=completed, peak_gpu_bytes=42)
         claim = dict(post_execution_verified=True, device_uuid=bridge.GPU0, physical_index=0,
                      lease_released=True, owned_execution_completion=completed)
+        adapter = dict(cuda_uuid=bridge.GPU0, luid='luid_0x11111111_0x22222222', node_mask=1,
+                       physical_node=0, counter=COUNTER)
+        wddm = dict(accepted=True, basis=bridge.WDDM_BASIS, root_pid=123, adapter=adapter,
+                    created_filetime=123456, positive_samples=2, sample_count=2, missing_active_polls=0,
+                    dedicated_peak_bytes=50, phase_closed=True, reason=None)
         with patch.object(bridge, 'validate_admission'):
-            bridge.validate_capture_supervision(process, claim, 'candle-cuda', policy)
-            for mutation in ({'peak_gpu_bytes': None}, {'peak_gpu_bytes': 0}, {'pid': 456}, {'admission': {'cudaDeviceUuid': 'other'}}):
+            bridge.validate_capture_supervision(process, claim, 'candle-cuda', policy, wddm=wddm)
+            # An independent positive, root-bound WDDM result supplies attribution
+            # when NVIDIA reports N/A. The supervisor's peak remains unknown.
+            bridge.validate_capture_supervision(dict(process, peak_gpu_bytes=None), claim, 'candle-cuda', policy, wddm=wddm)
+            for mutation in ({'peak_gpu_bytes': 0}, {'pid': 456}, {'admission': {'cudaDeviceUuid': 'other'}}):
                 with self.subTest(mutation=mutation), self.assertRaises(ValueError):
-                    bridge.validate_capture_supervision(dict(process, **mutation), claim, 'candle-cuda', policy)
+                    bridge.validate_capture_supervision(dict(process, **mutation), claim, 'candle-cuda', policy, wddm=wddm)
             with self.assertRaises(ValueError):
-                bridge.validate_capture_supervision(process, dict(claim, physical_index=1), 'candle-cuda', policy)
+                bridge.validate_capture_supervision(process, dict(claim, physical_index=1), 'candle-cuda', policy, wddm=wddm)
+            with self.assertRaises(ValueError):
+                bridge.validate_capture_supervision(process, claim, 'candle-cuda', policy)
+            for mutation in ({'positive_samples':1}, {'dedicated_peak_bytes':0}, {'root_pid':456},
+                             {'created_filetime':0}, {'sample_count':1}, {'missing_active_polls':1},
+                             {'adapter':dict(adapter, physical_node=1)}, {'phase_closed':False},
+                             {'accepted':False}, {'reason':'missing-active-dedicated-samples'}):
+                with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                    bridge.validate_capture_supervision(process, claim, 'candle-cuda', policy, wddm=dict(wddm, **mutation))
 
+    def test_standalone_cuda_example_identity_rejects_wrong_artifact_and_changed_binary(self):
+        target = self.root / 'target'
+        executable = target / 'release' / 'examples' / 'glimmer_bridge.exe'
+        executable.parent.mkdir(parents=True)
+        # Minimal synthetic PE metadata, never executed.
+        pe = bytearray(128)
+        pe[:2] = b'MZ'
+        pe[60:64] = (64).to_bytes(4, 'little')
+        pe[64:68] = b'PE\0\0'
+        pe[68:70] = (0x8664).to_bytes(2, 'little')
+        pe[88:90] = (0x20b).to_bytes(2, 'little')
+        executable.write_bytes(pe)
+        record = dict(reason='compiler-artifact', target={'name':'glimmer_bridge', 'kind':['example'],
+                     'crate_types':['bin'], 'src_path':str(self.root / bridge.BRIDGE_EXAMPLE_SOURCE)},
+                     package_id='path+file:///devworks/crates/devworks-engine#0.1.0',
+                     features=['glimmer-proof'], profile={'test':False}, executable=str(executable))
+        stdout = self.root / 'cargo.jsonl'
+        stdout.write_text(json.dumps(record)+'\n')
+        binary = bridge.compiled_cuda_example(stdout, self.root, target)
+        self.assertEqual(binary['sha256'], bridge.digest(executable))
+        self.assertEqual(bridge.check_compiled_capture({'executable':binary}, {'CARGO_TARGET_DIR':str(target)}), str(executable))
+        for mutation in ({'target':dict(record['target'], src_path=str(self.root/'other.rs'))},
+                         {'target':dict(record['target'], kind=['bin'])}, {'profile':{'test':True}},
+                         {'features':[]}, {'executable':str(self.root/'foreign.exe')}):
+            stdout.write_text(json.dumps(dict(record, **mutation))+'\n')
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                bridge.compiled_cuda_example(stdout, self.root, target)
+        executable.write_bytes(pe+b'changed')
+        with self.assertRaisesRegex(ValueError, 'changed since'):
+            bridge.check_compiled_capture({'executable':binary}, {'CARGO_TARGET_DIR':str(target)})
 
     def test_raw_capture_and_logs_are_retained_only_on_the_receiver(self):
         document = dict(self.document, route='glimmer-bridge-mlx', source={'revision': '4'*40},
@@ -505,7 +563,10 @@ class BridgeAcceptanceTests(unittest.TestCase):
             return dict(command=['cargo', 'verify'], verdict=verdict, verdict_sha256='9'*64,
                         policy_sha256='1'*64, supervision={'pid':1, 'returncode':0, 'elapsed_seconds':1,
                                                           'peak_host_bytes':1, 'peak_gpu_bytes':None})
-        with patch.dict(os.environ, env, clear=True),                 patch.object(bridge.platform, 'system', return_value='Darwin'),                 patch.object(bridge.platform, 'machine', return_value='arm64'),                 patch.object(bridge.shutil, 'disk_usage', return_value=type('Disk', (), {'free':100*bridge.GIB})()),                 patch.object(bridge, 'verified_toolchain', return_value={'binaries':{'cargo':'cargo'}}),                 patch.object(bridge, 'check_source_disk'), patch.object(bridge, 'stage', return_value=self.root),                 patch.object(bridge, 'probe_mlx_memory', return_value=estimate), \
+        native_setup = {'prebuilt':'verified existing archive','binding':{'revision':bridge.REVIEWED_MLX_REVISION}}
+        def fake_setup(document, devworks, env, diagnostic):
+            return dict(env, PMETAL_MLX_PREBUILT_DIR='/verified/mlx', PMETAL_METALLIB_PATH='/verified/mlx/mlx.metallib'), native_setup
+        with patch.dict(os.environ, env, clear=True),                 patch.object(bridge.platform, 'system', return_value='Darwin'),                 patch.object(bridge.platform, 'machine', return_value='arm64'),                 patch.object(bridge.shutil, 'disk_usage', return_value=type('Disk', (), {'free':100*bridge.GIB})()),                 patch.object(bridge, 'verified_toolchain', return_value={'binaries':{'cargo':'cargo'}}),                 patch.object(bridge, 'check_source_disk'), patch.object(bridge, 'stage', return_value=self.root),                 patch.object(bridge, 'setup_mlx_native', side_effect=fake_setup), patch.object(bridge, 'probe_mlx_memory', return_value=estimate), \
                 patch.object(bridge, 'execution_claim', return_value=nullcontext({'post_execution_verified':True})),                 patch.object(bridge, 'run_guarded', side_effect=fake_capture),                 patch.object(bridge, 'validate_capture_supervision'),                 patch.object(bridge, 'validate_capture', side_effect=lambda output, *args: bridge.capture_inventory(output)),                 patch.object(bridge, 'verify_persisted_capture', side_effect=fake_verifier):
             bridge.execute(document, self.root)
         run_id = 'glimmer-bridge-mlx-987-1'
@@ -521,9 +582,75 @@ class BridgeAcceptanceTests(unittest.TestCase):
         self.assertTrue(retained.is_relative_to(target.parent/'campaigns'))
         self.assertEqual(public['capture_files'], bridge.capture_inventory(retained))
         self.assertEqual(public['admission_estimate'], estimate)
+        self.assertEqual(public['mlx_native_setup'], native_setup)
         self.assertIn('RAW_DISPOSABLE_ANSWER', (retained/'witnesses.json').read_text())
         self.assertIn('RAW_DRIVER_LOG', (retained.parent/'diagnostics'/'capture.stderr.log').read_text())
 
+
+    def test_cuda_execute_uses_direct_built_root_and_same_binary_metadata_verify(self):
+        profile = 'glimmer-bridge-cuda'
+        document = dict(self.document, route=profile, source={'revision':'4'*40},
+                        model=bridge.pinned_build(json.loads((bridge.ROOT / bridge.MANIFEST).read_bytes())),
+                        policy=bridge.POLICIES[profile], toolchain=bridge.TOOLCHAIN,
+                        load_policy=bridge.capture_load_policy(profile), cuda_build=bridge.cuda_build_plan(),
+                        model_manifest_sha256='a'*64, model_manifest_binding={})
+        completed = dict(scope='supervisor-owned-windows-job', root_pid=123, root_returncode=0,
+                         waited_returncode=0, job_member_pids=[], owned_pids=[])
+        claim = dict(post_execution_verified=True, device_uuid=bridge.GPU0, physical_index=0,
+                     lease_released=True, claim_deadline_monotonic=42.0)
+        from scripts.media_campaign_supervisor import OwnedCudaRunResult
+        result = OwnedCudaRunResult(pid=123, returncode=0, peak_host_bytes=1, peak_gpu_bytes=None,
+                                    host_free_at_launch=1, gpu_free_at_launch=1, elapsed_seconds=1,
+                                    samples=(), admission={'cudaDeviceUuid':bridge.GPU0}, owned_completion=completed)
+        adapter = dict(cuda_uuid=bridge.GPU0, luid='luid_0x11111111_0x22222222', node_mask=1,
+                       physical_node=0, counter=COUNTER)
+        wddm = dict(accepted=True, basis=bridge.WDDM_BASIS, root_pid=123, adapter=adapter,
+                    created_filetime=123456, positive_samples=2, sample_count=2, missing_active_polls=0,
+                    dedicated_peak_bytes=50, phase_closed=True, reason=None)
+        self.receipt.update(schema_version='devworks.glimmer_bridge.v1', backend='candle-llama',
+                            device={'backend':'candle-cuda','device':'cuda:0','compute_capability':[12,0], 'source':'cuda-current-context','observations':6},
+                            trainable_tokens=2, attempts=['a','b'], targets=list(range(8)), flat_reward=False,
+                            load_policy=document['load_policy'], settled_prefix_cache_bytes=bridge.GIB, stream_observation=None)
+        self.put('receipt.json', self.receipt)
+        target = self.root / 'dev-host' / 'build'
+        target.mkdir(parents=True)
+        temporary = self.root / 'runner-temp'
+        temporary.mkdir()
+        env = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_ACTIONS='true', MODEL_PROOF_RUNNER_ENVIRONMENT='self-hosted',
+                   GITHUB_RUN_ID='987', GITHUB_RUN_ATTEMPT='1', RUNNER_TEMP=str(temporary),
+                   DEV_HOST_ROOT=str(target.parent), CARGO_TARGET_DIR=str(target))
+        executable = str(target/'release/examples/glimmer_bridge.exe')
+        compiled = dict(executable=dict(path=executable, sha256='d'*64, size=123, target='glimmer_bridge', machine='x86_64-pc-windows-msvc'),
+                        process={'pid':1, 'returncode':0, 'elapsed_seconds':1, 'peak_host_bytes':1, 'peak_gpu_bytes':None}, policy_sha256='1'*64)
+        from unittest.mock import Mock
+        probe = Mock()
+        probe.summary.return_value = wddm
+        probe.dedicated.record = {'samples':[[1,20],[2,50]], 'raw':'LOCAL ONLY'}
+        def fake_capture(command, *, stdout_path, stderr_path, **kwargs):
+            self.assertEqual(command[:2], [executable,'capture'])
+            self.assertIs(kwargs['probe'], probe)
+            self.assertIs(kwargs['on_spawn'], probe.bind_root)
+            self.assertTrue(kwargs['require_gpu_sample'])
+            self.assertTrue(kwargs['retain_owned_completion'])
+            self.assertEqual(kwargs['policy'].child_gpu_cap_bytes, 80*bridge.GIB)
+            self.assertEqual(kwargs['policy'].gpu_free_reserve_bytes, 6*bridge.GIB)
+            self.assertEqual(kwargs['policy'].host_free_reserve_bytes, 8*bridge.GIB)
+            shutil.copytree(self.output, Path(command[-2]))
+            return result
+        def fake_verifier(output, files, document, run_id, cargo, devworks, env, diagnostic, built):
+            self.assertEqual(built, compiled)
+            return dict(command=[executable,'verify'], verdict=self.verdict(files), verdict_sha256='9'*64,
+                        policy_sha256='1'*64, supervision={'pid':1, 'returncode':0, 'elapsed_seconds':1,
+                                                          'peak_host_bytes':1, 'peak_gpu_bytes':None})
+        with patch.dict(os.environ, env, clear=True), patch.object(bridge.platform, 'system', return_value='Windows'),                 patch.object(bridge.platform, 'machine', return_value='AMD64'),                 patch.object(bridge.shutil, 'disk_usage', return_value=type('Disk', (), {'free':100*bridge.GIB})()),                 patch.object(bridge, 'verified_toolchain', return_value={'binaries':{'cargo':'cargo'}}),                 patch.object(bridge, 'check_source_disk'), patch.object(bridge, 'stage', return_value=self.root),                 patch.object(bridge, 'selected_adapter', return_value=adapter),                 patch.object(bridge, 'build_cuda_capture', return_value=compiled),                 patch.object(bridge, 'check_compiled_capture', return_value=executable),                 patch.object(bridge, 'BridgeCudaProbe', return_value=probe),                 patch.object(bridge, 'execution_claim', return_value=nullcontext(claim)),                 patch.object(bridge, 'run_guarded', side_effect=fake_capture),                 patch.object(bridge, 'validate_admission'),                 patch.object(bridge, 'validate_capture', side_effect=lambda output, *args: bridge.capture_inventory(output)),                 patch.object(bridge, 'verify_persisted_capture', side_effect=fake_verifier):
+            bridge.execute(document,self.root)
+        public = json.loads((temporary/'glimmer-bridge-cuda-987-1'/'verification.json').read_text())
+        self.assertEqual(public['cuda_attribution'], wddm)
+        self.assertIsNone(public['supervision']['peak_gpu_bytes'])
+        self.assertEqual(public['standalone_cuda_build']['executable']['sha256'], 'd'*64)
+        self.assertNotIn('path',public['standalone_cuda_build']['executable'])
+        self.assertNotIn('LOCAL ONLY',json.dumps(public))
+        self.assertNotIn('samples',public['cuda_attribution'])
 
     def mlx_document(self):
         profile = 'glimmer-bridge-mlx'
@@ -583,6 +710,27 @@ class BridgeAcceptanceTests(unittest.TestCase):
         bridge.validate_load_observation(resident, resident, cuda)
         with self.assertRaises(ValueError):
             bridge.validate_load_observation(dict(resident, stream_observation=stream), resident, cuda)
+
+    def test_mlx_setup_reuses_exact_reviewed_archive_helper_and_env(self):
+        from scripts.release import glimmer_q8
+        document = self.mlx_document()
+        binding = dict(revision=bridge.REVIEWED_MLX_REVISION, deployment_target='26.2', build_type='Release',
+                       inference_lock_sha256='a'*64, devworks_lock_sha256='b'*64)
+        document['mlx_native'] = binding
+        def helper(env, out):
+            (out/'mlx-native.json').write_text(json.dumps({'prebuilt':'verified existing archive',
+                'deployment_target':'26.2','build_type':'Release','sha256':glimmer_q8.MLX_FILES}))
+            return dict(env, PMETAL_MLX_PREBUILT_DIR='/verified', PMETAL_METALLIB_PATH='/verified/mlx.metallib')
+        with patch.object(bridge, 'mlx_native_binding', return_value=binding), patch.object(glimmer_q8, 'mlx_environment', side_effect=helper) as called:
+            native, summary = bridge.setup_mlx_native(document, self.root, {}, self.diagnostic)
+        called.assert_called_once()
+        self.assertEqual(native['PMETAL_MLX_PREBUILT_DIR'], '/verified')
+        self.assertEqual(summary['verified_archive_hashes'], glimmer_q8.MLX_FILES)
+        with patch.object(bridge, 'mlx_native_binding', return_value=dict(binding, revision='z'*40)), patch.object(glimmer_q8, 'mlx_environment') as called:
+            with self.assertRaises(ValueError):
+                bridge.setup_mlx_native(document, self.root, {}, self.diagnostic)
+        called.assert_not_called()
+
 
     def test_mlx_supervision_requires_the_same_admitted_estimate(self):
         document = self.mlx_document()
