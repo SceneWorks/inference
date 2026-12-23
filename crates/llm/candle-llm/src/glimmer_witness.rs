@@ -25,6 +25,8 @@ pub(crate) struct Capture {
     pub decision_rows: Vec<serde_json::Value>,
     layer: Option<(usize, bool)>,
     pub draft: bool,
+    pub draft_same_input: bool,
+    draft_phase: Option<&'static str>,
     pub peft: bool,
 }
 
@@ -54,6 +56,39 @@ pub(crate) fn update(f: impl FnOnce(&mut Capture)) {
 
 pub(crate) fn layer(i: usize, context: bool) {
     update(|c| c.layer = Some((i, context)));
+}
+
+pub(crate) fn draft_phase(phase: &'static str) {
+    update(|capture| capture.draft_phase = Some(phase));
+}
+
+pub(crate) fn draft_same_input_active() -> bool {
+    ACTIVE.with_borrow(|slot| {
+        slot.as_ref().is_some_and(|capture| {
+            capture.draft_same_input && matches!(capture.layer, Some((0 | 1, false)))
+        })
+    })
+}
+
+/// The guarded same-input diagnostic captures only the two short synthetic
+/// block layers. The tensors are widened to f32le by the existing proof writer
+/// in job-local scratch; no learned weights or arbitrary prompts are emitted.
+pub(crate) fn draft_operand(key: &str, tensor: &Tensor) {
+    update(|capture| {
+        let Some((layer, false)) = capture.layer else {
+            return;
+        };
+        if !capture.draft_same_input || layer > 1 {
+            return;
+        }
+        let phase = capture.draft_phase.expect("draft diagnostic sublayer");
+        assert_eq!(tensor.dtype(), candle_core::DType::BF16);
+        let rows = tensor.dim(1).unwrap();
+        assert_eq!(rows, if key.starts_with("context_") { 11 } else { 16 });
+        let name = format!("same_layer{layer}_{phase}_{key}");
+        let tensor = tensor.reshape((rows, ())).unwrap();
+        assert!(capture.rows.insert(name, tensor).is_none());
+    });
 }
 
 pub(crate) fn record(key: &str, t: &Tensor) {

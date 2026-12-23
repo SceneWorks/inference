@@ -28,6 +28,7 @@ from scripts.ci import glimmer_draft_reference as draft_ctrl, glimmer_draft_refe
 from scripts.ci import glimmer_draft_reference_formats as draft_fmt
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_mlx_image as image
 from scripts.ci import glimmer_nvfp4_draft_body as draft_body
+from scripts.ci import glimmer_nvfp4_draft_same_input as draft_same
 from scripts.ci import glimmer_nvfp4_draft_components as components
 from scripts.ci import glimmer_nvfp4_draft_parity as parity
 from scripts.ci import glimmer_quant_native as quant_native, glimmer_quant_reference as quant_ctrl
@@ -121,7 +122,7 @@ def policy_for(kind, request):
     if components.route(kind,request) is not None:
         key=f'glimmer-quant-native-gpu{components.card(request)}-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
-    if draft_body.route(kind,request) is not None:
+    if draft_body.route(kind,request) is not None or draft_same.route(kind,request) is not None:
         key='glimmer-quant-native-gpu1-v1'
         return quant_native.POLICIES[key],quant_native.runner_for(dict(request,policy=key))
     if value == softmax.ADAPTER:
@@ -297,6 +298,10 @@ def plan(kind,request,source,*,replay=False):
     if body_case is not None:
         bound[draft_body.FIELD]=body_case
         common.extend(draft_body.SOURCES)
+    same_case=draft_same.route(kind,request)
+    if same_case is not None:
+        bound[draft_same.FIELD]=same_case
+        common.extend(draft_same.SOURCES)
     if request['policy']==softmax.ADAPTER:
         common.extend(softmax.SOURCES)
     files={name:digest(ROOT/name) for name in common}
@@ -983,6 +988,8 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         raise ValueError('NVFP4 draft component diagnostics cannot qualify a native proof')
     if draft_body.FIELD in document:
         raise ValueError('NVFP4 draft body diagnostics cannot qualify a native proof')
+    if draft_same.FIELD in document:
+        raise ValueError('NVFP4 draft same-input diagnostics cannot qualify a native proof')
     value=quant_art.read_json(output/'native.json')
     expected=dict(schema=selection(kind)+'-child-v1',request=document['request'],source=document['source'],model=document['model'],
                   proof=document['proof'],plan_sha256=plan_sha,bindings=bindings)
@@ -1118,14 +1125,16 @@ def execute(kind,document):
     out=native.owned_output(root/f'{prefix}-{run}-{attempt}',root)
     image_only=request['policy']==image.POLICY
     body_only=draft_body.FIELD in document
-    child=(work if image_only or body_only else out)/'rows';child.mkdir()
+    same_only=draft_same.FIELD in document
+    child=(work if image_only or body_only or same_only else out)/'rows';child.mkdir()
     diagnostic=root/f'{prefix}-diagnostic-{run}-{attempt}'/'unaccepted.json'
-    diagnostics={}
+    diagnostics={'same_input_scratch_retained':True} if same_only else {}
     try:
         prior=parity.check_prior(request) if parity.FIELD in document else None
         previous=components.authenticate_prior(request) if components.FIELD in document else None
         if body_only:
             draft_body.authenticate_prior()
+        same_prior=draft_same.authenticate_prior(request) if same_only else None
         roots,bindings=get_references(document,work,source)
         model=snapshots.stage(document['staged_model'])
         draft=quant_ctrl.stage(document['draft']) if document['draft'] else None
@@ -1171,6 +1180,8 @@ def execute(kind,document):
         argv=[compiled['executable'],proof['fqn'],'--exact','--ignored','--nocapture','--test-threads=1']
         supervision=guarded(argv,backend,load_policy(work/'policy.json'),work,env,label='body')
         quant_native.verify_supervision(document,supervision,argv)
+        if same_only:
+            diagnostics['same_input_scratch_retained']=False
         quant_native.copy_native_logs(work,out,policy)
         text=(out/'body.stdout.log').read_text(encoding='utf-8')+'\n'+(out/'body.stderr.log').read_text(encoding='utf-8')
         execution=native.verify_execution(proof,text)
@@ -1190,6 +1201,12 @@ def execute(kind,document):
                             compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,build_preparation=preparation,
                             discovery=discovery,discovery_argv=discovery_argv,supervision=supervision,body_argv=argv,
                             execution=execution,input_assessment=inputs)
+            return
+        if same_prior is not None:
+            draft_same.seal(out,work,child,document,roots,run,attempt,bindings=bindings,plan_sha=plan_sha,paths=paths,prior=same_prior,
+                            diagnostics=diagnostics,compiled=compiled,executable_sha256=executable_sha,toolchain=toolchain,
+                            build_preparation=preparation,discovery=discovery,discovery_argv=discovery_argv,
+                            supervision=supervision,body_argv=argv,execution=execution,input_assessment=inputs)
             return
         if body_only:
             draft_body.seal(out,child,document,roots,run,attempt,bindings=bindings,plan_sha=plan_sha,draft_snapshot=draft,
@@ -1230,9 +1247,23 @@ def execute(kind,document):
         print(json.dumps(dict(accepted=True,source=source,profile=prefix,run_id=run,run_attempt=attempt,backend=backend,build=request['build'],mode=request['mode'])))
     except Exception as error:
         (out/'receipt.json').unlink(missing_ok=True)
+        if same_only and not diagnostics['same_input_scratch_retained'] and child.exists():
+            try:
+                shutil.rmtree(child)
+            except OSError:
+                diagnostics['same_input_scratch_retained']=True
+                error.add_note('Owned same-input scratch cleanup failed')
+        if same_only and diagnostics['same_input_scratch_retained']:
+            error.add_note('Owned same-input scratch retained: native or teacher release/cleanup not verified')
         diagnostic.parent.mkdir(parents=True,exist_ok=True)
         if isinstance(error,SupervisionError):
             write_unaccepted_record(diagnostic,kind=prefix,coordinate=f'{source}/{run}/{attempt}',error=error)
+            if same_only:
+                try:
+                    write(diagnostic.parent/'same-input-scratch-retention.json',dict(accepted=False,source_sha=source,run_id=run,run_attempt=attempt,
+                          retained=diagnostics['same_input_scratch_retained'],raw_bytes_cap=draft_same.RAW_BYTES))
+                except OSError:
+                    error.add_note('Unable to record same-input scratch retention metadata')
         else:
             write(diagnostic,dict(accepted=False,kind=prefix,source_sha=source,run_id=run,run_attempt=attempt,failure=type(error).__name__,**diagnostics))
         quant_native.copy_diagnostics(work,out,diagnostic.parent,policy)
@@ -1265,6 +1296,8 @@ def verify_directory(kind,out,document,roots,run,attempt):
         raise ValueError('NVFP4 draft component diagnostics cannot qualify a native proof')
     if draft_body.FIELD in document:
         raise ValueError('NVFP4 draft body diagnostics cannot qualify a native proof')
+    if draft_same.FIELD in document:
+        raise ValueError('NVFP4 draft same-input diagnostics cannot qualify a native proof')
     receipt=quant_art.read_json(out/'receipt.json')
     files=proof_files(out)
     names=expected_names(document,quant_art.read_json(out/'rows/native.json'))
@@ -1339,6 +1372,8 @@ def fetch_verified_receipt(kind,coordinate,out):
             raise ValueError('NVFP4 draft component diagnostic cannot be replayed as a qualification')
         if draft_body.FIELD in document:
             raise ValueError('NVFP4 draft body diagnostic cannot be replayed as a qualification')
+        if draft_same.FIELD in document:
+            raise ValueError('NVFP4 draft same-input diagnostic cannot be replayed as a qualification')
         if kind!=actual_kind and (document['draft'] is None or document['adapter'] is None):
             raise ValueError('standalone native proof cannot substitute for the other profile')
         if sealed_plan!=document:
