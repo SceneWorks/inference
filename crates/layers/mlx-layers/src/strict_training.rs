@@ -12,6 +12,9 @@ use mlx_rs::{
 use mlx_sys::{mlx_array, mlx_closure, mlx_closure_custom, mlx_vector_array};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+#[cfg(feature = "model-inference-proof")]
+pub mod diagnostic_rms;
+
 struct Vector(mlx_vector_array);
 struct Closure(mlx_closure);
 struct Adjoint(mlx_closure_custom);
@@ -88,11 +91,11 @@ type Backward = unsafe extern "C" fn(
     mlx_vector_array,
 ) -> i32;
 
-fn apply<const N: usize>(
+fn apply_many<const N: usize, const O: usize>(
     inputs: [&Array; N],
     forward: Forward,
     backward: Backward,
-) -> Result<Array> {
+) -> Result<[Array; O]> {
     let handles = inputs.map(Array::as_ptr);
     // SAFETY: all source handles are live; the C constructors copy them. The
     // callback function pointers are static and do not capture Rust references.
@@ -121,7 +124,15 @@ fn apply<const N: usize>(
     {
         return Err(failure());
     }
-    let [only] = read::<1>(result.0)?;
+    read::<O>(result.0)
+}
+
+fn apply<const N: usize>(
+    inputs: [&Array; N],
+    forward: Forward,
+    backward: Backward,
+) -> Result<Array> {
+    let [only] = apply_many(inputs, forward, backward)?;
     Ok(only)
 }
 

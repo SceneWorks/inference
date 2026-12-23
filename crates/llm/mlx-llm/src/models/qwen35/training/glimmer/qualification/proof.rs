@@ -295,6 +295,30 @@ fn numerical(inputs: &shared::Inputs) -> ProofResult<()> {
     Ok(())
 }
 
+fn rms_diagnostic(mut inputs: shared::Inputs) {
+    use mlx_layers::strict_training::diagnostic_rms;
+    let root = inputs.out.clone();
+    let mut controls = Vec::new();
+    for (name, saved) in [("vector", false), ("saved", true)] {
+        inputs.out = root.join(name);
+        fs::create_dir(&inputs.out).unwrap();
+        let (counts, changed) =
+            diagnostic_rms::measure(saved, || numerical(&inputs).unwrap()).unwrap();
+        // No previous weights, activations, audit graphs or allocator pool may
+        // remain live at the next pass. Use the proof's existing release gate.
+        release(inputs.available_bytes);
+        controls.push(counts);
+        if !changed {
+            break;
+        }
+    }
+    fs::write(
+        root.join("controls.json"),
+        serde_json::to_vec(&controls).unwrap(),
+    )
+    .unwrap();
+}
+
 fn check_committed(
     job: &NativeTrainingJobSpec,
     peft: &PeftExportReceipt,
@@ -766,13 +790,21 @@ fn native_glimmer_training() {
         });
     }
     mlx_rs::memory::reset_peak_memory();
+    let available = inputs.available_bytes;
+    let rms_experiment = serde_json::from_str::<serde_json::Value>(
+        &std::env::var("GLIMMER_TRAINING_CONTEXT").unwrap(),
+    )
+    .unwrap()["rms_diagnostic"]
+        .as_bool()
+        == Some(true);
     match inputs.mode.as_str() {
+        "numerical" if rms_experiment => rms_diagnostic(inputs),
         "numerical" => numerical(&inputs).unwrap(),
         "supervised" => supervised_training(&inputs).unwrap(),
         "grpo" => fresh_training(&inputs),
         _ => panic!("unknown MLX training proof mode"),
     }
-    release(inputs.available_bytes);
+    release(available);
     crate::model_inference_device::record_model_inference_device();
     println!("\nMODEL_INFERENCE_BODY_COMPLETED models::qwen35::training::glimmer::qualification::proof::native_glimmer_training");
 }

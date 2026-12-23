@@ -93,7 +93,7 @@ def exact_request(request, source):
     policy = request['policy']
     if policy not in POLICIES or request['backend'] != ('mlx' if policy.startswith('mlx-') else 'candle-cuda'):
         raise ValueError('wrong native device policy')
-    if policy in BOUNDED_MLX and request['mode'] not in ('numerical', 'supervised'):
+    if policy in BOUNDED_MLX and request['mode'] not in ('numerical', 'supervised', rms.MODE):
         raise ValueError('bounded MLX training requires the fixed numerical or supervised case')
     if policy in STAGED_GRPO and request['mode'] != 'grpo':
         raise ValueError('staged GRPO requires live MLX draws')
@@ -108,8 +108,8 @@ def exact_request(request, source):
         raise ValueError('exact supervised reference artifact binding required')
     bridge.exact_sha(ref['source_sha'])
     bridge.exact_sha(ref['artifact_sha256'], 64)
-    if request['mode'] == rms.MODE and (policy != 'gpu1' or ref != rms.REFERENCE):
-        raise ValueError('RMS control requires the original GPU1 and training oracle')
+    if request['mode'] == rms.MODE and (policy != rms.POLICIES[request['backend']] or ref != rms.REFERENCE):
+        raise ValueError('RMS control requires the exact registered device policy and training oracle')
     return POLICIES[policy]
 
 
@@ -235,7 +235,7 @@ def plan_for_source(request, identity, *, replay_consumer=None):
              'scripts/ci/model-input-readers.json', 'scripts/ci/model_proof_inputs.py',
              'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml']
     if request['mode'] == rms.MODE:
-        paths.extend(rms.SOURCES)
+        paths.extend(rms.SOURCES[request['backend']])
     runner = guard.RUNNERS[request['backend']]
     if (BOUNDED_MLX | STAGED_GRPO).get(request['policy'], request['policy']) == 'mlx-nax-cv-validation':
         runner = [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
@@ -248,6 +248,8 @@ def plan_for_source(request, identity, *, replay_consumer=None):
         paths.extend(('release/glimmer-evidence.json', 'scripts/release/glimmer_qualification.py'))
     if request['policy'] in BOUNDED_MLX:
         extra['mlx_512_estimate'] = mlx_512_estimate(staged, policy)
+        if request['mode'] == rms.MODE:
+            extra['mlx_rms_estimate'] = rms.mlx_estimate(extra['mlx_512_estimate'], policy)
     if request['policy'] in BOUNDED_MLX or request['policy'] in STAGED_GRPO:
         paths.extend('crates/llm/mlx-llm/src/' + name for name in (
             'models/qwen35/training/glimmer.rs', 'load_memory.rs',
@@ -462,7 +464,7 @@ def child_result(doc, out, context, reference, expected):
     request = doc['request']
     mode = request['mode']
     if mode == rms.MODE:
-        return rms.result(out, context, reference, expected, matrix_failures)
+        return rms.result(out, context, reference, expected, matrix_failures, request['backend'])
     coordinate = request['training_reference']
     child = bridge.load_artifact(out / 'receipt.json')
     details = child['details']
