@@ -720,9 +720,16 @@ impl ContiguousKvCache {
     /// `len` would hold, as the prefix cache's boundary snapshot taken after a prefill that ran
     /// past it (sc-24446). Positions past `len` in the copy are padding no attention reads (the
     /// next update writes from `len`). Never shares a buffer with `self`. A layer holding fewer
-    /// than `len` positions is an error.
+    /// than `len` positions is an error. A windowed cache instead returns a
+    /// copy-on-write snapshot at the exact current position; eviction makes
+    /// an earlier snapshot impossible to reconstruct in general.
     pub fn prefix(&self, len: i32) -> Result<Self> {
         if self.windowed() {
+            if len != self.offset() || self.speculative {
+                return Err(crate::Error::Msg(
+                    "windowed KV needs a committed, exact-position snapshot".into(),
+                ));
+            }
             let mut snapshot = self.clone();
             snapshot.events = None;
             snapshot.truncate(len)?;
@@ -795,7 +802,13 @@ impl ContiguousKvCache {
     /// seeded/rolled-back tail) to the live length and append whole zero blocks. This is the one
     /// place a layer's buffer changes size.
     fn grow(&self, slot: &mut LayerSlot, n: i32) -> Result<()> {
-        let extra = self.blocks_for(n);
+        // A checkpoint split can leave a partially full global block. Keep
+        // its physical end on the same absolute block grid used at admission.
+        let extra = if self.windowed() {
+            self.blocks_for(slot.offset + n) - slot.offset
+        } else {
+            self.blocks_for(n)
+        };
         let (live_k, live_v) = if slot.offset == slot.capacity() {
             (slot.keys.clone(), slot.values.clone())
         } else {
@@ -1141,7 +1154,9 @@ mod tests {
                 assert_eq!(host(&global), range(0, b));
                 assert_eq!(cache.offset(), b);
             };
-            append(&mut cache, 0, 2048);
+            append(&mut cache, 0, 7);
+            append(&mut cache, 7, 2048);
+            assert_eq!(cache.layers[1].as_ref().unwrap().capacity(), 2048);
             append(&mut cache, 2048, 2053);
             assert_eq!(cache.layers[0].as_ref().unwrap().capacity(), 2048);
             assert_eq!(host(&cache.peek(0).unwrap().unwrap().0), range(5, 2053));

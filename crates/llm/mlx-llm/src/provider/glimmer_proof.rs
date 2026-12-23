@@ -282,6 +282,10 @@ fn serving(provider: &LlamaProvider, reference: &Reference) {
     for (i, result) in results.into_iter().enumerate() {
         let out = result.unwrap();
         check_stream(&out, &events[i]);
+        let report = out.decode.as_ref().unwrap();
+        assert_eq!(report.path, "continuous");
+        assert_eq!(report.kv_cache, "growing");
+        assert!(report.prefill_forwards > 0);
         assert!(!out.text.trim().is_empty());
         if i == 2 {
             assert_eq!(

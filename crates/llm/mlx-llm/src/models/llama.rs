@@ -1046,7 +1046,11 @@ impl CausalLm {
             embed_scale: gemma.then(|| (cfg.hidden_size as f32).sqrt()),
             final_softcap: cfg.final_logit_softcap,
             compute_dtype,
-            rope_dtype: compute_dtype,
+            rope_dtype: if cfg.architecture == Architecture::Glimmer {
+                Dtype::Float32
+            } else {
+                compute_dtype
+            },
             upcast_projections,
             training_frequency_storage: None,
             cfg,
@@ -4468,8 +4472,15 @@ impl LlamaAttention {
     }
 
     fn rotate(&self, x: &Array, cos: &Array, sin: &Array) -> Result<Array> {
-        if self.glimmer_gate.is_some() && self.sliding_window.is_none() {
-            return Ok(x.transpose_axes(&[0, 2, 1, 3])?);
+        if self.glimmer_gate.is_some() {
+            // Full attention is NoPE. A local layer rotates in FP32 then
+            // rounds once, before its keys enter the BF16 cache.
+            let rotated = if self.sliding_window.is_some() {
+                apply_rope(x, cos, sin, false)?.as_dtype(x.dtype())?
+            } else {
+                x.clone()
+            };
+            return Ok(rotated.transpose_axes(&[0, 2, 1, 3])?);
         }
         Ok(apply_rope(x, cos, sin, self.rope_interleaved)?.transpose_axes(&[0, 2, 1, 3])?)
     }

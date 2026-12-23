@@ -5279,6 +5279,7 @@ impl LlamaProvider {
             ))
         };
         let kv_label = match &self.model {
+            Decoder::Causal(_) if self.glimmer.is_some() => "growing",
             Decoder::Causal(_) => "paged",
             Decoder::Qwen35(_) => "growing",
         };
@@ -6372,25 +6373,32 @@ impl LlamaProvider {
             reply.usage = usage;
             reply.kv_cache = kv_cache;
             reply.finish_reason = Some(finish);
+            let prefill_forwards = if self.glimmer.is_some() {
+                crate::models::qwen35::qwen4::prefill_pieces(prompt_len as i32).count() as u64
+            } else {
+                u64::from(s.multimodal)
+            };
             let decode_report = self.continuous_decode_report(
                 &reqs[s.orig_index],
                 ContinuousReportSpec {
                     constrained: reqs[s.orig_index].constraint.is_some(),
                     prompt_len,
                     generated_tokens: out.tokens.len(),
-                    target_forwards: if s.multimodal {
+                    target_forwards: if self.glimmer.is_some() {
+                        prefill_forwards + out.tokens.len().saturating_sub(1) as u64
+                    } else if s.multimodal {
                         1 + out.tokens.len() as u64
                     } else {
                         0
                     },
-                    prefill_forwards: u64::from(s.multimodal),
+                    prefill_forwards,
                     multimodal: s.multimodal,
                     fused_path: fused_path.clone(),
                     proposer: ProposerKind::None,
                     draft_tokens: None,
                     proposed_tokens: 0,
                     accepted_tokens: 0,
-                    verify_steps: if s.multimodal {
+                    verify_steps: if self.glimmer.is_none() && s.multimodal {
                         out.tokens.len() as u64
                     } else {
                         0
