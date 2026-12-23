@@ -194,13 +194,21 @@ def plan_prepare(tag: str, base: str, *, fetch: bool = True) -> list[Step]:
     return steps
 
 
-def plan_release(tag: str, *, offline: bool = False) -> list[Step]:
+def glimmer_gate(revision: str) -> Command:
+    return Command("replay Glimmer native evidence for the exact release revision", [
+        sys.executable, "-I", str(ROOT / "scripts/release/glimmer_qualification.py"),
+        "--expected-sha", revision,
+    ])
+
+
+def plan_release(tag: str, *, offline: bool = False, glimmer: bool = False) -> list[Step]:
     build = [sys.executable, str(BUILD_RELEASE), "--tag", tag]
     verify = [sys.executable, str(VERIFY_RELEASE), "dist/release"]
     if offline:
         build.append("--offline")
         verify.append("--offline")
     return [
+        *([glimmer_gate(_git("rev-parse", "HEAD"))] if glimmer else []),
         Command(f"build release bundle for {tag}", build),
         Command("verify release bundle", verify),
         Command(f"create annotated tag {tag}", ["git", "tag", "-a", tag, "-m", f"Runtime release {tag}"]),
@@ -208,7 +216,7 @@ def plan_release(tag: str, *, offline: bool = False) -> list[Step]:
     ]
 
 
-def plan_promote(rc_tag: str, final_tag: str, revision: str, *, offline: bool = False) -> list[Step]:
+def plan_promote(rc_tag: str, final_tag: str, revision: str, *, offline: bool = False, glimmer: bool = False) -> list[Step]:
     # Rebuild the final bundle from the candidate's EXACT revision (source unchanged), then create
     # and push the final tag at that same revision. Build first so a build failure never leaves a
     # dangling local tag.
@@ -218,6 +226,7 @@ def plan_promote(rc_tag: str, final_tag: str, revision: str, *, offline: bool = 
         build.append("--offline")
         verify.append("--offline")
     return [
+        *([glimmer_gate(revision)] if glimmer else []),
         Command(f"build release bundle for {final_tag} from {rc_tag} ({revision})", build),
         Command("verify release bundle", verify),
         Command(f"create final tag {final_tag} at {rc_tag}'s revision",
@@ -326,7 +335,7 @@ def run_release(args: argparse.Namespace) -> int:
         if working_tree_dirty():
             print("cut_release: working tree is dirty; release must be cut from a clean revision.", file=sys.stderr)
             return 1
-    return execute(plan_release(tag, offline=args.offline), dry_run=args.dry_run)
+    return execute(plan_release(tag, offline=args.offline, glimmer=args.glimmer), dry_run=args.dry_run)
 
 
 def print_gate_checklist(rc_tag: str) -> None:
@@ -369,7 +378,7 @@ def run_promote(args: argparse.Namespace) -> int:
         if working_tree_dirty():
             print("cut_release: working tree is dirty; promote from a clean checkout.", file=sys.stderr)
             return 1
-    plan = plan_promote(rc_tag, final_tag, revision or f"<{rc_tag} revision>", offline=args.offline)
+    plan = plan_promote(rc_tag, final_tag, revision or f"<{rc_tag} revision>", offline=args.offline, glimmer=args.glimmer)
     return execute(plan, dry_run=args.dry_run)
 
 
@@ -386,12 +395,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="acknowledge the release gates passed on the rc (required by --promote)")
     parser.add_argument("--base", default=DEFAULT_BASE, help=f"PR base branch (default: {DEFAULT_BASE})")
     parser.add_argument("--no-fetch", action="store_true", help="skip fetching tags/base first (local may be stale)")
+    parser.add_argument("--glimmer", action="store_true", help="require authenticated Glimmer evidence before tagging")
     parser.add_argument("--offline", action="store_true", help="pass --offline to the release build/verify")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--respin", action="store_true", help="prepare: re-spin the in-flight candidate (rc+1)")
     group.add_argument("--new-patch", action="store_true", help="prepare: start a new patch even if the top rc isn't final")
     args = parser.parse_args(argv)
 
+    if args.glimmer and (args.offline or not (args.release or args.promote)):
+        parser.error("--glimmer requires online --release or --promote")
     if args.promote:
         return run_promote(args)
     return run_release(args) if args.release else run_prepare(args)

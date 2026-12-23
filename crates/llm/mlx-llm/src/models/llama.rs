@@ -1484,6 +1484,63 @@ impl CausalLm {
         self.cfg.quantization.or(self.load_quant)
     }
 
+    /// The generic source census omits Glimmer affine and fractional matrices.
+    /// Inspect the resident decoder operands (including adapted bases) without
+    /// materializing a tensor or counting transient staged layers.
+    pub(crate) fn glimmer_projection_report(&self) -> Option<core_llm::ProjectionReport> {
+        use mlx_layers::{adapters::LinearBase, NativeProjection};
+        let Stack::Resident(layers) = &self.stack else {
+            return None;
+        };
+        self.glimmer_plan.as_ref()?;
+        let mut report = core_llm::ProjectionReport::default();
+        let mut valid = true;
+        let mut count = |projection: &Projection| {
+            let affine = |w: &Array, scales: &Array, biases: &Array| {
+                (
+                    "mlx_q8",
+                    w.size() as u64 * 4,
+                    w.nbytes() + scales.nbytes() + biases.nbytes(),
+                )
+            };
+            let int4 = |p: &mlx_layers::glimmer_int4::Packed| {
+                let [rows, cols] = p.shape();
+                (p.format_id(), rows as u64 * cols as u64, p.nbytes())
+            };
+            let entry =
+                match projection {
+                    Projection::Quantized(q) if q.bits == 8 && q.group_size == 64 => {
+                        Some(affine(&q.weight, &q.scales, &q.biases))
+                    }
+                    Projection::Native(NativeProjection::GlimmerInt4(p)) => Some(int4(p)),
+                    Projection::Adapted(a) => match &a.base {
+                        LinearBase::GlimmerInt4(p) => Some(int4(p)),
+                        LinearBase::Quantized(q) if q.bits == 8 && q.group_size == 64 => Some(
+                            affine(&q.inner.weight.value, &q.scales.value, &q.biases.value),
+                        ),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+            if let Some((kind, params, bytes)) = entry {
+                if report.count == 0 {
+                    report.kind = kind.into();
+                }
+                valid &= report.kind == kind;
+                report.count += 1;
+                report.params += params;
+                report.resident_bytes += bytes as u64;
+            } else {
+                valid = false;
+            }
+        };
+        for layer in layers {
+            layer.for_each_projection(&mut count);
+        }
+        count(self.lm_head.as_ref()?);
+        valid.then_some(report)
+    }
+
     pub(crate) fn glimmer_int4(&self) -> bool {
         self.glimmer_plan
             .as_ref()

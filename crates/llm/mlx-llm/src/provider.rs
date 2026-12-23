@@ -4865,7 +4865,20 @@ impl TextLlm for LlamaProvider {
     }
 
     fn load_report(&self) -> Option<core_llm::LoadReport> {
-        Some(self.load_report.clone())
+        let mut report = self.load_report.clone();
+        if let (Some(_), Decoder::Causal(model)) = (&self.glimmer, &self.model) {
+            report.projections.extend(model.glimmer_projection_report());
+        }
+        Some(report)
+    }
+
+    fn glimmer_load(
+        &self,
+    ) -> Option<(
+        &core_llm::adapter::glimmer::Base,
+        core_llm::glimmer::source::Mode,
+    )> {
+        Some((self.glimmer_base()?, self.glimmer_mode()?))
     }
 
     fn adapter_identity(&self) -> Option<&core_llm::adapter::AdapterIdentity> {
