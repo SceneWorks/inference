@@ -20,6 +20,9 @@
 //! preallocation a layer's buffer changes size once per [`KV_BLOCK_TOKENS`] tokens and the
 //! in-between steps update it in place, so the freed-buffer set stays bounded.
 
+mod glimmer_int4;
+pub use glimmer_int4::GlimmerPackedKv;
+
 use mlx_rs::ops::indexing::{TryIndexMutOp, TryIndexOp};
 use mlx_rs::ops::{concatenate_axis, multiply, zeros_dtype};
 use mlx_rs::Array;
@@ -386,6 +389,7 @@ fn materialize(a: &Array) -> Result<Array> {
 pub struct ContiguousKvCache {
     layers: Vec<Option<LayerSlot>>,
     windows: Option<Vec<Option<i32>>>,
+    glimmer_int4: bool,
     speculative: bool,
     /// Growth granularity along the sequence axis.
     block: i32,
@@ -409,6 +413,7 @@ impl ContiguousKvCache {
             layers: (0..num_layers).map(|_| None).collect(),
             events: None,
             windows: None,
+            glimmer_int4: false,
             speculative: false,
             block,
         }
@@ -488,6 +493,7 @@ impl ContiguousKvCache {
     /// or `None` if the layer is empty. The views share the layer's block buffer: hold them only
     /// for the current step, or the next in-place update has to copy the block instead of
     /// donating it.
+    /// For Glimmer INT4 global layers these are raw (codes, metadata).
     pub fn peek(&self, layer: usize) -> Result<Option<(Array, Array)>> {
         self.layers
             .get(layer)
@@ -545,10 +551,16 @@ impl ContiguousKvCache {
         self.events = None;
     }
 
-    /// Actual scalar width of the retained key/value arrays.
+    /// Scalar width of the dense key/value arrays. For Glimmer INT4
+    /// this is the BF16 local width. Snapshot bytes still count both
+    /// buffers of every global layer at their actual storage widths.
     pub fn element_bytes(&self) -> Result<Option<u64>> {
         let mut observed = None;
-        for slot in self.layers.iter().flatten() {
+        for (layer, slot) in self.layers.iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            if self.glimmer_global(layer) {
+                continue;
+            }
             for array in [&slot.keys, &slot.values] {
                 let bytes = u64::try_from(array.item_size()).map_err(|_| {
                     crate::error::Error::Msg("KV element width overflows u64".into())
@@ -661,6 +673,7 @@ impl ContiguousKvCache {
             block: KV_BLOCK_TOKENS,
             events: None,
             windows: None,
+            glimmer_int4: false,
             speculative: false,
         }
     }
@@ -677,7 +690,12 @@ impl ContiguousKvCache {
     /// fraction of a long entry. The alternative, [`export`](Self::export), holds a second full
     /// copy of the KV next to this cache until it is reset — at long context the dominant
     /// transient of a prefix-store insert (sc-20671).
+    /// Glimmer INT4 has no dense export. Use the exact-position prefix
+    /// snapshot to preserve the format and local window origins.
     pub fn share_live(&self) -> Result<Option<Vec<(Array, Array)>>> {
+        if self.glimmer_int4 {
+            return Ok(None);
+        }
         let Some(layers) = self
             .layers
             .iter()
@@ -701,7 +719,12 @@ impl ContiguousKvCache {
     /// shared-prefix request is [`seeded`] from the stored entries.
     ///
     /// [`seeded`]: ContiguousKvCache::seeded
+    /// Glimmer INT4 has no dense export. Use the exact-position prefix
+    /// snapshot to preserve the format and local window origins.
     pub fn export(&self) -> Result<Option<Vec<(Array, Array)>>> {
+        if self.glimmer_int4 {
+            return Ok(None);
+        }
         self.layers
             .iter()
             .map(|slot| {
@@ -771,6 +794,7 @@ impl ContiguousKvCache {
             block: self.block,
             events: None,
             windows: None,
+            glimmer_int4: false,
             speculative: false,
         })
     }
@@ -826,14 +850,14 @@ impl ContiguousKvCache {
     pub fn packed_preflight(&self, query_length: usize, mask: bool) -> CacheRoute {
         self.preflight_packed(query_length, mask)
     }
-}
 
-impl KvCache for ContiguousKvCache {
-    fn update(&mut self, layer: usize, keys: &Array, values: &Array) -> Result<(Array, Array)> {
+    fn append_storage(
+        &mut self,
+        layer: usize,
+        keys: &Array,
+        values: &Array,
+    ) -> Result<(Array, Array)> {
         let n = keys.shape()[SEQ_AXIS as usize];
-        if let Some(width) = self.windows.as_ref().and_then(|ws| ws[layer]) {
-            return self.append_window(layer, keys, values, width);
-        }
         // A borrowed (seeded) slot's buffers stay owned by the prefix store, so growing out of
         // them retires nothing: only an owned buffer becomes a transient.
         let prior_bytes = self.layers[layer]
@@ -905,6 +929,23 @@ impl KvCache for ContiguousKvCache {
         let live = slot.live()?;
         self.layers[layer] = Some(slot);
         Ok(live)
+    }
+}
+
+impl KvCache for ContiguousKvCache {
+    fn update(&mut self, layer: usize, keys: &Array, values: &Array) -> Result<(Array, Array)> {
+        if self.glimmer_int4 {
+            if self.glimmer_global(layer) {
+                return Err(crate::Error::Msg(
+                    "use append_glimmer_global for packed global KV".into(),
+                ));
+            }
+            self.check_glimmer_pair(layer, keys, values)?;
+        }
+        if let Some(width) = self.windows.as_ref().and_then(|ws| ws[layer]) {
+            return self.append_window(layer, keys, values, width);
+        }
+        self.append_storage(layer, keys, values)
     }
 
     fn offset(&self) -> i32 {

@@ -60,7 +60,8 @@ pub enum PrefixEntry {
     /// A softmax decoder's per-layer KV `[1, heads, len, dim]` (`None` for a layer that caches
     /// nothing), reused by any leading run, plus an optional co-cached block-draft KV snapshot.
     Kv {
-        /// Per-layer cached `(k, v)` tensors.
+        /// Per-layer cached `(k, v)` tensors, or the exact (codes, metadata)
+        /// pair for a packed Glimmer global layer.
         layers: Vec<Option<(Tensor, Tensor)>>,
         /// Compact block-draft KV snapshot aligned to this prefix entry (when captured).
         block_draft: Option<Box<BlockDraftPrefixSnapshot>>,
@@ -245,6 +246,21 @@ fn restore_kv(cache: &mut dyn KvCache, entry: &PrefixEntry, len: usize) -> Resul
             "prefix cache: a prefix restores into an empty cache, not one at {}",
             cache.offset()
         )));
+    }
+    if let Some(target) = cache
+        .as_any_mut()
+        .downcast_mut::<StepKvCache>()
+        .filter(|c| c.is_glimmer_int4())
+    {
+        target.check_glimmer_prefix(layers, len)?;
+    } else if layers
+        .iter()
+        .flatten()
+        .any(|(k, v)| StepKvCache::packed_glimmer_slot(k, v))
+    {
+        return Err(Error::Msg(
+            "cannot restore packed Glimmer KV to a dense cache".into(),
+        ));
     }
     let end = entry.positions();
     for (layer, kv) in layers.iter().enumerate() {
@@ -1286,10 +1302,9 @@ impl PrefixCache {
         let bytes = entry.bytes();
         let reuse = match &entry {
             PrefixEntry::Kv { layers, .. }
-                if layers
-                    .iter()
-                    .flatten()
-                    .any(|(k, _)| k.dims()[SEQ_AXIS] != tokens.len()) =>
+                if layers.iter().flatten().any(|(k, v)| {
+                    StepKvCache::packed_glimmer_slot(k, v) || k.dims()[SEQ_AXIS] != tokens.len()
+                }) =>
             {
                 PrefixReuse::WholeEntry
             }
