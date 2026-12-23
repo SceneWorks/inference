@@ -73,6 +73,8 @@ use mlx_rs::{Array, Dtype};
 
 pub(crate) mod glimmer;
 pub use glimmer::GlimmerLoraPlan;
+#[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod glimmer_draft_proof;
 #[cfg(test)]
 mod glimmer_proof;
 #[cfg(feature = "model-inference-proof")]
@@ -517,6 +519,9 @@ impl Decoder {
             Decoder::Qwen35(m) if m.config().qwen4.is_some() => core_llm::BlockDraftFamily::Qwen4,
             Decoder::Qwen35(_) => core_llm::BlockDraftFamily::Qwen35,
             Decoder::Causal(m) if m.config().is_gemma4() => core_llm::BlockDraftFamily::Gemma4,
+            Decoder::Causal(m) if m.config().architecture == Architecture::Glimmer => {
+                core_llm::BlockDraftFamily::Glimmer
+            }
             Decoder::Causal(_) => core_llm::BlockDraftFamily::Qwen35,
         }
     }
@@ -2521,19 +2526,37 @@ impl LlamaProvider {
         }
         // A draft (and optional dedicated block draft) and a companion head are optional too.
         let for_optional = available - working_room.min(available - required);
-        let draft = DraftPlan::admit(spec, required, for_optional)?;
+        // A Glimmer draft never enters the generic architecture/precision
+        // loader, even when the optional source is invalid or too large.
+        let paired = packed
+            .as_ref()
+            .map(|p| glimmer::draft::Pair::admit(spec, p.plan.base(), required, for_optional))
+            .transpose()?
+            .flatten();
+        let draft = if paired.is_some() {
+            DraftPlan::None
+        } else {
+            DraftPlan::admit(spec, required, for_optional)?
+        };
         let mut admitted = match &draft {
             DraftPlan::Load(draft_spec) => {
                 required.saturating_add(draft_required_bytes(draft_spec)?)
             }
             DraftPlan::None | DraftPlan::Refused(_) => required,
         };
-        let block_draft_plan = DraftPlan::admit_source(
-            spec,
-            spec.block_draft_source.as_deref(),
-            admitted,
-            for_optional,
-        )?;
+        let block_draft_plan = if let Some(pair) = paired.as_ref() {
+            admitted = admitted
+                .checked_add(pair.bytes())
+                .ok_or_else(|| CoreError::Load("Glimmer draft admission overflow".into()))?;
+            DraftPlan::None
+        } else {
+            DraftPlan::admit_source(
+                spec,
+                spec.block_draft_source.as_deref(),
+                admitted,
+                for_optional,
+            )?
+        };
         if let DraftPlan::Load(block_spec) = &block_draft_plan {
             admitted = admitted.saturating_add(draft_required_bytes(block_spec)?);
         }
@@ -2585,6 +2608,9 @@ impl LlamaProvider {
                     spec.prefix_cache_bytes,
                     prefix_budget,
                 );
+                if let Some(pair) = paired {
+                    pair.attach(&mut provider)?;
+                }
                 match draft {
                     DraftPlan::None => {}
                     DraftPlan::Refused(report) => provider.load_report.record_draft(report),
@@ -2838,6 +2864,15 @@ impl LlamaProvider {
                 },
             })
         })();
+        self.record_block_load(source, dedicated_block_draft, outcome);
+    }
+
+    fn record_block_load(
+        &mut self,
+        source: String,
+        dedicated_block_draft: bool,
+        outcome: std::result::Result<ResidentBlockDraft, String>,
+    ) {
         let report = match outcome {
             Ok(draft) => {
                 let config = draft.model.config();
@@ -3045,7 +3080,9 @@ impl LlamaProvider {
                 &shards,
                 stream_source.as_ref(),
                 stage_glimmer,
-                packed.map(|p| &p.plan),
+                packed
+                    .filter(|p| p.plan.mode() != core_llm::glimmer::source::Mode::Bf16)
+                    .map(|p| &p.plan),
             )?
         } else if let Some(source) = stream_source.as_ref() {
             let vision_prefix = staged_layout.prefix();
@@ -3161,9 +3198,7 @@ impl LlamaProvider {
                 CausalLm::build_lazy(&weights, "", cfg, quant).map_err(to_core)?
             };
             materialize_decoder(&mut weights, &m.param_groups())?;
-            if packed.is_some() {
-                descriptor.capabilities.supports_lora_adapter = true;
-            } else if stream_layers {
+            if stream_layers {
                 descriptor.capabilities.supports_lora_adapter = false;
             }
             let m = m.with_weights_identity(snapshot_weights_identity(dir));
@@ -3347,6 +3382,9 @@ impl LlamaProvider {
         let adapter_identity = validated_adapter
             .map(|v| v.identity.clone())
             .or_else(|| packed?.adapter.as_ref().map(|a| a.identity().clone()));
+        if arch == Architecture::Glimmer {
+            descriptor.capabilities.supports_lora_adapter = adapter_identity.is_some();
+        }
         let has_persisted_quant =
             core_llm::config_has_persisted_quantization(&cfg_value) || has_persisted_quant_tensors;
         let observed_policy = match &model {
@@ -8453,7 +8491,34 @@ impl LlamaProvider {
         // The cross-turn prefix cache (sc-24437 / SW-F356 / SW-7357) keys on pure-text token ids:
         // Gemma 4 multimodal prompts bypass it, and Qwen-VL multimodal prompts participate only up
         // to `raw_pre_vision_len` strictly before the first vision token (zero pre-vision bypasses).
-        let raw_pre_vision_len = if let Some(item) = glimmer_media.first() {
+        let glimmer_draft = self
+            .glimmer
+            .as_ref()
+            .filter(|_| matches!(route, SpeculativeRoute::BlockDraft { .. }))
+            .and(self.block_draft.as_ref());
+        // Keep plain and speculative controls in one sealed multimodal key
+        // space. A draft lookup additionally requires the exact tapped state.
+        let fused = (self.block_draft.is_some() || self.adapter_identity.is_some())
+            && !glimmer_media.is_empty();
+        let media_key = if fused && self.prefix.borrow().budget_bytes() > 0 {
+            Some(glimmer::draft::media_key(
+                &prompt_ids,
+                glimmer_media,
+                &collect_videos(messages),
+            )?)
+        } else {
+            None
+        };
+        let cache_prompt = media_key.as_deref().unwrap_or(&prompt_ids);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if self.glimmer.is_some() {
+            glimmer_draft_proof::prompt(
+                &prompt_ids,
+                cache_prompt,
+                self.prefix.borrow().active_adapter(),
+            );
+        }
+        let raw_pre_vision_len = if let Some(item) = glimmer_media.first().filter(|_| !fused) {
             item.tokens.start
         } else if multimodal && !any_gemma4_mm {
             self.vision.as_ref().map_or(0, |v| {
@@ -8478,7 +8543,7 @@ impl LlamaProvider {
         let mut checkpoint_fallbacks: Vec<String> = Vec::new();
         let (mut prefix_path, mut prefix_reason) = prefix_path_for(
             self.prefix.borrow().budget_bytes() > 0,
-            (multimodal || !glimmer_media.is_empty()) && raw_pre_vision_len == 0,
+            !fused && (multimodal || !glimmer_media.is_empty()) && raw_pre_vision_len == 0,
             any_gemma4_mm,
         );
         if let Some(reason) = prefix_reason {
@@ -8493,12 +8558,12 @@ impl LlamaProvider {
         let lookup_prompt: &[i32] = if mm_prefix_candidate {
             core_llm::pre_vision_lookup_key(&prompt_ids, raw_pre_vision_len).unwrap_or(&prompt_ids)
         } else {
-            &prompt_ids
+            cache_prompt
         };
         let prefix_key: &[i32] = if mm_prefix_candidate {
             &prompt_ids[..raw_pre_vision_len]
         } else {
-            &prompt_ids
+            cache_prompt
         };
         let effective_prompt_len = if mm_prefix_candidate {
             raw_pre_vision_len + 1
@@ -8513,7 +8578,10 @@ impl LlamaProvider {
                 checkpoint_policy,
                 chat.as_ref(),
             );
-            if mm_prefix_candidate {
+            if fused {
+                cands.conversation_end = prompt_ids.len().checked_sub(1);
+                cands.conversation_lasts = true;
+            } else if mm_prefix_candidate {
                 cands.document = cands.document.filter(|&p| p <= raw_pre_vision_len);
                 if checkpoint_policy.document.is_some() && cands.document.is_none() {
                     doc_unaligned = true;
@@ -8538,11 +8606,14 @@ impl LlamaProvider {
             matches!(route, SpeculativeRoute::BlockDraft { .. }) && self.block_draft.is_some();
         let check_mtp = route.is_mtp() && !use_block_draft;
         let peek_hit = |prefix: &PrefixCache| match &self.model {
-            Decoder::Causal(_) => prefix.peek_match::<ContiguousKvCache>(lookup_prompt, false),
+            Decoder::Causal(_) => match glimmer_draft {
+                Some(b) => prefix.peek_paired(lookup_prompt, b.model.identity()),
+                None => prefix.peek_match::<ContiguousKvCache>(lookup_prompt, false),
+            },
             Decoder::Qwen35(_) => prefix.peek_match::<Qwen35Cache>(lookup_prompt, check_mtp),
         };
         let build_plan = |prefix: &PrefixCache, reused: usize, include_draft: bool| {
-            let plan = core_llm::plan_prefix_boundaries_with_exact(
+            let mut plan = core_llm::plan_prefix_boundaries_with_exact(
                 effective_prompt_len,
                 reused,
                 reuse_mode,
@@ -8551,6 +8622,14 @@ impl LlamaProvider {
                 NearTailConfig::default(),
                 |pos| pos <= prefix_key.len() && prefix.contains_exact(&prefix_key[..pos]),
             );
+            if fused {
+                plan.captures.retain(|b| {
+                    b.position >= glimmer::draft::MEDIA_HEADER
+                        && !glimmer_media
+                            .iter()
+                            .any(|m| m.tokens.start < b.position && b.position < m.tokens.end)
+                });
+            }
             let mut items = Vec::with_capacity(plan.captures.len() + 1);
             for &b in &plan.captures {
                 let bytes = self
@@ -8627,6 +8706,7 @@ impl LlamaProvider {
         } else {
             false
         };
+        let mut include_draft = include_draft_initial;
         let (mut boundary_plan, mut planned_with_costs) = if prefix_store {
             let prefix = self.prefix.borrow();
             build_plan(&prefix, peeked_reused, include_draft_initial)?
@@ -8796,6 +8876,7 @@ impl LlamaProvider {
                     adm.admission.available,
                 );
                 if target_adm.admission.snapshot && target_adm.kept.len() >= adm.kept.len() {
+                    include_draft = false;
                     boundary_plan = to_plan;
                     planned_with_costs = to_items;
                     adm = core_llm::PlannedAdmission {
@@ -9870,6 +9951,9 @@ impl LlamaProvider {
                                     model,
                                     block,
                                     &prompt_ids,
+                                    cache_prompt,
+                                    glimmer_media,
+                                    include_draft,
                                     prefix_route,
                                     &kept_boundaries,
                                     boundary_plan.promote_reused,
@@ -9942,13 +10026,12 @@ impl LlamaProvider {
                                             restore_outcome,
                                             &prompt_ids,
                                             &kept_boundaries,
-                                            false,
                                             &req.cancel,
-                                            |cache, start| {
+                                            |cache, start, end| {
                                                 let logits = runtime.prefill(
                                                     model,
                                                     cache,
-                                                    &prompt_ids,
+                                                    &prompt_ids[..end],
                                                     glimmer_media,
                                                     start,
                                                 )?;
@@ -10044,7 +10127,7 @@ impl LlamaProvider {
                                         .prefix
                                         .borrow_mut()
                                         .store_run_with_checkpoints(
-                                            &prompt_ids,
+                                            cache_prompt,
                                             run,
                                             cache,
                                             &kept_boundaries,
@@ -10066,7 +10149,7 @@ impl LlamaProvider {
                                             .prefix
                                             .borrow_mut()
                                             .promote_protected_counting_evictions(
-                                                &prompt_ids[..pb.position],
+                                                &cache_prompt[..pb.position],
                                                 pb.kind,
                                                 &mut checkpoint_telemetry.evicted_entries,
                                             );
@@ -10309,6 +10392,8 @@ impl LlamaProvider {
                     Vec::new(),
                 )
             };
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_draft_proof::raw_tokens(&out.tokens);
         let usage = Usage {
             prompt_tokens: prompt_len as u32,
             generated_tokens: out.tokens.len() as u32,
@@ -10805,7 +10890,11 @@ impl LlamaProvider {
                     .checked_add(u64::from(max_new_tokens))?;
                 let block_extra = kv_overshoot_padding(committed, width)?;
                 (
-                    0,
+                    if self.glimmer.is_some() {
+                        u32::try_from(width).ok()?
+                    } else {
+                        0
+                    },
                     width
                         .checked_mul(kv_position.checked_add(rows)?)?
                         .checked_add(block_extra.checked_mul(kv_position)?)?,
@@ -10902,6 +10991,25 @@ impl LlamaProvider {
             (SpeculativeRoute::BlockDraft { width }, _, _) => {
                 let cfg = self.block_draft.as_ref()?.model.config();
                 let element = self.model.memory_geometry().element_bytes;
+                if let Some(runtime) = &self.glimmer {
+                    let draft = runtime.draft.as_ref()?.plan();
+                    let raw_head =
+                        checked_product([cfg.block_size as u64, geometry.vocab_size, 16])?;
+                    // All five post-layer rows and their concatenation coexist.
+                    // Unlike the saved context the final tile can reach 2048.
+                    let taps = checked_product([
+                        prompt_tokens.min(core_llm::glimmer::SLIDING_WINDOW) as u64,
+                        cfg.tap_width() as u64,
+                        element,
+                        2,
+                    ])?;
+                    return checked_sum([
+                        target,
+                        draft.request_bytes(max_new_tokens)?,
+                        raw_head,
+                        taps,
+                    ]);
+                }
                 // Qwen4 joins the rows of a long prompt's pieces, which copies them.
                 let joined = match self.model.qwen4() {
                     Some(_) => cfg.prompt_rows_bytes(prompt_tokens, element)?,
@@ -11247,6 +11355,9 @@ impl LlamaProvider {
         model: &CausalLm,
         block: &ResidentBlockDraft,
         prompt_ids: &[i32],
+        cache_prompt: &[i32],
+        media: &[core_llm::glimmer::Media<'_>],
+        include_draft: bool,
         prefix_route: bool,
         kept_boundaries: &[PlannedBoundary],
         promote_reused: Option<PlannedBoundary>,
@@ -11265,7 +11376,7 @@ impl LlamaProvider {
             self.prefix
                 .borrow_mut()
                 .restore_with_diagnostic_with_draft::<ContiguousKvCache>(
-                    prompt_ids,
+                    cache_prompt,
                     false,
                     Some(block.model.identity()),
                 )?
@@ -11275,6 +11386,56 @@ impl LlamaProvider {
                 proposer_skipped_longer: false,
                 restore_time: Duration::ZERO,
             }
+        };
+        let mut captured = Vec::new();
+        let mut warmed = None;
+        let prefill = if let Some(runtime) = &self.glimmer {
+            let context = match restore_outcome.restored.as_ref() {
+                Some(hit) => {
+                    block
+                        .model
+                        .restore_context(hit.block_draft.as_ref().ok_or_else(|| {
+                            crate::Error::Msg("missing Glimmer draft snapshot".into())
+                        })?)?
+                }
+                None => block.model.new_context(0),
+            };
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            if let Some(hit) = &restore_outcome.restored {
+                glimmer_draft_proof::restore(
+                    hit.cache.offset(),
+                    context.next_position(),
+                    context.rows(),
+                );
+            }
+            let mut tiles = glimmer::draft::Prefill {
+                draft: &block.model,
+                context,
+                captured: Vec::new(),
+                retain: include_draft && keep_prefix,
+            };
+            let out = crate::decode::prefix::prefill_restored_with_suffix(
+                &target,
+                restore_outcome,
+                prompt_ids,
+                kept_boundaries,
+                cancel,
+                |cache, left, end| {
+                    tiles.segment(runtime, model, cache, prompt_ids, media, left..end)
+                },
+            )?;
+            captured = tiles.captured;
+            warmed = Some(tiles.context);
+            out
+        } else {
+            prefill_restored_with_plan(
+                &target,
+                restore_outcome,
+                prompt_ids,
+                kept_boundaries,
+                true,
+                cancel,
+            )?
         };
         let PrefixPrefill {
             mut cache,
@@ -11288,14 +11449,7 @@ impl LlamaProvider {
             restore_time,
             capture_time,
             ..
-        } = prefill_restored_with_plan(
-            &target,
-            restore_outcome,
-            prompt_ids,
-            kept_boundaries,
-            true,
-            cancel,
-        )?;
+        } = prefill;
         checkpoint_telemetry.restore_time = restore_time;
         checkpoint_telemetry.capture_time = capture_time;
         checkpoint_telemetry.matched_kind = matched_kind.map(|k| k.label().to_string());
@@ -11308,10 +11462,13 @@ impl LlamaProvider {
         if *prefix_hit > 0 {
             *prefix_path = "hit";
         }
-        let resumed_draft = block_draft
-            .as_ref()
-            .map(|snap| block.model.restore_context(snap))
-            .transpose()?;
+        let resumed_draft = match warmed {
+            Some(ctx) => Some(ctx),
+            None => block_draft
+                .as_ref()
+                .map(|snap| block.model.restore_context(snap))
+                .transpose()?,
+        };
         let capture_lens: Vec<usize> = kept_boundaries.iter().map(|b| b.position).collect();
         let mut proposer = BlockDraftProposer::new(&block.model)
             .with_shadow_head(block.shadow_head.as_ref())
@@ -11333,14 +11490,26 @@ impl LlamaProvider {
             sink,
             options,
         )?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if let Some(ctx) = proposer.context() {
+            glimmer_draft_proof::committed(
+                cache.offset(),
+                ctx.next_position(),
+                ctx.rows(),
+                proposer.draft_forwards,
+            );
+        }
         if keep_prefix {
-            let mut captured_draft = proposer.take_captured_all();
-            if let Ok(Some(cur)) = proposer.snapshot_current() {
-                if !captured_draft
-                    .iter()
-                    .any(|s| s.next_position() == cur.next_position())
-                {
-                    captured_draft.push(cur);
+            let mut captured_draft = captured;
+            if self.glimmer.is_none() {
+                captured_draft.extend(proposer.take_captured_all());
+                if let Ok(Some(cur)) = proposer.snapshot_current() {
+                    if !captured_draft
+                        .iter()
+                        .any(|s| s.next_position() == cur.next_position())
+                    {
+                        captured_draft.push(cur);
+                    }
                 }
             }
             let active = self.prefix.borrow().active_adapter().map(str::to_owned);
@@ -11349,7 +11518,7 @@ impl LlamaProvider {
                 .borrow_mut()
                 .store_run_with_checkpoints_for_adapter_with_draft(
                     active.as_deref(),
-                    prompt_ids,
+                    cache_prompt,
                     &run,
                     cache,
                     kept_boundaries,
@@ -11367,7 +11536,7 @@ impl LlamaProvider {
                     .prefix
                     .borrow_mut()
                     .promote_protected_counting_evictions(
-                        &prompt_ids[..pb.position],
+                        &cache_prompt[..pb.position],
                         pb.kind,
                         &mut checkpoint_telemetry.evicted_entries,
                     );
@@ -12854,9 +13023,8 @@ pub fn can_load(spec: &LoadSpec) -> bool {
 fn glimmer_route(spec: &LoadSpec, v: &serde_json::Value) -> bool {
     !core_llm::glimmer::Config::recognizes(v)
         || (spec.quantize.is_none()
-            && crate::config::glimmer_package(v, None).is_ok_and(|(_, mode)| {
-                spec.adapter.is_none() || mode != core_llm::glimmer::source::Mode::Bf16
-            }))
+            && glimmer::packed::adapter_allowed(spec)
+            && crate::config::glimmer_package(v, None).is_ok())
 }
 
 /// Pure architecture/routing decision over a parsed `config.json` (split out for unit testing without

@@ -1,0 +1,242 @@
+//! Dedicated sealed MLX proof. All captures observe the same model and
+//! generation paths as the normal provider. The controller grades the rows.
+use super::glimmer_proof::glimmer_native::NativeProof;
+use super::glimmer_proof::{packed, proof_spec, reference};
+use super::*;
+use crate::models::BlockDraft;
+use crate::primitives::nn::to_f32_host;
+use core_llm::glimmer::{
+    self as g,
+    draft::DraftTier,
+    int4::Execution,
+    source::{Kv, Mode},
+};
+use serde_json::{json, Value};
+use std::cell::RefCell;
+mod body;
+mod serving;
+pub(crate) use body::{attention, context, context_layer, layer_row, peft_observe, qk, selector};
+pub(crate) use serving::{
+    committed, draft_commit, prompt, raw_tokens, restore, target_commit, target_probabilities,
+    verify_rows,
+};
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn paired_draft() {
+    core_llm::template::with_template_clock(1_788_307_200, || run("glimmer-draft-native"));
+    crate::model_inference_device::record_model_inference_device();
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_draft_proof::paired_draft");
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn paired_peft() {
+    core_llm::template::with_template_clock(1_788_307_200, || run("glimmer-adapter-native"));
+    crate::model_inference_device::record_model_inference_device();
+    println!("\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer_draft_proof::paired_peft");
+}
+
+impl packed::TargetProof for NativeProof {
+    fn inputs(&self, case: &reference::Case, ids: &[u32], positions: &[u32], media: &[[usize; 2]]) {
+        self.record_inputs(case, ids, positions, media).unwrap();
+    }
+    fn row(&self, case: &reference::Case, key: &str, values: &[f32]) {
+        if self.request["build"] == "bf16" && self.adapter_path.is_none() && key.starts_with("tap")
+        {
+            return;
+        }
+        let columns = if key == "logits" {
+            g::VOCAB_SIZE
+        } else {
+            g::HIDDEN_SIZE
+        };
+        self.write_f32(
+            &format!("target.{}.{key}.native.f32le", case.name),
+            [values.len() / columns, columns],
+            values,
+        )
+        .unwrap();
+    }
+}
+
+fn run(selection: &str) {
+    let proof = NativeProof::load("mlx", selection).unwrap();
+    let req = &proof.request;
+    let modes = packed::MODES
+        .into_iter()
+        .chain([("bf16", "native-bf16kv", Mode::Bf16)]);
+    let (build, name, mode) = modes
+        .clone()
+        .find(|(build, name, _)| req["build"] == *build && req["mode"] == *name)
+        .unwrap();
+    let mut spec = proof_spec(&proof.model_path);
+    if req["layer_residency"] == "resident" {
+        spec.layer_residency = core_llm::LayerResidency::Resident;
+    }
+    if req["offload_policy"] == "resident" {
+        spec.offload_policy = core_llm::OffloadPolicy::Resident;
+    }
+    spec.block_draft_source = proof.draft_path.as_ref().map(|d| d.display().to_string());
+    spec.adapter = proof.adapter_path.as_ref().map(|a| {
+        core_llm::adapter::LlmAdapterSpec::from_source(a.display().to_string())
+            .with_expected_digest(req["adapter_digest"].as_str().unwrap())
+    });
+    assert!(matches!(
+        mlx_rs::Stream::task_local_or_default()
+            .get_device()
+            .and_then(|d| d.get_type()),
+        Ok(mlx_rs::DeviceType::Gpu)
+    ));
+    mlx_rs::memory::reset_peak_memory();
+    let provider = if mode == Mode::Bf16 {
+        LlamaProvider::load(&spec)
+    } else {
+        LlamaProvider::load_glimmer(&spec, mode)
+    }
+    .unwrap();
+    let base = provider.glimmer_base().unwrap();
+    assert_eq!(provider.glimmer_mode(), Some(mode));
+    let (layers, vision) = provider.glimmer_residency().unwrap();
+    assert_eq!(
+        (layers, vision),
+        (spec.layer_residency, spec.offload_policy)
+    );
+    let Decoder::Causal(model) = &provider.model else {
+        panic!("expected Glimmer decoder")
+    };
+    let runtime = provider.glimmer.as_ref().unwrap();
+    let draft = runtime.draft.as_ref();
+    let adapter = provider.adapter_identity();
+    assert_eq!(
+        provider.descriptor().capabilities.supports_lora_adapter,
+        adapter.is_some()
+    );
+    assert_eq!(
+        provider
+            .load_report()
+            .unwrap()
+            .adapter
+            .as_ref()
+            .map(|a| &a.adapter_digest),
+        adapter.map(|a| &a.adapter_digest)
+    );
+    assert_eq!(adapter.is_some(), spec.adapter.is_some());
+    assert_eq!(draft.is_some(), provider.block_draft.is_some());
+    assert_eq!(
+        draft.is_some(),
+        spec.block_draft_source.is_some(),
+        "{:?}",
+        provider.load_report
+    );
+    assert_eq!(
+        provider
+            .descriptor
+            .capabilities
+            .speculative
+            .iter()
+            .any(|c| c.proposer == SpeculativeProposer::BlockDraft),
+        draft.is_some()
+    );
+    let mut estimate = runtime.admission.unwrap().required_bytes;
+    if let Some(verified) = draft {
+        let block = &provider.block_draft.as_ref().unwrap().model;
+        assert_eq!(block.glimmer_identity(), Some(verified.identity()));
+        let bytes = BlockDraft::glimmer_load_bytes(verified.plan()).unwrap();
+        estimate += bytes;
+        assert!(
+            core_llm::admit_draft_load(estimate - bytes, bytes, estimate - 1)
+                .unwrap()
+                .is_some()
+        );
+        body::draft(&proof, model, block);
+        mlx_rs::memory::clear_cache();
+    }
+    if let Some(a) = adapter {
+        assert_eq!(a.adapter_digest, req["adapter_digest"]);
+        assert_eq!(a.mapped_projection_count, 8);
+        assert_eq!(a.base_model_name_or_path, base.origin().repository());
+    }
+    let (transfer, refusal) = match adapter {
+        None => (None, None),
+        Some(_) if base.origin() == g::Tier::Bf16 => (Some("qualified"), None),
+        Some(_) => {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testdata/glimmer/peft/bf16");
+            assert!(dir.join("adapter_model.safetensors").is_file());
+            let reason = core_llm::adapter::glimmer::validate_peft_dir_for_base(&dir, base)
+                .expect_err("BF16 adapter reached a QAD base")
+                .to_string();
+            assert!(reason.contains("origin"), "{reason}");
+            (Some("refused"), Some(reason))
+        }
+    };
+    for case in &proof.reference.cases {
+        let input = case.request().unwrap();
+        let (_, prompt) = glimmer::render(&input, &provider.tokenizer).unwrap();
+        let expected = usize::from(!prompt.media.is_empty() && vision.is_sequential());
+        let before = runtime.staged_loads.get();
+        let capture = case.name == "short" && adapter.is_some();
+        if capture {
+            body::begin();
+        }
+        packed::observe(&proof, case, model, runtime, prompt);
+        if capture {
+            body::finish_adapter(&proof);
+        }
+        assert_eq!(runtime.staged_loads.get() - before, expected);
+        mlx_rs::memory::clear_cache();
+    }
+    let generation = serving::generation(&provider, &proof);
+    if let Some(stream) = provider.stream_observation() {
+        assert!(stream.passes() > proof.reference.cases.len());
+        assert_eq!(
+            stream.layers_materialized(),
+            g::NUM_LAYERS * stream.passes()
+        );
+        assert_eq!(stream.view_drains(), stream.layers_materialized());
+    }
+    runtime.check_source().unwrap();
+    let activation = match mode {
+        Mode::Bf16 | Mode::MlxQ8 => "native",
+        Mode::Int4 {
+            activation: Execution::W4A8,
+            ..
+        } => "w4a8",
+        Mode::Int4 {
+            activation: Execution::W4A16,
+            ..
+        } => "w4a16",
+        _ => unreachable!(),
+    };
+    let placement = |s| if s { "sequential" } else { "resident" };
+    let global = if mode.kv(g::Attention::Global) == Kv::Int4 {
+        "q4"
+    } else {
+        "bf16"
+    };
+    let precision = draft.map(|d| match d.plan().tier() {
+        DraftTier::Bf16 => "bf16",
+        DraftTier::Int4 => "int4",
+        _ => unreachable!(),
+    });
+    let origin = adapter.map(|_| match base.origin() {
+        g::Tier::Bf16 => "bf16",
+        g::Tier::Int4 => "int4",
+        _ => unreachable!(),
+    });
+    let weights = draft.map(|d| {
+        d.identity()
+            .weight_sha256
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    });
+    proof.finish(json!({"build":build,"mode":name,"repo":base.repository(),"revision":base.revision(),
+        "load_required_bytes":estimate,"working_room_bytes":runtime.admission.unwrap().working_room_bytes,
+        "peak_allocated_bytes":mlx_rs::memory::get_peak_memory(),
+        "config_sha256":base.config_sha256(),"device":"mlx-metal","local_kv":"bf16","global_kv":global,
+        "activation":activation,"layer_residency":placement(layers.is_sequential()),"offload_policy":placement(vision.is_sequential()),
+        "draft_precision":precision,"draft_sha256":weights,"draft_revision":draft.map(|d|&d.plan().tier().artifact().revision),
+        "supports_lora_adapter":provider.descriptor().capabilities.supports_lora_adapter,
+        "bf16_transfer":transfer,"adapter_transfer_refusal":refusal,"adapter_digest":adapter.map(|a|&a.adapter_digest),"adapter_origin":origin,"adapter_base_revision":adapter.map(|_|base.origin().revision())}),generation).unwrap();
+}

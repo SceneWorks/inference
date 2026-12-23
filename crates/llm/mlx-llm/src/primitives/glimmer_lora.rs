@@ -333,6 +333,11 @@ impl Bindings<'_> {
         // and adds in factor precision before the final cast to base dtype.
         let mut linear = projection.to_adaptable_linear()?;
         linear.push_peft_lora_fp32(pair.a_t.clone(), pair.b_t.clone(), pair.scale);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        linear.observe_peft(
+            key.trim_end_matches(".weight").to_owned(),
+            crate::provider::glimmer_draft_proof::peft_observe,
+        );
         self.bound.set(self.bound.get() | flag);
         Ok(Projection::Adapted(Box::new(linear)))
     }

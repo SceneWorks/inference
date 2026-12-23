@@ -297,6 +297,12 @@ pub trait SpeculativeTarget {
     /// How a partially accepted verify step is recovered.
     type Rollback: CacheRollback<Self::Cache>;
 
+    /// Terminal markers that must reach the reply stream as generated tokens.
+    /// Unlike excluded stop tokens, these end verification *after* the marker.
+    fn inclusive_stops(&self) -> &'static [u32] {
+        &[]
+    }
+
     /// A fresh, empty cache.
     fn new_cache(&self) -> Self::Cache;
     /// Positions the cache holds — the next forward's first cache position.
@@ -464,6 +470,14 @@ impl TreeInputs {
 impl SpeculativeTarget for CausalLm {
     type Cache = ContiguousKvCache;
     type Rollback = TruncateRollback;
+
+    fn inclusive_stops(&self) -> &'static [u32] {
+        if self.config().architecture == crate::config::Architecture::Glimmer {
+            &core_llm::glimmer::EOS_IDS
+        } else {
+            &[]
+        }
+    }
 
     fn new_cache(&self) -> ContiguousKvCache {
         CausalLm::new_cache(self)
@@ -2383,6 +2397,14 @@ where
     // the stop check, the history, the constraint and the event.
     let mut cur_input = first.input()?;
     let first = first.resolve()?;
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    crate::provider::glimmer_draft_proof::verify_rows(
+        &logits,
+        &history,
+        &[first],
+        start_len - 1,
+        false,
+    );
     record_phase_step(
         &mut stats.phase_timings,
         0,
@@ -2925,14 +2947,7 @@ where
             // 3. Decide. Only a decision over drafts advances the constraint provisionally.
             let sync_clock = clock.as_ref().map(|c| c.now());
             let deciding = step_profile::part("decide");
-            let (
-                draft_ids,
-                Decision {
-                    committed,
-                    accepted,
-                    last,
-                },
-            ) = decide_with_drafts(
+            let (mut draft_ids, mut decision) = decide_with_drafts(
                 &out.logits,
                 &drafted,
                 &dists,
@@ -2942,6 +2957,20 @@ where
                 sampler,
                 constraint.as_deref_mut(),
             )?;
+            decision.retain_through_terminal(target.inclusive_stops(), &mut draft_ids);
+            let Decision {
+                committed,
+                accepted,
+                last,
+            } = decision;
+            #[cfg(all(test, feature = "model-inference-proof"))]
+            crate::provider::glimmer_draft_proof::verify_rows(
+                &out.logits,
+                &history,
+                &committed,
+                base,
+                num_drafts > 0,
+            );
             drop(deciding);
             sync_ns = elapsed_ns(sync_clock);
             step_host_syncs += 1;
@@ -3059,6 +3088,16 @@ where
                     kept_hidden.as_ref(),
                     position + 1,
                 )?;
+                #[cfg(all(test, feature = "model-inference-proof"))]
+                if kind == ProposerKind::BlockDraft {
+                    crate::provider::glimmer_draft_proof::target_commit(
+                        base,
+                        target.cache_len(cache),
+                        cur,
+                        &draft_ids[..accepted],
+                        draft_ids.len(),
+                    );
+                }
                 commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(commit_clock));
             }
             previous_hidden = match kept_hidden.as_ref() {
@@ -3953,6 +3992,44 @@ pub(crate) struct Decision {
     pub(crate) committed: Vec<i32>,
     pub(crate) accepted: usize,
     pub(crate) last: Option<SampledToken>,
+}
+
+impl Decision {
+    /// A reply stream can require the terminal token for framing and training
+    /// traces. Avoid advancing either KV or the draft's hidden history beyond it.
+    fn retain_through_terminal(&mut self, ids: &[u32], drafts: &mut Vec<i32>) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .committed
+            .iter()
+            .position(|&id| ids.contains(&(id as u32)))
+        {
+            if pos < self.accepted {
+                self.accepted = pos + 1;
+                drafts.truncate(self.accepted);
+                self.last = None;
+            }
+            self.committed.truncate(pos + 1);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn glimmer_terminal_keeps_eom_and_excludes_verified_rows_past_eot() {
+    use core_llm::glimmer::{EOM, EOS_IDS};
+    let mut drafts = vec![EOM as i32, 7, EOS_IDS[1] as i32, 9];
+    let mut decision = Decision {
+        accepted: drafts.len(),
+        committed: [drafts.as_slice(), &[10]].concat(),
+        last: None,
+    };
+    decision.retain_through_terminal(&EOS_IDS, &mut drafts);
+    assert_eq!(decision.committed, vec![EOM as i32, 7, EOS_IDS[1] as i32]);
+    assert_eq!(decision.accepted, 3);
+    assert_eq!(drafts, decision.committed);
 }
 
 /// The verify decision. Returns the committed run (accepted drafts + the bonus / correction token)

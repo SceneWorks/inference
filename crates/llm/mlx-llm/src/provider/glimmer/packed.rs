@@ -1,4 +1,4 @@
-//! Admission and binding of the two native packed Glimmer packages. A
+//! Admission of native packed Glimmer packages and paired BF16 loads. A
 //! single verified plan stays with resident, streamed and vision views.
 use super::*;
 use core_llm::glimmer::source::{Component, Header, Mode, Plan};
@@ -14,6 +14,10 @@ pub(crate) struct Admission {
     pub adapter: Option<GlimmerLoraPlan>,
 }
 
+pub(crate) fn adapter_allowed(spec: &LoadSpec) -> bool {
+    spec.adapter.is_none() || cfg!(feature = "model-inference-proof")
+}
+
 /// Select arithmetic before reading any shards. The same constructor
 /// handles a proof's explicit mode and the package's default.
 pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Option<Admission>> {
@@ -25,12 +29,21 @@ pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Opti
         return Ok(None);
     };
     let (package, mode) = crate::config::glimmer_package(&raw, requested)?;
+    if !adapter_allowed(spec) {
+        return Err(CoreError::Unsupported(
+            "Glimmer PEFT requires native MLX qualification".into(),
+        ));
+    }
     if spec.quantize.is_some() || spec.projector_source.is_some() {
         return Err(CoreError::Unsupported(
             "Glimmer requires its native package without conversion or separate projector".into(),
         ));
     }
-    if mode == Mode::Bf16 {
+    if mode == Mode::Bf16
+        && spec.adapter.is_none()
+        && spec.draft_source.is_none()
+        && spec.block_draft_source.is_none()
+    {
         return Ok(None);
     }
     let _guard = core_llm::install_load_cancel(spec.cancel.clone());
@@ -94,6 +107,13 @@ pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Opti
     let tokenizer = std::fs::metadata(spec.source_path().join("tokenizer.json"))?.len();
     let (mut required, layer_bytes, vision_bytes) =
         crate::load_memory::packed_glimmer_bytes(spec, plan.layout(), counts, tokenizer)?;
+    if mode == Mode::Bf16 {
+        // Keep the ordinary dense peak bound as well as the sealed physical
+        // layout. Price the validated factor bank separately exactly once.
+        let mut dense = spec.clone();
+        dense.adapter = None;
+        required = required.max(crate::load_memory::required_bytes(&dense)?);
+    }
     if let Some(a) = &adapter {
         required = required
             .checked_add(a.memory.load_peak_bytes()?)
@@ -102,7 +122,7 @@ pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Opti
     base.ensure_unchanged()?;
     core_llm::check_load_canceled()?;
     let plan = Arc::new(plan);
-    if let Some(a) = &mut adapter {
+    if let Some(a) = adapter.as_mut().filter(|_| mode != Mode::Bf16) {
         a.packed = Some(plan.clone());
     }
     Ok(Some(Admission {

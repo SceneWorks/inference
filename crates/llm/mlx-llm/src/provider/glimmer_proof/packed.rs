@@ -8,7 +8,7 @@ use core_llm::glimmer::{
 use quant_native::NativeProof;
 use serde_json::{json, Value};
 
-const MODES: [(&str, &str, Mode); 5] = [
+pub(in crate::provider) const MODES: [(&str, &str, Mode); 5] = [
     ("mlx_q8", "native-bf16kv", Mode::MlxQ8),
     (
         "int4",
@@ -44,8 +44,22 @@ const MODES: [(&str, &str, Mode); 5] = [
     ),
 ];
 
-fn observe(
-    proof: &NativeProof,
+pub(in crate::provider) trait TargetProof {
+    fn inputs(&self, case: &Case, ids: &[u32], positions: &[u32], media: &[[usize; 2]]);
+    fn row(&self, case: &Case, key: &str, values: &[f32]);
+}
+
+impl TargetProof for NativeProof {
+    fn inputs(&self, case: &Case, ids: &[u32], positions: &[u32], media: &[[usize; 2]]) {
+        self.record_inputs(case, ids, positions, media).unwrap();
+    }
+    fn row(&self, case: &Case, key: &str, values: &[f32]) {
+        self.write_rows(case, key, values).unwrap();
+    }
+}
+
+pub(in crate::provider) fn observe(
+    proof: &impl TargetProof,
     case: &Case,
     model: &CausalLm,
     runtime: &glimmer::Runtime,
@@ -119,15 +133,13 @@ fn observe(
         )
         .unwrap();
     }
-    proof
-        .record_inputs(case, &prompt.ids, &positions, &ranges)
-        .unwrap();
-    proof.write_rows(case, "logits", &logits).unwrap();
+    proof.inputs(case, &prompt.ids, &positions, &ranges);
+    proof.row(case, "logits", &logits);
     if !ranges.is_empty() {
-        proof.write_rows(case, "projection", &projected).unwrap();
+        proof.row(case, "projection", &projected);
     }
     for (n, values) in TAPS.into_iter().zip(taps) {
-        proof.write_rows(case, &format!("tap{n}"), &values).unwrap();
+        proof.row(case, &format!("tap{n}"), &values);
     }
     let packed = runtime.mode().kv(g::Attention::Global) == Kv::Int4;
     assert_eq!(cache.is_glimmer_int4(), packed);

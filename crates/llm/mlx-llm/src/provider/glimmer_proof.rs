@@ -5,12 +5,15 @@ use crate::{models::glimmer_vision::Tower, primitives::nn::to_f32_host};
 use core_llm::{glimmer as g, Channel, Content, Sampling, Speculative};
 
 #[cfg(feature = "model-inference-proof")]
-mod packed;
+#[path = "../../../test-support/glimmer_native.rs"]
+pub(super) mod glimmer_native;
+#[cfg(feature = "model-inference-proof")]
+pub(super) mod packed;
 #[cfg(feature = "model-inference-proof")]
 #[path = "../../../test-support/glimmer_quant_native.rs"]
 mod quant_native;
 #[path = "../../../test-support/glimmer_reference.rs"]
-mod reference;
+pub(super) mod reference;
 use reference::{Case, Reference};
 
 fn compare(model: &CausalLm, runtime: &glimmer::Runtime, case: &Case, prompt: g::Prompt<'_>) {
@@ -137,7 +140,7 @@ fn small(root: &Path) {
 const PREFIX_BYTES: u64 = 1 << 30;
 const GENERATION: u32 = 2048;
 
-fn proof_spec(dir: &Path) -> LoadSpec {
+pub(super) fn proof_spec(dir: &Path) -> LoadSpec {
     let mut spec = LoadSpec::dense(dir.display().to_string())
         .with_layer_residency(core_llm::LayerResidency::Sequential)
         .with_offload_policy(core_llm::OffloadPolicy::Sequential);
@@ -245,7 +248,7 @@ fn glimmer_sequential_proof_memory() {
     assert!(resident + long > 32 << 30);
 }
 
-fn request(reference: &Reference, name: &str) -> TextLlmRequest {
+pub(super) fn request(reference: &Reference, name: &str) -> TextLlmRequest {
     let mut req = reference.case(name).unwrap().request().unwrap();
     req.seed = Some(1);
     req.sampling = Sampling::greedy();
@@ -254,7 +257,7 @@ fn request(reference: &Reference, name: &str) -> TextLlmRequest {
     req
 }
 
-fn check_stream(out: &TextLlmOutput, events: &[CoreEvent]) {
+pub(super) fn check_stream(out: &TextLlmOutput, events: &[CoreEvent]) {
     let mut text = String::new();
     let mut thinking = String::new();
     let mut commentary = String::new();
@@ -467,22 +470,51 @@ fn verify_scoring(
     println!("{} scored {rows} rows, {nonzero} nonzero log probabilities, maximum absolute error {max_error}", case.name);
 }
 
-fn media_batch(provider: &LlamaProvider, reference: &Reference) {
-    let batch = [
+pub(super) fn media_batch(provider: &LlamaProvider, reference: &Reference) {
+    media_batch_with(provider, reference, None);
+}
+
+pub(super) fn media_batch_with(
+    provider: &LlamaProvider,
+    reference: &Reference,
+    block: Option<Speculative>,
+) {
+    let mut batch = vec![
         request(reference, "image"),
         request(reference, "video"),
         request(reference, "schema"),
     ];
-    let mut events = [Vec::new(), Vec::new(), Vec::new()];
+    if let Some(mode) = block {
+        let mut video = batch[1].clone();
+        video.speculative = Some(mode);
+        batch.push(video);
+    }
+    let mut events: Vec<_> = batch.iter().map(|_| Vec::new()).collect();
     let results = provider.generate_batch(&batch, &mut |i, e| events[i].push(e));
     assert_eq!(results.len(), batch.len());
+    if block.is_some() {
+        let plain = results[1].as_ref().unwrap();
+        let speculative = results[3].as_ref().unwrap();
+        assert_eq!(plain.text, speculative.text);
+        assert_eq!(plain.finish_reason, speculative.finish_reason);
+    }
     for (i, result) in results.into_iter().enumerate() {
         let out = result.unwrap();
         check_stream(&out, &events[i]);
         let report = out.decode.as_ref().unwrap();
-        assert_eq!(report.path, "continuous");
-        assert_eq!(report.kv_cache, "growing");
-        assert!(report.prefill_forwards > 0);
+        if i == 3 {
+            let Some(Speculative::Proposer { depth, .. }) = block else {
+                panic!("expected explicit block mode")
+            };
+            assert_eq!(report.proposer.label(), "block_draft");
+            assert_eq!(report.draft_tokens, Some(depth));
+            assert!(report.verify_steps > 0 && report.proposed_tokens > 0);
+            assert!(report.speculative_demoted_at.is_none());
+        } else {
+            assert_eq!(report.path, "continuous");
+            assert_eq!(report.kv_cache, "growing");
+            assert!(report.prefill_forwards > 0);
+        }
         assert!(!out.text.trim().is_empty());
         if i == 2 {
             assert_eq!(
