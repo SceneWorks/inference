@@ -15,6 +15,7 @@ SCHEMA = 'glimmer-mlx-q8-draft-parity-v1'
 SOURCES = ('scripts/ci/glimmer_mlx_q8_parity.py', mlx.SCRIPT,
            'crates/llm/mlx-llm/src/decode/block_draft.rs',
            'crates/llm/mlx-llm/src/decode/engine.rs',
+           'crates/llm/mlx-llm/src/primitives/sampler.rs',
            'crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving.rs',
            'crates/llm/mlx-llm/src/provider/glimmer_draft_proof/serving/q8_parity.rs')
 PROMPT = 176
@@ -115,7 +116,7 @@ def delta(row, width):
         raise ValueError('invalid same-history comparison')
 
 
-def verify_probe(probe, base):
+def verify_probe(probe, base, end, index):
     fields(probe, 'base input_sha256 history_sha256 kv_sha256 batch_kv serial_kv cache_bytes rows kv')
     if (not integer(probe['base'], base, base)
             or not all(sha(probe[k]) for k in ('input_sha256', 'history_sha256',
@@ -126,13 +127,26 @@ def verify_probe(probe, base):
             or not vector(probe['rows'], 2) or not vector(probe['kv'], 52)):
         raise ValueError('wrong bounded MLX Q8 cache geometry')
     for i, row in enumerate(probe['rows']):
-        fields(row, 'position logits batch_margin serial_margin top_equal batch_top_off serial_top_off taps')
+        fields(row, 'position logits batch_margin serial_margin top_equal batch_top_off serial_top_off taps '
+               'batch_at_max serial_at_max batch_first_max serial_first_max batch_emitted serial_emitted')
         if (not integer(row['position'], base+i, base+i) or any(type(row[k]) is not bool
                 for k in ('top_equal','batch_top_off','serial_top_off'))
                 or (row['top_equal'] and row['batch_top_off'] != row['serial_top_off'])
                 or (not row['top_equal'] and row['batch_top_off'] and row['serial_top_off'])
                 or not scalar(row['batch_margin']) or not scalar(row['serial_margin']) or not vector(row['taps'], 5)):
             raise ValueError('wrong MLX Q8 paired predictor positions or taps')
+        for arm in ('batch','serial'):
+            maximum, first, emitted = (row[arm+'_'+k] for k in ('at_max','first_max','emitted'))
+            off = row[arm+'_top_off']
+            pos = base+i+1-PROMPT
+            if (type(maximum) is not bool or type(first) is not bool
+                    or first and not maximum or maximum and not first and row[arm+'_margin'] != 0
+                    or (type(emitted) is not bool if base+i < end else emitted is not None)
+                    or emitted is not None and (pos < index and off != emitted or pos == index and off and emitted)):
+                raise ValueError('invalid Q8 device selector, tie or emitted token evidence')
+        if (row['top_equal'] and row['batch_emitted'] != row['serial_emitted']
+                or not row['top_equal'] and row['batch_emitted'] and row['serial_emitted']):
+            raise ValueError('inconsistent Q8 device selections')
         delta(row['logits'], 202048)
         for tap in row['taps']:
             delta(tap, 6656)
@@ -156,7 +170,7 @@ def verify_arm(arm, key, index):
                 or arm['proposed'] or arm['accepted_tokens']):
             raise ValueError('speculation on Off control')
         return
-    if (not isinstance(steps, list) or not 1 <= len(steps) <= 2048 or not 1 <= arm['proposed'] <= arm['pairs'] <= len(steps)
+    if (not isinstance(steps, list) or not 1 <= len(steps) <= 2048 or not 1 <= arm['proposed'] == arm['pairs'] <= len(steps)
             or arm['verify_steps'] != len(steps) + (arm['pairs'] if key == 'serial' else 0)):
         raise ValueError('wrong M=1/M=2 verification accounting')
     pos = PROMPT
@@ -169,11 +183,11 @@ def verify_arm(arm, key, index):
             or not vector(arm['committed'], 3) or any(type(x) is not int for x in arm['committed'])
             or arm['committed'] != [pos, pos, min(pos, 2047)]):
         raise ValueError('inconsistent committed draft/target history')
-    expected = [step[0] for step in steps if step[0] in (PROMPT, PROMPT + index - 2, PROMPT + index - 1)] if key == 'batch' else []
+    expected = [step for step in steps if step[0] in (PROMPT, PROMPT + index - 2, PROMPT + index - 1)] if key == 'batch' else []
     if not vector(probes, len(expected)) or key == 'batch' and len(expected) < 2:
         raise ValueError('missing first or drift verification pair')
-    for probe, base in zip(probes, expected, strict=True):
-        verify_probe(probe, base)
+    for probe, step in zip(probes, expected, strict=True):
+        verify_probe(probe, step[0], step[1], index)
 
 
 def verify_video(document, video, prefixes):
@@ -208,8 +222,10 @@ def verify_video(document, video, prefixes):
     trial = next(p for p in video['batch']['probes'] if p['base'] == before)
     row = absolute - before - 1
     selected = trial['rows'][row]
-    return dict(base=before, row=row, accepted=after-before-1, batch_top_off=selected['batch_top_off'],
-                serial_top_off=selected['serial_top_off'])
+    selector = (not selected['batch_emitted'] or not selected['batch_first_max']
+                or not selected['serial_first_max'] or selected['batch_top_off'])
+    return dict(base=before, row=row, accepted=after-before-1, selector_discrepancy=selector,
+                batch_top_off=selected['batch_top_off'], serial_top_off=selected['serial_top_off'])
 
 
 def verify_runtime(document, runtime):

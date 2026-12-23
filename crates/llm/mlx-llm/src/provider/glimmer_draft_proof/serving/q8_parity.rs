@@ -3,6 +3,7 @@
 use super::*;
 use crate::decode::{LogitsScope, SpeculativeTarget, TappedCausalLm};
 use crate::primitives::kv_cache::{ContiguousKvCache, KvCache};
+use crate::primitives::sampler::argmax_rows_device;
 use mlx_rs::ops::indexing::TryIndexOp;
 use sha2::{Digest, Sha256};
 
@@ -18,6 +19,9 @@ struct Arm {
     focus: usize,
     steps: Vec<[i32; 4]>,
     probes: Vec<Value>,
+    // Device selections stay private. Publish only equality with the actual
+    // emitted stock token for each committed predictor row.
+    choices: Vec<[[i32; 2]; 2]>,
 }
 thread_local! { static ARM: RefCell<Option<Arm>> = const { RefCell::new(None) }; }
 
@@ -160,6 +164,8 @@ pub(crate) fn compare(
     let stock_kv = history(cache, end);
     assert_eq!(history(&seed.cache, base), seed.history);
     let mut observations = Vec::new();
+    let batch = argmax_rows_device(logits)?;
+    let mut choices = [[0; 2]; 2];
     for i in 0..2 {
         let pos = base + i;
         assert_eq!(seed.cache.offset(), pos);
@@ -174,8 +180,11 @@ pub(crate) fn compare(
         let taps = values(row.hidden.as_ref().unwrap());
         let start = i as usize * g::VOCAB_SIZE;
         let two = &paired_logits[start..start + g::VOCAB_SIZE];
-        let (a, am) = best(two);
-        let (b, bm) = best(&one);
+        let (first_a, am) = best(two);
+        let (first_b, bm) = best(&one);
+        let chosen = [batch[i as usize], argmax_rows_device(&row.logits)?[0]];
+        choices[i as usize] = chosen;
+        let [a, b] = chosen.map(|id| id as usize);
         let mut layers = Vec::new();
         for j in 0..TAPS.len() {
             let x = (i as usize * TAPS.len() + j) * g::HIDDEN_SIZE;
@@ -189,7 +198,9 @@ pub(crate) fn compare(
             ARM.with_borrow(|arm| arm.as_ref().unwrap().plain[pos as usize + 1 - PROMPT] as usize);
         observations.push(
             json!({"position":pos,"logits":delta(two,&one),"top_equal":a==b,
-            "batch_margin":am,"serial_margin":bm,"batch_top_off":a==off,"serial_top_off":b==off,"taps":layers}),
+            "batch_margin":am,"serial_margin":bm,"batch_top_off":a==off,"serial_top_off":b==off,
+            "batch_at_max":two[first_a]==two[a],"serial_at_max":one[first_b]==one[b],
+            "batch_first_max":a==first_a,"serial_first_max":b==first_b,"taps":layers}),
         );
     }
     let serial_bytes = cache_bytes(&seed.cache, end);
@@ -224,7 +235,9 @@ pub(crate) fn compare(
         (prefix, ids_hash(&input))
     });
     ARM.with_borrow_mut(|a| {
-        a.as_mut().unwrap().probes.push(json!({
+        let arm = a.as_mut().unwrap();
+        arm.choices.push(choices);
+        arm.probes.push(json!({
         "base":base,"input_sha256":input_sha,"history_sha256":history_sha,"kv_sha256":seed.history,
         "batch_kv":stock_kv,"serial_kv":serial_kv,
         "cache_bytes":[seed.bytes,paired_bytes,serial_bytes],"rows":observations,"kv":kv}))
@@ -255,7 +268,7 @@ fn generation(
         }))
         .is_none());
     let (run, events) = run(provider, req, false);
-    let state = ARM.take().unwrap();
+    let mut state = ARM.take().unwrap();
     assert_eq!(run["prefix_hit_tokens"], 0);
     assert_eq!(run["done_events"], 1);
     assert!(!events.tokens.is_empty() && events.tokens.len() <= 2048 && events.restore.is_none());
@@ -268,7 +281,8 @@ fn generation(
         assert_eq!(target as usize, PROMPT + events.cached_ids.len());
         assert_eq!(rows, draft.min(g::SLIDING_WINDOW as i32 - 1));
         assert!(!state.steps.is_empty());
-        for probe in &state.probes {
+        assert_eq!(state.probes.len(), state.choices.len());
+        for (probe, choices) in state.probes.iter_mut().zip(state.choices) {
             let start = probe["base"].as_u64().unwrap() as usize - PROMPT;
             assert!(probe["history_sha256"] == ids_hash(&events.tokens[..=start]));
             let committed = state
@@ -276,6 +290,12 @@ fn generation(
                 .iter()
                 .find(|step| step[0] as usize == PROMPT + start)
                 .unwrap();
+            for (i, [batch, serial]) in choices.into_iter().enumerate() {
+                let emitted =
+                    (committed[1] > committed[0] + i as i32).then(|| events.tokens[start + 1 + i]);
+                probe["rows"][i]["batch_emitted"] = json!(emitted.map(|id| id == batch));
+                probe["rows"][i]["serial_emitted"] = json!(emitted.map(|id| id == serial));
+            }
             if committed[1] == committed[0] + 2 {
                 assert!(probe["input_sha256"] == ids_hash(&events.tokens[..=start + 1]));
             }
@@ -306,6 +326,7 @@ pub(crate) fn diagnostic(provider: &LlamaProvider, proof: &NativeProof) {
     let settings = &proof.plan["mlx_q8_parity"];
     let focus = settings["index"].as_u64().unwrap() as usize;
     let mut req = request(&proof.reference, "video");
+    assert!(req.sampling.is_greedy() && !req.sampling.is_penalized() && req.constraint.is_none());
     provider.clear_prefix_cache();
     let (plain, off) = generation(provider, &req, false, focus, &[]);
     let case = proof.reference.case("video").unwrap();

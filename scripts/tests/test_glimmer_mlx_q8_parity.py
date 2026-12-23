@@ -24,9 +24,12 @@ def selected(paired):
     return dict(request=req, mlx_q8_parity=q.route('draft',req))
 
 
-def probe(pos):
+def probe(pos, index):
     delta = dict(batch=SHA,serial=SHA,changed=0,max_abs=0.,rmse=0.)
-    rows = [dict(position=pos+i,logits=delta,top_equal=True,batch_top_off=False,serial_top_off=False,batch_margin=0.,serial_margin=0.,taps=[delta]*5) for i in range(2)]
+    rows = [dict(position=pos+i,logits=delta,top_equal=True,
+               batch_top_off=pos+i+1-q.PROMPT!=index,serial_top_off=pos+i+1-q.PROMPT!=index,
+               batch_first_max=True,serial_first_max=True,batch_at_max=True,serial_at_max=True,
+               batch_emitted=True if i==0 else None,serial_emitted=True if i==0 else None,batch_margin=1.,serial_margin=1.,taps=[delta]*5) for i in range(2)]
     return dict(base=pos,input_sha256=SHA,history_sha256=SHA,kv_sha256=SHA,
                 batch_kv=SHA,serial_kv=SHA,cache_bytes=[32<<20]*3,rows=rows,kv=[[delta]*4 for _ in range(52)])
 
@@ -43,7 +46,7 @@ def video(paired):
         return dict(off,count=n,sha256=prior['off' if serial else 'batch'],target_forwards=(n-1)*(1+serial)+1,
                     verify_steps=(n-1)*(1+serial),pairs=n-1,proposed=n-1,incompatible_prefix=True,committed=[end]*3,
                     steps=[[x,x+1,x,x+1] for x in range(q.PROMPT,end)],
-                    probes=[] if serial else [probe(q.PROMPT+i) for i in (0,index-2,index-1)])
+                    probes=[] if serial else [probe(q.PROMPT+i,index) for i in (0,index-2,index-1)])
     return dict(prompt_sha256=q.ids_hash(case['input_ids']),media_key_sha256=q.ids_hash(g.mlx_media_key(case,False)),
                 shared_prefix_sha256=prior['shared'],off=off,batch=control(b,False),serial=control(a,True),
                 stock_difference=index,serial_difference=None)
@@ -78,12 +81,21 @@ class Q8Parity(unittest.TestCase):
             prefixes=dict.fromkeys(range(150),SHA)
             decision=q.verify_video(doc,result,prefixes)
             self.assertEqual(decision['base'],q.PROMPT+q.PRIOR[paired]['index']-1)
+            self.assertIs(decision['selector_discrepancy'],False)
+            mismatch=copy.deepcopy(result)
+            focus=mismatch['batch']['probes'][-1]['rows'][0]
+            focus.update(batch_top_off=True,serial_top_off=True,batch_emitted=False,serial_emitted=False)
+            self.assertIs(q.verify_video(doc,mismatch,prefixes)['selector_discrepancy'],True)
             self.assertLess(len(canonical(result)),512<<10)
             for change in (
                 lambda v:v.update(stock_difference=0), lambda v:v['batch'].update(sha256=SHA),
                 lambda v:v['off'].update(count=True), lambda v:v['serial'].update(verify_steps=0),
                 lambda v:v['batch']['steps'][0].__setitem__(2,177), lambda v:v['batch']['probes'].pop(),
                 lambda v:v['batch']['probes'][0]['rows'][0].update(top_equal=1),
+                lambda v:v['batch'].update(proposed=1),
+                lambda v:v['batch']['probes'][0]['rows'][1].update(batch_emitted=True),
+                lambda v:v['batch']['probes'][0]['rows'][0].update(batch_first_max=False),
+                lambda v:v['batch']['probes'][-1]['rows'][0].update(batch_top_off=True),
                 lambda v:v['batch']['probes'][0]['rows'][1]['taps'].pop(),
                 lambda v:v['batch']['probes'][1]['kv'].pop(),
                 lambda v:v['batch']['probes'][1].update(history_sha256='f'*64),
