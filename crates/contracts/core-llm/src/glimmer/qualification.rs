@@ -117,17 +117,22 @@ fn packed_request(link: &Value, row: &Row) -> bool {
     let placement = |name: &str| matches!(r[name].as_str(), Some("sequential" | "resident"));
     let policy = r["policy"].as_str().unwrap_or_default();
     let placement_ok = match row.backend.as_str() {
-        "mlx" => {
-            matches!(
-                policy,
-                "glimmer-quant-native-mlx-nax-v1" | "glimmer-quant-native-mlx-nax-cv-validation-v1"
-            ) || matches!(
-                policy,
-                "glimmer-quant-native-mlx-nax-staged-v1"
-                    | "glimmer-quant-native-mlx-nax-cv-validation-staged-v1"
-            ) && r["layer_residency"] == "sequential"
-                && r["offload_policy"] == "sequential"
-        }
+        "mlx" => match policy {
+            "glimmer-quant-native-mlx-nax-v1" | "glimmer-quant-native-mlx-nax-cv-validation-v1" => {
+                true
+            }
+            "glimmer-quant-native-mlx-nax-staged-v1"
+            | "glimmer-quant-native-mlx-nax-cv-validation-staged-v1" => {
+                r["layer_residency"] == "sequential" && r["offload_policy"] == "sequential"
+            }
+            "glimmer-quant-native-mlx-nax-packed-resident-v1"
+            | "glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1" => {
+                matches!(row.build, Variant::MlxQ8 | Variant::Int4)
+                    && r["layer_residency"] == "resident"
+                    && r["offload_policy"] == "resident"
+            }
+            _ => false,
+        },
         "candle-cuda" => {
             matches!(
                 policy,

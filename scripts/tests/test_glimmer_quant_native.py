@@ -45,6 +45,21 @@ class NativeQuantTests(unittest.TestCase):
                     proof=row, model=model, policy=policy, runner=ctrl.runner_for(request),
                     staged_model=ctrl.snapshots.staged_model(request["build"]))
 
+    def test_packed_resident_mlx_policy_preserves_route_and_refuses_staging(self):
+        for route in ('nax', 'nax-cv-validation'):
+            for build in ('mlx_q8', 'int4'):
+                for mode in formats.MODES[build]:
+                    request = dict(self.request, build=build, mode=mode,
+                                   policy=f'glimmer-quant-native-mlx-{route}-packed-resident-v1')
+                    _, policy = ctrl.exact_request(request, self.source)
+                    self.assertEqual(policy, dict(ctrl.MLX_POLICY, childFootprintCapBytes=56 << 30))
+                    self.assertEqual(ctrl.runner_for(request),
+                                     ctrl.runner_for(dict(request, policy=f'glimmer-quant-native-mlx-{route}-v1')))
+                    for change in (dict(layer_residency='sequential'), dict(offload_policy='sequential'),
+                                   dict(backend='candle-cuda'), dict(build='bf16')):
+                        with self.assertRaises(ValueError):
+                            ctrl.exact_request(dict(request, **change), self.source)
+
     def test_exact_backend_mode_policy_matrix_and_refusals(self):
         for backend, policy, builds in [
             ('mlx', 'glimmer-quant-native-mlx-nax-v1', ['mlx_q8','int4']),

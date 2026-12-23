@@ -144,7 +144,7 @@ pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Opti
 
 /// Price the peak bounded weight tile, activation conversion and online
 /// attention intermediates in addition to the ordinary BF16 decoder.
-pub(super) fn workspace(mode: Mode, active: usize) -> Option<u64> {
+pub(in crate::provider) fn workspace(mode: Mode, active: usize) -> Option<u64> {
     let Mode::Int4 { activation, kv } = mode else {
         return Some(0);
     };

@@ -954,11 +954,31 @@ pub(crate) const ALLOCATION_ROUNDING: u64 = 16 * 1024;
 pub(crate) fn packed_glimmer_bytes(
     spec: &LoadSpec,
     layout: &core_llm::glimmer::source::Layout,
+    counts: [usize; 3],
+    tokenizer: u64,
+) -> Result<(u64, u64, u64)> {
+    let physical = layout.residency(spec, 1)?;
+    let payload = physical
+        .resident
+        .checked_add(physical.staged_layers)
+        .ok_or_else(overflow)?;
+    let (required, layer_extra, vision_extra) =
+        packed_glimmer_allocation_bytes(spec, payload, counts, tokenizer)?;
+    Ok((
+        required,
+        layout.layers[0] + layer_extra,
+        layout.vision + vision_extra,
+    ))
+}
+
+/// Header-only allocator accounting for an already selected payload.
+pub(crate) fn packed_glimmer_allocation_bytes(
+    spec: &LoadSpec,
+    payload: u64,
     [fixed, vision, layer]: [usize; 3],
     tokenizer: u64,
 ) -> Result<(u64, u64, u64)> {
     use core_llm::glimmer::{HIDDEN_SIZE, NUM_LAYERS};
-    let physical = layout.residency(spec, 1)?;
     let layer_count = if spec.layer_residency.is_sequential() {
         1
     } else {
@@ -969,8 +989,7 @@ pub(crate) fn packed_glimmer_bytes(
     let vision_extra = vision as u64 * ALLOCATION_ROUNDING;
     let required = [
         host_bytes(tokenizer)?,
-        physical.resident,
-        physical.staged_layers,
+        payload,
         fixed as u64 * ALLOCATION_ROUNDING,
         layer_count as u64 * layer_extra,
         if spec.offload_policy.is_sequential() {
@@ -983,11 +1002,7 @@ pub(crate) fn packed_glimmer_bytes(
     .into_iter()
     .try_fold(0u64, u64::checked_add)
     .ok_or_else(overflow)?;
-    Ok((
-        required,
-        layout.layers[0] + layer_extra,
-        layout.vision + vision_extra,
-    ))
+    Ok((required, layer_extra, vision_extra))
 }
 
 /// SnapshotFacts validated the exact inventory before load. Glimmer has a
