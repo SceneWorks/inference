@@ -454,7 +454,13 @@ pub struct Case {
 }
 
 impl Case {
-    fn load(root: &Path, entry: &Value, vocab: usize, hidden: usize, tiny: bool) -> Result<Self> {
+    pub(super) fn load(
+        root: &Path,
+        entry: &Value,
+        vocab: usize,
+        hidden: usize,
+        tiny: bool,
+    ) -> Result<Self> {
         let input_ids: Vec<u32> =
             serde_json::from_value(entry["input_ids"].clone()).map_err(|e| e.to_string())?;
         let forced_ids: Vec<u32> =
