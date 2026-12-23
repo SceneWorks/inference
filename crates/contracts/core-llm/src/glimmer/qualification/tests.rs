@@ -1,0 +1,196 @@
+use super::*;
+use serde_json::json;
+
+fn inventory(rows: Vec<Value>) -> Value {
+    let mut doc: Value = serde_json::from_str(EVIDENCE).unwrap();
+    doc["qualifications"] = Value::Array(rows);
+    doc
+}
+
+// Synthetic input to the private parser only. Never mutate or provision
+// evidence in a release or grant serving from a caller-supplied document.
+fn row(backend: &str, build: Variant, mode: &str, draft: bool, adapter: bool) -> Value {
+    let coord = json!({"source_sha":"1".repeat(40),"run_id":1,"run_attempt":2,"artifact_id":3,"artifact_sha256":"2".repeat(64)});
+    let mut link = coord.clone();
+    link["receipt_sha256"] = json!("3".repeat(64));
+    let mut proofs = json!({"native":link});
+    if build != Variant::Bf16 {
+        let policy = if backend == "mlx" {
+            "glimmer-quant-native-mlx-nax-staged-v1"
+        } else {
+            "glimmer-quant-native-gpu0-v1"
+        };
+        proofs["native"]["request"] = json!({"selection":"glimmer-quant-native","source_sha":coord["source_sha"],
+        "backend":backend,"build":build,"mode":mode,"policy":policy,"layer_residency":"sequential","offload_policy":"sequential",
+        "download_missing":true,"bf16_reference":coord,"quant_reference":coord});
+    }
+    let mut caps = CAPS.to_vec();
+    for (k, enabled) in [("adapter", adapter), ("draft", draft)] {
+        if enabled {
+            caps.push(k);
+            proofs[k] = link.clone();
+            proofs[k]["artifact_id"] = json!(caps.len());
+        }
+    }
+    let origin = match build {
+        Variant::Int4 => "int4",
+        Variant::Nvfp4 => "nvfp4",
+        _ => "bf16",
+    };
+    json!({"backend":backend,"build":build,"mode":mode,"draft":draft.then_some(origin),
+        "adapter_digest":adapter.then(||build.reference_adapter().unwrap()),"capabilities":caps,"proofs":proofs})
+}
+
+#[test]
+fn release_combinations_are_exact_and_non_transitive() {
+    let mut rows = Vec::new();
+    for &(variant, name, mode) in MODES {
+        for (label, backend) in [
+            ("mlx", DecodeBackend::Mlx),
+            ("candle-cuda", DecodeBackend::CandleCuda),
+        ] {
+            for draft in [false, true] {
+                for adapter in [false, true] {
+                    let r = row(label, variant, name, draft, adapter);
+                    let actual = parse(&inventory(vec![r.clone()]).to_string());
+                    if variant.check_backend(backend).is_ok() {
+                        assert_eq!(
+                            actual,
+                            Some(vec![Key {
+                                backend,
+                                mode,
+                                draft,
+                                adapter
+                            }])
+                        );
+                        rows.push(r);
+                    } else {
+                        assert!(actual.is_none());
+                    }
+                }
+            }
+        }
+    }
+    let mut id = 100;
+    for r in &mut rows {
+        for link in r["proofs"].as_object_mut().unwrap().values_mut() {
+            id += 1;
+            link["artifact_id"] = json!(id);
+        }
+    }
+    assert_eq!(parse(&inventory(rows).to_string()).unwrap().len(), 56);
+    let draft = row("mlx", Variant::MlxQ8, "native-bf16kv", true, false);
+    let adapter = row("mlx", Variant::MlxQ8, "native-bf16kv", false, true);
+    let mut draft = draft;
+    draft["proofs"]["draft"]["artifact_id"] = json!(40);
+    let keys = parse(&inventory(vec![draft, adapter]).to_string()).unwrap();
+    assert!(!keys.contains(&Key {
+        backend: DecodeBackend::Mlx,
+        mode: Mode::MlxQ8,
+        draft: true,
+        adapter: true
+    }));
+    assert!(!keys.contains(&Key {
+        backend: DecodeBackend::Mlx,
+        mode: Mode::Bf16,
+        draft: false,
+        adapter: true
+    }));
+}
+
+#[test]
+fn reject_stale_incomplete_or_malformed_receipts() {
+    let r = row("mlx", Variant::Int4, "w4a8-q4kv", true, true);
+    assert!(parse(&inventory(vec![r.clone(), r.clone()]).to_string()).is_none());
+    let doc = inventory(vec![r]);
+    let raw = doc.to_string();
+    assert!(parse(&raw.replacen("\"native\":", "\"native\":null,\"native\":", 1)).is_none());
+    for key in ["native", "draft", "adapter"] {
+        let mut v = doc.clone();
+        v["qualifications"][0]["proofs"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+        assert!(parse(&v.to_string()).is_none());
+    }
+    let mut complete = doc.clone();
+    let links = &mut complete["qualifications"][0]["proofs"];
+    links["memory"] = links["adapter"].clone();
+    links["memory"]["artifact_id"] = json!(100);
+    assert_eq!(parse(&complete.to_string()), parse(&raw));
+    for (path, bad) in [
+        ("/base_manifest_sha256", json!("4".repeat(64))),
+        ("/draft_manifest_sha256", json!("4".repeat(64))),
+        ("/supplemental_manifest_sha256", json!("4".repeat(64))),
+        ("/adapters/int4/files/1/sha256", json!("4".repeat(64))),
+        ("/qualifications/0/draft", json!("bf16")),
+        (
+            "/qualifications/0/adapter_digest",
+            json!(Variant::Bf16.reference_adapter().unwrap()),
+        ),
+        ("/qualifications/0/backend", json!("candle-cuda")),
+        ("/qualifications/0/mode", json!("w4a16-q4kv")),
+        ("/qualifications/0/capabilities/0", json!("other")),
+        (
+            "/qualifications/0/proofs/native/request/source_sha",
+            json!("4".repeat(40)),
+        ),
+        (
+            "/qualifications/0/proofs/native/request/quant_reference/run_attempt",
+            json!(0),
+        ),
+        ("/qualifications/0/proofs/draft/receipt_sha256", Value::Null),
+        ("/qualifications/0/proofs/adapter/source_sha", json!("main")),
+        ("/qualifications/0/proofs/memory/artifact_id", json!(-1)),
+    ] {
+        let mut v = complete.clone();
+        *v.pointer_mut(path).unwrap() = bad;
+        assert!(parse(&v.to_string()).is_none(), "{path}");
+    }
+}
+
+#[test]
+fn embedded_qualification_and_proof_build_are_distinct() {
+    let actual = QUALIFIED.as_ref().expect("invalid checked-in evidence");
+    for &(variant, _, mode) in MODES {
+        for backend in DecodeBackend::ALL {
+            for draft in [false, true] {
+                for adapter in [false, true] {
+                    let approved = actual.contains(&Key {
+                        backend,
+                        mode,
+                        draft,
+                        adapter,
+                    });
+                    let allowed = variant.check_backend(backend).is_ok()
+                        && (approved
+                            || cfg!(feature = "model-inference-proof")
+                            || (mode == Mode::Bf16 && !draft && !adapter));
+                    assert_eq!(require(backend, mode, draft, adapter).is_ok(), allowed);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn artifact_reuse_matches_exact_release_scope() {
+    let plain = row("mlx", Variant::Bf16, "native-bf16kv", false, false);
+    let other = row("candle-cuda", Variant::Bf16, "native-bf16kv", false, false);
+    assert!(parse(&inventory(vec![plain.clone(), other]).to_string()).is_none());
+    let mut paired = row("mlx", Variant::Bf16, "native-bf16kv", true, true);
+    paired["proofs"]["draft"] = paired["proofs"]["adapter"].clone();
+    let separate = row("mlx", Variant::Bf16, "native-bf16kv", false, true);
+    assert!(parse(&inventory(vec![plain.clone(), paired.clone()]).to_string()).is_some());
+    assert!(parse(&inventory(vec![separate, paired]).to_string()).is_none());
+    let mut a = row("mlx", Variant::Int4, "w4a16-bf16kv", false, false);
+    let mut b = row("mlx", Variant::Int4, "w4a8-q4kv", false, false);
+    let mut memory = plain["proofs"]["native"].clone();
+    memory["artifact_id"] = json!(101);
+    a["proofs"]["memory"] = memory.clone();
+    b["proofs"]["memory"] = memory;
+    b["proofs"]["native"]["artifact_id"] = json!(102);
+    assert!(parse(&inventory(vec![a.clone(), b.clone()]).to_string()).is_some());
+    b["proofs"]["memory"]["receipt_sha256"] = json!("a".repeat(64));
+    assert!(parse(&inventory(vec![a, b]).to_string()).is_none());
+}

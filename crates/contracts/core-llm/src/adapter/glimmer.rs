@@ -292,16 +292,53 @@ impl Geometry for Variant {
 /// origin. Keep it alive and call geometry.ensure_unchanged() after loading.
 pub type Adapter = ValidatedLlmAdapter<Base, Projection>;
 
-fn check_pairing(variant: Variant, digest: &str) -> Result<()> {
-    if variant.origin() != Tier::Bf16 {
-        // Reference adapters have independent QAD origins. Only the explicit
-        // numerical proof can exercise a pairing before device qualification.
-        if variant.build()?.reference_adapter_digest.as_deref() != Some(digest) {
+impl Variant {
+    pub(crate) fn reference_adapter(self) -> Result<&'static str> {
+        let source = match self.origin() {
+            Tier::Bf16 => Variant::Bf16,
+            Tier::Int4 => Variant::Int4,
+            Tier::Nvfp4 => Variant::Nvfp4,
+        };
+        source
+            .build()?
+            .reference_adapter_digest
+            .as_deref()
+            .ok_or_else(|| Error::Load("missing Glimmer reference adapter".into()))
+    }
+}
+
+/// Check PEFT routing without opening the base. Inspect the declared tensor
+/// geometry even for dynamic adapters. Hash the factors only for an explicit
+/// content pin or the exact small QAD reference required by the package.
+pub fn probe_adapter(spec: &LlmAdapterSpec, variant: Variant) -> Result<()> {
+    let base_config = variant.build()?.digest("config.json")?;
+    if variant.origin() == Tier::Bf16 && spec.expected_digest.is_none() {
+        let (_, path, cfg, _) = adapter_metadata(&variant, base_config, spec)?;
+        let header = inspect_header(&path, true)?;
+        resolve_projections(&variant, &cfg, &header)?;
+    } else {
+        let adapter = resolve_adapter(spec, variant, base_config, None)?;
+        if variant.origin() != Tier::Bf16
+            && adapter.identity.adapter_digest != variant.reference_adapter()?
+        {
             return Err(Error::Unsupported(
                 "unqualified Glimmer QAD adapter digest".into(),
             ));
         }
-        if !cfg!(feature = "model-inference-proof") {
+    }
+    Ok(())
+}
+
+fn check_pairing(variant: Variant, digest: &str) -> Result<()> {
+    if variant.origin() != Tier::Bf16 {
+        // The provider checks the exact backend, arithmetic and draft. This
+        // source check independently forbids any other QAD adapter bytes.
+        if variant.reference_adapter()? != digest {
+            return Err(Error::Unsupported(
+                "unqualified Glimmer QAD adapter digest".into(),
+            ));
+        }
+        if !model::qualification::has_adapter(variant) {
             return Err(Error::Unsupported(
                 "Glimmer QAD adapter requires device qualification".into(),
             ));

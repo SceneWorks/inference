@@ -550,10 +550,10 @@ fn check_file_size(path: &Path, identity: &DraftFile) -> Result<()> {
     Ok(())
 }
 
-fn verify_file(folder: &Path, identity: &DraftFile, load: &LoadSpec) -> Result<SourceSeal> {
+fn verify_file(folder: &Path, identity: &DraftFile, load: Option<&LoadSpec>) -> Result<SourceSeal> {
     let path = folder.join(&identity.path);
     check_file_size(&path, identity)?;
-    let seal = verified_seal(&path, Some(load))?;
+    let seal = verified_seal(&path, load)?;
     if seal.require_content_sha256_hex()? != identity.sha256 {
         return Err(Error::Load(format!(
             "wrong Glimmer draft file digest: {}",
@@ -584,6 +584,73 @@ fn verify_folder_identity(folder: &Path, artifact: &DraftArtifact) -> Result<()>
         }
     }
     Ok(())
+}
+
+/// Validate a draft for routing and capacity checks without reading the
+/// learned payload. The publisher file sizes, metadata digests and exact
+/// safetensors header must match. Loading still requires [`verify_draft`].
+pub fn probe_draft(target: Variant, backend: DecodeBackend, source: &Path) -> Result<DraftPlan> {
+    let (plan, _, metadata) = inspect_draft(target, backend, source, None)?;
+    metadata.iter().try_for_each(SourceSeal::ensure_unchanged)?;
+    Ok(plan)
+}
+
+fn inspect_draft<'a>(
+    target: Variant,
+    backend: DecodeBackend,
+    source: &'a Path,
+    load: Option<&LoadSpec>,
+) -> Result<(DraftPlan, &'a Path, Vec<SourceSeal>)> {
+    let tier = DraftTier::for_target(target, backend)?;
+    let artifact = tier.artifact();
+    let folder = if source.is_dir() {
+        source
+    } else if source.file_name().is_some_and(|name| name == WEIGHTS) {
+        source
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    } else {
+        return Err(Error::Load(
+            "Glimmer draft source must be the snapshot directory or model.safetensors".into(),
+        ));
+    };
+    verify_folder_identity(folder, artifact)?;
+    let mut metadata = Vec::new();
+    for file in artifact.files.iter().filter(|file| file.path != WEIGHTS) {
+        metadata.push(verify_file(folder, file, load)?);
+    }
+    for file in &artifact.license_and_usage_files {
+        if folder.join(&file.path).try_exists()? {
+            metadata.push(verify_file(folder, file, load)?);
+        }
+    }
+    let plan = DraftPlan::new(
+        target,
+        backend,
+        tier,
+        &parse_json(&std::fs::read(folder.join(CONFIG))?)?,
+    )?;
+    if tier != DraftTier::Bf16 {
+        plan.validate_index(&parse_json(&std::fs::read(folder.join(INDEX))?)?)?;
+    }
+    if let Some(load) = load {
+        load.check_canceled()?;
+    }
+    let weights_path = folder.join(WEIGHTS);
+    check_file_size(&weights_path, artifact.weights())?;
+    let mut file = std::fs::File::open(&weights_path)?;
+    let size = file.metadata()?.len();
+    let mut len = [0u8; 8];
+    file.read_exact(&mut len)?;
+    let header_size = u64::from_le_bytes(len);
+    if header_size != artifact.safetensors_header.size {
+        return Err(Error::Load("invalid Glimmer draft header length".into()));
+    }
+    let mut header = vec![0; header_size as usize];
+    file.read_exact(&mut header)?;
+    plan.validate_header(&header, size)?;
+    Ok((plan, folder, metadata))
 }
 
 /// Verify a configured Glimmer DFlash2 source against the exact sealed target
@@ -628,54 +695,8 @@ pub fn verify_draft(
             "Glimmer DFlash2 requires the exact published precision and raw target head".into(),
         ));
     }
-    let tier = DraftTier::for_target(base.variant(), backend)?;
-    let artifact = tier.artifact();
-    let folder = if source.is_dir() {
-        source
-    } else if source.file_name().is_some_and(|name| name == WEIGHTS) {
-        source
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-    } else {
-        return Err(Error::Load(
-            "Glimmer draft source must be the snapshot directory or model.safetensors".into(),
-        ));
-    };
-    verify_folder_identity(folder, artifact)?;
-    let mut metadata = Vec::new();
-    for file in artifact.files.iter().filter(|file| file.path != WEIGHTS) {
-        metadata.push(verify_file(folder, file, load)?);
-    }
-    for file in &artifact.license_and_usage_files {
-        if folder.join(&file.path).try_exists()? {
-            metadata.push(verify_file(folder, file, load)?);
-        }
-    }
-    let plan = DraftPlan::new(
-        base.variant(),
-        backend,
-        tier,
-        &parse_json(&std::fs::read(folder.join(CONFIG))?)?,
-    )?;
-    if tier != DraftTier::Bf16 {
-        plan.validate_index(&parse_json(&std::fs::read(folder.join(INDEX))?)?)?;
-    }
-    load.check_canceled()?;
-    let weights_path = folder.join(WEIGHTS);
-    check_file_size(&weights_path, artifact.weights())?;
-    let mut file = std::fs::File::open(&weights_path)?;
-    let size = file.metadata()?.len();
-    let mut len = [0u8; 8];
-    file.read_exact(&mut len)?;
-    let header_size = u64::from_le_bytes(len);
-    if header_size != artifact.safetensors_header.size {
-        return Err(Error::Load("invalid Glimmer draft header length".into()));
-    }
-    let mut header = vec![0; header_size as usize];
-    file.read_exact(&mut header)?;
-    plan.validate_header(&header, size)?;
-    let weights = verify_file(folder, artifact.weights(), load)?;
+    let (plan, folder, metadata) = inspect_draft(base.variant(), backend, source, Some(load))?;
+    let weights = verify_file(folder, plan.tier().artifact().weights(), Some(load))?;
     let identity = DraftIdentity {
         tier: plan.tier(),
         target: plan.target(),

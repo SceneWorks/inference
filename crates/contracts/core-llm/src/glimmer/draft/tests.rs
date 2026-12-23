@@ -297,6 +297,29 @@ fn pinned_sidecars_and_indexes_preserve_original_quantization() {
 }
 
 #[test]
+fn draft_probe_requires_original_sidecars_and_weight_size_before_pricing() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path();
+    let probe = || probe_draft(Variant::Int4, DecodeBackend::CandleCuda, folder);
+    std::fs::write(folder.join(CONFIG), DraftTier::Int4.config()).unwrap();
+    assert!(probe().is_err());
+    std::fs::write(folder.join(INDEX), INT4_INDEX).unwrap();
+    let quant = folder.join("packed_quant_config.json");
+    std::fs::write(&quant, vec![b' '; INT4_QUANT.len()]).unwrap();
+    assert!(probe()
+        .unwrap_err()
+        .to_string()
+        .contains("wrong Glimmer draft file digest"));
+    std::fs::write(&quant, INT4_QUANT).unwrap();
+    assert!(probe().is_err());
+    std::fs::write(folder.join(WEIGHTS), b"short").unwrap();
+    assert!(probe()
+        .unwrap_err()
+        .to_string()
+        .contains("wrong Glimmer draft file size"));
+}
+
+#[test]
 fn immutable_hub_sources_and_metadata_seals_reject_wrong_files() {
     use DraftTier::*;
     let expected = [
@@ -349,15 +372,15 @@ fn immutable_hub_sources_and_metadata_seals_reject_wrong_files() {
         let load = LoadSpec::dense("unused");
         let bytes = tier.config().as_bytes();
         std::fs::write(&path, bytes).unwrap();
-        let seal = verify_file(&folder, identity, &load).unwrap();
+        let seal = verify_file(&folder, identity, Some(&load)).unwrap();
         seal.ensure_unchanged().unwrap();
         std::fs::write(&path, b"short").unwrap();
         assert!(seal.ensure_unchanged().is_err());
-        assert!(verify_file(&folder, identity, &load).is_err());
+        assert!(verify_file(&folder, identity, Some(&load)).is_err());
         let mut changed = bytes.to_vec();
         changed[0] = b'[';
         std::fs::write(&path, changed).unwrap();
-        assert!(verify_file(&folder, identity, &load).is_err());
+        assert!(verify_file(&folder, identity, Some(&load)).is_err());
     }
 }
 

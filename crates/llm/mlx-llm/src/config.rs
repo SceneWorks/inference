@@ -136,8 +136,8 @@ pub(crate) fn reject_generic_glimmer(config: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Packed arithmetic is available to dedicated native qualification only.
-/// Ordinary builds stay on the qualified set even for an exact descriptor.
+/// A standalone descriptor must itself be qualified. Explicit paired loads
+/// validate their own row instead, independent of the default arithmetic.
 pub(crate) fn glimmer_package(
     raw: &Value,
     requested: Option<core_llm::glimmer::source::Mode>,
@@ -145,14 +145,23 @@ pub(crate) fn glimmer_package(
     core_llm::glimmer::source::Package,
     core_llm::glimmer::source::Mode,
 )> {
-    use core_llm::glimmer::source::{Mode, Package};
+    glimmer_selection(raw, requested, None)
+}
+
+pub(crate) fn glimmer_selection(
+    raw: &Value,
+    requested: Option<core_llm::glimmer::source::Mode>,
+    spec: Option<&core_llm::LoadSpec>,
+) -> core_llm::Result<(
+    core_llm::glimmer::source::Package,
+    core_llm::glimmer::source::Mode,
+)> {
+    use core_llm::glimmer::source::Package;
     let package = Package::parse(raw)?;
     let mode = package.select(core_llm::DecodeBackend::Mlx, requested)?;
-    if mode != Mode::Bf16 && !cfg!(feature = "model-inference-proof") {
-        return Err(core_llm::Error::Unsupported(format!(
-            "Glimmer {mode:?} requires MLX native qualification"
-        )));
-    }
+    let draft = spec.is_some_and(|s| s.block_draft_source.is_some() || s.draft_source.is_some());
+    let adapter = spec.is_some_and(|s| s.adapter.is_some());
+    core_llm::glimmer::qualification::require(core_llm::DecodeBackend::Mlx, mode, draft, adapter)?;
     Ok((package, mode))
 }
 
@@ -168,9 +177,21 @@ pub(crate) fn glimmer_bf16(config: &Value) -> Result<core_llm::glimmer::Config> 
 impl ModelConfig {
     /// Parse from an already-decoded `config.json` value.
     pub fn from_json(top: &Value) -> Result<Self> {
+        Self::from_selected_json(top, None)
+    }
+
+    /// A verified explicit selection must not be reinterpreted as the package default.
+    pub(crate) fn from_selected_json(
+        top: &Value,
+        selection: Option<(&core_llm::LoadSpec, core_llm::glimmer::source::Mode)>,
+    ) -> Result<Self> {
         let architecture = Architecture::from_config(top)?;
         if architecture == Architecture::Glimmer {
-            glimmer_package(top, None).map_err(|e| Error::Unsupported(e.to_string()))?;
+            let result = match selection {
+                Some((spec, mode)) => glimmer_selection(top, Some(mode), Some(spec)),
+                None => glimmer_package(top, None),
+            };
+            result.map_err(|e| Error::Unsupported(e.to_string()))?;
         }
         // The hybrid Qwen3.6 decoder has its own config/weights path in the provider. Do not
         // mis-parse its VLM-wrapped config as a generic full-attention decoder here.
