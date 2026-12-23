@@ -19,7 +19,7 @@
 //!      ViT-H/14 visual tower ([`clip::ScailClip`]) and injected via Wan-I2V image cross-attention
 //!      (`k_img`/`v_img`).
 //!
-//! Plain single-scale CFG; f32 DiT compute (bf16 overflows to NaN at high token length); temporal-tiled
+//! Plain single-scale CFG; bf16 DiT blocks over an f32 residual stream on CUDA; temporal-tiled
 //! VAE decode for high-res clips. `backend = "candle"`, `mac_only = false`.
 //!
 //! ## Status

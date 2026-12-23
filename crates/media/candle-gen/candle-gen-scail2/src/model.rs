@@ -9,8 +9,10 @@
 //! **I2V image cross-attention** (CLIP image tokens via `k_img`/`v_img` alongside the UMT5 text
 //! tokens), and finally keeps only the video tokens (`unpatchify` at `offset = additional_ref + ref`).
 //!
-//! The DiT runs in **f32** end-to-end: bf16 overflows to NaN at high token length (sc-5446 finding), and
-//! the nominal 14B f32 parameter payload is approximately 56 GB (52 GiB). The `Conv3d` patch weights
+//! On CUDA the block projections and attention run in **bf16** (`BLOCK_DTYPE`), the checkpoint's own
+//! dtype and the one FlashAttention accepts. The residual stream, norms, AdaLN modulation, embedders
+//! and output head stay f32. The bf16 NaN of sc-5446 is an MLX quantized-matmul finding; it does not
+//! occur on this lane at the same token length (832x480, 81 frames). The `Conv3d` patch weights
 //! `[out, in, 1, 2, 2]` are read as `[out, in·4]` Linears via `crate::common::conv_as_linear`.
 
 use candle_gen::candle_core::{DType, Device, Result, Tensor};
@@ -30,6 +32,25 @@ use candle_gen::gen_core::NagConfig;
 /// `nn.LayerNorm` default eps (the `img_emb` MLPProj LayerNorms). The DiT's own `WanLayerNorm` uses
 /// `cfg.eps` (1e-6) instead.
 const IMG_LN_EPS: f64 = 1e-5;
+
+/// Dtype the block projections and attention hold and compute in on CUDA, the lane that ships this
+/// provider. The memory contract prices the DiT from the same constant.
+pub(crate) const BLOCK_DTYPE: DType = DType::BF16;
+
+/// [`BLOCK_DTYPE`] on CUDA; f32 on any other device, where bf16 has no fast kernels.
+fn block_dtype(device: &Device) -> DType {
+    if device.is_cuda() {
+        BLOCK_DTYPE
+    } else {
+        DType::F32
+    }
+}
+
+/// Whether DiT checkpoint tensor `name` is held at [`BLOCK_DTYPE`]: every `blocks.*` leaf except the
+/// AdaLN table and the affine `norm3`, which [`Block`] reads at the f32 of the residual stream.
+pub(crate) fn is_block_compute_tensor(name: &str) -> bool {
+    name.starts_with("blocks.") && !name.ends_with(".modulation") && !name.contains(".norm3.")
+}
 
 /// The SCAIL-2 AdaLN `modulate(ln_no_affine(x), scale, shift)` — the f32 non-affine LayerNorm
 /// (`common::ln_no_affine`, now the test oracle) modulated in f32 by `[1,1,dim]` rows — as the shared fused AdaLN over that exact
@@ -75,7 +96,7 @@ impl SelfAttn {
         })
     }
 
-    /// `x`: `[1, L, dim]` (f32, already adaLN-modulated). `cos`/`sin`: `[L, half_d]` (f32).
+    /// `x`: `[1, L, dim]` (the block dtype, already adaLN-modulated). `cos`/`sin`: `[L, half_d]` (f32).
     fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         let (b, s, _) = x.dims3()?;
         let (n, d) = (self.n, self.d);
@@ -132,7 +153,8 @@ impl CrossAttnI2V {
         })
     }
 
-    /// `x`: `[1, L, dim]` (f32). `text_ctx`: `[1, L_text, dim]`. `img_ctx`: `[1, L_img, dim]`.
+    /// `x`: `[1, L, dim]`. `text_ctx`: `[1, L_text, dim]`. `img_ctx`: `[1, L_img, dim]`. All three,
+    /// and the NAG negative caption, are at the block dtype.
     /// With `nag` the text term is guided by the shared NAG op over the positive then negative
     /// caption keys on the generated video rows (SW-7522); the image term stays unguided.
     fn forward(
@@ -231,20 +253,23 @@ struct Block {
 }
 
 impl Block {
+    /// `vb` is f32; the projections are read through it at [`block_dtype`].
     fn new(vb: &VarBuilder, cfg: &Scail2Config) -> Result<Self> {
+        let compute = vb.clone().to_dtype(block_dtype(vb.device()));
         Ok(Self {
             modulation: vb.get((1, 6, cfg.dim), "modulation")?,
-            self_attn: SelfAttn::new(&vb.pp("self_attn"), cfg)?,
-            cross: CrossAttnI2V::new(&vb.pp("cross_attn"), cfg)?,
+            self_attn: SelfAttn::new(&compute.pp("self_attn"), cfg)?,
+            cross: CrossAttnI2V::new(&compute.pp("cross_attn"), cfg)?,
             norm3_w: vb.pp("norm3").get(cfg.dim, "weight")?,
             norm3_b: vb.pp("norm3").get(cfg.dim, "bias")?,
-            ffn0: packed_linear(cfg.dim, cfg.ffn_dim, &vb.pp("ffn"), "0")?,
-            ffn2: packed_linear(cfg.ffn_dim, cfg.dim, &vb.pp("ffn"), "2")?,
+            ffn0: packed_linear(cfg.dim, cfg.ffn_dim, &compute.pp("ffn"), "0")?,
+            ffn2: packed_linear(cfg.ffn_dim, cfg.dim, &compute.pp("ffn"), "2")?,
             eps: cfg.eps,
         })
     }
 
-    /// `x`: `[1, L, dim]` (f32). `e0`: `[1, 6, dim]` (f32, time modulation).
+    /// `x`: `[1, L, dim]` (f32). `e0`: `[1, 6, dim]` (f32, time modulation). The contexts are already
+    /// at the block dtype; each branch casts its input down and its result back to f32.
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
@@ -256,20 +281,30 @@ impl Block {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor> {
+        let dt = block_dtype(x.device());
         let m = self.modulation.broadcast_add(e0)?; // [1, 6, dim]
         let p = |i: usize| -> Result<Tensor> { m.narrow(1, i, 1) }; // [1, 1, dim]
 
         // self-attention
         let x_mod = scail_adaln(x, self.eps, &p(1)?, &p(0)?)?;
-        let y = self.self_attn.forward(&x_mod, cos, sin)?;
+        let y = self
+            .self_attn
+            .forward(&x_mod.to_dtype(dt)?, cos, sin)?
+            .to_dtype(DType::F32)?;
         let x = gated(x, &y, &p(2)?)?;
         // cross-attention (affine LN, ungated)
         let x_cross = ln_affine(&x, &self.norm3_w, &self.norm3_b, self.eps)?;
-        let cx = self.cross.forward(&x_cross, text_ctx, img_ctx, nag)?;
+        let cx = self
+            .cross
+            .forward(&x_cross.to_dtype(dt)?, text_ctx, img_ctx, nag)?
+            .to_dtype(DType::F32)?;
         let x = (x + cx)?;
         // feed-forward
         let x_mod = scail_adaln(&x, self.eps, &p(4)?, &p(3)?)?;
-        let y = self.ffn2.forward(&self.ffn0.forward(&x_mod)?.gelu()?)?;
+        let y = self
+            .ffn2
+            .forward(&self.ffn0.forward(&x_mod.to_dtype(dt)?)?.gelu()?)?
+            .to_dtype(DType::F32)?;
         gated(&x, &y, &p(5)?)
     }
 }
@@ -373,7 +408,8 @@ impl Scail2Dit {
 
     /// Load the DiT from a `VarBuilder` over the converted `SCAIL2Model` parameters (raw param names:
     /// `patch_embedding{,_pose,_mask}`, `blocks.{i}.{self_attn,cross_attn,...}`, `img_emb.proj.*`,
-    /// `time_*`, `text_embedding.*`, `head.*`). The `VarBuilder` should be f32.
+    /// `time_*`, `text_embedding.*`, `head.*`). The `VarBuilder` should be f32; the blocks
+    /// read their projections through it at their own compute dtype.
     pub fn new(vb: VarBuilder, cfg: &Scail2Config) -> Result<Self> {
         let p3 = [cfg.patch.0, cfg.patch.1, cfg.patch.2];
         let mut blocks = Vec::with_capacity(cfg.num_layers);
@@ -751,11 +787,12 @@ impl Scail2Dit {
 
         // --- time / text / image conditioning ---
         let (e, e0) = self.time_embed(inp.t, dev)?;
-        let text_ctx = self.embed_text(inp.context)?;
-        let img_ctx = self.embed_img(inp.clip_fea)?;
+        let block_dt = block_dtype(dev);
+        let text_ctx = self.embed_text(inp.context)?.to_dtype(block_dt)?;
+        let img_ctx = self.embed_img(inp.clip_fea)?.to_dtype(block_dt)?;
         let nag = match inp.nag {
             Some(nag) => {
-                let negative = self.embed_text(nag.negative_context)?;
+                let negative = self.embed_text(nag.negative_context)?.to_dtype(block_dt)?;
                 let reference_rows = addref_count * ref_length + ref_length;
                 let queries = gen_core_family::wan_nag::scail2_query_spans(
                     reference_rows,
@@ -779,7 +816,7 @@ impl Scail2Dit {
             None => None,
         };
 
-        // --- transformer blocks (f32 activations) ---
+        // --- transformer blocks (f32 residual stream, block-dtype projections and attention) ---
         let x = if let Some(stream) = &self.block_stream {
             let stack = candle_gen::block_stack::CandleBlockStack::new(self.block_stack_layout())
                 .map_err(|e| candle_gen::candle_core::Error::Msg(e.to_string()))?;
@@ -1336,6 +1373,102 @@ mod tests {
 
         #[cfg(feature = "model-inference-proof")]
         println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::nag_guides_only_the_generated_video_tokens_of_the_text_cross_attention");
+    }
+
+    /// On CUDA the block projections are held and computed in bf16 while the residual stream stays
+    /// f32, and the result follows the f32 CPU forward of the same weights: resident, streamed with
+    /// chunked attention, and under NAG (whose negative caption must reach the blocks in bf16 too).
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "model inference; explicit model-proof workflow"]
+    fn cuda_blocks_compute_in_bf16_and_match_the_f32_forward() {
+        let cpu = Device::Cpu;
+        let cuda = Device::new_cuda(0).unwrap();
+        let mut cfg = tiny_config(Quant::Q8);
+        cfg.num_layers = 2;
+        let tensors = tiny_weights(&cfg, 8, &cpu);
+        let vb = |dev: &Device| VarBuilder::from_tensors(tensors.clone(), DType::F32, dev);
+        let reference = Scail2Dit::new(vb(&cpu), &cfg).unwrap();
+        let resident = Scail2Dit::new(vb(&cuda), &cfg).unwrap();
+        let streamed =
+            Scail2Dit::new_deferred(vb(&cuda), &cfg, 1, candle_gen::gen_core::CancelFlag::new())
+                .unwrap();
+        for block in &resident.blocks {
+            assert_eq!(block.self_attn.norm_q.dtype(), DType::BF16);
+            assert_eq!(block.cross.norm_k_img.dtype(), DType::BF16);
+            assert_eq!(block.modulation.dtype(), DType::F32);
+            assert_eq!(block.norm3_w.dtype(), DType::F32);
+        }
+        assert_eq!(reference.blocks[0].self_attn.norm_q.dtype(), DType::F32);
+
+        let randn = |dims: &[usize]| Tensor::randn(0f32, 1f32, dims, &cpu).unwrap();
+        let x = randn(&[16, 2, 4, 4]);
+        let ref_latent = randn(&[16, 1, 4, 4]);
+        let ref_masks = randn(&[28, 3, 4, 4]);
+        let pose = randn(&[16, 2, 2, 2]);
+        let driving = randn(&[28, 2, 2, 2]);
+        let clip = randn(&[1, 1, 1280]);
+        let context = randn(&[2, cfg.text_dim]);
+        let negative = randn(&[3, cfg.text_dim]);
+        let config = NagConfig {
+            negative_prompt: "blurry".into(),
+            phi: 0.5,
+            tau: 20.0,
+            alpha: 1.0,
+        };
+        let forward = |dit: &Scail2Dit, dev: &Device, nag: bool| -> Tensor {
+            let on = |t: &Tensor| t.to_device(dev).unwrap();
+            let (x, ref_latent, ref_masks, pose) =
+                (on(&x), on(&ref_latent), on(&ref_masks), on(&pose));
+            let (driving, clip, context, negative) =
+                (on(&driving), on(&clip), on(&context), on(&negative));
+            __model_proof_output!(dit.forward(&Scail2Inputs {
+                x: &x,
+                ref_latent: &ref_latent,
+                ref_masks: &ref_masks,
+                pose_latent: &pose,
+                driving_masks: &driving,
+                history_mask: None,
+                additional_ref_latent: None,
+                additional_ref_masks: None,
+                clip_fea: &clip,
+                context: &context,
+                t: 500.0,
+                replace_flag: false,
+                nag: nag.then_some(Scail2Nag {
+                    negative_context: &negative,
+                    config: &config,
+                    history_frames: 0,
+                }),
+            }))
+            .unwrap()
+        };
+        let norm = |t: &Tensor| -> f32 {
+            t.sqr()
+                .and_then(|t| t.sum_all())
+                .and_then(|t| t.to_scalar::<f32>())
+                .unwrap()
+                .sqrt()
+        };
+        for nag in [false, true] {
+            let want = forward(&reference, &cpu, nag);
+            let got = forward(&resident, &cuda, nag);
+            let got_streamed = crate::common::with_scail2_attn_scores_budget(Some(16), || {
+                forward(&streamed, &cuda, nag)
+            });
+            for (what, got) in [("resident", got), ("streamed", got_streamed)] {
+                assert_eq!(got.dtype(), DType::F32);
+                let error = norm(&(got.to_device(&cpu).unwrap() - &want).unwrap()) / norm(&want);
+                eprintln!("[scail2 bf16 blocks] {what} nag={nag} relative_error={error}");
+                assert!(
+                    error < 0.02,
+                    "{what} nag={nag}: bf16 blocks drift {error} from f32"
+                );
+            }
+        }
+
+        #[cfg(feature = "model-inference-proof")]
+        println!("\nMODEL_INFERENCE_BODY_COMPLETED model::tests::cuda_blocks_compute_in_bf16_and_match_the_f32_forward");
     }
 }
 

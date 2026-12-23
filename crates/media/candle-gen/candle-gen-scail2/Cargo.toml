@@ -27,6 +27,9 @@ model-inference-proof = ["candle-gen-wan/model-inference-proof", "candle-gen/mod
 default = []
 metal = ["candle-gen/metal", "candle-gen-wan/metal"]
 cuda = ["candle-gen/cuda", "candle-gen-wan/cuda"]
+# The DiT's bf16 attention takes the shared FlashAttention-2 route. Shipped builds enable the same
+# `candle-gen/flash-attn` through `candle-gen-catalog/flash-attn`; this is for building the crate alone.
+flash-attn = ["cuda", "candle-gen/flash-attn"]
 
 [dev-dependencies]
 # Synthetic checkpoint/adapter fixtures use the native Candle safetensors version.
