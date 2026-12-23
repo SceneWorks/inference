@@ -361,7 +361,7 @@ impl NativeProof {
         self.finish_child(runtime, generation)
     }
 
-    /// The explicit NVFP4 draft diagnosis observes stock generation, not the
+    /// The explicit draft diagnosis observes stock generation, not the
     /// independently teacher-forced numerical inventory of a qualification.
     /// Its controller and receipt are required to refuse release admission.
     #[allow(dead_code)]
@@ -369,11 +369,17 @@ impl NativeProof {
         require(
             self.request["backend"] == "candle-cuda"
                 && self.request["selection"] == "glimmer-draft-native"
-                && self.request["build"] == "nvfp4"
-                && self.plan["nvfp4_draft_parity"].is_object()
+                && ((self.request["build"] == "nvfp4"
+                    && self.plan["nvfp4_draft_parity"].is_object()
+                    && self.plan.get("w8a16_draft_parity").is_none())
+                    || (self.request["build"] == "candle_q8"
+                        && self.request["mode"] == "w8a16-bf16kv"
+                        && self.request["draft_tier"] == "bf16"
+                        && self.plan["w8a16_draft_parity"].is_object()
+                        && self.plan.get("nvfp4_draft_parity").is_none()))
                 && generation["accepted"] == false
                 && self.inputs.borrow().is_empty(),
-            "wrong nonqualifying NVFP4 draft diagnostic",
+            "wrong nonqualifying draft parity diagnostic",
         )?;
         self.finish_child(runtime, generation)
     }
@@ -388,6 +394,7 @@ impl NativeProof {
                 && self.request["build"] == "nvfp4"
                 && self.plan["nvfp4_draft_components"].is_object()
                 && self.plan.get("nvfp4_draft_parity").is_none()
+                && self.plan.get("w8a16_draft_parity").is_none()
                 && generation["accepted"] == false
                 && self.inputs.borrow().is_empty()
                 && self.rows.borrow().is_empty(),
@@ -409,6 +416,7 @@ impl NativeProof {
                 && self.request["policy"] == "glimmer-draft-native-nvfp4-body-components-gpu1-v1"
                 && self.plan["nvfp4_draft_body_components"].is_object()
                 && self.plan.get("nvfp4_draft_parity").is_none()
+                && self.plan.get("w8a16_draft_parity").is_none()
                 && self.plan.get("nvfp4_draft_components").is_none()
                 && generation == json!({"accepted":false,"cases":["short","budget","window"]})
                 && self.inputs.borrow().is_empty()
@@ -428,6 +436,7 @@ impl NativeProof {
                 && self.request["policy"] == "glimmer-draft-native-nvfp4-same-input-gpu1-v1"
                 && self.plan["nvfp4_draft_same_input"].is_object()
                 && self.plan.get("nvfp4_draft_parity").is_none()
+                && self.plan.get("w8a16_draft_parity").is_none()
                 && self.plan.get("nvfp4_draft_components").is_none()
                 && self.plan.get("nvfp4_draft_body_components").is_none()
                 && generation == json!({"accepted":false,"cases":["short"],"layers":[0,1]})
@@ -465,6 +474,7 @@ impl NativeProof {
                 && self.request["policy"] == "glimmer-draft-native-nvfp4-arithmetic-gpu1-v1"
                 && self.plan["nvfp4_draft_arithmetic"].is_object()
                 && self.plan.get("nvfp4_draft_parity").is_none()
+                && self.plan.get("w8a16_draft_parity").is_none()
                 && self.plan.get("nvfp4_draft_components").is_none()
                 && self.plan.get("nvfp4_draft_body_components").is_none()
                 && self.plan.get("nvfp4_draft_same_input").is_none()

@@ -844,8 +844,9 @@ pub(super) fn run(selection: &str) {
         let arithmetic_diagnostic = proof.plan.get("nvfp4_draft_arithmetic").is_some();
         let body_diagnostic = proof.plan.get("nvfp4_draft_body_components").is_some();
         let components_diagnostic = proof.plan.get("nvfp4_draft_components").is_some();
-        let parity_diagnostic =
-            proof.plan.get("nvfp4_draft_parity").is_some() || components_diagnostic;
+        let parity_diagnostic = proof.plan.get("nvfp4_draft_parity").is_some()
+            || proof.plan.get("w8a16_draft_parity").is_some()
+            || components_diagnostic;
         assert!(!parity_diagnostic || !softmax_diagnostic(&proof));
         assert!(!body_diagnostic || (!parity_diagnostic && !softmax_diagnostic(&proof)));
         #[cfg(not(feature = "model-inference-proof"))]
@@ -912,7 +913,6 @@ pub(super) fn run(selection: &str) {
         }
         if parity_diagnostic {
             assert_eq!(selection, "glimmer-draft-native");
-            assert_eq!(req["build"], "nvfp4");
             assert!(proof.draft_path.is_some() && proof.adapter_path.is_none());
             #[cfg(feature = "model-inference-proof")]
             parity::validate(&proof);

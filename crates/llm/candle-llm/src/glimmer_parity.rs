@@ -1,4 +1,4 @@
-//! Dedicated, nonqualifying Glimmer NVFP4 draft diagnosis. Ordinary test and
+//! Dedicated, nonqualifying Glimmer draft diagnosis. Ordinary test and
 //! serving paths have no active capture. The trial cache is an independent
 //! restore of the actual verifier's live prefix, never a teacher-forced cache.
 use std::{cell::RefCell, mem};
@@ -19,7 +19,8 @@ use crate::{
 
 pub(crate) mod components;
 
-pub(crate) const MAX_NEW_TOKENS: usize = 24;
+pub(crate) const NVFP4_TOKENS: usize = 24;
+pub(crate) const W8A16_TOKENS: usize = 40;
 pub(crate) const DEPTH: usize = 3;
 pub(crate) const EXTRA_BYTES: usize = 256 << 20;
 
@@ -128,6 +129,7 @@ pub(crate) struct Trace {
     focus: Option<usize>,
     collect_components: bool,
     prompt_len: usize,
+    budget: usize,
     pub initial: Option<Initial>,
     pub steps: Vec<Step>,
     pub ordinary_raw: Vec<f32>,
@@ -144,6 +146,7 @@ pub(crate) fn capture<T>(
     ordinary: bool,
     focus: Option<usize>,
     collect_components: bool,
+    budget: usize,
     run: impl FnOnce() -> T,
 ) -> (T, Trace) {
     struct Reset;
@@ -154,6 +157,7 @@ pub(crate) fn capture<T>(
         }
     }
     let _reset = Reset;
+    assert!(matches!(budget, NVFP4_TOKENS | W8A16_TOKENS));
     assert!(!ordinary || focus.is_none());
     assert!(!collect_components || focus == Some(0));
     assert!(ACTIVE
@@ -162,6 +166,7 @@ pub(crate) fn capture<T>(
             focus,
             collect_components,
             prompt_len: 0,
+            budget,
             initial: None,
             steps: Vec::new(),
             ordinary_raw: Vec::new(),
@@ -173,7 +178,7 @@ pub(crate) fn capture<T>(
     let value = run();
     let trace = ACTIVE.take().unwrap();
     assert!(trace.initial.is_some() && trace.pending.is_none());
-    assert!(trace.steps.len() < MAX_NEW_TOKENS);
+    assert!(trace.steps.len() < trace.budget);
     assert_eq!(trace.control.is_some(), focus.is_some());
     assert_eq!(
         trace
@@ -350,7 +355,8 @@ pub(crate) fn initial<C: DecodeCache>(
     assert_eq!(base as usize, history.len());
     // These two frozen prompts are much shorter than the local window; the
     // comparison copies their complete physical history, with no dropped KV.
-    assert!((1..=256 - MAX_NEW_TOKENS - DEPTH).contains(&history.len()));
+    let budget = ACTIVE.with_borrow(|active| active.as_ref().unwrap().budget);
+    assert!((1..=256 - budget - DEPTH).contains(&history.len()));
     let state = cache_digest(cache.glimmer_parity_cache()?)?;
     let (mut rows, raw) = summarize(logits, base as usize - 1, take_layers(1))?;
     let row = rows.pop().unwrap();
@@ -402,10 +408,10 @@ pub(crate) fn before<M: StepModel + ?Sized>(
     assert!((1..=DEPTH + 1).contains(&ids.len()));
     assert_eq!(ids[0], *history.last().unwrap());
     let before = cache_digest(cache.glimmer_parity_cache()?)?;
-    let (focus, prompt_len, collect_components) = ACTIVE.with_borrow_mut(|active| {
+    let (focus, capacity, collect_components) = ACTIVE.with_borrow_mut(|active| {
         let trace = active.as_mut().unwrap();
         let history = history[trace.prompt_len..].to_vec();
-        assert!(!history.is_empty() && history.len() < MAX_NEW_TOKENS);
+        assert!(!history.is_empty() && history.len() < trace.budget);
         assert!(trace.layers.iter().all(Vec::is_empty));
         assert!(trace
             .pending
@@ -419,7 +425,7 @@ pub(crate) fn before<M: StepModel + ?Sized>(
             .is_none());
         (
             trace.focus == Some(trace.steps.len()),
-            trace.prompt_len,
+            trace.prompt_len + trace.budget,
             trace.collect_components,
         )
     });
@@ -442,7 +448,7 @@ pub(crate) fn before<M: StepModel + ?Sized>(
     // Glimmer's windowed KV never captures a CUDA graph. The independent
     // cache allocation must not replace a live graph or its state.
     assert!(model.graph_support().is_err());
-    let mut mirror = model.new_cache_for(prompt_len + MAX_NEW_TOKENS, DEPTH)?;
+    let mut mirror = model.new_cache_for(capacity, DEPTH)?;
     let memory = mirror.memory();
     let mirror_bytes = memory.live_bytes + memory.checkpoint_bytes;
     assert!(mirror_bytes <= EXTRA_BYTES / 2);

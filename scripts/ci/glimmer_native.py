@@ -290,7 +290,7 @@ def plan(kind,request,source,*,replay=False):
         common.extend(image.SOURCES)
     parity_case=parity.route(kind,request)
     if parity_case is not None:
-        bound[parity.FIELD]=parity_case
+        bound[parity.field(request)]=parity_case
         common.extend(parity.SOURCES)
     component_case=components.route(kind,request)
     if component_case is not None:
@@ -988,8 +988,8 @@ def verify_child(kind,document,output,roots,bindings,plan_sha,packet,*,draft_sna
         raise ValueError('softmax diagnostics cannot qualify an adapter')
     if document['request']['policy']==image.POLICY:
         raise ValueError('image diagnostics cannot qualify an adapter')
-    if parity.FIELD in document:
-        raise ValueError('NVFP4 draft parity diagnostics cannot qualify a native proof')
+    if parity.active(document):
+        raise ValueError('CUDA draft parity diagnostics cannot qualify a native proof')
     if components.FIELD in document:
         raise ValueError('NVFP4 draft component diagnostics cannot qualify a native proof')
     if draft_body.FIELD in document:
@@ -1141,7 +1141,7 @@ def execute(kind,document):
     if arithmetic_only:
         diagnostics['arithmetic_scratch_retained']=True
     try:
-        prior=parity.check_prior(request) if parity.FIELD in document else None
+        prior=parity.check_prior(request) if parity.active(document) else None
         previous=components.authenticate_prior(request) if components.FIELD in document else None
         if body_only:
             draft_body.authenticate_prior()
@@ -1325,8 +1325,8 @@ def replay_execution(out,document,receipt):
 
 
 def verify_directory(kind,out,document,roots,run,attempt):
-    if parity.FIELD in document:
-        raise ValueError('NVFP4 draft parity diagnostics cannot qualify a native proof')
+    if parity.active(document):
+        raise ValueError('CUDA draft parity diagnostics cannot qualify a native proof')
     if components.FIELD in document:
         raise ValueError('NVFP4 draft component diagnostics cannot qualify a native proof')
     if draft_body.FIELD in document:
@@ -1403,8 +1403,8 @@ def fetch_verified_receipt(kind,coordinate,out):
         sealed_plan=json.loads(archive.read('plan.json'))
         request=sealed_plan['request']
         document=plan(actual_kind,request,source,replay=True)
-        if parity.FIELD in document:
-            raise ValueError('NVFP4 draft parity diagnostic cannot be replayed as a qualification')
+        if parity.active(document):
+            raise ValueError('CUDA draft parity diagnostic cannot be replayed as a qualification')
         if components.FIELD in document:
             raise ValueError('NVFP4 draft component diagnostic cannot be replayed as a qualification')
         if draft_body.FIELD in document:

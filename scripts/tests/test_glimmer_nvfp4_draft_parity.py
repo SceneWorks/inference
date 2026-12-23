@@ -11,14 +11,15 @@ from scripts.ci import glimmer_native as g, glimmer_nvfp4_draft_parity as p
 from scripts.media_campaign_supervisor import canonical
 
 SOURCE='a'*40
-FIRST,SECOND=p.POLICIES
+FIRST,SECOND=[policy for policy in p.POLICIES if policy!=p.W8_POLICY]
 
 
 def request(policy=FIRST):
     pair=p.POLICIES[policy]
+    build,tier=('candle_q8','bf16') if policy==p.W8_POLICY else ('nvfp4','nvfp4')
     return dict(selection='glimmer-draft-native',source_sha=SOURCE,backend='candle-cuda',policy=policy,
-                build='nvfp4',mode=pair['mode'],download_missing=True,layer_residency='resident',offload_policy='resident',
-                bf16_reference=p.BF16,base_reference=pair['base_reference'],draft_tier='nvfp4',draft_reference=pair['draft_reference'],
+                build=build,mode=pair['mode'],download_missing=True,layer_residency='resident',offload_policy='resident',
+                bf16_reference=p.BF16,base_reference=pair['base_reference'],draft_tier=tier,draft_reference=pair['draft_reference'],
                 adapter_origin=None,adapter_digest=None,adapter_reference=None,adapted_bf16_reference=None)
 
 
@@ -133,6 +134,68 @@ class ParityMetadata(unittest.TestCase):
                 g.verify_child('draft',doc,None,None,None,None,None)
             with self.assertRaisesRegex(ValueError,'cannot qualify'):
                 g.verify_directory('draft',None,doc,None,1,1)
+
+    def test_w8a16_original_image_failure_only(self):
+        req=request(p.W8_POLICY)
+        proof,guard,runner=g.exact_request('draft',req,SOURCE)
+        self.assertEqual(proof['fqn'],'provider::glimmer::tests::glimmer_dflash_native_provider')
+        self.assertEqual(g.quant_native.REGISTERED_CUDA_CARDS[guard['cudaDeviceUuid']],1)
+        self.assertEqual(set(runner),{'self-hosted','windows','cuda','real-weights'})
+        geometry=p.route('draft',req)
+        self.assertEqual(geometry,dict(case='image',mode='w8a16-bf16kv',depth=3,max_new_tokens=40))
+        prior=p.POLICIES[p.W8_POLICY]['prior_failure']
+        self.assertEqual((prior['run_id'],prior['artifact_id']),(51380198161,17683676476))
+        self.assertEqual((req['base_reference']['run_id'],req['draft_reference']['run_id']),(51310186123,51310185771))
+        for mutation in (dict(policy=p.W8_POLICY.replace('gpu1','gpu0')),dict(draft_tier='nvfp4'),
+                         dict(build='nvfp4'),dict(mode='w8a8-bf16kv'),dict(adapter_origin='bf16'),
+                         dict(offload_policy='sequential'),dict(layer_residency='sequential'),
+                         dict(draft_reference=p.BF16),dict(base_reference=p.BF16),
+                         dict(bf16_reference=dict(p.BF16,run_attempt=2))):
+            with self.assertRaises(ValueError,msg=mutation):
+                g.exact_request('draft',dict(req,**mutation),SOURCE)
+        doc=dict(request=req,**{p.field(req):geometry})
+        self.assertEqual(p.schema(doc),'glimmer-w8a16-draft-parity-diagnostic-v1')
+        with self.assertRaisesRegex(ValueError,'cannot qualify'):
+            g.verify_child('draft',doc,None,None,None,None,None)
+        with self.assertRaisesRegex(ValueError,'cannot qualify'):
+            g.verify_directory('draft',None,doc,None,1,1)
+        with self.assertRaisesRegex(ValueError,'diagnostic plan'):
+            p.verify_child(dict(doc,**{p.FIELD:geometry}),None,None,None)
+
+    def test_w8a16_frozen_both_histories_and_precision(self):
+        ordinary,selected=p.W8_HISTORY+[63798],p.W8_HISTORY+[6954]
+        # Independent SHA of both first-31 slices of failed run 51380198161's body.stderr.log.
+        self.assertEqual(hashlib.sha256(canonical([ordinary,selected])).hexdigest(),
+                         '09a5f06a3cd63bb4d1df621efddf419fc169506e2cce9038bd2f338d384c4250')
+        p.verify_w8_prefix(ordinary,selected)
+        for a,b in ((ordinary,ordinary),(ordinary[:-1],selected),(ordinary,[1]+selected[1:]),
+                    (ordinary+[1]*10,selected),(selected,ordinary)):
+            with self.assertRaisesRegex(ValueError,'original image histories'):
+                p.verify_w8_prefix(a,b)
+        prompt=next(case['input_ids'] for case in p.raw.cases() if case['name']=='image')
+        generated=selected+[1]*9
+        actual=dict(run(prompt,generated,selected=True),finish_reason='length',draft_precision='bf16')
+        p.verify_run(actual,prompt,generated,mode=p.W8_MODE,selected=True)
+        with self.assertRaises(ValueError):
+            p.verify_run(actual,prompt,generated,mode='mixed-bf16kv',selected=True)
+        with self.assertRaises(ValueError):
+            p.verify_run(dict(actual,draft_precision='nvfp4-w4a16'),prompt,generated,mode=p.W8_MODE,selected=True)
+        self.assertEqual(p.verify_cache(cache(202,p.W8_MODE),p.W8_MODE,202),52*2*2*202*128*2)
+        with self.assertRaises(ValueError):
+            p.verify_cache(cache(203,p.W8_MODE),p.W8_MODE,203)
+
+    def test_first_arithmetic_delta_uses_only_real_same_history_rows(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(p.draft,'VOCAB',8):
+            _,_,child=child_fixture(Path(folder),FIRST)
+            generation=child['generation']
+            def result():
+                return p.first_arithmetic_difference(generation,generation['first_difference'])
+            self.assertEqual(result(),dict(generated_index=2,step=0,row=1,first_changed_layer=7,logits_changed=True))
+            rows=generation['steps'][0]['rows']
+            rows[1]=row(rows[1]['position'],3)
+            self.assertIsNone(result())  # The extra rejected row has no matching committed history.
+            rows[0]['layer_sha256'][3]='d'*64
+            self.assertEqual(result(),dict(generated_index=1,step=0,row=0,first_changed_layer=3,logits_changed=False))
 
     def test_actual_first_disagreement_same_snapshot_and_raw_argmax(self):
         for policy in (FIRST,SECOND):
