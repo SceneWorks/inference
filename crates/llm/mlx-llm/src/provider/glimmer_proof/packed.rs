@@ -313,6 +313,7 @@ struct DiagnosticArm<'a> {
     proof: &'a NativeProof,
     name: &'a str,
     chunks: &'a [usize],
+    teacher: Option<&'a Array>,
     output: std::path::PathBuf,
 }
 
@@ -325,6 +326,18 @@ impl TargetProof for DiagnosticArm<'_> {
             .unwrap()
             .verify_inputs(ids, positions, media)
             .unwrap();
+    }
+
+    fn diagnostic_projection(&self, model: &CausalLm, ids: &[i32], fused: &Array) -> Option<Array> {
+        self.teacher.map(|teacher| {
+            crate::provider::glimmer_draft_proof::image::swap(
+                model,
+                ids,
+                fused,
+                teacher,
+                &self.output,
+            )
+        })
     }
 
     fn chunks(&self, _: &Case, chunks: &[usize]) {
@@ -380,6 +393,7 @@ fn tool_rope_components(
         observe(
             &DiagnosticArm {
                 proof,
+                teacher: None,
                 output,
                 name: "tool",
                 chunks: &diagnostic::CHUNKS,
@@ -391,6 +405,52 @@ fn tool_rope_components(
         );
     });
     serde_json::to_writer(scratch(proof, "frequencies.json"), &witness).unwrap();
+}
+
+// Both arms run the native vision tower, ordered text RMS and six predictor
+// rows. Only the second arm rewrites the two projected image features.
+fn image_components(
+    proof: &NativeProof,
+    tokenizer: &core_llm::Tokenizer,
+    model: &CausalLm,
+    runtime: &glimmer::Runtime,
+) {
+    use crate::models::llama::glimmer_components;
+    use crate::provider::glimmer_draft_proof::image;
+    use std::fs::File;
+    use std::io::Write;
+    let case = proof.reference.case("image").unwrap();
+    let input = case.request().unwrap();
+    // The comparison controller pins both sibling directories to this job.
+    let root = proof.output.parent().unwrap().join("quant-reference");
+    let projection = image::projection(&root, "image.projection.primary.f32le", g::HIDDEN_SIZE);
+    for (arm, teacher) in [("stock", None), ("teacher", Some(&projection))] {
+        let prompt = g::Chat::for_request(&input)
+            .unwrap()
+            .encode(&input, tokenizer)
+            .unwrap();
+        let rows = DiagnosticArm {
+            proof,
+            teacher,
+            output: proof.output.join(arm),
+            name: "image",
+            chunks: &[159, 1, 1, 1, 1, 1],
+        };
+        std::fs::create_dir(&rows.output).unwrap();
+        let (trace, adds) = glimmer_components::capture_packed_image(|| {
+            observe(&rows, case, model, runtime, prompt)
+        });
+        File::create_new(rows.output.join("residuals.f32le"))
+            .unwrap()
+            .write_all(&adds)
+            .unwrap();
+        serde_json::to_writer(
+            File::create_new(rows.output.join("components.json")).unwrap(),
+            &trace,
+        )
+        .unwrap();
+        mlx_rs::memory::clear_cache();
+    }
 }
 
 fn rms_components(
@@ -414,6 +474,7 @@ fn rms_components(
             let controls = (arm == "stock").then(|| scratch(proof, &format!("{name}.rms.f32le")));
             let rows = DiagnosticArm {
                 proof,
+                teacher: None,
                 output: output.clone(),
                 name,
                 chunks: &[n, 1, 1, 1, 1, 1],
@@ -459,6 +520,7 @@ fn q8_components(
             assert!(prompt.media.is_empty());
             let rows = DiagnosticArm {
                 proof,
+                teacher: None,
                 output: output.clone(),
                 name,
                 chunks,
@@ -548,6 +610,12 @@ pub(super) fn run() {
         assert_eq!((*build, *name), ("mlx_q8", "native-bf16kv"));
         assert!(!layers.is_sequential() && !vision.is_sequential());
         q8_components(&proof, &provider.tokenizer, model, runtime);
+        None
+    } else if req["policy"] == "glimmer-w4a8-image-mlx-v1" {
+        assert_eq!(req["materialization"], "verified-local-int4-v1");
+        assert_eq!((*build, *name), ("int4", "w4a8-bf16kv"));
+        assert!(!layers.is_sequential() && !vision.is_sequential());
+        image_components(&proof, &provider.tokenizer, model, runtime);
         None
     } else if req["policy"] == "glimmer-w4a8-rms-mlx-v1" {
         assert_eq!(req["materialization"], "verified-local-int4-v1");

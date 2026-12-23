@@ -14,7 +14,7 @@ use core_llm::glimmer::{
 use serde_json::{json, Value};
 use std::cell::RefCell;
 mod body;
-mod image;
+pub(super) mod image;
 mod serving;
 pub(crate) use body::{attention, context, context_layer, layer_row, peft_observe, qk, selector};
 pub(crate) use serving::{
