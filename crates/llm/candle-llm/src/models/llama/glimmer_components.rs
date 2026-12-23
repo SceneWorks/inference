@@ -468,3 +468,82 @@ pub(super) fn rms_norm_unscaled(x: &Tensor, scale: &Tensor, eps: f64) -> Result<
         Ok(y)
     })
 }
+
+/// Reuse the actual resident projections with the stock layer-zero operands.
+/// Keep the original [batch, sequence, width] layout, including K/V dispatch.
+pub(crate) fn replay_window_projections(
+    model: &super::CausalLm,
+    root: &std::path::Path,
+    arm: &str,
+) {
+    use super::{Attention, Ffn, GateUp, QkvWeights};
+    use std::io::{Read, Seek, SeekFrom};
+    const N: usize = WINDOW_FIRST_PREDICTOR + 1 - WINDOW_TAIL;
+    let input = |name: &str, width: usize| {
+        let mut file = std::fs::File::open(root.join(format!("window.current/0.{name}"))).unwrap();
+        file.seek(SeekFrom::Start((WINDOW_TAIL * width * 2) as u64))
+            .unwrap();
+        let mut bytes = vec![0u8; N * width * 2];
+        file.read_exact(&mut bytes).unwrap();
+        Tensor::from_raw_buffer(&bytes, DType::BF16, &[1, N, width], model.device()).unwrap()
+    };
+    let write = |name: &str, y: Tensor| {
+        assert_eq!(y.dtype(), DType::BF16);
+        assert_eq!(y.dims()[..2], [1, N]);
+        save_tensor(
+            root.join(format!("{arm}.{name}.bf16")),
+            &y,
+            N * MLP_WIDTH * 2,
+        );
+    };
+    let layer = &model.stack.resident_layers().unwrap()[0];
+    let (Attention::Gqa(a), Ffn::Dense(mlp)) = (&layer.attn, &layer.ffn) else {
+        panic!("expected resident Glimmer decoder")
+    };
+    let (QkvWeights::Separate(q, Some(kv)), GateUp::Separate(gate, up)) = (&a.qkv, &mlp.gate_up)
+    else {
+        panic!("expected separate Glimmer projections")
+    };
+    let x = input("norm", TEXT_WIDTH);
+    let (k, v) = a.kv_forward(kv, &x).unwrap();
+    write("k", k);
+    write("v", v);
+    write("q", a.proj_forward(q, &x).unwrap());
+    write(
+        "gate",
+        a.proj_forward(a.glimmer_gate.as_ref().unwrap(), &x)
+            .unwrap(),
+    );
+    write("o", a.proj_forward(&a.o, &input("o_in", 4096)).unwrap());
+
+    thread_local! {
+        static TILES: RefCell<Vec<Tensor>> = const { RefCell::new(Vec::new()) };
+    }
+    let x = input("pre_ff", TEXT_WIDTH);
+    for (name, projection) in [("mlp_gate", gate), ("up", up)] {
+        candle_layers::glimmer_q8::w8a16_witness(Some(|_, first, part| {
+            TILES.with_borrow_mut(|tiles| {
+                assert_eq!(first, tiles.len() * 1024);
+                assert_eq!(part.dtype(), DType::F32);
+                assert_eq!(part.dims(), &[N, 1024.min(MLP_WIDTH - first)]);
+                tiles.push(part.clone());
+            });
+        }));
+        let y = mlp.proj_forward(projection, &x).unwrap();
+        candle_layers::glimmer_q8::w8a16_witness(None);
+        write(name, y);
+        let tiles = TILES.take();
+        assert_eq!(tiles.len(), 20);
+        let f32 = Tensor::cat(&tiles, 1).unwrap();
+        save_tensor(
+            root.join(format!("{arm}.{name}.f32")),
+            &f32,
+            N * MLP_WIDTH * 4,
+        );
+    }
+    write(
+        "down",
+        mlp.proj_forward(&mlp.down, &input("down_in", MLP_WIDTH))
+            .unwrap(),
+    );
+}

@@ -204,6 +204,8 @@ mod quant_native;
 mod reference;
 #[cfg(feature = "model-inference-proof")]
 mod softmax;
+#[cfg(feature = "model-inference-proof")]
+mod workspace;
 use crate::models::glimmer_vision::Vision;
 use reference::{Case, Reference};
 
@@ -316,7 +318,9 @@ fn verify_rows(
     assert_eq!(cache.offset() as usize, n);
     case.verify_inputs(&p.ids, &positions, &ranges).unwrap();
     #[cfg(feature = "model-inference-proof")]
-    if softmax::record(case, &observed, TAPS, &tapped) {
+    if workspace::record(case, &observed, TAPS, &tapped)
+        || softmax::record(case, &observed, TAPS, &tapped)
+    {
         return;
     }
     #[cfg(feature = "model-inference-proof")]
@@ -1200,6 +1204,14 @@ fn native_generation(provider: &LlamaProvider, reference: &Reference) -> Value {
 fn glimmer_packed_native_provider() {
     core_llm::template::with_template_clock(1788307200, || {
         let proof = quant_native::NativeProof::load("candle-cuda").unwrap();
+        let w8a16_diagnostic = proof.request["policy"] == "glimmer-w8a16-components-gpu1-v3";
+        if w8a16_diagnostic {
+            assert_eq!(
+                std::env::var("CANDLE_LLM_CUDA_STREAM").as_deref(),
+                Ok("own")
+            );
+            assert!(std::env::var_os("SCENEWORKS_CUDA_PROOF_POOL_BYTES").is_none());
+        }
         let (_, _, requested, _) = native_modes()
             .into_iter()
             .find(|(build, mode, _, _)| {
@@ -1261,7 +1273,6 @@ fn glimmer_packed_native_provider() {
             proof.request["policy"].as_str(),
             Some("glimmer-nvfp4-components-gpu0-v1" | "glimmer-nvfp4-components-gpu1-v1")
         );
-        let w8a16_diagnostic = proof.request["policy"] == "glimmer-w8a16-components-gpu1-v2";
         let softmax_diagnostic = proof.request["policy"] == "glimmer-w8a16-softmax-gpu1-v1";
         let diagnostic =
             w4a8_diagnostic || nvfp4_diagnostic || w8a16_diagnostic || softmax_diagnostic;
@@ -1284,7 +1295,7 @@ fn glimmer_packed_native_provider() {
                 continue;
             }
             if (softmax_diagnostic && !matches!(case.name.as_str(), "short" | "tool"))
-                || (w8a16_diagnostic && case.name != "window")
+                || (w8a16_diagnostic && !matches!(case.name.as_str(), "short" | "window" | "tool"))
                 || (nvfp4_diagnostic && case.name != "schema")
             {
                 continue;
@@ -1315,9 +1326,7 @@ fn glimmer_packed_native_provider() {
             }
             #[cfg(feature = "model-inference-proof")]
             if w8a16_diagnostic {
-                assert_eq!((case.input_ids.len(), case.forced_ids.len()), (2361, 6));
-                assert!(case.media.is_empty());
-                crate::models::llama::glimmer_components::run_w8a16(&proof.output, run);
+                workspace::run(&proof.output, case, model, run);
                 continue;
             }
             #[cfg(feature = "model-inference-proof")]
