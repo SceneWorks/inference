@@ -19,6 +19,7 @@ pub mod coherence;
 pub(crate) mod decode_kernels;
 pub mod fused;
 pub mod gated_delta;
+pub mod glimmer_lora;
 pub mod kv_cache;
 pub mod kv_candidates;
 pub mod moe;

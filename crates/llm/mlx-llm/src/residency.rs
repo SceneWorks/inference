@@ -860,6 +860,7 @@ impl SequentialStack {
 
     /// Open a fresh [`PassView`] for `layers_executed` layers (capped at `max_layers`).
     pub(crate) fn open_pass(&self, layers_executed: usize) -> Result<PassView<'_>> {
+        self.plan.check_adapter_source()?;
         PassView::open(&self.shard_plan, layers_executed.min(self.max_layers))
     }
 
@@ -919,6 +920,7 @@ impl SequentialStack {
     /// Open a fresh lazy view of the source covering only layers `0..layers_executed` (capped at
     /// `max_layers`). Called once per stack pass.
     pub(crate) fn open_for(&self, layers_executed: usize) -> Result<Weights> {
+        self.plan.check_adapter_source()?;
         let limit = layers_executed.min(self.max_layers);
         self.shard_plan.open_for_layers(limit)
     }

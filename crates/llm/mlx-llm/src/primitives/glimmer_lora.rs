@@ -1,0 +1,466 @@
+//! Sealed Glimmer language LoRA. Factors belong to the decoder, independently
+//! of the number of frozen layers kept live by the streaming stack.
+
+use super::{Projection, Weights};
+use crate::error::{to_core, Error, Result};
+use crate::residency::WeightsSource;
+use core_llm::adapter::glimmer::{Adapter, Base, Projection as Target, Variant};
+use core_llm::adapter::ResolvedLoraProjection;
+use core_llm::glimmer::NUM_LAYERS;
+use core_llm::{CancelFlag, Error as CoreError, Result as CoreResult};
+use mlx_rs::{Array, Dtype};
+use std::collections::{HashMap, HashSet};
+
+type Item = ResolvedLoraProjection<Target>;
+
+/// Incremental allocations on top of the frozen decoder. Load peak includes
+/// resident storage. A staged pass borrows the same factors on every visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Memory {
+    resident: u64,
+    per_row: u64,
+}
+
+fn overflow() -> CoreError {
+    CoreError::Load("Glimmer adapter memory estimate overflow".into())
+}
+
+impl Memory {
+    pub(crate) fn checked(items: &[Item], payload: u64, tensors: usize) -> CoreResult<Self> {
+        let mut seen = HashSet::new();
+        let mut rows = [0_u64; NUM_LAYERS];
+        let mut bytes = 0_u64;
+        for item in items {
+            let scale = item.scale as f32;
+            let (output, input) = item.projection.shape();
+            if item.layer >= NUM_LAYERS
+                || !seen.insert((item.layer, item.projection))
+                || (output, input) != (item.out_features, item.in_features)
+                || item.rank == 0
+                || i32::try_from(item.rank).is_err()
+                || !scale.is_finite()
+                || scale == 0.0
+            {
+                return Err(CoreError::Load(format!(
+                    "invalid Glimmer adapter target {}",
+                    key(item)
+                )));
+            }
+            let rank = u64::from(item.rank);
+            // Widths are the fixed, validated language dimensions.
+            bytes = bytes
+                .checked_add((input + output) as u64 * rank * item.dtype.byte_size())
+                .ok_or_else(overflow)?;
+            rows[item.layer] = rows[item.layer]
+                .checked_add(crate::load_memory::adapter_row_bytes(item).ok_or_else(overflow)?)
+                .ok_or_else(overflow)?;
+        }
+        if items.is_empty() || tensors != 2 * items.len() || payload != bytes {
+            return Err(CoreError::Load(
+                "inconsistent Glimmer adapter inventory".into(),
+            ));
+        }
+        Ok(Self {
+            resident: crate::load_memory::adapter_resident_bytes(payload, tensors)?,
+            per_row: rows.into_iter().max().unwrap_or_default(),
+        })
+    }
+
+    pub fn resident_bytes(self) -> u64 {
+        self.resident
+    }
+
+    /// Source buffers and verified live factors can coexist during load.
+    pub fn load_peak_bytes(self) -> CoreResult<u64> {
+        self.resident.checked_mul(2).ok_or_else(overflow)
+    }
+
+    /// Sum active token rows over lanes, including all rows in a verification tile.
+    pub fn workspace_bytes(self, active_rows: usize) -> CoreResult<u64> {
+        self.per_row
+            .checked_mul(active_rows as u64)
+            .ok_or_else(overflow)
+    }
+}
+
+fn key(item: &Item) -> String {
+    format!(
+        "model.language_model.layers.{}.{}.weight",
+        item.layer,
+        item.projection.peft_suffix()
+    )
+}
+
+type Layer = HashMap<String, Pair>;
+
+#[derive(Debug, Clone)]
+struct Pair {
+    target: Target,
+    a_t: Array,
+    b_t: Array,
+    scale: f32,
+}
+
+fn read_layers(bank: &Weights, items: &[Item]) -> Result<Vec<Layer>> {
+    let mut layers = vec![Layer::new(); NUM_LAYERS];
+    for item in items {
+        let (a, b) = bank.peft_pair(item, item.projection.peft_suffix(), 1)?;
+        layers[item.layer].insert(
+            key(item),
+            Pair {
+                target: item.projection,
+                a_t: a.t(),
+                b_t: b.t(),
+                scale: item.scale as f32,
+            },
+        );
+    }
+    if let Some(unused) = bank.unused_keys().into_iter().min() {
+        return Err(Error::Config(format!(
+            "unused Glimmer adapter tensor {unused}"
+        )));
+    }
+    Ok(layers)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Factors {
+    variant: Variant,
+    digest: String,
+    stream: Option<(WeightsSource, Base)>,
+    layers: Vec<Layer>,
+}
+
+impl Factors {
+    pub(crate) fn read(
+        adapter: &Adapter,
+        stream: Option<&WeightsSource>,
+        cancel: Option<&CancelFlag>,
+    ) -> CoreResult<Self> {
+        let bank =
+            Weights::from_file_with_cancel(&adapter.weights_path, cancel).map_err(to_core)?;
+        let layers = read_layers(&bank, &adapter.projections).map_err(to_core)?;
+        bank.verify_accessed_gpu_view_with_cancel(cancel)
+            .map_err(to_core)?;
+        adapter.geometry.ensure_unchanged()?;
+        Ok(Self {
+            variant: adapter.geometry.variant(),
+            digest: adapter.identity.adapter_digest.clone(),
+            stream: stream.map(|s| (s.clone(), adapter.geometry.clone())),
+            layers,
+        })
+    }
+
+    pub(crate) fn source(&self) -> Option<&WeightsSource> {
+        self.stream.as_ref().map(|(source, _)| source)
+    }
+
+    /// Check path and file identity once per pass before reopening frozen
+    /// shards. This stat check neither rereads nor rehashes the factors.
+    pub(crate) fn ensure_unchanged(&self) -> Result<()> {
+        if let Some((_, base)) = &self.stream {
+            base.ensure_unchanged()
+                .map_err(|e| Error::Config(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cache_identity(&self) -> String {
+        format!("{:?}:{}", self.variant, self.digest)
+    }
+
+    pub(crate) fn for_layer(&self, index: usize) -> Result<Bindings<'_>> {
+        let layer = self
+            .layers
+            .get(index)
+            .ok_or_else(|| Error::Config("Glimmer adapter layer out of bounds".into()))?;
+        Ok(Bindings {
+            variant: self.variant,
+            layer,
+            bound: std::cell::Cell::new(0),
+        })
+    }
+}
+
+/// Binding progress belongs only to this layer construction. Each staged
+/// replay must independently consume every target at exactly one projection.
+pub(crate) struct Bindings<'a> {
+    variant: Variant,
+    layer: &'a Layer,
+    bound: std::cell::Cell<u8>,
+}
+
+impl Bindings<'_> {
+    pub(crate) fn bind(&self, key: &str, projection: Projection) -> Result<Projection> {
+        let Some(pair) = self.layer.get(key) else {
+            return Ok(projection);
+        };
+        let (output, input) = pair.target.shape();
+        let (n, k) = (output as i32, input as i32);
+        let compatible = match (self.variant, &projection) {
+            (Variant::Bf16, Projection::Dense { weight, bias: None }) => {
+                weight.dtype() == Dtype::Bfloat16 && weight.shape() == [n, k]
+            }
+            (Variant::MlxQ8, Projection::Quantized(q)) => {
+                q.bias.is_none()
+                    && q.bits == 8
+                    && q.group_size == 64
+                    && q.weight.dtype() == Dtype::Uint32
+                    && q.weight.shape() == [n, k / 4]
+                    && [&q.scales, &q.biases]
+                        .into_iter()
+                        .all(|x| x.dtype() == Dtype::Bfloat16 && x.shape() == [n, k / 64])
+            }
+            (Variant::Int4, Projection::Native(mlx_layers::NativeProjection::GlimmerInt4(p))) => {
+                matches!(p.format_id(), "glimmer-int4-w4a8" | "glimmer-int4-w4a16")
+                    && p.bias().is_none()
+                    && p.shape() == [n, k]
+            }
+            _ => false,
+        };
+        let flag = 1 << pair.target as u8;
+        if !compatible || self.bound.get() & flag != 0 {
+            return Err(Error::Config(format!(
+                "incompatible or repeated Glimmer adapter projection {key}"
+            )));
+        }
+        // Preserve the native packed/dense base. PEFT sees the original input
+        // and adds in factor precision before the final cast to base dtype.
+        let mut linear = projection.to_adaptable_linear()?;
+        linear.push_peft_lora_fp32(pair.a_t.clone(), pair.b_t.clone(), pair.scale);
+        self.bound.set(self.bound.get() | flag);
+        Ok(Projection::Adapted(Box::new(linear)))
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        if self.bound.get().count_ones() as usize != self.layer.len() {
+            return Err(Error::Config("unbound Glimmer adapter projection".into()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::primitives::kv_cache::testing::on_cpu;
+    use core_llm::adapter::{inspect_safetensors_header, SafetensorsDType};
+    use mlx_layers::adapters::Adapter as Residual;
+    use std::path::Path;
+
+    fn fixture() -> Vec<Item> {
+        let job: core_llm::NativeTrainingJobSpec = serde_json::from_str(include_str!(
+            "../../../testdata/glimmer/training/supervised_job.json"
+        ))
+        .unwrap();
+        job.lora
+            .resolve_glimmer_target_specs()
+            .unwrap()
+            .into_iter()
+            .map(|t| Item {
+                layer: t.layer,
+                projection: t.projection,
+                lora_a_key: t.lora_a_key,
+                lora_b_key: t.lora_b_key,
+                rank: t.rank,
+                lora_alpha: t.alpha,
+                scale: t.scale,
+                in_features: t.in_features,
+                out_features: t.out_features,
+                dtype: SafetensorsDType::F32,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn glimmer_inventory_and_memory_match_independent_peft_headers() {
+        let items = fixture();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../testdata/glimmer/peft/bf16/adapter_model.safetensors");
+        let header = inspect_safetensors_header(&path).unwrap();
+        for item in &items {
+            let a = &header.tensors[&item.lora_a_key];
+            let b = &header.tensors[&item.lora_b_key];
+            assert_eq!((a.dtype, b.dtype), (item.dtype, item.dtype));
+            assert_eq!(a.shape, [item.rank as usize, item.in_features]);
+            assert_eq!(b.shape, [item.out_features, item.rank as usize]);
+        }
+        let bytes = header.tensors.values().map(|t| t.payload_bytes()).sum();
+        let memory = Memory::checked(&items, bytes, header.tensors.len()).unwrap();
+        assert_eq!(memory.resident_bytes(), 546_816 + 16 * 16_384);
+        assert_eq!(
+            memory.load_peak_bytes().unwrap(),
+            2 * memory.resident_bytes()
+        );
+        // Five projections share layer 51, the busiest. All three lanes
+        // can be active together, even with a single staged weight window.
+        assert_eq!(memory.workspace_bytes(3 * 64).unwrap(), 818_196 * 3 * 64);
+        assert!(memory.workspace_bytes(usize::MAX).is_err());
+        assert!(Memory::checked(&items, bytes + 1, 16).is_err());
+        assert!(Memory::checked(&items, bytes, 15).is_err());
+        let mut bad = items.clone();
+        bad[1] = bad[0].clone();
+        assert!(Memory::checked(&bad, bytes, 16).is_err());
+        let mut bad = items.clone();
+        bad[0].layer = NUM_LAYERS;
+        assert!(Memory::checked(&bad, bytes, 16).is_err());
+        bad[0] = items[0].clone();
+        bad[0].out_features += 1;
+        assert!(Memory::checked(&bad, bytes, 16).is_err());
+        for bad_scale in [f64::NAN, 0.0, f64::MAX, f64::MIN_POSITIVE] {
+            let mut bad = items.clone();
+            bad[0].scale = bad_scale;
+            assert!(Memory::checked(&bad, bytes, 16).is_err());
+        }
+        for bad_rank in [0, u32::MAX] {
+            let mut bad = items.clone();
+            bad[0].rank = bad_rank;
+            assert!(Memory::checked(&bad, bytes, 16).is_err());
+        }
+    }
+
+    // Shape-only CPU views over zero. No model, learned files or evaluation.
+    fn view(dtype: Dtype, n: i32, k: i32) -> Array {
+        mlx_rs::ops::broadcast_to(Array::from_f32(0.).as_dtype(dtype).unwrap(), &[n, k]).unwrap()
+    }
+
+    fn bank(items: &[Item]) -> Weights {
+        Weights::from_map(
+            items
+                .iter()
+                .flat_map(|t| {
+                    [
+                        (
+                            t.lora_a_key.clone(),
+                            view(Dtype::Float32, t.rank as i32, t.in_features as i32),
+                        ),
+                        (
+                            t.lora_b_key.clone(),
+                            view(Dtype::Float32, t.out_features as i32, t.rank as i32),
+                        ),
+                    ]
+                })
+                .collect(),
+        )
+    }
+
+    fn dense(item: &Item) -> Projection {
+        Projection::Dense {
+            weight: view(
+                Dtype::Bfloat16,
+                item.out_features as i32,
+                item.in_features as i32,
+            ),
+            bias: None,
+        }
+    }
+
+    #[test]
+    fn glimmer_all_eight_residuals_bind_again_on_each_staged_visit() {
+        on_cpu(|| {
+            let items = fixture();
+            let factors = Factors {
+                layers: read_layers(&bank(&items), &items).unwrap(),
+                variant: Variant::Bf16,
+                digest: "first".into(),
+                stream: None,
+            };
+            assert_eq!(
+                items.iter().map(|t| t.projection).collect::<HashSet<_>>(),
+                Target::ALL.into_iter().collect()
+            );
+            for i in [0, 1, 51, 0, 51] {
+                let bindings = factors.for_layer(i).unwrap();
+                for t in items.iter().filter(|t| t.layer == i) {
+                    let base_key = key(t);
+                    assert_eq!(
+                        base_key,
+                        t.lora_a_key
+                            .strip_prefix("base_model.model.")
+                            .unwrap()
+                            .replace(".lora_A.", ".")
+                    );
+                    let Projection::Adapted(p) = bindings.bind(&base_key, dense(t)).unwrap() else {
+                        panic!("target was skipped")
+                    };
+                    let [Residual::Lora { a, b, scale }] = p.adapters() else {
+                        panic!("expected exactly one residual")
+                    };
+                    assert_eq!(a.shape(), [t.in_features as i32, t.rank as i32]);
+                    assert_eq!(b.shape(), [t.rank as i32, t.out_features as i32]);
+                    assert_eq!(*scale, t.scale as f32);
+                    assert!(bindings.bind(&base_key, dense(t)).is_err());
+                }
+                assert!(matches!(
+                    bindings.bind("lm_head.weight", dense(&items[0])).unwrap(),
+                    Projection::Dense { .. }
+                ));
+                bindings.finish().unwrap();
+            }
+            let t = &items[0];
+            assert!(factors.for_layer(t.layer).unwrap().finish().is_err());
+            let mut other = factors.clone();
+            other.digest = "second".into();
+            assert_ne!(other.cache_identity(), factors.cache_identity());
+            for variant in [Variant::MlxQ8, Variant::Int4] {
+                other.variant = variant;
+                assert!(other
+                    .for_layer(t.layer)
+                    .unwrap()
+                    .bind(&key(t), dense(t))
+                    .is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn glimmer_affine_binding_preserves_q8_and_refuses_other_packing() {
+        use mlx_layers::llm_projection::QuantizedLinear;
+        on_cpu(|| {
+            let items = fixture();
+            let target = &items[..1];
+            let factors = Factors {
+                layers: read_layers(&bank(target), target).unwrap(),
+                variant: Variant::MlxQ8,
+                digest: "q8".into(),
+                stream: None,
+            };
+            let t = &target[0];
+            let (n, k) = (t.out_features as i32, t.in_features as i32);
+            let packed = |group_size| {
+                Projection::Quantized(QuantizedLinear {
+                    weight: view(Dtype::Uint32, n, k / 4),
+                    scales: view(Dtype::Bfloat16, n, k / group_size),
+                    biases: view(Dtype::Bfloat16, n, k / group_size),
+                    bias: None,
+                    group_size,
+                    bits: 8,
+                })
+            };
+            let bindings = factors.for_layer(t.layer).unwrap();
+            assert!(bindings.bind(&key(t), packed(32)).is_err());
+            let bound = bindings.bind(&key(t), packed(64)).unwrap();
+            assert!(bound.is_quantized());
+            assert_eq!(bound.adapter_count(), 1);
+            bindings.finish().unwrap();
+        });
+    }
+
+    #[test]
+    fn glimmer_pair_reader_rejects_wrong_rank_width_dtype_or_unconsumed_tensor() {
+        on_cpu(|| {
+            let items = fixture();
+            let weights = bank(&items);
+            let mut bad = items.clone();
+            bad[0].dtype = SafetensorsDType::BF16;
+            assert!(read_layers(&weights, &bad).is_err());
+            bad[0] = items[0].clone();
+            bad[0].rank += 1;
+            assert!(read_layers(&weights, &bad).is_err());
+            bad[0] = items[0].clone();
+            bad[0].in_features += 1;
+            assert!(read_layers(&weights, &bad).is_err());
+            assert!(read_layers(&bank(&items), &items[1..]).is_err());
+        });
+    }
+}

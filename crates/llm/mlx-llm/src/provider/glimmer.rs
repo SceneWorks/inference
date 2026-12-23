@@ -4,7 +4,10 @@ use crate::models::{glimmer_vision::Tower, qwen35::qwen4};
 use core_llm::glimmer as g;
 use mlx_rs::ops::indexing::TryIndexOp;
 
-use core_llm::adapter::glimmer::{verify_base, Base, Variant};
+use crate::primitives::glimmer_lora::{Factors, Memory};
+use crate::residency::WeightsSource;
+use core_llm::adapter::glimmer::{validate_adapter_load, verify_base, Adapter, Base, Variant};
+use core_llm::adapter::AdapterIdentity;
 use std::path::PathBuf;
 
 /// Keep the exact request renderer beside its expanded prompt for the
@@ -49,6 +52,99 @@ pub(super) fn streamed_source(
         &std::path::absolute(root)?,
         shards,
     ))
+}
+
+/// Open only the sealed inventory, omitting independently staged components.
+pub(super) fn open_weights(
+    shards: &[PathBuf],
+    stream: Option<&crate::residency::WeightsSource>,
+    stage_vision: bool,
+) -> CoreResult<Weights> {
+    let excluded = |key: &str| stage_vision && is_vision(key);
+    match stream {
+        Some(source) => source.open_non_layer_excluding(excluded),
+        None => Weights::from_selected_shards(shards, |key| !excluded(key)),
+    }
+    .map_err(to_core)
+}
+
+/// A validated pairing. There is deliberately no constructor from caller-supplied
+/// factor names, identities, or an unverified in-memory weight map.
+pub struct GlimmerLoraPlan {
+    adapter: Adapter,
+    memory: Memory,
+    stream: Option<WeightsSource>,
+    stage_vision: bool,
+    cancel: Option<core_llm::CancelFlag>,
+}
+
+impl GlimmerLoraPlan {
+    /// Resolve and seal both sources before allocating device storage.
+    pub fn validate(spec: &LoadSpec, variant: Variant) -> CoreResult<Self> {
+        let _guard = core_llm::install_load_cancel(spec.cancel.clone());
+        core_llm::check_load_canceled()?;
+        if !matches!(variant, Variant::Bf16 | Variant::MlxQ8 | Variant::Int4) {
+            return Err(CoreError::Unsupported(format!(
+                "Glimmer {variant:?} is not an MLX LoRA base"
+            )));
+        }
+        let adapter = validate_adapter_load(spec, variant)?
+            .ok_or_else(|| CoreError::Load("missing Glimmer adapter".into()))?;
+        if adapter.identity.mapped_projection_count != adapter.projections.len() {
+            return Err(CoreError::Load(
+                "inconsistent Glimmer projection count".into(),
+            ));
+        }
+        let memory = Memory::checked(
+            &adapter.projections,
+            adapter.identity.adapter_weight_bytes,
+            adapter.identity.tensor_count,
+        )?;
+        let stream = spec
+            .layer_residency
+            .is_sequential()
+            .then(|| {
+                streamed_source(
+                    spec.source_path(),
+                    adapter.geometry.shards().map(ToOwned::to_owned).collect(),
+                )
+            })
+            .transpose()?;
+        Ok(Self {
+            adapter,
+            memory,
+            stream,
+            stage_vision: spec.offload_policy.is_sequential(),
+            cancel: spec.cancel.clone(),
+        })
+    }
+
+    pub fn base(&self) -> &Base {
+        &self.adapter.geometry
+    }
+
+    pub fn identity(&self) -> &AdapterIdentity {
+        &self.adapter.identity
+    }
+
+    pub fn memory(&self) -> Memory {
+        self.memory
+    }
+
+    /// After admission, open only the requested frozen residency and materialize
+    /// the compact A/B banks once. Layer views never reopen the adapter file.
+    pub fn open(&self) -> CoreResult<(Weights, Option<WeightsSource>)> {
+        let _guard = core_llm::install_load_cancel(self.cancel.clone());
+        core_llm::check_load_canceled()?;
+        self.base().ensure_unchanged()?;
+        let factors = Factors::read(&self.adapter, self.stream.as_ref(), self.cancel.as_ref())?;
+        let shards: Vec<_> = self.base().shards().map(ToOwned::to_owned).collect();
+        let mut weights = open_weights(&shards, self.stream.as_ref(), self.stage_vision)?;
+        self.base().ensure_unchanged()?;
+        core_llm::check_load_canceled()?;
+        weights.glimmer_lora = Some(Box::new(factors));
+        Ok((weights, self.stream.clone()))
+    }
 }
 
 fn stack_bytes(layer: u64, window: Option<usize>) -> u64 {
@@ -469,6 +565,41 @@ mod tests {
         source.resolve_shard_plan().unwrap();
         let wrong = streamed_source(Path::new("other"), vec![sealed]).unwrap();
         assert!(wrong.resolve_shard_plan().is_err());
+    }
+
+    #[test]
+    fn glimmer_rejects_foreign_sources_missing_adapter_and_cancellation_before_load() {
+        let spec = LoadSpec::dense("absent-glimmer-base");
+        assert!(GlimmerLoraPlan::validate(&spec, Variant::Bf16).is_err());
+        let spec = spec.with_adapter("absent-adapter");
+        for variant in [Variant::Nvfp4, Variant::CandleQ8] {
+            assert!(matches!(
+                GlimmerLoraPlan::validate(&spec, variant),
+                Err(CoreError::Unsupported(_))
+            ));
+        }
+        let cancel = CancelFlag::new();
+        cancel.cancel();
+        assert!(matches!(
+            GlimmerLoraPlan::validate(&spec.with_cancel(cancel), Variant::Bf16),
+            Err(CoreError::Canceled)
+        ));
+    }
+
+    #[test]
+    fn glimmer_provider_keeps_adapter_refusal_for_both_residencies() {
+        let raw = serde_json::from_str(include_str!(
+            "../../../../contracts/core-llm/src/glimmer/config.json"
+        ))
+        .unwrap();
+        let spec = LoadSpec::dense("glimmer");
+        for spec in [
+            spec.clone(),
+            spec.with_layer_residency(core_llm::LayerResidency::Sequential),
+        ] {
+            assert!(glimmer_route(&spec, &raw));
+            assert!(!glimmer_route(&spec.with_adapter("adapter"), &raw));
+        }
     }
 
     #[test]

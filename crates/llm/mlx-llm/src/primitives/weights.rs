@@ -40,6 +40,7 @@ struct PeftBindings {
 pub struct Weights {
     tensors: HashMap<String, Array>,
     native_bindings: Cell<u64>,
+    pub(crate) glimmer_lora: Option<Box<super::glimmer_lora::Factors>>,
     glimmer_int4: Option<core_llm::glimmer::int4::Plan>,
     source_reads: mlx_layers::source::SourceReads,
     peft: Option<Box<PeftBindings>>,
@@ -137,6 +138,7 @@ impl Weights {
             tensors,
             native_bindings: Cell::new(0),
             glimmer_int4: None,
+            glimmer_lora: None,
             source_reads: Default::default(),
             peft: None,
             accessed: RefCell::new(HashSet::new()),
@@ -160,6 +162,59 @@ impl Weights {
     pub fn with_glimmer_int4(mut self, plan: core_llm::glimmer::int4::Plan) -> Self {
         self.glimmer_int4 = Some(plan);
         self
+    }
+
+    /// Read the exact contracted A and B pair. Routed Qwen expert banks pack
+    /// one rank per expert on the shared inner axis.
+    pub(crate) fn peft_pair<P>(
+        &self,
+        item: &core_llm::adapter::ResolvedLoraProjection<P>,
+        suffix: &str,
+        experts: i32,
+    ) -> Result<(&Array, &Array)> {
+        use mlx_rs::Dtype;
+        let rank = i32::try_from(item.rank)
+            .map_err(|_| Error::Config("LoRA rank overflows i32".into()))?;
+        let in_features = i32::try_from(item.in_features)
+            .map_err(|_| Error::Config("LoRA in_features overflows i32".into()))?;
+        let out_features = i32::try_from(item.out_features)
+            .map_err(|_| Error::Config("LoRA out_features overflows i32".into()))?;
+        let expected_dtype = match item.dtype {
+            core_llm::adapter::SafetensorsDType::F32 => Dtype::Float32,
+            core_llm::adapter::SafetensorsDType::BF16 => Dtype::Bfloat16,
+            core_llm::adapter::SafetensorsDType::F16 => Dtype::Float16,
+        };
+        let lora_a = self.require(&item.lora_a_key)?;
+        let lora_b = self.require(&item.lora_b_key)?;
+        if lora_a.dtype() != expected_dtype || lora_b.dtype() != expected_dtype {
+            return Err(Error::Config(format!(
+                "adapter tensor dtype mismatch on layer {} `{}`: expected {:?}, got A={:?} B={:?}",
+                item.layer,
+                suffix,
+                expected_dtype,
+                lora_a.dtype(),
+                lora_b.dtype()
+            )));
+        }
+        let packed_rank = rank
+            .checked_mul(experts)
+            .ok_or_else(|| Error::Config("packed LoRA rank overflow".into()))?;
+        if lora_a.shape() != [packed_rank, in_features]
+            || lora_b.shape() != [out_features, packed_rank]
+        {
+            return Err(Error::Config(format!(
+                "adapter tensor shapes disagree with contract on layer {} `{}`: A={:?} B={:?}",
+                item.layer,
+                suffix,
+                lora_a.shape(),
+                lora_b.shape()
+            )));
+        }
+        Ok((lora_a, lora_b))
+    }
+
+    pub(crate) fn has_peft_bindings(&self) -> bool {
+        self.peft.is_some()
     }
 
     /// Scope PEFT residuals to the models built from this private weight view.
