@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(unix)]
+#[path = "../../../../test-support/glimmer_draft_source.rs"]
+mod draft_source;
+
 fn config() -> ModelConfig {
     ModelConfig::from_json(
         &serde_json::from_str(include_str!(
@@ -965,8 +969,6 @@ fn glimmer_admission_binds_exact_mode_draft_and_adapter_before_weights() {
     let fixture: Value =
         serde_json::from_str(include_str!("../../../../testdata/glimmer/geometry.json")).unwrap();
     let target = tempfile::tempdir().unwrap();
-    let draft = tempfile::tempdir().unwrap();
-    let assistant = draft.path().to_str().unwrap();
     let backend = core_llm::DecodeBackend::CandleCuda;
     let mut modes = native_modes().to_vec();
     modes.push(("bf16", "native-bf16kv", GlimmerMode::Bf16, "native"));
@@ -981,15 +983,13 @@ fn glimmer_admission_binds_exact_mode_draft_and_adapter_before_weights() {
             .select(backend, None)
             .unwrap();
         std::fs::write(target.path().join("config.json"), raw.to_string()).unwrap();
-        let cfg = match tier {
-            "bf16" => include_str!("../../../../../contracts/core-llm/src/glimmer/draft/bf16.json"),
-            "int4" => include_str!("../../../../../contracts/core-llm/src/glimmer/draft/int4.json"),
-            "nvfp4" => {
-                include_str!("../../../../../contracts/core-llm/src/glimmer/draft/nvfp4.json")
-            }
-            _ => unreachable!(),
-        };
-        std::fs::write(draft.path().join("config.json"), cfg).unwrap();
+        let draft = tempfile::tempdir().unwrap();
+        let assistant = draft.path().to_str().unwrap();
+        #[cfg(unix)]
+        draft_source::write_metadata(
+            draft.path(),
+            DraftTier::for_target(GlimmerPackage::parse(&raw).unwrap().variant(), backend).unwrap(),
+        );
         for source in 0..=2 {
             for adapter in [false, true] {
                 let spec = LoadSpec::from_weights_source(core_llm::WeightsSource::from_path(
@@ -1007,18 +1007,24 @@ fn glimmer_admission_binds_exact_mode_draft_and_adapter_before_weights() {
                     ));
                 }
                 let expected = g::qualification::require(backend, mode, source != 0, adapter);
+                let release = crate::models::glimmer_source::qualified_mode(
+                    &spec,
+                    GlimmerPackage::parse(&raw).unwrap(),
+                    Some(mode),
+                );
+                assert_eq!(release.ok(), expected.is_ok().then_some(mode));
+                let admitted = expected.is_ok() && (source == 0 || cfg!(unix));
                 let result = preflight(&spec, &raw, Some(mode));
                 assert_eq!(
                     result.as_ref().ok().map(|(_, m)| *m),
-                    expected.is_ok().then_some(mode)
+                    admitted.then_some(mode)
                 );
                 if default == mode {
-                    let probe = cfg!(feature = "cuda") && expected.is_ok();
+                    let probe = cfg!(feature = "cuda") && admitted;
                     assert_eq!(can_load(&spec), probe);
                     assert_eq!(can_load_vision(&spec), probe);
                 }
-                // Probe refusal only. These directories deliberately contain
-                // configuration files alone and never exercise a model.
+                // Exercise loader refusals only. No learned payload is present.
                 if let Err(reason) = expected {
                     let message = reason.to_string();
                     let price = LlamaProvider::glimmer_load_memory_estimate(&spec, mode, true);
@@ -1287,13 +1293,28 @@ fn glimmer_invalid_draft_is_not_a_capacity_fallback() {
         include_str!("../../../../../contracts/core-llm/src/glimmer/draft/int4.json"),
     )
     .unwrap();
-    assert!(matches!(price(), Err(CoreError::Unsupported(_))));
+    assert!(matches!(price(), Err(CoreError::Load(_))));
     std::fs::write(
         &config,
         include_str!("../../../../../contracts/core-llm/src/glimmer/draft/bf16.json"),
     )
     .unwrap();
-    assert!(matches!(price(), Ok(Some((_, Err(reason)))) if !reason.is_empty()));
+    let weights = assistant.path().join("model.safetensors");
+    assert!(price().is_err(), "a matching config alone cannot fall back");
+    assert!(!can_load(&spec) && !can_load_vision(&spec));
+    assert!(LlamaProvider::load_memory_estimate(&spec, true).is_err());
+    std::fs::write(&weights, b"truncated").unwrap();
+    assert!(matches!(price(), Err(CoreError::Load(_))));
+    #[cfg(unix)]
+    {
+        use std::io::{Seek, Write};
+        draft_source::write_metadata(assistant.path(), DraftTier::Bf16);
+        assert!(matches!(price(), Ok(Some((_, Err(reason)))) if !reason.is_empty()));
+        let mut file = std::fs::File::options().write(true).open(&weights).unwrap();
+        file.seek(std::io::SeekFrom::Start(8)).unwrap();
+        file.write_all(b"!").unwrap();
+        assert!(matches!(price(), Err(CoreError::Load(reason)) if reason.contains("header")));
+    }
 }
 
 #[test]
@@ -1317,7 +1338,32 @@ fn glimmer_draft_admission_requires_matching_original_config_and_prices_workspac
             target["quantization"] = serde_json::json!({"bits":8,"storage":"ggml"});
         }
         std::fs::write(dir.path().join("config.json"), config).unwrap();
-        let estimate = draft_estimate(&spec, dir.path(), &target, true).unwrap();
+        assert!(draft_estimate(&spec, dir.path(), &target, true).is_err());
+        let backend = core_llm::DecodeBackend::CandleCuda;
+        let variant = GlimmerPackage::parse(&target).unwrap().variant();
+        let tier = DraftTier::for_target(variant, backend).unwrap();
+        let plan = DraftPlan::new(
+            variant,
+            backend,
+            tier,
+            &serde_json::from_str(config).unwrap(),
+        )
+        .unwrap();
+        let estimate = draft_price(&plan).unwrap();
+        #[cfg(unix)]
+        {
+            let source = tempfile::tempdir().unwrap();
+            draft_source::write_metadata(source.path(), tier);
+            for path in [
+                source.path().to_owned(),
+                source.path().join("model.safetensors"),
+            ] {
+                let spec = LoadSpec::dense("unused").with_block_draft(path.to_str().unwrap());
+                let actual = draft_estimate(&spec, &path, &target, true).unwrap();
+                assert_eq!(actual.host_required_bytes, estimate.host_required_bytes);
+                assert_eq!(actual.device_required_bytes, estimate.device_required_bytes);
+            }
+        }
         let host = estimate.host_required_bytes;
         assert!(host > estimate.payload_bytes && estimate.payload_bytes > 0);
         let workspace = if build == "nvfp4" {
@@ -1344,7 +1390,7 @@ fn glimmer_draft_admission_requires_matching_original_config_and_prices_workspac
         .unwrap();
         assert!(matches!(
             draft_estimate(&spec, dir.path(), &target, true),
-            Err(CoreError::Unsupported(_))
+            Err(CoreError::Load(_))
         ));
     }
 }

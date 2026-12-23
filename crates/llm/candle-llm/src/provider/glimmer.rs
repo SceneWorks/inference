@@ -41,18 +41,13 @@ pub(super) fn draft_estimate(
             "Glimmer requires one original DFlash2 draft on CUDA without requantization or a shadow head".into()
         ));
     }
-    let dir = if path.is_file() && path.file_name().is_some_and(|n| n == "model.safetensors") {
-        path.parent().unwrap_or(Path::new("."))
-    } else {
-        path
-    };
-    let raw = read_json(dir, "config.json")
-        .ok_or_else(|| CoreError::Load("Glimmer draft missing config.json".into()))?;
-    let backend = core_llm::DecodeBackend::CandleCuda;
     let variant = GlimmerPackage::parse(target)?.variant();
-    let tier = DraftTier::for_target(variant, backend)?;
-    let plan = DraftPlan::new(variant, backend, tier, &raw)?;
-    let device = crate::models::BlockDraft::glimmer_load_bytes(&plan)
+    let plan = g::draft::probe_draft(variant, core_llm::DecodeBackend::CandleCuda, path)?;
+    draft_price(&plan)
+}
+
+fn draft_price(plan: &DraftPlan) -> CoreResult<LoadMemoryEstimate> {
+    let device = crate::models::BlockDraft::glimmer_load_bytes(plan)
         .ok_or_else(|| CoreError::Load("Glimmer draft memory overflow".into()))?;
     Ok(LoadMemoryEstimate {
         payload_bytes: plan.payload_bytes(),
