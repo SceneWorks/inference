@@ -51,7 +51,7 @@ use crate::error::{Error, Result};
 use crate::primitives::attention::{sdpa_gqa, AttnMask, MASK_NEG};
 use crate::primitives::device_positions::{DeviceRope, MAX_DEVICE_STEP_TOKENS};
 use crate::primitives::head_rows::HeadRows;
-use crate::primitives::nn::{rms_norm, silu};
+use crate::primitives::nn::{rms_norm, silu, silu_round_once};
 use crate::primitives::projection::{Projection, QuantSpec};
 use crate::primitives::rope::{apply_rope, Rope};
 
@@ -536,9 +536,17 @@ impl DraftLayer {
         self.o_proj.forward(&attn)
     }
 
+    fn activate_gate(family: Option<core_llm::BlockDraftFamily>, gate: &Tensor) -> Result<Tensor> {
+        if family == Some(core_llm::BlockDraftFamily::Glimmer) {
+            silu_round_once(gate)
+        } else {
+            silu(gate)
+        }
+    }
+
     /// The SwiGLU MLP over already-normalized rows.
-    pub(crate) fn mlp(&self, normed: &Tensor) -> Result<Tensor> {
-        let gate = silu(&self.gate_proj.forward(normed)?)?;
+    pub(crate) fn mlp(&self, cfg: &BlockDraftConfig, normed: &Tensor) -> Result<Tensor> {
+        let gate = Self::activate_gate(cfg.verifier_family, &self.gate_proj.forward(normed)?)?;
         self.down_proj
             .forward(&(gate * self.up_proj.forward(normed)?)?)
     }
@@ -1685,7 +1693,7 @@ impl DSpineDraft {
             let attn = layer.attend(&body.cfg, &x_in, ctx.layer(i), (&cos, &sin), mask)?;
             let h = (&residual + attn)?;
             let normed = rms_norm(&h, &layer.post_attention_layernorm, body.eps())?;
-            let out = (&h + layer.mlp(&normed)?)?;
+            let out = (&h + layer.mlp(&body.cfg, &normed)?)?;
             let next_norm = match self.layers.get(i + 1) {
                 Some(next) => &next.input_layernorm,
                 None => &body.norm,
@@ -2061,7 +2069,7 @@ impl DFlash2Draft {
             let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
             #[cfg(test)]
             witness::record("mlp_pre", &h);
-            let mlp = layer.body.mlp(&h)?;
+            let mlp = layer.body.mlp(&body.cfg, &h)?;
             let update = layer.mlp_conv.finish(&mlp, &second, groups)?;
             #[cfg(test)]
             witness::record("mlp_post", &update);
@@ -2104,7 +2112,7 @@ impl DFlash2Draft {
             x = (&x + layer.attention_conv.finish(&attn, &second, groups)?)?;
             let normed = rms_norm(&x, &layer.body.post_attention_layernorm, eps)?;
             let (h, second) = layer.mlp_conv.prepare(&normed, taps, groups)?;
-            let mlp = layer.body.mlp(&h)?;
+            let mlp = layer.body.mlp(&body.cfg, &h)?;
             x = (&x + layer.mlp_conv.finish(&mlp, &second, groups)?)?;
         }
         Ok(rms_norm(&rows_from(&x, 1, 1)?, &body.norm, eps)?.squeeze(0)?)
