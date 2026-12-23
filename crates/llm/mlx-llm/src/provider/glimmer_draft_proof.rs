@@ -16,7 +16,10 @@ use std::cell::RefCell;
 mod body;
 mod serving;
 pub(crate) use body::{attention, context, context_layer, layer_row, peft_observe, qk, selector};
-pub(crate) use serving::{committed, raw_tokens, restore, verify_rows};
+pub(crate) use serving::{
+    committed, draft_commit, prompt, raw_tokens, restore, target_commit, target_probabilities,
+    verify_rows,
+};
 
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
@@ -86,7 +89,12 @@ fn run(selection: &str) {
         Ok(mlx_rs::DeviceType::Gpu)
     ));
     mlx_rs::memory::reset_peak_memory();
-    let provider = LlamaProvider::load_glimmer(&spec, mode).unwrap();
+    let provider = if mode == Mode::Bf16 {
+        LlamaProvider::load(&spec)
+    } else {
+        LlamaProvider::load_glimmer(&spec, mode)
+    }
+    .unwrap();
     let base = provider.glimmer_base().unwrap();
     assert_eq!(provider.glimmer_mode(), Some(mode));
     let (layers, vision) = provider.glimmer_residency().unwrap();
@@ -99,7 +107,20 @@ fn run(selection: &str) {
     };
     let runtime = provider.glimmer.as_ref().unwrap();
     let draft = runtime.draft.as_ref();
-    let adapter = provider.adapter_identity.as_ref();
+    let adapter = provider.adapter_identity();
+    assert_eq!(
+        provider.descriptor().capabilities.supports_lora_adapter,
+        adapter.is_some()
+    );
+    assert_eq!(
+        provider
+            .load_report()
+            .unwrap()
+            .adapter
+            .as_ref()
+            .map(|a| &a.adapter_digest),
+        adapter.map(|a| &a.adapter_digest)
+    );
     assert_eq!(adapter.is_some(), spec.adapter.is_some());
     assert_eq!(draft.is_some(), provider.block_draft.is_some());
     assert_eq!(
@@ -216,5 +237,6 @@ fn run(selection: &str) {
         "config_sha256":base.config_sha256(),"device":"mlx-metal","local_kv":"bf16","global_kv":global,
         "activation":activation,"layer_residency":placement(layers.is_sequential()),"offload_policy":placement(vision.is_sequential()),
         "draft_precision":precision,"draft_sha256":weights,"draft_revision":draft.map(|d|&d.plan().tier().artifact().revision),
+        "supports_lora_adapter":provider.descriptor().capabilities.supports_lora_adapter,
         "bf16_transfer":transfer,"adapter_transfer_refusal":refusal,"adapter_digest":adapter.map(|a|&a.adapter_digest),"adapter_origin":origin,"adapter_base_revision":adapter.map(|_|base.origin().revision())}),generation).unwrap();
 }

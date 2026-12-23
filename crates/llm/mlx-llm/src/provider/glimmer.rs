@@ -723,13 +723,28 @@ mod tests {
             "../../../../contracts/core-llm/src/glimmer/config.json"
         ))
         .unwrap();
-        let spec = LoadSpec::dense("glimmer");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+        let spec = LoadSpec::dense(dir.path().display().to_string());
         for spec in [
             spec.clone(),
             spec.with_layer_residency(core_llm::LayerResidency::Sequential),
         ] {
             assert!(glimmer_route(&spec, &raw));
-            assert!(glimmer_route(&spec.with_adapter("adapter"), &raw));
+            let adapted = spec.with_adapter("adapter");
+            assert_eq!(
+                glimmer_route(&adapted, &raw),
+                cfg!(feature = "model-inference-proof")
+            );
+            if !cfg!(feature = "model-inference-proof") {
+                assert!(
+                    matches!(packed::admit(&adapted,None),Err(CoreError::Unsupported(message)) if message.contains("native MLX qualification"))
+                );
+            }
         }
     }
 
@@ -743,6 +758,8 @@ mod tests {
         let contract = g::Config::parse(&raw).unwrap();
         let cap = descriptor_for(&cfg).capabilities;
         assert_eq!(cap.max_context_tokens, g::MAX_POSITION_EMBEDDINGS);
+        assert!(!cap.supports_lora_adapter);
+        assert_eq!(core_llm::verify_depth_bound(&cap), 1);
         assert!(
             cap.supports_vision
                 && cap.supports_video

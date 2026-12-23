@@ -2339,8 +2339,6 @@ where
     }
     let first_clock = clock.as_ref().map(|c| c.now());
     let first = draw_packed(&logits, &history, sampler, constraint.as_deref_mut())?;
-    #[cfg(all(test, feature = "model-inference-proof"))]
-    crate::provider::glimmer_draft_proof::verify_rows(&logits, 1);
     // Whether the token-at-a-time steps may pipeline: the draws are device-resident and
     // independent of the host. A run with no proposer pipelines from token 0; a speculative run
     // `auto` pauses hands its plain steps to the same loop.
@@ -2399,6 +2397,14 @@ where
     // the stop check, the history, the constraint and the event.
     let mut cur_input = first.input()?;
     let first = first.resolve()?;
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    crate::provider::glimmer_draft_proof::verify_rows(
+        &logits,
+        &history,
+        &[first],
+        start_len - 1,
+        false,
+    );
     record_phase_step(
         &mut stats.phase_timings,
         0,
@@ -2958,7 +2964,13 @@ where
                 last,
             } = decision;
             #[cfg(all(test, feature = "model-inference-proof"))]
-            crate::provider::glimmer_draft_proof::verify_rows(&out.logits, committed.len());
+            crate::provider::glimmer_draft_proof::verify_rows(
+                &out.logits,
+                &history,
+                &committed,
+                base,
+                num_drafts > 0,
+            );
             drop(deciding);
             sync_ns = elapsed_ns(sync_clock);
             step_host_syncs += 1;
@@ -3076,6 +3088,16 @@ where
                     kept_hidden.as_ref(),
                     position + 1,
                 )?;
+                #[cfg(all(test, feature = "model-inference-proof"))]
+                if kind == ProposerKind::BlockDraft {
+                    crate::provider::glimmer_draft_proof::target_commit(
+                        base,
+                        target.cache_len(cache),
+                        cur,
+                        &draft_ids[..accepted],
+                        draft_ids.len(),
+                    );
+                }
                 commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(commit_clock));
             }
             previous_hidden = match kept_hidden.as_ref() {

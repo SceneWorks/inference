@@ -1734,6 +1734,8 @@ pub fn verify_linear_device(
 
     let shaped = apply_mask_rep_pres_device(&reshaped, base_history, &extra_refs, params, masks)?;
     let p_probs = contiguous(&shape_probs_rows_device(&shaped, params)?.reshape(&[-1])?)?;
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    crate::provider::glimmer_draft_proof::target_probabilities(&p_probs, base_history);
     let point_mass_only: Vec<DeviceDraftDist<'_>> = (0..k)
         .map(|i| match draft_dists.get(i) {
             Some(d) => match d {

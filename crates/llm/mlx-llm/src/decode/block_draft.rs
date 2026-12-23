@@ -730,7 +730,11 @@ impl<T: SpeculativeTarget + BlockDraftHost> Proposer<T> for BlockDraftProposer<'
         })?;
         let draft = self.draft;
         let context = self.context_mut()?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        let before = context.next_position();
         draft.append_context(context, rows)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        crate::provider::glimmer_draft_proof::draft_commit(before, context.next_position());
         // The rows of a paused stretch (SW-7386) run now, behind the plain steps, and not at the
         // next proposal, which may be several of these away.
         if rows.shape()[1] > draft.config().block_size as i32 {

@@ -14,6 +14,10 @@ pub(crate) struct Admission {
     pub adapter: Option<GlimmerLoraPlan>,
 }
 
+pub(crate) fn adapter_allowed(spec: &LoadSpec) -> bool {
+    spec.adapter.is_none() || cfg!(feature = "model-inference-proof")
+}
+
 /// Select arithmetic before reading any shards. The same constructor
 /// handles a proof's explicit mode and the package's default.
 pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Option<Admission>> {
@@ -25,6 +29,11 @@ pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Opti
         return Ok(None);
     };
     let (package, mode) = crate::config::glimmer_package(&raw, requested)?;
+    if !adapter_allowed(spec) {
+        return Err(CoreError::Unsupported(
+            "Glimmer PEFT requires native MLX qualification".into(),
+        ));
+    }
     if spec.quantize.is_some() || spec.projector_source.is_some() {
         return Err(CoreError::Unsupported(
             "Glimmer requires its native package without conversion or separate projector".into(),

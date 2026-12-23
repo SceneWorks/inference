@@ -471,21 +471,50 @@ fn verify_scoring(
 }
 
 pub(super) fn media_batch(provider: &LlamaProvider, reference: &Reference) {
-    let batch = [
+    media_batch_with(provider, reference, None);
+}
+
+pub(super) fn media_batch_with(
+    provider: &LlamaProvider,
+    reference: &Reference,
+    block: Option<Speculative>,
+) {
+    let mut batch = vec![
         request(reference, "image"),
         request(reference, "video"),
         request(reference, "schema"),
     ];
-    let mut events = [Vec::new(), Vec::new(), Vec::new()];
+    if let Some(mode) = block {
+        let mut video = batch[1].clone();
+        video.speculative = Some(mode);
+        batch.push(video);
+    }
+    let mut events: Vec<_> = batch.iter().map(|_| Vec::new()).collect();
     let results = provider.generate_batch(&batch, &mut |i, e| events[i].push(e));
     assert_eq!(results.len(), batch.len());
+    if block.is_some() {
+        let plain = results[1].as_ref().unwrap();
+        let speculative = results[3].as_ref().unwrap();
+        assert_eq!(plain.text, speculative.text);
+        assert_eq!(plain.finish_reason, speculative.finish_reason);
+    }
     for (i, result) in results.into_iter().enumerate() {
         let out = result.unwrap();
         check_stream(&out, &events[i]);
         let report = out.decode.as_ref().unwrap();
-        assert_eq!(report.path, "continuous");
-        assert_eq!(report.kv_cache, "growing");
-        assert!(report.prefill_forwards > 0);
+        if i == 3 {
+            let Some(Speculative::Proposer { depth, .. }) = block else {
+                panic!("expected explicit block mode")
+            };
+            assert_eq!(report.proposer.label(), "block_draft");
+            assert_eq!(report.draft_tokens, Some(depth));
+            assert!(report.verify_steps > 0 && report.proposed_tokens > 0);
+            assert!(report.speculative_demoted_at.is_none());
+        } else {
+            assert_eq!(report.path, "continuous");
+            assert_eq!(report.kv_cache, "growing");
+            assert!(report.prefill_forwards > 0);
+        }
         assert!(!out.text.trim().is_empty());
         if i == 2 {
             assert_eq!(

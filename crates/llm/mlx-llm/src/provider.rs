@@ -3198,9 +3198,7 @@ impl LlamaProvider {
                 CausalLm::build_lazy(&weights, "", cfg, quant).map_err(to_core)?
             };
             materialize_decoder(&mut weights, &m.param_groups())?;
-            if arch == Architecture::Glimmer {
-                descriptor.capabilities.supports_lora_adapter = true;
-            } else if stream_layers {
+            if stream_layers {
                 descriptor.capabilities.supports_lora_adapter = false;
             }
             let m = m.with_weights_identity(snapshot_weights_identity(dir));
@@ -3384,6 +3382,9 @@ impl LlamaProvider {
         let adapter_identity = validated_adapter
             .map(|v| v.identity.clone())
             .or_else(|| packed?.adapter.as_ref().map(|a| a.identity().clone()));
+        if arch == Architecture::Glimmer {
+            descriptor.capabilities.supports_lora_adapter = adapter_identity.is_some();
+        }
         let has_persisted_quant =
             core_llm::config_has_persisted_quantization(&cfg_value) || has_persisted_quant_tensors;
         let observed_policy = match &model {
@@ -8496,6 +8497,14 @@ impl LlamaProvider {
             None
         };
         let cache_prompt = media_key.as_deref().unwrap_or(&prompt_ids);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if self.glimmer.is_some() {
+            glimmer_draft_proof::prompt(
+                &prompt_ids,
+                cache_prompt,
+                self.prefix.borrow().active_adapter(),
+            );
+        }
         let raw_pre_vision_len = if let Some(item) = glimmer_media.first().filter(|_| !fused) {
             item.tokens.start
         } else if multimodal && !any_gemma4_mm {
@@ -11380,7 +11389,11 @@ impl LlamaProvider {
             };
             #[cfg(all(test, feature = "model-inference-proof"))]
             if let Some(hit) = &restore_outcome.restored {
-                glimmer_draft_proof::restore(hit.cache.offset(), context.next_position());
+                glimmer_draft_proof::restore(
+                    hit.cache.offset(),
+                    context.next_position(),
+                    context.rows(),
+                );
             }
             let mut tiles = glimmer::draft::Prefill {
                 draft: &block.model,
@@ -11466,7 +11479,12 @@ impl LlamaProvider {
         )?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         if let Some(ctx) = proposer.context() {
-            glimmer_draft_proof::committed(cache.offset(), ctx.next_position(), ctx.rows());
+            glimmer_draft_proof::committed(
+                cache.offset(),
+                ctx.next_position(),
+                ctx.rows(),
+                proposer.draft_forwards,
+            );
         }
         if keep_prefix {
             let mut captured_draft = captured;
@@ -12991,7 +13009,9 @@ pub fn can_load(spec: &LoadSpec) -> bool {
 
 fn glimmer_route(spec: &LoadSpec, v: &serde_json::Value) -> bool {
     !core_llm::glimmer::Config::recognizes(v)
-        || (spec.quantize.is_none() && crate::config::glimmer_package(v, None).is_ok())
+        || (spec.quantize.is_none()
+            && glimmer::packed::adapter_allowed(spec)
+            && crate::config::glimmer_package(v, None).is_ok())
 }
 
 /// Pure architecture/routing decision over a parsed `config.json` (split out for unit testing without
