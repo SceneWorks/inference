@@ -367,6 +367,59 @@ def audit_groups(doc, out, job_id, steps):
     return dict(updates=2, draws=total, flat_groups=total-2, adapter=previous, checkpoint=steps[-1]['checkpoint'])
 
 
+def matrix_failures(reference, expected, data):
+    """Count failed matrix rows after rejection. Never use diagnostics for acceptance."""
+    def sealed(name, limit, sha):
+        path = reference / name
+        native.unlinked_path(path, reference)
+        if not path.is_file() or path.stat().st_nlink != 1 or not 0 < path.stat().st_size <= limit:
+            raise ValueError('unsafe diagnostic input')
+        raw = path.read_bytes()
+        if artifact.sha(raw) != sha:
+            raise ValueError('diagnostic input changed')
+        return raw
+
+    receipt = artifact.document(sealed('receipt.json', artifact.MAX_BYTES, expected))
+    manifest = artifact.document(sealed('manifest.json', artifact.MAX_BYTES, receipt['manifest_sha256']))
+    spec = artifact.spec
+    sources = [artifact.decode(sealed(role+'.f32le', artifact.WIDTH, manifest['sha256'][role]))
+               for role in spec.ROLES]
+    sources.append(artifact.decode(data))
+    initial = spec.initial_values()
+    failures = []
+    count = 0
+    for index, name in enumerate(spec.layout()):
+        parts = [source[name] for source in sources]
+        if len(parts[0]) <= spec.GROUP:
+            continue  # The frozen verifier checks scalar fields separately.
+        if '.updated.' in name:
+            old = artifact.unpack(initial[name.split('.updated.')[1]])
+            parts = [[v-start for v,start in zip(row, old, strict=True)] for row in parts]
+        width = spec.VOCAB if name.endswith(('.logits','.base')) else len(parts[0])
+        for offset in range(0, len(parts[0]), width):
+            count += 1
+            try:
+                artifact.compare_rows(*(row[offset:offset+width] for row in parts), name)
+            except ValueError as error:
+                if not str(error).startswith(name + ': max abs, RMSE, cosine distance '):
+                    raise
+                failures.append([index, offset // width])
+    return dict(matrix_rows=count, failed_rows=failures)
+
+
+def report_rejection(error, reference, expected, data):
+    # Only fixed-layout indices and counts may leave the receiver. Never
+    # interpolate child output, exception text, paths or tensor values.
+    for index, name in enumerate(artifact.spec.layout()):
+        if str(error).startswith((name + ': max abs, RMSE, cosine distance ', name + ': scalar error ')):
+            try:
+                summary = matrix_failures(reference, expected, data)
+            except Exception:
+                summary = dict(unavailable=True)
+            print(json.dumps(dict(first_failed_field=index, **summary)), file=sys.stderr, flush=True)
+            break
+
+
 def child_result(doc, out, context, reference, expected):
     request = doc['request']
     mode = request['mode']
@@ -380,10 +433,11 @@ def child_result(doc, out, context, reference, expected):
     if mode == 'numerical':
         binary = out / 'native.f32le'
         native.unlinked_path(binary, out)
-        if (not binary.is_file() or binary.stat().st_nlink != 1 or binary.stat().st_size != artifact.WIDTH
-                or details != {'native':digest(binary)}):
+        if not binary.is_file() or binary.stat().st_nlink != 1 or binary.stat().st_size != artifact.WIDTH:
             raise ValueError('native tensor file inventory mismatch')
         data = binary.read_bytes()
+        if details != {'native':artifact.sha(data)}:
+            raise ValueError('native tensor file digest mismatch')
         status = dict(comparison='verified', native_sha256=details['native'])
     elif mode == 'supervised':
         if (set(details) != {'frozen','step1','step2','control','optimizer','adapter','draws'}
@@ -397,8 +451,17 @@ def child_result(doc, out, context, reference, expected):
                       adapter=tagged(details['adapter']), checkpoint=tagged(details['step2']))
     else:
         status = audit_groups(doc, out, context['job_id'], details['steps'])
-    report = artifact.checked_result(reference, coordinate['source_sha'], coordinate['run_id'],
-                                     coordinate['run_attempt'], coordinate['gpu'], native=data)
+    try:
+        report = artifact.checked_result(reference, coordinate['source_sha'], coordinate['run_id'],
+                                         coordinate['run_attempt'], coordinate['gpu'], native=data)
+    except ValueError as error:
+        if data is not None:
+            try:
+                report_rejection(error, reference, expected, data)
+            except Exception:
+                # Even a failed diagnostic write must preserve the verifier's rejection.
+                pass
+        raise
     if report['receipt_sha256'] != expected or digest(reference/'manifest.json') != context['manifest']:
         raise ValueError('reference changed during native execution')
     write(out / 'comparison.json', report)
