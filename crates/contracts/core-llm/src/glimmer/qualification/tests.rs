@@ -42,6 +42,39 @@ fn row(backend: &str, build: Variant, mode: &str, draft: bool, adapter: bool) ->
 }
 
 #[test]
+fn packed_mlx_cap_only_admits_two_resident_components() {
+    for route in ["nax", "nax-cv-validation"] {
+        for (build, mode) in [
+            (Variant::MlxQ8, "native-bf16kv"),
+            (Variant::Int4, "w4a8-q4kv"),
+        ] {
+            let policy = json!(format!(
+                "glimmer-quant-native-mlx-{route}-packed-resident-v1"
+            ));
+            let mut r = row("mlx", build, mode, false, false);
+            let request = &mut r["proofs"]["native"]["request"];
+            request["policy"] = policy.clone();
+            request["layer_residency"] = json!("resident");
+            request["offload_policy"] = json!("resident");
+            let accepts = |r: Value| parse(&inventory(vec![r]).to_string()).is_some();
+            assert!(accepts(r.clone()));
+            for field in ["layer_residency", "offload_policy"] {
+                let mut bad = r.clone();
+                bad["proofs"]["native"]["request"][field] = json!("sequential");
+                assert!(!accepts(bad));
+            }
+            let mut cuda = row("candle-cuda", Variant::Int4, "w4a8-q4kv", false, false);
+            let request = &mut cuda["proofs"]["native"]["request"];
+            request["layer_residency"] = json!("resident");
+            request["offload_policy"] = json!("resident");
+            assert!(accepts(cuda.clone()));
+            cuda["proofs"]["native"]["request"]["policy"] = policy;
+            assert!(!accepts(cuda));
+        }
+    }
+}
+
+#[test]
 fn release_combinations_are_exact_and_non_transitive() {
     let mut rows = Vec::new();
     for &(variant, name, mode) in MODES {

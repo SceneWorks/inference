@@ -15,6 +15,7 @@ mod quant_native;
 #[path = "../../../test-support/glimmer_reference.rs"]
 pub(super) mod reference;
 use reference::{Case, Reference};
+mod memory;
 
 fn compare(
     model: &CausalLm,
@@ -286,6 +287,15 @@ fn glimmer_sequential_proof_memory() {
         resident - tower
     );
     assert!(peak <= 80 << 30);
+    let media_rows = prompt("schema") + prompt("image") + prompt("video");
+    memory::check_profiles(
+        &manifest,
+        &cfg,
+        prompt("long"),
+        batch,
+        media_rows,
+        workspace,
+    );
 }
 
 pub(super) fn request(reference: &Reference, name: &str) -> TextLlmRequest {

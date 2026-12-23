@@ -87,11 +87,25 @@ def registry(kind, root=ROOT):
     return result
 
 
+# The adapter-only profile runs no assistant. Keep its placement and runner
+# mapping separate from the packed-target and combined-profile policies.
+MLX_BF16_ADAPTER_POLICY = dict(quant_native.MLX_POLICY, childFootprintCapBytes=80*1024**3)
+BF16_ADAPTER_ROUTES = {
+    'glimmer-adapter-native-mlx-nax-bf16-adapter-v1': 'glimmer-quant-native-mlx-nax-v1',
+    'glimmer-adapter-native-mlx-nax-cv-validation-bf16-adapter-v1': 'glimmer-quant-native-mlx-nax-cv-validation-v1',
+}
+
+
 def policy_for(kind, request):
     prefix = selection(kind)+'-'
     value = request['policy']
     if not isinstance(value,str) or not value.startswith(prefix):
         raise ValueError('native Glimmer policy must bind the selected profile and physical device')
+    if value in BF16_ADAPTER_ROUTES:
+        if (kind != 'adapter' or request['build'] != 'bf16' or request['draft_tier'] is not None
+                or (request['layer_residency'], request['offload_policy']) != ('resident', 'sequential')):
+            raise ValueError('the 80 GiB MLX policy requires only a BF16 adapter, resident decoder and staged vision')
+        return MLX_BF16_ADAPTER_POLICY, quant_native.runner_for(dict(request,policy=BF16_ADAPTER_ROUTES[value]))
     key = 'glimmer-quant-native-'+value[len(prefix):]
     if key not in quant_native.POLICIES:
         raise ValueError('unregistered native Glimmer physical policy')
@@ -111,10 +125,7 @@ def exact_request(kind, request, source):
     policy,runner = policy_for(kind,request)
     if policy['backend'] != native.POLICY_BACKENDS[request['backend']] or request['build'] not in proof['builds']:
         raise ValueError('native model/backend/device policy mismatch')
-    if request['backend']=='candle-cuda' and (request['layer_residency'],request['offload_policy'])==('sequential','resident'):
-        raise ValueError('Candle staged layers require explicit staged vision')
-    if policy==quant_native.MLX_STAGED_POLICY and (request['layer_residency'],request['offload_policy'])!=('sequential','sequential'):
-        raise ValueError('32 GiB MLX requires both staged components')
+    quant_native.check_placement(request,policy)
     for field in ('bf16_reference','base_reference'):
         adapter_ctrl.validate_coordinate(request[field])
     if request['build']=='bf16' and request['base_reference']!=request['bf16_reference']:

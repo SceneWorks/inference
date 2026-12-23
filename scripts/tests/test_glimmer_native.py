@@ -46,6 +46,39 @@ def run(drafter=False, hit=0, prompt=20, ids=None, *, depth=3, adapter_digest=No
 
 
 class NativeGlimmerMetadata(unittest.TestCase):
+    def test_mlx_proof_caps_bind_exact_placements_and_components(self):
+        for route in ('nax', 'nax-cv-validation'):
+            for kind in controller.KINDS:
+                prefix = f'{controller.selection(kind)}-mlx-{route}'
+                for build in ('mlx_q8', 'int4'):
+                    for mode in draft.TARGET_MODES[build]:
+                        for combined in (False, True):
+                            value = request(kind, 'mlx', build, mode, kind == 'draft' or combined,
+                                            kind == 'adapter' or combined)
+                            value['policy'] = prefix + '-packed-resident-v1'
+                            _, policy, runner = controller.exact_request(kind, value, SOURCE)
+                            self.assertEqual(policy, dict(controller.quant_native.MLX_POLICY, childFootprintCapBytes=56 << 30))
+                            self.assertEqual(runner, controller.exact_request(kind, dict(value, policy=prefix+'-v1'), SOURCE)[2])
+                            for change in (dict(layer_residency='sequential'), dict(offload_policy='sequential'),
+                                           dict(backend='candle-cuda'), dict(policy=prefix+'-bf16-adapter-v1')):
+                                with self.assertRaises(ValueError):
+                                    controller.exact_request(kind, dict(value, **change), SOURCE)
+                dense = request(kind, 'mlx', 'bf16', 'native-bf16kv')
+                with self.assertRaises(ValueError):
+                    controller.exact_request(kind, dict(dense, policy=prefix+'-packed-resident-v1'), SOURCE)
+                with self.assertRaises(ValueError):
+                    controller.exact_request(kind, dict(dense, policy=prefix+'-bf16-adapter-v1', offload_policy='sequential'), SOURCE)
+            value = request('adapter', 'mlx', 'bf16', 'native-bf16kv', with_draft=False)
+            base = f'glimmer-adapter-native-mlx-{route}'
+            value.update(policy=base+'-bf16-adapter-v1', offload_policy='sequential')
+            _, policy, runner = controller.exact_request('adapter', value, SOURCE)
+            self.assertEqual(policy, dict(controller.quant_native.MLX_POLICY, childFootprintCapBytes=80 << 30))
+            self.assertEqual(runner, controller.exact_request('adapter', dict(value, policy=base+'-v1'), SOURCE)[2])
+            for change in (dict(backend='candle-cuda'), dict(layer_residency='sequential'), dict(offload_policy='resident'),
+                           dict(adapter_digest='sha256:'+'0'*64), dict(adapter_origin='int4'), dict(draft_reference=COORD)):
+                with self.assertRaises(ValueError):
+                    controller.exact_request('adapter', dict(value, **change), SOURCE)
+
     def test_exact_compositions_all_backend_tiers_modes_and_policies(self):
         total=0
         for build,backends in draft.PAIRINGS.items():

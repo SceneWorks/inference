@@ -351,6 +351,9 @@ impl Bindings<'_> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::fixture_memory;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::primitives::kv_cache::testing::on_cpu;
@@ -382,11 +385,12 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn glimmer_inventory_and_memory_match_independent_peft_headers() {
+    pub(crate) fn fixture_memory(origin: &str) -> (Memory, u64) {
         let items = fixture();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../testdata/glimmer/peft/bf16/adapter_model.safetensors");
+            .join("../testdata/glimmer/peft")
+            .join(origin)
+            .join("adapter_model.safetensors");
         let header = inspect_safetensors_header(&path).unwrap();
         for item in &items {
             let a = &header.tensors[&item.lora_a_key];
@@ -396,7 +400,16 @@ mod tests {
             assert_eq!(b.shape, [item.out_features, item.rank as usize]);
         }
         let bytes = header.tensors.values().map(|t| t.payload_bytes()).sum();
-        let memory = Memory::checked(&items, bytes, header.tensors.len()).unwrap();
+        (
+            Memory::checked(&items, bytes, header.tensors.len()).unwrap(),
+            bytes,
+        )
+    }
+
+    #[test]
+    fn glimmer_inventory_and_memory_match_independent_peft_headers() {
+        let items = fixture();
+        let (memory, bytes) = fixture_memory("bf16");
         assert_eq!(memory.resident_bytes(), 546_816 + 16 * 16_384);
         assert_eq!(
             memory.load_peak_bytes().unwrap(),

@@ -43,6 +43,9 @@ MLX_POLICY = dict(schemaVersion=1, backend='darwin-mlx', deadlineSeconds=7200,
                   pollMillis=250, termGraceMillis=5000, hostFreeReserveBytes=8*1024**3, childFootprintCapBytes=96*1024**3,
                   stdoutCapBytes=64*1024**2, stderrCapBytes=64*1024**2, eventCapBytes=64*1024**2)
 MLX_STAGED_POLICY = dict(MLX_POLICY, childFootprintCapBytes=32*1024**3, deadlineSeconds=18000)
+# Published packed targets only. The MLX proof's header-only memory test
+# prices the original assistant and exact PEFT fixture together.
+MLX_PACKED_POLICY = dict(MLX_POLICY, childFootprintCapBytes=56*1024**3)
 POLICIES = {
     'glimmer-quant-native-gpu0-v1': oracle.policy_for(oracle.POLICY_ID),
     'glimmer-quant-native-gpu1-v1': oracle.policy_for(oracle.GPU1_POLICY_ID),
@@ -50,12 +53,16 @@ POLICIES = {
     'glimmer-quant-native-mlx-nax-cv-validation-v1': MLX_POLICY,
     'glimmer-quant-native-mlx-nax-staged-v1': MLX_STAGED_POLICY,
     'glimmer-quant-native-mlx-nax-cv-validation-staged-v1': MLX_STAGED_POLICY,
+    'glimmer-quant-native-mlx-nax-packed-resident-v1': MLX_PACKED_POLICY,
+    'glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1': MLX_PACKED_POLICY,
 }
 RUNNERS = {'mlx': [*native.NAX_ROUTES['nax']['labels'], 'real-weights'], 'candle-cuda': native.RUNNERS['candle-cuda']}
 
 
 def runner_for(request):
-    if request['policy'] in ('glimmer-quant-native-mlx-nax-cv-validation-v1', 'glimmer-quant-native-mlx-nax-cv-validation-staged-v1'):
+    if request['policy'] in ('glimmer-quant-native-mlx-nax-cv-validation-v1',
+                             'glimmer-quant-native-mlx-nax-cv-validation-staged-v1',
+                             'glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1'):
         return [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
     return RUNNERS[request['backend']]
 
@@ -80,6 +87,17 @@ def registry(root=ROOT):
     return rows
 
 
+def check_placement(request, policy):
+    placement = request['layer_residency'], request['offload_policy']
+    if request['backend'] == 'candle-cuda' and placement == ('sequential', 'resident'):
+        raise ValueError('Candle sequential layers stage vision; select sequential offload explicitly')
+    if policy == MLX_STAGED_POLICY and placement != ('sequential', 'sequential'):
+        raise ValueError('the 32 GiB MLX policy requires both decoder and vision staging')
+    if policy == MLX_PACKED_POLICY and (request['build'] not in ('mlx_q8', 'int4')
+                                        or placement != ('resident', 'resident')):
+        raise ValueError('the 56 GiB MLX policy requires a resident Q8 or INT4 decoder and vision tower')
+
+
 def exact_request(request, source):
     if (not isinstance(request, dict) or set(request) != FIELDS or request['selection'] != SELECTION
             or not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source)
@@ -95,11 +113,7 @@ def exact_request(request, source):
     if (request['build'] not in proof['builds']
             or policy['backend'] != native.POLICY_BACKENDS[request['backend']]):
         raise ValueError('wrong native Glimmer build or resource policy for backend')
-    if (request['backend'] == 'candle-cuda' and request['layer_residency'] == 'sequential'
-            and request['offload_policy'] == 'resident'):
-        raise ValueError('Candle sequential layers stage vision; select sequential offload explicitly')
-    if policy == MLX_STAGED_POLICY and (request['layer_residency'], request['offload_policy']) != ('sequential', 'sequential'):
-        raise ValueError('the 32 GiB MLX policy requires both decoder and vision staging')
+    check_placement(request, policy)
     for field in ('bf16_reference', 'quant_reference'):
         bf16.validate_request({'selection': bf16.PROOFS['candle-cuda'], 'glimmer_reference': request[field]}, 'candle-cuda')
     return proof, policy

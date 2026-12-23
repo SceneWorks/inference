@@ -1,0 +1,152 @@
+//! Header-only dispatch estimates for the registered quant, adapter and draft
+//! proofs. The controller checks live memory independently on every launch.
+use super::*;
+use crate::{load_memory, models::BlockDraft, primitives::glimmer_lora};
+use core_llm::{
+    adapter::glimmer::Variant,
+    glimmer::{
+        draft::{DraftPlan, DraftTier},
+        int4::Execution,
+        source::{Kv, Mode},
+    },
+};
+use serde_json::Value;
+
+fn assistant(variant: Variant) -> u64 {
+    let (tier, config) = match variant {
+        Variant::MlxQ8 => (
+            DraftTier::Bf16,
+            include_str!("../../../../../contracts/core-llm/src/glimmer/draft/bf16.json"),
+        ),
+        Variant::Int4 => (
+            DraftTier::Int4,
+            include_str!("../../../../../contracts/core-llm/src/glimmer/draft/int4.json"),
+        ),
+        _ => unreachable!(),
+    };
+    let plan = DraftPlan::new(
+        variant,
+        core_llm::DecodeBackend::Mlx,
+        tier,
+        &serde_json::from_str(config).unwrap(),
+    )
+    .unwrap();
+    let cfg = plan.config();
+    let raw_head = cfg.block_size * g::VOCAB_SIZE * 16;
+    let taps = g::SLIDING_WINDOW * cfg.tap_width() * 2 * 2;
+    BlockDraft::glimmer_load_bytes(&plan).unwrap()
+        + plan.request_bytes(GENERATION).unwrap()
+        + (raw_head + taps) as u64
+}
+
+pub(super) fn check_profiles(
+    manifest: &Value,
+    cfg: &ModelConfig,
+    long: usize,
+    batch: u64,
+    media_rows: usize,
+    workspace: u64,
+) {
+    // The fourth, explicit block lane runs after the ordinary three-lane
+    // batch. Price the entire 2048-token generation budget on the long
+    // prompt, including depth one and a whole extra block of dense KV.
+    let row = g::NUM_LAYERS * g::KV_HEADS * g::HEAD_DIM * 2 * 2;
+    let overshoot = crate::primitives::kv_cache::KV_BLOCK_TOKENS as usize * row
+        + (g::HIDDEN_SIZE + g::VOCAB_SIZE) * 2;
+    let long_target =
+        glimmer::request_bytes(cfg, long, GENERATION, glimmer::proof_geometry(), 0, 1, None)
+            .unwrap()
+            + overshoot as u64;
+    assert!(long_target <= batch);
+    // Include four full FP32 copies for baseline/selected 64-token sampling
+    // and the 8 input/base/residual/output projection witnesses.
+    let capture = (4 * 64 * g::VOCAB_SIZE * 4 + 8 * 4 * g::INTERMEDIATE_SIZE * 4) as u64;
+    let active = crate::models::qwen35::qwen4::prefill_tokens() as usize;
+    assert!(media_rows <= active);
+    let mut raw: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    let dense = g::Config::parse(&raw).unwrap().tensors();
+    raw["quantization_config"] = serde_json::from_str(include_str!(
+        "../../../../../contracts/core-llm/src/glimmer/int4_quant.json"
+    ))
+    .unwrap();
+    let int4 = g::Config::parse(&raw).unwrap().tensors();
+    // Charge two affine companions even for matrices retained dense.
+    let affine = dense.values().filter(|(_, shape)| shape.len() == 2).count() * 2;
+    for (build, variant, count, expected, cap) in [
+        ("bf16", Variant::Bf16, dense.len(), 84_123_494_088, 80_u64),
+        (
+            "mlx_q8",
+            Variant::MlxQ8,
+            dense.len() + affine,
+            59_862_111_408,
+            56,
+        ),
+        ("int4", Variant::Int4, int4.len(), 45_778_080_840, 56),
+    ] {
+        let files = manifest["builds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["build"] == build)
+            .unwrap()["files"]
+            .as_array()
+            .unwrap();
+        let shards = files
+            .iter()
+            .filter(|f| f["path"].as_str().unwrap().ends_with(".safetensors"))
+            .map(|f| f["size"].as_u64().unwrap());
+        let views = 2 * shards.clone().max().unwrap();
+        // Account the full tower even when staged. Charging all files as
+        // fixed also includes every header, irrespective of shard splits.
+        let spec = LoadSpec::dense("glimmer")
+            .with_layer_residency(core_llm::LayerResidency::Resident)
+            .with_offload_policy(core_llm::OffloadPolicy::Resident);
+        let (mut load, _, _) = load_memory::packed_glimmer_allocation_bytes(
+            &spec,
+            shards.sum(),
+            [count, 0, 0],
+            28_129_897,
+        )
+        .unwrap();
+        if variant == Variant::Bf16 {
+            load = load.max(load_memory::glimmer_proof_load_bytes().0);
+        }
+        let origin = if variant == Variant::Int4 {
+            "int4"
+        } else {
+            "bf16"
+        };
+        let (adapter, _) = glimmer_lora::fixture_memory(origin);
+        let factors = adapter.load_peak_bytes().unwrap() + adapter.workspace_bytes(active).unwrap();
+        // BF16's 80 GiB policy permits the standalone adapter only. Packed
+        // profiles charge both optional components, even in isolation.
+        let draft = if variant == Variant::Bf16 {
+            0
+        } else {
+            assistant(variant)
+        };
+        let extra = match variant {
+            Variant::Int4 => glimmer::packed::workspace(
+                Mode::Int4 {
+                    activation: Execution::W4A8,
+                    kv: Kv::Int4,
+                },
+                active,
+            )
+            .unwrap(),
+            Variant::MlxQ8 => {
+                2 * 4
+                    * (2 * g::VISION_HIDDEN_SIZE * g::VISION_INTERMEDIATE_SIZE / 64
+                        + g::VISION_INTERMEDIATE_SIZE) as u64
+            }
+            _ => 0,
+        };
+        let peak = load + views + workspace + capture + factors + draft + extra;
+        println!("Glimmer {build} load {load} views {views} workspace {workspace} capture {capture} PEFT {factors} draft {draft} packed {extra} estimated bytes {peak}");
+        assert_eq!(peak, expected);
+        assert!(peak <= cap << 30);
+    }
+}
