@@ -370,12 +370,16 @@ def verify_supervision(document, supervision, argv):
 
 
 def verify_loaded_shards(document, assessment, snapshot):
+    request = document['request']
+    verify_model_readers(request['backend'], request['build'], document['staged_model'], assessment, snapshot)
+
+
+def verify_model_readers(backend, build, staged, assessment, snapshot):
     # Reader binding records paths the native model actually opened; digest
     # pre/postflight is separate exact content verification of those files.
-    path_type = PureWindowsPath if document['request']['backend'] == 'candle-cuda' else PurePosixPath
+    path_type = PureWindowsPath if backend == 'candle-cuda' else PurePosixPath
     root = path_type(snapshot)
-    staged = document['staged_model']
-    if staged != snapshots.staged_model(document['request']['build']):
+    if staged != snapshots.staged_model(build):
         raise ValueError('native reader inventory differs from the sealed snapshot')
     expected = {root / name for name in staged['sha256'] if name.endswith('.safetensors')}
 
@@ -395,7 +399,9 @@ def verify_loaded_shards(document, assessment, snapshot):
     actual = paths('model-weights')
     if not expected or actual != expected:
         raise ValueError('native base weight readers did not cover exactly the sealed source shards')
-    if paths('tokenizer') != {root / 'tokenizer.json'} or root / 'config.json' not in paths('artifact-input'):
+    configs = paths('artifact-input')
+    if (paths('tokenizer') != {root / 'tokenizer.json'} or root / 'config.json' not in configs
+            or (build == 'bf16' and not configs <= {root / name for name in staged['sha256']})):
         raise ValueError('native tokenizer or configuration reader does not bind the selected source')
 
 

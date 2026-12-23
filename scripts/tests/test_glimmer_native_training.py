@@ -1,4 +1,5 @@
 """Metadata and failure paths only. No model import, staging or child execution."""
+from copy import deepcopy
 import json
 from pathlib import Path
 import tempfile
@@ -18,6 +19,98 @@ class NativeTrainingTests(unittest.TestCase):
         self.request = dict(selection=ctrl.NAME, source_sha=self.source, training_reference=self.ref,
                             policy='gpu1', backend='candle-cuda', mode='numerical', download_missing=True)
         self.draw = dict(self.request, policy='gpu0', mode='grpo', devworks_sha='e'*40, runtime_sha=self.source)
+
+    def training_plan(self, request):
+        sha = ctrl.bridge.git(ctrl.ROOT, 'rev-parse', 'HEAD')
+        request = dict(request, source_sha=sha, training_reference=dict(self.ref, source_sha=sha))
+        if request['mode'] == 'grpo':
+            request['runtime_sha'] = sha
+        with patch.object(ctrl.native, 'repository_identity', return_value=dict(revision=sha)), \
+                patch.object(ctrl.bridge, 'plan', return_value={'runtime_sha':sha}) as draw, \
+                patch.object(ctrl.snapshots, 'stage') as stage:
+            document = ctrl.plan(request, sha)
+            self.assertEqual(draw.call_count, int(request['mode'] == 'grpo'))
+            self.assertEqual(document['request'], request)
+            stage.assert_not_called()
+        return document
+
+    def test_all_native_modes_bind_complete_inventory_and_exact_readers(self):
+        def item(path):
+            return dict(absolute_lexical_path=dict(display=str(path), os_encoded_hex=str(path).encode().hex()))
+        reference = ctrl.ROOT / 'reference'
+        for backend, policy in (('mlx','mlx-nax'), ('candle-cuda','gpu0')):
+            for req in (self.request, dict(self.request, mode='supervised'), self.draw):
+                with self.subTest(backend=backend, mode=req['mode']):
+                    doc = self.training_plan(dict(req, backend=backend, policy=policy))
+                    staged = ctrl.snapshots.bf16_inventory(doc)
+                    self.assertNotIn('build', doc['request'])
+                    self.assertNotIn('tokenizer.json', doc['model']['sha256'])
+                    self.assertEqual(staged['sha256'], doc['model']['sha256'] | ctrl.snapshots.formats.SOURCE_SIDECARS)
+                    self.assertEqual(doc['native_files'][ctrl.snapshots.SUPPLEMENT], ctrl.snapshots.SUPPLEMENT_SHA256)
+                    root = 'D:/hub/snapshot' if backend == 'candle-cuda' else '/hub/snapshot'
+                    shards = [item(root+'/'+name) for name in staged['sha256'] if name.endswith('.safetensors')]
+                    self.assertEqual(len(shards), 12)
+                    rows = [dict(role='model-weights', items=shards),
+                            dict(role='tokenizer', items=[item(root+'/tokenizer.json')]),
+                            dict(role='artifact-input', items=[item(root+'/config.json')]),
+                            dict(role='reference', items=[dict(item(reference/'manifest.json'),
+                                 provenance=dict(kind='same-read-buffer',sha256='d'*64))])]
+                    def verify(value):
+                        ctrl.verify_readers(doc, dict(actual_inputs=value), root, reference, 'd'*64)
+                    verify(rows)
+                    with_sidecar = deepcopy(rows)
+                    with_sidecar[2]['items'].append(item(root+'/tokenizer_config.json'))
+                    verify(with_sidecar)
+                    for index in range(len(rows)):
+                        bad = deepcopy(rows)
+                        bad[index]['items'].pop()
+                        with self.assertRaises(ValueError):
+                            verify(bad)
+                        bad = deepcopy(rows)
+                        bad[index]['items'][0]['absolute_lexical_path']['os_encoded_hex'] = 'dead'
+                        with self.assertRaises(ValueError):
+                            verify(bad)
+                    for index in range(len(rows)):
+                        bad = deepcopy(rows)
+                        bad[index]['items'].append(item(root+'/foreign'))
+                        with self.assertRaises(ValueError):
+                            verify(bad)
+                    rows[-1]['items'][0]['provenance']['sha256'] = '0'*64
+                    with self.assertRaisesRegex(ValueError, 'selected manifest'):
+                        verify(rows)
+
+    def test_cold_snapshot_uses_every_sealed_file_and_rejects_plan_drift(self):
+        doc = self.training_plan(self.request)
+        snapshots = ctrl.snapshots
+        oracle = snapshots.oracle
+        model = doc['staged_model']
+        with tempfile.TemporaryDirectory() as folder, patch.object(oracle,'runner_hub_cache',return_value=Path(folder)), \
+                patch.object(snapshots, 'check_source_disk') as disk, patch.object(oracle, 'ensure_snapshot') as ensure, \
+                patch.object(oracle, 'verify_source_bytes') as verify:
+            # Observe the real cold loader allowlist without creating a model or touching the Hub.
+            ensure.side_effect = RuntimeError('before download')
+            with self.assertRaisesRegex(RuntimeError, 'before download'):
+                snapshots.stage_bf16(doc, Path(folder)/'disk.json')
+            source, path = ensure.call_args.args[:2]
+            self.assertFalse(path.exists())
+            self.assertEqual(source['revision'], model['revision'])
+            self.assertEqual(source['repository'], model['repo'])
+            self.assertEqual(source['download_files'], source['expected_files'])
+            self.assertCountEqual(source['download_files'], model['sha256'])
+            self.assertEqual({f['path']:f['size'] for f in disk.call_args.args[1]['files']}, model['file_sizes'])
+            snapshots.verify_bf16_bytes(doc, path)
+            verify.assert_called_once_with(path, model, Path(folder).resolve())
+            for field in ('model', 'staged_model'):
+                for key in ('repo', 'revision', 'sha256'):
+                    changed = deepcopy(doc)
+                    changed[field][key] = 'other'
+                    with self.assertRaises(ValueError):
+                        snapshots.stage_bf16(changed, None)
+            for changed in (dict(model, build='int4'), dict(model, file_sizes={}),
+                            dict(model, sha256=model['sha256'] | {'extra':'a'*64}), None):
+                with self.assertRaises(ValueError):
+                    snapshots.stage_bf16(dict(doc, staged_model=changed), None)
+            self.assertEqual((disk.call_count, ensure.call_count), (1, 1))
 
     def test_only_source_pinned_execution_at_registered_devices(self):
         for mode in ('numerical','supervised'):
