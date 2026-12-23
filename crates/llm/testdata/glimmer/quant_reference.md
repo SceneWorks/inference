@@ -189,6 +189,14 @@ this JSON, selecting the intended source ref:
 {"selection":"glimmer-quant-reference","policy":"glimmer-quantized-gpu0-v1","source_sha":"<full git SHA>","download_missing":true,"build":"int4","mode":"w4a8-q4kv","bf16_reference":{"source_sha":"<verified BF16 reference git SHA>","run_id":123,"run_attempt":1,"artifact_id":456,"artifact_sha256":"<verified bare SHA-256>"}}
 ```
 
+Select `glimmer-quantized-gpu0-v1` for physical index 0
+(`GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0`) or
+`glimmer-quantized-gpu1-v1` for physical index 1
+(`GPU-e4b79931-7be6-f216-460a-f5405cfafffe`). Each policy waits for its named
+card and exposes only that device as `cuda:0`. The plan, claim, watchdog,
+observed CUDA device and reference receipt must agree with that selection.
+The independent BF16 reference retains its existing fixed GPU0 policy.
+
 The manual caller invokes `.github/workflows/glimmer-quant-reference.yml` as a
 same-commit reusable workflow after successful profile validation. Its hosted
 plan and Windows producer bind the outer `workflow_dispatch` event, caller path,
@@ -200,7 +208,7 @@ outer caller.
 
 The producer plans without importing PyTorch, authenticates the BF16 run and
 archive and checks ancestry, and repeats the metadata plan on the selected
-Windows runner. GPU0's existing shared resource supervisor requires an 80 GiB
+Windows runner. Both exact card policies use the existing shared resource supervisor with an 80 GiB
 device cap plus 6 GiB reserve, and a 96 GiB owned Job host cap plus 8 GiB
 reserve. These are conservative ceilings reused from the accepted BF16 guard,
 not measured packed reference fit estimates. Packed resident payload is

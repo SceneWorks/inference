@@ -38,9 +38,11 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
     def test_exact_modes_and_coordinate_request(self):
         for build, modes in formats.MODES.items():
             for mode in modes:
-                with self.subTest(build=build, mode=mode):
-                    ctrl.exact_request(dict(self.request, build=build, mode=mode), self.source["revision"])
-        for change in (dict(selection="all"), dict(policy="unbounded"), dict(source_sha="main"),
+                for policy in (ctrl.POLICY_ID, ctrl.GPU1_POLICY_ID):
+                    with self.subTest(build=build, mode=mode, policy=policy):
+                        ctrl.exact_request(dict(self.request, build=build, mode=mode, policy=policy), self.source["revision"])
+        for change in (dict(selection="all"), dict(policy="unbounded"), dict(policy=[]), dict(policy="glimmer-bf16-gpu0-v2"),
+                       dict(source_sha="main"),
                        dict(download_missing=False), dict(download_missing=1), dict(build="bf16"),
                        dict(mode="native-bf16kv"), dict(build="nvfp4", mode="w4a8-q4kv"),
                        dict(build="mlx_q8", mode="mixed-bf16kv"), dict(mode=[]), dict(build=[]),
@@ -54,6 +56,21 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
                 ctrl.exact_request(dict(self.request, **change), self.source["revision"])
         with self.assertRaises(ValueError):
             ctrl.exact_request(self.request, "e" * 40)
+
+    def test_registered_quant_policies_preserve_bf16_gpu0_contract(self):
+        self.assertEqual(ctrl.POLICY_ID, "glimmer-quantized-gpu0-v1")
+        self.assertEqual(ctrl.GPU1_POLICY_ID, "glimmer-quantized-gpu1-v1")
+        self.assertEqual(ctrl.GPU0, "GPU-b1a31911-c7b4-2901-3d8b-9a62e228bfc0")
+        self.assertEqual(ctrl.GPU1, "GPU-e4b79931-7be6-f216-460a-f5405cfafffe")
+        self.assertEqual(ctrl.REGISTERED_CUDA_CARDS[ctrl.GPU0], 0)
+        self.assertEqual(ctrl.REGISTERED_CUDA_CARDS[ctrl.GPU1], 1)
+        self.assertEqual(ctrl.policy_for(ctrl.POLICY_ID), ctrl.bf16.POLICY)
+        self.assertEqual(ctrl.policy_for(ctrl.GPU1_POLICY_ID), dict(ctrl.bf16.POLICY, cudaDeviceUuid=ctrl.GPU1))
+        self.assertEqual(ctrl.bf16.POLICY["cudaDeviceUuid"], ctrl.GPU0)
+        with self.assertRaises(ValueError):
+            ctrl.bf16.plan("candle-cuda", dict(selection="glimmer-reference", policy=ctrl.GPU1_POLICY_ID,
+                                                 source_sha=self.source["revision"], download_missing=True),
+                           self.source["revision"])
 
     def test_plan_requires_ancestral_bf16_source_and_exact_mode(self):
         files = {ctrl.SCRIPT: "e" * 64, ctrl.ROUTE_KEY: "f" * 64}
@@ -77,6 +94,17 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed BF16 source"):
                 ctrl.plan(self.request, self.source["revision"])
             self.assertEqual(closure.call_count, 1)
+
+    def test_gpu1_plan_binds_request_and_selected_policy(self):
+        files = {ctrl.SCRIPT: "e" * 64, ctrl.ROUTE_KEY: "f" * 64}
+        with mock.patch.object(ctrl, "repository_identity", return_value=self.source), \
+                mock.patch.object(ctrl.bf16_artifact, "verify_ancestry"), \
+                mock.patch.object(ctrl, "closure", return_value=(files, self.model)):
+            original = ctrl.plan(self.request, self.source["revision"])
+            request = dict(self.request, policy=ctrl.GPU1_POLICY_ID)
+            gpu1 = ctrl.plan(request, self.source["revision"])
+        self.assertEqual(gpu1, dict(original, request=request, policy=ctrl.policy_for(ctrl.GPU1_POLICY_ID)))
+        self.assertNotEqual(ctrl.plan_sha256(gpu1), ctrl.plan_sha256(original))
 
     def test_quant_closure_fingerprints_selected_row_without_whole_manifest(self):
         inherited = {ctrl.bf16.SCRIPT: "1" * 64, ctrl.MODEL_FILES + "#bf16": "2" * 64}
@@ -224,29 +252,32 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     ctrl.require_dispatch_caller(dict(env, **change), self.request, self.source["revision"])
             event_file = Path(env["GITHUB_EVENT_PATH"])
-            for profile, request in (("glimmer-q8", self.request), (ctrl.SELECTION, dict(self.request, build="nvfp4"))):
+            for profile, request in (("glimmer-q8", self.request), (ctrl.SELECTION, dict(self.request, build="nvfp4")),
+                                     (ctrl.SELECTION, dict(self.request, policy=ctrl.GPU1_POLICY_ID))):
                 event_file.write_text(json.dumps({"inputs": {"profile": profile, ctrl.CALLER_INPUT: json.dumps(request)}}), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "profile/request differs"):
                     ctrl.require_dispatch_caller(env, self.request, self.source["revision"])
 
-    def valid_evidence(self, directory):
+    def valid_evidence(self, directory, policy_id=ctrl.POLICY_ID):
+        policy = ctrl.policy_for(policy_id)
+        uuid = policy["cudaDeviceUuid"]
         policy_path = directory / "policy-fixture.json"
-        policy_path.write_text(json.dumps(ctrl.POLICY), encoding="utf-8")
+        policy_path.write_text(json.dumps(policy), encoding="utf-8")
         admission = runtime_guarded_admission(load_policy(policy_path))
-        admission.update(hostAvailableBytes=ctrl.POLICY["childFootprintCapBytes"] + ctrl.POLICY["hostFreeReserveBytes"],
-                         gpuAvailableBytes=ctrl.POLICY["childGpuCapBytes"] + ctrl.POLICY["gpuFreeReserveBytes"])
+        admission.update(hostAvailableBytes=policy["childFootprintCapBytes"] + policy["hostFreeReserveBytes"],
+                         gpuAvailableBytes=policy["childGpuCapBytes"] + policy["gpuFreeReserveBytes"])
         owned = dict(scope="supervisor-owned-windows-job", root_pid=543, root_returncode=0, waited_returncode=0,
                      job_member_pids=[], owned_pids=[])
-        supervision = dict(device_claim=dict(device_uuid=ctrl.GPU0, physical_index=0, lease_released=True,
+        supervision = dict(device_claim=dict(device_uuid=uuid, physical_index=ctrl.REGISTERED_CUDA_CARDS[uuid], lease_released=True,
                                              post_execution_verified=True, owned_execution_completion=owned),
                            process=dict(pid=543, returncode=0, owned_completion=owned, admission=admission,
                                         peak_host_bytes=40 * bf16_gib(), host_free_at_launch=admission["hostAvailableBytes"],
                                         gpu_free_at_launch=admission["gpuAvailableBytes"], peak_gpu_bytes=None,
                                         samples=[dict(phase="process-sample", peak_bytes=36 * bf16_gib()),
-                                                 dict(phase="cuda-global-used-upper-bound-sample", cudaDeviceUuid=ctrl.GPU0,
+                                                 dict(phase="cuda-global-used-upper-bound-sample", cudaDeviceUuid=uuid,
                                                       gpuFreeBytes=62 * bf16_gib(), globalUsedUpperBoundBytes=34 * bf16_gib(),
                                                       childGlobalUsedGrowthBytes=32 * bf16_gib())]))
-        device = dict(uuid=ctrl.GPU0, ordinal=0, visible=1, name="fixture GPU", cuda="13.0",
+        device = dict(uuid=uuid, ordinal=0, visible=1, name="fixture GPU", cuda="13.0",
                       total_bytes=96 * bf16_gib(), peak_allocated_bytes=26 * bf16_gib(),
                       peak_reserved_bytes=32 * bf16_gib(), operator_witnesses=["fixture"],
                       real=dict(passes=14, tensor_count=self.model["tensor_count"], live_tensor_bytes=self.model["live_tensor_bytes"],
@@ -254,42 +285,63 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
         return device, supervision
 
     def test_execution_requires_owned_completion_and_complete_format_evidence(self):
+        for policy_id, other_id in ((ctrl.POLICY_ID, ctrl.GPU1_POLICY_ID), (ctrl.GPU1_POLICY_ID, ctrl.POLICY_ID)):
+            with self.subTest(policy=policy_id):
+                self.check_execution_evidence(policy_id, other_id)
+
+    def check_execution_evidence(self, policy_id, other_id):
         with tempfile.TemporaryDirectory(prefix="glimmer-quant-receipt-") as directory:
-            device, supervision = self.valid_evidence(Path(directory))
-            ctrl.verify_execution(device, supervision, self.model)
-            for change in (dict(uuid="GPU-foreign"), dict(visible=2), dict(ordinal=True),
+            device, supervision = self.valid_evidence(Path(directory), policy_id)
+            other_uuid = ctrl.policy_for(other_id)["cudaDeviceUuid"]
+
+            def verify(device, supervision):
+                ctrl.verify_execution(device, supervision, self.model, policy_id)
+
+            verify(device, supervision)
+            with self.assertRaises(ValueError):
+                ctrl.verify_execution(device, supervision, self.model, other_id)
+            for change in (dict(uuid="GPU-foreign"), dict(uuid=other_uuid), dict(visible=2), dict(ordinal=True), dict(ordinal=1),
                            dict(operator_witnesses=[]), dict(peak_reserved_bytes=ctrl.POLICY["childGpuCapBytes"] + 1),
                            dict(real=dict(device["real"], passes=13)), dict(real=dict(device["real"], tensor_count=1)),
                            dict(real=dict(device["real"], live_tensor_bytes=1))):
                 with self.subTest(change=change), self.assertRaises(ValueError):
-                    ctrl.verify_execution(dict(device, **change), supervision, self.model)
-            for change in (dict(lease_released=False), dict(post_execution_verified=False), dict(physical_index=1),
+                    verify(dict(device, **change), supervision)
+            for change in (dict(lease_released=False), dict(post_execution_verified=False), dict(device_uuid=other_uuid),
+                           dict(physical_index=ctrl.REGISTERED_CUDA_CARDS[other_uuid]),
                            dict(owned_execution_completion=dict(supervision["device_claim"]["owned_execution_completion"],
                                                                 owned_pids=[123]))):
                 with self.subTest(change=change), self.assertRaises(ValueError):
-                    ctrl.verify_execution(device, dict(supervision, device_claim=dict(supervision["device_claim"], **change)), self.model)
+                    verify(device, dict(supervision, device_claim=dict(supervision["device_claim"], **change)))
             mutated = deepcopy(supervision)
-            mutated["process"]["admission"]["cudaDeviceUuid"] = "GPU-foreign"
+            mutated["process"]["admission"]["cudaDeviceUuid"] = other_uuid
             with self.assertRaises(ValueError):
-                ctrl.verify_execution(device, mutated, self.model)
+                verify(device, mutated)
+            mutated = deepcopy(supervision)
+            mutated["process"]["admission"]["policySha256"] = hashlib.sha256(canonical(ctrl.policy_for(other_id))).hexdigest()
+            with self.assertRaises(SupervisionError):
+                verify(device, mutated)
+            mutated = deepcopy(supervision)
+            mutated["process"]["admission"]["deadlineSeconds"] += 1
+            with self.assertRaises(ValueError):
+                verify(device, mutated)
             mutated = deepcopy(supervision)
             mutated["process"]["peak_host_bytes"] = ctrl.POLICY["childFootprintCapBytes"] + 1
             with self.assertRaises(ValueError):
-                ctrl.verify_execution(device, mutated, self.model)
-            for change in (dict(cudaDeviceUuid="GPU-foreign"), dict(gpuFreeBytes=0),
+                verify(device, mutated)
+            for change in (dict(cudaDeviceUuid="GPU-foreign"), dict(cudaDeviceUuid=other_uuid), dict(gpuFreeBytes=0),
                            dict(childGlobalUsedGrowthBytes=ctrl.POLICY["childGpuCapBytes"] + 1)):
                 mutated = deepcopy(supervision)
                 mutated["process"]["samples"][1].update(change)
                 with self.subTest(change=change), self.assertRaises(ValueError):
-                    ctrl.verify_execution(device, mutated, self.model)
+                    verify(device, mutated)
             mutated = deepcopy(supervision)
             mutated["process"]["samples"].pop()
             with self.assertRaises(ValueError):
-                ctrl.verify_execution(device, mutated, self.model)
+                verify(device, mutated)
 
     def document(self):
         files = {ctrl.SCRIPT: "1" * 64, ctrl.ROUTE_KEY: "2" * 64}
-        return dict(source=self.source, policy=ctrl.POLICY, request=self.request, model=self.model,
+        return dict(source=self.source, policy=ctrl.policy_for(self.request["policy"]), request=self.request, model=self.model,
                     reference_files=files, reference_script_sha256=files[ctrl.SCRIPT],
                     caller_route=ctrl.route_identity(self.source["revision"], files))
 
@@ -302,6 +354,19 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
                     mock.patch.object(ctrl, "os", SimpleNamespace(name="nt", environ=env)), \
                     mock.patch.object(ctrl, "stage") as stage, mock.patch.object(ctrl.bf16_artifact, "fetch") as fetch:
                 with self.assertRaisesRegex(ValueError, "hosted metadata plan"):
+                    ctrl.run(document)
+                stage.assert_not_called()
+                fetch.assert_not_called()
+
+    def test_cross_gpu_plan_policy_refuses_even_with_resealed_plan_hash(self):
+        document = self.document()
+        document["policy"] = ctrl.policy_for(ctrl.GPU1_POLICY_ID)
+        with tempfile.TemporaryDirectory(prefix="glimmer-quant-policy-refusal-") as directory:
+            checkout, env = self.environment(Path(directory).resolve(), document)
+            with mock.patch.object(ctrl, "ROOT", checkout), mock.patch.object(ctrl.Path, "cwd", return_value=checkout), \
+                    mock.patch.object(ctrl, "os", SimpleNamespace(name="nt", environ=env)), \
+                    mock.patch.object(ctrl, "stage") as stage, mock.patch.object(ctrl.bf16_artifact, "fetch") as fetch:
+                with self.assertRaisesRegex(ValueError, "selected CUDA policy"):
                     ctrl.run(document)
                 stage.assert_not_called()
                 fetch.assert_not_called()
@@ -329,11 +394,18 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
             self.assertFalse((root / "glimmer-quant-reference-12345-2" / "receipt.json").exists())
 
     def test_successful_producer_binds_bf16_source_child_and_verified_receipt(self):
+        for policy_id in (ctrl.POLICY_ID, ctrl.GPU1_POLICY_ID):
+            with self.subTest(policy=policy_id):
+                self.request["policy"] = policy_id
+                self.check_successful_producer(policy_id)
+
+    def check_successful_producer(self, policy_id):
         document = self.document()
+        selected = ctrl.policy_for(policy_id)
         with tempfile.TemporaryDirectory(prefix="glimmer-quant-guard-accepted-") as directory:
             root = Path(directory).resolve()
             checkout, env = self.environment(root, document)
-            device, supervision = self.valid_evidence(root)
+            device, supervision = self.valid_evidence(root, policy_id)
             work = root / "glimmer-quant-work-12345-2"
             out = root / "glimmer-quant-reference-12345-2"
             snapshot = root / "snapshot"
@@ -344,8 +416,8 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
                 self.assertEqual(argv, [sys.executable, "-I", str(checkout / ctrl.SCRIPT),
                                         str(work / "plan.json"), str(snapshot), str(out), str(work / "bf16-reference")])
                 self.assertEqual(backend, "candle-cuda")
-                self.assertEqual(policy.cuda_device_uuid, ctrl.GPU0)
-                self.assertEqual(policy.canonical_bytes, canonical(ctrl.POLICY))
+                self.assertEqual(policy.cuda_device_uuid, selected["cudaDeviceUuid"])
+                self.assertEqual(policy.canonical_bytes, canonical(selected))
                 self.assertEqual(scratch, work)
                 self.assertEqual(label, "reference")
                 self.assertEqual(offline["NVIDIA_TF32_OVERRIDE"], "0")
@@ -380,6 +452,7 @@ class GlimmerQuantReferenceTests(unittest.TestCase):
             self.assertEqual(receipt["bf16_receipt_sha256"], sealed_bf16)
             self.assertEqual(receipt["manifest_sha256"], ctrl.digest(out / "manifest.json"))
             self.assertEqual(receipt["model"], self.model)
+            self.assertEqual(receipt["policy"], selected)
             self.assertEqual(receipt["device"], device)
             self.assertEqual(receipt["supervision"], supervision)
             self.assertFalse((root / "glimmer-quant-diagnostic-12345-2").exists())
@@ -554,6 +627,13 @@ class QuantFormatMetadataTests(unittest.TestCase):
                 artifact.analyze_matrix(primary, shadow, [2, 5])
 
     def test_reference_artifact_refuses_resealed_limits_and_native_rows(self):
+        for policy_id, other_id in ((ctrl.POLICY_ID, ctrl.GPU1_POLICY_ID), (ctrl.GPU1_POLICY_ID, ctrl.POLICY_ID)):
+            with self.subTest(policy=policy_id):
+                self.check_reference_artifact(policy_id, other_id)
+
+    def check_reference_artifact(self, policy_id, other_id):
+        policy = ctrl.policy_for(policy_id)
+        other_policy = ctrl.policy_for(other_id)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "quant"
             bf16 = Path(directory) / "bf16"
@@ -562,7 +642,7 @@ class QuantFormatMetadataTests(unittest.TestCase):
             case = dict(name="small", forced_ids=[4], media=[])
             source = "c" * 40
             coordinate = dict(source_sha="a"*40, run_id=31, run_attempt=1, artifact_id=32, artifact_sha256="b"*64)
-            request = dict(selection=ctrl.SELECTION, policy=ctrl.POLICY_ID, source_sha=source, download_missing=True,
+            request = dict(selection=ctrl.SELECTION, policy=policy_id, source_sha=source, download_missing=True,
                            build="int4", mode="w4a8-q4kv", bf16_reference=coordinate)
             model = formats.pinned_model("int4", json.loads((ctrl.ROOT / ctrl.MODEL_FILES).read_bytes()))
             files = {ctrl.SCRIPT: "d" * 64, ctrl.ROUTE_KEY: "f" * 64}
@@ -583,7 +663,7 @@ class QuantFormatMetadataTests(unittest.TestCase):
             witnesses = formats.operator_expected("int4")
             device = dict(operator_witnesses=witnesses, compute_capability=[12,0])
             conditions = dict(source_sha=source, dtype="bfloat16", shadow_dtype="float32", build="int4", mode="w4a8-q4kv",
-                              torch="2.11.0+cu130", device="cuda:0", device_uuid=ctrl.GPU0, tf32=False,
+                              torch="2.11.0+cu130", device="cuda:0", device_uuid=policy["cudaDeviceUuid"], tf32=False,
                               teacher_forced=True, query_tile=128, output_row_tile=1024, reference_script_sha256=files[ctrl.SCRIPT])
             bf16_receipt = "e" * 64
             record = artifact.matrix_record(root, case, "logits", shape, bf16)
@@ -598,17 +678,30 @@ class QuantFormatMetadataTests(unittest.TestCase):
                 (root / "manifest.json").write_bytes(formats.canonical(manifest))
                 receipt = dict(source_sha=source, run_id=41, run_attempt=1, model=model, request=request,
                                reference_files=files, reference_script_sha256=files[ctrl.SCRIPT], supervision={},
-                               manifest_sha256=artifact.file_digest(root / "manifest.json"), policy=ctrl.POLICY,
+                               manifest_sha256=artifact.file_digest(root / "manifest.json"), policy=policy,
                                bf16_receipt_sha256=bf16_receipt, device=device, caller_route=ctrl.route_identity(source, files))
                 (root / "receipt.json").write_bytes(formats.canonical(receipt))
             seal()
             with mock.patch.object(artifact, "cases", return_value=[case]), \
                     mock.patch.object(artifact, "matrix_shapes", return_value={"logits": shape}), \
                     mock.patch.object(ctrl, "closure", return_value=(files, model)), \
-                    mock.patch.object(ctrl, "verify_execution"), \
+                    mock.patch.object(ctrl, "verify_execution") as verify, \
                     mock.patch.object(artifact.bf16_artifact, "verify_directory", return_value=bf16_receipt):
                 self.assertEqual(artifact.verify_directory(root, source, 41, 1, bf16), artifact.file_digest(root / "receipt.json"))
+                verify.assert_called_once_with(device, {}, model, policy_id)
                 receipt_path = root / "receipt.json"
+                receipt = json.loads(receipt_path.read_bytes())
+                receipt["policy"] = other_policy
+                receipt_path.write_bytes(formats.canonical(receipt))
+                with self.assertRaisesRegex(ValueError, "receipt identity differs"):
+                    artifact.verify_directory(root, source, 41, 1, bf16)
+                seal()
+                conditions["device_uuid"] = other_policy["cudaDeviceUuid"]
+                seal()
+                with self.assertRaisesRegex(ValueError, "wrong quantized reference manifest conditions"):
+                    artifact.verify_directory(root, source, 41, 1, bf16)
+                conditions["device_uuid"] = policy["cudaDeviceUuid"]
+                seal()
                 receipt = json.loads(receipt_path.read_bytes())
                 receipt["caller_route"]["workflow"] = ctrl.WORKFLOW
                 receipt_path.write_bytes(formats.canonical(receipt))

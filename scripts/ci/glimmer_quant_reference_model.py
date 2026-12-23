@@ -24,6 +24,7 @@ import torch.nn.functional as F
 
 from scripts.ci import glimmer_quant_reference_formats as fmt
 from scripts.ci import glimmer_quant_reference_artifact as artifact
+from scripts.ci.glimmer_quant_reference import policy_for
 from scripts.ci import glimmer_reference_artifact as bf16_artifact
 from scripts.ci.glimmer_reference_model import (
     Reference, DEVICE, TILE, rms, frequencies, neox, causal_attention, write,
@@ -544,6 +545,8 @@ def main(plan_file, snapshot, out, bf16_root):
     if mode not in fmt.MODES[build] or model["build"] != build or plan["source"]["revision"] != requested["source_sha"]:
         raise RuntimeError("wrong exact reference source or format execution mode")
     policy = plan["policy"]
+    if policy != policy_for(requested["policy"]):
+        raise RuntimeError("reference plan differs from its selected CUDA policy")
     if (torch.__version__ != "2.11.0+cu130" or torch.cuda.device_count() != 1
             or not torch.cuda.is_bf16_supported() or torch.cuda.get_allocator_backend() != "native"):
         raise RuntimeError("reference requires exact PyTorch and one native CUDA device")

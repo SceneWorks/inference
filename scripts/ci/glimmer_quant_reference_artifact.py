@@ -253,17 +253,18 @@ def verify_directory(root, source, run_id, attempt, bf16_root):
     receipt = read_json(root / "receipt.json")
     request = receipt["request"]
     controller.exact_request(request, source)
+    policy = controller.policy_for(request["policy"])
     files, model = controller.closure(request["build"])
     ref = request["bf16_reference"]
     bf16_sha = bf16_artifact.verify_directory(bf16_root, ref["source_sha"], ref["run_id"], ref["run_attempt"])
     device = read_json(root / "device.json")
     expected = dict(source_sha=source, run_id=run_id, run_attempt=attempt, model=model,
                     reference_files=files, reference_script_sha256=files[controller.SCRIPT],
-                    manifest_sha256=file_digest(root / "manifest.json"), policy=controller.POLICY,
+                    manifest_sha256=file_digest(root / "manifest.json"), policy=policy,
                     bf16_receipt_sha256=bf16_sha, device=device, caller_route=controller.route_identity(source, files))
     if any(receipt.get(k) != v for k, v in expected.items()):
         raise ValueError("quantized reference receipt identity differs")
-    controller.verify_execution(device, receipt["supervision"], model)
+    controller.verify_execution(device, receipt["supervision"], model, request["policy"])
     cap = device.get("compute_capability")
     if (not isinstance(cap, list) or len(cap) != 2 or any(type(x) is not int or x < 0 for x in cap)
             or (request["build"] == "nvfp4" and cap < [12, 0])):
@@ -274,7 +275,7 @@ def verify_directory(root, source, run_id, attempt, bf16_root):
     manifest = read_json(root / "manifest.json")
     expected_conditions = dict(source_sha=source, dtype="bfloat16", shadow_dtype="float32",
                                build=request["build"], mode=request["mode"], torch="2.11.0+cu130",
-                               device="cuda:0", device_uuid=controller.GPU0, tf32=False, teacher_forced=True,
+                               device="cuda:0", device_uuid=policy["cudaDeviceUuid"], tf32=False, teacher_forced=True,
                                query_tile=128, output_row_tile=1024, reference_script_sha256=files[controller.SCRIPT])
     for key, value in dict(schema=SCHEMA, model=model, request=request, sources=source_metadata(),
                            bf16_receipt_sha256=bf16_sha, calibration=fmt.CALIBRATION,
