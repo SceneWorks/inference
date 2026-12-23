@@ -162,11 +162,30 @@ class AdapterReferenceTests(unittest.TestCase):
         with patch.object(artifact,"matrix_shapes",return_value={"logits":[1,3]}):
             self.assertTrue(artifact.decisions(req,[result])["adapted_bf16_fidelity"]["passed"])
             result["logits"]["adapted_bf16_fidelity"]["max_relative_rmse"]=1.
-            with self.assertRaisesRegex(ValueError,"adapted Q8 fidelity"):
+            with self.assertRaisesRegex(ValueError,"adapted Q8 fidelity") as error:
                 artifact.decisions(req,[result])
+            self.assertEqual(json.loads(str(error.exception).split(" failed ")[1]), {
+                "max_relative_rmse": {"limit": .1, "observed": {"short.logits": 1.}}})
         result["logits"]["unadapted_delta"]["max_relative_abs"]=0.
         with self.assertRaisesRegex(ValueError,"no actual adapted logit change"):
             artifact.decisions(req,[result])
+
+    def test_all_failed_fidelity_metrics_fit_the_controller_log_tail(self):
+        matrices = artifact.cases()
+        expected = {key: dict(limit=limit, observed={}) for key, limit in fmt.Q8_FIDELITY.items()}
+        for item in matrices:
+            for matrix in artifact.matrix_shapes(item):
+                values = {}
+                for key, record in expected.items():
+                    if matrix == "logits" or not key.startswith("max_case_mean_"):
+                        values[key] = record["observed"][f"{item['name']}.{matrix}"] = sys.float_info.max
+                item[matrix] = dict(adapted_bf16_fidelity=values)
+            item["logits"]["unadapted_delta"] = {"max_relative_abs": .1}
+        with self.assertRaisesRegex(ValueError, "adapted Q8 fidelity") as error:
+            artifact.decisions(self.request("candle_q8"), matrices)
+        message = str(error.exception)
+        self.assertLess(len(message.encode()), 7000)
+        self.assertEqual(json.loads(message.split(" failed ")[1]), expected)
 
     def test_plan_binds_source_and_fixture_without_model_imports(self):
         req=self.request("nvfp4","mixed-bf16kv")
@@ -257,6 +276,10 @@ class AdapterReferenceTests(unittest.TestCase):
                 artifact.fetch(coordinate,root,root,root,None,self.source,("bf16","native-bf16kv","bf16",fmt.FIXTURE_DIGESTS["bf16"]))
             self.assertFalse(root.exists())
             run["path"]=ctrl.CALLER
+            api.side_effect=[dict(run,conclusion="failure"),meta]
+            with self.assertRaisesRegex(ValueError,"exact successful manual"):
+                artifact.fetch(coordinate,root,root,root,None,self.source,("mlx_q8","native-bf16kv","bf16",fmt.FIXTURE_DIGESTS["bf16"]))
+            self.assertFalse(root.exists())
             api.side_effect=[run,meta,b"not archive"]
             with self.assertRaisesRegex(ValueError,"archive digest"):
                 artifact.fetch(coordinate,root,root,root,None,self.source,("bf16","native-bf16kv","bf16",fmt.FIXTURE_DIGESTS["bf16"]))
