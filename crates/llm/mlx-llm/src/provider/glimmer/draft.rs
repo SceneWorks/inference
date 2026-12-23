@@ -7,8 +7,27 @@ use g::draft::{verify_draft, DraftTier, VerifiedDraft};
 pub(in crate::provider) struct Pair {
     source: String,
     dedicated: bool,
-    bytes: u64,
-    decision: std::result::Result<Box<VerifiedDraft>, String>,
+    decision: Decision<Box<VerifiedDraft>>,
+}
+
+enum Decision<T> {
+    Install { draft: T, bytes: u64 },
+    Capacity(String),
+}
+
+impl<T> Decision<T> {
+    /// Verification precedes the capacity decision. Only lack of room for
+    /// the optional weights can yield a usable standalone target.
+    fn admit(verified: CoreResult<(T, u64)>, target: u64, available: u64) -> CoreResult<Self> {
+        core_llm::check_load_canceled()?;
+        let (draft, bytes) = verified?;
+        Ok(
+            match core_llm::admit_draft_load(target, bytes, available)? {
+                Some(reason) => Self::Capacity(reason),
+                None => Self::Install { draft, bytes },
+            },
+        )
+    }
 }
 
 fn check_request(spec: &LoadSpec) -> CoreResult<()> {
@@ -62,78 +81,79 @@ impl Pair {
         else {
             return Ok(None);
         };
-        let checked = check_request(spec).and_then(|()| {
-            verify_draft(spec, base, core_llm::DecodeBackend::Mlx, Path::new(source))
-        });
-        core_llm::check_load_canceled()?;
-        let (decision, bytes) = match checked {
-            Err(CoreError::Canceled) => return Err(CoreError::Canceled),
-            Err(CoreError::InvalidRequest(reason)) => {
-                return Err(CoreError::InvalidRequest(reason))
-            }
-            Err(e) => (Err(e.to_string()), 0),
-            Ok(draft) => {
+        check_request(spec)?;
+        let verified = verify_draft(spec, base, core_llm::DecodeBackend::Mlx, Path::new(source))
+            .and_then(|draft| {
                 let size = draft_bytes(draft.plan())?;
-                match core_llm::admit_draft_load(target, size, available)? {
-                    Some(reason) => (Err(reason), 0),
-                    None => (Ok(Box::new(draft)), size),
-                }
-            }
-        };
+                Ok((Box::new(draft), size))
+            });
+        let decision = Decision::admit(verified, target, available)?;
         Ok(Some(Self {
             source: source.clone(),
             dedicated: spec.block_draft_source.is_some(),
-            bytes,
             decision,
         }))
     }
 
     pub(in crate::provider) fn bytes(&self) -> u64 {
-        self.bytes
+        match &self.decision {
+            Decision::Install { bytes, .. } => *bytes,
+            Decision::Capacity(_) => 0,
+        }
     }
 
     pub(in crate::provider) fn attach(self, provider: &mut LlamaProvider) -> CoreResult<()> {
-        let outcome = self.decision.and_then(|verified| {
-            let model = BlockDraft::load_glimmer(&verified).map_err(|e| e.to_string())?;
-            let precision = match verified.plan().tier() {
-                DraftTier::Bf16 => "bf16",
-                DraftTier::Int4 => "int4-w4a16",
-                DraftTier::Nvfp4 => return Err("unsupported MLX Glimmer draft tier".into()),
-            };
-            let runtime = provider
-                .glimmer
-                .as_mut()
-                .ok_or("Glimmer draft requires a Glimmer decoder")?;
-            if model.glimmer_identity() != Some(verified.identity())
-                || runtime.source.as_ref().map(Base::variant) != Some(verified.plan().target())
-            {
-                return Err("Glimmer draft identity changed during load".into());
-            }
-            runtime.draft = Some(*verified);
-            Ok(ResidentBlockDraft {
-                report: core_llm::DecodeDraft {
-                    source: self.source.clone(),
-                    format: model.config().format.label().into(),
-                    precision: precision.into(),
-                },
-                model,
-                shadow_head: None,
-            })
-        });
         core_llm::check_load_canceled()?;
-        if outcome.is_err() {
-            // An optional assistant may fall back only to an independently
-            // admitted plain or adapted target with this same arithmetic.
-            let mode = provider
-                .glimmer_mode()
-                .ok_or_else(|| CoreError::Load("missing Glimmer draft target".into()))?;
-            g::qualification::require(
-                core_llm::DecodeBackend::Mlx,
-                mode,
-                false,
-                provider.adapter_identity.is_some(),
-            )?;
-        }
+        let outcome = match self.decision {
+            Decision::Capacity(reason) => {
+                let mode = provider
+                    .glimmer_mode()
+                    .ok_or_else(|| CoreError::Load("missing Glimmer draft target".into()))?;
+                g::qualification::require(
+                    core_llm::DecodeBackend::Mlx,
+                    mode,
+                    false,
+                    provider.adapter_identity.is_some(),
+                )?;
+                Err(reason)
+            }
+            Decision::Install {
+                draft: verified, ..
+            } => {
+                let precision = match verified.plan().tier() {
+                    DraftTier::Bf16 => "bf16",
+                    DraftTier::Int4 => "int4-w4a16",
+                    DraftTier::Nvfp4 => {
+                        return Err(CoreError::Unsupported(
+                            "unsupported MLX Glimmer draft tier".into(),
+                        ))
+                    }
+                };
+                let runtime = provider.glimmer.as_mut().ok_or_else(|| {
+                    CoreError::Load("Glimmer draft requires a Glimmer decoder".into())
+                })?;
+                let model = BlockDraft::load_glimmer(&verified);
+                core_llm::check_load_canceled()?;
+                let model = model.map_err(|why| CoreError::Load(why.to_string()))?;
+                if model.glimmer_identity() != Some(verified.identity())
+                    || runtime.source.as_ref().map(Base::variant) != Some(verified.plan().target())
+                {
+                    return Err(CoreError::Load(
+                        "Glimmer draft identity changed during load".into(),
+                    ));
+                }
+                runtime.draft = Some(*verified);
+                Ok(ResidentBlockDraft {
+                    report: core_llm::DecodeDraft {
+                        source: self.source.clone(),
+                        format: model.config().format.label().into(),
+                        precision: precision.into(),
+                    },
+                    model,
+                    shadow_head: None,
+                })
+            }
+        };
         provider.record_block_load(self.source, self.dedicated, outcome);
         Ok(())
     }
@@ -310,12 +330,28 @@ mod tests {
             assert_eq!(plan.config().context_rows(), Some(g::SLIDING_WINDOW - 1));
             let cost = BlockDraft::glimmer_load_bytes(&plan).unwrap();
             let base = 1 << 30;
-            assert!(core_llm::admit_draft_load(base, cost, base + cost)
-                .unwrap()
-                .is_none());
-            assert!(core_llm::admit_draft_load(base, cost, base + cost - 1)
-                .unwrap()
-                .is_some());
+            assert!(
+                matches!(Decision::admit(Ok((&plan,cost)),base,base+cost),Ok(Decision::Install{bytes,..}) if bytes==cost)
+            );
+            assert!(
+                matches!(Decision::admit(Ok((&plan,cost)),base,base+cost-1),Ok(Decision::Capacity(reason)) if reason.contains("draft model"))
+            );
+            assert!(Decision::admit(Ok((&plan, cost)), base, base - 1).is_err());
+            let mismatch =
+                DraftPlan::new(target, DecodeBackend::Mlx, wrong, &config).map(|v| (v, cost));
+            assert!(matches!(
+                Decision::admit(mismatch, base, base),
+                Err(CoreError::Unsupported(_))
+            ));
+            let corrupted = Err(CoreError::Load("draft payload digest mismatch".into()));
+            assert!(matches!(
+                Decision::<VerifiedDraft>::admit(corrupted, base, base),
+                Err(CoreError::Load(_))
+            ));
+            assert!(matches!(
+                Decision::<VerifiedDraft>::admit(Err(CoreError::Canceled), base, base),
+                Err(CoreError::Canceled)
+            ));
         }
     }
 
