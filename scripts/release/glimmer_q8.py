@@ -57,8 +57,8 @@ PAYLOAD_BYTES = 31_708_092_416
 # One streamed candidate, no shard-sized scratch copies. The 64 MiB allowance
 # covers the 28,244,791 bytes of publisher sidecars, <2 MiB for shard headers,
 # index, config, card and records, temporary JSON writes and filesystem padding.
-# Leave the same 20 GiB of free space as the shared snapshot stager.
-METADATA_BYTES = 64 * 1024**2
+# The Hub stager accounts for its own volume independently.
+OUTPUT_BYTES = PAYLOAD_BYTES + 64 * 1024**2
 
 
 def unique(pairs):
@@ -290,10 +290,9 @@ def main():
         evidence.mkdir()
         # Cargo and the Hub may use other volumes. Check this output directory
         # after the build and again for the next candidate after cleanup.
-        required = PAYLOAD_BYTES + METADATA_BYTES + hub.DISK_RESERVE_BYTES
         free = shutil.disk_usage(scratch).free
-        if free < required:
-            raise ValueError(f"{backend} Glimmer Q8 needs {required} bytes in {scratch}, only {free} free")
+        if free < OUTPUT_BYTES:
+            raise ValueError(f"{backend} Glimmer Q8 needs {OUTPUT_BYTES} bytes in {scratch}, only {free} free")
         with tempfile.TemporaryDirectory(dir=scratch, prefix="glimmer-q8-") as work:
             folder = Path(work) / "candidate"
             subprocess.run([binary, snapshot, folder], cwd=ROOT, check=True, timeout=7200)

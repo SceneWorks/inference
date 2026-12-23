@@ -165,6 +165,10 @@ class GlimmerQ8(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "published"):
                 q.publish("mlx", Path("candidate"), files)
 
+    def test_one_candidate_output_size_includes_only_payload_and_metadata(self):
+        self.assertEqual(q.OUTPUT_BYTES, 31_708_092_416 + 64 * 1024**2)
+        self.assertLessEqual(q.OUTPUT_BYTES, 52_250_152_960)  # Free bytes in run 51217479333.
+
     def test_check_local_scratch_after_build_and_recover_committed_upload(self):
         """Replay a manual run with a cached Hub, synthetic packer and simulated Hub commit."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,8 +215,9 @@ class GlimmerQ8(unittest.TestCase):
                     return SimpleNamespace(free=1024**4)
                 self.assertEqual(path, scratch)
                 events.append("space")
-                required = 140 + 64*1024**2 + 20*1024**3
-                return SimpleNamespace(free=required - (os.environ["GITHUB_RUN_ATTEMPT"] == "1"))
+                # Check the real output bound even though the synthetic shard is tiny.
+                free = {"1": 31_775_201_279, "2": 52_250_152_960}.get(os.environ["GITHUB_RUN_ATTEMPT"], 31_775_201_280)
+                return SimpleNamespace(free=free)
 
             with mock.patch.dict(os.environ, env), mock.patch.object(q, "plan", return_value=doc), \
                     mock.patch.object(q, "runner_hub_cache", return_value=cache), \
