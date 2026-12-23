@@ -76,7 +76,7 @@ def verify_scratch(root):
         raise ValueError('unexpected diagnostic output')
 
 
-def verify_report(plan, report, plan_sha):
+def verify_report(plan, report, plan_sha, quant_root):
     validate_request(plan['request'])
     if (report.get('schema') != SCHEMA or report.get('accepted') is not False
             or report.get('plan_sha256') != plan_sha or report.get('torch') != '2.11.0+cu130'
@@ -88,24 +88,31 @@ def verify_report(plan, report, plan_sha):
         result = report['cases'][name]
         if set(result) != set(ARMS) or len(case['forced_ids']) + len(case['input_ids']) != len(case['position_ids']):
             raise ValueError('missing diagnostic arm or predictor rows')
+        sealed = artifact.file_digest(quant_root / f'{name}.tap1.primary.f32le')
         for layers in result.values():
             if len(layers) != 2:
                 raise ValueError('missing diagnostic layer')
+            if layers[1]['observed']['tap']['expected_predictor_sha256'] != sealed:
+                raise ValueError('wrong sealed tap1 predictor rows')
             for index, layer in enumerate(layers):
                 if set(layer['observed']) != set(WIDTHS) or set(layer['same_input']) != set(WIDTHS) - {'input'}:
                     raise ValueError('missing diagnostic component')
                 for group in ('observed', 'same_input'):
                     for key, row in layer[group].items():
                         n, width = len(case['position_ids']), WIDTHS[key]
+                        suffixes = ('sha256', 'predictor_sha256')
                         if (row['shape'] != [n, width]
-                                or any(not re.fullmatch('[0-9a-f]{64}', row[d]) for d in ('actual_sha256', 'expected_sha256'))
-                                or row['actual_sha256'] != layer['observed'][key]['actual_sha256']
-                                or (group == 'observed' and row['expected_sha256']
-                                    != result['current'][index]['observed'][key]['expected_sha256'])
+                                or any(not re.fullmatch('[0-9a-f]{64}', row[side + suffix])
+                                       for side in ('actual_', 'expected_') for suffix in suffixes)
+                                or any(row['actual_' + s] != layer['observed'][key]['actual_' + s] for s in suffixes)
+                                or (group == 'observed' and any(row['expected_' + s]
+                                    != result['current'][index]['observed'][key]['expected_' + s] for s in suffixes))
                                 or not 0 <= row['mismatched_rows'] <= n or not 0 <= row['mismatched_values'] <= n * width
                                 or len(row['predictor_errors']) != 1 + len(case['forced_ids'])
                                 or len(row['predictor_max_abs']) != 1 + len(case['forced_ids'])
-                                or not math.isfinite(row['rmse']) or not math.isfinite(row['max_abs'])):
+                                or any(type(n) is not int or not 0 <= n <= width for n in row['predictor_errors'])
+                                or any(not math.isfinite(v) or v < 0 for v in
+                                       [row['rmse'], row['max_abs'], *row['predictor_max_abs']])):
                             raise ValueError('wrong diagnostic operands, dimensions or error')
 
 
@@ -128,6 +135,7 @@ def compare(torch, actual, reference, case, key):
         return hashlib.sha256(t.contiguous().cpu().numpy().tobytes()).hexdigest()
 
     return dict(shape=shape, actual_sha256=digest(actual), expected_sha256=digest(reference),
+                actual_predictor_sha256=digest(actual[n:]), expected_predictor_sha256=digest(reference[n:]),
                 mismatched_values=wrong.sum().item(), mismatched_rows=len(first),
                 first=witness(first[0].item()) if len(first) else None, worst=witness(worst[0]),
                 max_abs=diff.max().item(), rmse=diff.square().mean().sqrt().item(),
@@ -260,7 +268,7 @@ def main(plan_path, snapshot, quant_root, scratch, report_path):
     report = dict(schema=SCHEMA, accepted=False, plan_sha256=plan_sha, device_uuid=uuid,
                   torch=str(torch.__version__), peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                   peak_reserved_bytes=torch.cuda.max_memory_reserved(), cases=results)
-    verify_report(plan, report, plan_sha)
+    verify_report(plan, report, plan_sha, quant_root)
     report_path.write_bytes(canonical(report))
 
 

@@ -519,7 +519,7 @@ def execute(document):
             independent = guarded(command, backend, load_policy(work / 'policy.json'), work, env, label='components')
             verify_supervision(document, independent, command)
             comparison = artifact.read_json(work / 'comparison.json')
-            components.verify_report(document, comparison, plan_sha)
+            components.verify_report(document, comparison, plan_sha, quant_root)
             oracle.verify_source_bytes(snapshot, document['staged_model'], runner_hub_cache({}).resolve())
             if (reference_binding(document, quant_root, bf16_root) != bindings
                     or plan(request, source) != document or digest(plan_path) != plan_sha):

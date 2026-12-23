@@ -69,7 +69,8 @@ class NativeQuantTests(unittest.TestCase):
         self.assertEqual(len(publish[0]['with']['path'].splitlines()), 2)
         self.assertNotIn('rows', publish[0]['with']['path'])
 
-    def test_component_report_binds_both_arms_to_same_teacher(self):
+    @mock.patch.object(ctrl.artifact, 'file_digest', return_value='c' * 64)
+    def test_component_report_binds_both_arms_to_same_teacher(self, _digest):
         comp = ctrl.components
         request = dict(self.request, backend='candle-cuda', build='int4', mode='w4a8-bf16kv',
                        policy='glimmer-w4a8-components-gpu0-v1')
@@ -80,18 +81,27 @@ class NativeQuantTests(unittest.TestCase):
         for name, case in comp.cases().items():
             count = 1 + len(case['forced_ids'])
             observed = {key: dict(shape=[len(case['position_ids']), width], actual_sha256='b'*64,
+                                  actual_predictor_sha256='b'*64, expected_predictor_sha256='c'*64,
                                   expected_sha256='c'*64, mismatched_rows=1, mismatched_values=1,
                                   predictor_errors=[0]*count, predictor_max_abs=[0]*count, rmse=.1, max_abs=.2)
                         for key, width in comp.WIDTHS.items()}
             same = {k:v for k,v in observed.items() if k != 'input'}
             report['cases'][name] = {arm:[dict(observed=deepcopy(observed), same_input=deepcopy(same))
                                          for _ in range(2)] for arm in comp.ARMS}
-        comp.verify_report(plan, report, 'a'*64)
+        comp.verify_report(plan, report, 'a'*64, Path('quant'))
         with self.assertRaises(ValueError):
-            comp.verify_report(plan, dict(report, accepted=True), 'a'*64)
+            comp.verify_report(plan, dict(report, accepted=True), 'a'*64, Path('quant'))
+        bad = deepcopy(report)
+        bad['cases']['tool']['current'][1]['observed']['tap']['expected_predictor_sha256'] = 'd'*64
+        with self.assertRaisesRegex(ValueError, 'sealed tap1'):
+            comp.verify_report(plan, bad, 'a'*64, Path('quant'))
+        bad = deepcopy(report)
+        bad['cases']['short']['rsqrt'][0]['observed']['q']['predictor_errors'][0] = 4097
+        with self.assertRaisesRegex(ValueError, 'operands'):
+            comp.verify_report(plan, bad, 'a'*64, Path('quant'))
         report['cases']['tool']['rsqrt'][1]['observed']['tap']['expected_sha256'] = 'd'*64
         with self.assertRaisesRegex(ValueError, 'operands'):
-            comp.verify_report(plan, report, 'a'*64)
+            comp.verify_report(plan, report, 'a'*64, Path('quant'))
 
     def test_components_bound_and_validate_exact_scratch(self):
         comp = ctrl.components
