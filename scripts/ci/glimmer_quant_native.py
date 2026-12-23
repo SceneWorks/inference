@@ -1,0 +1,533 @@
+"""Explicit native Glimmer packed-provider proof. Hosted planning is metadata only."""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path, PureWindowsPath, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+
+from scripts.ci import glimmer_quant_reference as oracle, glimmer_quant_reference_artifact as artifact
+from scripts.ci import glimmer_quant_reference_formats as formats, glimmer_reference_artifact as bf16
+from scripts.ci import model_inference_proofs as native
+from scripts.ci.model_proof_inputs import assess_inputs, validate_contract
+from scripts.ci.model_proof_resources import REGISTERED_CUDA_CARDS, metadata_policy_payload, validate_shared_release_record
+from scripts.ci.metal_execution_lock import PROTOCOL as METAL_PROTOCOL
+from scripts.ci.sensenova_loop_assets import digest, guarded, offline_environment, write
+from scripts.media_campaign_supervisor import SupervisionError, canonical, load_policy, run_guarded, validate_admission, write_unaccepted_record
+from scripts.release.ensure_model_snapshot import runner_hub_cache
+
+SELECTION = 'glimmer-quant-native'
+WORKFLOW = '.github/workflows/glimmer-quant-native.yml'
+CALLER = oracle.CALLER_WORKFLOW
+INPUT = 'glimmer_quant_native_request'
+REGISTRY = 'scripts/ci/glimmer-quant-native-proofs.json'
+SCRIPT = 'scripts/ci/glimmer_quant_native.py'
+FIELDS = {'selection', 'source_sha', 'backend', 'policy', 'build', 'mode', 'download_missing', 'quant_reference', 'bf16_reference', 'layer_residency', 'offload_policy'}
+SCHEMA = 'glimmer-quant-native-plan-v1'
+MLX_POLICY = dict(schemaVersion=1, backend='darwin-mlx', deadlineSeconds=7200,
+                  pollMillis=250, termGraceMillis=5000, hostFreeReserveBytes=8*1024**3, childFootprintCapBytes=96*1024**3,
+                  stdoutCapBytes=64*1024**2, stderrCapBytes=64*1024**2, eventCapBytes=64*1024**2)
+MLX_STAGED_POLICY = dict(MLX_POLICY, childFootprintCapBytes=32*1024**3, deadlineSeconds=18000)
+POLICIES = {
+    'glimmer-quant-native-gpu0-v1': oracle.policy_for(oracle.POLICY_ID),
+    'glimmer-quant-native-gpu1-v1': oracle.policy_for(oracle.GPU1_POLICY_ID),
+    'glimmer-quant-native-mlx-nax-v1': MLX_POLICY,
+    'glimmer-quant-native-mlx-nax-cv-validation-v1': MLX_POLICY,
+    'glimmer-quant-native-mlx-nax-staged-v1': MLX_STAGED_POLICY,
+    'glimmer-quant-native-mlx-nax-cv-validation-staged-v1': MLX_STAGED_POLICY,
+}
+RUNNERS = {'mlx': [*native.NAX_ROUTES['nax']['labels'], 'real-weights'], 'candle-cuda': native.RUNNERS['candle-cuda']}
+
+
+def runner_for(request):
+    if request['policy'] in ('glimmer-quant-native-mlx-nax-cv-validation-v1', 'glimmer-quant-native-mlx-nax-cv-validation-staged-v1'):
+        return [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
+    return RUNNERS[request['backend']]
+
+
+def registry(root=ROOT):
+    document = json.loads((root / REGISTRY).read_bytes())
+    if document.get('schema_version') != 1 or set(document) != {'schema_version', 'proofs'}:
+        raise ValueError('invalid native Glimmer registry schema')
+    rows = document['proofs']
+    expected_builds = {'mlx': ['mlx_q8', 'int4'], 'candle-cuda': ['candle_q8', 'int4', 'nvfp4']}
+    expected_proofs = {'mlx': ('mlx-llm', 'provider::glimmer_proof::glimmer_packed_native_provider', ['model-inference-proof'], ['mlx-metal']),
+                       'candle-cuda': ('candle-llm', 'provider::glimmer::tests::glimmer_packed_native_provider', ['cuda', 'model-inference-proof'], ['candle-cuda'])}
+    if not isinstance(rows, list) or len(rows) != 2 or {row['backend'] for row in rows} != set(expected_builds):
+        raise ValueError('expected exactly two separately registered backend proofs')
+    for row in rows:
+        pkg, fqn, features, devices = expected_proofs[row['backend']]
+        if (row['package'], row['fqn'], row['cargo_features'], row['expected_devices']) != (pkg, fqn, features, devices) or (
+                row['builds'] != expected_builds[row['backend']] or row['target_kind'] != 'lib'
+                or row['target'] != pkg.replace('-', '_') or row['execution_role'] != 'direct'):
+            raise ValueError('native Glimmer registry differs from exact backend proof')
+        validate_contract(row, required=True)
+    return rows
+
+
+def exact_request(request, source):
+    if (not isinstance(request, dict) or set(request) != FIELDS or request['selection'] != SELECTION
+            or not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source)
+            or request['source_sha'] != source or request['download_missing'] is not True
+            or not isinstance(request['backend'], str) or request['backend'] not in RUNNERS
+            or not isinstance(request['policy'], str) or request['policy'] not in POLICIES
+            or not isinstance(request['build'], str) or request['build'] not in formats.MODES
+            or not isinstance(request['mode'], str) or request['mode'] not in formats.MODES[request['build']]
+            or request['layer_residency'] not in ('resident', 'sequential') or request['offload_policy'] not in ('resident', 'sequential')):
+        raise ValueError('expected exact native packed Glimmer selection, source, backend, build, mode and policy')
+    proof, = [row for row in registry() if row['backend'] == request['backend']]
+    policy = POLICIES[request['policy']]
+    if (request['build'] not in proof['builds']
+            or policy['backend'] != native.POLICY_BACKENDS[request['backend']]):
+        raise ValueError('wrong native Glimmer build or resource policy for backend')
+    if (request['backend'] == 'candle-cuda' and request['layer_residency'] == 'sequential'
+            and request['offload_policy'] == 'resident'):
+        raise ValueError('Candle sequential layers stage vision; select sequential offload explicitly')
+    if policy == MLX_STAGED_POLICY and (request['layer_residency'], request['offload_policy']) != ('sequential', 'sequential'):
+        raise ValueError('the 32 GiB MLX policy requires both decoder and vision staging')
+    for field in ('bf16_reference', 'quant_reference'):
+        bf16.validate_request({'selection': bf16.PROOFS['candle-cuda'], 'glimmer_reference': request[field]}, 'candle-cuda')
+    return proof, policy
+
+
+def caller_fragment(text):
+    lines = text.splitlines()
+    profile = oracle.mapping_block(text, '      profile:')
+    options = [line.strip() for line in profile if line.strip().startswith('options: [')]
+    if (not {'on:', '  workflow_dispatch:'} <= set(lines) or len(options) != 1 or not options[0].endswith(']')
+            or [p.strip().strip('"\'') for p in options[0][len('options: ['):-1].split(',')].count(SELECTION) != 1):
+        raise ValueError('missing exact manual native Glimmer profile')
+    field = oracle.mapping_block(text, f'      {INPUT}:')
+    if not {'        type: string', '        required: false', "        default: '{}'"} <= set(field):
+        raise ValueError('wrong native Glimmer request carrier')
+    call = oracle.mapping_block(text, f'  {SELECTION}:')
+    if call != [f'  {SELECTION}:', '    needs: validate-selection',
+                 f"    if: github.event_name == 'workflow_dispatch' && inputs.profile == '{SELECTION}'",
+                 '    permissions:', '      contents: read', '      actions: read', f'    uses: ./{WORKFLOW}',
+                 '    with:', f'      request: ${{{{ inputs.{INPUT} }}}}']:
+        raise ValueError('native Glimmer route must call exact manual reusable source after selection')
+    queue = oracle.mapping_block(text, 'concurrency:')
+    clause = f"        github.event_name == 'workflow_dispatch' && inputs.profile == '{SELECTION}' &&"
+    if (queue.count(clause) != 1 or queue[queue.index(clause)+1] != "        format('inference-model-proof-{0}-{1}', github.run_id, github.run_attempt) ||"
+            or '  cancel-in-progress: false' not in queue):
+        raise ValueError('native Glimmer route must preserve each queued attempt')
+    selector = oracle.mapping_block(text, '  validate-selection:')
+    if ('          MODEL_PROFILE: ${{ inputs.profile }}' not in selector
+            or '        run: python3.12 scripts/check_model_inference_policy.py --validate-selection' not in selector):
+        raise ValueError('missing native Glimmer explicit selection barrier')
+    return dict(workflow=CALLER, profile=SELECTION, input=field, call=call, queue=queue[queue.index(clause):queue.index(clause)+2], selector=selector)
+
+
+def require_caller(env, request, source):
+    ref = env.get('GITHUB_REF', '')
+    if (env.get('GITHUB_ACTIONS') != 'true' or env.get('GITHUB_EVENT_NAME') != 'workflow_dispatch'
+            or env.get('GITHUB_REPOSITORY', '').lower() != 'sceneworks/inference'
+            or env.get('GITHUB_SHA') != source or env.get('GITHUB_WORKFLOW_SHA') != source
+            or not ref.startswith(('refs/heads/', 'refs/tags/'))
+            or env.get('GITHUB_WORKFLOW_REF') != f'SceneWorks/inference/{CALLER}@{ref}'):
+        raise ValueError('native Glimmer requires the exact registered manual caller')
+    inputs = json.loads(Path(env['GITHUB_EVENT_PATH']).read_bytes())['inputs']
+    if inputs.get('profile') != SELECTION or canonical(json.loads(inputs[INPUT])) != canonical(request):
+        raise ValueError('native Glimmer caller request differs')
+
+
+def verify_reference_ancestry(request, source):
+    ref = request['quant_reference']['source_sha']
+    bf16.verify_ancestry(request['bf16_reference']['source_sha'], source)
+    subprocess.run(['git', 'merge-base', '--is-ancestor', ref, source], cwd=ROOT, check=True)
+    subprocess.run(['git', 'diff', '--exit-code', '--quiet', ref, source, '--', *oracle.CLOSURE], cwd=ROOT, check=True)
+    previous = json.loads(subprocess.check_output(['git', 'show', f'{ref}:{oracle.MODEL_FILES}'], cwd=ROOT))
+    current = json.loads((ROOT / oracle.MODEL_FILES).read_bytes())
+    if formats.pinned_model(request['build'], previous) != formats.pinned_model(request['build'], current):
+        raise ValueError('quantized checkpoint changed after the independent reference')
+    previous_route = subprocess.check_output(['git', 'show', f'{ref}:{CALLER}'], cwd=ROOT, text=True, encoding='utf-8')
+    if oracle.caller_route_fragment(previous_route) != oracle.caller_route_fragment((ROOT / CALLER).read_text(encoding='utf-8')):
+        raise ValueError('quantized reference route changed after the independent reference')
+
+
+def plan(request, expected):
+    proof, policy = exact_request(request, expected)
+    source = native.repository_identity(expected)
+    verify_reference_ancestry(request, expected)
+    reference_files, model = oracle.closure(request['build'])
+    route = caller_fragment((ROOT / CALLER).read_text(encoding='utf-8'))
+    paths = (SCRIPT, WORKFLOW, REGISTRY, proof['source'], 'crates/llm/test-support/glimmer_quant_native.rs',
+             'crates/llm/test-support/glimmer_reference.rs', 'scripts/ci/model-input-readers.json',
+             'scripts/ci/model_proof_inputs.py', 'rust-toolchain.toml', 'Cargo.lock')
+    return dict(schema=SCHEMA, source=source, request=request, proof=proof, model=model, policy=policy,
+                runner=runner_for(request), reference_files=reference_files,
+                native_files={name: digest(ROOT / name) for name in paths}, caller_route_sha256=hashlib.sha256(canonical(route)).hexdigest())
+
+
+def require_checkout(document, env):
+    backend = document['request']['backend']
+    native.require_host(backend, env, route='nax' if backend == 'mlx' else 'hosted')
+    run, attempt = env.get('GITHUB_RUN_ID', ''), env.get('GITHUB_RUN_ATTEMPT', '')
+    if (env.get('MODEL_PROOF_RUNNER_ENVIRONMENT') != 'self-hosted' or not re.fullmatch('[1-9][0-9]*', run)
+            or not re.fullmatch('[1-9][0-9]*', attempt) or (backend == 'candle-cuda') != (os.name == 'nt')):
+        raise ValueError('native Glimmer requires the registered self-hosted run attempt')
+    name = f'glimmer-quant-native-src-{run}-{attempt}'
+    expected = Path(env['GITHUB_WORKSPACE']).resolve() / name
+    if (env.get('GLIMMER_QUANT_NATIVE_CWD') != name or native.linked(expected)
+            or ROOT.resolve(strict=True) != expected or Path.cwd().resolve(strict=True) != expected):
+        raise ValueError('native Glimmer requires its isolated exact checkout')
+    return int(run), int(attempt)
+
+
+def reference_binding(document, quant_root, bf16_root):
+    request = document['request']
+    qref, bref = request['quant_reference'], request['bf16_reference']
+    bf16_sha = bf16.verify_directory(bf16_root, bref['source_sha'], bref['run_id'], bref['run_attempt'])
+    quant_sha = artifact.verify_directory(quant_root, qref['source_sha'], qref['run_id'], qref['run_attempt'], bf16_root)
+    receipt = artifact.read_json(quant_root / 'receipt.json')
+    if (receipt['request']['build'], receipt['request']['mode'], receipt['request']['bf16_reference']) != (request['build'], request['mode'], bref):
+        raise ValueError('native proof requires the exact build/mode and paired BF16 reference')
+    decision = artifact.read_json(quant_root / 'manifest.json')['bf16_fidelity_decision']
+    if request['build'].endswith('_q8') and decision['passed'] is not True:
+        raise ValueError('independent Q8 fidelity gate has not passed')
+    return dict(quant_reference_receipt_sha256=quant_sha, bf16_reference_receipt_sha256=bf16_sha)
+
+
+def verify_runtime(document, observed, generation):
+    request, model = document['request'], document['model']
+    mode = request['mode']
+    activation = mode.split('-')[0]
+    global_kv = {'q4kv':'q4', 'nvfp4kv':'nvfp4', 'bf16kv':'bf16'}[mode.split('-')[-1]]
+    expected = dict(build=request['build'], mode=mode, repo=model['repo'], revision=model['revision'],
+                    config_sha256=model['sha256']['config.json'], device=document['proof']['expected_devices'][0],
+                    local_kv='bf16', global_kv=global_kv, activation=activation,
+                    layer_residency=request['layer_residency'], offload_policy=request['offload_policy'])
+    if not isinstance(observed, dict) or any(observed.get(key) != value for key, value in expected.items()):
+        raise ValueError('wrong observed packed runtime, activation, cache or immutable source')
+    policy = document['policy']
+    if request['backend'] == 'mlx':
+        required, working, peak = (observed.get(key) for key in ('load_required_bytes', 'working_room_bytes', 'peak_allocated_bytes'))
+        if (any(type(value) is not int for value in (required, working, peak)) or required <= 0 or working < 0
+                or required + working > policy['childFootprintCapBytes'] or not 0 < peak <= policy['childFootprintCapBytes']):
+            raise ValueError('MLX estimated load/request and measured allocation must fit the selected host guard')
+    else:
+        host, device = (observed.get(key) for key in ('host_required_bytes', 'device_required_bytes'))
+        if (type(host) is not int or type(device) is not int or not 0 < host <= policy['childFootprintCapBytes']
+                or not 0 < device <= policy['childGpuCapBytes']
+                or type(observed.get('cuda_ordinal')) is not int or observed['cuda_ordinal'] != 0
+                or observed.get('cuda_visibility') != policy['cudaDeviceUuid']):
+            raise ValueError('Candle actual load estimate exceeds or is missing from the selected host/device guard')
+    if not isinstance(generation, dict) or generation.get('case') != 'short':
+        raise ValueError('missing ordinary native serving result')
+    ids = generation.get('token_ids')
+    if (not isinstance(ids, list) or not ids or any(type(token) is not int or not 0 <= token < 202048 for token in ids)
+            or not isinstance(generation.get('text'), str) or not generation['text'].strip()
+            or generation.get('finish_reason') not in ('stop', 'length')
+            or type(generation.get('done_events')) is not int or generation['done_events'] != 1
+            or type(generation.get('prompt_tokens')) is not int or generation['prompt_tokens'] <= 0
+            or type(generation.get('generated_tokens')) is not int or generation['generated_tokens'] != len(ids)
+            or type(generation.get('target_forwards')) is not int or generation['target_forwards'] <= 0):
+        raise ValueError('incomplete ordinary provider generation receipt')
+    long_case = next(case for case in artifact.read_json(formats.DATA / 'reference_inputs.json')
+                     if case['name'] == 'long')
+    if (type(generation.get('long_prompt_tokens')) is not int
+            or generation['long_prompt_tokens'] != len(long_case['input_ids'])
+            or generation['long_prompt_tokens'] < 16384
+            or type(generation.get('long_generated_tokens')) is not int
+            or generation['long_generated_tokens'] <= 0
+            or not isinstance(generation.get('long_text'), str) or not generation['long_text'].strip()
+            or generation.get('long_finish_reason') != 'stop'):
+        raise ValueError('incomplete ordinary long-context provider generation receipt')
+
+
+def verify_child(document, output, quant_root, bf16_root, bindings, plan_sha):
+    value = artifact.read_json(output / 'native.json')
+    expected = dict(schema='glimmer-quant-native-child-v1', request=document['request'], source=document['source'],
+                    model=document['model'], proof=document['proof'], plan_sha256=plan_sha, **bindings)
+    if set(value) != set(expected) | {'inputs', 'rows', 'runtime', 'generation'} or any(value.get(k) != v for k, v in expected.items()):
+        raise ValueError('native child receipt does not bind exact source, proof, model and references')
+    verify_runtime(document, value['runtime'], value['generation'])
+    cases = artifact.cases()
+    expected_inputs = {case['name']: dict(input_ids=case['input_ids'], position_ids=case['position_ids'],
+                       media_ranges=[pair for media in case['media'] for pair in media['token_ranges']]) for case in cases}
+    if value['inputs'] != expected_inputs:
+        raise ValueError('native observed token positions or media ranges differ')
+    expected_names = {f'{case["name"]}.{key}.native.f32le' for case in cases for key in artifact.matrix_shapes(case)}
+    if set(value['rows']) != expected_names or {p.name for p in output.iterdir()} != expected_names | {'native.json'}:
+        raise ValueError('unexpected or incomplete native matrix inventory')
+    if any(native.linked(p) or not p.is_file() or p.stat().st_nlink != 1 for p in output.iterdir()):
+        raise ValueError('unsafe native proof output entry')
+    results = []
+    for case in cases:
+        result = dict(case)
+        for key, shape in artifact.matrix_shapes(case).items():
+            name = f'{case["name"]}.{key}.native.f32le'
+            path = output / name
+            if path.stat().st_size != 4 * math.prod(shape) or value['rows'][name] != dict(shape=shape, sha256=digest(path)):
+                raise ValueError('native row hash or exact shape differs')
+            result[key] = artifact.verify_native_rows(path, quant_root, case, key, shape, bf16_root)
+            if result[key]['bf16_fidelity'] is None:
+                del result[key]['bf16_fidelity']
+        results.append(result)
+    fidelity = artifact.fidelity_decision(document['request']['build'], results)
+    if document['request']['build'].endswith('_q8') and fidelity['passed'] is not True:
+        raise ValueError('native Q8 fidelity to exact BF16 failed')
+    return dict(cases=results, bf16_fidelity_decision=fidelity, runtime=value['runtime'], generation=value['generation'])
+
+
+def verify_process(process, policy):
+    admission = validate_admission(process['admission'], policy_sha256=hashlib.sha256(canonical(policy)).hexdigest())
+    fields = ('backend', 'childFootprintCapBytes', 'hostFreeReserveBytes', 'deadlineSeconds')
+    if (any(admission.get(key) != policy[key] for key in fields) or process['returncode'] != 0
+            or type(process['pid']) is not int or process['pid'] <= 0
+            or type(process['peak_host_bytes']) is not int or not 0 < process['peak_host_bytes'] <= policy['childFootprintCapBytes']
+            or process['host_free_at_launch'] != admission['hostAvailableBytes']
+            or not isinstance(process['elapsed_seconds'], (int, float)) or not 0 < process['elapsed_seconds'] <= policy['deadlineSeconds']):
+        raise ValueError('native process did not complete within exact admission, host or deadline policy')
+    host = [sample for sample in process['samples'] if sample.get('phase') == 'process-sample']
+    if not host or any(type(s['peak_bytes']) is not int or not 0 <= s['peak_bytes'] <= process['peak_host_bytes'] for s in host):
+        raise ValueError('native process lacks bounded host samples')
+    if policy['backend'] != 'windows-cuda':
+        return
+    uuid, cap, reserve = (policy[key] for key in ('cudaDeviceUuid','childGpuCapBytes','gpuFreeReserveBytes'))
+    peak = process['peak_gpu_bytes']
+    samples = [sample for sample in process['samples'] if sample.get('phase') == 'cuda-global-used-upper-bound-sample']
+    if (any(admission.get(k) != policy[k] for k in ('cudaDeviceUuid','childGpuCapBytes','gpuFreeReserveBytes'))
+            or process['gpu_free_at_launch'] != admission['gpuAvailableBytes']
+            or (peak is not None and (type(peak) is not int or not 0 < peak <= cap))
+            or (peak is None and not samples)
+            or any(s['cudaDeviceUuid'] != uuid or type(s['gpuFreeBytes']) is not int or s['gpuFreeBytes'] < reserve
+                   or type(s['childGlobalUsedGrowthBytes']) is not int or not 0 <= s['childGlobalUsedGrowthBytes'] <= cap for s in samples)):
+        raise ValueError('native process lacks exact bounded CUDA watchdog evidence')
+
+
+def verify_supervision(document, supervision, argv):
+    policy = document['policy']
+    body, claim = supervision['process'], supervision['device_claim']
+    verify_process(body, policy)
+    if policy['backend'] == 'windows-cuda':
+        uuid = policy['cudaDeviceUuid']
+        validate_shared_release_record(claim, [dict(argv=argv, supervision=body)],
+                                       dict(backend='candle-cuda', required_cuda_device_uuid=uuid, required_cuda_physical_index=REGISTERED_CUDA_CARDS[uuid]))
+    elif claim.get('protocol') != METAL_PROTOCOL or claim.get('post_execution_verified') is not True or claim.get('borrowed') is not False:
+        raise ValueError('native MLX body lacks owned host Metal lease and post-census')
+
+
+def verify_loaded_shards(document, assessment, snapshot):
+    # Reader binding records paths the native model actually opened; digest
+    # pre/postflight is separate exact content verification of those files.
+    path_type = PureWindowsPath if document['request']['backend'] == 'candle-cuda' else PurePosixPath
+    root = path_type(snapshot)
+    expected = {root / name for name in document['model']['sha256'] if name.endswith('.safetensors')}
+
+    def paths(role):
+        result = set()
+        for receipt in assessment['actual_inputs']:
+            if receipt['role'] != role:
+                continue
+            for item in receipt['items']:
+                packet = item['absolute_lexical_path']
+                display = packet['display']
+                if bytes.fromhex(packet['os_encoded_hex']).decode('utf-8') != display:
+                    raise ValueError('native exact reader path encoding differs')
+                result.add(path_type(display))
+        return result
+
+    actual = paths('model-weights')
+    if not expected or actual != expected:
+        raise ValueError('native base weight readers did not cover exactly the sealed source shards')
+    if paths('tokenizer') != {root / 'tokenizer.json'} or root / 'config.json' not in paths('artifact-input'):
+        raise ValueError('native tokenizer or configuration reader does not bind the selected source')
+
+
+def execute(document):
+    request, proof, policy = document['request'], document['proof'], document['policy']
+    backend, source = request['backend'], request['source_sha']
+    require_caller(os.environ, request, source)
+    run, attempt = require_checkout(document, os.environ)
+    if os.environ.get('GLIMMER_QUANT_NATIVE_PLAN_SHA256') != hashlib.sha256(canonical(document)).hexdigest():
+        raise ValueError('native plan differs from hosted metadata plan')
+    root = Path(os.environ['RUNNER_TEMP'])
+    work = native.owned_output(root / f'glimmer-quant-native-work-{run}-{attempt}', root)
+    out = native.owned_output(root / f'glimmer-quant-native-{run}-{attempt}', root)
+    child = out / 'rows'
+    child.mkdir()
+    quant_root, bf16_root = work / 'quant-reference', work / 'bf16-reference'
+    error_path = root / f'glimmer-quant-native-diagnostic-{run}-{attempt}' / 'unaccepted.json'
+    try:
+        bref, qref = request['bf16_reference'], request['quant_reference']
+        bf16.fetch(bref, bf16_root)
+        artifact.fetch(qref, quant_root, bf16_root, request['build'], request['mode'], source)
+        bindings = reference_binding(document, quant_root, bf16_root)
+        snapshot = oracle.stage(document['model'])
+        plan_path = out / 'plan.json'
+        plan_path.write_bytes(canonical(document))
+        plan_sha = digest(plan_path)
+        env = offline_environment()
+        toolchain = native.verified_toolchain(env, root=ROOT)
+        preparation = native.prepare_build(proof, env)
+        env.pop('MODEL_INFERENCE_CASE_FQN', None)
+        env.pop('SCENEWORKS_METAL_EXECUTION_LOCK_FD', None)
+        if backend == 'candle-cuda':
+            env['RUSTC_WRAPPER'] = ''
+            env['CANDLE_LLM_CUDA_STREAM'] = 'own'
+            env.pop('CANDLE_LLM_DEVICE', None)
+        metadata_policy = metadata_policy_payload(policy)
+        write(work / 'metadata-policy.json', metadata_policy)
+        discovery_argv = native.command(proof, True)
+        discovery = run_guarded(discovery_argv, cwd=ROOT, env=dict(env, CUDA_VISIBLE_DEVICES=''),
+                                policy=load_policy(work / 'metadata-policy.json'), stdout_path=out / 'discovery.stdout.log',
+                                stderr_path=out / 'discovery.stderr.log', event_path=work / 'discovery.events.jsonl',
+                                require_gpu_sample=False, reap_metadata_descendants=backend == 'candle-cuda')
+        discovery = asdict(discovery)
+        verify_process(discovery, metadata_policy)
+        compiled = native.verify_discovery(proof, (out / 'discovery.stdout.log').read_text(encoding='utf-8'))
+        if not set(proof['cargo_features']) <= set(compiled['features']):
+            raise ValueError('native discovered target lacks the exact requested Cargo features')
+        executable = Path(compiled['executable'])
+        slot = Path(env['CARGO_TARGET_DIR']).resolve(strict=True)
+        if not executable.is_absolute() or not executable.is_file() or not executable.resolve(strict=True).is_relative_to(slot):
+            raise ValueError('native executable outside the selected dev-host build slot')
+        executable_sha = digest(executable)
+        env.update(MODEL_INFERENCE_CASE_FQN=proof['fqn'], GLIMMER_QUANT_NATIVE_PLAN=str(plan_path),
+                   GLIMMER_QUANT_NATIVE_MODEL=str(snapshot), GLIMMER_QUANT_NATIVE_REFERENCE=str(quant_root),
+                   GLIMMER_QUANT_NATIVE_BF16_REFERENCE=str(bf16_root), GLIMMER_QUANT_NATIVE_OUTPUT=str(child),
+                   GLIMMER_QUANT_NATIVE_PLAN_SHA256=plan_sha, GLIMMER_QUANT_NATIVE_REFERENCE_SHA256=bindings['quant_reference_receipt_sha256'],
+                   GLIMMER_QUANT_NATIVE_BF16_SHA256=bindings['bf16_reference_receipt_sha256'])
+        write(work / 'policy.json', policy)
+        argv = [compiled['executable'], proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1']
+        supervision = guarded(argv, backend, load_policy(work / 'policy.json'), work, env, label='body')
+        verify_supervision(document, supervision, argv)
+        for name in ('body.stdout.log', 'body.stderr.log', 'body.events.jsonl', 'discovery.events.jsonl'):
+            shutil.copyfile(work / name, out / name)
+        text = (out / 'body.stdout.log').read_text(encoding='utf-8') + '\n' + (out / 'body.stderr.log').read_text(encoding='utf-8')
+        execution = native.verify_execution(proof, text)
+        input_assessment = assess_inputs(proof, text)
+        verify_loaded_shards(document, input_assessment, str(snapshot))
+        oracle.verify_source_bytes(snapshot, document['model'], runner_hub_cache({}).resolve())
+        if reference_binding(document, quant_root, bf16_root) != bindings or plan(request, source) != document or digest(executable) != executable_sha:
+            raise ValueError('native proof inputs, source or compiled test changed during execution')
+        result = verify_child(document, child, quant_root, bf16_root, bindings, plan_sha)
+        files = {p.relative_to(out).as_posix(): digest(p) for p in sorted(out.rglob('*')) if p.is_file()}
+        receipt = dict(schema='glimmer-quant-native-receipt-v1', accepted=True, source=document['source'], run_id=run, run_attempt=attempt,
+                       plan_sha256=plan_sha, request=request, proof=proof, policy=policy, model=document['model'],
+                       **bindings, compiled=compiled, executable_sha256=executable_sha, toolchain=toolchain,
+                       build_preparation=preparation, model_path=str(snapshot), discovery=discovery, discovery_argv=discovery_argv,
+                       body_argv=argv, supervision=supervision, execution=execution, input_assessment=input_assessment,
+                       result=result, files=files)
+        write(out / 'receipt.json', receipt)
+        verify_directory(out, document, quant_root, bf16_root, run, attempt)
+        print(json.dumps(dict(accepted=True, source=source, run_id=run, run_attempt=attempt, build=request['build'], mode=request['mode'], backend=backend)))
+    except Exception as error:
+        # A failed final replay must not leave any accepted candidate receipt.
+        (out / 'receipt.json').unlink(missing_ok=True)
+        error_path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(error, SupervisionError):
+            write_unaccepted_record(error_path, kind=SELECTION, coordinate=f'{source}/{run}/{attempt}', error=error)
+        else:
+            write(error_path, dict(accepted=False, source_sha=source, run_id=run, run_attempt=attempt, kind=SELECTION, failure=type(error).__name__))
+        for folder, names in [(work, ('body.stdout.log', 'body.stderr.log', 'body.events.jsonl')),
+                              (out, ('discovery.stdout.log', 'discovery.stderr.log'))]:
+            for name in names:
+                if (folder / name).is_file():
+                    shutil.copyfile(folder / name, error_path.parent / name)
+        raise
+
+
+def verify_directory(out, document, quant_root, bf16_root, run, attempt):
+    receipt = artifact.read_json(out / 'receipt.json')
+    expected = dict(schema='glimmer-quant-native-receipt-v1', accepted=True, source=document['source'], run_id=run, run_attempt=attempt,
+                    request=document['request'], proof=document['proof'], model=document['model'], policy=document['policy'])
+    fields = {'plan_sha256', 'quant_reference_receipt_sha256', 'bf16_reference_receipt_sha256', 'compiled',
+              'executable_sha256', 'toolchain', 'build_preparation', 'model_path', 'discovery', 'discovery_argv',
+              'body_argv', 'supervision', 'execution', 'input_assessment', 'result', 'files'}
+    if (set(receipt) != set(expected) | fields or any(receipt.get(k) != v for k, v in expected.items())
+            or receipt.get('accepted') is not True or (out / 'plan.json').read_bytes() != canonical(document)
+            or not isinstance(receipt['executable_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', receipt['executable_sha256'])
+            or receipt['toolchain']['declaration_sha256'] != document['native_files']['rust-toolchain.toml']):
+        raise ValueError('wrong native proof receipt identity')
+    if any(native.linked(p) or (p.is_file() and p.stat().st_nlink != 1)
+           or (p.is_dir() and p != out / 'rows') or not (p.is_file() or p.is_dir()) for p in out.rglob('*')):
+        raise ValueError('unsafe native proof artifact entry')
+    files = {p.relative_to(out).as_posix(): digest(p) for p in sorted(out.rglob('*')) if p.is_file() and p != out / 'receipt.json'}
+    names = {'plan.json', 'discovery.stdout.log', 'discovery.stderr.log', 'discovery.events.jsonl', 'body.stdout.log', 'body.stderr.log', 'body.events.jsonl', 'rows/native.json'}
+    names.update(f'rows/{case["name"]}.{key}.native.f32le' for case in artifact.cases() for key in artifact.matrix_shapes(case))
+    if set(files) != names or files != receipt['files'] or receipt['plan_sha256'] != files['plan.json']:
+        raise ValueError('native proof evidence digest differs')
+    proof = document['proof']
+    discovery = native.verify_discovery(proof, (out / 'discovery.stdout.log').read_text(encoding='utf-8'))
+    if (discovery != receipt['compiled'] or receipt['discovery_argv'] != native.command(proof, True)
+            or not set(proof['cargo_features']) <= set(discovery['features'])):
+        raise ValueError('native proof compiled target differs')
+    if receipt['body_argv'] != [discovery['executable'], proof['fqn'], '--exact', '--ignored', '--nocapture', '--test-threads=1']:
+        raise ValueError('native body is not the selected discovered test')
+    verify_process(receipt['discovery'], metadata_policy_payload(document['policy']))
+    verify_supervision(document, receipt['supervision'], receipt['body_argv'])
+    text = (out / 'body.stdout.log').read_text(encoding='utf-8') + '\n' + (out / 'body.stderr.log').read_text(encoding='utf-8')
+    if native.verify_execution(proof, text) != receipt['execution'] or assess_inputs(proof, text) != receipt['input_assessment']:
+        raise ValueError('native proof actual device, body or input receipts differ')
+    verify_loaded_shards(document, receipt['input_assessment'], receipt['model_path'])
+    bindings = reference_binding(document, quant_root, bf16_root)
+    if any(receipt.get(key) != val for key, val in bindings.items()):
+        raise ValueError('native proof oracle receipt changed')
+    if not artifact.equivalent(receipt['result'], verify_child(document, out / 'rows', quant_root, bf16_root, bindings, receipt['plan_sha256'])):
+        raise ValueError('native proof comparisons changed')
+    return digest(out / 'receipt.json')
+
+
+def fetch(coordinate, out, document, quant_root, bf16_root):
+    """Authenticate the selected successful Actions run and bounded archive before replay."""
+    bf16.validate_request({'selection': bf16.PROOFS['candle-cuda'], 'glimmer_reference': coordinate}, 'candle-cuda')
+    source, run, attempt, aid = (coordinate[k] for k in ('source_sha','run_id','run_attempt','artifact_id'))
+    if source != document['source']['revision']:
+        raise ValueError('native artifact source differs from its selected plan')
+    actual = bf16.api(f'runs/{run}/attempts/{attempt}')
+    meta = bf16.api(f'artifacts/{aid}')
+    if ((actual['id'], actual['run_attempt'], actual['head_sha'], actual['event'], actual['path'], actual['status'], actual['conclusion'])
+            != (run, attempt, source, 'workflow_dispatch', CALLER, 'completed', 'success')
+            or actual['head_repository']['full_name'].lower() != 'sceneworks/inference'
+            or meta['id'] != aid or meta['expired'] is not False or meta['workflow_run']['id'] != run
+            or meta['workflow_run']['head_sha'] != source or meta['name'] != f'glimmer-quant-native-{source}-{run}-{attempt}'
+            or meta['digest'] != 'sha256:' + coordinate['artifact_sha256']):
+        raise ValueError('native artifact is not from its exact successful manual run')
+    data = bf16.api(f'artifacts/{aid}/zip', archive=True)
+    if hashlib.sha256(data).hexdigest() != coordinate['artifact_sha256']:
+        raise ValueError('native Actions artifact archive digest mismatch')
+    names = {'receipt.json', 'plan.json', 'discovery.stdout.log', 'discovery.stderr.log', 'discovery.events.jsonl',
+             'body.stdout.log', 'body.stderr.log', 'body.events.jsonl', 'rows/native.json'}
+    names.update(f'rows/{case["name"]}.{key}.native.f32le' for case in artifact.cases() for key in artifact.matrix_shapes(case))
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        entries = archive.infolist()
+        if (set(archive.namelist()) != names or len(entries) != len(names)
+                or sum(entry.file_size for entry in entries) > 384 * 1024**2):
+            raise ValueError('unexpected or oversized native proof archive')
+        out.mkdir()
+        (out / 'rows').mkdir()
+        for item in entries:
+            with (out / item.filename).open('xb') as stream:
+                stream.write(archive.read(item))
+    return verify_directory(out, document, quant_root, bf16_root, run, attempt)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--request-env', required=True, choices=['MODEL_PROOF_REQUEST'])
+    parser.add_argument('--expected-sha', required=True)
+    phase = parser.add_mutually_exclusive_group(required=True)
+    phase.add_argument('--plan', action='store_true')
+    phase.add_argument('--execute', action='store_true')
+    args = parser.parse_args()
+    request = json.loads(os.environ[args.request_env])
+    require_caller(os.environ, request, args.expected_sha)
+    document = plan(request, args.expected_sha)
+    if args.plan:
+        print(json.dumps(document, allow_nan=False))
+    else:
+        execute(document)

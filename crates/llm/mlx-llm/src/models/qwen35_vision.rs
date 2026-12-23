@@ -241,7 +241,14 @@ pub(super) struct VisionBlock {
 impl VisionBlock {
     pub(super) fn glimmer(w: &Weights, layer: usize) -> Result<Self> {
         let stem = |key: &str| format!("model.vision_tower.layers.{layer}.{key}");
-        let proj = |key: &str| load_vision_projection(w, &stem(key), 64);
+        let proj = |key: &str| match &w.glimmer_plan {
+            Some(plan) => crate::primitives::weights::glimmer_projection(
+                plan,
+                w,
+                &format!("{}.weight", stem(key)),
+            ),
+            None => load_vision_projection(w, &stem(key), 64),
+        };
         Ok(Self {
             frozen_hf_bf16: true,
             n1_w: w.require(&stem("norm1.weight"))?.clone(),
@@ -300,6 +307,13 @@ impl VisionBlock {
 
     fn project(&self, projection: &Projection, x: &Array) -> Result<Array> {
         if self.glimmer {
+            // The learned additive bias is part of the FP32 accumulation.
+            // Keep Q8 words packed and round only the biased result.
+            if let Projection::Quantized(q) = projection {
+                return Ok(q
+                    .forward_upcast(&x.as_dtype(Dtype::Float32)?)?
+                    .as_dtype(Dtype::Bfloat16)?);
+            }
             projection.forward_with_dense(x, linear_addmm)
         } else {
             projection.forward(x)

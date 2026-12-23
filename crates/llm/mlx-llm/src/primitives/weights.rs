@@ -42,6 +42,7 @@ pub struct Weights {
     native_bindings: Cell<u64>,
     pub(crate) glimmer_lora: Option<Box<super::glimmer_lora::Factors>>,
     glimmer_int4: Option<core_llm::glimmer::int4::Plan>,
+    pub(crate) glimmer_plan: Option<std::sync::Arc<core_llm::glimmer::source::Plan>>,
     source_reads: mlx_layers::source::SourceReads,
     peft: Option<Box<PeftBindings>>,
     /// Keys read through [`Weights::require`] / [`Weights::get`] since the last
@@ -138,6 +139,7 @@ impl Weights {
             tensors,
             native_bindings: Cell::new(0),
             glimmer_int4: None,
+            glimmer_plan: None,
             glimmer_lora: None,
             source_reads: Default::default(),
             peft: None,
@@ -371,7 +373,18 @@ impl Weights {
         shards: &[std::path::PathBuf],
         selected: impl Fn(&str) -> bool,
     ) -> Result<Self> {
+        Self::from_selected_with_plan(shards, selected, None)
+    }
+
+    pub(crate) fn from_selected_with_plan(
+        shards: &[std::path::PathBuf],
+        selected: impl Fn(&str) -> bool,
+        glimmer: Option<&std::sync::Arc<core_llm::glimmer::source::Plan>>,
+    ) -> Result<Self> {
         core_llm::check_load_canceled().map_err(|_| Error::Canceled)?;
+        if let Some(plan) = glimmer {
+            super::glimmer_lora::check_shards(plan.base().seals(), shards)?;
+        }
         crate::load_progress::register_files(shards);
         let mut tensors = HashMap::new();
         let mut declarations = Vec::new();
@@ -398,6 +411,15 @@ impl Weights {
             crate::model_input_proof::InputRole::ModelWeights,
             shards,
         );
+        // The sealed plan owns all native planes, including signed I8
+        // vision matrices which are not generic ConvRot coefficients.
+        if let Some(plan) = glimmer {
+            super::glimmer_lora::check_shards(plan.base().seals(), shards)?;
+            return Ok(Self {
+                glimmer_plan: Some(plan.clone()),
+                ..Self::from_map(tensors)
+            });
+        }
         let source_reads = mlx_layers::source::prepare_sources_for_consumers(
             &mut tensors,
             shards,
@@ -799,6 +821,12 @@ pub(crate) fn check_cancel(cancel: Option<&CancelFlag>) -> Result<()> {
 
 impl mlx_layers::MlxWeightSource for Weights {
     fn glimmer_int4_matrix(&self, base: &str) -> Option<core_llm::glimmer::int4::Matrix> {
+        if let Some(plan) = &self.glimmer_plan {
+            return match plan.weights() {
+                core_llm::glimmer::source::Weights::Int4(p) => p.matrix(base),
+                _ => None,
+            };
+        }
         self.glimmer_int4.as_ref()?.matrix(base)
     }
 
@@ -823,6 +851,36 @@ impl mlx_layers::MlxWeightSource for Weights {
     }
     fn convrot_rotation(&self, group: usize, build: impl FnOnce() -> Array) -> Array {
         self.source_reads.rotation(group, build)
+    }
+}
+
+/// Bind only a matrix named in the exact plan. Streamed views use the
+/// same access tracker and full plan as their resident counterparts.
+pub(crate) fn glimmer_projection(
+    plan: &core_llm::glimmer::source::Plan,
+    w: &(impl mlx_layers::MlxWeightSource + ?Sized),
+    key: &str,
+) -> Result<mlx_layers::Projection> {
+    use core_llm::glimmer::source::Weights as Format;
+    use mlx_layers::{glimmer_q8, NativeProjection, Projection};
+    let base = key.strip_suffix(".weight").unwrap_or(key);
+    let invalid = || Error::Config(format!("missing native Glimmer projection {key}"));
+    match plan.weights() {
+        Format::Q8(p) => {
+            let matrix = p.matrix(base).ok_or_else(invalid)?;
+            match glimmer_q8::load(matrix, w)? {
+                glimmer_q8::Weight::Projection(proj) => Ok(proj),
+                _ => Err(invalid()),
+            }
+        }
+        Format::Int4(p) => {
+            let matrix = p.matrix(base).ok_or_else(invalid)?;
+            match Projection::native(w, key, matrix.biased())? {
+                Some(proj @ Projection::Native(NativeProjection::GlimmerInt4(_))) => Ok(proj),
+                _ => Err(invalid()),
+            }
+        }
+        _ => Err(invalid()),
     }
 }
 

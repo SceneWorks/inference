@@ -1,0 +1,262 @@
+//! Admission and binding of the two native packed Glimmer packages. A
+//! single verified plan stays with resident, streamed and vision views.
+use super::*;
+use core_llm::glimmer::source::{Component, Header, Mode, Plan};
+use mlx_layers::gen_core::weightsmeta::safetensors_path_tensor_headers;
+use std::sync::Arc;
+
+pub(crate) struct Admission {
+    pub plan: Arc<Plan>,
+    pub estimate: LoadMemoryEstimate,
+    pub layer_bytes: u64,
+    pub vision_bytes: u64,
+    pub vision_shards: Vec<PathBuf>,
+    pub adapter: Option<GlimmerLoraPlan>,
+}
+
+/// Select arithmetic before reading any shards. The same constructor
+/// handles a proof's explicit mode and the package's default.
+pub(crate) fn admit(spec: &LoadSpec, requested: Option<Mode>) -> CoreResult<Option<Admission>> {
+    let Some(raw) = read_json(spec.source_path(), "config.json").filter(g::Config::recognizes)
+    else {
+        if requested.is_some() {
+            return Err(CoreError::Unsupported("expected a Glimmer package".into()));
+        }
+        return Ok(None);
+    };
+    let (package, mode) = crate::config::glimmer_package(&raw, requested)?;
+    if spec.quantize.is_some() || spec.projector_source.is_some() {
+        return Err(CoreError::Unsupported(
+            "Glimmer requires its native package without conversion or separate projector".into(),
+        ));
+    }
+    if mode == Mode::Bf16 {
+        return Ok(None);
+    }
+    let _guard = core_llm::install_load_cancel(spec.cancel.clone());
+    core_llm::check_load_canceled()?;
+    let mut adapter = spec
+        .adapter
+        .as_ref()
+        .map(|_| GlimmerLoraPlan::validate_pair(spec, package.variant()))
+        .transpose()?;
+    let bare;
+    let base = match &adapter {
+        Some(a) => a.base(),
+        None => {
+            bare = verify_base(spec, package.variant())?;
+            &bare
+        }
+    };
+    validate_sidecars(spec)?;
+    let mut inventory = Vec::new();
+    for shard in base.shards() {
+        core_llm::check_load_canceled()?;
+        let tensors =
+            safetensors_path_tensor_headers(shard).map_err(|e| CoreError::Load(e.to_string()))?;
+        inventory.extend(tensors.into_iter().map(|t| (shard, t)));
+    }
+    let entries = inventory
+        .iter()
+        .map(|(shard, t)| Header {
+            shard,
+            name: &t.name,
+            dtype: t.dtype.as_str(),
+            shape: &t.shape,
+            bytes: t.data_bytes,
+        })
+        .collect::<Vec<_>>();
+    let plan = Plan::new(
+        base,
+        &raw,
+        core_llm::DecodeBackend::Mlx,
+        Some(mode),
+        &entries,
+        |_| {
+            Err(CoreError::Unsupported(
+                "MLX does not support ModelOpt scales".into(),
+            ))
+        },
+    )?;
+    let mut vision_shards = std::collections::BTreeSet::new();
+    let mut counts = [0usize; 3];
+    for h in &entries {
+        match h.component()? {
+            Component::Fixed => counts[0] += 1,
+            Component::Vision => {
+                counts[1] += 1;
+                vision_shards.insert(h.shard.to_owned());
+            }
+            Component::Layer(0) => counts[2] += 1,
+            Component::Layer(_) => (),
+        }
+    }
+    let tokenizer = std::fs::metadata(spec.source_path().join("tokenizer.json"))?.len();
+    let (mut required, layer_bytes, vision_bytes) =
+        crate::load_memory::packed_glimmer_bytes(spec, plan.layout(), counts, tokenizer)?;
+    if let Some(a) = &adapter {
+        required = required
+            .checked_add(a.memory.load_peak_bytes()?)
+            .ok_or_else(|| CoreError::Load("Glimmer adapter load overflow".into()))?;
+    }
+    base.ensure_unchanged()?;
+    core_llm::check_load_canceled()?;
+    let plan = Arc::new(plan);
+    if let Some(a) = &mut adapter {
+        a.packed = Some(plan.clone());
+    }
+    Ok(Some(Admission {
+        plan,
+        estimate: LoadMemoryEstimate {
+            required_bytes: required,
+            without_mtp_head_bytes: None,
+            working_room_bytes: 0,
+        },
+        layer_bytes,
+        vision_bytes,
+        vision_shards: vision_shards.into_iter().collect(),
+        adapter,
+    }))
+}
+
+/// Price the peak bounded weight tile, activation conversion and online
+/// attention intermediates in addition to the ordinary BF16 decoder.
+pub(super) fn workspace(mode: Mode, active: usize) -> Option<u64> {
+    let Mode::Int4 { activation, kv } = mode else {
+        return Some(0);
+    };
+    let rows = active as u64;
+    // Packed::tiles limits a single FP32 plane to 16 MiB. Include nibble
+    // split, scale/offset, BF16 cast, FP32 GEMM view and materialized output.
+    let weights = 8 * 16 * 1024 * 1024;
+    let dynamic = if activation == g::int4::Execution::W4A8 {
+        checked_product([rows, g::INTERMEDIATE_SIZE as u64, 4, 8])?
+    } else {
+        0
+    };
+    let attention = if kv == g::source::Kv::Int4 {
+        let tile = g::int4::KV_TILE as u64;
+        // FP32 logits, masking, exponentials, sums, decoded K/V and
+        // numerator accumulation. Packed codes are stored by the cache.
+        checked_sum([
+            checked_product([rows.min(tile), tile, g::NUM_HEADS as u64, 4, 6])?,
+            checked_product([rows, g::KV_HEADS as u64, g::HEAD_DIM as u64, 2, 4, 12])?,
+            checked_product([tile, g::NUM_HEADS as u64, g::HEAD_DIM as u64, 4, 4])?,
+        ])?
+    } else {
+        0
+    };
+    checked_sum([weights, dynamic, attention])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::glimmer_package;
+    use g::{
+        int4::Execution::{W4A16, W4A8},
+        source::Kv,
+    };
+    use serde_json::{json, Value};
+
+    #[test]
+    fn glimmer_native_package_routing_and_qualification() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../../testdata/glimmer/geometry.json"))
+                .unwrap();
+        let raw = |tier: &str| fixture["publisher"][tier]["config"].clone();
+        let mut q8 = raw("bf16");
+        assert!(can_load_value(&q8));
+        assert!(glimmer_package(&q8, Some(Mode::MlxQ8)).is_err());
+        q8["quantization"] = json!({"bits":8,"group_size":64});
+        let int4 = raw("int4");
+        let enabled = cfg!(feature = "model-inference-proof");
+        let mut spec = LoadSpec::dense("glimmer");
+        for (source, mode) in [
+            (&q8, Mode::MlxQ8),
+            (
+                &int4,
+                Mode::Int4 {
+                    activation: W4A8,
+                    kv: Kv::Int4,
+                },
+            ),
+        ] {
+            assert_eq!(can_load_value(source), enabled);
+            assert_eq!(glimmer_route(&spec, source), enabled);
+            assert_eq!(ModelConfig::from_json(source).is_ok(), enabled);
+            assert_eq!(
+                glimmer_package(source, None).ok().map(|(_, m)| m),
+                enabled.then_some(mode)
+            );
+            assert!(crate::config::glimmer_bf16(source).is_err());
+            for wrong in [
+                Mode::Bf16,
+                Mode::CandleQ8,
+                Mode::Int4 {
+                    activation: W4A8,
+                    kv: Kv::Nvfp4,
+                },
+            ] {
+                assert!(glimmer_package(source, Some(wrong)).is_err());
+            }
+            let adapted = spec.clone().with_adapter("adapter");
+            assert_eq!(glimmer_route(&adapted, source), enabled);
+            let streamed = adapted.with_layer_residency(core_llm::LayerResidency::Sequential);
+            assert_eq!(glimmer_route(&streamed, source), enabled);
+            spec.quantize = Some(core_llm::Quantize::Q4);
+            assert!(!glimmer_route(&spec, source));
+            spec.quantize = None;
+        }
+        if enabled {
+            let quant = ModelConfig::from_json(&q8).unwrap().quantization.unwrap();
+            assert_eq!((quant.bits, quant.group_size), (8, 64));
+            assert!(ModelConfig::from_json(&int4)
+                .unwrap()
+                .quantization
+                .is_none());
+        }
+        for activation in [W4A8, W4A16] {
+            for kv in [Kv::Bf16, Kv::Int4] {
+                let mode = Mode::Int4 { activation, kv };
+                assert_eq!(glimmer_package(&int4, Some(mode)).is_ok(), enabled);
+                assert!(glimmer_package(&q8, Some(mode)).is_err());
+            }
+        }
+        assert!(glimmer_package(&int4, Some(Mode::MlxQ8)).is_err());
+        assert!(!can_load_value(&raw("nvfp4")));
+        for invalid in [
+            json!({"bits":8,"storage":"ggml"}),
+            json!({"bits":8,"group_size":32}),
+            json!({"bits":4,"group_size":64}),
+        ] {
+            q8["quantization"] = invalid;
+            assert!(!can_load_value(&q8));
+            assert!(ModelConfig::from_json(&q8).is_err());
+        }
+    }
+
+    #[test]
+    fn glimmer_native_workspace_accounts_for_mode_without_dense_expansion() {
+        let cost = |activation, kv| workspace(Mode::Int4 { activation, kv }, 256).unwrap();
+        let base = cost(W4A16, Kv::Bf16);
+        assert_eq!(workspace(Mode::MlxQ8, 256), Some(0));
+        assert_eq!(
+            cost(W4A8, Kv::Bf16) - base,
+            256 * g::INTERMEDIATE_SIZE as u64 * 4 * 8
+        );
+        assert!(cost(W4A8, Kv::Int4) > cost(W4A8, Kv::Bf16));
+        assert_eq!(
+            cost(W4A8, Kv::Int4) - cost(W4A16, Kv::Int4),
+            cost(W4A8, Kv::Bf16) - base
+        );
+        assert!(workspace(
+            Mode::Int4 {
+                activation: W4A8,
+                kv: Kv::Int4
+            },
+            usize::MAX
+        )
+        .is_none());
+    }
+}

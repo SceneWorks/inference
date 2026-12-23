@@ -1,0 +1,231 @@
+"""Metadata-only and refusal tests for the independent packed-provider proof route."""
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import yaml
+
+from scripts.ci import glimmer_quant_native as ctrl
+from scripts.ci import glimmer_quant_reference_formats as formats
+from scripts.ci import glimmer_quant_reference as oracle
+from scripts.check_model_inference_policy import automatic_jobs
+from scripts.media_campaign_supervisor import canonical, load_policy, runtime_guarded_admission
+
+
+class NativeQuantTests(unittest.TestCase):
+    def setUp(self):
+        self.source = 'a' * 40
+        ref = dict(source_sha='b'*40, run_id=7, run_attempt=1, artifact_id=8, artifact_sha256='c'*64)
+        self.request = dict(selection=ctrl.SELECTION, source_sha=self.source, backend='mlx',
+                            policy='glimmer-quant-native-mlx-nax-v1', build='mlx_q8', mode='native-bf16kv',
+                            download_missing=True, quant_reference=dict(ref, run_id=9), bf16_reference=ref,
+                            layer_residency='resident', offload_policy='resident')
+        self.manifest = json.loads((ctrl.ROOT / oracle.MODEL_FILES).read_bytes())
+
+    def document(self, request=None):
+        request = self.request if request is None else request
+        row, policy = ctrl.exact_request(request, self.source)
+        model = formats.pinned_model(request['build'], self.manifest)
+        return dict(schema=ctrl.SCHEMA, source=dict(revision=self.source, tree='d'*40), request=request,
+                    proof=row, model=model, policy=policy, runner=ctrl.runner_for(request))
+
+    def test_exact_backend_mode_policy_matrix_and_refusals(self):
+        for backend, policy, builds in [
+            ('mlx', 'glimmer-quant-native-mlx-nax-v1', ['mlx_q8','int4']),
+            ('candle-cuda', 'glimmer-quant-native-gpu0-v1', ['candle_q8','int4','nvfp4']),
+            ('candle-cuda', 'glimmer-quant-native-gpu1-v1', ['candle_q8','int4','nvfp4']),
+        ]:
+            for build, modes in formats.MODES.items():
+                for mode in modes:
+                    request = dict(self.request, backend=backend, policy=policy, build=build, mode=mode)
+                    with self.subTest(backend=backend, build=build, mode=mode, policy=policy):
+                        if build in builds:
+                            ctrl.exact_request(request, self.source)
+                        else:
+                            with self.assertRaises(ValueError):
+                                ctrl.exact_request(request, self.source)
+        for changed in (dict(selection='all'),dict(backend='candle-cpu'),dict(policy='unbounded'),dict(policy=[]),
+                        dict(source_sha='main'),dict(build='bf16'),dict(mode='mixed-nvfp4kv'),dict(download_missing=1),
+                        dict(layer_residency='auto'),dict(offload_policy=False),dict(extra=True),
+                        dict(quant_reference=dict(self.request['quant_reference'], artifact_id=True)),
+                        dict(bf16_reference=dict(self.request['bf16_reference'], run_attempt=0))):
+            with self.subTest(change=changed), self.assertRaises(ValueError):
+                ctrl.exact_request(dict(self.request, **changed), self.source)
+
+    def test_staged_policy_and_explicit_cv_runner_preserve_admission(self):
+        staged = dict(self.request, layer_residency='sequential', offload_policy='sequential',
+                      policy='glimmer-quant-native-mlx-nax-cv-validation-staged-v1')
+        row, policy = ctrl.exact_request(staged, self.source)
+        self.assertEqual(row['backend'], 'mlx')
+        self.assertEqual(policy['childFootprintCapBytes'], 32*1024**3)
+        self.assertEqual(policy['hostFreeReserveBytes'], 8*1024**3)
+        self.assertEqual(policy['deadlineSeconds'], 18000)
+        self.assertIn('cv-validation', ctrl.runner_for(staged))
+        self.assertIn('real-weights', ctrl.runner_for(staged))
+        self.assertNotIn('cv-validation', ctrl.runner_for(self.request))
+        for key in ('layer_residency', 'offload_policy'):
+            with self.assertRaises(ValueError):
+                ctrl.exact_request(dict(staged, **{key:'resident'}), self.source)
+        with self.assertRaises(ValueError):
+            ctrl.exact_request(dict(staged, backend='candle-cuda', build='int4', mode='w4a8-q4kv',
+                                    policy='glimmer-quant-native-gpu1-v1', offload_policy='resident'), self.source)
+
+    def test_separate_route_and_unchanged_independent_oracle_route(self):
+        text = (ctrl.ROOT / ctrl.CALLER).read_text()
+        before = subprocess.check_output(['git','show','a4e510aa24d74e8b14cc9a9db7ab29c5624908ef:'+ctrl.CALLER], cwd=ctrl.ROOT, text=True)
+        self.assertEqual(oracle.caller_route_fragment(before), oracle.caller_route_fragment(text))
+        self.assertIn(ctrl.SELECTION, ctrl.caller_fragment(text)['profile'])
+        for modified in (text.replace('request: ${{ inputs.glimmer_quant_native_request }}','request: ${{ inputs.glimmer_quant_reference_request }}'),
+                         text.replace("github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-quant-native' &&", "github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-q8' &&"),
+                         text.replace('uses: ./.github/workflows/glimmer-quant-native.yml','uses: ./.github/workflows/model-inference-proofs.yml')):
+            with self.assertRaises(ValueError):
+                ctrl.caller_fragment(modified)
+        caller = yaml.safe_load(text)
+        workflow = yaml.safe_load((ctrl.ROOT / ctrl.WORKFLOW).read_text())
+        self.assertEqual(set(workflow[True]), {'workflow_call'})
+        self.assertLessEqual(len(caller[True]['workflow_dispatch']['inputs']),25)
+        selected = automatic_jobs(caller, 'workflow_dispatch', {'inputs.profile': {ctrl.SELECTION}})
+        self.assertEqual({job for job, runs in selected.items() if runs}, {'validate-selection',ctrl.SELECTION})
+        for event in ('push','pull_request','schedule'):
+            self.assertFalse(automatic_jobs(caller,event).get(ctrl.SELECTION,True))
+        self.assertNotIn('concurrency',workflow)
+        self.assertEqual(workflow['jobs']['native']['runs-on'],'${{ fromJSON(needs.plan.outputs.runner) }}')
+        self.assertTrue(all(job['if']=="github.event_name == 'workflow_dispatch'" for job in workflow['jobs'].values()))
+        generic = json.loads((ctrl.ROOT / 'scripts/ci/model-inference-proofs.json').read_text())
+        registered = {row['fqn'] for row in ctrl.registry()}
+        self.assertFalse(registered.intersection(row['fqn'] for row in generic))
+
+    def test_plan_binds_exact_source_and_artifact_without_model_imports_or_staging(self):
+        source = dict(revision=self.source, tree='d'*40)
+        model = formats.pinned_model(self.request['build'], self.manifest)
+        with mock.patch.object(ctrl.native,'repository_identity',return_value=source), \
+                mock.patch.object(ctrl,'verify_reference_ancestry') as ancestry, \
+                mock.patch.object(ctrl.oracle,'closure',return_value=({'receipt':'f'*64},model)), \
+                mock.patch.object(ctrl.oracle,'stage') as stage:
+            # Isolated controller branch intentionally gets backend test functions only when merged.
+            result = ctrl.plan(self.request,self.source)
+            ancestry.assert_called_once_with(self.request,self.source)
+            stage.assert_not_called()
+            self.assertEqual(result['model'],model)
+            self.assertEqual(result['policy'],ctrl.MLX_POLICY)
+        for name in ('torch','numpy','safetensors','mlx'):
+            self.assertNotIn(name,sys.modules)
+
+    def runtime(self, doc):
+        request, model = doc['request'], doc['model']
+        result = dict(build=request['build'], mode=request['mode'], repo=model['repo'], revision=model['revision'],
+                      config_sha256=model['sha256']['config.json'], device=doc['proof']['expected_devices'][0],
+                      local_kv='bf16', global_kv='bf16', activation=request['mode'].split('-')[0],
+                      layer_residency=request['layer_residency'],offload_policy=request['offload_policy'])
+        if request['backend']=='mlx':
+            result.update(load_required_bytes=20*1024**3,working_room_bytes=1*1024**3,peak_allocated_bytes=28*1024**3)
+        else:
+            result.update(host_required_bytes=8*1024**3,device_required_bytes=24*1024**3,
+                          cuda_ordinal=0,cuda_visibility=doc['policy']['cudaDeviceUuid'])
+        return result
+
+    def generation(self):
+        return dict(case='short',text='OK',token_ids=[4,5],finish_reason='stop',done_events=1,
+                    prompt_tokens=32,generated_tokens=2,target_forwards=2,
+                    long_prompt_tokens=17161,long_generated_tokens=16,long_text='Complete reply',long_finish_reason='stop')
+
+    def test_runtime_mutations_and_wrong_generation_refused(self):
+        document=self.document()
+        runtime, generation=self.runtime(document),self.generation()
+        ctrl.verify_runtime(document,runtime,generation)
+        for change in (dict(global_kv='q4'),dict(activation='w4a8'),dict(build='bf16'),dict(revision='x'),dict(offload_policy='sequential'),
+                       dict(device='mlx-cpu'),dict(load_required_bytes=0),dict(peak_allocated_bytes=97*1024**3),dict(working_room_bytes=80*1024**3)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ctrl.verify_runtime(document,dict(runtime,**change),generation)
+        for change in (dict(text=''),dict(case='image'),dict(done_events=True),dict(token_ids=[202048]),dict(token_ids=[]),
+                       dict(finish_reason='cancelled'),dict(generated_tokens=1),dict(target_forwards=0),
+                       dict(long_prompt_tokens=17160),dict(long_generated_tokens=0),dict(long_text=' '),
+                       dict(long_finish_reason='length')):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ctrl.verify_runtime(document,runtime,dict(generation,**change))
+
+    def test_native_child_rechecks_all_blobs_inputs_and_fidelity(self):
+        doc=self.document()
+        bindings=dict(quant_reference_receipt_sha256='1'*64,bf16_reference_receipt_sha256='2'*64)
+        plan_sha='3'*64
+        case=dict(name='small',input_ids=[8],position_ids=[0,1],forced_ids=[9],media=[])
+        blob=b'\x00'*8
+        shape=[1,2]
+        name='small.logits.native.f32le'
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(ctrl.artifact,'cases',return_value=[case]), \
+                mock.patch.object(ctrl.artifact,'matrix_shapes',return_value={'logits':shape}), \
+                mock.patch.object(ctrl.artifact,'verify_native_rows',return_value={'bf16_fidelity':{'max_relative_abs':0}}) as compare, \
+                mock.patch.object(ctrl.artifact,'fidelity_decision',return_value={'passed':True}) as fidelity:
+            out=Path(directory)
+            (out/name).write_bytes(blob)
+            value=dict(schema='glimmer-quant-native-child-v1',source=doc['source'],request=doc['request'],model=doc['model'],proof=doc['proof'],
+                       **bindings,plan_sha256=plan_sha,inputs={'small':dict(input_ids=[8],position_ids=[0,1],media_ranges=[])},
+                       rows={name:dict(shape=shape,sha256=hashlib.sha256(blob).hexdigest())},runtime=self.runtime(doc),generation=self.generation())
+            def verify(row):
+                (out/'native.json').write_bytes(canonical(row))
+                return ctrl.verify_child(doc,out,out,out,bindings,plan_sha)
+            self.assertTrue(verify(value)['bf16_fidelity_decision']['passed'])
+            compare.assert_called_once_with(out/name,out,case,'logits',shape,out)
+            for change in (dict(plan_sha256='0'*64),dict(inputs={}),dict(rows={name:dict(shape=[2,1],sha256=hashlib.sha256(blob).hexdigest())}),
+                           dict(request=dict(value['request'],mode='mixed-bf16kv')),dict(quant_reference_receipt_sha256='f'*64)):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    verify(dict(value,**change))
+            fidelity.return_value={'passed':False}
+            with self.assertRaisesRegex(ValueError,'native Q8 fidelity'):
+                verify(value)
+            fidelity.return_value={'passed':True}
+            (out/'foreign').write_bytes(b'bad')
+            with self.assertRaises(ValueError):
+                verify(value)
+
+    def test_supervision_and_cross_gpu_receipts_refused(self):
+        doc=self.document(dict(self.request,backend='candle-cuda',policy='glimmer-quant-native-gpu1-v1',build='int4',mode='w4a16-bf16kv'))
+        policy=doc['policy']; uuid=policy['cudaDeviceUuid']
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'policy.json'; path.write_bytes(canonical(policy))
+            admission=runtime_guarded_admission(load_policy(path))
+        admission.update(hostAvailableBytes=policy['childFootprintCapBytes']+policy['hostFreeReserveBytes'],
+                         gpuAvailableBytes=policy['childGpuCapBytes']+policy['gpuFreeReserveBytes'],originalClaimDeadlineMonotonic=42.)
+        owned=dict(scope='supervisor-owned-windows-job',root_pid=12,root_returncode=0,waited_returncode=0,job_member_pids=[],owned_pids=[])
+        process=dict(pid=12,returncode=0,peak_host_bytes=20*1024**3,peak_gpu_bytes=None,host_free_at_launch=admission['hostAvailableBytes'],
+                     gpu_free_at_launch=admission['gpuAvailableBytes'],elapsed_seconds=10.,admission=admission,owned_completion=owned,samples=[
+                         dict(phase='process-sample',peak_bytes=20*1024**3),dict(phase='cuda-global-used-upper-bound-sample',cudaDeviceUuid=uuid,gpuFreeBytes=10*1024**3,childGlobalUsedGrowthBytes=10*1024**3)])
+        claim=dict(activity_profile='non-isolated-correctness-headroom',device_uuid=uuid,physical_index=1,lease_released=True,
+                   post_execution_verified=True,owned_execution_completion=owned,claim_deadline_monotonic=42.)
+        supervision=dict(process=process,device_claim=claim)
+        ctrl.verify_supervision(doc,supervision,['fixture'])
+        for change in (dict(device_uuid=oracle.GPU0), dict(physical_index=0),dict(lease_released=False),dict(post_execution_verified=False)):
+            with self.assertRaises(ValueError):
+                ctrl.verify_supervision(doc,dict(supervision,device_claim=dict(claim,**change)),['fixture'])
+        for change in (dict(returncode=1),dict(peak_host_bytes=policy['childFootprintCapBytes']+1),dict(elapsed_seconds=7201),dict(samples=[])):
+            with self.assertRaises(ValueError):
+                ctrl.verify_supervision(doc,dict(supervision,process=dict(process,**change)),['fixture'])
+        other=deepcopy(supervision); other['process']['samples'][1]['cudaDeviceUuid']=oracle.GPU0
+        with self.assertRaises(ValueError):
+            ctrl.verify_supervision(doc,other,['fixture'])
+
+    def test_native_loaded_shards_are_exact_not_just_reader_count(self):
+        document=self.document()
+        snapshot='/models/selected' # fixture lexical identity only
+        def item(name):
+            display=snapshot+'/'+name
+            return dict(absolute_lexical_path={'display':display,'os_encoded_hex':display.encode().hex()})
+        items=[item(name) for name in document['model']['sha256'] if name.endswith('.safetensors')]
+        assessment=dict(actual_inputs=[dict(role='model-weights',items=items),dict(role='tokenizer',items=[item('tokenizer.json')]),
+                                       dict(role='artifact-input',items=[item('config.json')])])
+        ctrl.verify_loaded_shards(document,assessment,snapshot)
+        with self.assertRaises(ValueError):
+            ctrl.verify_loaded_shards(document,assessment,'/models/foreign')
+        assessment['actual_inputs'][0]['items'].pop()
+        with self.assertRaises(ValueError):
+            ctrl.verify_loaded_shards(document,assessment,snapshot)
+
+
+if __name__ == '__main__':
+    unittest.main()

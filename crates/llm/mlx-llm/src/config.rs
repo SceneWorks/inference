@@ -136,6 +136,26 @@ pub(crate) fn reject_generic_glimmer(config: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Packed arithmetic is available to dedicated native qualification only.
+/// Ordinary builds stay on the qualified set even for an exact descriptor.
+pub(crate) fn glimmer_package(
+    raw: &Value,
+    requested: Option<core_llm::glimmer::source::Mode>,
+) -> core_llm::Result<(
+    core_llm::glimmer::source::Package,
+    core_llm::glimmer::source::Mode,
+)> {
+    use core_llm::glimmer::source::{Mode, Package};
+    let package = Package::parse(raw)?;
+    let mode = package.select(core_llm::DecodeBackend::Mlx, requested)?;
+    if mode != Mode::Bf16 && !cfg!(feature = "model-inference-proof") {
+        return Err(core_llm::Error::Unsupported(format!(
+            "Glimmer {mode:?} requires MLX native qualification"
+        )));
+    }
+    Ok((package, mode))
+}
+
 pub(crate) fn glimmer_bf16(config: &Value) -> Result<core_llm::glimmer::Config> {
     let desc =
         core_llm::glimmer::Config::parse(config).map_err(|e| Error::Config(e.to_string()))?;
@@ -150,7 +170,7 @@ impl ModelConfig {
     pub fn from_json(top: &Value) -> Result<Self> {
         let architecture = Architecture::from_config(top)?;
         if architecture == Architecture::Glimmer {
-            glimmer_bf16(top)?;
+            glimmer_package(top, None).map_err(|e| Error::Unsupported(e.to_string()))?;
         }
         // The hybrid Qwen3.6 decoder has its own config/weights path in the provider. Do not
         // mis-parse its VLM-wrapped config as a generic full-attention decoder here.
