@@ -95,16 +95,31 @@ pub(crate) mod glimmer_rope_diagnostic;
 
 pub(crate) mod glimmer_training_attention;
 
-/// Native Glimmer BF16 activations use the contiguous full-teacher reduction
-/// order across weight formats, caches and tiling. Explicit FP32/FP16 compute,
-/// tiny 96/16 rows and the differentiable trainer keep their original paths.
-fn glimmer_vector_rms(width: usize, dtype: Dtype, training: bool) -> bool {
+/// The dense BF16 model uses MLX's native FP32 RMS reduction. For packed
+/// projections, match the full-row reduction order of the independent
+/// decoder before applying the stored codes and scales. W4A8 further
+/// quantizes normalized projection inputs into dynamic activation codes.
+/// Both paths apply any learned scale in FP32 before narrowing.
+fn glimmer_vector_rms(
+    mode: Option<glimmer::source::Mode>,
+    width: usize,
+    dtype: Dtype,
+    training: bool,
+) -> bool {
+    use glimmer::source::Mode;
     !training
+        && matches!(mode, Some(Mode::Int4 { .. } | Mode::MlxQ8))
         && dtype == Dtype::Bfloat16
         && matches!(width, glimmer::HIDDEN_SIZE | glimmer::HEAD_DIM)
 }
 
-fn glimmer_text_rms(x: &Array, weight: Option<&Array>, eps: f32, training: bool) -> Result<Array> {
+fn glimmer_text_rms(
+    x: &Array,
+    weight: Option<&Array>,
+    eps: f32,
+    mode: Option<glimmer::source::Mode>,
+    training: bool,
+) -> Result<Array> {
     #[cfg(all(test, feature = "model-inference-proof"))]
     if training {
         if let Some(y) =
@@ -114,7 +129,7 @@ fn glimmer_text_rms(x: &Array, weight: Option<&Array>, eps: f32, training: bool)
         }
     }
     let width = x.shape().last().copied().unwrap_or_default() as usize;
-    if glimmer_vector_rms(width, x.dtype(), training) {
+    if glimmer_vector_rms(mode, width, x.dtype(), training) {
         return crate::primitives::nn::rms_norm_vector(x, weight, eps);
     }
     match weight {
@@ -1842,7 +1857,15 @@ impl CausalLm {
     pub fn embed(&self, input_ids: &Array) -> Result<Array> {
         let e = self.embed_raw(input_ids)?;
         if self.cfg.architecture == Architecture::Glimmer {
-            let y = glimmer_text_rms(&e, None, self.cfg.rms_norm_eps, false)?;
+            let y = glimmer_text_rms(
+                &e,
+                None,
+                self.cfg.rms_norm_eps,
+                self.glimmer_plan
+                    .as_deref()
+                    .map(glimmer::source::Plan::mode),
+                false,
+            )?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             let y = observe_rms(RmsSite::Embed, &e, None, self.cfg.rms_norm_eps, y)?;
             return Ok(y);
@@ -4528,11 +4551,17 @@ impl LlamaLayer {
     /// Glimmer stores the four (1 + weight) scales in FP32. Round only
     /// after the multiply so the residual stream remains BF16.
     fn block_norm(&self, x: &Array, weight: &Array, eps: f32) -> Result<Array> {
-        let training = match &self.attn {
-            Attention::Gqa(a) if a.glimmer_gate.is_some() => a.glimmer_training,
+        let attention = match &self.attn {
+            Attention::Gqa(a) if a.glimmer_gate.is_some() => a,
             _ => return rms_norm(x, weight, eps),
         };
-        let y = glimmer_text_rms(x, Some(weight), eps, training)?;
+        let y = glimmer_text_rms(
+            x,
+            Some(weight),
+            eps,
+            attention.glimmer_mode,
+            attention.glimmer_training,
+        )?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         glimmer_components::norm(x, weight, eps, &y);
         #[cfg(all(test, feature = "model-inference-proof"))]
@@ -4734,6 +4763,8 @@ struct LlamaAttention {
     qkv: QkvWeights,
     /// Muse gates the attended channels with the normalized block input.
     glimmer_gate: Option<Box<Projection>>,
+    // Copied from the same sealed plan as the embedding, including staged layers.
+    glimmer_mode: Option<glimmer::source::Mode>,
     glimmer_training: bool,
     o: Projection,
     q_norm: Option<Array>,
@@ -4799,7 +4830,7 @@ impl LlamaAttention {
             q = rms_norm(&q, qn, self.eps)?;
         }
         if self.glimmer_gate.is_some() {
-            let y = glimmer_text_rms(&q, None, self.eps, self.glimmer_training)?;
+            let y = glimmer_text_rms(&q, None, self.eps, self.glimmer_mode, self.glimmer_training)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             let y = observe_rms(RmsSite::Query, &q, None, self.eps, y)?;
             q = y;
@@ -4851,7 +4882,7 @@ impl LlamaAttention {
         }
 
         if self.glimmer_gate.is_some() {
-            let y = glimmer_text_rms(&k, None, self.eps, self.glimmer_training)?;
+            let y = glimmer_text_rms(&k, None, self.eps, self.glimmer_mode, self.glimmer_training)?;
             #[cfg(all(test, feature = "model-inference-proof"))]
             let y = observe_rms(RmsSite::Key, &k, None, self.eps, y)?;
             k = y;
@@ -5889,6 +5920,7 @@ impl LayerPlan {
             Attention::Gqa(LlamaAttention {
                 qkv,
                 glimmer_gate: None,
+                glimmer_mode: None,
                 glimmer_training: false,
                 o,
                 q_norm: None,
@@ -5959,6 +5991,10 @@ impl LayerPlan {
                     .then(|| proj_b(lp("self_attn.gate_proj.weight"), Some(cfg.hidden_size)))
                     .transpose()?
                     .map(Box::new),
+                glimmer_mode: self
+                    .glimmer_plan
+                    .as_deref()
+                    .map(glimmer::source::Plan::mode),
                 glimmer_training,
                 o: proj_b(lp("self_attn.o_proj.weight"), Some(qd))?,
                 q_norm,
@@ -6195,16 +6231,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glimmer_vector_rms_keeps_tiny_and_training_paths() {
+    fn glimmer_vector_rms_follows_the_packed_source() {
+        use glimmer::{
+            int4::Execution,
+            source::{Kv, Mode},
+        };
         for width in [glimmer::HEAD_DIM, glimmer::HIDDEN_SIZE] {
-            assert!(glimmer_vector_rms(width, Dtype::Bfloat16, false));
-            assert!(!glimmer_vector_rms(width, Dtype::Bfloat16, true));
+            for mode in [
+                None,
+                Some(Mode::Bf16),
+                Some(Mode::CandleQ8W8A16),
+                Some(Mode::Nvfp4 { kv: Kv::Bf16 }),
+            ] {
+                assert!(!glimmer_vector_rms(mode, width, Dtype::Bfloat16, false));
+            }
+            assert!(glimmer_vector_rms(
+                Some(Mode::MlxQ8),
+                width,
+                Dtype::Bfloat16,
+                false
+            ));
+            for activation in [Execution::W4A8, Execution::W4A16] {
+                for kv in [Kv::Int4, Kv::Bf16] {
+                    assert!(glimmer_vector_rms(
+                        Some(Mode::Int4 { activation, kv }),
+                        width,
+                        Dtype::Bfloat16,
+                        false
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glimmer_vector_rms_keeps_tiny_and_training_paths() {
+        let mode = Some(glimmer::source::Mode::MlxQ8);
+        for width in [glimmer::HEAD_DIM, glimmer::HIDDEN_SIZE] {
+            assert!(!glimmer_vector_rms(mode, width, Dtype::Bfloat16, true));
             for dtype in [Dtype::Float16, Dtype::Float32] {
-                assert!(!glimmer_vector_rms(width, dtype, false));
+                assert!(!glimmer_vector_rms(mode, width, dtype, false));
             }
         }
         for width in [16, 96] {
-            assert!(!glimmer_vector_rms(width, Dtype::Bfloat16, false));
+            assert!(!glimmer_vector_rms(mode, width, Dtype::Bfloat16, false));
         }
     }
 
