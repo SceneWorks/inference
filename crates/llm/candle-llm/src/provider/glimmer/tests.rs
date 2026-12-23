@@ -330,6 +330,7 @@ fn verify_rows(
     if crate::models::llama::glimmer_components::record_w4a16(&observed, TAPS, &tapped)
         || workspace::record(case, &observed, TAPS, &tapped)
         || softmax::record(case, &observed, TAPS, &tapped)
+        || crate::glimmer_witness::w8_adapter::record(&case.name, &observed, TAPS, &tapped)
     {
         return;
     }

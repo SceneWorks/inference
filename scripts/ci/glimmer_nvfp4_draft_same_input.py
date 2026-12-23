@@ -237,29 +237,29 @@ def verify_teacher(document,child,teacher):
             raise ValueError('same-input result digest or metric summary changed')
 
 
-def validate_teacher_command(document,argv,run,attempt,paths):
+def validate_teacher_command(document,argv,run,attempt,paths,*,kind='draft',script_name=SCRIPT):
     if not isinstance(argv,list) or len(argv)!=8 or argv[1:3]!=['-I','-B']:
         raise ValueError('wrong exact teacher invocation')
     executable,script,plan,draft_path,output,report=(PureWindowsPath(argv[i]) for i in (0,3,4,5,6,7))
     root=plan.parent.parent
-    work=root/f'glimmer-draft-native-work-{run}-{attempt}'
+    work=root/f'glimmer-{kind}-native-work-{run}-{attempt}'
     if (not all(path.is_absolute() for path in (executable,script,plan,draft_path,output,report))
-            or executable!=root/f'glimmer-draft-teacher-{run}-{attempt}'/'Scripts/python.exe'
-            or plan!=root/f'glimmer-draft-native-{run}-{attempt}'/'plan.json' or output!=work/'rows'
-            or report!=work/'teacher.json' or draft_path!=PureWindowsPath(paths['draft'])
-            or script.name!=PureWindowsPath(SCRIPT).name or script.parent.name!='ci' or script.parent.parent.name!='scripts'
-            or script.parent.parent.parent.name!=f'glimmer-draft-native-src-{run}-{attempt}'):
+            or executable!=root/f'glimmer-{kind}-teacher-{run}-{attempt}'/'Scripts/python.exe'
+            or plan!=root/f'glimmer-{kind}-native-{run}-{attempt}'/'plan.json' or output!=work/'rows'
+            or report!=work/'teacher.json' or draft_path!=PureWindowsPath(paths[kind])
+            or script.name!=PureWindowsPath(script_name).name or script.parent.name!='ci' or script.parent.parent.name!='scripts'
+            or script.parent.parent.parent.name!=f'glimmer-{kind}-native-src-{run}-{attempt}'):
         raise ValueError('teacher invocation escaped exact owned work or sealed source')
 
 
-def run_teacher(out,work,child_path,document,child,run,attempt,paths,diagnostics):
+def guarded_teacher(out,work,child_path,document,run,attempt,paths,diagnostics,*,kind,script_name,marker_text):
     from scripts.ci import glimmer_native as g
-    root=work.parent;python=root/f'glimmer-draft-teacher-{run}-{attempt}'/'Scripts/python.exe'
+    root=work.parent;python=root/f'glimmer-{kind}-teacher-{run}-{attempt}'/'Scripts/python.exe'
     native.unlinked_path(python,root)
     if native.linked(python) or not python.is_file() or (work/'teacher.json').exists():
         raise ValueError('missing hash-locked teacher environment or stale output')
-    argv=[str(python),'-I','-B',str(g.ROOT/SCRIPT),str(out/'plan.json'),paths['draft'],str(child_path),str(work/'teacher.json')]
-    validate_teacher_command(document,argv,run,attempt,paths)
+    argv=[str(python),'-I','-B',str(g.ROOT/script_name),str(out/'plan.json'),paths[kind],str(child_path),str(work/'teacher.json')]
+    validate_teacher_command(document,argv,run,attempt,paths,kind=kind,script_name=script_name)
     env=offline_environment()
     for name in ('HF_TOKEN_PATH','HF_HOME','HF_MODULES_CACHE','HF_HUB_CACHE','PYTORCH_NO_CUDA_MEMORY_CACHING','PYTORCH_CUDA_ALLOC_CONF','TORCH_ALLOW_TF32_CUBLAS_OVERRIDE'):
         env.pop(name,None)
@@ -275,13 +275,19 @@ def run_teacher(out,work,child_path,document,child,run,attempt,paths,diagnostics
     if native.linked(report) or not report.is_file() or report.stat().st_nlink!=1 or report.stat().st_size>4*1024**2:
         raise ValueError('invalid same-input teacher metadata')
     marker=(work/'teacher.stdout.log').read_bytes()
-    if marker not in (b'Glimmer NVFP4 DFlash2 same-input teacher completed\n',b'Glimmer NVFP4 DFlash2 same-input teacher completed\r\n'):
+    if marker not in (marker_text+b'\n',marker_text+b'\r\n'):
         raise ValueError('wrong exact teacher completion marker')
-    value=raw.read_json(report)
+    return dict(argv=argv,supervision=supervision,report=raw.read_json(report),completion_sha256=hashlib.sha256(marker).hexdigest())
+
+
+def run_teacher(out,work,child_path,document,child,run,attempt,paths,diagnostics):
+    teacher=guarded_teacher(out,work,child_path,document,run,attempt,paths,diagnostics,kind='draft',
+                            script_name=SCRIPT,marker_text=b'Glimmer NVFP4 DFlash2 same-input teacher completed')
+    value=teacher['report']
     verify_teacher(document,child,value)
     if value['native_child_sha256']!=digest(child_path/'native.json'):
         raise ValueError('teacher read another native child')
-    return dict(argv=argv,supervision=supervision,report=value,completion_sha256=hashlib.sha256(marker).hexdigest())
+    return teacher
 
 
 def evidence(out,document,roots,bindings,plan_sha,stock,teacher,prior,run,attempt,paths):

@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       runner: ${{ steps.plan.outputs.runner }}
+      w8_window: ${{ steps.plan.outputs.w8_window }}
       softmax: ${{ steps.plan.outputs.softmax }}
       sha256: ${{ steps.plan.outputs.sha256 }}
       image: ${{ steps.plan.outputs.image }}
@@ -54,6 +55,7 @@ jobs:
           canonical = (json.dumps(plan, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               print('image=' + str(plan['request']['policy'] == 'glimmer-adapter-native-mlx-nax-cv-validation-image-v1').lower(), file=output)
+              print('w8_window=' + str('w8a16_adapter_window' in plan).lower(), file=output)
               print('softmax=' + str('scripts/ci/glimmer_softmax_components.py' in plan['native_files']).lower(), file=output)
               print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
               print('sha256=' + hashlib.sha256(canonical).hexdigest(), file=output)
@@ -141,6 +143,14 @@ jobs:
           uv venv --no-config --python "$REVIEWED_PYTHON" "$VENV"
           uv pip install --no-config --only-binary=:all: --require-hashes --python "$VENV/bin/python" -r .github/requirements/real-weights-huggingface-hub-macos-arm64-py312.txt
           "$VENV/bin/python" -I scripts/ci/glimmer_adapter_native.py --execute --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA"
+      - name: Prepare hash-locked same-input Torch teacher
+        if: runner.os == 'Windows' && needs.plan.outputs.w8_window == 'true'
+        working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
+        shell: cmd
+        run: |
+          set "TEACHER=%RUNNER_TEMP%\glimmer-adapter-teacher-%GITHUB_RUN_ID%-%GITHUB_RUN_ATTEMPT%"
+          uv venv --no-config --python "%REVIEWED_PYTHON%" "%TEACHER%" || exit /b 1
+          uv pip install --no-config --index https://download.pytorch.org/whl/cu130 --index-strategy unsafe-first-match --only-binary=:all: --require-hashes --python "%TEACHER%\Scripts\python.exe" -r .github/requirements/real-weights-sensenova-loop-reference-windows-x64-py312.txt || exit /b 1
       - name: Execute exact Candle CUDA proof with independent oracle
         if: runner.os == 'Windows'
         working-directory: ${{ env.GLIMMER_NATIVE_CWD }}
@@ -175,8 +185,17 @@ jobs:
             ${{ runner.temp }}/glimmer-adapter-native-${{ github.run_id }}-${{ github.run_attempt }}/plan.json
             ${{ runner.temp }}/glimmer-adapter-native-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic.json
           if-no-files-found: error
+      - name: Publish only bounded W8A16 PEFT measurements
+        if: success() && needs.plan.outputs.w8_window == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: glimmer-w8a16-adapter-window-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/glimmer-adapter-native-${{ github.run_id }}-${{ github.run_attempt }}/plan.json
+            ${{ runner.temp }}/glimmer-adapter-native-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic.json
+          if-no-files-found: error
       - name: Publish sealed complete native proof
-        if: success() && needs.plan.outputs.image == 'false' && needs.plan.outputs.softmax == 'false'
+        if: success() && needs.plan.outputs.image == 'false' && needs.plan.outputs.softmax == 'false' && needs.plan.outputs.w8_window == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-adapter-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}

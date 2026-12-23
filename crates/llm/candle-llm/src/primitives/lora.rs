@@ -94,6 +94,15 @@ impl<const N: usize> LinearAdapters<N> {
                 )?;
                 #[cfg(test)]
                 crate::glimmer_witness::adapter(target, x, &y, &_residual, &result);
+                #[cfg(all(test, feature = "model-inference-proof"))]
+                let result = crate::glimmer_witness::w8_adapter::observe(
+                    target,
+                    x,
+                    &y,
+                    (&f.a, &f.b, f.scale),
+                    result,
+                    &_residual,
+                );
                 Ok(result)
             }
             None => Ok(y),
