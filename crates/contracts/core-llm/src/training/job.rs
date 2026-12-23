@@ -65,6 +65,19 @@ impl TrainingBaseSpec {
         }
     }
 
+    /// Exact Glimmer 1.5 BF16 source, also used by the serving verifier.
+    pub fn official_glimmer() -> Self {
+        let tier = crate::glimmer::Tier::Bf16;
+        Self {
+            family: TrainingBaseFamily::Glimmer,
+            repo_id: tier.repository().into(),
+            revision: tier.revision().into(),
+            config_sha256: super::sha256_bytes_hex(include_bytes!("../glimmer/config.json")),
+            build_dtype: "bf16".into(),
+            proof_base: false,
+        }
+    }
+
     /// Validate base dtype (`bf16` only), non-empty identifiers, SHA-256 format, and official
     /// Qwen4 / Qwen3.8 pins when `proof_base == false`.
     pub fn validate(&self) -> Result<(), TrainingContractError> {
@@ -80,8 +93,11 @@ impl TrainingBaseSpec {
         let rev = require_non_empty("base.revision", &self.revision)?;
         let cfg_sha = normalize_sha256_hex("base.config_sha256", &self.config_sha256)?;
 
-        if !self.proof_base {
+        if !self.proof_base || self.family == TrainingBaseFamily::Glimmer {
             let (expected_repo, expected_rev, expected_cfg) = match self.family {
+                TrainingBaseFamily::Glimmer => {
+                    return self.check_compatible(&Self::official_glimmer())
+                }
                 TrainingBaseFamily::Qwen4Moe => (
                     QWEN4_OFFICIAL_BASE_REPO,
                     QWEN4_OFFICIAL_BASE_REVISION,
@@ -137,6 +153,11 @@ impl TrainingBaseSpec {
             });
         }
         match self.family {
+            TrainingBaseFamily::Glimmer => {
+                return Err(TrainingContractError::InvalidBaseSpec {
+                    reason: "Glimmer requires a verified BF16 base, not Qwen geometry".into(),
+                })
+            }
             TrainingBaseFamily::Qwen4Moe => {
                 if geometry.num_experts == 0 || geometry.model_type != "qwen4_moe_text" {
                     return Err(TrainingContractError::ConflictingBaseIdentity {
@@ -290,6 +311,11 @@ impl LoraTrainingSpec {
         }
 
         match family {
+            TrainingBaseFamily::Glimmer => {
+                return Err(TrainingContractError::InvalidLoraSpec {
+                    reason: "Glimmer requires Glimmer target resolution".into(),
+                })
+            }
             TrainingBaseFamily::Qwen38Dense => {
                 if let Some(first) = self.target_parameters.first() {
                     return Err(TrainingContractError::UnsupportedLoraTarget {
@@ -551,6 +577,11 @@ fn validate_module_target_name(
         });
     }
     match family {
+        TrainingBaseFamily::Glimmer => {
+            return Err(TrainingContractError::InvalidLoraSpec {
+                reason: "Glimmer targets cannot use the Qwen module validator".into(),
+            })
+        }
         TrainingBaseFamily::Qwen38Dense => {
             if QwenLoraProjection::from_target_name(name).is_none() {
                 return Err(TrainingContractError::UnsupportedLoraTarget {
@@ -770,6 +801,14 @@ impl NativeTrainingJobSpec {
         self.base.validate()?;
         self.lora.validate(self.base.family)?;
         self.template.validate()?;
+        if self.base.family == TrainingBaseFamily::Glimmer {
+            self.template.glimmer_date()?;
+            if self.max_seq_len > crate::glimmer::MAX_POSITION_EMBEDDINGS {
+                return Err(TrainingContractError::InvalidJobSpec {
+                    reason: "max_seq_len exceeds Glimmer position limit".into(),
+                });
+            }
+        }
         normalize_sha256_hex("dataset_digest", &self.dataset_digest)?;
         if self.interchange_schema_version != ROLLOUT_INTERCHANGE_SCHEMA_VERSION {
             return Err(TrainingContractError::SchemaVersionMismatch {
