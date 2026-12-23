@@ -673,6 +673,20 @@ impl QTensor {
         self.shape.rank()
     }
 
+    /// Keep the native Q8_1 activation contract even if another caller
+    /// changes the process-wide DMMV preference after this tensor loads.
+    #[cfg(feature = "cuda")]
+    pub fn require_native_q8_1(mut self) -> Result<Self> {
+        match &mut self.storage {
+            QStorage::Cuda(s) if s.dtype() == GgmlDType::Q8_0 => {
+                cuda::require_native_q8_1()?;
+                s.require_q8_1 = true;
+                Ok(self)
+            }
+            _ => crate::bail!("native Q8_1 requires CUDA Q8_0 weights"),
+        }
+    }
+
     /// Rows `first..first + rows` of a matrix (SceneWorks delta, see VENDORED.md). On CUDA they stay
     /// where they are and keep this tensor's allocation alive; elsewhere they are copied.
     pub fn narrow_rows(&self, first: usize, rows: usize) -> Result<Self> {

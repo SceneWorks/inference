@@ -184,12 +184,40 @@ fn glimmer_strict_headers_and_sequential_staging_use_the_same_tensor_set() {
     assert!(validate_snapshot(&config, dir, true, false).is_err());
 }
 
+#[path = "../../../../test-support/glimmer_quant_native.rs"]
+mod quant_native;
 #[path = "../../../../test-support/glimmer_reference.rs"]
 mod reference;
 use crate::models::glimmer_vision::Vision;
 use reference::{Case, Reference};
 
 fn verify_forward(case: &Case, model: &CausalLm, vision: &Vision, p: &g::Prompt<'_>) {
+    verify_rows(case, model, vision, p, None)
+}
+
+fn verify_rows(
+    case: &Case,
+    model: &CausalLm,
+    vision: &Vision,
+    p: &g::Prompt<'_>,
+    proof: Option<&quant_native::NativeProof>,
+) {
+    const TAPS: [usize; 5] = [1, 13, 25, 37, 49];
+    let mut tapped: [Vec<f32>; 5] = Default::default();
+    let mut observe = |hidden: Tensor| {
+        assert!(hidden.device().is_cuda());
+        assert_eq!(hidden.dims(), [1, 1, TAPS.len() * g::HIDDEN_SIZE]);
+        for (i, rows) in tapped.iter_mut().enumerate() {
+            rows.extend(
+                sequence_logits::values(
+                    &hidden
+                        .narrow(2, i * g::HIDDEN_SIZE, g::HIDDEN_SIZE)
+                        .unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+    };
     let ids = p.ids.iter().map(|&id| id as i32).collect::<Vec<_>>();
     let n = ids.len() + case.forced_ids.len();
     let mut cache = model.new_static_cache(n).unwrap();
@@ -200,18 +228,49 @@ fn verify_forward(case: &Case, model: &CausalLm, vision: &Vision, p: &g::Prompt<
         .map(|m| [m.tokens.start, m.tokens.end])
         .collect::<Vec<_>>();
     let mut positions = Vec::with_capacity(n);
-    let (logits, _, _, _) = prefill(
-        model,
-        &mut cache,
-        0,
-        &ids,
-        &p.media,
-        Some(vision),
-        &[],
-        false,
-        Some(&mut features),
-    )
-    .unwrap();
+    // Retain exactly the last natural text chunk for the tapped forward.
+    // The preceding text and media run through ordinary bounded prefill.
+    let split = if proof.is_some() {
+        let first = p.media.last().map_or(0, |m| m.tokens.end);
+        assert!(first < ids.len());
+        first + (ids.len() - first - 1) / GLIMMER_BLOCK * GLIMMER_BLOCK
+    } else {
+        ids.len()
+    };
+    let prefix = (split != 0).then(|| {
+        prefill(
+            model,
+            &mut cache,
+            0,
+            &ids[..split],
+            &p.media,
+            Some(vision),
+            &[],
+            false,
+            Some(&mut features),
+        )
+        .unwrap()
+        .0
+    });
+    let logits = if proof.is_some() {
+        assert_eq!(
+            cache.glimmer_packed_tier(),
+            model.packed_glimmer_cache().map(|c| c.tier())
+        );
+        let step = model
+            .forward_step_tapped(
+                &mut cache,
+                StepRequest::last(&ids[split..])
+                    .as_prefill()
+                    .with_hidden(true),
+                Some((&TAPS, Some(1))),
+            )
+            .unwrap();
+        observe(step.hidden.unwrap());
+        step.logits
+    } else {
+        prefix.unwrap()
+    };
     assert_eq!(cache.offset() as usize, ids.len());
     positions.extend(0..cache.offset() as u32);
     let row = |t: &Tensor| {
@@ -222,9 +281,17 @@ fn verify_forward(case: &Case, model: &CausalLm, vision: &Vision, p: &g::Prompt<
     let mut observed = row(&logits);
     for &id in &case.forced_ids {
         positions.push(cache.offset() as u32);
-        let step = model
-            .forward_step(&mut cache, StepRequest::last(&[id as i32]))
-            .unwrap();
+        let token = [id as i32];
+        let req = StepRequest::last(&token);
+        let step = if proof.is_some() {
+            let step = model
+                .forward_step_tapped(&mut cache, req.with_hidden(true), Some((&TAPS, Some(1))))
+                .unwrap();
+            observe(step.hidden.clone().unwrap());
+            step
+        } else {
+            model.forward_step(&mut cache, req).unwrap()
+        };
         observed.extend(row(&step.logits));
     }
     assert_eq!(cache.offset() as usize, n);
@@ -235,8 +302,21 @@ fn verify_forward(case: &Case, model: &CausalLm, vision: &Vision, p: &g::Prompt<
         assert_eq!(tensor.dims()[1], model.config().hidden_size as usize);
         projected.extend(sequence_logits::values(&tensor).unwrap());
     }
-    case.verify_projection(&projected).unwrap();
-    case.verify_logits(&observed).unwrap();
+    if let Some(proof) = proof {
+        proof
+            .record_inputs(case, &p.ids, &positions, &ranges)
+            .unwrap();
+        proof.write_rows(case, "logits", &observed).unwrap();
+        if !projected.is_empty() {
+            proof.write_rows(case, "projection", &projected).unwrap();
+        }
+        for (tap, rows) in TAPS.into_iter().zip(tapped) {
+            proof.write_rows(case, &format!("tap{tap}"), &rows).unwrap();
+        }
+    } else {
+        case.verify_projection(&projected).unwrap();
+        case.verify_logits(&observed).unwrap();
+    }
 }
 
 // The synthetic checkpoint intentionally has no tokenizer. Use the same
@@ -805,5 +885,265 @@ fn glimmer_bf16_cuda_reference() {
     });
     println!(
         "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_bf16_cuda_reference"
+    );
+}
+
+fn native_modes() -> [(&'static str, &'static str, GlimmerMode, &'static str); 7] {
+    use g::int4::Execution::{W4A16, W4A8};
+    use g::source::Kv;
+    [
+        (
+            "candle_q8",
+            "native-bf16kv",
+            GlimmerMode::CandleQ8,
+            "native",
+        ),
+        (
+            "int4",
+            "w4a8-q4kv",
+            GlimmerMode::Int4 {
+                activation: W4A8,
+                kv: Kv::Int4,
+            },
+            "w4a8",
+        ),
+        (
+            "int4",
+            "w4a8-bf16kv",
+            GlimmerMode::Int4 {
+                activation: W4A8,
+                kv: Kv::Bf16,
+            },
+            "w4a8",
+        ),
+        (
+            "int4",
+            "w4a16-q4kv",
+            GlimmerMode::Int4 {
+                activation: W4A16,
+                kv: Kv::Int4,
+            },
+            "w4a16",
+        ),
+        (
+            "int4",
+            "w4a16-bf16kv",
+            GlimmerMode::Int4 {
+                activation: W4A16,
+                kv: Kv::Bf16,
+            },
+            "w4a16",
+        ),
+        (
+            "nvfp4",
+            "mixed-bf16kv",
+            GlimmerMode::Nvfp4 { kv: Kv::Bf16 },
+            "mixed",
+        ),
+        (
+            "nvfp4",
+            "mixed-nvfp4kv",
+            GlimmerMode::Nvfp4 { kv: Kv::Nvfp4 },
+            "mixed",
+        ),
+    ]
+}
+
+#[test]
+fn glimmer_packed_recipes_bypass_generic_repacking() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../testdata/glimmer/geometry.json")).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut spec = LoadSpec::from_weights_source(core_llm::WeightsSource::from_path(tmp.path()));
+    for (build, _, mode, _) in native_modes() {
+        let mut raw = fixture["publisher"][build]["config"].clone();
+        if build == "candle_q8" {
+            raw = fixture["publisher"]["bf16"]["config"].clone();
+            raw["quantization"] = serde_json::json!({"bits":8,"storage":"ggml"});
+        }
+        let cfg = ModelConfig::from_json(&raw).unwrap();
+        assert_eq!(cfg.architecture, Architecture::Glimmer);
+        assert!(cfg.quantization.is_none() && cfg.stored_overrides.is_empty());
+        let selected = GlimmerPackage::parse(&raw)
+            .unwrap()
+            .select(core_llm::DecodeBackend::CandleCuda, Some(mode))
+            .unwrap();
+        assert_eq!(selected, mode);
+        spec.quantize = Some(Quantize::Q8);
+        assert!(matches!(
+            PackedGlimmer::prepare(&spec, &raw, Some(mode), true, None),
+            Err(CoreError::Unsupported(_))
+        ));
+        spec.quantize = None;
+        assert!(PackedGlimmer::prepare(&spec, &raw, Some(mode), true, None).is_err());
+    }
+}
+
+#[test]
+fn glimmer_packed_rejects_cpu_and_wrong_package_before_weights() {
+    let raw = serde_json::from_str(include_str!(
+        "../../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    let bf = GlimmerPackage::parse(&raw).unwrap();
+    for (_, _, mode, _) in native_modes() {
+        assert!(matches!(
+            crate::models::glimmer_source::check_device(mode, &Device::Cpu),
+            Err(CoreError::Unsupported(_))
+        ));
+        assert!(bf
+            .select(core_llm::DecodeBackend::CandleCuda, Some(mode))
+            .is_err());
+        assert_eq!(mode.kv(g::Attention::Local), g::source::Kv::Bf16);
+    }
+}
+
+fn native_generation(provider: &LlamaProvider, reference: &Reference) -> Value {
+    let mut req = request(reference.case("short").unwrap());
+    req.capture_policy_trace = true;
+    let mut done = 0;
+    let out = provider
+        .generate(&req, &mut |event| {
+            if matches!(event, CoreEvent::Done { .. }) {
+                done += 1;
+            }
+        })
+        .unwrap();
+    assert_eq!(done, 1);
+    assert_eq!(out.finish_reason, Some(CoreFinish::Stop));
+    assert!(!out.text.trim().is_empty());
+    let trace = out.policy_trace.unwrap();
+    assert_eq!(
+        trace.sampled_token_ids.len(),
+        out.usage.generated_tokens as usize
+    );
+    let report = out.decode.unwrap();
+    assert!(!report.cuda_graphs.enabled);
+    assert!(report.target_forwards > 0);
+    // Real ordinary generation beyond SWA and over a padded media batch,
+    // in addition to the independent teacher-forced row comparisons.
+    let long = reference.case("long").unwrap();
+    let result = provider.generate(&request(long), &mut |_| {}).unwrap();
+    assert_eq!(result.usage.prompt_tokens as usize, long.input_ids.len());
+    assert!(long.input_ids.len() > g::SLIDING_WINDOW);
+    assert_eq!(result.finish_reason, Some(CoreFinish::Stop));
+    assert!(!result.text.trim().is_empty() && result.usage.generated_tokens > 0);
+    check_tool_generation(provider, reference.case("tool").unwrap());
+    let media = ["image", "video", "schema"].map(|name| request(reference.case(name).unwrap()));
+    let mut terminal = [0; 3];
+    let rows = provider.generate_batch(&media, &mut |i, event| {
+        if matches!(event, CoreEvent::Done { .. }) {
+            terminal[i] += 1;
+        }
+    });
+    assert_eq!(rows.len(), media.len());
+    assert_eq!(terminal, [1; 3]);
+    for (i, row) in rows.into_iter().enumerate() {
+        let row = row.unwrap();
+        let decode = row.decode.unwrap();
+        assert_eq!(decode.path, "batched");
+        assert_eq!(decode.kv_cache, "static");
+        assert!(!row.text.trim().is_empty());
+        if i == 2 {
+            let _: Value = serde_json::from_str(&row.text).unwrap();
+        }
+    }
+    serde_json::json!({"case":"short","text":out.text,"token_ids":trace.sampled_token_ids,
+        "finish_reason":"stop","done_events":done,"prompt_tokens":out.usage.prompt_tokens,
+        "generated_tokens":out.usage.generated_tokens,"target_forwards":report.target_forwards,
+        "long_prompt_tokens":result.usage.prompt_tokens,"long_generated_tokens":result.usage.generated_tokens,
+        "long_text":result.text,"long_finish_reason":"stop"})
+}
+
+#[test]
+#[ignore = "model inference; explicit model-proof workflow"]
+fn glimmer_packed_native_provider() {
+    core_llm::template::with_template_clock(1788307200, || {
+        let proof = quant_native::NativeProof::load("candle-cuda").unwrap();
+        let (_, _, requested, _) = native_modes()
+            .into_iter()
+            .find(|(build, mode, _, _)| {
+                proof.request["build"] == *build && proof.request["mode"] == *mode
+            })
+            .expect("unsupported Candle mode");
+        let mut spec =
+            LoadSpec::from_weights_source(core_llm::WeightsSource::from_path(&proof.model_path));
+        spec.layer_residency = match proof.request["layer_residency"].as_str() {
+            Some("sequential") => core_llm::LayerResidency::Sequential,
+            Some("resident") => core_llm::LayerResidency::Resident,
+            _ => panic!("invalid layer policy"),
+        };
+        spec.offload_policy = match proof.request["offload_policy"].as_str() {
+            Some("sequential") => core_llm::OffloadPolicy::Sequential,
+            Some("resident") => core_llm::OffloadPolicy::Resident,
+            _ => panic!("invalid vision policy"),
+        };
+        let visibility = std::env::var("CUDA_VISIBLE_DEVICES").unwrap();
+        assert_eq!(proof.plan["policy"]["cudaDeviceUuid"], visibility);
+        let estimate = LlamaProvider::load_memory_estimate(&spec, true).unwrap();
+        let policy = &proof.plan["policy"];
+        assert!(estimate.host_required_bytes <= policy["childFootprintCapBytes"].as_u64().unwrap());
+        assert!(
+            estimate.device_required_bytes.unwrap() <= policy["childGpuCapBytes"].as_u64().unwrap()
+        );
+        let provider = LlamaProvider::load_glimmer(&spec, requested).unwrap();
+        let Decoder::Causal(model) = &provider.model else {
+            panic!("wrong decoder")
+        };
+        assert!(model.device().is_cuda());
+        assert_eq!(model.compute_dtype(), DType::BF16);
+        let candle_core::DeviceLocation::Cuda { gpu_id } = model.device().location() else {
+            panic!("expected CUDA")
+        };
+        assert_eq!(gpu_id, 0);
+        let actual = provider.glimmer_mode().unwrap();
+        assert_eq!(actual, requested);
+        let (build, mode, _, activation) = native_modes()
+            .into_iter()
+            .find(|(_, _, m, _)| *m == actual)
+            .unwrap();
+        let (layers, vision) = provider.glimmer_residency().unwrap();
+        assert_eq!(
+            (layers, vision),
+            (spec.layer_residency, spec.offload_policy)
+        );
+        assert_eq!(
+            provider.vision_encoder_loaded(),
+            Some(!vision.is_sequential())
+        );
+        let tower = provider.glimmer_vision.as_ref().unwrap();
+        let base = tower.base();
+        for case in &proof.reference.cases {
+            let req = case.request().unwrap();
+            provider.validate(&req).unwrap();
+            let prompt = g::Chat::for_request(&req)
+                .unwrap()
+                .encode(&req, &provider.tokenizer)
+                .unwrap();
+            let _guard = vision
+                .is_sequential()
+                .then(|| tower.release_guard(model.device()));
+            let encoder = tower.get_glimmer().unwrap();
+            verify_rows(case, model, &encoder, &prompt, Some(&proof));
+        }
+        let generation = native_generation(&provider, &proof.reference);
+        provider.synchronize_before_release().unwrap();
+        base.ensure_unchanged().unwrap();
+        let cache = model.new_step_cache();
+        let global = match cache.glimmer_packed_tier() {
+            None => "bf16",
+            Some(g::Tier::Int4) => "q4",
+            Some(g::Tier::Nvfp4) => "nvfp4",
+            _ => panic!("unexpected packed cache"),
+        };
+        let policy = |staged| if staged { "sequential" } else { "resident" };
+        let runtime = serde_json::json!({"build":build,"mode":mode,"repo":base.repository(),"revision":base.revision(),
+            "config_sha256":base.config_sha256(),"device":"candle-cuda","local_kv":"bf16","global_kv":global,
+            "cuda_ordinal":gpu_id,"cuda_visibility":visibility,"host_required_bytes":estimate.host_required_bytes,"device_required_bytes":estimate.device_required_bytes.unwrap(),
+            "activation":activation,"layer_residency":policy(layers.is_sequential()),"offload_policy":policy(vision.is_sequential())});
+        proof.finish(runtime, generation).unwrap();
+    });
+    println!(
+        "\nMODEL_INFERENCE_BODY_COMPLETED provider::glimmer::tests::glimmer_packed_native_provider"
     );
 }

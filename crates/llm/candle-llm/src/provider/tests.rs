@@ -5932,6 +5932,7 @@ fn prism_provider(head: Option<&std::path::Path>) -> (tempfile::TempDir, super::
         true,
         core_llm::OffloadPolicy::Resident,
         core_llm::LayerResidency::Resident,
+        None,
     )
     .unwrap();
     provider.attach_mtp_head(head);

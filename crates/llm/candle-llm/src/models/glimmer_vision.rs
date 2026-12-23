@@ -29,41 +29,44 @@ fn gelu_round_once(x: &Tensor) -> Result<Tensor> {
     Ok(gelu_erf(&x.to_dtype(DType::F32)?)?.to_dtype(x.dtype())?)
 }
 
-struct Affine {
-    w: Tensor,
-    b: Option<Tensor>,
+enum Affine {
+    Dense { w: Tensor, b: Option<Tensor> },
+    Native(Box<crate::primitives::Projection>),
 }
-
 impl Affine {
     fn load(w: &Weights, key: &str, bias: bool) -> Result<Self> {
-        Ok(Self {
-            w: w.require(&format!("{key}.weight"))?.clone(),
-            b: bias
-                .then(|| w.require(&format!("{key}.bias")).cloned())
-                .transpose()?,
+        let b = bias
+            .then(|| w.require(&format!("{key}.bias")).cloned())
+            .transpose()?;
+        let key = format!("{key}.weight");
+        if w.has_native_projection(&key) {
+            return Ok(Self::Native(Box::new(w.linear(&key, DType::BF16, b)?)));
+        }
+        Ok(Self::Dense {
+            w: w.require(&key)?.clone(),
+            b,
         })
     }
     fn project(&self, x: &Tensor) -> Result<Tensor> {
-        let Some(bias) = &self.b else {
-            return linear(x, &self.w, None);
-        };
-        // F.linear on the two-dimensional vision rows adds bias to the
-        // accumulator (addmm). Candle's Linear broadcasts bias after matmul,
-        // so retain FP32 through both operations and round only their sum.
-        Ok(linear(
-            &x.to_dtype(DType::F32)?,
-            &self.w.to_dtype(DType::F32)?,
-            Some(&bias.to_dtype(DType::F32)?),
-        )?
-        .to_dtype(x.dtype())?)
+        match self {
+            Self::Native(op) => Ok(op.forward(x)?),
+            Self::Dense { w, b: None } => linear(x, w, None),
+            // Add bias in FP32 before the single BF16 output rounding.
+            Self::Dense { w, b: Some(bias) } => Ok(linear(
+                &x.to_dtype(DType::F32)?,
+                &w.to_dtype(DType::F32)?,
+                Some(&bias.to_dtype(DType::F32)?),
+            )?
+            .to_dtype(x.dtype())?),
+        }
     }
     fn norm(&self, x: &Tensor) -> Result<Tensor> {
-        layer_norm(
-            x,
-            &self.w,
-            self.b.as_ref().expect("affine norm loaded with bias"),
-            g::VISION_NORM_EPS,
-        )
+        let Self::Dense { w, b: Some(b) } = self else {
+            return Err(Error::Config(
+                "Glimmer norm requires dense affine parameters".into(),
+            ));
+        };
+        layer_norm(x, w, b, g::VISION_NORM_EPS)
     }
 }
 
@@ -310,7 +313,7 @@ fn downsample(x: &Tensor, grid: Grid) -> Result<Tensor> {
 pub(crate) fn verify_opmath(device: &Device) -> Result<()> {
     use half::bf16;
     let value = bf16::from_f32(1. + 1. / 128.);
-    let affine = Affine {
+    let affine = Affine::Dense {
         w: Tensor::full(value, (16, 16), device)?,
         b: Some(Tensor::full(bf16::from_f32(-16.25), 16, device)?),
     };

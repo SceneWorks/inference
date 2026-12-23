@@ -1229,3 +1229,34 @@ extern "C" void launch_mmvq_gguf_quantize_q8_1_f32(const void *x, void *vy,
   mmvq_gguf_quantize_q8_1_f32<<<grid, block, 0, s>>>(
       (const float *)x, vy, kx, kx_padded);
 }
+
+// Query the actual fatbin on the current device, without launching a kernel.
+extern "C" int require_mmvq_q8_0() {
+    cudaFuncAttributes attr;
+    const void *functions[] = {
+        (const void *)mmvq_gguf_quantize_q8_1_bf16,
+        (const void *)mmvq_gguf_quantize_q8_1_f32,
+        (const void *)mmvq_gguf_q8_0_bf16_plain_cuda1,
+        (const void *)mmvq_gguf_q8_0_bf16_plain_cuda2,
+        (const void *)mmvq_gguf_q8_0_bf16_plain_cuda3,
+        (const void *)mmvq_gguf_q8_0_bf16_plain_cuda4,
+        (const void *)mmvq_gguf_q8_0_bf16_plain_cuda5,
+        (const void *)mmvq_gguf_q8_0_bf16_plain_cuda6,
+        (const void *)mmvq_gguf_q8_0_bf16_plain_cuda7,
+        (const void *)mmvq_gguf_q8_0_bf16_plain_cuda8,
+        (const void *)mmvq_gguf_q8_0_f32_plain_cuda1,
+        (const void *)mmvq_gguf_q8_0_f32_plain_cuda2,
+        (const void *)mmvq_gguf_q8_0_f32_plain_cuda3,
+        (const void *)mmvq_gguf_q8_0_f32_plain_cuda4,
+        (const void *)mmvq_gguf_q8_0_f32_plain_cuda5,
+        (const void *)mmvq_gguf_q8_0_f32_plain_cuda6,
+        (const void *)mmvq_gguf_q8_0_f32_plain_cuda7,
+        (const void *)mmvq_gguf_q8_0_f32_plain_cuda8,
+
+    };
+    for (const void *fn : functions) {
+        cudaError_t status = cudaFuncGetAttributes(&attr, fn);
+        if (status != cudaSuccess) return status;
+    }
+    return cudaSuccess;
+}
