@@ -261,13 +261,14 @@ pub fn write_glimmer_peft_adapter(
     lora: &LoraTrainingSpec,
     payloads: &[PeftTensorPayload<glimmer::Projection>],
 ) -> Result<PeftExportReceipt, TrainingContractError> {
+    lora.validate_fields(TrainingBaseFamily::Glimmer)?;
     let tier = Variant::Bf16.origin();
     write_adapter(
         peft_dir,
         &Variant::Bf16,
         tier.repository(),
         Some(tier.revision()),
-        lora,
+        &lora.normalized(),
         payloads,
     )
 }
@@ -304,6 +305,35 @@ pub(super) fn adapter_config(
         config_obj.insert("alpha_pattern".into(), json!(lora.alpha_pattern));
     }
     Value::Object(config_obj)
+}
+
+fn encode_config(config_value: &Value) -> Result<Vec<u8>, TrainingContractError> {
+    serde_json::to_vec_pretty(config_value).map_err(|e| TrainingContractError::PeftExportFailed {
+        reason: format!("failed to serialize adapter_config.json: {e}"),
+    })
+}
+
+// A self-consistent adapter receipt can belong to a different job. Bind the
+// exact native PEFT config (including overrides and scaling) to the job too.
+pub(super) fn check_training_config(
+    job: &super::NativeTrainingJobSpec,
+    found: &str,
+) -> Result<(), TrainingContractError> {
+    if job.base.family == TrainingBaseFamily::Glimmer {
+        let tier = Variant::Bf16.origin();
+        let config = adapter_config(
+            Family::Glimmer,
+            tier.repository(),
+            Some(tier.revision()),
+            &job.lora.normalized(),
+        );
+        let expected = sha256_bytes_hex(&encode_config(&config)?);
+        let found = super::normalize_sha256_hex("peft_config_sha256", found)?;
+        if found != expected {
+            return Err(TrainingContractError::ConflictingAdapterDigest { expected, found });
+        }
+    }
+    Ok(())
 }
 
 fn write_adapter<G: Geometry>(
@@ -434,11 +464,7 @@ fn write_adapter<G: Geometry>(
         });
     }
 
-    let config_bytes = serde_json::to_vec_pretty(&config_value).map_err(|e| {
-        TrainingContractError::PeftExportFailed {
-            reason: format!("failed to serialize adapter_config.json: {e}"),
-        }
-    })?;
+    let config_bytes = encode_config(&config_value)?;
     let mut metadata = BTreeMap::new();
     metadata.insert("format".to_string(), "pt".to_string());
     let weights_bytes = encode_safetensors(&entries, &metadata)?;

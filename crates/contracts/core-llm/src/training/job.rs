@@ -140,6 +140,28 @@ impl TrainingBaseSpec {
         Ok(())
     }
 
+    /// Confirm the actual sealed model is the requested, unquantized Glimmer base.
+    pub fn validate_against_glimmer(
+        &self,
+        base: &crate::adapter::glimmer::Base,
+    ) -> Result<(), TrainingContractError> {
+        self.check_compatible(&Self::official_glimmer())?;
+        if base.variant() != Variant::Bf16
+            || base.repository() != crate::glimmer::Tier::Bf16.repository()
+            || base.revision() != self.revision.trim()
+            || base.config_sha256()
+                != normalize_sha256_hex("base.config_sha256", &self.config_sha256)?
+        {
+            return Err(TrainingContractError::InvalidBaseSpec {
+                reason: "expected the exact Glimmer BF16 training checkpoint".into(),
+            });
+        }
+        base.ensure_unchanged()
+            .map_err(|e| TrainingContractError::InvalidBaseSpec {
+                reason: e.to_string(),
+            })
+    }
+
     /// Cross-check this base spec against a loaded `config.json` geometry and its SHA-256.
     pub fn validate_against_geometry(
         &self,
@@ -258,7 +280,10 @@ impl LoraTrainingSpec {
         }
     }
 
-    fn validate_fields(&self, family: TrainingBaseFamily) -> Result<(), TrainingContractError> {
+    pub(super) fn validate_fields(
+        &self,
+        family: TrainingBaseFamily,
+    ) -> Result<(), TrainingContractError> {
         if self.rank == 0 {
             return Err(TrainingContractError::InvalidLoraSpec {
                 reason: "lora.rank must be >= 1".to_string(),

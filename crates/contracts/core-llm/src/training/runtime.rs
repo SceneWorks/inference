@@ -904,16 +904,13 @@ fn admit_supervised_dataset(
     let mut sequences = Vec::with_capacity(dataset.examples.len());
     for ex in &dataset.examples {
         let supervised_tokens = ex.validate()?;
-        if job.base.family == TrainingBaseFamily::Glimmer
-            && ex
-                .token_ids
-                .iter()
-                .any(|&id| id as usize >= crate::glimmer::VOCAB_SIZE)
-        {
-            return Err(TrainingContractError::InvalidSupervisedExample {
-                example_id: ex.example_id.clone(),
-                reason: "token outside the Glimmer vocabulary".into(),
-            });
+        if job.base.family == TrainingBaseFamily::Glimmer {
+            if let Some(reason) = super::interchange::glimmer_input_error(&ex.token_ids) {
+                return Err(TrainingContractError::InvalidSupervisedExample {
+                    example_id: ex.example_id.clone(),
+                    reason: reason.into(),
+                });
+            }
         }
         if ex.token_ids.len() > job.max_seq_len {
             return Err(TrainingContractError::InvalidSupervisedExample {
