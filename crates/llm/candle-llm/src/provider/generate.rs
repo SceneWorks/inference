@@ -1129,6 +1129,11 @@ impl LlamaProvider {
                 ..
             }
         ) && self.block_draft.is_some();
+        let glimmer_draft = self
+            .block_draft
+            .as_ref()
+            .filter(|_| use_block_draft && glimmer.is_some())
+            .map(|b| b.model.identity());
         let prefix_store = prefix_on && prefix_route;
         let lookup_prompt: &[i32] = if mm_prefix_candidate {
             core_llm::pre_vision_lookup_key(&prompt_ids, raw_pre_vision_len).unwrap_or(&prompt_ids)
@@ -1249,11 +1254,14 @@ impl LlamaProvider {
         let required = without_tower.map_or(required, |(_, freed)| freed);
         let (boundary_plan, planned_with_costs, planned_admission) = if prefix_store {
             let mut prefix = self.prefix_cache();
-            let hit = prefix.peek_match_for_adapter(adapter_key, lookup_prompt, prefix_mtp);
+            let hit = prefix.peek_for_draft(adapter_key, lookup_prompt, prefix_mtp, glimmer_draft);
             let match_idx = hit.map(|(idx, _)| idx);
             let peeked_reused = hit.map_or(0, |(_, len)| len);
             let budget = prefix.budget_bytes();
-            let include_draft_initial = if use_block_draft {
+            let include_draft_initial = if glimmer_draft.is_some() {
+                // Never allocate or offer a partial Glimmer checkpoint.
+                true
+            } else if use_block_draft {
                 let (_, probe_items) = build_plan(&prefix, peeked_reused, true)?;
                 !probe_items.iter().any(|&(b, full_bytes)| {
                     full_bytes > budget
@@ -1281,7 +1289,8 @@ impl LlamaProvider {
                     conversation_lasts: boundary_candidates.conversation_lasts,
                 },
             );
-            let after_hit = prefix.peek_match_for_adapter(adapter_key, lookup_prompt, prefix_mtp);
+            let after_hit =
+                prefix.peek_for_draft(adapter_key, lookup_prompt, prefix_mtp, glimmer_draft);
             let reused_after = after_hit.map_or(0, |(_, len)| len);
             let mut final_adm = if reused_after < peeked_reused {
                 let (new_plan, new_items) =
@@ -1320,7 +1329,8 @@ impl LlamaProvider {
             } else {
                 adm
             };
-            if include_draft_initial
+            if glimmer_draft.is_none()
+                && include_draft_initial
                 && (!final_adm.admission.snapshot || final_adm.kept.len() < items.len())
             {
                 let (to_plan, to_items) = build_plan(&prefix, reused_after, false)?;
@@ -2556,6 +2566,7 @@ impl LlamaProvider {
                                 p,
                                 &kept_boundaries,
                                 want_prefill_hidden,
+                                block_proposer.as_mut(),
                             )?
                         } else {
                             prefill_restored_with_plan(
@@ -2569,7 +2580,7 @@ impl LlamaProvider {
                             )
                             .map_err(|e| self.request_error(e, prompt_len, req.max_new_tokens))?
                         };
-                        if let Some(bd) = block_proposer.as_mut() {
+                        if let Some(bd) = block_proposer.as_mut().filter(|_| glimmer.is_none()) {
                             let b = block.expect("block_proposer implies block");
                             let resumed = prefilled
                                 .block_draft
@@ -2622,7 +2633,7 @@ impl LlamaProvider {
                                 hidden: prefilled.hidden,
                                 history: &prompt_ids,
                                 position_delta: 0,
-                                warm_proposer: true,
+                                warm_proposer: glimmer_draft.is_none(),
                             },
                             &config,
                             drafts,
@@ -2644,6 +2655,9 @@ impl LlamaProvider {
                         phase_decode_started =
                             decode_started.unwrap_or_else(std::time::Instant::now);
                         if glimmer.is_some() {
+                            let captured = block_proposer
+                                .as_mut()
+                                .map_or_else(Vec::new, BlockDraftProposer::take_captured_all);
                             self.finalize_pre_vision_store(
                                 adapter_key,
                                 prefix_key,
@@ -2652,7 +2666,7 @@ impl LlamaProvider {
                                 keep_prefix,
                                 prefilled.boundaries,
                                 &[],
-                                &[],
+                                &captured,
                                 boundary_plan.promote_reused,
                                 &mut checkpoint_telemetry,
                             );
@@ -2964,6 +2978,10 @@ impl LlamaProvider {
             prompt_tokens: prompt_len as u32,
             generated_tokens: out.tokens.len() as u32,
         };
+        #[cfg(test)]
+        if glimmer.is_some() {
+            crate::glimmer_witness::update(|c| c.tokens.clone_from(&out.tokens));
+        }
         let parsed = glimmer_stream
             .map(|stream| stream.finish(finish, on_event))
             .transpose()?;
@@ -3785,10 +3803,11 @@ impl LlamaProvider {
                     && (!multimodal_req || self.gemma4_vision.is_some());
                 let spec = req.speculative_or(self.speculative_default);
                 if self.architecture == Architecture::Glimmer {
-                    return matches!(
-                        spec,
-                        core_llm::Speculative::Auto | core_llm::Speculative::Off
-                    ) && req.speculative_verify == core_llm::SpeculativeVerify::Linear;
+                    // Auto can select a resident block even without an explicit
+                    // preference. The continuous wave does not run a proposer.
+                    return (spec == core_llm::Speculative::Off
+                        || (spec == core_llm::Speculative::Auto && self.block_draft.is_none()))
+                        && req.speculative_verify == core_llm::SpeculativeVerify::Linear;
                 }
                 let gemma4_auto_plain = gemma4_batchable
                     && spec == core_llm::Speculative::Auto

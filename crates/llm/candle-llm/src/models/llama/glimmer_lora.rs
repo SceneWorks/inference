@@ -15,9 +15,16 @@ type Slots = LinearAdapters<{ Target::ALL.len() }>;
 /// One allocation shared between attention, MLP and any staged copies.
 /// A streamed stack recreates the base layers only, never these factors.
 #[derive(Clone, Default)]
-pub(super) struct Layer(Option<Arc<Slots>>);
+pub(super) struct Layer(Option<Arc<Slots>>, #[cfg(test)] usize);
 
 impl Layer {
+    fn prepared(slots: Slots, _index: usize) -> Self {
+        Self(
+            slots.active().then(|| Arc::new(slots)),
+            #[cfg(test)]
+            _index,
+        )
+    }
     /// Training builds transposes from the current F32 leaves on each replay.
     /// Retaining them across optimizer updates would freeze the previous step.
     pub(super) fn for_replay<'a>(
@@ -32,14 +39,20 @@ impl Layer {
                 LinearFactors::new(&leaf(a), &leaf(b), DType::F32, scale)?,
             );
         }
-        Ok(Self(slots.active().then(|| Arc::new(slots))))
+        Ok(Self::prepared(slots, usize::MAX))
     }
 
     #[inline]
     pub(super) fn add(&self, projection: Target, x: &Tensor, base: Tensor) -> Result<Tensor> {
         match &self.0 {
             None => Ok(base),
-            Some(slots) => slots.add_peft(projection as usize, x, base),
+            Some(slots) => slots.add_peft(
+                projection as usize,
+                x,
+                base,
+                #[cfg(test)]
+                (self.1, projection),
+            ),
         }
     }
 
@@ -187,10 +200,6 @@ impl CausalLm {
 
     /// Only a provider holding the shared sealed base/adapter may bind factors.
     /// No layer changes until all pairs and materialized layers have passed.
-    #[expect(
-        dead_code,
-        reason = "SW-7603 gates provider admission on per-tier device proofs"
-    )]
     pub(crate) fn apply_glimmer_lora_adapter(&mut self, adapter: &Adapter) -> core_llm::Result<()> {
         if self.cfg.architecture != Architecture::Glimmer
             || self.stack.len() != g::NUM_LAYERS
@@ -262,7 +271,8 @@ fn prepare(pairs: &[Pair], weights: &Weights) -> Result<Vec<Layer>> {
     }
     Ok(slots
         .into_iter()
-        .map(|s| Layer(s.active().then(|| Arc::new(s))))
+        .enumerate()
+        .map(|(index, s)| Layer::prepared(s, index))
         .collect())
 }
 

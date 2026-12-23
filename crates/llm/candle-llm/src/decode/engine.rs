@@ -1284,6 +1284,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
     }
     let first_clock = clock.as_ref().map(|c| c.now());
     let timed = event("first token", 1);
+    #[cfg(test)]
+    crate::glimmer_witness::decisions(&logits, 1);
     let first = match sampler.as_deref_mut() {
         Some(sampler) => {
             let mask = constraint.as_mut().map(|c| c.allowed());
@@ -1792,6 +1794,8 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
             if let (Some(c), Some(checkpoint)) = (constraint.as_mut(), constraint_checkpoint) {
                 c.rewind(checkpoint);
             }
+            #[cfg(test)]
+            crate::glimmer_witness::decisions(&out.logits, committed.len());
             // Drafts past a stop token were never a proposal (the decision dropped them); the cache
             // still holds all `num_drafts + 1` verify positions, so `accepted < num_drafts` below
             // rolls it back to the kept prefix.
@@ -1893,6 +1897,12 @@ fn run_engine<M: StepModel + ?Sized, P: Proposer + ?Sized>(
                     kept_hidden.as_ref(),
                     position + 1,
                 )?;
+                #[cfg(test)]
+                if kind == ProposerKind::BlockDraft && accepted < draft_ids.len() {
+                    crate::glimmer_witness::update(|c| {
+                        c.rejected = Some((cache.len(), c.last_draft.0, c.last_draft.1))
+                    });
+                }
                 commit_extra_ns = commit_extra_ns.saturating_add(elapsed_ns(commit_clock));
             }
             previous_hidden = last_row(kept_hidden.as_ref())?;

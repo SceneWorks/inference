@@ -183,6 +183,28 @@ impl PrefixEntry {
         }
     }
 
+    /// A tiled Glimmer prefill appends every new tap row to the draft immediately.
+    /// It cannot reconstruct missing historical draft rows from a target-only hit.
+    fn positions_for(&self, mtp: bool, draft: Option<&BlockDraftIdentity>) -> Option<usize> {
+        if !self.serves(mtp) {
+            return None;
+        }
+        let end = self.positions();
+        if let Some(id) = draft.filter(|id| id.requires_exact_prefix()) {
+            let Self::Kv {
+                block_draft: Some(snap),
+                ..
+            } = self
+            else {
+                return None;
+            };
+            if &snap.identity != id || snap.next_position() != end as i32 {
+                return None;
+            }
+        }
+        Some(end)
+    }
+
     /// Whether a request can resume from this entry: one running the MTP head needs the head's
     /// state at the boundary too.
     fn serves(&self, mtp: bool) -> bool {
@@ -525,9 +547,18 @@ impl PrefixCache {
         prompt: &[i32],
         mtp: bool,
     ) -> Option<(usize, usize)> {
-        self.store.peek_match_for_adapter(adapter_key, prompt, |e| {
-            e.serves(mtp).then(|| e.positions())
-        })
+        self.peek_for_draft(adapter_key, prompt, mtp, None)
+    }
+
+    pub(crate) fn peek_for_draft(
+        &self,
+        adapter_key: Option<&str>,
+        prompt: &[i32],
+        mtp: bool,
+        draft: Option<&BlockDraftIdentity>,
+    ) -> Option<(usize, usize)> {
+        self.store
+            .peek_match_for_adapter(adapter_key, prompt, |e| e.positions_for(mtp, draft))
     }
 
     /// Read-only inspection returning how many leading prompt tokens would be reused right now
@@ -696,7 +727,7 @@ impl PrefixCache {
         let lookup =
             self.store
                 .lookup_with_proposer_diagnostic_for_adapter(adapter_key, prompt, |e| {
-                    e.serves(mtp).then(|| e.positions())
+                    e.positions_for(mtp, block_draft_id)
                 });
         let proposer_skipped_longer = lookup.proposer_skipped_longer;
         let Some(hit) = lookup.hit else {
@@ -1323,6 +1354,12 @@ impl PrefixCache {
         // their end from the longest tensor so a longer key can be clamped.
         let held = entry.positions();
         let reuse = match &entry {
+            // The DFlash2 ring can already have wrapped before a local
+            // target layer evicts its first row.
+            PrefixEntry::Kv {
+                block_draft: Some(snap),
+                ..
+            } if snap.identity.requires_exact_prefix() => PrefixReuse::WholeEntry,
             PrefixEntry::Kv { layers, .. }
                 if layers.iter().flatten().any(|(k, v)| {
                     StepKvCache::packed_glimmer_slot(k, v) || k.dims()[SEQ_AXIS] != held
@@ -1754,6 +1791,46 @@ mod tests {
             for layer in 0..2 {
                 let (k, _) = restored.layer_kv(layer)?.unwrap();
                 assert_eq!(k.flatten_all()?.to_vec1::<f32>()?, [4., 5., 6., 7.]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glimmer_draft_prefix_requires_aligned_complete_state_and_matching_identity() -> Result<()> {
+        let id = BlockDraftIdentity::glimmer_for_test(1);
+        let other = BlockDraftIdentity::glimmer_for_test(2);
+        let prompt = [1, 2, 3, 4, 5, 6];
+        let snap = |len| BlockDraftPrefixSnapshot::dummy_for_test(id.clone(), 1, 1, 3, 2, len);
+        for (draft, matched) in [(None, false), (Some(snap(4)), false), (Some(snap(5)), true)] {
+            let mut pc = PrefixCache::with_budget(1 << 20);
+            pc.insert(
+                prompt[..5].to_vec(),
+                kv(5, 0.).snapshot(5)?.with_block_draft(draft),
+            );
+            assert_eq!(
+                pc.peek_for_draft(None, &prompt, false, Some(&id)).is_some(),
+                matched
+            );
+            assert!(pc
+                .peek_for_draft(None, &prompt, false, Some(&other))
+                .is_none());
+            assert!(pc
+                .peek_for_draft(None, &prompt[..5], false, Some(&id))
+                .is_none());
+            let mut cache = ContiguousKvCache::new(1);
+            let result = pc.restore_with_diagnostic_for_adapter_with_draft(
+                None,
+                &mut cache,
+                &prompt,
+                false,
+                Some(&id),
+            )?;
+            assert_eq!(result.restored.is_some(), matched);
+            assert_eq!(cache.offset(), if matched { 5 } else { 0 });
+            if let Some(hit) = result.restored {
+                let state = hit.block_draft.unwrap();
+                assert_eq!((state.rows(), state.next_position()), (3, 5));
             }
         }
         Ok(())

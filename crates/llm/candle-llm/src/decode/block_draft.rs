@@ -421,6 +421,51 @@ impl<'d> BlockDraftProposer<'d> {
         std::mem::take(&mut self.captured)
     }
 
+    /// Start a tiled prompt from a matching committed prefix, never from
+    /// the middle of an empty draft window.
+    pub(crate) fn begin_glimmer_prefill(
+        &mut self,
+        reused: usize,
+        snapshot: Option<&BlockDraftPrefixSnapshot>,
+    ) -> Result<()> {
+        let context = match snapshot {
+            Some(snap)
+                if snap.next_position() == reused as i32
+                    && snap.rows()
+                        == reused.min(self.draft.config().context_rows().unwrap_or(reused)) =>
+            {
+                self.draft.restore_context(snap)?
+            }
+            None if reused == 0 => self.draft.checked_context(0)?,
+            _ => {
+                return Err(Error::Msg(
+                    "Glimmer target and DFlash2 prefix positions differ".into(),
+                ))
+            }
+        };
+        self.context = Some(context);
+        self.context_complete = true;
+        Ok(())
+    }
+
+    pub(crate) fn tap_layers(&self) -> &[usize] {
+        &self.draft.config().target_layer_ids
+    }
+
+    pub(crate) fn append_glimmer_tile(&mut self, first: usize, rows: &Tensor) -> Result<()> {
+        if self.context_mut()?.next_position() != first as i32 {
+            return Err(Error::Msg("Glimmer DFlash2 prefill gap or overlap".into()));
+        }
+        self.append_from(rows, first as i32)
+    }
+
+    pub(crate) fn capture_glimmer_boundary(&mut self) -> Result<()> {
+        if let Some(snapshot) = self.snapshot_current()? {
+            self.captured.push(snapshot);
+        }
+        Ok(())
+    }
+
     /// Snapshot the live draft context after generation (for `PrefixReuse::AnyPrefix` conversation
     /// storage), returning `Ok(None)` when the context is absent, empty, or incomplete (missing
     /// in-window history before its first row).
@@ -730,7 +775,12 @@ impl Proposer for BlockDraftProposer<'_> {
         })?;
         // `position` is `accepted[0]`'s; the rows start at `cur`'s (on a tree step, the accepted
         // branch's rows only).
-        self.append_from(rows, position - 1)
+        self.append_from(rows, position - 1)?;
+        #[cfg(test)]
+        if let Some(ctx) = self.context() {
+            crate::glimmer_witness::update(|c| c.last_draft = (ctx.next_position(), ctx.rows()));
+        }
+        Ok(())
     }
 
     // No `catch_up`: the engine commits every step to the proposer — `auto`'s plain probe steps

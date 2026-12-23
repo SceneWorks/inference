@@ -80,11 +80,22 @@ impl<const N: usize> LinearAdapters<N> {
 
     /// PEFT combines FP32 residuals with the base in FP32. Keep this distinct
     /// from the existing Qwen path, which casts the residual before adding.
-    pub fn add_peft(&self, index: usize, x: &Tensor, y: Tensor) -> Result<Tensor> {
+    pub fn add_peft(
+        &self,
+        index: usize,
+        x: &Tensor,
+        y: Tensor,
+        #[cfg(test)] target: (usize, core_llm::adapter::glimmer::Projection),
+    ) -> Result<Tensor> {
         match self.0.as_ref().and_then(|slots| slots[index].as_ref()) {
-            Some(f) => Ok(crate::candle_layers::adapt::add_peft_lora(
-                x, y, &f.a, &f.b, f.scale,
-            )?),
+            Some(f) => {
+                let (result, _residual) = crate::candle_layers::adapt::add_peft_lora_with_residual(
+                    x, &y, &f.a, &f.b, f.scale,
+                )?;
+                #[cfg(test)]
+                crate::glimmer_witness::adapter(target, x, &y, &_residual, &result);
+                Ok(result)
+            }
             None => Ok(y),
         }
     }
