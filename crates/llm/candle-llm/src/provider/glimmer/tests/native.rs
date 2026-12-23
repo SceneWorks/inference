@@ -913,7 +913,6 @@ pub(super) fn run(selection: &str) {
         }
         if parity_diagnostic {
             assert_eq!(selection, "glimmer-draft-native");
-            assert!(proof.draft_path.is_some() && proof.adapter_path.is_none());
             #[cfg(feature = "model-inference-proof")]
             parity::validate(&proof);
         }

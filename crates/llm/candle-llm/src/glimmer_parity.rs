@@ -21,6 +21,7 @@ pub(crate) mod components;
 
 pub(crate) const NVFP4_TOKENS: usize = 24;
 pub(crate) const W8A16_TOKENS: usize = 40;
+pub(crate) const ADAPTED_W8A16_TOKENS: usize = 91;
 pub(crate) const DEPTH: usize = 3;
 pub(crate) const EXTRA_BYTES: usize = 256 << 20;
 
@@ -157,7 +158,10 @@ pub(crate) fn capture<T>(
         }
     }
     let _reset = Reset;
-    assert!(matches!(budget, NVFP4_TOKENS | W8A16_TOKENS));
+    assert!(matches!(
+        budget,
+        NVFP4_TOKENS | W8A16_TOKENS | ADAPTED_W8A16_TOKENS
+    ));
     assert!(!ordinary || focus.is_none());
     assert!(!collect_components || focus == Some(0));
     assert!(ACTIVE
@@ -373,6 +377,11 @@ pub(crate) fn initial<C: DecodeCache>(
         });
         if trace.ordinary {
             trace.ordinary_raw = raw;
+            // Bound the longest host logit buffer to 91 * 202048 * 4 bytes
+            // without geometric growth across ordinary decode steps.
+            trace
+                .ordinary_raw
+                .reserve_exact((trace.budget - 1) * VOCAB_SIZE);
         }
     });
     Ok(())

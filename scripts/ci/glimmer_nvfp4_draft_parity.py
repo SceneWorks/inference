@@ -38,6 +38,12 @@ BASE_SOURCE = 'a4e510aa24d74e8b14cc9a9db7ab29c5624908ef'
 DRAFT_SOURCE = 'bdac9ad52ce2cbd41e899c333a10598292b0b593'
 FAILED_SOURCE = 'b3e43389e02d3091664df1f5dcae3fba2b888389'
 W8_POLICY = 'glimmer-draft-native-w8a16-parity-gpu1-v1'
+ADAPTED_POLICY = 'glimmer-draft-native-w8a16-adapted-parity-gpu0-v1'
+ADAPTED_DIGEST = 'sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57'
+ADAPTED_ARCHIVE_BYTES = 22218
+ADAPTED_UNACCEPTED = '5b5da67fd0e84b4316e5ca6bf5395292e8487cf1a603c7f72cf499c00125af40'
+ADAPTED_STDERR = '04cf737b3b127de6db802b90b7fde1ccabfb5f6261c50e513a6a8899a5527083'
+ADAPTED_FIRST87 = '1e555152a7167d61824ef8e3f3f30ca3604d71a448bd5dc8c5e48c4cb1ebb48f'
 W8_FIELD = 'w8a16_draft_parity'
 W8_MODE = 'w8a16-bf16kv'
 W8_ARCHIVE_BYTES = 23704
@@ -70,20 +76,36 @@ POLICIES = {
         prior_failure=coordinate('31d4c63314ec3805638a58a6a3c802c3b33647d3', 51380198161, 17683676476,
                                  'dd3ef0b78ce8f9a68b0d47c022476f5d657a7b8a1534a8c45d92fe5df7d39e50')),
 }
+POLICIES[ADAPTED_POLICY] = dict(
+    POLICIES[W8_POLICY], card=0,
+    prior_failure=coordinate('31d4c63314ec3805638a58a6a3c802c3b33647d3', 51380507209, 17688327578,
+                             'dd5043a9fdad2c062690f9bd021959cfb31d89cdbe97cdd8e6774b943bfd6256'),
+    adapter_origin='bf16', adapter_digest=ADAPTED_DIGEST,
+    adapter_reference=coordinate(W8_SOURCE, 51311637970, 17654098348,
+                                 'c1a4f1a520a4d914623e2c9de59058efed333848fb66a5419198163b52c5a00b'),
+    adapted_bf16_reference=coordinate(DRAFT_SOURCE, 51250596694, 17628636202,
+                                      'a3888a3fc9ed9d3116c324e786e5b6b6bc59af034ce898153a4333a92cfa4fbe'))
+
 # Frozen public image case, failed ordinary producer's body.stderr.log,
 # left/right token arrays through the first mismatch. Never feed these to the model.
 W8_HISTORY = [328, 19669, 200023, 51212, 544, 26, 8198, 38, 3437, 43, 110144, 1933, 77414, 6954, 43,
               97147, 18572, 100585, 43, 8198, 5689, 2233, 3437, 64936, 43, 29017, 25256, 38, 11680, 262]
 
 
-def verify_w8_prefix(ordinary, selected):
+def verify_w8_prefix(ordinary, selected, *, adapted=False):
+    if adapted:
+        if (not ids(ordinary,87,91) or not ids(selected,87,91) or ordinary[:86]!=selected[:86]
+                or (ordinary[86],selected[86])!=(14926,196506)
+                or hashlib.sha256(canonical([ordinary[:87],selected[:87]])).hexdigest()!=ADAPTED_FIRST87):
+            raise ValueError('adapted W8A16 parity did not reproduce both original image histories through the first mismatch')
+        return
     if (not ids(ordinary,31,token_limit(W8_MODE)) or not ids(selected,31,token_limit(W8_MODE))
             or ordinary[:31]!=W8_HISTORY+[63798] or selected[:31]!=W8_HISTORY+[6954]):
         raise ValueError('W8A16 parity did not reproduce both original image histories through the first mismatch')
 
 
 def field(request):
-    return W8_FIELD if request['policy']==W8_POLICY else FIELD
+    return W8_FIELD if request['policy'] in (W8_POLICY,ADAPTED_POLICY) else FIELD
 
 
 def active(document):
@@ -94,7 +116,11 @@ def schema(document):
     return 'glimmer-w8a16-draft-parity-diagnostic-v1' if W8_FIELD in document else SCHEMA
 
 
-def token_limit(mode):
+def token_limit(mode, adapted=False):
+    if adapted:
+        if mode!=W8_MODE:
+            raise ValueError('only W8A16 exposes the exact adapted CUDA parity profile')
+        return 91
     return 40 if mode==W8_MODE else MAX_TOKENS
 
 
@@ -102,20 +128,20 @@ def route(kind, request):
     policy = POLICIES.get(request['policy'])
     if policy is None:
         return None
-    w8 = request['policy']==W8_POLICY
+    w8 = policy['mode']==W8_MODE
     build, tier = ('candle_q8', 'bf16') if w8 else ('nvfp4', 'nvfp4')
     if (kind != 'draft' or request['selection'] != 'glimmer-draft-native'
             or (request['backend'], request['build'], request['mode'], request['draft_tier'])
             != ('candle-cuda', build, policy['mode'], tier)
             or (request['layer_residency'], request['offload_policy']) != ('resident', 'resident')
-            or any(request[k] is not None for k in ('adapter_origin', 'adapter_digest', 'adapter_reference', 'adapted_bf16_reference'))
+            or any(request[k]!=policy.get(k) for k in ('adapter_origin', 'adapter_digest', 'adapter_reference', 'adapted_bf16_reference'))
             or request['bf16_reference'] != BF16
             or any(request[k] != policy[k] for k in ('base_reference', 'draft_reference'))):
         raise ValueError(('W8A16' if w8 else 'NVFP4')+' draft parity diagnostic requires its exact original failure mode, source pairing and resident policy')
     case, = [value for value in raw.cases() if value['name'] == policy['case']]
     if len(case['input_ids']) != policy['prompt_tokens']:
         raise ValueError('wrong frozen CUDA diagnostic prompt geometry')
-    return dict(case=policy['case'], mode=policy['mode'], depth=DEPTH, max_new_tokens=token_limit(policy['mode']))
+    return dict(case=policy['case'], mode=policy['mode'], depth=DEPTH, max_new_tokens=token_limit(policy['mode'], request['policy']==ADAPTED_POLICY))
 
 
 def check_prior(request):
@@ -134,17 +160,23 @@ def check_prior(request):
             or meta['name'] != f'glimmer-draft-native-diagnostic-{source}-{run}-{attempt}'
             or meta['digest'] != 'sha256:'+prior['artifact_sha256']):
         raise ValueError('CUDA parity diagnostic does not bind its original failed ordinary producer')
-    if request['policy']==W8_POLICY:
-        if not integer(meta['size_in_bytes'],W8_ARCHIVE_BYTES,W8_ARCHIVE_BYTES):
+    if request['policy'] in (W8_POLICY,ADAPTED_POLICY):
+        adapted=request['policy']==ADAPTED_POLICY
+        size=ADAPTED_ARCHIVE_BYTES if adapted else W8_ARCHIVE_BYTES
+        if not integer(meta['size_in_bytes'],size,size):
             raise ValueError('wrong W8A16 failure archive size')
-        return w8_prior(prior,g.archive_bytes(aid,limit=W8_ARCHIVE_BYTES))
+        return w8_prior(prior,g.archive_bytes(aid,limit=size),adapted=adapted)
     return prior
 
 
-def w8_prior(prior,data):
+def w8_prior(prior,data,*,adapted=False):
     from scripts.ci import glimmer_native as g
 
-    if len(data)!=W8_ARCHIVE_BYTES or hashlib.sha256(data).hexdigest()!=prior['artifact_sha256']:
+    size=ADAPTED_ARCHIVE_BYTES if adapted else W8_ARCHIVE_BYTES
+    packet_sha=ADAPTED_UNACCEPTED if adapted else W8_UNACCEPTED
+    stderr_sha=ADAPTED_STDERR if adapted else W8_STDERR
+    card=POLICIES[ADAPTED_POLICY if adapted else W8_POLICY]['card']
+    if len(data)!=size or hashlib.sha256(data).hexdigest()!=prior['artifact_sha256']:
         raise ValueError('wrong W8A16 failure archive digest or extent')
     names=(g.BASE_OUTPUTS-{'plan.json','rows/native.json'})|{'unaccepted.json','unaccepted.json.sha256'}
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -156,21 +188,22 @@ def w8_prior(prior,data):
         packet=archive.read('unaccepted.json')
         seal=archive.read('unaccepted.json.sha256')
         stderr=archive.read('body.stderr.log')
-    if (hashlib.sha256(packet).hexdigest()!=W8_UNACCEPTED or seal!=f'{W8_UNACCEPTED}  unaccepted.json\r\n'.encode()
-            or hashlib.sha256(stderr).hexdigest()!=W8_STDERR):
+    if (hashlib.sha256(packet).hexdigest()!=packet_sha or seal!=f'{packet_sha}  unaccepted.json\r\n'.encode()
+            or hashlib.sha256(stderr).hexdigest()!=stderr_sha):
         raise ValueError('wrong sealed W8A16 failure record or stderr digest')
     record=json.loads(packet)
     coordinate=f"{prior['source_sha']}/{prior['run_id']}/{prior['run_attempt']}"
     if (record.get('accepted') is not False or record.get('coordinate')!=coordinate
             or record.get('kind')!='glimmer-draft-native' or record.get('outcome')!='failed'
             or record.get('reason')!='child-exit' or record.get('detail')!='child exited with status 101'
-            or record['admission']['cudaDeviceUuid']!=g.quant_native.POLICIES['glimmer-quant-native-gpu1-v1']['cudaDeviceUuid']):
+            or record['admission']['cudaDeviceUuid']!=g.quant_native.POLICIES[f'glimmer-quant-native-gpu{card}-v1']['cudaDeviceUuid']):
         raise ValueError('wrong W8A16 failed child identity')
-    return dict(coordinate=prior,unaccepted_sha256=W8_UNACCEPTED,stderr_sha256=W8_STDERR,
-                first31_sha256=w8_assertion(stderr))
+    key='first87_sha256' if adapted else 'first31_sha256'
+    return dict(coordinate=prior,unaccepted_sha256=packet_sha,stderr_sha256=stderr_sha,
+                **{key:w8_assertion(stderr,adapted=adapted)})
 
 
-def w8_assertion(stderr):
+def w8_assertion(stderr,*,adapted=False):
     lines=stderr.decode('utf-8').splitlines()
     header=r"thread 'provider::glimmer::tests::glimmer_dflash_native_provider' \([1-9][0-9]*\) panicked at "
     location=r"crates\llm\candle-llm\src\provider\glimmer\tests\native.rs:675:9:"
@@ -179,7 +212,8 @@ def w8_assertion(stderr):
             or lines[5]!='note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace'):
         raise ValueError('wrong W8A16 failed image assertion')
     prefixes=[]
-    for line,header,size in ((lines[3],'  left: Array [',398),(lines[4],' right: Array [',380)):
+    left,right,through=(352,414,87) if adapted else (398,380,31)
+    for line,header,size in ((lines[3],'  left: Array [',left),(lines[4],' right: Array [',right)):
         if not line.startswith(header) or not line.endswith(']'):
             raise ValueError('wrong W8A16 greedy token array')
         values=line[len(header):-1].split(', ')
@@ -188,8 +222,8 @@ def w8_assertion(stderr):
         tokens=[int(v[7:-1]) for v in values]
         if not ids(tokens,size,size):
             raise ValueError('W8A16 greedy token outside vocabulary')
-        prefixes.append(tokens[:31])
-    verify_w8_prefix(*prefixes)
+        prefixes.append(tokens[:through])
+    verify_w8_prefix(*prefixes,adapted=adapted)
     return hashlib.sha256(canonical(prefixes)).hexdigest()
 
 
@@ -221,9 +255,9 @@ def same_f32(value, expected):
         return False
 
 
-def verify_cache(value, mode, positions):
+def verify_cache(value, mode, positions, *, adapted=False):
     """Every live layer uses the exact BF16 or packed NVFP4 representation."""
-    if not isinstance(value,list) or len(value)!=52 or not integer(positions,1,159+token_limit(mode)+DEPTH):
+    if not isinstance(value,list) or len(value)!=52 or not integer(positions,1,159+token_limit(mode,adapted)+DEPTH):
         raise ValueError('wrong bounded CUDA parity cache positions or layer inventory')
     length=0
     for layer,entry in enumerate(value):
@@ -288,8 +322,8 @@ RUN_KEYS = {'token_ids','finish_reason','done_events','prompt_tokens','generated
             'proposed_tokens','accepted_tokens','verify_steps','prefix_hit_tokens','fallbacks','prompt_token_ids','adapter_digest',
             'requested_depth','effective_depth','requested_verify','effective_verify','draft_format','draft_precision','demoted_at','draft_forwards'}
 
-# Exact standalone CUDA runtime emitted by tests/native.rs. All adapter and
-# transfer fields are null; no free-form messages belong to this diagnostic.
+# Only the exact W8A16 combined case reports a loaded adapter. No free-form
+# text or transfer refusal belongs to either diagnostic.
 RUNTIME_STRINGS = {'build','mode','repo','revision','config_sha256','device','local_kv','global_kv','cuda_visibility',
                    'activation','layer_residency','offload_policy','draft_revision','draft_sha256','draft_precision'}
 RUNTIME_INTEGERS = {'cuda_ordinal','host_required_bytes','device_required_bytes','parity_extra_bytes'}
@@ -300,12 +334,14 @@ def verify_runtime(document, runtime):
     from scripts.ci import glimmer_native as g
 
     exact_keys(runtime,RUNTIME_STRINGS|RUNTIME_INTEGERS|RUNTIME_NULLS,'runtime')
-    if (any(type(runtime[key]) is not str for key in RUNTIME_STRINGS)
+    adapted=document['request']['policy']==ADAPTED_POLICY
+    nulls={'adapter_transfer_refusal'} if adapted else RUNTIME_NULLS
+    if (any(type(runtime[key]) is not str for key in RUNTIME_STRINGS|(RUNTIME_NULLS-nulls))
             or any(type(runtime[key]) is not int for key in RUNTIME_INTEGERS)
-            or any(runtime[key] is not None for key in RUNTIME_NULLS)
+            or any(runtime[key] is not None for key in nulls)
             or any(re.fullmatch('[0-9a-f]{40}',runtime[key]) is None for key in ('revision','draft_revision'))
             or not all(sha(runtime[key]) for key in ('config_sha256','draft_sha256'))):
-        raise ValueError('wrong exact CUDA parity runtime field types or standalone draft identity')
+        raise ValueError('wrong exact CUDA parity runtime field types or draft pairing')
     g.quant_native.verify_identity(document,runtime)
     g.verify_pair(document,runtime)
     if (runtime['parity_extra_bytes']!=EXTRA_BYTES
@@ -314,8 +350,8 @@ def verify_runtime(document, runtime):
         raise ValueError('CUDA parity snapshot does not fit the exact host/device guard')
 
 
-def verify_run(run, prompt, generated, *, selected, mode=None):
-    limit=token_limit(mode)
+def verify_run(run, prompt, generated, *, selected, mode=None, adapted=False):
+    limit=token_limit(mode,adapted)
     precision='bf16' if mode==W8_MODE else 'nvfp4-w4a16'
     exact_keys(run,RUN_KEYS,'generation summary')
     # Both stock requests resolve directly to their explicit linear route.
@@ -329,7 +365,7 @@ def verify_run(run, prompt, generated, *, selected, mode=None):
             or run['finish_reason']=='length' and len(generated)!=limit
             or not integer(run['elapsed_ns'],1,2**63-1) or not integer(run['target_forwards'],1,len(prompt)+limit+DEPTH)
             or not integer(run['verify_steps'],0,limit) or not integer(run['prefix_hit_tokens'],0,0)
-            or run['adapter_digest'] is not None or run['demoted_at'] is not None
+            or run['adapter_digest']!=(ADAPTED_DIGEST if adapted else None) or run['demoted_at'] is not None
             or run['requested_verify']!='linear' or run['effective_verify']!='linear'
             or run['fallbacks']!=[]):
         raise ValueError('wrong bounded actual CUDA parity generation observation')
@@ -346,14 +382,14 @@ def verify_run(run, prompt, generated, *, selected, mode=None):
         raise ValueError('CUDA parity diagnostic ordinary control did not execute plain generation')
 
 
-def verify_steps(steps, initial, generated, prompt, mode, *, selected):
-    limit=token_limit(mode)
+def verify_steps(steps, initial, generated, prompt, mode, *, selected, adapted=False):
+    limit=token_limit(mode,adapted)
     exact_keys(initial, ('row','token_id','target_after','cache'), 'initial decision')
     verify_row(initial['row'],len(prompt)-1)
     if (generated[0]!=initial['row']['ordinary_argmax'] or not integer(initial['token_id'],generated[0],generated[0])
             or not integer(initial['target_after'],len(prompt),len(prompt))):
         raise ValueError('CUDA parity initial generated token differs from ordinary row selection')
-    verify_cache(initial['cache'],mode,len(prompt))
+    verify_cache(initial['cache'],mode,len(prompt),adapted=adapted)
     if not isinstance(steps,list) or len(steps)>limit-1:
         raise ValueError('wrong bounded CUDA parity verifier step inventory')
     history=[generated[0]]
@@ -374,8 +410,8 @@ def verify_steps(steps, initial, generated, prompt, mode, *, selected):
                 raise ValueError('CUDA parity target and draft cache positions differ')
         elif step['draft_before'] is not None or step['draft_after'] is not None:
             raise ValueError('ordinary CUDA parity step has a draft cache')
-        verify_cache(step['cache_before'],mode,base)
-        verify_cache(step['cache_after'],mode,step['target_after'])
+        verify_cache(step['cache_before'],mode,base,adapted=adapted)
+        verify_cache(step['cache_after'],mode,step['target_after'],adapted=adapted)
         changed=changed_layers(previous_cache,step['cache_before'])
         if changed:
             discontinuities.append(dict(step=index,layers=changed))
@@ -433,7 +469,7 @@ def raw_inventory(control):
     return inventory
 
 
-def verify_control(control, difference, generation, output, mode):
+def verify_control(control, difference, generation, output, mode, *, adapted=False):
     exact_keys(control, ('step','cache_before','clone_before','clone_after_rollback','snapshot_bytes','mirror_bytes',
                          'block_cache','serial_cache','block_rows','serial_rows','ordinary_rows',
                          'ordinary_file','block_file','serial_file'), 'same-cache control')
@@ -445,15 +481,15 @@ def verify_control(control, difference, generation, output, mode):
             or control['block_rows']!=selected['rows'] or len(control['serial_rows'])!=len(selected['rows'])
             or len(control['ordinary_rows'])!=mismatch+1):
         raise ValueError('CUDA parity did not replay actual block with identical pre-step cache and exact rollback')
-    snapshot=verify_cache(control['clone_before'],mode,before)
-    verify_cache(control['cache_before'],mode,before)
-    verify_cache(control['clone_after_rollback'],mode,before)
+    snapshot=verify_cache(control['clone_before'],mode,before,adapted=adapted)
+    verify_cache(control['cache_before'],mode,before,adapted=adapted)
+    verify_cache(control['clone_after_rollback'],mode,before,adapted=adapted)
     if (not integer(control['snapshot_bytes'],snapshot,snapshot)
             or not integer(control['mirror_bytes'],snapshot,CACHE_BYTES-snapshot)):
         raise ValueError('CUDA parity trial snapshot and mirror exceed their bounded geometry')
     end=before+len(control['block_rows'])
     for key in ('block_cache','serial_cache'):
-        verify_cache(control[key],mode,end)
+        verify_cache(control[key],mode,end,adapted=adapted)
     baseline={generation['baseline_initial']['row']['position']:generation['baseline_initial']['row']}
     for ordinary in generation['baseline_steps']:
         baseline[ordinary['rows'][0]['position']]=ordinary['rows'][0]
@@ -500,11 +536,12 @@ def verify_child(document, output, bindings, plan_sha):
     prompt=frozen['input_ids']; mode=geometry['mode']; baseline=generation['baseline_token_ids']; selected=generation['selected_token_ids']
     if generation['accepted'] is not False or generation['case']!=geometry['case'] or generation['prompt_token_ids']!=prompt:
         raise ValueError('CUDA parity diagnostic used a different actual frozen prompt or acceptance state')
-    verify_run(generation['baseline'],prompt,baseline,selected=False,mode=mode)
-    verify_run(generation['selected'],prompt,selected,selected=True,mode=mode)
+    adapted=request['policy']==ADAPTED_POLICY
+    verify_run(generation['baseline'],prompt,baseline,selected=False,mode=mode,adapted=adapted)
+    verify_run(generation['selected'],prompt,selected,selected=True,mode=mode,adapted=adapted)
     if mode==W8_MODE:
-        verify_w8_prefix(baseline,selected)
-    continuity={arm:verify_steps(generation[steps],generation[initial],generated,prompt,mode,selected=is_selected)
+        verify_w8_prefix(baseline,selected,adapted=adapted)
+    continuity={arm:verify_steps(generation[steps],generation[initial],generated,prompt,mode,selected=is_selected,adapted=adapted)
                 for arm,steps,initial,generated,is_selected in (('ordinary','baseline_steps','baseline_initial',baseline,False),
                                                                 ('selected','steps','selected_initial',selected,True))}
     diagnostic_steps=generation['steps']; run=generation['selected']
@@ -521,7 +558,7 @@ def verify_child(document, output, bindings, plan_sha):
         if control is not None or generation['replay'] is not None:
             raise ValueError('CUDA parity supplied foreign same-cache control without mismatch')
     else:
-        replay=generation['replay']; verify_run(replay,prompt,selected,selected=True,mode=mode)
+        replay=generation['replay']; verify_run(replay,prompt,selected,selected=True,mode=mode,adapted=adapted)
         if any(replay[k]!=run[k] for k in RUN_KEYS-{'elapsed_ns'}):
             raise ValueError('CUDA parity diagnostic control changed actual selected generation')
         if not isinstance(control,dict):
@@ -535,7 +572,7 @@ def verify_child(document, output, bindings, plan_sha):
                 or child['rows'][name]!=dict(shape=shape,sha256=digest(path))
                 or any(type(n) is not int for n in child['rows'][name]['shape'])):
             raise ValueError('CUDA parity raw matrix differs from sealed native inventory')
-    comparisons=verify_control(control,difference,generation,output,mode) if control is not None else None
+    comparisons=verify_control(control,difference,generation,output,mode,adapted=adapted) if control is not None else None
     ordinary_cache={step['base']:step['cache_before'] for step in generation['baseline_steps']}
     matched=[]
     for index,step in enumerate(diagnostic_steps):

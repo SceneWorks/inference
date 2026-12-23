@@ -13,16 +13,16 @@ from scripts.ci import glimmer_native as g, glimmer_nvfp4_draft_parity as p
 from scripts.media_campaign_supervisor import canonical
 
 SOURCE='a'*40
-FIRST,SECOND=[policy for policy in p.POLICIES if policy!=p.W8_POLICY]
+FIRST,SECOND=[policy for policy in p.POLICIES if policy not in (p.W8_POLICY,p.ADAPTED_POLICY)]
 
 
 def request(policy=FIRST):
     pair=p.POLICIES[policy]
-    build,tier=('candle_q8','bf16') if policy==p.W8_POLICY else ('nvfp4','nvfp4')
+    build,tier=('candle_q8','bf16') if pair['mode']==p.W8_MODE else ('nvfp4','nvfp4')
     return dict(selection='glimmer-draft-native',source_sha=SOURCE,backend='candle-cuda',policy=policy,
                 build=build,mode=pair['mode'],download_missing=True,layer_residency='resident',offload_policy='resident',
                 bf16_reference=p.BF16,base_reference=pair['base_reference'],draft_tier=tier,draft_reference=pair['draft_reference'],
-                adapter_origin=None,adapter_digest=None,adapter_reference=None,adapted_bf16_reference=None)
+                **{k:pair.get(k) for k in ('adapter_origin','adapter_digest','adapter_reference','adapted_bf16_reference')})
 
 
 def cache(positions,mode,*,changed=None):
@@ -185,6 +185,69 @@ class ParityMetadata(unittest.TestCase):
         self.assertEqual(p.verify_cache(cache(202,p.W8_MODE),p.W8_MODE,202),52*2*2*202*128*2)
         with self.assertRaises(ValueError):
             p.verify_cache(cache(203,p.W8_MODE),p.W8_MODE,203)
+
+    def test_adapted_w8a16_exact_pair_and_frozen_selector_boundary(self):
+        req=request(p.ADAPTED_POLICY)
+        _,guard,_=g.exact_request('draft',req,SOURCE)
+        self.assertEqual(g.quant_native.REGISTERED_CUDA_CARDS[guard['cudaDeviceUuid']],0)
+        self.assertEqual(p.field(req),p.W8_FIELD)
+        self.assertEqual(p.route('draft',req),dict(case='image',mode='w8a16-bf16kv',depth=3,max_new_tokens=91))
+        self.assertEqual(p.POLICIES[p.ADAPTED_POLICY]['prior_failure']['run_id'],51380507209)
+        for mutation in (dict(policy=p.W8_POLICY),dict(adapter_digest='sha256:'+'0'*64),dict(adapter_origin='int4'),
+                         dict(adapted_bf16_reference=p.BF16),dict(adapter_reference=None),dict(draft_reference=p.BF16)):
+            with self.assertRaises(ValueError):
+                g.exact_request('draft',dict(req,**mutation),SOURCE)
+        # Public failed image assertion from run 51380507209, strictly verifier-side.
+        history=[328, 19669, 200023, 51212, 544, 26, 8198, 38, 3437, 43, 110144, 1933, 77414, 6954, 43, 97147, 18572, 100585,
+                 43, 8198, 5689, 2233, 3437, 64936, 43, 29017, 25256, 38, 11680, 262, 6954, 323, 2245, 14168,
+                 5259, 3437, 25328, 756, 103787, 43, 110144, 1933, 134598, 43, 18530, 38, 4242, 24, 10950,
+                 24, 23324, 24, 10394, 24, 32134, 24, 52147, 1043, 40119, 310, 11796, 9790, 43, 85091, 446,
+                 392, 3416, 2123, 53631, 12209, 14, 537, 392, 63915, 759, 14, 126800, 180574, 5749, 262,
+                 63798, 323, 5631, 43, 38554, 446]
+        left,right=history+[14926],history+[196506]
+        p.verify_w8_prefix(left,right,adapted=True)
+        for a,b in ((left,right[:-1]),(right,left),(left,[1]+right[1:]),(left+[1]*5,right)):
+            with self.assertRaises(ValueError):
+                p.verify_w8_prefix(a,b,adapted=True)
+        prompt=next(c['input_ids'] for c in p.raw.cases() if c['name']=='image')
+        generated=right+[1]*4
+        observed=dict(run(prompt,generated,selected=True),finish_reason='length',draft_precision='bf16',
+                      adapter_digest=req['adapter_digest'])
+        p.verify_run(observed,prompt,generated,selected=True,mode=p.W8_MODE,adapted=True)
+        with self.assertRaises(ValueError):
+            p.verify_run(dict(observed,adapter_digest=None),prompt,generated,selected=True,mode=p.W8_MODE,adapted=True)
+        with self.assertRaises(ValueError):
+            p.verify_run(observed,prompt,generated,selected=True,mode=p.W8_MODE)
+        self.assertEqual(p.verify_cache(cache(253,p.W8_MODE),p.W8_MODE,253,adapted=True),13471744)
+        with self.assertRaises(ValueError):
+            p.verify_cache(cache(254,p.W8_MODE),p.W8_MODE,254,adapted=True)
+
+    def test_adapted_w8_runtime_binds_real_peft_and_transfer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            doc,_,child=child_fixture(Path(folder),FIRST)
+            doc['request']=request(p.ADAPTED_POLICY)
+            doc['adapter']=dict(base_revision='c'*40)
+            runtime=dict(child['runtime'],build='candle_q8',mode=p.W8_MODE,activation='w8a16',
+                         adapter_origin='bf16',adapter_digest=p.ADAPTED_DIGEST,adapter_base_revision='c'*40,
+                         bf16_transfer='qualified',draft_precision='bf16')
+            p.verify_runtime(doc,runtime)
+            for mutation in (dict(adapter_digest=None),dict(adapter_digest='sha256:'+'0'*64),dict(bf16_transfer='refused'),
+                             dict(adapter_base_revision='d'*40),dict(adapter_transfer_refusal='foreign')):
+                with self.assertRaises(ValueError):
+                    p.verify_runtime(doc,dict(runtime,**mutation))
+
+    def test_adapted_w8_compact_child_cap_with_three_rejected_proposals_per_step(self):
+        # Worst step inventory with large token IDs, both caches and all predictor hashes.
+        mode=p.W8_MODE
+        def steps(selected):
+            return [step(158+i,[202047]*i,[202046]*3 if selected else [],[202047],0,
+                         [row(158+i+x,2) for x in range(4 if selected else 1)],mode,selected=selected)
+                    for i in range(1,p.token_limit(mode,True))]
+        extent=len(canonical(dict(steps=steps(True),baseline_steps=steps(False))))
+        # Reserve at least 1 MiB for prefill, focused control, summary, binding and scalar metadata.
+        self.assertLess(extent,7*1024**2)
+        self.assertEqual(p.LOGIT_BYTES,9698304)
+        self.assertLess(8*1024**2+p.LOGIT_BYTES,p.ARCHIVE_BYTES)
 
     def test_prior_w8_image_zip_seal_and_stderr(self):
         prior=p.POLICIES[p.W8_POLICY]['prior_failure']

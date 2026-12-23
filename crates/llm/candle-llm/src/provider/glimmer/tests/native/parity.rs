@@ -47,15 +47,28 @@ pub(super) fn validate(proof: &NativeProof) -> (&'static str, usize) {
             .count(),
         1
     );
+    let adapted = proof.request["policy"] == "glimmer-draft-native-w8a16-adapted-parity-gpu0-v1";
+    assert!(proof.draft_path.is_some());
+    assert_eq!(proof.adapter_path.is_some(), adapted);
+    assert!(!adapted || w8a16);
     let (case_name, budget) = if w8a16 {
-        assert_eq!(
-            proof.request["policy"],
-            "glimmer-draft-native-w8a16-parity-gpu1-v1"
-        );
         assert_eq!(proof.request["build"], "candle_q8");
         assert_eq!(proof.request["mode"], "w8a16-bf16kv");
         assert_eq!(proof.request["draft_tier"], "bf16");
-        ("image", W8A16_TOKENS)
+        if adapted {
+            assert_eq!(proof.request["adapter_origin"], "bf16");
+            assert_eq!(
+                proof.request["adapter_digest"],
+                "sha256:502883fbd922181f4c334a5e6fbb4c9993eea576f7ef16d3768ba0a36479ff57"
+            );
+            ("image", glimmer_parity::ADAPTED_W8A16_TOKENS)
+        } else {
+            assert_eq!(
+                proof.request["policy"],
+                "glimmer-draft-native-w8a16-parity-gpu1-v1"
+            );
+            ("image", W8A16_TOKENS)
+        }
     } else {
         assert_eq!(proof.request["build"], "nvfp4");
         assert_eq!(proof.request["draft_tier"], "nvfp4");
@@ -76,7 +89,6 @@ pub(super) fn validate(proof: &NativeProof) -> (&'static str, usize) {
     } else {
         assert_eq!(proof.plan["nvfp4_draft_parity"], expected);
     }
-    assert!(proof.adapter_path.is_none() && proof.draft_path.is_some());
     (case_name, budget)
 }
 
@@ -235,7 +247,7 @@ pub(super) fn run(proof: &NativeProof, provider: &LlamaProvider) -> Value {
     }
     // Only the original parity diagnostic writes its matched predictor
     // matrices. The component branch retains digests and scalars only.
-    ordinary_trace.ordinary_raw.clear();
+    drop(std::mem::take(&mut ordinary_trace.ordinary_raw));
     json!({"accepted":false,"case":case_name,"prompt_token_ids":expected,
         "baseline_token_ids":baseline_ids,"selected_token_ids":selected_ids,
         "baseline":baseline,"selected":selected,"replay":replay,

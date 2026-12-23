@@ -496,7 +496,15 @@ impl NativeProof {
             .create_new(true)
             .open(self.output.join("native.json"))
             .map_err(|e| e.to_string())?;
-        serde_json::to_writer_pretty(file, &receipt).map_err(|e| e.to_string())
+        // The 91-token adapted trace includes all cache and per-layer hashes.
+        // Omit whitespace so even fully rejected proposals fit the 8 MiB cap.
+        if self.plan["w8a16_draft_parity"].is_object() && self.adapter_path.is_some() {
+            let mut writer = BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &receipt).map_err(|e| e.to_string())?;
+            writer.flush().map_err(|e| e.to_string())
+        } else {
+            serde_json::to_writer_pretty(file, &receipt).map_err(|e| e.to_string())
+        }
     }
 }
 
