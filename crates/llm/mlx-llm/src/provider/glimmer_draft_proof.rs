@@ -14,6 +14,7 @@ use core_llm::glimmer::{
 use serde_json::{json, Value};
 use std::cell::RefCell;
 mod body;
+mod image;
 mod serving;
 pub(crate) use body::{attention, context, context_layer, layer_row, peft_observe, qk, selector};
 pub(crate) use serving::{
@@ -89,6 +90,10 @@ fn run(selection: &str) {
         Ok(mlx_rs::DeviceType::Gpu)
     ));
     super::glimmer_proof::verify_rounding().unwrap();
+    if req["policy"] == image::POLICY {
+        image::tiny(&proof);
+        mlx_rs::memory::clear_cache();
+    }
     mlx_rs::memory::reset_peak_memory();
     let provider = if mode == Mode::Bf16 {
         LlamaProvider::load(&spec)
@@ -188,23 +193,31 @@ fn run(selection: &str) {
             (Some("refused"), Some(reason))
         }
     };
-    for case in &proof.reference.cases {
-        let input = case.request().unwrap();
-        let (_, prompt) = glimmer::render(&input, &provider.tokenizer).unwrap();
-        let expected = usize::from(!prompt.media.is_empty() && vision.is_sequential());
-        let before = runtime.staged_loads.get();
-        let capture = case.name == "short" && adapter.is_some();
-        if capture {
-            body::begin();
+    let diagnostic = req["policy"] == image::POLICY;
+    let generation = if diagnostic {
+        assert!(adapter.is_some() && draft.is_none() && mode == Mode::Bf16);
+        assert!(!layers.is_sequential() && vision.is_sequential());
+        image::run(&proof, &provider, model, runtime);
+        None
+    } else {
+        for case in &proof.reference.cases {
+            let input = case.request().unwrap();
+            let (_, prompt) = glimmer::render(&input, &provider.tokenizer).unwrap();
+            let expected = usize::from(!prompt.media.is_empty() && vision.is_sequential());
+            let before = runtime.staged_loads.get();
+            let capture = case.name == "short" && adapter.is_some();
+            if capture {
+                body::begin();
+            }
+            packed::observe(&proof, case, model, runtime, prompt);
+            if capture {
+                body::finish_adapter(&proof);
+            }
+            assert_eq!(runtime.staged_loads.get() - before, expected);
+            mlx_rs::memory::clear_cache();
         }
-        packed::observe(&proof, case, model, runtime, prompt);
-        if capture {
-            body::finish_adapter(&proof);
-        }
-        assert_eq!(runtime.staged_loads.get() - before, expected);
-        mlx_rs::memory::clear_cache();
-    }
-    let generation = serving::generation(&provider, &proof);
+        Some(serving::generation(&provider, &proof))
+    };
     if let Some(stream) = provider.stream_observation() {
         assert!(stream.passes() > proof.reference.cases.len());
         assert_eq!(
@@ -249,12 +262,17 @@ fn run(selection: &str) {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     });
-    proof.finish(json!({"build":build,"mode":name,"repo":base.repository(),"revision":base.revision(),
+    let observation = json!({"build":build,"mode":name,"repo":base.repository(),"revision":base.revision(),
         "load_required_bytes":estimate,"working_room_bytes":runtime.admission.unwrap().working_room_bytes,
         "peak_allocated_bytes":mlx_rs::memory::get_peak_memory(),"settled_load_footprint_bytes":settled,
         "config_sha256":base.config_sha256(),"device":"mlx-metal","local_kv":"bf16","global_kv":global,
         "activation":activation,"layer_residency":placement(layers.is_sequential()),"offload_policy":placement(vision.is_sequential()),
         "draft_precision":precision,"draft_sha256":weights,"draft_revision":draft.map(|d|&d.plan().tier().artifact().revision),
         "supports_lora_adapter":provider.descriptor().capabilities.supports_lora_adapter,
-        "bf16_transfer":transfer,"adapter_transfer_refusal":refusal,"adapter_digest":adapter.map(|a|&a.adapter_digest),"adapter_origin":origin,"adapter_base_revision":adapter.map(|_|base.origin().revision())}),generation).unwrap();
+        "bf16_transfer":transfer,"adapter_transfer_refusal":refusal,"adapter_digest":adapter.map(|a|&a.adapter_digest),"adapter_origin":origin,"adapter_base_revision":adapter.map(|_|base.origin().revision())});
+    if let Some(generation) = generation {
+        proof.finish(observation, generation).unwrap();
+    } else {
+        image::finish(&observation);
+    }
 }

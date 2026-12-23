@@ -82,6 +82,14 @@ fn compare(
 }
 
 fn small(root: &Path) {
+    visit_small(root, |model, runtime, case, prompt| {
+        compare(model, runtime, case, prompt);
+    });
+}
+pub(super) fn visit_small(
+    root: &Path,
+    mut visit: impl FnMut(&CausalLm, &glimmer::Runtime, &Case, g::Prompt<'_>),
+) {
     let reference = Reference::load(root, root).unwrap();
     let raw = read_config_value(root).unwrap();
     // Use the normal frozen layer schedule and precision policy, with only the
@@ -138,7 +146,7 @@ fn small(root: &Path) {
                 });
             }
         }
-        compare(
+        visit(
             &model,
             &runtime,
             case,

@@ -46,6 +46,14 @@ pub(in crate::provider) const MODES: [(&str, &str, Mode); 5] = [
 
 pub(in crate::provider) trait TargetProof {
     fn inputs(&self, case: &Case, ids: &[u32], positions: &[u32], media: &[[usize; 2]]);
+    fn diagnostic_projection(
+        &self,
+        _model: &CausalLm,
+        _ids: &[i32],
+        _fused: &Array,
+    ) -> Option<Array> {
+        None
+    }
     fn row(&self, case: &Case, key: &str, values: &[f32]);
 }
 
@@ -98,6 +106,8 @@ pub(in crate::provider) fn observe(
             },
             |x, left| {
                 assert_eq!(cache.offset() as usize, left);
+                let replacement = proof.diagnostic_projection(model, &ids, x);
+                let x = replacement.as_ref().unwrap_or(x);
                 if left + x.shape()[1] as usize == ids.len() {
                     record(model.forward_tapped_embeds(
                         x,
