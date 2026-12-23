@@ -4843,7 +4843,27 @@ impl LlamaProvider {
         policy_version: Option<&str>,
         template_override: Option<&core_llm::TemplateIdentity>,
     ) -> Option<core_llm::PolicyIdentity> {
-        let base = self.observed_policy.as_ref()?;
+        self.policy_identity_for_chat(None, policy_version, template_override)
+    }
+
+    fn policy_identity_for_chat(
+        &self,
+        chat: Option<&core_llm::glimmer::Chat>,
+        policy_version: Option<&str>,
+        template_override: Option<&core_llm::TemplateIdentity>,
+    ) -> Option<core_llm::PolicyIdentity> {
+        // Glimmer includes the UTC date in the rendered prompt. Bind the
+        // exact chat used to encode this request even across UTC midnight.
+        let observed;
+        let base = if let Some(tower) = &self.glimmer_vision {
+            observed = match chat {
+                Some(chat) => core_llm::observe_glimmer_policy_base_for_chat(tower.base(), chat),
+                None => core_llm::observe_glimmer_policy_base(tower.base()),
+            }?;
+            &observed
+        } else {
+            self.observed_policy.as_ref()?
+        };
         base.to_policy_identity(
             policy_version,
             self.adapter_identity

@@ -673,8 +673,11 @@ impl LlamaProvider {
         if req.cancel.is_cancelled() {
             return Err(CoreError::Canceled); // typed pre-inference cancel
         }
-        let glimmer = (self.architecture == Architecture::Glimmer)
-            .then(|| core_llm::glimmer::Chat::new().encode(req, &self.tokenizer))
+        let glimmer_chat =
+            (self.architecture == Architecture::Glimmer).then(core_llm::glimmer::Chat::new);
+        let glimmer = glimmer_chat
+            .as_ref()
+            .map(|chat| chat.encode(req, &self.tokenizer))
             .transpose()?;
         let tool_seg = self.tool_segmenter(req);
         let tool_seg = if glimmer.is_some() {
@@ -2966,7 +2969,8 @@ impl LlamaProvider {
                     .map(core_llm::Constraint::digest_sha256),
             );
             let ctx = req.policy_trace_context.as_ref();
-            let policy_identity = self.observed_policy_identity(
+            let policy_identity = self.policy_identity_for_chat(
+                glimmer_chat.as_ref(),
                 ctx.and_then(|c| c.policy_version.as_deref()),
                 ctx.and_then(|c| c.template.as_ref()),
             );

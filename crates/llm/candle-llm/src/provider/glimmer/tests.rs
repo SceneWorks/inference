@@ -290,6 +290,36 @@ fn check_generation(provider: &LlamaProvider, reference: &Reference) {
         assert_eq!(channels[1], out.thinking.as_deref().unwrap_or_default());
         assert_eq!(channels[2], out.commentary.as_deref().unwrap_or_default());
         let trace = out.policy_trace.unwrap();
+        let observed = provider.observed_policy_identity(None, None).unwrap();
+        let policy = trace.policy_identity.as_ref().unwrap();
+        assert_eq!(policy.base_family, core_llm::TrainingBaseFamily::Glimmer);
+        assert_eq!(policy.base_model_repo, g::Tier::Bf16.repository());
+        assert_eq!(policy.base_model_revision, g::Tier::Bf16.revision());
+        assert_eq!(
+            policy.base_config_sha256,
+            provider
+                .glimmer_vision
+                .as_ref()
+                .unwrap()
+                .base()
+                .config_sha256()
+        );
+        assert!(policy.adapter_digest.is_none());
+        assert_eq!(
+            policy.template,
+            core_llm::TemplateIdentity::official_glimmer(&case.current_date).unwrap()
+        );
+        let turn = trace
+            .to_rollout_turn(
+                0,
+                0,
+                format!("glimmer-{}", case.name),
+                Vec::new(),
+                Some(&observed),
+            )
+            .unwrap();
+        assert_eq!(turn.sampled_token_ids, trace.sampled_token_ids);
+        assert_eq!(turn.processed_logprobs, trace.processed_logprobs);
         assert_eq!(trace.prompt_token_ids, case.input_ids);
         assert!(trace
             .sampled_token_ids
