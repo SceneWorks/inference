@@ -42,6 +42,28 @@ fn blocked(q: usize, k: usize, window: Option<usize>) -> bool {
 }
 
 pub(super) fn attend(q: &Array, k: &Array, v: &Array, window: Option<i32>) -> Result<Array> {
+    grouped(
+        q,
+        k,
+        v,
+        window,
+        0,
+        |a, b| Ok(matmul_fp32(a, b)?),
+        |_| Ok(()),
+    )
+}
+
+/// Common FP32 grouped tiles. Training always uses the stateless prefix
+/// and strict differentiable product. A proof can supply a live KV suffix.
+pub(super) fn grouped(
+    q: &Array,
+    k: &Array,
+    v: &Array,
+    window: Option<i32>,
+    prefix: i32,
+    product: impl Fn(&Array, &Array) -> Result<Array>,
+    completed: impl Fn(&Array) -> Result<()>,
+) -> Result<Array> {
     let [1, heads, tokens, dim] = *q.shape() else {
         return Err(Error::Config(
             "invalid Glimmer training query geometry".into(),
@@ -55,7 +77,8 @@ pub(super) fn attend(q: &Array, k: &Array, v: &Array, window: Option<i32>) -> Re
         || heads % kv != 0
         || tokens <= 0
         || dim <= 0
-        || tokens != key_tokens
+        || prefix < 0
+        || tokens.checked_add(prefix) != Some(key_tokens)
         || dim != key_dim
         || k.shape() != v.shape()
         || [q, k, v].iter().any(|x| x.dtype() != Dtype::Bfloat16)
@@ -71,7 +94,8 @@ pub(super) fn attend(q: &Array, k: &Array, v: &Array, window: Option<i32>) -> Re
     let mut out = Vec::new();
     for span in tiles(tokens as usize) {
         crate::decode::cancel::check_prefill()?;
-        let keys = key_span(&span, window);
+        let absolute = span.start + prefix as usize..span.end + prefix as usize;
+        let keys = key_span(&absolute, window);
         let (rows, width) = (span.len() as i32, keys.len() as i32);
         // Slice BF16 inputs before widening. The autograd cast narrows each
         // tile's Q/K/V cotangent before overlapping slices accumulate.
@@ -90,8 +114,8 @@ pub(super) fn attend(q: &Array, k: &Array, v: &Array, window: Option<i32>) -> Re
         };
         let key = key_value(k)?;
         let value = key_value(v)?;
-        let scores = multiply(&matmul_fp32(&query, &key.swap_axes(-1, -2)?)?, &scale)?;
-        let mask: Vec<bool> = span
+        let scores = multiply(&product(&query, &key.swap_axes(-1, -2)?)?, &scale)?;
+        let mask: Vec<bool> = absolute
             .clone()
             .flat_map(|q| keys.clone().map(move |k| blocked(q, k, window)))
             .collect();
@@ -103,11 +127,12 @@ pub(super) fn attend(q: &Array, k: &Array, v: &Array, window: Option<i32>) -> Re
         )?
         .reshape(&[kv, rows * groups, width])?;
         let probs = softmax_axis(&scores, -1, true)?;
-        let result = matmul_fp32(&probs, &value)?
+        let result = product(&probs, &value)?
             .reshape(&[kv, rows, groups, dim])?
             .transpose_axes(&[0, 2, 1, 3])?
             .reshape(&[1, heads, rows, dim])?
             .as_dtype(Dtype::Bfloat16)?;
+        completed(&result)?;
         out.push(result);
     }
     // MLX traverses concat inputs in order and executes the reverse tape in
@@ -144,6 +169,29 @@ fn training_attention_geometry_preserves_causal_prefix() {
                 }
                 if let Some(w) = window {
                     assert!(k.len() <= w - 1 + QUERY_TILE);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn live_cache_tiles_preserve_absolute_positions() {
+    for (start, n) in [(2048usize, 313usize), (2361, 1)] {
+        for window in [None, Some(2048usize)] {
+            let retained = window.map_or(start, |w| start.min(w - 1));
+            for span in tiles(n) {
+                let first = span.start + retained;
+                let last = span.end + retained;
+                let keys = key_span(&(first..last), window);
+                for q in [first, last - 1] {
+                    let absolute_q = start + q - retained;
+                    let visible = keys
+                        .clone()
+                        .filter(|&k| !blocked(q, k, window))
+                        .map(|k| start + k - retained);
+                    let earliest = window.map_or(0, |w| (absolute_q + 1).saturating_sub(w));
+                    assert!(visible.eq(earliest..=absolute_q));
                 }
             }
         }

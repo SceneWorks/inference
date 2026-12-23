@@ -89,6 +89,8 @@ pub(crate) mod glimmer_components;
 #[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_q8_diagnostic;
 #[cfg(all(test, feature = "model-inference-proof"))]
+pub(crate) mod glimmer_q8_equations;
+#[cfg(all(test, feature = "model-inference-proof"))]
 pub(crate) mod glimmer_rms_diagnostic;
 #[cfg(all(test, feature = "model-inference-proof"))]
 use glimmer_rms_diagnostic::{observe as observe_rms, Site as RmsSite};
@@ -1858,6 +1860,8 @@ impl CausalLm {
     /// Embed token ids `[batch, seq]` → `[batch, seq, hidden]` (bf16). Gemma scales by √hidden.
     pub fn embed(&self, input_ids: &Array) -> Result<Array> {
         let e = self.embed_raw(input_ids)?;
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_q8_equations::embedding(&self.embed_tokens, input_ids, &e)?;
         if self.cfg.architecture == Architecture::Glimmer {
             let y = glimmer_text_rms(
                 &e,
@@ -4621,6 +4625,8 @@ impl LlamaLayer {
             (Some(pre_ff), Some(post_ff), _) => {
                 let attn = self.block_norm(attn, &self.post_ln, self.post_eps)?;
                 let h = add(x, &attn)?;
+                #[cfg(all(test, feature = "model-inference-proof"))]
+                glimmer_q8_equations::residual(&h, false)?;
                 let ffn = self.ffn.forward(&self.block_norm(&h, pre_ff, self.eps)?)?;
                 let ffn = self.block_norm(&ffn, post_ff, self.post_eps)?;
                 add(&h, &ffn)?
@@ -4638,6 +4644,8 @@ impl LlamaLayer {
         };
         #[cfg(all(test, feature = "model-inference-proof"))]
         glimmer_components::exit(&out);
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        glimmer_q8_equations::residual(&out, true)?;
         if let Some(ref mut t) = trace {
             t.layer_output = out.clone();
         }
@@ -5173,6 +5181,10 @@ impl LlamaAttention {
         )?;
         // GQA-shaped K/V go straight to the fused kernel (native GQA); Gemma-2's score soft-cap forces
         // the eager path. `sdpa_capped` dispatches on `softcap` + head dims.
+        #[cfg(all(test, feature = "model-inference-proof"))]
+        if let Some(result) = glimmer_q8_equations::attention(&q, &k_all, &v_all, mask, layer_idx)? {
+            return self.output(&result, x);
+        }
         let out = sdpa_capped(&q, &k_all, &v_all, self.scale, self.softcap, mask)?;
         #[cfg(all(test, feature = "model-inference-proof"))]
         glimmer_components::attention(&q, &k_all, &v_all, &out);

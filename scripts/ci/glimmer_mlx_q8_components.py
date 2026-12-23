@@ -121,6 +121,32 @@ def probes(path, name):
     return dict(sha256=hashlib.sha256(data).hexdigest(), rows=rows)
 
 
+def compare_arms(quant_root, case, key, shape, scratch, arms):
+    """Use the frozen two-arm comparator for each contrast with the first arm."""
+    name = case['name']
+    base, *alternatives = arms
+    pairs = {a: paired.compare_matrix(quant_root, case, key, shape, scratch, (base, a)) for a in alternatives}
+    for item in pairs.values():
+        for group in (item['delta'], *(a['rows'] for a in item['arms'].values())):
+            for row in group:
+                del row['actual'], row['expected']
+    item = pairs[alternatives[0]]
+    if len(pairs) > 1:
+        if any(p['arms'][base] != item['arms'][base] or p['limits'] != item['limits']
+               or p['reference_sha256'] != item['reference_sha256'] for p in pairs.values()):
+            raise ValueError('Q8 control or independent matrices changed between comparisons')
+        item['delta'] = {a: p['delta'] for a, p in pairs.items()}
+        item['arms'].update({a: p['arms'][a] for a, p in pairs.items()})
+    if key == 'logits':
+        # As in verify_native_rows, compare each actual arm directly with BF16.
+        # Retain even losing arms so this cannot turn into qualification.
+        for arm, result in item['arms'].items():
+            _, _, _, result['bf16_fidelity'] = artifact.analyze_matrix(
+                scratch / arm / f'{name}.logits.native.f32le', quant_root / f'{name}.logits.shadow.f32le',
+                shape, quant_root.parent / 'bf16-reference' / f'{name}.logits.bf16.f32le', case['forced_ids'])
+    return item
+
+
 def comparison(plan, plan_sha, quant_root, scratch):
     validate_request(plan['request'])
     if plan.get('q8_control') != CONTROL or sys.byteorder != 'little':
@@ -130,17 +156,7 @@ def comparison(plan, plan_sha, quant_root, scratch):
     for name, case in cases().items():
         controls[name] = probes(scratch / f'{name}.projections', name)
         for key, shape in artifact.matrix_shapes(case).items():
-            item = paired.compare_matrix(quant_root, case, key, shape, scratch, ARMS)
-            if key == 'logits':
-                # As in verify_native_rows, compare the actual arm directly with BF16.
-                # Retain even losing arms so this cannot turn into qualification.
-                for arm, result in item['arms'].items():
-                    _, _, _, result['bf16_fidelity'] = artifact.analyze_matrix(
-                        scratch / arm / f'{name}.logits.native.f32le', quant_root / f'{name}.logits.shadow.f32le',
-                        shape, quant_root.parent / 'bf16-reference' / f'{name}.logits.bf16.f32le', case['forced_ids'])
-            for group in (item['delta'], *(a['rows'] for a in item['arms'].values())):
-                for row in group:
-                    del row['actual'], row['expected']
+            item = compare_arms(quant_root, case, key, shape, scratch, ARMS)
             matrices[f'{name}.{key}'] = item
     window = matrices['window.logits']
     first = window['arms']['stock']['rows'][0]
