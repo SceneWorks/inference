@@ -48,6 +48,89 @@ fn glimmer_published_layout_and_block_capacity() {
     assert_eq!(cap.max_context_tokens, ctx);
 }
 
+#[test]
+fn glimmer_strict_headers_and_sequential_staging_use_the_same_tensor_set() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let config: Value = serde_json::from_str(include_str!(
+        "../../../../../contracts/core-llm/src/glimmer/config.json"
+    ))
+    .unwrap();
+    for (name, text) in [
+        (
+            "config.json",
+            include_str!("../../../../../contracts/core-llm/src/glimmer/config.json"),
+        ),
+        (
+            "generation_config.json",
+            include_str!("../../../../../contracts/core-llm/src/glimmer/generation_config.json"),
+        ),
+        (
+            "processor_config.json",
+            include_str!("../../../../../contracts/core-llm/src/glimmer/processor_config.json"),
+        ),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let write_header = |name: &str, header: &Value| {
+        let mut bytes = serde_json::to_vec(header).unwrap();
+        let mut data = (bytes.len() as u64).to_le_bytes().to_vec();
+        data.append(&mut bytes);
+        std::fs::write(dir.join(name), data).unwrap();
+    };
+    let mut header = serde_json::Map::new();
+    let (mut offset, mut vision, mut trunk, mut layer) = (0u64, 0u64, 0u64, 0u64);
+    for (name, (dtype, shape)) in g::Config::parse(&config).unwrap().tensors() {
+        let bytes = shape.iter().product::<usize>() as u64 * 2;
+        if crate::models::glimmer_vision::is_vision(&name) {
+            vision += bytes;
+        } else if name.starts_with("model.language_model.layers.0.") {
+            layer += bytes;
+        } else if !name.contains(".layers.") {
+            trunk += bytes;
+        }
+        header.insert(
+            name,
+            serde_json::json!({"dtype":dtype,"shape":shape,"data_offsets":[offset,offset+bytes]}),
+        );
+        offset += bytes;
+    }
+    assert_eq!(offset, 59_553_253_376);
+    assert_eq!(offset, vision + trunk + 52 * layer);
+    let mut header = Value::Object(header);
+    write_header("model.safetensors", &header);
+    assert!(validate_snapshot(&config, dir, true, false).is_ok());
+    assert!(matches!(
+        validate_snapshot(&config, dir, false, false),
+        Err(CoreError::Unsupported(_))
+    ));
+    assert!(matches!(
+        validate_snapshot(&config, dir, true, true),
+        Err(CoreError::Unsupported(_))
+    ));
+    let (resident, staging) = admission::window_bytes_filtered(
+        &admission::snapshot_shards(dir).unwrap(),
+        true,
+        false,
+        1,
+        crate::models::glimmer_vision::is_vision,
+    )
+    .unwrap();
+    assert_eq!(resident, trunk + layer);
+    assert_eq!(staging, trunk.max(layer));
+    let gate = "model.language_model.layers.0.self_attn.gate_proj.weight";
+    write_header(
+        "unexpected.safetensors",
+        &serde_json::json!({gate:header[gate]}),
+    );
+    let error = validate_snapshot(&config, dir, true, false).unwrap_err();
+    assert!(error.to_string().contains("duplicate tensor"));
+    std::fs::remove_file(dir.join("unexpected.safetensors")).unwrap();
+    header[gate]["shape"] = serde_json::json!([32, 6656]);
+    write_header("model.safetensors", &header);
+    assert!(validate_snapshot(&config, dir, true, false).is_err());
+}
+
 #[path = "../../../../test-support/glimmer_reference.rs"]
 mod reference;
 use crate::models::glimmer_vision::Vision;

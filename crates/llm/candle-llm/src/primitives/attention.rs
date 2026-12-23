@@ -509,6 +509,25 @@ mod tests {
         )
         .unwrap();
         assert!(max_abs_diff(&folded, &expanded) <= 1e-6);
+        // Local batch masks are views of the retained key suffix. Preserve
+        // the left-pad exclusion on top of the local lower bound.
+        let padded = build(1, 5, 11);
+        let tail = padded.narrow(3, 2, 9).unwrap();
+        let band = AttnMask::AdditiveSliding {
+            additive: &tail,
+            window: 4,
+        };
+        let folded = sdpa_gqa_f32(&q, &k, &v, 0.5, band).unwrap();
+        let expanded = sdpa_eager(
+            &q,
+            &repeat_kv(&k, groups).unwrap(),
+            &repeat_kv(&v, groups).unwrap(),
+            0.5,
+            None,
+            band,
+        )
+        .unwrap();
+        assert!(max_abs_diff(&folded, &expanded) <= 1e-6);
         assert_eq!(candle_layers::attention::gqa_tile_rows(1, 32, 1 << 20), 1);
         let bad = build(1, 5, 9).repeat((1, 2, 1, 1)).unwrap();
         assert!(sdpa_gqa(&q, &k, &v, 0.5, AttnMask::Additive(&bad)).is_err());
