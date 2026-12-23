@@ -3,7 +3,7 @@
 use super::qwen35_vision::{load_vision_projection, VisionBlock};
 use crate::error::{Error, Result};
 use crate::primitives::{
-    nn::{gelu, layer_norm, rms_norm_unscaled},
+    nn::{gelu_fp32, layer_norm, rms_norm_unscaled},
     Projection, Weights,
 };
 use core_llm::glimmer::{self as g, Attention, Grid, Media};
@@ -147,8 +147,8 @@ impl Tower {
             .post
             .forward(&x.take_axis(Array::from_slice(&inverse, &[n]), 0)?)?;
         let merged = merge(&x, grid)?;
-        let x = gelu(&self.fc1.forward(&merged)?)?;
-        let x = gelu(&self.fc2.forward(&x)?)?;
+        let x = gelu_fp32(&self.fc1.forward(&merged)?)?;
+        let x = gelu_fp32(&self.fc2.forward(&x)?)?;
         let features = rms_norm_unscaled(&self.project.forward(&x)?, g::RMS_NORM_EPS as f32)?;
         exec.materialize(&features)?;
         Ok((patches.values, features))

@@ -20,6 +20,7 @@ fn compare(model: &CausalLm, runtime: &glimmer::Runtime, case: &Case, prompt: g:
     let mut positions = (0..ids.len() as u32).collect::<Vec<_>>();
     let logits = runtime
         .prefill_with(model, &mut cache, &ids, &prompt.media, 0, |a| {
+            assert_eq!(a.dtype(), model.compute_dtype());
             assert_eq!(a.shape()[1], model.config().hidden_size);
             projected.extend(to_f32_host(a)?);
             Ok(())
@@ -576,6 +577,43 @@ fn serving(provider: LlamaProvider, reference: &Reference) {
     ));
 }
 
+/// Check rounding on the proof device before reading any learned weights.
+/// These are exact BF16 bins, independent of the oracle tolerances.
+fn verify_rounding() -> crate::Result<()> {
+    use crate::primitives::{
+        nn::{gelu_fp32, linear_addmm, silu_times_fp32},
+        Projection,
+    };
+    let bf = |value: f32, shape: &[i32]| {
+        let size = shape.iter().product::<i32>() as usize;
+        Array::from_slice(&vec![value; size], shape).as_dtype(Dtype::Bfloat16)
+    };
+    let check = |value: Array, expected: f32| -> crate::Result<()> {
+        assert_eq!(value.dtype(), Dtype::Bfloat16);
+        assert_eq!(to_f32_host(&value)?, vec![expected; value.size()]);
+        Ok(())
+    };
+    let rows = bf(129. / 128., &[32, 16])?;
+    let projection = Projection::Dense {
+        weight: bf(129. / 128., &[16, 16])?,
+        bias: Some(bf(-16.25, &[16])?),
+    };
+    // 16 * (129/128)^2 - 16.25 is 1/1024. Rounding before the add gives zero.
+    check(
+        projection.forward_with_dense(&rows, linear_addmm)?,
+        1. / 1024.,
+    )?;
+    // Rounding the normal CDF first would give 0.98046875.
+    check(gelu_fp32(&bf(1.125, &[16])?)?, 0.9765625)?;
+    // Rounding sigmoid(0.625) first would give 0.408203125.
+    check(
+        silu_times_fp32(&bf(0.625, &[16])?, &bf(1., &[16])?)?,
+        0.40625,
+    )?;
+    println!("Glimmer MLX BF16 biased projection, exact GELU and SiLU single rounding verified");
+    Ok(())
+}
+
 #[test]
 #[ignore = "model inference; explicit model-proof workflow"]
 fn bf16_native_reference_and_generation() {
@@ -585,6 +623,7 @@ fn bf16_native_reference_and_generation() {
     let dir =
         std::path::PathBuf::from(std::env::var_os("GLIMMER_BF16_DIR").expect("BF16 directory"));
     core_llm::template::with_template_clock(1_788_307_200, || {
+        verify_rounding().unwrap();
         small(&root.join("tiny"));
         mlx_rs::memory::clear_cache();
         let reference = Reference::load(&root, &dir).unwrap();

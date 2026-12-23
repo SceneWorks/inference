@@ -35,7 +35,7 @@ use crate::error::{Error, Result};
 use crate::primitives::attention::sdpa_bidirectional_within;
 #[cfg(test)]
 use crate::primitives::attention::{sdpa, AttnMask};
-use crate::primitives::nn::{gelu, gelu_tanh, layer_norm, linear};
+use crate::primitives::nn::{gelu, gelu_fp32, gelu_tanh, layer_norm, linear, linear_addmm};
 use crate::primitives::rope::apply_rope;
 use crate::primitives::Weights;
 
@@ -232,7 +232,7 @@ pub(super) struct VisionBlock {
     /// Fused QKV for Qwen, or Q with independent K,V for Glimmer.
     qkv: Projection,
     kv: Option<Box<[Projection; 2]>>,
-    exact_gelu: bool,
+    glimmer: bool,
     proj: Projection,
     fc1: Projection,
     fc2: Projection,
@@ -250,7 +250,7 @@ impl VisionBlock {
             n2_b: w.require(&stem("norm2.bias"))?.clone(),
             qkv: proj("attn.q_proj")?,
             kv: Some(Box::new([proj("attn.k_proj")?, proj("attn.v_proj")?])),
-            exact_gelu: true,
+            glimmer: true,
             proj: proj("attn.proj")?,
             fc1: proj("mlp.fc1")?,
             fc2: proj("mlp.fc2")?,
@@ -298,6 +298,14 @@ impl VisionBlock {
         Ok(add(&x, &self.mlp(&y)?)?)
     }
 
+    fn project(&self, projection: &Projection, x: &Array) -> Result<Array> {
+        if self.glimmer {
+            projection.forward_with_dense(x, linear_addmm)
+        } else {
+            projection.forward(x)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attn(
         &self,
@@ -312,9 +320,13 @@ impl VisionBlock {
         let n = x.shape()[0];
         let hidden = num_heads * head_dim;
         // Fused QKV → [n, 3, heads, head_dim] → three [n, heads, head_dim].
-        let qkv = self.qkv.forward(x)?;
+        let qkv = self.project(&self.qkv, x)?;
         let parts = match &self.kv {
-            Some(kv) => vec![qkv.clone(), kv[0].forward(x)?, kv[1].forward(x)?],
+            Some(kv) => vec![
+                qkv.clone(),
+                self.project(&kv[0], x)?,
+                self.project(&kv[1], x)?,
+            ],
             None => split(&qkv.reshape(&[n, 3, num_heads, head_dim])?, 3, 1)?,
         };
         // RoPE expects [batch, seq, heads, head_dim]; cos/sin [1, n, head_dim] broadcast over heads.
@@ -344,18 +356,20 @@ impl VisionBlock {
         let scale = (head_dim as f32).powf(-0.5);
         let out = vision_sdpa(&q, &k, &v, scale, cu_seqlens, attention_scores)?;
         let out = out.transpose_axes(&[0, 2, 1, 3])?.reshape(&[n, hidden])?;
-        self.proj.forward(&out)
+        self.project(&self.proj, &out)
     }
 
     fn mlp(&self, x: &Array) -> Result<Array> {
-        if self.exact_gelu {
-            return self.fc2.forward(&gelu(&self.fc1.forward(x)?)?);
-        }
-        let h = gelu_tanh(
-            &self.fc1.forward(x)?,
-            crate::primitives::activation::ActivationRole::VisionEncoder,
-        )?;
-        self.fc2.forward(&h)
+        let h = self.project(&self.fc1, x)?;
+        let h = if self.glimmer {
+            gelu_fp32(&h)?
+        } else {
+            gelu_tanh(
+                &h,
+                crate::primitives::activation::ActivationRole::VisionEncoder,
+            )?
+        };
+        self.project(&self.fc2, &h)
     }
 }
 
@@ -517,7 +531,7 @@ impl Qwen35VisionModel {
                     n2_w: req(b("norm2.weight"))?,
                     n2_b: req(b("norm2.bias"))?,
                     kv: None,
-                    exact_gelu: false,
+                    glimmer: false,
                     qkv: load_vision_projection(w, &b("attn.qkv"), group_size)?,
                     proj: load_vision_projection(w, &b("attn.proj"), group_size)?,
                     fc1: load_vision_projection(w, &b("mlp.linear_fc1"), group_size)?,
