@@ -362,6 +362,20 @@ fn q8_requires_matching_source_backend_and_sealed_receipt_and_shards() {
         }
         let (build, load) = snapshot(root, v, Some(receipt));
         let base = build.verify(&load).unwrap();
+        // Native loading additionally requires the requested backend and
+        // a sealed precision map beyond the adapter's origin checks.
+        let opposite = if v == Variant::MlxQ8 {
+            Variant::CandleQ8
+        } else {
+            Variant::MlxQ8
+        };
+        for (expected, field) in [(opposite, "backend"), (v, "PRECISION.json")] {
+            let err = crate::glimmer::q8::Plan::new(&base, expected, []).unwrap_err();
+            assert!(
+                matches!(err, Error::Load(ref message) if message.contains(field)),
+                "{err}"
+            );
+        }
         assert!(crate::observe_glimmer_policy_base(&base).is_none());
         let adapter = validate_peft_dir_for_base(&fixture("bf16"), &base).unwrap();
         assert_eq!(adapter.geometry.variant(), v);

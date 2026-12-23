@@ -10,6 +10,7 @@ mod config;
 mod geometry_tests;
 pub mod int4;
 mod media;
+pub mod q8;
 mod reply;
 mod stream;
 #[cfg(test)]

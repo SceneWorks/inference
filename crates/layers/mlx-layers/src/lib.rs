@@ -20,6 +20,7 @@ pub mod convrot_int8;
 pub mod error;
 pub mod exec_policy;
 pub mod glimmer_int4;
+pub mod glimmer_q8;
 pub mod int8_gemm;
 pub mod kernel_trace;
 pub mod llm_projection;
