@@ -49,7 +49,7 @@ class GlimmerQ8(unittest.TestCase):
         job = wf["jobs"]["glimmer-q8"]
         self.assertEqual(job["needs"], "validate-selection")
         self.assertEqual(job["if"], "github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-q8'")
-        self.assertEqual(job["runs-on"], ["self-hosted", "macOS", "ARM64", "rw-llm"])
+        self.assertEqual(job["runs-on"], """${{ fromJSON(toJSON(fromJSON(inputs.glimmer_q8_request).publish) == 'true' && '["self-hosted","macOS","ARM64","rw-llm","cv-validation"]' || '["self-hosted","macOS","ARM64","rw-llm"]') }}""")
         self.assertEqual(job["env"]["GLIMMER_Q8_REQUEST"], "${{ inputs.glimmer_q8_request }}")
         self.assertEqual(job["steps"][-1]["with"]["path"],
                          "${{ runner.temp }}/glimmer-q8-${{ github.run_id }}-${{ github.run_attempt }}")
@@ -239,7 +239,7 @@ class GlimmerQ8(unittest.TestCase):
             cache.mkdir()
             env = dict(DEV_HOST_ROOT=tmp, CARGO_TARGET_DIR=str(root / "build"), TMPDIR=tmp,
                        MODEL_PROOF_HUB_ROOT=str(cache), RUNNER_TEMP=tmp, GITHUB_RUN_ID="1")
-            doc = dict(backend="mlx", model=dict(repo="publisher/base", revision=SHA))
+            doc = dict(backend="mlx", model=dict(repo="publisher/base", revision=SHA), publish=False)
             missing = SimpleNamespace(returncode=1, stdout="", stderr="no archive")
             with (mock.patch.dict(os.environ, env), mock.patch.object(q, "plan", return_value=doc),
                   mock.patch.object(q, "runner_hub_cache", return_value=cache),
@@ -268,6 +268,10 @@ class GlimmerQ8(unittest.TestCase):
                     q.mlx_environment({}, root)
 
     def test_one_candidate_output_size_includes_only_payload_and_metadata(self):
+        self.assertEqual(len(q.CANDLE_SHARDS), 12)
+        self.assertEqual(sum(size for size, _ in q.CANDLE_SHARDS.values()), 46_594_999_032)
+        self.assertEqual(q.STREAM_BYTES, 4_874_139_376 + 64 * 1024**2)
+        self.assertLess(q.STREAM_BYTES, 40_439_783_424)  # Measured secondary scratch in run 51272880202.
         for backend, payload in (("candle", 46_594_820_096), ("mlx", 33_564_436_480)):
             self.assertEqual(q.OUTPUT_BYTES[backend], payload + 64 * 1024**2)
             self.assertLessEqual(q.OUTPUT_BYTES[backend], 52_250_152_960)  # Free bytes in run 51217479333.
@@ -379,3 +383,185 @@ class GlimmerQ8(unittest.TestCase):
                     q.main()
                 upload.assert_called_once()
                 self.assertEqual(list(scratch.iterdir()), [])
+
+
+class CandleStreamTests(unittest.TestCase):
+    """A two-shard CPU fixture uses the actual pipe protocol, publisher and final readback."""
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        cache, target = root / "hub", root / "build"
+        self.scratch, self.output = root / "scratch", root / "glimmer-q8-1-1/candle"
+        self.scratch.mkdir()
+        src = stage_pinned_hub_snapshots.snapshot_dir(cache, "publisher/base", SHA)
+        src.parent.mkdir(parents=True)
+        self.template = root / "template"
+        self.parts = {W: "a.safetensors", BIAS: "b.safetensors"}
+        packed = {W: ["U8", [2, 2, 34]], BIAS: BF16[BIAS]}
+        for folder, layout, size in ((src, BF16, 260), (self.template, packed, 140)):
+            for key, filename in self.parts.items():
+                snapshot(folder, {key: layout[key]})
+                (folder / NAME).rename(folder / filename)
+            q.write(folder / q.INDEX, dict(metadata=dict(total_size=size), weight_map=self.parts))
+        q.write(src / "config.json", {})
+        self.pins = {name: q.publisher.file_digests(self.template / name)[:2] for name in self.parts.values()}
+        hashes = {p.name: q.publisher.file_digests(p)[1] for p in src.iterdir()}
+        doc = dict(model=dict(repo="publisher/base", revision=SHA, sha256=hashes), backend="candle",
+                   publish=True, source=dict(revision=SHA, tree=SHA))
+        staged = {q.SLOT: dict(repository="publisher/base", revision=SHA, subfolder="", path=str(src),
+                               status="hub_content_verified", file_versions=dict(q.hub.snapshot_versions(src, hashes)))}
+        records = {k: dict(source=v, retained=k == BIAS, stored={k: packed[k]}) for k, v in BF16.items()}
+        self.binary = target / "release/examples/prepare_glimmer_candle_q8"
+        self.binary.parent.mkdir(parents=True)
+        self.binary.write_text(f"""
+import os, shutil, sys
+from pathlib import Path
+src, out = Path({str(self.template)!r}), Path(sys.argv[-1])
+assert os.environ['GLIMMER_Q8_STREAM'] == '1'
+out.mkdir()
+for shard in sorted(src.glob('*.safetensors')):
+    dest = out / shard.name
+    shutil.copyfile(shard, dest)
+    print(shard.name, flush=True)
+    assert input() == shard.name and not dest.exists()
+shutil.copyfile(src / '{q.INDEX}', out / '{q.INDEX}')
+""")
+        # Use the interpreter explicitly so the pipe fixture also works on
+        # non-POSIX test hosts and temporary directories mounted noexec.
+        spawn = q.subprocess.Popen
+        self.enterContext(mock.patch.object(q.subprocess, "Popen",
+                          side_effect=lambda cmd, **kw: spawn([sys.executable, *cmd], **kw)))
+        env = dict(DEV_HOST_ROOT=str(root), CARGO_TARGET_DIR=str(target), TMPDIR=str(self.scratch),
+                   MODEL_PROOF_HUB_ROOT=str(cache), RUNNER_TEMP=str(root), GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1")
+        hub = mock.Mock()
+        hub.CommitOperationAdd.side_effect = SimpleNamespace
+        self.api = hub.HfApi.return_value
+        self.api.whoami.return_value = {"name": "publisher"}
+        self.repo, self.remote = q.REPOSITORIES["candle"], {}
+        self.head = SimpleNamespace(id=self.repo, sha=SHA, private=False, gated=False, siblings=[])
+        self.api.model_info.return_value = self.head
+        self.api.preupload_lfs_files.side_effect = self.stage
+        self.api.create_commit.side_effect = self.commit
+        errors = SimpleNamespace(FileDuplicationError=ValueError, HfHubHTTPError=RuntimeError)
+        self.enterContext(mock.patch.dict(sys.modules, {"huggingface_hub": hub, "huggingface_hub.errors": errors}))
+        self.enterContext(mock.patch.dict(os.environ, env))
+        self.enterContext(mock.patch.multiple(q, PAYLOAD_BYTES={"candle": 140}, EXTRA={}, CANDLE_SHARDS=self.pins,
+                         plan=lambda env: doc, precision=lambda backend: dict(tensors=records),
+                         runner_hub_cache=lambda env: cache, pinned_manifest=self.readback))
+        self.enterContext(mock.patch.object(q.hub, "stage", return_value=staged))
+        self.enterContext(mock.patch.object(q.subprocess, "run"))
+        self.space = self.enterContext(mock.patch.object(q.shutil, "disk_usage", return_value=SimpleNamespace(free=q.STREAM_BYTES)))
+
+    def stage(self, repo_id, repo_type, additions, free_memory):
+        op, = additions
+        self.assertEqual((repo_id, repo_type, free_memory), (self.repo, "model", True))
+        path = Path(op.path_or_fileobj)
+        self.assertEqual(list(path.parent.glob("*.safetensors")), [path])
+        size, sha, _ = q.publisher.file_digests(path)
+        op.upload_info = SimpleNamespace(size=size, sha256=bytes.fromhex(sha))
+        op.path_or_fileobj = b""
+
+    def commit(self, repo_id, repo_type, operations, commit_message, parent_commit):
+        self.assertEqual((repo_id, repo_type, parent_commit), (self.repo, "model", SHA))
+        self.assertEqual(self.api.preupload_lfs_files.call_count, 2)
+        self.assertTrue((self.output / "candidate.json").is_file())
+        for op in operations:
+            key = op.path_in_repo
+            if key in self.pins:
+                self.assertEqual(op.path_or_fileobj, b"")
+                size, sha = self.pins[key]
+            else:
+                size, sha, _ = q.publisher.file_digests(Path(op.path_or_fileobj))
+            self.remote[key] = dict(size=size, lfs=dict(size=size, sha256=sha))
+            self.head.siblings.append(SimpleNamespace(rfilename=key, **self.remote[key]))
+        self.head.sha = "b"*40
+        return SimpleNamespace(oid=self.head.sha)
+
+    def readback(self, repo, revision):
+        self.assertEqual((repo, revision), (self.repo, self.head.sha))
+        return "", b"", self.remote
+
+    def test_single_commit_after_all_acks_and_exact_immutable_retry(self):
+        q.main()
+        row = q.read(self.output / "build.json")
+        self.assertEqual({r["path"] for r in row["files"]}, set(self.pins) | {
+            q.INDEX, "config.json", "README.md", q.ORIGIN, q.PRECISION})
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        q.main()
+        self.api.create_commit.assert_called_once()
+        self.assertEqual(self.api.preupload_lfs_files.call_count, 2)
+        self.assertFalse(list(self.scratch.iterdir()))
+
+    def test_refuses_bad_index_after_all_preuploads(self):
+        index = q.read(self.template / q.INDEX)
+        index["weight_map"][W] = self.parts[BIAS]
+        q.write(self.template / q.INDEX, index)
+        with self.assertRaisesRegex(ValueError, "index census"):
+            q.main()
+        self.assertEqual(self.api.preupload_lfs_files.call_count, 2)
+        self.api.create_commit.assert_not_called()
+
+    def test_refuses_unconfirmed_preupload(self):
+        self.api.preupload_lfs_files.side_effect = None
+        with self.assertRaisesRegex(ValueError, "unconfirmed"):
+            q.main()
+        self.api.create_commit.assert_not_called()
+        self.assertFalse(list(self.scratch.iterdir()))
+
+    def test_retained_bytes_checked_even_if_digest_agrees(self):
+        path = self.template / self.parts[BIAS]
+        path.write_bytes(path.read_bytes()[:-1] + b"!")
+        self.pins[path.name] = q.publisher.file_digests(path)[:2]
+        with self.assertRaisesRegex(ValueError, "retained BF16"):
+            q.main()
+        self.api.preupload_lfs_files.assert_called_once()
+        self.api.create_commit.assert_not_called()
+
+    def test_wrong_packed_bytes_refused(self):
+        path = self.template / self.parts[W]
+        path.write_bytes(path.read_bytes()[:-1] + b"!")
+        with self.assertRaisesRegex(ValueError, "rebuild differs"):
+            q.main()
+        self.api.preupload_lfs_files.assert_not_called()
+        self.api.create_commit.assert_not_called()
+
+    def test_no_commit_on_insufficient_space_or_late_nonzero_exit(self):
+        self.space.return_value = SimpleNamespace(free=q.STREAM_BYTES-1)
+        with self.assertRaisesRegex(ValueError, "Glimmer Q8 needs"):
+            q.main()
+        self.api.preupload_lfs_files.assert_not_called()
+        self.space.return_value.free += 1
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        self.binary.write_text(self.binary.read_text() + "sys.exit(1)\n")
+        with self.assertRaises(q.subprocess.CalledProcessError):
+            q.main()
+        self.assertEqual(self.api.preupload_lfs_files.call_count, 2)
+        self.api.create_commit.assert_not_called()
+
+    def test_timeout_kills_packer_and_cleans_stage(self):
+        self.binary.write_text("import time\ntime.sleep(60)\n")
+        with mock.patch.object(q.threading, "Timer", side_effect=lambda _, kill: SimpleNamespace(
+                start=kill, cancel=lambda: None)), self.assertRaises(q.subprocess.CalledProcessError):
+            q.main()
+        self.api.create_commit.assert_not_called()
+        self.assertFalse(list(self.scratch.iterdir()))
+
+    def test_refuses_changed_source_even_after_confirmed_preuploads(self):
+        with mock.patch.object(q.hub, "snapshot_versions", return_value={}):
+            with self.assertRaisesRegex(ValueError, "producer or source changed"):
+                q.main()
+        self.assertEqual(self.api.preupload_lfs_files.call_count, 2)
+        self.api.create_commit.assert_not_called()
+
+    def test_no_transfer_to_foreign_repo_or_on_missing_authentication(self):
+        self.api.whoami.return_value = {}
+        with self.assertRaisesRegex(ValueError, "authenticated publisher"):
+            q.main()
+        self.api.create_repo.assert_not_called()
+        self.api.whoami.return_value = {"name": "publisher"}
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        self.head.siblings.append(SimpleNamespace(rfilename="foreign"))
+        with self.assertRaisesRegex(ValueError, "foreign Candle shards"):
+            q.main()
+        self.api.preupload_lfs_files.assert_not_called()
+        self.api.create_commit.assert_not_called()

@@ -201,11 +201,23 @@ pub fn run() -> Result<()> {
             .map(|(k, v)| (k.as_str(), v.dtype.as_str(), v.shape.as_slice()))
     }))?;
     fs::create_dir(out)?;
+    // The publisher can verify and pre-upload each immutable shard before
+    // allowing us to create the next one. EOF is a failed publication.
+    let stream = !crate::MLX && std::env::var_os("GLIMMER_Q8_STREAM").is_some();
     let mut weight_map = BTreeMap::new();
     let mut total_size = 0;
     for (path, file, header) in shards {
-        println!("Packing {file}");
+        eprintln!("Packing {file}");
         let (table, size) = convert(path, &header, &out.join(file))?;
+        if stream {
+            println!("{file}");
+            std::io::stdout().flush()?;
+            let mut ack = String::new();
+            std::io::stdin().read_line(&mut ack)?;
+            if ack != format!("{file}\n") || out.join(file).try_exists()? {
+                return Err(format!("unacknowledged Glimmer Q8 shard {file}").into());
+            }
+        }
         for name in table.as_object().unwrap().keys() {
             if weight_map.insert(name.clone(), file).is_some() {
                 return Err(format!("duplicate packed tensor {name}").into());

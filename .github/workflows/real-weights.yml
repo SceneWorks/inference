@@ -6809,7 +6809,7 @@ jobs:
   glimmer-q8:
     needs: validate-selection
     if: github.event_name == 'workflow_dispatch' && inputs.profile == 'glimmer-q8'
-    runs-on: [self-hosted, macOS, ARM64, rw-llm]
+    runs-on: ${{ fromJSON(toJSON(fromJSON(inputs.glimmer_q8_request).publish) == 'true' && '["self-hosted","macOS","ARM64","rw-llm","cv-validation"]' || '["self-hosted","macOS","ARM64","rw-llm"]') }}
     timeout-minutes: 720
     env:
       GLIMMER_PROFILE: ${{ inputs.profile }}
