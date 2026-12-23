@@ -68,6 +68,8 @@ jobs:
                   stem = 'glimmer-mlx-q8-components' if 'scripts/ci/glimmer_mlx_q8_components.py' in plan['native_files'] else 'glimmer-w4a8-components'
               if 'scripts/ci/glimmer_w4a16_components.py' in plan['native_files']:
                   stem = 'glimmer-w4a16-components'
+              if 'scripts/ci/glimmer_w4a16_q4_components.py' in plan['native_files']:
+                  stem = 'glimmer-w4a16-q4-components'
               if 'scripts/ci/glimmer_mlx_q8_equations.py' in plan['native_files']:
                   stem = 'glimmer-mlx-q8-equations'
               print('component_stem=' + stem, file=output)

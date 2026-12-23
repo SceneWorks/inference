@@ -56,6 +56,74 @@ pub const MASK_NEG: f32 = -1e30;
 /// requires shrinking to stay within signed 32-bit element indexing).
 pub const EAGER_ATTN_QUERY_CHUNK_SIZE: usize = 256;
 
+/// Explicit one-tile arithmetic comparison for the guarded Glimmer Q4 proof.
+/// The normal packed global attention always uses the online contraction.
+#[cfg(feature = "model-inference-proof")]
+pub mod glimmer_q4_proof {
+    use super::{Cell, Tensor};
+
+    pub struct Tile<'a> {
+        pub query: &'a Tensor,
+        pub key: &'a Tensor,
+        pub value: &'a Tensor,
+        pub scores: &'a Tensor,
+        pub weights: &'a Tensor,
+        pub mass: &'a Tensor,
+        pub stock: &'a Tensor,
+        pub candidate: &'a Tensor,
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Control {
+        pub normalize: bool,
+        pub observe: fn() -> bool,
+        pub witness: fn(Tile<'_>),
+    }
+
+    thread_local! {
+        static CONTROL: Cell<Option<Control>> = const { Cell::new(None) };
+    }
+
+    pub fn run(normalize: bool, observe: fn() -> bool, witness: fn(Tile<'_>), f: impl FnOnce()) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CONTROL.set(None);
+            }
+        }
+        assert!(CONTROL.get().is_none());
+        CONTROL.set(Some(Control {
+            normalize,
+            observe,
+            witness,
+        }));
+        let _reset = Reset;
+        f();
+    }
+
+    pub(super) fn control() -> Option<Control> {
+        CONTROL.get()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn proof_control_is_scoped() {
+        let interrupted = std::panic::catch_unwind(|| {
+            run(
+                true,
+                || false,
+                |_| {},
+                || {
+                    assert!(control().unwrap().normalize);
+                    panic!("proof interruption");
+                },
+            );
+        });
+        assert!(interrupted.is_err());
+        assert!(control().is_none());
+    }
+}
+
 /// Bound the folded GQA score, mask and weight lifetime for both admission and execution.
 pub fn gqa_tile_rows(batch: usize, heads: usize, keys: usize) -> usize {
     let row = batch.saturating_mul(heads).saturating_mul(keys).max(1);
@@ -3690,6 +3758,20 @@ impl AttentionOp {
         mut decode: impl FnMut(std::ops::Range<usize>) -> Result<(Tensor, Tensor)>,
     ) -> Result<Tensor> {
         let (b, h, q, d) = queries.dims4()?;
+        #[cfg(feature = "model-inference-proof")]
+        let control = glimmer_q4_proof::control();
+        #[cfg(feature = "model-inference-proof")]
+        let normalize = control.is_some_and(|c| c.normalize);
+        #[cfg(not(feature = "model-inference-proof"))]
+        let normalize = false;
+        #[cfg(feature = "model-inference-proof")]
+        if control.is_some()
+            && (b != 1 || d != 128 || kv_heads != 2 || h != 32 || width != 256 || keys > 161)
+        {
+            return Err(CandleError::Msg(
+                "Q4 short proof requires a single legal decoded tile".into(),
+            ));
+        }
         if b == 0
             || h == 0
             || kv_heads == 0
@@ -3763,7 +3845,30 @@ impl AttentionOp {
                 }
                 let weights = scores.broadcast_sub(&peak)?.exp()?;
                 let mut mass = weights.sum_keepdim(3)?;
-                let mut sum = weights.matmul(&v.contiguous()?.to_dtype(DType::F32)?)?;
+                let value = v.contiguous()?.to_dtype(DType::F32)?;
+                let mut sum = if normalize {
+                    weights.broadcast_div(&mass)?.matmul(&value)?
+                } else {
+                    weights.matmul(&value)?
+                };
+                #[cfg(feature = "model-inference-proof")]
+                if let Some(control) = control.filter(|c| !c.normalize && (c.observe)()) {
+                    // Actual stock score, mask, mass and V; compare on the
+                    // same input, with no change to the returned stock output.
+                    let stock = sum.broadcast_div(&mass)?;
+                    let candidate = weights.broadcast_div(&mass)?.matmul(&value)?;
+                    (control.witness)(glimmer_q4_proof::Tile {
+                        query: &query,
+                        key: &k,
+                        value: &v,
+                        scores: &scores,
+                        weights: &weights,
+                        mass: &mass,
+                        stock: &stock,
+                        candidate: &candidate,
+                    });
+                }
+                drop(value);
                 if let Some((previous, denom, values)) = running {
                     let adjust = (&previous - &peak)?.exp()?;
                     mass = (mass + (denom * &adjust)?)?;
@@ -3773,9 +3878,13 @@ impl AttentionOp {
             }
             let (_, denom, values) =
                 running.ok_or_else(|| CandleError::Msg("empty tiled GQA".into()))?;
-            output.push(
+            let normalized = if normalize {
                 values
-                    .broadcast_div(&denom)?
+            } else {
+                values.broadcast_div(&denom)?
+            };
+            output.push(
+                normalized
                     .reshape((b, h, n, d))?
                     .to_dtype(queries.dtype())?,
             );

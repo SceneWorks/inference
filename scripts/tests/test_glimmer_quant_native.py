@@ -91,6 +91,25 @@ class NativeQuantTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     diagnostic.verify_job_log(changed)
 
+    def test_w4a16_q4_short_diagnostic_distinct_policy_and_bounded_legal_tile(self):
+        diagnostic = ctrl.w4a16_q4_components
+        req = diagnostic.request(self.source)
+        doc = self.document(req)
+        self.assertIs(ctrl.component_controller(req), diagnostic)
+        self.assertEqual(doc['policy'], ctrl.POLICIES['glimmer-quant-native-gpu1-v1'])
+        self.assertEqual(diagnostic.case()['name'], 'short')
+        self.assertLess(diagnostic.TOKENS+diagnostic.PREDICTORS-1, 256)
+        self.assertEqual(diagnostic.LEGAL+diagnostic.MASKED, diagnostic.HEADS*diagnostic.TOKENS**2)
+        self.assertLess(sum(diagnostic.inventory().values()), diagnostic.MAX_SCRATCH)
+        self.assertEqual(set(diagnostic.ARMS), {'stock', 'projection-f32', 'probability-before-value'})
+        for patch in (dict(mode='w4a16-bf16kv'), dict(mode='w4a8-q4kv'), dict(backend='mlx'), dict(offload_policy='sequential'),
+                      dict(quant_reference=dict(req['quant_reference'], run_id=1))):
+            with self.assertRaises(ValueError):
+                self.document(dict(req, **patch))
+        with self.assertRaisesRegex(ValueError, 'cannot qualify'):
+            ctrl.verify_directory(None, doc, None, None, 1, 1)
+        self.assertIsNone(ctrl.component_controller(dict(req, policy='glimmer-quant-native-gpu1-v1')))
+
     def test_materialization_only_for_explicit_int4_native_or_diagnostic(self):
         req = dict(self.request, policy='glimmer-quant-native-mlx-nax-packed-resident-v1',
                    build='int4', mode='w4a8-bf16kv')

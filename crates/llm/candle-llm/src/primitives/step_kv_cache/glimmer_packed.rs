@@ -406,10 +406,12 @@ fn pack_int4(k: &Tensor, v: &Tensor) -> Result<(Tensor, Tensor)> {
         .clamp(0f32, 15f32)?
         .reshape(((), 2))?;
     let codes = (q.narrow(1, 0, 1)? + (q.narrow(1, 1, 1)? * 16.)?)?.to_dtype(DType::U8)?;
-    Ok((
-        codes.reshape((batch, heads, tokens, HEAD_DIM))?,
-        Tensor::cat(&[scale, offset], 1)?.reshape((batch, heads, tokens, KV_METADATA))?,
-    ))
+    let codes = codes.reshape((batch, heads, tokens, HEAD_DIM))?;
+    let metadata =
+        Tensor::cat(&[scale, offset], 1)?.reshape((batch, heads, tokens, KV_METADATA))?;
+    #[cfg(all(test, feature = "model-inference-proof"))]
+    crate::models::llama::glimmer_components::record_q4_pack(k, v, &codes, &metadata);
+    Ok((codes, metadata))
 }
 
 /// Live global rows borrowed until the next cache mutation. Attending
