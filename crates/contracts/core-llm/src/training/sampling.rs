@@ -674,6 +674,36 @@ pub fn default_policy_version(adapter_digest: Option<&str>) -> String {
     }
 }
 
+/// Observe a sealed BF16 model with the current UTC conversation date.
+/// For generation, pass the actual renderer to [`observe_glimmer_policy_base_for_chat`].
+pub fn observe_glimmer_policy_base(
+    base: &crate::adapter::glimmer::Base,
+) -> Option<ObservedBasePolicy> {
+    observe_glimmer_policy_base_for_chat(base, &crate::glimmer::Chat::new())
+}
+
+/// The native renderer embeds the pinned publisher template. Providers load
+/// the vocabulary through [`crate::glimmer::load_tokenizer`], which checks the
+/// exact bytes it parses. Q8 inherits a BF16 origin but is a different policy.
+pub fn observe_glimmer_policy_base_for_chat(
+    base: &crate::adapter::glimmer::Base,
+    chat: &crate::glimmer::Chat,
+) -> Option<ObservedBasePolicy> {
+    if base.variant() != crate::adapter::glimmer::Variant::Bf16 {
+        return None;
+    }
+    base.ensure_unchanged().ok()?;
+    let observed = ObservedBasePolicy {
+        base_family: TrainingBaseFamily::Glimmer,
+        base_model_repo: base.repository().into(),
+        base_model_revision: base.revision().into(),
+        base_config_sha256: base.config_sha256().into(),
+        template: Some(TemplateIdentity::official_glimmer(chat.date()).ok()?),
+    };
+    observed.to_policy_identity(None, None, None)?;
+    Some(observed)
+}
+
 /// Derive provider-observed [`ObservedBasePolicy`] metadata from a loaded checkpoint directory.
 ///
 /// Computes exact SHA-256 digests of `config.json`, the active tokenizer JSON, and the active chat
@@ -693,6 +723,9 @@ pub fn observe_snapshot_policy_base(
     base_family: TrainingBaseFamily,
     is_qwen4: bool,
 ) -> Option<ObservedBasePolicy> {
+    if base_family == TrainingBaseFamily::Glimmer {
+        return None;
+    }
     let base_config_sha256 = sha256_file_hex(&dir.join("config.json")).ok()?;
     Some(observe_snapshot_policy_base_with_config_sha256(
         dir,

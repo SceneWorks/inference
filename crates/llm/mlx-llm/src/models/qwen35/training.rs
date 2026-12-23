@@ -241,6 +241,11 @@ impl QwenLoraTargetPlan {
     ) -> Result<Self, QwenTrainingError> {
         lora.validate(family)?;
         match family {
+            TrainingBaseFamily::Glimmer => {
+                return Err(QwenTrainingError::Unsupported {
+                    reason: "Glimmer cannot use the Qwen trainer".into(),
+                })
+            }
             TrainingBaseFamily::Qwen4Moe => {
                 if geometry.num_experts == 0 || geometry.model_type != "qwen4_moe_text" {
                     return Err(QwenTrainingError::Unsupported {

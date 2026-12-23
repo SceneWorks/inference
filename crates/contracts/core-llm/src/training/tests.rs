@@ -47,6 +47,7 @@ fn sample_task() -> TaskIdentity {
 
 fn sample_policy(family: TrainingBaseFamily, policy_version: &str) -> PolicyIdentity {
     match family {
+        TrainingBaseFamily::Glimmer => panic!("Qwen fixture helper received Glimmer"),
         TrainingBaseFamily::Qwen4Moe => PolicyIdentity {
             policy_version: policy_version.to_string(),
             base_family: TrainingBaseFamily::Qwen4Moe,
@@ -185,6 +186,7 @@ fn sample_grpo_spec() -> GrpoSpec {
 
 fn sample_job_spec(family: TrainingBaseFamily) -> NativeTrainingJobSpec {
     let (base, lora) = match family {
+        TrainingBaseFamily::Glimmer => panic!("Qwen fixture helper received Glimmer"),
         TrainingBaseFamily::Qwen4Moe => (
             TrainingBaseSpec::official_qwen4(),
             LoraTrainingSpec {

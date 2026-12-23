@@ -221,6 +221,11 @@ pub fn write_peft_adapter(
     geometry: &QwenAdapterGeometry,
     payloads: &[PeftTensorPayload],
 ) -> Result<PeftExportReceipt, TrainingContractError> {
+    if config.base_family == TrainingBaseFamily::Glimmer {
+        return Err(TrainingContractError::PeftExportFailed {
+            reason: "Glimmer requires write_glimmer_peft_adapter".into(),
+        });
+    }
     let base_model = require_non_empty(
         "peft_export.base_model_name_or_path",
         &config.base_model_name_or_path,

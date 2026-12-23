@@ -278,6 +278,40 @@ fn snapshot(root: &Path, variant: Variant, receipt: Option<Value>) -> (base::Bui
 }
 
 #[test]
+fn glimmer_policy_observation_requires_unchanged_seals_and_exact_generation_date() {
+    use crate::{
+        glimmer::Chat, observe_glimmer_policy_base_for_chat, TemplateIdentity, TrainingBaseFamily,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let (build, load) = snapshot(tmp.path(), Variant::Bf16, None);
+    let base = build.verify(&load).unwrap();
+    assert!(crate::observe_snapshot_policy_base(
+        tmp.path(),
+        base.repository(),
+        TrainingBaseFamily::Glimmer,
+        false
+    )
+    .is_none());
+    let chat = crate::template::with_template_clock(1_788_307_200, Chat::new);
+    let observed = crate::template::with_template_clock(0, || {
+        observe_glimmer_policy_base_for_chat(&base, &chat)
+    })
+    .unwrap();
+    let template = TemplateIdentity::official_glimmer("2026-09-02").unwrap();
+    let policy = observed
+        .to_policy_identity(None, None, Some(&template))
+        .unwrap();
+    assert_eq!(policy.template.glimmer_date().unwrap(), "2026-09-02");
+    assert_eq!(policy.base_family, TrainingBaseFamily::Glimmer);
+    let stale = TemplateIdentity::official_glimmer("2026-09-01").unwrap();
+    assert!(observed
+        .to_policy_identity(None, None, Some(&stale))
+        .is_none());
+    fs::write(tmp.path().join("model.safetensors"), b"changed").unwrap();
+    assert!(crate::observe_glimmer_policy_base(&base).is_none());
+}
+
+#[test]
 fn q8_requires_matching_source_backend_and_sealed_receipt_and_shards() {
     let source = Variant::Bf16.build().unwrap();
     for (v, backend) in [(Variant::MlxQ8, "mlx"), (Variant::CandleQ8, "candle")] {
@@ -304,6 +338,7 @@ fn q8_requires_matching_source_backend_and_sealed_receipt_and_shards() {
         }
         let (build, load) = snapshot(root, v, Some(receipt));
         let base = build.verify(&load).unwrap();
+        assert!(crate::observe_glimmer_policy_base(&base).is_none());
         let adapter = validate_peft_dir_for_base(&fixture("bf16"), &base).unwrap();
         assert_eq!(adapter.geometry.variant(), v);
         assert_eq!(adapter.geometry.origin(), Tier::Bf16);
