@@ -147,7 +147,17 @@ fn packed_request(link: &Value, row: &Row) -> bool {
         }
         _ => false,
     };
-    r.as_object().is_some_and(|o| o.len() == 11)
+    let fields_ok = r
+        .as_object()
+        .is_some_and(|o| match o.get("materialization") {
+            None => o.len() == 11,
+            Some(value) => {
+                o.len() == 12
+                    && value == "verified-local-int4-v1"
+                    && policy == "glimmer-quant-native-mlx-nax-packed-resident-v1"
+            }
+        });
+    fields_ok
         && r["selection"] == "glimmer-quant-native"
         && r["download_missing"] == true
         && r["source_sha"] == link["source_sha"]

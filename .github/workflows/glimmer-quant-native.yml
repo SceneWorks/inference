@@ -24,6 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       runner: ${{ steps.plan.outputs.runner }}
+      local_snapshot: ${{ steps.plan.outputs.local_snapshot }}
       components: ${{ steps.plan.outputs.components }}
       nvfp4_components: ${{ steps.plan.outputs.nvfp4_components }}
       sha256: ${{ steps.plan.outputs.sha256 }}
@@ -53,6 +54,7 @@ jobs:
           plan = json.loads((Path(os.environ['RUNNER_TEMP']) / 'glimmer-quant-native-plan.json').read_bytes())
           canonical = (json.dumps(plan, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n').encode('utf-8')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print('local_snapshot=' + str('materialization' in plan['request']).lower(), file=output)
               print('components=' + str('scripts/ci/glimmer_w4a8_components.py' in plan['native_files']).lower(), file=output)
               print('nvfp4_components=' + str('scripts/ci/glimmer_nvfp4_components.py' in plan['native_files']).lower(), file=output)
               print('runner=' + json.dumps(plan['runner'], separators=(',', ':')), file=output)
@@ -164,6 +166,7 @@ jobs:
           )
           "%PYTHON%" -I scripts\ci\glimmer_quant_native.py --execute --request-env MODEL_PROOF_REQUEST --expected-sha "%GITHUB_SHA%"
       - name: Publish only the component diagnostic
+        id: components
         if: needs.plan.outputs.components == 'true' && needs.plan.outputs.nvfp4_components == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -182,6 +185,7 @@ jobs:
             ${{ runner.temp }}/glimmer-quant-native-${{ github.run_id }}-${{ github.run_attempt }}/diagnostic.json
           if-no-files-found: error
       - name: Publish sealed complete native proof
+        id: proof
         if: needs.plan.outputs.components == 'false'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -189,9 +193,24 @@ jobs:
           path: ${{ runner.temp }}/glimmer-quant-native-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
       - name: Retain separate unaccepted native diagnostics
+        id: failed
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glimmer-quant-native-diagnostic-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/glimmer-quant-native-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: warn
+
+      - name: Remove only this attempt's private INT4 snapshot after evidence upload
+        if: >-
+          always() && runner.os == 'macOS' && needs.plan.outputs.local_snapshot == 'true' &&
+          (steps.proof.outputs.artifact-id != '' || steps.components.outputs.artifact-id != '' ||
+          steps.failed.outputs.artifact-id != '')
+        working-directory: ${{ env.GLIMMER_QUANT_NATIVE_CWD }}
+        shell: bash
+        env:
+          MODEL_PROOF_REQUEST: ${{ inputs.request }}
+          GLIMMER_QUANT_NATIVE_PLAN_SHA256: ${{ needs.plan.outputs.sha256 }}
+          MODEL_PROOF_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          "$REVIEWED_PYTHON" -I scripts/ci/glimmer_quant_native.py --cleanup --request-env MODEL_PROOF_REQUEST --expected-sha "$GITHUB_SHA"

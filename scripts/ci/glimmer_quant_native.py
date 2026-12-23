@@ -19,6 +19,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from scripts.ci import glimmer_local_int4 as local_int4
 from scripts.ci import glimmer_model_snapshot as snapshots, glimmer_w4a8_components as components
 from scripts.ci import glimmer_nvfp4_components as nvfp4_components
 from scripts.ci import glimmer_mlx_components as mlx_components
@@ -122,7 +123,8 @@ def component_controller(request):
 def exact_request(request, source):
     policies = POLICIES | components.POLICIES | nvfp4_components.POLICIES | {
         mlx_components.POLICY: MLX_PACKED_POLICY, mlx_rope_components.POLICY: MLX_PACKED_POLICY}
-    if (not isinstance(request, dict) or set(request) != FIELDS or request['selection'] != SELECTION
+    if (not isinstance(request, dict) or set(request) not in (FIELDS, FIELDS | {'materialization'})
+            or request['selection'] != SELECTION
             or not isinstance(source, str) or not re.fullmatch('[0-9a-f]{40}', source)
             or request['source_sha'] != source or request['download_missing'] is not True
             or not isinstance(request['backend'], str) or request['backend'] not in RUNNERS
@@ -140,6 +142,10 @@ def exact_request(request, source):
             or policy['backend'] != native.POLICY_BACKENDS[request['backend']]):
         raise ValueError('wrong native Glimmer build or resource policy for backend')
     check_placement(request, policy)
+    if 'materialization' in request and (
+            request['materialization'] != local_int4.POLICY
+            or request['policy'] not in ('glimmer-quant-native-mlx-nax-packed-resident-v1', mlx_rope_components.POLICY)):
+        raise ValueError('local materialization requires the exact MLX resident INT4 policy')
     for field in ('bf16_reference', 'quant_reference'):
         bf16.validate_request({'selection': bf16.PROOFS['candle-cuda'], 'glimmer_reference': request[field]}, 'candle-cuda')
     return proof, policy
@@ -211,6 +217,8 @@ def plan_for_source(request, source):
     controller = component_controller(request)
     if controller is not None:
         paths += controller.SOURCES
+    if 'materialization' in request:
+        paths += (local_int4.SCRIPT,)
     return dict(schema=SCHEMA, source=source, request=request, proof=proof, model=model, policy=policy,
                 staged_model=snapshots.staged_model(request['build']),
                 runner=runner_for(request), reference_files=reference_files,
@@ -466,13 +474,20 @@ def copy_diagnostics(work, out, destination, policy):
                 continue
 
 
-def execute(document):
-    request, proof, policy = document['request'], document['proof'], document['policy']
-    backend, source = request['backend'], request['source_sha']
+def execution_owner(document):
+    request = document['request']
+    source = request['source_sha']
     require_caller(os.environ, request, source)
     run, attempt = require_checkout(document, os.environ)
     if os.environ.get('GLIMMER_QUANT_NATIVE_PLAN_SHA256') != hashlib.sha256(canonical(document)).hexdigest():
         raise ValueError('native plan differs from hosted metadata plan')
+    return run, attempt
+
+
+def execute(document):
+    request, proof, policy = document['request'], document['proof'], document['policy']
+    backend, source = request['backend'], request['source_sha']
+    run, attempt = execution_owner(document)
     root = Path(os.environ['RUNNER_TEMP'])
     work = native.owned_output(root / f'glimmer-quant-native-work-{run}-{attempt}', root)
     out = native.owned_output(root / f'glimmer-quant-native-{run}-{attempt}', root)
@@ -487,7 +502,20 @@ def execute(document):
         bf16.fetch(bref, bf16_root)
         artifact.fetch(qref, quant_root, bf16_root, request['build'], request['mode'], source)
         bindings = reference_binding(document, quant_root, bf16_root)
-        snapshot = snapshots.stage(document['staged_model'])
+        model = document['staged_model']
+        staging = {}
+        if 'materialization' in request:
+            snapshot, staging['materialization'] = local_int4.stage(model, work, run, attempt, source)
+        else:
+            snapshot = snapshots.stage(model)
+
+        def verify_snapshot():
+            if staging:
+                local_int4.verify(snapshot, model, staging['materialization'])
+                local_int4.verify_receipt(staging['materialization'], model, str(snapshot), run, attempt)
+            else:
+                oracle.verify_source_bytes(snapshot, model, runner_hub_cache({}).resolve())
+
         plan_path = out / 'plan.json'
         plan_path.write_bytes(canonical(document))
         plan_sha = digest(plan_path)
@@ -532,7 +560,7 @@ def execute(document):
         execution = native.verify_execution(proof, text)
         input_assessment = assess_inputs(proof, text)
         verify_loaded_shards(document, input_assessment, str(snapshot))
-        oracle.verify_source_bytes(snapshot, document['staged_model'], runner_hub_cache({}).resolve())
+        verify_snapshot()
         if reference_binding(document, quant_root, bf16_root) != bindings or plan(request, source) != document or digest(executable) != executable_sha:
             raise ValueError('native proof inputs, source or compiled test changed during execution')
         if diagnostic:
@@ -554,7 +582,7 @@ def execute(document):
                 controller.verify_report(document, comparison, plan_sha, quant_root, child)
             else:
                 controller.verify_report(document, comparison, plan_sha, quant_root)
-            oracle.verify_source_bytes(snapshot, document['staged_model'], runner_hub_cache({}).resolve())
+            verify_snapshot()
             if (reference_binding(document, quant_root, bf16_root) != bindings
                     or plan(request, source) != document or digest(plan_path) != plan_sha):
                 raise ValueError('component diagnostic inputs or sources changed during comparison')
@@ -563,7 +591,7 @@ def execute(document):
                 run_id=run, run_attempt=attempt, plan_sha256=plan_sha, **bindings, runtime=runtime,
                 compiled=compiled, executable_sha256=executable_sha, discovery=discovery, body_argv=argv,
                 supervision=supervision, execution=execution, input_assessment=input_assessment,
-                independent_argv=command, independent_supervision=independent, comparison=comparison))
+                independent_argv=command, independent_supervision=independent, comparison=comparison, **staging))
             shutil.rmtree(child)
             print(json.dumps(dict(accepted=False, diagnostic=controller.SCHEMA, source=source, run_id=run)))
             return
@@ -575,7 +603,7 @@ def execute(document):
                        **bindings, compiled=compiled, executable_sha256=executable_sha, toolchain=toolchain,
                        build_preparation=preparation, model_path=str(snapshot), discovery=discovery, discovery_argv=discovery_argv,
                        body_argv=argv, supervision=supervision, execution=execution, input_assessment=input_assessment,
-                       result=result, files=files)
+                       result=result, files=files, **staging)
         write(out / 'receipt.json', receipt)
         verify_directory(out, document, quant_root, bf16_root, run, attempt)
         print(json.dumps(dict(accepted=True, source=source, run_id=run, run_attempt=attempt, build=request['build'], mode=request['mode'], backend=backend)))
@@ -605,6 +633,10 @@ def verify_directory(out, document, quant_root, bf16_root, run, attempt):
     fields = {'plan_sha256', 'quant_reference_receipt_sha256', 'bf16_reference_receipt_sha256', 'compiled',
               'executable_sha256', 'toolchain', 'build_preparation', 'model_path', 'discovery', 'discovery_argv',
               'body_argv', 'supervision', 'execution', 'input_assessment', 'result', 'files'}
+    if 'materialization' in document['request']:
+        fields.add('materialization')
+        local_int4.verify_receipt(receipt.get('materialization'), document['staged_model'], receipt['model_path'],
+                                  run, attempt)
     if (set(receipt) != set(expected) | fields or any(receipt.get(k) != v for k, v in expected.items())
             or receipt.get('accepted') is not True or (out / 'plan.json').read_bytes() != canonical(document)
             or not isinstance(receipt['executable_sha256'], str) or not re.fullmatch('[0-9a-f]{64}', receipt['executable_sha256'])
@@ -681,11 +713,18 @@ if __name__ == '__main__':
     phase = parser.add_mutually_exclusive_group(required=True)
     phase.add_argument('--plan', action='store_true')
     phase.add_argument('--execute', action='store_true')
+    phase.add_argument('--cleanup', action='store_true')
     args = parser.parse_args()
     request = json.loads(os.environ[args.request_env])
     require_caller(os.environ, request, args.expected_sha)
     document = plan(request, args.expected_sha)
     if args.plan:
         print(json.dumps(document, allow_nan=False))
+    elif args.cleanup:
+        if request.get('materialization') != local_int4.POLICY:
+            raise ValueError('no private INT4 snapshot requested')
+        run, attempt = execution_owner(document)
+        work = Path(os.environ['RUNNER_TEMP']) / f'glimmer-quant-native-work-{run}-{attempt}'
+        local_int4.cleanup(document['staged_model'], work, run, attempt, args.expected_sha)
     else:
         execute(document)

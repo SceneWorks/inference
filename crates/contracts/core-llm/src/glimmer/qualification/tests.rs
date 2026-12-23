@@ -99,6 +99,61 @@ fn packed_mlx_cap_only_admits_two_resident_components() {
 }
 
 #[test]
+fn local_copy_requires_explicit_resident_mlx_int4_proof() {
+    let accepts = |r: Value| parse(&inventory(vec![r]).to_string()).is_some();
+    let policy = "glimmer-quant-native-mlx-nax-packed-resident-v1";
+    let mut r = row("mlx", Variant::Int4, "w4a16-q4kv", false, false);
+    let request = &mut r["proofs"]["native"]["request"];
+    request["policy"] = json!(policy);
+    request["layer_residency"] = json!("resident");
+    request["offload_policy"] = json!("resident");
+    assert!(accepts(r.clone()));
+    r["proofs"]["native"]["request"]["materialization"] = json!("verified-local-int4-v1");
+    assert!(accepts(r.clone()));
+    for (key, bad) in [
+        ("materialization", Value::Null),
+        ("materialization", json!(true)),
+        ("materialization", json!("any")),
+        ("extra", json!("ignored")),
+        ("mode", json!("w4a8-q4kv")),
+        ("layer_residency", json!("sequential")),
+        ("offload_policy", json!("sequential")),
+        ("policy", json!("glimmer-w4a8-rope-mlx-v1")),
+        (
+            "policy",
+            json!("glimmer-quant-native-mlx-nax-cv-validation-packed-resident-v1"),
+        ),
+    ] {
+        let mut other = r.clone();
+        other["proofs"]["native"]["request"][key] = bad;
+        assert!(!accepts(other), "{key}");
+    }
+    for (backend, build, mode, policy) in [
+        (
+            "mlx",
+            Variant::MlxQ8,
+            "native-bf16kv",
+            "glimmer-quant-native-mlx-nax-q8-resident-v2",
+        ),
+        (
+            "candle-cuda",
+            Variant::Int4,
+            "w4a16-q4kv",
+            "glimmer-quant-native-gpu0-v1",
+        ),
+    ] {
+        let mut other = row(backend, build, mode, false, false);
+        let request = &mut other["proofs"]["native"]["request"];
+        request["layer_residency"] = json!("resident");
+        request["offload_policy"] = json!("resident");
+        request["policy"] = json!(policy);
+        assert!(accepts(other.clone()));
+        other["proofs"]["native"]["request"]["materialization"] = json!("verified-local-int4-v1");
+        assert!(!accepts(other));
+    }
+}
+
+#[test]
 fn release_combinations_are_exact_and_non_transitive() {
     let mut rows = Vec::new();
     for &(variant, name, mode) in MODES {
