@@ -187,6 +187,9 @@ def retain(error, folder, rows, document, run, attempt):
         entries = files_of(rows)
         size = sum(path.stat().st_size for path in entries.values())
         kept = size <= MAX_BYTES[kind]
+        # Timings and draft counts stay readable even when the rows exceed the cap.
+        generation = {} if kind == "glimmer-native-training" else dict(
+            generation=quant.read_json(entries["rows/native.json"])["generation"])
         (folder / "plan.json").write_bytes(canonical(document))
         files = {"plan.json": quant.file_digest(folder / "plan.json")}
         if kept:
@@ -197,7 +200,7 @@ def retain(error, folder, rows, document, run, attempt):
             check_rows(kind, folder)
         write(folder / "misses.json", dict(
             schema=SCHEMA, accepted=False, kind=kind, source_sha=request["source_sha"], run_id=run, run_attempt=attempt,
-            failure=str(error), misses=table, rows=dict(retained=kept, bytes=size, cap=MAX_BYTES[kind]), files=files))
+            failure=str(error), misses=table, rows=dict(retained=kept, bytes=size, cap=MAX_BYTES[kind]), files=files, **generation))
         print(json.dumps(dict(accepted=False, limit_misses=len(table), rows_retained=kept,
                               matrices=len({(entry["case"], entry["matrix"]) for entry in table}))), file=sys.stderr, flush=True)
     except Exception as problem:
@@ -244,7 +247,7 @@ def verify_retained(root, coordinate):
     if kind == "glimmer-native-training":
         if child["source"] != coordinate["source_sha"] or child["mode"] != "numerical":
             raise ValueError("retained child receipt belongs to another run")
-    elif (child["plan_sha256"] != record["files"]["plan.json"] or child["request"] != document["request"]
+    elif (record["generation"] != child["generation"] or child["plan_sha256"] != record["files"]["plan.json"] or child["request"] != document["request"]
           or child["source"] != document["source"]):
         raise ValueError("retained child receipt belongs to another plan")
     return record, document, child
