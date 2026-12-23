@@ -32,11 +32,19 @@ PROOFS = {
     'mlx': ('mlx-llm', 'models::qwen35::training::glimmer::qualification::proof', 'campaign', 'mlx-metal'),
     'candle-cuda': ('candle-llm', 'models::llama::glimmer_training::proof', 'cuda', 'candle-cuda'),
 }
+# Both fixed 512-token probes run inside the training process. Live GRPO
+# also owns a separate sampler and keeps its original full policy.
+BOUNDED_MLX = {
+    'mlx-nax-bf16-512-v1': 'mlx-nax',
+    'mlx-nax-cv-validation-bf16-512-v1': 'mlx-nax-cv-validation',
+}
 POLICIES = {
     'gpu0': bridge.POLICIES['glimmer-bridge-cuda'],
     'gpu1': dict(bridge.POLICIES['glimmer-bridge-cuda'], cudaDeviceUuid=guard.oracle.GPU1),
     'mlx-nax': bridge.POLICIES['glimmer-bridge-mlx'],
     'mlx-nax-cv-validation': bridge.POLICIES['glimmer-bridge-mlx'],
+    **{name: dict(bridge.POLICIES['glimmer-bridge-mlx'], childFootprintCapBytes=56 << 30)
+       for name in BOUNDED_MLX},
 }
 # The initial DW-688 proof revision predates serving adapted Glimmer policies.
 UNADAPTED = 'f70a1b67b52e2147c4de82368aa14e2b99130374'
@@ -77,6 +85,8 @@ def exact_request(request, source):
     policy = request['policy']
     if policy not in POLICIES or request['backend'] != ('mlx' if policy.startswith('mlx-') else 'candle-cuda'):
         raise ValueError('wrong native device policy')
+    if policy in BOUNDED_MLX and request['mode'] not in ('numerical', 'supervised'):
+        raise ValueError('bounded MLX training requires the fixed numerical or supervised case')
     if request['mode'] == 'grpo':
         bridge.exact_sha(request['devworks_sha'])
         if request['runtime_sha'] != source or source == UNADAPTED or policy == 'gpu1':
@@ -121,6 +131,30 @@ def require_caller(env, request, source):
         raise ValueError('native training requires the exact registered public caller')
 
 
+def mlx_512_estimate(staged, policy):
+    # read_input checks both job files against the independent fixture seals.
+    for name in ('supervised_job', 'grpo_job'):
+        job = json.loads(oracle.spec.read_input(f'training/{name}.json'))
+        if job['max_seq_len'] != 512 or len(job['lora']['target_modules']) != 8:
+            raise ValueError('unexpected bounded MLX job geometry')
+    largest = max(size for name, size in staged['file_sizes'].items() if name.endswith('.safetensors'))
+    # glimmer_training_controller_budget_matches_the_exact_staged_jobs
+    # prices activations, gradients, optimizer, one decoder layer and trunk.
+    # Additionally cover both source mappings and non-model process overhead.
+    training = 15_057_157_120 + 2 * largest + (4 << 30)
+    # The supervised proof releases its trainer before the four-token serving
+    # check. glimmer_proof bounds staged BF16 serving (including prefix, tower,
+    # mappings and process) at 32 GiB. memory::check_profiles prices PEFT.
+    # Charge the parent's full residual allowance even after release().
+    post_drop = (4 << 30) + 16 * len(oracle.spec.factors()) * (16 << 10)
+    serving = (32 << 30) + 1_677_283_328 + post_drop
+    if max(training, serving) > policy['childFootprintCapBytes']:
+        raise ValueError('staged MLX training or serving estimate exceeds policy')
+    return dict(max_seq_len=512, largest_source_bytes=largest, training_bytes=training,
+                post_drop_allowance_bytes=post_drop, staged_serving_bytes=serving,
+                estimated_peak_bytes=max(training, serving))
+
+
 def plan(request, source):
     policy = exact_request(request, source)
     identity = native.repository_identity(source)
@@ -146,12 +180,19 @@ def plan(request, source):
              'scripts/ci/model-input-readers.json', 'scripts/ci/model_proof_inputs.py',
              'crates/llm/test-support/glimmer_training.rs', 'Cargo.lock', 'rust-toolchain.toml']
     runner = guard.RUNNERS[request['backend']]
-    if request['policy'] == 'mlx-nax-cv-validation':
+    if BOUNDED_MLX.get(request['policy'], request['policy']) == 'mlx-nax-cv-validation':
         runner = [*native.NAX_ROUTES['nax-cv-validation']['labels'], 'rw-llm', 'real-weights']
+    staged = snapshots.staged_model('bf16')
+    extra = {}
+    if request['policy'] in BOUNDED_MLX:
+        extra['mlx_512_estimate'] = mlx_512_estimate(staged, policy)
+        paths.extend('crates/llm/mlx-llm/src/' + name for name in (
+            'models/qwen35/training/glimmer.rs', 'load_memory.rs',
+            'provider/glimmer_proof.rs', 'provider/glimmer_proof/memory.rs'))
     return dict(schema='glimmer-native-training-plan-v1', request=request, source=identity, proof=proof,
-                caller=caller(route), runner=runner, model=model, staged_model=snapshots.staged_model('bf16'),
+                caller=caller(route), runner=runner, model=model, staged_model=staged,
                 reference_files=files, policy=policy,
-                native_files={path:digest(ROOT / path) for path in paths}, draw=draw)
+                native_files={path:digest(ROOT / path) for path in paths}, draw=draw, **extra)
 
 
 def metadata(argv, cwd, env, policy, work, label):
