@@ -27,12 +27,15 @@ const CHUNK_VALUES: usize = if cfg!(test) {
 
 // Applied only after validating every key against the frozen dense schema.
 // Norms, biases, patch/position tables, vision adapter and projector stay BF16.
+// Candle v2 also keeps both untied vocabulary matrices in the source precision.
 fn packed(name: &str, shape: &[usize]) -> bool {
+    let vocabulary = matches!(
+        name,
+        "lm_head.weight" | "model.language_model.embed_tokens.weight"
+    );
     shape.len() == 2
-        && (matches!(
-            name,
-            "lm_head.weight" | "model.language_model.embed_tokens.weight"
-        ) || name.starts_with("model.language_model.layers.")
+        && ((crate::MLX && vocabulary)
+            || name.starts_with("model.language_model.layers.")
             || name.starts_with("model.vision_tower.layers."))
 }
 
@@ -223,7 +226,10 @@ mod tests {
                 assert_eq!(shape[1] % 64, 0);
             }
         }
-        assert_eq!(counts, [718, 718]);
+        assert_eq!(counts, if crate::MLX { [718, 718] } else { [720, 716] });
+        for key in ["lm_head.weight", "model.language_model.embed_tokens.weight"] {
+            assert_eq!(packed(key, &[202048, 6656]), crate::MLX);
+        }
     }
 
     #[test]

@@ -82,9 +82,12 @@ class GlimmerQ8(unittest.TestCase):
             self.assertEqual(hashlib.sha256("".join(lines).encode()).hexdigest(), geometry["name_dtype_shape_sha256"])
             parts = {k: v for row in records.values() for k, v in row["stored"].items()}
             self.assertEqual(len(parts), 2872 if backend == "mlx" else 1436)
-            self.assertEqual(sum(WIDTH[d] * math.prod(s) for d, s in parts.values()), 31_708_092_416)
-            for name in (W, "model.language_model.embed_tokens.weight",
-                         "model.language_model.layers.51.self_attn.gate_proj.weight",
+            self.assertEqual(sum(WIDTH[d] * math.prod(s) for d, s in parts.values()), q.PAYLOAD_BYTES[backend])
+            for name in (W, "model.language_model.embed_tokens.weight"):
+                self.assertEqual(records[name]["retained"], backend == "candle")
+                if backend == "candle":
+                    self.assertEqual(records[name]["stored"], {name: ["BF16", [202048, 6656]]})
+            for name in ("model.language_model.layers.51.self_attn.gate_proj.weight",
                          "model.vision_tower.layers.49.attn.v_proj.weight",
                          "model.vision_tower.layers.49.mlp.fc2.weight"):
                 self.assertFalse(records[name]["retained"])
@@ -93,19 +96,35 @@ class GlimmerQ8(unittest.TestCase):
                          "model.vision_tower.patch_embedder.patch_embedding.weight"):
                 self.assertTrue(records[name]["retained"])
 
+    def test_only_untied_vocabulary_differs_from_mlx_precision_selection(self):
+        mlx = q.precision("mlx")
+        encoded = (json.dumps(mlx, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        self.assertEqual(hashlib.sha256(encoded).hexdigest(),
+                         "52ad80fd06d3c3862db76c0bb3a410d168db57fce0593a790acb216d96b7312d")
+        candle = q.precision("candle")["tensors"]
+        changed = {k for k, v in mlx["tensors"].items() if v["retained"] != candle[k]["retained"]}
+        self.assertEqual(changed, {W, "model.language_model.embed_tokens.weight"})
+        for name, spec in candle.items():
+            if not spec["retained"]:
+                rows, cols = spec["source"][1]
+                self.assertEqual(spec["stored"], {name: ["U8", [rows, cols // 32, 34]]})
+
     def test_sealed_origin_and_retained_bytes_for_both_native_formats(self):
-        for backend, packed in (
-                ("candle", {W: ["U8", [2, 2, 34]]}),
+        layer = "model.language_model.layers.0.self_attn.q_proj.weight"
+        for backend, head in (
+                ("candle", {W: BF16[W]}),
                 ("mlx", {W: ["U32", [2, 16]], "lm_head.scales": ["BF16", [2, 1]],
                          "lm_head.biases": ["BF16", [2, 1]]})):
-            records = {W: dict(source=BF16[W], retained=False, stored=packed),
+            records = {W: dict(source=BF16[W], retained=backend == "candle", stored=head),
                        BIAS: dict(source=BF16[BIAS], retained=True, stored={BIAS: BF16[BIAS]})}
-            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(q, "PAYLOAD_BYTES", 140), \
+            if backend == "candle":
+                records[layer] = dict(source=BF16[W], retained=False, stored={layer: ["U8", [2, 2, 34]]})
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(q, "PAYLOAD_BYTES", {"candle": 396, "mlx": 140}), \
                     mock.patch.object(q, "precision", return_value=dict(tensors=records)), \
                     mock.patch.object(q, "EXTRA", {"LICENSE": hashlib.sha256(b"terms").hexdigest()}):
                 source, output = Path(tmp)/"bf16", Path(tmp)/"q8"
-                snapshot(source, BF16)
-                snapshot(output, {**packed, BIAS: BF16[BIAS]})
+                snapshot(source, {k: r["source"] for k, r in records.items()})
+                snapshot(output, {k: v for row in records.values() for k, v in row["stored"].items()})
                 q.write(source / "config.json", {"model_type": "muse_glimmer"})
                 (source / "LICENSE").write_bytes(b"terms")
                 hashes = {p.name: q.publisher.file_digests(p)[1] for p in source.iterdir()}
@@ -123,9 +142,12 @@ class GlimmerQ8(unittest.TestCase):
                 self.assertEqual(origin["files"], q.files({k: v for k, v in digests.items() if k != q.ORIGIN}))
                 self.assertEqual(q.read(output / "config.json")["quantization"], q.QUANT[backend])
                 path = output / NAME
-                path.write_bytes(path.read_bytes()[:-1] + b"!")
+                data = bytearray(path.read_bytes())
+                # Corrupt the first retained BF16 head byte or the final MLX bias byte.
+                data[8 + int.from_bytes(data[:8], "little") if backend == "candle" else -1] ^= 1
+                path.write_bytes(data)
                 with self.assertRaisesRegex(ValueError, "retained BF16"):
-                    q.verify_data(source, output, records, {NAME})
+                    q.verify_data(source, output, records, {NAME}, backend)
 
     def test_foreign_index_duplicate_shape_offset_and_truncation_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -164,6 +186,13 @@ class GlimmerQ8(unittest.TestCase):
                 mock.patch.object(q, "pinned_manifest", return_value=("", b"", remote)):
             self.assertEqual(q.publish("mlx", Path("candidate"), files),
                              dict(build="mlx_q8", repository=target, revision=SHA, files=q.files(files)))
+            head.id = "SceneWorks/muse-glimmer-1.5-30b-candle-q8"
+            with self.assertRaisesRegex(ValueError, "destination"):
+                q.publish("candle", Path("candidate"), files)
+            head.id += "-v2"
+            self.assertEqual(q.publish("candle", Path("candidate"), files),
+                             dict(build="candle_q8", repository=head.id, revision=SHA, files=q.files(files)))
+            head.id = target
             remote[NAME]["lfs"]["sha256"] = "e"*64
             with self.assertRaisesRegex(ValueError, "published"):
                 q.publish("mlx", Path("candidate"), files)
@@ -204,8 +233,9 @@ class GlimmerQ8(unittest.TestCase):
                     q.mlx_environment({}, root)
 
     def test_one_candidate_output_size_includes_only_payload_and_metadata(self):
-        self.assertEqual(q.OUTPUT_BYTES, 31_708_092_416 + 64 * 1024**2)
-        self.assertLessEqual(q.OUTPUT_BYTES, 52_250_152_960)  # Free bytes in run 51217479333.
+        for backend, payload in (("candle", 34_229_651_456), ("mlx", 31_708_092_416)):
+            self.assertEqual(q.OUTPUT_BYTES[backend], payload + 64 * 1024**2)
+            self.assertLessEqual(q.OUTPUT_BYTES[backend], 52_250_152_960)  # Free bytes in run 51217479333.
 
     def test_check_local_scratch_after_build_and_recover_committed_upload(self):
         """Replay a manual run with a cached Hub, synthetic packer and simulated Hub commit."""
@@ -279,7 +309,7 @@ class GlimmerQ8(unittest.TestCase):
                     mock.patch.object(q, "MLX_FILES", pins), mock.patch.object(q.shutil, "disk_usage", side_effect=capacity), \
                     mock.patch.object(q.subprocess, "run", side_effect=run), \
                     mock.patch.object(q, "precision", return_value=dict(tensors=records)), \
-                    mock.patch.object(q, "PAYLOAD_BYTES", 140), mock.patch.object(q, "EXTRA", {}), \
+                    mock.patch.object(q, "PAYLOAD_BYTES", {"mlx": 140}), mock.patch.object(q, "EXTRA", {}), \
                     mock.patch.dict(sys.modules, {"huggingface_hub": mock.Mock()}), \
                     mock.patch.object(q.publisher, "repository_head", return_value=head), \
                     mock.patch.object(q.publisher, "publish", side_effect=commit) as upload, \
